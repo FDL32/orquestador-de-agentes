@@ -16,7 +16,9 @@ from pathlib import Path
 
 
 DEPENDENCY_RE = re.compile(r"(?<![A-Za-z-])(?:WOT|WT)-\d{4}-\d+[a-z]?")
-FLT_HEADER_RE = re.compile(r"^#+\s*(?:\d+\s+)?Files Likely Touched\b", re.IGNORECASE)
+FLT_HEADER_RE = re.compile(
+    r"^#+\s*(?:\d+(?:\.\d+)*\.?\s+)?Files Likely Touched\b", re.IGNORECASE
+)
 ACTIVE_CHECKER_NAME = "check_cell_conformance"
 
 

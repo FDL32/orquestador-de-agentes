@@ -342,6 +342,78 @@ def test_flt_header_suffix_still_reads_routes(tmp_path):
     assert item["flt_conocido"] and item["flt_conflicto"]
 
 
+def test_flt_header_numbered_with_dot_and_subnumber_is_recognized(tmp_path):
+    """Before: ficha headings use dotted numeric and subnumeric prefixes.
+
+    During: parse both headings through the route-section loader.
+    After: both route sets are recognized.
+    """
+    module = _load_cola()
+    dotted = tmp_path / "dotted.md"
+    subnumbered = tmp_path / "subnumbered.md"
+    dotted.write_text("## 4. Files Likely Touched\n- dotted.py\n", encoding="ascii")
+    subnumbered.write_text(
+        "### 4.1 Files Likely Touched\n- subnumbered.py\n", encoding="ascii"
+    )
+    assert module._flt(dotted) == {"dotted.py"}
+    assert module._flt(subnumbered) == {"subnumbered.py"}
+
+
+def test_flt_header_legacy_numbered_forms_remain_recognized(tmp_path):
+    """Before: existing FLT headings use plain and space-numbered forms.
+
+    During: parse both legacy headings through the route-section loader.
+    After: both route sets remain recognized.
+    """
+    module = _load_cola()
+    plain = tmp_path / "plain.md"
+    numbered = tmp_path / "numbered.md"
+    plain.write_text("## Files Likely Touched\n- plain.py\n", encoding="ascii")
+    numbered.write_text("## 4 Files Likely Touched\n- numbered.py\n", encoding="ascii")
+    assert module._flt(plain) == {"plain.py"}
+    assert module._flt(numbered) == {"numbered.py"}
+
+
+def test_flt_prose_mention_does_not_open_section(tmp_path):
+    """Before: a ficha mentions an FLT heading only inside prose.
+
+    During: scan the ficha with the real section loader.
+    After: the prose mention does not create an FLT route set.
+    """
+    module = _load_cola()
+    ficha = tmp_path / "prose.md"
+    ficha.write_text(
+        "ver ## 4. Files Likely Touched en la ficha\n- shared.py\n",
+        encoding="ascii",
+    )
+    assert module._flt(ficha) is None
+
+
+def test_flt_candidate_dotted_header_conflicts_with_active_im(tmp_path):
+    """Before: active IM and candidate fichas share a route with dotted FLTs.
+
+    During: evaluate the candidate against the active implantacion session.
+    After: the candidate has a known conflicting FLT without an unknown-IM reason.
+    """
+    module = _load_cola()
+    session = {
+        "code": "IM-1",
+        "role": "implantacion",
+        "slot": "200a",
+        "status": "ACTIVA",
+    }
+    backlog, registry, fichas = _fixture(tmp_path, sessions=[session])
+    (fichas / "FICHA_WOT-2026-100a.md").write_text(
+        "## 4. Files Likely Touched\n- shared.py\n", encoding="ascii"
+    )
+    (fichas / "FICHA_WOT-2026-200a.md").write_text(
+        "## 6. Files Likely Touched\n- shared.py\n", encoding="ascii"
+    )
+    item = module.cola_apta(backlog, registry, fichas)[0]
+    assert item["flt_conocido"] and item["flt_conflicto"]
+    assert "flt_im_desconocido" not in item["motivos_no_apta"]
+
+
 def test_exclusion_estado_no_elegible(tmp_path):
     """Before: the candidate is blocked.
 
