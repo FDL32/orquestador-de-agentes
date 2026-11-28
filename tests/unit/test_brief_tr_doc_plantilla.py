@@ -203,12 +203,14 @@ def assert_surface_table(text: str) -> None:
     seen_scripts: set[str] = set()
     for row in rows:
         command = row["comando"]
+        help_texts: list[str] = []
+        source_texts: list[str] = []
         for relative in SCRIPT_RE.findall(command):
             seen_scripts.add(relative)
             path = REPO_ROOT / relative
             assert path.is_file(), f"script inexistente: {relative}"
             if relative == "scripts/discover_skills.py":
-                assert "--check-contract" in path.read_text(encoding="utf-8")
+                source_texts.append(path.read_text(encoding="utf-8"))
                 continue
             result = subprocess.run(
                 [sys.executable, str(path), "--help"],
@@ -220,12 +222,14 @@ def assert_surface_table(text: str) -> None:
             assert result.returncode == 0, (
                 f"--help fallo para {relative}: {result.stdout}{result.stderr}"
             )
-            help_text = result.stdout + result.stderr
-            script_segments = [
-                segment for segment in command.split(";") if relative in segment
-            ]
-            for flag in FLAG_RE.findall(" ".join(script_segments)):
-                assert flag in help_text, f"{flag} no aparece en --help de {relative}"
+            help_texts.append(result.stdout + result.stderr)
+        for flag in FLAG_RE.findall(command):
+            if flag == "--check-contract" and source_texts:
+                assert any(flag in source for source in source_texts)
+            else:
+                assert any(flag in help_text for help_text in help_texts), (
+                    f"{flag} no aparece en --help de los scripts de la fila"
+                )
     assert len(seen_scripts) == 7
 
 
@@ -365,8 +369,13 @@ def test_m82_surface_script_and_row_mutations_fail() -> None:
     )
     with pytest.raises(AssertionError):
         assert_surface_table(missing_script)
-    rows = surface_rows(text)
-    assert len(rows[:-1]) != EXPECTED_SURFACE_COUNT
+    missing_row = text.replace(
+        "| 8 Estado de proyecto | lectura manual de `PROJECT.md` y `CHANGELOG.md` |\n",
+        "",
+        1,
+    )
+    with pytest.raises(AssertionError):
+        assert_surface_table(missing_row)
     bad_flag = text.replace(
         "python scripts/flight/check_pilares_views_fresh.py --check",
         "python scripts/flight/check_pilares_views_fresh.py --chek",
@@ -374,6 +383,13 @@ def test_m82_surface_script_and_row_mutations_fail() -> None:
     )
     with pytest.raises(AssertionError):
         assert_surface_table(bad_flag)
+    invented_late_flag = text.replace(
+        "en COMPLETO añadir `--audit-publication`",
+        "en COMPLETO añadir `--audit-publication-inventada`",
+        1,
+    )
+    with pytest.raises(AssertionError):
+        assert_surface_table(invented_late_flag)
 
 
 def test_m83_surface_commands_are_non_mutating() -> None:
@@ -549,18 +565,8 @@ def test_m88_sidecar_mutations_fail(tmp_path: Path) -> None:
     text = read_template()
     sidecar = json.loads(code_block(text, "EJEMPLO_SIDECAR_TR_DOC"))
     sidecar.pop("finished_at")
-    assert set(sidecar) != {
-        "pipeline_id",
-        "pasada",
-        "nivel",
-        "motor_sha",
-        "destino_sha",
-        "started_at",
-        "finished_at",
-        "informe",
-        "informe_sha256",
-        "hallazgos",
-    }
+    with pytest.raises(AssertionError):
+        assert_json_sidecar(sidecar)
     lenses = json.loads(code_block(text, "EJEMPLO_LENTES_COMPLETO"))
     one_lens = tmp_path / "one.json"
     one_lens.write_text(
