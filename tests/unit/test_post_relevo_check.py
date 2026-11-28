@@ -303,13 +303,13 @@ def test_unclaimed_apta_ticket_triggers_its_own_branch(tmp_path, monkeypatch):
     """
     module = _load_module()
     flight, ops, backlog, registry = _fixture(tmp_path)
-    registry["sessions"][1]["slot"] = "implantacion-old"
+    registry["sessions"][1]["slot"] = "implantacion-970a"
     registry["sessions"].extend(
         [
             {
                 "code": "IM-NEW-1",
                 "role": "implantacion",
-                "slot": "implantacion-new-1",
+                "slot": "implantacion-971a",
                 "started": "2026-11-16T17:08:00+00:00",
                 "status": "ACTIVA",
                 "reporta_a": "CO-IN",
@@ -317,7 +317,7 @@ def test_unclaimed_apta_ticket_triggers_its_own_branch(tmp_path, monkeypatch):
             {
                 "code": "IM-NEW-2",
                 "role": "implantacion",
-                "slot": "implantacion-new-2",
+                "slot": "implantacion-972a",
                 "started": "2026-11-16T17:08:30+00:00",
                 "status": "ACTIVA",
                 "reporta_a": "CO-IN",
@@ -342,9 +342,9 @@ def test_unclaimed_apta_ticket_triggers_its_own_branch(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     _write_ficha(tmp_path / "FICHA_WOT-2026-999a.md", "scripts/new.py")
-    _write_ficha(tmp_path / "FICHA_WOT-2026-implantacion-old.md", "scripts/old.py")
-    _write_ficha(tmp_path / "FICHA_WOT-2026-implantacion-new-1.md", "scripts/a.py")
-    _write_ficha(tmp_path / "FICHA_WOT-2026-implantacion-new-2.md", "scripts/b.py")
+    _write_ficha(tmp_path / "FICHA_WOT-2026-970a.md", "scripts/old.py")
+    _write_ficha(tmp_path / "FICHA_WOT-2026-971a.md", "scripts/a.py")
+    _write_ficha(tmp_path / "FICHA_WOT-2026-972a.md", "scripts/b.py")
     monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
 
     result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")

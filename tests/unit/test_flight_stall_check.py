@@ -2865,7 +2865,7 @@ def _ocio_fixture(
     registry_path = box.flight / "session_registry.json"
     registry_data = json.loads(registry_path.read_text(encoding="utf-8"))
     for index, session in enumerate(registry_data["sessions"]):
-        session["slot"] = f"live{index}"
+        session["slot"] = f"{980 + index:03d}a"
     registry_data["sessions"].append(
         {
             "code": "IM-BRIEF",
