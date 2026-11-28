@@ -396,6 +396,10 @@ class TestPreHandoffGuard:
         assert "(i) commitear si el cambio pertenece al ticket" in fix_block
         assert "(ii) limpiar o ignorar si es basura local" in fix_block
         option_iii_start = fix_block.index("(iii)")
+        option_ii_start = fix_block.index("(ii)")
+        option_ii = fix_block[option_ii_start:option_iii_start]
+        assert ".gitignore" in option_ii
+        assert "WORKSPACE_EXCLUDED_PREFIXES" in option_ii
         option_iii = fix_block[option_iii_start:]
         assert "preexistente" in option_iii
         assert "no versionable" in option_iii
