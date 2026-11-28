@@ -1734,6 +1734,15 @@ def main() -> int:
                 )
             if result["dirty_tree"]:
                 print(f"  - Dirty tree: {', '.join(result['dirty_files'])}")
+                print(
+                    "    Fix: (i) commitear si el cambio pertenece al ticket; "
+                    "(ii) limpiar o ignorar si es basura local (.gitignore o "
+                    "WORKSPACE_EXCLUDED_PREFIXES); (iii) solo si es un fichero "
+                    "local preexistente, no versionable, que bloquea un gate "
+                    "obligatorio: excluir con .git/info/exclude y emitir el "
+                    "recibo preexisting_gate_unblock con --require-write, "
+                    "citando prompts/_shared/finding_triage_protocol.md."
+                )
             if result["scope_discrepancy"]:
                 print(
                     f"  - Scope discrepancy (non-blocking): {', '.join(result['scope_discrepancy'])}"

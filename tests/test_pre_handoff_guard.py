@@ -323,6 +323,114 @@ class TestPreHandoffGuard:
         assert output["dirty_tree"] is True
         assert "dirty_file.txt" in output["dirty_files"]
 
+    def test_dirty_tree_human_output_lists_all_fix_paths_and_json_is_unchanged(
+        self, tmp_path: Path
+    ) -> None:
+        """Human dirty-tree output lists alternatives without changing JSON."""
+        repo = tmp_path / "repo"
+        init_git_repo(repo)
+        create_checkpoint_tag(repo, "checkpoint/review-WP-2026-167")
+        (repo / "dirty_file.txt").write_text("dirty content")
+        subprocess.run(
+            ["git", "add", "dirty_file.txt"], cwd=repo, check=True, capture_output=True
+        )
+
+        command = [
+            sys.executable,
+            str(SCRIPT_PATH),
+            "--project-root",
+            str(repo),
+            "--ticket-id",
+            "WP-2026-167",
+        ]
+        json_result = subprocess.run(
+            [*command, "--json"], capture_output=True, text=True, cwd=repo
+        )
+        human_result = subprocess.run(command, capture_output=True, text=True, cwd=repo)
+
+        expected = {
+            "valid": False,
+            "dirty_tree": True,
+            "missing_checkpoint": False,
+            "checkpoint_misaligned": False,
+            "uncommitted_work_plan": False,
+            "work_plan_guard_error": None,
+            "canonical_suite": {
+                "canonical_suite_required": True,
+                "last_run_json": "<TMP>/.agent/runtime/pytest-safe/last-run.json",
+                "remediation": "Run the canonical suite from repo_motor and commit first: python scripts/run_pytest_safe.py  (read the tail and confirm '0 failed'); then retry --mark-ready. Log: .agent/runtime/pytest-safe/last-run.log",
+                "reason": "last_run_missing",
+                "canonical_suite_error": "No last-run.json: run_pytest_safe has not run for this commit.",
+            },
+            "dirty_files": ["dirty_file.txt"],
+            "scope_discrepancy": [],
+            "checkpoint_tag": "checkpoint/review-WP-2026-167",
+            "ticket_id": "WP-2026-167",
+            "cross_root_contamination": [],
+            "excluded_operational": [],
+            "forbidden_surface_violation": [],
+            "commit_visible": {
+                "commit_visible_required": True,
+                "ticket_id": "WP-2026-167",
+                "remediation": "Commit the productive change in repo_motor with WP-2026-167 in the message before handoff, e.g. git commit -m 'WP-2026-167: <change>'. If the delivery legitimately has no code commit, the ticket type should not be code/mixed.",
+                "reason": "no_visible_commit",
+                "commit_visible_error": "No commit in the last 20 repo_motor commits names WP-2026-167: a code/mixed packet must carry a visible productive commit.",
+            },
+            "pending_stash": [],
+            "delivery_authority": "repo_motor",
+            "delivery_authority_reason": "work_plan_unreadable",
+        }
+        actual = json.loads(json_result.stdout)
+        actual["canonical_suite"]["last_run_json"] = (
+            "<TMP>/.agent/runtime/pytest-safe/last-run.json"
+        )
+
+        assert json_result.returncode == 1
+        assert human_result.returncode == 1
+        assert actual == expected
+
+        output = human_result.stdout
+        assert "  - Dirty tree: dirty_file.txt" in output
+        fix_start = output.index("    Fix: (i)")
+        fix_block = output[fix_start:]
+        assert "(i) commitear si el cambio pertenece al ticket" in fix_block
+        assert "(ii) limpiar o ignorar si es basura local" in fix_block
+        option_iii_start = fix_block.index("(iii)")
+        option_iii = fix_block[option_iii_start:]
+        assert "preexistente" in option_iii
+        assert "no versionable" in option_iii
+        assert "gate obligatorio" in option_iii
+        assert ".git/info/exclude" in option_iii
+        assert "preexisting_gate_unblock" in option_iii
+        assert "--require-write" in option_iii
+        assert "prompts/_shared/finding_triage_protocol.md" in option_iii
+
+    def test_clean_tree_human_output_has_no_dirty_tree_fix_block(
+        self, tmp_path: Path
+    ) -> None:
+        """The dirty-tree Fix block is absent when the tree is clean."""
+        repo = tmp_path / "repo"
+        init_git_repo(repo)
+        create_checkpoint_tag(repo, "checkpoint/review-WP-2026-167")
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "--project-root",
+                str(repo),
+                "--ticket-id",
+                "WP-2026-167",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=repo,
+        )
+
+        assert result.returncode == 1
+        assert "  - Dirty tree:" not in result.stdout
+        assert "preexisting_gate_unblock" not in result.stdout
+
     def test_guard_fails_dirty_tree_even_when_file_is_in_scope(
         self, tmp_path: Path
     ) -> None:
@@ -841,7 +949,7 @@ class TestWorkPlanCommitGuard:
     """Integration tests for WOT-2026-009g: work_plan.md must be committed at handoff.
 
     Uses run_guard() directly (not CLI) so tests do not depend on motor_checkpoint
-    being importable from the script's sys.path — the function path is what matters.
+    being importable from the script's sys.path - the function path is what matters.
     """
 
     def test_guard_fails_when_work_plan_uncommitted(self, tmp_path: Path) -> None:
@@ -996,7 +1104,7 @@ class TestWorkPlanCommitGuard:
     ) -> None:
         """Fail-closed: if assert_work_plan_committed raises, run_guard must BLOCK.
 
-        A broken guard must never become a silent pass — that would reopen the
+        A broken guard must never become a silent pass - that would reopen the
         008b false green. Monkeypatch the helper to raise and confirm run_guard
         returns valid=False with a work_plan_guard_error diagnostic.
         """
@@ -2669,7 +2777,7 @@ class TestCheckpointAncestorTagWOT2026067c:
         """DoD(2) MUTATION-VERIFY: ancestor tag with wrong subject still fails.
 
         Paired control against the test above: identical repo, identical seal,
-        identical tree — only the tag target changes (a foreign ancestor whose
+        identical tree - only the tag target changes (a foreign ancestor whose
         subject does not name the ticket). Everything else must stay green so
         the block is attributable to the subject gate, not to another barrier.
         """
