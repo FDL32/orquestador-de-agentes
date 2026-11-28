@@ -29,12 +29,18 @@ Usage:
 from __future__ import annotations
 
 import sys
+from pathlib import Path
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 # WOT-2026-013t: single owner. Re-export the owner's public surface so this
 # module stays the documented public entrypoint WITHOUT carrying a second
 # editable UpgradeManager. `datetime` and `shutil` are re-exported so that code
 # patching `scripts.upgrade.<name>` patches the SAME object the owner uses.
-from scripts.upgrade_agent_system import (
+from scripts.upgrade_agent_system import (  # noqa: E402
     UpgradeManager,
     datetime,
     main,

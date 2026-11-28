@@ -7,22 +7,25 @@ por `AGENT_PROJECT_ROOT`); (2) un snapshot JSON local con lo que
 forma exacta de esos dos CLIs queda NO VERIFICADA hasta que el Builder los
 pruebe -- este checker consume el snapshot ya capturado, no invoca los CLIs).
 
-Invocacion: SIEMPRE como modulo (`python -m scripts.check_ensemble_profile_catalog
---catalog <ruta> [--config <ruta>]`), nunca como script suelto
-(`python scripts/check_ensemble_profile_catalog.py`): sin `--config`, esta
-rama llama a `load_motor_config()`, que hace `from scripts.ensemble_dispatch
-import ...`; ejecutado como script, `sys.path[0]` es el propio directorio
-`scripts/` y ese import falla con `ModuleNotFoundError: No module named
-'scripts'` (medido P34 ronda 3, hallazgo ds H-03). Con `-m`, la raiz del repo
-(cwd) esta en `sys.path` y el import resuelve.
+Invocacion: como modulo (`python -m scripts.check_ensemble_profile_catalog
+--catalog <ruta> [--config <ruta>]`) o como script por ruta absoluta
+(`python scripts/check_ensemble_profile_catalog.py`). En ambos casos, el
+bootstrap de nivel de modulo incorpora la raiz del motor a `sys.path` antes de
+que `load_motor_config()` importe `scripts.ensemble_dispatch`.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 
 class CatalogSnapshotError(ValueError):

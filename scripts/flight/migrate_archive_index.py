@@ -32,7 +32,12 @@ from pathlib import Path
 from tempfile import mkstemp
 from typing import Any
 
-from scripts.flight import p7_common
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from scripts.flight import p7_common  # noqa: E402
 
 
 LEGACY_STATUS = "RETIRADO_LOCAL"
