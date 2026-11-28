@@ -326,23 +326,32 @@ def _record_phase(
 
 
 def _record_failure(
-    state: dict[str, Any], phase: str, reason: str, *, cls: str
+    state: dict[str, Any],
+    phase: str,
+    reason: str,
+    *,
+    cls: str,
+    repo: str | None = None,
+    sha: str | None = None,
 ) -> None:
     """Before: a rollback-worthy phase failure was observed.
     During: append a compact K-delta draft with fact, cost and phase.
     After: the pending failure is durable in state.json.
     """
 
-    state["pending_k_failures"].append(
-        {
-            "id": f"k-delta-{len(state['pending_k_failures']) + 1}",
-            "fact": reason,
-            "cost": "repeat affected phases",
-            "phase": phase,
-            "class": cls,
-            "created_at": _utc_now(),
-        }
-    )
+    failure = {
+        "id": f"k-delta-{len(state['pending_k_failures']) + 1}",
+        "fact": reason,
+        "cost": "repeat affected phases",
+        "phase": phase,
+        "class": cls,
+        "created_at": _utc_now(),
+    }
+    if repo:
+        failure["repo"] = repo
+    if sha:
+        failure["sha"] = sha
+    state["pending_k_failures"].append(failure)
 
 
 def _guard_path(motor_root: Path, name: str) -> Path:
@@ -734,6 +743,8 @@ def _apply_result(
     """
 
     normalized = _normalize_result(result)
+    if phase == "S":
+        normalized.setdefault("tested_sha", state.get("sha_by_repo", {}).get("motor"))
     try:
         _save_output(state, state_path, phase, normalized)
     except BudgetExceededError as exc:
@@ -750,7 +761,12 @@ def _apply_result(
             key: value for key, value in normalized.items() if key != "repos"
         }
         for repo, item in normalized["repos"].items():
-            phase_state[repo] = _normalize_result(item)
+            repo_result = _normalize_result(item)
+            sha = state.get("sha_by_repo", {}).get(repo)
+            if sha:
+                repo_result.setdefault("sha", sha)
+                state[f"{phase.lower()}.{repo}.{sha}"] = repo_result
+            phase_state[repo] = repo_result
         state.setdefault("phases", {})[phase] = phase_state
     else:
         _record_phase(state, phase, normalized)
@@ -799,12 +815,29 @@ def _execute_plan(
         if not _is_green(result):
             if phase == "S":
                 _record_failure(
-                    state, phase, result.get("reason", "suite-failed"), cls="suite"
+                    state,
+                    phase,
+                    result.get("reason", "suite-failed"),
+                    cls="suite",
+                    repo="motor",
+                    sha=state.get("sha_by_repo", {}).get("motor"),
                 )
                 state["current_phase"] = "PS_PENDIENTE"
             elif phase == "PP" and _phase_green(state, "PS"):
+                failed_repo = "motor"
+                failed_sha = state.get("sha_by_repo", {}).get(failed_repo)
+                for candidate, candidate_result in result.get("repos", {}).items():
+                    if not _is_green(candidate_result):
+                        failed_repo = candidate
+                        failed_sha = state.get("sha_by_repo", {}).get(candidate)
+                        break
                 _record_failure(
-                    state, phase, result.get("reason", "pp-failed"), cls="hueco-PS"
+                    state,
+                    phase,
+                    result.get("reason", "pp-failed"),
+                    cls="hueco-PS",
+                    repo=failed_repo,
+                    sha=failed_sha,
                 )
                 state["current_phase"] = "PS_PENDIENTE"
             state["status"] = "BLOCKED"
@@ -942,6 +975,8 @@ def resume_pipeline(
     changed = _changed_repos(state, context)
     changed |= {f"remote_{repo}" for repo in _changed_remotes(state, context)}
     plan = _resume_plan(state, changed)
+    state["resume_plan"] = list(plan)
+    _write_state(state_path, state)
     if not plan:
         return PipelineResult(0, state_path, state)
     return _execute_plan(state, context, plan, phase_runner)
