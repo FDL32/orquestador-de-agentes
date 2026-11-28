@@ -12,6 +12,10 @@ in the contract a foreign project receives).
 This script CLASSIFIES, it NEVER prunes (NON-GOAL of 025h). Pruning is applied
 later, per surface, by its owner (G-AGENTS-SLIM over AGENTS.md, WOT-2026-036i over
 the rest), each with its own 1->9->2 verification over THIS census.
+PUNTO CIEGO CONOCIDO: el clasificador NO extiende el marker-set a la etiqueta
+``Origen del anti-patron:`` (introducida al podar ``ticket-anti-patterns.md``,
+MANAGER_REVIEW de 036i, 2026-07-20) salvo que haya narrativa OBSERVADA bajo esa
+etiqueta; hoy no la hay.
 
 Design contract (CONTRACT_AUDIT 1->9->2, 2026-07-19; Codex refuter
 PROCEED_code_gap_closeable): this is a DETERMINISTIC, HIGH-PRECISION,

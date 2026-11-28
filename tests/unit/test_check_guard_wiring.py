@@ -27,6 +27,7 @@ from __future__ import annotations
 import datetime
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -463,6 +464,53 @@ def test_real_by_design_entries_carry_a_reasoned_motive(guard):
     de la policy REAL puede ser un prefijo desnudo."""
     motive = _BY_DESIGN_REAL[guard][len(cgw._BY_DESIGN) :].strip()
     assert len(motive) >= 80, f"{guard}: BY-DESIGN sin motivo razonado: {motive!r}"
+
+
+def test_038f_census_policy_declaration_discriminates_mutation(
+    tmp_path, monkeypatch, capsys
+):
+    """La policy real declara el censo y una copia mutada pierde esa declaracion."""
+    motor = _motor(
+        tmp_path,
+        {"scripts/census_dogfooding_narrative.py": "# guard\n"},
+    )
+    policy_path = motor / "scripts" / "guard_wiring_policy.yaml"
+    policy_text = (_ROOT / "scripts" / "guard_wiring_policy.yaml").read_text(
+        encoding="utf-8"
+    )
+    if "  census_dogfooding_narrative:" not in policy_text:
+        policy_text = policy_text.replace(
+            "wired_via:\n",
+            "  census_dogfooding_narrative: scripts/census_dogfooding_narrative.py\n\n"
+            "wired_via:\n",
+            1,
+        )
+    policy_path.write_text(policy_text, encoding="utf-8")
+    baseline_path = motor / "baseline.yaml"
+    baseline_path.write_text("wired_baseline: {}\n", encoding="utf-8")
+    monkeypatch.setattr(cgw, "POLICY_PATH", policy_path)
+    monkeypatch.setattr(cgw, "BASELINE_PATH", baseline_path)
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+
+    mutant, removed = re.subn(
+        r"\n  # WOT-2026-038f:[^\n]*\n"
+        r"  census_dogfooding_narrative: >-\n"
+        r"(?:    .*\n)+",
+        "\n",
+        policy_text,
+        count=1,
+    )
+    assert removed == 1, "la mutacion debe eliminar la entrada known_unwired"
+    policy_path.write_text(mutant, encoding="utf-8")
+    assert cgw.main(["--motor-root", str(motor)]) == 1
+    mutant_output = capsys.readouterr().out
+    assert "1 UNDECLARED" in mutant_output
+    assert "census_dogfooding_narrative" in mutant_output
+
+    policy_path.write_text(policy_text, encoding="utf-8")
+    assert cgw.main(["--motor-root", str(motor)]) == 0
+    restored_output = capsys.readouterr().out
+    assert "0 UNDECLARED" in restored_output
 
 
 def test_044w_dispositions_in_real_policy():
