@@ -85,6 +85,11 @@ FORBIDDEN_VERDICTS = (
 # declara intencion.
 QUARANTINE_TIMEOUT_S = 5
 
+# WOT-2026-089p: persistencia de fallos observados en la misma fuente que la
+# cuarentena vigente. Son parametros de observacion, no criterios de cierre.
+PERSIST_MIN_EVENTS = 3
+PERSIST_WINDOW_H = 48
+
 # D3/D7: los 4 casos de causa se declaran con textos DISTINTOS y no
 # fusionables. "fuente vacia" (0 eventos) es una medicion valida; "no medido"
 # es ignorancia. El operador actua distinto en cada uno.
@@ -100,7 +105,7 @@ _QUARANTINE_SCRIPT_TEMPLATE = """
 import hashlib
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -155,6 +160,8 @@ except Exception as _exc:
 _events = 0
 _skipped = 0
 _last_ts = None
+_persistence_counts = {}
+_window_start = _now - timedelta(hours=__PERSIST_WINDOW_H__)
 for _line in _raw.decode("utf-8", "replace").splitlines():
     if not _line.strip():
         continue
@@ -167,6 +174,41 @@ for _line in _raw.decode("utf-8", "replace").splitlines():
     _ts = _ev.get("ts")
     if isinstance(_ts, str) and (_last_ts is None or _ts > _last_ts):
         _last_ts = _ts
+    try:
+        if not isinstance(_ts, str) or not _ts:
+            raise ValueError("missing timestamp")
+        _event_dt = datetime.fromisoformat(_ts.replace("Z", "+00:00"))
+        if _event_dt.tzinfo is None:
+            _event_dt = _event_dt.replace(tzinfo=timezone.utc)
+        else:
+            _event_dt = _event_dt.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        _event_dt = None
+    if _event_dt is not None and _window_start <= _event_dt <= _now:
+        _backend = _ev.get("failed_backend")
+        _failure_class = _ev.get("failure_class")
+        if isinstance(_backend, str) and _backend and isinstance(
+            _failure_class, str
+        ) and _failure_class:
+            _key = (_backend, _failure_class)
+            _persistence_counts[_key] = _persistence_counts.get(_key, 0) + 1
+
+_persistence = []
+for (_backend, _failure_class), _count in sorted(_persistence_counts.items()):
+    if _failure_class in ("quota_exhausted", "model_unavailable"):
+        _label = "posible baja de servicio"
+    elif _count >= __PERSIST_MIN_EVENTS__:
+        _label = "posible baja de servicio"
+    else:
+        _label = "evento aislado (informativo)"
+    _persistence.append(
+        {
+            "backend": _backend,
+            "failure_class": _failure_class,
+            "count": _count,
+            "label": _label,
+        }
+    )
 
 _disk = None
 _dpath = _project_root / _ed.QUARANTINE_REL
@@ -196,6 +238,11 @@ _emit(
         "source_sha256": hashlib.sha256(_raw).hexdigest(),
         "last_event_ts": _last_ts,
         "disk": _disk,
+        "persistence": _persistence,
+        "persistence_params": {
+            "min_events": __PERSIST_MIN_EVENTS__,
+            "window_h": __PERSIST_WINDOW_H__,
+        },
     }
 )
 """
@@ -402,7 +449,12 @@ def collect_mode(motor_root: Path) -> dict:
     }
 
 
-def collect_quarantine(motor_root: Path, project_root: Path) -> dict:
+def collect_quarantine(
+    motor_root: Path,
+    project_root: Path,
+    persist_min_events: int = PERSIST_MIN_EVENTS,
+    persist_window_h: int = PERSIST_WINDOW_H,
+) -> dict:
     """Cuarentena ensemble DERIVADA EN MEMORIA desde `fallback_events.jsonl`.
 
     Before: `project_root` es el destino-rol (fuente UNICA: `fallback_events.jsonl`
@@ -412,8 +464,9 @@ def collect_quarantine(motor_root: Path, project_root: Path) -> dict:
         `ensemble_dispatch` y aplica `_quarantine_buckets` + `_quarantine_tables`
         SIN invocar `quarantine --sync` y SIN escribir `backend_quarantine.json`
         (DEC-085A-001 Decision 1). Traduce el recibo a una causa declarada.
-    After: dict con `command`, `exit_code`, `by_backend`, `by_profile` (vacios si
-        no hubo medicion) y `cause` (None = medicion valida). Distingue 4 casos
+    After: dict con `command`, `exit_code`, `by_backend`, `by_profile`,
+        `persistence` y `persistence_params` (vacios si no hubo medicion) y
+        `cause` (None = medicion valida). Distingue 4 casos
         no fusionables (D3/D7): fuente vacia, no medido (rc!=0), enlace
         motor-destino ausente, modulo no disponible. NUNCA lanza.
     """
@@ -421,6 +474,8 @@ def collect_quarantine(motor_root: Path, project_root: Path) -> dict:
         _QUARANTINE_SCRIPT_TEMPLATE.replace("__PROJECT_ROOT__", repr(str(project_root)))
         .replace("__LABEL_LINK__", repr(LABEL_LINK))
         .replace("__LABEL_MODULE__", repr(LABEL_MODULE))
+        .replace("__PERSIST_MIN_EVENTS__", repr(persist_min_events))
+        .replace("__PERSIST_WINDOW_H__", repr(persist_window_h))
     )
     rec = _run(
         [sys.executable, "-c", script],
@@ -440,6 +495,11 @@ def collect_quarantine(motor_root: Path, project_root: Path) -> dict:
         "source_sha256": None,
         "last_event_ts": None,
         "disk": None,
+        "persistence": [],
+        "persistence_params": {
+            "min_events": persist_min_events,
+            "window_h": persist_window_h,
+        },
     }
     payload = None
     if rec["exit_code"] == 0 and rec["stdout"]:
@@ -462,10 +522,21 @@ def collect_quarantine(motor_root: Path, project_root: Path) -> dict:
     result["source_sha256"] = payload.get("source_sha256")
     result["last_event_ts"] = payload.get("last_event_ts")
     result["disk"] = payload.get("disk")
+    result["persistence"] = payload.get("persistence") or []
+    result["persistence_params"] = payload.get("persistence_params") or {
+        "min_events": persist_min_events,
+        "window_h": persist_window_h,
+    }
     return result
 
 
-def build_report(motor_root: Path, project_root: Path, slugs: list[str]) -> dict:
+def build_report(
+    motor_root: Path,
+    project_root: Path,
+    slugs: list[str],
+    persist_min_events: int = PERSIST_MIN_EVENTS,
+    persist_window_h: int = PERSIST_WINDOW_H,
+) -> dict:
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "note": (
@@ -481,7 +552,12 @@ def build_report(motor_root: Path, project_root: Path, slugs: list[str]) -> dict
         "gates": collect_gates(motor_root, project_root),
         "memory_slugs": collect_memory_slugs(motor_root, slugs),
         "inbox": collect_inbox(project_root),
-        "quarantine": collect_quarantine(motor_root, project_root),
+        "quarantine": collect_quarantine(
+            motor_root,
+            project_root,
+            persist_min_events=persist_min_events,
+            persist_window_h=persist_window_h,
+        ),
     }
 
 
@@ -627,6 +703,24 @@ def _render_quarantine(q: dict) -> list[str]:
                 "- `backend_quarantine.json` EN DISCO: ausente (sin artefacto stale "
                 "que desmentir)."
             )
+        persistence_params = q.get("persistence_params") or {}
+        out.append("")
+        out.append("#### Persistencia")
+        out.append("")
+        out.append(
+            "- universo: backends con eventos en las ultimas "
+            f"M={persistence_params.get('window_h', PERSIST_WINDOW_H)} horas; "
+            f"N={persistence_params.get('min_events', PERSIST_MIN_EVENTS)} "
+            "para la misma clase debil; no es un barrido activo de cuota."
+        )
+        out.extend(
+            [
+                f"- backend `{entry.get('backend')}` clase "
+                f"`{entry.get('failure_class')}`: {entry.get('label')} "
+                f"({entry.get('count')} evento(s))."
+                for entry in q.get("persistence") or []
+            ]
+        )
     out.append("")
     return out
 
@@ -653,6 +747,18 @@ def main() -> int:
     ap.add_argument(
         "--json", action="store_true", help="salida JSON en vez de markdown"
     )
+    ap.add_argument(
+        "--persist-min-events",
+        type=int,
+        default=PERSIST_MIN_EVENTS,
+        help="N minimo de eventos debiles de la misma clase (defecto: 3)",
+    )
+    ap.add_argument(
+        "--persist-window-h",
+        type=int,
+        default=PERSIST_WINDOW_H,
+        help="ventana de persistencia en horas (defecto: 48)",
+    )
     args = ap.parse_args()
 
     project_root = Path(args.project_root).resolve()
@@ -670,7 +776,13 @@ def main() -> int:
         "obs-dod-invariant-not-measurement",
     ]
 
-    rep = build_report(motor_root, project_root, slugs)
+    rep = build_report(
+        motor_root,
+        project_root,
+        slugs,
+        persist_min_events=args.persist_min_events,
+        persist_window_h=args.persist_window_h,
+    )
     print(
         json.dumps(rep, ensure_ascii=False, indent=2)
         if args.json

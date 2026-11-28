@@ -16,8 +16,10 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import pytest
 
 
 MOTOR_ROOT = Path(__file__).resolve().parents[2]
@@ -245,6 +247,332 @@ def _quota_event(
     }
 
 
+def _persistence_event(
+    failure_class: str = "network_timeout",
+    backend: str = "nan_api",
+    profile: str = "challenger_nan_qwen",
+    when: datetime | None = None,
+    detail: str = "network timeout",
+) -> dict:
+    """Construye un evento de fallback para los casos de persistencia."""
+    return {
+        "failure_class": failure_class,
+        "failed_backend": backend,
+        "failed_profile": profile,
+        "ts": (when or datetime.now(timezone.utc)).isoformat(),
+        "failure_detail": detail,
+    }
+
+
+def _persistence_block(markdown: str) -> str:
+    """Devuelve solo la sub-sección de persistencia del markdown."""
+    start = markdown.index("#### Persistencia")
+    end = markdown.find("\n### ", start + 1)
+    return markdown[start:] if end == -1 else markdown[start:end]
+
+
+def _run_persistence(
+    tmp_path: Path, lines: list[dict], *extra: str
+) -> subprocess.CompletedProcess:
+    """Ejecuta el recolector con un destino enlazado y eventos controlados."""
+    dest = _mkdest(tmp_path / "persistencia")
+    _mk_link(dest)
+    _mk_events(dest, lines)
+    return _run(dest, *extra)
+
+
+def test_089p_m01_tres_eventos_debil_misma_clase_declaran_baja(tmp_path):
+    """Tres fallos débiles iguales del backend producen una línea de persistencia."""
+    proc = _run_persistence(
+        tmp_path,
+        [_persistence_event(profile=f"profile-{idx}") for idx in range(3)],
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    block = _persistence_block(proc.stdout)
+    assert "backend `nan_api`" in block
+    assert "network_timeout" in block
+    assert "posible baja de servicio" in block
+    assert "3 evento(s)" in block
+
+
+def test_089p_m02_un_evento_debil_es_informativo(tmp_path):
+    """Un fallo débil aislado no alcanza el umbral de persistencia."""
+    proc = _run_persistence(tmp_path, [_persistence_event()])
+
+    assert proc.returncode == 0, proc.stderr
+    block = _persistence_block(proc.stdout)
+    assert "evento aislado (informativo)" in block
+    assert "posible baja de servicio" not in block
+    assert "backend `nan_api`" in block
+
+
+@pytest.mark.parametrize("failure_class", ["quota_exhausted", "model_unavailable"])
+def test_089p_m03_un_evento_fuerte_declara_baja(tmp_path, failure_class):
+    """Una clase fuerte produce la etiqueta aunque solo exista un evento."""
+    proc = _run_persistence(
+        tmp_path,
+        [_persistence_event(failure_class=failure_class)],
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    block = _persistence_block(proc.stdout)
+    assert f"clase `{failure_class}`" in block
+    assert "posible baja de servicio" in block
+    assert "1 evento(s)" in block
+
+
+def test_089p_m05_las_clases_no_se_suman(tmp_path):
+    """Eventos débiles de clases distintas no comparten el umbral."""
+    proc = _run_persistence(
+        tmp_path,
+        [
+            _persistence_event(profile="network-1"),
+            _persistence_event(profile="network-2"),
+            _persistence_event(
+                failure_class="unknown", profile="unknown-1", detail="unknown"
+            ),
+        ],
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    block = _persistence_block(proc.stdout)
+    assert "posible baja de servicio" not in block
+    assert block.count("evento aislado (informativo)") == 2
+
+
+def test_089p_m06_eventos_fuera_de_ventana_no_cuentan(tmp_path):
+    """La ventana excluye tanto clases débiles como fuertes antiguas."""
+    old = datetime.now(timezone.utc) - timedelta(hours=49)
+    proc = _run_persistence(
+        tmp_path,
+        [_persistence_event(when=old, profile=f"network-{idx}") for idx in range(3)]
+        + [_persistence_event("quota_exhausted", when=old)],
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    block = _persistence_block(proc.stdout)
+    assert "posible baja de servicio" not in block
+    assert "evento aislado (informativo)" not in block
+
+    fresh_proc = _run_persistence(
+        tmp_path / "fresh",
+        [_persistence_event(profile=f"network-{idx}") for idx in range(3)]
+        + [_persistence_event("quota_exhausted")],
+    )
+    fresh_block = _persistence_block(fresh_proc.stdout)
+    assert fresh_block.count("posible baja de servicio") == 2
+
+
+def test_089p_m07_universo_declara_n_y_m_y_no_barrido(tmp_path):
+    """La sub-sección imprime sus parámetros y el alcance no activo."""
+    proc = _run_persistence(tmp_path, [_persistence_event()])
+
+    assert proc.returncode == 0, proc.stderr
+    block = _persistence_block(proc.stdout)
+    assert "N=3" in block
+    assert "M=48" in block
+    assert "no es un barrido activo de cuota" in block
+
+
+def test_089p_m08_flags_cambian_umbral_y_ventana(tmp_path):
+    """Los dos flags alteran el cálculo y la línea de universo."""
+    threshold_lines = [_persistence_event(profile=f"profile-{idx}") for idx in range(2)]
+    default = _run_persistence(tmp_path / "threshold-default", threshold_lines)
+    changed = _run_persistence(
+        tmp_path / "threshold-changed", threshold_lines, "--persist-min-events", "2"
+    )
+    assert "posible baja de servicio" not in _persistence_block(default.stdout)
+    changed_block = _persistence_block(changed.stdout)
+    assert "posible baja de servicio" in changed_block
+    assert "N=2" in changed_block
+
+    thirty_hours_ago = datetime.now(timezone.utc) - timedelta(hours=30)
+    window_lines = [
+        _persistence_event(when=thirty_hours_ago, profile=f"profile-{idx}")
+        for idx in range(3)
+    ]
+    default_window = _run_persistence(tmp_path / "window-default", window_lines)
+    narrow_window = _run_persistence(
+        tmp_path / "window-narrow", window_lines, "--persist-window-h", "24"
+    )
+    assert "posible baja de servicio" in _persistence_block(default_window.stdout)
+    narrow_block = _persistence_block(narrow_window.stdout)
+    assert "posible baja de servicio" not in narrow_block
+    assert "evento aislado (informativo)" not in narrow_block
+    assert "M=24" in narrow_block
+
+
+def test_089p_m11_json_expone_persistencia_y_parametros(tmp_path):
+    """El JSON conserva las claves existentes y añade valores concretos."""
+    proc = _run_persistence(
+        tmp_path,
+        [_persistence_event(profile=f"profile-{idx}") for idx in range(3)],
+        "--json",
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    quarantine = json.loads(proc.stdout)["quarantine"]
+    existing = {
+        "command",
+        "exit_code",
+        "by_backend",
+        "by_profile",
+        "cause",
+        "status",
+        "events",
+        "skipped",
+        "source_present",
+        "source_sha256",
+        "last_event_ts",
+        "disk",
+    }
+    assert existing <= quarantine.keys()
+    assert quarantine["persistence"] == [
+        {
+            "backend": "nan_api",
+            "failure_class": "network_timeout",
+            "count": 3,
+            "label": "posible baja de servicio",
+        }
+    ]
+    assert quarantine["persistence_params"] == {"min_events": 3, "window_h": 48}
+
+
+def test_089p_m17_agrupa_por_backend_y_no_globalmente(tmp_path):
+    """El bucket usa failed_backend, no failed_profile ni el total global."""
+    same_backend = _run_persistence(
+        tmp_path / "same-backend",
+        [_persistence_event(profile=f"profile-{idx}") for idx in range(3)],
+    )
+    assert "posible baja de servicio" in _persistence_block(same_backend.stdout)
+
+    different_backends = _run_persistence(
+        tmp_path / "different-backends",
+        [
+            _persistence_event(backend=f"backend-{idx}", profile=f"profile-{idx}")
+            for idx in range(3)
+        ],
+    )
+    different_block = _persistence_block(different_backends.stdout)
+    assert "posible baja de servicio" not in different_block
+    assert different_block.count("evento aislado (informativo)") == 3
+
+
+@pytest.mark.parametrize("failure_class", ["sin_acceso", "proveedor_caido"])
+def test_089p_m18_clases_adicionales_son_debiles(tmp_path, failure_class):
+    """Las clases posteriores a la taxonomía original siguen siendo débiles."""
+    proc = _run_persistence(
+        tmp_path,
+        [_persistence_event(failure_class=failure_class)],
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    block = _persistence_block(proc.stdout)
+    assert "evento aislado (informativo)" in block
+    assert "posible baja de servicio" not in block
+
+
+def test_089p_m19_normaliza_z_y_omite_timestamps_invalidos(tmp_path):
+    """Un sufijo Z se acepta; timestamps inválidos o ausentes no cuentan."""
+    now = datetime.now(timezone.utc)
+    valid = (now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+    lines = [
+        _persistence_event(profile=f"valid-{idx}", when=now - timedelta(minutes=idx))
+        for idx in range(3)
+    ]
+    for event in lines:
+        event["ts"] = valid
+    malformed = _persistence_event(profile="malformed")
+    malformed["ts"] = "not-an-iso-timestamp"
+    absent = _persistence_event(profile="absent")
+    del absent["ts"]
+
+    proc = _run_persistence(tmp_path, [*lines, malformed, absent])
+
+    assert proc.returncode == 0, proc.stderr
+    block = _persistence_block(proc.stdout)
+    assert "posible baja de servicio" in block
+    assert "3 evento(s)" in block
+    assert "5 evento(s)" not in block
+
+
+def test_089p_m20_no_imprime_failure_detail(tmp_path):
+    """La persistencia solo expone backend, clase, conteo y etiqueta."""
+    sentinel = "org-centinela-089p"
+    proc = _run_persistence(
+        tmp_path,
+        [
+            _persistence_event(profile=f"profile-{idx}", detail=sentinel)
+            for idx in range(3)
+        ],
+        "--json",
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    assert sentinel not in _persistence_block(
+        _run_persistence(
+            tmp_path / "markdown",
+            [
+                _persistence_event(profile=f"profile-{idx}", detail=sentinel)
+                for idx in range(3)
+            ],
+        ).stdout
+    )
+    assert sentinel not in json.dumps(report["quarantine"]["persistence"])
+
+
+def test_089p_m21_orden_determinista_markdown_y_json(tmp_path):
+    """La salida ordena por backend y después por clase, sin depender de siembra."""
+    lines = [
+        _persistence_event(
+            failure_class="network_timeout",
+            backend="z_backend",
+            profile="z-network",
+        ),
+        _persistence_event(
+            failure_class="quota_exhausted",
+            backend="z_backend",
+            profile="z-quota",
+        ),
+        _persistence_event(
+            failure_class="network_timeout",
+            backend="a_backend",
+            profile="a-network",
+        ),
+        _persistence_event(
+            failure_class="quota_exhausted",
+            backend="a_backend",
+            profile="a-quota",
+        ),
+    ]
+    first = _run_persistence(tmp_path / "inverse", list(reversed(lines)))
+    second = _run_persistence(tmp_path / "direct", lines, "--json")
+
+    first_block = _persistence_block(first.stdout)
+    markdown_keys = [
+        (
+            line.split("backend `", 1)[1].split("`", 1)[0],
+            line.split("clase `", 1)[1].split("`", 1)[0],
+        )
+        for line in first_block.splitlines()
+        if "backend `" in line and "clase `" in line
+    ]
+    expected = [
+        ("a_backend", "network_timeout"),
+        ("a_backend", "quota_exhausted"),
+        ("z_backend", "network_timeout"),
+        ("z_backend", "quota_exhausted"),
+    ]
+    assert markdown_keys == expected
+    payload_keys = [
+        (entry["backend"], entry["failure_class"])
+        for entry in json.loads(second.stdout)["quarantine"]["persistence"]
+    ]
+    assert payload_keys == expected
+
+
 def test_085a_cuarentena_vigente_se_declara(tmp_path):
     """D1: la cuarentena vigente se declara EN MEMORIA, jamas via `--sync`."""
     dest = _mkdest(tmp_path / "q_vigente")
@@ -290,6 +618,10 @@ def test_085a_fuente_ausente_declara_cero_eventos(tmp_path):
     assert proc.returncode == 0, proc.stderr
     assert "fuente vacia (0 eventos)" in proc.stdout
     assert "no medido" not in proc.stdout
+    block = _persistence_block(proc.stdout)
+    assert "backend `" not in block
+    assert "posible baja de servicio" not in block
+    assert "evento aislado (informativo)" not in block
 
 
 def test_085a_subprocess_falla_declara_no_medido(tmp_path, monkeypatch):
@@ -315,6 +647,7 @@ def test_085a_subprocess_falla_declara_no_medido(tmp_path, monkeypatch):
     md = css.render_markdown(rep)
     assert "no medido (rc=3)" in md
     assert "fuente vacia" not in md
+    assert "#### Persistencia" not in md
 
 
 def test_085a_import_ensemble_dispatch_falla(tmp_path):
@@ -327,6 +660,7 @@ def test_085a_import_ensemble_dispatch_falla(tmp_path):
     proc = _run(dest)
     assert proc.returncode == 0, proc.stderr
     assert "cuarentena: modulo no disponible" in proc.stdout
+    assert "#### Persistencia" not in proc.stdout
 
 
 def test_085a_enlace_motor_destino_ausente(tmp_path):
@@ -482,6 +816,11 @@ def test_085a_lista_de_veredictos_cerrada_sigue_pasando(tmp_path):
     for extra in ([], ["--json"]):
         proc = _run(dest, "--motor-root", str(motor), *extra)
         assert proc.returncode == 0, proc.stderr
+        assert (
+            "#### Persistencia" in proc.stdout
+            if not extra
+            else "persistence" in proc.stdout
+        )
         leaked = _verdicts_in(_scrub_seed(proc.stdout))
         assert not leaked, f"veredicto filtrado: {leaked}"
 
