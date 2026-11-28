@@ -677,6 +677,7 @@ def _alta_args(rc, *, role="implantacion", code="IM-1"):
         generation=None,
         launched_by=None,
         worktree=None,
+        lentes_previstas=json.dumps(["lente-a", "lente-b"]),
         quota_gate_rc=rc,
         quota_gate_waiver=None,
     )

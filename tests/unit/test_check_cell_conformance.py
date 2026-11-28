@@ -1537,6 +1537,8 @@ def _r3_hashed_session(tmp_path, kind, agents):
         "alta r3",
         "--celda-de",
         kind,
+        "--lentes-previstas",
+        json.dumps(["lente-a", "lente-b"]),
         "--apply",
     ]
     assert registry_ops.main(args) == 0

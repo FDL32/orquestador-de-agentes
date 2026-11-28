@@ -324,6 +324,8 @@ def _alta_args(
         motivo,
         "--celda-de",
         kind,
+        "--lentes-previstas",
+        json.dumps(["lente-a", "lente-b"]),
     ]
     if include_agents:
         args[3:3] = ["--agents-json", str(agents)]

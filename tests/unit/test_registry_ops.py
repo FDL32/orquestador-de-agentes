@@ -3494,6 +3494,8 @@ def test_alta_implantacion_con_celda_rc0(tmp_path):
         "ACTIVA",
         "--celda",
         '{"revisor":"nan","builder":"codex luna"}',
+        "--lentes-previstas",
+        _WOT_183C_LENSES_JSON,
         "--by",
         "test",
         "--reason",
@@ -4396,6 +4398,8 @@ def test_alta_asiento_status_activa_rechaza(tmp_path, command, apply):
             "test",
             "--reason",
             "test",
+            "--lentes-previstas",
+            _WOT_183C_LENSES_JSON,
         ]
     else:
         write_registry(registry, [session()])
@@ -4531,6 +4535,8 @@ def test_triaje_alta_requires_canonical_cell_in_dry_run_and_apply(tmp_path, appl
         "test",
         "--reason",
         "test",
+        "--lentes-previstas",
+        _WOT_183C_LENSES_JSON,
     ]
     legacy = json.dumps(
         {
@@ -4594,3 +4600,215 @@ def test_triaje_cell_requirements_reuse_checker_regexes_and_keep_cell_immutable(
         {"role": "implantacion", "status": "ACTIVA", "celda": {"legacy": True}},
         require_cell=True,
     )
+
+
+_WOT_183C_LENSES = [
+    "antigravity|gemini-3.8-flash-high",
+    "opencode|deepseek-v4.1-flash-free",
+]
+_WOT_183C_LENSES_JSON = json.dumps(_WOT_183C_LENSES)
+_WOT_183C_EXAMPLE = (
+    "--lentes-previstas "
+    '\'["antigravity|gemini-3.8-flash-high",'
+    '"opencode|deepseek-v4.1-flash-free"]\''
+)
+
+
+def _wot_183c_alta_args(
+    *, role="implantacion", started="2026-11-12T10:00:00+01:00", with_cell=True
+):
+    """Build a valid WOT-2026-183c alta command, optionally without its cell.
+
+    Before: the registry is empty and the caller chooses the role, date, and
+        whether the existing cell requirement is satisfied.
+    During: assemble only CLI arguments; this helper never touches a file.
+    After: return a command accepted by the pre-183c implementation whenever
+        the new lenses declaration is not part of the scenario.
+    """
+    args = [
+        "alta",
+        "--code",
+        f"{role}-183c",
+        "--role",
+        role,
+        "--slot",
+        f"{role}-slot",
+        "--thread-id",
+        f"thread-{role}-183c",
+        "--started",
+        started,
+        "--status",
+        "ACTIVA",
+        "--by",
+        "test-183c",
+        "--reason",
+        "lentes previstas",
+    ]
+    if with_cell and role == "implantacion":
+        args.extend(["--celda", json.dumps({"builder": "codex"})])
+    elif with_cell and role == "triaje":
+        args.extend(
+            [
+                "--celda",
+                json.dumps(
+                    {
+                        "triador": "opencode nan/gemma4",
+                        "revisor": "opencode nan/mimo-v2.6-flash",
+                    }
+                ),
+            ]
+        )
+    return args
+
+
+def _assert_wot_183c_rejected_without_writes(result, registry, ledger, before):
+    """Check the fail-closed write boundary shared by m-01 and m-02.
+
+    Before: a CLI invocation was expected to reject before the mutation gate.
+    During: compare registry bytes and all first backup candidates.
+    After: prove rc 2 and absence of registry, backup, and ledger writes.
+    """
+    assert result.returncode == 2
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+    assert not registry.with_name(registry.name + ".bak1").exists()
+    assert not registry.with_name(registry.name + ".bak2").exists()
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_wot_2026_183c_m01_alta_sin_lentes_rechaza_sin_escritura(tmp_path, role, apply):
+    """Reject post-cutoff IM/TR altas that omit the planned lenses declaration."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    write_registry(registry)
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(role=role),
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    _assert_wot_183c_rejected_without_writes(result, registry, ledger, before)
+    assert "--lentes-previstas" in result.stderr
+    assert "delegate_task" in result.stderr
+    assert _WOT_183C_EXAMPLE in result.stderr
+
+
+@pytest.mark.parametrize(
+    "raw_lenses",
+    [
+        [],
+        ["una lente"],
+        ["  Lente X ", "lente x"],
+        ["lente valida", "   "],
+        ["lente valida", 17],
+        {"lente": "no es una lista"},
+    ],
+    ids=["empty", "one", "duplicates-casefold", "empty-item", "non-text", "not-list"],
+)
+@pytest.mark.parametrize("apply", [False, True])
+def test_wot_2026_183c_m02_lista_de_lentes_invalida_rechaza_sin_escritura(
+    tmp_path, raw_lenses, apply
+):
+    """Reject every insufficient or malformed planned-lenses JSON shape."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    write_registry(registry)
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        json.dumps(raw_lenses),
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    _assert_wot_183c_rejected_without_writes(result, registry, ledger, before)
+    assert "--lentes-previstas" in result.stderr
+
+
+@pytest.mark.parametrize("role", ["implantacion", "triaje"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_wot_2026_183c_m03_alta_conforme_guarda_lentes_previstas(tmp_path, role, apply):
+    """Accept two distinct planned lenses and persist the exact list on apply."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(role=role),
+        "--lentes-previstas",
+        _WOT_183C_LENSES_JSON,
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert result.returncode == 0
+    if apply:
+        rows = json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+        assert rows[0]["lentes_previstas"] == _WOT_183C_LENSES
+    else:
+        assert json.loads(registry.read_text(encoding="utf-8"))["sessions"] == []
+        assert not ledger.exists()
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_wot_2026_183c_m04_pre_cutoff_exempts_but_unparseable_does_not(tmp_path, apply):
+    """Use the shared cutoff predicate for valid and invalid started values."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    write_registry(registry)
+    pre_cutoff = run_cli(
+        registry,
+        *_wot_183c_alta_args(started="2026-11-09T10:00:00+01:00"),
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert pre_cutoff.returncode == 0
+
+    if apply:
+        write_registry(registry)
+        if ledger.exists():
+            ledger.unlink()
+    unparseable = run_cli(
+        registry,
+        *_wot_183c_alta_args(started="no-fecha"),
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert unparseable.returncode == 2
+    assert "--lentes-previstas" in unparseable.stderr
+
+
+@pytest.mark.parametrize("role", ["orquestadora", "supervisora"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_wot_2026_183c_m05_roles_no_gobernados_no_exigen_lentes(tmp_path, role, apply):
+    """Keep historical and governing roles exempt from the alta declaration."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(role=role),
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert result.returncode == 0
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_wot_2026_183c_m06_celda_rechaza_antes_que_lentes(tmp_path, apply):
+    """The existing cell rejection must win over a missing lenses declaration."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    write_registry(registry)
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(with_cell=False),
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    _assert_wot_183c_rejected_without_writes(result, registry, ledger, before)
+    assert "alta de IM/TR exige celda" in result.stderr
+    assert "--lentes-previstas" not in result.stderr

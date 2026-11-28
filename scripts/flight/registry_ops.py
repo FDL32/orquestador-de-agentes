@@ -720,6 +720,13 @@ def _session_for_alta(args, data):  # noqa: C901
     elif args.role in ("implantacion", "triaje"):
         item["quota_gate_receipt"] = "ausente"
     _validate_cell_requirements(item, require_cell=True)
+    lentes_previstas = _validate_lentes_previstas(
+        args.role,
+        args.started,
+        getattr(args, "lentes_previstas", None),
+    )
+    if lentes_previstas is not None:
+        item["lentes_previstas"] = lentes_previstas
     return item
 
 
@@ -737,6 +744,56 @@ def _parse_json_field(value, field, expected):
     if not isinstance(parsed, expected):
         raise RegistryError(f"{field} debe ser {expected.__name__}", RC_INVALID)
     return parsed
+
+
+_LENTES_PREVISTAS_ERROR = (
+    "alta de IM/TR exige --lentes-previstas con al menos dos textos no vacios "
+    "y distintos tras strip().casefold(); una tarea sin lentes va a un "
+    "subagente por delegate_task y no entra en el registry. Ejemplo valido: "
+    '--lentes-previstas \'["antigravity|gemini-3.8-flash-high",'
+    '"opencode|deepseek-v4.1-flash-free"]\''
+)
+
+
+def _validate_lentes_previstas(role, started, raw_value):
+    """Parsea y valida la declaracion de lentes prevista del alta.
+
+    Before: ``raw_value`` es el JSON opcional recibido por ``alta`` y ``role``
+        y ``started`` son los campos de la fila que aun no se ha escrito.
+    During: usa ``_before_cutoff`` como unica fuente de la exencion; exige para
+        IM/TR post-corte dos textos no vacios y distintos tras normalizarlos.
+    After: retorna la lista original decodificada o lanza rc 2 sin mutaciones.
+    """
+    if raw_value is None:
+        planned = None
+    else:
+        try:
+            planned = json.loads(raw_value)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise RegistryError(
+                "--lentes-previstas no es JSON valido; " + _LENTES_PREVISTAS_ERROR,
+                RC_INVALID,
+            ) from exc
+        if not isinstance(planned, list) or any(
+            not isinstance(lens, str) for lens in planned
+        ):
+            raise RegistryError(_LENTES_PREVISTAS_ERROR, RC_INVALID)
+
+    requires_declaration = role in ("implantacion", "triaje") and not _before_cutoff(
+        started
+    )
+    if requires_declaration:
+        normalized = (
+            [] if planned is None else [lens.strip().casefold() for lens in planned]
+        )
+        if (
+            planned is None
+            or len(planned) < 2
+            or any(not lens.strip() for lens in planned)
+            or len(set(normalized)) != len(normalized)
+        ):
+            raise RegistryError(_LENTES_PREVISTAS_ERROR, RC_INVALID)
+    return planned
 
 
 def _has_veredicto(lens):
@@ -1299,6 +1356,7 @@ def _parser():
     alta.add_argument("--orden-message-id", dest="orden_message_id", default=None)
     alta.add_argument("--motivo", default=None)
     alta.add_argument("--builder-thread-id", dest="builder_thread_id", default=None)
+    alta.add_argument("--lentes-previstas", dest="lentes_previstas", default=None)
     alta.add_argument(
         "--quota-gate-rc",
         dest="quota_gate_rc",
