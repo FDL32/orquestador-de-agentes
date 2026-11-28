@@ -2401,7 +2401,7 @@
       },
       "BA270": {
         "backend": "antigravity",
-        "lens_class": "verificadora",
+        "lens_class": "texto",
         "model": "gemini-3.8-flash-high",
         "backend_version": null,
         "status": "active",
