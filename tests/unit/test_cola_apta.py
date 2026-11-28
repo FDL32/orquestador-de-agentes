@@ -319,6 +319,203 @@ def test_flt_live_im_disjoint_keeps_candidate_apta(tmp_path):
     assert item["flt_conocido"] and not item["flt_conflicto"] and item["apta"]
 
 
+def test_live_im_long_slot_with_derived_ticket_keeps_disjoint_candidate_apta(
+    tmp_path,
+):
+    """Before: an active IM uses a long slot without a ticket field.
+
+    During: resolve its ficha from the unique ticket token in the slot.
+    After: a disjoint candidate remains apta without a missing-ficha reason.
+    """
+    module = _load_cola()
+    session = {
+        "code": "IM-314",
+        "role": "implantacion",
+        "slot": "implantador-200a",
+        "threadId": "thread-314",
+        "started": "2026-11-28T10:00:00+01:00",
+        "status": "ACTIVA",
+        "nota": "nota",
+        "reporta_a": "manager",
+        "brief": "brief.md",
+        "launched_by": "launcher",
+    }
+    paths = {"100a": ["candidate.py"], "200a": ["other.py"]}
+    backlog, registry, fichas = _fixture(
+        tmp_path, sessions=[session], ficha_paths=paths
+    )
+    item = module.cola_apta(backlog, registry, fichas)[0]
+    assert item["apta"] and item["motivos_no_apta"] == []
+
+
+def test_live_im_long_slot_with_derived_ticket_reports_only_flt_conflict(
+    tmp_path,
+):
+    """Before: an active IM uses a long slot without a ticket field.
+
+    During: resolve its ficha and compare an overlapping candidate FLT.
+    After: the only exclusion reason is flt_conflicto.
+    """
+    module = _load_cola()
+    session = {
+        "code": "IM-314",
+        "role": "implantacion",
+        "slot": "implantador-200a",
+        "threadId": "thread-314",
+        "started": "2026-11-28T10:00:00+01:00",
+        "status": "ACTIVA",
+        "nota": "nota",
+        "reporta_a": "manager",
+        "brief": "brief.md",
+        "launched_by": "launcher",
+    }
+    paths = {"100a": ["shared.py"], "200a": ["shared.py"]}
+    backlog, registry, fichas = _fixture(
+        tmp_path, sessions=[session], ficha_paths=paths
+    )
+    item = module.cola_apta(backlog, registry, fichas)[0]
+    assert item["motivos_no_apta"] == ["flt_conflicto"]
+
+
+def test_session_ticket_field_precedes_slot_tokens(tmp_path):
+    """Before: an active IM has a ticket field and a slot without a token.
+
+    During: prefer the non-empty ticket field for ficha lookup.
+    After: the candidate is apta with the matching ficha.
+    """
+    module = _load_cola()
+    session = {
+        "code": "IM-314",
+        "role": "implantacion",
+        "slot": "implantacion-v7",
+        "ticket": "WOT-2026-200a",
+        "threadId": "thread-314",
+        "started": "2026-11-28T10:00:00+01:00",
+        "status": "ACTIVA",
+        "nota": "nota",
+        "reporta_a": "manager",
+        "brief": "brief.md",
+        "launched_by": "launcher",
+    }
+    paths = {"100a": ["candidate.py"], "200a": ["other.py"]}
+    backlog, registry, fichas = _fixture(
+        tmp_path, sessions=[session], ficha_paths=paths
+    )
+    item = module.cola_apta(backlog, registry, fichas)[0]
+    assert item["apta"]
+
+
+def test_session_without_ticket_or_slot_token_fails_closed(tmp_path):
+    """Before: an active IM slot contains no derivable ticket.
+
+    During: evaluate the live IM ficha lookup.
+    After: the candidate is excluded for a missing IM ficha.
+    """
+    module = _load_cola()
+    session = {
+        "code": "IM-314",
+        "role": "implantacion",
+        "slot": "implantacion-v7",
+        "threadId": "thread-314",
+        "started": "2026-11-28T10:00:00+01:00",
+        "status": "ACTIVA",
+        "nota": "nota",
+        "reporta_a": "manager",
+        "brief": "brief.md",
+        "launched_by": "launcher",
+    }
+    paths = {"100a": ["candidate.py"], "200a": ["other.py"]}
+    backlog, registry, fichas = _fixture(
+        tmp_path, sessions=[session], ficha_paths=paths
+    )
+    item = module.cola_apta(backlog, registry, fichas)[0]
+    assert item["motivos_no_apta"] == ["ficha_im_no_encontrada"]
+
+
+def test_session_with_multiple_slot_tokens_fails_closed(tmp_path):
+    """Before: an active IM slot contains two distinct ticket tokens.
+
+    During: reject ambiguous ticket derivation.
+    After: the candidate is excluded for a missing IM ficha.
+    """
+    module = _load_cola()
+    session = {
+        "code": "IM-314",
+        "role": "implantacion",
+        "slot": "revision-200a-300a",
+        "threadId": "thread-314",
+        "started": "2026-11-28T10:00:00+01:00",
+        "status": "ACTIVA",
+        "nota": "nota",
+        "reporta_a": "manager",
+        "brief": "brief.md",
+        "launched_by": "launcher",
+    }
+    paths = {
+        "100a": ["candidate.py"],
+        "200a": ["other.py"],
+        "300a": ["third.py"],
+    }
+    backlog, registry, fichas = _fixture(
+        tmp_path, sessions=[session], ficha_paths=paths
+    )
+    item = module.cola_apta(backlog, registry, fichas)[0]
+    assert item["motivos_no_apta"] == ["ficha_im_no_encontrada"]
+
+
+def test_brief_uses_ticket_derived_from_long_slot(tmp_path):
+    """Before: an asentada IM has a brief and a long slot.
+
+    During: compare the derived session ticket with each backlog row.
+    After: only the matching row reports tiene_brief.
+    """
+    module = _load_cola()
+    rows = [_row("WOT-2026-100a"), _row("WOT-2026-100b")]
+    session = {
+        "code": "IM-315",
+        "role": "implantacion",
+        "slot": "implantador-100a",
+        "threadId": "thread-315",
+        "started": "2026-11-28T10:00:00+01:00",
+        "status": "ASENTADA",
+        "nota": "nota",
+        "reporta_a": "manager",
+        "brief": "brief.md",
+        "launched_by": "launcher",
+    }
+    backlog, registry, fichas = _fixture(tmp_path, rows=rows, sessions=[session])
+    items = module.cola_apta(backlog, registry, fichas)
+    assert items[0]["tiene_brief"] and not items[1]["tiene_brief"]
+    assert all(item["apta"] for item in items)
+
+
+def test_live_im_short_slot_remains_compatible(tmp_path):
+    """Before: an active IM uses the historical short slot form.
+
+    During: resolve the ficha through the derived session ticket.
+    After: the candidate remains apta with a known live-IM FLT.
+    """
+    module = _load_cola()
+    session = {
+        "code": "IM-314",
+        "role": "implantacion",
+        "slot": "200a",
+        "threadId": "thread-314",
+        "started": "2026-11-28T10:00:00+01:00",
+        "status": "ACTIVA",
+        "nota": "nota",
+        "reporta_a": "manager",
+        "brief": "brief.md",
+        "launched_by": "launcher",
+    }
+    paths = {"100a": ["candidate.py"], "200a": ["other.py"]}
+    backlog, registry, fichas = _fixture(
+        tmp_path, sessions=[session], ficha_paths=paths
+    )
+    item = module.cola_apta(backlog, registry, fichas)[0]
+    assert item["apta"] and item["flt_conocido"]
+
+
 def test_flt_header_suffix_still_reads_routes(tmp_path):
     """Before: the candidate FLT heading has a parenthetical suffix.
 

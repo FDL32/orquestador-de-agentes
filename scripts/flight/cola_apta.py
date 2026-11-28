@@ -20,6 +20,7 @@ FLT_HEADER_RE = re.compile(
     r"^#+\s*(?:\d+(?:\.\d+)*\.?\s+)?Files Likely Touched\b", re.IGNORECASE
 )
 ACTIVE_CHECKER_NAME = "check_cell_conformance"
+SLOT_TICKET_RE = re.compile(r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])")
 
 
 def _load_cell_checker():
@@ -141,6 +142,23 @@ def _short_ticket(ticket):
     return ticket.rsplit("-", 1)[-1]
 
 
+def _session_ticket(session):
+    """Return the unique short ticket identifier derived from one session.
+
+    Before: ``session`` may provide a full ticket, a slot containing one
+        ticket token, or no unambiguous ticket identifier.
+    During: prefer a non-empty ticket field, otherwise collect distinct slot
+        tokens bounded by the canonical ticket pattern.
+    After: return one short ticket or ``None`` when derivation is ambiguous.
+    """
+    ticket = str(session.get("ticket") or "").strip()
+    if ticket:
+        return _short_ticket(ticket)
+    slot = str(session.get("slot") or "")
+    tokens = set(SLOT_TICKET_RE.findall(slot))
+    return next(iter(tokens)) if len(tokens) == 1 else None
+
+
 def _session_name(session):
     """Return the stable registry identifier used in ``im_vivos``."""
     return str(session.get("code") or session.get("slot") or "")
@@ -198,7 +216,7 @@ def _decision(row, sessions, open_tickets, fichas_dir, live_info):
     if state.casefold() != "pending":
         reasons.append("estado_no_elegible")
     brief = any(
-        session.get("slot") == _short_ticket(ticket) and bool(session.get("brief"))
+        _session_ticket(session) == _short_ticket(ticket) and bool(session.get("brief"))
         for session in sessions
     )
     result = {
@@ -250,7 +268,11 @@ def cola_apta(backlog_path, registry_path, fichas_dir=None):
         "unknown": False,
     }
     for session in live:
-        ficha = fichas / f"FICHA_WOT-2026-{session.get('slot', '')}.md"
+        session_ticket = _session_ticket(session)
+        if session_ticket is None:
+            live_info["missing"] = True
+            continue
+        ficha = fichas / f"FICHA_WOT-2026-{session_ticket}.md"
         if not ficha.is_file():
             live_info["missing"] = True
             continue
