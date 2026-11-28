@@ -133,6 +133,28 @@ def _make_fake_uv(tmp_path: Path, fail: bool = False) -> Path:
     return fake_uv
 
 
+def _write_principal_link(
+    destino: Path, ticket_prefix: object = "ABC", *, readable: bool = True
+) -> Path:
+    """Write the principal destino link fixture used by pair-creation tests."""
+    link_file = destino / ".agent" / "config" / "motor_destination_link.json"
+    link_file.parent.mkdir(parents=True, exist_ok=True)
+    if not readable:
+        link_file.write_text("{not-json", encoding="utf-8")
+    else:
+        link_file.write_text(
+            json.dumps(
+                {
+                    "motor_root": "/principal/motor",
+                    "destination_root": destino.as_posix(),
+                    "ticket_prefix": ticket_prefix,
+                }
+            ),
+            encoding="utf-8",
+        )
+    return link_file
+
+
 def _run_pair(
     motor: Path,
     destino: Path,
@@ -141,6 +163,8 @@ def _run_pair(
     uv_bin: list[str],
     extra_args: list[str] | None = None,
     dry_run: bool = False,
+    principal_ticket_prefix: object = "ABC",
+    principal_link_readable: bool = True,
 ) -> tuple[int, str]:
     """Helper to run main() with common args and collect stdout+stderr."""
     argv = [
@@ -161,6 +185,12 @@ def _run_pair(
         argv.append("--dry-run")
     if extra_args:
         argv.extend(extra_args)
+    if principal_ticket_prefix is not None:
+        _write_principal_link(
+            destino,
+            principal_ticket_prefix,
+            readable=principal_link_readable,
+        )
     import io
     from contextlib import redirect_stderr, redirect_stdout
 
@@ -721,3 +751,204 @@ def test_fetch_failure_warns_on_stale_ref(tmp_path: Path) -> None:
         or "stale" in lower_combined
         or "desactualizado" in lower_combined
     )
+
+
+def test_link_inherits_ticket_prefix_and_destination_id(tmp_path: Path) -> None:
+    motor = tmp_path / "motor_primary"
+    destino = tmp_path / "destino_primary"
+    motor.mkdir()
+    destino.mkdir()
+    _git_init_main(motor)
+    _git_init_main(destino)
+
+    worktrees_root = tmp_path / "worktrees"
+    destino_wt = worktrees_root / destino.name / "different-worktree-name"
+    rc, combined = _run_pair(
+        motor,
+        destino,
+        "different-worktree-name",
+        worktrees_root,
+        [sys.executable, str(_make_fake_uv(tmp_path))],
+    )
+
+    assert rc == 0, combined
+    link_data = json.loads(
+        (destino_wt / ".agent" / "config" / "motor_destination_link.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert link_data["ticket_prefix"] == "ABC"
+    assert link_data["destination_id"] == destino_wt.name
+    assert link_data["destination_id"] != destino.name
+
+
+def test_missing_principal_link_fails_before_creating_worktrees(tmp_path: Path) -> None:
+    motor = tmp_path / "motor_primary"
+    destino = tmp_path / "destino_primary"
+    motor.mkdir()
+    destino.mkdir()
+    _git_init_main(motor)
+    _git_init_main(destino)
+    worktrees_root = tmp_path / "worktrees"
+
+    rc, combined = _run_pair(
+        motor,
+        destino,
+        "missing-link",
+        worktrees_root,
+        [sys.executable, str(_make_fake_uv(tmp_path))],
+        principal_ticket_prefix=None,
+    )
+
+    link_path = destino / ".agent" / "config" / "motor_destination_link.json"
+    assert rc == 1
+    assert not (worktrees_root / motor.name / "missing-link").exists()
+    assert not (worktrees_root / destino.name / "missing-link").exists()
+    assert str(link_path) in combined
+    assert "install_agent_system.py --sync --prefix" in combined
+
+
+@pytest.mark.parametrize(
+    ("ticket_prefix", "readable"),
+    [
+        ("missing", True),
+        ("null", True),
+        ("abc", True),
+        ("TOOLONG", True),
+        ("ABC", False),
+    ],
+)
+def test_invalid_principal_link_fails_closed(
+    tmp_path: Path, ticket_prefix: object, readable: bool
+) -> None:
+    motor = tmp_path / "motor_primary"
+    destino = tmp_path / "destino_primary"
+    motor.mkdir()
+    destino.mkdir()
+    _git_init_main(motor)
+    _git_init_main(destino)
+    worktrees_root = tmp_path / "worktrees"
+
+    if ticket_prefix in {"missing", "null"}:
+        _write_principal_link(destino, ticket_prefix="ABC")
+        data = json.loads(
+            (destino / ".agent" / "config" / "motor_destination_link.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        if ticket_prefix == "missing":
+            data.pop("ticket_prefix")
+        else:
+            data["ticket_prefix"] = None
+        (destino / ".agent" / "config" / "motor_destination_link.json").write_text(
+            json.dumps(data), encoding="utf-8"
+        )
+        prefix = None
+    else:
+        prefix = ticket_prefix
+    rc, combined = _run_pair(
+        motor,
+        destino,
+        "invalid-link",
+        worktrees_root,
+        [sys.executable, str(_make_fake_uv(tmp_path))],
+        principal_ticket_prefix=prefix,
+        principal_link_readable=readable,
+    )
+
+    assert rc == 1
+    assert not (worktrees_root / motor.name / "invalid-link").exists()
+    assert not (worktrees_root / destino.name / "invalid-link").exists()
+    assert "motor_destination_link.json" in combined
+
+
+def test_destination_id_rule_matches_install_writer(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from scripts.install_agent_system import write_motor_destination_link
+
+    destino_wt = tmp_path / "principal-name" / "worktree-name"
+    write_motor_destination_link(
+        destino_wt / ".agent",
+        tmp_path / "motor",
+        destino_wt,
+        "unknown",
+        ticket_prefix="ABC",
+        dry_run=True,
+    )
+    payload = json.loads(capsys.readouterr().out.split("Link payload: ", 1)[1])
+    assert payload["destination_id"] == destino_wt.name
+
+
+def test_dry_run_missing_principal_link_fails_closed(tmp_path: Path) -> None:
+    motor = tmp_path / "motor_primary"
+    destino = tmp_path / "destino_primary"
+    motor.mkdir()
+    destino.mkdir()
+    _git_init_main(motor)
+    _git_init_main(destino)
+    rc, combined = _run_pair(
+        motor,
+        destino,
+        "dry-missing",
+        tmp_path / "worktrees",
+        [sys.executable, str(_make_fake_uv(tmp_path))],
+        dry_run=True,
+        principal_ticket_prefix=None,
+    )
+    assert rc == 1
+    assert "motor_destination_link.json" in combined
+    assert "install_agent_system.py --sync --prefix" in combined
+
+
+def test_dry_run_prints_new_link_keys(tmp_path: Path) -> None:
+    motor = tmp_path / "motor_primary"
+    destino = tmp_path / "destino_primary"
+    motor.mkdir()
+    destino.mkdir()
+    _git_init_main(motor)
+    _git_init_main(destino)
+    rc, combined = _run_pair(
+        motor,
+        destino,
+        "dry-valid",
+        tmp_path / "worktrees",
+        [sys.executable, str(_make_fake_uv(tmp_path))],
+        dry_run=True,
+    )
+    assert rc == 0
+    assert '"ticket_prefix": "ABC"' in combined
+    assert '"destination_id": "dry-valid"' in combined
+
+
+def test_complete_pair_ignores_deleted_principal_link(tmp_path: Path) -> None:
+    motor = tmp_path / "motor_primary"
+    destino = tmp_path / "destino_primary"
+    motor.mkdir()
+    destino.mkdir()
+    _git_init_main(motor)
+    _git_init_main(destino)
+    worktrees_root = tmp_path / "worktrees"
+    suffix = "complete-then-delete"
+    assert (
+        _run_pair(
+            motor,
+            destino,
+            suffix,
+            worktrees_root,
+            [sys.executable, str(_make_fake_uv(tmp_path))],
+        )[0]
+        == 0
+    )
+    (destino / ".agent" / "config" / "motor_destination_link.json").unlink()
+
+    rc, combined = _run_pair(
+        motor,
+        destino,
+        suffix,
+        worktrees_root,
+        [sys.executable, str(_make_fake_uv(tmp_path))],
+        principal_ticket_prefix=None,
+    )
+    assert rc == 0
+    assert "coherente" in combined

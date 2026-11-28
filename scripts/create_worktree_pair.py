@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -32,11 +33,12 @@ from pathlib import Path
 # (fail-closed), never a traceback and never a pass.
 try:
     try:
-        from scripts.prefix_resolver import _read_link
+        from scripts.prefix_resolver import PREFIX_RE, _read_link
     except ImportError:
-        from prefix_resolver import _read_link  # type: ignore[no-redef]
+        from prefix_resolver import PREFIX_RE, _read_link  # type: ignore[no-redef]
 except Exception as _import_exc:  # fail-closed: nothing may escape
     _READ_LINK_IMPORT_FAILURE = f"import: {_import_exc}"
+    PREFIX_RE = re.compile(r"^[A-Z]{2,5}$")
 
     def _read_link(link_path: Path) -> tuple[dict | None, str | None]:
         return None, _READ_LINK_IMPORT_FAILURE
@@ -194,7 +196,12 @@ def git_worktree_add(
         )
 
 
-def write_link(destino_worktree: Path, motor_worktree: Path, dry_run: bool) -> None:
+def write_link(
+    destino_worktree: Path,
+    motor_worktree: Path,
+    ticket_prefix: str,
+    dry_run: bool,
+) -> None:
     """Write ``<destino_worktree>/.agent/config/motor_destination_link.json``
     with forward-slash paths using ``.as_posix()``. ``motor_sha`` is
     best-effort (``'unknown'`` if not resolvable)."""
@@ -216,6 +223,8 @@ def write_link(destino_worktree: Path, motor_worktree: Path, dry_run: bool) -> N
         "motor_root": motor_worktree.as_posix(),
         "destination_root": destino_worktree.as_posix(),
         "motor_sha": motor_sha,
+        "ticket_prefix": ticket_prefix,
+        "destination_id": destino_worktree.name,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -234,6 +243,22 @@ def write_link(destino_worktree: Path, motor_worktree: Path, dry_run: bool) -> N
         encoding="utf-8",
     )
     print(f"[INFO] Wrote motor-destination link: {link_file}")
+
+
+def _read_principal_ticket_prefix(destino_repo: Path) -> str | None:
+    """Read and validate the ticket prefix from the principal destino link."""
+    link_file = destino_repo / ".agent" / "config" / "motor_destination_link.json"
+    link_data, _reason = _read_link(link_file)
+    ticket_prefix = link_data.get("ticket_prefix") if link_data else None
+    if not isinstance(ticket_prefix, str) or PREFIX_RE.fullmatch(ticket_prefix) is None:
+        print(
+            f"[ERROR] El link {link_file} no contiene un ticket_prefix valido. "
+            "Reparacion: ejecuta install_agent_system.py --sync --prefix <P> "
+            "en el destino principal.",
+            file=sys.stderr,
+        )
+        return None
+    return ticket_prefix
 
 
 def run_uv_sync(motor_worktree: Path, uv_bin: list[str], dry_run: bool) -> int:
@@ -391,6 +416,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         return 1
 
     # state == "absent" — create the pair
+    ticket_prefix = _read_principal_ticket_prefix(destino_repo)
+    if ticket_prefix is None:
+        return 1
+
     # Step 5: Resolve base-ref for both repos (only in absent branch)
     try:
         motor_start_point = resolve_start_point(motor_repo, base_ref, dry_run)
@@ -426,7 +455,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         return 1
 
     # Step 7: Write link
-    write_link(destino_worktree, motor_worktree, dry_run)
+    write_link(destino_worktree, motor_worktree, ticket_prefix, dry_run)
 
     uv_sync_failed = False
 
