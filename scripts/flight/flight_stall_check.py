@@ -1210,6 +1210,32 @@ def _started_within_grace(session):
     return 0 <= age <= GRACIA_IM_MIN * 60
 
 
+def _runtime_requests_schema(connection):
+    """Check the production runtime-request projection before querying it.
+
+    Before: ``connection`` is an open SQLite connection to the state store.
+    During: distinguish a missing table from a table missing one required column.
+    After: return ``(True, None)`` for the accredited schema or ``(False, cause)``.
+    """
+    table = connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'orchestration_v2_projection_runtime_requests'"
+    ).fetchone()
+    if table is None:
+        return False, "tabla-ausente"
+    columns = {
+        row[1]
+        for row in connection.execute(
+            "PRAGMA table_info(orchestration_v2_projection_runtime_requests)"
+        ).fetchall()
+    }
+    required = {"thread_id", "kind", "status", "resolved_at"}
+    missing = sorted(required - columns)
+    if missing:
+        return False, f"columna-ausente:{missing[0]}"
+    return True, None
+
+
 def check_ocio_con_cola(out, st):  # noqa: C901 - source gates stay explicit
     """Detect queued IM-ready work with fewer than two stable live IMs.
 
@@ -1227,6 +1253,7 @@ def check_ocio_con_cola(out, st):  # noqa: C901 - source gates stay explicit
         or CFG.store is None
         or not CFG.store.is_file()
     ):
+        out["ocio_con_cola_ciego"] = "registro-o-store-ausente"
         _reset_ocio_con_cola(st)
         return []
     checker = _load_cell_checker()
@@ -1243,11 +1270,14 @@ def check_ocio_con_cola(out, st):  # noqa: C901 - source gates stay explicit
             if session.get("role") == "implantacion" and _started_within_grace(session)
         )
         try:
+            schema_ok, _schema_cause = _runtime_requests_schema(connection)
+            if not schema_ok:
+                out["ocio_con_cola_ciego"] = "e1-desconocido"
+                _reset_ocio_con_cola(st)
+                return []
             pending = connection.execute(
-                "SELECT 1 FROM projection_pending_approvals "
-                "WHERE resolved_at IS NULL AND "
-                "(lower(COALESCE(status, '')) IN ('pending', 'pendiente') "
-                "OR (decision IS NULL AND lower(COALESCE(status, '')) NOT IN ('resolved', 'resuelta'))) LIMIT 1"
+                "SELECT 1 FROM orchestration_v2_projection_runtime_requests "
+                "WHERE resolved_at IS NULL AND status = 'pending' LIMIT 1"
             ).fetchone()
         except sqlite3.Error:
             out["ocio_con_cola_ciego"] = "e1-desconocido"
@@ -1269,6 +1299,7 @@ def check_ocio_con_cola(out, st):  # noqa: C901 - source gates stay explicit
     evento_e3 = bool(block_pct >= getattr(CFG, "quota_soft", QUOTA_SOFT_FALLBACK))
     flight_dir = CFG.cola.parent.parent if CFG.cola is not None else None
     if flight_dir is None or CFG.registry is None:
+        out["ocio_con_cola_ciego"] = "cola-ilegible"
         _reset_ocio_con_cola(st)
         return []
     backlog = Path(flight_dir).parents[2] / "collaboration" / "backlog.md"
@@ -1276,7 +1307,9 @@ def check_ocio_con_cola(out, st):  # noqa: C901 - source gates stay explicit
         queue_checker = _load_queue_checker()
         rows = queue_checker.cola_apta(backlog, CFG.registry, backlog.parent)
     except (OSError, ImportError, TypeError, ValueError):
-        rows = []
+        out["ocio_con_cola_ciego"] = "cola-ilegible"
+        _reset_ocio_con_cola(st)
+        return []
     im_vivos = len(live_ids)
     if im_vivos < OCIO_IM_MIN:
         pass
@@ -2118,20 +2151,21 @@ def check_huerfano(out, st):  # noqa: C901 - explicit fail-closed branches are c
         except sqlite3.DatabaseError:
             return _huerfano_blind(out, "store-corrupt")
         try:
-            pending = (
-                connection.execute(
-                    "SELECT 1 FROM projection_pending_approvals WHERE resolved_at IS NULL "
-                    "AND (lower(COALESCE(status, '')) IN ('pending', 'pendiente') "
-                    "OR (decision IS NULL AND lower(COALESCE(status, '')) NOT IN ('resolved', 'resuelta'))) LIMIT 1"
-                ).fetchone()
-                is not None
-            )
-        except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc).lower():
+            schema_ok, schema_cause = _runtime_requests_schema(connection)
+            if not schema_ok:
                 pending = False
                 out["huerfano_pending_esquema_cambiado"] = True
+                out["huerfano_pending_no_medido_causa"] = schema_cause
             else:
-                return _huerfano_blind(out, "store-unavailable")
+                pending = (
+                    connection.execute(
+                        "SELECT 1 FROM orchestration_v2_projection_runtime_requests "
+                        "WHERE resolved_at IS NULL AND status = 'pending' LIMIT 1"
+                    ).fetchone()
+                    is not None
+                )
+        except sqlite3.OperationalError:
+            return _huerfano_blind(out, "store-unavailable")
         except sqlite3.DatabaseError:
             return _huerfano_blind(out, "store-corrupt")
     finally:

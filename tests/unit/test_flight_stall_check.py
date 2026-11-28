@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -36,6 +37,100 @@ WINDOWS = os.name == "nt"
 GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
 OK_QUOTA = "QUOTA | alvarovans weekly 40% | brabander weekly 30%"
 ABIERTA = "- [2026-11-02 10:00] [CO-24] ABIERTA | decide X"
+RUNTIME_REQUEST_COLUMNS = (
+    "runtime_request_id",
+    "thread_id",
+    "node_id",
+    "provider_turn_id",
+    "kind",
+    "status",
+    "created_at",
+    "resolved_at",
+    "payload_json",
+)
+
+
+def _create_runtime_requests_table(connection, missing=None):
+    """Before: ``connection`` is a writable SQLite fixture.
+    During: create the real runtime-request schema, optionally omitting one column.
+    After: the table exists with the requested schema, or is absent for the table case.
+    """
+    if missing == "tabla":
+        return
+    if missing is None:
+        connection.execute(
+            "CREATE TABLE orchestration_v2_projection_runtime_requests ("
+            "runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, "
+            "node_id TEXT NOT NULL, provider_turn_id TEXT, kind TEXT NOT NULL, "
+            "status TEXT NOT NULL, created_at TEXT NOT NULL, resolved_at TEXT, "
+            "payload_json TEXT NOT NULL)"
+        )
+        return
+    definitions = {
+        "runtime_request_id": "runtime_request_id TEXT PRIMARY KEY",
+        "thread_id": "thread_id TEXT NOT NULL",
+        "node_id": "node_id TEXT NOT NULL",
+        "provider_turn_id": "provider_turn_id TEXT",
+        "kind": "kind TEXT NOT NULL",
+        "status": "status TEXT NOT NULL",
+        "created_at": "created_at TEXT NOT NULL",
+        "resolved_at": "resolved_at TEXT",
+        "payload_json": "payload_json TEXT NOT NULL",
+    }
+    columns = [
+        definitions[column] for column in RUNTIME_REQUEST_COLUMNS if column != missing
+    ]
+    connection.execute(
+        "CREATE TABLE orchestration_v2_projection_runtime_requests ("
+        + ", ".join(columns)
+        + ")"
+    )
+
+
+def _seed_runtime_requests(db, rows):
+    """Before: ``db`` has the real runtime-request table.
+    During: replace its rows with explicit status/resolution boundary fixtures.
+    After: return the database path with exactly those request rows.
+    """
+    import sqlite3
+
+    connection = sqlite3.connect(db)
+    connection.execute("DELETE FROM orchestration_v2_projection_runtime_requests")
+    for request_id, status, resolved_at in rows:
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests "
+            "(runtime_request_id, thread_id, node_id, provider_turn_id, kind, "
+            "status, created_at, resolved_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                request_id,
+                f"thread:{request_id}",
+                f"node:{request_id}",
+                None,
+                "command",
+                status,
+                "2026-11-28T10:00:00+00:00",
+                resolved_at,
+                "{}",
+            ),
+        )
+    connection.commit()
+    connection.close()
+    return db
+
+
+def _runtime_schema_variant(db, missing):
+    """Before: ``db`` contains a runtime-request table.
+    During: replace it with a table or column-missing schema variant.
+    After: return the path of the schema fixture.
+    """
+    import sqlite3
+
+    connection = sqlite3.connect(db)
+    connection.execute("DROP TABLE orchestration_v2_projection_runtime_requests")
+    _create_runtime_requests_table(connection, missing)
+    connection.commit()
+    connection.close()
+    return db
 
 
 def _load(path=FSC_PATH, name="flight_stall_check_ut"):
@@ -102,9 +197,7 @@ class Box:
             "CREATE TABLE orchestration_v2_projection_runs ("
             "thread_id TEXT, status TEXT, ordinal INTEGER)"
         )
-        connection.execute(
-            "CREATE TABLE projection_pending_approvals (resolved_at TEXT, status TEXT, decision TEXT)"
-        )
+        _create_runtime_requests_table(connection)
         connection.execute(
             "INSERT INTO orchestration_v2_projection_threads "
             "(thread_id, runtime_mode, created_at, deleted_at, payload_json, provider_instance_id) "
@@ -2906,14 +2999,11 @@ def _ocio_fixture(
                 encoding="utf-8",
             )
     connection = sqlite3.connect(box.root / "statev2.sqlite")
-    connection.execute(
-        "CREATE TABLE projection_pending_approvals (request_id TEXT, thread_id TEXT, "
-        "turn_id TEXT, status TEXT, decision TEXT, created_at TEXT, resolved_at TEXT)"
-    )
+    _create_runtime_requests_table(connection)
     if pending:
         connection.execute(
-            "INSERT INTO projection_pending_approvals VALUES "
-            "('r', 't', 'u', 'pending', NULL, 'now', NULL)"
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES "
+            "('r', 't', 'n', NULL, 'command', 'pending', 'now', NULL, '{}')"
         )
     connection.commit()
     connection.close()
@@ -3083,7 +3173,7 @@ def test_ocio_con_cola_aviso(box, case):  # noqa: C901 - source cases remain exp
         import sqlite3
 
         connection = sqlite3.connect(box.root / "statev2.sqlite")
-        connection.execute("DROP TABLE projection_pending_approvals")
+        connection.execute("DROP TABLE orchestration_v2_projection_runtime_requests")
         connection.commit()
         connection.close()
         second_out = dict(out)
@@ -3097,6 +3187,169 @@ def test_ocio_con_cola_aviso(box, case):  # noqa: C901 - source cases remain exp
         assert second == []
     if case == "cambio_im_entre_ticks_no_emite":
         assert box.m.check_ocio_con_cola(dict(out), st) == []
+
+
+def test_ocio_con_cola_filtra_status_y_resolved_at(box):
+    """Before: runtime requests mix valid and boundary states. During: query E1. After: only the literal pending-open row counts."""
+    db = box.root / "statev2.sqlite"
+    out, state = _ocio_fixture(box)
+    _seed_runtime_requests(
+        db,
+        [
+            ("pending-open", "pending", None),
+            ("resolved", "resolved", "2026-11-28T10:01:00+00:00"),
+            ("cancelled", "cancelled", "2026-11-28T10:02:00+00:00"),
+            ("pending-resolved", "pending", "2026-11-28T10:03:00+00:00"),
+            ("cancelled-open", "cancelled", None),
+        ],
+    )
+
+    first_out = dict(out)
+    assert box.m.check_ocio_con_cola(first_out, state) == []
+    assert first_out["ocio_con_cola_evento_e1"] is True
+
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "DELETE FROM orchestration_v2_projection_runtime_requests "
+        "WHERE runtime_request_id = 'pending-open'"
+    )
+    connection.commit()
+    connection.close()
+    second_out = dict(out)
+    assert box.m.check_ocio_con_cola(second_out, state) == []
+    assert second_out["ocio_con_cola_evento_e1"] is False
+
+
+def test_huerfano_filtra_status_y_resolved_at(box):
+    """Before: orphan rows share five request boundary states. During: classify them. After: only pending-open escalates."""
+    db = _orphan_store(box, [_orphan_row(box)])
+    box.m.CFG = types.SimpleNamespace(
+        store=db, registry=box.flight / "session_registry.json"
+    )
+    _seed_runtime_requests(
+        db,
+        [
+            ("pending-open", "pending", None),
+            ("resolved", "resolved", "2026-11-28T10:01:00+00:00"),
+            ("cancelled", "cancelled", "2026-11-28T10:02:00+00:00"),
+            ("pending-resolved", "pending", "2026-11-28T10:03:00+00:00"),
+            ("cancelled-open", "cancelled", None),
+        ],
+    )
+
+    first = box.m.check_huerfano({}, {})
+    assert [level for _key, level, _message in first] == ["URGENTE"]
+
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "DELETE FROM orchestration_v2_projection_runtime_requests "
+        "WHERE runtime_request_id = 'pending-open'"
+    )
+    connection.commit()
+    connection.close()
+    second = box.m.check_huerfano({}, {})
+    assert [level for _key, level, _message in second] == ["AVISO"]
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["tabla", "thread_id", "kind", "status", "resolved_at"],
+    ids=["tabla", "thread_id", "kind", "status", "resolved_at"],
+)
+def test_ocio_con_cola_esquema_no_acreditable_es_no_medido(box, missing):
+    """Before: one required runtime-request schema element is absent. During: measure E1. After: return the stable NO_MEDIDO cause."""
+    db = box.root / "statev2.sqlite"
+    out, state = _ocio_fixture(box)
+    _runtime_schema_variant(db, missing)
+
+    measured = dict(out)
+    assert box.m.check_ocio_con_cola(measured, state) == []
+    assert measured.get("ocio_con_cola_ciego") == "e1-desconocido"
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["tabla", "thread_id", "kind", "status", "resolved_at"],
+    ids=["tabla", "thread_id", "kind", "status", "resolved_at"],
+)
+def test_huerfano_esquema_no_acreditable_conserva_hallazgo(box, missing):
+    """Before: one required runtime-request schema element is absent. During: detect an orphan. After: retain AVISO and expose the concrete NO_MEDIDO cause."""
+    db = _orphan_store(box, [_orphan_row(box)])
+    _runtime_schema_variant(db, missing)
+    box.m.CFG = types.SimpleNamespace(
+        store=db, registry=box.flight / "session_registry.json"
+    )
+    out = {}
+
+    found = box.m.check_huerfano(out, {})
+    expected_cause = (
+        "tabla-ausente" if missing == "tabla" else f"columna-ausente:{missing}"
+    )
+    assert [level for _key, level, _message in found] == ["AVISO"]
+    assert out["huerfano_pending_esquema_cambiado"] is True
+    assert out["huerfano_pending_no_medido_causa"] == expected_cause
+    assert "huerfano_ciego" not in out
+
+
+def test_ocio_con_cola_registro_o_store_ausente_fija_ceguera(box):
+    """Before: registry or store is absent. During: run the ocio detector. After: Rama A is observable as blind."""
+    out, state = _ocio_fixture(box)
+    box.m.CFG.registry = box.root / "missing-session-registry.json"
+
+    assert box.m.check_ocio_con_cola(out, state) == []
+    assert out["ocio_con_cola_ciego"] == "registro-o-store-ausente"
+
+
+def test_ocio_con_cola_cola_ausente_fija_ceguera(box):
+    """Before: the queue path is absent. During: run the ocio detector. After: Rama D is observable as blind."""
+    out, state = _ocio_fixture(box)
+    box.m.CFG.cola = None
+
+    assert box.m.check_ocio_con_cola(out, state) == []
+    assert out["ocio_con_cola_ciego"] == "cola-ilegible"
+
+
+def test_ocio_con_cola_cola_ilegible_conserva_aviso_vivo(box):
+    """Before: ocio-con-cola is active in the ledger. During: cola_apta is unreadable. After: reconciliation preserves it."""
+    out, state = _ocio_fixture(box)
+    box.ca.event("ocio-con-cola", "AVISO", None, "active", False, False, owner="stall")
+
+    def unreadable_queue():
+        raise OSError("fixture queue unreadable")
+
+    box.monkeypatch.setattr(box.m, "_load_queue_checker", unreadable_queue)
+    assert box.m.check_ocio_con_cola(out, state) == []
+    assert out["ocio_con_cola_ciego"] == "cola-ilegible"
+    box.m._reconcile(box.ca, out, [], types.SimpleNamespace(dry_run=False))
+    assert "event:ocio-con-cola" in box.ca.load_state()
+
+
+def test_ocio_con_cola_ruta_produccion_lee_runtime_requests(box, tmp_path):
+    """Before: a real-schema store has one pending-open request. During: launch the script. After: E1 is true without the legacy schema cause."""
+    _ocio_fixture(box, pending=True)
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env["T3_STATE_DB"] = str(box.root / "statev2.sqlite")
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(FSC_PATH.resolve()),
+            "--ops-dir",
+            str(box.ops),
+            "--flight-dir",
+            str(box.flight),
+            "--test-detector",
+            "ocio-con-cola",
+            "--dry-run",
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode in (0, 1)
+    assert '"ocio_con_cola_evento_e1": true' in result.stdout
+    assert "e1-desconocido" not in result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(
@@ -3142,9 +3395,7 @@ def _orphan_store(box, rows, pending=False):
         "thread_id TEXT, project_id TEXT, title TEXT, runtime_mode TEXT, "
         "created_at TEXT, deleted_at TEXT, payload_json TEXT, provider_instance_id TEXT)"
     )
-    connection.execute(
-        "CREATE TABLE projection_pending_approvals (resolved_at TEXT, status TEXT, decision TEXT)"
-    )
+    _create_runtime_requests_table(connection)
     for row in rows:
         connection.execute(
             "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -3161,7 +3412,8 @@ def _orphan_store(box, rows, pending=False):
         )
     if pending:
         connection.execute(
-            "INSERT INTO projection_pending_approvals VALUES (NULL, 'pending', NULL)"
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES "
+            "('r', 't', 'n', NULL, 'command', 'pending', 'now', NULL, '{}')"
         )
     connection.commit()
     connection.close()
@@ -3386,7 +3638,7 @@ def test_huerfano_pending_approvals_esquema_cambiado_no_ciega(box):
 
     db = _orphan_store(box, [_orphan_row(box)])
     connection = sqlite3.connect(db)
-    connection.execute("DROP TABLE projection_pending_approvals")
+    connection.execute("DROP TABLE orchestration_v2_projection_runtime_requests")
     connection.commit()
     connection.close()
 
@@ -3402,6 +3654,7 @@ def test_huerfano_pending_approvals_esquema_cambiado_no_ciega(box):
     assert orphan_events[0][1] == "AVISO"
     assert "huerfano_ciego" not in summary
     assert summary["huerfano_pending_esquema_cambiado"] is True
+    assert summary["huerfano_pending_no_medido_causa"] == "tabla-ausente"
 
 
 def test_huerfano_pending_approvals_esquema_cambiado_no_escala_urgente(box):
@@ -3410,7 +3663,7 @@ def test_huerfano_pending_approvals_esquema_cambiado_no_escala_urgente(box):
 
     db = _orphan_store(box, [_orphan_row(box, mode="auto")], pending=True)
     connection = sqlite3.connect(db)
-    connection.execute("DROP TABLE projection_pending_approvals")
+    connection.execute("DROP TABLE orchestration_v2_projection_runtime_requests")
     connection.commit()
     connection.close()
 
@@ -3425,6 +3678,7 @@ def test_huerfano_pending_approvals_esquema_cambiado_no_escala_urgente(box):
     assert len(orphan_events) == 1
     assert orphan_events[0][1] == "AVISO"
     assert summary["huerfano_pending_esquema_cambiado"] is True
+    assert summary["huerfano_pending_no_medido_causa"] == "tabla-ausente"
 
 
 def test_huerfano_sin_estado_en_stall_state(box):
@@ -4316,9 +4570,7 @@ def _co_store(box, rows, runs=()):
         "CREATE TABLE orchestration_v2_projection_runs ("
         "thread_id TEXT, status TEXT, ordinal INTEGER)"
     )
-    connection.execute(
-        "CREATE TABLE projection_pending_approvals (resolved_at TEXT, status TEXT, decision TEXT)"
-    )
+    _create_runtime_requests_table(connection)
     for row in rows:
         connection.execute(
             "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -5345,10 +5597,7 @@ def _im_tr_store(box, rows, runs=(), archived_at_map=None):
         "CREATE TABLE orchestration_v2_projection_runs ("
         "thread_id TEXT, status TEXT, ordinal INTEGER)"
     )
-    connection.execute(
-        "CREATE TABLE projection_pending_approvals ("
-        "resolved_at TEXT, status TEXT, decision TEXT)"
-    )
+    _create_runtime_requests_table(connection)
     archived_at_map = archived_at_map or {}
     for row in rows:
         payload = dict(row.get("payload", {}))
