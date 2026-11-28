@@ -128,6 +128,15 @@ repos:
         always_run: true
         stages: [pre-commit]
 
+      - id: check-cold-script-imports
+        name: check cold script imports
+        entry: uv run python scripts/check_cold_script_imports.py --staged
+        language: system
+        files: ^scripts/.*\.py$
+        pass_filenames: true
+        always_run: true
+        stages: [pre-commit]
+
       # WOT-2026-042z: un prompt/contrato citado por ruta => se leyo entero.
       # Un grep/diff sobre el fichero NO cuenta como lectura. Muestreo
       # declarado (:X-Y con "riesgo") pasa con WARN; muestreo silencioso ->
