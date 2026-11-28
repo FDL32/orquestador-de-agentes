@@ -128,6 +128,16 @@ def load_declaration(path=DEFAULT_AGENTS_JSON):
                 claude_accounts.get(instance_id) == account,
                 f"cuenta Claude incoherente para {instance_id}: {account}",
             )
+            _require(
+                not (
+                    post in {"co", "supervisora"}
+                    and (
+                        account.casefold() == "alvarovans"
+                        or instance_id == "claudeAgent_alvarovans"
+                    )
+                ),
+                f"cuenta alvarovans no permitida para {post}",
+            )
     return document, assignments
 
 

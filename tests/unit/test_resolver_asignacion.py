@@ -138,6 +138,38 @@ def test_load_declaration_rejects_incoherent_claude_account(
         module.load_declaration(path)
 
 
+def test_load_declaration_rejects_coherent_alvarovans_candidate_for_co(tmp_path):
+    """Before: ``co`` puede declarar alvarovans con un par coherente.
+
+    During: carga una declaracion cuyo candidato coincide con ``cuentas_claude``.
+    After: rechaza la cuenta prohibida para el puesto ``co``.
+    """
+    module = _load_module()
+    data = {
+        "asignaciones": _declaration(),
+        "cuentas_claude": {
+            "claudeAgent": "brabander",
+            "claudeAgent_alvarovans": "alvarovans",
+        },
+    }
+    data["asignaciones"]["co"]["candidatos"] = [
+        {
+            "tipo": "t3_session",
+            "familia": "claude",
+            "nivel": "medio",
+            "instanceId": "claudeAgent_alvarovans",
+            "model": "claude-sonnet-5",
+            "effort": "high",
+            "cuenta": "alvarovans",
+        }
+    ]
+    path = tmp_path / "agents-co-alvarovans.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    with pytest.raises(module.AsignacionError, match="alvarovans"):
+        module.load_declaration(path)
+
+
 def test_resolve_skips_exhausted_account_and_keeps_legacy_account_filter():
     """Before: resolve solo conoce un filtro de cuenta exacto.
 
@@ -186,6 +218,31 @@ def test_resolve_skips_exhausted_account_and_keeps_legacy_account_filter():
     assert fallback["saltados"] == [
         {"candidato": candidates[0], "motivo": "cuenta_agotada"}
     ]
+
+    assignments["tr.triador"] = {
+        "candidatos": candidates,
+        "nivel": "medio",
+        "refugio": [{"backend_key": "BA05", "cuenta": "codex"}],
+        "orden": confirmed,
+    }
+    triador_normal = module.resolve(assignments, "tr.triador", {})
+    assert triador_normal["candidato"]["instanceId"] == "claudeAgent_alvarovans"
+
+    triador_fallback = module.resolve(
+        assignments, "tr.triador", {}, cuentas_agotadas=("alvarovans",)
+    )
+    assert triador_fallback["candidato"]["instanceId"] == "claudeAgent"
+    assert triador_fallback["saltados"] == [
+        {"candidato": candidates[0], "motivo": "cuenta_agotada"}
+    ]
+
+    assignments["co"]["orden"] = confirmed
+    co_result = module.resolve(
+        assignments,
+        "co",
+        {"BA05": _backend("BA05", "codex", "medio")},
+    )
+    assert co_result["candidato"].get("cuenta") != "alvarovans"
 
 
 def test_subtree_hash_is_canonical_and_short_hash_is_prefix():
