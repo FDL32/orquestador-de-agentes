@@ -118,6 +118,25 @@ def _verdicts_in(blob: str) -> list[str]:
     return [v for v in FORBIDDEN_VERDICTS if v.upper() in upper]
 
 
+def test_089p_m10_lista_de_veredictos_coincide_con_copia_literal():
+    """La lista cerrada se compara contra una copia independiente del test."""
+    from scripts.collect_session_state import FORBIDDEN_VERDICTS
+
+    expected = (
+        "APTO_AUTONOMO",
+        "REQUIERE_HUMANO",
+        "DISENO_PRIMERO",
+        "LIKELY_DONE",
+        "LIKELY_PENDING",
+        "NEEDS_HUMAN_VERIFY",
+        "APROBADO",
+        "CAMBIOS NECESARIOS",
+        "LISTO",
+        "BLOQUEANTE",
+    )
+    assert expected == FORBIDDEN_VERDICTS
+
+
 def _scrub_seed(blob: str) -> str:
     """Quita SOLO la cadena exacta del asunto sembrado; el resto sigue escaneado."""
     return blob.replace(_seeded_subject(), "")
@@ -437,6 +456,62 @@ def test_089p_m11_json_expone_persistencia_y_parametros(tmp_path):
         }
     ]
     assert quarantine["persistence_params"] == {"min_events": 3, "window_h": 48}
+
+
+def test_089p_m15_ejecucion_fria_aislada_y_control_sin_fuente(tmp_path):
+    """La ruta de script aislada emite persistencia y conserva rc cero sin fuente."""
+    dest = _mkdest(tmp_path / "cold-dest")
+    _mk_link(dest)
+    _mk_events(
+        dest,
+        [_persistence_event(profile=f"profile-{idx}") for idx in range(3)],
+    )
+    command = [
+        sys.executable,
+        "-I",
+        str(SCRIPT),
+        "--project-root",
+        str(dest),
+        "--motor-root",
+        str(MOTOR_ROOT),
+    ]
+    proc = subprocess.run(
+        command,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    block = _persistence_block(proc.stdout)
+    assert block.count("posible baja de servicio") == 1
+
+    empty_dest = _mkdest(tmp_path / "cold-empty-dest")
+    _mk_link(empty_dest)
+    empty_proc = subprocess.run(
+        [
+            *command[:3],
+            "--project-root",
+            str(empty_dest),
+            "--motor-root",
+            str(MOTOR_ROOT),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+    assert empty_proc.returncode == 0, empty_proc.stderr
+    empty_block = _persistence_block(empty_proc.stdout)
+    assert "posible baja de servicio" not in empty_block
+    assert "evento aislado (informativo)" not in empty_block
 
 
 def test_089p_m17_agrupa_por_backend_y_no_globalmente(tmp_path):
@@ -811,11 +886,25 @@ def test_085a_lista_de_veredictos_cerrada_sigue_pasando(tmp_path):
     # para que la seccion de cuarentena corra el codigo de verdad.
     motor, dest = _mk_seeded_pair(tmp_path, "d_veredictos")
     _mk_link(dest)
-    _mk_events(dest, [_quota_event()])
+    _mk_events(
+        dest,
+        [_persistence_event(profile=f"profile-{idx}") for idx in range(3)],
+    )
 
     for extra in ([], ["--json"]):
         proc = _run(dest, "--motor-root", str(motor), *extra)
         assert proc.returncode == 0, proc.stderr
+        if extra:
+            persistence = json.loads(proc.stdout)["quarantine"]["persistence"]
+            label_blob = " ".join(entry["label"] for entry in persistence)
+        else:
+            label_blob = next(
+                line
+                for line in _persistence_block(proc.stdout).splitlines()
+                if "posible baja de servicio" in line
+            )
+        assert "posible baja de servicio" in label_blob
+        assert not _verdicts_in(label_blob)
         assert (
             "#### Persistencia" in proc.stdout
             if not extra
