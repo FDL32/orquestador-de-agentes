@@ -1,0 +1,471 @@
+"""Pruebas TDD del registrador de lentes T3 WOT-2026-143e."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from scripts import check_loop_execution as cle, ensemble_dispatch as ed
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "flight" / "record_t3_lens.py"
+COMMIT = "a" * 40
+LOOP_ID = "UNI-2"
+INTEGRATE = ROOT / "scripts" / "flight" / "integrate_ticket.py"
+
+
+def _record_command(
+    project_root: Path,
+    output: Path,
+    *,
+    commit: str = COMMIT,
+    nonce: str = "nonce-143e",
+    candidato: str = "BA258",
+    veredicto: str = "APPROVE",
+    extra: tuple[str, ...] = (),
+) -> list[str]:
+    """Before: recibe el mundo temporal y la identidad declarada.
+    During: construye la invocación productiva del CLI.
+    After: devuelve argumentos sin añadir flags de identidad libres.
+    """
+    return [
+        sys.executable,
+        str(SCRIPT),
+        "record",
+        "--project-root",
+        str(project_root),
+        "--ticket",
+        "WOT-2026-143e",
+        "--commit-sha",
+        commit,
+        "--loop-id",
+        LOOP_ID,
+        "--nonce",
+        nonce,
+        "--candidato",
+        candidato,
+        "--veredicto",
+        veredicto,
+        "--salida",
+        str(output),
+        "--thread-id",
+        "mcp:launch:test-143e",
+        *extra,
+    ]
+
+
+def _emit(
+    project_root: Path, *, commit: str = COMMIT, nonce: str = "nonce-143e"
+) -> str:
+    """Before: project_root es un destino temporal.
+    During: emite un nonce real mediante la API canónica.
+    After: devuelve el nonce persistido para la prueba.
+    """
+    emitted, _path = ed.emit_nonce(
+        project_root,
+        commit_sha=commit,
+        loop_id=LOOP_ID,
+        issuer_role="orchestrator",
+        issuer_backend_key="BA01",
+        nonce=nonce,
+    )
+    return emitted
+
+
+def _run(
+    project_root: Path,
+    output: Path,
+    *,
+    commit: str = COMMIT,
+    nonce: str = "nonce-143e",
+    candidato: str = "BA258",
+    veredicto: str = "APPROVE",
+    extra: tuple[str, ...] = (),
+) -> subprocess.CompletedProcess[str]:
+    """Before: el registrador y sus argumentos están preparados.
+    During: ejecuta el mismo subprocess que usaría la IM.
+    After: devuelve stdout, stderr y rc observables.
+    """
+    return subprocess.run(
+        _record_command(
+            project_root,
+            output,
+            commit=commit,
+            nonce=nonce,
+            candidato=candidato,
+            veredicto=veredicto,
+            extra=extra,
+        ),
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _scorecard_bytes(project_root: Path) -> bytes | None:
+    """Before: puede no existir scorecard.
+    During: lee solo el artefacto de escritura del registrador.
+    After: devuelve bytes o None como sentinela de ausencia.
+    """
+    path = project_root / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    return path.read_bytes() if path.exists() else None
+
+
+def _read_rows(project_root: Path) -> list[dict]:
+    """Before: scorecard contiene JSONL válido.
+    During: decodifica todas sus filas.
+    After: devuelve las filas persistidas en orden.
+    """
+    path = project_root / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _git(repo: Path, *args: str) -> str:
+    """Before: repo es un git temporal.
+    During: ejecuta una operación Git sin shell.
+    After: devuelve stdout limpio y falla el test si Git no coopera.
+    """
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _family_world(tmp_path: Path) -> tuple[Path, Path, str]:
+    """Before: se necesita un motor y un destino efímeros.
+    During: crea un repo motor limpio con P33 y una ficha de familia.
+    After: devuelve motor, destino y SHA candidato para el wrapper.
+    """
+    motor = tmp_path / "motor"
+    motor.mkdir()
+    _git(motor, "init", "-q")
+    _git(motor, "config", "user.email", "t3@example.invalid")
+    _git(motor, "config", "user.name", "T3 test")
+    canon = motor / ".agent" / "rules" / "common" / "vuelo_pilares.md"
+    canon.parent.mkdir(parents=True)
+    canon.write_text(
+        "| Pilar | Frase | Estado | messageId |\n"
+        "|---|---|---|---|\n"
+        "| P33 | familias | RATIFICADA | c38d20f3-796a-4f56-ae3d-50c09952ce25 |\n",
+        encoding="utf-8",
+    )
+    (motor / "README.md").write_text("# motor temporal\n", encoding="utf-8")
+    _git(motor, "add", "-A")
+    _git(motor, "commit", "-q", "-m", "WOT-2026-143e: fixture")
+    tip = _git(motor, "rev-parse", "HEAD")
+
+    destination = tmp_path / "destino"
+    ficha = destination / ".agent" / "collaboration" / "FICHA_WOT-2026-143e.md"
+    ficha.parent.mkdir(parents=True)
+    (destination / ".agent" / "collaboration" / "work_plan.md").write_text(
+        "# Work Plan\n\n"
+        "- **ID:** WOT-2026-143e\n"
+        "- **delivery_authority:** repo_motor\n",
+        encoding="utf-8",
+    )
+    (destination / ".agent" / "collaboration" / "backlog.md").write_text(
+        "| WOT-2026-143e | deliverable_type: research |\n",
+        encoding="utf-8",
+    )
+    ficha.write_text(
+        "autor_modelo: codex|gpt-5.6-luna\nrevisor_modelo: claude|claude-sonnet-5\n",
+        encoding="utf-8",
+    )
+    return motor, destination, tip
+
+
+def _check_family(motor: Path, destination: Path, tip: str):
+    """Before: el fixture tiene candidato y ficha.
+    During: ejecuta integrate_ticket.py en subprocess real.
+    After: devuelve el CompletedProcess para inspeccionar rc y contrato.
+    """
+    return subprocess.run(
+        [
+            sys.executable,
+            str(INTEGRATE),
+            "--ticket",
+            "WOT-2026-143e",
+            "--candidate",
+            tip,
+            "--project-root",
+            str(destination),
+            "--motor-root",
+            str(motor),
+            "--check-family",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_record_registers_panel_identity_and_level_receipt(tmp_path):
+    """m-01/m-13: una ronda conforme deja una fila auditable y autorizada."""
+    nonce = _emit(tmp_path)
+    output = tmp_path / "lente.txt"
+    content = f"Informe completo para {nonce}: APPROVE"
+    output.write_text(content, encoding="utf-8")
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 0, result.stderr
+    rows = _read_rows(tmp_path)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["event"] == "ronda"
+    assert row["phase"] == "MANAGER_REVIEW"
+    assert row["task_type"] == "code-review"
+    assert row["rol"] == "challenger"
+    assert row["backend_key"] == "BA258"
+    assert row["backend"] == "opencode"
+    assert row["model"] == "nan/qwen3.6"
+    assert row["commit_sha"] == COMMIT
+    assert row["challenge_nonce"] == nonce
+    assert row["output_chars"] == len(content)
+    assert (
+        row["evidencia"]["sha256"]
+        == hashlib.sha256(content.encode("utf-8")).hexdigest()
+    )
+    assert row["evidencia"]["salida"] == str(output)
+    assert row["evidencia"]["thread_id"] == "mcp:launch:test-143e"
+    assert cle.validate_level_receipt(row) == {"ok": True, "reason": "nivel-gate"}
+
+
+@pytest.mark.parametrize(
+    ("case", "kwargs"),
+    [
+        ("nonce no emitido", {"nonce": "never-emitted"}),
+        ("nonce de otro commit", {"commit": "b" * 40}),
+        ("salida sin nonce", {"content": "texto sin challenge"}),
+        ("salida vacía", {"content": ""}),
+        ("candidato fuera del panel", {"candidato": "BA05"}),
+        ("veredicto fuera del conjunto", {"veredicto": "MAYBE"}),
+    ],
+)
+def test_rejections_leave_scorecard_unchanged(tmp_path, case, kwargs):
+    """m-02: las seis causas de rechazo no escriben bytes del scorecard."""
+    emitted_nonce = _emit(tmp_path)
+    output = tmp_path / "lente.txt"
+    output.write_text(kwargs.get("content", emitted_nonce), encoding="utf-8")
+    before = _scorecard_bytes(tmp_path)
+    result = _run(
+        tmp_path,
+        output,
+        commit=kwargs.get("commit", COMMIT),
+        nonce=kwargs.get("nonce", emitted_nonce),
+        candidato=kwargs.get("candidato", "BA258"),
+        veredicto=kwargs.get("veredicto", "APPROVE"),
+    )
+    after = _scorecard_bytes(tmp_path)
+
+    assert result.returncode == 1, (case, result.stdout, result.stderr)
+    assert after == before, case
+    assert result.stderr or result.stdout
+
+
+def test_unreadable_output_is_rc2_without_scorecard_write(tmp_path):
+    """m-02: una salida ilegible es no medible y no deja fila."""
+    nonce = _emit(tmp_path)
+    output = tmp_path / "missing.txt"
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 2
+    assert _scorecard_bytes(tmp_path) == before
+
+
+@pytest.mark.parametrize("artifact", ["scorecard", "nonces"])
+def test_unreadable_runtime_ledger_is_rc2_without_append(tmp_path, artifact):
+    """m-02: scorecard y nonces ilegibles son no medibles y no se anexan."""
+    nonce = _emit(tmp_path)
+    output = tmp_path / "lente.txt"
+    output.write_text(nonce, encoding="utf-8")
+    if artifact == "scorecard":
+        ledger = tmp_path / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("{no-json\n", encoding="utf-8")
+    else:
+        ledger = tmp_path / ".agent" / "runtime" / "ensemble" / "emitted_nonces.jsonl"
+        ledger.write_bytes(b"\xff\n")
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 2
+    assert _scorecard_bytes(tmp_path) == before
+
+
+def test_identity_flags_are_rejected_by_argparse_without_write(tmp_path):
+    """m-03: backend/model/backend-key no son flags del registrador."""
+    nonce = _emit(tmp_path)
+    output = tmp_path / "lente.txt"
+    output.write_text(nonce, encoding="utf-8")
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(
+        tmp_path,
+        output,
+        nonce=nonce,
+        extra=("--backend", "codex", "--model", "fake", "--backend-key", "BA05"),
+    )
+
+    assert result.returncode == 2
+    assert _scorecard_bytes(tmp_path) == before
+
+
+def test_t3_session_identity_comes_from_registry(tmp_path):
+    """m-03: el candidato t3_session usa registro_backend_key y registro v2."""
+    config = ed.load_motor_config()
+    candidate = config["asignaciones"]["lentes_p34"]["candidatos"][1]
+    key = candidate["registro_backend_key"]
+    nonce = _emit(tmp_path, nonce="nonce-gemini")
+    output = tmp_path / "gemini.txt"
+    output.write_text(nonce, encoding="utf-8")
+
+    result = _run(tmp_path, output, nonce=nonce, candidato=key)
+
+    assert result.returncode == 0, result.stderr
+    row = _read_rows(tmp_path)[0]
+    registry = config["ensemble_registry"]["backend_keys"][key]
+    assert row["backend_key"] == key
+    assert row["backend"] == registry["backend"]
+    assert row["model"] == registry["model"]
+    assert registry["canal"] == "t3_session"
+
+
+def test_issuer_backend_key_is_not_counted_but_other_candidate_is(tmp_path):
+    """m-06: el emisor no cuenta; la misma ronda con otra clave sí."""
+    nonce, _path = ed.emit_nonce(
+        tmp_path,
+        commit_sha=COMMIT,
+        loop_id=LOOP_ID,
+        issuer_role="orchestrator",
+        issuer_backend_key="BA258",
+        nonce="nonce-issuer",
+    )
+    issuer_output = tmp_path / "issuer.txt"
+    issuer_output.write_text(nonce, encoding="utf-8")
+    assert _run(tmp_path, issuer_output, nonce=nonce, candidato="BA258").returncode == 0
+
+    gemini_key = ed.load_motor_config()["asignaciones"]["lentes_p34"]["candidatos"][1][
+        "registro_backend_key"
+    ]
+    other_output = tmp_path / "other.txt"
+    other_output.write_text(nonce, encoding="utf-8")
+    assert (
+        _run(tmp_path, other_output, nonce=nonce, candidato=gemini_key).returncode == 0
+    )
+
+    counted = cle.counted_lenses_for_commit(tmp_path, COMMIT, LOOP_ID)
+    assert [row["backend_key"] for row in counted] == [gemini_key]
+
+
+def test_two_registered_lenses_pass_audit_commit_and_missing_receipt_fails(tmp_path):
+    """m-13: dos filas válidas acreditan; quitar el recibo bloquea el audit."""
+    nonce = _emit(tmp_path, nonce="nonce-audit")
+    config = ed.load_motor_config()
+    gemini_key = config["asignaciones"]["lentes_p34"]["candidatos"][1][
+        "registro_backend_key"
+    ]
+    for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
+        output = tmp_path / f"{name}.txt"
+        output.write_text(nonce, encoding="utf-8")
+        result = _run(tmp_path, output, nonce=nonce, candidato=key)
+        assert result.returncode == 0, result.stderr
+
+    rows = _read_rows(tmp_path)
+    emitted = ed.read_emitted_nonces(tmp_path)
+    verdict = cle.audit_commit(
+        rows, emitted, commit_sha=COMMIT, min_distinct=2, loop_id=LOOP_ID
+    )
+    assert verdict["ok"] is True
+    assert not verdict.get("level_failures")
+
+    broken = dict(rows[0])
+    for field in (
+        "nivel_gate_version",
+        "uso",
+        "nivel_max_uso",
+        "nivel_clave",
+        "peticion",
+        "techo",
+    ):
+        broken.pop(field, None)
+    failed = cle.audit_commit(
+        [broken, rows[1]],
+        emitted,
+        commit_sha=COMMIT,
+        min_distinct=2,
+        loop_id=LOOP_ID,
+    )
+    assert failed["ok"] is False
+    assert cle.validate_level_receipt(broken)["reason"] == "nivel-no-autorizado"
+
+
+@pytest.mark.integration
+def test_m07_check_family_subprocess_counts_registered_t3_lenses(tmp_path):
+    """m-07: el wrapper ve cero, dos y una lente de familia prohibida."""
+    motor, destination, tip = _family_world(tmp_path)
+    empty = _check_family(motor, destination, tip)
+    assert empty.returncode == 2
+    assert "cero lentes contadas" in empty.stdout
+
+    nonce = _emit(destination, commit=tip, nonce="nonce-m07")
+    config = ed.load_motor_config()
+    gemini_key = config["asignaciones"]["lentes_p34"]["candidatos"][1][
+        "registro_backend_key"
+    ]
+    for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
+        output = destination / f"{name}.txt"
+        output.write_text(nonce, encoding="utf-8")
+        result = _run(destination, output, commit=tip, nonce=nonce, candidato=key)
+        assert result.returncode == 0, result.stderr
+
+    accepted = _check_family(motor, destination, tip)
+    assert accepted.returncode == 0
+    assert "2 lentes contadas" in accepted.stdout
+
+    control = tmp_path / "control"
+    shutil.copytree(destination, control)
+    row = dict(_read_rows(control)[0])
+    row.update({"backend": "codex", "model": "gpt-5.6-luna", "backend_key": "BA05"})
+    ed.append_scorecard(control, row)
+    rejected = _check_family(motor, control, tip)
+    assert rejected.returncode == 1
+    assert "familia" in rejected.stdout
+
+    audited = subprocess.run(
+        [
+            sys.executable,
+            str(INTEGRATE),
+            "--ticket",
+            "WOT-2026-143e",
+            "--candidate",
+            tip,
+            "--project-root",
+            str(destination),
+            "--motor-root",
+            str(motor),
+            "--attest",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert audited.returncode == 0, audited.stdout + audited.stderr
+    assert audited.stdout.startswith("OK attest")

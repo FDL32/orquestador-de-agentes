@@ -71,6 +71,22 @@ R lens_panel.py (resolvedor, scripts/flight): lee panel + registro + el modelo R
 - ARRANQUE y briefs: una frase con el nombre de la celda y del panel; el contenido sale del canon (render, como render_latido).
 ## 4. Cableado
 rotate_coordinator rechaza un relevo cuyo ARRANQUE no cita la celda y el panel vigentes; registry_ops alta de un IM guarda celda y slots resueltos; la supervisora compara hilos reales (t3_thread_configuration) con la celda (script sobre snapshot).
+### 4.1 Lentes P34 ejecutadas por una sesión T3 (WOT-2026-143e)
+
+Cuando la IM lance una lente P34 mediante delegate_task, debe emitir un nonce
+antes de cada lente con el comando ensemble_dispatch.py emit-nonce --loop-id
+UNI-2 --issuer-backend-key <clave de la propia IM>. El nonce se incluye
+literalmente en el encargo a la lente y la salida íntegra se conserva en un
+fichero antes de cerrar la sesión. Tras cada lente, la IM registra el resultado
+con:
+
+    python scripts/flight/record_t3_lens.py record --project-root <destino> --ticket <ticket> --commit-sha <sha> --loop-id UNI-2 --nonce <nonce> --candidato <clave-del-panel> --veredicto <APPROVE|CHANGES|BLOQUEA> --salida <fichero-salida> --thread-id <hilo-T3>
+
+El registrador ata la fila del scorecard al commit, al nonce, a la identidad
+del panel y al hilo T3; la independencia es operacional, no criptográfica. La
+integración vuelve a ser scripts/flight/integrate_ticket.py, por fast-forward
+o por --cherry-pick del wrapper; nunca se ejecuta git cherry-pick manual.
+
 ## 5. Riesgos y limites
 - Un selector demasiado flexible esconde cambios: el plan resuelto se imprime y se guarda en el ledger del vuelo con su hash.
 - family y lab estan en el registro pero hay que revisarlos (BA253 claude y BA254 codex tienen family igual al backend, no al modelo).

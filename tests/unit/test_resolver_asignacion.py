@@ -812,6 +812,7 @@ def test_real_derived_eligible_and_pending_posts():
     document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
     assert module.derive_eligible(assignments, document) == [
         "BA258",
+        "BA270",
         "BA259",
         "BA150",
         "BA151",

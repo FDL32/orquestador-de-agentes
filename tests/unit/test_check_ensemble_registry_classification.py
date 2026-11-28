@@ -41,13 +41,17 @@ HISTORIC_MAP_ONLY = {
     ("codex", "gpt-5.4-mini"),
     ("codex", "gpt-5.5"),
     ("codex", "gpt-6-astra"),
-    # WOT-2026-229e: t3_session antigravity (asignaciones.im.revisor), sin
-    # endpoint en el registro.
+    # WOT-2026-143e: el índice normalizado conserva la pareja gemini/model
+    # como map-only; la pareja de registro antigravity/model está declarada en
+    # REGISTRY_V2_ONLY_PAIRS porque no tiene entrada exacta en el mapa.
     ("gemini", "gemini-3.8-flash-high"),
 }
 # Par con endpoint en el registro pero SIN clasificar: lab desconocido (stealth).
 REGISTRY_UNCLASSIFIED_PAIRS = {("openrouter_api", "stealth/space-bunny-alpha")}
-REGISTRY_V2_ONLY_PAIRS = {("claude", "claude-sonnet-5")}
+REGISTRY_V2_ONLY_PAIRS = {
+    ("claude", "claude-sonnet-5"),
+    ("antigravity", "gemini-3.8-flash-high"),
+}
 
 
 def _real() -> dict:

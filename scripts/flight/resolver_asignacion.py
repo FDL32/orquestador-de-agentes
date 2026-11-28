@@ -168,6 +168,44 @@ def candidate_info(candidate, backend_keys):
     instance = _nonempty_string(candidate.get("instanceId"), "instanceId")
     model = _nonempty_string(candidate.get("model"), "model")
     effort = _nonempty_string(candidate.get("effort"), "effort")
+    registration_key = candidate.get("registro_backend_key")
+    if registration_key is not None:
+        entry = (
+            backend_keys.get(registration_key)
+            if isinstance(backend_keys, dict)
+            else None
+        )
+        _require(
+            isinstance(entry, dict),
+            f"registro_backend_key desconocida: {registration_key}",
+        )
+        family = _nonempty_string(entry.get("family"), "family")
+        levels = entry.get("niveles", [entry.get("nivel")])
+        _require(
+            isinstance(levels, list)
+            and levels
+            and all(item in NIVELES for item in levels),
+            f"niveles invalidos: {registration_key}",
+        )
+        effort = _nonempty_string(entry.get("esfuerzo"), "esfuerzo")
+        model = _nonempty_string(entry.get("model"), "model")
+        backend = _nonempty_string(entry.get("backend"), "backend")
+        return {
+            "tipo": "t3_session",
+            "familia": family,
+            "nivel_min": min(levels, key=NIVELES.index),
+            "niveles": list(levels),
+            "esfuerzo": effort,
+            "model": model,
+            "backend_key": registration_key,
+            "backend": backend,
+            "instanceId": instance,
+            "lanzamiento": {
+                "instanceId": instance,
+                "model": model,
+                "effort": candidate["effort"],
+            },
+        }
     return {
         "tipo": "t3_session",
         "familia": family,
@@ -263,7 +301,14 @@ def derive_eligible(asignaciones, config):
     result = []
     for candidate in asignaciones["lentes_p34"]["candidatos"]:
         key = candidate.get("backend_key")
-        if not key or key in result or key in excluded or key not in profile_keys:
+        if not key and candidate.get("tipo") == "t3_session":
+            key = candidate.get("registro_backend_key")
+        if not key or key in result or key in excluded:
+            continue
+        if key not in profile_keys and not (
+            candidate.get("tipo") == "t3_session"
+            and candidate.get("registro_backend_key") == key
+        ):
             continue
         info = candidate_info(candidate, backend_keys)
         if any(

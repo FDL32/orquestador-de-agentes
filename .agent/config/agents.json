@@ -2394,6 +2394,29 @@
           "medio"
         ],
         "nivel_max": "medio"
+      },
+      "BA270": {
+        "backend": "antigravity",
+        "lens_class": "verificadora",
+        "model": "gemini-3.8-flash-high",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Google",
+        "family": "gemini",
+        "tier": "flash",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "externo_pago",
+        "presupuesto": "externo_pago",
+        "limite": null,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "decision usuario OD-19 / e993dec0",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio",
+        "canal": "t3_session"
       }
     },
     "loop_shapes": {
@@ -2578,6 +2601,7 @@
       "MANAGER_REVIEW:repo_motor": {
         "backend_keys": [
           "BA258",
+          "BA270",
           "BA259",
           "BA150",
           "BA151",
@@ -3396,6 +3420,7 @@
           "instanceId": "antigravity",
           "model": "gemini-3.8-flash-high",
           "effort": "high",
+          "registro_backend_key": "BA270",
           "orden": {
             "messageId": "2ebbe20e-2f64-48ad-b298-3187da4861cc"
           }

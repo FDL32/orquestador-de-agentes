@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Registra en el scorecard una lente P34 ejecutada en una sesión T3."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+MOTOR_ROOT = Path(__file__).resolve().parents[2]
+if str(MOTOR_ROOT) not in sys.path:
+    sys.path.insert(0, str(MOTOR_ROOT))
+
+from agents_config import AgentsConfigError  # noqa: E402
+from scripts.check_loop_execution import LEVEL_GATE_VERSION  # noqa: E402
+from scripts.ensemble_dispatch import (  # noqa: E402
+    append_scorecard,
+    derive_usage,
+    load_motor_config,
+    read_emitted_nonces,
+)
+from scripts.flight import resolver_asignacion  # noqa: E402
+
+
+VERDICTS = frozenset({"APPROVE", "CHANGES", "BLOQUEA"})
+LEVEL_ORDER = {"base": 0, "medio": 1, "alto": 2, "premium": 3}
+
+
+class RecordError(ValueError):
+    """Before: una validación del registro no se cumple.
+    During: conserva la causa operativa.
+    After: el CLI puede rechazar sin tocar el scorecard.
+    """
+
+
+class UnreadableError(OSError):
+    """Before: un artefacto requerido no se puede leer.
+    During: distingue falta de medibilidad de rechazo semántico.
+    After: el CLI devuelve rc 2 sin escribir.
+    """
+
+
+def _parser() -> argparse.ArgumentParser:
+    """Before: el proceso recibe argumentos externos.
+    During: declara únicamente el contrato del subcomando record.
+    After: argparse rechaza flags de identidad no declarados con rc 2.
+    """
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    record = commands.add_parser("record")
+    record.add_argument("--project-root", type=Path, required=True)
+    record.add_argument("--ticket", required=True)
+    record.add_argument("--commit-sha", required=True)
+    record.add_argument("--loop-id", required=True)
+    record.add_argument("--nonce", required=True)
+    record.add_argument("--candidato", required=True)
+    record.add_argument("--veredicto", required=True)
+    record.add_argument("--salida", type=Path, required=True)
+    record.add_argument("--thread-id", required=True)
+    return parser
+
+
+def _read_output(path: Path) -> str:
+    """Before: path es el fichero íntegro de la lente.
+    During: lo decodifica como UTF-8 y valida que sea no vacío.
+    After: devuelve su texto o distingue rc 1 de rc 2.
+    """
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise UnreadableError(f"salida ilegible: {path}") from exc
+    if not content:
+        raise RecordError("salida vacía")
+    return content
+
+
+def _read_nonces(project_root: Path) -> list[dict]:
+    """Before: el destino puede contener el ledger de nonces.
+    During: comprueba legibilidad y delega el parseo en read_emitted_nonces.
+    After: devuelve las filas del ledger o levanta rc 2 si el fichero es ilegible.
+    """
+    path = project_root / ".agent" / "runtime" / "ensemble" / "emitted_nonces.jsonl"
+    if not path.exists():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8")
+        for line in raw.splitlines():
+            if line.strip():
+                json.loads(line)
+        return read_emitted_nonces(project_root)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise UnreadableError(f"nonces ilegible: {path}") from exc
+
+
+def _check_scorecard(project_root: Path) -> None:
+    """Before: el scorecard puede existir antes del registro.
+    During: valida UTF-8 y JSONL para no anexar sobre un artefacto ilegible.
+    After: retorna sin efectos o marca rc 2 antes de cualquier append.
+    """
+    path = project_root / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    if not path.exists():
+        return
+    try:
+        raw = path.read_text(encoding="utf-8")
+        for line in raw.splitlines():
+            if line.strip():
+                json.loads(line)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise UnreadableError(f"scorecard ilegible: {path}") from exc
+
+
+def _load_config() -> dict:
+    """Before: el motor contiene la configuración declarativa.
+    During: la carga por la ruta canónica del dispatcher.
+    After: devuelve el registro y el panel, o marca agents.json ilegible.
+    """
+    try:
+        return load_motor_config()
+    except (
+        AgentsConfigError,
+        OSError,
+        UnicodeError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        raise UnreadableError("agents.json ilegible") from exc
+
+
+def _find_candidate(config: dict, requested_key: str) -> tuple[dict, dict]:
+    """Before: requested_key identifica una lente del panel.
+    During: resuelve de forma única por backend_key o registro_backend_key.
+    After: devuelve candidato e identidad derivada del registro.
+    """
+    assignments = config.get("asignaciones")
+    registry = config.get("ensemble_registry", {})
+    candidates = assignments["lentes_p34"]["candidatos"]
+    matches = [
+        candidate
+        for candidate in candidates
+        if candidate.get("backend_key") == requested_key
+        or (
+            candidate.get("tipo") == "t3_session"
+            and candidate.get("registro_backend_key") == requested_key
+        )
+    ]
+    if len(matches) != 1:
+        raise RecordError(f"candidato fuera de lentes_p34 o no único: {requested_key}")
+    try:
+        info = resolver_asignacion.candidate_info(matches[0], registry["backend_keys"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RecordError(f"identidad de candidato inválida: {requested_key}") from exc
+    return matches[0], info
+
+
+def _level_receipt(config: dict, backend_key: str) -> dict:
+    """Before: la clave está en el registro y code-review usa MANAGER_REVIEW.
+    During: deriva U4 y el mayor nivel autorizado sin invocar el gate de perfiles.
+    After: devuelve exactamente el recibo exigido o rechaza la escritura.
+    """
+    registry = config["ensemble_registry"]
+    usage = derive_usage("MANAGER_REVIEW", "code-review")
+    max_usage = registry["roles"][usage]["nivel"]
+    entry = registry["backend_keys"].get(backend_key)
+    if not isinstance(entry, dict):
+        raise RecordError(f"backend_key ausente del registro: {backend_key}")
+    levels = entry.get("niveles", [entry.get("nivel")])
+    eligible = [
+        level
+        for level in levels
+        if level in LEVEL_ORDER and LEVEL_ORDER[level] <= LEVEL_ORDER[max_usage]
+    ]
+    if not eligible:
+        raise RecordError(f"ningún nivel autorizado para {backend_key}")
+    level = max(eligible, key=LEVEL_ORDER.__getitem__)
+    ceiling = registry["uso_maximo_por_tipo"][max_usage]
+    return {
+        "nivel_gate_version": LEVEL_GATE_VERSION,
+        "uso": usage,
+        "nivel_max_uso": max_usage,
+        "nivel_clave": level,
+        "peticion": None,
+        "techo": ceiling,
+    }
+
+
+def record(args: argparse.Namespace) -> int:
+    """Before: todos los argumentos del subcomando están presentes.
+    During: valida nonce, shape, salida, candidato y nivel antes del append.
+    After: añade una sola fila conforme o devuelve rc 1/2 sin escribir.
+    """
+    project_root = args.project_root.resolve()
+    try:
+        config = _load_config()
+        nonces = _read_nonces(project_root)
+        _check_scorecard(project_root)
+        emitted = [
+            row
+            for row in nonces
+            if row.get("challenge_nonce") == args.nonce
+            and row.get("commit_sha") == args.commit_sha
+            and row.get("loop_id") == args.loop_id
+        ]
+        if not emitted:
+            raise RecordError("nonce no emitido para el commit_sha y loop_id indicados")
+
+        shapes = config["ensemble_registry"]["loop_shapes"]
+        shape = shapes.get(args.loop_id)
+        if not isinstance(shape, dict) or shape.get("status") != "active":
+            raise RecordError(f"loop_id no activo: {args.loop_id}")
+
+        content = _read_output(args.salida)
+        if args.nonce not in content:
+            raise RecordError("la salida no contiene el nonce literal")
+        if args.veredicto not in VERDICTS:
+            raise RecordError(f"veredicto inválido: {args.veredicto}")
+
+        _candidate, info = _find_candidate(config, args.candidato)
+        backend_key = info["backend_key"]
+        if not backend_key:
+            raise RecordError("el candidato no tiene backend_key de registro")
+        receipt = _level_receipt(config, backend_key)
+        row = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "event": "ronda",
+            "ticket": args.ticket,
+            "rol": "challenger",
+            "task_type": "code-review",
+            "phase": "MANAGER_REVIEW",
+            "loop_id": args.loop_id,
+            "backend": info["backend"],
+            "model": info["model"],
+            "backend_key": backend_key,
+            "commit_sha": args.commit_sha,
+            "challenge_nonce": args.nonce,
+            "output_chars": len(content),
+            "outcome": args.veredicto,
+            "evidencia": {
+                "salida": str(args.salida),
+                "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                "thread_id": args.thread_id,
+            },
+            **receipt,
+        }
+        append_scorecard(project_root, row)
+    except UnreadableError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (RecordError, KeyError, TypeError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print("ronda registrada")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Before: argv es la línea de comandos del registrador.
+    During: argparse valida la forma y ejecuta record.
+    After: devuelve el código operativo; errores de argparse quedan en rc 2.
+    """
+    args = _parser().parse_args(argv)
+    return record(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
