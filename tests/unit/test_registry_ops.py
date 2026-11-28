@@ -3971,11 +3971,40 @@ def _canonical_lenses():
             {"modelo": "old-b", "veredicto": "APPROVE", "fuente": "b.md"},
         ],
         [
+            {
+                "lente": "codex|gpt-5.6-luna",
+                "veredicto": "APPROVE",
+                "fuente": "a.md",
+            },
+            {
+                "lente": "codex|gpt-5.6-luna",
+                "veredicto": "APPROVE",
+                "fuente": "b.md",
+            },
+        ],
+        [
+            {
+                "lente": "codex|gpt-5.6-luna",
+                "veredicto": "APPROVE",
+                "fuente": "a.md",
+            },
+            {
+                "lente": "CODEX|GPT-5.6-LUNA",
+                "veredicto": "APPROVE",
+                "fuente": "b.md",
+            },
+        ],
+        [
             {"lente": "codex", "veredicto": "APPROVE", "fuente": "a.md"},
             {"lente": "opencode|qwen", "veredicto": "APPROVE", "fuente": "b.md"},
         ],
     ],
-    ids=["sin-lente", "forma-invalida"],
+    ids=[
+        "sin-lente",
+        "misma-lente-exacta",
+        "misma-tras-casefold-sin-espacios",
+        "forma-invalida",
+    ],
 )
 def test_asiento_asentada_identidad_canonica_rechaza_forma_invalida(
     tmp_path, apply, lenses
