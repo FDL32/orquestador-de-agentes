@@ -5054,3 +5054,103 @@ def test_wot_2026_183c_m06_celda_rechaza_antes_que_lentes(tmp_path, apply):
     _assert_wot_183c_rejected_without_writes(result, registry, ledger, before)
     assert "alta de IM/TR exige celda" in result.stderr
     assert "--lentes-previstas" not in result.stderr
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_wot_2026_241a_alta_account_warning_never_changes_rc(
+    tmp_path, monkeypatch, apply
+):
+    """Before: alta no observa la cuenta real del hilo.
+
+    During: usa un almacen de prueba con cuenta preferente, refugio o ilegible.
+    After: los tres diagnosticos se emiten y todos conservan rc 0.
+    """
+    store = tmp_path / "account-state.sqlite"
+    connection = sqlite3.connect(store)
+    connection.execute(
+        "CREATE TABLE orchestration_v2_projection_threads ("
+        "thread_id TEXT PRIMARY KEY, deleted_at TEXT, payload_json TEXT, "
+        "provider_instance_id TEXT)"
+    )
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)",
+        ("thread-implantacion-183c", None, "{}", "claudeAgent_alvarovans"),
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setenv("T3_STATE_DB", str(store))
+
+    scenarios = (
+        ("claudeAgent_desconocida", "cuenta-no-coincide"),
+        ("claudeAgent", "cuenta-refugio"),
+    )
+    for index, (provider, marker) in enumerate(scenarios):
+        connection = sqlite3.connect(store)
+        connection.execute(
+            "UPDATE orchestration_v2_projection_threads SET provider_instance_id = ? "
+            "WHERE thread_id = ?",
+            (provider, "thread-implantacion-183c"),
+        )
+        connection.commit()
+        connection.close()
+        registry = tmp_path / f"registry-{index}.json"
+        ledger = tmp_path / f"ledger-{index}.jsonl"
+        write_registry(registry)
+        result = run_cli(
+            registry,
+            *_wot_183c_alta_args(),
+            "--lentes-previstas",
+            _WOT_183C_LENSES_JSON,
+            *(["--apply"] if apply else []),
+            ledger=ledger,
+        )
+        assert result.returncode == 0
+        assert marker in result.stdout or marker in result.stderr
+
+    missing = tmp_path / "registry-missing.json"
+    write_registry(missing)
+    monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "missing.sqlite"))
+    result = run_cli(
+        missing,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        _WOT_183C_LENSES_JSON,
+        *(["--apply"] if apply else []),
+        ledger=tmp_path / "ledger-missing.jsonl",
+    )
+    assert result.returncode == 0
+    assert "cuenta-no-medida" in result.stderr
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_wot_2026_241a_alta_account_check_is_wired(tmp_path, monkeypatch, apply):
+    """Before: quitar el cableado no produce la comprobacion de cuenta.
+
+    During: espia la funcion del checker al ejecutar alta en ambos modos.
+    After: cada camino de alta la invoca exactamente una vez.
+    """
+    calls = []
+    checker = _REGISTRY_OPS_MODULE._load_cell_checker()
+    monkeypatch.setattr(
+        checker,
+        "check_alta_cuenta",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    args = _wot_183c_alta_args()
+    args.extend(
+        [
+            "--lentes-previstas",
+            _WOT_183C_LENSES_JSON,
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(tmp_path / "ledger.jsonl"),
+        ]
+    )
+    if apply:
+        args.extend(["--apply", "--roster", str(tmp_path / "roster.json")])
+        write_roster(tmp_path / "roster.json")
+    assert _REGISTRY_OPS_MODULE.main(args) == 0
+    assert len(calls) == 1

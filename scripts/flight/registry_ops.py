@@ -1025,17 +1025,15 @@ def _handle_alta(args):
         alcance) es quien los escribira.
     """
     path = Path(args.registry)
+    item = _session_for_alta(args, _read_registry(path))
+    _load_cell_checker().check_alta_cuenta(
+        item,
+        getattr(args, "agents_json", None),
+        output=lambda message: print(message, file=sys.stderr),
+    )
     if not args.apply:
-        print(
-            json.dumps(
-                _session_for_alta(args, _read_registry(path)),
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        print(json.dumps(item, ensure_ascii=False, indent=2))
         return RC_OK
-
-    _session_for_alta(args, _read_registry(path))
 
     def mutate(data):
         data["sessions"].append(_session_for_alta(args, data))

@@ -100,6 +100,94 @@ def test_load_declaration_requires_all_posts(tmp_path):
         module.load_declaration(path)
 
 
+@pytest.mark.parametrize(
+    "instance_id, account",
+    [("claudeAgent", "alvarovans"), ("claudeAgent_alvarovans", "brabander")],
+)
+def test_load_declaration_rejects_incoherent_claude_account(
+    tmp_path, instance_id, account
+):
+    """Before: una sesion Claude puede declarar una cuenta incoherente.
+
+    During: carga una copia con el mapa de cuentas y valida cada candidato.
+    After: rechaza el par ``instanceId``/``cuenta`` antes de resolver puestos.
+    """
+    module = _load_module()
+    data = {
+        "asignaciones": _declaration(),
+        "cuentas_claude": {
+            "claudeAgent": "brabander",
+            "claudeAgent_alvarovans": "alvarovans",
+        },
+    }
+    data["asignaciones"]["co"]["candidatos"] = [
+        {
+            "tipo": "t3_session",
+            "familia": "claude",
+            "nivel": "medio",
+            "instanceId": instance_id,
+            "model": "claude-sonnet-5",
+            "effort": "high",
+            "cuenta": account,
+        }
+    ]
+    path = tmp_path / "agents-incoherent.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    with pytest.raises(module.AsignacionError, match="cuenta"):
+        module.load_declaration(path)
+
+
+def test_resolve_skips_exhausted_account_and_keeps_legacy_account_filter():
+    """Before: resolve solo conoce un filtro de cuenta exacto.
+
+    During: presenta candidatos Claude preferente y refugio, con y sin saldo.
+    After: conserva el orden normal y marca ``cuenta_agotada`` al saltar.
+    """
+    module = _load_module()
+    assignments = _declaration()
+    confirmed = _valid_uuid()
+    candidates = [
+        {
+            "tipo": "t3_session",
+            "familia": "claude",
+            "nivel": "medio",
+            "instanceId": "claudeAgent_alvarovans",
+            "model": "claude-sonnet-5",
+            "effort": "high",
+            "cuenta": "alvarovans",
+            "orden": confirmed,
+        },
+        {
+            "tipo": "t3_session",
+            "familia": "claude",
+            "nivel": "medio",
+            "instanceId": "claudeAgent",
+            "model": "claude-sonnet-5",
+            "effort": "high",
+            "cuenta": "brabander",
+            "orden": confirmed,
+        },
+    ]
+    assignments["im.revisor"] = {
+        "candidatos": candidates,
+        "nivel": "medio",
+        "refugio": [{"backend_key": "BA05", "cuenta": "codex"}],
+        "orden": confirmed,
+    }
+
+    normal = module.resolve(assignments, "im.revisor", {})
+    assert normal["candidato"]["instanceId"] == "claudeAgent_alvarovans"
+
+    fallback = module.resolve(
+        assignments, "im.revisor", {}, cuentas_agotadas=("alvarovans",)
+    )
+    assert fallback["candidato"]["instanceId"] == "claudeAgent"
+    assert fallback["saltados"] == [
+        {"candidato": candidates[0], "motivo": "cuenta_agotada"}
+    ]
+
+
 def test_subtree_hash_is_canonical_and_short_hash_is_prefix():
     """Before: hay una declaracion estable. During: calcula ambos hashes. After: el corto es prefijo exacto."""
     module = _load_module()
@@ -753,7 +841,8 @@ def test_m12_real_backends_and_required_assignments():
     assert list(document["backends"]) == expected
     revisor = assignments["im.revisor"]["candidatos"][0]
     assert revisor["familia"] == "claude"
-    assert revisor["instanceId"] == "claudeAgent"
+    assert revisor["instanceId"] == "claudeAgent_alvarovans"
+    assert revisor["cuenta"] == "alvarovans"
     assert revisor["model"] == "claude-sonnet-5"
     assert (
         module.effective_orden(assignments["im.revisor"], revisor)

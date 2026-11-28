@@ -81,6 +81,7 @@ def load_declaration(path=DEFAULT_AGENTS_JSON):
     _require(isinstance(document, dict), "agents.json no es un objeto")
     assignments = document.get("asignaciones")
     _require(isinstance(assignments, dict), "falta asignaciones")
+    claude_accounts = document.get("cuentas_claude")
     _require(
         set(assignments) == set(PUESTOS),
         "asignaciones debe contener exactamente los puestos declarados",
@@ -106,6 +107,27 @@ def load_declaration(path=DEFAULT_AGENTS_JSON):
             isinstance(data.get("orden"), dict) and "messageId" in data["orden"],
             f"orden invalida: {post}",
         )
+        for candidate in data["candidatos"]:
+            if not (
+                isinstance(candidate, dict)
+                and candidate.get("tipo") == "t3_session"
+                and candidate.get("familia") == "claude"
+            ):
+                continue
+            _require(
+                isinstance(claude_accounts, dict),
+                "cuentas_claude ausente para candidato Claude",
+            )
+            instance_id = candidate.get("instanceId")
+            account = candidate.get("cuenta")
+            _require(
+                isinstance(instance_id, str) and isinstance(account, str),
+                f"cuenta Claude ausente: {post}",
+            )
+            _require(
+                claude_accounts.get(instance_id) == account,
+                f"cuenta Claude incoherente para {instance_id}: {account}",
+            )
     return document, assignments
 
 
@@ -236,9 +258,22 @@ def is_pendiente(puesto_data, candidate):
 
 
 def resolve(
-    asignaciones, puesto, backend_keys, excluir_familias=(), nivel=None, cuenta=None
+    asignaciones,
+    puesto,
+    backend_keys,
+    excluir_familias=(),
+    nivel=None,
+    cuenta=None,
+    cuentas_agotadas=(),
 ):
-    """Before: la declaracion y registro de backends estan disponibles. During: filtra en orden los candidatos. After: devuelve la primera resolucion o sus descartes."""
+    """Resuelve un puesto respetando filtros de cuenta y saldo.
+
+    Before: ``asignaciones`` y el registro de backends estan disponibles.
+    During: filtra candidatos en orden; ``cuenta`` conserva su filtro exacto
+        historico y ``cuentas_agotadas`` es un conjunto separado que salta
+        candidatos con motivo ``cuenta_agotada``.
+    After: devuelve la primera resolucion valida o sus descartes detallados.
+    """
     _require(
         puesto in PUESTOS and puesto in asignaciones, f"puesto desconocido: {puesto}"
     )
@@ -249,6 +284,15 @@ def resolve(
         else data["nivel"]
     )
     excluded = {family.casefold() for family in excluir_familias}
+    exhausted = {
+        item.casefold()
+        for item in (
+            cuentas_agotadas.split(",")
+            if isinstance(cuentas_agotadas, str)
+            else cuentas_agotadas
+        )
+        if isinstance(item, str) and item.strip()
+    }
     skipped = []
     for candidate in data["candidatos"]:
         info = candidate_info(candidate, backend_keys)
@@ -262,6 +306,13 @@ def resolve(
             continue
         if is_pendiente(data, candidate):
             skipped.append({"candidato": candidate, "motivo": "pendiente_confirmacion"})
+            continue
+        candidate_account = candidate.get("cuenta")
+        if (
+            isinstance(candidate_account, str)
+            and candidate_account.casefold() in exhausted
+        ):
+            skipped.append({"candidato": candidate, "motivo": "cuenta_agotada"})
             continue
         if (
             cuenta is not None
@@ -335,6 +386,7 @@ def _parser():
     parser.add_argument("--excluir-familia", action="append", default=[])
     parser.add_argument("--nivel", choices=NIVELES)
     parser.add_argument("--cuenta")
+    parser.add_argument("--cuentas-agotadas", default="")
     parser.add_argument("--agents-json", type=Path, default=DEFAULT_AGENTS_JSON)
     parser.add_argument("--json", action="store_true")
     return parser
@@ -352,6 +404,7 @@ def main(argv=None):
             args.excluir_familia,
             args.nivel,
             args.cuenta,
+            args.cuentas_agotadas,
         )
     except SinCandidatoError as exc:
         print("; ".join(item["motivo"] for item in exc.saltados), file=sys.stderr)

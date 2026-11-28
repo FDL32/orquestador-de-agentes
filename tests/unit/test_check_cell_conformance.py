@@ -174,6 +174,35 @@ def test_post_cutoff_tr_uses_declared_models(fixtures, tmp_path):
     assert _run_new(registry, store, missing, "--check-tr") == 2
 
 
+def test_post_cutoff_tr_validates_declared_account_cycle(fixtures, tmp_path):
+    """Before: --check-tr ignora la cuenta declarada.
+
+    During: muta solo ``celdas.tr.cuenta`` en ficheros agents aislados.
+    After: el valor del ciclo pasa y un valor divergente falla cerrado.
+    """
+    registry, store = fixtures
+    session = _session(
+        "TR-account",
+        role="triaje",
+        started="2026-11-24T00:00:00+01:00",
+        celda={"triador": "nan/gemma4", "revisor": "mimo-v2.6-flash"},
+    )
+    _write_registry(registry, [session])
+    expected = {"preferente": "alvarovans", "refugio": "brabander"}
+    valid = tmp_path / "agents-tr-account-valid.json"
+    _write_agents(valid, lambda value: value["celdas"]["tr"].update(cuenta=expected))
+    assert _run_new(registry, store, valid, "--check-tr") == 0
+
+    invalid = tmp_path / "agents-tr-account-invalid.json"
+    _write_agents(
+        invalid,
+        lambda value: value["celdas"]["tr"].update(
+            cuenta={"preferente": "brabander", "refugio": "alvarovans"}
+        ),
+    )
+    assert _run_new(registry, store, invalid, "--check-tr") == 2
+
+
 def test_declaration_scope_is_per_mode(fixtures, tmp_path):
     """Cada modo lee solo su celda: --check-im no lee celdas.tr ni al reves.
 

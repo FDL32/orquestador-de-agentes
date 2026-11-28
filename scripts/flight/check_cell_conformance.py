@@ -30,6 +30,15 @@ CELLS_CUTOFF = datetime.fromisoformat("2026-11-24T00:00:00+01:00")
 REGISTRY_ENV = "FLIGHT_DIR"
 STORE_ENV = "T3_STATE_DB"
 THREADS_TABLE = "orchestration_v2_projection_threads"
+DEFAULT_AGENTS_JSON = (
+    Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
+)
+ALTA_ACCOUNT_POSTS = {
+    "orquestadora": "co",
+    "supervisora": "supervisora",
+    "implantacion": "im.revisor",
+    "triaje": "tr.triador",
+}
 
 
 class MeasurementError(Exception):
@@ -177,9 +186,17 @@ def _load_cell_declaration(path, needed=("im", "tr")):  # noqa: C901
             raise CellDeclarationError("celdas.tr ausente")
         triador_model, _ = resolve("tr", "triador")
         tr_revisor_model, _ = resolve("tr", "revisor")
+        account_cycle = _load_account_cycle_module()
+        expected_account = {
+            "preferente": account_cycle.PREFERIDA,
+            "refugio": account_cycle.REFUGIO,
+        }
+        if tr.get("cuenta") != expected_account:
+            raise CellDeclarationError("cuenta TR diverge del ciclo")
         declaration["tr"] = {
             "triador": _model_pattern(triador_model),
             "revisor": _model_pattern(tr_revisor_model),
+            "cuenta": expected_account,
         }
     return declaration
 
@@ -333,6 +350,81 @@ def _payload(row):
     if not isinstance(value, dict):
         raise MeasurementError("payload de hilo no es objeto")
     return value
+
+
+def check_alta_cuenta(session, agents_json=None, store=None, output=None):
+    """Compara la cuenta real de un hilo con el puesto declarado.
+
+    Before: ``session`` contiene un rol canonico y ``store`` apunta al mismo
+        almacen T3 de solo lectura que usan los comprobadores del vuelo.
+    During: carga los ``instanceId`` del puesto, lee ``provider_instance_id``
+        del hilo y emite un aviso o informacion sin lanzar una violacion.
+    After: devuelve ``coincide``, ``refugio``, ``no-coincide`` o ``no-medida``;
+        cualquier dato ilegible produce ``AVISO cuenta-no-medida`` y nunca
+        altera el codigo de salida del alta.
+    """
+    if output is None:
+        output = print
+    post = ALTA_ACCOUNT_POSTS.get(session.get("role"))
+    if post is None:
+        return "no-aplica"
+    agents_path = Path(agents_json) if agents_json else DEFAULT_AGENTS_JSON
+    store_path = (
+        Path(store)
+        if store is not None
+        else Path(
+            os.environ.get(
+                STORE_ENV, Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+            )
+        )
+    )
+    code = session.get("code", "?")
+    try:
+        document = json.loads(agents_path.read_text(encoding="utf-8"))
+        candidates = document["asignaciones"][post]["candidatos"]
+        expected = [
+            item["instanceId"]
+            for item in candidates
+            if isinstance(item, dict)
+            and item.get("tipo") == "t3_session"
+            and isinstance(item.get("instanceId"), str)
+        ]
+        if not expected:
+            raise MeasurementError(f"sin instanceId para {post}")
+        connection, row, _ = _store_lookup(store_path)
+        try:
+            thread = row(session.get("threadId"))
+            if thread is None:
+                raise MeasurementError("threadId ausente en T3")
+            real = thread.get("provider_instance_id")
+            if not real:
+                real = _payload(thread).get("providerInstanceId")
+            if not isinstance(real, str) or not real:
+                raise MeasurementError("providerInstanceId ausente en T3")
+        finally:
+            connection.close()
+    except (
+        MeasurementError,
+        OSError,
+        KeyError,
+        TypeError,
+        ValueError,
+        sqlite3.Error,
+    ) as exc:
+        output(f"AVISO cuenta-no-medida code={code} motivo={exc}")
+        return "no-medida"
+
+    expected_text = ",".join(expected)
+    if real not in expected:
+        output(
+            f"AVISO cuenta-no-coincide code={code} real={real} "
+            f"esperados={expected_text}"
+        )
+        return "no-coincide"
+    if len(expected) > 1 and real == expected[-1]:
+        output(f"INFO cuenta-refugio code={code} real={real} esperados={expected_text}")
+        return "refugio"
+    return "coincide"
 
 
 def is_im_vivo(session, settled_lookup):
