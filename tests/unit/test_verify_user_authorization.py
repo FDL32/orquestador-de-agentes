@@ -64,6 +64,167 @@ spec.loader.exec_module(module)
     assert result.returncode == 0, result.stderr
 
 
+def _clean_subprocess_env():
+    env = os.environ.copy()
+    for name in ("PYTHONPATH", "PYTHONSAFEPATH", "PYTHONHOME"):
+        env.pop(name, None)
+    return env
+
+
+def test_suite_seal_deferred_import_works_without_pythonpath(tmp_path):
+    source = """
+import importlib.util
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("verify_user_authorization", path)
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+print(module._verify_suite_seal(Path(sys.argv[2]), "0" * 40))
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            source,
+            str(REPO_ROOT / "scripts" / "flight" / "verify_user_authorization.py"),
+            str(tmp_path / "empty"),
+        ],
+        cwd=tmp_path,
+        env=_clean_subprocess_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "(False, 'suite-seal-missing')"
+
+
+def test_suite_seal_injected_checker_does_not_modify_sys_path(tmp_path):
+    source = """
+import importlib.util
+import sys
+from pathlib import Path
+
+motor_root = Path(sys.argv[1]).resolve()
+path = motor_root / "scripts" / "flight" / "verify_user_authorization.py"
+before = sys.path.count(str(motor_root))
+spec = importlib.util.spec_from_file_location("verify_user_authorization", path)
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+after_load = sys.path.count(str(motor_root))
+module.assert_canonical_suite_green = lambda *_args: (
+    False,
+    {"reason": "not_fresh_injected"},
+)
+module._verify_suite_seal(Path(sys.argv[2]), "0" * 40)
+after_call = sys.path.count(str(motor_root))
+print(before, after_load, after_call)
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            source,
+            str(REPO_ROOT),
+            str(tmp_path / "empty"),
+        ],
+        cwd=tmp_path,
+        env=_clean_subprocess_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "0 0 0"
+
+
+def test_suite_seal_deferred_import_is_idempotent(tmp_path):
+    source = """
+import importlib.util
+import sys
+from pathlib import Path
+
+motor_root = Path(sys.argv[1]).resolve()
+path = motor_root / "scripts" / "flight" / "verify_user_authorization.py"
+spec = importlib.util.spec_from_file_location("verify_user_authorization", path)
+module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
+spec.loader.exec_module(module)
+module._verify_suite_seal(Path(sys.argv[2]), "0" * 40)
+module._verify_suite_seal(Path(sys.argv[2]), "0" * 40)
+print(sys.path.count(str(motor_root)))
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            source,
+            str(REPO_ROOT),
+            str(tmp_path / "empty"),
+        ],
+        cwd=tmp_path,
+        env=_clean_subprocess_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "1"
+
+
+def test_cli_motor_fixture_reaches_suite_seal_without_pythonpath(tmp_path):
+    root, _bare = make_git_repo(tmp_path)
+    fixture_wrapper = root / "scripts" / "flight" / "verify_user_authorization.py"
+    fixture_wrapper.parent.mkdir(parents=True)
+    fixture_wrapper.write_text("# synthetic motor wrapper fixture\n", encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "add wrapper")
+    head = advance(root, "three")
+    context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+    assert reason is None
+    assert context is not None
+    db = build_db(
+        tmp_path / "db",
+        rows=[
+            {
+                "message_id": "33333333-3333-4333-8333-333333333333",
+                "text": context.expected.phrase,
+            }
+        ],
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "flight" / "verify_user_authorization.py"),
+            "--project-root",
+            str(root),
+            "--db",
+            str(db),
+            "--anchor-message-id",
+            ANCHOR_ID,
+            "--tested-commit-sha",
+            head,
+            "--ledger",
+            str(tmp_path / "ledger.jsonl"),
+        ],
+        cwd=tmp_path,
+        env=_clean_subprocess_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == vua.EXIT_REJECTED
+    assert "suite-seal-missing" in result.stdout
+    assert "ModuleNotFoundError" not in result.stderr
+
+
 # DDL REAL copiado de sqlite_master de la copia de statev2.sqlite (solo esquema).
 MESSAGES_DDL = """
 CREATE TABLE orchestration_v2_projection_messages (

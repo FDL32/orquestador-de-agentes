@@ -2521,6 +2521,9 @@ def _verify_suite_seal(  # noqa: C901
     """
     suite_checker = assert_canonical_suite_green
     if suite_checker is None:
+        _root = Path(__file__).resolve().parents[2]
+        if str(_root) not in sys.path:
+            sys.path.insert(0, str(_root))
         from scripts.pre_handoff_guard import (
             assert_canonical_suite_green as suite_checker,
         )
