@@ -3922,7 +3922,7 @@ def test_dod_m17_triaje_settled_rechaza_y_asentada_canonica_pasa(tmp_path, apply
         "--status",
         "ASENTADA",
         "--lentes",
-        json.dumps([{"veredicto": "APPROVE"}, {"veredicto": "APPROVE"}]),
+        json.dumps(_canonical_lenses()),
         "--by",
         "test",
         "--reason",
@@ -3945,6 +3945,219 @@ def _settle_args(lenses, apply=False):
         "--reason",
         "test",
     ] + (["--apply"] if apply else [])
+
+
+def _canonical_lenses():
+    return [
+        {
+            "lente": "codex|gpt-5.6-luna",
+            "veredicto": "APPROVE",
+            "fuente": "reports/codex.md",
+        },
+        {
+            "lente": "opencode|nan/qwen3.6",
+            "veredicto": "APPROVE",
+            "fuente": "reports/qwen.md",
+        },
+    ]
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize(
+    "lenses",
+    [
+        [
+            {"modelo": "old-a", "veredicto": "APPROVE", "fuente": "a.md"},
+            {"modelo": "old-b", "veredicto": "APPROVE", "fuente": "b.md"},
+        ],
+        [
+            {"lente": "codex", "veredicto": "APPROVE", "fuente": "a.md"},
+            {"lente": "opencode|qwen", "veredicto": "APPROVE", "fuente": "b.md"},
+        ],
+    ],
+    ids=["sin-lente", "forma-invalida"],
+)
+def test_asiento_asentada_identidad_canonica_rechaza_forma_invalida(
+    tmp_path, apply, lenses
+):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    write_registry(
+        registry,
+        [{**session(), "role": "implantacion", "started": "2026-11-11T10:00:00+01:00"}],
+    )
+    before = registry.read_bytes()
+    result = run_cli(registry, *_settle_args(lenses, apply), ledger=ledger)
+    assert result.returncode == 2
+    assert "ASENTADA exige identidad canonica de lentes" in result.stderr
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize(
+    "lenses",
+    [
+        [
+            {"lente": "codex|gpt", "veredicto": "APPROVE", "fuente": "a.md"},
+            {"lente": " CODEX|GPT ", "veredicto": "APPROVE", "fuente": "b.md"},
+        ],
+        [
+            {"lente": "codex|gpt", "veredicto": "APPROVE", "fuente": "a.md"},
+            {"lente": "opencode|qwen", "veredicto": "APPROVE"},
+        ],
+        [
+            {
+                "lente": "codex|gpt",
+                "veredicto": "APPROVE",
+                "fuente": "a.md",
+                "modelo": "rival",
+            },
+            {"lente": "opencode|qwen", "veredicto": "APPROVE", "fuente": "b.md"},
+        ],
+    ],
+    ids=["same-after-casefold-strip", "missing-source", "rival-key"],
+)
+def test_asiento_asentada_identidad_canonica_rechaza_defectos(tmp_path, apply, lenses):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    write_registry(
+        registry,
+        [{**session(), "role": "implantacion", "started": "2026-11-11T10:00:00+01:00"}],
+    )
+    result = run_cli(registry, *_settle_args(lenses, apply), ledger=ledger)
+    assert result.returncode == 2
+    assert "ASENTADA exige identidad canonica de lentes" in result.stderr
+    assert not ledger.exists()
+
+
+def test_asiento_asentada_identidad_permite_lente_repetida_con_dos_distintas(tmp_path):
+    registry = tmp_path / "registry.json"
+    lenses = _canonical_lenses()
+    lenses.insert(1, {**lenses[0], "ronda": 2})
+    write_registry(
+        registry,
+        [{**session(), "role": "implantacion", "started": "2026-11-11T10:00:00+01:00"}],
+    )
+    result = run_cli(registry, *_settle_args(lenses))
+    assert result.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "field_args", [["--worktree", "new-tree"], ["--status", "ASENTADA: nota"]]
+)
+def test_asiento_asentada_identidad_no_es_retroactiva_para_otro_campo(
+    tmp_path, field_args
+):
+    registry = tmp_path / "registry.json"
+    old_lenses = [
+        {"modelo": "old-a", "veredicto": "APPROVE"},
+        {"modelo": "old-b", "veredicto": "APPROVE"},
+    ]
+    write_registry(
+        registry,
+        [
+            {
+                **session(),
+                "role": "implantacion",
+                "started": "2026-11-11T10:00:00+01:00",
+                "status": "ASENTADA",
+                "lentes": old_lenses,
+            }
+        ],
+    )
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-1",
+        *field_args,
+        "--by",
+        "test",
+        "--reason",
+        "test",
+    )
+    assert result.returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("initial_status", "initial_role", "args", "expected"),
+    [
+        ("ACTIVE", "implantacion", ["--status", "ASENTADA"], 2),
+        ("ASENTADA", "implantacion", ["--lentes", "OLD"], 2),
+        ("ASENTADA", "orquestadora", ["--role", "implantacion"], 2),
+        ("ACTIVE", "implantacion", ["--lentes", "OLD"], 0),
+    ],
+    ids=[
+        "settle-active",
+        "rewrite-settled-lenses",
+        "role-change",
+        "active-lenses-only",
+    ],
+)
+def test_asiento_asentada_identidad_respects_transition(
+    tmp_path, initial_status, initial_role, args, expected
+):
+    registry = tmp_path / "registry.json"
+    write_registry(
+        registry,
+        [
+            {
+                **session(),
+                "role": initial_role,
+                "started": "2026-11-11T10:00:00+01:00",
+                "status": initial_status,
+                "lentes": [
+                    {"modelo": "old-a", "veredicto": "APPROVE"},
+                    {"modelo": "old-b", "veredicto": "APPROVE"},
+                ],
+            }
+        ],
+    )
+    if args == ["--lentes", "OLD"]:
+        args = [
+            "--lentes",
+            json.dumps(
+                [
+                    {"modelo": "old-a", "veredicto": "APPROVE"},
+                    {"modelo": "old-b", "veredicto": "APPROVE"},
+                ]
+            ),
+        ]
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-1",
+        *args,
+        "--by",
+        "test",
+        "--reason",
+        "test",
+    )
+    assert result.returncode == expected
+
+
+def test_asiento_asentada_mensaje_incluye_ejemplo_ejecutable(tmp_path):
+    registry = tmp_path / "registry.json"
+    write_registry(
+        registry,
+        [{**session(), "role": "implantacion", "started": "2026-11-11T10:00:00+01:00"}],
+    )
+    result = run_cli(
+        registry,
+        *_settle_args(
+            [
+                {"modelo": "old-a", "veredicto": "APPROVE"},
+                {"modelo": "old-b", "veredicto": "APPROVE"},
+            ]
+        ),
+    )
+    assert result.returncode == 2
+    match = re.search(r"--lentes (\[[^\n]+\])", result.stderr)
+    assert match
+    retry = run_cli(registry, *_settle_args(json.loads(match.group(1))))
+    assert retry.returncode == 0
 
 
 def test_asiento_asentada_sin_dos_veredictos_rc2_dry_run(tmp_path):
@@ -4032,7 +4245,7 @@ def test_asiento_asentada_con_dos_veredictos_rc0(tmp_path):
     )
     result = run_cli(
         registry,
-        *_settle_args([{"veredicto": "APPROVE"}, {"veredicto": "APPROVE"}]),
+        *_settle_args(_canonical_lenses()),
     )
     assert result.returncode == 0
 
@@ -4049,7 +4262,7 @@ def test_asiento_asentada_exige_prueba_t3_por_thread_id(tmp_path, monkeypatch):
 
     result = run_cli(
         registry,
-        *_settle_args([{"veredicto": "APPROVE"}, {"veredicto": "APPROVE"}]),
+        *_settle_args(_canonical_lenses()),
     )
 
     assert result.returncode == 2
@@ -4067,7 +4280,7 @@ def test_asiento_t3_no_medido_sin_motivo_sigue_fail_closed(tmp_path, monkeypatch
 
     result = run_cli(
         registry,
-        *_settle_args([{"veredicto": "APPROVE"}, {"veredicto": "APPROVE"}]),
+        *_settle_args(_canonical_lenses()),
     )
 
     assert result.returncode != 0
@@ -4093,7 +4306,7 @@ def test_asiento_t3_no_medido_con_motivo_registra_escape_identificable(
         "--status",
         "ASENTADA",
         "--lentes",
-        json.dumps([{"veredicto": "APPROVE"}, {"veredicto": "APPROVE"}]),
+        json.dumps(_canonical_lenses()),
         "--settle-no-medido-motivo",
         "store T3 ausente en fixture",
         "--by",
@@ -4124,7 +4337,7 @@ def test_asiento_t3_medible_rechaza_motivo_de_escape(tmp_path):
         "--status",
         "ASENTADA",
         "--lentes",
-        json.dumps([{"veredicto": "APPROVE"}, {"veredicto": "APPROVE"}]),
+        json.dumps(_canonical_lenses()),
         "--settle-no-medido-motivo",
         "no corresponde",
         "--by",
@@ -4213,7 +4426,7 @@ def test_asiento_asentada_prefijo_con_dos_lentes_rc0(tmp_path, apply):
     )
     result = run_cli(
         registry,
-        *_settle_args([{"veredicto": "APPROVE"}, {"veredicto": "APPROVE"}], apply),
+        *_settle_args(_canonical_lenses(), apply),
     )
     assert result.returncode == 0
 

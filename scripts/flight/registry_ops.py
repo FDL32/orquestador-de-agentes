@@ -35,6 +35,7 @@ import errno
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -811,8 +812,68 @@ def _has_veredicto(lens):
     return isinstance(veredicto, str) and bool(veredicto.strip())
 
 
+_CANONICAL_LENS_RE = re.compile(r"^[^|\s]+\|[^|\s]+$")
+_IDENTITY_RIVAL_KEYS = ("modelo", "backend", "backend_key", "familia")
+_LENS_EXAMPLE = (
+    '[{"lente": "antigravity|gemini-3.8-flash-high", '
+    '"veredicto": "APPROVE", "fuente": "ruta/al/veredicto.md"}, '
+    '{"lente": "opencode|nan/gemma4", "veredicto": "APPROVE", '
+    '"fuente": "ruta/al/veredicto2.md"}]'
+)
+
+
+def _identity_defect(lenses):
+    """Devuelve el primer defecto de identidad canonica de las lentes.
+
+    Before: ``lenses`` es la lista proyectada que ya contiene dos veredictos.
+    During: aplica D4, D1 y D3 por elemento y despues D2 sobre todas las claves.
+    After: devuelve un defecto autocontenido con indice o ``None``.
+    """
+    if not isinstance(lenses, list):
+        return "lista de lentes invalida"
+    for index, lens in enumerate(lenses):
+        if not isinstance(lens, dict):
+            return f"elemento {index}: debe ser un objeto"
+        rival = next((key for key in _IDENTITY_RIVAL_KEYS if key in lens), None)
+        if rival is not None:
+            return f"elemento {index}: clave rival no permitida {rival!r}"
+    normalized = []
+    for index, lens in enumerate(lenses):
+        value = lens.get("lente")
+        if not isinstance(value, str) or not _CANONICAL_LENS_RE.fullmatch(value):
+            return f"elemento {index}: lente debe tener forma backend|modelo"
+        normalized.append(value.strip().casefold())
+    for index, lens in enumerate(lenses):
+        source = lens.get("fuente")
+        if not isinstance(source, str) or not source.strip():
+            return f"elemento {index}: fuente debe ser texto no vacio"
+    if len(set(normalized)) < 2:
+        return "elemento 1: lente duplicada; se requieren al menos dos lentes distintas"
+    return None
+
+
+def _identity_transition(changes, previous_status):
+    """Indica si el asiento entra en el alcance de identidad de lentes.
+
+    Before: ``changes`` contiene solo campos mutables y ``previous_status`` es
+        el status de la fila leida por la proyeccion actual.
+    During: detecta escritura de lentes, cambio de role o transicion a ASENTADA.
+    After: devuelve ``True`` solo para las transiciones D5 exigibles.
+    """
+    if "lentes" in changes or "role" in changes:
+        return True
+    if "status" not in changes:
+        return False
+    previous = (
+        previous_status.strip().casefold() if isinstance(previous_status, str) else ""
+    )
+    new_status = changes["status"]
+    new = new_status.strip().casefold() if isinstance(new_status, str) else ""
+    return not previous.startswith("asentada") and new.startswith("asentada")
+
+
 def _validate_cell_requirements(  # noqa: C901 - cell, lens and T3 gates are one contract
-    item, *, require_cell=False, settle_no_medido_motivo=None
+    item, *, require_cell=False, settle_no_medido_motivo=None, check_identity=False
 ):
     """Aplica las obligaciones de celda y lentes de una sesion proyectada.
 
@@ -855,6 +916,14 @@ def _validate_cell_requirements(  # noqa: C901 - cell, lens and T3 gates are one
             or any(not _has_veredicto(lens) for lens in lenses)
         ):
             raise RegistryError("ASENTADA exige dos veredictos de lentes", RC_INVALID)
+        if check_identity:
+            defect = _identity_defect(lenses)
+            if defect is not None:
+                raise RegistryError(
+                    "ASENTADA exige identidad canonica de lentes: "
+                    f"{defect}. Ejemplo: --lentes {_LENS_EXAMPLE}",
+                    RC_INVALID,
+                )
         thread_id = item.get("threadId")
         if not isinstance(thread_id, str) or not thread_id.strip():
             raise RegistryError("ASENTADA exige threadId para verificar T3", RC_INVALID)
@@ -1015,7 +1084,9 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
                 projected["role"], changes["status"], projected.get("started")
             )
         _validate_cell_requirements(
-            projected, settle_no_medido_motivo=args.settle_no_medido_motivo
+            projected,
+            settle_no_medido_motivo=args.settle_no_medido_motivo,
+            check_identity=_identity_transition(changes, item.get("status")),
         )
         plan = {
             "code": args.code,
@@ -1037,7 +1108,9 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
             projected["role"], changes["status"], projected.get("started")
         )
     _validate_cell_requirements(
-        projected, settle_no_medido_motivo=args.settle_no_medido_motivo
+        projected,
+        settle_no_medido_motivo=args.settle_no_medido_motivo,
+        check_identity=_identity_transition(changes, item.get("status")),
     )
 
     def mutate(data):
@@ -1052,7 +1125,9 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
                 projected["role"], changes["status"], projected.get("started")
             )
         _validate_cell_requirements(
-            projected, settle_no_medido_motivo=args.settle_no_medido_motivo
+            projected,
+            settle_no_medido_motivo=args.settle_no_medido_motivo,
+            check_identity=_identity_transition(changes, item.get("status")),
         )
         for field, value in projected.items():
             if field in changes:
