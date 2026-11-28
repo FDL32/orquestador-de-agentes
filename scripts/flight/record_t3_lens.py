@@ -12,8 +12,12 @@ from pathlib import Path
 
 
 MOTOR_ROOT = Path(__file__).resolve().parents[2]
+_AGENT_DIR = MOTOR_ROOT / ".agent"
 if str(MOTOR_ROOT) not in sys.path:
     sys.path.insert(0, str(MOTOR_ROOT))
+# APPEND, nunca insert(0): evita el hazard WOT-2026-048d de resolver runtime desde .agent/runtime.
+if str(_AGENT_DIR) not in sys.path:
+    sys.path.append(str(_AGENT_DIR))
 
 from agents_config import AgentsConfigError  # noqa: E402
 from scripts.check_loop_execution import LEVEL_GATE_VERSION  # noqa: E402

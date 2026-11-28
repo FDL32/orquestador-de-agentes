@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -87,6 +88,8 @@ def _run(
     candidato: str = "BA258",
     veredicto: str = "APPROVE",
     extra: tuple[str, ...] = (),
+    cwd: Path = ROOT,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Before: el registrador y sus argumentos están preparados.
     During: ejecuta el mismo subprocess que usaría la IM.
@@ -102,7 +105,8 @@ def _run(
             veredicto=veredicto,
             extra=extra,
         ),
-        cwd=ROOT,
+        cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -242,6 +246,37 @@ def test_record_registers_panel_identity_and_level_receipt(tmp_path):
     assert row["evidencia"]["salida"] == str(output)
     assert row["evidencia"]["thread_id"] == "mcp:launch:test-143e"
     assert cle.validate_level_receipt(row) == {"ok": True, "reason": "nivel-gate"}
+
+
+def test_cli_bootstraps_from_cold_start_outside_repo(tmp_path):
+    """m-14: el CLI funciona sin PYTHONPATH y con cwd fuera del motor."""
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONSAFEPATH", None)
+
+    help_result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_result.returncode == 0, help_result.stderr
+
+    nonce = _emit(tmp_path, nonce="nonce-cold-start")
+    output = tmp_path / "cold-start.txt"
+    output.write_text(f"Informe completo para {nonce}: APPROVE", encoding="utf-8")
+    record_result = _run(
+        tmp_path,
+        output,
+        nonce=nonce,
+        cwd=tmp_path,
+        env=env,
+    )
+
+    assert record_result.returncode == 0, record_result.stderr
+    assert len(_read_rows(tmp_path)) == 1
 
 
 @pytest.mark.parametrize(
