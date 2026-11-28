@@ -1,0 +1,1061 @@
+"""Fail-closed pipeline close barrier with resumable state.
+
+Before: ``--project-root`` names the destination repository and
+``--motor-root`` names the motor checkout.  The pipeline state lives at
+``<project-root>/.agent/runtime/pipeline_close/<pipeline>/state.json``.
+
+During: ``run`` and ``resume`` execute the fixed order K -> L1 -> PS -> S ->
+PP -> P -> L2.  K, L1 and L2 are subprocess guards rooted at ``motor-root``.
+PS and PP invoke the single ``check_presuite.py`` call site below with the interface
+``python <guard> --phase {ps|pp} --repo {motor|destino} --repo-root PATH
+--sha SHA40 --state-json STATE``.  The guard prints one explicit
+``VERDICT: GREEN|FAIL|NO_VERIFICABLE`` line and optional ``STEP name: ...``
+lines.  Only ``VERDICT: GREEN`` with return code 0 is green; the state stores
+the verdict, real return code, duration, steps and evidence digest.
+S consumes the deferred suite-seal helper and P consumes the deferred push
+reconciliation helper.  No external package is imported at module load time.
+
+After: every state write is sibling-temporary + flush + fsync + os.replace;
+partial or unverifiable phases remain non-green.  ``status`` prints a named
+error and non-zero status for an unknown pipeline.  Rotation only proposes
+old/oversized pipelines to L2 and never deletes them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+# Measurement d-10 (2026-11-28 snapshot): two complete suite logs measured
+# 584476 B and 540062 B, approximately 60 B per passed test.  16719 tests
+# therefore derive 16719*60 = 1003140 B; adding the measured 103740 B of
+# pre-suite evidence gives 1106880 B, rounded to 1200000 B for the budget.
+PIPELINE_WRITE_BUDGET_BYTES = 1_200_000
+# Rotation cap = design N (10) * the measured-derived per-pipeline budget.
+ROTATION_KEEP_COUNT = 10
+ROTATION_MAX_BYTES = ROTATION_KEEP_COUNT * PIPELINE_WRITE_BUDGET_BYTES
+# The two dated complete logs span 317940 seconds; ceiling to four days and
+# retaining two such windows derives 2*4*86400 = 691200 seconds.
+ROTATION_TTL_SECONDS = 691_200
+
+PHASE_ORDER = ("K", "L1", "PS", "S", "PP", "P", "L2")
+REPOS = ("motor", "destino")
+_ATOMIC_TEST_HOOK: Callable[[], None] | None = None
+
+
+class ClosePipelineError(RuntimeError):
+    """Named fail-closed error raised by the barrier."""
+
+
+class BudgetExceededError(ClosePipelineError):
+    """A complete output cannot fit in the remaining write budget."""
+
+
+class SimulatedProcessCutError(RuntimeError):
+    """Deterministic test seam for a process cut before an atomic replace."""
+
+
+@dataclass(frozen=True)
+class PhaseContext:
+    """Before: a phase has a pipeline and two checked-out roots.
+    During: expose the immutable invocation context to a phase runner.
+    After: callers can inspect the exact state path and repository roots.
+    """
+
+    project_root: Path
+    motor_root: Path
+    pipeline_id: str
+    state_path: Path
+    repo_roots: dict[str, Path]
+
+
+@dataclass(frozen=True)
+class PipelineResult:
+    """Before: a pipeline invocation has completed or stopped closed.
+    During: retain rc, state path and the final decoded state.
+    After: callers can report a named non-zero result without parsing stdout.
+    """
+
+    rc: int
+    state_path: Path
+    state: dict[str, Any]
+
+
+def _utc_now() -> str:
+    """Before: the barrier needs an audit timestamp.
+    During: read the current UTC clock.
+    After: return an ISO-8601 timestamp with timezone information.
+    """
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _sha256_bytes(data: bytes) -> str:
+    """Before: ``data`` is an evidence payload.
+    During: hash the exact bytes.
+    After: return a stable lowercase SHA-256 digest.
+    """
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_write_json(path: str | Path, data: dict[str, Any]) -> None:
+    """Before: ``data`` is the complete next state document.
+    During: write a sibling temporary file, fsync it, then replace atomically.
+    After: readers see either the previous complete document or the new one.
+    """
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+    )
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(data, handle, ensure_ascii=False, sort_keys=True, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if _ATOMIC_TEST_HOOK is not None:
+            _ATOMIC_TEST_HOOK()
+        os.replace(temporary, target)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        raise
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    """Before: ``path`` names a state or evidence document.
+    During: decode it and require an object.
+    After: return the object or raise a named close error.
+    """
+
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ClosePipelineError(f"STATE_UNREADABLE: {path}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ClosePipelineError(f"STATE_INVALID: {path}")
+    return value
+
+
+def _git(root: Path, *args: str) -> tuple[int, str, str]:
+    """Before: ``root`` is a repository and ``args`` is a git argv tail.
+    During: execute git without a shell and capture the real rc and streams.
+    After: return ``(rc, stdout, stderr)`` without raising.
+    """
+
+    try:
+        result = subprocess.run(  # noqa: S603
+            ["git", *args],  # noqa: S607
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return 127, "", str(exc)
+    return result.returncode, result.stdout, result.stderr
+
+
+def _head(root: Path) -> str | None:
+    """Before: ``root`` may be a disposable git repository.
+    During: read its full HEAD without inventing a SHA on failure.
+    After: return a lowercase SHA or ``None``.
+    """
+
+    rc, out, _ = _git(root, "rev-parse", "HEAD")
+    value = out.strip().lower()
+    return value if rc == 0 and len(value) == 40 else None
+
+
+def _remote_sha(root: Path, remote: str, branch: str) -> str | None:
+    """Before: a repository and remote ref are configured.
+    During: query the local or configured remote without changing it.
+    After: return the observed SHA, or ``None`` when unavailable.
+    """
+
+    rc, out, _ = _git(root, "ls-remote", remote, f"refs/heads/{branch}")
+    fields = out.split()
+    return fields[0].lower() if rc == 0 and fields else None
+
+
+def _new_state(
+    project_root: Path, motor_root: Path, pipeline_id: str, state_path: Path
+) -> dict[str, Any]:
+    """Before: roots and a pipeline identifier are validated by the caller.
+    During: construct the complete p8 state shape before any phase runs.
+    After: return a resumable state with every required section present.
+    """
+
+    sha_by_repo = {"motor": _head(motor_root), "destino": _head(project_root)}
+    now = _utc_now()
+    return {
+        "schema": "pipeline-close-v3",
+        "pipeline_id": pipeline_id,
+        "status": "RUNNING",
+        "current_phase": "K",
+        "created_at": now,
+        "updated_at": now,
+        "project_root": str(project_root),
+        "motor_root": str(motor_root),
+        "state_path": str(state_path),
+        "sha_by_repo": sha_by_repo,
+        "head_at_retro": {"motor": None, "destino": None},
+        "k_cut": {"motor": None, "destino": None},
+        "ps6b_sources": [],
+        "l2_approval": None,
+        "delivery_tree": {"motor": str(motor_root), "destino": str(project_root)},
+        "s_pid": None,
+        "phases": {},
+        "evidence": {},
+        "rollback_count": 0,
+        "pending_k_failures": [],
+        "inherited_pending_residues": [],
+        "p": {"motor": {}, "destino": {}},
+        "remote_sha_by_repo": {
+            "motor": _remote_sha(motor_root, "origin", "main"),
+            "destino": _remote_sha(project_root, "origin", "main"),
+        },
+        "remote": "origin",
+        "branch": "main",
+        "write_budget_bytes": PIPELINE_WRITE_BUDGET_BYTES,
+        "write_budget_used": 0,
+    }
+
+
+def _state_dir(project_root: Path, pipeline_id: str) -> Path:
+    """Before: ``project_root`` and ``pipeline_id`` are caller inputs.
+    During: resolve the destination-owned runtime directory.
+    After: return the pipeline directory without writing it.
+    """
+
+    return project_root / ".agent" / "runtime" / "pipeline_close" / pipeline_id
+
+
+def _write_state(state_path: Path, state: dict[str, Any]) -> None:
+    """Before: state has been updated in memory.
+    During: stamp it and publish through the atomic writer.
+    After: ``state.json`` is complete and readable.
+    """
+
+    state["updated_at"] = _utc_now()
+    _atomic_write_json(state_path, state)
+
+
+def _normalize_result(
+    result: dict[str, Any] | None, *, default_rc: int = 1
+) -> dict[str, Any]:
+    """Before: a phase runner may omit or contradict verdict metadata.
+    During: normalize verdict, rc, duration and output fields fail-closed.
+    After: return a state-safe result where only explicit green can pass.
+    """
+
+    raw = dict(result or {})
+    verdict = raw.get("verdict")
+    rc = raw.get("rc", default_rc)
+    try:
+        rc = int(rc)
+    except (TypeError, ValueError):
+        rc = default_rc
+    if verdict not in {"GREEN", "FAIL", "NO_VERIFICABLE"}:
+        verdict = "NO_VERIFICABLE" if rc == 0 else "FAIL"
+    if rc != 0 and verdict == "GREEN":
+        verdict = "FAIL"
+    if rc == 0 and verdict == "GREEN":
+        pass
+    elif verdict == "GREEN":
+        verdict = "FAIL"
+    raw["verdict"] = verdict
+    raw["rc"] = rc
+    raw["duration_s"] = float(raw.get("duration_s", 0.0) or 0.0)
+    raw["output"] = str(raw.get("output", ""))
+    raw.setdefault("steps", [])
+    return raw
+
+
+def _write_full_output(path: str | Path, output: str, *, remaining: int) -> int:
+    """Before: ``output`` is a complete subprocess stream and ``remaining`` is budget.
+    During: reject before opening the file when the complete bytes do not fit.
+    After: write untruncated UTF-8 output and return its byte count.
+    """
+
+    data = output.encode("utf-8")
+    if remaining <= 0 or len(data) > remaining:
+        raise BudgetExceededError(
+            f"WRITE_BUDGET_EXCEEDED: need={len(data)} remaining={remaining}"
+        )
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return len(data)
+
+
+def _record_phase(
+    state: dict[str, Any],
+    phase: str,
+    result: dict[str, Any],
+    *,
+    repo: str | None = None,
+) -> None:
+    """Before: a normalized phase result is available.
+    During: place it in state.json under the phase or per-repo section.
+    After: later phases can consume the result without a sidecar JSON.
+    """
+
+    if repo is not None:
+        state.setdefault("phases", {}).setdefault(phase, {})[repo] = result
+    else:
+        state.setdefault("phases", {})[phase] = result
+    state["current_phase"] = phase
+
+
+def _record_failure(
+    state: dict[str, Any], phase: str, reason: str, *, cls: str
+) -> None:
+    """Before: a rollback-worthy phase failure was observed.
+    During: append a compact K-delta draft with fact, cost and phase.
+    After: the pending failure is durable in state.json.
+    """
+
+    state["pending_k_failures"].append(
+        {
+            "id": f"k-delta-{len(state['pending_k_failures']) + 1}",
+            "fact": reason,
+            "cost": "repeat affected phases",
+            "phase": phase,
+            "class": cls,
+            "created_at": _utc_now(),
+        }
+    )
+
+
+def _guard_path(motor_root: Path, name: str) -> Path:
+    """Before: ``name`` is one of the fixed guard basenames.
+    During: resolve it below the parametrizable motor root.
+    After: return the path to invoke without using a machine path.
+    """
+
+    return motor_root / "scripts" / "flight" / name
+
+
+def _run_guard(
+    *,
+    name: str,
+    phase: str,
+    context: PhaseContext,
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    """Before: a fixed guard name and pipeline context are available.
+    During: invoke the guard as a subprocess and parse its explicit verdict.
+    After: return a real rc and fail closed when the guard is absent or silent.
+    """
+
+    path = _guard_path(context.motor_root, name)
+    if not path.is_file():
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 127,
+            "output": "guard absent",
+            "reason": "guard-absent",
+            "duration_s": 0.0,
+        }
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                str(path),
+                "--project-root",
+                str(context.project_root),
+                "--motor-root",
+                str(context.motor_root),
+                "--pipeline",
+                context.pipeline_id,
+            ],
+            cwd=context.motor_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 127,
+            "output": str(exc),
+            "duration_s": time.monotonic() - started,
+        }
+    output = completed.stdout + completed.stderr
+    verdict = _parse_verdict(output, completed.returncode)
+    return {
+        "verdict": verdict,
+        "rc": completed.returncode,
+        "output": output,
+        "duration_s": time.monotonic() - started,
+        "steps": _parse_steps(output),
+    }
+
+
+def _parse_steps(output: str) -> list[dict[str, str]]:
+    """Before: guard output may contain step verdict lines.
+    During: parse only the declared ``STEP name: verdict`` form.
+    After: return structured step evidence without treating it as green alone.
+    """
+
+    steps = []
+    for line in output.splitlines():
+        if not line.startswith("STEP ") or ":" not in line:
+            continue
+        name, verdict = line[5:].split(":", 1)
+        steps.append({"name": name.strip(), "verdict": verdict.strip()})
+    return steps
+
+
+def _parse_verdict(output: str, rc: int) -> str:
+    """Before: subprocess output and its real rc are available.
+    During: require one explicit aggregate verdict and reconcile it with rc.
+    After: return GREEN only for the exact rc-zero contract.
+    """
+
+    explicit = None
+    for line in output.splitlines():
+        if line.startswith("VERDICT:"):
+            explicit = line.split(":", 1)[1].strip().upper()
+            break
+    if explicit not in {"GREEN", "FAIL", "NO_VERIFICABLE"}:
+        return "NO_VERIFICABLE" if rc == 0 else "FAIL"
+    if explicit == "GREEN" and rc != 0:
+        return "FAIL"
+    return explicit
+
+
+def _invoke_presuite(
+    *,
+    phase: str,
+    repo: str,
+    repo_root: Path,
+    motor_root: Path,
+    sha: str | None,
+    state_path: Path,
+) -> dict[str, Any]:
+    """Before: PS or PP has a repo root, SHA and state path.
+    During: invoke the unique pre-suite call site with explicit argv, capture
+        complete output, and parse the declared aggregate and step verdicts.
+    After: return verdict, real rc, duration and the state path received by
+        the guard; absent/silent/contradictory output is non-green.
+    """
+
+    script_name = "check_presuite.py"
+    path = motor_root / "scripts" / "flight" / script_name
+    if not path.is_file():
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 127,
+            "output": "pre-suite guard absent",
+            "reason": "guard-absent",
+            "duration_s": 0.0,
+            "steps": [],
+        }
+    argv = [
+        sys.executable,
+        str(path),
+        "--phase",
+        phase.lower(),
+        "--repo",
+        repo,
+        "--repo-root",
+        str(repo_root),
+        "--sha",
+        sha or "",
+        "--state-json",
+        str(state_path),
+    ]
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(  # noqa: S603
+            argv,
+            cwd=motor_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 127,
+            "output": str(exc),
+            "duration_s": time.monotonic() - started,
+            "steps": [],
+        }
+    output = completed.stdout + completed.stderr
+    return {
+        "verdict": _parse_verdict(output, completed.returncode),
+        "rc": completed.returncode,
+        "output": output,
+        "duration_s": time.monotonic() - started,
+        "steps": _parse_steps(output),
+        "state_json": str(state_path),
+    }
+
+
+def _bootstrap_helper_path(motor_root: Path) -> None:
+    """Before: a deferred helper needs the motor package root.
+    During: add only that resolved root to ``sys.path`` if absent.
+    After: the helper can be imported without a module-level dependency.
+    """
+
+    root = str(motor_root.resolve())
+    if root not in sys.path:
+        sys.path.insert(0, root)
+
+
+def _verify_suite_seal(
+    project_root: str | Path, expected_sha: str, *, motor_root: str | Path | None = None
+) -> tuple[bool, str | None]:
+    """Before: S needs the canonical seal for ``expected_sha``.
+    During: defer-import the existing verifier after bootstrapping the motor path.
+    After: return exactly the consumed helper's fail-closed result.
+    """
+
+    root = Path(motor_root or project_root).resolve()
+    _bootstrap_helper_path(root)
+    from scripts.flight.verify_user_authorization import _verify_suite_seal as helper
+
+    return helper(Path(project_root).resolve(), expected_sha)
+
+
+def _reconcile_push_attempt(
+    record: dict[str, Any],
+    observed_remote_sha: str | None,
+    *,
+    ledger: Any | None = None,
+    motor_root: str | Path | None = None,
+) -> bool:
+    """Before: P has an attempt record and observed remote SHA.
+    During: defer-import the existing ledger reconciler with its own bootstrap.
+    After: return the helper's boolean result, or false without a ledger.
+    """
+
+    if ledger is None:
+        return False
+    root = Path(motor_root or Path.cwd()).resolve()
+    _bootstrap_helper_path(root)
+    from scripts.flight.verify_user_authorization import reconcile_push_attempt
+
+    return bool(reconcile_push_attempt(ledger, record, observed_remote_sha))
+
+
+def reconcile_push(
+    record: dict[str, Any], observed_remote_sha: str | None, ledger: Any | None = None
+) -> bool:
+    """Before: a P attempt is ready for reconciliation.
+    During: route through the deferred helper seam.
+    After: return its fail-closed boolean result.
+    """
+
+    if ledger is None:
+        return _reconcile_push_attempt(record, observed_remote_sha)
+    return _reconcile_push_attempt(record, observed_remote_sha, ledger=ledger)
+
+
+def verify_suite(  # noqa: C901
+    project_root: str | Path,
+    expected_sha: str,
+    history_hint: dict[str, Any] | None,
+) -> bool:
+    """Before: S has a project root, expected SHA and optional test hint.
+    During: consume the deferred seal, then require readable last-run/history,
+        the sealed SHA and timestamps, and a non-regressed passed count unless
+        an explicit explanation is present.
+    After: return true only for a complete fresh-green evidence chain.
+    """
+
+    if history_hint and history_hint.get("reason") not in {None, "fresh_green"}:
+        return False
+    ok, _reason = _verify_suite_seal(project_root, expected_sha)
+    if not ok:
+        return False
+    runtime = Path(project_root) / ".agent" / "runtime" / "pytest-safe"
+    last_run = runtime / "last-run.json"
+    history = runtime / "run_history.jsonl"
+    try:
+        seal = json.loads(last_run.read_text(encoding="utf-8"))
+        rows = []
+        for line in history.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    return False
+                rows.append(row)
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+        return False
+    if not isinstance(seal, dict):
+        return False
+    started = seal.get("started_at")
+    finished = seal.get("finished_at")
+    if seal.get("tested_commit_sha") != expected_sha or not started or not finished:
+        return False
+    if not any(
+        row.get("tested_commit_sha") == expected_sha
+        and row.get("started_at") == started
+        and row.get("finished_at") == finished
+        for row in rows
+    ):
+        return False
+    passed = seal.get("passed")
+    comparable = [
+        int(row["passed"])
+        for row in rows
+        if isinstance(row.get("passed"), int)
+        and not (
+            row.get("started_at") == started and row.get("finished_at") == finished
+        )
+    ]
+    if comparable and isinstance(passed, int) and passed < max(comparable):
+        return bool(seal.get("explanation") or seal.get("passed_explanation"))
+    return True
+
+
+def _default_phase(
+    phase: str, context: PhaseContext, state: dict[str, Any]
+) -> dict[str, Any]:
+    """Before: a production phase is selected.
+    During: dispatch to its fixed guard/helper implementation.
+    After: return one aggregate result with no fail-open fallback.
+    """
+
+    if phase == "K":
+        return _run_guard(
+            name="check_retro_p13.py", phase=phase, context=context, state=state
+        )
+    if phase == "L1":
+        return _run_guard(
+            name="check_producer_registry.py", phase=phase, context=context, state=state
+        )
+    if phase == "L2":
+        return _run_guard(
+            name="check_pipeline_residues.py", phase=phase, context=context, state=state
+        )
+    if phase in {"PS", "PP"}:
+        entries = {}
+        for repo, root in context.repo_roots.items():
+            entries[repo] = _invoke_presuite(
+                phase=phase,
+                repo=repo,
+                repo_root=root,
+                motor_root=context.motor_root,
+                sha=state["sha_by_repo"].get(repo),
+                state_path=context.state_path,
+            )
+        green = all(_is_green(item) for item in entries.values())
+        return {
+            "verdict": "GREEN" if green else "NO_VERIFICABLE",
+            "rc": 0 if green else 1,
+            "repos": entries,
+            "output": "\n".join(item["output"] for item in entries.values()),
+        }
+    if phase == "S":
+        sha = state["sha_by_repo"].get("motor")
+        if not sha:
+            return {"verdict": "NO_VERIFICABLE", "rc": 1, "output": "motor sha absent"}
+        ok = verify_suite(context.motor_root, sha, None)
+        return {
+            "verdict": "GREEN" if ok else "FAIL",
+            "rc": 0 if ok else 1,
+            "output": "suite seal verified" if ok else "suite seal rejected",
+        }
+    if phase == "P":
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 1,
+            "output": "authorization required",
+            "reason": "authorization-required",
+        }
+    return {"verdict": "NO_VERIFICABLE", "rc": 1, "output": "unknown phase"}
+
+
+def _is_green(result: dict[str, Any]) -> bool:
+    """Before: a normalized or nested phase result is available.
+    During: require explicit GREEN and rc zero, recursively for repo results.
+    After: return the sole green predicate used by the state machine.
+    """
+
+    if result.get("verdict") != "GREEN" or result.get("rc") != 0:
+        return False
+    repos = result.get("repos")
+    return not repos or all(_is_green(item) for item in repos.values())
+
+
+def _save_output(
+    state: dict[str, Any], state_path: Path, phase: str, result: dict[str, Any]
+) -> None:
+    """Before: a phase result contains complete output and the state budget.
+    During: write the full output before advancing and hash the evidence.
+    After: budget saturation is an explicit phase failure, never truncation.
+    """
+
+    output = result.get("output", "")
+    if not output:
+        return
+    output_path = (
+        state_path.parent / f"{phase.lower()}_{len(state['evidence']) + 1}.log"
+    )
+    remaining = int(state["write_budget_bytes"]) - int(state["write_budget_used"])
+    written = _write_full_output(output_path, output, remaining=remaining)
+    state["write_budget_used"] += written
+    state["evidence"][phase] = {
+        "path": str(output_path),
+        "sha256": _sha256_bytes(output.encode("utf-8")),
+        "bytes": written,
+    }
+
+
+def _apply_result(
+    state: dict[str, Any], state_path: Path, phase: str, result: dict[str, Any]
+) -> dict[str, Any]:
+    """Before: a raw phase result is returned by a runner.
+    During: normalize, persist complete output and place it in state.
+    After: return the normalized result used for the pass/fail decision.
+    """
+
+    normalized = _normalize_result(result)
+    try:
+        _save_output(state, state_path, phase, normalized)
+    except BudgetExceededError as exc:
+        normalized = _normalize_result(
+            {
+                "verdict": "FAIL",
+                "rc": 1,
+                "output": str(exc),
+                "reason": "write-budget-exceeded",
+            }
+        )
+    if "repos" in normalized:
+        phase_state = {
+            key: value for key, value in normalized.items() if key != "repos"
+        }
+        for repo, item in normalized["repos"].items():
+            phase_state[repo] = _normalize_result(item)
+        state.setdefault("phases", {})[phase] = phase_state
+    else:
+        _record_phase(state, phase, normalized)
+    return normalized
+
+
+def _make_context(
+    project_root: Path, motor_root: Path, pipeline_id: str, state_path: Path
+) -> PhaseContext:
+    """Before: roots and pipeline identity are known.
+    During: create the immutable phase context.
+    After: return a context with motor and destination roots.
+    """
+
+    return PhaseContext(
+        project_root=project_root,
+        motor_root=motor_root,
+        pipeline_id=pipeline_id,
+        state_path=state_path,
+        repo_roots={"motor": motor_root, "destino": project_root},
+    )
+
+
+def _execute_plan(
+    state: dict[str, Any],
+    context: PhaseContext,
+    plan: list[str],
+    phase_runner: Callable[[str, PhaseContext, dict[str, Any]], dict[str, Any]] | None,
+) -> PipelineResult:
+    """Before: state and a concrete phase plan are durable.
+    During: execute each phase, save its result before advancing, and stop on
+        any non-green result with a K-delta where the design requires one.
+    After: return a result whose state can be resumed without discarding valid work.
+    """
+
+    for phase in plan:
+        state["current_phase"] = phase
+        _write_state(context.state_path, state)
+        runner_result = (
+            phase_runner(phase, context, state)
+            if phase_runner is not None
+            else _default_phase(phase, context, state)
+        )
+        result = _apply_result(state, context.state_path, phase, runner_result)
+        _write_state(context.state_path, state)
+        if not _is_green(result):
+            if phase == "S":
+                _record_failure(
+                    state, phase, result.get("reason", "suite-failed"), cls="suite"
+                )
+                state["current_phase"] = "PS_PENDIENTE"
+            elif phase == "PP" and _phase_green(state, "PS"):
+                _record_failure(
+                    state, phase, result.get("reason", "pp-failed"), cls="hueco-PS"
+                )
+                state["current_phase"] = "PS_PENDIENTE"
+            state["status"] = "BLOCKED"
+            _write_state(context.state_path, state)
+            return PipelineResult(1, context.state_path, state)
+    state["status"] = "CERRADO"
+    state["current_phase"] = "CERRADO"
+    _write_state(context.state_path, state)
+    return PipelineResult(0, context.state_path, state)
+
+
+def _phase_green(state: dict[str, Any], phase: str) -> bool:
+    """Before: state contains a phase section.
+    During: evaluate its aggregate or all per-repo results.
+    After: return false for absent or non-explicit results.
+    """
+
+    result = state.get("phases", {}).get(phase)
+    if not isinstance(result, dict):
+        return False
+    if "verdict" in result:
+        return _is_green(result)
+    return bool(result) and all(_is_green(item) for item in result.values())
+
+
+def run_pipeline(
+    *,
+    project_root: str | Path,
+    motor_root: str | Path,
+    pipeline_id: str,
+    phase_runner: Callable[[str, PhaseContext, dict[str, Any]], dict[str, Any]]
+    | None = None,
+) -> PipelineResult:
+    """Before: no state exists or the caller intentionally starts a pipeline.
+    During: initialize state and execute the fixed K/L1/PS/S/PP/P/L2 plan.
+    After: return a durable closed or blocked result.
+    """
+
+    project = Path(project_root).resolve()
+    motor = Path(motor_root).resolve()
+    directory = _state_dir(project, pipeline_id)
+    state_path = directory / "state.json"
+    state = _new_state(project, motor, pipeline_id, state_path)
+    directory.mkdir(parents=True, exist_ok=True)
+    _write_state(state_path, state)
+    context = _make_context(project, motor, pipeline_id, state_path)
+    return _execute_plan(state, context, list(PHASE_ORDER), phase_runner)
+
+
+def _changed_repos(state: dict[str, Any], context: PhaseContext) -> set[str]:
+    """Before: a prior state and current repositories are available.
+    During: compare each recorded HEAD with the live HEAD.
+    After: return the repos whose tested invariant is stale.
+    """
+
+    changed = set()
+    for repo, root in context.repo_roots.items():
+        current = _head(root)
+        if current and current != state.get("sha_by_repo", {}).get(repo):
+            changed.add(repo)
+    return changed
+
+
+def _changed_remotes(state: dict[str, Any], context: PhaseContext) -> set[str]:
+    """Before: state contains the remote SHA observed at pipeline start.
+    During: compare each configured origin/main ref with that observation.
+    After: return repo names whose remote advanced and must be fail-closed.
+    """
+
+    remote = str(state.get("remote", "origin"))
+    branch = str(state.get("branch", "main"))
+    changed = set()
+    for repo, root in context.repo_roots.items():
+        previous = state.get("remote_sha_by_repo", {}).get(repo)
+        current = _remote_sha(root, remote, branch)
+        if previous and current and current != previous:
+            changed.add(repo)
+    return changed
+
+
+def _resume_plan(state: dict[str, Any], changed: set[str]) -> list[str]:
+    """Before: state may be interrupted, stale or contain a push attempt.
+    During: derive the smallest fail-closed plan permitted by v3 rollbacks.
+    After: return a deterministic ordered recovery plan.
+    """
+
+    motor_push = state.get("p", {}).get("motor", {})
+    if motor_push.get("status") == "P_CONFLICTO":
+        return ["PS", "S", "PP", "PS", "PP", "L2"]
+    if motor_push.get("status") == "INTENTO":
+        return ["P", "L2"]
+    if "remote_motor" in changed:
+        state["rollback_count"] += 1
+        return ["PS", "S", "PP", "L2"]
+    if "remote_destino" in changed:
+        state["rollback_count"] += 1
+        return ["PS", "PP", "L2"]
+    if "motor" in changed:
+        state["rollback_count"] += 1
+        return ["PS", "S", "PP", "L2"]
+    if "destino" in changed:
+        state["rollback_count"] += 1
+        return ["PS", "PP", "L2"]
+    current = state.get("current_phase")
+    if current in {"PS_PENDIENTE", "PS"}:
+        return ["PS", "S", "PP", "P", "L2"]
+    if current == "CERRADO":
+        return []
+    if current in PHASE_ORDER:
+        index = PHASE_ORDER.index(current)
+        return list(PHASE_ORDER[index:])
+    return ["PS"]
+
+
+def resume_pipeline(
+    *,
+    project_root: str | Path,
+    motor_root: str | Path,
+    pipeline_id: str,
+    phase_runner: Callable[[str, PhaseContext, dict[str, Any]], dict[str, Any]]
+    | None = None,
+) -> PipelineResult:
+    """Before: a prior state.json exists and may contain valid phase results.
+    During: revalidate HEAD invariants, derive the v3 rollback plan, and resume.
+    After: return a durable result without repeating valid K/L1 work.
+    """
+
+    project = Path(project_root).resolve()
+    motor = Path(motor_root).resolve()
+    state_path = _state_dir(project, pipeline_id) / "state.json"
+    if not state_path.exists():
+        raise ClosePipelineError(f"RESUME_NOT_FOUND: {pipeline_id}")
+    state = _read_json(state_path)
+    context = _make_context(project, motor, pipeline_id, state_path)
+    changed = _changed_repos(state, context)
+    changed |= {f"remote_{repo}" for repo in _changed_remotes(state, context)}
+    plan = _resume_plan(state, changed)
+    if not plan:
+        return PipelineResult(0, state_path, state)
+    return _execute_plan(state, context, plan, phase_runner)
+
+
+def status_pipeline(project_root: str | Path, pipeline_id: str) -> PipelineResult:
+    """Before: an operator requests one pipeline status.
+    During: read only the destination-owned state document.
+    After: return it or raise a named status-not-found error.
+    """
+
+    path = _state_dir(Path(project_root).resolve(), pipeline_id) / "state.json"
+    if not path.exists():
+        raise ClosePipelineError(f"STATUS_NOT_FOUND: {pipeline_id}")
+    state = _read_json(path)
+    return PipelineResult(0, path, state)
+
+
+def propose_rotation(base: str | Path, *, now: float | None = None) -> dict[str, Any]:
+    """Before: ``base`` contains destination-owned pipeline directories.
+    During: calculate count, byte and TTL excess without deleting anything.
+    After: return a deterministic proposal list suitable for L2 approval.
+    """
+
+    root = Path(base)
+    now_value = time.time() if now is None else now
+    candidates = []
+    if root.is_dir():
+        for directory in root.iterdir():
+            state_path = directory / "state.json"
+            if not directory.is_dir() or not state_path.exists():
+                continue
+            try:
+                state = _read_json(state_path)
+            except ClosePipelineError:
+                continue
+            if state.get("status") != "CERRADO":
+                continue
+            files = [path for path in directory.rglob("*") if path.is_file()]
+            size = sum(path.stat().st_size for path in files)
+            mtime = directory.stat().st_mtime
+            candidates.append((mtime, directory, size))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    proposed: list[str] = []
+    total = sum(item[2] for item in candidates)
+    for index, (mtime, directory, size) in enumerate(candidates):
+        too_many = index >= ROTATION_KEEP_COUNT
+        too_old = now_value - mtime > ROTATION_TTL_SECONDS
+        too_large = total > ROTATION_MAX_BYTES
+        if too_many or too_old or too_large:
+            proposed.append(str(directory))
+            total -= size
+    return {
+        "keep_count": ROTATION_KEEP_COUNT,
+        "max_bytes": ROTATION_MAX_BYTES,
+        "ttl_seconds": ROTATION_TTL_SECONDS,
+        "proposed": proposed,
+        "deleted": [],
+    }
+
+
+def _parser() -> argparse.ArgumentParser:
+    """Before: the CLI must expose the three canonical subcommands.
+    During: build an argparse parser with destination and motor roots.
+    After: return a parser reusable by tests and main.
+    """
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project-root", type=Path, required=True)
+    parser.add_argument("--motor-root", type=Path, default=Path.cwd())
+    parser.add_argument("--pipeline", dest="pipeline_id", required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("run")
+    commands.add_parser("resume")
+    commands.add_parser("status")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Before: argv follows the documented run/resume/status interface.
+    During: dispatch one command and convert named failures into non-zero rc.
+    After: print JSON for status or a concise named result for other commands.
+    """
+
+    args = _parser().parse_args(argv)
+    try:
+        if args.command == "run":
+            result = run_pipeline(
+                project_root=args.project_root,
+                motor_root=args.motor_root,
+                pipeline_id=args.pipeline_id,
+            )
+        elif args.command == "resume":
+            result = resume_pipeline(
+                project_root=args.project_root,
+                motor_root=args.motor_root,
+                pipeline_id=args.pipeline_id,
+            )
+        else:
+            result = status_pipeline(args.project_root, args.pipeline_id)
+            print(json.dumps(result.state, ensure_ascii=False, sort_keys=True))
+            return result.rc
+    except (ClosePipelineError, OSError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if result.rc == 0:
+        print(f"{args.command.upper()} GREEN {result.state_path}")
+    else:
+        print(
+            f"{args.command.upper()} BLOCKED {result.state.get('current_phase', 'UNKNOWN')}",
+            file=sys.stderr,
+        )
+    return result.rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
