@@ -12,6 +12,15 @@ PS and PP invoke the single ``check_presuite.py`` call site below with the inter
 ``VERDICT: GREEN|FAIL|NO_VERIFICABLE`` line and optional ``STEP name: ...``
 lines.  Only ``VERDICT: GREEN`` with return code 0 is green; the state stores
 the verdict, real return code, duration, steps and evidence digest.
+Every executed phase records ``started_at`` and ``finished_at`` from the UTC
+clock in ``phases.<phase>``.  Each PS/PP repository invocation records the same
+pair in ``ps.<repo>.<sha40>``/``pp.<repo>.<sha40>`` and in its copy under
+``phases.PS``/``phases.PP``; these are the timestamps read by
+``check_presuite.py --phase pp``.  ``phases.S`` measures seal verification,
+not the suite itself: the suite window is supplied by ``last-run.json``.
+On resume, ``invalidated_repos`` records the union of repository invalidations
+and PS/PP execute only those repositories, preserving the other sections; the
+aggregate still evaluates every executed and preserved repository.
 S consumes the deferred suite-seal helper and P consumes the deferred push
 reconciliation helper.  No external package is imported at module load time.
 
@@ -471,7 +480,9 @@ def _invoke_presuite(
 
     script_name = "check_presuite.py"
     path = motor_root / "scripts" / "flight" / script_name
+    started_at = _utc_now()
     if not path.is_file():
+        finished_at = _utc_now()
         return {
             "verdict": "NO_VERIFICABLE",
             "rc": 127,
@@ -479,6 +490,8 @@ def _invoke_presuite(
             "reason": "guard-absent",
             "duration_s": 0.0,
             "steps": [],
+            "started_at": started_at,
+            "finished_at": finished_at,
         }
     argv = [
         sys.executable,
@@ -504,13 +517,17 @@ def _invoke_presuite(
             check=False,
         )
     except OSError as exc:
+        finished_at = _utc_now()
         return {
             "verdict": "NO_VERIFICABLE",
             "rc": 127,
             "output": str(exc),
             "duration_s": time.monotonic() - started,
             "steps": [],
+            "started_at": started_at,
+            "finished_at": finished_at,
         }
+    finished_at = _utc_now()
     output = completed.stdout + completed.stderr
     return {
         "verdict": _parse_verdict(output, completed.returncode),
@@ -519,6 +536,8 @@ def _invoke_presuite(
         "duration_s": time.monotonic() - started,
         "steps": _parse_steps(output),
         "state_json": str(state_path),
+        "started_at": started_at,
+        "finished_at": finished_at,
     }
 
 
@@ -662,15 +681,22 @@ def _default_phase(
         )
     if phase in {"PS", "PP"}:
         entries = {}
+        invalidated = state.get("invalidated_repos")
+        invalidated_repos = set(invalidated) if invalidated else set(REPOS)
+        previous = state.get("phases", {}).get(phase, {})
         for repo, root in context.repo_roots.items():
-            entries[repo] = _invoke_presuite(
-                phase=phase,
-                repo=repo,
-                repo_root=root,
-                motor_root=context.motor_root,
-                sha=state["sha_by_repo"].get(repo),
-                state_path=context.state_path,
-            )
+            preserved = previous.get(repo) if isinstance(previous, dict) else None
+            if repo not in invalidated_repos and isinstance(preserved, dict):
+                entries[repo] = dict(preserved)
+            else:
+                entries[repo] = _invoke_presuite(
+                    phase=phase,
+                    repo=repo,
+                    repo_root=root,
+                    motor_root=context.motor_root,
+                    sha=state["sha_by_repo"].get(repo),
+                    state_path=context.state_path,
+                )
         green = all(_is_green(item) for item in entries.values())
         return {
             "verdict": "GREEN" if green else "NO_VERIFICABLE",
@@ -748,14 +774,16 @@ def _apply_result(
     try:
         _save_output(state, state_path, phase, normalized)
     except BudgetExceededError as exc:
-        normalized = _normalize_result(
-            {
-                "verdict": "FAIL",
-                "rc": 1,
-                "output": str(exc),
-                "reason": "write-budget-exceeded",
-            }
-        )
+        budget_result = {
+            "verdict": "FAIL",
+            "rc": 1,
+            "output": str(exc),
+            "reason": "write-budget-exceeded",
+        }
+        for key in ("started_at", "finished_at"):
+            if key in normalized:
+                budget_result[key] = normalized[key]
+        normalized = _normalize_result(budget_result)
     if "repos" in normalized:
         phase_state = {
             key: value for key, value in normalized.items() if key != "repos"
@@ -805,11 +833,16 @@ def _execute_plan(
     for phase in plan:
         state["current_phase"] = phase
         _write_state(context.state_path, state)
+        started_at = _utc_now()
         runner_result = (
             phase_runner(phase, context, state)
             if phase_runner is not None
             else _default_phase(phase, context, state)
         )
+        finished_at = _utc_now()
+        runner_result = dict(runner_result)
+        runner_result["started_at"] = started_at
+        runner_result["finished_at"] = finished_at
         result = _apply_result(state, context.state_path, phase, runner_result)
         _write_state(context.state_path, state)
         if not _is_green(result):
@@ -972,8 +1005,17 @@ def resume_pipeline(
         raise ClosePipelineError(f"RESUME_NOT_FOUND: {pipeline_id}")
     state = _read_json(state_path)
     context = _make_context(project, motor, pipeline_id, state_path)
-    changed = _changed_repos(state, context)
-    changed |= {f"remote_{repo}" for repo in _changed_remotes(state, context)}
+    changed_repos = _changed_repos(state, context)
+    changed_remotes = _changed_remotes(state, context)
+    changed = set(changed_repos)
+    changed |= {f"remote_{repo}" for repo in changed_remotes}
+    invalidated_repos = set()
+    if "motor" in changed_repos:
+        invalidated_repos.update(REPOS)
+    if "destino" in changed_repos:
+        invalidated_repos.add("destino")
+    invalidated_repos.update(changed_remotes)
+    state["invalidated_repos"] = sorted(invalidated_repos)
     plan = _resume_plan(state, changed)
     state["resume_plan"] = list(plan)
     _write_state(state_path, state)

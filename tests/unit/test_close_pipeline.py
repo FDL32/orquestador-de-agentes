@@ -13,6 +13,8 @@ import json
 import subprocess
 import sys
 import textwrap
+import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -829,3 +831,338 @@ def test_d10_constants_have_measured_derivation_comments():
     assert cp.PIPELINE_WRITE_BUDGET_BYTES > 0
     assert cp.ROTATION_MAX_BYTES > cp.PIPELINE_WRITE_BUDGET_BYTES
     assert cp.ROTATION_TTL_SECONDS > 0
+
+
+def _parse_timestamp(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    assert parsed.tzinfo is not None
+    return parsed
+
+
+def _phase_window(result: dict, phase: str) -> tuple[datetime, datetime]:
+    data = result["phases"][phase]
+    return _parse_timestamp(data["started_at"]), _parse_timestamp(data["finished_at"])
+
+
+def _install_production_fixtures(motor: Path) -> None:
+    for name in (
+        "check_retro_p13.py",
+        "check_producer_registry.py",
+        "check_pipeline_residues.py",
+    ):
+        _write_green_guard(motor, name)
+    _write_green_presuite(motor)
+
+
+def _production_runner(phase, context, state):
+    if phase in {"S", "P"}:
+        return _green_runner(phase, context, state)
+    return cp._default_phase(phase, context, state)
+
+
+def _production_run(tmp_path: Path, pipeline: str, monkeypatch):
+    motor, destino = _context(tmp_path)
+    _install_production_fixtures(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline,
+        phase_runner=_production_runner,
+    )
+    assert result.rc == 0
+    return motor, destino, result
+
+
+def _resume_production(motor: Path, destino: Path, pipeline: str):
+    return cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline,
+        phase_runner=_production_runner,
+    )
+
+
+def test_m60_phase_windows_cover_green_and_fail_results(tmp_path):
+    motor, destino = _context(tmp_path / "green")
+    green = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m60-green",
+        phase_runner=_green_runner,
+    )
+    green_data = json.loads(green.state_path.read_text(encoding="utf-8"))
+    assert all(
+        _phase_window(green_data, phase)[0] <= _phase_window(green_data, phase)[1]
+        for phase in cp.PHASE_ORDER
+    )
+
+    def failing_runner(phase, context, state):
+        if phase == "PP":
+            return {"verdict": "FAIL", "rc": 1, "output": "failed"}
+        return _green_runner(phase, context, state)
+
+    motor, destino = _context(tmp_path / "fail")
+    failed = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m60-fail",
+        phase_runner=failing_runner,
+    )
+    failed_data = json.loads(failed.state_path.read_text(encoding="utf-8"))
+    assert failed_data["phases"]["PP"]["verdict"] == "FAIL"
+    _phase_window(failed_data, "PP")
+
+
+def test_m61_phase_window_covers_runner(tmp_path):
+    motor, destino = _context(tmp_path)
+
+    def slow_runner(phase, context, state):
+        if phase == "K":
+            time.sleep(0.05)
+        return _green_runner(phase, context, state)
+
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m61",
+        phase_runner=slow_runner,
+    )
+    data = json.loads(result.state_path.read_text(encoding="utf-8"))
+    started, finished = _phase_window(data, "K")
+    assert (finished - started).total_seconds() >= 0.05
+
+
+def test_m62_consecutive_phase_windows_are_ordered(tmp_path):
+    motor, destino = _context(tmp_path)
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m62",
+        phase_runner=_green_runner,
+    )
+    data = json.loads(result.state_path.read_text(encoding="utf-8"))
+    windows = {phase: _phase_window(data, phase) for phase in cp.PHASE_ORDER}
+    assert all(
+        windows[left][1] <= windows[right][0]
+        for left, right in zip(cp.PHASE_ORDER, cp.PHASE_ORDER[1:], strict=False)
+    )
+
+
+def test_m63_presuite_windows_cover_complete_absent_and_oserror_paths(
+    tmp_path, monkeypatch
+):
+    motor, destino = _context(tmp_path / "complete")
+    _write_green_presuite(motor)
+    state_path = tmp_path / "complete-state.json"
+    complete = {
+        (phase, repo): cp._invoke_presuite(
+            phase=phase,
+            repo=repo,
+            repo_root=destino if repo == "destino" else motor,
+            motor_root=motor,
+            sha="a" * 40,
+            state_path=state_path,
+        )
+        for phase in ("ps", "pp")
+        for repo in ("motor", "destino")
+    }
+    assert all(
+        _parse_timestamp(item["started_at"]) <= _parse_timestamp(item["finished_at"])
+        for item in complete.values()
+    )
+    state = cp._new_state(destino, motor, "m63", state_path)
+    state["sha_by_repo"] = {"motor": "a" * 40, "destino": "b" * 40}
+    for phase in ("PS", "PP"):
+        cp._apply_result(
+            state,
+            state_path,
+            phase,
+            {
+                "verdict": "GREEN",
+                "rc": 0,
+                "output": "",
+                "repos": {
+                    repo: complete[(phase.lower(), repo)]
+                    for repo in ("motor", "destino")
+                },
+            },
+        )
+        for repo in ("motor", "destino"):
+            assert "started_at" in state["phases"][phase][repo]
+            assert "finished_at" in state["phases"][phase][repo]
+            assert any(key.startswith(f"{phase.lower()}.{repo}.") for key in state)
+
+    absent = [
+        cp._invoke_presuite(
+            phase="ps",
+            repo=repo,
+            repo_root=tmp_path,
+            motor_root=tmp_path / "absent-motor",
+            sha="a" * 40,
+            state_path=tmp_path / "absent-state.json",
+        )
+        for repo in ("motor", "destino")
+    ]
+    assert all(item["verdict"] == "NO_VERIFICABLE" for item in absent)
+    assert all(
+        _parse_timestamp(item["started_at"]) <= _parse_timestamp(item["finished_at"])
+        for item in absent
+    )
+
+    def raise_oserror(*args, **kwargs):
+        raise OSError("subprocess unavailable")
+
+    monkeypatch.setattr(cp.subprocess, "run", raise_oserror)
+    failed = [
+        cp._invoke_presuite(
+            phase="ps",
+            repo=repo,
+            repo_root=tmp_path,
+            motor_root=motor,
+            sha="a" * 40,
+            state_path=tmp_path / "oserror-state.json",
+        )
+        for repo in ("motor", "destino")
+    ]
+    assert all(item["verdict"] == "NO_VERIFICABLE" for item in failed)
+    assert all(
+        _parse_timestamp(item["started_at"]) <= _parse_timestamp(item["finished_at"])
+        for item in failed
+    )
+
+
+def test_m64_state_windows_prove_k_ps_pp_order_per_repo(tmp_path, monkeypatch):
+    _motor, _destino, result = _production_run(tmp_path, "m64", monkeypatch)
+    data = json.loads(result.state_path.read_text(encoding="utf-8"))
+    k_finished = _phase_window(data, "K")[1]
+    for repo in ("motor", "destino"):
+        ps_finished = _parse_timestamp(data["phases"]["PS"][repo]["finished_at"])
+        pp_finished = _parse_timestamp(data["phases"]["PP"][repo]["finished_at"])
+        assert k_finished < ps_finished < pp_finished
+
+
+def test_m65_destination_commit_preserves_motor_presuite_and_phase_windows(
+    tmp_path, monkeypatch
+):
+    motor, destino, result = _production_run(tmp_path, "m65", monkeypatch)
+    before = json.loads(result.state_path.read_text(encoding="utf-8"))
+    _commit(destino, "destination change")
+    resumed = _resume_production(motor, destino, "m65")
+    after = json.loads(resumed.state_path.read_text(encoding="utf-8"))
+
+    for phase in ("K", "L1", "S", "P"):
+        assert after["phases"][phase] == before["phases"][phase]
+    assert after["phases"]["PS"]["motor"] == before["phases"]["PS"]["motor"]
+    assert after["phases"]["PP"]["motor"] == before["phases"]["PP"]["motor"]
+    for phase in ("PS", "PP"):
+        old_finished = _parse_timestamp(
+            before["phases"][phase]["destino"]["finished_at"]
+        )
+        new_started = _parse_timestamp(after["phases"][phase]["destino"]["started_at"])
+        assert new_started > old_finished
+    motor_ps_finished = _parse_timestamp(after["phases"]["PS"]["motor"]["finished_at"])
+    suite_started = _phase_window(after, "S")[0]
+    assert motor_ps_finished < suite_started
+
+
+def test_m66_timestamps_have_timezone_and_docstring_declares_contract(
+    tmp_path, monkeypatch
+):
+    _motor, _destino, result = _production_run(tmp_path, "m66", monkeypatch)
+    data = json.loads(result.state_path.read_text(encoding="utf-8"))
+    values = []
+    for phase in cp.PHASE_ORDER:
+        values.extend(
+            [data["phases"][phase]["started_at"], data["phases"][phase]["finished_at"]]
+        )
+    for repo in ("motor", "destino"):
+        values.extend(
+            [
+                data["phases"]["PS"][repo]["started_at"],
+                data["phases"]["PS"][repo]["finished_at"],
+            ]
+        )
+    assert len(values) == 18
+    assert all(_parse_timestamp(value).tzinfo is not None for value in values)
+    assert "started_at" in cp.__doc__
+    assert "finished_at" in cp.__doc__
+    assert "last-run.json" in cp.__doc__
+
+
+def test_m68_motor_commit_invalidates_both_presuite_repos(tmp_path, monkeypatch):
+    motor, destino, result = _production_run(tmp_path, "m68-motor", monkeypatch)
+    before = json.loads(result.state_path.read_text(encoding="utf-8"))
+    _commit(motor, "motor change")
+    resumed = _resume_production(motor, destino, "m68-motor")
+    after = json.loads(resumed.state_path.read_text(encoding="utf-8"))
+    for repo in ("motor", "destino"):
+        assert _parse_timestamp(
+            after["phases"]["PS"][repo]["started_at"]
+        ) > _parse_timestamp(before["phases"]["PS"][repo]["finished_at"])
+
+
+def test_m68_destination_remote_only_invalidates_destination(tmp_path, monkeypatch):
+    motor, destino, remotes = _remote_repositories(tmp_path)
+    _install_production_fixtures(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m68-remote-destino",
+        phase_runner=_production_runner,
+    )
+    before = json.loads(result.state_path.read_text(encoding="utf-8"))
+    _advance_remote(tmp_path, remotes["destino"], "m68-destino")
+    resumed = _resume_production(motor, destino, "m68-remote-destino")
+    after = json.loads(resumed.state_path.read_text(encoding="utf-8"))
+    assert after["phases"]["PS"]["motor"] == before["phases"]["PS"]["motor"]
+    assert _parse_timestamp(
+        after["phases"]["PS"]["destino"]["started_at"]
+    ) > _parse_timestamp(before["phases"]["PS"]["destino"]["finished_at"])
+
+
+def test_m68_motor_remote_same_sha_invalidates_motor_only(tmp_path, monkeypatch):
+    motor, destino, remotes = _remote_repositories(tmp_path)
+    _install_production_fixtures(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m68-remote-motor",
+        phase_runner=_production_runner,
+    )
+    before = json.loads(result.state_path.read_text(encoding="utf-8"))
+    _advance_remote(tmp_path, remotes["motor"], "m68-motor")
+    resumed = _resume_production(motor, destino, "m68-remote-motor")
+    after = json.loads(resumed.state_path.read_text(encoding="utf-8"))
+    assert _parse_timestamp(
+        after["phases"]["PS"]["motor"]["started_at"]
+    ) > _parse_timestamp(before["phases"]["PS"]["motor"]["finished_at"])
+    assert after["phases"]["PS"]["destino"] == before["phases"]["PS"]["destino"]
+
+
+def test_d60_real_state_has_all_phase_and_repo_windows(tmp_path, monkeypatch):
+    _motor, _destino, result = _production_run(tmp_path, "d60", monkeypatch)
+    data = json.loads(result.state_path.read_text(encoding="utf-8"))
+    assert (
+        sum(
+            "started_at" in data["phases"][phase]
+            and "finished_at" in data["phases"][phase]
+            for phase in cp.PHASE_ORDER
+        )
+        == 7
+    )
+    assert (
+        sum(
+            "started_at" in data["phases"][phase][repo]
+            and "finished_at" in data["phases"][phase][repo]
+            for phase in ("PS", "PP")
+            for repo in ("motor", "destino")
+        )
+        == 4
+    )
+    assert all(
+        _phase_window(data, left)[1] <= _phase_window(data, right)[0]
+        for left, right in zip(cp.PHASE_ORDER, cp.PHASE_ORDER[1:], strict=False)
+    )
