@@ -19,8 +19,13 @@ pair in ``ps.<repo>.<sha40>``/``pp.<repo>.<sha40>`` and in its copy under
 ``check_presuite.py --phase pp``.  ``phases.S`` measures seal verification,
 not the suite itself: the suite window is supplied by ``last-run.json``.
 On resume, ``invalidated_repos`` records the union of repository invalidations
-and PS/PP execute only those repositories, preserving the other sections; the
-aggregate still evaluates every executed and preserved repository.
+and PS/PP execute only those repositories, preserving the other sections only
+when their preserved entries are green; non-green entries are re-executed and
+recorded in ``reexecuted_repos``.  ``CERRADO`` requires every phase in
+``PHASE_ORDER`` to be recursively GREEN with rc zero.  ``sha_by_repo`` and
+``remote_sha_by_repo`` are refreshed in place before resume planning, while
+historical per-SHA sections remain preserved; the aggregate still evaluates
+every executed and preserved repository.
 S consumes the deferred suite-seal helper and P consumes the deferred push
 reconciliation helper.  No external package is imported at module load time.
 
@@ -659,6 +664,30 @@ def verify_suite(  # noqa: C901
     return True
 
 
+def _can_preserve_repo(repo: str, preserved: Any, invalidated_repos: set[str]) -> bool:
+    """Before: a PS/PP repository entry may be preserved during resume.
+    During: require that it is not invalidated and recursively green.
+    After: return whether copying the entry preserves a verified invariant.
+    """
+
+    return (
+        repo not in invalidated_repos
+        and isinstance(preserved, dict)
+        and _is_green(preserved)
+    )
+
+
+def _mark_reexecuted_repo(state: dict[str, Any], phase: str, repo: str) -> None:
+    """Before: a PS/PP repository is about to be invoked.
+    During: add it once to the per-phase re-execution record.
+    After: ``reexecuted_repos`` contains the effective repositories for resume.
+    """
+
+    phase_reexecuted = state.setdefault("reexecuted_repos", {}).setdefault(phase, [])
+    if repo not in phase_reexecuted:
+        phase_reexecuted.append(repo)
+
+
 def _default_phase(
     phase: str, context: PhaseContext, state: dict[str, Any]
 ) -> dict[str, Any]:
@@ -686,9 +715,10 @@ def _default_phase(
         previous = state.get("phases", {}).get(phase, {})
         for repo, root in context.repo_roots.items():
             preserved = previous.get(repo) if isinstance(previous, dict) else None
-            if repo not in invalidated_repos and isinstance(preserved, dict):
+            if _can_preserve_repo(repo, preserved, invalidated_repos):
                 entries[repo] = dict(preserved)
             else:
+                _mark_reexecuted_repo(state, phase, repo)
                 entries[repo] = _invoke_presuite(
                     phase=phase,
                     repo=repo,
@@ -876,6 +906,12 @@ def _execute_plan(
             state["status"] = "BLOCKED"
             _write_state(context.state_path, state)
             return PipelineResult(1, context.state_path, state)
+    missing = [phase for phase in PHASE_ORDER if not _phase_green(state, phase)]
+    if missing:
+        state["status"] = "BLOCKED"
+        state["current_phase"] = missing[0]
+        _write_state(context.state_path, state)
+        return PipelineResult(1, context.state_path, state)
     state["status"] = "CERRADO"
     state["current_phase"] = "CERRADO"
     _write_state(context.state_path, state)
@@ -890,6 +926,10 @@ def _phase_green(state: dict[str, Any], phase: str) -> bool:
 
     result = state.get("phases", {}).get(phase)
     if not isinstance(result, dict):
+        return False
+    if phase in {"PS", "PP"} and not all(
+        isinstance(result.get(repo), dict) and _is_green(result[repo]) for repo in REPOS
+    ):
         return False
     if "verdict" in result:
         return _is_green(result)
@@ -951,6 +991,21 @@ def _changed_remotes(state: dict[str, Any], context: PhaseContext) -> set[str]:
     return changed
 
 
+def _union_missing_phases(state: dict[str, Any], plan: list[str]) -> list[str]:
+    """Before: a rollback plan and the durable phase state are available.
+    During: add every currently non-green phase and order the union by the fixed
+        phase order.
+    After: return a deterministic plan that cannot skip an unverified phase.
+    """
+
+    selected = set(plan)
+    return [
+        phase
+        for phase in PHASE_ORDER
+        if phase in selected or not _phase_green(state, phase)
+    ]
+
+
 def _resume_plan(state: dict[str, Any], changed: set[str]) -> list[str]:
     """Before: state may be interrupted, stale or contain a push attempt.
     During: derive the smallest fail-closed plan permitted by v3 rollbacks.
@@ -964,25 +1019,28 @@ def _resume_plan(state: dict[str, Any], changed: set[str]) -> list[str]:
         return ["P", "L2"]
     if "remote_motor" in changed:
         state["rollback_count"] += 1
-        return ["PS", "S", "PP", "L2"]
-    if "remote_destino" in changed:
+        plan = ["PS", "S", "PP", "L2"]
+    elif "remote_destino" in changed:
         state["rollback_count"] += 1
-        return ["PS", "PP", "L2"]
-    if "motor" in changed:
+        plan = ["PS", "PP", "L2"]
+    elif "motor" in changed:
         state["rollback_count"] += 1
-        return ["PS", "S", "PP", "L2"]
-    if "destino" in changed:
+        plan = ["PS", "S", "PP", "L2"]
+    elif "destino" in changed:
         state["rollback_count"] += 1
-        return ["PS", "PP", "L2"]
-    current = state.get("current_phase")
-    if current in {"PS_PENDIENTE", "PS"}:
-        return ["PS", "S", "PP", "P", "L2"]
-    if current == "CERRADO":
-        return []
-    if current in PHASE_ORDER:
-        index = PHASE_ORDER.index(current)
-        return list(PHASE_ORDER[index:])
-    return ["PS"]
+        plan = ["PS", "PP", "L2"]
+    else:
+        current = state.get("current_phase")
+        if current in {"PS_PENDIENTE", "PS"}:
+            plan = ["PS", "S", "PP", "P", "L2"]
+        elif current == "CERRADO":
+            plan = []
+        elif current in PHASE_ORDER:
+            index = PHASE_ORDER.index(current)
+            plan = list(PHASE_ORDER[index:])
+        else:
+            plan = ["PS"]
+    return _union_missing_phases(state, plan)
 
 
 def resume_pipeline(
@@ -1007,6 +1065,17 @@ def resume_pipeline(
     context = _make_context(project, motor, pipeline_id, state_path)
     changed_repos = _changed_repos(state, context)
     changed_remotes = _changed_remotes(state, context)
+    for repo in changed_repos:
+        current_sha = _head(context.repo_roots[repo])
+        if current_sha:
+            state["sha_by_repo"][repo] = current_sha
+    for repo in changed_remotes:
+        current_remote_sha = _remote_sha(
+            context.repo_roots[repo], state["remote"], state["branch"]
+        )
+        if current_remote_sha:
+            state["remote_sha_by_repo"][repo] = current_remote_sha
+    state["reexecuted_repos"] = {}
     changed = set(changed_repos)
     changed |= {f"remote_{repo}" for repo in changed_remotes}
     invalidated_repos = set()

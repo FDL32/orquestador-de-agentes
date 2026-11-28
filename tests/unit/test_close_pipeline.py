@@ -1166,3 +1166,307 @@ def test_d60_real_state_has_all_phase_and_repo_windows(tmp_path, monkeypatch):
         _phase_window(data, left)[1] <= _phase_window(data, right)[0]
         for left, right in zip(cp.PHASE_ORDER, cp.PHASE_ORDER[1:], strict=False)
     )
+
+
+def _write_recording_presuite(motor: Path, *, marker: Path | None = None) -> None:
+    path = motor / "scripts" / "flight" / "check_presuite.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    marker_literal = repr(str(marker)) if marker is not None else "None"
+    path.write_text(
+        textwrap.dedent(
+            f"""
+            import json
+            import subprocess
+            import sys
+            from pathlib import Path
+
+            args = sys.argv[1:]
+            def value(name):
+                return args[args.index(name) + 1]
+
+            state_path = Path(value('--state-json'))
+            repo_root = Path(value('--repo-root'))
+            head = subprocess.run(
+                ['git', 'rev-parse', 'HEAD'],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            call = {{
+                'phase': value('--phase'),
+                'repo': value('--repo'),
+                'sha': value('--sha'),
+                'head': head,
+            }}
+            with (state_path.parent / 'presuite-calls.jsonl').open(
+                'a', encoding='utf-8'
+            ) as handle:
+                handle.write(json.dumps(call) + '\\n')
+            marker = {marker_literal}
+            if marker is not None and Path(marker).exists():
+                print('VERDICT: FAIL')
+                raise SystemExit(1)
+            print('VERDICT: GREEN')
+            """
+        ),
+        encoding="utf-8",
+    )
+
+
+def _recorded_calls(state_path: Path) -> list[dict[str, str]]:
+    return [
+        json.loads(line)
+        for line in (state_path.parent / "presuite-calls.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+
+
+@pytest.mark.parametrize("broken_phase", ["K", "L1", "PS", "S", "PP"])
+def test_m70_resume_completes_every_missing_phase_after_destination_commit(
+    tmp_path, monkeypatch, broken_phase
+):
+    motor, destino = _context(tmp_path / broken_phase)
+    marker = tmp_path / f"{broken_phase}.fail"
+    marker.touch()
+    _install_production_fixtures(motor)
+    _write_recording_presuite(motor, marker=marker)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+
+    def runner(phase, context, state):
+        if phase == broken_phase and marker.exists():
+            return {"verdict": "FAIL", "rc": 1, "output": "marked failure"}
+        if phase in {"PS", "PP"}:
+            return cp._default_phase(phase, context, state)
+        return _green_runner(phase, context, state)
+
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=f"m70-{broken_phase}",
+        phase_runner=runner,
+    )
+    assert initial.rc != 0
+    assert initial.state["status"] == "BLOCKED"
+
+    marker.unlink()
+    _commit(destino, "destination correction")
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=f"m70-{broken_phase}",
+        phase_runner=runner,
+    )
+    data = json.loads(resumed.state_path.read_text(encoding="utf-8"))
+    assert resumed.rc == 0
+    assert data["status"] == "CERRADO"
+    assert all(cp._phase_green(data, phase) for phase in cp.PHASE_ORDER)
+    for phase in ("PS", "PP"):
+        assert {repo for repo in data["phases"][phase] if repo in cp.REPOS} == set(
+            cp.REPOS
+        )
+        assert all(
+            cp._is_green(data["phases"][phase][repo]) for repo in ("motor", "destino")
+        )
+
+
+def test_m70_nested_non_green_repo_blocks_even_with_green_aggregate(tmp_path):
+    motor, destino = _context(tmp_path)
+
+    def runner(phase, context, state):
+        if phase == "PS":
+            return {
+                "verdict": "GREEN",
+                "rc": 0,
+                "output": "aggregate green",
+                "repos": {
+                    "motor": {"verdict": "GREEN", "rc": 0, "output": "green"},
+                    "destino": {"verdict": "FAIL", "rc": 1, "output": "fail"},
+                },
+            }
+        return _green_runner(phase, context, state)
+
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m70-nested-fail",
+        phase_runner=runner,
+    )
+    assert result.rc != 0
+    assert result.state["status"] == "BLOCKED"
+    assert result.state["phases"]["PS"]["verdict"] == "GREEN"
+    assert result.state["phases"]["PS"]["destino"]["verdict"] == "FAIL"
+
+
+def test_m71_destination_sha_refresh_preserves_history_and_stops_second_resume(
+    tmp_path, monkeypatch
+):
+    motor, destino = _context(tmp_path)
+    _install_production_fixtures(motor)
+    _write_recording_presuite(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m71",
+        phase_runner=_production_runner,
+    )
+    before = json.loads(initial.state_path.read_text(encoding="utf-8"))
+    old_ps = before["ps.destino." + before["sha_by_repo"]["destino"]].copy()
+    old_pp = before["pp.destino." + before["sha_by_repo"]["destino"]].copy()
+    new_sha = _commit(destino, "destination change")
+
+    resumed = _resume_production(motor, destino, "m71")
+    after = json.loads(resumed.state_path.read_text(encoding="utf-8"))
+    calls = [
+        item
+        for item in _recorded_calls(resumed.state_path)
+        if item["repo"] == "destino"
+    ]
+    assert after["sha_by_repo"]["destino"] == new_sha
+    assert [item["sha"] for item in calls[-2:]] == [new_sha, new_sha]
+    assert [item["head"] for item in calls[-2:]] == [new_sha, new_sha]
+    assert after[f"ps.destino.{new_sha}"]["sha"] == new_sha
+    assert after[f"pp.destino.{new_sha}"]["sha"] == new_sha
+    assert after[f"ps.destino.{before['sha_by_repo']['destino']}"] == old_ps
+    assert after[f"pp.destino.{before['sha_by_repo']['destino']}"] == old_pp
+
+    rollback_count = after["rollback_count"]
+    second = _resume_production(motor, destino, "m71")
+    assert second.state["resume_plan"] == []
+    assert second.state["rollback_count"] == rollback_count
+
+
+def test_m72_motor_sha_refresh_reaches_ps_s_pp_and_preserves_old_sections(
+    tmp_path, monkeypatch
+):
+    motor, destino = _context(tmp_path)
+    _install_production_fixtures(motor)
+    _write_recording_presuite(motor)
+    verified = []
+    monkeypatch.setattr(
+        cp, "verify_suite", lambda root, sha, hint: verified.append(sha) or True
+    )
+
+    def runner(phase, context, state):
+        if phase == "S":
+            return cp._default_phase(phase, context, state)
+        if phase == "P":
+            return _green_runner(phase, context, state)
+        return cp._default_phase(phase, context, state)
+
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m72",
+        phase_runner=runner,
+    )
+    before = json.loads(initial.state_path.read_text(encoding="utf-8"))
+    old_sha = before["sha_by_repo"]["motor"]
+    old_ps = before[f"ps.motor.{old_sha}"].copy()
+    old_pp = before[f"pp.motor.{old_sha}"].copy()
+    new_sha = _commit(motor, "motor change")
+
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m72",
+        phase_runner=runner,
+    )
+    after = json.loads(resumed.state_path.read_text(encoding="utf-8"))
+    calls = [
+        item for item in _recorded_calls(resumed.state_path) if item["repo"] == "motor"
+    ]
+    assert after["sha_by_repo"]["motor"] == new_sha
+    assert [item["sha"] for item in calls[-2:]] == [new_sha, new_sha]
+    assert [item["head"] for item in calls[-2:]] == [new_sha, new_sha]
+    assert after[f"ps.motor.{new_sha}"]["sha"] == new_sha
+    assert after[f"pp.motor.{new_sha}"]["sha"] == new_sha
+    assert after[f"ps.motor.{old_sha}"] == old_ps
+    assert after[f"pp.motor.{old_sha}"] == old_pp
+    assert verified[-1] == new_sha
+    assert after["phases"]["S"]["tested_sha"] == new_sha
+    assert old_sha not in [item["sha"] for item in calls[-2:]]
+
+
+@pytest.mark.parametrize("remote_repo", ["motor", "destino"])
+def test_m73_remote_refresh_prevents_second_rollback(
+    tmp_path, monkeypatch, remote_repo
+):
+    motor, destino, remotes = _remote_repositories(tmp_path)
+    _install_production_fixtures(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    pipeline = f"m73-{remote_repo}"
+    cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline,
+        phase_runner=_production_runner,
+    )
+    _advance_remote(tmp_path, remotes[remote_repo], remote_repo)
+    remote_new = _git(remotes[remote_repo], "rev-parse", "refs/heads/main")
+    resumed = _resume_production(motor, destino, pipeline)
+    expected = ["PS", "S", "PP", "L2"] if remote_repo == "motor" else ["PS", "PP", "L2"]
+    assert resumed.state["resume_plan"] == expected
+    assert resumed.state["remote_sha_by_repo"][remote_repo] == remote_new
+    assert resumed.state["rollback_count"] == 1
+
+    second = _resume_production(motor, destino, pipeline)
+    assert second.state["resume_plan"] == []
+    assert second.state["rollback_count"] == 1
+
+
+def test_m74_destination_refresh_preserves_green_motor_sections(tmp_path, monkeypatch):
+    motor, destino = _context(tmp_path)
+    _install_production_fixtures(motor)
+    _write_recording_presuite(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m74",
+        phase_runner=_production_runner,
+    )
+    before = json.loads(initial.state_path.read_text(encoding="utf-8"))
+    motor_sha = before["sha_by_repo"]["motor"]
+    old_motor_ps = before[f"ps.motor.{motor_sha}"].copy()
+    old_motor_pp = before[f"pp.motor.{motor_sha}"].copy()
+    destination_sha = _commit(destino, "destination change")
+
+    resumed = _resume_production(motor, destino, "m74")
+    after = json.loads(resumed.state_path.read_text(encoding="utf-8"))
+    assert after[f"ps.motor.{motor_sha}"] == old_motor_ps
+    assert after[f"pp.motor.{motor_sha}"] == old_motor_pp
+    assert {repo for repo in after["phases"]["PS"] if repo in cp.REPOS} == set(cp.REPOS)
+    assert {repo for repo in after["phases"]["PP"] if repo in cp.REPOS} == set(cp.REPOS)
+    assert after["phases"]["PS"]["destino"] == after[f"ps.destino.{destination_sha}"]
+    assert after["phases"]["PP"]["destino"] == after[f"pp.destino.{destination_sha}"]
+    assert after["reexecuted_repos"]["PS"] == ["destino"]
+    assert after["reexecuted_repos"]["PP"] == ["destino"]
+
+
+def test_m75_completed_green_resume_plan_remains_empty_and_docstring_declares_refresh(
+    tmp_path,
+):
+    motor, destino = _context(tmp_path)
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m75",
+        phase_runner=_green_runner,
+    )
+    assert result.state["current_phase"] == "CERRADO"
+    assert cp._resume_plan(result.state, set()) == []
+    docstring = ast.get_docstring(
+        ast.parse(Path(cp.__file__).read_text(encoding="utf-8"))
+    )
+    assert all(
+        marker in docstring
+        for marker in (
+            "CERRADO",
+            "sha_by_repo",
+            "remote_sha_by_repo",
+            "preserving the other sections",
+        )
+    )
