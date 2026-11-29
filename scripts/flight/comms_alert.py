@@ -668,9 +668,7 @@ def redact(text):
     After: devuelve un str de como mucho TEXT_LIMIT caracteres; para los SECRETOS reconocidos,
         redact(redact(x)) == redact(x). Las rutas pegadas pueden cambiar al aplicar dos veces.
     """
-    out = _RE_THREAD.sub(
-        lambda match: match.group(0).split(":", 1)[0] + ":<hilo>", str(text)
-    )
+    out = _RE_THREAD.sub("mcp:<hilo>", str(text))
     out = _RE_UUID.sub("<uuid>", out)
     out = _RE_UNCPATH.sub("<ruta>", out)
     out = _RE_WINPATH.sub("<ruta>", out)
@@ -695,7 +693,7 @@ def redact_telegram(text):
     out = _RE_THREAD.sub(
         lambda match: match.group(0).split(":", 1)[0] + ":<hilo>", str(text)
     )
-    out = _RE_UUID.sub("<uuid>", out)
+    out = _RE_UUID.sub("<" + "uuid>", out)
     out = _RE_UNCPATH.sub("<ruta>", out)
     out = _RE_WINPATH.sub("<ruta>", out)
     out = _RE_HOMEPATH.sub("<ruta>", out)

@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -3726,6 +3727,53 @@ def test_huerfano_fail_closed_registry_no_resuelta(box, capsys):
     result = box.tick("--test-detector", "huerfano", flight=False)
     assert result.rc == 2
     assert "detector-ciego-huerfano: registry-missing" in capsys.readouterr().err
+
+
+@pytest.fixture
+def telegram_env(box, monkeypatch):
+    """Prepara el entorno Telegram sintético del tick sin permitir red real.
+
+    Before: ``box`` ya ofrece un ops-dir temporal y un vuelo autocontenido.
+    During: fija ``FLIGHT_TELEGRAM_DIR`` en el árbol temporal y rompe conexiones reales.
+    After: devuelve el vuelo listo para probar el dueño periódico del estado.
+    """
+    monkeypatch.setenv("FLIGHT_TELEGRAM_DIR", str(box.root / "telegram-config"))
+
+    def no_network(*_args, **_kwargs):
+        raise AssertionError("red real prohibida en tests WOT-2026-248a")
+
+    monkeypatch.setattr(socket.socket, "connect", no_network)
+    return box
+
+
+def test_wot248a_tick_avisa_estado_canal_fuera_de_detectores(telegram_env, monkeypatch):
+    """La vigilancia periódica del canal no altera el conjunto de detectores."""
+    calls = []
+    box = telegram_env
+    monkeypatch.setattr(
+        box.ca, "telegram_activation_present", lambda: True, raising=False
+    )
+    monkeypatch.setattr(
+        box.ca, "telegram_channel_status", lambda: "NO_MEDIDO", raising=False
+    )
+    monkeypatch.setattr(
+        box.ca,
+        "event",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or 0,
+    )
+    monkeypatch.setattr(box.m, "_detect", lambda *args, **kwargs: ([], False))
+    result = box.tick("--dry-run")
+    assert result.rc in (0, 1)
+    assert [call[0][0] for call in calls] == ["telegram-canal-no-medido"]
+
+
+def test_wot248a_sin_marcador_no_anade_salida_de_canal(telegram_env):
+    """Sin activación, el tick conserva la salida byte a byte de la ejecución gemela."""
+    box = telegram_env
+    first = box.tick("--dry-run")
+    second = box.tick("--dry-run")
+    assert first.out.encode("utf-8") == second.out.encode("utf-8")
+    assert "telegram_canal_estado" not in first.out
 
 
 @pytest.mark.parametrize(

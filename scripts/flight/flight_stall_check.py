@@ -3717,6 +3717,35 @@ def _reconcile(ca, out, found, a):
             ca.resolve(key, a.dry_run)
 
 
+def _check_telegram_channel(ca, a):
+    """Mide el estado del canal activado y avisa solo en estados no limpios.
+
+    Before: ``ca`` es el módulo de avisos configurado y ``a`` contiene el modo del tick.
+    During: comprueba primero el marcador; si existe, imprime el estado y usa ``event`` para
+        NO_MEDIDO o ROTO sin añadir un detector a ``DETECTOR_NAMES``.
+    After: devuelve 0 si no hay aviso fallido, 2 si el toast del estado falla, y no produce
+        ninguna salida ni lectura externa cuando falta el marcador.
+    """
+    if not ca.telegram_activation_present():
+        return 0
+    status = ca.telegram_channel_status()
+    print(f"telegram_canal_estado: {status}")
+    if status not in ("NO_MEDIDO", "ROTO"):
+        return 0
+    key = "telegram-canal-roto" if status == "ROTO" else "telegram-canal-no-medido"
+    message = f"Canal Telegram en estado {status}; requiere revisión"
+    rc_canal = ca.event(
+        key,
+        "URGENTE",
+        None,
+        message,
+        False,
+        a.dry_run,
+        owner="stall",
+    )
+    return 2 if rc_canal == 2 else 0
+
+
 def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     """Un tick: carga el aviso, resuelve la configuracion, detecta, avisa y guarda el reloj.
 
@@ -3748,6 +3777,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
             print("STALL_CHECK_BROKEN: " + "; ".join(causes[:3]))
             return 2
         return _heartbeat_check(a, ca)
+    canal_rc = _check_telegram_channel(ca, a)
     st, out = _state(), {}
     detector = None if a.test_detector == "todos" else a.test_detector
     found, broke = _detect(out, st, detector)
@@ -3784,6 +3814,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     if not found and not active_events and not ca.clear_group(a.dry_run):
         print("STALL_CHECK_WARNING: no se pudo limpiar nuestro Group de avisos")
     rc = _notify_all(ca, found, a, out)
+    rc = max(rc, canal_rc)
     if out.get("huerfano_ciego"):
         rc = 2
     if not a.dry_run and not a.baseline and not broke:

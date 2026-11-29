@@ -221,3 +221,18 @@ La limpieza del Group es condicional: solo se ejecuta cuando no queda ninguna cl
 `-OpenUri` puede llevar query en el productor, pero ningun productor de este ticket lo genera; queda reservado a 153v.
 El `--what` de un GO es solo la frase literal completa, escrita por la coordinadora y limitada a 160 caracteres; no lleva detalle adicional.
 Regla de formato de la solicitud de GO (vigente desde el 2026-11-12): toda solicitud NUEVA usa exactamente el nombre Go_Relevo_N, sin espacios, con N desde 32 y un numero por solicitud, como texto del `--what`. La solicitud se presenta en TEXTO PLANO, una linea por solicitud, FUERA de bloques de codigo, comillas o acentos graves y sin espacios finales, y el usuario debe copiarla tal cual. El limite de 160 caracteres sigue aplicando. Las lineas ya dadas del lote b1-b31 conservan su formato 'Go relevo 24h N' y no se renumeran.
+
+## Canal externo y frontera C-1
+
+El vuelo puede usar un canal externo de aviso. Su estado visible es uno de estos cuatro:
+
+- ACTIVO
+- APAGADO_DECLARADO
+- NO_MEDIDO
+- ROTO
+
+El dueno periodico de este estado es `flight_stall_check.py`, que lo imprime en cada tick cuando
+el canal esta activado y usa el aviso de escritorio para NO_MEDIDO o ROTO.
+
+La frontera C-1 limita `--ask` a tres tipos cerrados: `decision_proceso`, `si_no_memoria` y
+`eleccion_cola`. Las respuestas de esos tipos no son ordenes de autoridad.
