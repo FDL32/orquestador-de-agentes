@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -1013,6 +1013,29 @@ def test_despertar_no_ejecutado_se_conserva_en_ticks_repetidos():
         assert current["reintentos"] == 1
 
 
+def test_despertar_no_ejecutado_se_resuelve_con_cuota_baja():
+    """Before: un wake vencido hace más de diez minutos dejó DNE con cuota alta.
+
+    During: ejecuta el tick tardío que dispara DNE y un tick posterior con cuota menor de 85.
+    After: la coordinadora resuelve el despertar con un único MOVE_WORKERS_PREFERIDA.
+    """
+    module = load_module()
+    current = state(
+        workers_en_refugio=True,
+        agotada="5h",
+        despertar_en=1000,
+        reintentos=0,
+    )
+    current, retry = module.decide(readings(90, 20, now=1001), current, 1001, [])
+    assert retry["tipo"] == "REINTENTAR_DESPERTAR"
+    current, missed = module.decide(readings(90, 20, now=1801), current, 1801, [])
+    assert missed["tipo"] == "DESPERTAR_NO_EJECUTADO"
+    current, resolved = module.decide(readings(80, 20, now=1802), current, 1802, [])
+    assert resolved["tipo"] == "MOVE_WORKERS_PREFERIDA"
+    assert resolved["ejecutor"] == "coordinadora"
+    assert resolved["reanudar_parados"] is True
+
+
 def test_estado_nan_no_se_emite_en_payload_ni_guardado(tmp_path):
     """Before: el estado temporal contiene un NaN interno heredado de una escritura laxa.
 
@@ -1170,6 +1193,24 @@ def test_cache_legacy_falla_cerrado_y_roster_se_conserva():
     assert action["ejecutor"] == "coordinadora"
 
 
+def test_m11_control_roster_igual_sigue_maquina():
+    """Before: el estado y la lectura comparten una identidad de roster conocida.
+
+    During: decide con roster igual y agotamiento preferido en el flujo v2 normal.
+    After: no aborta por roster y solicita mover workers a brabander.
+    """
+    module = load_module()
+    result = module.decide(
+        readings(100, 20, roster_sha12="aaaa1111bbbb"),
+        state(roster_sha12="aaaa1111bbbb"),
+        1000,
+        [],
+    )
+    assert result[1]["tipo"] == "MOVE_WORKERS_REFUGE_Y_PROGRAMAR_DESPERTAR"
+    assert result[1]["tipo"] != "ABORTAR_CICLO_Y_AVISAR"
+    assert result[1]["ejecutor"] == "coordinadora"
+
+
 def test_revisor_im_events_keep_semantics():
     """Before: el ciclo v2 conserva los cinco defaults del revisor IM.
 
@@ -1185,3 +1226,86 @@ def test_revisor_im_events_keep_semantics():
     assert datetime.fromisoformat(result["revisor_im_relevo"]).timestamp() == 1000
     assert result["revisor_im_fase"] == "C"
     assert action["tipo"] == "NONE"
+
+
+def test_revisor_im_account_events_record_without_new_action():
+    """Before: el mismo estado v2 puede recibir un evento de cuenta del revisor IM.
+
+    During: compara la acción base con las acciones tras refugio y preferida del revisor.
+    After: ambos eventos registran estado sin introducir una acción nueva.
+    """
+    module = load_module()
+    readings_value = readings(50, 20)
+    base_action = action_pair(module.decide(readings_value, state(), 1000, []))
+    refuge_action = action_pair(
+        module.decide(
+            readings_value,
+            state(),
+            1000,
+            ["revisor_im_en_refugio"],
+        )
+    )
+    preferred_action = action_pair(
+        module.decide(
+            readings_value,
+            state(),
+            1000,
+            ["revisor_im_en_preferida"],
+        )
+    )
+    assert refuge_action == base_action
+    assert preferred_action == base_action
+
+
+def test_revisor_im_unknown_event_cli_is_rejected():
+    """Before: la CLI solo admite los eventos de fase IM declarados.
+
+    During: entrega un evento de fase Z desconocido al parser real.
+    After: argparse rechaza la invocación con exit code 2.
+    """
+    with pytest.raises(SystemExit) as caught:
+        load_module().main(["--evento", "revisor_im_fase_z"])
+    assert caught.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("event", "expected_phase"),
+    [
+        ("revisor_im_fase_a", "A"),
+        ("revisor_im_fase_b", "B"),
+        ("revisor_im_fase_c", "C"),
+        ("revisor_im_fase_d", "D"),
+    ],
+)
+def test_revisor_im_phase_events_record(event, expected_phase):
+    """Before: el ciclo recibe cada evento de fase permitido del revisor IM.
+
+    During: aplica A, B, C y D partiendo siempre del mismo estado v2.
+    After: registra la fase correspondiente sin producir una acción nueva.
+    """
+    module = load_module()
+    result, action = module.decide(readings(), state(), 1000, [event])
+    assert result["revisor_im_fase"] == expected_phase
+    assert action["tipo"] == "NONE"
+
+
+def test_r3m5_checked_at_iso_aware_rc10(tmp_path):
+    """Before: checked_at es ISO con zona horaria y la cuota está agotada.
+
+    During: ejecuta la CLI real con una lectura UTC medible.
+    After: no falla por timestamp y devuelve rc10 con movimiento a refugio.
+    """
+    now = time.time()
+    cache = {
+        "alvarovans": {
+            "pct": 100,
+            "weekly_pct": 20,
+            "resets": now + 1000,
+            "weekly_resets": now + 2000,
+            "checked_at": datetime.now(tz=timezone.utc).isoformat(),
+        }
+    }
+    result = _run_cli(tmp_path, cache, None)
+    payload = json.loads(result.stdout)
+    assert result.returncode == 10
+    assert payload["accion"] == "MOVE_WORKERS_REFUGE_Y_PROGRAMAR_DESPERTAR"
