@@ -130,7 +130,10 @@ GO_SEPARATORS = "\n\r\u2028\u2029\u0085\u000b\u000c\u001c\u001d\u001e"
 _FREE_FIELDS = ("what", "nota", "error", "note")
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _RE_THREAD = re.compile(r"mcp:" + _UUID, re.IGNORECASE)
-_RE_UUID = re.compile(_UUID, re.IGNORECASE)
+# Excluye el UUID de nuestras propias filas de ledger (OWN_PREFIX + uuid4), para que la
+# correlacion toast_mensaje_id de D4/WOT-2026-248a sobreviva a redact() en el campo nota;
+# cualquier otro UUID suelto (incluido uno con otro prefijo) sigue redactandose igual.
+_RE_UUID = re.compile(r"(?<!" + re.escape(OWN_PREFIX) + r")" + _UUID, re.IGNORECASE)
 _RE_WINPATH = re.compile(
     r"(?<![a-z0-9])(?:\\\\\?\\)?[a-z]:[\\/][^\s'\"<>|]*", re.IGNORECASE
 )

@@ -4013,3 +4013,28 @@ def test_wot248a_resolve_sender_ignora_session_code_y_falla_conflictos(telegram_
     assert telegram_env.m.resolve_sender("missing", roster, registry)["estado"] == (
         "sesion no registrada"
     )
+
+
+def test_wot248a_toast_mensaje_id_sobrevive_a_redact_en_nota(telegram_env):
+    """d-02: la correlacion toast_mensaje_id de la fila Telegram debe ser IGUAL al
+    mensaje_id real de la fila ALERT del mismo evento, no un placeholder <uuid>
+    generico (regresion: redact() machacaba cualquier UUID, incluido el propio,
+    dentro del campo libre nota)."""
+    _activate_telegram(telegram_env)
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: {
+        "ok": True,
+        "result": {"message_id": 1},
+    }
+    telegram_env.m.event("causa-regresion", "URGENTE", None, "parada", True, False)
+    rows = [json.loads(line) for line in telegram_env.m.LEDGER.read_text().splitlines()]
+    toast_row = next(r for r in rows if r["resultado"] == "ALERT")
+    telegram_row = next(r for r in rows if r["resultado"] == "TELEGRAM_OK")
+    assert "<uuid>" not in telegram_row["nota"]
+    assert toast_row["mensaje_id"] in telegram_row["nota"]
+    assert telegram_row["mensaje_id"] != toast_row["mensaje_id"]
+    # un UUID suelto SIN el prefijo propio sigue redactandose igual que antes
+    assert (
+        telegram_env.m.redact("hilo 11111111-2222-3333-4444-555555555555 ok")
+        == "hilo <uuid> ok"
+    )
