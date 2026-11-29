@@ -45,9 +45,41 @@ def _init_repo(path: Path) -> Path:
 def _green_state(sha: str, repo: str = "motor") -> dict:
     return {
         "pipeline_id": "p1",
-        "phases": {phase: {"verdict": "GREEN", "rc": 0} for phase in ("K", "L1", "S")},
-        "ps": {repo: {sha: {"verdict": "GREEN", "rc": 0}}},
+        "phases": {
+            "K": {"verdict": "GREEN", "rc": 0},
+            "L1": {"verdict": "GREEN", "rc": 0},
+            "S": {
+                "verdict": "GREEN",
+                "rc": 0,
+                "started_at": "state-suite-start",
+                "finished_at": "state-suite-finish",
+                "tested_sha": sha,
+            },
+        },
+        "ps": {
+            repo: {
+                sha: {
+                    "verdict": "GREEN",
+                    "rc": 0,
+                    "sha": sha,
+                }
+            }
+        },
     }
+
+
+def _write_last_run(root: Path) -> None:
+    path = root / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "started_at": "last-run-suite-start",
+                "finished_at": "last-run-suite-finish",
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def test_run_ps_measures_all_steps_after_failures(tmp_path, monkeypatch, capsys):
@@ -81,13 +113,10 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
     After: the receipt is discoverable and state.json bytes are unchanged.
     """
     state_path = tmp_path / "state.json"
-    state = {
-        "pipeline_id": "p1",
-        "phases": {phase: {"verdict": "GREEN", "rc": 0} for phase in ("K", "L1", "S")},
-        "ps": {"motor": {"a" * 40: {"verdict": "GREEN", "rc": 0}}},
-    }
+    state = _green_state("a" * 40)
     state_path.write_text(json.dumps(state), encoding="utf-8")
     before = state_path.read_bytes()
+    _write_last_run(tmp_path)
 
     class Auth:
         @staticmethod
@@ -99,8 +128,10 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
     def fake_git(root, *args):
         if args[:3] == ("remote", "get-url", "--push"):
             return 0, "https://example.invalid/actual.git\n", 0.0
-        if args[:2] == ("ls-remote", "origin"):
+        if args == ("ls-remote", "origin", "HEAD"):
             return 0, "b" * 40 + "\tHEAD\n", 0.0
+        if args == ("ls-remote", "origin", "refs/heads/main"):
+            return 0, "c" * 40 + "\trefs/heads/main\n", 0.0
         if args[:2] == ("rev-parse", "HEAD"):
             return 0, "a" * 40 + "\n", 0.0
         return 0, "", 0.0
@@ -122,6 +153,125 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
     assert "VERDICT: GREEN" in capsys.readouterr().out
 
 
+def test_receipt_uses_main_ref_instead_of_remote_symbolic_head(tmp_path, monkeypatch):
+    """Before: remote HEAD names another branch than main.
+    During: compose the receipt against the explicit refs/heads/main ref.
+    After: remote_sha is main's SHA, so reverting to HEAD makes this test red.
+    """
+    state_path = tmp_path / "state.json"
+    sha = "a" * 40
+    state_path.write_text(json.dumps(_green_state(sha)), encoding="utf-8")
+    _write_last_run(tmp_path)
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+
+    def fake_git(root, *args):
+        del root
+        if args == ("remote", "get-url", "--push", "origin"):
+            return 0, "https://example.invalid/actual.git\n", 0.0
+        if args == ("ls-remote", "origin", "HEAD"):
+            return 0, "b" * 40 + "\tother-branch\n", 0.0
+        if args == ("ls-remote", "origin", "refs/heads/main"):
+            return 0, "c" * 40 + "\trefs/heads/main\n", 0.0
+        return 0, "", 0.0
+
+    monkeypatch.setattr(check_presuite, "_git", fake_git)
+    payload, rc = check_presuite._receipt(
+        "motor", tmp_path, tmp_path, sha, json.loads(state_path.read_text())
+    )
+
+    assert rc == 0
+    assert payload["remote_sha"] == "c" * 40
+
+
+def test_receipt_records_and_enforces_tested_sha_invariant(tmp_path, monkeypatch):
+    """Before: all phases report the pushed SHA, then S reports another one.
+    During: build two receipts and enforce the four-way tested-SHA equality.
+    After: equal SHAs pass; the deliberate mismatch fails with its reason.
+    """
+    state_path = tmp_path / "state.json"
+    sha = "a" * 40
+    state = _green_state(sha)
+    state["phases"]["K"]["tested_sha"] = sha
+    state["phases"]["L1"]["tested_sha"] = sha
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_last_run(tmp_path)
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda root, *args: (
+            (0, "https://example.invalid/actual.git\n", 0.0)
+            if args == ("remote", "get-url", "--push", "origin")
+            else (0, "c" * 40 + "\trefs/heads/main\n", 0.0)
+            if args == ("ls-remote", "origin", "refs/heads/main")
+            else (0, "", 0.0)
+        ),
+    )
+
+    payload, rc = check_presuite._receipt("motor", tmp_path, tmp_path, sha, state)
+    assert rc == 0
+    assert payload["verdict"] == "PASS"
+    assert all(
+        payload["phases"][phase]["tested_sha"] == sha
+        for phase in ("K", "L1", "PS", "S", "PP")
+    )
+
+    state["phases"]["S"]["tested_sha"] = "d" * 40
+    payload, rc = check_presuite._receipt("motor", tmp_path, tmp_path, sha, state)
+    assert rc == 1
+    assert payload["verdict"] == "FAIL"
+    assert "tested-sha-mismatch" in payload["reason"]
+    assert "S=" in payload["reason"]
+
+
+def test_receipt_uses_last_run_window_for_suite_phase(tmp_path, monkeypatch):
+    """Before: phases.S contains seal-verification timestamps.
+    During: provide a distinct pytest-safe last-run suite window.
+    After: receipt S timestamps come only from last-run.json.
+    """
+    state_path = tmp_path / "state.json"
+    sha = "a" * 40
+    state = _green_state(sha)
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_last_run(tmp_path)
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda root, *args: (
+            (0, "https://example.invalid/actual.git\n", 0.0)
+            if args == ("remote", "get-url", "--push", "origin")
+            else (0, "c" * 40 + "\trefs/heads/main\n", 0.0)
+            if args == ("ls-remote", "origin", "refs/heads/main")
+            else (0, "", 0.0)
+        ),
+    )
+
+    payload, rc = check_presuite._receipt("motor", tmp_path, tmp_path, sha, state)
+    assert rc == 0
+    assert payload["phases"]["S"]["started_at"] == "last-run-suite-start"
+    assert payload["phases"]["S"]["finished_at"] == "last-run-suite-finish"
+    assert payload["phases"]["S"]["started_at"] != state["phases"]["S"]["started_at"]
+
+
 def test_run_pp_loads_authorizer_from_motor_when_destination_has_no_script(
     tmp_path, monkeypatch
 ):
@@ -134,6 +284,7 @@ def test_run_pp_loads_authorizer_from_motor_when_destination_has_no_script(
     sha = "a" * 40
     state_path = destino / "state.json"
     state_path.write_text(json.dumps(_green_state(sha, "destino")), encoding="utf-8")
+    _write_last_run(destino)
 
     def fake_git(root, *args):
         del root
@@ -393,6 +544,7 @@ def test_real_pp_receipt_is_accepted_and_three_rejections_are_typed(
     sha = "a" * 40
     state_path = root / "state.json"
     state_path.write_text(json.dumps(_green_state(sha)), encoding="utf-8")
+    _write_last_run(root)
 
     def fake_git(repo_root, *args):
         del repo_root

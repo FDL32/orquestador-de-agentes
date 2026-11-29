@@ -407,6 +407,21 @@ def _phase_entry(
     return state.get("phases", {}).get(phase, {})
 
 
+def _suite_window(root: Path) -> tuple[Any, Any]:
+    """Before: *root* identifies the repository whose suite was tested.
+    During: read the canonical pytest-safe run stamp without inventing values.
+    After: return its suite timestamps, or ``(None, None)`` when unreadable.
+    """
+    path = root / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    return data.get("started_at"), data.get("finished_at")
+
+
 def _receipt(
     repo: str, root: Path, motor_root: Path, sha: str, state: dict[str, Any]
 ) -> tuple[dict[str, Any], int]:
@@ -428,8 +443,9 @@ def _receipt(
             "reason": "remote-unreadable",
         }, 1
     derived_repo = auth._repo_from_url(url)
-    rc_remote, remote, _ = _git(root, "ls-remote", "origin", "HEAD")
+    rc_remote, remote, _ = _git(root, "ls-remote", "origin", "refs/heads/main")
     remote_sha = remote.split()[0] if rc_remote == 0 and remote.split() else ""
+    suite_started, suite_finished = _suite_window(root)
     phases = {}
     for phase in ("K", "L1", "PS", "S", "PP"):
         item = _phase_entry(state, phase, repo, sha)
@@ -437,21 +453,40 @@ def _receipt(
             key: item.get(key)
             for key in ("verdict", "rc", "started_at", "finished_at", "sha256")
         }
+        if phase in {"K", "L1"}:
+            phases[phase]["tested_sha"] = sha
+        elif phase == "PS":
+            phases[phase]["tested_sha"] = item.get("sha", sha) if item else None
+        elif phase == "S":
+            phases[phase]["tested_sha"] = item.get("tested_sha")
+            phases[phase]["started_at"] = suite_started
+            phases[phase]["finished_at"] = suite_finished
+        else:
+            phases[phase]["tested_sha"] = sha
     phases["PP"] = {
         "verdict": "PASS",
         "started_at": _now(),
         "finished_at": _now(),
         "sha256": "",
+        "tested_sha": sha,
     }
-    verdict = (
-        "PASS"
-        if all(
-            item.get("verdict") in {"GREEN", "PASS"} and item.get("rc", 0) == 0
-            for item in phases.values()
-            if item
-        )
-        else "FAIL"
-    )
+    mismatches = {
+        name: phases[name].get("tested_sha")
+        for name in ("PS", "S", "PP")
+        if phases[name].get("tested_sha") != sha
+    }
+    reasons = []
+    if mismatches:
+        details = ", ".join(f"{name}={value!r}" for name, value in mismatches.items())
+        reasons.append(f"tested-sha-mismatch: {details}; expected={sha!r}")
+    if suite_started is None or suite_finished is None:
+        reasons.append("suite-window-unreadable")
+    if not all(
+        item.get("verdict") in {"GREEN", "PASS"} and item.get("rc", 0) == 0
+        for item in phases.values()
+    ):
+        reasons.append("phase-failed")
+    verdict = "PASS" if not reasons else "FAIL"
     payload = {
         "pipeline_id": state.get("pipeline_id"),
         "repo": derived_repo,
@@ -460,6 +495,8 @@ def _receipt(
         "verdict": verdict,
         "phases": phases,
     }
+    if reasons:
+        payload["reason"] = "; ".join(reasons)
     path = (
         root
         / ".agent"
