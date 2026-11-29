@@ -2511,7 +2511,9 @@ def resolve_focal_args_from_range(
     Before: ``range_spec`` identifies the commits to inspect and ``project_root``
         is the repository whose tests may be selected.
     During: ask Git for changed paths in that range and map implementation stems
-        to concrete test files without consulting the working-tree diff.
+        to concrete test files without consulting the working-tree diff. This is
+        deliberately INFORMATIVE/best-effort by filename; it is not a complete
+        import-consumer graph and must never be presented as one.
     After: return explicit test paths or an auditable fallback reason.
     """
     root = (project_root or _PROJECT_ROOT_BOOTSTRAP).resolve()

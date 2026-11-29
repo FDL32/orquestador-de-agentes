@@ -15,6 +15,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -41,6 +42,12 @@ STEP_NAMES = (
     "PS10",
 )
 BLOCKING_STEPS = set(STEP_NAMES) - {"PS6a", "PS6b", "PS10"}
+COLD_IMPORT_MODULES = (
+    "scripts.flight.check_presuite",
+    "scripts.run_pytest_safe",
+    "scripts.flight.verify_user_authorization",
+)
+MIN_FREE_DISK_BYTES = 100 * 1024 * 1024
 
 
 def _script_path(*parts: str) -> str:
@@ -120,6 +127,168 @@ def _range_spec(root: Path) -> str:
     return f"{remote_ref}..HEAD"
 
 
+def _ps0b_role_gate(root: Path, motor_root: Path) -> tuple[int, str]:
+    """Measure the active role marker without inventing a process identity.
+
+    Before: ``root`` is the checkout under test and ``motor_root`` contains the
+        canonical role-gate implementation.
+    During: read the controller-owned TURN projection and reuse its evaluator.
+    After: return GREEN for an explicit Manager/exemption, FAIL for an explicit
+        non-Manager role, or NO_VERIFICABLE when no role marker is readable.
+    """
+    try:
+        gate = _load_script(
+            motor_root,
+            _script_path("scripts", "check_manager_role_for_suite.py"),
+            "check_manager_role_for_suite_presuite",
+        )
+        turn_path = root / ".agent" / "collaboration" / "TURN.md"
+        exemption = getattr(gate, "SELFCHECK_EXEMPT_ENV", "")
+        if exemption and os.environ.get(exemption, "").strip():
+            allowed, reason = gate.evaluate_role_gate(root, env=dict(os.environ))
+            return (0 if allowed else 1), f"role-gate: {reason}"
+        if not turn_path.is_file():
+            return 3, f"role-gate: NO_VERIFICABLE marker absent: {turn_path}"
+        role = gate.read_turn_role(turn_path)
+        if role is None:
+            return 3, f"role-gate: NO_VERIFICABLE marker unreadable: {turn_path}"
+        allowed, reason = gate.evaluate_role_gate(root, env=dict(os.environ))
+        return (0 if allowed else 1), f"role-gate: {reason}"
+    except (OSError, ImportError, AttributeError) as exc:
+        return 3, f"role-gate: NO_VERIFICABLE ({type(exc).__name__}: {exc})"
+
+
+def _ps0b_lock_check(root: Path, motor_root: Path) -> tuple[int, str]:
+    """Reuse pytest-safe liveness semantics to reject a present lock."""
+    lock_path = root / ".agent" / "runtime" / "pytest-safe" / "pytest.lock"
+    if not lock_path.exists():
+        return 0, "pytest-lock: absent"
+    try:
+        runner = _load_script(
+            motor_root,
+            _script_path("scripts", "run_pytest_safe.py"),
+            "run_pytest_safe_presuite_lock",
+        )
+        data = json.loads(lock_path.read_text(encoding="utf-8"))
+        pid = int(data.get("pid", 0) or 0)
+        if pid and runner.is_pid_running(pid):
+            return 1, f"pytest-lock: active pid={pid}"
+        return 1, f"pytest-lock: stale or malformed pid={pid}"
+    except (
+        OSError,
+        UnicodeError,
+        json.JSONDecodeError,
+        ValueError,
+        AttributeError,
+    ) as exc:
+        return 1, f"pytest-lock: unreadable ({type(exc).__name__}: {exc})"
+
+
+def _ps0b_foreign_pytest(root: Path, motor_root: Path) -> tuple[int, str]:
+    """Reuse pytest-safe process census and fail on another pytest session."""
+    del root
+    try:
+        runner = _load_script(
+            motor_root,
+            _script_path("scripts", "run_pytest_safe.py"),
+            "run_pytest_safe_presuite_foreign",
+        )
+        counts, errors = runner._probe_foreign_pytest()
+        if counts is None:
+            return 3, f"foreign-pytest: NO_VERIFICABLE {'; '.join(errors)}"
+        if counts.get("sessions", 0):
+            return 1, f"foreign-pytest: {counts}"
+        return 0, f"foreign-pytest: {counts}"
+    except (OSError, ImportError, AttributeError) as exc:
+        return 3, f"foreign-pytest: NO_VERIFICABLE ({type(exc).__name__}: {exc})"
+
+
+def _ps0b_observations(root: Path, motor_root: Path) -> tuple[int, str]:
+    """Measure all five PS0b conditions and preserve each individual result."""
+    checks: list[tuple[str, int, str]] = []
+    env_bad = [
+        name for name in ("PYTHONIOENCODING", "PYTHONUTF8") if name in os.environ
+    ]
+    checks.append(
+        (
+            "hermetic-environment",
+            1 if env_bad else 0,
+            "FAIL inherited: " + ", ".join(env_bad)
+            if env_bad
+            else "GREEN absent encoding variables",
+        )
+    )
+    role_rc, role_text = _ps0b_role_gate(root, motor_root)
+    checks.append(("role-gate", role_rc, role_text))
+    lock_rc, lock_text = _ps0b_lock_check(root, motor_root)
+    checks.append(("pytest-lock", lock_rc, lock_text))
+    foreign_rc, foreign_text = _ps0b_foreign_pytest(root, motor_root)
+    checks.append(("foreign-pytest", foreign_rc, foreign_text))
+    try:
+        free = shutil.disk_usage(root).free
+        disk_rc = 0 if free >= MIN_FREE_DISK_BYTES else 1
+        disk_text = f"disk-free: {free} bytes (minimum {MIN_FREE_DISK_BYTES})"
+    except OSError as exc:
+        disk_rc = 3
+        disk_text = f"disk-free: NO_VERIFICABLE ({type(exc).__name__}: {exc})"
+    checks.append(("disk-free", disk_rc, disk_text))
+    rc = (
+        1
+        if any(item[1] == 1 for item in checks)
+        else (3 if any(item[1] == 3 for item in checks) else 0)
+    )
+    return rc, "\n".join(
+        f"{name}: rc={check_rc} {text}" for name, check_rc, text in checks
+    ) + "\n"
+
+
+def _run_precommit_prepush(root: Path) -> tuple[int, str, float]:
+    """Run the same pre-commit pre-push stage measured by the real hook."""
+    return _run(
+        [
+            sys.executable,
+            "-m",
+            "pre_commit",
+            "run",
+            "--hook-stage",
+            "pre-push",
+            "--all-files",
+        ],
+        root,
+    )
+
+
+def _run_prepush_6p(root: Path, motor_root: Path) -> tuple[int, str, float]:
+    """Run the push wrapper and encoding guard with the push repository root."""
+    started = time.monotonic()
+    prepush = motor_root / "scripts" / "prepush_check.py"
+    encoding = motor_root / "scripts" / "check_encoding_guard.py"
+    rc_pre, out_pre, _ = _run(
+        [sys.executable, str(prepush), "--project-root", str(root)], motor_root
+    )
+    rc_encoding, out_encoding, _ = _run([sys.executable, str(encoding)], root)
+    output = (
+        f"[prepush_check] rc={rc_pre}\n{out_pre}"
+        f"[encoding_guard] rc={rc_encoding}\n{out_encoding}"
+    )
+    return max(rc_pre, rc_encoding), output, time.monotonic() - started
+
+
+def _cold_imports(
+    motor_root: Path, modules: tuple[str, ...] = COLD_IMPORT_MODULES
+) -> tuple[int, str, float]:
+    """Import each touched script in an isolated ``python -I`` subprocess."""
+    started = time.monotonic()
+    outputs: list[str] = []
+    rc = 0
+    for module in modules:
+        code = f"import sys; sys.path.insert(0, {str(motor_root)!r}); import {module}"
+        item_rc, output, _ = _run([sys.executable, "-I", "-c", code], motor_root)
+        rc = max(rc, item_rc)
+        outputs.append(f"{module}: rc={item_rc}\n{output}")
+    return rc, "\n".join(outputs), time.monotonic() - started
+
+
 def _step_commands(
     repo: str, root: Path, motor_root: Path, sha: str
 ) -> dict[str, tuple[int, str, float]]:
@@ -134,12 +303,8 @@ def _step_commands(
         out + f"cwd_chars={len(str(root))}\n",
         duration,
     )
-    env_bad = any(name in os.environ for name in ("PYTHONIOENCODING", "PYTHONUTF8"))
-    result["PS0b"] = (
-        1 if env_bad else 0,
-        "hermetic environment\n" if not env_bad else "inherited encoding environment\n",
-        0.0,
-    )
+    ps0b_rc, ps0b_text = _ps0b_observations(root, motor_root)
+    result["PS0b"] = (ps0b_rc, ps0b_text, 0.0)
 
     auth = _load_script(
         motor_root,
@@ -154,7 +319,7 @@ def _step_commands(
         result["PS2-pre"] = (0 if link.exists() else 1, str(link), 0.0)
     else:
         result["PS2-pre"] = (0, "not-applicable", 0.0)
-    result["PS2"] = (3, "NO_VERIFICABLE hasta medir N1", 0.0)
+    result["PS2"] = _run_precommit_prepush(root)
 
     def command_step(name: str, *args: str) -> None:
         rc2, out2, d2 = _run([sys.executable, *args], root)
@@ -162,10 +327,9 @@ def _step_commands(
 
     if repo == "destino":
         command_step("PS3", _script_path("scripts", "check_backlog_contract.py"))
-        result["PS4"] = (0, "hook-equivalent check delegated to PS2", 0.0)
     else:
         result["PS3"] = (0, "not-applicable", 0.0)
-        result["PS4"] = (0, "not-applicable", 0.0)
+    result["PS4"] = _run_prepush_6p(root, motor_root)
     if repo == "motor":
         command_step(
             "PS5",
@@ -198,9 +362,8 @@ def _step_commands(
         "rojo conocido bloquea S" if result["PS6b"][0] == 1 else "sin rojo conocido",
         0.0,
     )
-    rc2, out2, d2 = _run([sys.executable, "-I", "-c", "import pathlib, json"], root)
-    result["PS7"] = (rc2, out2, d2)
-    result["PS8"] = (0, "prepush and encoding gates delegated to closeout", 0.0)
+    result["PS7"] = _cold_imports(motor_root)
+    result["PS8"] = _run_prepush_6p(root, motor_root)
     if repo == "motor":
         command_step("PS9", _script_path("scripts", "check_guard_wiring.py"))
     else:
@@ -245,14 +408,14 @@ def _phase_entry(
 
 
 def _receipt(
-    repo: str, root: Path, sha: str, state: dict[str, Any]
+    repo: str, root: Path, motor_root: Path, sha: str, state: dict[str, Any]
 ) -> tuple[dict[str, Any], int]:
     """Before: state contains the completed phase observations.
     During: compose the operational PP receipt and derive the remote identity.
     After: write one receipt in pipeline_close and return its verdict/rc.
     """
     auth = _load_script(
-        root,
+        motor_root,
         _script_path("scripts", "flight", "verify_user_authorization.py"),
         "verify_user_authorization_receipt",
     )
@@ -331,7 +494,7 @@ def run_pp(repo: str, root: Path, motor_root: Path, sha: str, state_path: Path) 
         and observations["PP-clean"][0] == 0
         and not observations["PP-clean"][1].strip()
     )
-    _payload, receipt_rc = _receipt(repo, root, sha, state)
+    _payload, receipt_rc = _receipt(repo, root, motor_root, sha, state)
     print(f"STEP PP: {'GREEN' if ok and receipt_rc == 0 else 'FAIL'} duration_s=0.00")
     print(f"VERDICT: {'GREEN' if ok and receipt_rc == 0 else 'FAIL'}")
     return 0 if ok and receipt_rc == 0 else 1

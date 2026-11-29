@@ -4946,19 +4946,19 @@ def _191a_clear_inherited_ioencoding(monkeypatch):
 
 
 def test_resolve_focal_args_from_range_uses_explicit_git_range(tmp_path, monkeypatch):
-    """Before: a commit range names a script change and a matching consumer.
-    During: resolve the focal subset from Git output for that range.
-    After: return the consumer test without consulting the working-tree diff.
+    """Before: a commit range changes a helper consumed by an unrelated test name.
+    During: resolve the focal subset using the documented filename heuristic.
+    After: no consumer is falsely selected; the result is explicitly informative.
     """
     from scripts import run_pytest_safe as runner
 
-    test_file = tmp_path / "tests" / "unit" / "test_widget.py"
+    test_file = tmp_path / "tests" / "unit" / "test_feature_x.py"
     test_file.parent.mkdir(parents=True)
     test_file.write_text("def test_widget(): pass\n", encoding="utf-8")
 
     class Result:
         returncode = 0
-        stdout = "scripts/widget.py\n"
+        stdout = "scripts/shared_helper.py\n"
         stderr = ""
 
     monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: Result())
@@ -4967,5 +4967,5 @@ def test_resolve_focal_args_from_range_uses_explicit_git_range(tmp_path, monkeyp
         "origin/main..HEAD", project_root=tmp_path
     )
 
-    assert selected == ["tests/unit/test_widget.py"]
-    assert reason is None
+    assert selected == []
+    assert reason == "range_no_safe_mapping: no consumer test resolved"
