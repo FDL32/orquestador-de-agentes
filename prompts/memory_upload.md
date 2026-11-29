@@ -154,6 +154,7 @@ Si no existe el sidecar o el guard rechazo, NO promuevas memoria hasta resolver.
 Procedimiento de promoción (con confirmación humana explícita):
 
 1. Muestra el JSON exacto que se insertaría y **espera aprobación**.
+   En el cierre de pipeline de un vuelo, esa aprobación se pide con el push y lo aprobado se incorpora al inicio del pipeline siguiente: ver .agent/rules/common/flight_push_policy.md, subsección "Memoria del cierre de pipeline" (WOT-2026-239q; messageId 90b32f19-5a31-4673-99ec-a983d9d2905d).
 2. **Materializa el JSON aprobado en el `observations.jsonl` del worktree source.**
    El reconciliador NO recibe el JSON por CLI: `reconcile_portable_memory.py` solo
    lee `<source>/.agent/runtime/memory/observations.jsonl`, filtra las lecciones y

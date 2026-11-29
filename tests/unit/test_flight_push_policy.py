@@ -14,6 +14,8 @@ vuelo real obedece la norma, solo evita que la clausula se pierda sin querer):
       al final de la cola/vuelo.
   (e) ``prompts/orchestrator_session_bootstrap_design.md`` exige que el plan
       de vuelo declare la decision de publicacion POR ADELANTADO.
+  (f) ``flight_push_policy.md`` fija la subseccion "Memoria del cierre de
+      pipeline" y ``memory_upload.md`` la referencia sin renumerar (WOT-2026-239q).
 
 Rigor proporcional (documentation): la barrera es textual; no hay logica de
 produccion que ejecutar.
@@ -29,6 +31,7 @@ _AGENTS = _MOTOR_ROOT / "AGENTS.md"
 _FLIGHT_PUSH_POLICY = (
     _MOTOR_ROOT / ".agent" / "rules" / "common" / "flight_push_policy.md"
 )
+_MEMORY_UPLOAD = _MOTOR_ROOT / "prompts" / "memory_upload.md"
 _BATCH = _MOTOR_ROOT / "prompts" / "orchestrator_autonomous_ticket_batch.md"
 _CODEONLY = _MOTOR_ROOT / "prompts" / "orchestrator_pipeline_codeonly.md"
 _BOOTSTRAP = _MOTOR_ROOT / "prompts" / "orchestrator_session_bootstrap.md"
@@ -86,3 +89,27 @@ def test_design_prompt_requires_publication_decision_up_front() -> None:
     text = _read(_DESIGN)
     assert "PUBLICACION: autorizada | pendiente" in text
     assert "UNA sola vez al final de TODOS" in text
+
+
+def test_flight_push_policy_declares_pipeline_close_memory_contract() -> None:
+    text = _read(_FLIGHT_PUSH_POLICY)
+    start_marker = "#### Memoria del cierre de pipeline"
+    end_marker = "#### Extension: push a una rama con trafico concurrente"
+    start = text.index(start_marker)
+    end = text.index(end_marker, start)
+    subsection = text[start:end]
+    assert subsection.strip()
+    assert "la APRUEBA el usuario" in subsection
+    assert "MISMO momento en que se le presenta el push" in subsection
+    assert "primero se hace el" in subsection
+    push_index = subsection.index("push y despues")
+    next_pipeline_index = subsection.index("INICIO del pipeline siguiente")
+    assert push_index < next_pipeline_index
+    assert "90b32f19-5a31-4673-99ec-a983d9d2905d" in subsection
+    assert "MESSAGEID_USUARIO_PENDIENTE" not in subsection
+
+
+def test_memory_upload_points_to_flight_push_policy_memory_contract() -> None:
+    text = _read(_MEMORY_UPLOAD)
+    assert ".agent/rules/common/flight_push_policy.md" in text
+    assert "90b32f19-5a31-4673-99ec-a983d9d2905d" in text

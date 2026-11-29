@@ -30,6 +30,15 @@ y `_range_commit_count` rechaza `not-ancestor` en `:1216-1245`.
 - **Alcance:** todo vuelo con uno o mas tickets. Un ticket suelto que NO forma parte de un
   vuelo puede pushearse al cerrarlo; si forma parte de un vuelo, espera al final del vuelo.
 
+#### Memoria del cierre de pipeline: se presenta con el push (WOT-2026-239q)
+
+La seccion de memoria del cierre de pipeline (la parte de anadir a la memoria; lo que se
+presenta es lo que ya exige `prompts/memory_upload.md`, procedimiento de promocion, paso 1)
+la APRUEBA el usuario. Se le presenta en el MISMO momento en que se le presenta el push,
+que es el momento en que se interactua con el usuario. Si la aprueba, primero se hace el
+push y despues, al INICIO del pipeline siguiente, se incorporan la memoria y las demas
+optimizaciones de proceso. (CAMBIO 2026-11-28; id 90b32f19-5a31-4673-99ec-a983d9d2905d)
+
 #### Extension: push a una rama con trafico concurrente de otras sesiones (2026-10-14)
 
 > Este apartado es el mecanismo GIT reactivo (que hacer cuando la rama ya avanzo). La capa
