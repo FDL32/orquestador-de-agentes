@@ -55,11 +55,15 @@ def init_repo(tmp_path: Path, backlog_extra: str = "", archive_extra: str = "") 
     """Repo real con origin/main; las filas extra viajan en el commit BASE."""
     repo = tmp_path / "repo"
     (repo / ".agent" / "collaboration" / "_archive").mkdir(parents=True)
+    (repo / ".agent" / "config").mkdir(parents=True)
     git(tmp_path, "init", "--bare", "origin.git")
     git(repo, "init", "-b", "main")
     git(repo, "config", "user.email", "builder@example.com")
     git(repo, "config", "user.name", "Builder Test")
     (repo / "README.md").write_text("# repo\n", encoding="utf-8")
+    (repo / ".agent" / "config" / "motor_destination_link.json").write_text(
+        '{"ticket_prefix": "WOT"}\n', encoding="utf-8"
+    )
     (repo / BACKLOG_REL).write_text(HEADER + backlog_extra, encoding="utf-8")
     (repo / ARCHIVE_REL).write_text("# Archivo\n" + archive_extra, encoding="utf-8")
     git(repo, "add", ".")
