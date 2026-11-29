@@ -246,7 +246,12 @@ def _ps0b_observations(root: Path, motor_root: Path) -> tuple[int, str]:
 
 
 def _run_precommit_prepush(root: Path) -> tuple[int, str, float]:
-    """Run the same pre-commit pre-push stage measured by the real hook."""
+    """Before: root has the remote range used by the push under test.
+    During: run pre-commit's pre-push hooks over remote-to-HEAD changes.
+    After: return the hook executor's unmodified rc, output, and duration.
+    """
+    range_spec = _range_spec(root)
+    from_ref, to_ref = range_spec.split("..", maxsplit=1)
     return _run(
         [
             sys.executable,
@@ -255,7 +260,10 @@ def _run_precommit_prepush(root: Path) -> tuple[int, str, float]:
             "run",
             "--hook-stage",
             "pre-push",
-            "--all-files",
+            "--from-ref",
+            from_ref,
+            "--to-ref",
+            to_ref,
         ],
         root,
     )
@@ -296,7 +304,8 @@ def _step_commands(
     repo: str, root: Path, motor_root: Path, sha: str
 ) -> dict[str, tuple[int, str, float]]:
     """Before: repository context is available.
-    During: execute the deterministic checks shared by PS and PP. PS0a is
+    During: execute the deterministic checks shared by PS and PP. PS2 runs the
+        measured pre-push hook over the remote-to-HEAD range. PS0a is
         explicitly NO_VERIFICABLE until the literal m-22 worktree/porcelain/
         ``uv sync`` contract is implemented. PS2-pre and PS4 are honest
         deferred checks, while PS8 is the implemented push-wrapper measurement.
@@ -332,7 +341,7 @@ def _step_commands(
             result["PS2-pre"] = (1, str(link), 0.0)
     else:
         result["PS2-pre"] = (0, "not-applicable", 0.0)
-    result["PS2"] = (3, "NO_VERIFICABLE hasta medir N1", 0.0)
+    result["PS2"] = _run_precommit_prepush(root)
 
     def command_step(name: str, *args: str) -> None:
         rc2, out2, d2 = _run([sys.executable, *args], root)
@@ -520,6 +529,22 @@ def _remote_verdict(root: Path, sha: str) -> tuple[str, list[str]]:
     return remote_sha, reasons
 
 
+def _backup_receipt(path: Path) -> None:
+    """Before: path may contain a receipt that will be replaced.
+    During: copy its bytes to a timestamped sibling without decoding them.
+    After: preserve the previous receipt, or raise its I/O failure.
+    """
+    if not path.exists():
+        return
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = path.with_name(f"{path.stem}.prev-{stamp}{path.suffix}")
+    suffix = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.stem}.prev-{stamp}-{suffix}{path.suffix}")
+        suffix += 1
+    backup.write_bytes(path.read_bytes())
+
+
 def _receipt(
     repo: str,
     root: Path,
@@ -603,6 +628,13 @@ def _receipt(
         / f"receipt_{derived_repo}_{sha}.json"
     )
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _backup_receipt(path)
+    except OSError:
+        reasons.append("receipt-backup-failed")
+        payload["verdict"] = "FAIL"
+        payload["reason"] = "; ".join(reasons)
+        return payload, 1
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )

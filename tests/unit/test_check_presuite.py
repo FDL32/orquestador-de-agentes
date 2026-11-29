@@ -60,6 +60,50 @@ def _add_main_remote(path: Path, tmp_path: Path) -> None:
     _git(path, "push", "origin", "main")
 
 
+def _commit_range_change(path: Path) -> str:
+    """Before: path has a pushed main commit and a pre-commit config.
+    During: add one changed file and commit it after the remote tip.
+    After: return the new HEAD SHA used as the pre-push range endpoint.
+    """
+    (path / "file.txt").write_text("range change\n", encoding="utf-8")
+    _git(path, "add", "file.txt", ".pre-commit-config.yaml")
+    _git(
+        path,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "range change",
+    )
+    return _git(path, "rev-parse", "HEAD")
+
+
+def _prepare_precommit_range_repo(tmp_path: Path, hook_name: str, rc: int):
+    """Before: a fresh repository needs a real pre-push hook scenario.
+    During: configure the hook, push main, and create one commit in range.
+    After: return the repository and its post-remote HEAD SHA.
+    """
+    root = _init_repo(tmp_path / f"{hook_name}-range")
+    (root / ".pre-commit-config.yaml").write_text(
+        f"""repos:
+  - repo: local
+    hooks:
+      - id: {hook_name}
+        name: {hook_name}
+        entry: python -c 'import sys; sys.exit({rc})'
+        language: system
+        stages: [pre-push]
+        always_run: true
+""",
+        encoding="utf-8",
+    )
+    _add_main_remote(root, tmp_path)
+    sha = _commit_range_change(root)
+    return root, sha
+
+
 def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     """Create state through the production pipeline and return its flat state.
 
@@ -172,6 +216,37 @@ def _write_last_run(root: Path) -> None:
         ),
         encoding="utf-8",
     )
+
+
+def _patch_ps2_step_dependencies(monkeypatch) -> None:
+    """Before: PS2 must run for a real repository without paying other steps.
+    During: keep Git and pre-commit real while stubbing unrelated PS checks.
+    After: _step_commands reaches the production PS2 executor unchanged.
+    """
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    real_run = check_presuite._run
+
+    def selective_run(argv, cwd):
+        if argv and (argv[0] == "git" or "pre_commit" in argv):
+            return real_run(argv, cwd)
+        return 0, "ok", 0.0
+
+    monkeypatch.setattr(check_presuite, "_run", selective_run)
 
 
 def test_run_ps_measures_all_steps_after_failures(tmp_path, monkeypatch, capsys):
@@ -380,6 +455,86 @@ def test_receipt_uses_last_run_window_for_suite_phase(tmp_path, monkeypatch):
     assert payload["phases"]["S"]["started_at"] == "last-run-suite-start"
     assert payload["phases"]["S"]["finished_at"] == "last-run-suite-finish"
     assert payload["phases"]["S"]["started_at"] != state["phases"]["S"]["started_at"]
+
+
+def test_receipt_backup_preserves_previous_bytes(tmp_path, monkeypatch):
+    """Before: a first PP receipt already exists on disk.
+    During: write a second receipt with a different verdict.
+    After: one timestamped sibling preserves the previous bytes exactly.
+    """
+    root, motor, state_path, state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    _patch_destination_pp_git(monkeypatch, destino_sha)
+    path = (
+        root
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / f"receipt_destino_{destino_sha}.json"
+    )
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 0
+    previous_bytes = path.read_bytes()
+    state["phases"]["S"]["tested_sha"] = destino_sha
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 1
+    backups = list(path.parent.glob(f"{path.stem}.prev-*.json"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == previous_bytes
+    assert path.read_bytes() != previous_bytes
+
+
+def test_receipt_without_previous_has_no_backup(tmp_path, monkeypatch):
+    """Before: no receipt exists for this repository and SHA.
+    During: compose the first PP receipt.
+    After: no prev backup is created.
+    """
+    root, motor, state_path, _state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    _patch_destination_pp_git(monkeypatch, destino_sha)
+    receipt_dir = root / ".agent" / "runtime" / "pipeline_close"
+    receipt_path = receipt_dir / f"receipt_destino_{destino_sha}.json"
+    assert not receipt_path.exists()
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 0
+    assert not list(receipt_dir.glob(f"receipt_destino_{destino_sha}.prev-*.json"))
+
+
+def test_receipt_backup_failure_is_fail_closed(tmp_path, monkeypatch):
+    """Before: an existing receipt cannot be copied to its backup.
+    During: compose PP while the backup operation raises an I/O error.
+    After: the old bytes remain untouched and the receipt fails closed.
+    """
+    root, motor, _state_path, state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    _patch_destination_pp_git(monkeypatch, destino_sha)
+    path = (
+        root
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / f"receipt_destino_{destino_sha}.json"
+    )
+    previous_bytes = b"\xff\x00previous receipt\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(previous_bytes)
+
+    def fail_backup(_path):
+        raise OSError("synthetic backup failure")
+
+    monkeypatch.setattr(check_presuite, "_backup_receipt", fail_backup)
+    payload, rc = check_presuite._receipt(
+        "destino", root, motor, destino_sha, state, True
+    )
+
+    assert rc == 1
+    assert payload["verdict"] == "FAIL"
+    assert "receipt-backup-failed" in payload["reason"]
+    assert path.read_bytes() == previous_bytes
 
 
 def test_run_pp_loads_authorizer_from_motor_when_destination_has_no_script(
@@ -651,10 +806,8 @@ def test_ps0b_each_condition_fails_independently(tmp_path, monkeypatch, conditio
 
 def test_precommit_prepush_helper_preserves_red_hook_rc(tmp_path):
     """Before: a sandbox has a real pre-push hook that exits red.
-    During: invoke the orphaned _run_precommit_prepush helper directly.
-    After: the helper preserves the hook's non-zero return code and output;
-        production PS2 remains unverifiable until N1 is measured, as covered
-        by test_ps2_is_permanently_unverifiable_without_running_hooks.
+    During: invoke the production PS2 pre-push executor over its real range.
+    After: PS2's helper preserves the hook's non-zero return code and output.
     """
     root = _init_repo(tmp_path / "red-hook")
     (root / ".pre-commit-config.yaml").write_text(
@@ -670,6 +823,8 @@ def test_precommit_prepush_helper_preserves_red_hook_rc(tmp_path):
 """,
         encoding="utf-8",
     )
+    _add_main_remote(root, tmp_path)
+    _commit_range_change(root)
     rc, output, _ = check_presuite._run_precommit_prepush(root)
     assert rc != 0
     assert "red-hook" in output
@@ -677,10 +832,8 @@ def test_precommit_prepush_helper_preserves_red_hook_rc(tmp_path):
 
 def test_precommit_prepush_helper_preserves_green_hook_rc(tmp_path):
     """Before: a sandbox has a real pre-push hook that exits green.
-    During: invoke the orphaned _run_precommit_prepush helper directly.
-    After: the helper preserves the hook's zero return code; production PS2
-        remains unverifiable until N1 is measured, as covered by
-        test_ps2_is_permanently_unverifiable_without_running_hooks.
+    During: invoke the production PS2 pre-push executor over its real range.
+    After: PS2's helper preserves the hook's zero return code.
     """
     root = _init_repo(tmp_path / "green-hook")
     (root / ".pre-commit-config.yaml").write_text(
@@ -696,9 +849,40 @@ def test_precommit_prepush_helper_preserves_green_hook_rc(tmp_path):
 """,
         encoding="utf-8",
     )
+    _add_main_remote(root, tmp_path)
+    _commit_range_change(root)
     rc, output, _ = check_presuite._run_precommit_prepush(root)
     assert rc == 0
     assert "green-hook" in output
+
+
+def test_ps2_runs_red_hook_over_real_remote_range(tmp_path, monkeypatch):
+    """Before: a red pre-push hook has one commit in the remote-to-HEAD range.
+    During: execute PS2 through the production step map.
+    After: PS2 returns the hook's real non-zero result, not NO_VERIFICABLE.
+    """
+    root, sha = _prepare_precommit_range_repo(tmp_path, "red-ps2-hook", 1)
+    _patch_ps2_step_dependencies(monkeypatch)
+
+    observation = check_presuite._step_commands("motor", root, ROOT, sha)["PS2"]
+
+    assert observation[0] != 0
+    assert "red-ps2-hook" in observation[1]
+    assert "NO_VERIFICABLE" not in observation[1]
+
+
+def test_ps2_runs_green_hook_over_real_remote_range(tmp_path, monkeypatch):
+    """Before: a green pre-push hook has one commit in the remote-to-HEAD range.
+    During: execute PS2 through the production step map.
+    After: PS2 returns the hook's real zero result.
+    """
+    root, sha = _prepare_precommit_range_repo(tmp_path, "green-ps2-hook", 0)
+    _patch_ps2_step_dependencies(monkeypatch)
+
+    observation = check_presuite._step_commands("motor", root, ROOT, sha)["PS2"]
+
+    assert observation[0] == 0
+    assert "green-ps2-hook" in observation[1]
 
 
 def test_ps4_and_ps8_use_the_push_wrapper_rc(tmp_path, monkeypatch):
@@ -738,13 +922,17 @@ def test_ps4_and_ps8_use_the_push_wrapper_rc(tmp_path, monkeypatch):
     assert observations["PS8"][0] == 1
 
 
-def test_ps2_is_permanently_unverifiable_without_running_hooks(tmp_path, monkeypatch):
-    """Before: helper hooks could return either red or green.
-    During: execute the production step map with the PS2 hook seam forbidden.
-    After: PS2 always reports its measured-debt sentinel and does not run hooks.
+def test_ps2_forwards_precommit_result(tmp_path, monkeypatch):
+    """Before: the production PS2 executor returns a measured hook result.
+    During: execute the production step map with a deterministic hook result.
+    After: PS2 forwards rc, output, and duration without reinterpretation.
     """
     monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
-    monkeypatch.setattr(check_presuite, "_run_precommit_prepush", pytest.fail)
+    monkeypatch.setattr(
+        check_presuite,
+        "_run_precommit_prepush",
+        lambda *_: (1, "measured hook failure", 0.25),
+    )
     monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
     monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
     monkeypatch.setattr(
@@ -765,7 +953,7 @@ def test_ps2_is_permanently_unverifiable_without_running_hooks(tmp_path, monkeyp
 
     observations = check_presuite._step_commands("motor", tmp_path, ROOT, "a" * 40)
 
-    assert observations["PS2"] == (3, "NO_VERIFICABLE hasta medir N1", 0.0)
+    assert observations["PS2"] == (1, "measured hook failure", 0.25)
 
 
 def test_ps0a_is_unverifiable_without_the_literal_m22_contract(tmp_path, monkeypatch):
@@ -942,8 +1130,8 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
     """Before: K/L1/S/P/L2 are simulated green while PS/PP use _default_phase.
     During: load close_pipeline by file location and invoke the copied guard
         subprocess without fabricating its output.
-    After: each PS repository state has all fifteen parsed step records, including
-        the honest NO_VERIFICABLE deferred checks.
+        After: each PS repository state has all fifteen parsed step records, including
+            the real PS2 result and honest deferred checks.
     """
     spec = importlib.util.spec_from_file_location(
         "close_pipeline_m47", ROOT / "scripts" / "flight" / "close_pipeline.py"
@@ -984,9 +1172,8 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
         assert len(data[f"ps.{repo}.{sha}"]["steps"]) == 15
         steps = data[f"ps.{repo}.{sha}"]["steps"]
         assert {step["name"] for step in steps} == set(check_presuite.STEP_NAMES)
-        assert next(step for step in steps if step["name"] == "PS2")[
-            "verdict"
-        ].startswith("NO_VERIFICABLE")
+        ps2 = next(step for step in steps if step["name"] == "PS2")
+        assert not ps2["verdict"].startswith("NO_VERIFICABLE")
         assert next(step for step in steps if step["name"] == "PS4")[
             "verdict"
         ].startswith("NO_VERIFICABLE")
