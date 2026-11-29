@@ -4943,3 +4943,29 @@ def test_191a_p2_07_constante_78_distinta():
 def _191a_clear_inherited_ioencoding(monkeypatch):
     """Keep legacy in-process all-level harnesses independent of parent env."""
     monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+
+
+def test_resolve_focal_args_from_range_uses_explicit_git_range(tmp_path, monkeypatch):
+    """Before: a commit range names a script change and a matching consumer.
+    During: resolve the focal subset from Git output for that range.
+    After: return the consumer test without consulting the working-tree diff.
+    """
+    from scripts import run_pytest_safe as runner
+
+    test_file = tmp_path / "tests" / "unit" / "test_widget.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("def test_widget(): pass\n", encoding="utf-8")
+
+    class Result:
+        returncode = 0
+        stdout = "scripts/widget.py\n"
+        stderr = ""
+
+    monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: Result())
+
+    selected, reason = runner.resolve_focal_args_from_range(
+        "origin/main..HEAD", project_root=tmp_path
+    )
+
+    assert selected == ["tests/unit/test_widget.py"]
+    assert reason is None

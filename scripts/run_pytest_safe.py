@@ -2445,6 +2445,12 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--focal-range",
+        default=None,
+        metavar="GIT_RANGE",
+        help="Selecciona tests desde un rango Git explicito, sin leer el arbol de trabajo.",
+    )
+    parser.add_argument(
         "--xdist-workers",
         default=None,
         metavar="N|auto",
@@ -2495,6 +2501,53 @@ def resolve_focal_args(raw_args: list[str]) -> tuple[list[str], str | None]:
     if result.is_subset:
         return list(result.tests), None
     return [], result.reason
+
+
+def resolve_focal_args_from_range(
+    range_spec: str, *, project_root: Path | None = None
+) -> tuple[list[str], str | None]:
+    """Resolve a focal subset from an explicit Git range.
+
+    Before: ``range_spec`` identifies the commits to inspect and ``project_root``
+        is the repository whose tests may be selected.
+    During: ask Git for changed paths in that range and map implementation stems
+        to concrete test files without consulting the working-tree diff.
+    After: return explicit test paths or an auditable fallback reason.
+    """
+    root = (project_root or _PROJECT_ROOT_BOOTSTRAP).resolve()
+    try:
+        result = subprocess.run(  # noqa: S603
+            ["git", "diff", "--name-only", range_spec],  # noqa: S607
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+    except OSError as exc:
+        return [], f"range_unavailable: {exc}"
+    if result.returncode != 0:
+        return [], f"range_invalid: {result.stderr.strip()}"
+    changed = [
+        line.strip().replace("\\", "/")
+        for line in result.stdout.splitlines()
+        if line.strip()
+    ]
+    if not changed:
+        return [], "range_empty: no changed paths"
+    stems = {
+        Path(path).stem.removeprefix("test_")
+        for path in changed
+        if path.startswith("scripts/") and path.endswith(".py")
+    }
+    selected = sorted(
+        str(path.relative_to(root)).replace("\\", "/")
+        for path in (root / "tests").rglob("test_*.py")
+        if any(stem in path.stem for stem in stems)
+    )
+    if not selected:
+        return [], "range_no_safe_mapping: no consumer test resolved"
+    return selected, None
 
 
 def apply_focal_selection(
@@ -2814,6 +2867,17 @@ def main() -> int:  # noqa: C901
     raw_pytest_args, focal_reason = apply_focal_selection(
         list(args.pytest_args), select_from_diff=args.select_from_diff
     )
+    if args.focal_range:
+        focal_extra, focal_reason = resolve_focal_args_from_range(args.focal_range)
+        if focal_extra:
+            raw_pytest_args = [
+                "--",
+                *strip_pytest_separator(raw_pytest_args),
+                *focal_extra,
+            ]
+            print(
+                f"[pytest-safe] Focal selection from explicit range: {len(focal_extra)} test file(s)."
+            )
 
     args_mode = pytest_args_mode(raw_pytest_args)
     pytest_args = normalize_pytest_args(raw_pytest_args, args.level)

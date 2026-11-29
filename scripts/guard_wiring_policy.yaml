@@ -401,6 +401,9 @@ extra_guards:
   census_dogfooding_narrative: scripts/census_dogfooding_narrative.py
 
 wired_via:
+  check_presuite: >-
+    scripts/flight/close_pipeline.py:486 (call-site de _invoke_presuite).
+    Probe: rg -n "script_name = \"check_presuite.py\"" scripts/flight/close_pipeline.py
   # WOT-2026-175e: el detector de latido carga check_l6 por ruta dinamica;
   # el AST de frontera no alcanza la resolucion del hermano.
   check_l6: >-

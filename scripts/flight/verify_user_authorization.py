@@ -2594,6 +2594,7 @@ def _pp_receipt_candidates(
         _pp_receipt_path(root, repo, sha),
         root / name,
         root / ".agent" / "runtime" / name,
+        root / ".agent" / "runtime" / "pipeline_close" / name,
         root / "orchestrator_pipeline" / "reports" / name,
     )
 

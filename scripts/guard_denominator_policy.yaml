@@ -340,6 +340,12 @@ guards:
     skip_explicito: 'no'
     nota: 'pre-commit pass_filenames:true con files: regex (prompts/.rules); artefactos
       posicionales'
+  scripts/flight/check_presuite.py:
+    clase: external_targets
+    skip_explicito: 'no'
+    nota: universo = --repo-root recibido de close_pipeline.py (el llamador); repo-root
+      ausente o invalido hace fallar PS0a cerrado, nunca SKIP (mismo patron que
+      check_arranque_material_paths.py)
   scripts/check_prompt_bias.py:
     clase: external_targets
     skip_explicito: 'no'

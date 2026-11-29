@@ -4370,3 +4370,35 @@ def _attempt_context(tmp_path: Path):
             commit_count=1,
         ),
     )
+
+
+def test_pp_receipt_candidates_include_pipeline_close(tmp_path):
+    """Before: a receipt is stored in the pipeline-close runtime directory.
+    During: enumerate the bounded reader candidates.
+    After: the production reader can discover that location.
+    """
+    import importlib.util
+
+    path = (
+        Path(__file__).parents[2]
+        / "scripts"
+        / "flight"
+        / "verify_user_authorization.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "verify_user_authorization_candidate_test", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+    candidates = module._pp_receipt_candidates(tmp_path, "actual", "a" * 40)
+
+    assert (
+        candidates[-2]
+        == tmp_path
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / f"receipt_actual_{'a' * 40}.json"
+    )
