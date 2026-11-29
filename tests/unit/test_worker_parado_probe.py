@@ -601,6 +601,111 @@ def test_multiple_error_items_select_only_latest_usage_limit_message(
     assert worker["failureMessage"] == "new usage"
 
 
+def test_usage_limit_message_wins_over_later_irrelevant_error(
+    tmp_path: Path,
+) -> None:
+    """Select a usage-limit failure before taking the ordinal maximum.
+
+    Before: one run has a usage-limit error at a lower ordinal and a
+    higher-ordinal error from another failure class.
+    During: executes the complete item-selection path through the CLI.
+    After: the run remains a worker candidate and emits the usage-limit
+    message rather than the later irrelevant error message.
+    """
+    flight_dir = tmp_path / "flight"
+    store_path = tmp_path / "statev2.sqlite"
+    _write_registry(
+        flight_dir,
+        [
+            {
+                "code": "early-usage",
+                "threadId": "t-early-usage",
+                "role": "implantacion",
+                "status": "ACTIVA",
+            }
+        ],
+    )
+    _create_store(
+        store_path,
+        [_run_row("r-early-usage", "t-early-usage")],
+        [
+            _usage_item(
+                "i-usage-early",
+                "t-early-usage",
+                "r-early-usage",
+                "usage limit early",
+                ordinal=1,
+            ),
+            _item_row(
+                "i-timeout-late",
+                "t-early-usage",
+                "r-early-usage",
+                "error",
+                {"failure": {"class": "timeout", "message": "timeout late"}},
+                ordinal=2,
+            ),
+        ],
+    )
+    result = _run_probe(flight_dir, store_path)
+    assert result.returncode == 1
+    worker = json.loads(result.stdout)["workers"][0]
+    assert worker["failureMessage"] == "usage limit early"
+
+
+def test_irrelevant_later_notice_does_not_hide_limit_window(tmp_path: Path) -> None:
+    """Ignore unrelated system notices when selecting the quota window.
+
+    Before: a recognized five-hour notice has a lower ordinal than an
+    unrelated plugin sign-in notice in the same candidate run.
+    During: executes the complete run-local item-selection path through the
+    real CLI subprocess.
+    After: the recognized notice still supplies ``ventana == "5h"``.
+    """
+    flight_dir = tmp_path / "flight"
+    store_path = tmp_path / "statev2.sqlite"
+    _write_registry(
+        flight_dir,
+        [
+            {
+                "code": "notice-filter",
+                "threadId": "t-notice-filter",
+                "role": "implantacion",
+                "status": "ACTIVA",
+            }
+        ],
+    )
+    _create_store(
+        store_path,
+        [_run_row("r-notice-filter", "t-notice-filter")],
+        [
+            _usage_item(
+                "i-notice-filter",
+                "t-notice-filter",
+                "r-notice-filter",
+                "failure",
+            ),
+            _notice_item(
+                "n-limit",
+                "t-notice-filter",
+                "r-notice-filter",
+                "5-hour limit reached",
+                ordinal=1,
+            ),
+            _notice_item(
+                "n-unrelated",
+                "t-notice-filter",
+                "r-notice-filter",
+                "plugin sign-in required",
+                ordinal=2,
+            ),
+        ],
+    )
+    result = _run_probe(flight_dir, store_path)
+    assert result.returncode == 1
+    worker = json.loads(result.stdout)["workers"][0]
+    assert worker["ventana"] == "5h"
+
+
 def test_notices_without_usage_limit_do_not_create_worker(tmp_path: Path) -> None:
     """Keep a run excluded when it has notices but no matching error.
 

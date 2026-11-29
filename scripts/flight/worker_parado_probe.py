@@ -194,8 +194,8 @@ def _item_contribution(row: sqlite3.Row) -> tuple[str, tuple[int, str] | None]:
     Before: ``row`` is an error or system-notice row from a candidate run.
     During: validates fields needed by its type and preserves only exact
     usage-limit failures or valid notice messages.
-    After: returns a kind plus an ordinal/message pair, or ``None`` for an
-    irrelevant error class.
+    After: returns a kind tag plus either an ordinal/message pair or ``None``
+    when the item is irrelevant.
     """
     ordinal, item_type, payload = _parse_item_payload(row)
     if item_type == "error":
@@ -209,6 +209,10 @@ def _item_contribution(row: sqlite3.Row) -> tuple[str, tuple[int, str] | None]:
     message = payload.get("message")
     if not isinstance(message, str):
         raise ValueError("payload-notice-message-invalid")
+    if not any(
+        phrase in message for phrase in ("5-hour limit", "7-day limit", "the limit")
+    ):
+        return "irrelevant", None
     return "notice", (ordinal, message)
 
 
