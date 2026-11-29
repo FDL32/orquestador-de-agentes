@@ -497,6 +497,29 @@ def _receipt_phase(
     return entry
 
 
+def _remote_verdict(root: Path, sha: str) -> tuple[str, list[str]]:
+    """Before: root has an origin and sha is the candidate being received.
+    During: fetch main, read its explicit ref, and verify remote ancestry.
+    After: return the remote SHA and fail-closed reasons for unreadable or
+        advanced remote state.
+    """
+    reasons: list[str] = []
+    rc_fetch, _, _ = _git(root, "fetch", "origin", "main")
+    if rc_fetch != 0:
+        reasons.append("remote-fetch-failed")
+    rc_remote, remote, _ = _git(root, "ls-remote", "origin", "refs/heads/main")
+    remote_sha = remote.split()[0] if rc_remote == 0 and remote.split() else ""
+    if rc_remote != 0 or not remote_sha:
+        reasons.append("remote-unreadable-for-verdict")
+    if rc_fetch == 0 and rc_remote == 0 and remote_sha:
+        rc_ancestry, _, _ = _git(root, "merge-base", "--is-ancestor", remote_sha, sha)
+        if rc_ancestry == 1:
+            reasons.append("remote-advanced-not-ancestor")
+        elif rc_ancestry != 0:
+            reasons.append("remote-ancestry-unreadable")
+    return remote_sha, reasons
+
+
 def _receipt(
     repo: str,
     root: Path,
@@ -506,7 +529,8 @@ def _receipt(
     pp_ok: bool,
 ) -> tuple[dict[str, Any], int]:
     """Before: state contains the completed phase observations.
-    During: compose the operational PP receipt and derive the remote identity.
+    During: fetch the remote main ref, verify its ancestry, and compose the
+        operational PP receipt without treating an unreadable remote as safe.
     After: write one receipt in pipeline_close and return its verdict/rc.
     """
     auth = _load_script(
@@ -523,8 +547,9 @@ def _receipt(
             "reason": "remote-unreadable",
         }, 1
     derived_repo = auth._repo_from_url(url)
-    rc_remote, remote, _ = _git(root, "ls-remote", "origin", "refs/heads/main")
-    remote_sha = remote.split()[0] if rc_remote == 0 and remote.split() else ""
+    reasons: list[str] = []
+    remote_sha, remote_reasons = _remote_verdict(root, sha)
+    reasons.extend(remote_reasons)
     suite_started, suite_finished = _suite_window(root)
     phases = {
         phase: _receipt_phase(state, phase, repo, sha, suite_started, suite_finished)
@@ -545,7 +570,6 @@ def _receipt(
         for name, expected in expected_tested_sha.items()
         if not expected or phases[name].get("tested_sha") != expected
     }
-    reasons = []
     if mismatches:
         details = ", ".join(f"{name}={value!r}" for name, value in mismatches.items())
         reasons.append(

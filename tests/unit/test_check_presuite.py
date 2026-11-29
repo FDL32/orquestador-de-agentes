@@ -126,13 +126,31 @@ def _fixed_destination_receipt_fixture(tmp_path: Path):
     return root, motor, state_path, state, motor_sha, destino_sha
 
 
-def _patch_destination_pp_git(monkeypatch, sha: str) -> None:
+def _patch_destination_pp_git(
+    monkeypatch,
+    sha: str,
+    *,
+    remote_sha: str | None = None,
+    fetch_rc: int = 0,
+    remote_rc: int = 0,
+    ancestry_rc: int = 0,
+) -> None:
+    remote_sha = remote_sha or sha
+
     def fake_git(root, *args):
         del root
         if args[:3] == ("remote", "get-url", "--push"):
             return 0, "https://example.invalid/destino.git\n", 0.0
+        if args == ("fetch", "origin", "main"):
+            return fetch_rc, "", 0.0
         if args == ("ls-remote", "origin", "refs/heads/main"):
-            return 0, f"{sha}\trefs/heads/main\n", 0.0
+            return (
+                remote_rc,
+                (f"{remote_sha}\trefs/heads/main\n" if remote_rc == 0 else ""),
+                0.0,
+            )
+        if args == ("merge-base", "--is-ancestor", remote_sha, sha):
+            return ancestry_rc, "", 0.0
         if args[:2] == ("rev-parse", "HEAD"):
             return 0, f"{sha}\n", 0.0
         if args[:2] == ("status", "--porcelain"):
@@ -413,6 +431,127 @@ def test_destination_receipt_compares_s_against_motor_sha(tmp_path, monkeypatch)
     assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 0
 
 
+def test_receipt_accepts_remote_ancestor(tmp_path, monkeypatch):
+    """Before: the remote main commit is contained by the tested SHA.
+    During: fetch main and verify remote ancestry while composing PP.
+    After: a readable ancestor adds no remote failure reason.
+    """
+    root, motor, state_path, _state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    _patch_destination_pp_git(
+        monkeypatch, destino_sha, remote_sha="a" * 40, ancestry_rc=0
+    )
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 0
+    receipt = json.loads(
+        (
+            root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_destino_{destino_sha}.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "remote-" not in receipt.get("reason", "")
+
+
+def test_receipt_rejects_remote_not_ancestor(tmp_path, monkeypatch):
+    """Before: remote main contains commits absent from the tested SHA.
+    During: make merge-base report the documented non-ancestor result.
+    After: the receipt fails with the explicit remote advancement reason.
+    """
+    root, motor, state_path, _state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    _patch_destination_pp_git(
+        monkeypatch, destino_sha, remote_sha="a" * 40, ancestry_rc=1
+    )
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 1
+    receipt = json.loads(
+        (
+            root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_destino_{destino_sha}.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "remote-advanced-not-ancestor" in receipt["reason"]
+
+
+def test_receipt_rejects_remote_fetch_failure(tmp_path, monkeypatch):
+    """Before: fetching remote main fails.
+    During: compose PP with the fetch failure in the shared reasons list.
+    After: the receipt fails closed with remote-fetch-failed.
+    """
+    root, motor, state_path, _state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    _patch_destination_pp_git(monkeypatch, destino_sha, fetch_rc=2)
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 1
+    receipt = json.loads(
+        (
+            root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_destino_{destino_sha}.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "remote-fetch-failed" in receipt["reason"]
+
+
+def test_receipt_rejects_unreadable_remote_sha(tmp_path, monkeypatch):
+    """Before: ls-remote cannot read refs/heads/main.
+    During: compose PP with no usable remote SHA.
+    After: the receipt fails closed with remote-unreadable-for-verdict.
+    """
+    root, motor, state_path, _state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    _patch_destination_pp_git(monkeypatch, destino_sha, remote_rc=2)
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 1
+    receipt = json.loads(
+        (
+            root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_destino_{destino_sha}.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "remote-unreadable-for-verdict" in receipt["reason"]
+
+
+def test_receipt_rejects_unreadable_remote_ancestry(tmp_path, monkeypatch):
+    """Before: merge-base cannot decide remote ancestry.
+    During: return an unexpected Git status from the ancestry check.
+    After: the receipt fails closed with remote-ancestry-unreadable.
+    """
+    root, motor, state_path, _state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    _patch_destination_pp_git(
+        monkeypatch, destino_sha, remote_sha="a" * 40, ancestry_rc=128
+    )
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 1
+    receipt = json.loads(
+        (
+            root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_destino_{destino_sha}.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "remote-ancestry-unreadable" in receipt["reason"]
+
+
 def test_destination_receipt_rejects_wrong_motor_s_sha(tmp_path, monkeypatch):
     """Before: S reports a SHA different from the motor SHA.
     During: compose the destination PP receipt.
@@ -510,10 +649,12 @@ def test_ps0b_each_condition_fails_independently(tmp_path, monkeypatch, conditio
     assert condition in failed[0]
 
 
-def test_ps2_runs_a_red_precommit_hook(tmp_path):
+def test_precommit_prepush_helper_preserves_red_hook_rc(tmp_path):
     """Before: a sandbox has a real pre-push hook that exits red.
-    During: invoke the same pre-commit stage as the production hook.
-    After: PS2 preserves the hook's non-zero return code and output.
+    During: invoke the orphaned _run_precommit_prepush helper directly.
+    After: the helper preserves the hook's non-zero return code and output;
+        production PS2 remains unverifiable until N1 is measured, as covered
+        by test_ps2_is_permanently_unverifiable_without_running_hooks.
     """
     root = _init_repo(tmp_path / "red-hook")
     (root / ".pre-commit-config.yaml").write_text(
@@ -534,10 +675,12 @@ def test_ps2_runs_a_red_precommit_hook(tmp_path):
     assert "red-hook" in output
 
 
-def test_ps2_runs_a_green_precommit_hook(tmp_path):
+def test_precommit_prepush_helper_preserves_green_hook_rc(tmp_path):
     """Before: a sandbox has a real pre-push hook that exits green.
-    During: invoke the production pre-push stage.
-    After: PS2 reports the real zero return code.
+    During: invoke the orphaned _run_precommit_prepush helper directly.
+    After: the helper preserves the hook's zero return code; production PS2
+        remains unverifiable until N1 is measured, as covered by
+        test_ps2_is_permanently_unverifiable_without_running_hooks.
     """
     root = _init_repo(tmp_path / "green-hook")
     (root / ".pre-commit-config.yaml").write_text(
