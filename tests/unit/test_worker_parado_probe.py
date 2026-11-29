@@ -792,6 +792,42 @@ def test_registry_and_store_bytes_are_unchanged_and_store_connection_is_read_onl
     assert "from scripts.flight import comms_alert" not in source
 
 
+def test_cli_reads_store_in_one_explicit_transaction(tmp_path: Path) -> None:
+    """Require one read transaction around every production store query.
+
+    Before: the hermetic fixture contains one valid stopped worker and the
+    production probe has no explicit transaction assertion in this test.
+    During: executes the real CLI subprocess, then inspects the source ordering
+    because a transaction opened inside that subprocess is not observable from
+    a separate process without introducing timing-dependent concurrency.
+    After: the CLI still emits the worker and the source opens ``BEGIN`` before
+    ``_check_schema`` and rolls it back in the connection's ``finally`` block.
+    """
+    flight_dir, store_path = _sample_fixture(tmp_path)
+    result = _run_probe(flight_dir, store_path)
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["n"] == 2
+
+    source = PROBE.read_text(encoding="utf-8")
+    begin_positions = [
+        position
+        for position in (
+            source.find('connection.execute("BEGIN")'),
+            source.find('connection.execute("BEGIN DEFERRED")'),
+        )
+        if position >= 0
+    ]
+    assert begin_positions, "detect() must explicitly begin its read transaction"
+    begin_position = min(begin_positions)
+    check_schema_position = source.index("_check_schema(connection)")
+    assert begin_position < check_schema_position
+
+    finally_position = source.index("        finally:", check_schema_position)
+    rollback_position = source.find('connection.execute("ROLLBACK")', finally_position)
+    assert rollback_position >= 0
+    assert rollback_position > finally_position
+
+
 def test_account_cycle_accepts_canonical_event_and_rejects_unknown(
     tmp_path: Path,
 ) -> None:

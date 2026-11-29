@@ -290,10 +290,15 @@ def detect(flight_dir: Path, store_path: Path) -> int:
         sessions = _registry_sessions(flight_dir / REGISTRY_NAME)
         connection = open_store_ro(store_path)
         try:
+            connection.execute("BEGIN")
             _check_schema(connection)
             latest = _latest_runs(connection)
             workers = _workers(sessions, latest, connection)
         finally:
+            try:  # noqa: SIM105 - rollback may already be closed after an open failure
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             connection.close()
     except (InfraError, OSError, ValueError, sqlite3.Error) as exc:
         cause = getattr(exc, "cause", str(exc))
