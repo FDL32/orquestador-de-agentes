@@ -1198,6 +1198,7 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
         steps = data[f"ps.{repo}.{sha}"]["steps"]
         assert {step["name"] for step in steps} == set(check_presuite.STEP_NAMES)
         ps2 = next(step for step in steps if step["name"] == "PS2")
+        # Production serializes the status with duration and evidence metadata.
         assert ps2["verdict"].split(maxsplit=1)[0] == "GREEN"
         assert ps2["rc"] == 0
         assert next(step for step in steps if step["name"] == "PS4")[
