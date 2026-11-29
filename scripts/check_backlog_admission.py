@@ -94,6 +94,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 
@@ -1800,6 +1801,173 @@ def _audit_commit(
     return len(added), len(added_ids), n_recibos_msg
 
 
+def _contract_blob_at_revision(repo: Path, revision: str, relpath: str) -> bytes | None:
+    """Read one contract surface from a revision without consulting the worktree.
+
+    Before: ``repo`` is a git repository and ``revision`` resolves to a commit;
+        ``relpath`` is one of the two live-queue surfaces.
+    During: checks the tree entry and then reads its blob with ``git show``;
+        an absent entry is represented as ``None``.
+    After: returns the exact committed bytes or ``None`` when the surface did
+        not exist in that revision; git failures for the revision propagate.
+    """
+    tree = git(repo, "ls-tree", "-r", revision, "--", relpath)
+    if not tree.strip():
+        return None
+    return git_bytes(repo, "show", f"{revision}:{relpath}")
+
+
+def _contract_violations_at_revision(repo: Path, revision: str) -> list[str]:
+    """Run the backlog contract validators against one materialized revision.
+
+    Before: ``revision`` identifies a commit in ``repo`` and the contract
+        module is not assumed to have a usable ticket-prefix binding.
+    During: resolves and binds the prefix freshly, materializes only the two
+        default surfaces from committed blobs, and delegates every rule to
+        ``check_backlog_contract``.
+    After: returns the validator messages for that revision and clears the
+        contract module's process-global binding; an unresolved prefix raises
+        ``MeasurementError``.
+    """
+    unbind_ticket_patterns = None
+    try:
+        try:
+            from scripts.check_backlog_contract import (
+                resolve_and_bind,
+                unbind_ticket_patterns,
+                validate_archive_landing_evidence,
+                validate_archive_prose_preservation,
+                validate_archive_retired_prose_preservation,
+                validate_archive_row_arity,
+                validate_archive_states,
+                validate_backlog,
+                validate_live_archive_integrity,
+                validate_live_dependencies,
+            )
+        except ImportError:  # pragma: no cover - ejecucion directa fuera del motor
+            from check_backlog_contract import (  # type: ignore[no-redef]
+                resolve_and_bind,
+                unbind_ticket_patterns,
+                validate_archive_landing_evidence,
+                validate_archive_prose_preservation,
+                validate_archive_retired_prose_preservation,
+                validate_archive_row_arity,
+                validate_archive_states,
+                validate_backlog,
+                validate_live_archive_integrity,
+                validate_live_dependencies,
+            )
+
+        bound, reason = resolve_and_bind(repo)
+        if not bound:
+            raise MeasurementError(reason or "ticket_prefix no resoluble")
+
+        with tempfile.TemporaryDirectory(prefix="backlog_contract_") as raw_root:
+            root = Path(raw_root)
+            for surface in (DEFAULT_BACKLOG, *DEFAULT_ARCHIVES):
+                content = _contract_blob_at_revision(repo, revision, surface)
+                if content is None:
+                    continue
+                target = root / surface
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+
+            violations: list[str] = []
+            violations.extend(validate_backlog(root / DEFAULT_BACKLOG))
+            for validator in (
+                validate_live_archive_integrity,
+                validate_archive_row_arity,
+                validate_archive_states,
+                validate_archive_landing_evidence,
+                validate_archive_prose_preservation,
+                validate_archive_retired_prose_preservation,
+                validate_live_dependencies,
+            ):
+                violations.extend(validator(root))
+            return violations
+    except (OSError, RuntimeError, UnicodeError) as exc:
+        if isinstance(exc, MeasurementError):
+            raise
+        raise MeasurementError(f"contrato de cola viva: {exc}") from exc
+    finally:
+        if unbind_ticket_patterns is not None:
+            unbind_ticket_patterns()
+
+
+def _contract_violation_identity(message: str) -> str:
+    """Remove line numbers from one contract diagnostic identity.
+
+    Before: ``message`` is one validator diagnostic that may contain ``at line
+        N``.
+    During: removes only the numeric line suffix used by location-sensitive
+        diagnostics.
+    After: returns the stable diagnostic text used as a multiset key.
+    """
+    return re.sub(r"\bat line \d+\b", "", message)
+
+
+def _audit_contract_delta(
+    repo: Path,
+    base: str,
+    head: str,
+    surfaces: list[str],
+    lines: list[str],
+    findings: list[dict],
+) -> int:
+    """Audit newly introduced live-queue contract violations in a range.
+
+    Before: ``base`` and ``head`` delimit a git range, ``surfaces`` are the
+        admission surfaces, and ``lines``/``findings`` are the report buffers.
+    During: skips non-default surfaces or untouched ranges; otherwise compares
+        validator multisets from committed BASE and HEAD, ignoring line numbers.
+    After: appends the denominator and each new violation, returns its count,
+        and leaves ``findings`` with one JSON item per new occurrence.
+    """
+    default_surfaces = [DEFAULT_BACKLOG, *DEFAULT_ARCHIVES]
+    if surfaces != default_surfaces:
+        lines.append(
+            "SKIP: contrato de cola viva no aplicado: superficies no son las "
+            "superficies por defecto"
+        )
+        return 0
+
+    touched = git(
+        repo, "diff", "--name-only", base, head, "--", *default_surfaces
+    ).splitlines()
+    if not any(path.strip() for path in touched):
+        lines.append(
+            "SKIP: contrato de cola viva no calculado: ninguna de las "
+            "superficies backlog.md/_archive/backlog_done.md fue tocada"
+        )
+        return 0
+
+    base_violations = [
+        _contract_violation_identity(message)
+        for message in _contract_violations_at_revision(repo, base)
+    ]
+    head_violations = [
+        _contract_violation_identity(message)
+        for message in _contract_violations_at_revision(repo, head)
+    ]
+    base_counts = Counter(base_violations)
+    head_counts = Counter(head_violations)
+    new_counts = head_counts - base_counts
+    new_violations = list(new_counts.elements())
+    lines.append(
+        f"contrato cola viva: BASE={len(base_violations)}; "
+        f"HEAD={len(head_violations)}; nuevas={len(new_violations)}"
+    )
+    for violation in sorted(new_violations):
+        lines.append(f"VIOLACION CONTRATO COLA VIVA: {violation}")
+        findings.append(
+            {
+                "veredicto": "CONTRATO_COLA_VIVA_NUEVA",
+                "violacion": violation,
+            }
+        )
+    return len(new_violations)
+
+
 def _apply_admission_6p_exemption(findings: list[dict], lines: list[str]) -> int:
     """Degrada a WARN los hallazgos de la lista cerrada de exencion retroactiva.
 
@@ -1839,7 +2007,7 @@ def _apply_admission_6p_exemption(findings: list[dict], lines: list[str]) -> int
     return degraded
 
 
-def audit_range(
+def audit_range(  # noqa: C901
     repo: Path,
     base: str,
     head: str,
@@ -1895,6 +2063,8 @@ def audit_range(
         n_ids += ids_n
         n_recibos_msg += recibos_n
 
+    contract_new = _audit_contract_delta(repo, base, head, surfaces, lines, findings)
+
     lines.insert(
         0, f"rango auditado: {base[:12]}..{head[:12]} ({len(commits)} commit(s))"
     )
@@ -1919,10 +2089,22 @@ def audit_range(
     grandfathered = [
         f for f in findings if f.get("veredicto") == VER_WARN_GRANDFATHERED
     ]
-    if fails:
-        lines.append(
-            f"VEREDICTO GLOBAL: FALLO ({len(fails)} alta(s) sin recibo coherente)"
-        )
+    if fails or contract_new:
+        if contract_new and fails:
+            verdict = (
+                f"VEREDICTO GLOBAL: FALLO ({len(fails)} alta(s) sin recibo "
+                f"coherente; {contract_new} violacion(es) nuevas del contrato)"
+            )
+        elif contract_new:
+            verdict = (
+                f"VEREDICTO GLOBAL: FALLO ({contract_new} violacion(es) "
+                "nuevas del contrato de cola viva)"
+            )
+        else:
+            verdict = (
+                f"VEREDICTO GLOBAL: FALLO ({len(fails)} alta(s) sin recibo coherente)"
+            )
+        lines.append(verdict)
         if grandfathered:
             lines.append(
                 f"  grandfathered: {len(grandfathered)} alta(s) pre-cutoff "

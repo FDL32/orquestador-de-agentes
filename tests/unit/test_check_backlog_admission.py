@@ -429,11 +429,15 @@ def init_repo(tmp_path: Path, backlog_extra: str = "", archive_extra: str = "") 
     (fuera de todo rango auditado: preexisten a la UNION)."""
     repo = tmp_path / "repo"
     (repo / ".agent" / "collaboration" / "_archive").mkdir(parents=True)
+    (repo / ".agent" / "config").mkdir(parents=True)
     git(tmp_path, "init", "--bare", "origin.git")
     git(repo, "init", "-b", "main")
     git(repo, "config", "user.email", "builder@example.com")
     git(repo, "config", "user.name", "Builder Test")
     (repo / "README.md").write_text("# repo\n", encoding="utf-8")
+    (repo / ".agent" / "config" / "motor_destination_link.json").write_text(
+        '{"ticket_prefix": "WOT"}\n', encoding="utf-8"
+    )
     (repo / BACKLOG_REL).write_text(HEADER + backlog_extra, encoding="utf-8")
     (repo / ARCHIVE_REL).write_text("# Archivo\n" + archive_extra, encoding="utf-8")
     git(repo, "add", ".")
@@ -1827,14 +1831,16 @@ def test_corpus_cambiado_falla(tmp_path: Path) -> None:
 
 def test_id_solo_en_archive_no_dispara(tmp_path: Path) -> None:
     """D4: un id presente SOLO en el archive padre NO es alta nueva. La fila
-    archivada viaja en el BASE: preexiste a la UNION que mira el guard."""
+    archivada viaja en el BASE: preexiste a la UNION que mira el guard. La
+    reactivacion simultanea deja una duplicidad nueva del contrato de cola."""
     repo = init_repo(tmp_path, archive_extra=row("WOT-2026-920a", "archivada"))
     commit_alta(
         repo, row("WOT-2026-920a", "re-alta desde archive"), "vuelve del archive"
     )
     code, out = run_guard(repo)
-    assert code == 0, out
+    assert code == 1, out
     assert "altas detectadas: 0" in out
+    assert "CONTRATO COLA VIVA" in out
 
 
 def test_edicion_que_preserva_id_no_dispara(tmp_path: Path) -> None:
@@ -3242,3 +3248,310 @@ def test_6p_new_alta_without_receipt_not_in_list_still_fails(tmp_path):
     assert code == 1, out
     assert f"{ticket}" in out and "VEREDICTO: SIN_RECIBO" in out
     assert "ADMISSION_6P_WARN_RETROACTIVE" not in out
+
+
+def _archive_row(ticket: str, state: str = "completed", reactivation: str = "-") -> str:
+    """Build an eight-column archived queue row for contract fixtures."""
+    return (
+        f"| Media | {ticket} | archived deliverable_type: code | s | {state} | "
+        f"- | test | {reactivation} |\n"
+    )
+
+
+def _archive_surface(repo: Path) -> dict:
+    """Describe the archive surface using the production recount helper."""
+    n = cba._recount_surface(repo, {"path": ARCHIVE_REL, "tipo": "archive"}, None, repo)
+    return {"path": ARCHIVE_REL, "tipo": "archive", "repo": "alta", "entradas": n}
+
+
+def _commit_archive_alta(repo: Path, row_text: str, ticket: str) -> str:
+    """Append an archived row with the admission receipt required by the guard."""
+    receipt = build_recibo(repo, ticket, row_text, [_archive_surface(repo)])
+    archive = repo / ARCHIVE_REL
+    archive.write_text(archive.read_text(encoding="utf-8") + row_text, encoding="utf-8")
+    git(repo, "add", ARCHIVE_REL)
+    git(repo, "commit", "-m", msg_with_recibo("archive alta", receipt))
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def _commit_backlog_bytes(
+    repo: Path, content: bytes, ticket: str, row_text: str
+) -> str:
+    """Commit raw backlog bytes while keeping the admission receipt coherent."""
+    receipt = build_recibo(repo, ticket, row_text, [backlog_surface(repo)])
+    (repo / BACKLOG_REL).write_bytes(content)
+    git(repo, "add", BACKLOG_REL)
+    git(repo, "commit", "-m", msg_with_recibo("backlog alta", receipt))
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def test_m01_contract_delta_rejects_backlog_row_outside_table(tmp_path: Path) -> None:
+    """m-01: a newly appended row outside Vista rapida is a new violation."""
+    repo = init_repo(tmp_path / "outside", backlog_extra="\ntexto fuera de tabla\n")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-901a"
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    head = commit_alta(repo, candidate, msg_with_recibo("alta fuera", receipt))
+    code, output = run_guard(repo, "--base", base, "--head", head)
+    assert code == 1, output
+    assert ticket in output
+    assert "contrato cola viva" in output
+    assert "BASE=0" in output and "HEAD=1" in output and "nuevas=1" in output
+
+    good = init_repo(tmp_path / "inside")
+    good_base = git(good, "rev-parse", "HEAD").strip()
+    good_ticket = "WOT-2026-901b"
+    good_row = row(good_ticket)
+    good_receipt = build_recibo(good, good_ticket, good_row, [backlog_surface(good)])
+    good_head = commit_alta(
+        good, good_row, msg_with_recibo("alta dentro", good_receipt)
+    )
+    good_code, good_output = run_guard(good, "--base", good_base, "--head", good_head)
+    assert good_code == 0, good_output
+
+
+def test_m02_contract_delta_rejects_completed_archive_without_landing_evidence(
+    tmp_path: Path,
+) -> None:
+    """m-02: completed archive rows need landing evidence."""
+    repo = init_repo(tmp_path / "missing", archive_extra="# base archive\n")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-902a"
+    head = _commit_archive_alta(repo, _archive_row(ticket), ticket)
+    code, output = run_guard(repo, "--base", base, "--head", head)
+    assert code == 1, output
+    assert ticket in output and "landing evidence" in output
+    assert "nuevas=1" in output
+
+    good = init_repo(tmp_path / "landed", archive_extra="# base archive\n")
+    good_base = git(good, "rev-parse", "HEAD").strip()
+    good_ticket = "WOT-2026-902b"
+    good_head = _commit_archive_alta(
+        good, _archive_row(good_ticket, reactivation="commit:abc123"), good_ticket
+    )
+    good_code, good_output = run_guard(good, "--base", good_base, "--head", good_head)
+    assert good_code == 0, good_output
+
+
+def test_m03_inherited_contract_violation_does_not_block_valid_admission(
+    tmp_path: Path,
+) -> None:
+    """m-03: only the BASE-to-HEAD contract delta is blocking."""
+    inherited = _archive_row("WOT-2026-903a")
+    repo = init_repo(tmp_path / "inherited", archive_extra=inherited)
+    base = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-903b"
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    head = commit_alta(repo, candidate, msg_with_recibo("valid alta", receipt))
+    code, output = run_guard(repo, "--base", base, "--head", head)
+    assert code == 0, output
+    assert "BASE=1" in output and "HEAD=1" in output and "nuevas=0" in output
+
+    fresh = init_repo(tmp_path / "fresh")
+    fresh_base = git(fresh, "rev-parse", "HEAD").strip()
+    bad_ticket = "WOT-2026-903c"
+    bad_head = _commit_archive_alta(fresh, _archive_row(bad_ticket), bad_ticket)
+    bad_code, bad_output = run_guard(fresh, "--base", fresh_base, "--head", bad_head)
+    assert bad_code == 1, bad_output
+
+
+def test_m04_contract_rules_are_not_copied_into_admission_guard() -> None:
+    """m-04: the admission guard delegates rule ownership to the contract."""
+    source = Path(cba.__file__).read_text(encoding="utf-8")
+    assert "def validate_" not in source
+    assert "_ticket_rows_outside_table" not in source
+    assert "OUTSIDE the" not in source
+    assert "Vista rapida" not in source
+
+
+def test_m05_repeated_raw_newlines_in_head_are_a_contract_violation(
+    tmp_path: Path,
+) -> None:
+    """m-05: raw CRCRLF expansion is measured from the committed blob."""
+    repo = init_repo(tmp_path / "expanded")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-905a"
+    candidate = row(ticket)
+    content = (repo / BACKLOG_REL).read_bytes() + candidate.encode("utf-8")
+    head = _commit_backlog_bytes(
+        repo, content.replace(b"\n", b"\r\r\n"), ticket, candidate
+    )
+    code, output = run_guard(repo, "--base", base, "--head", head)
+    assert code == 1, output
+
+    good = init_repo(tmp_path / "intact")
+    good_base = git(good, "rev-parse", "HEAD").strip()
+    good_ticket = "WOT-2026-905b"
+    good_row = row(good_ticket)
+    good_receipt = build_recibo(good, good_ticket, good_row, [backlog_surface(good)])
+    good_head = commit_alta(good, good_row, msg_with_recibo("intact", good_receipt))
+    good_code, good_output = run_guard(good, "--base", good_base, "--head", good_head)
+    assert good_code == 0, good_output
+
+
+def test_m06_line_number_shift_of_inherited_violation_is_not_new(
+    tmp_path: Path,
+) -> None:
+    """m-06: violation identity ignores the diagnostic line number."""
+    inherited = "\ntexto fuera de tabla\n" + row("WOT-2026-906a")
+    repo = init_repo(tmp_path / "shifted", backlog_extra=inherited)
+    base = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-906b"
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    backlog = repo / BACKLOG_REL
+    original = backlog.read_text(encoding="utf-8")
+    backlog.write_text(HEADER + candidate + original[len(HEADER) :], encoding="utf-8")
+    git(repo, "add", BACKLOG_REL)
+    git(repo, "commit", "-m", msg_with_recibo("shift inherited", receipt))
+    head = git(repo, "rev-parse", "HEAD").strip()
+    code, output = run_guard(repo, "--base", base, "--head", head)
+    assert code == 0, output
+    assert "BASE=1" in output and "HEAD=1" in output and "nuevas=0" in output
+
+
+@pytest.mark.parametrize("outside", [True, False])
+def test_m07_closeout_and_cli_without_range_apply_contract_delta(
+    tmp_path: Path, outside: bool
+) -> None:
+    """m-07: both production closeout entry points enforce the same delta."""
+    extra = "\ntexto fuera de tabla\n" if outside else ""
+    repo = init_repo(
+        tmp_path / ("outside" if outside else "inside"), backlog_extra=extra
+    )
+    ticket = "WOT-2026-907a" if outside else "WOT-2026-907b"
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    commit_alta(repo, candidate, msg_with_recibo("closeout alta", receipt))
+    code_cli, output_cli = run_guard(repo)
+    code_direct, lines_direct, skipped, _findings = cba._audit_closeout(
+        repo, cutoff_sha=""
+    )
+    output_direct = "\n".join(lines_direct)
+    expected = 1 if outside else 0
+    assert code_cli == expected, output_cli
+    assert code_direct == expected, output_direct
+    assert not skipped
+    if outside:
+        assert ticket in output_cli and "VEREDICTO GLOBAL: FALLO" in output_cli
+        assert ticket in output_direct and "VEREDICTO GLOBAL: FALLO" in output_direct
+
+
+def test_m08_missing_ticket_prefix_fails_measurement_closed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """m-08: no link and no environment fallback produce rc 2."""
+    repo = init_repo(tmp_path / "missing-link")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-908a"
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    head = commit_alta(repo, candidate, msg_with_recibo("missing prefix", receipt))
+    (repo / ".agent" / "config" / "motor_destination_link.json").unlink()
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    code, output = run_guard(repo, "--base", base, "--head", head)
+    assert code == 2
+    assert "MEDICION_FALLIDA" in output and "ticket_prefix" in output
+
+    good = init_repo(tmp_path / "with-link")
+    good_base = git(good, "rev-parse", "HEAD").strip()
+    good_ticket = "WOT-2026-908b"
+    good_row = row(good_ticket)
+    good_receipt = build_recibo(good, good_ticket, good_row, [backlog_surface(good)])
+    good_head = commit_alta(
+        good, good_row, msg_with_recibo("with prefix", good_receipt)
+    )
+    good_code, good_output = run_guard(good, "--base", good_base, "--head", good_head)
+    assert good_code == 0, good_output
+
+
+def test_m09_isolated_script_from_foreign_cwd_enforces_contract(
+    tmp_path: Path,
+) -> None:
+    """m-09: ``python -I`` still reaches the motor imports and guard."""
+    repo = init_repo(tmp_path / "isolated", backlog_extra="\ntexto fuera de tabla\n")
+    ticket = "WOT-2026-909a"
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    commit_alta(repo, candidate, msg_with_recibo("isolated alta", receipt))
+    foreign_cwd = tmp_path / "foreign-cwd"
+    foreign_cwd.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-I", str(GUARD), "--git-root", str(repo)],
+        cwd=foreign_cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    output = (proc.stdout or "") + (proc.stderr or "")
+    assert proc.returncode == 1, output
+    assert output.count("VIOLACION CONTRATO COLA VIVA") == 1
+    assert ticket in output
+
+    good = init_repo(tmp_path / "g")
+    good_ticket = "WOT-2026-909b"
+    good_row = row(good_ticket)
+    good_receipt = build_recibo(good, good_ticket, good_row, [backlog_surface(good)])
+    commit_alta(good, good_row, msg_with_recibo("isolated good", good_receipt))
+    good_proc = subprocess.run(
+        [sys.executable, "-I", str(GUARD), "--git-root", str(good)],
+        cwd=foreign_cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    good_output = (good_proc.stdout or "") + (good_proc.stderr or "")
+    assert good_proc.returncode == 0, good_output
+
+
+def test_contract_delta_json_has_one_finding_per_new_violation(tmp_path: Path) -> None:
+    """The JSON mode exposes each newly introduced contract violation."""
+    repo = init_repo(tmp_path / "json", backlog_extra="\ntexto fuera de tabla\n")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-910a"
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    head = commit_alta(repo, candidate, msg_with_recibo("json alta", receipt))
+    code, output = run_guard(repo, "--base", base, "--head", head, "--json")
+    report = json.loads(output)
+    assert code == 1
+    contract_findings = [
+        finding
+        for finding in report["findings"]
+        if finding.get("veredicto") == "CONTRATO_COLA_VIVA_NUEVA"
+    ]
+    assert len(contract_findings) == 1
+    assert ticket in contract_findings[0]["violacion"]
+
+
+def test_contract_delta_names_skip_for_unrelated_or_custom_surfaces(
+    tmp_path: Path,
+) -> None:
+    """The delta never turns a non-default surface into a silent green."""
+    repo = init_repo(tmp_path / "skip")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "README.md").write_text("changed\n", encoding="utf-8")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-m", "unrelated")
+    head = git(repo, "rev-parse", "HEAD").strip()
+    code, output = run_guard(repo, "--base", base, "--head", head)
+    assert code == 0
+    assert "SKIP" in output and "ninguna de las superficies" in output
+
+    custom_code, custom_output = run_guard(
+        repo,
+        "--base",
+        base,
+        "--head",
+        head,
+        "--backlog-file",
+        "custom-backlog.md",
+    )
+    assert custom_code == 0
+    assert "SKIP" in custom_output and "superficies por defecto" in custom_output
