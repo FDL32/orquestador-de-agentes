@@ -42,6 +42,7 @@ STEP_NAMES = (
     "PS10",
 )
 BLOCKING_STEPS = set(STEP_NAMES) - {"PS6a", "PS6b", "PS10"}
+BINARY_VERDICT_STEPS = frozenset({"PS2"})
 COLD_IMPORT_MODULES = (
     "scripts.flight.check_presuite",
     "scripts.run_pytest_safe",
@@ -341,7 +342,10 @@ def _step_commands(
             result["PS2-pre"] = (1, str(link), 0.0)
     else:
         result["PS2-pre"] = (0, "not-applicable", 0.0)
-    result["PS2"] = _run_precommit_prepush(root)
+    ps2_rc, ps2_text, ps2_duration = _run_precommit_prepush(root)
+    if ps2_rc == 3:
+        ps2_text = f"pre-commit-internal-error: {ps2_text}"
+    result["PS2"] = (ps2_rc, ps2_text, ps2_duration)
 
     def command_step(name: str, *args: str) -> None:
         rc2, out2, d2 = _run([sys.executable, *args], root)
@@ -405,7 +409,10 @@ def run_ps(
     for name in STEP_NAMES:
         rc, text, duration = observations.get(name, (127, "missing step", 0.0))
         digest = _write_evidence(evidence_dir, name, text)
-        verdict = "GREEN" if rc == 0 else ("NO_VERIFICABLE" if rc == 3 else "FAIL")
+        if name in BINARY_VERDICT_STEPS:
+            verdict = "GREEN" if rc == 0 else "FAIL"
+        else:
+            verdict = "GREEN" if rc == 0 else ("NO_VERIFICABLE" if rc == 3 else "FAIL")
         if name in BLOCKING_STEPS and verdict != "GREEN":
             failures.append(name)
         print(

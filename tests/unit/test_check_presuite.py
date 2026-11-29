@@ -272,6 +272,34 @@ def test_run_ps_measures_all_steps_after_failures(tmp_path, monkeypatch, capsys)
     assert len(list((tmp_path / "evidence").glob("*.log"))) == 15
 
 
+def test_ps2_precommit_internal_error_is_binary_fail(tmp_path, monkeypatch, capsys):
+    """Before: pre-commit crashes internally and returns its rc=3 sentinel.
+    During: run PS2 through the production step map and aggregate its output.
+    After: rc=3 is preserved, explicitly named, and classified as PS2 FAIL.
+    """
+    _patch_ps2_step_dependencies(monkeypatch)
+    monkeypatch.setattr(
+        check_presuite,
+        "_run_precommit_prepush",
+        lambda *_: (3, "unexpected pre-commit crash", 0.25),
+    )
+    observations = check_presuite._step_commands("motor", tmp_path, ROOT, "a" * 40)
+    assert observations["PS2"] == (
+        3,
+        "pre-commit-internal-error: unexpected pre-commit crash",
+        0.25,
+    )
+    monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
+
+    rc = check_presuite.run_ps("motor", tmp_path, ROOT, "a" * 40, tmp_path / "evidence")
+    output = capsys.readouterr().out
+
+    assert rc == 1
+    assert "STEP PS2: FAIL" in output
+    assert "STEP PS2: NO_VERIFICABLE" not in output
+    assert "VERDICT: FAIL" in output
+
+
 def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
     tmp_path, monkeypatch, capsys
 ):
