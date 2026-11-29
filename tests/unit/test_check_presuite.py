@@ -249,6 +249,71 @@ def _patch_ps2_step_dependencies(monkeypatch) -> None:
     monkeypatch.setattr(check_presuite, "_run", selective_run)
 
 
+def _patch_unrelated_presuite_steps(monkeypatch, *real_command_fragments: str) -> None:
+    """Before: one PS command is the production subject under test.
+    During: keep that command real while isolating unrelated PS dependencies.
+    After: the selected subprocesses still run through the real ``_run``.
+    """
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite, "_run_precommit_prepush", lambda *_: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    real_run = check_presuite._run
+
+    def selective_run(argv, cwd):
+        rendered = " ".join(str(item) for item in argv)
+        if argv and str(argv[0]) == "git":
+            return real_run(argv, cwd)
+        if any(fragment in rendered for fragment in real_command_fragments):
+            return real_run(argv, cwd)
+        return 0, "stubbed unrelated PS dependency", 0.0
+
+    monkeypatch.setattr(check_presuite, "_run", selective_run)
+
+
+def _write_destination_backlog(root: Path, *, broken: bool) -> None:
+    """Write a production-shaped destination backlog for the real PS3 script."""
+    (root / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    (root / ".agent" / "collaboration").mkdir(parents=True, exist_ok=True)
+    (root / ".agent" / "config" / "motor_destination_link.json").write_text(
+        json.dumps({"ticket_prefix": "WOT"}), encoding="utf-8"
+    )
+    if broken:
+        content = "# Backlog roto\n"
+    else:
+        content = (
+            "# Backlog (cola viva)\n\n"
+            "## Vista rapida\n\n"
+            "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+            "|-----------|--------|--------|-------|--------|------------|--------|--------------|\n"
+            "| Alta | WOT-2026-239b | Fixture deliverable_type: code | s | pending | - | x | - |\n"
+        )
+    (root / ".agent" / "collaboration" / "backlog.md").write_text(
+        content, encoding="utf-8"
+    )
+    (root / ".agent" / "state_validation.py").parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        ROOT / ".agent" / "state_validation.py", root / ".agent" / "state_validation.py"
+    )
+    shutil.copytree(ROOT / "bus", root / "bus", dirs_exist_ok=True)
+    shutil.copytree(ROOT / "runtime", root / "runtime", dirs_exist_ok=True)
+
+
 def test_run_ps_measures_all_steps_after_failures(tmp_path, monkeypatch, capsys):
     """Before: one early step fails and later steps remain measurable.
     During: run the production PS formatter with deterministic observations.
@@ -270,6 +335,139 @@ def test_run_ps_measures_all_steps_after_failures(tmp_path, monkeypatch, capsys)
     assert "STEP PS10:" in output
     assert "VERDICT: FAIL" in output
     assert len(list((tmp_path / "evidence").glob("*.log"))) == 15
+
+
+def test_run_ps_prints_duration_for_each_step(tmp_path, monkeypatch, capsys):
+    """Before: every PS step has a measured duration in its observation.
+    During: run the production PS formatter over all fifteen observations.
+    After: every emitted STEP line carries the literal duration field required by d-02.
+    """
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
+
+    assert (
+        check_presuite.run_ps(
+            "motor", tmp_path, tmp_path, "a" * 40, tmp_path / "evidence"
+        )
+        == 0
+    )
+    step_lines = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("STEP ")
+    ]
+    assert len(step_lines) == len(check_presuite.STEP_NAMES)
+    assert all("duration_s=" in line for line in step_lines)
+
+
+def test_ps3_runs_real_backlog_contract_on_broken_and_valid_backlogs(
+    tmp_path, monkeypatch
+):
+    """Before: PS3 is the destination backlog contract subprocess.
+    During: execute the real checker once against a broken and once against a valid backlog.
+    After: the broken fixture fails and the production-shaped valid fixture passes.
+    """
+    results = {}
+    for broken in (True, False):
+        root = _init_repo(tmp_path / ("destino-roto" if broken else "destino-sano"))
+        shutil.copytree(ROOT / "scripts", root / "scripts", dirs_exist_ok=True)
+        _write_destination_backlog(root, broken=broken)
+        monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+        _patch_unrelated_presuite_steps(monkeypatch, "check_backlog_contract.py")
+        results[broken] = check_presuite._step_commands(
+            "destino", root, root, "a" * 40
+        )["PS3"]
+
+    assert results[True][0] != 0
+    assert results[False][0] == 0, results
+
+
+def test_ps9_runs_real_guard_wiring_against_new_unwired_guard(tmp_path, monkeypatch):
+    """Before: PS9 must audit the motor's real guard wiring policy.
+    During: add a new check_* file without a policy declaration and invoke the real guard.
+    After: PS9 reports the undeclared guard as a blocking failure.
+    """
+    root = _init_repo(tmp_path / "motor-unwired")
+    shutil.copytree(ROOT / "scripts", root / "scripts", dirs_exist_ok=True)
+    (root / "scripts" / "check_new_unwired_fixture.py").write_text(
+        "def check_new_unwired_fixture():\n    return True\n", encoding="utf-8"
+    )
+    _patch_unrelated_presuite_steps(monkeypatch, "check_guard_wiring.py")
+    ps9 = check_presuite._step_commands("motor", root, root, "a" * 40)["PS9"]
+
+    assert ps9[0] == 1
+    assert "check_new_unwired_fixture" in ps9[1]
+
+
+def _prepare_gitleaks_range_repo(tmp_path: Path, name: str, *, leaked: bool) -> Path:
+    """Create a real remote range with a clean or synthetic Gitleaks finding."""
+    root = _init_repo(tmp_path / name)
+    template = ROOT / "agent_system" / "templates" / "gitleaks.config.toml"
+    (root / ".gitleaks.toml").write_bytes(template.read_bytes())
+    _git(root, "add", ".gitleaks.toml")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "gitleaks config",
+    )
+    _add_main_remote(root, tmp_path)
+    _git(root, "fetch", "origin", "main")
+    if leaked:
+        pem_body = "\n".join(
+            "MIIEowIBAAKCAQEA" + ("Zm9vYmFyMTIzNDU2Nzg5" * 3) for _ in range(4)
+        )
+        content = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            + pem_body
+            + ("\n-----END RSA PRIVATE KEY-----\n")
+        )
+    else:
+        content = "clean range content\n"
+    (root / "range-only.txt").write_text(content, encoding="utf-8")
+    _git(root, "add", "range-only.txt")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "gitleaks range case",
+    )
+    return root
+
+
+def test_ps1_runs_real_gitleaks_for_clean_and_finding_ranges(tmp_path, monkeypatch):
+    """Before: PS1 must scan the actual origin/main..HEAD range in both repos.
+    During: run the real ticket-window gate with a clean and a synthetic secret commit.
+    After: each clean range passes and each finding range fails in observations[PS1].
+    """
+    real_load_script = check_presuite._load_script
+    _patch_unrelated_presuite_steps(monkeypatch)
+    monkeypatch.setattr(check_presuite, "_load_script", real_load_script)
+    outcomes = {}
+    for repo in ("motor", "destino"):
+        for leaked in (False, True):
+            root = _prepare_gitleaks_range_repo(
+                tmp_path, f"{repo}-{'leak' if leaked else 'clean'}", leaked=leaked
+            )
+            outcome = check_presuite._step_commands(repo, root, ROOT, "a" * 40)["PS1"]
+            outcomes[(repo, leaked)] = outcome
+
+    assert all(outcomes[(repo, False)][0] == 0 for repo in ("motor", "destino")), (
+        outcomes
+    )
+    assert all(outcomes[(repo, True)][0] != 0 for repo in ("motor", "destino")), (
+        outcomes
+    )
 
 
 def test_ps2_precommit_internal_error_is_binary_fail(tmp_path, monkeypatch, capsys):
