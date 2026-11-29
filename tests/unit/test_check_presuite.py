@@ -1129,9 +1129,9 @@ def test_wired_via_has_the_only_code_literal_at_its_call_site():
 def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
     """Before: K/L1/S/P/L2 are simulated green while PS/PP use _default_phase.
     During: load close_pipeline by file location and invoke the copied guard
-        subprocess without fabricating its output.
-        After: each PS repository state has all fifteen parsed step records, including
-            the real PS2 result and honest deferred checks.
+    subprocess without fabricating its output.
+    After: each PS repository state has all fifteen parsed step records, including
+        the real PS2 result and honest deferred checks.
     """
     spec = importlib.util.spec_from_file_location(
         "close_pipeline_m47", ROOT / "scripts" / "flight" / "close_pipeline.py"
@@ -1142,6 +1142,31 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
     spec.loader.exec_module(module)
     motor = _init_repo(tmp_path / "motor")
     destino = _init_repo(tmp_path / "destino")
+    green_config = """repos:
+  - repo: local
+    hooks:
+      - id: green-presuite-hook
+        name: green-presuite-hook
+        entry: python -c 'import sys; sys.exit(0)'
+        language: system
+        stages: [pre-push]
+        always_run: true
+"""
+    for repo_root in (motor, destino):
+        (repo_root / ".pre-commit-config.yaml").write_text(
+            green_config, encoding="utf-8"
+        )
+        _git(repo_root, "add", ".pre-commit-config.yaml")
+        _git(
+            repo_root,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "add green pre-push hook",
+        )
     _add_main_remote(motor, tmp_path)
     _add_main_remote(destino, tmp_path)
     shutil.copytree(ROOT / "scripts", motor / "scripts", dirs_exist_ok=True)
@@ -1173,7 +1198,8 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
         steps = data[f"ps.{repo}.{sha}"]["steps"]
         assert {step["name"] for step in steps} == set(check_presuite.STEP_NAMES)
         ps2 = next(step for step in steps if step["name"] == "PS2")
-        assert not ps2["verdict"].startswith("NO_VERIFICABLE")
+        assert ps2["verdict"].split(maxsplit=1)[0] == "GREEN"
+        assert ps2["rc"] == 0
         assert next(step for step in steps if step["name"] == "PS4")[
             "verdict"
         ].startswith("NO_VERIFICABLE")
