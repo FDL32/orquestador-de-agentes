@@ -48,6 +48,9 @@ COLD_IMPORT_MODULES = (
     "scripts.flight.verify_user_authorization",
 )
 MIN_FREE_DISK_BYTES = 100 * 1024 * 1024
+PS6B_STUB_MESSAGE = (
+    "NO_VERIFICABLE: stub, no implementa el cruce de m-28/m-29, ver deuda"
+)
 
 
 def _script_path(*parts: str) -> str:
@@ -293,18 +296,18 @@ def _step_commands(
     repo: str, root: Path, motor_root: Path, sha: str
 ) -> dict[str, tuple[int, str, float]]:
     """Before: repository context is available.
-    During: execute the deterministic checks shared by PS and PP. PS0a measures
-        only path length and readable HEAD; delivery-tree creation and ``uv
-        sync`` remain explicit debt. PS2-pre and PS4 are honest deferred
-        checks, while PS8 is the implemented push-wrapper measurement.
+    During: execute the deterministic checks shared by PS and PP. PS0a is
+        explicitly NO_VERIFICABLE until the literal m-22 worktree/porcelain/
+        ``uv sync`` contract is implemented. PS2-pre and PS4 are honest
+        deferred checks, while PS8 is the implemented push-wrapper measurement.
     After: return all step observations, including non-blocking warnings.
     """
     result: dict[str, tuple[int, str, float]] = {}
-    rc, out, duration = _git(root, "rev-parse", "HEAD")
     result["PS0a"] = (
-        0 if rc == 0 and len(str(root)) <= 53 else 1,
-        out + f"cwd_chars={len(str(root))}\n",
-        duration,
+        3,
+        "NO_VERIFICABLE: no crea el arbol de entrega real "
+        "(git worktree add --detach / porcelain / uv sync), ver deuda m-22",
+        0.0,
     )
     ps0b_rc, ps0b_text = _ps0b_observations(root, motor_root)
     result["PS0b"] = (ps0b_rc, ps0b_text, 0.0)
@@ -418,22 +421,24 @@ def _phase_entry(
 
 def _ps6b_observation(last_run: Path) -> tuple[int, str, float]:
     """Before: *last_run* may contain a prior suite result.
-    During: classify only an explicit unresolved red as a blocking known red;
-        absent, malformed, or non-red sources remain NO_VERIFICABLE.
-    After: return rc 1 only when failed test ids prove the inherited red.
+    During: retain only a partial detector for explicit failed test ids; the
+        literal m-28/m-29 node-id cross remains debt, so every other path is
+        the explicit stub NO_VERIFICABLE result.
+    After: return rc 1 only when the partial detector proves an inherited red;
+        PS6c blocks S only for that real detector result.
     """
     if not last_run.exists():
-        return 3, "NO_VERIFICABLE: sin fuente canonica previa", 0.0
+        return 3, PS6B_STUB_MESSAGE, 0.0
     try:
         data = json.loads(last_run.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
-        return 3, "NO_VERIFICABLE: fuente previa ilegible", 0.0
+        return 3, PS6B_STUB_MESSAGE, 0.0
     if not isinstance(data, dict):
-        return 3, "NO_VERIFICABLE: fuente previa no es un objeto", 0.0
+        return 3, PS6B_STUB_MESSAGE, 0.0
     failed_ids = data.get("baseline_failed_test_ids") or data.get("failed_test_ids")
     if data.get("exit_code") == 1 and isinstance(failed_ids, list) and failed_ids:
         return 1, f"rojo conocido no resuelto: {len(failed_ids)} tests", 0.0
-    return 3, "NO_VERIFICABLE: fuente previa requiere cruce", 0.0
+    return 3, PS6B_STUB_MESSAGE, 0.0
 
 
 def _suite_window(root: Path) -> tuple[Any, Any]:

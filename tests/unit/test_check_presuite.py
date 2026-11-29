@@ -519,6 +519,67 @@ def test_ps2_is_permanently_unverifiable_without_running_hooks(tmp_path, monkeyp
     assert observations["PS2"] == (3, "NO_VERIFICABLE hasta medir N1", 0.0)
 
 
+def test_ps0a_is_unverifiable_without_the_literal_m22_contract(tmp_path, monkeypatch):
+    """Before: a readable short checkout lacks the m-22 delivery-tree work.
+    During: execute PS0a through the production step map.
+    After: partial path/HEAD evidence cannot claim GREEN.
+    """
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, "head", 0.0))
+    monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
+
+    observation = check_presuite._step_commands("motor", tmp_path, ROOT, "a" * 40)[
+        "PS0a"
+    ]
+
+    assert observation == (
+        3,
+        "NO_VERIFICABLE: no crea el arbol de entrega real "
+        "(git worktree add --detach / porcelain / uv sync), ver deuda m-22",
+        0.0,
+    )
+
+
+def test_ps6b_non_crossed_sources_are_explicit_stub(tmp_path):
+    """Before: no literal m-28/m-29 node-id cross is available.
+    During: inspect absent, malformed, and non-red last-run sources.
+    After: every non-detector path has the same rc=3 stub result.
+    """
+    expected = (
+        3,
+        check_presuite.PS6B_STUB_MESSAGE,
+        0.0,
+    )
+    missing = tmp_path / "missing.json"
+    assert check_presuite._ps6b_observation(missing) == expected
+
+    malformed = tmp_path / "malformed.json"
+    malformed.write_text("not-json", encoding="utf-8")
+    assert check_presuite._ps6b_observation(malformed) == expected
+
+    non_red = tmp_path / "non-red.json"
+    non_red.write_text(
+        json.dumps({"exit_code": 0, "failed_test_ids": ["test::known"]}),
+        encoding="utf-8",
+    )
+    assert check_presuite._ps6b_observation(non_red) == expected
+
+
 def test_ps6b_known_red_blocks_ps6c(tmp_path, monkeypatch):
     """Before: last-run records an unresolved inherited red.
     During: run the real PS6b/PS6c decision path with unrelated checks stubbed.
