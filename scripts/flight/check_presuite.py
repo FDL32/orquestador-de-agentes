@@ -538,15 +538,21 @@ def _receipt(
         "sha256": "",
         "tested_sha": sha,
     }
+    motor_sha = state.get("sha_by_repo", {}).get("motor")
+    expected_tested_sha = {"PS": sha, "S": motor_sha, "PP": sha}
     mismatches = {
         name: phases[name].get("tested_sha")
-        for name in ("PS", "S", "PP")
-        if phases[name].get("tested_sha") != sha
+        for name, expected in expected_tested_sha.items()
+        if not expected or phases[name].get("tested_sha") != expected
     }
     reasons = []
     if mismatches:
         details = ", ".join(f"{name}={value!r}" for name, value in mismatches.items())
-        reasons.append(f"tested-sha-mismatch: {details}; expected={sha!r}")
+        reasons.append(
+            f"tested-sha-mismatch: {details}; expected={expected_tested_sha!r}"
+        )
+    if not motor_sha:
+        reasons.append("motor-sha-unreadable")
     if suite_started is None or suite_finished is None:
         reasons.append("suite-window-unreadable")
     if not all(

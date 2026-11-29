@@ -24,10 +24,10 @@ def _git(root: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _init_repo(path: Path) -> Path:
+def _init_repo(path: Path, content: str = "fixture\n") -> Path:
     path.mkdir(parents=True, exist_ok=True)
     _git(path.parent, "init", "--initial-branch=main", str(path))
-    (path / "file.txt").write_text("fixture\n", encoding="utf-8")
+    (path / "file.txt").write_text(content, encoding="utf-8")
     _git(path, "add", "file.txt")
     _git(
         path,
@@ -71,7 +71,7 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     """
     module = _load_close_pipeline()
     motor = _init_repo(tmp_path / "motor")
-    destino = _init_repo(tmp_path / "destino")
+    destino = _init_repo(tmp_path / "destino", "destination fixture\n")
     _add_main_remote(motor, tmp_path)
     _add_main_remote(destino, tmp_path)
     shutil.copytree(ROOT / "scripts", motor / "scripts", dirs_exist_ok=True)
@@ -99,8 +99,47 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     sha = state["sha_by_repo"][repo]
     assert f"ps.{repo}.{sha}" in state
     assert state[f"ps.{repo}.{sha}"]["steps"]
+    assert state["sha_by_repo"]["motor"] != state["sha_by_repo"]["destino"]
     _write_last_run(root)
     return module, root, motor, result.state_path, state, sha
+
+
+def _fixed_destination_receipt_fixture(tmp_path: Path):
+    """Remap a real pipeline state to stable, deliberately distinct SHAs.
+
+    Before: run_pipeline has produced the production-shaped flat state.
+    During: replace only identity values with fixed literals for deterministic
+        receipt assertions and persist through the test fixture state file.
+    After: return a destination PP fixture with motor and destination SHAs apart.
+    """
+    _, root, motor, state_path, state, actual_sha = _real_state_fixture(
+        tmp_path, repo="destino"
+    )
+    motor_sha = "1" * 40
+    destino_sha = "2" * 40
+    ps_entry = state.pop(f"ps.destino.{actual_sha}")
+    ps_entry["sha"] = destino_sha
+    state[f"ps.destino.{destino_sha}"] = ps_entry
+    state["sha_by_repo"] = {"motor": motor_sha, "destino": destino_sha}
+    state["phases"]["S"]["tested_sha"] = motor_sha
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    return root, motor, state_path, state, motor_sha, destino_sha
+
+
+def _patch_destination_pp_git(monkeypatch, sha: str) -> None:
+    def fake_git(root, *args):
+        del root
+        if args[:3] == ("remote", "get-url", "--push"):
+            return 0, "https://example.invalid/destino.git\n", 0.0
+        if args == ("ls-remote", "origin", "refs/heads/main"):
+            return 0, f"{sha}\trefs/heads/main\n", 0.0
+        if args[:2] == ("rev-parse", "HEAD"):
+            return 0, f"{sha}\n", 0.0
+        if args[:2] == ("status", "--porcelain"):
+            return 0, "", 0.0
+        return 0, "", 0.0
+
+    monkeypatch.setattr(check_presuite, "_git", fake_git)
 
 
 def _write_last_run(root: Path) -> None:
@@ -332,9 +371,10 @@ def test_run_pp_loads_authorizer_from_motor_when_destination_has_no_script(
     During: run the destination PP path with the real motor authorizer.
     After: no FileNotFoundError is raised and the derived receipt is written.
     """
-    _, destino, motor, state_path, _state, sha = _real_state_fixture(
+    _, destino, motor, state_path, state, sha = _real_state_fixture(
         tmp_path, repo="destino"
     )
+    assert state["sha_by_repo"]["motor"] != state["sha_by_repo"]["destino"]
 
     def fake_git(root, *args):
         del root
@@ -358,6 +398,72 @@ def test_run_pp_loads_authorizer_from_motor_when_destination_has_no_script(
         / f"receipt_destino_{sha}.json"
     )
     assert json.loads(receipt.read_text(encoding="utf-8"))["repo"] == "destino"
+
+
+def test_destination_receipt_compares_s_against_motor_sha(tmp_path, monkeypatch):
+    """Before: destination and motor have distinct fixed SHAs.
+    During: run PP with S tested against the motor SHA.
+    After: the destination receipt passes without a spurious S mismatch.
+    """
+    root, motor, state_path, _state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    _patch_destination_pp_git(monkeypatch, destino_sha)
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 0
+
+
+def test_destination_receipt_rejects_wrong_motor_s_sha(tmp_path, monkeypatch):
+    """Before: S reports a SHA different from the motor SHA.
+    During: compose the destination PP receipt.
+    After: the receipt fails and names S in tested-sha-mismatch.
+    """
+    root, motor, state_path, state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    state["phases"]["S"]["tested_sha"] = "3" * 40
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _patch_destination_pp_git(monkeypatch, destino_sha)
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 1
+    receipt = json.loads(
+        (
+            root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_destino_{destino_sha}.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert receipt["verdict"] == "FAIL"
+    assert "tested-sha-mismatch" in receipt["reason"]
+    assert "S=" in receipt["reason"]
+
+
+def test_destination_receipt_rejects_missing_motor_sha(tmp_path, monkeypatch):
+    """Before: state has no readable motor SHA.
+    During: compose the destination PP receipt fail-closed.
+    After: missing motor identity cannot silently pass.
+    """
+    root, motor, state_path, state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path)
+    )
+    state["sha_by_repo"].pop("motor")
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _patch_destination_pp_git(monkeypatch, destino_sha)
+
+    assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) != 0
+    receipt = json.loads(
+        (
+            root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_destino_{destino_sha}.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert receipt["verdict"] == "FAIL"
+    assert "motor-sha-unreadable" in receipt["reason"]
 
 
 @pytest.mark.parametrize(
