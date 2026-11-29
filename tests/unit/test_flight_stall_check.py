@@ -3776,6 +3776,107 @@ def test_wot248a_sin_marcador_no_anade_salida_de_canal(telegram_env):
     assert "telegram_canal_estado" not in first.out
 
 
+def _write_tick_telegram_config(box, *, enabled=True, chat_ids=(111,)):
+    config = box.root / "telegram-config"
+    config.mkdir(exist_ok=True)
+    (box.ops / "telegram_activo.json").write_text(str(config), encoding="utf-8")
+    (config / "allowlist.json").write_text(
+        json.dumps({"enabled": enabled, "chat_ids": list(chat_ids)}),
+        encoding="utf-8",
+    )
+    (config / "token.dpapi").write_bytes(b"synthetic")
+    box.ca.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+
+
+def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
+    telegram_env, monkeypatch
+):
+    """d-05: el tick deriva ACTIVO/APAGADO/NO_MEDIDO/ROTO desde archivos reales."""
+    box = telegram_env
+    expected = (BASE_DETECTOR_NAMES - {"tarea", "celda"}) | {
+        "im-sin-asentar",
+        "busqueda-huerfana",
+        "l6",
+    }
+    cases = [
+        ("ACTIVO", {"enabled": True, "chat_ids": [111]}, None, []),
+        ("APAGADO_DECLARADO", {"enabled": False, "chat_ids": [111]}, None, []),
+        (
+            "NO_MEDIDO",
+            {"enabled": True, "chat_ids": []},
+            None,
+            ["telegram-canal-no-medido"],
+        ),
+        ("ROTO", {"enabled": True, "chat_ids": [111]}, "roto", ["telegram-canal-roto"]),
+    ]
+    for _status, config, seed, expected_keys in cases:
+        (box.ops / "telegram_activo.json").unlink(missing_ok=True)
+        (box.ops / box.ca.TELEGRAM_STATE_NAME).unlink(missing_ok=True)
+        config_dir = box.root / "telegram-config"
+        config_dir.mkdir(exist_ok=True)
+        (box.ops / "telegram_activo.json").write_text(str(config_dir), encoding="utf-8")
+        (config_dir / "allowlist.json").write_text(json.dumps(config), encoding="utf-8")
+        (config_dir / "token.dpapi").write_bytes(b"synthetic")
+        monkeypatch.setattr(
+            box.ca, "decrypt_dpapi", lambda _path: "123456:synthetic-token-value"
+        )
+        if seed == "roto":
+            for _ in range(3):
+                box.ca._record_channel_result(False)
+        calls = []
+        monkeypatch.setattr(
+            box.ca,
+            "event",
+            lambda *args, _calls=calls, **kwargs: _calls.append((args, kwargs)) or 0,
+        )
+        assert (
+            box.m._check_telegram_channel(box.ca, types.SimpleNamespace(dry_run=True))
+            == 0
+        )
+        assert [call[0][0] for call in calls] == expected_keys
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 14
+
+
+def test_wot248a_tick_sin_marcador_es_identico_a_base_real(
+    telegram_env, tmp_path, monkeypatch
+):
+    """d-14: compara stdout del módulo BASE materializado desde Git y el actual."""
+    base_dir = _copy_script_dir(tmp_path / "base-flight")
+    base_path = base_dir
+    base_source = subprocess.run(
+        [
+            "git",
+            "show",
+            "43fdb1572abaabf878a1a53f38872758274f80d9:scripts/flight/flight_stall_check.py",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    base_path.write_text(base_source, encoding="utf-8")
+    base = _load(base_path, "flight_stall_check_wot248a_base")
+
+    def empty_detect(*_args, **_kwargs):
+        return [], False
+
+    monkeypatch.setattr(telegram_env.m, "_detect", empty_detect)
+    monkeypatch.setattr(base, "_detect", empty_detect)
+    base_ca = base._load_alert()
+    base_ca.clear_group = lambda dry=False: True
+
+    current = telegram_env.tick("--dry-run")
+    baseline = telegram_env.tick("--dry-run", mod=base)
+    assert current.out.encode("utf-8") == baseline.out.encode("utf-8")
+
+    _write_tick_telegram_config(telegram_env)
+    current_marked = telegram_env.tick("--dry-run")
+    baseline_marked = telegram_env.tick("--dry-run", mod=base)
+    assert "telegram_canal_estado: ACTIVO" in current_marked.out
+    assert "telegram_canal_estado:" not in baseline_marked.out
+    assert current_marked.out != baseline_marked.out
+
+
 @pytest.mark.parametrize(
     "case",
     ["todo_corrupto", "mixto_bajo_umbral", "exactamente_umbral", "universo_vacio"],

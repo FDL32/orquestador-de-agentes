@@ -19,6 +19,7 @@ import sys
 import threading
 import time as _time
 import types
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -3939,6 +3940,495 @@ def test_wot248a_event_urgent_sends_telegram_but_aviso_does_not(
     assert any(row["resultado"] == "TELEGRAM_OK" for row in rows)
 
 
+def test_wot248a_event_telegram_fallido_no_cambia_alerta_ni_limitador(
+    telegram_env, monkeypatch
+):
+    """d-01: un fallo Telegram solo agrega TELEGRAM_FALLIDO y es fail-soft."""
+    _activate_telegram(telegram_env)
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    monkeypatch.setattr(telegram_env.m, "_telegram_sleep", lambda _seconds: None)
+
+    def run_event(transport):
+        telegram_env.m.TELEGRAM_TRANSPORT = transport
+        rc = telegram_env.m.event("comparacion", "URGENTE", None, "parada", True, False)
+        rows = [
+            json.loads(line)
+            for line in telegram_env.m.LEDGER.read_text(encoding="utf-8").splitlines()
+        ]
+        alert = next(row for row in rows if row["resultado"] == "ALERT")
+        state = telegram_env.m.load_state()["event:comparacion"]
+        return (
+            rc,
+            {
+                key: value
+                for key, value in alert.items()
+                if key not in {"ts", "mensaje_id"}
+            },
+            state,
+            rows,
+        )
+
+    ok = run_event(lambda **_kwargs: {"ok": True, "result": {"message_id": 1}})
+    for path in (
+        telegram_env.m.STATE,
+        telegram_env.m.LEDGER,
+        telegram_env.dir / telegram_env.m.TELEGRAM_STATE_NAME,
+    ):
+        path.unlink(missing_ok=True)
+    failed = run_event(
+        lambda **_kwargs: (_ for _ in ()).throw(urllib.error.URLError("down"))
+    )
+
+    assert failed[0] == ok[0] == 0
+    assert failed[1] == ok[1]
+    assert failed[2] == ok[2]
+    assert [row["resultado"] for row in ok[3]] == ["ALERT", "TELEGRAM_OK"]
+    assert [row["resultado"] for row in failed[3]] == ["ALERT", "TELEGRAM_FALLIDO"]
+
+
+def _ask_argv(env, *, tipo="decision_proceso"):
+    return [
+        "--ops-dir",
+        str(env.dir),
+        "--ask",
+        "q-plantilla",
+        "--tipo",
+        tipo,
+        "--que-pasa",
+        "se detuvo el vuelo",
+        "--decision",
+        "elige una opcion",
+        "--al-caducar",
+        "PAUSA_SIN_CAMBIO",
+        "--efecto",
+        "se conserva el estado",
+        "--opcion",
+        "A|continuar",
+        "--opcion",
+        "B|pausar",
+        "--caduca",
+        "23:59",
+    ]
+
+
+def _drop_second_option(argv):
+    first = argv.index("--opcion")
+    second = argv.index("--opcion", first + 1)
+    del argv[second : second + 2]
+
+
+def _drop_all_options(argv):
+    while "--opcion" in argv:
+        index = argv.index("--opcion")
+        del argv[index : index + 2]
+
+
+def _confirmar_argv(env, **overrides):
+    values = {
+        "orden": "aplica la excepcion puntual",
+        "alcance": "solo esta tarea",
+        "regla": "regla local",
+        "no_incluye": "push",
+    }
+    values.update(overrides)
+    argv = ["--ops-dir", str(env.dir), "--confirmar", "orden-1"]
+    for flag, key in (
+        ("--orden", "orden"),
+        ("--alcance", "alcance"),
+        ("--regla", "regla"),
+        ("--no-incluye", "no_incluye"),
+    ):
+        if values[key] is not None:
+            argv.extend([flag, values[key]])
+    return argv
+
+
+@pytest.mark.parametrize(
+    ("name", "mutate", "cause"),
+    [
+        (
+            "sin_tipo",
+            lambda a: a.__setitem__(a.index("--tipo") + 1, ""),
+            "falta un campo obligatorio",
+        ),
+        (
+            "sin_que_pasa",
+            lambda a: a.__setitem__(a.index("--que-pasa") + 1, ""),
+            "falta un campo obligatorio",
+        ),
+        (
+            "sin_decision",
+            lambda a: a.__setitem__(a.index("--decision") + 1, ""),
+            "falta un campo obligatorio",
+        ),
+        (
+            "sin_al_caducar",
+            lambda a: a.__setitem__(a.index("--al-caducar") + 1, ""),
+            "falta un campo obligatorio",
+        ),
+        (
+            "sin_efecto",
+            lambda a: a.__setitem__(a.index("--efecto") + 1, ""),
+            "falta un campo obligatorio",
+        ),
+        (
+            "sin_caduca",
+            lambda a: a.__setitem__(a.index("--caduca") + 1, ""),
+            "falta un campo obligatorio",
+        ),
+        (
+            "tipo_invalido",
+            lambda a: a.__setitem__(a.index("--tipo") + 1, "orden_autoridad"),
+            "tipo de consulta no permitido",
+        ),
+        (
+            "caducidad_invalida",
+            lambda a: a.__setitem__(a.index("--al-caducar") + 1, "OTRO"),
+            "al-caducar no permitido",
+        ),
+        (
+            "opcion_sin_separador",
+            lambda a: a.__setitem__(a.index("--opcion") + 1, "sin separador"),
+            "cada opción debe tener formato etiqueta|consecuencia",
+        ),
+        (
+            "opcion_dos_separadores",
+            lambda a: a.__setitem__(a.index("--opcion") + 1, "A|una|dos"),
+            "cada opción debe tener formato etiqueta|consecuencia",
+        ),
+        (
+            "una_opcion",
+            _drop_second_option,
+            "se requieren entre 2 y 4 opciones",
+        ),
+        (
+            "cero_opciones",
+            _drop_all_options,
+            "se requieren entre 2 y 4 opciones",
+        ),
+        (
+            "cinco_opciones",
+            lambda a: a.extend(
+                ["--opcion", "C|otra", "--opcion", "D|otra", "--opcion", "E|otra"]
+            ),
+            "se requieren entre 2 y 4 opciones",
+        ),
+        (
+            "recomendada_repetida",
+            lambda a: a.extend(["--recomendada", "1", "--recomendada", "2"]),
+            "--recomendada no puede repetirse",
+        ),
+        (
+            "recomendada_fuera",
+            lambda a: a.extend(["--recomendada", "3"]),
+            "--recomendada fuera de rango",
+        ),
+        (
+            "autoridad_campo",
+            lambda a: a.__setitem__(a.index("--que-pasa") + 1, "Go_Relevo_9"),
+            "frase de autoridad no permitida (C-8-v1)",
+        ),
+        (
+            "autoridad_opcion",
+            lambda a: a.__setitem__(
+                a.index("A|continuar")
+                if "A|continuar" in a
+                else a.index("--opcion") + 1,
+                "Go_Relevo_9|continuar",
+            ),
+            "frase de autoridad no permitida (C-8-v1)",
+        ),
+        (
+            "mensaje_largo",
+            lambda a: a.__setitem__(a.index("--que-pasa") + 1, "x" * 1000),
+            "mensaje supera el límite del canal",
+        ),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_wot248a_ask_rechaza_casos_de_d7_sin_transporte(
+    telegram_env, monkeypatch, capsys, name, mutate, cause
+):
+    """d-06: cada rechazo de C-8 conserva su causa y no intenta enviar."""
+    _activate_telegram(telegram_env)
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    sent = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        sent.append(kwargs)
+        or {
+            "ok": True,
+            "result": {"message_id": 1},
+        }
+    )
+    argv = _ask_argv(telegram_env)
+    mutate(argv)
+    assert telegram_env.m.main(argv) == 2
+    assert capsys.readouterr().err.strip() == cause
+    assert sent == []
+
+
+@pytest.mark.parametrize("tipo", ["decision_proceso", "si_no_memoria", "eleccion_cola"])
+def test_wot248a_ask_valido_envia_una_vez_por_tipo(telegram_env, monkeypatch, tipo):
+    """d-06: cada tipo cerrado produce exactamente un envío y una pregunta pending."""
+    _activate_telegram(telegram_env)
+    roster, registry = _sender_sources(telegram_env.dir)
+    monkeypatch.setenv("FLIGHT_ROSTER_PATH", str(roster))
+    monkeypatch.setenv("SESSION_REGISTRY_PATH", str(registry))
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    sent = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        sent.append(kwargs)
+        or {
+            "ok": True,
+            "result": {"message_id": 1},
+        }
+    )
+    assert telegram_env.m.main(_ask_argv(telegram_env, tipo=tipo)) == 0
+    assert len(sent) == 1
+    markup = sent[0]["reply_markup"]["inline_keyboard"]
+    assert 2 <= len(markup) <= 4
+    assert all(
+        len(button["callback_data"].encode()) <= 64 for row in markup for button in row
+    )
+    questions = json.loads(
+        (telegram_env.dir / telegram_env.m.TELEGRAM_QUESTIONS_NAME).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert next(iter(questions.values()))["estado"] == "pending"
+
+
+def test_wot248a_telegram_fallos_redactan_token_en_todos_los_caminos(
+    telegram_env, monkeypatch, capsys
+):
+    """d-03: URLError, 401, JSON inválido y 429 no filtran el token sintético."""
+    _activate_telegram(telegram_env)
+    token = "123456:AbCdEfGhIjKlMnOpQrStUvWxYz0123"  # noqa: S105 - token sintético obligatorio
+    telegram_env.m.decrypt_dpapi = lambda _path: token
+    monkeypatch.setattr(telegram_env.m, "_telegram_sleep", lambda _seconds: None)
+    cases = [
+        lambda **_kwargs: (_ for _ in ()).throw(
+            urllib.error.URLError("causa " + token)
+        ),
+        lambda **_kwargs: {
+            "ok": False,
+            "error_code": 401,
+            "description": "Unauthorized " + token,
+        },
+        lambda **_kwargs: (_ for _ in ()).throw(
+            ValueError("json invalido con " + token)
+        ),
+    ]
+    for index, transport in enumerate(cases):
+        telegram_env.m.TELEGRAM_TRANSPORT = transport
+        assert (
+            telegram_env.m.event(
+                f"token-{index}", "URGENTE", None, "parada", True, False
+            )
+            == 0
+        )
+        captured = capsys.readouterr()
+        files = "\n".join(
+            path.read_text(encoding="utf-8", errors="replace")
+            for path in telegram_env.dir.rglob("*")
+            if path.is_file()
+        )
+        assert token not in captured.out + captured.err + files
+
+    attempts = []
+    monkeypatch.setattr(telegram_env.m, "_telegram_sleep", lambda seconds: None)
+
+    def retry_transport(**_kwargs):
+        attempts.append(True)
+        return (
+            {"ok": False, "parameters": {"retry_after": 0}}
+            if len(attempts) == 1
+            else {"ok": True, "result": {"message_id": 1}}
+        )
+
+    telegram_env.m.TELEGRAM_TRANSPORT = retry_transport
+    assert (
+        telegram_env.m.event("token-retry", "URGENTE", None, "parada", True, False) == 0
+    )
+    captured = capsys.readouterr()
+    files = "\n".join(
+        path.read_text(encoding="utf-8", errors="replace")
+        for path in telegram_env.dir.rglob("*")
+        if path.is_file()
+    )
+    assert attempts == [True, True]
+    assert token not in captured.out + captured.err + files
+    assert (
+        telegram_env.m.redact("hilo 11111111-2222-3333-4444-555555555555 ok")
+        == "hilo <uuid> ok"
+    )
+
+
+def test_wot248a_record_channel_result_resetea_y_anuncia_en_umbral(telegram_env):
+    """d-04: la racha cuenta envíos lógicos y no vuelve a anunciar ROTO."""
+    state_path = telegram_env.dir / telegram_env.m.TELEGRAM_STATE_NAME
+    for expected, broken in ((1, False), (2, False), (3, True)):
+        data, announced = telegram_env.m._record_channel_result(False)
+        assert data["fallos_consecutivos"] == expected
+        assert data["estado"] == ("ROTO" if expected == 3 else "ACTIVO")
+        assert announced is broken
+    data, announced = telegram_env.m._record_channel_result(False)
+    assert data["fallos_consecutivos"] == 4 and announced is False
+    data, announced = telegram_env.m._record_channel_result(True)
+    assert (
+        data["fallos_consecutivos"] == 0
+        and data["estado"] == "ACTIVO"
+        and announced is False
+    )
+
+    state_path.unlink()
+    telegram_env.m._record_channel_result(False)
+    telegram_env.m._record_channel_result(True)
+    data, announced = telegram_env.m._record_channel_result(False)
+    assert data["fallos_consecutivos"] == 1 and announced is False
+
+
+def test_wot248a_append_sent_record_y_poda_72_horas(telegram_env):
+    """d-08: el recibo conserva identidad y fecha, y poda solo lo anterior a 72 h."""
+    sender = {"thread_id": "t-co-1", "code": "CO-1", "roster_sha12": "abc123def456"}
+    telegram_env.m._append_sent_record("telegram-1", sender, expires_at=1_000_900.0)
+    path = telegram_env.dir / telegram_env.m.TELEGRAM_SENT_NAME
+    row = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert {"message_id", "thread_id", "code", "roster_sha12", "fecha"} <= row.keys()
+    assert row["message_id"] == "telegram-1"
+    assert row["thread_id"] == "t-co-1" and row["code"] == "CO-1"
+    assert row["roster_sha12"] == "abc123def456" and row["expires_epoch"] == 1_000_900.0
+
+    now = telegram_env.m.time.time()
+    telegram_env.m._write_json_lines_atomic(
+        path,
+        [
+            {"message_id": "71h", "_epoch": now - 71 * 60 * 60},
+            {"message_id": "73h", "_epoch": now - 73 * 60 * 60},
+        ],
+    )
+    telegram_env.m._append_sent_record("telegram-2", sender)
+    ids = [
+        json.loads(line)["message_id"]
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert "71h" in ids and "73h" not in ids and "telegram-2" in ids
+
+
+def test_wot248a_timeout_persistente_es_un_fallo_logico_acotado(
+    telegram_env, monkeypatch
+):
+    """d-13: todos los reintentos TimeoutError terminan en un solo fallo de racha."""
+    _activate_telegram(telegram_env)
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    calls, waits = [], []
+
+    def timeout_transport(**_kwargs):
+        calls.append(True)
+        raise TimeoutError("timeout")
+
+    monkeypatch.setattr(telegram_env.m, "_telegram_sleep", waits.append)
+    telegram_env.m.TELEGRAM_TRANSPORT = timeout_transport
+    assert telegram_env.m.event("timeout", "URGENTE", None, "parada", True, False) == 0
+    rows = [
+        json.loads(line)
+        for line in telegram_env.m.LEDGER.read_text(encoding="utf-8").splitlines()
+    ]
+    state = json.loads(
+        (telegram_env.dir / telegram_env.m.TELEGRAM_STATE_NAME).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert len(calls) == telegram_env.m.TELEGRAM_RETRY_LIMIT
+    assert waits == [1.0, 2.0]
+    assert [row["resultado"] for row in rows] == ["ALERT", "TELEGRAM_FALLIDO"]
+    assert state["fallos_consecutivos"] == 1
+
+
+@pytest.mark.parametrize("field", ["orden", "alcance", "regla", "no_incluye"])
+def test_wot248a_confirmar_rechaza_campo_ausente_sin_transporte(
+    telegram_env, monkeypatch, capsys, field
+):
+    """d-15: todos los campos obligatorios de C-10 son fail-closed."""
+    _activate_telegram(telegram_env)
+    sent = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        sent.append(kwargs)
+        or {
+            "ok": True,
+            "result": {"message_id": 1},
+        }
+    )
+    assert telegram_env.m.main(_confirmar_argv(telegram_env, **{field: None})) == 2
+    assert capsys.readouterr().err.strip() == "falta un campo obligatorio"
+    assert sent == []
+
+
+@pytest.mark.parametrize("field", ["orden", "alcance", "regla", "no_incluye"])
+def test_wot248a_confirmar_rechaza_push_y_go_en_cualquier_campo(
+    telegram_env, capsys, field
+):
+    """d-15: las dos formas de autoridad están bloqueadas en cada campo libre."""
+    _activate_telegram(telegram_env)
+    sent = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        sent.append(kwargs)
+        or {
+            "ok": True,
+            "result": {"message_id": 1},
+        }
+    )
+    for value in (
+        "PUSH orquestador_de_agentes origin/main abcd12345678 3",
+        "Go_Relevo_9",
+    ):
+        sent.clear()
+        assert telegram_env.m.main(_confirmar_argv(telegram_env, **{field: value})) == 2
+        assert capsys.readouterr().err.strip() == "frase de autoridad no permitida"
+        assert sent == []
+
+
+def test_wot248a_confirmar_rechaza_c10_deshabilitado_sin_transporte(
+    telegram_env, capsys
+):
+    """d-15: c10_enabled=false no puede producir un envío."""
+    _activate_telegram(telegram_env, c10_enabled=False)
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    sent = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        sent.append(kwargs)
+        or {
+            "ok": True,
+            "result": {"message_id": 1},
+        }
+    )
+    assert telegram_env.m.main(_confirmar_argv(telegram_env)) == 2
+    assert capsys.readouterr().err.strip() == "c10_enabled=false"
+    assert sent == []
+
+
+def test_wot248a_confirmar_sin_marcador_y_ask_orden_autoridad_rechazan(
+    telegram_env, capsys
+):
+    """d-14/d-15: la activación es explícita y orden_autoridad no es tipo de --ask."""
+    sent = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        sent.append(kwargs)
+        or {
+            "ok": True,
+            "result": {"message_id": 1},
+        }
+    )
+    assert telegram_env.m.main(_confirmar_argv(telegram_env)) == 2
+    assert capsys.readouterr().err.strip() == "canal no activado"
+    assert sent == []
+
+    _activate_telegram(telegram_env)
+    assert telegram_env.m.main(_ask_argv(telegram_env, tipo="orden_autoridad")) == 2
+    assert capsys.readouterr().err.strip() == "tipo de consulta no permitido"
+    assert sent == []
+
+
 def test_wot248a_ask_without_marker_is_fail_closed(telegram_env, capsys):
     rc = telegram_env.m.main(
         [
@@ -4000,6 +4490,18 @@ def test_wot248a_confirmar_validates_buttons_and_sender(
         "CONFIRMO #qorden-1",
         "NO",
     ]
+    questions = json.loads(
+        (telegram_env.dir / telegram_env.m.TELEGRAM_QUESTIONS_NAME).read_text(
+            encoding="utf-8"
+        )
+    )
+    question = questions["orden-1"]
+    assert question["tipo"] == "orden_autoridad"
+    assert question["expires_epoch"] == telegram_env.m.time.time() + 15 * 60
+    assert [button["callback_data"] for button in buttons] == [
+        "q1:orden-1:1",
+        "q1:orden-1:0",
+    ]
 
 
 def test_wot248a_resolve_sender_ignora_session_code_y_falla_conflictos(telegram_env):
@@ -4013,6 +4515,122 @@ def test_wot248a_resolve_sender_ignora_session_code_y_falla_conflictos(telegram_
     assert telegram_env.m.resolve_sender("missing", roster, registry)["estado"] == (
         "sesion no registrada"
     )
+
+    conflict = {
+        "sessions": [{"thread_id": "t-co-1", "code": "CO-2", "role": "orquestador"}]
+    }
+    assert telegram_env.m.resolve_sender("t-co-1", roster, conflict)["estado"] == (
+        "sesion no registrada"
+    )
+    duplicate_roster = {
+        "active_roles": {
+            "orquestador": {"threadId": "t-co-1", "session_code": "CO-1"},
+            "manager": {"threadId": "t-co-1", "session_code": "CO-2"},
+        }
+    }
+    assert telegram_env.m.resolve_sender("t-co-1", duplicate_roster, registry)[
+        "estado"
+    ] == ("sesion no registrada")
+    assert telegram_env.m.resolve_sender("t-co-1", [], registry)["estado"] == (
+        "sesion no registrada"
+    )
+    assert (
+        telegram_env.m.resolve_sender("t-co-1", {"active_roles": {}}, registry)[
+            "estado"
+        ]
+        == "sesion no registrada"
+    )
+
+    registry_only = {
+        "sessions": [{"threadId": "t-co-1", "code": "CO-1", "role": "orquestador"}]
+    }
+    roster_empty = {"active_roles": {}}
+    sender = telegram_env.m.resolve_sender("t-co-1", roster_empty, registry_only)
+    assert sender["code"] == "CO-1" and sender["thread_id"] == "t-co-1"
+    registry_snake = {
+        "sessions": [{"thread_id": "t-co-1", "code": "CO-1", "role": "orquestador"}]
+    }
+    sender = telegram_env.m.resolve_sender("t-co-1", roster_empty, registry_snake)
+    assert sender["code"] == "CO-1" and sender["thread_id"] == "t-co-1"
+
+
+def test_wot248a_sender_resuelto_ignora_session_code_externo_en_telegram(
+    telegram_env, monkeypatch
+):
+    """d-07/d-08: un campo externo no sustituye el code de roster en el recibo."""
+    _activate_telegram(telegram_env)
+    roster, registry = _sender_sources(telegram_env.dir)
+    monkeypatch.setenv("FLIGHT_ROSTER_PATH", str(roster))
+    monkeypatch.setenv("SESSION_REGISTRY_PATH", str(registry))
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **_kwargs: {
+        "ok": True,
+        "result": {"message_id": 1},
+    }
+    args = types.SimpleNamespace(
+        tipo="decision_proceso",
+        que_pasa="se detuvo el vuelo",
+        decision="elige una opcion",
+        al_caducar="PAUSA_SIN_CAMBIO",
+        efecto="se conserva el estado",
+        opcion=["A|continuar", "B|pausar"],
+        recomendada=[],
+        caduca="23:59",
+        session_code="EXTERNAL-99",
+    )
+    assert telegram_env.m.ask_question(args) == 0
+    row = json.loads(
+        (telegram_env.dir / telegram_env.m.TELEGRAM_SENT_NAME)
+        .read_text(encoding="utf-8")
+        .splitlines()[0]
+    )
+    assert row["code"] == "CO-1"
+    assert row["code"] != args.session_code
+
+
+def test_wot248a_validate_ledger_acepta_historica_y_filas_telegram(
+    telegram_env, monkeypatch
+):
+    """d-02: el validador acepta un ledger mixto con la fila histórica y Telegram."""
+    _activate_telegram(telegram_env)
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **_kwargs: {
+        "ok": True,
+        "result": {"message_id": 1},
+    }
+    telegram_env.m.event("ledger-mixto", "URGENTE", None, "parada", True, False)
+    rows = [
+        json.loads(line)
+        for line in telegram_env.m.LEDGER.read_text(encoding="utf-8").splitlines()
+    ]
+    telegram_rows = [row for row in rows if row["resultado"].startswith("TELEGRAM_")]
+    assert telegram_rows
+    for row in telegram_rows:
+        assert set(row) == set(telegram_env.m._ROW_KEYS)
+        assert row["resultado"] in {"TELEGRAM_OK", "TELEGRAM_FALLIDO"}
+        assert row["mensaje_id"].startswith("comms_alert:")
+    history = {
+        "ts": "2026-01-01T00:00:00",
+        "by": "historico",
+        "a": "mcp:historico",
+        "modo": "auto",
+        "resultado": "enviado",
+        "error": "",
+        "providerInstanceId": "",
+        "mensaje_id": "historico-1",
+        "nota": "fila antigua",
+    }
+    telegram_env.m.LEDGER.write_text(
+        json.dumps(history) + "\n" + telegram_env.m.LEDGER.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    validate_path = CA_PATH.parent / "validate_ledger.py"
+    spec = importlib.util.spec_from_file_location(
+        "validate_ledger_wot248a", validate_path
+    )
+    validator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(validator)
+    assert validator.main(["--ledger", str(telegram_env.m.LEDGER)]) == 0
 
 
 def test_wot248a_toast_mensaje_id_sobrevive_a_redact_en_nota(telegram_env):
@@ -4030,6 +4648,9 @@ def test_wot248a_toast_mensaje_id_sobrevive_a_redact_en_nota(telegram_env):
     rows = [json.loads(line) for line in telegram_env.m.LEDGER.read_text().splitlines()]
     toast_row = next(r for r in rows if r["resultado"] == "ALERT")
     telegram_row = next(r for r in rows if r["resultado"] == "TELEGRAM_OK")
+    assert set(telegram_row) == set(telegram_env.m._ROW_KEYS)
+    assert telegram_row["resultado"] in {"TELEGRAM_OK", "TELEGRAM_FALLIDO"}
+    assert telegram_row["mensaje_id"].startswith("comms_alert:")
     assert "<uuid>" not in telegram_row["nota"]
     assert toast_row["mensaje_id"] in telegram_row["nota"]
     assert telegram_row["mensaje_id"] != toast_row["mensaje_id"]
