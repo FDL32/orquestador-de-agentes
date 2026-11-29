@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import re
+import sys
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -137,6 +138,7 @@ def _load_sibling(name: str):
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -148,11 +150,14 @@ def _alert(
     session_code: str,
     *,
     level: str = "URGENTE",
+    dry: bool = False,
 ) -> int:
     """Emit one alert through comms_alert and preserve its ledger contract.
 
-    Before: ops_dir is the explicit heartbeat operations directory.
-    During: configure the shared alert module and emit an URGENTE event.
+    Before: ops_dir is the explicit heartbeat operations directory and ``dry``
+        selects whether the shared event may display a toast.
+    During: configure the shared alert module and emit an URGENTE event with
+        the requested dry-run mode.
     After: return the shared rc, translating unexpected errors to rc 2.
     """
     try:
@@ -164,7 +169,7 @@ def _alert(
             "Post-relevo",
             message,
             False,
-            False,
+            dry,
             owner="post_relevo",
             session_code=session_code,
         )
@@ -230,8 +235,25 @@ def _write_state(path: Path, state: dict) -> None:
         raise
 
 
-def _created_after(sessions: list[dict], active: datetime, incoming: str) -> int:
-    """Count IM/TR sessions created after active with the canonical parent field."""
+def _created_after(
+    sessions: list[dict],
+    active: datetime,
+    incoming: str,
+    changes_path: Path | None = None,
+) -> int:
+    """Count IM/TR capacity created or transferred after the active marker.
+
+    Before: ``sessions`` contains registry rows, ``active`` is the measured
+        incoming activation time, and ``incoming`` is its CO code.
+    During: count post-active starts and rows whose transfer audit appears in
+        the flight registry-change ledger, always requiring ``reporta_a`` to be
+        the incoming coordinator.
+    After: return a count without mutating any input; inherited transferred
+        rows count as capacity even when their ``started`` timestamp is older.
+    """
+    transferred = _transferred_codes_from_registry_changes(
+        changes_path or Path(__file__).with_name("registry_changes.jsonl")
+    )
     count = 0
     for item in sessions:
         if item.get("role") not in ("implantacion", "triaje"):
@@ -239,9 +261,107 @@ def _created_after(sessions: list[dict], active: datetime, incoming: str) -> int
         if item.get("reporta_a") != incoming:
             continue
         started = _parse_ts(item.get("started"))
-        if started is not None and started > active:
+        if (started is not None and started > active) or (
+            item.get("code") in transferred
+        ):
             count += 1
     return count
+
+
+def _transferred_codes_from_registry_changes(path: Path) -> set[str]:
+    """Read transferred codes from the flight registry-change ledger.
+
+    Before: ``path`` is the explicit ``registry_changes.jsonl`` route for a
+        flight, which may be absent on a pre-transfer heartbeat.
+    During: decode ``traspaso`` rows and extract the stable ``code=...`` token
+        written by ``registry_ops.py``; malformed rows fail closed.
+    After: return the set of transferred session codes without writing.
+    """
+    if not path.exists():
+        return set()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"registry_changes ilegible: {path}") from exc
+    result = set()
+    for line_number, raw in enumerate(lines, start=1):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"registry_changes ilegible en linea {line_number}"
+            ) from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"registry_changes ilegible en linea {line_number}")
+        if row.get("change") != "traspaso":
+            continue
+        code = row.get("code")
+        detail = str(row.get("detail", ""))
+        match = re.search(r"(?:^|\s)code=([^\s]+)", detail)
+        code = code or (match.group(1) if match else None)
+        if isinstance(code, str) and code.strip():
+            result.add(code.strip())
+    return result
+
+
+def _outgoing_code(registry: dict, incoming: dict, roster: dict) -> str | None:
+    """Resolve the outgoing coordinator by incoming supersession identity.
+
+    Before: the registry has the incoming row and the roster has active roles.
+    During: prefer the rotator's ``supersedes`` CO code, then resolve the
+        outgoing code through ``predecessor_threadId`` and registry identities.
+    After: return a CO code or ``None`` when the handoff relation is not
+        measurable; never infer it from a title.
+    """
+    supersedes = incoming.get("supersedes")
+    if isinstance(supersedes, str) and supersedes.startswith("CO-"):
+        return supersedes
+    active_roles = roster.get("active_roles")
+    if not isinstance(active_roles, dict):
+        return None
+    try:
+        orchestrator = orchestrator_entry(active_roles)
+    except RosterRoleKeyError:
+        return None
+    predecessor = orchestrator.get("predecessor_threadId")
+    if not isinstance(predecessor, str) or not predecessor.strip():
+        return None
+    for item in registry.get("sessions", []):
+        if item.get("threadId") == predecessor and str(item.get("code", "")).startswith(
+            "CO-"
+        ):
+            return item["code"]
+    return None
+
+
+def _read_comms_ledger(path: Path) -> list[dict]:
+    """Read the send ledger used to verify transfer notices.
+
+    Before: ``path`` is the operations-directory communications ledger.
+    During: parse every non-empty JSON line and reject malformed content.
+    After: return rows in append order or raise a measurement error; no file
+        is created when the ledger is absent.
+    """
+    if not path.exists():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"comms ledger ilegible: {path}") from exc
+    rows = []
+    for line_number, raw in enumerate(lines, start=1):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"comms ledger ilegible en linea {line_number}") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"comms ledger ilegible en linea {line_number}")
+        rows.append(row)
+    return rows
 
 
 def _apta_unclaimed(backlog: Path, registry_path: Path) -> bool:
@@ -352,12 +472,14 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
     *,
     now: str | None = None,
     store: Path | None = None,
+    alert_dry_run: bool = False,
 ) -> CheckResult:
     """Evaluate one post-rotation heartbeat using only explicit input routes.
 
     Before: all three paths are supplied by the heartbeat and are readable.
     During: evaluate the deadline, read T3 settlement state, and measure the
-        live IM count, reporta_a creations, APTA, and P24.
+        live IM count, created/traspasado capacity, drainage, transfer notices,
+        APTA, and P24. ``alert_dry_run`` is forwarded to every event.
     After: update detector state and return a stable rc/message result.
     """
     try:
@@ -411,12 +533,80 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             item.get("role") == "implantacion" and checker.is_activa(item.get("status"))
             for item in sessions
         )
-        created = _created_after(sessions, active, incoming)
+        changes_path = flight_dir / "registry_changes.jsonl"
+        created = _created_after(sessions, active, incoming, changes_path)
         reasons = []
         if live_ims < 2:
             reasons.append(f"menos de 2 IM vivos ({live_ims})")
         if created == 0:
             reasons.append("sin IM/TR creados tras el ACTIVO con reporta_a")
+        outgoing = _outgoing_code(registry, session, roster)
+        urgent_items = []
+        transferred_codes = _transferred_codes_from_registry_changes(changes_path)
+        if outgoing is not None:
+            outgoing_session = _session(registry, outgoing)
+            outgoing_thread = (
+                outgoing_session.get("threadId")
+                if outgoing_session is not None
+                else None
+            )
+            if isinstance(outgoing_thread, str) and settled(outgoing_thread):
+                drainage = _load_sibling("drenaje_saliente.py").evaluate(
+                    outgoing,
+                    ops_dir / "comms_ledger.jsonl",
+                    store_path,
+                    registry_path,
+                    now=active.isoformat(),
+                )
+                if drainage.rc == 1:
+                    urgent_items.append(
+                        (
+                            f"{key}-asiento-sin-drenar",
+                            "asiento-sin-drenar: " + drainage.message,
+                        )
+                    )
+                elif drainage.rc == 2:
+                    return CheckResult(2, "ERROR: drenaje saliente no medible")
+            pending = [
+                item.get("code")
+                for item in sessions
+                if item.get("role") in ("implantacion", "triaje")
+                and checker.is_activa(item.get("status"))
+                and item.get("reporta_a") == outgoing
+            ]
+            if pending:
+                urgent_items.append(
+                    (
+                        f"{key}-traspaso-pendiente",
+                        "traspaso-pendiente: IM/TR vivos en la saliente "
+                        + ", ".join(sorted(str(code) for code in pending)),
+                    )
+                )
+            notice_rows = _read_comms_ledger(ops_dir / "comms_ledger.jsonl")
+            missing_notices = []
+            for item in sessions:
+                code = item.get("code")
+                if (
+                    code not in transferred_codes
+                    or item.get("role") not in ("implantacion", "triaje")
+                    or item.get("reporta_a") != incoming
+                ):
+                    continue
+                message_id = f"traspaso-{code}-{incoming}"
+                if not any(
+                    row.get("resultado") == "enviado"
+                    and row.get("mensaje_id") == message_id
+                    and row.get("a") == item.get("threadId")
+                    for row in notice_rows
+                ):
+                    missing_notices.append(str(code))
+            if missing_notices:
+                urgent_items.append(
+                    (
+                        f"{key}-traspaso-sin-aviso",
+                        "traspaso-sin-aviso: " + ", ".join(sorted(missing_notices)),
+                    )
+                )
         if _apta_unclaimed(backlog, registry_path):
             reasons.append("ficha APTA sin brief")
         try:
@@ -444,6 +634,7 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             for reason in reasons
             if not reason.startswith("CO asentable fuera de la terna:")
         ]
+        reasons.extend(reason for _, reason in urgent_items)
         if base_reasons:
             alert_items.append((key, "; ".join(base_reasons)))
         alert_items.extend(
@@ -451,11 +642,19 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             if co_candidates
             else []
         )
+        alert_items.extend(urgent_items)
         live_keys = {item_key for item_key, _ in alert_items}
+        owned_urgent_keys = {
+            f"{key}-asiento-sin-drenar",
+            f"{key}-traspaso-pendiente",
+            f"{key}-traspaso-sin-aviso",
+        }
         owned_keys = {
             item_key
             for item_key in active_keys
-            if item_key in (key, p24_key) or item_key.startswith(f"{p24_key}-")
+            if item_key in (key, p24_key)
+            or item_key.startswith(f"{p24_key}-")
+            or item_key in owned_urgent_keys
         }
         for stale_key in sorted(owned_keys - live_keys):
             rc = _resolve(stale_key, ops_dir)
@@ -472,7 +671,16 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
         )
         for alert_key, alert_reason in alert_items:
             message = f"{incoming}: {alert_reason}"
-            rc = _alert(alert_key, message, ops_dir, incoming)
+            if alert_dry_run:
+                rc = _alert(
+                    alert_key,
+                    message,
+                    ops_dir,
+                    incoming,
+                    dry=True,
+                )
+            else:
+                rc = _alert(alert_key, message, ops_dir, incoming)
             if rc not in (0, 10):
                 return CheckResult(
                     2,
@@ -515,6 +723,11 @@ def main(argv=None) -> int:
     parser.add_argument("--backlog", required=True)
     parser.add_argument("--now", help="test clock hook; heartbeat omits it")
     parser.add_argument("--store", help="optional read-only T3 state store")
+    parser.add_argument(
+        "--alert-dry-run",
+        action="store_true",
+        help="forward dry=True to every comms_alert event",
+    )
     args = parser.parse_args(argv)
     result = evaluate(
         Path(args.flight_dir),
@@ -522,6 +735,7 @@ def main(argv=None) -> int:
         Path(args.backlog),
         now=args.now,
         store=Path(args.store) if args.store else None,
+        alert_dry_run=args.alert_dry_run,
     )
     print(result.message)
     return result.rc

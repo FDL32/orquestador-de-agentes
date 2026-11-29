@@ -475,6 +475,46 @@ def _require_session(data, code):
     return item
 
 
+def _live_transfer_sessions(data, outgoing):
+    """Select live IM/TR rows reporting to one outgoing coordinator.
+
+    Before: ``data`` is a validated registry and ``outgoing`` is a coordinator
+        code, never a thread identifier.
+    During: apply the canonical ``is_activa`` predicate to only the two worker
+        roles and compare their ``reporta_a`` value literally.
+    After: return the matching row dictionaries in registry order without
+        mutating the registry.
+    """
+    return [
+        item
+        for item in data["sessions"]
+        if item.get("role") in ("implantacion", "triaje")
+        and _IS_ACTIVA(item.get("status"))
+        and item.get("reporta_a") == outgoing
+    ]
+
+
+def _reject_live_reporta_a(item, changes):
+    """Reject ``asiento --reporta-a`` when the row is a live IM/TR.
+
+    Before: ``item`` is the current registry row and ``changes`` contains the
+        requested mutable fields.
+    During: guard the reassignment route using the same active predicate as
+        ``traspaso``; historical rows remain eligible for the legacy command.
+    After: return silently for allowed rows or raise rc 2 with the dedicated
+        migration instruction before any write occurs.
+    """
+    if (
+        "reporta_a" in changes
+        and item.get("role") in ("implantacion", "triaje")
+        and _IS_ACTIVA(item.get("status"))
+    ):
+        raise RegistryError(
+            "asiento --reporta-a rechaza IM/TR viva; use el subcomando traspaso",
+            RC_INVALID,
+        )
+
+
 def _check_roster_gate(roster_path):
     """Comprueba el estado operativo de todos los roles activos.
 
@@ -620,7 +660,13 @@ def _apply_change(path, ledger, roster, by, reason, change, detail, mutate):
             mutate(data)
             data["actualizado"] = _now()
             actual_detail = detail(data) if callable(detail) else detail
-            _append_ledger_handle(ledger_handle, by, change, actual_detail, reason)
+            details = (
+                actual_detail
+                if isinstance(actual_detail, (list, tuple))
+                else [actual_detail]
+            )
+            for row_detail in details:
+                _append_ledger_handle(ledger_handle, by, change, row_detail, reason)
             _rotate_backups(path, current)
             _write_registry(path, data)
             lock.committed = True
@@ -1072,6 +1118,7 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
     path = Path(args.registry)
     if not args.apply:
         item = _require_session(_read_registry(path), args.code)
+        _reject_live_reporta_a(item, changes)
         projected = dict(item)
         for field, value in changes.items():
             if field == "lentes":
@@ -1096,6 +1143,7 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
         return RC_OK
 
     item = _require_session(_read_registry(path), args.code)
+    _reject_live_reporta_a(item, changes)
     projected = dict(item)
     for field, value in changes.items():
         if field == "lentes":
@@ -1113,6 +1161,7 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
 
     def mutate(data):
         item = _require_session(data, args.code)
+        _reject_live_reporta_a(item, changes)
         projected = dict(item)
         for field, value in changes.items():
             if field == "lentes":
@@ -1144,6 +1193,76 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
         args.reason,
         "asiento",
         detail,
+        mutate,
+    )
+    return RC_OK
+
+
+def _handle_traspaso(args):
+    """Inventory or atomically reassign live IM/TR rows between coordinators.
+
+    Before: ``args`` names two distinct CO codes, a registry, and audit
+        metadata; apply mode also supplies a roster that can pass the common
+        operational gate.
+    During: select only canonical live IM/TR rows reporting to ``--de``. A
+        dry-run prints a tabular inventory; apply mutates every selected row in
+        one registry write and emits one registry ledger line per row.
+    After: dry-run leaves every byte untouched; apply stores ``--a`` as a CO
+        code (never a threadId), preserving settled and foreign rows.
+    """
+    if (
+        not isinstance(args.de, str)
+        or not args.de.startswith("CO-")
+        or not isinstance(args.a, str)
+        or not args.a.startswith("CO-")
+        or args.de == args.a
+    ):
+        raise RegistryError(
+            "traspaso exige dos codigos CO distintos en --de y --a",
+            RC_INVALID,
+        )
+    path = Path(args.registry)
+    data = _read_registry(path)
+    candidates = _live_transfer_sessions(data, args.de)
+    if not args.apply:
+        print("codigo\tthreadId\treporta_a\tstatus\tmensaje_id")
+        for item in candidates:
+            print(
+                "\t".join(
+                    [
+                        str(item.get("code", "")),
+                        str(item.get("threadId", "")),
+                        str(item.get("reporta_a", "")),
+                        str(item.get("status", "")),
+                        f"traspaso-{item['code']}-{args.a}",
+                    ]
+                )
+            )
+        return RC_OK
+    if not candidates:
+        print("traspaso: no hay IM/TR vivas que reporten a " + args.de)
+        return RC_OK
+
+    details = []
+
+    def mutate(registry):
+        current = _live_transfer_sessions(registry, args.de)
+        for item in current:
+            code = item["code"]
+            item["reporta_a"] = args.a
+            details.append(
+                f"code={code} reporta_a {args.de} -> {args.a} "
+                f"mensaje_id=traspaso-{code}-{args.a}"
+            )
+
+    _apply_change(
+        path,
+        Path(args.ledger),
+        Path(args.roster),
+        args.by,
+        args.reason,
+        "traspaso",
+        lambda _data: details,
         mutate,
     )
     return RC_OK
@@ -1409,7 +1528,7 @@ def _add_common(parser, writes=True):
 
 
 def _parser():
-    """Construye el parser de los cuatro subcomandos del CLI.
+    """Construye el parser de los cinco subcomandos del CLI.
 
     Before: no requiere estado externo.
     During: registra flags obligatorios, opcionales y campos mutables.
@@ -1445,6 +1564,9 @@ def _parser():
     for field in MUTABLE_FIELDS:
         asiento.add_argument("--" + field.replace("_", "-"), dest=field, default=None)
     asiento.add_argument("--settle-no-medido-motivo", default=None)
+    traspaso = _add_common(commands.add_parser("traspaso"))
+    traspaso.add_argument("--de", required=True)
+    traspaso.add_argument("--a", required=True)
     nota = _add_common(commands.add_parser("nota"))
     nota.add_argument("--code", required=True)
     nota.add_argument("--nota", default=None)
@@ -1522,6 +1644,8 @@ def main(argv=None):
             return _handle_alta(args)
         if args.command == "asiento":
             return _handle_asiento(args)
+        if args.command == "traspaso":
+            return _handle_traspaso(args)
         if args.command == "nota":
             return _handle_nota(args)
         return _handle_reconcile(args)

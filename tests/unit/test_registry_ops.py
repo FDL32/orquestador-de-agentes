@@ -5154,3 +5154,155 @@ def test_wot_2026_241a_alta_account_check_is_wired(tmp_path, monkeypatch, apply)
         write_roster(tmp_path / "roster.json")
     assert _REGISTRY_OPS_MODULE.main(args) == 0
     assert len(calls) == 1
+
+
+def _transfer_fixture_sessions():
+    """Build live, settled, and foreign coordinator rows for traspaso tests.
+
+    Before: no registry rows exist and the transfer contract needs both live
+        IM/TR rows and protected control rows.
+    During: return independent dictionaries with canonical active statuses and
+        stable thread identifiers.
+    After: callers can serialize the fixture without sharing mutable objects.
+    """
+    return [
+        {
+            "code": "IM-LIVE",
+            "role": "implantacion",
+            "threadId": "thread-im-live",
+            "started": "2026-11-20T10:00:00+00:00",
+            "status": "ACTIVA (trabajando)",
+            "reporta_a": "CO-A",
+        },
+        {
+            "code": "TR-LIVE",
+            "role": "triaje",
+            "threadId": "thread-tr-live",
+            "started": "2026-11-20T10:01:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-A",
+        },
+        {
+            "code": "IM-SETTLED",
+            "role": "implantacion",
+            "threadId": "thread-im-settled",
+            "started": "2026-11-20T10:02:00+00:00",
+            "status": "ASENTADA",
+            "reporta_a": "CO-A",
+        },
+        {
+            "code": "IM-OTHER",
+            "role": "implantacion",
+            "threadId": "thread-im-other",
+            "started": "2026-11-20T10:03:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-X",
+        },
+    ]
+
+
+def test_traspaso_dry_run_inventories_live_rows_without_writing(tmp_path):
+    """D-02/H1/H2/H3: dry-run lists only live rows and preserves bytes."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    before = registry.read_bytes()
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "codigo" in result.stdout and "threadId" in result.stdout
+    assert "IM-LIVE" in result.stdout and "thread-im-live" in result.stdout
+    assert "TR-LIVE" in result.stdout and "thread-tr-live" in result.stdout
+    assert "traspaso-IM-LIVE-CO-B" in result.stdout
+    assert "traspaso-TR-LIVE-CO-B" in result.stdout
+    assert "IM-SETTLED" not in result.stdout
+    assert "IM-OTHER" not in result.stdout
+    assert registry.read_bytes() == before
+    assert not (tmp_path / "registry_changes.jsonl").exists()
+
+
+def test_traspaso_apply_changes_only_live_rows_and_logs_each(tmp_path):
+    """D-02/H2/H3: apply uses CO codes and one audit row per live session."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        ledger=ledger,
+        roster=roster,
+    )
+
+    assert result.returncode == 0, result.stderr
+    rows = json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+    by_code = {item["code"]: item for item in rows}
+    assert by_code["IM-LIVE"]["reporta_a"] == "CO-B"
+    assert by_code["TR-LIVE"]["reporta_a"] == "CO-B"
+    assert by_code["IM-LIVE"]["reporta_a"] != by_code["IM-LIVE"]["threadId"]
+    assert by_code["IM-SETTLED"]["reporta_a"] == "CO-A"
+    assert by_code["IM-OTHER"]["reporta_a"] == "CO-X"
+    changes = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert len(changes) == 2
+    assert all(row["change"] == "traspaso" for row in changes)
+    assert {row["detail"] for row in changes} == {
+        "code=IM-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LIVE-CO-B",
+        "code=TR-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-LIVE-CO-B",
+    }
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_asiento_reporta_a_rejects_live_im_or_triaje(apply, tmp_path):
+    """D-02/H4: live IM/TR reassignment must use traspaso."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    write_registry(registry, _transfer_fixture_sessions())
+    kwargs = {"ledger": ledger}
+    if apply:
+        roster = tmp_path / "roster.json"
+        write_roster(roster)
+        kwargs["roster"] = roster
+
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-LIVE",
+        "--reporta-a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "wrong route",
+        *(["--apply"] if apply else []),
+        **kwargs,
+    )
+
+    assert result.returncode != 0
+    assert "traspaso" in result.stderr.casefold()
+    assert (
+        json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]["reporta_a"]
+        == "CO-A"
+    )

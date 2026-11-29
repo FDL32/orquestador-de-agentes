@@ -57,6 +57,11 @@ def _make_store(path: Path) -> Path:
         "CREATE TABLE orchestration_v2_projection_runs ("
         "thread_id TEXT, status TEXT, ordinal INTEGER)"
     )
+    connection.execute(
+        "CREATE TABLE orchestration_v2_projection_messages ("
+        "message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, "
+        "created_at TEXT, payload_json TEXT)"
+    )
     connection.commit()
     connection.close()
     return path
@@ -83,6 +88,39 @@ def _store_thread(path: Path, thread_id: str, *, settled: bool) -> None:
     )
     connection.commit()
     connection.close()
+
+
+def _store_message(
+    path: Path, message_id: str, thread_id: str, sender_thread_id: str, created_at: str
+) -> None:
+    """Add a user message to the hermetic projection copy."""
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS orchestration_v2_projection_messages ("
+        "message_id TEXT PRIMARY KEY, thread_id TEXT, role TEXT, "
+        "created_at TEXT, payload_json TEXT)"
+    )
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_messages "
+        "(message_id, thread_id, role, created_at, payload_json) VALUES (?, ?, ?, ?, ?)",
+        (
+            message_id,
+            thread_id,
+            "user",
+            created_at,
+            json.dumps({"senderThreadId": sender_thread_id}),
+        ),
+    )
+    connection.commit()
+    connection.close()
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    """Write a fixture JSONL ledger with one object per line."""
+    path.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -861,3 +899,250 @@ def test_p24_uses_one_aggregated_alert_for_all_current_cos(tmp_path, monkeypatch
     p24_calls = [call for call in calls if call[0].endswith("-p24")]
     assert len(p24_calls) == 1
     assert "CO-OUT-1, CO-OUT-2" in p24_calls[0][1]
+
+
+def _add_relevo_rows(registry, *, incoming="CO-IN", outgoing="CO-OUT"):
+    """Add an outgoing coordinator and healthy post-relevo capacity rows."""
+    registry["sessions"][0]["supersedes"] = outgoing
+    next(item for item in registry["sessions"] if item["code"] == "IM-OLD")[
+        "threadId"
+    ] = "thread-im-old"
+    registry["sessions"].extend(
+        [
+            {
+                "code": outgoing,
+                "role": "orquestadora",
+                "threadId": "thread-co-out",
+                "started": "2026-11-16T16:00:00+00:00",
+                "status": "ASENTADA",
+            },
+            {
+                "code": "IM-NEW-1",
+                "role": "implantacion",
+                "threadId": "thread-im-new-1",
+                "started": "2026-11-16T17:08:00+00:00",
+                "status": "ACTIVA",
+                "reporta_a": incoming,
+            },
+            {
+                "code": "IM-NEW-2",
+                "role": "implantacion",
+                "threadId": "thread-im-new-2",
+                "started": "2026-11-16T17:08:30+00:00",
+                "status": "ACTIVA",
+                "reporta_a": incoming,
+            },
+        ]
+    )
+
+
+def test_asiento_sin_drenar_alerts_when_outgoing_is_settled_without_drainage(
+    tmp_path, monkeypatch, _t3_store
+):
+    """D-04/H7: a settled outgoing with traffic at its seat emits the urgent."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(_t3_store, "thread-co-out", settled=True)
+    _store_message(
+        _t3_store,
+        "message-at-seat",
+        "thread-co-out",
+        "thread-im-old",
+        "2026-11-16T17:00:00+00:00",
+    )
+    (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    _write_jsonl(flight / "registry_changes.jsonl", [])
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append((args, kwargs)) or 0
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 1
+    assert any("asiento-sin-drenar" in args[0] for args, _ in calls)
+    assert any("asiento-sin-drenar" in reason for reason in result.reasons)
+
+
+def test_traspaso_pendiente_alerts_live_session_still_reporting_outgoing(
+    tmp_path, monkeypatch, _t3_store
+):
+    """D-04: after the deadline, a live IM/TR still on the outgoing is urgent."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    registry["sessions"].append(
+        {
+            "code": "TR-OLD",
+            "role": "triaje",
+            "threadId": "thread-tr-old",
+            "started": "2026-11-16T16:30:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-OUT",
+        }
+    )
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(_t3_store, "thread-co-out", settled=False)
+    (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    _write_jsonl(flight / "registry_changes.jsonl", [])
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append((args, kwargs)) or 0
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 1
+    assert any("traspaso-pendiente" in args[0] for args, _ in calls)
+    assert any("TR-OLD" in reason for reason in result.reasons)
+
+
+def test_traspaso_sin_aviso_requires_enviado_to_exact_thread_id(
+    tmp_path, monkeypatch, _t3_store
+):
+    """D-04/H8: a wrong destination is not a valid transfer notice."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    inherited = registry["sessions"][1]
+    inherited.update(
+        {
+            "code": "IM-HEREDADO",
+            "threadId": "thread-im-heredado",
+            "started": "2026-11-16T16:00:00+00:00",
+            "reporta_a": "CO-IN",
+        }
+    )
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(_t3_store, "thread-co-out", settled=True)
+    (ops / "comms_ledger.jsonl").write_text(
+        json.dumps(
+            {
+                "mensaje_id": "traspaso-IM-HEREDADO-CO-IN",
+                "a": "thread-wrong",
+                "resultado": "enviado",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _write_jsonl(
+        flight / "registry_changes.jsonl",
+        [
+            {
+                "change": "traspaso",
+                "detail": (
+                    "code=IM-HEREDADO reporta_a CO-OUT -> CO-IN "
+                    "mensaje_id=traspaso-IM-HEREDADO-CO-IN"
+                ),
+            }
+        ],
+    )
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append((args, kwargs)) or 0
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 1
+    assert any("traspaso-sin-aviso" in args[0] for args, _ in calls)
+
+
+def test_heredados_traspasados_y_avisados_no_trigger_created_after(
+    tmp_path, monkeypatch, _t3_store
+):
+    """D-04/H7: transferred inherited capacity satisfies the post-ACTIVE check."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    inherited = next(
+        item for item in registry["sessions"] if item["code"] == "IM-NEW-1"
+    )
+    inherited.update(
+        {
+            "code": "IM-HEREDADO-1",
+            "threadId": "thread-im-heredado-1",
+            "started": "2026-11-16T16:00:00+00:00",
+            "reporta_a": "CO-IN",
+        }
+    )
+    inherited_two = dict(inherited)
+    inherited_two.update({"code": "IM-HEREDADO-2", "threadId": "thread-im-heredado-2"})
+    registry["sessions"] = [
+        item
+        for item in registry["sessions"]
+        if item["code"] not in {"IM-NEW-1", "IM-NEW-2"}
+    ] + [inherited, inherited_two]
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(_t3_store, "thread-co-out", settled=True)
+    (ops / "comms_ledger.jsonl").write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "mensaje_id": f"traspaso-{code}-CO-IN",
+                    "a": thread_id,
+                    "resultado": "enviado",
+                }
+            )
+            for code, thread_id in (
+                ("IM-HEREDADO-1", "thread-im-heredado-1"),
+                ("IM-HEREDADO-2", "thread-im-heredado-2"),
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _write_jsonl(
+        flight / "registry_changes.jsonl",
+        [
+            {
+                "change": "traspaso",
+                "detail": (
+                    f"code={code} reporta_a CO-OUT -> CO-IN "
+                    f"mensaje_id=traspaso-{code}-CO-IN"
+                ),
+            }
+            for code in ("IM-HEREDADO-1", "IM-HEREDADO-2")
+        ],
+    )
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append((args, kwargs)) or 0
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 0
+    assert "sin IM/TR creados tras el ACTIVO" not in result.message
+    assert calls == []
+
+
+def test_alert_dry_run_forwards_dry_to_every_event(tmp_path, monkeypatch):
+    """The CLI flag makes the shared alert event a dry-run."""
+    module = _load_module()
+    _flight, ops, _backlog, _ = _fixture(tmp_path)
+    events = []
+
+    class Alerts:
+        """Minimal event backend recording the dry flag without a toast."""
+
+        def configure(self, value):
+            self.value = value
+
+        def event(self, *args, **kwargs):
+            events.append((args, kwargs))
+            return 0
+
+    alerts = Alerts()
+    real_load = module._load_sibling
+    monkeypatch.setattr(
+        module,
+        "_load_sibling",
+        lambda name: alerts if name == "comms_alert.py" else real_load(name),
+    )
+
+    assert module._alert("dry-key", "dry-message", ops, "CO-IN", dry=True) == 0
+    assert events[0][0][5] is True
