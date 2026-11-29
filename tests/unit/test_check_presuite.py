@@ -562,7 +562,7 @@ def test_ps6b_non_crossed_sources_are_explicit_stub(tmp_path):
     """
     expected = (
         3,
-        check_presuite.PS6B_STUB_MESSAGE,
+        "NO_VERIFICABLE: stub, no implementa el cruce de m-28/m-29, ver deuda",
         0.0,
     )
     missing = tmp_path / "missing.json"
