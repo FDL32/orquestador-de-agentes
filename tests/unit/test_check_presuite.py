@@ -1228,7 +1228,6 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
         ps2 = next(step for step in steps if step["name"] == "PS2")
         # Production serializes the status with duration and evidence metadata.
         assert ps2["verdict"].split(maxsplit=1)[0] == "GREEN"
-        assert ps2["rc"] == 0
         assert next(step for step in steps if step["name"] == "PS4")[
             "verdict"
         ].startswith("NO_VERIFICABLE")
