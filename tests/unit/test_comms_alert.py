@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -3850,4 +3851,165 @@ def test_153n_caracteriza_paridad_de_throttle_por_error(ca, monkeypatch):
     assert (
         ca.m.alert("different-error", "incidencia-tres", "different-error", False, True)
         == 0
+    )
+
+
+# ------------------------------------------------------------------ WOT-2026-248a: canal Telegram (tests primero contra BASE)
+@pytest.fixture
+def telegram_env(ca, monkeypatch, tmp_path):
+    """Prepara un canal sintético sin leer la configuración real.
+
+    Before: ``ca`` ya apunta a un ops-dir temporal y el proceso puede conservar variables
+        de entorno de otros tests.
+    During: fija ``FLIGHT_TELEGRAM_DIR`` y un hilo sintético, y deja el marcador ausente
+        hasta que cada caso lo active explícitamente.
+    After: devuelve el módulo, el ops-dir y el directorio de configuración sintético.
+    """
+    config = tmp_path / "telegram-config"
+    config.mkdir()
+    monkeypatch.setenv("FLIGHT_OPS_DIR", str(ca.dir))
+    monkeypatch.setenv("FLIGHT_TELEGRAM_DIR", str(config))
+    monkeypatch.setenv("T3_THREAD_ID", "t-co-1")
+
+    def no_network(*_args, **_kwargs):
+        raise AssertionError("red real prohibida en tests WOT-2026-248a")
+
+    monkeypatch.setattr(socket.socket, "connect", no_network)
+    return types.SimpleNamespace(m=ca.m, dir=ca.dir, config=config, sent=ca.sent)
+
+
+def _activate_telegram(env, *, enabled=True, c10_enabled=True):
+    env.dir.joinpath("telegram_activo.json").write_text(
+        str(env.config), encoding="utf-8"
+    )
+    env.config.joinpath("allowlist.json").write_text(
+        json.dumps(
+            {
+                "enabled": enabled,
+                "c10_enabled": c10_enabled,
+                "chat_ids": [111],
+            }
+        ),
+        encoding="utf-8",
+    )
+    env.config.joinpath("token.dpapi").write_bytes(b"synthetic")
+
+
+def _sender_sources(tmp_path):
+    roster = {
+        "active_roles": {
+            "orquestador": {
+                "threadId": "t-co-1",
+                "session_code": "CO-1",
+            }
+        }
+    }
+    registry = {"sessions": []}
+    roster_path = tmp_path / "flight_roster.json"
+    registry_path = tmp_path / "session_registry.json"
+    roster_path.write_text(json.dumps(roster), encoding="utf-8")
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    return roster_path, registry_path
+
+
+def test_wot248a_token_redaction_has_telegram_pattern_and_own_limit(telegram_env):
+    bot_value = "123456:AbCdEfGhIjKlMnOpQrStUvWxYz0123"
+    assert bot_value not in telegram_env.m.redact(bot_value)
+    assert bot_value not in telegram_env.m.redact_telegram(bot_value)
+    assert len(telegram_env.m.redact_telegram("x" * 1001)) == 1000
+    assert telegram_env.m.TEXT_LIMIT == 160
+
+
+def test_wot248a_event_urgent_sends_telegram_but_aviso_does_not(
+    telegram_env, monkeypatch
+):
+    _activate_telegram(telegram_env)
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    calls = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        calls.append(kwargs),
+        {"ok": True, "result": {"message_id": 222}},
+    )[1]
+    assert telegram_env.m.event("canal", "URGENTE", None, "parada", True, False) == 0
+    assert len(calls) == 1
+    calls.clear()
+    telegram_env.m.event("otro", "AVISO", None, "parada", True, False)
+    assert calls == []
+    rows = [json.loads(line) for line in telegram_env.m.LEDGER.read_text().splitlines()]
+    assert any(row["resultado"] == "TELEGRAM_OK" for row in rows)
+
+
+def test_wot248a_ask_without_marker_is_fail_closed(telegram_env, capsys):
+    rc = telegram_env.m.main(
+        [
+            "--ask",
+            "q",
+            "--tipo",
+            "decision_proceso",
+            "--que-pasa",
+            "pasa",
+            "--decision",
+            "decide",
+            "--al-caducar",
+            "PAUSA_SIN_CAMBIO",
+            "--efecto",
+            "efecto",
+            "--opcion",
+            "A|una",
+            "--opcion",
+            "B|dos",
+            "--caduca",
+            "23:59",
+        ]
+    )
+    assert rc == 2
+    assert "canal no activado" in capsys.readouterr().err
+
+
+def test_wot248a_confirmar_validates_buttons_and_sender(
+    telegram_env, monkeypatch, tmp_path
+):
+    _activate_telegram(telegram_env)
+    roster, registry = _sender_sources(tmp_path)
+    monkeypatch.setenv("FLIGHT_ROSTER_PATH", str(roster))
+    monkeypatch.setenv("SESSION_REGISTRY_PATH", str(registry))
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    sent = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        sent.append(kwargs),
+        {"ok": True, "result": {"message_id": 333}},
+    )[1]
+    rc = telegram_env.m.main(
+        [
+            "--confirmar",
+            "orden-1",
+            "--orden",
+            "aplica la excepción puntual",
+            "--alcance",
+            "solo esta tarea",
+            "--regla",
+            "regla local",
+            "--no-incluye",
+            "push",
+        ]
+    )
+    assert rc == 0
+    assert len(sent) == 1
+    buttons = sent[0]["reply_markup"]["inline_keyboard"][0]
+    assert [button["text"] for button in buttons] == [
+        "CONFIRMO #qorden-1",
+        "NO",
+    ]
+
+
+def test_wot248a_resolve_sender_ignora_session_code_y_falla_conflictos(telegram_env):
+    roster = {
+        "active_roles": {"orquestador": {"threadId": "t-co-1", "session_code": "CO-1"}}
+    }
+    registry = {"sessions": []}
+    sender = telegram_env.m.resolve_sender("t-co-1", roster, registry)
+    assert sender["code"] == "CO-1"
+    assert sender["thread_id"] == "t-co-1"
+    assert telegram_env.m.resolve_sender("missing", roster, registry)["estado"] == (
+        "sesion no registrada"
     )

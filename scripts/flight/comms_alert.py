@@ -28,6 +28,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -35,6 +36,12 @@ import time as _real_time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
+from urllib import (
+    error as urllib_error,
+    parse as urllib_parse,
+    request as urllib_request,
+)
 
 
 try:
@@ -79,6 +86,31 @@ POWERSHELL_APP_ID = (
 ENVIRONMENT_ID_ENV = "T3_ENVIRONMENT_ID"
 THREAD_ID_ENV = "T3_THREAD_ID"
 TEXT_LIMIT = 160
+TELEGRAM_TEXT_LIMIT = 1000
+TELEGRAM_DIR_ENV = "FLIGHT_TELEGRAM_DIR"
+TELEGRAM_MARKER_NAME = "telegram_activo.json"
+TELEGRAM_STATE_NAME = "telegram_canal_estado.json"
+TELEGRAM_SENT_NAME = "telegram_enviados.jsonl"
+TELEGRAM_QUESTIONS_NAME = "telegram_preguntas.json"
+TELEGRAM_FAIL_LIMIT = 3
+TELEGRAM_RETRY_LIMIT = 3
+TELEGRAM_TIMEOUT_S = 8
+TELEGRAM_TYPES = ("decision_proceso", "si_no_memoria", "eleccion_cola")
+TELEGRAM_EXPIRY_CHOICES = (
+    "SIGUE_EN_T3_SIN_CAMBIO",
+    "PAUSA_SIN_CAMBIO",
+    "CANCELA_CONSULTA",
+)
+TELEGRAM_TRANSPORT = None
+AUTHORITY_PHRASES_VERSION = "C-8-v1"
+AUTHORITY_PHRASE_PATTERNS = (
+    re.compile(r"\bGo_Relevo_[0-9]+\b", re.IGNORECASE),
+    re.compile(r"\bGo relevo 24h [0-9]+\b", re.IGNORECASE),
+    re.compile(
+        r"\bPUSH\s+\S+\s+\S+/\S+\s+[0-9a-f]{12}\s+[0-9]+\b",
+        re.IGNORECASE,
+    ),
+)
 MAX_SPLIT_PARSE_ATTEMPTS = 4096
 GO_ID_RE = re.compile(r"^go-[a-z0-9](?:[a-z0-9-]{0,59}[a-z0-9])?$")
 OWNER_RE = re.compile(r"^[A-Z]{2,3}-[0-9]{1,4}$")
@@ -126,12 +158,14 @@ _RE_API_SECRET = re.compile(
 _RE_PREFIX_SECRET = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-)[A-Za-z0-9_-]{8,}"
 )
+_RE_TELEGRAM_BOT_TOKEN = re.compile(r"\d{6,}:[A-Za-z0-9_-]{30,}")
 _SECRET_PATTERNS = (
     _RE_BEARER_SECRET,
     _RE_SPACED_SECRET,
     _RE_API_SECRET,
     _RE_PREFIX_SECRET,
     _RE_SECRET,
+    _RE_TELEGRAM_BOT_TOKEN,
 )
 # Rutas del directorio de operacion: las fija configure(); None = sin configurar.
 LEDGER = None
@@ -193,6 +227,227 @@ def configure(arg=None, environ=None):
     LOCK = base / "comms_alert.oslock"
     LEDGER_LOCK = base / "comms_ledger.oslock"
     return base
+
+
+class TelegramConfigError(Exception):
+    """La configuración sintética o activada del canal no es utilizable."""
+
+
+class TelegramInactiveError(TelegramConfigError):
+    """El vuelo no ha activado el canal externo mediante su marcador."""
+
+
+def _telegram_marker_path():
+    """Devuelve el marcador del canal dentro del ops-dir ya configurado.
+
+    Before: ``configure`` ha fijado ``STATE`` y el proceso no ha leído configuración externa.
+    During: deriva únicamente una ruta local del ops-dir.
+    After: retorna el marcador esperado o eleva ``OpsDirError`` si falta configuración.
+    """
+    _require_configured()
+    return STATE.parent / TELEGRAM_MARKER_NAME
+
+
+def telegram_activation_present():
+    """Indica si el ops-dir contiene el marcador explícito de activación.
+
+    Before: ``configure`` ha sido llamado.
+    During: consulta solo la existencia del marcador, sin abrir la configuración externa.
+    After: devuelve ``True`` únicamente cuando el marcador es un fichero regular.
+    """
+    try:
+        return _telegram_marker_path().is_file()
+    except (OSError, OpsDirError):
+        return False
+
+
+def _telegram_config_path():
+    """Resuelve el directorio externo declarado por ``telegram_activo.json``.
+
+    Before: el ops-dir está configurado y el marcador existe.
+    During: lee el marcador como texto o JSON con una clave de directorio; no imprime su valor.
+    After: devuelve una ruta absoluta existente o eleva un error sin incluir secretos.
+    """
+    marker = _telegram_marker_path()
+    if not marker.is_file():
+        raise TelegramInactiveError("canal no activado")
+    try:
+        raw = marker.read_text(encoding="utf-8-sig").strip()
+        try:
+            decoded = json.loads(raw)
+        except ValueError:
+            decoded = raw
+        if isinstance(decoded, dict):
+            raw = (
+                decoded.get("config_dir")
+                or decoded.get("directory")
+                or decoded.get("configuracion")
+                or decoded.get("telegram_dir")
+                or decoded.get("path")
+            )
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("marcador sin directorio")
+        path = Path(raw).expanduser()
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError("directorio de configuración no utilizable")
+        return path.resolve()
+    except (OSError, ValueError, TypeError) as exc:
+        raise TelegramConfigError("configuración del canal ilegible") from exc
+
+
+def decrypt_dpapi(value):
+    """Descifra una credencial DPAPI con ctypes cargado solo al invocar la función.
+
+    Before: ``value`` es la ruta a un blob DPAPI legible en Windows.
+    During: carga ``CryptUnprotectData`` mediante ``ctypes`` dentro de la función.
+    After: devuelve el token UTF-8; nunca incluye el valor en excepciones ni mensajes.
+    """
+    if os.name != "nt":
+        raise TelegramConfigError("DPAPI no disponible en esta plataforma")
+    import ctypes
+
+    class _Blob(ctypes.Structure):
+        _fields_ = [
+            ("cbData", ctypes.c_uint32),
+            ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
+        ]
+
+    raw = Path(value).read_bytes() if isinstance(value, (str, Path)) else bytes(value)
+    source = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    blob_in = _Blob(len(raw), source)
+    blob_out = _Blob()
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ok = crypt32.CryptUnprotectData(
+        ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)
+    )
+    if not ok:
+        raise TelegramConfigError("credencial DPAPI ilegible")
+    try:
+        data = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        kernel32.LocalFree(blob_out.pbData)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise TelegramConfigError("credencial DPAPI no es UTF-8") from exc
+
+
+def _decrypt_dpapi(value):
+    """Compatibilidad de inyección para runners que sustituyen el descifrador.
+
+    Before: ``value`` identifica el blob que debe descifrarse.
+    During: delega en el descifrador inyectable sin importar ``ctypes`` al cargar el módulo.
+    After: devuelve el token descifrado o el error seguro del descifrador.
+    """
+    return decrypt_dpapi(value)
+
+
+def _read_json(path):
+    """Lee un JSON de configuración sin reflejar sus valores en errores.
+
+    Before: ``path`` es un fichero de configuración externo.
+    During: abre y valida que el contenido sea un objeto.
+    After: devuelve el diccionario o eleva ``TelegramConfigError`` con texto seguro.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise TelegramConfigError("configuración del canal ilegible") from exc
+    if not isinstance(data, dict):
+        raise TelegramConfigError("configuración del canal ilegible")
+    return data
+
+
+def _telegram_recipients(data):
+    """Normaliza ids numéricos de la allowlist sin exponerlos.
+
+    Before: ``data`` es el JSON de allowlist.
+    During: acepta ``chat_ids``/``chats`` y entradas de chat con ``chat_id``.
+    After: devuelve una lista estable de ids, sin duplicados.
+    """
+    candidates = (
+        data.get("chat_ids")
+        or data.get("chats")
+        or data.get("allowlist")
+        or data.get("users")
+    )
+    if not isinstance(candidates, list):
+        candidates = list(candidates) if isinstance(candidates, dict) else []
+    result = []
+    for item in candidates:
+        if isinstance(item, dict) and item.get("enabled") is False:
+            continue
+        value = item.get("chat_id") if isinstance(item, dict) else item
+        if isinstance(value, (int, str)) and not isinstance(value, bool):
+            text = str(value).strip()
+            if re.fullmatch(r"-?[0-9]+", text) and text not in result:
+                result.append(text)
+    return result
+
+
+def _load_telegram_config():
+    """Carga credencial, allowlist y opciones del canal solo tras la activación.
+
+    Before: ``telegram_activo.json`` apunta a un directorio externo sintético o real autorizado.
+    During: lee nombres de fichero cerrados y descifra el blob mediante la función inyectable.
+    After: devuelve configuración normalizada; ante cualquier fallo eleva un error sin secretos.
+    """
+    root = _telegram_config_path()
+    allowlist_path = root / "allowlist.json"
+    allowlist = _read_json(allowlist_path)
+    settings = {}
+    for name in ("config.json", "telegram_config.json"):
+        if (root / name).is_file():
+            settings = _read_json(root / name)
+            break
+    enabled = allowlist.get("enabled", settings.get("enabled", True)) is not False
+    if not enabled:
+        return {
+            "token": "",
+            "chat_ids": [],
+            "enabled": False,
+            "c10_enabled": allowlist.get(
+                "c10_enabled", settings.get("c10_enabled", True)
+            )
+            is not False,
+            "config_dir": root,
+        }
+    credential_path = next(
+        (
+            root / name
+            for name in (
+                "token.dpapi",
+                "telegram_token.dpapi",
+                "credential.dpapi",
+                "telegram_credential.dpapi",
+                "credencial.dpapi",
+                "telegram_credencial.dpapi",
+                "token.bin",
+                "telegram_token.bin",
+            )
+            if (root / name).is_file()
+        ),
+        None,
+    )
+    if credential_path is None:
+        raise TelegramConfigError("credencial del canal ausente")
+    try:
+        token = _decrypt_dpapi(credential_path)
+    except TelegramConfigError:
+        raise
+    except Exception as exc:
+        raise TelegramConfigError("credencial del canal ilegible") from exc
+    if not isinstance(token, str) or not token.strip():
+        raise TelegramConfigError("credencial del canal ilegible")
+    return {
+        "token": token,
+        "chat_ids": _telegram_recipients(allowlist),
+        "enabled": enabled,
+        "c10_enabled": allowlist.get("c10_enabled", settings.get("c10_enabled", True))
+        is not False,
+        "config_dir": root,
+    }
 
 
 def _require_configured():
@@ -413,7 +668,9 @@ def redact(text):
     After: devuelve un str de como mucho TEXT_LIMIT caracteres; para los SECRETOS reconocidos,
         redact(redact(x)) == redact(x). Las rutas pegadas pueden cambiar al aplicar dos veces.
     """
-    out = _RE_THREAD.sub("mcp:<hilo>", str(text))
+    out = _RE_THREAD.sub(
+        lambda match: match.group(0).split(":", 1)[0] + ":<hilo>", str(text)
+    )
     out = _RE_UUID.sub("<uuid>", out)
     out = _RE_UNCPATH.sub("<ruta>", out)
     out = _RE_WINPATH.sub("<ruta>", out)
@@ -424,6 +681,30 @@ def redact(text):
         out = _redact_secrets(out)
         if len(out) > TEXT_LIMIT:
             out = out[: TEXT_LIMIT - 3] + "..."
+    return out
+
+
+def redact_telegram(text):
+    """Redacta texto para Telegram con un límite independiente de 1000 caracteres.
+
+    Before: ``text`` es material libre que puede contener rutas, identificadores o secretos.
+    During: aplica la misma transformación de secretos que ``redact`` y recorta al límite del
+        canal, sin consultar ni modificar ``TEXT_LIMIT``.
+    After: devuelve texto seguro de como máximo ``TELEGRAM_TEXT_LIMIT`` caracteres.
+    """
+    out = _RE_THREAD.sub(
+        lambda match: match.group(0).split(":", 1)[0] + ":<hilo>", str(text)
+    )
+    out = _RE_UUID.sub("<uuid>", out)
+    out = _RE_UNCPATH.sub("<ruta>", out)
+    out = _RE_WINPATH.sub("<ruta>", out)
+    out = _RE_HOMEPATH.sub("<ruta>", out)
+    out = _redact_secrets(out)
+    if len(out) > TELEGRAM_TEXT_LIMIT:
+        out = out[: TELEGRAM_TEXT_LIMIT - 3] + "..."
+        out = _redact_secrets(out)
+        if len(out) > TELEGRAM_TEXT_LIMIT:
+            out = out[: TELEGRAM_TEXT_LIMIT - 3] + "..."
     return out
 
 
@@ -543,6 +824,355 @@ def session_open_uri():
     return f"t3code://threads/{environment_id}/mcp:{thread_id}"
 
 
+def _telegram_hash(value):
+    """Calcula un digest corto de una fuente de identidad serializable.
+
+    Before: ``value`` es un roster o registry ya cargado.
+    During: serializa de forma determinista y hashea en memoria.
+    After: devuelve solo los primeros doce caracteres hexadecimales del digest.
+    """
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _identity_rows(source, *, registry=False):
+    """Extrae filas de identidad de roster o registry sin completar valores ausentes.
+
+    Before: ``source`` es un objeto JSON ya parseado.
+    During: recorre ``active_roles`` o ``sessions`` y acepta ambas grafías de hilo.
+    After: devuelve pares de identidad estructurados para el resolver fail-closed.
+    """
+    if not isinstance(source, dict):
+        return []
+    if registry:
+        values = source.get("sessions")
+        if not isinstance(values, list):
+            return []
+        iterable = [(None, item) for item in values]
+    else:
+        values = source.get("active_roles")
+        if not isinstance(values, dict):
+            return []
+        iterable = list(values.items())
+    rows = []
+    for role_name, item in iterable:
+        if not isinstance(item, dict):
+            continue
+        thread = item.get("threadId") or item.get("thread_id")
+        code = item.get("session_code") or item.get("code")
+        role = item.get("role") or role_name
+        if isinstance(thread, str) and isinstance(code, str) and isinstance(role, str):
+            rows.append({"thread_id": thread, "code": code, "role": role})
+    return rows
+
+
+def resolve_sender(thread_id, roster, registry):
+    """Resuelve de forma fail-closed la identidad del hilo que origina el envío.
+
+    Before: ``thread_id`` es el hilo observado y ``roster``/``registry`` son fuentes JSON.
+    During: da precedencia al roster, contrasta coincidencias del registry y rechaza ausencias,
+        duplicados, conflictos o fuentes ilegibles.
+    After: devuelve un mapping inmutable con identidad y hashes de fuentes; los fallos usan
+        ``estado = sesion no registrada`` y nunca inventan un remitente.
+    """
+    safe_thread = thread_id if isinstance(thread_id, str) and thread_id else None
+    roster_rows = _identity_rows(roster)
+    registry_rows = _identity_rows(registry, registry=True)
+    sources_valid = (
+        isinstance(roster, dict)
+        and isinstance(roster.get("active_roles"), dict)
+        and isinstance(registry, dict)
+        and isinstance(registry.get("sessions"), list)
+    )
+    roster_matches = [row for row in roster_rows if row["thread_id"] == safe_thread]
+    registry_matches = [row for row in registry_rows if row["thread_id"] == safe_thread]
+    invalid = (
+        safe_thread is None
+        or not sources_valid
+        or len(roster_matches) > 1
+        or len(registry_matches) > 1
+        or (
+            len(roster_matches) == 1
+            and len(registry_matches) == 1
+            and roster_matches[0] != registry_matches[0]
+        )
+        or (not roster_rows and not registry_rows)
+    )
+    if invalid or (not roster_matches and not registry_matches):
+        return MappingProxyType(
+            {
+                "code": "",
+                "role": "",
+                "thread_id": safe_thread or "",
+                "estado": "sesion no registrada",
+                "roster_sha12": _telegram_hash(roster),
+                "registry_sha12": _telegram_hash(registry),
+            }
+        )
+    row = roster_matches[0] if roster_matches else registry_matches[0]
+    return MappingProxyType(
+        {
+            **row,
+            "estado": "resuelta",
+            "roster_sha12": _telegram_hash(roster),
+            "registry_sha12": _telegram_hash(registry),
+        }
+    )
+
+
+def _load_identity_sources():
+    """Carga roster y registry desde rutas declaradas por el entorno del vuelo.
+
+    Before: las rutas opcionales provienen de variables del proceso.
+    During: lee ambas fuentes solo para modos que necesitan identidad de Telegram.
+    After: devuelve dos objetos JSON o eleva ``TelegramConfigError`` sin sus valores.
+    """
+    roster_raw = os.environ.get("FLIGHT_ROSTER_PATH")
+    registry_raw = os.environ.get("SESSION_REGISTRY_PATH")
+    if not roster_raw or not registry_raw:
+        raise TelegramConfigError("sesion no registrada")
+    try:
+        return _read_json(Path(roster_raw)), _read_json(Path(registry_raw))
+    except TelegramConfigError as exc:
+        raise TelegramConfigError("sesion no registrada") from exc
+
+
+def _urllib_telegram_transport(
+    *, token, chat_id, text, reply_markup=None, timeout=TELEGRAM_TIMEOUT_S, **_kwargs
+):
+    """Envía un ``sendMessage`` mediante urllib sin escribir la URL en diagnósticos.
+
+    Before: token y chat id proceden de configuración activada y ``text`` ya está redactado.
+    During: construye el POST HTTPS y parsea la respuesta JSON del Bot API.
+    After: devuelve el objeto JSON del servicio; los errores de transporte se propagan para
+        que ``notify_telegram`` los convierta en un fallo seguro.
+    """
+    base = f"https://api.telegram.org/bot{urllib_parse.quote(token, safe=':_-')}"
+    payload = {"chat_id": chat_id, "text": text, "disable_notification": False}
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib_request.Request(  # noqa: S310 - esquema HTTPS fijado abajo
+        base + "/sendMessage",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib_request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - HTTPS Bot API
+        raw = response.read().decode("utf-8", errors="replace")
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise TelegramConfigError("respuesta Telegram ilegible") from exc
+
+
+_telegram_transport = _urllib_telegram_transport
+
+
+def _telegram_sleep(seconds):
+    """Duerme entre intentos mediante una función aislada para pruebas deterministas.
+
+    Before: ``seconds`` es el retroceso calculado por el reintento.
+    During: delega en el reloj real del proceso.
+    After: el proceso queda pausado el intervalo solicitado.
+    """
+    time.sleep(seconds)
+
+
+def _retry_after(response):
+    """Extrae ``retry_after`` de una respuesta Bot API sin devolver su contenido crudo.
+
+    Before: ``response`` es la respuesta normalizada del transporte.
+    During: inspecciona únicamente ``parameters.retry_after`` y descarta tipos inválidos.
+    After: devuelve un número no negativo o ``None``.
+    """
+    if not isinstance(response, dict):
+        return None
+    parameters = response.get("parameters")
+    value = parameters.get("retry_after") if isinstance(parameters, dict) else None
+    return value if isinstance(value, (int, float)) and value >= 0 else None
+
+
+def _write_json_atomic(path, data):
+    """Escribe un JSON con temporal por proceso y ``os.replace``.
+
+    Before: ``path`` pertenece al ops-dir y ``data`` es serializable.
+    During: escribe un temporal UTF-8 y lo sustituye de forma atómica.
+    After: ``path`` contiene el documento completo o el temporal se limpia ante error.
+    """
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=1),
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _channel_state_path():
+    """Devuelve la ruta del estado del canal dentro del ops-dir.
+
+    Before: ``configure`` ha fijado el estado operativo.
+    During: deriva el nombre cerrado de estado sin consultar configuración externa.
+    After: devuelve ``telegram_canal_estado.json`` bajo el ops-dir.
+    """
+    _require_configured()
+    return STATE.parent / TELEGRAM_STATE_NAME
+
+
+def _load_channel_state():
+    """Lee el estado del canal, tratando JSON ilegible como estado vacío.
+
+    Before: el ops-dir está configurado y el fichero puede faltar o estar corrupto.
+    During: parsea el documento sin propagar secretos ni errores de formato.
+    After: devuelve un mapping válido o ``{}`` para que el estado se reconstruya.
+    """
+    path = _channel_state_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _record_channel_result(ok):
+    """Registra una sola tentativa lógica de envío bajo el lock del estado.
+
+    Before: ``ok`` representa el resultado agregado tras agotar los reintentos.
+    During: actualiza contador consecutivo y persiste con temporal atómico bajo ``LOCK``.
+    After: devuelve el estado normalizado y si acaba de cruzarse el umbral ROTO.
+    """
+    with _Lock(LOCK):
+        data = _load_channel_state()
+        try:
+            previous = int(data.get("fallos_consecutivos", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            previous = 0
+        if ok:
+            data["fallos_consecutivos"] = 0
+            data["ultimo_ok"] = time.time()
+        else:
+            data["fallos_consecutivos"] = previous + 1
+            data["ultimo_fallo"] = time.time()
+        data["estado"] = (
+            "ACTIVO" if data["fallos_consecutivos"] < TELEGRAM_FAIL_LIMIT else "ROTO"
+        )
+        _write_json_atomic(_channel_state_path(), data)
+    broken = not ok and previous < TELEGRAM_FAIL_LIMIT <= data["fallos_consecutivos"]
+    return data, broken
+
+
+def _config_status(config, state):
+    """Deriva uno de los cuatro estados contractuales del canal.
+
+    Before: ``config`` y ``state`` son mappings normalizados del canal.
+    During: aplica enabled, credencial, allowlist y el umbral de fallos consecutivos.
+    After: devuelve ACTIVO, APAGADO_DECLARADO, NO_MEDIDO o ROTO.
+    """
+    if not config.get("enabled", True):
+        return "APAGADO_DECLARADO"
+    if not config.get("token") or not config.get("chat_ids"):
+        return "NO_MEDIDO"
+    try:
+        failures = int(state.get("fallos_consecutivos", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        failures = TELEGRAM_FAIL_LIMIT
+    if failures >= TELEGRAM_FAIL_LIMIT:
+        return "ROTO"
+    return "ACTIVO"
+
+
+def telegram_channel_status(ops_dir=None):
+    """Devuelve el estado visible del canal, sin leer configuración si no hay marcador.
+
+    Before: el ops-dir es el actual o el argumento indicado.
+    During: comprueba primero el marcador y después carga credencial/allowlist y racha.
+    After: devuelve ``None`` sin marcador, o uno de ACTIVO, APAGADO_DECLARADO, NO_MEDIDO y ROTO.
+    """
+    if ops_dir is not None:
+        configure(ops_dir)
+    if not telegram_activation_present():
+        return None
+    try:
+        config = _load_telegram_config()
+    except TelegramConfigError:
+        return "NO_MEDIDO"
+    return _config_status(config, _load_channel_state())
+
+
+get_telegram_channel_status = telegram_channel_status
+
+
+def _append_sent_record(message_id, sender, *, expires_at=None):
+    """Añade un recibo mínimo del envío y poda entradas caducadas o antiguas.
+
+    Before: ``sender`` contiene la identidad resuelta y ``message_id`` es seguro.
+    During: filtra retención y añade el recibo bajo su lock con escritura atómica.
+    After: ``telegram_enviados.jsonl`` conserva solo filas dentro de la retención.
+    """
+    path = STATE.parent / TELEGRAM_SENT_NAME
+    with _Lock(STATE.parent / "telegram_enviados.oslock"):
+        now = time.time()
+        rows = []
+        if path.exists():
+            try:
+                rows = [
+                    json.loads(line)
+                    for line in path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+            except (OSError, ValueError, RecursionError):
+                rows = []
+        kept = []
+        for row in rows:
+            try:
+                stamp = float(row.get("_epoch", 0))
+            except (TypeError, ValueError):
+                stamp = 0
+            if now - stamp <= 72 * 60 * 60 and (
+                not row.get("expires_epoch") or row["expires_epoch"] > now
+            ):
+                kept.append(row)
+        kept.append(
+            {
+                "message_id": str(message_id),
+                "thread_id": sender.get("thread_id", ""),
+                "code": sender.get("code", ""),
+                "roster_sha12": sender.get("roster_sha12", ""),
+                "fecha": datetime.now().isoformat(timespec="seconds"),
+                "_epoch": now,
+                **({"expires_epoch": expires_at} if expires_at else {}),
+            }
+        )
+        _write_json_lines_atomic(path, kept)
+
+
+def _write_json_lines_atomic(path, rows):
+    """Persiste JSONL temporalmente para que un recibo no quede partido.
+
+    Before: ``rows`` contiene únicamente objetos JSON serializables.
+    During: materializa el JSONL en un temporal y usa ``os.replace``.
+    After: el fichero destino es completo o el temporal se elimina ante I/O fallido.
+    """
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def redact_literal_first(text, *, preserve_literal=False):
     """Redacta un texto libre o conserva el literal explicito de un emisor GO.
 
@@ -558,6 +1188,422 @@ def redact_literal_first(text, *, preserve_literal=False):
     value = _redact_secrets(raw)
     value = value.replace("\r", " ").replace("\n", " ")
     return value if len(value) <= TEXT_LIMIT else value[: TEXT_LIMIT - 3] + "..."
+
+
+def _authority_phrase(text):
+    """Comprueba best-effort si un campo contiene una frase de autoridad versionada.
+
+    Before: ``text`` es uno de los campos libres de una pregunta.
+    During: prueba las expresiones compiladas de ``AUTHORITY_PHRASE_PATTERNS``.
+    After: devuelve ``True`` si aparece una frase reservada y ``False`` en otro caso.
+    """
+    raw = str(text or "")
+    return any(pattern.search(raw) for pattern in AUTHORITY_PHRASE_PATTERNS)
+
+
+def _send_one_telegram(config, chat_id, text, reply_markup, *, transport, sleep_fn):
+    """Envía a un chat con reintentos acotados y respeto de ``retry_after``.
+
+    Before: ``config`` contiene el token validado y ``text`` está redactado.
+    During: invoca el transporte inyectable hasta el límite y retrocede ante 429 o error.
+    After: devuelve éxito, ``message_id`` y error seguro sin propagar credenciales.
+    """
+    delay = 1.0
+    last_error = "fallo de transporte"
+    for attempt in range(TELEGRAM_RETRY_LIMIT):
+        try:
+            try:
+                response = transport(
+                    token=config["token"],
+                    chat_id=chat_id,
+                    text=text,
+                    reply_markup=reply_markup,
+                    timeout=TELEGRAM_TIMEOUT_S,
+                )
+            except TypeError:
+                response = transport(
+                    config["token"],
+                    chat_id,
+                    text,
+                    reply_markup,
+                    TELEGRAM_TIMEOUT_S,
+                )
+            if isinstance(response, dict) and response.get("ok") is True:
+                result = response.get("result")
+                message_id = (
+                    result.get("message_id") if isinstance(result, dict) else None
+                )
+                return True, message_id, ""
+            retry_after = _retry_after(response)
+            if retry_after is not None and attempt + 1 < TELEGRAM_RETRY_LIMIT:
+                sleep_fn(max(delay, float(retry_after)))
+                delay *= 2
+                continue
+            last_error = "respuesta Telegram no valida"
+        except (urllib_error.URLError, TimeoutError, OSError, TelegramConfigError):
+            last_error = "fallo de transporte"
+        except Exception:
+            last_error = "fallo de transporte"
+        if attempt + 1 < TELEGRAM_RETRY_LIMIT:
+            sleep_fn(delay)
+            delay *= 2
+    return False, None, last_error
+
+
+def notify_telegram(
+    text,
+    *,
+    level="URGENTE",
+    question_type="",
+    reply_markup=None,
+    sender=None,
+    transport=None,
+    sleep_fn=None,
+    record=True,
+    expires_at=None,
+):
+    """Envía una notificación Telegram fail-soft y registra el resultado del canal.
+
+    Before: el marcador activa una configuración válida y ``text`` describe el aviso o pregunta.
+    During: carga la allowlist, intenta cada chat con reintentos propios y anota una única racha
+        por envío lógico; el transporte es inyectable y el predicado de Telegram no toca el toast.
+    After: devuelve un dict seguro con ``ok``, ids y error redactado; nunca propaga el token.
+    """
+    try:
+        config = _load_telegram_config()
+    except TelegramInactiveError:
+        return {
+            "ok": False,
+            "inactive": True,
+            "message_ids": [],
+            "error": "canal no activado",
+        }
+    except TelegramConfigError as exc:
+        return {"ok": False, "inactive": False, "message_ids": [], "error": str(exc)}
+    if not config["enabled"] or not config["chat_ids"]:
+        return {
+            "ok": False,
+            "inactive": False,
+            "message_ids": [],
+            "error": "canal no disponible",
+        }
+    sender = sender or MappingProxyType(
+        {"thread_id": "", "code": "", "roster_sha12": ""}
+    )
+    transport = transport or TELEGRAM_TRANSPORT or _telegram_transport
+    sleep_fn = sleep_fn or _telegram_sleep
+    safe_text = redact_telegram(text)
+    message_ids = []
+    errors = []
+    for chat_id in config["chat_ids"]:
+        ok, message_id, error = _send_one_telegram(
+            config,
+            chat_id,
+            safe_text,
+            reply_markup,
+            transport=transport,
+            sleep_fn=sleep_fn,
+        )
+        if ok:
+            message_ids.append(message_id)
+            if record:
+                _append_sent_record(message_id, sender, expires_at=expires_at)
+        else:
+            errors.append(error)
+    ok = bool(message_ids) and not errors
+    state, broken = _record_channel_result(ok)
+    if broken:
+        event(
+            "telegram-canal-roto",
+            "URGENTE",
+            None,
+            "El canal Telegram está roto; el toast sigue activo",
+            True,
+            False,
+            owner="comms",
+            _skip_telegram=True,
+        )
+    return {
+        "ok": ok,
+        "inactive": False,
+        "message_ids": message_ids,
+        "error": "; ".join(errors) if errors else "",
+        "state": state,
+        "broken": broken,
+        "record": record,
+    }
+
+
+def _question_state():
+    """Lee el almacén de preguntas pendientes del ops-dir.
+
+    Before: el estado operativo está configurado.
+    During: abre el documento cerrado y tolera ausencia o corrupción.
+    After: devuelve el mapping de preguntas o ``{}``.
+    """
+    path = STATE.parent / TELEGRAM_QUESTIONS_NAME
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_question(question_id, question):
+    """Guarda una pregunta bajo el lock del estado del canal.
+
+    Before: ``question_id`` y ``question`` ya fueron validados y redactados.
+    During: combina el mapping existente y persiste con el temporal atómico.
+    After: la pregunta queda disponible como ``pending`` en el ops-dir.
+    """
+    with _Lock(LOCK):
+        questions = _question_state()
+        questions[question_id] = question
+        _write_json_atomic(STATE.parent / TELEGRAM_QUESTIONS_NAME, questions)
+
+
+def _load_sender_for_cli():
+    """Resuelve el remitente del entorno actual o eleva un rechazo seguro.
+
+    Before: el entorno declara el hilo y las rutas de identidad del vuelo.
+    During: carga roster y registry y aplica ``resolve_sender`` fail-closed.
+    After: devuelve la identidad inmutable o eleva ``TelegramConfigError`` sin datos crudos.
+    """
+    thread_id = os.environ.get(THREAD_ID_ENV)
+    if not thread_id:
+        raise TelegramConfigError("sesion no registrada")
+    roster, registry = _load_identity_sources()
+    sender = resolve_sender(thread_id, roster, registry)
+    if sender["estado"] != "resuelta":
+        raise TelegramConfigError("sesion no registrada")
+    return sender
+
+
+def _validate_question_fields(args):  # noqa: C901 - validation keeps C-8 boundaries together
+    """Valida la plantilla C-8 y devuelve opciones estructuradas o un error de negocio.
+
+    Before: ``args`` contiene solo opciones nominales del parser.
+    During: comprueba tipo, caducidad, opciones, autoridad y límite del mensaje.
+    After: devuelve la pregunta normalizada o una causa segura de rc dos.
+    """
+    required = (
+        args.tipo,
+        args.que_pasa,
+        args.decision,
+        args.al_caducar,
+        args.efecto,
+        args.caduca,
+    )
+    if any(value is None or not str(value).strip() for value in required):
+        return None, "falta un campo obligatorio"
+    if args.tipo not in TELEGRAM_TYPES:
+        return None, "tipo de consulta no permitido"
+    if args.al_caducar not in TELEGRAM_EXPIRY_CHOICES:
+        return None, "al-caducar no permitido"
+    if not re.fullmatch(r"[0-2][0-9]:[0-5][0-9]", str(args.caduca)):
+        return None, "caduca debe tener formato HH:MM"
+    options = args.opcion or []
+    if not 2 <= len(options) <= 4:
+        return None, "se requieren entre 2 y 4 opciones"
+    parsed = []
+    for option in options:
+        if option.count("|") != 1:
+            return None, "cada opción debe tener formato etiqueta|consecuencia"
+        label, consequence = option.split("|", 1)
+        if not label.strip() or not consequence.strip():
+            return None, "cada opción debe tener etiqueta y consecuencia"
+        parsed.append((label.strip(), consequence.strip()))
+    recommended = args.recomendada or []
+    if len(recommended) > 1:
+        return None, "--recomendada no puede repetirse"
+    if recommended:
+        try:
+            position = int(recommended[0])
+        except (TypeError, ValueError):
+            return None, "--recomendada fuera de rango"
+        if not 1 <= position <= len(parsed):
+            return None, "--recomendada fuera de rango"
+    free = [args.que_pasa, args.decision, args.efecto]
+    free.extend(value for pair in parsed for value in pair)
+    if any(_authority_phrase(value) for value in free):
+        return None, f"frase de autoridad no permitida ({AUTHORITY_PHRASES_VERSION})"
+    question = {
+        "tipo": args.tipo,
+        "que_pasa": str(args.que_pasa),
+        "decision": str(args.decision),
+        "al_caducar": args.al_caducar,
+        "efecto": str(args.efecto),
+        "opciones": parsed,
+        "recomendada": int(recommended[0]) if recommended else None,
+        "caduca": args.caduca,
+    }
+    rendered = json.dumps(question, ensure_ascii=False)
+    if len(rendered) > TELEGRAM_TEXT_LIMIT:
+        return None, "mensaje supera el límite del canal"
+    return question, None
+
+
+def _question_message(question, sender, question_id):
+    """Renderiza una pregunta validada con identidad y botones InlineKeyboard.
+
+    Before: ``question`` y ``sender`` ya pasaron sus validaciones fail-closed.
+    During: compone el texto redactado y un callback por opción.
+    After: devuelve texto de canal y teclado con callbacks acotados.
+    """
+    options = "\n".join(
+        f"{index}. {label}: {consequence}"
+        for index, (label, consequence) in enumerate(question["opciones"], 1)
+    )
+    text = (
+        f"CONSULTA #{question_id[:4]} | {question['tipo']}\n"
+        f"De: {sender['code']} ({sender['role']})\n"
+        f"Qué pasa: {question['que_pasa']}\n"
+        f"Decisión: {question['decision']}\n"
+        f"Al caducar: {question['al_caducar']}\n"
+        f"Efecto: {question['efecto']}\n{options}"
+    )
+    buttons = [
+        [{"text": label, "callback_data": f"q1:{question_id}:{index}"}]
+        for index, (label, _consequence) in enumerate(question["opciones"], 1)
+    ]
+    return redact_telegram(text), {"inline_keyboard": buttons}
+
+
+def ask_question(args):
+    """Valida y envía una consulta C-8, dejando su pregunta en estado pending.
+
+    Before: ``args`` procede del parser nominal de ``--ask`` y el canal está activado.
+    During: valida campos, resuelve identidad, persiste pending y usa el transporte inyectable.
+    After: devuelve 0 solo si el mensaje fue enviado; devuelve 2 con causa de negocio sin enviar.
+    """
+    if not telegram_activation_present():
+        print("canal no activado", file=sys.stderr)
+        return 2
+    question, reason = _validate_question_fields(args)
+    if reason:
+        print(reason, file=sys.stderr)
+        return 2
+    try:
+        sender = _load_sender_for_cli()
+        _load_telegram_config()
+    except TelegramConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    question_id = secrets.token_hex(16)
+    text, markup = _question_message(question, sender, question_id)
+    expires_epoch = time.time() + 3600
+    result = notify_telegram(
+        text,
+        question_type=args.tipo,
+        reply_markup=markup,
+        sender=sender,
+        expires_at=expires_epoch,
+    )
+    if not result["ok"]:
+        print(result["error"] or "envío Telegram fallido", file=sys.stderr)
+        return 2
+    safe_question = {
+        **question,
+        "que_pasa": redact_telegram(question["que_pasa"]),
+        "decision": redact_telegram(question["decision"]),
+        "efecto": redact_telegram(question["efecto"]),
+        "opciones": [
+            (redact_telegram(label), redact_telegram(consequence))
+            for label, consequence in question["opciones"]
+        ],
+    }
+    _save_question(
+        question_id,
+        {
+            **safe_question,
+            "id": question_id,
+            "estado": "pending",
+            "expires_epoch": expires_epoch,
+        },
+    )
+    return 0
+
+
+def confirmar_question(args):
+    """Valida y envía la confirmación C-10, excluyendo push y GO de relevo.
+
+    Before: ``args`` contiene la orden y sus tres campos libres.
+    During: exige activación, ``c10_enabled`` e identidad, bloquea frases de autoridad y envía
+        exactamente los botones contractuales con caducidad fija de quince minutos.
+    After: devuelve 0 tras registrar una pregunta pending o 2 sin transporte ante cualquier rechazo.
+    """
+    if not telegram_activation_present():
+        print("canal no activado", file=sys.stderr)
+        return 2
+    fields = (args.orden, args.alcance, args.regla, args.no_incluye)
+    if any(value is None or not str(value).strip() for value in fields):
+        print("falta un campo obligatorio", file=sys.stderr)
+        return 2
+    if any(_authority_phrase(value) for value in fields):
+        print("frase de autoridad no permitida", file=sys.stderr)
+        return 2
+    try:
+        config = _load_telegram_config()
+        if not config["c10_enabled"]:
+            print("c10_enabled=false", file=sys.stderr)
+            return 2
+        sender = _load_sender_for_cli()
+    except TelegramConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    question_id = str(args.confirmar)
+    if len(f"q1:{question_id}:1".encode()) > 64:
+        print("id de pregunta demasiado largo", file=sys.stderr)
+        return 2
+    question = {
+        "id": question_id,
+        "tipo": "orden_autoridad",
+        "orden": str(args.orden),
+        "alcance": str(args.alcance),
+        "regla": str(args.regla),
+        "no_incluye": str(args.no_incluye),
+        "estado": "pending",
+        "expires_epoch": time.time() + 15 * 60,
+    }
+    text = redact_telegram(
+        f"ORDEN #{question_id}\nDe: {sender['code']} ({sender['role']})\n"
+        f"Orden: {args.orden}\nAlcance: {args.alcance}\nRegla: {args.regla}\n"
+        f"No incluye: {args.no_incluye}"
+    )
+    markup = {
+        "inline_keyboard": [
+            [
+                {
+                    "text": f"CONFIRMO #q{question_id}",
+                    "callback_data": f"q1:{question_id}:1",
+                },
+                {"text": "NO", "callback_data": f"q1:{question_id}:0"},
+            ]
+        ]
+    }
+    result = notify_telegram(
+        text,
+        question_type="orden_autoridad",
+        reply_markup=markup,
+        sender=sender,
+        expires_at=question["expires_epoch"],
+    )
+    if not result["ok"]:
+        print(result["error"] or "envío Telegram fallido", file=sys.stderr)
+        return 2
+    _save_question(
+        question_id,
+        {
+            **question,
+            "orden": redact_telegram(question["orden"]),
+            "alcance": redact_telegram(question["alcance"]),
+            "regla": redact_telegram(question["regla"]),
+            "no_incluye": redact_telegram(question["no_incluye"]),
+        },
+    )
+    return 0
 
 
 def notify(
@@ -857,6 +1903,7 @@ def event(
     session_code=None,
     open_uri=None,
     preserve_literal=False,
+    _skip_telegram=False,
 ):
     """Aviso de escritorio por una causa de parada, UNA vez por aparicion; URGENTE se repite con retroceso hasta ack o hasta que deje de verse.
 
@@ -896,15 +1943,25 @@ def event(
     if not dry:
         if rc == 0:
             update_state(lambda s: _record(s, key, level, now, owner))
-        ledger_append(
-            _ledger_row(
-                key,
-                "ALERT" if rc == 0 else "ALERT_FALLIDO",
-                _nota(level, why, rc, what)
-                + ("; titulo_sesion=ok" if safe_code else "; titulo_sesion=fallback"),
-                "" if rc == 0 else f"notify rc={rc}",
-            )
+        toast_row = _ledger_row(
+            key,
+            "ALERT" if rc == 0 else "ALERT_FALLIDO",
+            _nota(level, why, rc, what)
+            + ("; titulo_sesion=ok" if safe_code else "; titulo_sesion=fallback"),
+            "" if rc == 0 else f"notify rc={rc}",
         )
+        ledger_append(toast_row)
+        if level == "URGENTE" and not _skip_telegram and telegram_activation_present():
+            telegram = notify_telegram(what, level=level)
+            if not telegram.get("inactive"):
+                telegram_error = telegram.get("error", "")
+                telegram_row = _ledger_row(
+                    key,
+                    "TELEGRAM_OK" if telegram.get("ok") else "TELEGRAM_FALLIDO",
+                    f"toast_mensaje_id={toast_row['mensaje_id']}; rc={'0' if telegram.get('ok') else '2'}",
+                    telegram_error,
+                )
+                ledger_append(telegram_row)
     return 0 if rc == 0 else 2
 
 
@@ -1608,6 +2665,20 @@ def main(argv=None):  # noqa: C901 - CLI dispatch keeps legacy and GO paths expl
     )
     ap.add_argument("--level", default="AVISO", help="URGENTE o AVISO")
     ap.add_argument("--title", default=None)
+    ap.add_argument("--ask", help="id de una consulta C-8")
+    ap.add_argument("--tipo")
+    ap.add_argument("--que-pasa")
+    ap.add_argument("--decision")
+    ap.add_argument("--al-caducar")
+    ap.add_argument("--efecto")
+    ap.add_argument("--opcion", action="append")
+    ap.add_argument("--recomendada", action="append")
+    ap.add_argument("--caduca")
+    ap.add_argument("--confirmar", help="id de una orden C-10")
+    ap.add_argument("--orden")
+    ap.add_argument("--alcance")
+    ap.add_argument("--regla")
+    ap.add_argument("--no-incluye")
     ap.add_argument(
         "--force", action="store_true", help="salta el limite de repeticion"
     )
@@ -1635,6 +2706,8 @@ def main(argv=None):  # noqa: C901 - CLI dispatch keeps legacy and GO paths expl
         ("--event", a.event is not None),
         ("--resolve", a.resolve is not None),
         ("--ack", a.ack is not None),
+        ("--ask", a.ask is not None),
+        ("--confirmar", a.confirmar is not None),
     ]
     selected_modes = [name for name, selected in mode_options if selected]
     if len(selected_modes) >= 2:
@@ -1661,6 +2734,13 @@ def main(argv=None):  # noqa: C901 - CLI dispatch keeps legacy and GO paths expl
         or a.sin_efecto
     )
     try:
+        if a.ask is not None:
+            if a.confirmar is not None:
+                print("--ask y --confirmar son incompatibles", file=sys.stderr)
+                return 2
+            return ask_question(a)
+        if a.confirmar is not None:
+            return confirmar_question(a)
         if go_mode:
             mixed = (
                 a.event
