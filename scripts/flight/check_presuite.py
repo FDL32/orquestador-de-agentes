@@ -365,12 +365,16 @@ def _step_commands(
         command_step(
             "PS5",
             _script_path("scripts", "flight", "mutate_flight_detectors.py"),
+            "--repo",
+            str(root),
             "--validate-only",
         )
         rc2, out2, d2 = _run(
             [
                 sys.executable,
                 _script_path("scripts", "flight", "mutate_comms_alert.py"),
+                "--repo",
+                str(root),
                 "--validate-only",
             ],
             root,

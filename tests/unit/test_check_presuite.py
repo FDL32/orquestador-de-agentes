@@ -401,6 +401,48 @@ def test_ps9_runs_real_guard_wiring_against_new_unwired_guard(tmp_path, monkeypa
     assert "check_new_unwired_fixture" in ps9[1]
 
 
+def test_ps5_runs_both_real_mutation_harnesses_and_rejects_unanchored_pattern(
+    tmp_path, monkeypatch
+):
+    """Before: PS5 must validate both mutation harnesses against the motor root.
+    During: run both real validate-only CLIs, then remove one table pattern from its target.
+    After: two clean validations pass; one real unanchored pattern makes PS5 fail.
+    """
+    for broken in (False, True):
+        root = _init_repo(
+            tmp_path / ("motor-ps5-broken" if broken else "motor-ps5-clean")
+        )
+        shutil.copytree(ROOT / "scripts", root / "scripts", dirs_exist_ok=True)
+        if broken:
+            spec = importlib.util.spec_from_file_location(
+                "mutate_flight_detectors_fixture",
+                root / "scripts" / "flight" / "mutate_flight_detectors.py",
+            )
+            assert spec is not None and spec.loader is not None
+            validator = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(validator)
+            _mid, _box, filename, pattern, _replacement = validator._selected(
+                "all", ""
+            )[0]
+            target = root / "scripts" / "flight" / filename
+            target.write_text(
+                target.read_text(encoding="utf-8").replace(pattern, "", 1),
+                encoding="utf-8",
+            )
+        _patch_unrelated_presuite_steps(
+            monkeypatch,
+            "mutate_flight_detectors.py",
+            "mutate_comms_alert.py",
+        )
+        ps5 = check_presuite._step_commands("motor", root, root, "a" * 40)["PS5"]
+        if broken:
+            assert ps5[0] != 0
+            assert ps5[1].count("casa 0 veces") == 1
+        else:
+            assert ps5[0] == 0
+            assert ps5[1].count("patrones validados:") == 2
+
+
 def _prepare_gitleaks_range_repo(tmp_path: Path, name: str, *, leaked: bool) -> Path:
     """Create a real remote range with a clean or synthetic Gitleaks finding."""
     root = _init_repo(tmp_path / name)
