@@ -293,7 +293,10 @@ def _step_commands(
     repo: str, root: Path, motor_root: Path, sha: str
 ) -> dict[str, tuple[int, str, float]]:
     """Before: repository context is available.
-    During: execute the deterministic checks shared by PS and PP.
+    During: execute the deterministic checks shared by PS and PP. PS0a measures
+        only path length and readable HEAD; delivery-tree creation and ``uv
+        sync`` remain explicit debt. PS2-pre and PS4 are honest deferred
+        checks, while PS8 is the implemented push-wrapper measurement.
     After: return all step observations, including non-blocking warnings.
     """
     result: dict[str, tuple[int, str, float]] = {}
@@ -316,10 +319,17 @@ def _step_commands(
 
     if repo == "destino":
         link = root / ".agent" / "config" / "motor_destination_link.json"
-        result["PS2-pre"] = (0 if link.exists() else 1, str(link), 0.0)
+        if link.exists():
+            result["PS2-pre"] = (
+                3,
+                "NO_VERIFICABLE: motor_checkout no comparado con SHA, ver deuda m-24",
+                0.0,
+            )
+        else:
+            result["PS2-pre"] = (1, str(link), 0.0)
     else:
         result["PS2-pre"] = (0, "not-applicable", 0.0)
-    result["PS2"] = _run_precommit_prepush(root)
+    result["PS2"] = (3, "NO_VERIFICABLE hasta medir N1", 0.0)
 
     def command_step(name: str, *args: str) -> None:
         rc2, out2, d2 = _run([sys.executable, *args], root)
@@ -329,7 +339,12 @@ def _step_commands(
         command_step("PS3", _script_path("scripts", "check_backlog_contract.py"))
     else:
         result["PS3"] = (0, "not-applicable", 0.0)
-    result["PS4"] = _run_prepush_6p(root, motor_root)
+    result["PS4"] = (
+        3,
+        "NO_VERIFICABLE: PS4 reutiliza _run_prepush_6p de PS8 en vez del "
+        "wrapper del hook real, ver deuda m-26",
+        0.0,
+    )
     if repo == "motor":
         command_step(
             "PS5",
@@ -350,13 +365,7 @@ def _step_commands(
         result["PS5"] = (0, "not-applicable", 0.0)
     result["PS6a"] = (0, "INFORMATIVO: focal por rango disponible", 0.0)
     last_run = root / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
-    result["PS6b"] = (
-        3,
-        "NO_VERIFICABLE: sin fuente canonica previa"
-        if not last_run.exists()
-        else "fuente previa requiere cruce",
-        0.0,
-    )
+    result["PS6b"] = _ps6b_observation(last_run)
     result["PS6c"] = (
         1 if result["PS6b"][0] == 1 else 0,
         "rojo conocido bloquea S" if result["PS6b"][0] == 1 else "sin rojo conocido",
@@ -403,8 +412,28 @@ def _phase_entry(
     After: return an empty mapping when no historical section exists.
     """
     if phase == "PS":
-        return state.get("ps", {}).get(repo, {}).get(sha, {})
+        return state.get(f"ps.{repo}.{sha}", {})
     return state.get("phases", {}).get(phase, {})
+
+
+def _ps6b_observation(last_run: Path) -> tuple[int, str, float]:
+    """Before: *last_run* may contain a prior suite result.
+    During: classify only an explicit unresolved red as a blocking known red;
+        absent, malformed, or non-red sources remain NO_VERIFICABLE.
+    After: return rc 1 only when failed test ids prove the inherited red.
+    """
+    if not last_run.exists():
+        return 3, "NO_VERIFICABLE: sin fuente canonica previa", 0.0
+    try:
+        data = json.loads(last_run.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return 3, "NO_VERIFICABLE: fuente previa ilegible", 0.0
+    if not isinstance(data, dict):
+        return 3, "NO_VERIFICABLE: fuente previa no es un objeto", 0.0
+    failed_ids = data.get("baseline_failed_test_ids") or data.get("failed_test_ids")
+    if data.get("exit_code") == 1 and isinstance(failed_ids, list) and failed_ids:
+        return 1, f"rojo conocido no resuelto: {len(failed_ids)} tests", 0.0
+    return 3, "NO_VERIFICABLE: fuente previa requiere cruce", 0.0
 
 
 def _suite_window(root: Path) -> tuple[Any, Any]:
@@ -422,8 +451,54 @@ def _suite_window(root: Path) -> tuple[Any, Any]:
     return data.get("started_at"), data.get("finished_at")
 
 
+def _receipt_phase(
+    state: dict[str, Any],
+    phase: str,
+    repo: str,
+    sha: str,
+    suite_started: Any,
+    suite_finished: Any,
+) -> dict[str, Any]:
+    """Before: one phase and its production-shaped state are available.
+    During: project verdict, evidence digest, timestamps, and tested SHA into
+        the receipt schema without inventing evidence.
+    After: return one receipt phase entry.
+    """
+    item = _phase_entry(state, phase, repo, sha)
+    entry = {
+        key: item.get(key) for key in ("verdict", "rc", "started_at", "finished_at")
+    }
+    if phase in {"K", "L1", "S"}:
+        entry["sha256"] = state.get("evidence", {}).get(phase, {}).get("sha256")
+    elif phase == "PS":
+        output = item.get("output")
+        entry["sha256"] = (
+            hashlib.sha256(output.encode("utf-8")).hexdigest()
+            if isinstance(output, str)
+            else None
+        )
+    else:
+        entry["sha256"] = item.get("sha256")
+    if phase in {"K", "L1"}:
+        entry["tested_sha"] = sha
+    elif phase == "PS":
+        entry["tested_sha"] = item.get("sha", sha) if item else None
+    elif phase == "S":
+        entry["tested_sha"] = item.get("tested_sha")
+        entry["started_at"] = suite_started
+        entry["finished_at"] = suite_finished
+    else:
+        entry["tested_sha"] = sha
+    return entry
+
+
 def _receipt(
-    repo: str, root: Path, motor_root: Path, sha: str, state: dict[str, Any]
+    repo: str,
+    root: Path,
+    motor_root: Path,
+    sha: str,
+    state: dict[str, Any],
+    pp_ok: bool,
 ) -> tuple[dict[str, Any], int]:
     """Before: state contains the completed phase observations.
     During: compose the operational PP receipt and derive the remote identity.
@@ -446,25 +521,13 @@ def _receipt(
     rc_remote, remote, _ = _git(root, "ls-remote", "origin", "refs/heads/main")
     remote_sha = remote.split()[0] if rc_remote == 0 and remote.split() else ""
     suite_started, suite_finished = _suite_window(root)
-    phases = {}
-    for phase in ("K", "L1", "PS", "S", "PP"):
-        item = _phase_entry(state, phase, repo, sha)
-        phases[phase] = {
-            key: item.get(key)
-            for key in ("verdict", "rc", "started_at", "finished_at", "sha256")
-        }
-        if phase in {"K", "L1"}:
-            phases[phase]["tested_sha"] = sha
-        elif phase == "PS":
-            phases[phase]["tested_sha"] = item.get("sha", sha) if item else None
-        elif phase == "S":
-            phases[phase]["tested_sha"] = item.get("tested_sha")
-            phases[phase]["started_at"] = suite_started
-            phases[phase]["finished_at"] = suite_finished
-        else:
-            phases[phase]["tested_sha"] = sha
+    phases = {
+        phase: _receipt_phase(state, phase, repo, sha, suite_started, suite_finished)
+        for phase in ("K", "L1", "PS", "S", "PP")
+    }
     phases["PP"] = {
-        "verdict": "PASS",
+        "verdict": "PASS" if pp_ok else "FAIL",
+        "rc": 0 if pp_ok else 1,
         "started_at": _now(),
         "finished_at": _now(),
         "sha256": "",
@@ -531,7 +594,7 @@ def run_pp(repo: str, root: Path, motor_root: Path, sha: str, state_path: Path) 
         and observations["PP-clean"][0] == 0
         and not observations["PP-clean"][1].strip()
     )
-    _payload, receipt_rc = _receipt(repo, root, motor_root, sha, state)
+    _payload, receipt_rc = _receipt(repo, root, motor_root, sha, state, ok)
     print(f"STEP PP: {'GREEN' if ok and receipt_rc == 0 else 'FAIL'} duration_s=0.00")
     print(f"VERDICT: {'GREEN' if ok and receipt_rc == 0 else 'FAIL'}")
     return 0 if ok and receipt_rc == 0 else 1

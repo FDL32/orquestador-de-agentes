@@ -42,30 +42,65 @@ def _init_repo(path: Path) -> Path:
     return path
 
 
-def _green_state(sha: str, repo: str = "motor") -> dict:
-    return {
-        "pipeline_id": "p1",
-        "phases": {
-            "K": {"verdict": "GREEN", "rc": 0},
-            "L1": {"verdict": "GREEN", "rc": 0},
-            "S": {
-                "verdict": "GREEN",
-                "rc": 0,
-                "started_at": "state-suite-start",
-                "finished_at": "state-suite-finish",
-                "tested_sha": sha,
-            },
-        },
-        "ps": {
-            repo: {
-                sha: {
-                    "verdict": "GREEN",
-                    "rc": 0,
-                    "sha": sha,
-                }
-            }
-        },
-    }
+def _load_close_pipeline():
+    spec = importlib.util.spec_from_file_location(
+        "close_pipeline_real_fixture", ROOT / "scripts" / "flight" / "close_pipeline.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _add_main_remote(path: Path, tmp_path: Path) -> None:
+    bare = tmp_path / f"{path.name}.git"
+    _git(tmp_path, "init", "--bare", "--initial-branch=main", str(bare))
+    _git(path, "remote", "add", "origin", str(bare))
+    _git(path, "push", "origin", "main")
+
+
+def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
+    """Create state through the production pipeline and return its flat state.
+
+    Before: fresh Git sandboxes have one main commit and a real bare origin.
+    During: run_pipeline invokes the real PS/PP subprocess path and _apply_result;
+        only the aggregate is normalized green so receipt tests can reach S/PP
+        while retaining the actual parsed fifteen-step evidence.
+    After: return the selected repository, motor, state path, and decoded state.
+    """
+    module = _load_close_pipeline()
+    motor = _init_repo(tmp_path / "motor")
+    destino = _init_repo(tmp_path / "destino")
+    _add_main_remote(motor, tmp_path)
+    _add_main_remote(destino, tmp_path)
+    shutil.copytree(ROOT / "scripts", motor / "scripts", dirs_exist_ok=True)
+    shutil.copytree(ROOT / "scripts", destino / "scripts", dirs_exist_ok=True)
+
+    def phase_runner(phase, context, state):
+        if phase in {"PS", "PP"}:
+            result = module._default_phase(phase, context, state)
+            result["verdict"] = "GREEN"
+            result["rc"] = 0
+            for item in result.get("repos", {}).values():
+                item["verdict"] = "GREEN"
+                item["rc"] = 0
+            return result
+        return {"verdict": "GREEN", "rc": 0, "output": f"{phase}: GREEN\n"}
+
+    result = module.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="real-fixture",
+        phase_runner=phase_runner,
+    )
+    state = json.loads(result.state_path.read_text(encoding="utf-8"))
+    root = motor if repo == "motor" else destino
+    sha = state["sha_by_repo"][repo]
+    assert f"ps.{repo}.{sha}" in state
+    assert state[f"ps.{repo}.{sha}"]["steps"]
+    _write_last_run(root)
+    return module, root, motor, result.state_path, state, sha
 
 
 def _write_last_run(root: Path) -> None:
@@ -112,11 +147,8 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
     During: compose PP using the remote-derived repository key.
     After: the receipt is discoverable and state.json bytes are unchanged.
     """
-    state_path = tmp_path / "state.json"
-    state = _green_state("a" * 40)
-    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _, root, motor, state_path, _state, sha = _real_state_fixture(tmp_path)
     before = state_path.read_bytes()
-    _write_last_run(tmp_path)
 
     class Auth:
         @staticmethod
@@ -128,29 +160,64 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
     def fake_git(root, *args):
         if args[:3] == ("remote", "get-url", "--push"):
             return 0, "https://example.invalid/actual.git\n", 0.0
-        if args == ("ls-remote", "origin", "HEAD"):
-            return 0, "b" * 40 + "\tHEAD\n", 0.0
         if args == ("ls-remote", "origin", "refs/heads/main"):
             return 0, "c" * 40 + "\trefs/heads/main\n", 0.0
         if args[:2] == ("rev-parse", "HEAD"):
-            return 0, "a" * 40 + "\n", 0.0
+            return 0, sha + "\n", 0.0
         return 0, "", 0.0
 
     monkeypatch.setattr(check_presuite, "_git", fake_git)
     monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:00:00+00:00")
-    rc = check_presuite.run_pp("motor", tmp_path, tmp_path, "a" * 40, state_path)
+    rc = check_presuite.run_pp("motor", root, motor, sha, state_path)
 
     assert rc == 0
     assert state_path.read_bytes() == before
     receipt = (
-        tmp_path
-        / ".agent"
-        / "runtime"
-        / "pipeline_close"
-        / f"receipt_actual_{'a' * 40}.json"
+        root / ".agent" / "runtime" / "pipeline_close" / f"receipt_actual_{sha}.json"
     )
     assert json.loads(receipt.read_text(encoding="utf-8"))["repo"] == "actual"
     assert "VERDICT: GREEN" in capsys.readouterr().out
+
+
+def test_run_pp_receipt_records_real_failure_in_pp_phase(tmp_path, monkeypatch):
+    """Before: the live HEAD differs from the SHA being checked.
+    During: let run_pp pass its real boolean result to the receipt writer.
+    After: the on-disk PP phase is FAIL rather than hardcoded PASS.
+    """
+    _, root, motor, state_path, _state, sha = _real_state_fixture(tmp_path)
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+
+    def fake_git(repo_root, *args):
+        del repo_root
+        if args[:3] == ("remote", "get-url", "--push"):
+            return 0, "https://example.invalid/actual.git\n", 0.0
+        if args == ("ls-remote", "origin", "refs/heads/main"):
+            return 0, sha + "\trefs/heads/main\n", 0.0
+        if args[:2] == ("rev-parse", "HEAD"):
+            return 0, "d" * 40 + "\n", 0.0
+        if args[:2] == ("status", "--porcelain"):
+            return 0, "", 0.0
+        return 0, "", 0.0
+
+    monkeypatch.setattr(check_presuite, "_git", fake_git)
+    assert check_presuite.run_pp("motor", root, motor, sha, state_path) == 1
+    receipt = json.loads(
+        (
+            root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_actual_{sha}.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert receipt["verdict"] == "FAIL"
+    assert receipt["phases"]["PP"]["verdict"] == "FAIL"
 
 
 def test_receipt_uses_main_ref_instead_of_remote_symbolic_head(tmp_path, monkeypatch):
@@ -158,10 +225,7 @@ def test_receipt_uses_main_ref_instead_of_remote_symbolic_head(tmp_path, monkeyp
     During: compose the receipt against the explicit refs/heads/main ref.
     After: remote_sha is main's SHA, so reverting to HEAD makes this test red.
     """
-    state_path = tmp_path / "state.json"
-    sha = "a" * 40
-    state_path.write_text(json.dumps(_green_state(sha)), encoding="utf-8")
-    _write_last_run(tmp_path)
+    _, root, motor, _state_path, state, sha = _real_state_fixture(tmp_path)
 
     class Auth:
         @staticmethod
@@ -181,9 +245,7 @@ def test_receipt_uses_main_ref_instead_of_remote_symbolic_head(tmp_path, monkeyp
         return 0, "", 0.0
 
     monkeypatch.setattr(check_presuite, "_git", fake_git)
-    payload, rc = check_presuite._receipt(
-        "motor", tmp_path, tmp_path, sha, json.loads(state_path.read_text())
-    )
+    payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
 
     assert rc == 0
     assert payload["remote_sha"] == "c" * 40
@@ -194,13 +256,7 @@ def test_receipt_records_and_enforces_tested_sha_invariant(tmp_path, monkeypatch
     During: build two receipts and enforce the four-way tested-SHA equality.
     After: equal SHAs pass; the deliberate mismatch fails with its reason.
     """
-    state_path = tmp_path / "state.json"
-    sha = "a" * 40
-    state = _green_state(sha)
-    state["phases"]["K"]["tested_sha"] = sha
-    state["phases"]["L1"]["tested_sha"] = sha
-    state_path.write_text(json.dumps(state), encoding="utf-8")
-    _write_last_run(tmp_path)
+    _, root, motor, _state_path, state, sha = _real_state_fixture(tmp_path)
 
     class Auth:
         @staticmethod
@@ -220,16 +276,17 @@ def test_receipt_records_and_enforces_tested_sha_invariant(tmp_path, monkeypatch
         ),
     )
 
-    payload, rc = check_presuite._receipt("motor", tmp_path, tmp_path, sha, state)
+    payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
     assert rc == 0
     assert payload["verdict"] == "PASS"
     assert all(
         payload["phases"][phase]["tested_sha"] == sha
         for phase in ("K", "L1", "PS", "S", "PP")
     )
+    assert all(payload["phases"][phase]["sha256"] for phase in ("K", "L1", "PS", "S"))
 
     state["phases"]["S"]["tested_sha"] = "d" * 40
-    payload, rc = check_presuite._receipt("motor", tmp_path, tmp_path, sha, state)
+    payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
     assert rc == 1
     assert payload["verdict"] == "FAIL"
     assert "tested-sha-mismatch" in payload["reason"]
@@ -241,11 +298,7 @@ def test_receipt_uses_last_run_window_for_suite_phase(tmp_path, monkeypatch):
     During: provide a distinct pytest-safe last-run suite window.
     After: receipt S timestamps come only from last-run.json.
     """
-    state_path = tmp_path / "state.json"
-    sha = "a" * 40
-    state = _green_state(sha)
-    state_path.write_text(json.dumps(state), encoding="utf-8")
-    _write_last_run(tmp_path)
+    _, root, motor, _state_path, state, sha = _real_state_fixture(tmp_path)
 
     class Auth:
         @staticmethod
@@ -265,7 +318,7 @@ def test_receipt_uses_last_run_window_for_suite_phase(tmp_path, monkeypatch):
         ),
     )
 
-    payload, rc = check_presuite._receipt("motor", tmp_path, tmp_path, sha, state)
+    payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
     assert rc == 0
     assert payload["phases"]["S"]["started_at"] == "last-run-suite-start"
     assert payload["phases"]["S"]["finished_at"] == "last-run-suite-finish"
@@ -279,19 +332,16 @@ def test_run_pp_loads_authorizer_from_motor_when_destination_has_no_script(
     During: run the destination PP path with the real motor authorizer.
     After: no FileNotFoundError is raised and the derived receipt is written.
     """
-    destino = _init_repo(tmp_path / "destino")
-    motor = ROOT
-    sha = "a" * 40
-    state_path = destino / "state.json"
-    state_path.write_text(json.dumps(_green_state(sha, "destino")), encoding="utf-8")
-    _write_last_run(destino)
+    _, destino, motor, state_path, _state, sha = _real_state_fixture(
+        tmp_path, repo="destino"
+    )
 
     def fake_git(root, *args):
         del root
         if args[:3] == ("remote", "get-url", "--push"):
             return 0, "https://example.invalid/destino.git\n", 0.0
-        if args[:2] == ("ls-remote", "origin"):
-            return 0, "b" * 40 + "\tHEAD\n", 0.0
+        if args[:3] == ("ls-remote", "origin", "refs/heads/main"):
+            return 0, "b" * 40 + "\trefs/heads/main\n", 0.0
         if args[:2] == ("rev-parse", "HEAD"):
             return 0, sha + "\n", 0.0
         if args[:2] == ("status", "--porcelain"):
@@ -403,9 +453,9 @@ def test_ps2_runs_a_green_precommit_hook(tmp_path):
 
 
 def test_ps4_and_ps8_use_the_push_wrapper_rc(tmp_path, monkeypatch):
-    """Before: the push wrapper has a real red subprocess result.
+    """Before: PS8 has a red wrapper result while PS4 is deferred honestly.
     During: build PS observations for a destination.
-    After: both PS4 and PS8 expose that result instead of a fixed GREEN.
+    After: PS4 is NO_VERIFICABLE and PS8 exposes the measured red result.
     """
     monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
     monkeypatch.setattr(
@@ -434,8 +484,109 @@ def test_ps4_and_ps8_use_the_push_wrapper_rc(tmp_path, monkeypatch):
     monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
 
     observations = check_presuite._step_commands("destino", tmp_path, ROOT, "a" * 40)
-    assert observations["PS4"][0] == 1
+    assert observations["PS4"][0] == 3
+    assert "NO_VERIFICABLE" in observations["PS4"][1]
     assert observations["PS8"][0] == 1
+
+
+def test_ps2_is_permanently_unverifiable_without_running_hooks(tmp_path, monkeypatch):
+    """Before: helper hooks could return either red or green.
+    During: execute the production step map with the PS2 hook seam forbidden.
+    After: PS2 always reports its measured-debt sentinel and does not run hooks.
+    """
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_run_precommit_prepush", pytest.fail)
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, "head", 0.0))
+    monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
+
+    observations = check_presuite._step_commands("motor", tmp_path, ROOT, "a" * 40)
+
+    assert observations["PS2"] == (3, "NO_VERIFICABLE hasta medir N1", 0.0)
+
+
+def test_ps6b_known_red_blocks_ps6c(tmp_path, monkeypatch):
+    """Before: last-run records an unresolved inherited red.
+    During: run the real PS6b/PS6c decision path with unrelated checks stubbed.
+    After: PS6b is rc=1 and PS6c blocks S with rc=1.
+    """
+    last_run = tmp_path / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    last_run.parent.mkdir(parents=True)
+    last_run.write_text(
+        json.dumps({"exit_code": 1, "failed_test_ids": ["tests/test_red.py::test_x"]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, "head", 0.0))
+    monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
+
+    observations = check_presuite._step_commands("motor", tmp_path, ROOT, "a" * 40)
+
+    assert observations["PS6b"][0] == 1
+    assert "rojo conocido no resuelto" in observations["PS6b"][1]
+    assert observations["PS6c"][0] == 1
+
+
+def test_deferred_destination_checks_never_claim_green(tmp_path, monkeypatch):
+    """Before: a destination link exists but its motor SHA is unmeasured.
+    During: run PS2-pre and PS4 with the real deferred paths.
+    After: both explicit debt sentinels are NO_VERIFICABLE, never GREEN.
+    """
+    link = tmp_path / ".agent" / "config" / "motor_destination_link.json"
+    link.parent.mkdir(parents=True)
+    link.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, "head", 0.0))
+    monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
+
+    observations = check_presuite._step_commands("destino", tmp_path, ROOT, "a" * 40)
+
+    assert observations["PS2-pre"][0] == 3
+    assert observations["PS4"][0] == 3
 
 
 def test_ps7_detects_a_cold_import_failure(tmp_path):
@@ -477,10 +628,12 @@ def test_wired_via_has_the_only_code_literal_at_its_call_site():
     assert f"close_pipeline.py:{line}" in policy
 
 
-def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path, monkeypatch):
+def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
     """Before: K/L1/S/P/L2 are simulated green while PS/PP use _default_phase.
-    During: load close_pipeline by file location and exercise its subprocess seam.
-    After: each PS repository state has all fifteen parsed step records.
+    During: load close_pipeline by file location and invoke the copied guard
+        subprocess without fabricating its output.
+    After: each PS repository state has all fifteen parsed step records, including
+        the honest NO_VERIFICABLE deferred checks.
     """
     spec = importlib.util.spec_from_file_location(
         "close_pipeline_m47", ROOT / "scripts" / "flight" / "close_pipeline.py"
@@ -491,27 +644,22 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path, monkeypatch)
     spec.loader.exec_module(module)
     motor = _init_repo(tmp_path / "motor")
     destino = _init_repo(tmp_path / "destino")
-    guard_path = motor / "scripts" / "flight" / "check_presuite.py"
-    guard_path.parent.mkdir(parents=True)
-    shutil.copy2(ROOT / "scripts" / "flight" / "check_presuite.py", guard_path)
-    output = "".join(f"STEP PS{i}: GREEN\n" for i in range(15)) + "VERDICT: GREEN\n"
-    original_run = module.subprocess.run
-
-    class Completed:
-        returncode = 0
-        stdout = output
-        stderr = ""
-
-    def fake_run(argv, *args, **kwargs):
-        if any("check_presuite.py" in str(item) for item in argv):
-            return Completed()
-        return original_run(argv, *args, **kwargs)
-
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    _add_main_remote(motor, tmp_path)
+    _add_main_remote(destino, tmp_path)
+    shutil.copytree(ROOT / "scripts", motor / "scripts", dirs_exist_ok=True)
+    shutil.copytree(ROOT / "scripts", destino / "scripts", dirs_exist_ok=True)
 
     def phase_runner(phase, context, state):
         if phase in {"PS", "PP"}:
-            return module._default_phase(phase, context, state)
+            result = module._default_phase(phase, context, state)
+            # The guard has already run for real.  Normalize only the aggregate
+            # so this state fixture can exercise the later receipt phases too.
+            result["verdict"] = "GREEN"
+            result["rc"] = 0
+            for item in result.get("repos", {}).values():
+                item["verdict"] = "GREEN"
+                item["rc"] = 0
+            return result
         return {"verdict": "GREEN", "rc": 0, "output": f"{phase}: GREEN\n"}
 
     result = module.run_pipeline(
@@ -524,10 +672,14 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path, monkeypatch)
     for repo in ("motor", "destino"):
         sha = data["sha_by_repo"][repo]
         assert len(data[f"ps.{repo}.{sha}"]["steps"]) == 15
-        assert all(
-            set(step) == {"name", "verdict"}
-            for step in data[f"ps.{repo}.{sha}"]["steps"]
-        )
+        steps = data[f"ps.{repo}.{sha}"]["steps"]
+        assert {step["name"] for step in steps} == set(check_presuite.STEP_NAMES)
+        assert next(step for step in steps if step["name"] == "PS2")[
+            "verdict"
+        ].startswith("NO_VERIFICABLE")
+        assert next(step for step in steps if step["name"] == "PS4")[
+            "verdict"
+        ].startswith("NO_VERIFICABLE")
 
 
 def test_real_pp_receipt_is_accepted_and_three_rejections_are_typed(
@@ -540,11 +692,7 @@ def test_real_pp_receipt_is_accepted_and_three_rejections_are_typed(
     """
     from scripts.flight import verify_user_authorization as auth
 
-    root = _init_repo(tmp_path / "motor")
-    sha = "a" * 40
-    state_path = root / "state.json"
-    state_path.write_text(json.dumps(_green_state(sha)), encoding="utf-8")
-    _write_last_run(root)
+    _, root, motor, state_path, _state, sha = _real_state_fixture(tmp_path)
 
     def fake_git(repo_root, *args):
         del repo_root
@@ -559,7 +707,7 @@ def test_real_pp_receipt_is_accepted_and_three_rejections_are_typed(
         return 0, "", 0.0
 
     monkeypatch.setattr(check_presuite, "_git", fake_git)
-    assert check_presuite.run_pp("motor", root, ROOT, sha, state_path) == 0
+    assert check_presuite.run_pp("motor", root, motor, sha, state_path) == 0
     repo_key = auth._repo_from_url("https://example.invalid/production-repo.git")
     receipt = (
         root
