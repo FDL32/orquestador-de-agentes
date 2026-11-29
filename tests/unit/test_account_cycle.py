@@ -508,6 +508,88 @@ def _run_cli(tmp_path, cache, state_value, *extra):
     return subprocess.run(args, capture_output=True, text=True, check=False, env=env)
 
 
+def _run_cli_files(cache_path, state_path, *extra):
+    """Ejecuta el CLI con ficheros ya materializados en ``tmp_path``.
+
+    Before: cache y estado son rutas de prueba existentes y aisladas.
+    During: invoca el mismo subprocess de producción sin heredar rutas reales del entorno.
+    After: devuelve stdout, stderr y código real para aserciones fail-closed.
+    """
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "ACCOUNT_CYCLE_STATE",
+            "CC_USAGE_CACHE",
+            "FLIGHT_ROSTER_PATH",
+            "FLIGHT_ROSTER",
+            "PYTHONIOENCODING",
+            "PYTHONUTF8",
+        }
+    }
+    return subprocess.run(
+        [
+            sys.executable,
+            str(PATH),
+            "--cache",
+            str(cache_path),
+            "--estado",
+            str(state_path),
+            *extra,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+
+
+def _write_state(tmp_path, value):
+    """Escribe un estado v2 controlado para una prueba de subprocess.
+
+    Before: ``value`` es un mapa serializable construido por ``state``.
+    During: lo persiste bajo el directorio temporal de pytest.
+    After: devuelve la ruta que consumirá la CLI sin modificar el repositorio.
+    """
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps(value), encoding="utf-8")
+    return state_path
+
+
+def _phase_c_state(wake_at):
+    """Construye el estado v2 completo de tolerancia Fase C.
+
+    Before: ``wake_at`` es un despertar numérico futuro.
+    During: declara workers refugiados y agotamiento semanal, sin campos v1.
+    After: devuelve un estado apto para las pruebas de cache tolerante.
+    """
+    return state(workers_en_refugio=True, agotada="semanal", despertar_en=wake_at)
+
+
+def _materialize_window_cache(tmp_path, window):
+    """Materializa una cache preferida con identidad explícita de ventana.
+
+    Before: ``window`` es el valor bajo prueba y puede ser escalar o inválido.
+    During: escribe porcentajes, resets y timestamp frescos junto a la ventana.
+    After: devuelve una ruta de cache aislada para el CLI real.
+    """
+    now = time.time()
+    cache = {
+        "alvarovans": {
+            "pct": 50,
+            "weekly_pct": 20,
+            "resets": now + 600,
+            "weekly_resets": now + 3600,
+            "checked_at": now - 60,
+            "ventana": window,
+        }
+    }
+    path = tmp_path / "window-cache.json"
+    path.write_text(json.dumps(cache), encoding="utf-8")
+    return path
+
+
 def _phase_c_cache(now):
     """Crea una cache fresca de brabander y tolerable de preferida.
 
@@ -617,6 +699,260 @@ def test_c12_estado_v1_rechazado_sin_escritura_y_ruta_nueva_v2(tmp_path):
     assert (
         json.loads((new_dir / "state.json").read_text(encoding="utf-8"))["version"] == 2
     )
+
+
+@pytest.mark.parametrize("kind", ["absent", "stale", "future", "bad_pct"])
+def test_m07_cli_fail_closed(tmp_path, kind):
+    """Before: la cache es ausente, vieja, futura o contiene un porcentaje inválido.
+
+    During: ejecuta la CLI real sin guardar sobre una ruta de estado inexistente.
+    After: devuelve rc9/NONE y no crea cache ausente ni estado en ningún caso.
+    """
+    now = 1000
+    cache = (
+        None
+        if kind == "absent"
+        else {
+            "alvarovans": {
+                "pct": 50,
+                "weekly_pct": 20,
+                "resets": 2000,
+                "weekly_resets": 3000,
+                "checked_at": (
+                    now - 1500
+                    if kind == "stale"
+                    else now + 1500
+                    if kind == "future"
+                    else now - 60
+                ),
+            }
+        }
+    )
+    if kind == "bad_pct":
+        cache["alvarovans"]["pct"] = "no-num"
+    result = _run_cli(tmp_path, cache, None)
+    payload = json.loads(result.stdout)
+    assert result.returncode == 9
+    assert payload["accion"] == "NONE"
+    if kind == "absent":
+        assert not (tmp_path / "cache.json").exists()
+    assert not (tmp_path / "state.json").exists()
+
+
+def test_m08_cli_sin_guardar_no_escribe_y_con_guardar_escribe_atomico(tmp_path):
+    """Before: existe estado v2 y la cache preferida es fresca.
+
+    During: ejecuta una vez sin guardar y otra con --guardar sobre las mismas rutas.
+    After: solo guardar cambia el estado, conserva lecturas y no deja temporales huérfanos.
+    """
+    now = time.time()
+    cache = {
+        "alvarovans": {
+            "pct": 95,
+            "weekly_pct": 20,
+            "resets": now + 1000,
+            "weekly_resets": now + 2000,
+            "checked_at": now - 60,
+        }
+    }
+    first = _run_cli(tmp_path, cache, state())
+    state_path = tmp_path / "state.json"
+    before = hashlib.sha256(state_path.read_bytes()).hexdigest()
+    assert first.returncode == 0
+    assert hashlib.sha256(state_path.read_bytes()).hexdigest() == before
+    second = _run_cli(tmp_path, cache, None, "--guardar")
+    assert second.returncode == 0
+    assert hashlib.sha256(state_path.read_bytes()).hexdigest() != before
+    assert json.loads(state_path.read_text(encoding="utf-8"))["lecturas"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "cache.json",
+        "state.json",
+    ]
+
+
+@pytest.mark.parametrize(
+    "field", ["pct", "weekly_pct", "refugio_pct", "refugio_weekly_pct"]
+)
+def test_r3m2_negativos_rechazados(tmp_path, field):
+    """Before: una cuota medida de alvarovans o brabander es negativa.
+
+    During: ejecuta la CLI con la única cuota envenenada y resets preferidos válidos.
+    After: el lector fail-closed devuelve rc9 y acción NONE.
+    """
+    now = time.time()
+    account = {
+        "pct": 50,
+        "weekly_pct": 20,
+        "resets": now + 1000,
+        "weekly_resets": now + 2000,
+        "checked_at": now,
+    }
+    cache = {"alvarovans": account, "brabander": {"pct": 50, "weekly_pct": 20}}
+    if field.startswith("refugio"):
+        cache["brabander"]["weekly_pct" if field.endswith("weekly_pct") else "pct"] = -1
+    else:
+        account[field] = -200 if field == "pct" else -1
+    result = _run_cli(tmp_path, cache, None)
+    assert result.returncode == 9
+    assert json.loads(result.stdout)["accion"] == "NONE"
+
+
+def test_r3m2_envenenamiento_dos_ticks(tmp_path):
+    """Before: el primer tick trae una cuota preferida negativa.
+
+    During: guarda el tick envenenado y después reemplaza la cache por una sana.
+    After: el primer tick no crea estado y el segundo termina en NONE con rc0.
+    """
+    now = time.time()
+    state_path = tmp_path / "state.json"
+    poisoned = {
+        "alvarovans": {
+            "pct": -200,
+            "weekly_pct": 20,
+            "resets": now + 1000,
+            "weekly_resets": now + 2000,
+            "checked_at": now - 150,
+        }
+    }
+    first = _run_cli(tmp_path, poisoned, None, "--guardar")
+    assert first.returncode == 9
+    assert not state_path.exists()
+    healthy = {
+        "alvarovans": {
+            "pct": 50,
+            "weekly_pct": 20,
+            "resets": now + 1000,
+            "weekly_resets": now + 2000,
+            "checked_at": now,
+        }
+    }
+    second = _run_cli(tmp_path, healthy, None, "--guardar")
+    assert second.returncode == 0
+    assert json.loads(second.stdout)["accion"] == "NONE"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, 1795132800000])
+def test_r4m4_resets_invalidos_rc9(tmp_path, bad):
+    """Before: el reset de cinco horas no es una medición admisible.
+
+    During: invoca el CLI con NaN, infinito, booleano o epoch en milisegundos.
+    After: rc9/NONE y ninguna ruta de estado creada.
+    """
+    now = time.time()
+    cache = {
+        "alvarovans": {
+            "pct": 50,
+            "weekly_pct": 20,
+            "resets": bad,
+            "weekly_resets": now + 1000,
+            "checked_at": now,
+        }
+    }
+    state_path = tmp_path / "state.json"
+    result = _run_cli(tmp_path, cache, None, "--guardar")
+    assert result.returncode == 9
+    assert json.loads(result.stdout)["accion"] == "NONE"
+    assert not state_path.exists()
+
+
+def test_205c_deciding_account_stale_fails_closed(tmp_path):
+    """Before: la tolerancia Fase C está activa pero brabander es vieja.
+
+    During: reutiliza la cache v2 equivalente y el estado workers-en-refugio con wake futuro.
+    After: la frescura de la cuenta decisora devuelve rc9 y NONE.
+    """
+    now = time.time()
+    cache = _phase_c_cache(now)
+    cache["brabander"]["checked_at"] = now - 1500
+    result = _run_cli(tmp_path, cache, _phase_c_state(now + 3600))
+    payload = json.loads(result.stdout)
+    assert result.returncode == 9
+    assert payload["accion"] == "NONE"
+
+
+def test_205c_preferred_future_fails_closed(tmp_path):
+    """Before: la cache preferida de Fase C está muy adelantada en el futuro.
+
+    During: conserva brabander fresca y ejecuta la ruta CLI tolerante v2.
+    After: el timestamp futuro falla cerrado con rc9 y NONE.
+    """
+    now = time.time()
+    cache = _phase_c_cache(now)
+    cache["alvarovans"]["checked_at"] = now + 999999
+    result = _run_cli(tmp_path, cache, _phase_c_state(now + 3600))
+    payload = json.loads(result.stdout)
+    assert result.returncode == 9
+    assert payload["accion"] == "NONE"
+
+
+def test_m13_cli_propagates_window_into_persisted_decision_state(tmp_path):
+    """Before: la cache CLI contiene una ventana escalar válida.
+
+    During: ejecuta la lectura de cache y decisión por subprocess sin guardar.
+    After: la identidad 5h aparece en la última lectura del estado emitido.
+    """
+    cache_path = _materialize_window_cache(tmp_path, "5h")
+    state_path = _write_state(tmp_path, state())
+    result = _run_cli_files(cache_path, state_path)
+    payload = json.loads(result.stdout)
+    assert result.returncode == 0
+    assert payload["estado"]["lecturas"][-1]["ventana"] == "5h"
+
+
+@pytest.mark.parametrize("bad_window", [[], {"id": "5h"}])
+def test_m13_cli_invalid_window_fails_closed(tmp_path, bad_window):
+    """Before: la cache lleva una identidad de ventana no escalar.
+
+    During: ejecuta el lector de producción con cada forma inválida.
+    After: devuelve rc9/NONE y nunca emite una acción de movimiento.
+    """
+    cache_path = _materialize_window_cache(tmp_path, bad_window)
+    state_path = _write_state(tmp_path, state())
+    result = _run_cli_files(cache_path, state_path)
+    payload = json.loads(result.stdout)
+    assert result.returncode == 9
+    assert payload["accion"] == "NONE"
+    assert not payload["accion"].startswith("MOVE_")
+
+
+def test_m13_segundo_tick_persiste_identidad_de_ventana():
+    """Before: el primer tick observa la ventana 5h y el segundo observa weekly.
+
+    During: ejecuta dos decisiones consecutivas con historial persistido.
+    After: conserva 5h en la lectura anterior y usa el suelo por incompatibilidad.
+    """
+    module = load_module()
+    first = readings(50, now=700)
+    first["ventana"] = "5h"
+    persisted, _ = module.decide(first, state(), 700, [])
+    second = readings(76, now=1000)
+    second["ventana"] = "weekly"
+    result, _ = module.decide(second, persisted, 1000, [])
+    assert persisted["lecturas"][-1]["ventana"] == "5h"
+    assert result["tasa_razon"] == "suelo-1pt-min"
+
+
+def test_r5m2_cadencia_real():
+    """Before: workers refugiados han superado su wake y conservan saldo.
+
+    During: recorre retornos repetidos, confirmación y un wake perdido en v2.
+    After: cada retorno es un único MOVE_WORKERS_PREFERIDA y la confirmación limpia el ciclo.
+    """
+    module = load_module()
+    base = state(workers_en_refugio=True, agotada="5h", despertar_en=1000)
+    first = module.decide(readings(80, 50, now=1000), base, 1000, [])
+    second = module.decide(readings(80, 50, now=1300), first[0], 1300, [])
+    third = module.decide(
+        readings(80, 50, now=2140), second[0], 2140, ["workers_en_preferida"]
+    )
+    fourth = module.decide(readings(80, 50, now=3400), third[0], 3400, [])
+    assert first[1]["tipo"] == "MOVE_WORKERS_PREFERIDA"
+    assert second[1]["tipo"] == "MOVE_WORKERS_PREFERIDA"
+    assert third[1]["tipo"] == "NONE" and fourth[1]["tipo"] == "NONE"
+    missed = module.decide(readings(80, 50, now=1840), base, 1840, [])
+    missed_next = module.decide(readings(80, 50, now=3400), missed[0], 3400, [])
+    assert missed[1]["tipo"] == "MOVE_WORKERS_PREFERIDA"
+    assert missed_next[1]["tipo"] == "MOVE_WORKERS_PREFERIDA"
 
 
 def test_tasa_directa_cubre_suelo_parejas_y_ventanas_incompatibles():
