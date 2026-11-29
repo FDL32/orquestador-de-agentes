@@ -4731,8 +4731,16 @@ def test_wot248f_force_respetar_filtro_y_reconcile_ack_resolve_no_retiran_silenc
         '{"niveles_escritorio": ["URGENTE"]}', encoding="utf-8"
     )
     assert ca.m.event("force", "AVISO", None, "texto", True, False) == 0
+    assert ca.m.load_state()["event:force"]["toast"] is False
+    assert "toast=silenciado" in next(
+        row["nota"] for row in _rows(ca) if row["a"] == "force"
+    )
     assert ca.m.event("ack", "AVISO", None, "texto", False, False) == 0
+    assert ca.m.ack("ack") == 0
+    assert ca.cleanup == []
     assert ca.m.event("resolve", "AVISO", None, "texto", False, False) == 0
+    assert ca.m.resolve("resolve") == 0
+    assert ca.cleanup == []
     assert ca.m.event("gone", "AVISO", None, "texto", False, False) == 0
     ca.m.reconcile(("gone",), set())
     assert ca.sent == []
@@ -4761,6 +4769,11 @@ def test_wot248f_subida_de_nivel_invalida_ack(con_fichero, ca):
     assert len(ca.sent) == 1
     assert ca.m.load_state()["event:subida"]["nu"] == 1
     assert "motivo=sube de nivel" in _rows(ca)[-1]["nota"]
+    ca.clock.now += 29 * M
+    assert ca.m.event("subida", "URGENTE", None, "texto", False, False) == 10
+    ca.clock.now += 2 * M
+    assert ca.m.event("subida", "URGENTE", None, "texto", False, False) == 0
+    assert ca.m.load_state()["event:subida"]["nu"] == 2
 
 
 def test_wot248f_urgente_silenciado_en_escritorio_sigue_en_telegram(
