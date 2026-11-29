@@ -671,16 +671,18 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
         )
         for alert_key, alert_reason in alert_items:
             message = f"{incoming}: {alert_reason}"
+            level = "AVISO" if alert_key == key else "URGENTE"
             if alert_dry_run:
                 rc = _alert(
                     alert_key,
                     message,
                     ops_dir,
                     incoming,
+                    level=level,
                     dry=True,
                 )
             else:
-                rc = _alert(alert_key, message, ops_dir, incoming)
+                rc = _alert(alert_key, message, ops_dir, incoming, level=level)
             if rc not in (0, 10):
                 return CheckResult(
                     2,

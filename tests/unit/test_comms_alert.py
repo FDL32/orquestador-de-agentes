@@ -4659,3 +4659,129 @@ def test_wot248a_toast_mensaje_id_sobrevive_a_redact_en_nota(telegram_env):
         telegram_env.m.redact("hilo 11111111-2222-3333-4444-555555555555 ok")
         == "hilo <uuid> ok"
     )
+
+
+# ------------------------------------------------------------------ WOT-2026-248f: filtro de escritorio
+def test_wot248f_aviso_silenciado_registra_sin_notify_y_urgente_no_se_silencia(
+    ca, capsys
+):
+    """D1/D2: el filtro solo elimina el toast AVISO y conserva el registro.
+
+    Before: el ops-dir temporal limita el escritorio a URGENTE.
+    During: emite un AVISO y un URGENTE usando el notify espía del fixture.
+    After: AVISO no llama al notify, URGENTE sí, y la fila silenciada conserva el contrato ALERT.
+    """
+    (ca.dir / "avisos_escritorio.json").write_text(
+        '{"niveles_escritorio": ["URGENTE"]}', encoding="utf-8"
+    )
+    assert ca.m.event("aviso", "AVISO", None, "texto", False, False) == 0
+    assert ca.m.event("urgente", "URGENTE", None, "texto", False, False) == 0
+
+    assert [message for _, message in ca.sent] == ["texto"]
+    assert ca.m.load_state()["event:aviso"]["toast"] is False
+    rows = _rows(ca)
+    aviso = next(row for row in rows if row["a"] == "aviso")
+    assert aviso["resultado"] == "ALERT"
+    assert "toast=silenciado" in aviso["nota"]
+    assert (
+        capsys.readouterr().out.count(
+            "toast silenciado (niveles_escritorio=('URGENTE',))"
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "configuracion",
+    [
+        "{",
+        '{"otra": []}',
+        '{"niveles_escritorio": "URGENTE"}',
+        '{"niveles_escritorio": []}',
+        '{"niveles_escritorio": ["DESCONOCIDO"]}',
+    ],
+    ids=["ilegible", "sin-clave", "no-lista", "vacia", "nivel-invalido"],
+)
+def test_wot248f_configuracion_invalida_usa_defecto_y_diagnostica(
+    ca, capsys, configuracion
+):
+    """D5: cualquier configuración inválida conserva ambos niveles activos.
+
+    Before: el fichero temporal contiene uno de los cinco formatos inválidos.
+    During: emite AVISO y URGENTE por el flujo real de event().
+    After: ambos toasts pasan y stderr contiene un diagnóstico.
+    """
+    (ca.dir / "avisos_escritorio.json").write_text(configuracion, encoding="utf-8")
+    assert ca.m.event("aviso", "AVISO", None, "texto", False, False) == 0
+    assert ca.m.event("urgente", "URGENTE", None, "texto", False, False) == 0
+    assert len(ca.sent) == 2
+    assert "avisos_escritorio.json" in capsys.readouterr().err
+
+
+def test_wot248f_force_respetar_filtro_y_reconcile_ack_resolve_no_retiran_silenciado(
+    ca, monkeypatch
+):
+    """D2/D7: force y las operaciones de limpieza respetan toast=False.
+
+    Before: el escritorio limita AVISO y el notify permanece espiado.
+    During: crea tres registros silenciados y pasa cada uno por force, ack, resolve o reconcile.
+    After: no hay notify, no hay remove_toast ni filas TOAST_REMOVE_FALLIDO.
+    """
+    (ca.dir / "avisos_escritorio.json").write_text(
+        '{"niveles_escritorio": ["URGENTE"]}', encoding="utf-8"
+    )
+    assert ca.m.event("force", "AVISO", None, "texto", True, False) == 0
+    assert ca.m.event("ack", "AVISO", None, "texto", False, False) == 0
+    assert ca.m.event("resolve", "AVISO", None, "texto", False, False) == 0
+    assert ca.m.event("gone", "AVISO", None, "texto", False, False) == 0
+    ca.m.reconcile(("gone",), set())
+    assert ca.sent == []
+    assert ca.cleanup == []
+    assert not any(row["resultado"] == "TOAST_REMOVE_FALLIDO" for row in _rows(ca))
+
+
+@pytest.mark.parametrize(
+    "con_fichero", [False, True], ids=["sin-fichero", "con-fichero"]
+)
+def test_wot248f_subida_de_nivel_invalida_ack(con_fichero, ca):
+    """D3: una subida AVISO->URGENTE avisa aunque el AVISO estuviera acked.
+
+    Before: se registra y reconoce una clave AVISO, con o sin configuración de escritorio.
+    During: emite la misma clave como URGENTE.
+    After: hay un único aviso URGENTE, motivo de subida y nu igual a uno.
+    """
+    if con_fichero:
+        (ca.dir / "avisos_escritorio.json").write_text(
+            '{"niveles_escritorio": ["URGENTE"]}', encoding="utf-8"
+        )
+    assert ca.m.event("subida", "AVISO", None, "texto", False, False) == 0
+    assert ca.m.ack("subida") == 0
+    ca.sent.clear()
+    assert ca.m.event("subida", "URGENTE", None, "texto", False, False) == 0
+    assert len(ca.sent) == 1
+    assert ca.m.load_state()["event:subida"]["nu"] == 1
+    assert "motivo=sube de nivel" in _rows(ca)[-1]["nota"]
+
+
+def test_wot248f_urgente_silenciado_en_escritorio_sigue_en_telegram(
+    telegram_env, capsys
+):
+    """D8: limitar el escritorio no corta el transporte Telegram de URGENTE.
+
+    Before: el marcador y la configuración Telegram son sintéticos y el escritorio permite URGENTE.
+    During: emite un URGENTE con notify local espiado y transporte Telegram sintético.
+    After: Telegram recibe exactamente un envío y no se imprime la línea de silencio.
+    """
+    (telegram_env.dir / "avisos_escritorio.json").write_text(
+        '{"niveles_escritorio": ["URGENTE"]}', encoding="utf-8"
+    )
+    _activate_telegram(telegram_env)
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    calls = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        calls.append(kwargs),
+        {"ok": True, "result": {"message_id": 222}},
+    )[1]
+    assert telegram_env.m.event("urgente", "URGENTE", None, "texto", False, False) == 0
+    assert len(calls) == 1
+    assert "toast silenciado" not in capsys.readouterr().out

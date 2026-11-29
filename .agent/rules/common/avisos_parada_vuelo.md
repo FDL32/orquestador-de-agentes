@@ -178,6 +178,16 @@ C:/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInterac
 Retirada manual: borrar la clave del estado de `comms_alert` se hace con `--resolve`; un bloqueo del
 estado huerfano se degrada solo (tras 5 s se sigue sin bloqueo).
 
+## Filtro de avisos de escritorio
+
+El fichero `avisos_escritorio.json` vive en el ops-dir, en el mismo directorio que
+`comms_alert_state.json`. Su clave `niveles_escritorio` contiene la lista de niveles que pueden
+mostrar toast. Si el fichero no existe o es invalido, el defecto habilita `AVISO` y `URGENTE`.
+Un AVISO silenciado conserva su registro en el ledger y se vuelve a considerar en el tick.
+
+El `--ack` manual devuelve rc 10 cuando no existe registro; no crea registro y la causa se repite en
+el tick siguiente.
+
 ## Gate de cupo por cuenta destino (quota_gate.py)
 
 python scripts/flight/quota_gate.py --target-instance <providerInstanceId> --flight-dir <VUELO>

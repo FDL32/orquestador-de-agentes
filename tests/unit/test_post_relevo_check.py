@@ -269,6 +269,58 @@ def test_less_than_two_live_ims_triggers_alert(tmp_path, monkeypatch):
     assert state["active"] == ["post-relevo-CO-IN"]
 
 
+def test_wot248f_nivel_base_aviso_y_integridad_urgente(
+    tmp_path, monkeypatch, _t3_store
+):
+    """D6: solo la clave base del post-relevo se degrada a AVISO.
+
+    Before: el fixture representa un relevo vencido con una clave base activa.
+    During: intercepta las llamadas a _alert y evalúa el detector con sus rutas temporales.
+    After: la clave base usa AVISO y cualquier clave de integridad conserva URGENTE.
+    """
+    module = _load_module()
+    base_root = tmp_path / "base"
+    base_root.mkdir()
+    flight, ops, backlog, _ = _fixture(base_root)
+    base_calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: base_calls.append((args, kwargs)) or 0
+    )
+    base_result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+    assert base_result.rc == 1
+    base = next(call for call in base_calls if call[0][0] == "post-relevo-CO-IN")
+    assert base[1]["level"] == "AVISO"
+
+    integrity_root = tmp_path / "integridad"
+    integrity_root.mkdir()
+    flight, ops, backlog, registry = _fixture(integrity_root)
+    _add_relevo_rows(registry)
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(_t3_store, "thread-co-out", settled=True)
+    _store_message(
+        _t3_store,
+        "message-at-seat-wot248f",
+        "thread-co-out",
+        "thread-im-old",
+        "2026-11-16T17:00:00+00:00",
+    )
+    (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    _write_jsonl(flight / "registry_changes.jsonl", [])
+    integrity_calls = []
+    monkeypatch.setattr(
+        module,
+        "_alert",
+        lambda *args, **kwargs: integrity_calls.append((args, kwargs)) or 0,
+    )
+    integrity_result = module.evaluate(
+        flight, ops, backlog, now="2026-11-16T17:20:00+00:00"
+    )
+    assert integrity_result.rc == 1
+    for args, kwargs in integrity_calls:
+        if args[0] != "post-relevo-CO-IN":
+            assert kwargs["level"] == "URGENTE"
+
+
 def test_reporta_a_counts_created_session_not_launched_by(tmp_path, monkeypatch):
     """The created-session branch uses reporta_a as its only parent field.
 
@@ -401,10 +453,10 @@ def test_resolution_appends_public_ledger_row(tmp_path, monkeypatch):
     module = _load_module()
     flight, ops, backlog, registry = _fixture(tmp_path)
 
-    def seed_alert(key, _message, alert_dir, _session_code):
+    def seed_alert(key, _message, alert_dir, _session_code, *, level="URGENTE"):
         alerts = module._load_sibling("comms_alert.py")
         alerts.configure(str(alert_dir))
-        alerts.mark_seen(key, "URGENTE", owner="post_relevo")
+        alerts.mark_seen(key, level, owner="post_relevo")
         return 0
 
     monkeypatch.setattr(module, "_alert", seed_alert)

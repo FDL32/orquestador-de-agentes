@@ -784,6 +784,32 @@ def _nota(level, why, rc, what):
     return f"nivel={level}; motivo={why}; rc={rc}; {what}"
 
 
+def _niveles_escritorio():
+    """Lee los niveles habilitados para el canal de escritorio.
+
+    Before: ``STATE`` esta configurado y puede no existir el fichero de opciones.
+    During: lee ``avisos_escritorio.json`` y valida la lista contra ``LEVELS``.
+    After: devuelve una tupla de niveles efectivos y un diagnostico opcional; ante cualquier
+        formato invalido conserva todos los niveles para no silenciar avisos por accidente.
+    """
+    ruta = STATE.parent / "avisos_escritorio.json"
+    niveles_defecto = tuple(LEVELS)
+    if not ruta.exists():
+        return niveles_defecto, None
+    try:
+        datos = json.loads(ruta.read_text(encoding="utf-8"))
+        niveles = datos["niveles_escritorio"]
+        if (
+            not isinstance(niveles, list)
+            or not niveles
+            or any(nivel not in LEVELS for nivel in niveles)
+        ):
+            raise ValueError("niveles_escritorio debe ser una lista no vacia de LEVELS")
+        return tuple(niveles), None
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        return niveles_defecto, f"avisos_escritorio.json invalido: {exc}"
+
+
 def _powershell_exe():
     """Resuelve el ejecutable PowerShell desde override o SYSTEMROOT.
 
@@ -1863,6 +1889,9 @@ def _due(rec, level, now):
     """
     if rec is None:
         return "nueva"
+    # D3 de WOT-2026-248f: una subida invalida el ack
+    if level == "URGENTE" and rec.get("level") == "AVISO" and rec.get("acked"):
+        return "sube de nivel"
     if rec.get("acked"):
         return None
     if level == "URGENTE" and rec.get("level") == "AVISO":
@@ -1893,7 +1922,7 @@ def _record(st, key, level, now, owner):
     }
 
 
-def event(
+def event(  # noqa: C901
     key,
     level,
     title,
@@ -1927,28 +1956,38 @@ def event(
             f"limitado ({key}, {level}): ya avisado hace {mins} min (n={_num(rec.get('n'), 1)}{', ack' if rec.get('acked') else ''})"
         )
         return 10
+    niveles_efectivos, diagnostico = _niveles_escritorio()
+    if diagnostico:
+        print(diagnostico, file=sys.stderr)
+    silenced = level not in niveles_efectivos
     safe_code = _valid_session_code(session_code)
     effective_title = safe_code or "Vuelo ?"
     if not safe_code:
         print("titulo de sesion ausente o invalido: se usa Vuelo ?")
-    rc = notify(
-        effective_title,
-        what,
-        dry,
-        tag=key,
-        group="flight",
-        urgent=level == "URGENTE",
-        open_uri=open_uri if open_uri is not None else session_open_uri(),
-        preserve_literal=preserve_literal,
-    )
+    if silenced:
+        rc = 0
+    else:
+        rc = notify(
+            effective_title,
+            what,
+            dry,
+            tag=key,
+            group="flight",
+            urgent=level == "URGENTE",
+            open_uri=open_uri if open_uri is not None else session_open_uri(),
+            preserve_literal=preserve_literal,
+        )
     if not dry:
         if rc == 0:
             update_state(lambda s: _record(s, key, level, now, owner))
+            if silenced: update_state(lambda s: s["event:" + key].__setitem__("toast", False))  # noqa: E701  # fmt: skip
+        nota = _nota(level, why, rc, what)
+        if silenced and rc == 0:
+            nota += "; toast=silenciado"
         toast_row = _ledger_row(
             key,
             "ALERT" if rc == 0 else "ALERT_FALLIDO",
-            _nota(level, why, rc, what)
-            + ("; titulo_sesion=ok" if safe_code else "; titulo_sesion=fallback"),
+            nota + ("; titulo_sesion=ok" if safe_code else "; titulo_sesion=fallback"),
             "" if rc == 0 else f"notify rc={rc}",
         )
         ledger_append(toast_row)
@@ -1963,6 +2002,8 @@ def event(
                     telegram_error,
                 )
                 ledger_append(telegram_row)
+    if silenced and rc == 0:
+        print(f"toast silenciado (niveles_escritorio={niveles_efectivos})")
     return 0 if rc == 0 else 2
 
 
