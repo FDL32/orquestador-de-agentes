@@ -1,165 +1,146 @@
-# Ciclo de cuentas madre/hija
+# Ciclo de cuentas de workers IM/TR (v2)
 
-Contrato de WOT-2026-205a. `account_cycle.py` decide; los hilos ejecutan los
-movimientos mediante MCP. El guard no llama a `t3_thread_configure`.
+Contrato del ciclo v2: la coordinadora decide y ejecuta los movimientos de los workers; la supervisora verifica el resultado y avisa si persiste una parada.
 
-## Fases del ciclo
+## Sujeto, ejecutora y supervisora
 
-| Fase del ciclo | Flags principales |
+El sujeto vigente son los hilos Claude de IM y TR del vuelo, denominados
+workers. La ejecutora es la coordinadora, que corre en `brabander`; la
+supervisora no es sujeto ni ejecutora: verifica los cambios de cuenta, los
+retornos y la reanudación de hilos.
+
+La decisión de usuario `a299fd8b` (D5, 2026-11-27) fija la regla: IM y TR
+permanecen en `alvarovans` hasta que se agote la ventana de cinco horas o la
+semanal. Solo entonces la coordinadora los mueve a `brabander`. D5 sustituye
+para IM y TR los puntos 3, 4 y 6 de P7
+(`NORMA_CUENTA_DEFINITIVA_20261105.md`); siguen vigentes el retorno al reset
+más 60 segundos cuando la ventana agotada baja de la cuota de retorno y la
+verificación de la supervisora.
+
+La ventana semanal también se mueve a `brabander`. Los porcentajes intermedios
+no ordenan un cambio de cuenta: el ciclo sale únicamente al agotarse o cuando
+un evento externo observa el límite.
+
+La regla vigente de P41 punto 5 / P-1.3 de la propuesta de cuenta v3 se
+conserva: las lentes y los subagentes usan Codex y nunca Claude en
+`alvarovans`.
+
+## Máquina v2
+
+El estado inicial tiene `version: 2`, sujeto `workers_im_tr`, ejecutor
+`coordinadora`, `workers_en_refugio: false` y `parados_pendientes: false`.
+También conserva los cinco campos `revisor_im_*` y sus valores por defecto.
+No se migra automáticamente el estado anterior: un estado con versión 1 es
+inválido, se informa con `rc 9`, acción `NONE`, y no se escribe aunque se use
+`--guardar`. La coordinadora debe empezar el ciclo v2 con una ruta nueva.
+
+Los vivos se mueven entre turnos, nunca a mitad de turno (P-1.5). Mientras el
+estado v2 tenga `agotada` fijada, las altas nuevas de IM y TR se resuelven con
+`resolver_asignacion.py --cuentas-agotadas alvarovans` (WOT-2026-241a).
+
+## Eventos
+
+| Evento | Efecto en el estado y en la siguiente decisión |
 | --- | --- |
-| FASE A | madre e hija en alvarovans: `madre_en_refugio=false`, `hija_en_refugio=false` |
-| FASE B | madre en refugio/brabander, hija consumiendo alvarovans: `madre_en_refugio=true`, `hija_en_refugio=false` |
-| FASE C | ambas en brabander hasta reset+1: `hija_en_refugio=true`, `agotada` y `despertar_en` fijados |
-| FASE D | retorno al despertar: `secuencia_retorno` 1 -> 2 -> evento `madre_en_preferida`, vuelve a FASE A |
+| `limite` | Fija `agotada` en `5h`. |
+| `limite_semanal` | Fija `agotada` en `semanal`. |
+| `worker_parado` | Fija `parados_pendientes`; si aún no hay agotamiento, selecciona la ventana observada. |
+| `workers_en_refugio` | Registra el movimiento a `brabander` y programa reset más 60 si existe una ventana agotada. |
+| `workers_reanudados` | Limpia `parados_pendientes` después de verificar los hilos. |
+| `workers_en_preferida` | Registra el retorno, limpia agotamiento, wake, reintentos, motivo y `workers_en_refugio`. |
+| `revisor_im_en_refugio` / `revisor_im_en_preferida` | Conserva la cuenta y el timestamp del relevo o retorno del revisor IM. |
+| `revisor_im_fase_a` … `revisor_im_fase_d` | Conserva la fase declarada del revisor IM. |
 
-Estas fases A-D del CICLO no son las fases A-D de cada movimiento de un hilo del PROCEDIMIENTO_CAMBIO_CUENTA_CICLICO_v3 (homonimos en contextos distintos).
-
-La MADRE es la supervisora y la HIJA la coordinadora. La HIJA mueve a la
-MADRE; la MADRE mueve a la HIJA.
-
-## Registro de la sesion revisora IM (WOT-2026-221d)
-
-El estado conserva estas cinco claves hermanas de `madre_en_refugio` y
-`hija_en_refugio`: `revisor_im_en_refugio=false`,
-`revisor_im_cuenta=null`, `revisor_im_fase=null`,
-`revisor_im_relevo=null` y `revisor_im_retorno=null`. Un estado persistido
-anterior sin ellas se completa con estos defaults al leerse; no es un error.
-
-Los eventos cerrados `revisor_im_en_refugio`, `revisor_im_en_preferida`,
-`revisor_im_fase_a`, `revisor_im_fase_b`, `revisor_im_fase_c` y
-`revisor_im_fase_d` solo registran la observacion: actualizan cuenta, refugio,
-fase y el timestamp ISO de relevo o retorno, pero no ejecutan movimiento ni
-añaden acciones `MOVE_*`.
-
-La restriccion de FASE B se aplica a las tres entidades (madre, hija y
-`revisor_im`, que no son cuentas): los subagentes largos Claude están
-prohibidos en FASE B, con `alvarovans` o `brabander`. La funcion pura
-`subagentes_largos_claude_permitidos` solo permite A, C y D y falla cerrado
-para B, valores ausentes o desconocidos. La cuenta registrada por
-`revisor_im_cuenta` debe ser siempre la preferida `alvarovans` o el refugio
-`brabander`, según la disponibilidad declarada por este ciclo.
-
-## Reglas de la hija
-
-En la FASE B la HIJA lanza sus lentes y subagentes con CODEX y NUNCA con claude alvarovans (moririan a medias al agotarse); los lentes claude solo con cuenta brabander explicita, permitidos en la FASE C.
+Los eventos retirados del ciclo v1 se consideran desconocidos y la CLI termina
+con `rc 2`.
 
 ## Acciones
 
-| Acción | Ejecutor |
-| --- | --- |
-| `MOVE_MADRE_REFUGE` | hija |
-| `MOVE_HIJA_REFUGE_Y_PROGRAMAR_DESPERTAR` | madre |
-| `REINTENTAR_DESPERTAR` | madre |
-| `MOVE_HIJA_PREFERIDA` | madre |
-| `MOVE_MADRE_PREFERIDA` | hija |
-| `AVISAR_RESET_NO_OBSERVADO` | madre |
-| `ESPERAR`, `NONE` | ninguno |
+| Acción | Ejecutor | `reanudar_parados` | Uso |
+| --- | --- | --- | --- |
+| `NONE` | - | `false` | No hay movimiento seguro que ordenar. |
+| `ESPERAR` | - | `false` | El wake o el reset todavía no permite actuar. |
+| `MOVE_WORKERS_REFUGE_Y_PROGRAMAR_DESPERTAR` | coordinadora | `true` | Mueve todos los workers a `brabander` por agotamiento y fija el wake. |
+| `REINTENTAR_DESPERTAR` | coordinadora | `false` | Reintenta después de 120 segundos, hasta cinco veces. |
+| `AVISAR_RESET_NO_OBSERVADO` | coordinadora | `false` | No existe el reset requerido o agotó los reintentos. |
+| `MOVE_WORKERS_PREFERIDA` | coordinadora | `true` | Devuelve todos los workers a `alvarovans` en un solo paso. |
+| `REVIVIR_WORKERS_PARADOS` | coordinadora | `true` | Reanuda los hilos parados mientras el latch esté pendiente. |
+| `REFUGIO_AGOTADO_CON_WORKERS` | coordinadora | `false` | `brabander` está agotada mientras los workers siguen allí. |
+| `AMBAS_AGOTADAS` | coordinadora | `false` | Las dos cuentas están agotadas; se suspende el despacho. |
+| `DESPERTAR_NO_EJECUTADO` | coordinadora | `false` | El wake pasó sin que se ejecutara el movimiento esperado. |
+| `ABORTAR_CICLO_Y_AVISAR` | coordinadora | `false` | El roster medido difiere del roster guardado. |
 
-El flujo de retorno es `MOVE_HIJA_PREFERIDA` y después
-`MOVE_MADRE_PREFERIDA`. Si la cuota semanal restante es menor que 5 %, no se
-permite el retorno antes de `weekly_resets`. Un límite sin reset observado
-produce `AVISAR_RESET_NO_OBSERVADO`.
+La decisión se evalúa en este orden: eventos; lectura no numérica; roster;
+ambas cuentas agotadas; refugio agotado con workers; agotamiento de preferida;
+workers parados en refugio; wake, reintentos y retorno; y movimiento manual.
+No hay una fase intermedia de cambio: al despertar con saldo de la ventana
+agotada se emite `MOVE_WORKERS_PREFERIDA` en un único paso.
 
-## Eventos y comandos
+Con agotamiento de cinco horas, una cuota semanal alta no bloquea el retorno.
+El latch semanal solo se considera cuando la ventana agotada es la semanal.
+Un movimiento manual desde refugio requiere saldo preferido: la cuota de cinco
+horas debe estar por debajo de la cuota de retorno y la ventana semanal no debe
+estar agotada.
 
-Los hilos invocan la CLI; cada evento se guarda con `--guardar`:
+## Deber de revivir de la coordinadora
 
-```text
-python scripts/flight/account_cycle.py --cache CACHE --estado ESTADO --roster-path ROSTER --evento limite --guardar
-python scripts/flight/account_cycle.py --cache CACHE --estado ESTADO --roster-path ROSTER --evento limite_semanal --guardar
-python scripts/flight/account_cycle.py --cache CACHE --estado ESTADO --roster-path ROSTER --evento madre_en_refugio --guardar
-python scripts/flight/account_cycle.py --cache CACHE --estado ESTADO --roster-path ROSTER --evento hija_en_refugio --guardar
-python scripts/flight/account_cycle.py --cache CACHE --estado ESTADO --roster-path ROSTER --evento madre_en_preferida --guardar
-```
+Toda acción de movimiento con `reanudar_parados: true` obliga a la coordinadora
+a ejecutar estos cinco pasos:
 
-Los eventos se aplican antes de decidir y solo persisten con `--guardar`.
-La regla de oro es guardar únicamente después de ejecutar el movimiento
-solicitado. Una ejecución sin `--guardar` es una simulación y no escribe.
+1. Listar los hilos Claude de IM y TR del vuelo con estado `failed` o
+   `interrupted` por límite mediante `t3_thread_list` con `settled: false`.
+   Un hilo `completed` o `cancelled` no se revive.
+2. Configurar cada hilo en la cuenta destino de la acción, manteniendo el mismo
+   modelo: `claudeAgent` para `brabander` y `claudeAgent_alvarovans` para
+   `alvarovans`.
+3. Reanudar cada hilo con `t3_thread_send` en modo `queue`.
+4. Verificar en el siguiente run `providerInstanceId` y estado de cada hilo.
+5. Registrar `workers_en_refugio` o `workers_en_preferida`,
+   `workers_reanudados` y la entrada correspondiente en la
+   `OPERACION_EN_CURSO` de la coordinadora; el guard conserva también la
+   evidencia durable del tick.
 
-Al iniciar con roster se guardan `cycle_id` y `roster_sha12`; un cambio de
-roster aborta el ciclo antes de mover.
+La supervisora verifica en su latido que ningún worker Claude parado por límite
+quede sin atención con `parados_pendientes` falso. Si persiste, avisa primero a
+la coordinadora y después al usuario.
 
-## Estados terminales y dwell
+## Límite del refugio y cableado
 
-| Estado terminal | Accion | Ejecutor |
+`brabander` es el refugio operativo de la coordinadora y de la supervisora. Si
+`brabander` se agota mientras los workers están allí se emite
+`REFUGIO_AGOTADO_CON_WORKERS`. Si también está agotada `alvarovans`, la acción
+es `AMBAS_AGOTADAS`: la coordinadora suspende el despacho y avisa al usuario,
+conforme a P-1.6.
+
+El guard v2 aún requiere el cableado e-01: acto posterior de la coordinadora
+en el paso 7 de su latido. Ese acto debe ejecutar el guard con una ruta de
+estado v2 nueva y registrar acción, ejecutor y `reanudar_parados`. La
+supervisión posterior comprueba el mismo registro.
+
+## Cache y operación segura
+
+La tolerancia de Fase C permite esperar con resets preferidos nulos o metadata
+preferida antigua solo si `workers_en_refugio` es verdadero, `agotada` es
+`semanal` y `despertar_en` es numérico y futuro. `brabander` debe conservar
+datos numéricos, resets válidos y `checked_at` fresco. Si falta cualquiera de
+esas condiciones, la CLI falla cerrado con `rc 9`.
+
+El guard no edita el estado detenido de un vuelo ni realiza migraciones
+automáticas. Toda prueba debe usar estado, cache y roster dentro de un
+directorio temporal.
+
+## Tabla histórica v1 → v2 (no es contrato vigente)
+
+La siguiente tabla queda solo como trazabilidad del diseño retirado. Los
+términos y acciones de la columna v1 no describen sujetos, ejecutores ni
+reglas vigentes.
+
+| Elemento histórico | v1 madre/hija | v2 workers IM/TR |
 | --- | --- | --- |
-| `MADRE_AGOTADA_EN_REFUGIO` | avisar, sin movimiento | madre |
-| `AMBAS_AGOTADAS` | suspender despacho y avisar al usuario | madre |
-| `DESPERTAR_NO_EJECUTADO` | avisar tras `wake_at + 10 min` | madre |
-| `RESET_NO_OBSERVADO` | `AVISAR_RESET_NO_OBSERVADO` tras 5 reintentos | madre |
-| `ABORTAR_CICLO_Y_AVISAR` | abortar ciclo, sin movimiento | madre |
-
-NOTA OPERATIVA: el dwell es de 45 minutos por hilo desde su ultimo movimiento.
-E3 (agotamiento) y E4 (retorno) son exentos; movimientos de hilos distintos no
-violan el dwell. Lo cuentan los hilos y lo verifica la coordinadora;
-`account_cycle.py` NO lo implementa en este ticket.
-
-La proyeccion acepta la ultima pareja adyacente valida: `checked_at` distinto
-y creciente, al menos 60 segundos, misma ventana y reset cuando ambos existen,
-y porcentajes finitos. Sin pareja valida usa el suelo conservador de 1
-punto/min y persiste la razon en `tasa_razon`.
-
-`AGOTAR` aparece solo en la linea de texto; el JSON v2 y sus claves estan
-congelados. `estado_operativo` puede ser `CAMBIO` en una cuenta mientras el rc
-global es 0: es intencionado. Un evento `limite` debe identificar el limite del
-run y de la cuenta actuales; un failed generico no basta. El 98-99 sin evento
-es casi agotada y no produce movimiento.
-
-Un despertar tardio, de mas de 10 minutos, no bloquea el retorno cuando quota
-es menor que 85 y no hay latch: se ordena `MOVE_HIJA_PREFERIDA` con motivo
-`retorno-tardio`. `DESPERTAR_NO_EJECUTADO` solo se emite cuando concurren las
-condiciones de bloqueo y se resuelve cuando dejan de cumplirse.
-
-Si la hija agotada no responde a la fase A, la madre verifica que el hilo no
-esta running y no tiene cola, inventaria y desactiva sus tareas, y conserva su
-ultima entrada de OPERACION: es `A_DEGRADADA`.
-
-El cierre es un MECANISMO. El cableado de roster, latidos y vigilancia sin LLM
-lo hace y lo verifica la coordinadora; no se declara implantado hasta medirlo.
-
-## Contrato del cache
-
-Cada cuenta puede llevar `{pct, weekly_pct, resets, weekly_resets, windows,
-checked_at}`; cada `windows` contiene `id`, `label`, `pct` y `resets`.
-`checked_at` acepta segundos epoch o ISO con offset explicito. El BOM UTF-8 se
-tolera mediante `utf-8-sig`; ISO sin zona devuelve rc 9. Epoch en milisegundos
-tambien devuelve rc 9.
-
-MOVE_MADRE_REFUGE puede ordenarse con la hija ya agotada, pero la hija en ese
-estado no puede ejecutarlo; es el caso A_DEGRADADA de la nota existente y lo
-resuelve la madre.
-
-## Seguridad operacional
-
-Contrato de guardado: un tick con accion `NONE` o `ESPERAR` se guarda siempre
-para acumular lecturas; cualquier otra accion se guarda solo despues de
-ejecutar el movimiento. `ABORTAR_CICLO_Y_AVISAR` no tiene salida automatica:
-la supervisora entrante mide cada hilo y reinicia el estado a mano con nuevo
-`cycle_id` y `roster_sha12`.
-
-Todo tick debe pasar `--roster-path` o `FLIGHT_ROSTER_PATH`; sin ello aborta
-con ciclo iniciado. Solo un escritor del estado opera a la vez; no hay lock.
-Rc 2 de argparse sale sin JSON. El latido despacha por accion y ejecutor, no
-por rc.
-
-La CLI usa `--cache` o `CC_USAGE_CACHE`, `--estado` o `ACCOUNT_CYCLE_STATE`,
-y `--roster-path`, con precedencia `FLIGHT_ROSTER_PATH` > `FLIGHT_ROSTER`.
-Una cache ausente, ilegible, vieja o futura, una lectura no numérica, o un
-estado no resoluble al guardar es fail-closed: rc 9, acción `NONE`, y ningún
-movimiento. `ESPERAR` y `NONE` devuelven rc 0; una acción requerida devuelve
-rc 10; un evento desconocido devuelve rc 2. La escritura con `--guardar` es
-atómica.
-
-Excepción acotada WOT-2026-205c: si el estado está en FASE C completa
-(`madre_en_refugio=true`, `hija_en_refugio=true`, `agotada="semanal"` y
-`despertar_en` numérico y futuro), la caché de `alvarovans` puede conservar
-`resets` o `weekly_resets` no numéricos y `checked_at` viejo. La decisión de
-espera usa exclusivamente `estado.despertar_en`; la excepción no se extiende
-al resto de la validación de la caché. En esa rama también se omite la
-comprobación del rango de los resets numéricos de la cuenta preferida (no se
-evalúa la ventana `checked_at - 1 día .. checked_at + 8 días`); fuera de FASE C
-ese rango sigue siendo obligatorio. Esto solo documenta el comportamiento
-vigente y no cambia el código. En esa rama `brabander`, la cuenta refugio decisora, debe seguir teniendo
-datos válidos y un `checked_at` fresco (<= 1200 s); si falta o está vieja el
-guard sigue devolviendo rc 9. Fuera de esos cuatro predicados, la regla
-general de caché vieja o futura = rc 9 permanece intacta.
+| Sujetos | MADRE supervisora e HIJA coordinadora | workers como sujeto; coordinadora como ejecutora |
+| Estado de ubicación | `madre_en_refugio`, `hija_en_refugio` | `workers_en_refugio` |
+| Retorno | `secuencia_retorno`, dos movimientos | retorno en un paso y evento `workers_en_preferida` |
+| Criterio de salida | proyección, remanente y punto de 95 | agotamiento de la ventana observada |
+| Acciones | `MOVE_MADRE_REFUGE`, `MOVE_HIJA_REFUGE_Y_PROGRAMAR_DESPERTAR`, `MOVE_HIJA_PREFERIDA`, `MOVE_MADRE_PREFERIDA` | acciones v2 de la tabla anterior |
+| Ejecutor | `madre` o `hija` | `coordinadora` en toda acción operativa |
+| Compatibilidad | estado v1 aceptado y completado | estado v1 inválido, sin migración |
