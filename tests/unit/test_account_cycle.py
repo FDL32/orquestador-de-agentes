@@ -619,6 +619,205 @@ def test_c12_estado_v1_rechazado_sin_escritura_y_ruta_nueva_v2(tmp_path):
     )
 
 
+def test_tasa_directa_cubre_suelo_parejas_y_ventanas_incompatibles():
+    """Before: la proyección recibe historial y una lectura actual.
+
+    During: prueba el suelo, una pareja positiva, una tasa no positiva y dos identidades incompatibles.
+    After: solo una pareja temporal, numérica y de la misma ventana/reset se usa para calcular tasa.
+    """
+    module = load_module()
+    current = {
+        "checked_at": 1000,
+        "pct": 76,
+        "resets": 2000,
+        "ventana": "5h",
+    }
+    assert module._tasa([], current) == (1.0, "suelo-1pt-min")
+    rate, reason = module._tasa(
+        [{"ts": 700, "pct": 50, "reset": 2000, "ventana": "5h"}], current
+    )
+    assert rate == pytest.approx(5.2)
+    assert reason == "pareja-valida"
+    assert module._tasa(
+        [{"ts": 700, "pct": 76, "reset": 2000, "ventana": "5h"}], current
+    ) == (0, "pareja-valida-tasa-no-positiva")
+    assert module._tasa(
+        [{"ts": 700, "pct": 50, "reset": 2000, "ventana": "5h"}],
+        {**current, "ventana": "weekly"},
+    ) == (1.0, "suelo-1pt-min")
+    assert module._tasa(
+        [{"ts": 700, "pct": 50, "reset": 2000, "ventana": "5h"}],
+        {**current, "resets": 3000},
+    ) == (1.0, "suelo-1pt-min")
+    assert module._tasa(
+        [{"ts": "no-numerico", "pct": 50, "reset": 2000, "ventana": "5h"}],
+        current,
+    ) == (1.0, "suelo-1pt-min")
+
+
+def test_despertar_no_ejecutado_se_conserva_en_ticks_repetidos():
+    """Before: el wake lleva más de diez minutos vencido y la cuota sigue alta.
+
+    During: ejecuta dos ticks consecutivos sin cambiar la lectura ni registrar un reset.
+    After: ambos ticks conservan DESPERTAR_NO_EJECUTADO y no inventan reintentos.
+    """
+    module = load_module()
+    current = state(
+        workers_en_refugio=True,
+        agotada="5h",
+        despertar_en=1000,
+        reintentos=0,
+    )
+    current, action = module.decide(readings(90, 20, now=1001), current, 1001, [])
+    assert action["tipo"] == "REINTENTAR_DESPERTAR"
+    assert current["reintentos"] == 1
+    for now in (1801, 1802):
+        current, action = module.decide(readings(90, 20, now=now), current, now, [])
+        assert action["tipo"] == "DESPERTAR_NO_EJECUTADO"
+        assert current["reintentos"] == 1
+
+
+def test_estado_nan_no_se_emite_en_payload_ni_guardado(tmp_path):
+    """Before: el estado temporal contiene un NaN interno heredado de una escritura laxa.
+
+    During: ejecuta la CLI con --guardar y parsea su payload con un parser que rechaza constantes NaN.
+    After: la CLI devuelve rc9 sin emitir NaN ni reemplazar el fichero venenoso.
+    """
+    now = time.time()
+    poisoned = state(lecturas=[{"ts": float("nan"), "pct": 50}])
+    cache = {
+        "alvarovans": {
+            "pct": 50,
+            "weekly_pct": 20,
+            "resets": now + 1000,
+            "weekly_resets": now + 2000,
+            "checked_at": now,
+        }
+    }
+    result = _run_cli(tmp_path, cache, poisoned, "--guardar")
+    json.loads(
+        result.stdout,
+        parse_constant=lambda constant: (_ for _ in ()).throw(ValueError(constant)),
+    )
+    assert result.returncode == 9
+    assert "NaN" not in result.stdout
+    assert "NaN" in (tmp_path / "state.json").read_text(encoding="utf-8")
+    assert not list(tmp_path.glob(".state.json.*.tmp"))
+
+
+def test_cache_estado_y_roster_con_bom_se_leen(tmp_path):
+    """Before: cache, estado y roster pueden llegar como UTF-8 con BOM.
+
+    During: lee cache y estado por sus rutas de producción y calcula el hash del roster BOM.
+    After: los tres artefactos se aceptan y el hash ignora solo el prefijo BOM.
+    """
+    module = load_module()
+    now = time.time()
+    cache_path = tmp_path / "cache.json"
+    state_path = tmp_path / "state.json"
+    roster_path = tmp_path / "roster.json"
+    cache_path.write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps(
+            {
+                "alvarovans": {
+                    "pct": 40,
+                    "weekly_pct": 20,
+                    "resets": now + 1000,
+                    "weekly_resets": now + 2000,
+                    "checked_at": now,
+                }
+            }
+        ).encode("utf-8")
+    )
+    state_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(state()).encode("utf-8"))
+    roster_path.write_bytes(b"\xef\xbb\xbf" + b'{"workers": 1}')
+    readings_value = module._read_cache(cache_path, state(), now)
+    assert readings_value["pct"] == 40
+    assert module._read_state(state_path)["version"] == 2
+    assert (
+        module._roster_sha12(roster_path)
+        == hashlib.sha256(b'{"workers": 1}').hexdigest()[:12]
+    )
+
+
+def test_flight_roster_path_precede_alias_cuando_ambos_existen(
+    tmp_path, monkeypatch, capsys
+):
+    """Before: FLIGHT_ROSTER_PATH y FLIGHT_ROSTER señalan rosters distintos.
+
+    During: guarda un ciclo con ambas variables y después con solo el alias de compatibilidad.
+    After: la ruta explícita gana primero y el alias solo se usa como fallback.
+    """
+    module = load_module()
+    now = time.time()
+    cache_path = tmp_path / "cache.json"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "alvarovans": {
+                    "pct": 50,
+                    "weekly_pct": 20,
+                    "resets": now + 1000,
+                    "weekly_resets": now + 2000,
+                    "checked_at": now,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    roster_a = tmp_path / "a.json"
+    roster_b = tmp_path / "b.json"
+    roster_a.write_text("A", encoding="utf-8")
+    roster_b.write_text("B", encoding="utf-8")
+    monkeypatch.setenv("FLIGHT_ROSTER_PATH", str(roster_a))
+    monkeypatch.setenv("FLIGHT_ROSTER", str(roster_b))
+    state_a = tmp_path / "state-a.json"
+    assert (
+        module.main(["--cache", str(cache_path), "--estado", str(state_a), "--guardar"])
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        json.loads(state_a.read_text(encoding="utf-8"))["roster_sha12"]
+        == hashlib.sha256(b"A").hexdigest()[:12]
+    )
+    monkeypatch.delenv("FLIGHT_ROSTER_PATH")
+    state_b = tmp_path / "state-b.json"
+    assert (
+        module.main(["--cache", str(cache_path), "--estado", str(state_b), "--guardar"])
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        json.loads(state_b.read_text(encoding="utf-8"))["roster_sha12"]
+        == hashlib.sha256(b"B").hexdigest()[:12]
+    )
+
+
+def test_checked_at_iso_sin_zona_falla_cerrado(tmp_path):
+    """Before: checked_at es ISO pero carece de información de zona horaria.
+
+    During: ejecuta el lector de cache por la ruta CLI con resets válidos.
+    After: el guard devuelve rc9 y una acción NONE fail-closed.
+    """
+    now = time.time()
+    cache = {
+        "alvarovans": {
+            "pct": 50,
+            "weekly_pct": 20,
+            "resets": now + 1000,
+            "weekly_resets": now + 2000,
+            "checked_at": datetime.now().isoformat(),
+        }
+    }
+    result = _run_cli(tmp_path, cache, None)
+    payload = json.loads(result.stdout)
+    assert result.returncode == 9
+    assert payload["accion"] == "NONE"
+    assert "timestamp sin zona horaria" in payload["motivo"]
+
+
 def test_cache_legacy_falla_cerrado_y_roster_se_conserva():
     """Before: las lecturas no numéricas y los rosters divergentes son inseguras.
 

@@ -332,11 +332,7 @@ def decide(lecturas, estado, ahora, eventos):  # noqa: C901
             else lecturas["pct"]
         )
         if quota >= 85:
-            if (
-                nuevo.get("workers_en_refugio")
-                and ahora > wake + 600
-                and nuevo.get("reintentos", 0) == 0
-            ):
+            if nuevo.get("workers_en_refugio") and ahora > wake + 600:
                 return nuevo, _action("DESPERTAR_NO_EJECUTADO")
             if nuevo.get("reintentos", 0) < 5:
                 nuevo["reintentos"] += 1
