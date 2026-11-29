@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Pure guard for the mother/daughter account cycle.
+"""Guard puro del ciclo de cuentas de los workers IM/TR.
 
-Before: the caller has a validated account reading and an optional persisted state.
-During: apply external events, record the reading, project quota burn, and choose one action.
-After: return a new state and one action; the CLI only persists after ``--guardar``.
+Before: la coordinadora recibe una cache validada, un roster opcional y un estado v2.
+During: aplica eventos, conserva la lectura y decide el movimiento de los workers.
+After: devuelve un estado nuevo y una acción serializable; solo ``--guardar`` persiste.
 """
 
 import argparse
@@ -24,56 +24,67 @@ from pathlib import Path
 PREFERIDA = "alvarovans"
 REFUGIO = "brabander"
 ESTADO_INICIAL = {
-    "version": 1,
-    "madre_en_refugio": False,
-    "hija_en_refugio": False,
-    "revisor_im_en_refugio": False,
-    "revisor_im_cuenta": None,
-    "revisor_im_fase": None,
-    "revisor_im_relevo": None,
-    "revisor_im_retorno": None,
+    "version": 2,
+    "sujeto": "workers_im_tr",
+    "ejecutor": "coordinadora",
+    "workers_en_refugio": False,
+    "parados_pendientes": False,
     "agotada": None,
     "despertar_en": None,
     "reintentos": 0,
-    "secuencia_retorno": 0,
     "lecturas": [],
     "roster_sha12": None,
     "cycle_id": None,
     "tasa_razon": None,
     "motivo": None,
+    "revisor_im_en_refugio": False,
+    "revisor_im_cuenta": None,
+    "revisor_im_fase": None,
+    "revisor_im_relevo": None,
+    "revisor_im_retorno": None,
 }
 ACCIONES_VALIDAS = {
     "NONE",
-    "MOVE_MADRE_REFUGE",
-    "MOVE_HIJA_REFUGE_Y_PROGRAMAR_DESPERTAR",
     "ESPERAR",
+    "MOVE_WORKERS_REFUGE_Y_PROGRAMAR_DESPERTAR",
     "REINTENTAR_DESPERTAR",
     "AVISAR_RESET_NO_OBSERVADO",
-    "MOVE_HIJA_PREFERIDA",
-    "MOVE_MADRE_PREFERIDA",
-    "MADRE_AGOTADA_EN_REFUGIO",
+    "MOVE_WORKERS_PREFERIDA",
+    "REVIVIR_WORKERS_PARADOS",
+    "REFUGIO_AGOTADO_CON_WORKERS",
     "AMBAS_AGOTADAS",
     "DESPERTAR_NO_EJECUTADO",
     "ABORTAR_CICLO_Y_AVISAR",
 }
+_REANUDAR_ACCIONES = {
+    "MOVE_WORKERS_REFUGE_Y_PROGRAMAR_DESPERTAR",
+    "MOVE_WORKERS_PREFERIDA",
+    "REVIVIR_WORKERS_PARADOS",
+}
 
 
 def _action(tipo="NONE", ejecutor=None, wake_at=None):
-    """Build the closed action shape.
+    """Construye la forma cerrada de una acción v2.
 
-    Before: a decision type and optional executor/wake time are available.
-    During: normalize the three action fields.
-    After: return an action dictionary accepted by the CLI contract.
+    Before: ``tipo`` identifica una transición y ``wake_at`` puede ser un epoch.
+    During: normaliza el ejecutor a la coordinadora para toda acción operativa.
+    After: devuelve las cuatro claves públicas, incluida ``reanudar_parados``.
     """
-    return {"tipo": tipo, "ejecutor": ejecutor, "wake_at": wake_at}
+    ejecutor = None if tipo in {"NONE", "ESPERAR"} else "coordinadora"
+    return {
+        "tipo": tipo,
+        "ejecutor": ejecutor,
+        "wake_at": wake_at,
+        "reanudar_parados": tipo in _REANUDAR_ACCIONES,
+    }
 
 
 def _numeric(value):
-    """Return whether a value is a finite non-boolean number.
+    """Comprueba que un valor sea un número finito y no un booleano.
 
-    Before: value may come from JSON or a caller.
-    During: reject booleans, strings, null, NaN, and infinities.
-    After: return a strict boolean without raising.
+    Before: el valor puede proceder de JSON o de una llamada interna.
+    During: descarta booleanos, texto, ``None``, NaN e infinitos.
+    After: devuelve un booleano sin lanzar excepciones.
     """
     return (
         isinstance(value, (int, float))
@@ -83,11 +94,11 @@ def _numeric(value):
 
 
 def _reset_for(state, readings):
-    """Resolve the reset belonging to the exhausted quota.
+    """Resuelve el reset de la ventana agotada.
 
-    Before: state has an exhaustion label and readings contain reset fields.
-    During: choose weekly reset only for weekly exhaustion.
-    After: return an epoch or None when it was not observed.
+    Before: el estado puede marcar la ventana de cinco horas o la semanal.
+    During: selecciona únicamente el reset correspondiente a esa marca.
+    After: devuelve un epoch o ``None`` si la cache no lo observó.
     """
     return (
         readings.get("weekly_resets")
@@ -97,13 +108,11 @@ def _reset_for(state, readings):
 
 
 def _tasa(historial, lecturas):
-    """Calculate the latest valid adjacent quota rate and its reason.
+    """Calcula la última tasa válida de consumo y su motivo.
 
-    Before: history is ordered reading data and ``lecturas`` is the current reading.
-    During: accept only increasing finite pairs at least sixty seconds apart and on the
-        same observed window and reset when both identities are present; otherwise apply the
-        one-point floor.
-    After: return ``(rate, reason)`` with a persisted explanation for every valid reading.
+    Before: ``historial`` contiene lecturas previas y ``lecturas`` la actual.
+    During: acepta pares crecientes separados al menos 60 segundos y compatibles.
+    After: devuelve ``(tasa, motivo)`` para persistir una explicación estable.
     """
     candidates = [
         *historial,
@@ -118,8 +127,8 @@ def _tasa(historial, lecturas):
     for index in range(len(candidates) - 1):
         older, newer = candidates[index : index + 2]
         if not (
-            older.get("ts") is not None
-            and newer.get("ts") is not None
+            _numeric(older.get("ts"))
+            and _numeric(newer.get("ts"))
             and newer["ts"] > older["ts"]
             and newer["ts"] - older["ts"] >= 60
             and _numeric(older.get("pct"))
@@ -147,11 +156,11 @@ def _tasa(historial, lecturas):
 
 
 def _remember(state, readings):
-    """Append and bound the current reading history.
+    """Añade la lectura actual y limita el historial.
 
-    Before: state contains zero or more historical reading pairs.
-    During: deduplicate by timestamp and retain the latest five entries.
-    After: return state with the current reading represented at most once.
+    Before: el estado puede traer lecturas repetidas o más de cinco entradas.
+    During: deduplica por timestamp y conserva solo las cinco más recientes.
+    After: el estado representa la lectura actual como máximo una vez.
     """
     items = [
         item
@@ -171,105 +180,113 @@ def _remember(state, readings):
 
 
 def _cuenta_agotada(pct, weekly):
-    """Identify exhaustion from a quota reading without intermediate thresholds.
+    """Identifica agotamiento solo en el límite terminal.
 
-    Before: preferred or refuge percentages may be numeric or absent.
-    During: compare each observed window to the terminal 100 percent boundary.
-    After: return true only when an observed window is at least 100 percent.
+    Before: una cuenta puede tener porcentajes ausentes o numéricos.
+    During: compara ambas ventanas con el 100 por ciento terminal.
+    After: devuelve ``True`` únicamente si alguna ventana está agotada.
     """
-    return (pct is not None and pct >= 100) or (weekly is not None and weekly >= 100)
+    return (_numeric(pct) and pct >= 100) or (_numeric(weekly) and weekly >= 100)
 
 
 def subagentes_largos_claude_permitidos(fase):
-    """Apply the closed FASE B restriction to all three tracked entities.
+    """Aplica la restricción existente de subagentes largos.
 
-    Before: ``fase`` is an external phase value that may be absent or malformed.
-    During: allow only the phases outside the FASE B prohibition.
-    After: return ``True`` for A/C/D and ``False`` for every other value.
+    Before: ``fase`` es una fase externa que puede faltar o ser inválida.
+    During: permite solo A, C y D, manteniendo la interfaz de 241a.
+    After: devuelve ``True`` para A/C/D y ``False`` para cualquier otro valor.
     """
     return isinstance(fase, str) and fase in {"A", "C", "D"}
 
 
-def decide(lecturas, estado, ahora, eventos):  # noqa: C901
-    """Choose one account-cycle action from readings, state, time, and events.
+def _apply_event(state, event, readings, ahora):  # noqa: C901
+    """Aplica un evento v2 al estado sin decidir todavía una acción.
 
-    Before: ``lecturas`` is a validated reading map and ``estado`` is a state snapshot.
-    During: apply events first, retain the reading, then evaluate refuge, exhaustion, wake,
-        retries, and return sequencing in contract order.
-    After: return an independent ``(estado_nuevo, accion)`` pair; the input state is untouched.
+    Before: ``state`` es una copia y ``event`` pertenece al vocabulario aceptado.
+    During: proyecta la transición de workers, agotamiento o revisor IM.
+    After: devuelve el estado actualizado o levanta ``ValueError`` para v1.
+    """
+    if event == "limite":
+        state["agotada"] = "5h"
+    elif event == "limite_semanal":
+        state["agotada"] = "semanal"
+    elif event == "worker_parado":
+        state["parados_pendientes"] = True
+        if state.get("agotada") is None:
+            state["agotada"] = (
+                "semanal" if readings.get("weekly_pct", 0) >= 100 else "5h"
+            )
+    elif event == "workers_en_refugio":
+        state["workers_en_refugio"] = True
+        if state.get("agotada") and state.get("despertar_en") is None:
+            reset = _reset_for(state, readings)
+            if _numeric(reset):
+                state["despertar_en"] = reset + 60
+    elif event == "workers_reanudados":
+        state["parados_pendientes"] = False
+    elif event == "workers_en_preferida":
+        state.update(
+            {
+                "workers_en_refugio": False,
+                "agotada": None,
+                "despertar_en": None,
+                "reintentos": 0,
+                "motivo": None,
+            }
+        )
+    elif event == "revisor_im_en_refugio":
+        state.update(
+            {
+                "revisor_im_en_refugio": True,
+                "revisor_im_cuenta": REFUGIO,
+                "revisor_im_relevo": datetime.fromtimestamp(
+                    ahora, tz=timezone.utc
+                ).isoformat(),
+            }
+        )
+    elif event == "revisor_im_en_preferida":
+        state.update(
+            {
+                "revisor_im_en_refugio": False,
+                "revisor_im_cuenta": PREFERIDA,
+                "revisor_im_retorno": datetime.fromtimestamp(
+                    ahora, tz=timezone.utc
+                ).isoformat(),
+            }
+        )
+    elif event in {
+        "revisor_im_fase_a",
+        "revisor_im_fase_b",
+        "revisor_im_fase_c",
+        "revisor_im_fase_d",
+    }:
+        state["revisor_im_fase"] = event.rsplit("_", 1)[-1].upper()
+    else:
+        raise ValueError(f"evento desconocido: {event}")
+    return state
+
+
+def decide(lecturas, estado, ahora, eventos):  # noqa: C901
+    """Elige la acción v2 según el orden cerrado de la ficha.
+
+    Before: ``lecturas`` es un mapa externo y ``estado`` una instantánea v2.
+    During: aplica eventos, lectura, roster, terminales, agotamiento, wake y retorno.
+    After: devuelve una pareja independiente ``(estado_nuevo, accion)``.
     """
     nuevo = copy.deepcopy(estado)
     for evento in eventos:
-        if evento == "limite":
-            nuevo["agotada"] = "5h"
-        elif evento == "limite_semanal":
-            nuevo["agotada"] = "semanal"
-        elif evento == "madre_en_refugio":
-            nuevo["madre_en_refugio"] = True
-        elif evento == "hija_en_refugio":
-            nuevo["hija_en_refugio"] = True
-            if nuevo.get("agotada") and nuevo.get("despertar_en") is None:
-                reset = _reset_for(nuevo, lecturas)
-                if reset is not None:
-                    nuevo["despertar_en"] = reset + 60
-        elif evento == "madre_en_preferida":
-            nuevo.update(
-                {
-                    "madre_en_refugio": False,
-                    "hija_en_refugio": False,
-                    "agotada": None,
-                    "despertar_en": None,
-                    "reintentos": 0,
-                    "secuencia_retorno": 0,
-                    "motivo": None,
-                }
-            )
-        elif evento == "revisor_im_en_refugio":
-            nuevo.update(
-                {
-                    "revisor_im_en_refugio": True,
-                    "revisor_im_cuenta": REFUGIO,
-                    "revisor_im_relevo": datetime.fromtimestamp(
-                        ahora, tz=timezone.utc
-                    ).isoformat(),
-                }
-            )
-        elif evento == "revisor_im_en_preferida":
-            nuevo.update(
-                {
-                    "revisor_im_en_refugio": False,
-                    "revisor_im_cuenta": PREFERIDA,
-                    "revisor_im_retorno": datetime.fromtimestamp(
-                        ahora, tz=timezone.utc
-                    ).isoformat(),
-                }
-            )
-        elif evento in {
-            "revisor_im_fase_a",
-            "revisor_im_fase_b",
-            "revisor_im_fase_c",
-            "revisor_im_fase_d",
-        }:
-            nuevo["revisor_im_fase"] = evento.rsplit("_", 1)[-1].upper()
-        else:
-            raise ValueError(f"evento desconocido: {evento}")
+        _apply_event(nuevo, evento, lecturas, ahora)
 
     if not (_numeric(lecturas.get("pct")) and _numeric(lecturas.get("weekly_pct"))):
         return nuevo, _action()
     if nuevo.get("roster_sha12") is not None and nuevo.get(
         "roster_sha12"
     ) != lecturas.get("roster_sha12"):
-        return nuevo, _action("ABORTAR_CICLO_Y_AVISAR", "madre")
+        return nuevo, _action("ABORTAR_CICLO_Y_AVISAR")
+
     _remember(nuevo, lecturas)
-    tasa, tasa_razon = _tasa(nuevo["lecturas"][:-1], lecturas)
+    _tasa_valor, tasa_razon = _tasa(nuevo["lecturas"][:-1], lecturas)
     nuevo["tasa_razon"] = tasa_razon
-    rem5 = 100 - lecturas["pct"]
-    weekly_rem = 100 - lecturas["weekly_pct"]
-    latch = weekly_rem < 5 and (
-        lecturas.get("weekly_resets") is None or ahora < lecturas["weekly_resets"]
-    )
-    reset_ausente = weekly_rem < 5 and lecturas.get("weekly_resets") is None
-    projection = rem5 - tasa * 15
     preferida_agotada = bool(nuevo.get("agotada")) or _cuenta_agotada(
         lecturas["pct"], lecturas["weekly_pct"]
     )
@@ -277,16 +294,11 @@ def decide(lecturas, estado, ahora, eventos):  # noqa: C901
         lecturas.get("refugio_pct"), lecturas.get("refugio_weekly_pct")
     )
     if preferida_agotada and refugio_agotado:
-        return nuevo, _action("AMBAS_AGOTADAS", "madre")
-    if nuevo.get("madre_en_refugio") and refugio_agotado:
-        return nuevo, _action("MADRE_AGOTADA_EN_REFUGIO", "madre")
-    if not nuevo["madre_en_refugio"] and (
-        rem5 < 10 or projection < 10 or weekly_rem < 5
-    ):
-        return nuevo, _action("MOVE_MADRE_REFUGE", "hija")
-    if not nuevo["hija_en_refugio"] and (
-        nuevo.get("agotada") or lecturas["pct"] >= 100 or lecturas["weekly_pct"] >= 100
-    ):
+        return nuevo, _action("AMBAS_AGOTADAS")
+    if nuevo.get("workers_en_refugio") and refugio_agotado:
+        return nuevo, _action("REFUGIO_AGOTADO_CON_WORKERS")
+
+    if not nuevo.get("workers_en_refugio") and preferida_agotada:
         cuota = (
             "semanal"
             if lecturas["weekly_pct"] >= 100 or nuevo.get("agotada") == "semanal"
@@ -298,14 +310,20 @@ def decide(lecturas, estado, ahora, eventos):  # noqa: C901
             if cuota == "semanal"
             else lecturas.get("resets")
         )
-        if reset is None:
-            return nuevo, _action("AVISAR_RESET_NO_OBSERVADO", "madre")
+        if not _numeric(reset):
+            return nuevo, _action("AVISAR_RESET_NO_OBSERVADO")
         nuevo["despertar_en"] = reset + 60
         return nuevo, _action(
-            "MOVE_HIJA_REFUGE_Y_PROGRAMAR_DESPERTAR", "madre", reset + 60
+            "MOVE_WORKERS_REFUGE_Y_PROGRAMAR_DESPERTAR", wake_at=reset + 60
         )
+
+    if nuevo.get("workers_en_refugio") and nuevo.get("parados_pendientes"):
+        return nuevo, _action("REVIVIR_WORKERS_PARADOS")
+
     if nuevo.get("despertar_en") is not None:
         wake = nuevo["despertar_en"]
+        if not _numeric(wake):
+            return nuevo, _action("AVISAR_RESET_NO_OBSERVADO")
         if ahora < wake:
             return nuevo, _action("ESPERAR")
         quota = (
@@ -313,56 +331,51 @@ def decide(lecturas, estado, ahora, eventos):  # noqa: C901
             if nuevo.get("agotada") == "semanal"
             else lecturas["pct"]
         )
-        if nuevo.get("secuencia_retorno") == 0:
-            if quota >= 85:
-                if nuevo.get("hija_en_refugio") and ahora > wake + 600:
-                    return nuevo, _action("DESPERTAR_NO_EJECUTADO", "madre")
-                if nuevo.get("reintentos", 0) < 5:
-                    nuevo["reintentos"] += 1
-                    nuevo["despertar_en"] = wake + 120
-                    return nuevo, _action("REINTENTAR_DESPERTAR", "madre", wake + 120)
-                return nuevo, _action("AVISAR_RESET_NO_OBSERVADO", "madre")
-            if latch:
-                if reset_ausente and nuevo.get("agotada") == "semanal":
-                    return nuevo, _action("AVISAR_RESET_NO_OBSERVADO", "madre")
-                if latch and nuevo.get("agotada") == "semanal":
-                    return nuevo, _action("ESPERAR")
-            if nuevo.get("hija_en_refugio") and ahora > wake + 600 and latch:
-                return nuevo, _action(
-                    "DESPERTAR_NO_EJECUTADO" if reset_ausente else "ESPERAR",
-                    "madre" if reset_ausente else None,
-                )
-            if nuevo.get("hija_en_refugio") and ahora > wake + 600:
-                nuevo["motivo"] = "retorno-tardio"
-            nuevo["secuencia_retorno"] = 1
-            return nuevo, _action("MOVE_HIJA_PREFERIDA", "madre")
-        if nuevo["secuencia_retorno"] == 1:
-            if latch:
-                if reset_ausente:
-                    return nuevo, _action("AVISAR_RESET_NO_OBSERVADO", "madre")
-                return nuevo, _action("ESPERAR")
-            nuevo["secuencia_retorno"] = 2
-            return nuevo, _action("MOVE_MADRE_PREFERIDA", "hija")
-        return nuevo, _action("ESPERAR")
+        if quota >= 85:
+            if (
+                nuevo.get("workers_en_refugio")
+                and ahora > wake + 600
+                and nuevo.get("reintentos", 0) == 0
+            ):
+                return nuevo, _action("DESPERTAR_NO_EJECUTADO")
+            if nuevo.get("reintentos", 0) < 5:
+                nuevo["reintentos"] += 1
+                nuevo["despertar_en"] = wake + 120
+                return nuevo, _action("REINTENTAR_DESPERTAR", wake_at=wake + 120)
+            return nuevo, _action("AVISAR_RESET_NO_OBSERVADO")
+
+        weekly_latch = (
+            nuevo.get("agotada") == "semanal"
+            and 100 - lecturas["weekly_pct"] < 5
+            and (
+                lecturas.get("weekly_resets") is None
+                or ahora < lecturas["weekly_resets"]
+            )
+        )
+        if weekly_latch:
+            if lecturas.get("weekly_resets") is None:
+                return nuevo, _action("AVISAR_RESET_NO_OBSERVADO")
+            return nuevo, _action("ESPERAR")
+        if nuevo.get("workers_en_refugio") and ahora > wake + 600:
+            nuevo["motivo"] = "retorno-tardio"
+        return nuevo, _action("MOVE_WORKERS_PREFERIDA")
+
     if (
-        nuevo.get("madre_en_refugio")
-        and not nuevo.get("hija_en_refugio")
+        nuevo.get("workers_en_refugio")
         and nuevo.get("agotada") is None
-        and nuevo.get("despertar_en") is None
-        and not latch
         and lecturas["pct"] < 85
-        and not (rem5 < 10 or projection < 10 or weekly_rem < 5)
+        and lecturas["weekly_pct"] < 100
     ):
-        return nuevo, _action("MOVE_MADRE_PREFERIDA", "hija")
+        return nuevo, _action("MOVE_WORKERS_PREFERIDA")
     return nuevo, _action()
 
 
 def _parse_iso(value):
-    """Parse an ISO timestamp with seven fractional digits or Z.
+    """Parsea timestamps ISO con ``Z`` y fracciones largas.
 
-    Before: value is a string from the usage cache.
-    During: normalize Z and truncate fractional seconds to Python 3.10 precision.
-    After: return an aware epoch or raise ValueError.
+    Before: ``value`` procede de una cache JSON.
+    During: normaliza UTC y trunca fracciones a la precisión de Python 3.10.
+    After: devuelve un epoch aware o levanta ``ValueError``.
     """
     if not isinstance(value, str):
         raise ValueError("timestamp no es texto")
@@ -383,14 +396,12 @@ def _parse_iso(value):
 
 
 def _read_cache(path, estado=None, ahora=None):  # noqa: C901
-    """Read and validate the account cache, with a bounded phase-C exception.
+    """Lee y valida la cache con la tolerancia acotada de fase C v2.
 
-    Before: path identifies a JSON usage cache and estado may identify complete phase C.
-    During: validate preferred data normally, or in complete phase C (both refuge flags,
-        weekly exhaustion, and a future numeric state wake) tolerate preferred resets that
-        are non-numeric or out of range plus a preferred checked_at that is stale or at
-        most 1200 seconds in the future; brabander freshness and data stay mandatory there.
-    After: return validated readings or raise ValueError with a fail-closed cause.
+    Before: ``path`` identifica una cache y ``estado`` puede declarar fase C completa.
+    During: valida preferida normalmente o tolera sus resets/frescura solo con workers refugiados,
+        agotada semanal y wake futuro; brabander mantiene datos y frescura obligatorios.
+    After: devuelve lecturas normalizadas o levanta ``ValueError`` fail-closed.
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -400,8 +411,7 @@ def _read_cache(path, estado=None, ahora=None):  # noqa: C901
         ahora = time.time() if ahora is None else ahora
         phase_c_tolerance = (
             isinstance(estado, dict)
-            and estado.get("madre_en_refugio") is True
-            and estado.get("hija_en_refugio") is True
+            and estado.get("workers_en_refugio") is True
             and estado.get("agotada") == "semanal"
             and _numeric(estado.get("despertar_en"))
             and ahora < estado["despertar_en"]
@@ -436,6 +446,7 @@ def _read_cache(path, estado=None, ahora=None):  # noqa: C901
                 checked_at - 86400 <= readings[key] <= checked_at + 8 * 86400
             ):
                 raise ValueError(f"{key} fuera de rango")
+
         refuge = data.get(REFUGIO)
         if phase_c_tolerance:
             if not isinstance(refuge, dict):
@@ -465,6 +476,7 @@ def _read_cache(path, estado=None, ahora=None):  # noqa: C901
                     raise ValueError(f"refugio_{key} fuera de rango")
             if abs(ahora - refuge_checked_at) > 1200:
                 raise ValueError("cache refugio vieja o futura")
+
         if isinstance(refuge, dict):
             refuge_pct = refuge.get("pct")
             refuge_weekly = refuge.get("weekly_pct")
@@ -492,11 +504,11 @@ def _read_cache(path, estado=None, ahora=None):  # noqa: C901
 
 
 def _roster_sha12(path):
-    """Hash a resolved roster using the first twelve hexadecimal characters.
+    """Calcula la identidad corta del roster.
 
-    Before: path identifies an optional roster file supplied by the caller.
-    During: read its bytes and calculate a deterministic SHA-256 prefix.
-    After: return the roster identity or raise a fail-closed ValueError.
+    Before: ``path`` apunta a un roster suministrado por el caller.
+    During: elimina BOM UTF-8 y calcula SHA-256 sobre los bytes restantes.
+    After: devuelve los primeros doce dígitos hexadecimales o un error legible.
     """
     try:
         raw = path.read_bytes()
@@ -508,32 +520,33 @@ def _roster_sha12(path):
 
 
 def _read_state(path):
-    """Read an existing state or return the initial state.
+    """Lee un estado v2 o construye el inicial.
 
-    Before: path may be absent or contain a JSON state.
-    During: parse the object and validate its required version key.
-    After: return a state snapshot, or the initial state when absent.
+    Before: ``path`` puede no existir o contener JSON de un ciclo anterior.
+    During: rechaza explícitamente el estado v1 sin migrarlo y completa defaults v2.
+    After: devuelve una instantánea v2 o levanta un ``ValueError`` fail-closed.
     """
     if path is None or not path.exists():
         return copy.deepcopy(ESTADO_INICIAL)
     try:
         value = json.loads(path.read_text(encoding="utf-8-sig"))
-        if not isinstance(value, dict) or value.get("version") != 1:
-            raise ValueError("estado sin version")
+        if not isinstance(value, dict) or value.get("version") != 2:
+            if isinstance(value, dict) and value.get("version") == 1:
+                raise ValueError("estado v1 madre/hija retirado")
+            raise ValueError("estado sin version v2")
         defaults = copy.deepcopy(ESTADO_INICIAL)
         defaults.update(value)
-        value = defaults
-        return value
+        return defaults
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise ValueError(f"estado ilegible: {type(exc).__name__} {exc}") from exc
 
 
 def _save_state(path, state):
-    """Atomically replace a state file in its destination directory.
+    """Reemplaza atómicamente el estado en su directorio destino.
 
-    Before: path is a resolvable state destination and state is JSON serializable.
-    During: create a same-directory temporary file and replace the destination.
-    After: the destination contains the new state and the temporary file is removed on error.
+    Before: ``path`` es escribible y ``state`` es serializable como JSON estricto.
+    During: escribe un temporal en el mismo directorio y usa ``os.replace``.
+    After: el destino contiene el estado y un error elimina el temporal residual.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, raw = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -552,15 +565,13 @@ def _save_state(path, state):
 
 
 def main(argv=None):
-    """Run the account-cycle CLI and emit exactly one JSON line.
+    """Ejecuta la CLI y emite una única línea JSON.
 
-    Before: CLI paths/events identify the cache, state, and external observations.
-    During: validate cache freshness, decide, and optionally atomically save the new state.
-    After: return rc 0, 10, or 9 with one JSON line; rc 2 is argparse usage on stderr without JSON.
+    Before: los argumentos identifican cache, estado, roster y eventos externos.
+    During: valida, decide y guarda solo cuando se solicita explícitamente.
+    After: devuelve rc 0, 10 o 9; los eventos retirados terminan con argparse rc 2.
     """
-    parser = argparse.ArgumentParser(
-        description="Guard del ciclo de cuentas madre/hija"
-    )
+    parser = argparse.ArgumentParser(description="Guard del ciclo de workers IM/TR")
     parser.add_argument("--cache", default=os.environ.get("CC_USAGE_CACHE"))
     parser.add_argument("--estado", default=os.environ.get("ACCOUNT_CYCLE_STATE"))
     parser.add_argument(
@@ -570,25 +581,22 @@ def main(argv=None):
     )
     parser.add_argument("--evento", action="append", default=[])
     parser.add_argument("--guardar", action="store_true")
+    allowed_events = {
+        "limite",
+        "limite_semanal",
+        "worker_parado",
+        "workers_en_refugio",
+        "workers_reanudados",
+        "workers_en_preferida",
+        "revisor_im_en_refugio",
+        "revisor_im_en_preferida",
+        "revisor_im_fase_a",
+        "revisor_im_fase_b",
+        "revisor_im_fase_c",
+        "revisor_im_fase_d",
+    }
     args = parser.parse_args(argv)
-    unknown = [
-        event
-        for event in args.evento
-        if event
-        not in {
-            "limite",
-            "limite_semanal",
-            "madre_en_refugio",
-            "hija_en_refugio",
-            "madre_en_preferida",
-            "revisor_im_en_refugio",
-            "revisor_im_en_preferida",
-            "revisor_im_fase_a",
-            "revisor_im_fase_b",
-            "revisor_im_fase_c",
-            "revisor_im_fase_d",
-        }
-    ]
+    unknown = [event for event in args.evento if event not in allowed_events]
     if unknown:
         parser.error(f"evento desconocido: {unknown[0]}")
     state_path = Path(args.estado) if args.estado else None
@@ -618,8 +626,9 @@ def main(argv=None):
             "accion": action["tipo"],
             "ejecutor": action["ejecutor"],
             "wake_at": action["wake_at"],
+            "reanudar_parados": action["reanudar_parados"],
             "rc": code,
-            "motivo": "",
+            "motivo": updated.get("motivo") or "",
             "estado": updated,
         }
     except Exception as exc:
@@ -628,6 +637,7 @@ def main(argv=None):
             "accion": "NONE",
             "ejecutor": None,
             "wake_at": None,
+            "reanudar_parados": False,
             "rc": 9,
             "motivo": reason,
             "estado": copy.deepcopy(ESTADO_INICIAL),
@@ -646,6 +656,7 @@ def main(argv=None):
                 "accion": "NONE",
                 "ejecutor": None,
                 "wake_at": None,
+                "reanudar_parados": False,
                 "rc": 9,
                 "motivo": str(exc) or type(exc).__name__,
                 "estado": copy.deepcopy(ESTADO_INICIAL),
