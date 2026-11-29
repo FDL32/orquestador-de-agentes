@@ -421,7 +421,7 @@ def test_destination_receipt_rejects_wrong_motor_s_sha(tmp_path, monkeypatch):
     root, motor, state_path, state, _motor_sha, destino_sha = (
         _fixed_destination_receipt_fixture(tmp_path)
     )
-    state["phases"]["S"]["tested_sha"] = "3" * 40
+    state["phases"]["S"]["tested_sha"] = destino_sha
     state_path.write_text(json.dumps(state), encoding="utf-8")
     _patch_destination_pp_git(monkeypatch, destino_sha)
 
