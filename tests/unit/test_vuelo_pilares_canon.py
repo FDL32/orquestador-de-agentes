@@ -41,11 +41,15 @@ BASE_ROW = (
 
 P28_MESSAGE_ID = "71ce07a9-cadf-4882-85bb-b408632139ec"
 USER_MESSAGE_ID = "0c6b4e16-2fc0-4ec9-96d0-a12cf7bfc45c"
+EAP_MESSAGE_ID = "830f9401-8e98-46fe-9632-d81a2cc97391"
+P8_MESSAGE_ID = "bde976db-d3ba-41b9-a98c-2cc1830f8eda"
 P1_COLUMN_MESSAGE_ID = "c38d20f3-796a-4f56-ae3d-50c09952ce25"
 P1_CHANGE_SUFFIX = f"(CAMBIO 2026-11-15; id {USER_MESSAGE_ID})"
+EAP_CHANGE_SUFFIX = f"(CAMBIO 2026-11-27; id {EAP_MESSAGE_ID})"
 EXPECTED_RATIFIED_MESSAGE_IDS = {
     "P1": (P1_COLUMN_MESSAGE_ID, USER_MESSAGE_ID),
     "P2": (USER_MESSAGE_ID,),
+    "P8": (P8_MESSAGE_ID,),
     "P10": (USER_MESSAGE_ID,),
     "P28": (P28_MESSAGE_ID,),
     "P29": (P28_MESSAGE_ID,),
@@ -221,6 +225,49 @@ def assert_pillar_contains_terms(
         raise ValueError(f"pillar {pillar} phrase missing term: {missing[0]}")
 
 
+def assert_pillar_phrase_excludes_term(
+    text: str, pillar: str, forbidden_term: str
+) -> None:
+    """Require a forbidden term to be absent from one pillar's phrase.
+
+    Before: ``text`` is a complete canonical pillar index and ``pillar`` is a
+    bare id such as ``"P10"``.
+    During: locate the row and inspect only its phrase cell.
+    After: return silently when ``forbidden_term`` is absent; otherwise raise
+    ``ValueError`` naming the forbidden term.
+    """
+    row_re = re.compile(rf"^\| {re.escape(pillar)} \|.*\|$", re.MULTILINE)
+    match = row_re.search(text)
+    if match is None:
+        raise ValueError(f"pillar {pillar} is missing")
+    row = parse_row(match.group(0))
+    if forbidden_term in row["phrase"]:
+        raise ValueError(
+            f"pillar {pillar} phrase contains forbidden term: {forbidden_term}"
+        )
+
+
+def assert_pillar_mechanism_contains_terms(
+    text: str, pillar: str, required_terms: tuple[str, ...]
+) -> None:
+    """Require every term in ``required_terms`` inside one mechanism cell.
+
+    Before: ``text`` is a complete canonical pillar index and ``pillar`` is a
+    bare id such as ``"P8"``.
+    During: locate the row and read its mechanism cell only.
+    After: return silently when every required term appears in the mechanism;
+    otherwise raise ``ValueError`` naming the first missing term.
+    """
+    row_re = re.compile(rf"^\| {re.escape(pillar)} \|.*\|$", re.MULTILINE)
+    match = row_re.search(text)
+    if match is None:
+        raise ValueError(f"pillar {pillar} is missing")
+    row = parse_row(match.group(0))
+    missing = [term for term in required_terms if term not in row["mechanism"]]
+    if missing:
+        raise ValueError(f"pillar {pillar} mechanism missing term: {missing[0]}")
+
+
 P9_STOP_CONSULT_MECHANISM_TERMS = (
     "minutos de IM ocioso con cola pendiente",
     "WOT-2026-215b",
@@ -262,6 +309,148 @@ P28_REQUIRED_TERMS = (
     "la coordinadora comprueba cobertura",
 )
 P29_REQUIRED_TERMS = ("sin matriz", "no se acepta")
+P2_REQUIRED_TERMS = ("is_im_vivo", "2 IM vivos")
+P8_REQUIRED_TERMS = (
+    "p8-sin-tr",
+    "IM vivos < 2",
+    "TR vivos = 0",
+    "despachable",
+    "2 TR vivos",
+)
+P8_MECHANISM_REQUIRED_TERMS = (
+    "flight_stall_check.py --p8-gaps",
+    "WOT-2026-184h",
+    "NORMA SIN CABLEAR",
+)
+P10_REQUIRED_TERMS = (
+    "primer nivel sin asentar",
+    "3 CO, 2 TR, 2 IM",
+    "cuentas distintas",
+    "P41 para claude",
+)
+
+
+def test_real_canon_p2_phrase_has_required_terms() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    assert_pillar_contains_terms(text, "P2", P2_REQUIRED_TERMS)
+
+
+def test_real_canon_p2_phrase_excludes_sin_asentar_term() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    assert_pillar_phrase_excludes_term(text, "P2", "sin asentar")
+
+
+def test_real_canon_p8_phrase_has_required_terms() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    assert_pillar_contains_terms(text, "P8", P8_REQUIRED_TERMS)
+
+
+def test_real_canon_p8_mechanism_has_required_terms() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    assert_pillar_mechanism_contains_terms(text, "P8", P8_MECHANISM_REQUIRED_TERMS)
+
+
+def test_real_canon_p10_phrase_has_required_terms() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    assert_pillar_contains_terms(text, "P10", P10_REQUIRED_TERMS)
+
+
+def test_real_canon_p10_phrase_excludes_vivos_term() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    assert_pillar_phrase_excludes_term(text, "P10", "vivos")
+
+
+def test_real_canon_p2_p8_p10_phrases_end_with_eap_change_suffix() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    for pillar in ("P2", "P8", "P10"):
+        row_re = re.compile(rf"^\| {pillar} \|.*\|$", re.MULTILINE)
+        match = row_re.search(text)
+        assert match is not None
+        assert parse_row(match.group(0))["phrase"].endswith(EAP_CHANGE_SUFFIX)
+
+
+def test_mutation_p2_reverted_activity_predicate_fails_explicitly() -> None:
+    """M1: removing P2's canonical liveness predicate fails its phrase contract.
+
+    Before: the real P2 row contains the EAP activity wording and predicate.
+    During: replace that unique fragment with the superseded occupancy wording.
+    After: the required ``is_im_vivo`` term is rejected explicitly.
+    """
+    text = CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(
+        text,
+        "contados con el predicado canónico de vivacidad del registry "
+        "(is_im_vivo de scripts/flight/check_cell_conformance.py)",
+        "tope de IM sin asentar = 2",
+    )
+    with pytest.raises(ValueError, match="is_im_vivo"):
+        assert_pillar_contains_terms(candidate, "P2", P2_REQUIRED_TERMS)
+
+
+def test_mutation_p8_missing_tr_vivo_term_fails_explicitly() -> None:
+    """M2: removing P8's zero-TR condition fails its phrase contract."""
+    text = CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(text, "TR vivos = 0, ", "")
+    with pytest.raises(ValueError, match="TR vivos = 0"):
+        assert_pillar_contains_terms(candidate, "P8", P8_REQUIRED_TERMS)
+
+
+def test_mutation_p10_missing_distinct_accounts_term_fails_explicitly() -> None:
+    """M3: weakening P10's account wording fails its phrase contract."""
+    text = CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(text, "cuentas distintas", "cuentas")
+    with pytest.raises(ValueError, match="cuentas distintas"):
+        assert_pillar_contains_terms(candidate, "P10", P10_REQUIRED_TERMS)
+
+
+def test_mutation_p8_partial_eap_uuid_fails_explicitly() -> None:
+    """M4: a partial EAP UUID in P8 fails the exact suffix contract."""
+    text = CANON_PATH.read_text(encoding="utf-8")
+    p8_match = re.search(r"^\| P8 \|.*\|$", text, re.MULTILINE)
+    assert p8_match is not None
+    mutated_p8 = mutate_once(p8_match.group(0), EAP_MESSAGE_ID, "830f9401")
+    candidate = mutate_once(text, p8_match.group(0), mutated_p8)
+    mutated_match = re.search(r"^\| P8 \|.*\|$", candidate, re.MULTILINE)
+    assert mutated_match is not None
+    with pytest.raises(AssertionError):
+        assert parse_row(mutated_match.group(0))["phrase"].endswith(EAP_CHANGE_SUFFIX)
+
+
+def test_mutation_p10_reintroduced_vivos_term_fails_explicitly() -> None:
+    """M5: reintroducing activity wording into P10 fails its exclusion contract."""
+    text = CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(text, "topes explícitos", "2 IM vivos y topes explícitos")
+    with pytest.raises(ValueError, match="vivos"):
+        assert_pillar_phrase_excludes_term(candidate, "P10", "vivos")
+
+
+def test_mutation_p8_message_id_map_fails_explicitly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M6: changing P8's column messageId fails the existing ratification test."""
+    text = CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(
+        text,
+        f"| {P8_MESSAGE_ID} |",
+        f"| {EAP_MESSAGE_ID} |",
+    )
+
+    class CandidateCanon:
+        def read_text(self, encoding: str) -> str:
+            assert encoding == "utf-8"
+            return candidate
+
+    monkeypatch.setitem(globals(), "CANON_PATH", CandidateCanon())
+    with pytest.raises(AssertionError):
+        test_real_canon_pillar_is_ratified_with_message_id()
+
+
+def test_mutation_p10_missing_claude_account_term_fails_explicitly() -> None:
+    """M7: removing P41's Claude source term fails P10's phrase contract."""
+    text = CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(text, " y P41 para claude", "")
+    with pytest.raises(ValueError, match="P41 para claude"):
+        assert_pillar_contains_terms(candidate, "P10", P10_REQUIRED_TERMS)
 
 
 def test_real_canon_p28_phrase_has_required_terms() -> None:
