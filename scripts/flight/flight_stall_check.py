@@ -3746,6 +3746,53 @@ def _check_telegram_channel(ca, a):
     return 2 if rc_canal == 2 else 0
 
 
+def _check_telegram_poller_liveness(ca, a):
+    """Comprueba el heartbeat del poller sin convertirlo en detector seleccionable.
+
+    Before: ``ca`` está configurado, el canal puede estar activado y ``a`` contiene el modo del
+        tick; el heartbeat del poller vive en el ops-dir.
+    During: imprime ``NO_DESPLEGADO`` cuando nunca hubo heartbeat y mide antigüedad por ciclos o
+        por el intervalo configurado; solo un heartbeat vencido en canal ACTIVO genera toast.
+    After: devuelve 0 en silencio/medición o 2 si falla el toast; nunca entra en ``_detect``.
+    """
+    if not ca.telegram_activation_present():
+        return 0
+    if ca.telegram_channel_status() != "ACTIVO":
+        return 0
+    path = ca.STATE.parent / "telegram_poller_heartbeat.json"
+    if not path.is_file():
+        print("poller: NO_DESPLEGADO")
+        return 0
+    try:
+        heartbeat = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        heartbeat = {}
+    if not isinstance(heartbeat, dict):
+        heartbeat = {}
+    age_cycles = heartbeat.get("age_cycles", heartbeat.get("cycles_since"))
+    try:
+        if age_cycles is None:
+            interval = float(os.environ.get("TELEGRAM_POLLER_INTERVAL_S", "60"))
+            stamp = float(heartbeat.get("updated_at", heartbeat.get("ts", 0)))
+            age_cycles = (time.time() - stamp) / max(interval, 1.0)
+        stale = float(age_cycles) > 3
+    except (TypeError, ValueError, OverflowError):
+        stale = True
+    if not stale:
+        return 0
+    rc = ca.event(
+        "telegram-poller-parado",
+        "URGENTE",
+        None,
+        "El poller Telegram supera tres ciclos sin heartbeat",
+        False,
+        a.dry_run,
+        owner="stall",
+    )
+    print("URGENTE telegram-poller-parado rc_aviso=" + str(rc))
+    return 2 if rc == 2 else 1
+
+
 def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     """Un tick: carga el aviso, resuelve la configuracion, detecta, avisa y guarda el reloj.
 
@@ -3778,6 +3825,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
             return 2
         return _heartbeat_check(a, ca)
     canal_rc = _check_telegram_channel(ca, a)
+    poller_rc = _check_telegram_poller_liveness(ca, a)
     st, out = _state(), {}
     detector = None if a.test_detector == "todos" else a.test_detector
     found, broke = _detect(out, st, detector)
@@ -3814,7 +3862,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     if not found and not active_events and not ca.clear_group(a.dry_run):
         print("STALL_CHECK_WARNING: no se pudo limpiar nuestro Group de avisos")
     rc = _notify_all(ca, found, a, out)
-    rc = max(rc, canal_rc)
+    rc = max(rc, canal_rc, poller_rc)
     if out.get("huerfano_ciego"):
         rc = 2
     if not a.dry_run and not a.baseline and not broke:

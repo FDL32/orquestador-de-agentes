@@ -3877,6 +3877,47 @@ def test_wot248a_tick_sin_marcador_es_identico_a_base_real(
     assert current_marked.out != baseline_marked.out
 
 
+def test_wot248b_d08_liveness_poller_vencido_no_desplegado_y_fresco(
+    telegram_env, monkeypatch, capsys
+):
+    """T7: D8 vive fuera de ``DETECTOR_NAMES`` y distingue los tres estados."""
+    box = telegram_env
+    calls = []
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ACTIVO")
+    monkeypatch.setattr(
+        box.ca,
+        "event",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or 0,
+    )
+    heartbeat = box.ops / "telegram_poller_heartbeat.json"
+    assert (
+        box.m._check_telegram_poller_liveness(
+            box.ca, types.SimpleNamespace(dry_run=True)
+        )
+        == 0
+    )
+    assert "NO_DESPLEGADO" in capsys.readouterr().out
+    heartbeat.write_text(json.dumps({"age_cycles": 4}), encoding="utf-8")
+    assert (
+        box.m._check_telegram_poller_liveness(
+            box.ca, types.SimpleNamespace(dry_run=True)
+        )
+        == 1
+    )
+    assert calls[-1][0][0] == "telegram-poller-parado"
+    heartbeat.write_text(json.dumps({"age_cycles": 1}), encoding="utf-8")
+    calls.clear()
+    assert (
+        box.m._check_telegram_poller_liveness(
+            box.ca, types.SimpleNamespace(dry_run=True)
+        )
+        == 0
+    )
+    assert calls == []
+    assert "telegram-poller-parado" not in box.m.DETECTOR_NAMES
+
+
 @pytest.mark.parametrize(
     "case",
     ["todo_corrupto", "mixto_bajo_umbral", "exactamente_umbral", "universo_vacio"],

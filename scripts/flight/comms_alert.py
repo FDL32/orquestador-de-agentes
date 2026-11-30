@@ -1303,15 +1303,23 @@ def notify_telegram(
             "ok": False,
             "inactive": True,
             "message_ids": [],
+            "envios": [],
             "error": "canal no activado",
         }
     except TelegramConfigError as exc:
-        return {"ok": False, "inactive": False, "message_ids": [], "error": str(exc)}
+        return {
+            "ok": False,
+            "inactive": False,
+            "message_ids": [],
+            "envios": [],
+            "error": str(exc),
+        }
     if not config["enabled"] or not config["chat_ids"]:
         return {
             "ok": False,
             "inactive": False,
             "message_ids": [],
+            "envios": [],
             "error": "canal no disponible",
         }
     sender = sender or MappingProxyType(
@@ -1321,6 +1329,7 @@ def notify_telegram(
     sleep_fn = sleep_fn or _telegram_sleep
     safe_text = redact_telegram(text)
     message_ids = []
+    envios = []
     errors = []
     for chat_id in config["chat_ids"]:
         ok, message_id, error = _send_one_telegram(
@@ -1333,6 +1342,9 @@ def notify_telegram(
         )
         if ok:
             message_ids.append(message_id)
+            envios.append(
+                {"chat_sha": _telegram_hash(chat_id), "message_id": message_id}
+            )
             if record:
                 _append_sent_record(message_id, sender, expires_at=expires_at)
         else:
@@ -1354,6 +1366,7 @@ def notify_telegram(
         "ok": ok,
         "inactive": False,
         "message_ids": message_ids,
+        "envios": envios,
         "error": "; ".join(errors) if errors else "",
         "state": state,
         "broken": broken,
@@ -1541,6 +1554,7 @@ def ask_question(args):
             for label, consequence in question["opciones"]
         ],
     }
+    ask_key = getattr(args, "ask", None)
     _save_question(
         question_id,
         {
@@ -1548,6 +1562,8 @@ def ask_question(args):
             "id": question_id,
             "estado": "pending",
             "expires_epoch": expires_epoch,
+            **({"clave": ask_key} if ask_key is not None else {}),
+            "mensajes": result.get("envios", []),
         },
     )
     return 0
@@ -1581,8 +1597,12 @@ def confirmar_question(args):
         print(str(exc), file=sys.stderr)
         return 2
     question_id = str(args.confirmar)
+    confirmar_key = getattr(args, "confirmar", None)
     if len(f"q1:{question_id}:1".encode()) > 64:
         print("id de pregunta demasiado largo", file=sys.stderr)
+        return 2
+    if question_id in _question_state():
+        print("id de pregunta ya existe", file=sys.stderr)
         return 2
     question = {
         "id": question_id,
@@ -1628,6 +1648,8 @@ def confirmar_question(args):
             "alcance": redact_telegram(question["alcance"]),
             "regla": redact_telegram(question["regla"]),
             "no_incluye": redact_telegram(question["no_incluye"]),
+            **({"clave": confirmar_key} if confirmar_key is not None else {}),
+            "mensajes": result.get("envios", []),
         },
     )
     return 0

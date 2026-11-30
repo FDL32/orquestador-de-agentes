@@ -4798,3 +4798,54 @@ def test_wot248f_urgente_silenciado_en_escritorio_sigue_en_telegram(
     assert telegram_env.m.event("urgente", "URGENTE", None, "texto", False, False) == 0
     assert len(calls) == 1
     assert "toast silenciado" not in capsys.readouterr().out
+
+
+def test_wot248b_d13_confirmar_persiste_clave_mensajes_y_rechaza_reuso(
+    telegram_env, monkeypatch
+):
+    """D13/d-20: la emision guarda la clave y los mensajes, y no reabre un id."""
+    _activate_telegram(telegram_env)
+    roster, registry = _sender_sources(telegram_env.dir)
+    monkeypatch.setenv("FLIGHT_ROSTER_PATH", str(roster))
+    monkeypatch.setenv("SESSION_REGISTRY_PATH", str(registry))
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    sent = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        sent.append(kwargs),
+        {"ok": True, "result": {"message_id": 444 + len(sent)}},
+    )[1]
+
+    assert telegram_env.m.main(_confirmar_argv(telegram_env)) == 0
+    question_path = telegram_env.dir / telegram_env.m.TELEGRAM_QUESTIONS_NAME
+    before = question_path.read_bytes()
+    question = json.loads(before)["orden-1"]
+    assert question["clave"] == "orden-1"
+    assert question["mensajes"] == [
+        {"chat_sha": telegram_env.m._telegram_hash("111"), "message_id": 445}
+    ]
+
+    assert telegram_env.m.main(_confirmar_argv(telegram_env)) == 2
+    assert len(sent) == 1
+    assert question_path.read_bytes() == before
+
+
+def test_wot248b_d17_notify_anade_envios_sin_tocar_transporte(telegram_env):
+    """D13/d-17: ``envios`` es aditivo y el transporte de comms conserva sonido."""
+    _activate_telegram(telegram_env)
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    calls = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        calls.append(kwargs),
+        {"ok": True, "result": {"message_id": 999}},
+    )[1]
+    result = telegram_env.m.notify_telegram(
+        "URGENTE", transport=telegram_env.m.TELEGRAM_TRANSPORT
+    )
+    assert result["message_ids"] == [999]
+    assert result["envios"] == [
+        {"chat_sha": telegram_env.m._telegram_hash("111"), "message_id": 999}
+    ]
+    assert "disable_notification" not in calls[0]
+    assert (
+        telegram_env.m._urllib_telegram_transport.__code__.co_consts.count(False) >= 1
+    )

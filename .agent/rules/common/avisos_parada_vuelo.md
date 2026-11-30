@@ -246,3 +246,11 @@ el canal esta activado y usa el aviso de escritorio para NO_MEDIDO o ROTO.
 
 La frontera C-1 limita `--ask` a tres tipos cerrados: `decision_proceso`, `si_no_memoria` y
 `eleccion_cola`. Las respuestas de esos tipos no son ordenes de autoridad.
+
+El mismo tick comprueba también la liveness del poller único mediante
+`telegram_poller_heartbeat.json`, fuera del inventario de detectores seleccionables. Si el canal
+está `ACTIVO` y el heartbeat supera tres ciclos de antigüedad, emite el aviso
+`telegram-poller-parado` por la vía de escritorio. Si nunca existe heartbeat, imprime
+`poller: NO_DESPLEGADO` sin crear aviso; un heartbeat fresco no produce salida. La comprobación
+no consume `getUpdates`, no modifica el offset y no autoriza push, GO de relevo ni órdenes de
+autoridad.
