@@ -1,3 +1,10 @@
+# 2026-11-30 - WOT-2026-124j: Tramo A (M1) memoria por familias
+
+### Added
+- Universo vigente deduplicado, particion total por dominio, CLI `--families` /
+  `--family <dominio> --page N`, reachability health trigger, y desglose de
+  expulsadas L2 por familia.
+
 # 2026-10-27 - WOT-2026-129y: cobertura elegible declarada para check_loop_execution
 
 ### Added

@@ -25,22 +25,20 @@ def _rule_entries(n: int, *, prefix: str = "regla") -> list[dict]:
 
 
 # =============================================================================
-# Test (1): generate_memory_rules_md produces IDENTICAL bytes before/after change
+# Test (1): generate_memory_rules_md preserves the old body and adds the family block
 # =============================================================================
 
 
 def test_127f_generate_memory_rules_md_bytes_unchanged() -> None:
     """BEFORE/DURING/AFTER: Verifica que generate_memory_rules_md produce los
-    mismos bytes que la version ANTES del cambio (1ea8c50c).
+    el cuerpo historico y anade solo el bloque de familias expulsadas.
 
-    El cambio de _extract_rules_from_entries es ADITIVO: solo anadimos la clave
-    'expelled' al dict de retorno. La funcion generate_memory_rules_md lee
-    extraction['rules'] y construye el markdown del mismo modo -- la clave
-    'expelled' vive solo en el dict, no en el output de markdown.
+    El bloque viejo de tres lineas se conserva; el bloque nuevo queda detras
+    y empieza con la clave ``Expelled by family:``.
 
     Metodo: generamos el output contra un corpus fijo y lo comparamos contra un
-    string LITERAL que contiene el output medido de la version pre-change
-    (1ea8c50c) sobre el MISMO corpus.
+    string LITERAL que contiene el cuerpo medido de la version pre-change
+    (1ea8c50c), mas la clave nueva requerida.
 
     Mutation: si introduce un cambio no esperado en el flujo de
     generate_memory_rules_md, el assert fallara.
@@ -86,6 +84,7 @@ def test_127f_generate_memory_rules_md_bytes_unchanged() -> None:
         "Total rules: 3\n"
         "Candidates: 3\n"
         "Expelled by cap: 0\n"
+        "Expelled by family:\n"
         "\n"
         "Rules derived deterministically from observations.jsonl. "
         "Each rule carries an ID (R-XXX), domain, wing, source ticket, and signal text.\n"
@@ -191,6 +190,52 @@ def test_127f_35_candidates_expelled_5_in_recency_order() -> None:
     kept_signals = {r["signal"] for r in result["rules"]}
     expelled_signals = {e["signal"] for e in result["expelled"]}
     assert kept_signals.isdisjoint(expelled_signals)
+
+
+def test_d07_l2_header_groups_expelled_by_family_and_old_readers_stay_stable(
+    tmp_path: Path,
+) -> None:
+    """The new family block accounts for cap expulsions without changing old readers."""
+    from scripts import check_memory_health
+    from scripts.memory_consolidate import (
+        MAX_L2_RULES,
+        _extract_rules_from_entries,
+        _read_published_header,
+        generate_memory_rules_md,
+    )
+
+    base = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    entries = [
+        {
+            "signal": f"Family accounting rule {i} must remain visible and be re-measured before merge.",
+            "domain": "testing" if i % 2 else "review-quality",
+            "source_ticket": f"WOT-2026-{i:03d}a",
+            "topic": f"family-{i}",
+            "timestamp": (base + timedelta(days=i)).isoformat(),
+        }
+        for i in range(MAX_L2_RULES + 5)
+    ]
+
+    actual = generate_memory_rules_md(entries)
+    expected = _extract_rules_from_entries(entries)
+    expelled = expected["candidates"] - len(expected["rules"])
+    grouped = [
+        int(line.split(":", 1)[1].split()[0])
+        for line in actual.splitlines()
+        if line.startswith("- ")
+        and "lecciones; python scripts/memory_context.py" in line
+    ]
+    assert "Expelled by family:" in actual
+    assert sum(grouped) == expelled
+
+    rules_path = tmp_path / "memory_rules.md"
+    rules_path.write_text(actual, encoding="utf-8")
+    assert check_memory_health._EXPELLED_RE.search(actual).group(1) == str(expelled)
+    assert _read_published_header(rules_path) == {
+        "Total rules": len(expected["rules"]),
+        "Candidates": expected["candidates"],
+        "Expelled by cap": expelled,
+    }
 
 
 # =============================================================================

@@ -195,12 +195,17 @@ def _anchored_env():
 
 
 from bus.memory_loader import (  # noqa: E402
+    FAMILY_NO_DOMAIN,
     INDEX_BUDGET_CHARS,
+    VALID_DOMAINS,
+    family_buckets,
+    family_page,
     get_compact_context,
     get_memory_tier_status,
     get_session_index,
     index_line,
     recall_observations,
+    vigent_universe,
 )
 from bus.portable_memory_archive import iter_archive_months  # noqa: E402
 
@@ -937,8 +942,9 @@ def _write_recall_log(
 ) -> None:
     """Append a JSON line with telemetry for this recall execution.
 
-    WOT-2026-124f / WOT-2026-124g. A JSON line per --recall execution
-    (query/ticket/id/plain), append-only, at ``<raiz>/.agent/runtime/memory/recall_log.jsonl``.
+    WOT-2026-124f / WOT-2026-124g. A JSON line per --recall or family
+    execution (query/ticket/id/plain/families/family), append-only, at
+    ``<raiz>/.agent/runtime/memory/recall_log.jsonl``.
 
     Schema v2 (WOT-2026-124g): adds ``session`` (first 12 hex chars of
     ``sha256(CLAUDE_CODE_SESSION_ID)``, or null).  The raw environment
@@ -999,6 +1005,40 @@ def _write_recall_log(
             f"[WARN] recall log: cannot write to {log_file}",
             file=sys.stderr,
         )
+
+
+def _print_families() -> list[dict]:
+    """Print the complete family map and return its active entries."""
+    universe = vigent_universe()
+    buckets = family_buckets(universe)
+    print("# Familias de memoria")
+    for family, entries in buckets.items():
+        print(
+            f"- {family}: {len(entries)} lecciones; "
+            f"python scripts/memory_context.py --family {family} --page 1"
+        )
+    return universe
+
+
+def _run_family(family: str, page: int) -> list[dict] | None:
+    """Print one family page, returning its entries for recall telemetry."""
+    valid_families = set(VALID_DOMAINS) | {FAMILY_NO_DOMAIN}
+    if family not in valid_families:
+        print(
+            f"Dominio invalido: {family!r}. Usa --families para ver las familias.",
+            file=sys.stderr,
+        )
+        return None
+    if page < 1:
+        print("--page debe ser >= 1.", file=sys.stderr)
+        return None
+    try:
+        rendered = family_page(family, page)
+    except IndexError:
+        print(f"Pagina fuera de rango para la familia {family!r}.", file=sys.stderr)
+        return None
+    print(rendered["text"])
+    return rendered["entries"]
 
 
 # ASIGNACIONES:BEGIN sha=849ee9075cd4bebd
@@ -1110,6 +1150,23 @@ def main() -> int:
         "--compact",
         action="store_true",
         help="Print compact context (L3 + L2 combined)",
+    )
+    parser.add_argument(
+        "--families",
+        action="store_true",
+        help="List every memory family and its active lesson count",
+    )
+    parser.add_argument(
+        "--family",
+        type=str,
+        default=None,
+        help="Print one active memory family (use --page for pagination)",
+    )
+    parser.add_argument(
+        "--page",
+        type=int,
+        default=1,
+        help="One-based page number for --family (default: 1)",
     )
     parser.add_argument(
         "--status",
@@ -1243,6 +1300,18 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
             return 1
         mode = "compact"
 
+    if getattr(args, "families", False):
+        if mode:
+            print("Error: Use only one mode flag at a time", file=sys.stderr)
+            return 1
+        mode = "families"
+
+    if getattr(args, "family", None) is not None:
+        if mode:
+            print("Error: Use only one mode flag at a time", file=sys.stderr)
+            return 1
+        mode = "family"
+
     if args.status:
         if mode:
             print("Error: Use only one mode flag at a time", file=sys.stderr)
@@ -1270,6 +1339,11 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
     # Default mode
     if not mode:
         mode = "bootstrap"
+
+    page = getattr(args, "page", 1)
+    if page != 1 and mode != "family":
+        print("--page solo se puede usar con --family.", file=sys.stderr)
+        return 1
 
     # Execute mode
     if mode == "bootstrap":
@@ -1304,6 +1378,28 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
         else:
             print("# Compact Context\n\nNo memory files found.", file=sys.stderr)
             return 1
+
+    elif mode == "families":
+        observations = _print_families()
+        _write_recall_log(
+            Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+            args.caller,
+            "families",
+            "",
+            observations,
+        )
+
+    elif mode == "family":
+        observations = _run_family(args.family, page)
+        if observations is None:
+            return 1
+        _write_recall_log(
+            Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+            args.caller,
+            "family",
+            args.family,
+            observations,
+        )
 
     elif mode == "status":
         print(_format_status())

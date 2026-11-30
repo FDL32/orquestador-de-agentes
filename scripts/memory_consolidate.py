@@ -26,6 +26,7 @@ _MOTOR_ROOT_BOOTSTRAP = Path(__file__).resolve().parent.parent
 if str(_MOTOR_ROOT_BOOTSTRAP) not in sys.path:
     sys.path.insert(0, str(_MOTOR_ROOT_BOOTSTRAP))
 
+from bus.memory_loader import observation_family  # noqa: E402
 from bus.portable_memory_archive import (  # noqa: E402
     dedup_key,
     generate_stable_id,
@@ -457,6 +458,7 @@ def _extract_rules_from_entries(
                 {
                     "id": entry.get("id"),
                     "topic": entry.get("topic", "general"),
+                    "domain": entry.get("domain"),
                     "timestamp": entry.get("timestamp", ""),
                     "source_ticket": entry.get("source_ticket", "unknown"),
                     "signal": _truncate_signal(signal, 160),
@@ -491,6 +493,10 @@ def generate_memory_rules_md(entries: list[dict[str, Any]]) -> str:
     """
     extraction = _extract_rules_from_entries(entries)
     rules = extraction["rules"]
+    expelled_by_family: dict[str, int] = {}
+    for candidate in extraction["expelled"]:
+        family = observation_family(candidate)
+        expelled_by_family[family] = expelled_by_family.get(family, 0) + 1
 
     lines = [
         "# Memory Rules (L2)",
@@ -498,6 +504,12 @@ def generate_memory_rules_md(entries: list[dict[str, Any]]) -> str:
         f"Total rules: {len(rules)}",
         f"Candidates: {extraction['candidates']}",
         f"Expelled by cap: {extraction['candidates'] - len(rules)}",
+        "Expelled by family:",
+        *(
+            f"- {family}: {count} lecciones; python scripts/memory_context.py "
+            f"--family {family} --page 1"
+            for family, count in sorted(expelled_by_family.items())
+        ),
         "",
         "Rules derived deterministically from observations.jsonl. "
         "Each rule carries an ID (R-XXX), domain, wing, source ticket, and signal text.",

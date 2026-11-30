@@ -18,6 +18,8 @@ python <MOTOR_ROOT>/scripts/memory_context.py --bootstrap
 # Expansion dirigida -- obligatoria antes de medir o disenar:
 python <MOTOR_ROOT>/scripts/memory_context.py --recall --query "<termino>" --limit 10
 python <MOTOR_ROOT>/scripts/memory_context.py --recall --id obs-<slug>
+python <MOTOR_ROOT>/scripts/memory_context.py --families
+python <MOTOR_ROOT>/scripts/memory_context.py --family <dominio> --page 1
 ```
 
 `--recall --id` es fail-closed: si el slug no existe, devuelve error.
@@ -39,22 +41,14 @@ contador por domain, una seccion `## Family Summaries` con un resumen corto
 eje de "de que TEMA quiero profundizar" (ortogonal al eje de profundidad
 L0/L1/L2). Esa seccion es un INDICE, no el desglose completo.
 
-Para profundizar verticalmente en un domain concreto, la ruta NO es
-`--recall --query <termino libre>` (busqueda por similitud, sin garantia de
-devolver TODAS las reglas de ese domain): es el desglose dedicado, sin
-capar por cardinalidad, `bus/memory_loader.py::get_review_context(domain=
-"<domain>")`. **Hoy esta funcion NO tiene flag de CLI propio** -- solo se
-invoca desde Python (hoy, el unico consumidor en produccion es el review
-bridge del Manager, `bus/review_observations.py`). Un agente que quiera
-este desglose completo desde una sesion normal lo hace con un snippet corto
-(`python -c "from bus.memory_loader import get_review_context;
-print(get_review_context(domain='<domain>'))"` con `sys.path` apuntando al
-`<MOTOR_ROOT>`), no con un flag que no existe -- exponer un `--domain` en
-`memory_context.py` es trabajo NO incluido en este ticket (WOT-2026-096a),
-que solo pide que el bootstrap DECLARE la ruta, no que la convierta en CLI.
-La cadena completa de profundizacion es: resumen de `Family Summaries`
-(L3') -> desglose completo del domain (L2', `get_review_context`) ->
-observacion cruda individual (L1, `--recall --id obs-<slug>`).
+Para profundizar verticalmente en un domain concreto, usa el comando real
+`python <MOTOR_ROOT>/scripts/memory_context.py --family <dominio> --page N`.
+`--families` muestra todas las familias, sus conteos y el comando para entrar
+en cada una; una familia grande se recorre pagina a pagina sin capar su
+cardinalidad. La cadena completa es: mapa de familias (`--families`) ->
+pagina del domain (`--family <dominio> --page N`) -> observacion cruda
+individual (`--recall --id obs-<slug>` o `--recall --query <topic>` cuando no
+hay id).
 
 ## Cuando ejecutar
 

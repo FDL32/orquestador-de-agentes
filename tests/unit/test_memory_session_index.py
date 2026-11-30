@@ -298,6 +298,21 @@ def test_cli_bootstrap_is_bounded_and_carries_the_session_sections(monkeypatch, 
     assert "M4/M5" in out
 
 
+def test_d06_session_context_names_family_commands_and_keeps_caps(monkeypatch):
+    """The assembled startup context exposes both family doors and stays bounded."""
+    original_caps = (
+        ml.INDEX_BUDGET_CHARS,
+        ml.SESSION_CONTEXT_MAX_CHARS,
+    )
+    monkeypatch.setattr(memory_context, "get_session_index", lambda _budget: "INDEX")
+    context, failed = memory_context._session_context()
+    assert failed is False
+    assert "--families" in context
+    assert "--family <dominio>" in context
+    assert len(context) <= ml.SESSION_CONTEXT_MAX_CHARS
+    assert original_caps == (ml.INDEX_BUDGET_CHARS, ml.SESSION_CONTEXT_MAX_CHARS)
+
+
 def test_cli_full_enumerates_every_lesson_in_the_same_wrapper(monkeypatch, capsys):
     """Ronda 4 #46 + ronda 5 (sonnet/kilo): `--full` lleva el mismo envoltorio
     y enumera TODAS las lecciones. La version anterior llamaba a

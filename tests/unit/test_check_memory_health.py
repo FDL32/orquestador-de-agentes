@@ -8,8 +8,11 @@ compound noise criterion, the published denominator and the schema validator.
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
+import scripts.check_memory_health as health
 from scripts.check_memory_health import (
     _REGENERATED_RE,
     main,
@@ -54,6 +57,70 @@ def _root(
 
 def _fired(measure: dict) -> set[str]:
     return {t["id"] for t in measure["triggers"] if t["fired"]}
+
+
+def test_d08a_family_reachability_trigger_is_hermetic_and_names_missing_ids(
+    tmp_path, monkeypatch
+) -> None:
+    entries = [
+        {"id": "obs-visible", "topic": "t", "source_ticket": "T-1"},
+        {"id": "obs-hidden", "topic": "t", "source_ticket": "T-2"},
+    ]
+    monkeypatch.setattr(health, "vigent_universe", lambda: entries)
+    monkeypatch.setattr(
+        health,
+        "family_page",
+        lambda family, page, *, observations: {
+            "entries": observations if family == "testing" else [],
+            "total_pages": 1,
+        },
+    )
+    healthy = measure_root(tmp_path / "healthy", run_validate=False)
+    assert "e" not in _fired(healthy)
+
+    monkeypatch.setattr(
+        health,
+        "family_page",
+        lambda family, page, *, observations: {
+            "entries": observations[:1] if family == "testing" else [],
+            "total_pages": 1,
+        },
+    )
+    broken = measure_root(tmp_path / "broken", run_validate=False)
+    trigger = next(item for item in broken["triggers"] if item["id"] == "e")
+    assert trigger["fired"] is True
+    assert "obs-hidden" in trigger["detail"]
+
+
+def test_d08b_productive_health_output_has_fifth_trigger_and_two_callers():
+    script = Path(__file__).resolve().parents[2] / "scripts" / "check_memory_health.py"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--project-root",
+            str(script.parents[1]),
+            "--skip-validate",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "(e)" in result.stdout
+    callers = []
+    for relative in (".agent/hooks", "scripts/closeout_steps"):
+        base = script.parents[1] / relative
+        callers.extend(
+            str(path.relative_to(script.parents[1]).as_posix())
+            for path in base.rglob("*.py")
+            if "check_memory_health.py"
+            in path.read_text(encoding="utf-8", errors="replace")
+        )
+    assert set(callers) == {
+        ".agent/hooks/session_start_hook.py",
+        "scripts/closeout_steps/memory_health.py",
+    }
 
 
 def test_a_noisy_l1_fires_criterion_d_and_publishes_the_denominator(tmp_path) -> None:
@@ -421,7 +488,7 @@ def test_layer_warning_is_not_a_trigger(tmp_path) -> None:
     measure = measure_root(_root(tmp_path, "r", lessons=2), run_validate=False)
     assert measure["warnings"]
     assert _fired(measure) == set()
-    assert {t["id"] for t in measure["triggers"]} == {"a", "b", "c", "d"}
+    assert {t["id"] for t in measure["triggers"]} == {"a", "b", "c", "d", "e"}
 
 
 def test_text_output_prints_the_aviso_only_when_a_layer_is_missing(

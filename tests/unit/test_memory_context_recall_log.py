@@ -90,6 +90,7 @@ def _build_args(
         if caller != "agent":
             cmd.extend(["--caller", caller])
         return parser.parse_args(cmd)
+
     elif mode == "ticket":
         cmd = ["--recall", "--ticket", ticket or "WOT-2026-124f"]
         if caller != "agent":
@@ -105,6 +106,31 @@ def _build_args(
         if caller != "agent":
             cmd.extend(["--caller", caller])
         return parser.parse_args(cmd)
+
+
+def _build_family_args(
+    *, families: bool = False, family: str | None = None, caller: str = "agent"
+) -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bootstrap", action="store_true")
+    parser.add_argument("--full", action="store_true")
+    parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--recall", action="store_true")
+    parser.add_argument("--why", default=None)
+    parser.add_argument("--usage-report", action="store_true")
+    parser.add_argument("--since", default=None)
+    parser.add_argument("--window-days", type=int, default=30)
+    parser.add_argument("--families", action="store_true")
+    parser.add_argument("--family", default=None)
+    parser.add_argument("--page", type=int, default=1)
+    parser.add_argument("--caller", default="agent")
+    cmd = ["--caller", caller]
+    if families:
+        cmd.insert(0, "--families")
+    else:
+        cmd[0:0] = ["--family", family or "testing"]
+    return parser.parse_args(cmd)
 
 
 def _load_log_lines(log_file: Path) -> list[dict]:
@@ -580,3 +606,40 @@ def test_real_parser_default_caller_is_agent(monkeypatch, tmp_path):
     log_file = tmp_path / ".agent" / "runtime" / "memory" / "recall_log.jsonl"
     lines = [json.loads(x) for x in log_file.read_text(encoding="utf-8").splitlines()]
     assert [ln["caller"] for ln in lines] == ["agent"]
+
+
+def test_d09_families_mode_logs_default_agent_caller(monkeypatch, tmp_path):
+    from scripts import memory_context as mc
+
+    root = tmp_path / "families"
+    root.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    obs = [{"id": "obs-family", "topic": "testing", "signal": "s"}]
+    monkeypatch.setattr(mc, "vigent_universe", lambda: obs)
+    monkeypatch.setattr(mc, "family_buckets", lambda universe: {"testing": universe})
+    assert mc._run(_build_family_args(families=True)) == 0
+    entry = _load_log_lines(
+        root / ".agent" / "runtime" / "memory" / "recall_log.jsonl"
+    )[0]
+    assert entry["mode"] == "families"
+    assert entry["caller"] == "agent"
+
+
+def test_d09_family_mode_logs_explicit_caller(monkeypatch, tmp_path):
+    from scripts import memory_context as mc
+
+    root = tmp_path / "family"
+    root.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    obs = [{"id": "obs-family", "topic": "testing", "signal": "s"}]
+    monkeypatch.setattr(
+        mc,
+        "family_page",
+        lambda _family, _page: {"text": "Familia\n- obs-family: s", "entries": obs},
+    )
+    assert mc._run(_build_family_args(family="testing", caller="builder")) == 0
+    entry = _load_log_lines(
+        root / ".agent" / "runtime" / "memory" / "recall_log.jsonl"
+    )[0]
+    assert entry["mode"] == "family"
+    assert entry["caller"] == "builder"

@@ -30,6 +30,11 @@ revisar el otro en el mismo commit. No confundir con `.agent/runtime/memory/memo
    cobertura, con fallback por terminos) o
    `python scripts/memory_context.py --recall --id obs-<slug>` (exacto,
    fail-closed). Ejecutalo ANTES de medir o disenar.
+- **La expansion por familia** empieza con
+  `python scripts/memory_context.py --families`, que lista todas las familias y
+  sus conteos; despues usa
+  `python scripts/memory_context.py --family <dominio> --page N` para recorrer
+  una familia completa, sin capar su cardinalidad.
 - **El archive portable se lee como UNION de MOTOR + root activo.** Son conjuntos
   DISJUNTOS y ambos importan: el motor trae las lecciones de ingenieria, el
   destino las de topologia. Medido 2026-08-17: 207 + 135, interseccion CERO.

@@ -116,6 +116,7 @@ _EXPANSION_HINT = (
     "- antes de medir, disenar o proponer una barrera: --recall --query sobre ese tema\n"
     '- antes de commit, suite, push o cierre: --recall --query "<cierre|suite|push>"\n'
     "- al ver un id relevante en el indice: --recall --id <id>\n"
+    "- para navegar la memoria por familias: --families o --family <dominio>\n"
 )
 
 # Mensaje de FALLO de carga: distinto del de corpus vacio (ronda 4 #59). Lleva

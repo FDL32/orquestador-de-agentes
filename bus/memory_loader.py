@@ -83,6 +83,7 @@ _resolve_motor_root_from_link = importlib.import_module(
 # from `scripts/reconcile_portable_memory.py` -- that would invert the dependency
 # (bus -> scripts) and drag in `--apply` and the "promoted == is in a commit"
 # semantics, which belong to reconcile and not to a reader.
+from bus.observation_domains import VALID_DOMAINS  # noqa: E402
 from bus.portable_memory_archive import (  # noqa: E402
     CorruptArchiveError,
     dedup_key,
@@ -1407,6 +1408,158 @@ def _recallable_observations() -> list[dict[str, Any]]:
         key=lambda obs: str(obs.get("timestamp") or ""),
         reverse=True,
     )
+
+
+FAMILY_NO_DOMAIN = "sin-dominio"
+
+
+def vigent_universe() -> list[dict[str, Any]]:
+    """Return the deduplicated, non-stale lesson universe.
+
+    Before: the recallable pool may contain duplicate keys and observations
+        whose status is no longer active.
+    During: keep the newest observation for each ``dedup_key`` and remove the
+        statuses excluded from the active index.
+    After: return the complete active lesson universe, newest first, without a
+        cardinality cap. STALE-AFTER: WOT-2026-127h, WOT-2026-168a
+    """
+    return [
+        observation
+        for observation in _dedup_newest(_recallable_observations())
+        if observation.get("status") not in _STALE_STATUSES
+    ]
+
+
+def observation_family(observation: dict[str, Any]) -> str:
+    """Return the canonical family bucket for one observation.
+
+    Before: ``observation`` may omit ``domain`` or carry an unknown value.
+    During: accept only the canonical domain vocabulary and route every other
+        value to the explicit ``sin-dominio`` bucket.
+    After: return exactly one family name; no observation is discarded.
+    """
+    domain = observation.get("domain")
+    if isinstance(domain, str) and domain in VALID_DOMAINS:
+        return domain
+    return FAMILY_NO_DOMAIN
+
+
+def family_buckets(
+    observations: list[dict[str, Any]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Partition the active universe into every canonical family bucket.
+
+    Before: ``observations`` is optionally an already loaded active universe.
+    During: initializes all valid domains plus ``sin-dominio`` and assigns each
+        observation exactly once, preserving newest-first order per bucket.
+    After: returns a total partition whose counts sum to the input universe;
+        with no input, loads ``vigent_universe()``.
+    """
+    universe = vigent_universe() if observations is None else observations
+    names = [*sorted(VALID_DOMAINS), FAMILY_NO_DOMAIN]
+    buckets = {name: [] for name in names}
+    for observation in universe:
+        buckets[observation_family(observation)].append(observation)
+    for entries in buckets.values():
+        entries[:] = _sorted_newest_first(entries)
+    return buckets
+
+
+def family_index_line(observation: dict[str, Any]) -> str:
+    """Render one family line using ``index_line`` and an expansion command."""
+    line = index_line(observation)
+    observation_id = observation.get("id")
+    if observation_id:
+        return f"{line} (--recall --id {observation_id})"
+    return line
+
+
+def _family_footer(family: str, page: int, total_pages: int) -> str:
+    """Render the page footer and the exact command for the next page."""
+    next_page = page + 1 if page < total_pages else page
+    action = "Siguiente pagina" if page < total_pages else "Ultima pagina; repetir"
+    return (
+        f"pagina {page} de {total_pages}\n"
+        f"{action}: python scripts/memory_context.py --family {family} "
+        f"--page {next_page}"
+    )
+
+
+def family_page(
+    family: str,
+    page: int,
+    *,
+    budget: int = INDEX_BUDGET_CHARS,
+    observations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Render one byte-budgeted family page without a cardinality cap.
+
+    Before: ``family`` is a canonical bucket, ``page`` is one-based and
+        ``budget`` is the existing session-index byte budget; ``observations``
+        optionally supplies an already loaded universe for a health probe.
+    During: formats every family entry with ``index_line`` and packs complete
+        UTF-8 lines into pages, reserving space for the footer.
+    After: returns ``page``, ``total_pages``, the page ``entries`` and rendered
+        ``text``. A family with no entries still returns one empty page.
+    """
+    buckets = family_buckets(observations)
+    entries = buckets[family]
+    rendered_lines = [family_index_line(entry) for entry in entries]
+    header = f"Familia: {family} ({len(entries)} lecciones)"
+    if not rendered_lines:
+        total_pages = 1
+        if page != 1:
+            raise IndexError("pagina fuera de rango")
+        return {
+            "family": family,
+            "page": page,
+            "total_pages": total_pages,
+            "entries": [],
+            "text": "\n".join(
+                [header, "0 lecciones en esta familia", _family_footer(family, 1, 1)]
+            ),
+        }
+
+    footer_reserve = len(
+        _family_footer(family, len(rendered_lines), len(rendered_lines)).encode("utf-8")
+    )
+    payload_budget = max(
+        1,
+        budget - len(header.encode("utf-8")) - len(b"\n") - footer_reserve - 2,
+    )
+    pages: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    used = 0
+    for index, line in enumerate(rendered_lines):
+        line_bytes = len(line.encode("utf-8")) + 1
+        if current and used + line_bytes > payload_budget:
+            pages.append(current)
+            current = []
+            used = 0
+        current.append((index, line))
+        used += line_bytes
+    if current:
+        pages.append(current)
+
+    total_pages = len(pages)
+    if page < 1 or page > total_pages:
+        raise IndexError("pagina fuera de rango")
+    selected = pages[page - 1]
+    selected_entries = [entries[index] for index, _ in selected]
+    text = "\n".join(
+        [
+            header,
+            *(line for _, line in selected),
+            _family_footer(family, page, total_pages),
+        ]
+    )
+    return {
+        "family": family,
+        "page": page,
+        "total_pages": total_pages,
+        "entries": selected_entries,
+        "text": text,
+    }
 
 
 def recall_observations(

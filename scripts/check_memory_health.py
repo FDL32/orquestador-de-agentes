@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -60,7 +61,15 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_SCRIPTS_DIR.parent))
 sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from bus.memory_loader import (  # noqa: E402
+    FAMILY_NO_DOMAIN,
+    VALID_DOMAINS,
+    family_page,
+    vigent_universe,
+)
+from bus.portable_memory_archive import dedup_key  # noqa: E402
 from memory_consolidate import MAX_L2_RULES, is_droppable_noise  # noqa: E402
+from runtime.project_root import get_agent_dir, resolve_project_root  # noqa: E402
 
 
 def _is_motor(root: Path) -> bool:
@@ -89,6 +98,48 @@ _EXPELLED_RE = re.compile(r"^Expelled by cap:\s*(\d+)\s*$", re.MULTILINE)
 
 def _memory_dir(root: Path) -> Path:
     return root / ".agent" / "runtime" / "memory"
+
+
+def _family_reachability_gaps(root: Path) -> list[dict[str, Any]]:
+    """Return active lessons absent from the complete family partition.
+
+    Before: ``root`` is the explicit root currently being measured.
+    During: temporarily anchors the shared loader to that root, obtains the
+        single active universe, and compares its keys with every family list.
+    After: returns the missing observations, including their ids when present;
+        the environment is restored even when a loader read fails.
+    """
+    previous = os.environ.get("AGENT_PROJECT_ROOT")
+    os.environ["AGENT_PROJECT_ROOT"] = str(root)
+    resolve_project_root.cache_clear()
+    get_agent_dir.cache_clear()
+    try:
+        universe = vigent_universe()
+        listed_observations: list[dict[str, Any]] = []
+        for family in [*sorted(VALID_DOMAINS), FAMILY_NO_DOMAIN]:
+            page = 1
+            while True:
+                rendered = family_page(
+                    family,
+                    page,
+                    observations=universe,
+                )
+                listed_observations.extend(rendered["entries"])
+                if page >= rendered["total_pages"]:
+                    break
+                page += 1
+    finally:
+        if previous is None:
+            os.environ.pop("AGENT_PROJECT_ROOT", None)
+        else:
+            os.environ["AGENT_PROJECT_ROOT"] = previous
+        resolve_project_root.cache_clear()
+        get_agent_dir.cache_clear()
+
+    listed = {dedup_key(observation) for observation in listed_observations}
+    return [
+        observation for observation in universe if dedup_key(observation) not in listed
+    ]
 
 
 def _measure_l1(path: Path) -> dict[str, Any]:
@@ -433,6 +484,8 @@ def measure_root(root: Path, *, run_validate: bool = True) -> dict[str, Any]:
     else:
         published = f"expulsadas {l2['expelled']} de {l2['candidates']} candidatas"
     is_motor = _is_motor(root)
+    family_gaps = _family_reachability_gaps(root)
+    gap_names = [str(entry.get("id") or dedup_key(entry)) for entry in family_gaps]
     triggers = [
         {
             "id": "a",
@@ -464,6 +517,14 @@ def measure_root(root: Path, *, run_validate: bool = True) -> dict[str, Any]:
             "fired": l1["parsed"] > L1_MIN_ENTRIES and ratio > L1_NOISE_RATIO,
             "detail": f"L1 {l1['parsed']} entradas, ruido {l1['noise']}"
             f" ({ratio:.1%}; umbral {L1_MIN_ENTRIES} y {L1_NOISE_RATIO:.0%})",
+        },
+        {
+            "id": "e",
+            "fired": bool(family_gaps),
+            "detail": (
+                f"familias inalcanzables: {len(family_gaps)}"
+                + (f" (ids: {', '.join(gap_names)})" if gap_names else "")
+            ),
         },
     ]
     layers = _measure_layers(mem)
