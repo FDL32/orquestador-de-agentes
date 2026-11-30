@@ -975,7 +975,11 @@ def _tick(a):
         missing.extend(
             name
             for name, record in source_records.items()
-            if record.get("causa") and name not in missing
+            if (
+                record.get("causa")
+                and record.get("causa") != "SIN_FUENTE_CUPO"
+                and name not in missing
+            )
         )
     process_rc = 9 if missing else RC[state]
     text = f"QUOTA {state} (soft {soft}/hard {hard}){mark} | " + " | ".join(parts)

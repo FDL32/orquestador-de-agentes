@@ -1106,10 +1106,10 @@ def test_m01_sonda_codex_medida_no_cuenta_como_ausencia_del_monitor(rig):
 def test_m02_fuentes_no_monitorizadas_no_falsifican_ausencia_ni_peor(rig):
     """m-02: las fuentes declaradas no se leen del monitor ni elevan su peor dato.
 
-    Before: el censo contiene una cuenta monitor y tres cuentas con fuentes alternativas.
+    Before: el censo contiene una cuenta monitor y dos cuentas con fuentes alternativas.
     During: el monitor trae por error porcentajes altos para todas las cuentas alternativas.
     After: solo la cuenta monitor participa en la linea y las otras quedan NO_MEDIDO con
-        la causa visible; el rc 9 procede de sus fuentes no medidas, no de su ausencia.
+        la causa visible; el rc global sigue siendo el de la cuenta monitor medida.
     """
     rig.roster(
         raw=json.dumps(
@@ -1118,12 +1118,10 @@ def test_m02_fuentes_no_monitorizadas_no_falsifican_ausencia_ni_peor(rig):
                     "account_policy": {
                         "provider_map": {
                             "claude": "claude",
-                            "codex": "codex",
                             "local": "local",
                             "none": "none",
                         },
                         "account_sources": {
-                            "codex": "sonda_codex",
                             "local": "gasto_local",
                             "none": "ninguna",
                         },
@@ -1135,7 +1133,6 @@ def test_m02_fuentes_no_monitorizadas_no_falsifican_ausencia_ni_peor(rig):
     rig.monitor_out = json.dumps(
         accounts(
             claude=acct(10),
-            codex=acct(99),
             local=acct(98),
             none=acct(97),
         )
@@ -1145,10 +1142,10 @@ def test_m02_fuentes_no_monitorizadas_no_falsifican_ausencia_ni_peor(rig):
     payload = json.loads(text)
     by_account = {entry["cuenta"]: entry for entry in payload["accounts"]}
 
-    assert rc == 9 and payload["rc_info"] == 9
+    assert rc == 0 and payload["rc_info"] == 0
     assert text and "QUOTA_JSON_SCHEMA" in text
     assert by_account["claude"]["calidad_medida"] == "OK"
-    for account in ("codex", "local", "none"):
+    for account in ("local", "none"):
         assert by_account[account]["calidad_medida"] == "NO_MEDIDO"
         assert by_account[account]["block_pct"] is None
         assert by_account[account]["en_censo"] is True
@@ -1158,7 +1155,76 @@ def test_m02_fuentes_no_monitorizadas_no_falsifican_ausencia_ni_peor(rig):
     assert "fuentes_cupo" in payload
     assert payload["fuentes_cupo"]["local"]["causa"] == "SIN_FUENTE_CUPO"
     assert payload["fuentes_cupo"]["none"]["causa"] == "SIN_FUENTE_CUPO"
-    assert payload["fuentes_cupo"]["codex"]["fuente"] == "sonda_codex"
+
+
+def test_m01_repro_roster_g_sin_fuente_no_rompe_el_tick(rig):
+    """m-01: reproduce la propuesta de datos con solo fuentes sin medicion por diseno.
+
+    Before: antigravity y nan pertenecen al censo, pero sus fuentes son ninguna y gasto_local.
+    During: el monitor solo trae las dos cuentas Claude sanas y Codex no esta declarado.
+    After: el tick devuelve rc 0; las dos cuentas sin fuente siguen visibles como NO_MEDIDO
+        con SIN_FUENTE_CUPO y no contaminan el peor porcentaje.
+    """
+    rig.roster(
+        raw=json.dumps(
+            {
+                "quota": {
+                    "soft_freeze_block_pct": 101,
+                    "hard_stop_block_pct": 101,
+                    "account_policy": {
+                        "provider_map": {
+                            "claudeAgent": "brabander",
+                            "claudeAgent_alvarovans": "alvarovans",
+                            "antigravity": "antigravity",
+                            "opencode": "nan",
+                            "acpRegistry_kilo": "nan",
+                        },
+                        "account_sources": {
+                            "antigravity": "ninguna",
+                            "nan": "gasto_local",
+                        },
+                        "preferred_account": "alvarovans",
+                        "harbor_account": "brabander",
+                    },
+                }
+            }
+        )
+    )
+    rig.monitor_out = json.dumps(accounts(brabander=acct(42), alvarovans=acct(41)))
+
+    rc, encoded = rig.tick("--json")
+    payload = json.loads(encoded)
+    by_account = {entry["cuenta"]: entry for entry in payload["accounts"]}
+    assert rc == 0 and payload["rc_info"] == 0
+    assert by_account["brabander"]["calidad_medida"] == "OK"
+    assert by_account["alvarovans"]["calidad_medida"] == "OK"
+    for account in ("antigravity", "nan"):
+        assert by_account[account]["calidad_medida"] == "NO_MEDIDO"
+        assert by_account[account]["block_pct"] is None
+        assert payload["fuentes_cupo"][account]["causa"] == "SIN_FUENTE_CUPO"
+
+
+def test_m03_cuenta_monitor_implicita_ausente_sigue_dando_rc9(rig):
+    """m-03: una cuenta sin entrada account_sources conserva monitor implícito y rc 9."""
+    rig.roster(
+        raw=json.dumps(
+            {
+                "quota": {
+                    "account_policy": {
+                        "provider_map": {"claude": "claude", "monitor": "monitor"},
+                        "account_sources": {"claude": "monitor"},
+                    }
+                }
+            }
+        )
+    )
+    rig.monitor_out = json.dumps(accounts(claude=acct(10)))
+    rc, encoded = rig.tick("--json")
+    payload = json.loads(encoded)
+    missing = next(item for item in payload["accounts"] if item["cuenta"] == "monitor")
+    assert rc == 9 and payload["rc_info"] == 9
+    assert missing["calidad_medida"] == "NO_MEDIDO"
+    assert missing["en_censo"] is True
 
 
 def test_m05_sonda_codex_medida_no_medida_y_duplicada(rig):
