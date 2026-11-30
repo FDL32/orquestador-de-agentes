@@ -4829,6 +4829,30 @@ def test_wot248b_d13_confirmar_persiste_clave_mensajes_y_rechaza_reuso(
     assert question_path.read_bytes() == before
 
 
+def test_wot248b_d20_ask_persiste_clave_y_mensajes(telegram_env, monkeypatch):
+    """D20: ``ask_question`` también persiste la clave y los mensajes aceptados."""
+    _activate_telegram(telegram_env)
+    roster, registry = _sender_sources(telegram_env.dir)
+    monkeypatch.setenv("FLIGHT_ROSTER_PATH", str(roster))
+    monkeypatch.setenv("SESSION_REGISTRY_PATH", str(registry))
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    sent = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        sent.append(kwargs),
+        {"ok": True, "result": {"message_id": 700 + len(sent)}},
+    )[1]
+
+    assert telegram_env.m.main(_ask_argv(telegram_env)) == 0
+    question_path = telegram_env.dir / telegram_env.m.TELEGRAM_QUESTIONS_NAME
+    data = json.loads(question_path.read_text(encoding="utf-8"))
+    question = next(iter(data.values()))
+    assert question["clave"] == "q-plantilla"
+    assert question["mensajes"] == [
+        {"chat_sha": telegram_env.m._telegram_hash("111"), "message_id": 701}
+    ]
+    assert "chat_id" not in question["mensajes"][0]
+
+
 def test_wot248b_d17_notify_anade_envios_sin_tocar_transporte(telegram_env):
     """D13/d-17: ``envios`` es aditivo y el transporte de comms conserva sonido."""
     _activate_telegram(telegram_env)

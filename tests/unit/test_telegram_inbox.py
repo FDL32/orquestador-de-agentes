@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import sys
 import types
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -523,6 +524,109 @@ def test_d06_d07_autoridad_se_marca_y_no_autoriza(inbox, tmp_path):
     marked, warning = inbox.m.classify_authority(row, "Go_Relevo_9")
     assert marked["rechazado_autoridad"] is True
     assert warning is True
+
+
+def test_d14_cadena_go_relevo_se_rechaza_sin_tocar_verify(tmp_path):
+    """D7/D14: la cadena usa su flujo real y conserva la misma frontera de autoridad."""
+    # Mutante T10: el espejo o una fila Telegram nunca puede convertirse en GO autorizado.
+    authorization = _load_authorization_module()
+    source_path = (
+        PATH.parents[2] / "scripts" / "flight" / "verify_user_authorization.py"
+    )
+    before = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    cases = [
+        ("agent", "telegram", "sender-1", "source-not-accepted"),
+        ("user", "telegram", "sender-1", "source-not-accepted"),
+        ("user", "web", "sender-1", "sender-thread"),
+        ("agent", "web", None, "source-not-accepted"),
+        ("agent", "web", "sender-1", "source-not-accepted"),
+    ]
+    now = datetime(2026, 1, 1, 0, 30, tzinfo=timezone.utc)
+    for index, (created_by, creation_source, sender, reason) in enumerate(cases, 1):
+        anchor_id = f"00000000-0000-0000-0000-{index:012d}"
+        candidate_id = f"00000000-0000-0000-0000-{index + 100:012d}"
+        created_at = "2026-01-01T00:01:00.000Z"
+        expires_at = "2026-01-01T01:00:00+00:00"
+        literal = f"{anchor_id} -> {candidate_id} 1k {expires_at}"
+        database = sqlite3.connect(tmp_path / f"d14-{index}.sqlite")
+        database.row_factory = sqlite3.Row
+        database.execute(
+            f"CREATE TABLE {authorization.SCHEMA_MESSAGES} "
+            "(message_id TEXT, thread_id TEXT, created_at TEXT, updated_at TEXT, "
+            "streaming INTEGER, payload_json TEXT)"
+        )
+        database.execute(
+            f"CREATE TABLE {authorization.SCHEMA_THREADS} "
+            "(thread_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT)"
+        )
+        database.execute(
+            f"INSERT INTO {authorization.SCHEMA_THREADS} VALUES (?,?,?,?)",  # noqa: S608 - production constant
+            (
+                "thread-chain",
+                "2026-01-01T00:00:00.000Z",
+                created_at,
+                None,
+            ),
+        )
+        database.execute(
+            f"INSERT INTO {authorization.SCHEMA_MESSAGES} VALUES (?,?,?,?,?,?)",  # noqa: S608 - production constant
+            (
+                anchor_id,
+                "thread-chain",
+                "2026-01-01T00:00:00.000Z",
+                "2026-01-01T00:00:00.000Z",
+                0,
+                json.dumps(
+                    {
+                        "createdBy": "user",
+                        "creationSource": "web",
+                        "senderThreadId": "sender-1",
+                        "text": "anchor",
+                    }
+                ),
+            ),
+        )
+        database.execute(
+            f"INSERT INTO {authorization.SCHEMA_MESSAGES} VALUES (?,?,?,?,?,?)",  # noqa: S608 - production constant
+            (
+                candidate_id,
+                "thread-chain",
+                created_at,
+                created_at,
+                0,
+                json.dumps(
+                    {
+                        "createdBy": created_by,
+                        "creationSource": creation_source,
+                        "senderThreadId": sender,
+                        "text": literal,
+                    }
+                ),
+            ),
+        )
+        database.commit()
+        record = authorization.ChainAuthorizationRecord.from_mapping(
+            {
+                "successors": [anchor_id, candidate_id],
+                "trigger_context_tokens": 1000,
+                "max_duration_hours": 12,
+                "created_at": created_at,
+                "expires_at": expires_at,
+                "message_id": candidate_id,
+                "literal_text": literal,
+                "text_sha256": authorization.sha256_text(literal),
+            }
+        )
+        decision = authorization.revalidate_chain_authorization(
+            database,
+            record=record,
+            anchor_message_id=anchor_id,
+            now=now,
+        )
+        assert decision.allowed is False
+        assert decision.reason == reason
+        database.close()
+    assert hashlib.sha256(source_path.read_bytes()).hexdigest() == before
 
 
 def test_d07_nota_normal_no_se_marca(inbox):
