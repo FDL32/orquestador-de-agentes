@@ -404,6 +404,63 @@ def test_inventario_derivado_de_plantilla_real_contiene_el_suelo_literal():
             )
 
 
+def test_inventario_derivado_omite_orden_retirada_de_plantilla(box, capsys):
+    """D7/M7: retirar una orden de la plantilla retira tambien su exigencia.
+
+    Before: la plantilla sintetica y sus latidos validos existen.
+    During: añade y retira una orden ``post_relevo_check.py`` del bloque de
+    coordinadora antes de derivar el inventario y ejecutar el gate real.
+    After: la entrada ausente no se deriva y el latido sin ella obtiene rc 0.
+    """
+    template = box.template.read_text(encoding="utf-8")
+    closing = "```\n<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->"
+    post_order = (
+        "{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/post_relevo_check.py "
+        "--flight-dir <flight-dir> --ops-dir <ops-dir> --backlog <backlog>"
+    )
+    with_post = template.replace(closing, f"{post_order}\n{closing}", 1)
+    assert post_order in with_post
+    box.template.write_text(
+        with_post.replace(post_order + "\n", "", 1), encoding="utf-8"
+    )
+
+    derived = chk._derive_template_inventory(box.motor)
+    assert not any(
+        script == "post_relevo_check.py"
+        for script, _flags, _ in derived["coordinadora"]
+    )
+    coordinator, supervisor = box.good()
+
+    rc, out = run(box.argv(coordinator, supervisor), capsys)
+
+    assert rc == 0, out
+
+
+def test_inventario_derivado_exige_orden_nueva_de_plantilla(box, capsys):
+    """D7/M7: añadir una orden nueva la vuelve obligatoria para el latido.
+
+    Before: la plantilla sintetica y sus latidos validos existen.
+    During: añade una variante nueva de ``quota_tick.py`` al bloque de
+    coordinadora, pero conserva el latido sin esa orden.
+    After: el gate real obtiene rc 1 y nombra la orden derivada que falta.
+    """
+    template = box.template.read_text(encoding="utf-8")
+    closing = "```\n<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->"
+    new_order = (
+        "{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/quota_tick.py "
+        "--flight-dir <flight-dir>"
+    )
+    box.template.write_text(
+        template.replace(closing, f"{new_order}\n{closing}", 1), encoding="utf-8"
+    )
+    coordinator, supervisor = box.good()
+
+    rc, out = run(box.argv(coordinator, supervisor), capsys)
+
+    assert rc == 1, out
+    assert "falta una orden VALIDA de quota_tick.py --flight-dir" in out
+
+
 def test_plantilla_sin_bloque_de_rol_es_ilegible(box, capsys):
     """Un bloque ausente no puede convertirse en inventario vacío y rc 0."""
     text = box.template.read_text(encoding="utf-8")
