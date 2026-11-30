@@ -720,9 +720,12 @@ def _format_archive_as_text(
         ]
     )
     lines.extend(_format_archive_line(obs) for obs in shown)
-    omitted_count = total - len(shown) - len(stale)
     shown_ids = {id(entry) for entry in shown}
     omitted = [entry for entry in vigent if id(entry) not in shown_ids]
+    # The compact caller may deduplicate the full archive against live L1
+    # entries before reaching this formatter. The footer count must describe
+    # the same local K-set as the family breakdown, not the pre-dedup total.
+    omitted_count = len(omitted)
     if omitted_count > 0:
         lines.append("")
         lines.append(

@@ -55,6 +55,11 @@ def _archive_omitted_total(text: str) -> int:
     return int(re.search(r"^\[(\d+) ", line).group(1))
 
 
+def _archive_projection(text: str) -> str:
+    """Return the shown archive projection without either footer variant."""
+    return text.split("\nFamilias no mostradas:", 1)[0].split("\n[", 1)[0].rstrip()
+
+
 def test_memory_index_footer_partitions_omitted_entries_by_family() -> None:
     observations = [
         _observation(i, domain=domain, include_id=i % 3 != 0)
@@ -135,6 +140,23 @@ def test_compact_archive_passes_full_corpus_to_formatter_and_partitions_k(
     assert _archive_omitted_total(rendered) == 656
     counts = _family_counts(rendered, "Familias no mostradas:")
     assert sum(counts.values()) == 656
-    assert rendered.split("\n[", 1)[0] == legacy_rendered.split("\n[", 1)[0]
+    assert _archive_projection(rendered) == _archive_projection(legacy_rendered)
     rendered_ids = re.findall(r"\((footer-\d+)\)$", rendered, re.MULTILINE)
     assert rendered_ids == [entry["id"] for entry in legacy_shown]
+
+
+def test_compact_footer_uses_deduplicated_archive_for_k(monkeypatch) -> None:
+    observations = [
+        _observation(i, domain="testing" if i % 2 else "review-quality")
+        for i in range(706)
+    ]
+    local_observations = observations[:15]
+    monkeypatch.setattr(ml, "_read_portable_archive", lambda: observations)
+    monkeypatch.setattr(ml, "_try_read_file", lambda _path: "")
+    monkeypatch.setattr(ml, "_read_observations", lambda: local_observations)
+
+    rendered = ml.get_compact_context()
+
+    counts = _family_counts(rendered, "Familias no mostradas:")
+    assert _archive_omitted_total(rendered) == sum(counts.values())
+    assert _archive_omitted_total(rendered) == 641
