@@ -381,6 +381,67 @@ def test_box_template_fixture_fija_el_suelo_literal_de_153k(box):
                 assert flag in text
 
 
+def test_inventario_derivado_de_box_es_igual_al_suelo_literal(box):
+    """El gate deriva el inventario sintético orden a orden, no de una lista manual."""
+    derived = chk._derive_template_inventory(box.motor)
+    actual = {
+        role: tuple((script, required) for script, required, _ in entries)
+        for role, entries in derived.items()
+    }
+    assert actual == INVENTORY_FLOOR
+
+
+def test_plantilla_sin_bloque_de_rol_es_ilegible(box, capsys):
+    """Un bloque ausente no puede convertirse en inventario vacío y rc 0."""
+    text = box.template.read_text(encoding="utf-8")
+    text = text.replace("<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->", "")
+    box.template.write_text(text, encoding="utf-8")
+    coord, sup = box.good()
+
+    rc, out = run(box.argv(coord, sup), capsys)
+
+    assert rc == 2
+    assert "plantilla de inventario" in out and "bloque de tick" in out
+
+
+def test_post_relevo_parser_real_se_modela_con_modulo_registrado():
+    """El parser con dataclass se carga con su nombre presente en sys.modules."""
+    path = _ROOT / "scripts" / "flight" / "post_relevo_check.py"
+
+    metadata = chk._python_parser_actions(path)
+
+    assert metadata["--flight-dir"].required
+    assert metadata["--ops-dir"].required
+    assert metadata["--backlog"].required
+
+
+def test_stop_consult_parser_no_modelable_queda_ilegible_por_orden():
+    """El subcomando posicional no modelable queda acotado a su orden candidata."""
+    checker = chk._Checker(_ROOT, sys.executable, None, dict(os.environ))
+    order = chk._Order(1, "stop_consult_mode.py status --report")
+
+    checker._check_script_arguments(
+        order, ["status", "--report"], "stop_consult_mode.py"
+    )
+
+    assert any(
+        kind == "U" and "posicional" in message for kind, message in order.problems
+    )
+
+
+def test_ruta_canonica_bajo_scripts_se_acepta():
+    """El guard acepta el script canonico fuera de scripts/flight solo en su ruta exacta."""
+    checker = chk._Checker(_ROOT, sys.executable, None, dict(os.environ))
+    order = chk._Order(1, "check_roster_matches_acting_thread.py")
+
+    checker._check_script(
+        order,
+        str(_ROOT / "scripts" / "check_roster_matches_acting_thread.py"),
+    )
+
+    assert order.problems == []
+
+
 # ------------------------------------------------------------------ ejemplos resueltos
 @windows_only
 def test_fila_131_latidos_correctos_dan_rc_0(box, capsys):
@@ -2105,6 +2166,9 @@ def test_r7_loader_roto_se_importa_y_publica_error_real(
 def test_r7_loader_real_es_control_positivo(tmp_path):
     """WOT-2026-160a DA: el productor real conserva contrato cargable."""
     assert chk._TICK_TRACE_CONTRACT_ERROR is None
+    template = tmp_path / "prompts" / "vuelo_pilares_templates" / "LATIDO_PLANTILLA.md"
+    template.parent.mkdir(parents=True)
+    template.write_text(Box._template_text(), encoding="utf-8")
     roster = tmp_path / "roster.json"
     roster.write_text("{}", encoding="utf-8")
     rc, lines = chk.run_check(

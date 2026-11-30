@@ -112,46 +112,28 @@ _SCRIPTS = (
     "tick_trace.py",
     "notify_user.ps1",
     SELF_NAME,
+    "check_roster_matches_acting_thread.py",
+    "post_relevo_check.py",
+    "stop_consult_mode.py",
 )
-# (script, flags exigidos, flags prohibidos): lo cubre UNA orden valida con ese script.
-# D2: tick_trace es OBLIGATORIO para la coordinadora, no solo permitido; sin la
-# linea la traza falta en silencio y el DoD de medicion de dos ticks consecutivos
-# no puede observarse ni verificarse.
-_INVENTORY: dict[str, tuple[tuple[str, frozenset[str], frozenset[str]], ...]] = {
+_CANONICAL_SCRIPT_PATHS = {
+    "check_roster_matches_acting_thread.py": Path("scripts")
+    / "check_roster_matches_acting_thread.py",
+    "post_relevo_check.py": Path("scripts") / "flight" / "post_relevo_check.py",
+    "stop_consult_mode.py": Path("scripts") / "flight" / "stop_consult_mode.py",
+}
+_TICK_BLOCK_MARKERS = {
     "coordinadora": (
-        ("comms_alert.py", frozenset({"--scan"}), frozenset()),
-        ("comms_alert.py", frozenset({"--event"}), frozenset()),
-        (
-            "flight_stall_check.py",
-            frozenset(),
-            frozenset({"--self-check", "--heartbeat-check"}),
-        ),
-        (
-            "flight_stall_check.py",
-            frozenset({"--self-check"}),
-            frozenset({"--heartbeat-check"}),
-        ),
-        ("quota_tick.py", frozenset(), frozenset()),
-        (
-            "tick_trace.py",
-            frozenset(
-                {
-                    "--ops-dir",
-                    "--coordinator",
-                    "--roster-sha12",
-                    "--guard-rc",
-                    "--quota-rc",
-                    "--quota-summary",
-                }
-            ),
-            frozenset({"--ts"}),
-        ),
-        (SELF_NAME, frozenset({"--alert"}), frozenset()),
+        "<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->",
+        "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->",
     ),
     "supervisora": (
-        ("notify_user.ps1", frozenset(), frozenset()),
-        ("quota_tick.py", frozenset(), frozenset()),
+        "<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
+        "<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
     ),
+}
+_SCRIPT_FORBIDDEN: dict[str, frozenset[str]] = {
+    "tick_trace.py": frozenset({"--ts"}),
 }
 _OPERATORS = (">>", "&>", "&&", ">", "|", ";", "&", "<")
 _DEV_PREFIX_RE = re.compile(r"\\\\\?\\[A-Za-z]:")
@@ -421,6 +403,101 @@ def extract_orders(text: str) -> tuple[list[tuple[int, str]], list[str]]:
     if fence_start:
         problems.append(f"linea {fence_start}: bloque ``` sin cerrar")
     return orders, problems
+
+
+def _template_tick_block(text: str, role: str) -> str:
+    """Extrae el bloque versionado de tick de ``role`` de la plantilla canonica.
+
+    Before: ``text`` es UTF-8 de ``LATIDO_PLANTILLA.md`` y ``role`` es uno de
+    los roles admitidos. During: localiza exactamente una pareja de marcadores
+    versionados y corta su contenido. After: devuelve el bloque sin los
+    marcadores; lanza ``Unreadable`` si falta, se duplica o esta invertido.
+    """
+    try:
+        opening, closing = _TICK_BLOCK_MARKERS[role]
+    except KeyError as exc:
+        raise Unreadable(f"rol sin bloque de tick en plantilla: {role}") from exc
+    if text.count(opening) != 1 or text.count(closing) != 1:
+        raise Unreadable(f"bloque de tick ausente o duplicado para {role}")
+    start = text.index(opening) + len(opening)
+    end = text.index(closing)
+    if end <= start:
+        raise Unreadable(f"bloque de tick invalido para {role}")
+    return text[start:end]
+
+
+def _template_inventory_entry(
+    order: str, role: str
+) -> tuple[str, frozenset[str], frozenset[str]]:
+    """Convierte una orden del bloque de plantilla en un item de inventario.
+
+    Before: ``order`` es una linea extraida del bloque de tick versionado.
+    During: tokeniza y encuentra el primer basename de script permitido, sin
+    interpretar valores de opciones como scripts. After: devuelve script,
+    flags y prohibiciones fijas; ``Unreadable`` evita inventarios parciales.
+    """
+    try:
+        words = [value for kind, value in tokenize(order) if kind == "word"]
+    except ValueError as exc:
+        raise Unreadable(
+            f"orden de plantilla no tokenizable para {role}: {exc}"
+        ) from exc
+    script_index = next(
+        (
+            index
+            for index, value in enumerate(words)
+            if _base(value).lower() in _SCRIPTS
+        ),
+        None,
+    )
+    if script_index is None:
+        raise Unreadable(
+            f"orden de plantilla sin script del inventario para {role}: {order}"
+        )
+    script = _base(words[script_index]).lower()
+    flags = frozenset(
+        value.split("=", 1)[0]
+        for value in words[script_index + 1 :]
+        if value.startswith("-")
+    )
+    forbidden = _SCRIPT_FORBIDDEN.get(script, frozenset())
+    if script == "flight_stall_check.py":
+        forbidden = frozenset({"--heartbeat-check"})
+        if "--self-check" not in flags:
+            forbidden = frozenset({"--self-check", "--heartbeat-check"})
+    return script, flags, forbidden
+
+
+def _derive_template_inventory(
+    motor_root: Path,
+) -> dict[str, tuple[tuple[str, frozenset[str], frozenset[str]], ...]]:
+    """Deriva el inventario obligatorio de los dos bloques de la plantilla.
+
+    Before: ``motor_root`` es el worktree autorizado. During: lee una unica
+    plantilla UTF-8 y transforma, en orden, cada orden de cada bloque de tick.
+    After: devuelve inventarios no vacios por rol; cualquier lectura, marcador
+    o linea no modelable produce ``Unreadable`` y nunca un inventario vacio.
+    """
+    path = motor_root / "prompts" / "vuelo_pilares_templates" / "LATIDO_PLANTILLA.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise Unreadable(
+            f"plantilla de latido no se puede leer: {path} ({type(exc).__name__})"
+        ) from exc
+    inventory: dict[str, tuple[tuple[str, frozenset[str], frozenset[str]], ...]] = {}
+    for role in ROLES:
+        block = _template_tick_block(text, role)
+        orders, problems = extract_orders(block)
+        if problems:
+            raise Unreadable(
+                f"bloque de tick ilegible para {role}: {'; '.join(problems)}"
+            )
+        entries = tuple(_template_inventory_entry(order, role) for _, order in orders)
+        if not entries:
+            raise Unreadable(f"bloque de tick vacio para {role}")
+        inventory[role] = entries
+    return inventory
 
 
 def tokenize(text: str) -> list[tuple[str, str]]:  # noqa: C901 - automata de estados de una pasada
@@ -846,7 +923,7 @@ class _Checker:
             order.bad("redireccion a un directorio que no existe")
         return toks[:-2]
 
-    def _check_script_arguments(
+    def _check_script_arguments(  # noqa: C901
         self, order: _Order, args: list[str], script: str
     ) -> None:
         """Valida toda la cola de argumentos con una tabla cerrada por script."""
@@ -854,7 +931,10 @@ class _Checker:
         if Path(script).is_absolute():
             if is_unc(script) or _DEV_PREFIX_RE.match(_norm(script)):
                 return
-            expected = (self.motor / "scripts" / "flight" / script_key).resolve()
+            relative = _CANONICAL_SCRIPT_PATHS.get(
+                script_key, Path("scripts") / "flight" / script_key
+            )
+            expected = (self.motor / relative).resolve()
             try:
                 actual = Path(script).resolve(strict=True)
             except (OSError, ValueError, RuntimeError):
@@ -867,6 +947,13 @@ class _Checker:
                 return
         script = script_key
         options = _SCRIPT_OPTION_META.get(script)
+        if options is None and script in _CANONICAL_SCRIPT_PATHS:
+            path = (self.motor / _CANONICAL_SCRIPT_PATHS[script]).resolve()
+            try:
+                options = _python_parser_actions(path)
+            except Exception as exc:
+                order.unreadable(f"parser real ausente para {script}: {exc}")
+                return
         if options is None:
             order.unreadable(f"parser real ausente para {script}")
             return
@@ -1013,7 +1100,7 @@ class _Checker:
         if not _same(real, expected):
             order.bad(f"el interprete no es el fijado ({expected}): {exe}")
 
-    def _check_script(self, order: _Order, raw: str) -> None:
+    def _check_script(self, order: _Order, raw: str) -> None:  # noqa: C901
         text = _norm(raw).lower()
         if "tmp_or8" in text:
             order.bad("el script vive en tmp_or8 (copia fuera del motor)")
@@ -1030,15 +1117,25 @@ class _Checker:
             order.bad(f"el script no existe o es un enlace roto: {raw}")
             return
         try:
-            flight = self.motor.joinpath("scripts", "flight").resolve(strict=True)
             motor = self.motor.resolve(strict=True)
-        except OSError as exc:
+            if _base(raw).lower() in _CANONICAL_SCRIPT_PATHS:
+                expected = (
+                    motor / _CANONICAL_SCRIPT_PATHS[_base(raw).lower()]
+                ).resolve(strict=True)
+                if not _same(real, expected):
+                    order.bad(
+                        f"el script no coincide con la ruta canonica bajo scripts/: {real}"
+                    )
+                    return
+            else:
+                flight = motor.joinpath("scripts", "flight").resolve(strict=True)
+                if not _contained(real, flight):
+                    order.bad(f"el script resuelve fuera de {flight}: {real}")
+                    return
+        except (OSError, ValueError, RuntimeError) as exc:
             order.unreadable(
-                f"motor-root sin scripts/flight resoluble ({type(exc).__name__})"
+                f"motor-root sin ruta de productor resoluble ({type(exc).__name__})"
             )
-            return
-        if not _contained(real, flight):
-            order.bad(f"el script resuelve fuera de {flight}: {real}")
             return
         if real.name.lower() != _base(raw).lower():
             order.bad(f"el enlace apunta a otro fichero ({real.name}): {raw}")
@@ -1071,7 +1168,12 @@ def _same(a: Path, b: Path) -> bool:
 
 
 # ----------------------------------------------------------------------------- informe
-def evaluate_latido(role: str, text: str, checker: _Checker) -> list[_Finding]:
+def evaluate_latido(
+    role: str,
+    text: str,
+    checker: _Checker,
+    inventory: dict[str, tuple[tuple[str, frozenset[str], frozenset[str]], ...]],
+) -> list[_Finding]:
     """Evalua un latido contra el inventario de su rol.
 
     Before: ``text`` ya leido, ``role`` valido, ``checker`` con el motor autorizado. During:
@@ -1140,7 +1242,7 @@ def evaluate_latido(role: str, text: str, checker: _Checker) -> list[_Finding]:
             )
         )
     used: set[int] = set()
-    for script, required, forbidden in _INVENTORY[role]:
+    for script, required, forbidden in inventory[role]:
         forbidden_orders = [
             o for o in evaluated if o.script == script and forbidden & o.flags
         ]
@@ -1247,6 +1349,13 @@ def run_check(
         read_roster(roster, motor_root)
     except Unreadable as exc:
         return EXIT_UNREADABLE, ["latido-check: ILEGIBLE", f"  - [U] roster: {exc}"]
+    try:
+        inventory = _derive_template_inventory(motor_root)
+    except Unreadable as exc:
+        return EXIT_UNREADABLE, [
+            "latido-check: ILEGIBLE",
+            f"  - [U] plantilla de inventario: {exc}",
+        ]
     checker = _Checker(motor_root, python_exe, git_exe, env)
     for role in ROLES:
         if role not in specs:
@@ -1259,7 +1368,7 @@ def run_check(
         except Unreadable as exc:
             findings.append(_Finding("U", role, "", str(exc)))
             continue
-        findings.extend(evaluate_latido(role, text, checker))
+        findings.extend(evaluate_latido(role, text, checker, inventory))
     rc = aggregate(findings)
     label = {EXIT_OK: "OK", EXIT_VIOLATION: "VIOLACION", EXIT_UNREADABLE: "ILEGIBLE"}[
         rc
@@ -1516,11 +1625,16 @@ def _python_parser_actions(
         return parser
 
     try:
-        spec = importlib.util.spec_from_file_location("latido_producer_probe", path)
+        module_name = "latido_producer_probe_" + path.stem
+        spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:
             raise RuntimeError(f"no se puede cargar parser: {path}")
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        sys.modules[spec.name] = module
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.modules.pop(spec.name, None)
 
         class _ArgparseProxy:
             ArgumentParser = staticmethod(factory)
@@ -1532,8 +1646,6 @@ def _python_parser_actions(
         module.main([])
     except _ParserCaptured as captured:
         return _actions_from_parser(captured.args[0])
-    finally:
-        pass
     raise RuntimeError(f"el productor no construyo parser: {path}")
 
 
@@ -1818,7 +1930,12 @@ _SCRIPT_OPTIONS = {
     for script, options in _SCRIPT_OPTION_META.items()
 }
 _SCRIPT_OPTION_CANONICAL_PATHS = {
-    name: (Path(__file__).resolve().parent / name).resolve() for name in _SCRIPTS
+    name: (
+        Path(__file__).resolve().parents[2] / "scripts" / "flight" / name
+        if name not in _CANONICAL_SCRIPT_PATHS
+        else Path(__file__).resolve().parents[2] / _CANONICAL_SCRIPT_PATHS[name]
+    ).resolve()
+    for name in _SCRIPTS
 }
 
 
