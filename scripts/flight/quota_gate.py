@@ -145,16 +145,21 @@ def measure(flight_dir):
     ]
     if failed_accounts:
         source_details = payload.get("fuentes_cupo", {})
-        declared_source_failures = (
-            all(
+        declared_source_failures = False
+        if isinstance(source_details, dict):
+            visible_source_failures = all(
                 isinstance(source_details.get(account), dict)
-                and source_details[account].get("fuente") != "monitor"
-                and source_details[account].get("causa")
+                and source_details[account].get("causa") == "SIN_FUENTE_CUPO"
                 for account in failed_accounts
             )
-            if isinstance(source_details, dict)
-            else False
-        )
+            all_declared_causes_are_source_gaps = all(
+                isinstance(detail, dict)
+                and detail.get("causa") in (None, "SIN_FUENTE_CUPO")
+                for detail in source_details.values()
+            )
+            declared_source_failures = (
+                visible_source_failures and all_declared_causes_are_source_gaps
+            )
         if declared_source_failures:
             return payload
         names = ", ".join(failed_accounts)

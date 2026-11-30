@@ -242,6 +242,91 @@ def test_m04_measure_conserva_payload_de_fuente_declarada_para_el_motivo(
     assert quota_gate.measure(flight_dir) == payload
 
 
+def test_m04_gate_fuente_invalida_ajena_bloquea_target_sano(
+    tmp_path, monkeypatch, capsys
+):
+    """m-04: una fuente invalida ajena no puede ocultarse ante un target sano."""
+    flight_dir = tmp_path / "flight"
+    flight_dir.mkdir()
+    roster = roster_for(
+        accounts={
+            "claudeAgent": "brabander",
+            "claudeAgent_alvarovans": "alvarovans",
+            "mala": "badacct",
+        }
+    )
+    roster["quota"]["account_policy"]["account_sources"] = {
+        "badacct": "fuente_desconocida"
+    }
+    (flight_dir / "flight_roster.json").write_text(json.dumps(roster), encoding="utf-8")
+    payload = {
+        "QUOTA_JSON_SCHEMA": 2,
+        "accounts": [
+            {"cuenta": "brabander", "calidad_medida": "OK", "block_pct": 42},
+            {"cuenta": "badacct", "calidad_medida": "NO_MEDIDO", "block_pct": None},
+        ],
+        "fuentes_cupo": {
+            "brabander": {"fuente": "monitor"},
+            "badacct": {
+                "fuente": "fuente_desconocida",
+                "causa": "FUENTE_INVALIDA",
+            },
+        },
+    }
+    monkeypatch.setattr(
+        quota_gate.subprocess,
+        "run",
+        lambda *args, **kwargs: type(
+            "Completed", (), {"returncode": 9, "stdout": json.dumps(payload)}
+        )(),
+    )
+
+    rc = quota_gate.main(
+        [
+            "--target-instance",
+            "claudeAgent",
+            "--flight-dir",
+            str(flight_dir),
+            "--supervision-policy",
+            "deferred",
+        ]
+    )
+    output = capsys.readouterr().out
+    assert rc == 9
+    assert "badacct" in output and "no medidas" in output
+
+
+def test_m04_fuera_de_censo_invisible_bloquea_junto_a_gap_visible(
+    tmp_path, monkeypatch
+):
+    """m-04: una causa invisible fuera de censo bloquea junto a un gap visible permitido."""
+    flight_dir = tmp_path / "flight"
+    flight_dir.mkdir()
+    payload = {
+        "QUOTA_JSON_SCHEMA": 2,
+        "accounts": [
+            {"cuenta": "local", "calidad_medida": "NO_MEDIDO", "block_pct": None}
+        ],
+        "fuentes_cupo": {
+            "local": {"fuente": "gasto_local", "causa": "SIN_FUENTE_CUPO"},
+            "ghost": {
+                "fuente": "monitor",
+                "causa": "CUENTA_FUERA_DE_CENSO",
+            },
+        },
+    }
+    monkeypatch.setattr(
+        quota_gate.subprocess,
+        "run",
+        lambda *args, **kwargs: type(
+            "Completed", (), {"returncode": 9, "stdout": json.dumps(payload)}
+        )(),
+    )
+
+    with pytest.raises(quota_gate.NoMedidoError, match="local"):
+        quota_gate.measure(flight_dir)
+
+
 def test_quota_gate_medida_fresca_subprocess(tmp_path, monkeypatch):  # noqa: C901
     """Verify fresh quota_tick invocation and subprocess failure labeling.
 
