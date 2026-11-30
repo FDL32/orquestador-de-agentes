@@ -358,15 +358,25 @@ def _write_hermetic_latidos(motor_root: Path, root: Path) -> dict[str, Path]:
     ops = root / "ops"
     ops.mkdir(exist_ok=True)
     python = sys.executable
+    roster = root / "fixture_roster" / "flight_roster.json"
+    coordinator = root / "coordinadora.md"
+    supervisor = root / "supervisora.md"
+    backlog = root / ".agent" / "collaboration" / "backlog.md"
+    motor_scripts = motor_root / "scripts"
     coordinator_orders = [
         f"{python} {scripts / 'comms_alert.py'} --scan --ops-dir {ops}",
-        f'{python} {scripts / "comms_alert.py"} --event clave --level URGENTE --what "x"',
-        f"{python} {scripts / 'flight_stall_check.py'} --ops-dir {ops}",
+        f'{python} {scripts / "comms_alert.py"} --event clave --level URGENTE --what "x" --ops-dir {ops}',
+        f"{python} {scripts / 'flight_stall_check.py'} --ops-dir {ops} --flight-dir {ops}",
         f"{python} {scripts / 'flight_stall_check.py'} --self-check",
-        f"{python} {scripts / 'quota_tick.py'} > {root / 'quota.txt'}",
-        f"{python} {scripts / 'check_latido_alert_wiring.py'} --alert",
+        f"{python} {scripts / 'quota_tick.py'} --flight-dir {ops} > {root / 'quota.txt'}",
+        f"{python} {scripts / 'check_latido_alert_wiring.py'} --alert "
+        f"--latido-file coordinadora={coordinator} --latido-file supervisora={supervisor}",
         f"{python} {scripts / 'tick_trace.py'} --ops-dir {ops} --coordinator CO-52 "
         f"--roster-sha12 0123456789ab --guard-rc 0 --quota-rc 0 --quota-summary ok",
+        f"{python} {motor_scripts / 'check_roster_matches_acting_thread.py'} "
+        f"--roster-path {roster} --acting-thread test-thread-1 --role orquestador",
+        f"{python} {scripts / 'post_relevo_check.py'} --flight-dir {ops} "
+        f"--ops-dir {ops} --backlog {backlog}",
     ]
     powershell = (
         Path(os.environ["SYSTEMROOT"])
@@ -378,7 +388,9 @@ def _write_hermetic_latidos(motor_root: Path, root: Path) -> dict[str, Path]:
     supervisor_orders = [
         f"{powershell} -NoProfile -NonInteractive -File {scripts / 'notify_user.ps1'} "
         "-Title t -Message m",
-        f"{python} {scripts / 'quota_tick.py'}",
+        f"{python} {scripts / 'quota_tick.py'} --flight-dir {ops}",
+        f"{python} {motor_scripts / 'check_roster_matches_acting_thread.py'} "
+        f"--roster-path {roster} --acting-thread test-thread-1 --role supervisor",
     ]
     paths = {
         "coordinadora": root / "coordinadora.md",
