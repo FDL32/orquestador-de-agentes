@@ -299,6 +299,16 @@ def test_d04_buzon_y_marcar_entregada_son_idempotentes(inbox):
     assert row["createdBy"] != "user"
     assert inbox.m.mark_delivered(inbox.ops, row["delivery_id"]) == 0
     assert inbox.m.mark_delivered(inbox.ops, row["delivery_id"]) == 0
+    mailbox = _jsonl(inbox, inbox.m.MAILBOX_NAME)
+    assert mailbox[0]["intentos"] == 1
+    assert (
+        sum(
+            payload.get("text", "").startswith("Entregado a ")
+            for method, payload in inbox.calls
+            if method == "sendMessage"
+        )
+        == 1
+    )
 
 
 def test_d04_lector_rechaza_fuentes_web_y_mobile(inbox, capsys):
@@ -744,7 +754,59 @@ def test_d13_callback_valido_escribe_una_orden(inbox):
     )
     inbox.m.GET_UPDATES = [_callback(data="q1:q-1:1")]
     assert inbox.m.run_once(inbox.ops) == 0
-    assert len((inbox.ops / inbox.m.ORDERS_NAME).read_text().splitlines()) == 1
+    row = _jsonl(inbox, inbox.m.ORDERS_NAME)[0]
+    assert row["question_id"] == "q-1"
+    assert row["texto"] == "hazlo"
+    assert row["alcance"] == "uno"
+    assert row["regla"] == "r"
+    assert row["update_id"] == 1
+    assert row["message_id"] == 1001
+    assert row["fecha_utc"]
+    assert row["creationSource"] == "telegram"
+    assert row["createdBy"] == "telegram-inbox"
+    assert row["from_sha"] == inbox.m.chat_hash(111)
+    assert all("111" not in str(value) for value in row.values())
+
+
+def test_d16_poll_consume_pregunta_emitida_por_comms_alert_real(inbox, monkeypatch):
+    """D16: el poller consume una pregunta C-10 escrita por ``confirmar_question`` real."""
+    ca = inbox.m.ca
+    ca.configure(str(inbox.ops))
+    monkeypatch.setenv("T3_THREAD_ID", "t-co")
+    sent = []
+    monkeypatch.setattr(
+        ca, "_decrypt_dpapi", lambda _path: "123456:synthetic-token-value"
+    )
+    monkeypatch.setattr(
+        ca,
+        "TELEGRAM_TRANSPORT",
+        lambda **kwargs: (
+            sent.append(kwargs),
+            {"ok": True, "result": {"message_id": 901}},
+        )[1],
+    )
+    args = types.SimpleNamespace(
+        confirmar="q-real-c10",
+        orden="aplica la excepcion puntual",
+        alcance="solo esta tarea",
+        regla="regla local",
+        no_incluye="push",
+    )
+
+    assert ca.confirmar_question(args) == 0
+    assert inbox.m.load_questions(inbox.ops)["q-real-c10"]["estado"] == "pending"
+    inbox.m.GET_UPDATES = [_callback(70, "q1:q-real-c10:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    inbox.m.GET_UPDATES = [_callback(71, "q1:q-real-c10:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 1
+    answer_texts = [
+        payload["text"]
+        for method, payload in inbox.calls
+        if method == "answerCallbackQuery"
+    ]
+    assert "c10-ya-usada" in answer_texts
 
 
 def test_d13_rechazos_c10_no_escriben_orden(inbox):
