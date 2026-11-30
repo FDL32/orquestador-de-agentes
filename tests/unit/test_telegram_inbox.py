@@ -547,7 +547,7 @@ def test_d14_cadena_go_relevo_se_rechaza_sin_tocar_verify(tmp_path):
         candidate_id = f"00000000-0000-0000-0000-{index + 100:012d}"
         created_at = "2026-01-01T00:01:00.000Z"
         expires_at = "2026-01-01T01:00:00+00:00"
-        literal = f"{anchor_id} -> {candidate_id} 1k {expires_at}"
+        literal = f"Go_Relevo_9 {anchor_id} -> {candidate_id} 1k {expires_at}"
         database = sqlite3.connect(tmp_path / f"d14-{index}.sqlite")
         database.row_factory = sqlite3.Row
         database.execute(
