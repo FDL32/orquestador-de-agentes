@@ -5,6 +5,16 @@
   `--family <dominio> --page N`, reachability health trigger, y desglose de
   expulsadas L2 por familia.
 
+# 2026-11-30 - WOT-2026-124j: Tramo B (M3) pies por familia
+
+### Added
+- El pie de `format_memory_index` y `_format_archive_as_text` desglosa las
+  entradas omitidas por dominio, incluyendo el bucket `sin-dominio`.
+- `get_compact_context` pasa el corpus completo y su cap al formateador para
+  que el desglose cubra el K-set real; se conserva la proyección mostrada.
+- Guard p-01 y tests para verificar que WOT-2026-124h está archivada antes de
+  continuar el tramo.
+
 # 2026-10-27 - WOT-2026-129y: cobertura elegible declarada para check_loop_execution
 
 ### Added

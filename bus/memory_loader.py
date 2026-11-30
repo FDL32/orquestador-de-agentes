@@ -620,7 +620,8 @@ def _format_archive_as_text(
 ) -> str:
     """Format archive entries as a markdown INDEX, honest about being one.
 
-    ``cap`` is opt-in and belongs to the BOOTSTRAP index alone. It used to live
+    ``cap`` is opt-in and is applied by the caller that owns the cardinality
+    budget. It used to live
     inside this function, and that was wrong in a way only measurable from the
     consumers: `get_review_context` inherited it, so a domain with 74 lessons
     emitted 60 and the Manager decided APPROVE/CHANGES missing 14 -- the OLDEST
@@ -628,12 +629,9 @@ def _format_archive_as_text(
     reincidence. A degraded review approves work that should have been rejected,
     and that gets committed. An arranque budget has no authority over a review.
 
-    ``total_override`` exists because a caller may cap BEFORE formatting
-    (`get_compact_context` does, by recency). Without it this function counted
-    the already-capped list and announced "50 lesson(s) travel with this repo"
-    over a corpus of 342 -- false by ~7x, with no omission notice because
-    ``total == len(shown)``. A positive false claim is worse than silence,
-    especially at the moment the session is losing context.
+    ``total_override`` exists when a caller needs to report the size of a
+    larger source corpus. The compact caller passes that full corpus together
+    with its cap, so the omitted family set remains enumerable here.
 
     WOT-2026-057a. This projection used to truncate to 200 chars silently and
     print ``source_ticket or id``. Both halves were wrong, and measured:
@@ -697,7 +695,11 @@ def _format_archive_as_text(
     shown = vigent if cap is None else _cap_preserving_origins(vigent, cap)
     # WOT-2026-112a (D1b): compute per-origin counts from the tagged union.
     _origin_counts: dict[str, int] = {}
-    for _o in vigent:
+    # The compact caller historically supplied the already-capped list, so its
+    # per-origin header counts are part of the observable shown projection.
+    # Preserve those counts while using the uncapped list to enumerate K.
+    _origin_source = shown if total_override is not None and cap is not None else vigent
+    for _o in _origin_source:
         _orig = str(_o.get("_origin") or "motor")
         if _orig == "local":
             _orig = "destino"
@@ -718,12 +720,16 @@ def _format_archive_as_text(
         ]
     )
     lines.extend(_format_archive_line(obs) for obs in shown)
-    if total - len(shown) - len(stale) > 0:
+    omitted_count = total - len(shown) - len(stale)
+    shown_ids = {id(entry) for entry in shown}
+    omitted = [entry for entry in vigent if id(entry) not in shown_ids]
+    if omitted_count > 0:
         lines.append("")
         lines.append(
-            f"[{total - len(shown) - len(stale)} leccion(es) mas no mostrada(s) en "
+            f"[{omitted_count} leccion(es) mas no mostrada(s) en "
             "este indice. Alcanzalas con `--recall --query <termino>`.]"
         )
+    lines.append(f"Familias no mostradas: {_family_counts_line(omitted)}.")
     if stale:
         lines.append("")
         lines.append(
@@ -985,6 +991,7 @@ def format_memory_index(  # noqa: C901 - carriles + sub-topes + suelos: un rende
             '`--recall --query "<termino>"`. Corpus entero: '
             "`python scripts/memory_context.py --full`."
         )
+        parts.append(f"Familias omitidas: {_family_counts_line(omitted)}.")
         parts.append(MEMORY_INDEX_CLOSE)
         return "\n".join(parts)
 
@@ -1289,11 +1296,11 @@ def get_compact_context() -> str:
     # the session is losing context (WOT-2026-057a).
     _full = _read_portable_archive()
     _archive_total = len(_full)
-    # Cuota por origen, igual que el indice de arranque: el argumento central de
-    # este ticket -- "un cap por recencia global sobre corpus unidos borra un
-    # origen entero" -- aplica identico aqui. Medido en el bucle L915 antes de
-    # este cambio: el compact repartia 46 motor / 4 destino.
-    archived = _cap_preserving_origins(_full, _COMPACT_ARCHIVE_CAP)
+    # Opcion (i) de WOT-2026-124j: conserva `_full` hasta el formateador y pasa
+    # el cap alli. Asi `_format_archive_as_text` puede enumerar el K-set real,
+    # mientras `_cap_preserving_origins` conserva exactamente el orden y la
+    # cuota por origen que tenia el recorte previo.
+    archived = _full
 
     parts: list[str] = []
 
@@ -1314,7 +1321,9 @@ def get_compact_context() -> str:
             seen = {dedup_key(entry) for entry in observations}
             archived = [e for e in archived if dedup_key(e) not in seen]
 
-    archive_text = _format_archive_as_text(archived, total_override=_archive_total)
+    archive_text = _format_archive_as_text(
+        archived, cap=_COMPACT_ARCHIVE_CAP, total_override=_archive_total
+    )
     sections = [s for s in (archive_text, local) if s]
     return "\n\n".join(sections)
 
@@ -1442,6 +1451,25 @@ def observation_family(observation: dict[str, Any]) -> str:
     if isinstance(domain, str) and domain in VALID_DOMAINS:
         return domain
     return FAMILY_NO_DOMAIN
+
+
+def _family_counts_line(observations: list[dict[str, Any]]) -> str:
+    """Render a complete family-count partition for a footer.
+
+    Before: ``observations`` is the exact omitted set from one renderer.
+    During: classifies each entry with the canonical domain rule and includes
+        zero-valued canonical buckets for an explicit empty partition.
+    After: returns deterministic ``family=count`` fields whose values sum to
+        ``len(observations)``.
+    """
+    family_names = [*sorted(VALID_DOMAINS), FAMILY_NO_DOMAIN]
+    counts = {family: 0 for family in family_names}
+    for observation in observations:
+        counts[observation_family(observation)] += 1
+    nonzero = [
+        f"{family}={counts[family]}" for family in family_names if counts[family]
+    ]
+    return ", ".join(nonzero) if nonzero else f"{FAMILY_NO_DOMAIN}=0"
 
 
 def family_buckets(
