@@ -868,9 +868,13 @@ def test_destination_id_rule_matches_install_writer(
     from scripts.install_agent_system import write_motor_destination_link
 
     destino_wt = tmp_path / "principal-name" / "worktree-name"
+    motor_root = tmp_path / "motor"
+    subprocess.run(
+        ["git", "init", "--quiet", str(motor_root)], check=True, capture_output=True
+    )
     write_motor_destination_link(
         destino_wt / ".agent",
-        tmp_path / "motor",
+        motor_root,
         destino_wt,
         "unknown",
         ticket_prefix="ABC",

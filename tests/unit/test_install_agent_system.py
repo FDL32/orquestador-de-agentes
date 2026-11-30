@@ -2766,6 +2766,34 @@ def test_writer_rejects_bare_motor_with_actionable_typed_error(tmp_path):
     assert not (project_agent / "config" / "motor_destination_link.json").exists()
 
 
+def test_writer_rejects_motor_checkout_when_git_executable_is_missing(
+    tmp_path, monkeypatch
+):
+    """m-02: a missing git executable fails explicit, never a silent degrade.
+
+    Scoped to ``ias._ensure_non_bare_motor_checkout`` only (not a global
+    ``shutil.which`` block) so this test cannot mask git lookups done by
+    unrelated production paths, the exact collision that moved
+    ``test_140a_t8_git_not_determinable_prunes_nothing_and_the_plan_says_so``
+    away from patching ``shutil.which`` directly.
+    """
+    motor_root = _init_git_repo(tmp_path / "motor")
+    destination_root = tmp_path / "destination"
+    project_agent = destination_root / ".agent"
+    project_agent.mkdir(parents=True)
+    monkeypatch.setattr(ias.shutil, "which", lambda *_a, **_k: None)
+
+    with pytest.raises(ias.MotorCheckoutError, match=r"checkout no bare"):
+        write_motor_destination_link(
+            project_agent=project_agent,
+            motor_root=motor_root,
+            destination_root=destination_root,
+            motor_version="v9.17.1",
+        )
+
+    assert not (project_agent / "config" / "motor_destination_link.json").exists()
+
+
 def test_install_rejects_bare_motor_before_copy_with_actionable_output(
     tmp_path, capsys
 ):
