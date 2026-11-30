@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -120,6 +121,9 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     _add_main_remote(destino, tmp_path)
     shutil.copytree(ROOT / "scripts", motor / "scripts", dirs_exist_ok=True)
     shutil.copytree(ROOT / "scripts", destino / "scripts", dirs_exist_ok=True)
+    (destino / "scripts" / "check_backlog_admission_hook.py").write_text(
+        "raise SystemExit(3)\n", encoding="utf-8"
+    )
 
     def phase_runner(phase, context, state):
         if phase in {"PS", "PP"}:
@@ -360,6 +364,35 @@ def test_run_ps_prints_duration_for_each_step(tmp_path, monkeypatch, capsys):
     ]
     assert len(step_lines) == len(check_presuite.STEP_NAMES)
     assert all("duration_s=" in line for line in step_lines)
+
+
+def test_run_ps_forwards_optional_state_without_changing_legacy_arguments(
+    tmp_path, monkeypatch
+):
+    """Before: PS has a state document and legacy callers use five arguments.
+    During: run PS with the new optional state at the end of the call.
+    After: _step_commands receives the same state object without changing output.
+    """
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    captured = []
+    state = {"delivery_tree": {"motor": "C:/w/delivery"}}
+
+    def fake_step_commands(*args):
+        captured.append(args)
+        return observations
+
+    monkeypatch.setattr(check_presuite, "_step_commands", fake_step_commands)
+
+    assert (
+        check_presuite.run_ps(
+            "motor", tmp_path, tmp_path, "a" * 40, tmp_path / "evidence", state
+        )
+        == 0
+    )
+    assert captured[0][:4] == ("motor", tmp_path, tmp_path, "a" * 40)
+    assert captured[0][4] is state
 
 
 def test_ps3_runs_real_backlog_contract_on_broken_and_valid_backlogs(
@@ -1154,9 +1187,9 @@ def test_ps2_runs_green_hook_over_real_remote_range(tmp_path, monkeypatch):
 
 
 def test_ps4_and_ps8_use_the_push_wrapper_rc(tmp_path, monkeypatch):
-    """Before: PS8 has a red wrapper result while PS4 is deferred honestly.
-    During: build PS observations for a destination.
-    After: PS4 is NO_VERIFICABLE and PS8 exposes the measured red result.
+    """Before: PS8 has a red wrapper result and PS4 has a destination hook.
+    During: build PS observations for a destination and record subprocess argv.
+    After: PS4 invokes its hook wrapper while PS8 preserves its measured red result.
     """
     monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
     monkeypatch.setattr(
@@ -1182,11 +1215,26 @@ def test_ps4_and_ps8_use_the_push_wrapper_rc(tmp_path, monkeypatch):
         ),
     )
     monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, "", 0.0))
-    monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
+    calls = []
+
+    def fake_run(argv, cwd):
+        calls.append((argv, cwd))
+        return 0, "ok", 0.0
+
+    monkeypatch.setattr(check_presuite, "_run", fake_run)
 
     observations = check_presuite._step_commands("destino", tmp_path, ROOT, "a" * 40)
-    assert observations["PS4"][0] == 3
-    assert "NO_VERIFICABLE" in observations["PS4"][1]
+    assert observations["PS4"][0] == 0
+    assert any(
+        argv[:2]
+        == [
+            sys.executable,
+            str(tmp_path / "scripts" / "check_backlog_admission_hook.py"),
+        ]
+        and argv[2:] == []
+        and cwd == tmp_path
+        for argv, cwd in calls
+    )
     assert observations["PS8"][0] == 1
 
 
@@ -1225,9 +1273,9 @@ def test_ps2_forwards_precommit_result(tmp_path, monkeypatch):
 
 
 def test_ps0a_is_unverifiable_without_the_literal_m22_contract(tmp_path, monkeypatch):
-    """Before: a readable short checkout lacks the m-22 delivery-tree work.
+    """Before: state has no registered delivery tree for the motor.
     During: execute PS0a through the production step map.
-    After: partial path/HEAD evidence cannot claim GREEN.
+    After: the missing registration fails closed with its typed reason.
     """
     monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
     monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
@@ -1252,12 +1300,7 @@ def test_ps0a_is_unverifiable_without_the_literal_m22_contract(tmp_path, monkeyp
         "PS0a"
     ]
 
-    assert observation == (
-        3,
-        "NO_VERIFICABLE: no crea el arbol de entrega real "
-        "(git worktree add --detach / porcelain / uv sync), ver deuda m-22",
-        0.0,
-    )
+    assert observation == (1, "delivery-tree-not-registered", 0.0)
 
 
 def test_ps6b_non_crossed_sources_are_explicit_stub(tmp_path):
@@ -1324,8 +1367,8 @@ def test_ps6b_known_red_blocks_ps6c(tmp_path, monkeypatch):
 
 def test_deferred_destination_checks_never_claim_green(tmp_path, monkeypatch):
     """Before: a destination link exists but its motor SHA is unmeasured.
-    During: run PS2-pre and PS4 with the real deferred paths.
-    After: both explicit debt sentinels are NO_VERIFICABLE, never GREEN.
+    During: run PS2-pre and PS4 through their production paths.
+    After: PS2-pre fails with a typed mismatch and PS4 is executable.
     """
     link = tmp_path / ".agent" / "config" / "motor_destination_link.json"
     link.parent.mkdir(parents=True)
@@ -1351,8 +1394,171 @@ def test_deferred_destination_checks_never_claim_green(tmp_path, monkeypatch):
 
     observations = check_presuite._step_commands("destino", tmp_path, ROOT, "a" * 40)
 
-    assert observations["PS2-pre"][0] == 3
-    assert observations["PS4"][0] == 3
+    assert observations["PS2-pre"][0] == 1
+    assert "motor-checkout-sha-mismatch" in observations["PS2-pre"][1]
+    assert observations["PS4"][0] == 0
+
+
+def test_ps0a_accepts_short_clean_detached_delivery_tree_and_rejects_long_path(
+    tmp_path, monkeypatch
+):
+    """Before: a sandbox repository can create detached delivery worktrees.
+    During: invoke uv sync in dry-run mode, then inspect short and long state paths.
+    After: PS0a accepts the valid worktree and fails a path longer than 53 characters.
+    """
+    short_base = Path(Path.cwd().anchor) / "w"
+    try:
+        short_base.mkdir(parents=True, exist_ok=True)
+        sandbox = Path(tempfile.mkdtemp(prefix="ps0a-", dir=short_base))
+    except OSError as exc:
+        pytest.skip(f"no se pudo crear base corta para PS0a: {exc}")
+
+    source = sandbox / "source"
+    delivery = sandbox / "delivery"
+    long_delivery = sandbox / ("delivery-" + "x" * 60)
+    try:
+        source = _init_repo(source)
+        (source / "pyproject.toml").write_text(
+            "[project]\nname = 'ps0a-fixture'\nversion = '0.1.0'\nrequires-python = '>=3.10'\n",
+            encoding="utf-8",
+        )
+        _git(source, "add", "pyproject.toml")
+        _git(
+            source,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "add fixture metadata",
+        )
+        sha = _git(source, "rev-parse", "HEAD")
+        _git(source, "worktree", "add", "--detach", str(delivery), sha)
+        uv = shutil.which("uv")
+        if uv is None:
+            pytest.skip("uv no está disponible para demostrar su invocación")
+        uv_result = subprocess.run(
+            [uv, "sync", "--dry-run", "--offline"],
+            cwd=delivery,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        assert uv_result.returncode == 0, uv_result.stdout + uv_result.stderr
+
+        _patch_unrelated_presuite_steps(monkeypatch)
+        state = {"delivery_tree": {"motor": str(delivery)}}
+        valid = check_presuite._step_commands("motor", source, ROOT, sha, state)["PS0a"]
+        assert valid[0] == 0
+        assert "delivery-tree" in valid[1]
+        assert len(str(delivery)) <= 53
+        assert _git(delivery, "status", "--porcelain") == ""
+        detached = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+            cwd=delivery,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert detached.returncode != 0
+
+        _git(source, "worktree", "add", "--detach", str(long_delivery), sha)
+        long_state = {"delivery_tree": {"motor": str(long_delivery)}}
+        too_long = check_presuite._step_commands(
+            "motor", source, ROOT, sha, long_state
+        )["PS0a"]
+        assert too_long[0] == 1
+        assert "delivery-tree-invalid: path-too-long" in too_long[1]
+    finally:
+        if source.exists():
+            _git(
+                source, "worktree", "remove", "--force", str(delivery)
+            ) if delivery.exists() else None
+            _git(
+                source, "worktree", "remove", "--force", str(long_delivery)
+            ) if long_delivery.exists() else None
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def test_ps2_pre_compares_bom_link_checkout_with_state_sha(tmp_path, monkeypatch):
+    """Before: a destination link points to a readable motor checkout.
+    During: compare its HEAD with state.json using a BOM-prefixed link file.
+    After: equal SHAs pass and a stale state SHA fails with the typed reason.
+    """
+    destination = _init_repo(tmp_path / "destino-ps2-pre")
+    motor_checkout = _init_repo(tmp_path / "motor-ps2-pre")
+    link = destination / ".agent" / "config" / "motor_destination_link.json"
+    link.parent.mkdir(parents=True)
+    link.write_text(
+        json.dumps({"motor_checkout": str(motor_checkout)}),
+        encoding="utf-8-sig",
+    )
+    motor_sha = _git(motor_checkout, "rev-parse", "HEAD")
+    _patch_unrelated_presuite_steps(monkeypatch)
+
+    state = {"sha_by_repo": {"motor": motor_sha}}
+    green = check_presuite._step_commands(
+        "destino", destination, ROOT, "a" * 40, state
+    )["PS2-pre"]
+    assert green[0] == 0
+    assert "motor-checkout" in green[1]
+
+    stale_state = {"sha_by_repo": {"motor": "0" * 40}}
+    fail = check_presuite._step_commands(
+        "destino", destination, ROOT, "a" * 40, stale_state
+    )["PS2-pre"]
+    assert fail[0] == 1
+    assert "motor-checkout-sha-mismatch" in fail[1]
+
+
+def test_ps4_invokes_destination_hook_with_no_extra_argv(tmp_path, monkeypatch):
+    """Before: the destination has a hook wrapper with an invocation log.
+    During: run PS4 through the production step map with unrelated checks stubbed.
+    After: the hook receives no extra argv and runs with the destination cwd.
+    """
+    root = _init_repo(tmp_path / "destino-ps4")
+    hook = root / "scripts" / "check_backlog_admission_hook.py"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    log_path = root / "hook-invocation.json"
+    hook.write_text(
+        "import json, os, sys\n"
+        f"json.dump({{'argv': sys.argv[1:], 'cwd': os.getcwd()}}, open({str(log_path)!r}, 'w', encoding='utf-8'))\n",
+        encoding="utf-8",
+    )
+    _patch_unrelated_presuite_steps(monkeypatch, "check_backlog_admission_hook.py")
+
+    observation = check_presuite._step_commands("destino", root, ROOT, "a" * 40)["PS4"]
+
+    assert observation[0] == 0, observation
+    invocation = json.loads(log_path.read_text(encoding="utf-8"))
+    assert invocation == {"argv": [], "cwd": str(root)}
+
+
+def test_ps10_warns_on_low_disk_without_blocking(tmp_path, monkeypatch):
+    """Before: disk usage reports less than the informational minimum.
+    During: execute PS10 while replacing only the disk measurement.
+    After: PS10 emits a low-disk warning, marks other resources unmeasured, and stays green.
+    """
+    _patch_unrelated_presuite_steps(monkeypatch)
+    usage = type(shutil.disk_usage(tmp_path))
+    monkeypatch.setattr(
+        check_presuite.shutil,
+        "disk_usage",
+        lambda _root: usage(1_000, 999, check_presuite.MIN_FREE_DISK_BYTES - 1),
+    )
+
+    observation = check_presuite._step_commands("motor", tmp_path, ROOT, "a" * 40)[
+        "PS10"
+    ]
+
+    assert observation[0] == 0
+    assert "WARN" in observation[1]
+    assert "disk-free-below-minimum" in observation[1]
+    assert "RAM no medido" in observation[1]
+    assert "cupo no medido" in observation[1]
+    assert "serie no medido" in observation[1]
 
 
 def test_ps7_detects_a_cold_import_failure(tmp_path):
@@ -1439,6 +1645,9 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
     _add_main_remote(destino, tmp_path)
     shutil.copytree(ROOT / "scripts", motor / "scripts", dirs_exist_ok=True)
     shutil.copytree(ROOT / "scripts", destino / "scripts", dirs_exist_ok=True)
+    (destino / "scripts" / "check_backlog_admission_hook.py").write_text(
+        "raise SystemExit(3)\n", encoding="utf-8"
+    )
 
     def phase_runner(phase, context, state):
         if phase in {"PS", "PP"}:
@@ -1468,9 +1677,9 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
         ps2 = next(step for step in steps if step["name"] == "PS2")
         # Production serializes the status with duration and evidence metadata.
         assert ps2["verdict"].split(maxsplit=1)[0] == "GREEN"
-        assert next(step for step in steps if step["name"] == "PS4")[
-            "verdict"
-        ].startswith("NO_VERIFICABLE")
+        ps4_verdict = next(step for step in steps if step["name"] == "PS4")["verdict"]
+        expected_ps4 = "NO_VERIFICABLE" if repo == "destino" else "GREEN"
+        assert ps4_verdict.startswith(expected_ps4)
 
 
 def test_real_pp_receipt_is_accepted_and_three_rejections_are_typed(

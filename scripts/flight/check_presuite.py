@@ -301,24 +301,173 @@ def _cold_imports(
     return rc, "\n".join(outputs), time.monotonic() - started
 
 
+def _delivery_worktree_record(
+    root: Path, delivery: Path
+) -> tuple[dict[str, str] | None, str | None, float]:
+    """Before: root owns the candidate delivery worktree.
+    During: inspect Git's porcelain worktree registry and select the exact path.
+    After: return the matching detached record, or a typed validation reason.
+    """
+    rc_list, worktrees, duration = _git(root, "worktree", "list", "--porcelain")
+    if rc_list != 0:
+        return None, "delivery-tree-invalid: worktree-list-failed", duration
+    records: list[dict[str, str]] = []
+    record: dict[str, str] = {}
+    for line in [*worktrees.splitlines(), ""]:
+        if not line:
+            if record:
+                records.append(record)
+                record = {}
+            continue
+        key, _, value = line.partition(" ")
+        record[key] = value
+    target = delivery.resolve()
+    matching = [
+        item
+        for item in records
+        if item.get("worktree") and Path(item["worktree"]).resolve() == target
+    ]
+    if not matching:
+        return None, "delivery-tree-invalid: not-git-worktree", duration
+    if "detached" not in matching[0]:
+        return None, "delivery-tree-invalid: not-detached-worktree", duration
+    return matching[0], None, duration
+
+
+def _delivery_tree_status(
+    root: Path, delivery: Path, sha: str, duration: float
+) -> tuple[int, str, float]:
+    """Before: delivery is a registered detached worktree candidate.
+    During: check its HEAD and porcelain through read-only Git commands.
+    After: return a typed failure or the cumulative validation duration.
+    """
+    rc_head, head, head_duration = _run(
+        ["git", "-C", str(delivery), "rev-parse", "HEAD"], root
+    )
+    if rc_head != 0 or head.strip() != sha:
+        return 1, "delivery-tree-invalid: sha-mismatch", duration + head_duration
+    rc_status, status, status_duration = _run(
+        ["git", "-C", str(delivery), "status", "--porcelain"], root
+    )
+    if rc_status != 0:
+        return (
+            1,
+            "delivery-tree-invalid: status-unreadable",
+            duration + head_duration + status_duration,
+        )
+    if status.strip():
+        return (
+            1,
+            "delivery-tree-invalid: dirty",
+            duration + head_duration + status_duration,
+        )
+    return (
+        0,
+        f"GREEN: delivery-tree {delivery} detached at {sha}",
+        duration + head_duration + status_duration,
+    )
+
+
+def _ps0a_observation(
+    repo: str, root: Path, sha: str, state: dict[str, Any] | None
+) -> tuple[int, str, float]:
+    """Before: a repository may have a registered delivery worktree in state.
+    During: verify registration, short path, detached HEAD, tested SHA, and clean
+        porcelain without creating or mutating the worktree.
+    After: return GREEN only for a complete delivery-tree contract, otherwise a
+        typed fail-closed reason.
+    """
+    if repo != "motor":
+        return 0, "not-applicable", 0.0
+    trees = state.get("delivery_tree") if isinstance(state, dict) else None
+    raw_path = trees.get(repo) if isinstance(trees, dict) else None
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return 1, "delivery-tree-not-registered", 0.0
+    delivery = Path(raw_path).expanduser()
+    if not delivery.is_absolute():
+        delivery = root / delivery
+    if len(str(delivery)) > 53:
+        return 1, "delivery-tree-invalid: path-too-long", 0.0
+    if not delivery.is_dir():
+        return 1, "delivery-tree-invalid: path-missing", 0.0
+    _record, reason, duration = _delivery_worktree_record(root, delivery)
+    if reason:
+        return 1, reason, duration
+    return _delivery_tree_status(root, delivery, sha, duration)
+
+
+def _ps2_pre_observation(
+    root: Path, state: dict[str, Any] | None
+) -> tuple[int, str, float]:
+    """Before: a destination link and read-only state may identify the motor.
+    During: read the link with BOM tolerance and compare its checkout HEAD to
+        ``sha_by_repo.motor`` without synchronizing the checkout.
+    After: return GREEN only for an exact SHA match, preserving missing-link rc1.
+    """
+    link = root / ".agent" / "config" / "motor_destination_link.json"
+    if not link.exists():
+        return 1, str(link), 0.0
+    try:
+        payload = json.loads(link.read_text(encoding="utf-8-sig"))
+        checkout = payload.get("motor_checkout")
+        expected = (state or {}).get("sha_by_repo", {}).get("motor")
+    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
+        return 1, "motor-checkout-sha-mismatch: link-unreadable", 0.0
+    if not isinstance(checkout, str) or not checkout or not isinstance(expected, str):
+        return 1, "motor-checkout-sha-mismatch: checkout-or-state-sha-missing", 0.0
+    rc, output, duration = _run(["git", "-C", checkout, "rev-parse", "HEAD"], root)
+    observed = output.strip()
+    if rc != 0 or observed != expected:
+        return (
+            1,
+            f"motor-checkout-sha-mismatch: expected={expected!r} observed={observed!r}",
+            duration,
+        )
+    return 0, f"GREEN: motor-checkout HEAD {observed}", duration
+
+
+def _ps10_observation(root: Path) -> tuple[int, str, float]:
+    """Before: the destination or motor root is available for disk inspection.
+    During: measure free disk space and report unavailable resource sources
+        explicitly without making PS10 blocking.
+    After: return rc0 with a warning for low disk or unreadable measurements.
+    """
+    started = time.monotonic()
+    resources = "RAM no medido; cupo no medido; serie no medido"
+    try:
+        free = shutil.disk_usage(root).free
+    except OSError as exc:
+        return (
+            0,
+            f"WARN informational resources: {resources}; disk no medido: {exc}",
+            time.monotonic() - started,
+        )
+    warning = " WARN disk-free-below-minimum" if free < MIN_FREE_DISK_BYTES else ""
+    return (
+        0,
+        f"WARN informational resources: {resources}; "
+        f"disk-free={free} bytes minimum={MIN_FREE_DISK_BYTES}.{warning}",
+        time.monotonic() - started,
+    )
+
+
 def _step_commands(
-    repo: str, root: Path, motor_root: Path, sha: str
+    repo: str,
+    root: Path,
+    motor_root: Path,
+    sha: str,
+    state: dict[str, Any] | None = None,
 ) -> dict[str, tuple[int, str, float]]:
     """Before: repository context is available.
     During: execute the deterministic checks shared by PS and PP. PS2 runs the
-        measured pre-push hook over the remote-to-HEAD range. PS0a is
-        explicitly NO_VERIFICABLE until the literal m-22 worktree/porcelain/
-        ``uv sync`` contract is implemented. PS2-pre and PS4 are honest
-        deferred checks, while PS8 is the implemented push-wrapper measurement.
+        measured pre-push hook over the remote-to-HEAD range. PS0a reads the
+        registered delivery worktree, PS2-pre compares the linked motor SHA,
+        and PS4 invokes the destination hook wrapper. PS8 remains the push-wrapper
+        measurement.
     After: return all step observations, including non-blocking warnings.
     """
     result: dict[str, tuple[int, str, float]] = {}
-    result["PS0a"] = (
-        3,
-        "NO_VERIFICABLE: no crea el arbol de entrega real "
-        "(git worktree add --detach / porcelain / uv sync), ver deuda m-22",
-        0.0,
-    )
+    result["PS0a"] = _ps0a_observation(repo, root, sha, state)
     ps0b_rc, ps0b_text = _ps0b_observations(root, motor_root)
     result["PS0b"] = (ps0b_rc, ps0b_text, 0.0)
 
@@ -331,15 +480,7 @@ def _step_commands(
     result["PS1"] = (0 if decision.allowed else 1, str(decision.reason), 0.0)
 
     if repo == "destino":
-        link = root / ".agent" / "config" / "motor_destination_link.json"
-        if link.exists():
-            result["PS2-pre"] = (
-                3,
-                "NO_VERIFICABLE: motor_checkout no comparado con SHA, ver deuda m-24",
-                0.0,
-            )
-        else:
-            result["PS2-pre"] = (1, str(link), 0.0)
+        result["PS2-pre"] = _ps2_pre_observation(root, state)
     else:
         result["PS2-pre"] = (0, "not-applicable", 0.0)
     ps2_rc, ps2_text, ps2_duration = _run_precommit_prepush(root)
@@ -355,12 +496,11 @@ def _step_commands(
         command_step("PS3", _script_path("scripts", "check_backlog_contract.py"))
     else:
         result["PS3"] = (0, "not-applicable", 0.0)
-    result["PS4"] = (
-        3,
-        "NO_VERIFICABLE: PS4 reutiliza _run_prepush_6p de PS8 en vez del "
-        "wrapper del hook real, ver deuda m-26",
-        0.0,
-    )
+    if repo == "destino":
+        hook = root / "scripts" / "check_backlog_admission_hook.py"
+        result["PS4"] = _run([sys.executable, str(hook)], root)
+    else:
+        result["PS4"] = (0, "not-applicable", 0.0)
     if repo == "motor":
         command_step(
             "PS5",
@@ -397,18 +537,23 @@ def _step_commands(
         command_step("PS9", _script_path("scripts", "check_guard_wiring.py"))
     else:
         result["PS9"] = (0, "not-applicable", 0.0)
-    result["PS10"] = (0, "WARN informational resources", 0.0)
+    result["PS10"] = _ps10_observation(root)
     return result
 
 
 def run_ps(
-    repo: str, root: Path, motor_root: Path, sha: str, evidence_dir: Path
+    repo: str,
+    root: Path,
+    motor_root: Path,
+    sha: str,
+    evidence_dir: Path,
+    state: dict[str, Any] | None = None,
 ) -> int:
     """Before: PS arguments identify a repository and tested SHA.
     During: measure every named step and write complete evidence files.
     After: print exactly one aggregate verdict and all fifteen STEP lines.
     """
-    observations = _step_commands(repo, root, motor_root, sha)
+    observations = _step_commands(repo, root, motor_root, sha, state)
     failures = []
     for name in STEP_NAMES:
         rc, text, duration = observations.get(name, (127, "missing step", 0.0))
@@ -693,8 +838,18 @@ def main(argv: list[str] | None = None) -> int:
     root = args.repo_root.resolve()
     motor_root = Path(__file__).resolve().parents[2]
     if args.phase == "ps":
+        try:
+            loaded_state = json.loads(args.state_json.read_text(encoding="utf-8-sig"))
+            state = loaded_state if isinstance(loaded_state, dict) else None
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            state = None
         return run_ps(
-            args.repo, root, motor_root, args.sha, args.state_json.parent / "presuite"
+            args.repo,
+            root,
+            motor_root,
+            args.sha,
+            args.state_json.parent / "presuite",
+            state,
         )
     return run_pp(args.repo, root, motor_root, args.sha, args.state_json)
 
