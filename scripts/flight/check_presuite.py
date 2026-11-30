@@ -414,7 +414,12 @@ def _ps2_pre_observation(
     except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
         return 1, "motor-checkout-sha-mismatch: link-unreadable", 0.0
     if not isinstance(checkout, str) or not checkout or not isinstance(expected, str):
-        return 1, "motor-checkout-sha-mismatch: checkout-or-state-sha-missing", 0.0
+        return (
+            1,
+            "motor-checkout-sha-mismatch: checkout-or-state-sha-missing; "
+            "regenera el link con install_agent_system.py --sync",
+            0.0,
+        )
     rc, output, duration = _run(["git", "-C", checkout, "rev-parse", "HEAD"], root)
     observed = output.strip()
     if rc != 0 or observed != expected:

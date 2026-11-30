@@ -1520,6 +1520,46 @@ class MotorLinkUnreadableError(Exception):
     """The existing motor_destination_link.json cannot be read, so its prefix is unknown."""
 
 
+class MotorCheckoutError(Exception):
+    """The motor path is not a usable non-bare Git checkout for a destination link."""
+
+
+def _ensure_non_bare_motor_checkout(motor_root: Path) -> Path:
+    """Resolve and validate the motor as a non-bare Git checkout.
+
+    Before: ``motor_root`` identifies the motor used to write or refresh a link.
+    During: Ask Git whether the path is bare; any unavailable or failed check is
+        rejected with the same actionable typed error as a bare repository.
+    After: Return the resolved motor path when Git explicitly reports ``false``.
+    """
+    message = (
+        "el link debe apuntar a un checkout no bare (WOT-2026-224a); "
+        "ejecuta install/sync desde un checkout no bare"
+    )
+    try:
+        resolved = motor_root.resolve()
+        git_exe = shutil.which("git")
+        if git_exe is None:
+            raise MotorCheckoutError(message)
+        result = subprocess.run(  # noqa: S603
+            [
+                git_exe,
+                "-C",
+                str(resolved),
+                "rev-parse",
+                "--is-bare-repository",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise MotorCheckoutError(message) from exc
+    if result.returncode != 0 or result.stdout.strip().lower() != "false":
+        raise MotorCheckoutError(message)
+    return resolved
+
+
 def _read_motor_link(link_file: Path):
     """``runtime.motor_link.read_motor_link`` loaded by path from this motor.
 
@@ -1625,10 +1665,12 @@ def write_motor_destination_link(
             links like any other prefix, a null-ed workspace link makes the
             topology guard fail to resolve WOT and block every motor ticket.
             Passing clear_ticket_prefix=True is the explicit way to null it.
-    After: Link file exists with motor_root, destination_root, motor_version, ticket_prefix, etc.
+    After: Link file exists with motor_root, motor_checkout, destination_root,
+        motor_version, ticket_prefix, etc.
 
     Schema:
     - motor_root: absolute or derived path to the external motor
+    - motor_checkout: resolved path to the motor's non-bare Git checkout
     - destination_root: absolute path to the destination workspace
     - motor_version: technical version from .agent/.version_manifest.json
     - motor_sha: motor HEAD commit sha at install/sync time (WOT-2026-024j).
@@ -1654,6 +1696,7 @@ def write_motor_destination_link(
             Mirrors motor_version's "unknown" fallback when absent (additive,
             default None -- callers that don't pass it get "unknown", never a crash).
     """
+    motor_checkout = _ensure_non_bare_motor_checkout(motor_root)
     config_dir = project_agent / "config"
     link_file = config_dir / "motor_destination_link.json"
 
@@ -1665,6 +1708,7 @@ def write_motor_destination_link(
 
     payload = {
         "motor_root": str(motor_root.resolve()),
+        "motor_checkout": str(motor_checkout),
         "destination_root": str(destination_root.resolve()),
         "motor_version": motor_version or "unknown",
         "motor_sha": motor_sha or "unknown",
@@ -3330,6 +3374,13 @@ def install_agent_system(  # noqa: C901
 ) -> int:
     print("[INSTALL] Agent System from orquestador_de_agentes/")
 
+    motor_root = template_agent.parent
+    try:
+        motor_root = _ensure_non_bare_motor_checkout(motor_root)
+    except MotorCheckoutError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
     if project_agent.exists():
         print(f"[WARN] {project_agent} already exists. Use --sync to update.")
         return 1
@@ -3392,7 +3443,6 @@ def install_agent_system(  # noqa: C901
     # Write motor-destination link file
     motor_version = get_manifest_version(template_agent)
     destination_root = project_agent.parent
-    motor_root = template_agent.parent
     motor_sha = get_motor_head_sha(motor_root)
     write_motor_destination_link(
         project_agent=project_agent,
@@ -3485,6 +3535,13 @@ def sync_agent_system(  # noqa: C901
     """
     print("[SYNC] Agent System from orquestador_de_agentes/")
 
+    motor_root = template_agent.parent
+    try:
+        motor_root = _ensure_non_bare_motor_checkout(motor_root)
+    except MotorCheckoutError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
     if not project_agent.exists():
         print("[ERROR] Project .agent/ not found. Run --install first.")
         return 1
@@ -3553,13 +3610,13 @@ def sync_agent_system(  # noqa: C901
     # WOT-2026-020t: pass motor_root so collaboration is gitignored only in
     # destinations, never in the motor itself.
     ensure_destination_projections_ignored(
-        project_agent.parent, dry_run=dry_run, motor_root=template_agent.parent
+        project_agent.parent, dry_run=dry_run, motor_root=motor_root
     )
     # WOT-2026-020t: un-tracking is OPT-IN ONLY (hard barrier). This call-site
     # runs unattended, so it must never untrack without the explicit flag.
     if untrack_existing:
         untrack_ignored_projections(
-            project_agent.parent, dry_run=dry_run, motor_root=template_agent.parent
+            project_agent.parent, dry_run=dry_run, motor_root=motor_root
         )
 
     backup = None if dry_run else SyncBackup(project_agent)
@@ -3582,7 +3639,6 @@ def sync_agent_system(  # noqa: C901
     # Write motor-destination link file (idempotent update)
     motor_version = get_manifest_version(template_agent)
     destination_root = project_agent.parent
-    motor_root = template_agent.parent
     motor_sha = get_motor_head_sha(motor_root)
     write_motor_destination_link(
         project_agent=project_agent,

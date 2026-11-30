@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 from scripts.flight import check_presuite
+from scripts.install_agent_system import write_motor_destination_link
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1838,6 +1839,50 @@ def test_ps2_pre_compares_bom_link_checkout_with_state_sha(tmp_path, monkeypatch
     )["PS2-pre"]
     assert fail[0] == 1
     assert "motor-checkout-sha-mismatch" in fail[1]
+
+
+def test_ps2_pre_real_writer_link_matches_and_rejects_stale_state(tmp_path):
+    """m-03: a link produced by the real writer gates on the checkout HEAD SHA."""
+    destination = _init_repo(tmp_path / "destino-ps2-pre-real")
+    motor_root = _init_repo(tmp_path / "motor-ps2-pre-real")
+    project_agent = destination / ".agent"
+    project_agent.mkdir()
+    write_motor_destination_link(
+        project_agent=project_agent,
+        motor_root=motor_root,
+        destination_root=destination,
+        motor_version="v9.17.1",
+    )
+    motor_sha = _git(motor_root, "rev-parse", "HEAD")
+
+    green = check_presuite._ps2_pre_observation(
+        destination, {"sha_by_repo": {"motor": motor_sha}}
+    )
+    assert green[0] == 0
+    assert "motor-checkout" in green[1]
+
+    stale = check_presuite._ps2_pre_observation(
+        destination, {"sha_by_repo": {"motor": "0" * 40}}
+    )
+    assert stale[0] == 1
+    assert "motor-checkout-sha-mismatch" in stale[1]
+
+
+def test_ps2_pre_legacy_link_requests_regeneration(tmp_path):
+    """m-04: a legacy link without motor_checkout stays fail-closed with recovery."""
+    link = tmp_path / ".agent" / "config" / "motor_destination_link.json"
+    link.parent.mkdir(parents=True)
+    link.write_text(
+        json.dumps({"motor_root": str(tmp_path / "motor")}), encoding="utf-8"
+    )
+
+    rc, message, _duration = check_presuite._ps2_pre_observation(
+        tmp_path, {"sha_by_repo": {"motor": "a" * 40}}
+    )
+
+    assert rc == 1
+    assert message.startswith("motor-checkout-sha-mismatch")
+    assert "install_agent_system.py --sync" in message
 
 
 def test_ps4_invokes_destination_hook_with_no_extra_argv(tmp_path, monkeypatch):

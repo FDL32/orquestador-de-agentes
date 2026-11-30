@@ -2692,7 +2692,11 @@ def _write_link(tmp_path: Path, prefix: str | None = None, **kwargs) -> Path:
     """Run write_motor_destination_link against a scratch destination and
     return the link file path."""
     motor_root = tmp_path / "motor"
-    motor_root.mkdir(exist_ok=True)
+    subprocess.run(
+        ["git", "init", "--quiet", str(motor_root)],
+        check=True,
+        capture_output=True,
+    )
     dest_root = tmp_path / "dest"
     dest_root.mkdir(exist_ok=True)
     project_agent = dest_root / ".agent"
@@ -2706,6 +2710,89 @@ def _write_link(tmp_path: Path, prefix: str | None = None, **kwargs) -> Path:
         **kwargs,
     )
     return project_agent / "config" / "motor_destination_link.json"
+
+
+def _init_git_repo(path: Path, *, bare: bool = False) -> Path:
+    """Create a real Git checkout or bare repository for link-contract tests."""
+    command = ["git", "init", "--quiet"]
+    if bare:
+        command.append("--bare")
+    command.append(str(path))
+    subprocess.run(command, check=True, capture_output=True)
+    return path
+
+
+def test_writer_adds_resolved_motor_checkout_for_non_bare_motor(tmp_path):
+    """m-01: a real non-bare motor writes the exact checkout path in the link."""
+    motor_root = _init_git_repo(tmp_path / "motor")
+    destination_root = tmp_path / "destination"
+    project_agent = destination_root / ".agent"
+    project_agent.mkdir(parents=True)
+
+    write_motor_destination_link(
+        project_agent=project_agent,
+        motor_root=motor_root,
+        destination_root=destination_root,
+        motor_version="v9.17.1",
+    )
+
+    payload = json.loads(
+        (project_agent / "config" / "motor_destination_link.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert payload["motor_checkout"] == str(motor_root.resolve())
+    assert Path(payload["motor_checkout"]).is_dir()
+
+
+def test_writer_rejects_bare_motor_with_actionable_typed_error(tmp_path):
+    """m-02: the direct writer path rejects a bare motor before writing a link."""
+    motor_root = _init_git_repo(tmp_path / "bare-motor", bare=True)
+    destination_root = tmp_path / "destination"
+    project_agent = destination_root / ".agent"
+    project_agent.mkdir(parents=True)
+
+    with pytest.raises(
+        ias.MotorCheckoutError,
+        match=r"checkout no bare.*install/sync desde un checkout no bare",
+    ):
+        write_motor_destination_link(
+            project_agent=project_agent,
+            motor_root=motor_root,
+            destination_root=destination_root,
+            motor_version="v9.17.1",
+        )
+
+    assert not (project_agent / "config" / "motor_destination_link.json").exists()
+
+
+def test_install_rejects_bare_motor_before_copy_with_actionable_output(
+    tmp_path, capsys
+):
+    """m-02: the CLI install returns non-zero before touching the destination."""
+    motor_root = _init_git_repo(tmp_path / "bare-motor", bare=True)
+    template_agent = motor_root / ".agent"
+    (template_agent / "agent_controller.py").parent.mkdir(parents=True)
+    (template_agent / "agent_controller.py").write_text("# stub\n", encoding="utf-8")
+    destination_root = tmp_path / "destination"
+
+    rc = ias.main(
+        [
+            "--install",
+            "--source",
+            str(motor_root),
+            "--dest",
+            str(destination_root),
+            "--allow-motor-repoint",
+        ]
+    )
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+
+    assert rc != 0
+    assert "checkout no bare" in output
+    assert "install/sync desde un checkout no bare" in output
+    assert not destination_root.exists()
 
 
 def _read_prefix(link_file: Path) -> str | None:
@@ -2778,7 +2865,7 @@ def test_malformed_existing_link_no_longer_degrades_to_null(tmp_path):
 def test_writer_rejects_a_broken_symlink_without_writing(tmp_path):
     """The writer treats a broken existing symlink as unreadable, not missing."""
     motor_root = tmp_path / "motor"
-    motor_root.mkdir()
+    _init_git_repo(motor_root)
     dest_root = tmp_path / "dest"
     project_agent = dest_root / ".agent"
     project_agent.mkdir(parents=True)
@@ -2904,6 +2991,7 @@ _MOTOR_SEED = "SEED FROM MOTOR: dogfooding contracts\n"
 def _build_motor_template(tmp_path: Path) -> Path:
     """Motor template shipping ONLY the planning seed, like the real one."""
     template_root = tmp_path / "template"
+    _init_git_repo(template_root)
     template_agent = template_root / ".agent"
     (template_agent / "planning").mkdir(parents=True)
     (template_agent / "planning" / "ticket_contracts.md").write_text(
@@ -3415,7 +3503,7 @@ def test_link_populates_workspace_root_when_declaration_exists(tmp_path):
     que el motor declara su workspace.
     """
     motor = tmp_path / "motor"
-    motor.mkdir()
+    _init_git_repo(motor)
     (motor / ".agent" / "config").mkdir(parents=True)
     ws = tmp_path / "dogfood_workspace"
     ws.mkdir()
@@ -3495,6 +3583,7 @@ def _motor_140a(
 ) -> Path:
     """Synthetic motor with the REAL manifest entries; returns its ``.agent`` dir."""
     root = tmp_path / "motor"
+    _init_git_repo(root)
     agent = root / ".agent"
     (agent / "config").mkdir(parents=True)
     (agent / "agent_controller.py").write_text("# stub\n", encoding="utf-8")
@@ -4214,7 +4303,7 @@ def test_140a_t8_git_not_determinable_prunes_nothing_and_the_plan_says_so(
     dest = _dest_140a(tmp_path, "U", extra={"stale_tool.py": "x\n"})
     before = _tree_140a(dest / ".agent")
     if mode == "git_not_on_path":
-        monkeypatch.setattr(ias.shutil, "which", lambda *_a, **_k: None)
+        monkeypatch.setattr(ias, "_git_tracked_relpaths", lambda *_a: None)
     else:
         (dest / ".git" / "index").write_bytes(b"garbage, not a git index")
 
@@ -4458,6 +4547,10 @@ def test_155a_140a_cli_helper_without_override_exercises_p10(tmp_path):
     """The legacy CLI helper also has a no-override production-path variant."""
     motor_agent = _motor_140a(tmp_path)
     dest = _dest_140a(tmp_path, "U", name="p10-helper")
+    (dest / _LINK_REL_126A).write_text(
+        json.dumps({"motor_root": str(tmp_path / "different-motor")}),
+        encoding="utf-8",
+    )
     rc, out = _cli_sync_140a_no_override(motor_agent, dest)
     assert rc == 1, out
     assert "P10" in out
