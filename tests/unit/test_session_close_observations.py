@@ -695,6 +695,150 @@ def test_append_observations_override_marks_stable_with_memory_class(
     persisted = json.loads(sco.OBS_FILE.read_text(encoding="utf-8"))
     assert persisted["stability_status"] == "stable"
     assert persisted["memory_class"] == "contrato-operativo"
+    assert "stability_override" not in persisted
+
+
+def test_append_observations_explicit_stable_status_is_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit stable status is preserved without the transient override."""
+    import json
+
+    import scripts.session_close_observations as sco
+
+    monkeypatch.setattr(sco, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(sco, "OBS_FILE", tmp_path / "observations.jsonl")
+    entry = {
+        "timestamp": (datetime.now(timezone.utc) - timedelta(days=31)).isoformat(),
+        "signal": "A caller explicitly marks this observation as stable",
+        "category": "fact",
+        "source_ticket": "WOT-2026-124l",
+        "topic": "stability-status-direct",
+        "source": "session-close",
+        "stability_status": "stable",
+    }
+
+    sco.append_observations([entry])
+
+    persisted = json.loads(sco.OBS_FILE.read_text(encoding="utf-8"))
+    assert persisted["stability_status"] == "stable"
+    assert persisted["memory_class"] == "contrato-operativo"
+
+
+def test_append_observations_aged_obsolete_memory_class_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Aged non-override entries discard an obsolete memory class."""
+    import json
+
+    import scripts.session_close_observations as sco
+
+    monkeypatch.setattr(sco, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(sco, "OBS_FILE", tmp_path / "observations.jsonl")
+    entry = {
+        "timestamp": (datetime.now(timezone.utc) - timedelta(days=31)).isoformat(),
+        "signal": "An inherited operational class must not survive recalculation",
+        "category": "fact",
+        "source_ticket": "WOT-2026-124l",
+        "topic": "stability-status-obsolete-class",
+        "source": "session-close",
+        "memory_class": "contrato-operativo",
+    }
+
+    sco.append_observations([entry])
+
+    persisted = json.loads(sco.OBS_FILE.read_text(encoding="utf-8"))
+    assert persisted["stability_status"] == "no-estable"
+    assert "memory_class" not in persisted
+
+
+def _patch_session_close_now(monkeypatch: pytest.MonkeyPatch, now: datetime) -> None:
+    """Patch the module clock while retaining datetime parsing behavior."""
+    import scripts.session_close_observations as sco
+
+    class FrozenDateTime(datetime):
+        """datetime subclass returning the test-controlled current time."""
+
+        @classmethod
+        def now(cls, tz: timezone | None = None) -> datetime:
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(sco, "datetime", FrozenDateTime)
+
+
+@pytest.mark.parametrize(
+    ("age", "expected_status"),
+    [
+        (timedelta(days=30), "no-estable"),
+        (timedelta(days=30) - timedelta(seconds=1), "pendiente"),
+    ],
+)
+def test_append_observations_stability_boundary_is_exact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    age: timedelta,
+    expected_status: str,
+) -> None:
+    """The 30-day threshold is inclusive, with a one-second younger boundary."""
+    import json
+
+    import scripts.session_close_observations as sco
+
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    _patch_session_close_now(monkeypatch, now)
+    monkeypatch.setattr(sco, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(sco, "OBS_FILE", tmp_path / "observations.jsonl")
+    entry = {
+        "timestamp": (now - age).isoformat(),
+        "signal": "This observation exercises the exact stability threshold",
+        "category": "fact",
+        "source_ticket": "WOT-2026-124l",
+        "topic": "stability-status-boundary",
+        "source": "session-close",
+    }
+
+    sco.append_observations([entry])
+
+    persisted = json.loads(sco.OBS_FILE.read_text(encoding="utf-8"))
+    assert persisted["stability_status"] == expected_status
+
+
+def test_append_observations_id_is_stable_when_clock_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ID is independent of clock-derived stability fields."""
+    import json
+
+    import scripts.session_close_observations as sco
+
+    timestamp = datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc)
+    raw_entry = {
+        "timestamp": timestamp.isoformat(),
+        "signal": "The same raw observation keeps its identity over time",
+        "category": "fact",
+        "source_ticket": "WOT-2026-124l",
+        "topic": "stability-status-id",
+        "source": "session-close",
+    }
+
+    first_now = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
+    _patch_session_close_now(monkeypatch, first_now)
+    monkeypatch.setattr(sco, "MEMORY_DIR", tmp_path)
+    first_file = tmp_path / "first.jsonl"
+    monkeypatch.setattr(sco, "OBS_FILE", first_file)
+    sco.append_observations([dict(raw_entry)])
+    first = json.loads(first_file.read_text(encoding="utf-8"))
+
+    second_now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+    _patch_session_close_now(monkeypatch, second_now)
+    second_file = tmp_path / "second.jsonl"
+    monkeypatch.setattr(sco, "OBS_FILE", second_file)
+    sco.append_observations([dict(raw_entry)])
+    second = json.loads(second_file.read_text(encoding="utf-8"))
+
+    assert first["stability_status"] == "pendiente"
+    assert second["stability_status"] == "no-estable"
+    assert first["id"] == second["id"]
 
 
 def test_append_observations_today_is_pending_without_memory_class(

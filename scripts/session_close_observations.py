@@ -253,7 +253,7 @@ def append_observations(entries: list[dict[str, Any]]) -> None:
     """Append observations to file.
 
     Before: Requires list of validated entries.
-    During: Redacts secrets/PII, THEN generates a stable `id` for any
+    During: Redacts secrets/PII, then generates a stable `id` for any
         entry that does not already carry one (WOT-2026-045e DoD
         (d)/(j)). The id is derived from the REDACTED content (via
         `bus.portable_memory_archive.generate_stable_id`), never from
@@ -261,7 +261,10 @@ def append_observations(entries: list[dict[str, Any]]) -> None:
         make the id unstable across re-processing of the same raw
         entry whenever redaction masks a different substring. Entries
         that already have a non-empty `id` keep it unchanged
-        (idempotent identity).
+        (idempotent identity). After the id is assigned, explicit
+        stability confirmation marks the entry `stable` and assigns
+        `memory_class`; otherwise the status is derived from its age
+        and any stale `memory_class` is removed.
     After: File updated with new entries, each carrying a stable `id`.
     """
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
@@ -272,9 +275,14 @@ def append_observations(entries: list[dict[str, Any]]) -> None:
                 entry["signal"] = redact(entry["signal"])
             if "text" in entry:
                 entry["text"] = redact(entry["text"])
-            if entry.get("stability_override"):
+            entry["id"] = generate_stable_id(entry)
+            if (
+                entry.get("stability_override")
+                or entry.get("stability_status") == "stable"
+            ):
                 entry["stability_status"] = "stable"
                 entry["memory_class"] = "contrato-operativo"
+                entry.pop("stability_override", None)
             else:
                 timestamp = parse_timestamp(entry["timestamp"])
                 if timestamp.tzinfo is None:
@@ -284,10 +292,6 @@ def append_observations(entries: list[dict[str, Any]]) -> None:
                     "pendiente" if age_seconds < 30 * 24 * 60 * 60 else "no-estable"
                 )
                 entry.pop("memory_class", None)
-            # WOT-2026-045e DoD (d)/(j): asigna id ANTES de que
-            # cualquier consumidor pueda compararlo por
-            # record_key/contenido.
-            entry["id"] = generate_stable_id(entry)
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
