@@ -1,4 +1,4 @@
-<!-- Marcadores declarados: {{ROL}} {{ID_PROPIO}} {{HILO_PROPIO}} {{VUELO_ID}} {{ID_SUPERVISORA}} {{HILO_SUPERVISORA}} {{ID_COORDINADORA}} {{HILO_COORDINADORA}} {{CASCADA_CONTEXTO}} {{MOTOR_ROOT}} {{FLIGHT_DIR}} {{OPS_DIR}} {{BACKLOG}} {{PYTHON}} {{CADENCIA_MIN}} {{COMANDO_CUPO_OPCIONAL}} -->
+<!-- Marcadores declarados: {{ROL}} {{ID_PROPIO}} {{HILO_PROPIO}} {{VUELO_ID}} {{ID_SUPERVISORA}} {{HILO_SUPERVISORA}} {{ID_COORDINADORA}} {{HILO_COORDINADORA}} {{CASCADA_CONTEXTO}} {{MOTOR_ROOT}} {{FLIGHT_DIR}} {{OPS_DIR}} {{BACKLOG}} {{PYTHON}} {{POWERSHELL}} {{ROL_ROSTER}} {{LATIDO_COORDINADORA}} {{LATIDO_SUPERVISORA}} {{CADENCIA_MIN}} {{COMANDO_CUPO_OPCIONAL}} -->
 
 # Plantilla de LATIDO
 
@@ -52,14 +52,25 @@
 
     <!-- LATIDO_TICK_BLOCK_VERSION: 2 -->
     ```text
-    cd {{MOTOR_ROOT}}
-    {{PYTHON}} scripts/check_roster_matches_acting_thread.py --roster-path {{FLIGHT_DIR}}/flight_roster.json --acting-thread {{HILO_PROPIO}}
-    {{PYTHON}} scripts/flight/post_relevo_check.py --flight-dir {{FLIGHT_DIR}} --ops-dir {{OPS_DIR}} --backlog {{BACKLOG}}
-    {{PYTHON}} scripts/flight/flight_stall_check.py --ops-dir {{OPS_DIR}} --flight-dir {{FLIGHT_DIR}}
-    {{PYTHON}} scripts/flight/flight_stall_check.py --ops-dir {{OPS_DIR}} --flight-dir {{FLIGHT_DIR}} --self-check
-    {{PYTHON}} scripts/flight/tick_trace.py --ops-dir {{OPS_DIR}} --coordinator {{ID_PROPIO}} --unmeasured roster_sha12=MEDIR_EN_ESTE_TICK --unmeasured guard_rc=MEDIR_EN_ESTE_TICK --unmeasured quota_rc=MEDIR_EN_ESTE_TICK --unmeasured quota_summary=MEDIR_EN_ESTE_TICK
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/comms_alert.py --scan --ops-dir {{OPS_DIR}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/comms_alert.py --event <evento> --level <nivel> --what <motivo> --ops-dir {{OPS_DIR}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py --ops-dir {{OPS_DIR}} --flight-dir {{FLIGHT_DIR}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py --self-check
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/quota_tick.py --flight-dir {{FLIGHT_DIR}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/tick_trace.py --ops-dir {{OPS_DIR}} --coordinator {{ID_PROPIO}} --roster-sha12 <roster-sha12> --guard-rc <guard-rc> --quota-rc <quota-rc> --quota-summary <quota-summary>
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/check_latido_alert_wiring.py --alert --latido-file coordinadora={{LATIDO_COORDINADORA}} --latido-file supervisora={{LATIDO_SUPERVISORA}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/check_roster_matches_acting_thread.py --roster-path {{FLIGHT_DIR}}/flight_roster.json --acting-thread {{HILO_PROPIO}} --role {{ROL_ROSTER}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/post_relevo_check.py --flight-dir {{FLIGHT_DIR}} --ops-dir {{OPS_DIR}} --backlog {{BACKLOG}}
     ```
     <!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->
+
+    <!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->
+    ```text
+    {{POWERSHELL}} {{MOTOR_ROOT}}/scripts/flight/notify_user.ps1 -Title <titulo> -Message <mensaje>
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/quota_tick.py --flight-dir {{FLIGHT_DIR}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/check_roster_matches_acting_thread.py --roster-path {{FLIGHT_DIR}}/flight_roster.json --acting-thread {{HILO_PROPIO}} --role {{ROL_ROSTER}}
+    ```
+    <!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->
 
     Si eres supervisora: aplica P25 (RATIFICADA, vinculante). El
     REGISTRY (`session_registry.json`) sigue siendo una petición ESCRITA a
@@ -110,3 +121,12 @@
 
 Reporte final: 1-3 líneas con lo medido, incluido el rc del guard y el estado
 de cupo.
+
+## Addendum del vuelo
+
+Este bloque queda vacio por defecto. Las altas futuras conservan este esquema:
+
+- fuente:
+- dueno:
+- fecha de alta:
+- caducidad o ticket de promocion:

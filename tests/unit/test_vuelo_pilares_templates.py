@@ -246,11 +246,35 @@ def test_arranque_missing_head_sha_marker_fails_explicitly() -> None:
 
 def test_latido_missing_motor_root_marker_fails_explicitly() -> None:
     text = TEMPLATE_PATHS[0].read_text(encoding="utf-8")
-    assert text.count("{{MOTOR_ROOT}}") == 3
+    # D2: cada orden del bloque de tick usa ahora la ruta absoluta del motor.
+    assert text.count("{{MOTOR_ROOT}}") == 14
     candidate = text.replace("{{MOTOR_ROOT}}", "")
     declared, _used = parse_template(candidate)
     with pytest.raises(ValueError, match="missing required marker: MOTOR_ROOT"):
         assert_required_markers(TEMPLATE_PATHS[0], declared)
+
+
+def test_latido_tick_blocks_are_versioned_and_addendum_is_empty_by_default() -> None:
+    """D1/D2/D6: fijar bloques, rutas portables y esquema final sin datos."""
+    text = TEMPLATE_PATHS[0].read_text(encoding="utf-8")
+    lines = text.splitlines()
+
+    assert lines[52] == "    <!-- LATIDO_TICK_BLOCK_VERSION: 2 -->"
+    coord_open = text.index("<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->")
+    coord_end = text.index("<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->")
+    supervisor_open = text.index("<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->")
+    supervisor_end = text.index("<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->")
+    step_12b = text.index("12b.")
+    assert coord_open < coord_end < supervisor_open < supervisor_end < step_12b
+    assert "cd {{MOTOR_ROOT}}" not in text
+    assert "{{PYTHON}} {{MOTOR_ROOT}}/scripts/" in text
+    assert "{{POWERSHELL}} {{MOTOR_ROOT}}/scripts/flight/notify_user.ps1" in text
+    assert text.count("--role {{ROL_ROSTER}}") == 2
+    assert "## Addendum del vuelo" in text
+    assert "- fuente:" in text
+    assert "- dueno:" in text
+    assert "- fecha de alta:" in text
+    assert "- caducidad o ticket de promocion:" in text
 
 
 @pytest.fixture
