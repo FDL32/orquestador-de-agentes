@@ -59,6 +59,10 @@ except Exception as _role_key_exc:
         raise RosterRoleKeyError("roster_role_key.py no disponible") from _error
 
 
+class RotationRejectedError(ValueError):
+    """Raised when phase_a cannot compute a valid previous-supervisor identity."""
+
+
 MOTOR = Path()
 W = None
 FILES = ("flight_roster.json", "session_registry.json", "roster_changes.jsonl")
@@ -115,7 +119,15 @@ def phase_a(fl, a, backups, actor):
         )
     r0 = W._read_roster(roster_p)
     orq0 = orchestrator_entry(r0["active_roles"])
-    sup0 = r0["active_roles"]["supervisor"]
+    sup0 = r0["active_roles"].get("supervisor")
+    if (
+        not isinstance(sup0, dict)
+        or not isinstance(sup0.get("threadId"), str)
+        or not sup0.get("threadId")
+        or not isinstance(sup0.get("session_code"), str)
+        or not sup0.get("session_code")
+    ):
+        raise RotationRejectedError("phase-a-ancestro-supervisor-not-computable")
     if not (
         orq0["threadId"] == a.out_thread and orq0.get("estado", "ACTIVO") == "ACTIVO"
     ):
@@ -250,6 +262,14 @@ def phase_a(fl, a, backups, actor):
         change="registry_rotation",
         detail=f"session_registry.json: alta {a.in_code}, {a.out_code} supervisora, {old_sup_code} a cascada, orquestador_activo={a.in_code}, cadena_consulta; bloque autoridad INTACTO; copia previa {backups.as_posix()}",
         reason=reason,
+    )
+    W.write_ancestro_directo(
+        roster_p,
+        thread_id=old_sup_thread,
+        session_code=old_sup_code,
+        changes_log_path=log_p,
+        actor=actor,
+        reason=f"relevo planificado {a.out_code} -> {a.in_code}; ancestro_directo = supervisora previa; {reason}",
     )
     # 3) supervisor por el escritor (el vigente pasa a cadena_contexto, cabeza)
     W.write_supervisor(

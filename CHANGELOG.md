@@ -1,3 +1,16 @@
+# 2026-11-30 - WOT-2026-194b: ancestro_directo en el rotador real de coordinadora
+
+### Added
+- `phase_a` de `rotate_coordinator_real.py` escribe `active_roles.ancestro_directo` con la
+  identidad de la supervisora previa (capturada antes de cualquier escritura), via
+  `W.write_ancestro_directo`, siempre antes de `W.write_supervisor`.
+- `RotationRejectedError(ValueError)`, definida localmente en el modulo (sin depender del
+  rotador original, que otro ticket retira): rechaza el relevo si la supervisora previa no es
+  un dict con `threadId`/`session_code` no vacios, antes de escribir nada.
+- 3 tests nuevos en `test_rotate_coordinator_real.py` (orden de llamadas, rechazo sin
+  escritura en 3 casos, fallo de escritura atomica no corrompe el roster), con fixture de
+  mutantes via `WOT_194B_MUTANT` y carga del modulo via `WOT_194B_MODULE_UNDER_TEST`.
+
 # 2026-11-30 - WOT-2026-124l: stability status for session-close observations
 
 ### Added
