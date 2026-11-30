@@ -368,7 +368,8 @@ def test_m01_ruta_powershell_absoluta_sin_systemroot(monkeypatch, tmp_path):
     helper_call = "_powershell" + "_path()"
     assert source.count('"' + route_segment + '"') == 1
     assert source.count(old_inline) == 0
-    assert source.count(helper_call) == 10
+    # E3: la sonda de la plantilla real necesita resolver un PowerShell real.
+    assert source.count(helper_call) == 11
 
 
 def test_box_template_fixture_fija_el_suelo_literal_de_153k(box):
@@ -389,6 +390,18 @@ def test_inventario_derivado_de_box_es_igual_al_suelo_literal(box):
         for role, entries in derived.items()
     }
     assert actual == INVENTORY_FLOOR
+
+
+def test_inventario_derivado_de_plantilla_real_contiene_el_suelo_literal():
+    """D7/M1/M7: el inventario real conserva todo el suelo sin exigir igualdad."""
+    derived = chk._derive_template_inventory(_ROOT)
+    for role, floor_entries in INVENTORY_FLOOR.items():
+        actual = derived[role]
+        for floor_script, floor_flags in floor_entries:
+            assert any(
+                script == floor_script and floor_flags <= required
+                for script, required, _ in actual
+            )
 
 
 def test_plantilla_sin_bloque_de_rol_es_ilegible(box, capsys):
@@ -440,6 +453,194 @@ def test_ruta_canonica_bajo_scripts_se_acepta():
     )
 
     assert order.problems == []
+
+
+def _real_template_latidos(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Renderiza dos latidos desde la plantilla real para el CLI del gate.
+
+    Before: ``tmp_path`` es un directorio de prueba y la plantilla canónica del
+    repositorio existe. During: sustituye únicamente los marcadores declarados,
+    creando una copia coordinadora con ``orquestador`` y otra supervisora con
+    ``supervisor``. After: devuelve ambas rutas y un roster JSON mínimo.
+    """
+    template = (
+        _ROOT / "prompts" / "vuelo_pilares_templates" / "LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    flight = tmp_path / "flight"
+    ops = tmp_path / "ops"
+    flight.mkdir()
+    ops.mkdir()
+    backlog = tmp_path / "backlog.md"
+    backlog.write_text("", encoding="utf-8")
+    roster = flight / "flight_roster.json"
+    roster.write_text("{}", encoding="utf-8")
+    coordinator = tmp_path / "coordinadora.md"
+    supervisor = tmp_path / "supervisora.md"
+    values = {
+        "ROL": "ROL_PRUEBA",
+        "ID_PROPIO": "ID-1",
+        "HILO_PROPIO": "mcp:thread-prueba",
+        "VUELO_ID": "vuelo-prueba",
+        "ID_SUPERVISORA": "SUP-1",
+        "HILO_SUPERVISORA": "mcp:thread-supervisora",
+        "ID_COORDINADORA": "CO-1",
+        "HILO_COORDINADORA": "mcp:thread-coordinadora",
+        "CASCADA_CONTEXTO": "sin-cascada",
+        "MOTOR_ROOT": _ROOT.as_posix(),
+        "FLIGHT_DIR": flight.as_posix(),
+        "OPS_DIR": ops.as_posix(),
+        "BACKLOG": backlog.as_posix(),
+        "PYTHON": Path(sys.executable).as_posix(),
+        "POWERSHELL": Path(_powershell_path()).as_posix(),
+        "LATIDO_COORDINADORA": coordinator.as_posix(),
+        "LATIDO_SUPERVISORA": supervisor.as_posix(),
+        "CADENCIA_MIN": "5",
+        "COMANDO_CUPO_OPCIONAL": "",
+    }
+
+    def render(role_key: str, role: str, path: Path) -> None:
+        rendered = template
+        replacements = {**values, "ROL_ROSTER": role_key, "ROL": role}
+        for marker, value in replacements.items():
+            rendered = rendered.replace("{{" + marker + "}}", value)
+        path.write_text(rendered, encoding="utf-8")
+
+    render("orquestador", "coordinadora", coordinator)
+    render("supervisor", "supervisora", supervisor)
+    return coordinator, supervisor, roster
+
+
+def _run_real_template_gate(
+    coordinator: Path, supervisor: Path, roster: Path
+) -> subprocess.CompletedProcess[str]:
+    """Ejecuta el CLI contra el motor real y ambos latidos renderizados.
+
+    Before: las rutas apuntan a las copias de latido y al roster del fixture.
+    During: pasa ``--motor-root`` y ``--python-exe`` reales al proceso del gate.
+    After: devuelve stdout/stderr y rc sin convertir un fallo en excepción.
+    """
+    return subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPT),
+            "--roster-path",
+            str(roster),
+            "--latido-file",
+            f"coordinadora={coordinator}",
+            "--latido-file",
+            f"supervisora={supervisor}",
+            "--motor-root",
+            str(_ROOT),
+            "--python-exe",
+            sys.executable,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_real_template_both_roles_pass_gate_with_roster_keys(tmp_path):
+    """D1/D4: dos copias reales pasan juntas con claves de roster distintas."""
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "latido-check: OK" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("needle", "replacement", "expected"),
+    [
+        (
+            "comms_alert.py --scan",
+            "comms_alert.py --scan-missing",
+            "comms_alert.py",
+        ),
+        (
+            "/scripts/flight/flight_stall_check.py --ops-dir",
+            "scripts/flight/flight_stall_check.py --ops-dir",
+            "flight_stall_check.py",
+        ),
+        (
+            "--role orquestador",
+            "--role",
+            "--role: falta el valor",
+        ),
+    ],
+)
+def test_real_template_coordinator_mutations_are_named_and_rc1(
+    tmp_path, needle, replacement, expected
+):
+    """D2: mutar una orden real produce rc1 y nombra su orden concreta."""
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    text = coordinator.read_text(encoding="utf-8")
+    assert needle in text
+    if needle == "--role orquestador":
+        opening = "<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->"
+        closing = "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->"
+        start = text.index(opening)
+        end = text.index(closing, start)
+        block = text[start:end]
+        assert block.count(needle) == 1
+        text = text[:start] + block.replace(needle, replacement, 1) + text[end:]
+    else:
+        text = text.replace(needle, replacement, 1)
+    coordinator.write_text(text, encoding="utf-8")
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert expected in result.stdout
+
+
+def test_real_roster_guard_rejects_visible_supervisora_role(tmp_path):
+    """D4: el guard real acepta claves y rechaza el nombre visible del rol."""
+    roster = tmp_path / "flight_roster.json"
+    registry = tmp_path / "session_registry.json"
+    changes = tmp_path / "roster_changes.jsonl"
+    roster.write_text(
+        json.dumps(
+            {
+                "active_roles": {
+                    "orquestador": {"threadId": "mcp:orquestador"},
+                    "supervisor": {"threadId": "mcp:supervisor"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry.write_text(json.dumps({"sessions": []}), encoding="utf-8")
+    changes.write_text("", encoding="utf-8")
+    script = _ROOT / "scripts" / "check_roster_matches_acting_thread.py"
+
+    def run_guard(role: str, acting_thread: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--roster-path",
+                str(roster),
+                "--registry-path",
+                str(registry),
+                "--changes-log",
+                str(changes),
+                "--acting-thread",
+                acting_thread,
+                "--role",
+                role,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert run_guard("orquestador", "mcp:orquestador").returncode == 0
+    assert run_guard("supervisor", "mcp:supervisor").returncode == 0
+    visible = run_guard("supervisora", "mcp:supervisor")
+    assert visible.returncode == 1
+    assert "rol 'supervisora' ausente" in visible.stdout
 
 
 # ------------------------------------------------------------------ ejemplos resueltos
@@ -573,7 +774,7 @@ def _finding_messages(output):
     ],
 )
 def test_tick_trace_inventory_required_flags_fijan_hallazgos_reales(flag, box, capsys):
-    """WOT-2026-160a P4: cinco flags vienen de _INVENTORY (l.109-120), no de metadata required."""
+    """WOT-2026-160a P4: cinco flags vienen del suelo literal, no de metadata required."""
     assert chk._SCRIPT_OPTION_META["tick_trace.py"][flag].required is False
     orders = box.coord_orders()
     tokens = box.trace_order().split()
