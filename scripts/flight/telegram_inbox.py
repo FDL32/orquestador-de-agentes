@@ -311,8 +311,8 @@ def _load_sources():
     )
 
 
-def _active_rows(roster, registry):
-    """Devuelve sesiones activas de roster y registry sin aceptar estados superseded."""
+def _identity_rows(roster, registry):
+    """Normaliza roster y registry conservando la cadena de relevo."""
     rows = []
     for key, value in (
         (roster.get("active_roles") or {}).items() if isinstance(roster, dict) else ()
@@ -325,24 +325,69 @@ def _active_rows(roster, registry):
                 "thread_id": value.get("threadId") or value.get("thread_id", ""),
                 "code": value.get("session_code") or value.get("code", ""),
                 "role": value.get("role") or key,
-                "status": "ACTIVA",
+                "status": value.get("status", "ACTIVA"),
+                "supersedes": value.get("supersedes"),
             }
         )
     for value in registry.get("sessions", []) if isinstance(registry, dict) else ():
         if not isinstance(value, dict):
             continue
         status = str(value.get("status", ""))
-        if re.match(r"^ACTIVA(?:\s|$)", status, re.IGNORECASE):
-            rows.append(
-                {
-                    "role_key": value.get("role", ""),
-                    "thread_id": value.get("threadId") or value.get("thread_id", ""),
-                    "code": value.get("session_code") or value.get("code", ""),
-                    "role": value.get("role", ""),
-                    "status": status,
-                }
-            )
+        rows.append(
+            {
+                "role_key": value.get("role", ""),
+                "thread_id": value.get("threadId") or value.get("thread_id", ""),
+                "code": value.get("session_code") or value.get("code", ""),
+                "role": value.get("role", ""),
+                "status": status,
+                "supersedes": value.get("supersedes"),
+            }
+        )
     return rows
+
+
+def _active_rows(roster, registry):
+    """Devuelve sesiones activas sin aceptar estados superseded."""
+    return [
+        row
+        for row in _identity_rows(roster, registry)
+        if re.match(r"^ACTIVA(?:\s|$)", str(row.get("status", "")), re.IGNORECASE)
+    ]
+
+
+def _same_role_prefix(left, right):
+    """Comprueba que un relevo conserva el prefijo CO/IM/TR."""
+    left_prefix = re.match(r"^(CO|IM|TR)-", str(left or ""), re.IGNORECASE)
+    right_prefix = re.match(r"^(CO|IM|TR)-", str(right or ""), re.IGNORECASE)
+    return bool(
+        left_prefix
+        and right_prefix
+        and left_prefix.group(1).upper() == right_prefix.group(1).upper()
+    )
+
+
+def _resolve_relay(seed, rows):
+    """Sigue una cadena de ``supersedes`` hasta su cabeza activa o devuelve None."""
+    current = seed
+    seen = set()
+    for _ in range(50):
+        identity = (current.get("code"), current.get("thread_id"))
+        if identity in seen:
+            return None
+        seen.add(identity)
+        successors = [
+            row
+            for row in rows
+            if row is not current
+            and row.get("supersedes") in {current.get("code"), current.get("thread_id")}
+        ]
+        if len(successors) != 1:
+            return current if _active_rows({}, {"sessions": [current]}) else None
+        successor = successors[0]
+        if not _same_role_prefix(current.get("code"), successor.get("code")):
+            return None
+        current = successor
+    return None
 
 
 def _normalize(text):
@@ -363,6 +408,7 @@ def resolve_destination(text, reply_message_id, sent_rows, roster, registry):
     After: devuelve ``code``, ``thread_id``, ``role`` y el texto sin prefijo reconocido.
     """
     rows = _active_rows(roster, registry)
+    all_rows = _identity_rows(roster, registry)
     coordinator = next(
         (
             row
@@ -384,15 +430,16 @@ def resolve_destination(text, reply_message_id, sent_rows, roster, registry):
             None,
         )
         if previous:
-            chosen = next(
+            seed = next(
                 (
                     row
-                    for row in rows
+                    for row in all_rows
                     if row["thread_id"] == previous.get("thread_id")
                     or row["code"] == previous.get("code")
                 ),
                 None,
             )
+            chosen = _resolve_relay(seed, all_rows) if seed else None
     match = re.match(r"^@?([^\s:]+):?\s*(.*)$", clean_text)
     if chosen is None and match:
         alias = ROLE_ALIASES.get(_normalize(match.group(1)))
@@ -658,6 +705,17 @@ def _question_transition(  # noqa: C901 - transiciones C-8/C-10 bajo un único l
             return "c10-id-no-emitido"
         state = question.get("estado", "")
         legacy_answered = state == "respondida"
+        callback_date = (callback.get("message") or {}).get("date")
+        created_epoch = question.get("created_epoch")
+        try:
+            if (
+                callback_date is not None
+                and created_epoch is not None
+                and float(callback_date) < float(created_epoch)
+            ):
+                return "c10-callback-anterior"
+        except (TypeError, ValueError, OverflowError):
+            return "c10-callback-malformado"
         expires = question.get("expires_epoch")
         if state == "pending" and expires is not None and _now() >= float(expires):
             question["estado"] = "expired"
@@ -801,6 +859,15 @@ def _process_callback(ops_dir, update_id, callback, config):  # noqa: C901
         _append_row(_ops_path(ops_dir, MAILBOX_NAME), row)
         _answer_callback(ops_dir, callback.get("id", ""), "respuesta_tardia")
     elif result == "same-answer":
+        row = build_mailbox_row(
+            update_id,
+            callback.get("message", {}),
+            {"code": "", "thread_id": "", "role": "", "text": ""},
+        )
+        _append_row(
+            _ops_path(ops_dir, MAILBOX_NAME),
+            {**row, "estado": "rechazada", "motivo": "c10-ya-usada"},
+        )
         _answer_callback(ops_dir, callback.get("id", ""), "c10-ya-usada")
     elif result == 0:
         _answer_callback(ops_dir, callback.get("id", ""), "ya resuelta")
@@ -1102,7 +1169,9 @@ def _retry_t3_effects(ops_dir, config):
             _complete_t3_effects(ops_dir, row, config)
 
 
-def close_by_t3(ops_dir, *, question_id=None, key=None, response_id=None, option=None):
+def close_by_t3(  # noqa: C901 - arbitraje y migración legacy bajo un único lock
+    ops_dir, *, question_id=None, key=None, response_id=None, option=None
+):
     """Hace ganar T3 a una pregunta pending y espeja el resultado de forma idempotente.
 
     Before: se aporta id o una clave única, ``response_id`` es UUID36 y ``option`` es entero.
@@ -1123,6 +1192,21 @@ def close_by_t3(ops_dir, *, question_id=None, key=None, response_id=None, option
             return 2
         raw = _read_json(_ops_path(ops_dir, QUESTIONS_NAME), {})
         questions = raw if isinstance(raw, dict) else {}
+        for legacy_id, legacy_row in list(questions.items()):
+            if (
+                isinstance(legacy_row, dict)
+                and legacy_row.get("estado") == "respondida"
+            ):
+                migrated = dict(legacy_row)
+                migrated.update(
+                    {
+                        "estado": "answered",
+                        "resuelta_canal": migrated.get("canal_respuesta"),
+                        "resuelta_opcion": migrated.get("respuesta"),
+                        "resuelta_utc": migrated.get("respuesta_ts"),
+                    }
+                )
+                questions[legacy_id] = migrated
         candidates = [
             row
             for row in questions.values()
@@ -1229,6 +1313,18 @@ def main(argv=None):  # noqa: C901 - CLI con modos mutuamente excluyentes
             key=lambda item: item.get("update_id", 0),
         ):
             current = dict(row)
+            if (
+                current.get("creationSource") in {"web", "mobile"}
+                or current.get("canal") != "telegram"
+            ):
+                current.update(
+                    {
+                        "estado": "rechazada",
+                        "motivo": "fuente-no-telegram",
+                    }
+                )
+                print(json.dumps(current, ensure_ascii=False))
+                continue
             current["destino"] = resolve_destination(
                 row.get("texto", ""),
                 row.get("reply_to_message_id"),

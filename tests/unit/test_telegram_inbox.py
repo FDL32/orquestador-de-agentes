@@ -5,10 +5,13 @@ grupo lleva el mutante que la asercion debe detectar para conservar la trazabili
 Matriz de la ficha.
 """
 
+import hashlib
 import importlib.util
 import json
 import os
 import socket
+import sqlite3
+import sys
 import types
 from pathlib import Path
 
@@ -78,11 +81,18 @@ def inbox(tmp_path, monkeypatch):
 
 
 def _update(
-    update_id=1, text="nota", *, user=111, chat=111, chat_type="private", reply=None
+    update_id=1,
+    text="nota",
+    *,
+    user=111,
+    chat=111,
+    chat_type="private",
+    reply=None,
+    date=2_000_000_000,
 ):
     message = {
         "message_id": update_id + 1000,
-        "date": 2_000_000_000,
+        "date": date,
         "from": {"id": user},
         "chat": {"id": chat, "type": chat_type},
         "text": text,
@@ -92,7 +102,7 @@ def _update(
     return {"update_id": update_id, "message": message}
 
 
-def _callback(update_id=1, data="q1:q-1:1", *, user=111, chat=111):
+def _callback(update_id=1, data="q1:q-1:1", *, user=111, chat=111, date=2_000_000_000):
     return {
         "update_id": update_id,
         "callback_query": {
@@ -100,12 +110,45 @@ def _callback(update_id=1, data="q1:q-1:1", *, user=111, chat=111):
             "from": {"id": user},
             "message": {
                 "message_id": update_id + 1000,
-                "date": 2_000_000_000,
+                "date": date,
                 "chat": {"id": chat, "type": "private"},
             },
             "data": data,
         },
     }
+
+
+def _question(inbox, question_id="q-1", **overrides):
+    value = {
+        "id": question_id,
+        "tipo": "orden_autoridad",
+        "estado": "pending",
+        "expires_epoch": inbox.m.time.time() + 60,
+        "orden": "hazlo",
+        "alcance": "uno",
+        "regla": "r",
+        "no_incluye": "push",
+        "mensajes": [{"chat_sha": inbox.m.chat_hash("111"), "message_id": 1001}],
+    }
+    value.update(overrides)
+    inbox.m.write_question(inbox.ops, question_id, value)
+    return value
+
+
+def _jsonl(inbox, name):
+    path = inbox.ops / name
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _load_authorization_module():
+    path = PATH.parents[2] / "scripts" / "flight" / "verify_user_authorization.py"
+    spec = importlib.util.spec_from_file_location("verify_user_authorization_d7", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_d01_lease_viva_impide_get_updates_y_escribe_heartbeat(
@@ -120,6 +163,13 @@ def test_d01_lease_viva_impide_get_updates_y_escribe_heartbeat(
     assert inbox.m.run_once(inbox.ops) != 0
     capsys.readouterr()
     assert not any(method == "getUpdates" for method, _payload in inbox.calls)
+    lease.write_text(
+        json.dumps({"pid": 99999999, "expires_epoch": inbox.m.time.time() + 600}),
+        encoding="utf-8",
+    )
+    inbox.m.GET_UPDATES = []
+    assert inbox.m.run_once(inbox.ops) == 0
+    assert (inbox.ops / inbox.m.HEARTBEAT_NAME).exists()
 
 
 def test_d02_filtro_allowlist_chat_y_antiguedad(inbox):
@@ -128,10 +178,15 @@ def test_d02_filtro_allowlist_chat_y_antiguedad(inbox):
         _update(1, user=999),
         _update(2, chat=222),
         _update(3, chat_type="group"),
+        _update(4, date=1),
     ]
     assert inbox.m.run_once(inbox.ops) == 0
     assert (inbox.ops / inbox.m.OFFSET_NAME).exists()
     assert not any(method == "sendMessage" for method, _payload in inbox.calls)
+    _question(inbox, "q-old", created_epoch=2_000_000_100)
+    inbox.m.GET_UPDATES = [_callback(5, "q1:q-old:1", date=2_000_000_000)]
+    assert inbox.m.run_once(inbox.ops) == 0
+    assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 0
 
 
 def test_d03_orden_durable_buzon_antes_offset(inbox):
@@ -147,6 +202,51 @@ def test_d03_orden_durable_buzon_antes_offset(inbox):
     assert json.loads((inbox.ops / inbox.m.OFFSET_NAME).read_text())["offset"] == 2
 
 
+@pytest.mark.parametrize("boundary", ["mailbox", "offset"])
+def test_d03_fallo_en_dos_fronteras_reprocesa_sin_duplicar(
+    inbox, monkeypatch, boundary
+):
+    """D3/T3: un fallo antes o después del buzón deja reproceso durable."""
+    update_id = 50 if boundary == "mailbox" else 51
+    if boundary == "mailbox":
+        original = inbox.m._write_lines
+        failed = {"once": True}
+
+        def fail_mailbox(path, rows):
+            if Path(path).name == inbox.m.MAILBOX_NAME and failed["once"]:
+                failed["once"] = False
+                raise OSError("fallo synthetic mailbox")
+            return original(path, rows)
+
+        monkeypatch.setattr(inbox.m, "_write_lines", fail_mailbox)
+    else:
+        original = inbox.m._save_offset
+        failed = {"once": True}
+
+        def fail_offset(ops_dir, offset):
+            if failed["once"]:
+                failed["once"] = False
+                raise OSError("fallo synthetic offset")
+            return original(ops_dir, offset)
+
+        monkeypatch.setattr(inbox.m, "_save_offset", fail_offset)
+    inbox.m.GET_UPDATES = [_update(update_id)]
+    assert inbox.m.run_once(inbox.ops) == 2
+    monkeypatch.setattr(
+        inbox.m, "_write_lines", original
+    ) if boundary == "mailbox" else monkeypatch.setattr(
+        inbox.m, "_save_offset", original
+    )
+    inbox.m.GET_UPDATES = [_update(update_id)]
+    assert inbox.m.run_once(inbox.ops) == 0
+    rows = _jsonl(inbox, inbox.m.MAILBOX_NAME)
+    assert [row["update_id"] for row in rows].count(update_id) == 1
+    assert (
+        json.loads((inbox.ops / inbox.m.OFFSET_NAME).read_text())["offset"]
+        == update_id + 1
+    )
+
+
 def test_d04_buzon_y_marcar_entregada_son_idempotentes(inbox):
     """T4: las filas Telegram tienen origen propio y el outbox no duplica."""
     inbox.m.GET_UPDATES = [_update()]
@@ -156,6 +256,33 @@ def test_d04_buzon_y_marcar_entregada_son_idempotentes(inbox):
     assert row["createdBy"] != "user"
     assert inbox.m.mark_delivered(inbox.ops, row["delivery_id"]) == 0
     assert inbox.m.mark_delivered(inbox.ops, row["delivery_id"]) == 0
+
+
+def test_d04_lector_rechaza_fuentes_web_y_mobile(inbox, capsys):
+    """D4: el lector no entrega filas declaradas por otro canal."""
+    # Mutante T4: admitir web/mobile en --pendientes rompe la frontera del buzón.
+    path = inbox.ops / inbox.m.MAILBOX_NAME
+    path.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "delivery_id": f"bad-{source}",
+                    "update_id": index,
+                    "estado": "recibida",
+                    "creationSource": source,
+                    "canal": source,
+                    "texto": "no entregar",
+                }
+            )
+            for index, source in enumerate(("web", "mobile"), 1)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert inbox.m.main(["--ops-dir", str(inbox.ops), "--pendientes"]) == 0
+    output = capsys.readouterr().out
+    assert output.count('"estado": "rechazada"') == 2
+    assert "fuente-no-telegram" in output
 
 
 def test_d05_enrutado_puro_resuelve_reply_y_prefijo(inbox):
@@ -179,8 +306,217 @@ def test_d05_enrutado_puro_resuelve_reply_y_prefijo(inbox):
     )
 
 
-def test_d06_d07_autoridad_se_marca_y_no_autoriza(inbox):
-    """T6: las notas de autoridad permanecen rechazadas como mensajes de usuario."""
+@pytest.mark.parametrize(
+    ("text", "code", "remaining"),
+    [
+        ("coordinadora: uno", "CO-1", "uno"),
+        ("@coordinadora uno", "CO-1", "uno"),
+        ("Coordinadora: uno", "CO-1", "uno"),
+        ("co uno", "CO-1", "uno"),
+        ("COORDINADORA uno", "CO-1", "uno"),
+        ("supervisora: dos", "SUP-1", "dos"),
+        ("@supervisora dos", "SUP-1", "dos"),
+        ("Supervisora: dos", "SUP-1", "dos"),
+        ("sup dos", "SUP-1", "dos"),
+        ("súp dos", "SUP-1", "dos"),
+        ("implantadora texto", "CO-1", "implantadora texto"),
+        ("@DESCONOCIDO texto", "", "@DESCONOCIDO texto"),
+    ],
+)
+def test_d05_enrutado_cubre_las_12_formas_de_c9(inbox, text, code, remaining):
+    """D5/T11: los roles válidos se quitan y los no-roles no se inventan."""
+    # Mutantes T5/T11: no detenerse en una identidad intermedia ni fijar ``orquestador``.
+    roster = {
+        "active_roles": {
+            "orquestador": {
+                "threadId": "t-co",
+                "session_code": "CO-1",
+                "role": "coordinadora",
+            },
+            "supervisor": {
+                "threadId": "t-sup",
+                "session_code": "SUP-1",
+                "role": "supervisora",
+            },
+        }
+    }
+    result = inbox.m.resolve_destination(text, None, [], roster, {})
+    assert result["code"] == code
+    assert result["text"] == remaining
+    assert result["unknown_code"] is (code == "")
+
+
+def test_d05_relevo_cabeza_fork_y_ciclo_caen_a_coordinadora(inbox):
+    """D5: el reply sigue la cabeza, no una VIVA intermedia, y falla cerrado en fork/ciclo."""
+    # Mutante T5: parar en la primera VIVA o aceptar un fork/ciclo entrega al hilo equivocado.
+    roster = {
+        "active_roles": {
+            "orquestador": {
+                "threadId": "t-co",
+                "session_code": "CO-9",
+                "role": "coordinadora",
+            }
+        }
+    }
+    chain = {
+        "sessions": [
+            {"code": "CO-1", "threadId": "t-1", "status": "RELEVADA"},
+            {
+                "code": "CO-2",
+                "threadId": "t-2",
+                "status": "ACTIVA",
+                "supersedes": "CO-1",
+            },
+            {
+                "code": "CO-3",
+                "threadId": "t-3",
+                "status": "ACTIVA",
+                "supersedes": "CO-2",
+            },
+        ]
+    }
+    sent = [{"message_id": 7, "code": "CO-1", "thread_id": "t-1"}]
+    assert (
+        inbox.m.resolve_destination("respuesta", 7, sent, roster, chain)["code"]
+        == "CO-3"
+    )
+    fork = {
+        "sessions": chain["sessions"]
+        + [
+            {
+                "code": "CO-4",
+                "threadId": "t-4",
+                "status": "ACTIVA",
+                "supersedes": "CO-1",
+            }
+        ]
+    }
+    assert (
+        inbox.m.resolve_destination("respuesta", 7, sent, roster, fork)["code"]
+        == "CO-9"
+    )
+    cycle = {
+        "sessions": [
+            {
+                "code": "CO-1",
+                "threadId": "t-1",
+                "status": "RELEVADA",
+                "supersedes": "CO-2",
+            },
+            {
+                "code": "CO-2",
+                "threadId": "t-2",
+                "status": "ACTIVA",
+                "supersedes": "CO-1",
+            },
+        ]
+    }
+    assert (
+        inbox.m.resolve_destination("respuesta", 7, sent, roster, cycle)["code"]
+        == "CO-9"
+    )
+    superseded = {
+        "sessions": [
+            {
+                "code": "CO-5",
+                "threadId": "t-5",
+                "status": "SUPERSEDED (estaba ACTIVA...) ",
+            }
+        ]
+    }
+    assert (
+        inbox.m.resolve_destination(
+            "respuesta",
+            7,
+            [{"message_id": 7, "code": "CO-5", "thread_id": "t-5"}],
+            roster,
+            superseded,
+        )["code"]
+        == "CO-9"
+    )
+
+
+def test_d06_d07_autoridad_se_marca_y_no_autoriza(inbox, tmp_path):
+    """D7: la frontera usa el flujo real de autorización y deja intacto su módulo."""
+    # Mutante T6: cambiar la fuente Telegram/web o createdBy/user debe cambiar el motivo real.
+    authorization = _load_authorization_module()
+    source_path = (
+        PATH.parents[2] / "scripts" / "flight" / "verify_user_authorization.py"
+    )
+    before = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    cases = [
+        ("agent", "telegram", "sender-1", "source-not-accepted"),
+        ("user", "telegram", "sender-1", "source-not-accepted"),
+        ("user", "web", "sender-1", "sender-thread"),
+        ("agent", "web", None, "source-not-accepted"),
+        ("agent", "web", "sender-1", "source-not-accepted"),
+    ]
+    for index, (created_by, creation_source, sender, reason) in enumerate(cases):
+        database = sqlite3.connect(tmp_path / f"d7-{index}.sqlite")
+        database.row_factory = sqlite3.Row
+        database.execute(
+            f"CREATE TABLE {authorization.SCHEMA_MESSAGES} "
+            "(message_id TEXT, thread_id TEXT, created_at TEXT, updated_at TEXT, "
+            "streaming INTEGER, payload_json TEXT)"
+        )
+        database.execute(
+            f"CREATE TABLE {authorization.SCHEMA_THREADS} "
+            "(thread_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT)"
+        )
+        before_ts = "2026-01-01T00:00:00.000Z"
+        candidate_ts = "2026-01-01T00:01:00.000Z"
+        database.execute(
+            f"INSERT INTO {authorization.SCHEMA_THREADS} VALUES (?,?,?,?)",  # noqa: S608 - production constant
+            ("thread-1", before_ts, candidate_ts, None),
+        )
+        database.execute(
+            f"INSERT INTO {authorization.SCHEMA_MESSAGES} VALUES (?,?,?,?,?,?)",  # noqa: S608 - production constant
+            (
+                "12345678-1234-1234-1234-123456789011",
+                "thread-1",
+                before_ts,
+                before_ts,
+                0,
+                json.dumps(
+                    {
+                        "createdBy": "user",
+                        "creationSource": "web",
+                        "senderThreadId": "sender-1",
+                        "text": "anchor",
+                    }
+                ),
+            ),
+        )
+        text = "PUSH synthetic"
+        database.execute(
+            f"INSERT INTO {authorization.SCHEMA_MESSAGES} VALUES (?,?,?,?,?,?)",  # noqa: S608 - production constant
+            (
+                "12345678-1234-1234-1234-123456789012",
+                "thread-1",
+                candidate_ts,
+                candidate_ts,
+                0,
+                json.dumps(
+                    {
+                        "createdBy": created_by,
+                        "creationSource": creation_source,
+                        "senderThreadId": sender,
+                        "text": text,
+                    }
+                ),
+            ),
+        )
+        database.commit()
+        expected = authorization.ExpectedAuthorization("PUSH", "abc123456789", 1)
+        decision = authorization.find_authorization(
+            database,
+            anchor_message_id="12345678-1234-1234-1234-123456789011",
+            expected=expected,
+        )
+        assert decision.allowed is False
+        assert decision.reason == reason
+        database.close()
+    assert hashlib.sha256(source_path.read_bytes()).hexdigest() == before
     row = inbox.m.build_mailbox_row(
         1, _update()["message"], {"code": "CO-1", "thread_id": "t-co"}
     )
@@ -209,6 +545,21 @@ def test_d11_whoami_no_escribe_estado(inbox):
     before = {p.name: p.read_bytes() for p in inbox.ops.iterdir() if p.is_file()}
     inbox.m.GET_UPDATES = [_update(text="/start")]
     assert inbox.m.whoami(inbox.ops) == 0
+    after = {p.name: p.read_bytes() for p in inbox.ops.iterdir() if p.is_file()}
+    assert before == after
+
+
+def test_d11_whoami_sin_updates_informa_y_no_ofrece_chat_grupo(inbox, capsys):
+    """D11/T8: whoami distingue cero updates y chats no privados sin escribir estado."""
+    before = {p.name: p.read_bytes() for p in inbox.ops.iterdir() if p.is_file()}
+    inbox.m.GET_UPDATES = [
+        _update(40, text="/start", chat_type="group"),
+    ]
+    assert inbox.m.whoami(inbox.ops) == 0
+    assert "from.id=" not in capsys.readouterr().out
+    inbox.m.GET_UPDATES = []
+    assert inbox.m.whoami(inbox.ops) == 0
+    assert "0 updates" in capsys.readouterr().out
     after = {p.name: p.read_bytes() for p in inbox.ops.iterdir() if p.is_file()}
     assert before == after
 
@@ -242,6 +593,45 @@ def test_d13_callback_valido_escribe_una_orden(inbox):
     assert len((inbox.ops / inbox.m.ORDERS_NAME).read_text().splitlines()) == 1
 
 
+def test_d13_rechazos_c10_no_escriben_orden(inbox):
+    """D9: los seis rechazos C-10 conservan el buzón, pero nunca crean una orden."""
+    # Mutante T9: aceptar texto libre, callback ajeno o una pregunta caducada debe romperse.
+    _question(inbox, "q-text")
+    inbox.m.GET_UPDATES = [_update(10, "CONFIRMO #qq-text")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    _question(inbox, "q-si")
+    inbox.m.GET_UPDATES = [_update(11, "si")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    _question(inbox, "q-owner")
+    inbox.m.GET_UPDATES = [_callback(12, "q1:q-otro:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    _question(inbox, "q-used", estado="answered", resuelta_opcion=1)
+    inbox.m.GET_UPDATES = [_callback(13, "q1:q-used:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    _question(inbox, "q-expired", expires_epoch=inbox.m.time.time() - 1)
+    inbox.m.GET_UPDATES = [_callback(14, "q1:q-expired:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    _question(inbox, "q-outsider")
+    inbox.m.GET_UPDATES = [_callback(15, "q1:q-outsider:1", user=999)]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    allowlist = inbox.config / "allowlist.json"
+    allowlist.write_text(
+        json.dumps({"enabled": True, "c10_enabled": False, "chat_ids": [111]}),
+        encoding="utf-8",
+    )
+    _question(inbox, "q-disabled")
+    inbox.m.GET_UPDATES = [_callback(16, "q1:q-disabled:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 0
+
+
 def test_d14_c10_no_declara_mobile(inbox):
     row = inbox.m.build_order_row("q-1", _callback()["callback_query"], "hazlo")
     assert row["creationSource"] == "telegram"
@@ -267,6 +657,91 @@ def test_d16_callback_id_no_emitido_se_rechaza(inbox):
     assert inbox.m.run_once(inbox.ops) == 0
     assert not (inbox.ops / inbox.m.ORDERS_NAME).exists()
     assert "c10-id-no-emitido" in (inbox.ops / inbox.m.MAILBOX_NAME).read_text()
+
+
+def test_d16_rechazos_c10_y_lock_fail_closed(inbox, monkeypatch):
+    """D16: cubre causas de callback, texto libre, C-8, expiración y reintento de lock."""
+    # Mutante T12: ningún callback fuera del registro, usado o malformado puede crear autoridad.
+    _question(inbox, "q-bad-option")
+    inbox.m.GET_UPDATES = [_callback(20, "q1:q-bad-option:2")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    inbox.m.GET_UPDATES = [_callback(21, "malformado")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    _question(inbox, "q-expired-d16", expires_epoch=inbox.m.time.time() - 1)
+    inbox.m.GET_UPDATES = [_callback(22, "q1:q-expired-d16:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    assert inbox.m.load_questions(inbox.ops)["q-expired-d16"]["estado"] == "expired"
+
+    _question(inbox, "q-answered-d16", estado="answered", resuelta_opcion=1)
+    inbox.m.GET_UPDATES = [_callback(23, "q1:q-answered-d16:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    _question(inbox, "q-used-d16")
+    (inbox.ops / inbox.m.ORDERS_NAME).write_text(
+        json.dumps({"question_id": "q-used-d16"}) + "\n", encoding="utf-8"
+    )
+    inbox.m.GET_UPDATES = [_callback(24, "q1:q-used-d16:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+
+    assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 1
+    causes = {row.get("motivo") for row in _jsonl(inbox, inbox.m.MAILBOX_NAME)}
+    assert {"c10-callback-malformado", "c10-caducada", "c10-ya-usada"} <= causes
+
+    for question_id in ("q-bad-option", "q-used-d16"):
+        closed = inbox.m.load_questions(inbox.ops)[question_id]
+        closed["estado"] = "cancelled"
+        inbox.m.write_question(inbox.ops, question_id, closed)
+    inbox.m.GET_UPDATES = [_update(25, "si")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    note_without_pending = _jsonl(inbox, inbox.m.MAILBOX_NAME)[-1]
+    assert "c10_rechazada" not in note_without_pending
+
+    for update_id, text, reply in (
+        (26, "confirmo la orden", None),
+        (27, "respuesta", 1001),
+        (28, "vale", None),
+    ):
+        _question(inbox, f"q-text-{update_id}")
+        inbox.m.GET_UPDATES = [_update(update_id, text, reply=reply)]
+        assert inbox.m.run_once(inbox.ops) == 0
+    text_notes = [
+        row for row in _jsonl(inbox, inbox.m.MAILBOX_NAME) if row.get("c10_rechazada")
+    ]
+    assert len(text_notes) == 3
+    assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 1
+
+    _question(inbox, "q-c8", tipo="decision_proceso")
+    inbox.m.GET_UPDATES = [_callback(29, "q1:q-c8:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    c8_notes = [
+        row
+        for row in _jsonl(inbox, inbox.m.MAILBOX_NAME)
+        if row.get("resuelta_opcion") == 1
+    ]
+    assert c8_notes and len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 1
+
+    _question(inbox, "q-lock")
+
+    class UnavailableLock:
+        held = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    original_lock = inbox.m.ca._Lock
+    monkeypatch.setattr(inbox.m.ca, "_Lock", lambda *_args: UnavailableLock())
+    inbox.m.GET_UPDATES = [_callback(30, "q1:q-lock:1")]
+    assert inbox.m.run_once(inbox.ops) == 75
+    assert json.loads((inbox.ops / inbox.m.OFFSET_NAME).read_text())["offset"] < 31
+    monkeypatch.setattr(inbox.m.ca, "_Lock", original_lock)
+    inbox.m.GET_UPDATES = [_callback(30, "q1:q-lock:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 2
 
 
 def test_d17_acuse_es_silencioso(inbox):
@@ -313,6 +788,104 @@ def test_d18_cierre_por_t3_es_idempotente(inbox):
     )
 
 
+def test_d18_rechazos_y_reintento_de_botones_sin_espejo_duplicado(inbox, monkeypatch):
+    """D18: los rechazos no mutan el registro y los efectos cosmeticos reintentan."""
+    # Mutante T14: T3 solo gana una pregunta pending y no debe duplicar el espejo.
+    assert (
+        inbox.m.close_by_t3(
+            inbox.ops,
+            question_id="missing",
+            response_id="12345678-1234-1234-1234-123456789012",
+            option=1,
+        )
+        == 2
+    )
+    _question(inbox, "q-amb-1", clave="amb")
+    _question(inbox, "q-amb-2", clave="amb")
+    assert (
+        inbox.m.close_by_t3(
+            inbox.ops,
+            key="amb",
+            response_id="12345678-1234-1234-1234-123456789012",
+            option=1,
+        )
+        == 2
+    )
+    assert (
+        inbox.m.close_by_t3(
+            inbox.ops,
+            question_id="q-amb-1",
+            response_id="not-a-uuid",
+            option=1,
+        )
+        == 2
+    )
+    _question(inbox, "q-expired-t3", estado="expired")
+    assert (
+        inbox.m.close_by_t3(
+            inbox.ops,
+            question_id="q-expired-t3",
+            response_id="12345678-1234-1234-1234-123456789012",
+            option=1,
+        )
+        == 2
+    )
+
+    _question(inbox, "q-lock-t3")
+    original_lock = inbox.m.ca._Lock
+
+    class UnavailableLock:
+        held = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(inbox.m.ca, "_Lock", lambda *_args: UnavailableLock())
+    assert (
+        inbox.m.close_by_t3(
+            inbox.ops,
+            question_id="q-lock-t3",
+            response_id="12345678-1234-1234-1234-123456789012",
+            option=1,
+        )
+        == 2
+    )
+    monkeypatch.setattr(inbox.m.ca, "_Lock", original_lock)
+
+    _question(inbox, "q-retry")
+    attempts = {"edit": 0, "send": 0}
+
+    def transport(method, payload):
+        if method == "editMessageReplyMarkup":
+            attempts["edit"] += 1
+            return {"ok": attempts["edit"] > 1}
+        if method == "sendMessage":
+            attempts["send"] += 1
+        return {"ok": True, "result": {"message_id": 500 + attempts["send"]}}
+
+    inbox.m.API_TRANSPORT = transport
+    assert (
+        inbox.m.close_by_t3(
+            inbox.ops,
+            question_id="q-retry",
+            response_id="12345678-1234-1234-1234-123456789012",
+            option=1,
+        )
+        == 0
+    )
+    first = inbox.m.load_questions(inbox.ops)["q-retry"]
+    assert first["botones_cerrados"] is False
+    assert first["espejo_enviado"] is True
+    inbox.m.GET_UPDATES = []
+    assert inbox.m.run_once(inbox.ops) == 0
+    second = inbox.m.load_questions(inbox.ops)["q-retry"]
+    assert second["botones_cerrados"] is True
+    assert attempts == {"edit": 2, "send": 1}
+
+
 def test_d19_respuesta_tardia_distinta_se_entrega_como_nota(inbox):
     question = {
         "id": "q-1",
@@ -330,6 +903,30 @@ def test_d19_respuesta_tardia_distinta_se_entrega_como_nota(inbox):
     assert "respuesta_tardia_distinta" in text
 
 
+def test_d19_cierre_t3_distinto_tras_ganar_telegram_devuelve_3(inbox):
+    """D19: el canal perdedor no puede sobrescribir la opción ganadora."""
+    # Mutante T15: una respuesta tardía distinta no debe convertirse en un nuevo cierre.
+    _question(
+        inbox,
+        "q-telegram-winner",
+        estado="answered",
+        resuelta_canal="telegram",
+        resuelta_opcion=1,
+        resuelta_utc="now",
+    )
+    before = (inbox.ops / inbox.m.QUESTIONS_NAME).read_bytes()
+    assert (
+        inbox.m.close_by_t3(
+            inbox.ops,
+            question_id="q-telegram-winner",
+            response_id="12345678-1234-1234-1234-123456789012",
+            option=0,
+        )
+        == 3
+    )
+    assert (inbox.ops / inbox.m.QUESTIONS_NAME).read_bytes() == before
+
+
 def test_d20_legacy_question_is_readable(inbox):
     inbox.m.write_question(
         inbox.ops,
@@ -343,29 +940,15 @@ def test_d20_legacy_question_is_readable(inbox):
         },
     )
     assert inbox.m.load_questions(inbox.ops)["legacy"]["estado"] == "answered"
-
-
-@pytest.mark.parametrize(
-    "mutant",
-    [
-        "T1",
-        "T2",
-        "T3",
-        "T4",
-        "T5",
-        "T6",
-        "T7",
-        "T8",
-        "T9",
-        "T10",
-        "T11",
-        "T12",
-        "T13",
-        "T14",
-        "T15",
-        "T16",
-    ],
-)
-def test_mutantes_t1_t16_quedan_documentados(mutant):
-    """La Matriz s.7 asigna cada mutante a una barrera; la lente ejecuta el control negativo."""
-    assert mutant.startswith("T")
+    assert (
+        inbox.m.close_by_t3(
+            inbox.ops,
+            question_id="legacy",
+            response_id="12345678-1234-1234-1234-123456789012",
+            option=1,
+        )
+        == 0
+    )
+    assert (
+        inbox.m.load_questions(inbox.ops)["legacy"]["botones_cerrados"] == "no_aplica"
+    )
