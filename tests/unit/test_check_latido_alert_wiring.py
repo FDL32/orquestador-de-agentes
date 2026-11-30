@@ -455,6 +455,34 @@ def test_ruta_canonica_bajo_scripts_se_acepta():
     assert order.problems == []
 
 
+def test_ruta_canonica_copiada_a_flight_se_rechaza_con_rc1(box, capsys):
+    """D3/M3 rechaza una copia del canon fuera de su ruta cerrada.
+
+    Before: la caja contiene un motor sintetico con un latido valido.
+    During: copia el script canonico dentro de ``scripts/flight`` y ejecuta el CLI real.
+    After: la orden concreta produce rc 1 por no coincidir con la ruta canonica.
+    """
+    source = _ROOT / "scripts" / "check_roster_matches_acting_thread.py"
+    canonical = box.motor / "scripts" / "check_roster_matches_acting_thread.py"
+    canonical.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, canonical)
+    misplaced = Path(box.s("check_roster_matches_acting_thread.py"))
+    shutil.copy2(source, misplaced)
+    _git(box.motor, "add", "scripts/check_roster_matches_acting_thread.py")
+    _git(box.motor, "add", str(misplaced.relative_to(box.motor)))
+    _git(box.motor, "commit", "-q", "-m", "canon fuera de ruta")
+    coordinator = box.latido(
+        "canon-fuera-de-ruta.md",
+        [f"{box.py} {misplaced}"],
+    )
+    supervisor = box.latido("s.md", box.sup_orders())
+
+    rc, out = run(box.argv(coordinator, supervisor), capsys)
+
+    assert rc == 1, out
+    assert "ruta canonica" in out
+
+
 def _real_template_latidos(tmp_path: Path) -> tuple[Path, Path, Path]:
     """Renderiza dos latidos desde la plantilla real para el CLI del gate.
 
