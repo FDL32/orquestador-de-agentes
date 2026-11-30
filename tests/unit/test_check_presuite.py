@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -152,7 +153,9 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     return module, root, motor, result.state_path, state, sha
 
 
-def _fixed_destination_receipt_fixture(tmp_path: Path):
+def _fixed_destination_receipt_fixture(
+    tmp_path: Path, *, remote_sha: str | None = None
+):
     """Remap a real pipeline state to stable, deliberately distinct SHAs.
 
     Before: run_pipeline has produced the production-shaped flat state.
@@ -169,6 +172,7 @@ def _fixed_destination_receipt_fixture(tmp_path: Path):
     ps_entry["sha"] = destino_sha
     state[f"ps.destino.{destino_sha}"] = ps_entry
     state["sha_by_repo"] = {"motor": motor_sha, "destino": destino_sha}
+    state["remote_sha_by_repo"]["destino"] = remote_sha or destino_sha
     state["phases"]["S"]["tested_sha"] = motor_sha
     state_path.write_text(json.dumps(state), encoding="utf-8")
     return root, motor, state_path, state, motor_sha, destino_sha
@@ -216,6 +220,7 @@ def _write_last_run(root: Path) -> None:
             {
                 "started_at": "last-run-suite-start",
                 "finished_at": "last-run-suite-finish",
+                "duration_s": 3.5,
             }
         ),
         encoding="utf-8",
@@ -581,6 +586,9 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
     After: the receipt is discoverable and state.json bytes are unchanged.
     """
     _, root, motor, state_path, _state, sha = _real_state_fixture(tmp_path)
+    baseline_state = json.loads(state_path.read_text(encoding="utf-8"))
+    baseline_state["remote_sha_by_repo"]["motor"] = "c" * 40
+    state_path.write_text(json.dumps(baseline_state), encoding="utf-8")
     before = state_path.read_bytes()
 
     class Auth:
@@ -659,6 +667,7 @@ def test_receipt_uses_main_ref_instead_of_remote_symbolic_head(tmp_path, monkeyp
     After: remote_sha is main's SHA, so reverting to HEAD makes this test red.
     """
     _, root, motor, _state_path, state, sha = _real_state_fixture(tmp_path)
+    state["remote_sha_by_repo"]["motor"] = "c" * 40
 
     class Auth:
         @staticmethod
@@ -690,6 +699,7 @@ def test_receipt_records_and_enforces_tested_sha_invariant(tmp_path, monkeypatch
     After: equal SHAs pass; the deliberate mismatch fails with its reason.
     """
     _, root, motor, _state_path, state, sha = _real_state_fixture(tmp_path)
+    state["remote_sha_by_repo"]["motor"] = "c" * 40
 
     class Auth:
         @staticmethod
@@ -732,6 +742,7 @@ def test_receipt_uses_last_run_window_for_suite_phase(tmp_path, monkeypatch):
     After: receipt S timestamps come only from last-run.json.
     """
     _, root, motor, _state_path, state, sha = _real_state_fixture(tmp_path)
+    state["remote_sha_by_repo"]["motor"] = "c" * 40
 
     class Auth:
         @staticmethod
@@ -751,11 +762,145 @@ def test_receipt_uses_last_run_window_for_suite_phase(tmp_path, monkeypatch):
         ),
     )
 
-    payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
+    pp_started = time.monotonic()
+    payload, rc = check_presuite._receipt(
+        "motor", root, motor, sha, state, True, pp_started=pp_started
+    )
     assert rc == 0
     assert payload["phases"]["S"]["started_at"] == "last-run-suite-start"
     assert payload["phases"]["S"]["finished_at"] == "last-run-suite-finish"
     assert payload["phases"]["S"]["started_at"] != state["phases"]["S"]["started_at"]
+    assert payload["phases"]["K"]["duration_s"] == state["phases"]["K"]["duration_s"]
+    assert payload["phases"]["L1"]["duration_s"] == state["phases"]["L1"]["duration_s"]
+    assert (
+        payload["phases"]["PS"]["duration_s"] == state[f"ps.motor.{sha}"]["duration_s"]
+    )
+    assert payload["phases"]["S"]["duration_s"] == 3.5
+    assert isinstance(payload["phases"]["PP"]["duration_s"], float)
+    assert payload["phases"]["PP"]["duration_s"] >= 0
+
+
+def test_receipt_marks_absent_state_field_without_inventing_value(
+    tmp_path, monkeypatch
+):
+    """m-40: un started_at ausente queda null y con motivo explícito."""
+    _, root, motor, state_path, state, sha = _real_state_fixture(tmp_path)
+    state["phases"]["K"].pop("started_at")
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda root, *args: (
+            (0, "https://example.invalid/actual.git\n", 0.0)
+            if args == ("remote", "get-url", "--push", "origin")
+            else (0, state["remote_sha_by_repo"]["motor"] + "\trefs/heads/main\n", 0.0)
+            if args == ("ls-remote", "origin", "refs/heads/main")
+            else (0, "", 0.0)
+        ),
+    )
+
+    payload, _ = check_presuite._receipt("motor", root, motor, sha, state, True)
+    phase = payload["phases"]["K"]
+    assert phase["started_at"] is None
+    assert phase["missing_reasons"]["started_at"] == "no-registrado-en-state.json"
+    assert phase["finished_at"] == state["phases"]["K"]["finished_at"]
+    assert all(value is not None for key, value in phase.items() if key != "started_at")
+
+
+@pytest.mark.parametrize(
+    ("baseline", "remote", "ancestry_rc", "expected"),
+    [
+        ("a" * 40, "a" * 40, 0, None),
+        ("a" * 40, "b" * 40, 0, "remote-advanced-since-baseline"),
+        (None, "a" * 40, 0, "remote-baseline-missing"),
+        ("__null__", "a" * 40, 0, "remote-baseline-missing"),
+    ],
+)
+def test_receipt_enforces_persisted_remote_baseline(
+    tmp_path, monkeypatch, baseline, remote, ancestry_rc, expected
+):
+    """m-49: el remoto debe coincidir con el baseline persistido además de ser ancestro."""
+    root, motor, state_path, state, _motor_sha, destino_sha = (
+        _fixed_destination_receipt_fixture(tmp_path, remote_sha="a" * 40)
+    )
+    if baseline is None:
+        state["remote_sha_by_repo"].pop("destino")
+    elif baseline == "__null__":
+        state["remote_sha_by_repo"]["destino"] = None
+    else:
+        state["remote_sha_by_repo"]["destino"] = baseline
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    _patch_destination_pp_git(
+        monkeypatch,
+        destino_sha,
+        remote_sha=remote,
+        ancestry_rc=ancestry_rc,
+    )
+
+    rc = check_presuite.run_pp("destino", root, motor, destino_sha, state_path)
+    receipt = json.loads(
+        (
+            root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_destino_{destino_sha}.json"
+        ).read_text(encoding="utf-8")
+    )
+    if expected is None:
+        assert rc == 0
+        assert "remote-" not in receipt.get("reason", "")
+    else:
+        assert rc == 1
+        assert expected in receipt["reason"]
+
+
+def test_pp_prints_collect_push_context_phrase_for_each_repo(tmp_path, capsys):
+    """m-40: motor y destino emiten la frase que deriva el autorizador real."""
+    _, motor, _unused_motor, state_path, state, _motor_sha = _real_state_fixture(
+        tmp_path, repo="motor"
+    )
+    destino = tmp_path / "destino"
+    _write_last_run(destino)
+    auth = check_presuite._load_script(
+        ROOT,
+        "scripts/flight/verify_user_authorization.py",
+        "phrase_test_authorizer",
+    )
+    for repo, root in (("motor", motor), ("destino", destino)):
+        old_sha = state["sha_by_repo"][repo]
+        (root / f"phrase-{repo}.txt").write_text("phrase\n", encoding="utf-8")
+        _git(root, "add", f"phrase-{repo}.txt")
+        _git(
+            root,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            f"phrase {repo}",
+        )
+        sha = _git(root, "rev-parse", "HEAD")
+        state["sha_by_repo"][repo] = sha
+        ps_entry = state.pop(f"ps.{repo}.{old_sha}")
+        ps_entry["sha"] = sha
+        state[f"ps.{repo}.{sha}"] = ps_entry
+        if repo == "motor":
+            state["phases"]["S"]["tested_sha"] = sha
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        context, reason = auth.collect_push_context(root, tested_commit_sha=sha)
+        assert reason is None
+        assert context is not None
+        assert check_presuite.run_pp(repo, root, motor, sha, state_path) == 0
+        assert context.expected.phrase in capsys.readouterr().out
 
 
 def test_receipt_backup_preserves_previous_bytes(tmp_path, monkeypatch):
@@ -849,6 +994,8 @@ def test_run_pp_loads_authorizer_from_motor_when_destination_has_no_script(
         tmp_path, repo="destino"
     )
     assert state["sha_by_repo"]["motor"] != state["sha_by_repo"]["destino"]
+    state["remote_sha_by_repo"]["destino"] = "b" * 40
+    state_path.write_text(json.dumps(state), encoding="utf-8")
 
     def fake_git(root, *args):
         del root
@@ -893,7 +1040,7 @@ def test_receipt_accepts_remote_ancestor(tmp_path, monkeypatch):
     After: a readable ancestor adds no remote failure reason.
     """
     root, motor, state_path, _state, _motor_sha, destino_sha = (
-        _fixed_destination_receipt_fixture(tmp_path)
+        _fixed_destination_receipt_fixture(tmp_path, remote_sha="a" * 40)
     )
     _patch_destination_pp_git(
         monkeypatch, destino_sha, remote_sha="a" * 40, ancestry_rc=0
@@ -918,7 +1065,7 @@ def test_receipt_rejects_remote_not_ancestor(tmp_path, monkeypatch):
     After: the receipt fails with the explicit remote advancement reason.
     """
     root, motor, state_path, _state, _motor_sha, destino_sha = (
-        _fixed_destination_receipt_fixture(tmp_path)
+        _fixed_destination_receipt_fixture(tmp_path, remote_sha="a" * 40)
     )
     _patch_destination_pp_git(
         monkeypatch, destino_sha, remote_sha="a" * 40, ancestry_rc=1
@@ -989,7 +1136,7 @@ def test_receipt_rejects_unreadable_remote_ancestry(tmp_path, monkeypatch):
     After: the receipt fails closed with remote-ancestry-unreadable.
     """
     root, motor, state_path, _state, _motor_sha, destino_sha = (
-        _fixed_destination_receipt_fixture(tmp_path)
+        _fixed_destination_receipt_fixture(tmp_path, remote_sha="a" * 40)
     )
     _patch_destination_pp_git(
         monkeypatch, destino_sha, remote_sha="a" * 40, ancestry_rc=128
@@ -1303,29 +1450,89 @@ def test_ps0a_is_unverifiable_without_the_literal_m22_contract(tmp_path, monkeyp
     assert observation == (1, "delivery-tree-not-registered", 0.0)
 
 
-def test_ps6b_non_crossed_sources_are_explicit_stub(tmp_path):
-    """Before: no literal m-28/m-29 node-id cross is available.
-    During: inspect absent, malformed, and non-red last-run sources.
-    After: every non-detector path has the same rc=3 stub result.
-    """
-    expected = (
-        3,
-        "NO_VERIFICABLE: stub, no implementa el cruce de m-28/m-29, ver deuda",
-        0.0,
-    )
-    missing = tmp_path / "missing.json"
-    assert check_presuite._ps6b_observation(missing) == expected
-
-    malformed = tmp_path / "malformed.json"
-    malformed.write_text("not-json", encoding="utf-8")
-    assert check_presuite._ps6b_observation(malformed) == expected
-
-    non_red = tmp_path / "non-red.json"
-    non_red.write_text(
-        json.dumps({"exit_code": 0, "failed_test_ids": ["test::known"]}),
+def _write_ps6b_source(
+    root: Path,
+    *,
+    sha: str,
+    started: str,
+    finished: str,
+    failed: list[str],
+    log_failed: list[str] | None = None,
+) -> None:
+    runtime = root / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    stamp = {
+        "status": "finished",
+        "level": "all",
+        "args_mode": "default_discovery",
+        "tested_commit_sha": sha,
+        "started_at": started,
+        "finished_at": finished,
+        "exit_code": 1 if failed else 0,
+        "failed_test_ids": failed,
+    }
+    row = dict(stamp)
+    (runtime / "last-run.json").write_text(json.dumps(stamp), encoding="utf-8")
+    (runtime / "run_history.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    ids = failed if log_failed is None else log_failed
+    (runtime / "last-run.log").write_text(
+        "\n".join(f"FAILED {node_id} - AssertionError" for node_id in ids),
         encoding="utf-8",
     )
-    assert check_presuite._ps6b_observation(non_red) == expected
+
+
+def test_ps6b_without_prior_source_is_only_tolerated_no_verifiable(tmp_path):
+    """m-29: el primer pipeline declara la única tolerancia K-delta permitida."""
+    rc, text, _ = check_presuite._ps6b_observation({"ps6b_sources": []})
+
+    assert rc == 3
+    assert "NO_VERIFICABLE" in text
+    assert "WARN" in text
+    assert "K-delta" in text
+
+
+def test_ps6b_rejects_log_from_other_history_row(tmp_path):
+    """m-28: un log que no casa con la fila canónica debe fallar cerrado."""
+    node_id = "tests/test_red.py::test_expected"
+    _write_ps6b_source(
+        tmp_path,
+        sha="a" * 40,
+        started="start-2",
+        finished="finish-2",
+        failed=[node_id],
+        log_failed=["tests/test_other.py::test_old"],
+    )
+    state = {
+        "ps6b_sources": [
+            {"pipeline_id": "old", "delivery_tree": {"motor": str(tmp_path)}}
+        ]
+    }
+
+    rc, text, _ = check_presuite._ps6b_observation(state)
+
+    assert rc == 1
+    assert "no casa" in text
+
+
+def test_ps6b_accepts_matching_green_canonical_row(tmp_path):
+    """m-28: la fila y el log de una misma corrida verde producen GREEN."""
+    _write_ps6b_source(
+        tmp_path,
+        sha="b" * 40,
+        started="start-1",
+        finished="finish-1",
+        failed=[],
+    )
+    state = {
+        "ps6b_sources": [
+            {"pipeline_id": "old", "delivery_tree": {"motor": str(tmp_path)}}
+        ]
+    }
+
+    rc, text, _ = check_presuite._ps6b_observation(state)
+
+    assert rc == 0
+    assert text.startswith("GREEN")
 
 
 def test_ps6b_known_red_blocks_ps6c(tmp_path, monkeypatch):
@@ -1333,12 +1540,19 @@ def test_ps6b_known_red_blocks_ps6c(tmp_path, monkeypatch):
     During: run the real PS6b/PS6c decision path with unrelated checks stubbed.
     After: PS6b is rc=1 and PS6c blocks S with rc=1.
     """
-    last_run = tmp_path / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
-    last_run.parent.mkdir(parents=True)
-    last_run.write_text(
-        json.dumps({"exit_code": 1, "failed_test_ids": ["tests/test_red.py::test_x"]}),
-        encoding="utf-8",
+    prior_dir = tmp_path / "prior"
+    _write_ps6b_source(
+        prior_dir,
+        sha="a" * 40,
+        started="start-red",
+        finished="finish-red",
+        failed=["tests/test_red.py::test_x"],
     )
+    state = {
+        "ps6b_sources": [
+            {"pipeline_id": "prior", "delivery_tree": {"motor": str(prior_dir)}}
+        ]
+    }
     monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
     monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
     monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
@@ -1358,11 +1572,39 @@ def test_ps6b_known_red_blocks_ps6c(tmp_path, monkeypatch):
     monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, "head", 0.0))
     monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
 
-    observations = check_presuite._step_commands("motor", tmp_path, ROOT, "a" * 40)
+    observations = check_presuite._step_commands(
+        "motor", tmp_path, ROOT, "a" * 40, state=state
+    )
 
     assert observations["PS6b"][0] == 1
     assert "rojo conocido no resuelto" in observations["PS6b"][1]
     assert observations["PS6c"][0] == 1
+
+
+def test_close_pipeline_records_prior_delivery_trees_once(tmp_path):
+    """m-29: el state nuevo conserva solo delivery trees de pipelines anteriores."""
+    old = tmp_path / ".agent" / "runtime" / "pipeline_close" / "old"
+    current = tmp_path / ".agent" / "runtime" / "pipeline_close" / "current"
+    old.mkdir(parents=True)
+    current.mkdir(parents=True)
+    (old / "state.json").write_text(
+        json.dumps(
+            {"delivery_tree": {"motor": "C:/old-motor", "destino": "C:/old-destino"}}
+        ),
+        encoding="utf-8",
+    )
+    (current / "state.json").write_text(
+        json.dumps({"delivery_tree": {"motor": "C:/current-motor"}}),
+        encoding="utf-8",
+    )
+    module = _load_close_pipeline()
+
+    assert module._collect_ps6b_sources(tmp_path, "current") == [
+        {
+            "pipeline_id": "old",
+            "delivery_tree": {"motor": "C:/old-motor", "destino": "C:/old-destino"},
+        }
+    ]
 
 
 def test_deferred_destination_checks_never_claim_green(tmp_path, monkeypatch):
@@ -1693,6 +1935,9 @@ def test_real_pp_receipt_is_accepted_and_three_rejections_are_typed(
     from scripts.flight import verify_user_authorization as auth
 
     _, root, motor, state_path, _state, sha = _real_state_fixture(tmp_path)
+    baseline_state = json.loads(state_path.read_text(encoding="utf-8"))
+    baseline_state["remote_sha_by_repo"]["motor"] = "b" * 40
+    state_path.write_text(json.dumps(baseline_state), encoding="utf-8")
 
     def fake_git(repo_root, *args):
         del repo_root

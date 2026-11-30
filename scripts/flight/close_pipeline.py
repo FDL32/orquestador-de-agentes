@@ -232,7 +232,7 @@ def _new_state(
         "sha_by_repo": sha_by_repo,
         "head_at_retro": {"motor": None, "destino": None},
         "k_cut": {"motor": None, "destino": None},
-        "ps6b_sources": [],
+        "ps6b_sources": _collect_ps6b_sources(project_root, pipeline_id),
         "l2_approval": None,
         "delivery_tree": {"motor": str(motor_root), "destino": str(project_root)},
         "s_pid": None,
@@ -544,6 +544,35 @@ def _invoke_presuite(
         "started_at": started_at,
         "finished_at": finished_at,
     }
+
+
+def _collect_ps6b_sources(project_root: Path, pipeline_id: str) -> list[dict[str, Any]]:
+    """Collect prior pipeline delivery trees once for the new PS6b state.
+
+    Before: ``project_root`` owns zero or more prior pipeline state directories.
+    During: read only each prior ``state.json`` and retain its registered
+        ``delivery_tree`` together with the source pipeline identifier.
+    After: return deterministic, readable sources and never include the current
+        pipeline or malformed historical state.
+    """
+    root = project_root / ".agent" / "runtime" / "pipeline_close"
+    if not root.is_dir():
+        return []
+    sources: list[dict[str, Any]] = []
+    for directory in sorted(root.iterdir(), key=lambda item: item.name):
+        if not directory.is_dir() or directory.name == pipeline_id:
+            continue
+        state_path = directory / "state.json"
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        delivery_tree = state.get("delivery_tree") if isinstance(state, dict) else None
+        if isinstance(delivery_tree, dict) and delivery_tree:
+            sources.append(
+                {"pipeline_id": directory.name, "delivery_tree": delivery_tree}
+            )
+    return sources
 
 
 def _bootstrap_helper_path(motor_root: Path) -> None:

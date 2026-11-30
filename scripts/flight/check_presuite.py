@@ -49,8 +49,8 @@ COLD_IMPORT_MODULES = (
     "scripts.flight.verify_user_authorization",
 )
 MIN_FREE_DISK_BYTES = 100 * 1024 * 1024
-PS6B_STUB_MESSAGE = (
-    "NO_VERIFICABLE: stub, no implementa el cruce de m-28/m-29, ver deuda"
+PS6B_NO_SOURCE_MESSAGE = (
+    "NO_VERIFICABLE WARN: no hay fuente PS6b anterior; K-delta no verificable"
 )
 
 
@@ -524,8 +524,7 @@ def _step_commands(
     else:
         result["PS5"] = (0, "not-applicable", 0.0)
     result["PS6a"] = (0, "INFORMATIVO: focal por rango disponible", 0.0)
-    last_run = root / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
-    result["PS6b"] = _ps6b_observation(last_run)
+    result["PS6b"] = _ps6b_observation(state, repo=repo)
     result["PS6c"] = (
         1 if result["PS6b"][0] == 1 else 0,
         "rojo conocido bloquea S" if result["PS6b"][0] == 1 else "sin rojo conocido",
@@ -584,26 +583,105 @@ def _phase_entry(
     return state.get("phases", {}).get(phase, {})
 
 
-def _ps6b_observation(last_run: Path) -> tuple[int, str, float]:
-    """Before: *last_run* may contain a prior suite result.
-    During: retain only a partial detector for explicit failed test ids; the
-        literal m-28/m-29 node-id cross remains debt, so every other path is
-        the explicit stub NO_VERIFICABLE result.
-    After: return rc 1 only when the partial detector proves an inherited red;
-        PS6c blocks S only for that real detector result.
+def _ps6b_observation(  # noqa: C901
+    state: dict[str, Any] | None, *, repo: str = "motor"
+) -> tuple[int, str, float]:
+    """Cruzar la fila canónica de suite con su log de la misma corrida.
+
+    Before: ``state`` es el ``state.json`` recibido por ``--state-json`` y puede
+        contener fuentes ``delivery_tree`` de pipelines anteriores.
+    During: para la fuente del repositorio, exigir una fila ``finished`` de
+        nivel ``all`` cuyos SHA, tiempos y modo de descubrimiento coincidan con
+        ``last-run.json``; después comparar sus node-ids fallidos con
+        ``last-run.log``.
+    After: devolver FAIL para una fuente ilegible, una fila sin pareja exacta o
+        un cruce inconsistente; devolver GREEN para una corrida verde coherente,
+        FAIL para un rojo coherente, y NO_VERIFICABLE solo sin fuentes.
     """
-    if not last_run.exists():
-        return 3, PS6B_STUB_MESSAGE, 0.0
-    try:
-        data = json.loads(last_run.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return 3, PS6B_STUB_MESSAGE, 0.0
-    if not isinstance(data, dict):
-        return 3, PS6B_STUB_MESSAGE, 0.0
-    failed_ids = data.get("baseline_failed_test_ids") or data.get("failed_test_ids")
-    if data.get("exit_code") == 1 and isinstance(failed_ids, list) and failed_ids:
-        return 1, f"rojo conocido no resuelto: {len(failed_ids)} tests", 0.0
-    return 3, PS6B_STUB_MESSAGE, 0.0
+    if not isinstance(state, dict):
+        return 3, PS6B_NO_SOURCE_MESSAGE, 0.0
+    raw_sources = state.get("ps6b_sources")
+    if not isinstance(raw_sources, list) or not raw_sources:
+        return 3, PS6B_NO_SOURCE_MESSAGE, 0.0
+
+    sources: list[Path] = []
+    for source in raw_sources:
+        if isinstance(source, str) and source.strip():
+            sources.append(Path(source))
+            continue
+        if not isinstance(source, dict):
+            return 1, "PS6b FAIL: fuente anterior ilegible", 0.0
+        tree = source.get("delivery_tree", source)
+        if isinstance(tree, dict):
+            tree = tree.get(repo)
+        if not isinstance(tree, str) or not tree.strip():
+            return 1, "PS6b FAIL: delivery_tree de fuente ilegible", 0.0
+        sources.append(Path(tree))
+    if not sources:
+        return 1, "PS6b FAIL: fuentes PS6b ilegibles", 0.0
+
+    for delivery in sources:
+        last_run = delivery / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+        history = delivery / ".agent" / "runtime" / "pytest-safe" / "run_history.jsonl"
+        log = delivery / ".agent" / "runtime" / "pytest-safe" / "last-run.log"
+        try:
+            stamp = json.loads(last_run.read_text(encoding="utf-8"))
+            rows = [
+                json.loads(line)
+                for line in history.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            log_text = log.read_text(encoding="utf-8")
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+            return 1, f"PS6b FAIL: fuente ilegible: {delivery}", 0.0
+        if not isinstance(stamp, dict) or not all(
+            isinstance(row, dict) for row in rows
+        ):
+            return 1, f"PS6b FAIL: fuente ilegible: {delivery}", 0.0
+        if (
+            stamp.get("status") != "finished"
+            or stamp.get("level") != "all"
+            or not _ps6b_is_default_discovery(stamp)
+        ):
+            return 1, "PS6b FAIL: last-run no es corrida canónica", 0.0
+        matching = [
+            row
+            for row in rows
+            if row.get("status") == "finished"
+            and row.get("level") == "all"
+            and _ps6b_is_default_discovery(row)
+            and row.get("tested_commit_sha") == stamp.get("tested_commit_sha")
+            and row.get("started_at") == stamp.get("started_at")
+            and row.get("finished_at") == stamp.get("finished_at")
+        ]
+        if len(matching) != 1:
+            return 1, "PS6b FAIL: fila canónica no casa con last-run", 0.0
+        row = matching[0]
+        row_failed = row.get("failed_test_ids") or []
+        if not isinstance(row_failed, list) or any(
+            not isinstance(node_id, str) for node_id in row_failed
+        ):
+            return 1, "PS6b FAIL: failed_test_ids ilegible", 0.0
+        log_failed = [
+            line.split()[1]
+            for line in log_text.splitlines()
+            if line.startswith("FAILED ") and len(line.split()) >= 2
+        ]
+        if log_failed != row_failed:
+            return 1, "PS6b FAIL: last-run.log no casa con la fila canónica", 0.0
+        if row.get("exit_code") == 1 and row_failed:
+            return 1, f"rojo conocido no resuelto: {len(row_failed)} tests", 0.0
+        if row.get("exit_code") != 0:
+            return 1, "PS6b FAIL: fila canónica no verde", 0.0
+        return 0, "GREEN: fila canónica y last-run.log coinciden", 0.0
+    return 3, PS6B_NO_SOURCE_MESSAGE, 0.0
+
+
+def _ps6b_is_default_discovery(record: dict[str, Any]) -> bool:
+    """Return whether a suite record declares the canonical discovery mode."""
+    return record.get("args_mode") == "default_discovery" or record.get(
+        "default_discovery"
+    ) in (True, "default_discovery")
 
 
 def _suite_window(root: Path) -> tuple[Any, Any]:
@@ -621,13 +699,28 @@ def _suite_window(root: Path) -> tuple[Any, Any]:
     return data.get("started_at"), data.get("finished_at")
 
 
-def _receipt_phase(
+def _suite_record(root: Path) -> dict[str, Any]:
+    """Before: ``root`` may contain the canonical pytest-safe run stamp.
+    During: read that stamp without manufacturing a partial record.
+    After: return the decoded mapping, or an empty mapping when unreadable.
+    """
+    path = root / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _receipt_phase(  # noqa: C901
     state: dict[str, Any],
     phase: str,
     repo: str,
     sha: str,
     suite_started: Any,
     suite_finished: Any,
+    suite_duration: Any,
+    pp_duration: Any = None,
 ) -> dict[str, Any]:
     """Before: one phase and its production-shaped state are available.
     During: project verdict, evidence digest, timestamps, and tested SHA into
@@ -635,11 +728,35 @@ def _receipt_phase(
     After: return one receipt phase entry.
     """
     item = _phase_entry(state, phase, repo, sha)
-    entry = {
-        key: item.get(key) for key in ("verdict", "rc", "started_at", "finished_at")
-    }
+    entry: dict[str, Any] = {}
+    missing: dict[str, str] = {}
+
+    def copy_state_field(key: str) -> None:
+        if key in item:
+            entry[key] = item[key]
+        else:
+            entry[key] = None
+            missing[key] = "no-registrado-en-state.json"
+
+    for key in ("verdict", "rc", "started_at", "finished_at"):
+        copy_state_field(key)
+    if phase in {"K", "L1", "PS"}:
+        copy_state_field("duration_s")
+    elif phase == "S":
+        entry["duration_s"] = suite_duration
+        if suite_duration is None:
+            missing["duration_s"] = "no-registrado-en-last-run.json"
+    elif phase == "PP":
+        entry["duration_s"] = pp_duration
+        if pp_duration is None:
+            missing["duration_s"] = "no-medido-en-PP"
     if phase in {"K", "L1", "S"}:
-        entry["sha256"] = state.get("evidence", {}).get(phase, {}).get("sha256")
+        evidence = state.get("evidence", {}).get(phase, {})
+        if isinstance(evidence, dict) and "sha256" in evidence:
+            entry["sha256"] = evidence["sha256"]
+        else:
+            entry["sha256"] = None
+            missing["sha256"] = "no-registrado-en-state.json"
     elif phase == "PS":
         output = item.get("output")
         entry["sha256"] = (
@@ -647,6 +764,8 @@ def _receipt_phase(
             if isinstance(output, str)
             else None
         )
+        if "output" not in item:
+            missing["sha256"] = "no-registrado-en-state.json"
     else:
         entry["sha256"] = item.get("sha256")
     if phase in {"K", "L1"}:
@@ -659,10 +778,14 @@ def _receipt_phase(
         entry["finished_at"] = suite_finished
     else:
         entry["tested_sha"] = sha
+    if missing:
+        entry["missing_reasons"] = missing
     return entry
 
 
-def _remote_verdict(root: Path, sha: str) -> tuple[str, list[str]]:
+def _remote_verdict(
+    root: Path, sha: str, baseline: str | None
+) -> tuple[str, list[str]]:
     """Before: root has an origin and sha is the candidate being received.
     During: fetch main, read its explicit ref, and verify remote ancestry.
     After: return the remote SHA and fail-closed reasons for unreadable or
@@ -677,6 +800,10 @@ def _remote_verdict(root: Path, sha: str) -> tuple[str, list[str]]:
     if rc_remote != 0 or not remote_sha:
         reasons.append("remote-unreadable-for-verdict")
     if rc_fetch == 0 and rc_remote == 0 and remote_sha:
+        if not baseline:
+            reasons.append("remote-baseline-missing")
+        elif remote_sha != baseline:
+            reasons.append("remote-advanced-since-baseline")
         rc_ancestry, _, _ = _git(root, "merge-base", "--is-ancestor", remote_sha, sha)
         if rc_ancestry == 1:
             reasons.append("remote-advanced-not-ancestor")
@@ -701,13 +828,14 @@ def _backup_receipt(path: Path) -> None:
     backup.write_bytes(path.read_bytes())
 
 
-def _receipt(
+def _receipt(  # noqa: C901
     repo: str,
     root: Path,
     motor_root: Path,
     sha: str,
     state: dict[str, Any],
     pp_ok: bool,
+    pp_started: float | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Before: state contains the completed phase observations.
     During: fetch the remote main ref, verify its ancestry, and compose the
@@ -729,11 +857,25 @@ def _receipt(
         }, 1
     derived_repo = auth._repo_from_url(url)
     reasons: list[str] = []
-    remote_sha, remote_reasons = _remote_verdict(root, sha)
+    baselines = state.get("remote_sha_by_repo")
+    baseline = baselines.get(repo) if isinstance(baselines, dict) else None
+    remote_sha, remote_reasons = _remote_verdict(root, sha, baseline)
     reasons.extend(remote_reasons)
-    suite_started, suite_finished = _suite_window(root)
+    suite_record = _suite_record(root)
+    suite_started = suite_record.get("started_at")
+    suite_finished = suite_record.get("finished_at")
+    suite_duration = suite_record.get("duration_s")
     phases = {
-        phase: _receipt_phase(state, phase, repo, sha, suite_started, suite_finished)
+        phase: _receipt_phase(
+            state,
+            phase,
+            repo,
+            sha,
+            suite_started,
+            suite_finished,
+            suite_duration,
+            time.monotonic() - pp_started if pp_started is not None else None,
+        )
         for phase in ("K", "L1", "PS", "S", "PP")
     }
     phases["PP"] = {
@@ -741,9 +883,18 @@ def _receipt(
         "rc": 0 if pp_ok else 1,
         "started_at": _now(),
         "finished_at": _now(),
+        "duration_s": time.monotonic() - pp_started if pp_started is not None else None,
         "sha256": "",
         "tested_sha": sha,
     }
+    phrase_collector = getattr(auth, "collect_push_context", None)
+    if callable(phrase_collector):
+        try:
+            context, _ = phrase_collector(root, tested_commit_sha=sha)
+        except (OSError, ValueError, AttributeError):
+            context = None
+        if context is not None:
+            print(context.expected.phrase)
     motor_sha = state.get("sha_by_repo", {}).get("motor")
     expected_tested_sha = {"PS": sha, "S": motor_sha, "PP": sha}
     mismatches = {
@@ -802,6 +953,7 @@ def run_pp(repo: str, root: Path, motor_root: Path, sha: str, state_path: Path) 
     During: validate repository identity, then compose the receipt.
     After: print PP steps and never write state.json.
     """
+    started = time.monotonic()
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -817,8 +969,13 @@ def run_pp(repo: str, root: Path, motor_root: Path, sha: str, state_path: Path) 
         and observations["PP-clean"][0] == 0
         and not observations["PP-clean"][1].strip()
     )
-    _payload, receipt_rc = _receipt(repo, root, motor_root, sha, state, ok)
-    print(f"STEP PP: {'GREEN' if ok and receipt_rc == 0 else 'FAIL'} duration_s=0.00")
+    _payload, receipt_rc = _receipt(
+        repo, root, motor_root, sha, state, ok, pp_started=started
+    )
+    duration = time.monotonic() - started
+    print(
+        f"STEP PP: {'GREEN' if ok and receipt_rc == 0 else 'FAIL'} duration_s={duration:.2f}"
+    )
     print(f"VERDICT: {'GREEN' if ok and receipt_rc == 0 else 'FAIL'}")
     return 0 if ok and receipt_rc == 0 else 1
 
