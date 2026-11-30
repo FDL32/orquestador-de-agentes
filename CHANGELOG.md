@@ -1,3 +1,19 @@
+# 2026-11-30 - WOT-2026-124l: stability status for session-close observations
+
+### Added
+
+- `scripts/session_close_observations.py` now writes the canonical
+  `stability_status` field with the three values `stable`, `pendiente` and
+  `no-estable`; `memory_class` is written only when
+  `stability_status == "stable"`.
+- Documentation updated in `skills/_shared/ap-schema.md` and
+  `prompts/memory_upload.md`.
+
+### Pending
+
+- l-07 (the barrier in `validate_schema`) remains PENDIENTE and is explicitly
+  outside this change.
+
 # 2026-11-30 - WOT-2026-124j: Tramo A (M1) memoria por familias
 
 ### Added

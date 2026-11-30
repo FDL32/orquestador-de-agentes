@@ -272,6 +272,18 @@ def append_observations(entries: list[dict[str, Any]]) -> None:
                 entry["signal"] = redact(entry["signal"])
             if "text" in entry:
                 entry["text"] = redact(entry["text"])
+            if entry.get("stability_override"):
+                entry["stability_status"] = "stable"
+                entry["memory_class"] = "contrato-operativo"
+            else:
+                timestamp = parse_timestamp(entry["timestamp"])
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+                age_seconds = (datetime.now(timezone.utc) - timestamp).total_seconds()
+                entry["stability_status"] = (
+                    "pendiente" if age_seconds < 30 * 24 * 60 * 60 else "no-estable"
+                )
+                entry.pop("memory_class", None)
             # WOT-2026-045e DoD (d)/(j): asigna id ANTES de que
             # cualquier consumidor pueda compararlo por
             # record_key/contenido.

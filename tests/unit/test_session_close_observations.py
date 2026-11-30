@@ -670,6 +670,87 @@ def test_main_empty_candidates_exits_zero(
     assert exit_code == 0
 
 
+def test_append_observations_override_marks_stable_with_memory_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit stability override writes stable status and memory class."""
+    import json
+
+    import scripts.session_close_observations as sco
+
+    monkeypatch.setattr(sco, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(sco, "OBS_FILE", tmp_path / "observations.jsonl")
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "signal": "Human confirmed this observation as a stable operational rule",
+        "category": "fact",
+        "source_ticket": "WOT-2026-124l",
+        "topic": "stability-status",
+        "source": "session-close",
+        "stability_override": "human-confirmed",
+    }
+
+    sco.append_observations([entry])
+
+    persisted = json.loads(sco.OBS_FILE.read_text(encoding="utf-8"))
+    assert persisted["stability_status"] == "stable"
+    assert persisted["memory_class"] == "contrato-operativo"
+
+
+def test_append_observations_today_is_pending_without_memory_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A current observation is pending and has no memory class."""
+    import json
+
+    import scripts.session_close_observations as sco
+
+    monkeypatch.setattr(sco, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(sco, "OBS_FILE", tmp_path / "observations.jsonl")
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "signal": "A newly observed operational detail is not stable yet",
+        "category": "fact",
+        "source_ticket": "WOT-2026-124l",
+        "topic": "stability-status",
+        "source": "session-close",
+    }
+
+    sco.append_observations([entry])
+
+    persisted = json.loads(sco.OBS_FILE.read_text(encoding="utf-8"))
+    assert persisted["stability_status"] == "pendiente"
+    assert "memory_class" not in persisted
+
+
+def test_append_observations_aged_entry_is_not_stable_without_memory_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An observation aged at least thirty days is not stable without override."""
+    import json
+
+    import scripts.session_close_observations as sco
+
+    monkeypatch.setattr(sco, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(sco, "OBS_FILE", tmp_path / "observations.jsonl")
+    entry = {
+        "timestamp": (
+            datetime.now(timezone.utc) - timedelta(days=30, minutes=1)
+        ).isoformat(),
+        "signal": "An old observation without human confirmation is not stable",
+        "category": "fact",
+        "source_ticket": "WOT-2026-124l",
+        "topic": "stability-status",
+        "source": "session-close",
+    }
+
+    sco.append_observations([entry])
+
+    persisted = json.loads(sco.OBS_FILE.read_text(encoding="utf-8"))
+    assert persisted["stability_status"] == "no-estable"
+    assert "memory_class" not in persisted
+
+
 # =============================================================================
 # Tests WOT-2026-042r: Intra-run dedup + protocol line
 # =============================================================================

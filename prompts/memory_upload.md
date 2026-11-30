@@ -272,9 +272,13 @@ Notes that are NOT in the schema (usage guidance, keep them here):
   new memory. (The canonical `applies_to` enum itself is defined in `ap-schema.md`.)
 - `category` is **legacy/backward-compatible**. Do not use it in new entries
   unless you are migrating or preserving a historical record.
-- If you introduce extra non-canonical fields (for example `memory_class`),
-  explain why they exist and avoid mixing two equivalent taxonomies in the same
-  entry without a real consumer need.
+- `stability_status` is a new canonical field with the three values defined in
+  `skills/_shared/ap-schema.md`; it is written by the session-close observation
+  producer for every persisted entry. `memory_class` now has a real consumer:
+  it is written only when `stability_status == "stable"`, and is omitted for
+  `pendiente` and `no-estable` entries. If you introduce any other extra
+  non-canonical fields, explain why they exist and avoid mixing two equivalent
+  taxonomies in the same entry without a real consumer need.
 
 ## Restricciones
 
