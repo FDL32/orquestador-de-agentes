@@ -202,12 +202,13 @@ def _census(policy):
 
 
 def _target_source(policy, account, payload):
-    """Resolve the declared quota source and target-specific failure cause.
+    """Resuelve la fuente de cupo declarada y la causa del destino.
 
-    Before: ``policy`` contains the roster account policy and ``payload`` is one fresh tick.
-    During: apply the implicit monitor source, reject invalid/no-source declarations, and
-        preserve the Codex probe cause for the resolved target.
-    After: return ``(fuente, causa)``; ``causa`` is None only when the source is usable.
+    Before: ``policy`` contiene la politica de cuentas del roster y ``payload`` es un tick
+        fresco.
+    During: aplica monitor implicito, rechaza declaraciones invalidas o sin fuente y conserva
+        la causa de la sonda Codex para el destino resuelto.
+    After: devuelve ``(fuente, causa)``; ``causa`` solo es None cuando la fuente es utilizable.
     """
     if "account_sources" not in policy:
         return "monitor", None
