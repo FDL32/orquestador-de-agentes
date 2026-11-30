@@ -57,3 +57,10 @@ d74fa2e9cfa3302c6a4353a8739664be10bbaa55:tests/unit/test_comms_alert.py:generic-
 # `git show 85d9925f6adb35b6514279523cabf30882997e96:tests/unit/test_ensemble_dispatch.py`
 # (lineas 8960-8972). Mismo patron que las entradas de MODEL_FAMILY_MAP ya listadas arriba.
 85d9925f6adb35b6514279523cabf30882997e96:tests/unit/test_ensemble_dispatch.py:generic-api-key:8968
+
+# WOT-2026-239b (commit 94b00f1a): fixture SINTETICA de test_check_presuite.py (cabecera RSA +
+# cuerpo MIIEowIBAAKCAQEA + base64 de "foobar123456789" x3); no es una clave real. Medido por CO-223
+# (2026-11-30 08:07Z): gitleaks 8.30.1 detect --log-opts=origin/main..HEAD con la config del motor
+# -> 1 hallazgo; con esta huella -> no leaks found. Decision del usuario 81d6acec (2026-11-30T08:42:38Z).
+# Deuda: la fixture debe construir la cabecera PEM en ejecucion (ficha pendiente de alta, K-158).
+94b00f1a26b8808c2ca73af801acf4be4daf66e8:tests/unit/test_check_presuite.py:private-key:427
