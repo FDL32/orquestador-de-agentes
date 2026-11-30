@@ -248,6 +248,48 @@ def test_d03_fallo_en_dos_fronteras_reprocesa_sin_duplicar(
     )
 
 
+@pytest.mark.parametrize("boundary", ["transition", "answer_callback"])
+def test_d03_fallo_despues_de_transicion_reprocesa_sin_duplicar(
+    inbox, monkeypatch, boundary
+):
+    """D3/T3: fallar tras la transición o el acuse no duplica la orden."""
+    question_id = f"q-d03-{boundary}"
+    _question(inbox, question_id)
+    callback = _callback(52, f"q1:{question_id}:1")
+    failed = {"once": True}
+    if boundary == "transition":
+        original = inbox.m._question_transition
+
+        def fail_after_transition(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if failed["once"]:
+                failed["once"] = False
+                raise OSError("fallo synthetic tras transición")
+            return result
+
+        monkeypatch.setattr(inbox.m, "_question_transition", fail_after_transition)
+    else:
+        original = inbox.m._answer_callback
+
+        def fail_after_callback(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if failed["once"]:
+                failed["once"] = False
+                raise OSError("fallo synthetic answerCallbackQuery")
+            return result
+
+        monkeypatch.setattr(inbox.m, "_answer_callback", fail_after_callback)
+    inbox.m.GET_UPDATES = [callback]
+    assert inbox.m.run_once(inbox.ops) == 2
+    if boundary == "transition":
+        monkeypatch.setattr(inbox.m, "_question_transition", original)
+    else:
+        monkeypatch.setattr(inbox.m, "_answer_callback", original)
+    inbox.m.GET_UPDATES = [callback]
+    assert inbox.m.run_once(inbox.ops) == 0
+    assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 1
+
+
 def test_d04_buzon_y_marcar_entregada_son_idempotentes(inbox):
     """T4: las filas Telegram tienen origen propio y el outbox no duplica."""
     inbox.m.GET_UPDATES = [_update()]
@@ -653,6 +695,14 @@ def test_d11_whoami_no_escribe_estado(inbox):
     assert before == after
 
 
+def test_d11_whoami_valido_imprime_identidades(inbox, capsys):
+    """D11: un ``/start`` privado permitido imprime ambas identidades."""
+    inbox.m.GET_UPDATES = [_update(text="/start")]
+    assert inbox.m.whoami(inbox.ops) == 0
+    output = capsys.readouterr().out
+    assert "from.id=111 chat.id=111" in output
+
+
 def test_d11_whoami_sin_updates_informa_y_no_ofrece_chat_grupo(inbox, capsys):
     """D11/T8: whoami distingue cero updates y chats no privados sin escribir estado."""
     before = {p.name: p.read_bytes() for p in inbox.ops.iterdir() if p.is_file()}
@@ -698,7 +748,7 @@ def test_d13_callback_valido_escribe_una_orden(inbox):
 
 
 def test_d13_rechazos_c10_no_escriben_orden(inbox):
-    """D9: los seis rechazos C-10 conservan el buzón, pero nunca crean una orden."""
+    """D9: los siete rechazos C-10 conservan el buzón, pero nunca crean una orden."""
     # Mutante T9: aceptar texto libre, callback ajeno o una pregunta caducada debe romperse.
     _question(inbox, "q-text")
     inbox.m.GET_UPDATES = [_update(10, "CONFIRMO #qq-text")]
@@ -724,13 +774,19 @@ def test_d13_rechazos_c10_no_escriben_orden(inbox):
     inbox.m.GET_UPDATES = [_callback(15, "q1:q-outsider:1", user=999)]
     assert inbox.m.run_once(inbox.ops) == 0
 
+    _question(inbox, "q-cancel")
+    inbox.m.GET_UPDATES = [_callback(16, "q1:q-cancel:0")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    assert inbox.m.load_questions(inbox.ops)["q-cancel"]["estado"] == "cancelled"
+    assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 0
+
     allowlist = inbox.config / "allowlist.json"
     allowlist.write_text(
         json.dumps({"enabled": True, "c10_enabled": False, "chat_ids": [111]}),
         encoding="utf-8",
     )
     _question(inbox, "q-disabled")
-    inbox.m.GET_UPDATES = [_callback(16, "q1:q-disabled:1")]
+    inbox.m.GET_UPDATES = [_callback(17, "q1:q-disabled:1")]
     assert inbox.m.run_once(inbox.ops) == 0
 
     assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 0
@@ -854,6 +910,18 @@ def test_d17_acuse_es_silencioso(inbox):
     )
     payload = next(
         payload for method, payload in inbox.calls if method == "sendMessage"
+    )
+    assert payload["disable_notification"] is True
+
+
+def test_d17_poller_acusa_nota_aceptada_en_silencio(inbox):
+    """D17: el poller conserva el acuse silencioso tras aceptar una nota."""
+    inbox.m.GET_UPDATES = [_update(60, text="nota aceptada")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    payload = next(
+        payload
+        for method, payload in inbox.calls
+        if method == "sendMessage" and payload.get("text") == "Recibido, para CO-1"
     )
     assert payload["disable_notification"] is True
 
@@ -1005,6 +1073,26 @@ def test_d19_respuesta_tardia_distinta_se_entrega_como_nota(inbox):
     assert inbox.m.run_once(inbox.ops) == 0
     text = (inbox.ops / inbox.m.MAILBOX_NAME).read_text()
     assert "respuesta_tardia_distinta" in text
+
+
+def test_d19_legacy_respondida_no_abre_consulta_nueva(inbox):
+    """D19: una respuesta posterior a una pregunta legacy queda como nota tardía."""
+    inbox.m.write_question(
+        inbox.ops,
+        "q-legacy-tardia",
+        {
+            "id": "q-legacy-tardia",
+            "tipo": "decision_proceso",
+            "estado": "respondida",
+            "resuelta_opcion": 1,
+            "mensajes": [{"chat_sha": inbox.m.chat_hash("111"), "message_id": 1001}],
+        },
+    )
+    inbox.m.GET_UPDATES = [_callback(data="q1:q-legacy-tardia:0")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    note = _jsonl(inbox, inbox.m.MAILBOX_NAME)[-1]
+    assert "respuesta_tardia" in json.dumps(note)
+    assert "abrir_consulta_nueva" not in note
 
 
 def test_d19_cierre_t3_distinto_tras_ganar_telegram_devuelve_3(inbox):
