@@ -1065,6 +1065,205 @@ def test_census_cuentas_faltantes_rc9(rig):
     assert extra["en_censo"] is False and payload["fallbacks"] is not None
 
 
+def test_m01_sonda_codex_medida_no_cuenta_como_ausencia_del_monitor(rig):
+    """m-01: una fuente medida fuera del monitor no se clasifica como ausente.
+
+    Before: el monitor solo reporta dos cuentas Claude y Codex tiene una fuente sonda.
+    During: la sonda devuelve una lectura válida para Codex.
+    After: el tick es OK y la cuenta Codex queda medida; el código anterior habría dado
+        rc 9 por la ausencia de Codex en el monitor.
+    """
+    rig.roster(
+        raw=json.dumps(
+            {
+                "quota": {
+                    "account_policy": {
+                        "provider_map": {
+                            "claude-1": "claude-1",
+                            "claude-2": "claude-2",
+                            "codex": "codex",
+                        },
+                        "account_sources": {"codex": "sonda_codex"},
+                    }
+                }
+            }
+        )
+    )
+    rig.monitor_out = json.dumps(
+        accounts(**{"claude-1": acct(10), "claude-2": acct(20)})
+    )
+    rig.probe_out = (
+        'RATELIMITS: {"rateLimits":{"primary":{"usedPercent":5,"resetsAt":"p"},'
+        '"secondary":{"usedPercent":8,"resetsAt":"w"}}}'
+    )
+    rc, encoded = rig.tick("--json")
+    payload = json.loads(encoded)
+    codex = next(item for item in payload["accounts"] if item["cuenta"] == "codex")
+    assert rc == 0 and payload["rc_info"] == 0
+    assert codex["calidad_medida"] == "OK" and codex["block_pct"] == 8
+
+
+def test_m02_fuentes_no_monitorizadas_no_falsifican_ausencia_ni_peor(rig):
+    """m-02: las fuentes declaradas no se leen del monitor ni elevan su peor dato.
+
+    Before: el censo contiene una cuenta monitor y tres cuentas con fuentes alternativas.
+    During: el monitor trae por error porcentajes altos para todas las cuentas alternativas.
+    After: solo la cuenta monitor participa en la linea y las otras quedan NO_MEDIDO con
+        la causa visible; el rc 9 procede de sus fuentes no medidas, no de su ausencia.
+    """
+    rig.roster(
+        raw=json.dumps(
+            {
+                "quota": {
+                    "account_policy": {
+                        "provider_map": {
+                            "claude": "claude",
+                            "codex": "codex",
+                            "local": "local",
+                            "none": "none",
+                        },
+                        "account_sources": {
+                            "codex": "sonda_codex",
+                            "local": "gasto_local",
+                            "none": "ninguna",
+                        },
+                    }
+                }
+            }
+        )
+    )
+    rig.monitor_out = json.dumps(
+        accounts(
+            claude=acct(10),
+            codex=acct(99),
+            local=acct(98),
+            none=acct(97),
+        )
+    )
+
+    rc, text = rig.tick("--json")
+    payload = json.loads(text)
+    by_account = {entry["cuenta"]: entry for entry in payload["accounts"]}
+
+    assert rc == 9 and payload["rc_info"] == 9
+    assert text and "QUOTA_JSON_SCHEMA" in text
+    assert by_account["claude"]["calidad_medida"] == "OK"
+    for account in ("codex", "local", "none"):
+        assert by_account[account]["calidad_medida"] == "NO_MEDIDO"
+        assert by_account[account]["block_pct"] is None
+        assert by_account[account]["en_censo"] is True
+        assert by_account[account]["estado_operativo"] is None
+    assert "local 98%" not in rig.tick()[1]
+    assert "none 97%" not in rig.tick()[1]
+    assert "fuentes_cupo" in payload
+    assert payload["fuentes_cupo"]["local"]["causa"] == "SIN_FUENTE_CUPO"
+    assert payload["fuentes_cupo"]["none"]["causa"] == "SIN_FUENTE_CUPO"
+    assert payload["fuentes_cupo"]["codex"]["fuente"] == "sonda_codex"
+
+
+def test_m05_sonda_codex_medida_no_medida_y_duplicada(rig):
+    """m-05: la sonda se atribuye a una sola cuenta y falla cerrada en los demás casos."""
+    base = {
+        "provider_map": {"codex": "codex", "claude": "claude"},
+        "account_sources": {"codex": "sonda_codex"},
+    }
+    rig.roster(raw=json.dumps({"quota": {"account_policy": base}}))
+    rig.monitor_out = json.dumps(accounts(claude=acct(10), codex=acct(99)))
+    rig.probe_out = (
+        'RATELIMITS: {"rateLimits":{"primary":{"usedPercent":5,"resetsAt":"p"},'
+        '"secondary":{"usedPercent":8,"resetsAt":"w"}}}'
+    )
+    rc, encoded = rig.tick("--json")
+    measured = next(
+        item for item in json.loads(encoded)["accounts"] if item["cuenta"] == "codex"
+    )
+    assert rc == 0 and measured["calidad_medida"] == "OK"
+    assert measured["block_pct"] == 8 and measured["ventana_peor"] == "weekly"
+
+    rig.probe_out = "sin RATELIMITS"
+    rc, encoded = rig.tick("--json")
+    payload = json.loads(encoded)
+    unmeasured = next(item for item in payload["accounts"] if item["cuenta"] == "codex")
+    assert rc == 9 and unmeasured["calidad_medida"] == "NO_MEDIDO"
+    assert payload["fuentes_cupo"]["codex"]["causa"] == "SONDA_NO_MEDIDA"
+
+    duplicate = {
+        **base,
+        "account_sources": {"codex": "sonda_codex", "codex2": "sonda_codex"},
+        "provider_map": {
+            "codex": "codex",
+            "codex2": "codex2",
+            "claude": "claude",
+        },
+    }
+    rig.roster(raw=json.dumps({"quota": {"account_policy": duplicate}}))
+    rig.monitor_out = json.dumps(
+        accounts(claude=acct(10), codex=acct(99), codex2=acct(98))
+    )
+    rc, encoded = rig.tick("--json")
+    payload = json.loads(encoded)
+    assert rc == 9
+    for account in ("codex", "codex2"):
+        entry = next(item for item in payload["accounts"] if item["cuenta"] == account)
+        assert entry["calidad_medida"] == "NO_MEDIDO"
+        assert payload["fuentes_cupo"][account]["causa"] == "FUENTE_DUPLICADA"
+
+
+@pytest.mark.parametrize(
+    ("account_sources", "expected"),
+    [
+        ({"claude": "fuente_desconocida"}, "FUENTE_INVALIDA"),
+        ({"fantasma": "monitor"}, "CUENTA_FUERA_DE_CENSO"),
+    ],
+)
+def test_m06_declaracion_de_fuente_invalida_o_fuera_de_censo_falla_cerrada(
+    rig, account_sources, expected
+):
+    """m-06: ninguna declaración defectuosa se degrada silenciosamente a monitor."""
+    rig.roster(
+        raw=json.dumps(
+            {
+                "quota": {
+                    "account_policy": {
+                        "provider_map": {"claude": "claude"},
+                        "account_sources": account_sources,
+                    }
+                }
+            }
+        )
+    )
+    rig.monitor_out = json.dumps(accounts(claude=acct(10)))
+    rc, encoded = rig.tick("--json")
+    payload = json.loads(encoded)
+    assert rc == 9
+    assert expected in json.dumps(payload["fuentes_cupo"])
+    if expected == "FUENTE_INVALIDA":
+        entry = next(item for item in payload["accounts"] if item["cuenta"] == "claude")
+        assert entry["calidad_medida"] == "NO_MEDIDO"
+
+
+def test_m03_roster_sin_account_sources_conserva_salida_byte_a_byte(rig):
+    """m-03: la ausencia del bloque nuevo mantiene exactamente el contrato existente."""
+    rig.roster(
+        raw=json.dumps(
+            {
+                "quota": {
+                    "account_policy": {
+                        "provider_map": {"p": "a", "h": "b"},
+                        "preferred_account": "a",
+                        "harbor_account": "b",
+                    }
+                }
+            }
+        )
+    )
+    rig.monitor_out = json.dumps(accounts(a=acct(10), b=acct(20)))
+    first = rig.tick("--json")
+    second = rig.tick("--json")
+    assert first == second
+    assert "fuentes_cupo" not in json.loads(first[1])
+
+
 def test_estado_operativo_umbrales_por_cuenta(rig):
     """Before: account policy supplies a custom hard stop while quota supplies fallback cuts.
 

@@ -268,6 +268,10 @@ roster YA contiene `quota.account_policy` (el dato vivo de los numeros y de la
 politica de movimiento); este ticket no edita el roster ni retira
 `REGLA_CUENTA_vigente.md`.
 
+Cuando el roster declara `quota.account_policy.account_sources`, cada cuenta declara
+la fuente de su medicion de cupo; las hijas de ese mapa son nombres de cuenta y se
+consideran exentas por su ruta completa, mientras que el nodo padre queda indexado.
+
 **No transcrito (sigue en la fuente, por seccion):** el objetivo de la regla (estar en
 la cuenta preferida siempre que tenga cupo y usar la de refugio cuando no lo tenga), la
 nota de que el mapa cuenta-proveedor (`quota.account_policy.provider_map_status`) es una
@@ -299,8 +303,9 @@ ledger: el protocolo no lo transcribe, porque la ruta del ledger va siempre por 
 Cada clave del bloque `quota` del roster, con su ruta completa entre comillas invertidas,
 y donde se desarrolla en este protocolo. `No transcrito` remite a la declaracion de
 "Estado de las fuentes". `exenta (padre)`: las dos claves hijas de
-`quota.account_policy.provider_map` son un nombre de cuenta y de proveedor (N5), asi que
-no se escriben aqui y las cubre la fila de su padre. El indice es una fotografia a
+`quota.account_policy.provider_map` son un nombre de cuenta y de proveedor (N5), y las
+hijas de `quota.account_policy.account_sources` son nombres de cuenta, asi que no se
+escriben aqui y las cubre la fila de su padre. El indice es una fotografia a
 2026-10-30 de las claves, no de sus valores: el dato vivo sigue siendo el roster, y ningun
 prompt lo lee de aqui. Solo un chequeo de solo lectura,
 `scripts/flight/check_quota_index_drift.py`, compara estas claves con el roster vivo en el
@@ -318,6 +323,7 @@ cierre de sesion y AVISA de la deriva; no corrige ni el indice ni el roster.
 | `quota.account_policy` | Estado de las fuentes |
 | `quota.account_policy.scope` | Alcance; No transcrito (nota de esquema) |
 | `quota.account_policy.provider_map` | Seccion 5 (contrato); sus claves hijas: exenta (padre) |
+| `quota.account_policy.account_sources` | Estado de las fuentes; sus claves hijas: exenta (padre) |
 | `quota.account_policy.provider_map_status` | No transcrito |
 | `quota.account_policy.preferred_account` | Seccion 5 (contrato) |
 | `quota.account_policy.harbor_account` | Seccion 5 (contrato) |

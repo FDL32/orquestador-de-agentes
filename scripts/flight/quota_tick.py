@@ -28,7 +28,9 @@ Schema JSON v2 congelado: ``QUOTA_JSON_SCHEMA``; cada cuenta lleva ``cuenta``,
 ``primary_pct``, ``weekly_pct``, ``resets`` y ``medido``. ``rc_info`` copia exclusivamente el
 rc de cuentas y ``fallbacks`` declara los defaults: un hueco dimensional no degrada la severidad
 de cuenta ni la linea ``QUOTA``. ``sesiones`` y ``subagentes`` anaden el detalle de atribucion y
-``dimensions`` declara su estado y causas de forma visible. Un registro v1 de tick_trace omite
+``dimensions`` declara su estado y causas de forma visible. La unica extension compatible es
+``fuentes_cupo`` cuando el roster declara ``quota.account_policy.account_sources``; sus entradas
+declaran ``fuente`` y, si procede, ``causa``. Un registro v1 de tick_trace omite
 los campos de cola y por tanto ``cola_despachable`` se interpreta como no declarado.
 """
 
@@ -53,6 +55,7 @@ HARD_DEFAULT = 97
 WARN_PCT = 90
 RC = {"NO_MEDIDO": 9, "HARD": 5, "FREEZE": 4, "AVISO": 3, "OK": 0}
 QUOTA_JSON_SCHEMA = 2
+ACCOUNT_SOURCES = frozenset(("monitor", "sonda_codex", "gasto_local", "ninguna"))
 OPERATIVE_STATES = ("NORMAL", "VIGILANCIA", "PREPARACION", "CAMBIO")
 MEASUREMENT_QUALITY = ("OK", "STALE", "NO_MEDIDO", "RESERVA")
 ACCOUNT_RE = re.compile(r"_CUENTA_([A-Za-z0-9][A-Za-z0-9_.-]*)\s*$")
@@ -247,7 +250,52 @@ def _accounts(monitor):
     return accounts
 
 
-def _measure(accounts, census):
+def _source_plan(policy, census, codex_item=None):  # noqa: C901
+    """Resuelve las fuentes de cupo declaradas y sus causas fail-closed.
+
+    Before: ``policy`` contiene opcionalmente ``account_sources`` y ``census`` es el censo
+        efectivo de cuentas.
+    During: aplica ``monitor`` por defecto, valida el vocabulario cerrado, marca cuentas
+        fuera de censo y decide si la sonda Codex puede atribuirse a una sola cuenta.
+    After: devuelve ``(records, declared)``; cada record tiene ``fuente`` y, cuando procede,
+        ``causa``. Un roster sin el bloque nuevo devuelve ``({}, False)`` para conservar el
+        contrato byte a byte.
+    """
+    if "account_sources" not in policy:
+        return {}, False
+    raw = policy.get("account_sources")
+    if not isinstance(raw, dict):
+        raw = {name: None for name in census}
+    records = {}
+    for name in census:
+        source = raw.get(name, "monitor")
+        cause = None
+        if not isinstance(source, str) or source not in ACCOUNT_SOURCES:
+            cause = "FUENTE_INVALIDA"
+        elif source in ("gasto_local", "ninguna"):
+            cause = "SIN_FUENTE_CUPO"
+        records[name] = {"fuente": source, "causa": cause}
+    for name, source in raw.items():
+        if name in records:
+            continue
+        records[name] = {"fuente": source, "causa": "CUENTA_FUERA_DE_CENSO"}
+    sonda = [name for name in census if records[name]["fuente"] == "sonda_codex"]
+    if len(sonda) > 1:
+        for name in sonda:
+            records[name]["causa"] = "FUENTE_DUPLICADA"
+    elif sonda:
+        item = codex_item or {}
+        medido = (
+            item.get("medido") is True
+            and _is_real(item.get("primary_pct"))
+            and _is_real(item.get("weekly_pct"))
+        )
+        if not medido:
+            records[sonda[0]]["causa"] = "SONDA_NO_MEDIDA"
+    return records, True
+
+
+def _measure(accounts, census, ignored_names=()):
     """Resume porcentajes and stale states for the measured accounts.
 
     Before: ``accounts`` is the validated monitor map and ``census`` is the roster census.
@@ -256,8 +304,12 @@ def _measure(accounts, census):
     After: return ``(worst, parts, bad)`` without allowing an extra account to raise rc.
     """
     worst, parts, bad = 0, [], False
+    ignored = set(ignored_names)
     measured_names = set(census) if census else set(accounts)
     for name, v in accounts.items():
+        if name in ignored:
+            parts.append(f"{name} NO_MEDIDO")
+            continue
         pct, stale = v.get("block_pct"), v.get("stale")
         ok = _is_real(pct) and pct != -math.inf
         if not ok or stale:  # noqa: SIM102 - preserves the mutation anchor
@@ -738,9 +790,40 @@ def _operative_state(value, window, quality, soft, hard):
     return "CAMBIO" if value >= hard else "PREPARACION" if value >= 95 else "NORMAL"
 
 
-def _account_json(name, measured, census, quota, policy):
-    """Create one frozen schema-v2 account entry from monitor data."""
+def _account_json(
+    name, measured, census, quota, policy, source_record=None, codex_item=None
+):
+    """Crea una entrada de cuenta schema-v2 desde monitor o una fuente declarada.
+
+    Before: measured es el registro del monitor y source_record es opcional.
+    During: ignora monitor para fuentes no monitor y atribuye una sonda Codex medida a su cuenta.
+    After: devuelve las mismas siete claves de cuenta del schema v2.
+    """
     windows = []
+    source = source_record.get("fuente") if source_record else "monitor"
+    source_cause = source_record.get("causa") if source_record else None
+    if source != "monitor":
+        measured = None
+        if source == "sonda_codex" and not source_cause and codex_item:
+            primary = codex_item.get("primary_pct")
+            weekly = codex_item.get("weekly_pct")
+            if (
+                codex_item.get("medido") is True
+                and _is_real(primary)
+                and _is_real(weekly)
+            ):
+                if primary >= weekly:
+                    measured = {
+                        "block_pct": primary,
+                        "block_window": "primary",
+                        "stale": False,
+                    }
+                else:
+                    measured = {
+                        "block_pct": weekly,
+                        "block_window": "weekly",
+                        "stale": False,
+                    }
     if measured is None:
         quality = "NO_MEDIDO"
         block_pct = None
@@ -783,17 +866,26 @@ def _json_payload(
     sessions=None,
     subagents=None,
     dimensions=None,
+    source_records=None,
 ):
     """Build the single stdout JSON object for an opt-in quota tick."""
     entries = []
     fallbacks = []
     for name in [*census, *[key for key in accounts if key not in census]]:
-        entry = _account_json(name, accounts.get(name), census, quota, policy)
+        entry = _account_json(
+            name,
+            accounts.get(name),
+            census,
+            quota,
+            policy,
+            source_records.get(name) if source_records else None,
+            codex_item,
+        )
         entries.append(entry)
         if name in census:
             _, _, reasons = _account_cuts(name, quota, policy)
             fallbacks.extend(reasons)
-    return {
+    payload = {
         "QUOTA_JSON_SCHEMA": QUOTA_JSON_SCHEMA,
         "accounts": entries,
         "sesiones": sessions or [],
@@ -807,6 +899,12 @@ def _json_payload(
         "rc_info": rc,
         "fallbacks": list(dict.fromkeys(fallbacks)),
     }
+    if source_records is not None:
+        payload["fuentes_cupo"] = {
+            name: {key: value for key, value in record.items() if value is not None}
+            for name, record in source_records.items()
+        }
+    return payload
 
 
 def _tick(a):
@@ -823,7 +921,20 @@ def _tick(a):
     soft, hard, invalid = _thresholds(quota)
     accounts = _accounts(a.monitor or env.get(MONITOR_ENV))
     census = _census(policy)
-    worst, parts, bad = _measure(accounts, census)
+    home = a.codex_home or env.get(CODEX_HOME_ENV) or (Path.home() / ".codex")
+    codex_text, codex_item = _codex(
+        a.probe or env.get(PROBE_ENV), Path(home).as_posix()
+    )
+    source_records, sources_declared = _source_plan(policy, census, codex_item)
+    ignored = {
+        name
+        for name, record in source_records.items()
+        if name in census and record.get("fuente") != "monitor"
+    }
+    if ignored:
+        worst, parts, bad = _measure(accounts, census, ignored)
+    else:
+        worst, parts, bad = _measure(accounts, census)
     sessions, subagents, dimensions, _dimension_parts, _dimensions_bad = _dimensions(
         accounts,
         flight_dir,
@@ -835,21 +946,37 @@ def _tick(a):
         if isinstance(valor, dict) and valor.get("consume_to_exhaustion") is True
     }
     if agotar:
-        worst = _measure(
-            {key: value for key, value in accounts.items() if key not in agotar}, census
-        )[0]
+        reduced_accounts = {
+            key: value for key, value in accounts.items() if key not in agotar
+        }
+        if ignored:
+            worst = _measure(reduced_accounts, census, ignored)[0]
+        else:
+            worst = _measure(reduced_accounts, census)[0]
         parts = [
             f"{part} AGOTAR" if part.split(maxsplit=1)[0] in agotar else part
             for part in parts
         ]
-    home = a.codex_home or env.get(CODEX_HOME_ENV) or (Path.home() / ".codex")
-    codex_text, codex_item = _codex(
-        a.probe or env.get(PROBE_ENV), Path(home).as_posix()
-    )
     parts.append(codex_text)
     state = _state(worst, bad, soft, hard)
     mark = " umbrales-roster-invalidos" if invalid else ""
-    missing = [name for name in census if name not in accounts]
+    missing = [
+        name
+        for name in census
+        if (
+            name not in accounts
+            and (
+                not source_records
+                or source_records.get(name, {}).get("fuente") == "monitor"
+            )
+        )
+    ]
+    if source_records:
+        missing.extend(
+            name
+            for name, record in source_records.items()
+            if record.get("causa") and name not in missing
+        )
     process_rc = 9 if missing else RC[state]
     text = f"QUOTA {state} (soft {soft}/hard {hard}){mark} | " + " | ".join(parts)
     if a.json:
@@ -865,6 +992,7 @@ def _tick(a):
                     sessions,
                     subagents,
                     dimensions,
+                    source_records if sources_declared else None,
                 ),
                 ensure_ascii=False,
                 separators=(",", ":"),

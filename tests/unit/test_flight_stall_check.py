@@ -2075,6 +2075,72 @@ def _linea_real_de_quota_tick(box, cuentas, probe_out=None):
     return "".join(buf).strip()
 
 
+def test_m10_linea_quota_roster_ampliado_no_inventa_cuentas_sin_fuente(box):
+    """m-10/f2: el latido recibe la linea real sin alertar cuentas declaradas sin fuente."""
+    qt = _load_quota_tick()
+    (box.flight / "flight_roster.json").write_text(
+        json.dumps(
+            {
+                "quota": {
+                    "account_policy": {
+                        "provider_map": {
+                            "claude": "alvarovans",
+                            "codex": "codex",
+                            "local": "local",
+                        },
+                        "account_sources": {
+                            "codex": "sonda_codex",
+                            "local": "ninguna",
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = json.dumps(
+        {
+            "accounts": {
+                "alvarovans": _cuenta(40),
+                "codex": _cuenta(99),
+                "local": _cuenta(98),
+            }
+        }
+    )
+    buf = []
+    old = sys.stdout
+    sys.stdout = _Buf(buf)
+    try:
+        with box.monkeypatch.context() as mp:
+            mp.setenv("SYSTEMROOT", os.environ.get("SYSTEMROOT") or str(box.root))
+
+            def fake_run(cmd, **kw):
+                if str(cmd[0]).endswith("powershell.exe"):
+                    return types.SimpleNamespace(stdout=output, returncode=0)
+                return types.SimpleNamespace(stdout="sin RATELIMITS", returncode=0)
+
+            mp.setattr(qt.subprocess, "run", fake_run)
+            qt.main(
+                [
+                    "--flight-dir",
+                    str(box.flight),
+                    "--monitor",
+                    str(box.root / "m.ps1"),
+                ]
+            )
+    finally:
+        sys.stdout = old
+    ampliada = "".join(buf).strip()
+    real = "QUOTA OK (soft 92/hard 97) | alvarovans weekly 40% | codex NO_MEDIDO | local NO_MEDIDO | codex sin RATELIMITS"
+    _con_cupo(box, ampliada)
+    found = box.tick()
+    expected = box.m._quota_accounts(real)
+    assert "cupo-cuenta-desconocida" not in found.keys
+    assert "cupo-ilegible" not in found.keys
+    assert "cupo-no-medido" not in found.keys
+    assert box.m._quota_accounts(ampliada) == expected
+
+
 def _load_quota_tick():
     """Carga quota_tick.py por la misma ruta que usa la cadena de integracion.
 

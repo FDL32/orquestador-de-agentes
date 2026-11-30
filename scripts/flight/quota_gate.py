@@ -30,6 +30,7 @@ TIMEOUT_S = 60
 RC = {"NO_MEDIDO": 9, "HARD": 5, "FREEZE": 4, "AVISO": 3, "OK": 0}
 SUPERVISION_STRICT = "strict"
 SUPERVISION_DEFERRED = "deferred"
+ACCOUNT_SOURCES = frozenset(("monitor", "sonda_codex", "gasto_local", "ninguna"))
 
 
 class NoMedidoError(Exception):
@@ -143,6 +144,19 @@ def measure(flight_dir):
         and isinstance(entry.get("cuenta"), str)
     ]
     if failed_accounts:
+        source_details = payload.get("fuentes_cupo", {})
+        declared_source_failures = (
+            all(
+                isinstance(source_details.get(account), dict)
+                and source_details[account].get("fuente") != "monitor"
+                and source_details[account].get("causa")
+                for account in failed_accounts
+            )
+            if isinstance(source_details, dict)
+            else False
+        )
+        if declared_source_failures:
+            return payload
         names = ", ".join(failed_accounts)
         raise NoMedidoError(
             f"quota_tick subprocess rc={completed.returncode}: "
@@ -185,6 +199,36 @@ def _census(policy):
         if isinstance((value := policy.get(key)), str)
     )
     return list(dict.fromkeys(values))
+
+
+def _target_source(policy, account, payload):
+    """Resolve the declared quota source and target-specific failure cause.
+
+    Before: ``policy`` contains the roster account policy and ``payload`` is one fresh tick.
+    During: apply the implicit monitor source, reject invalid/no-source declarations, and
+        preserve the Codex probe cause for the resolved target.
+    After: return ``(fuente, causa)``; ``causa`` is None only when the source is usable.
+    """
+    if "account_sources" not in policy:
+        return "monitor", None
+    raw = policy.get("account_sources")
+    if not isinstance(raw, dict):
+        return None, "FUENTE_INVALIDA"
+    source = raw.get(account, "monitor")
+    if not isinstance(source, str) or source not in ACCOUNT_SOURCES:
+        return source, "FUENTE_INVALIDA"
+    if source in ("gasto_local", "ninguna"):
+        return source, "SIN_FUENTE_CUPO"
+    if source == "sonda_codex":
+        census = _census(policy)
+        duplicates = [name for name in census if raw.get(name) == "sonda_codex"]
+        if len(duplicates) > 1:
+            return source, "FUENTE_DUPLICADA"
+        details = payload.get("fuentes_cupo", {})
+        detail = details.get(account) if isinstance(details, dict) else None
+        if isinstance(detail, dict) and detail.get("causa"):
+            return source, detail["causa"]
+    return source, None
 
 
 def _resolve_supervisor(quota, policy, explicit):  # noqa: C901
@@ -365,6 +409,7 @@ def evaluate(  # noqa: C901
                 },
             }
     quota, policy = _policy(roster)
+    target_source, source_cause = _target_source(policy, account, payload)
     try:
         target = pick_account(payload, account)
     except NoMedidoError as exc:
@@ -386,6 +431,24 @@ def evaluate(  # noqa: C901
                 "rc": 9,
             },
         }
+    if target_source != "monitor" and source_cause:
+        target_view = dict(target)
+        target_view["calidad_medida"] = "NO_MEDIDO"
+        target_view["block_pct"] = None
+        return {
+            "rc": 9,
+            "motivo": f"cuenta {account} fuente {target_source}: {source_cause}",
+            "cuenta": target_view,
+            "mapa_no_verificado": False,
+            "strict_map": strict_map,
+            "supervision_policy": supervision_policy,
+            "supervision": {
+                "cuenta": None,
+                "block_pct": None,
+                "calidad_medida": None,
+                "rc": 0,
+            },
+        }
     effective_quality = target.get("calidad_medida")
     status = str(policy.get("provider_map_status", ""))
     map_unverified = status.strip().upper().startswith("NO VERIFICADA")
@@ -400,6 +463,8 @@ def evaluate(  # noqa: C901
     soft = _threshold(quota, "soft_freeze_block_pct", SOFT_DEFAULT)
     hard = _threshold(quota, "hard_stop_block_pct", HARD_DEFAULT)
     target_rc, target_reason = _account_rc(target_view, soft, hard)
+    if target_rc == 9 and target_source == "sonda_codex" and not source_cause:
+        target_reason = "SONDA_NO_MEDIDA"
     if strict_map and effective_quality == "RESERVA":
         target_rc, target_reason = 9, "mapa no verificado (strict-map)"
     supervision = {"cuenta": None, "block_pct": None, "calidad_medida": None, "rc": 0}

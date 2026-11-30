@@ -12,9 +12,9 @@ Before: el roster resuelve por `--roster-path` y, si falta, por `FLIGHT_ROSTER_P
     (`docs/protocol/flight_supervision.md`, aunque el cierre corra desde un destino).
 During: aplana el bloque `quota` a sus rutas completas (nodos intermedios incluidos),
     extrae las filas de la subseccion del indice y compara ambos conjuntos. Las hijas de
-    `quota.account_policy.provider_map` son un nombre de cuenta y de proveedor: el
-    protocolo no las escribe, y se eximen por igualdad de ruta completa, sin comodin
-    (`PROVIDER_MAP_HIJAS_EXENTAS`).
+    `quota.account_policy.provider_map` son un nombre de cuenta y de proveedor, y
+    `quota.account_policy.account_sources` son nombres de cuenta: sus hijas se eximen por
+    igualdad de ruta completa, sin comodin (`PROVIDER_MAP_HIJAS_EXENTAS`).
 After: la PRIMERA linea de stdout es el contrato y el exit code la acompana:
     `OK ...` (rc 0) solo si se compararon claves en AMBOS lados y coinciden;
     `AVISO ...` (rc 0) con las claves discrepantes y el comando para revalidar;
@@ -41,6 +41,8 @@ from pathlib import Path
 PROVIDER_MAP_HIJAS_EXENTAS: tuple[str, ...] = (
     "quota.account_policy.provider_map.claudeAgent",
     "quota.account_policy.provider_map.claudeAgent_alvarovans",
+    "quota.account_policy.provider_map.BA05",
+    "quota.account_policy.provider_map.BA258",
 )
 
 ENCABEZADO_INDICE = "Indice de campos de quota"
@@ -96,6 +98,19 @@ def load_roster_paths(roster_path: Path) -> set[str]:
     if not isinstance(quota, dict) or not quota:
         raise NoVerificableError(f"el roster no tiene un bloque `quota`: {roster_path}")
     return flatten_paths(quota)
+
+
+def _exemptions_for_roster(roster: set[str]) -> tuple[str, ...]:
+    """Construye exenciones exactas para las hijas de account_sources del roster.
+
+    Before: ``roster`` es el conjunto de rutas ya aplanado.
+    During: añade solo rutas completas que existen bajo el nodo dinámico de fuentes, junto
+        a las cuatro exenciones estáticas del mapa de proveedores.
+    After: devuelve una tupla sin comodines; el padre account_sources sigue comparándose.
+    """
+    prefix = "quota.account_policy.account_sources."
+    dynamic = tuple(sorted(path for path in roster if path.startswith(prefix)))
+    return (*PROVIDER_MAP_HIJAS_EXENTAS, *dynamic)
 
 
 def parse_index_keys(texto: str) -> set[str]:
@@ -155,9 +170,10 @@ def check(roster_path: Path | None, protocol_path: Path) -> tuple[int, list[str]
         indice = parse_index_keys(texto)
     except NoVerificableError as exc:
         return 2, [f"NO VERIFICABLE {exc}"]
-    sin_indice, sin_roster = compare(roster, indice, PROVIDER_MAP_HIJAS_EXENTAS)
+    exenciones = _exemptions_for_roster(roster)
+    sin_indice, sin_roster = compare(roster, indice, exenciones)
     if not sin_indice and not sin_roster:
-        exentas = len(roster & set(PROVIDER_MAP_HIJAS_EXENTAS))
+        exentas = len(roster & set(exenciones))
         return 0, [
             f"OK {len(indice)} claves del indice coinciden con el roster "
             f"({len(roster)} rutas, {exentas} exentas)"

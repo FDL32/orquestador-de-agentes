@@ -150,6 +150,98 @@ def test_quota_gate_extremos_no_resoluble_y_stale():
     assert stale["motivo"] == "stale"
 
 
+@pytest.mark.parametrize("source", ["gasto_local", "ninguna"])
+def test_m04_gate_falla_cerrado_para_cuenta_sin_fuente_de_cupo(source):
+    """m-04: el destino sin fuente no puede pasar aunque el payload traiga un porcentaje."""
+    roster = roster_for(
+        accounts={"target-instance": "target", "supervisor-instance": "supervisor"}
+    )
+    roster["quota"]["account_policy"]["account_sources"] = {"target": source}
+    result = quota_gate.evaluate(
+        roster,
+        payload_for(
+            {"cuenta": "target", "block_pct": 10},
+            {"cuenta": "supervisor", "block_pct": 10},
+        ),
+        "target-instance",
+        supervision_policy=quota_gate.SUPERVISION_DEFERRED,
+    )
+    assert result["rc"] == 9
+    assert "target" in result["motivo"]
+    assert source in result["motivo"]
+    assert "SIN_FUENTE_CUPO" in result["motivo"]
+
+
+def test_m04_gate_target_monitor_no_queda_contaminado_por_otra_fuente():
+    """m-04: el destino monitor conserva su rc aunque otra cuenta no tenga fuente."""
+    roster = roster_for(
+        accounts={
+            "target-instance": "target",
+            "other-instance": "other",
+            "supervisor-instance": "supervisor",
+        }
+    )
+    roster["quota"]["account_policy"]["account_sources"] = {"other": "ninguna"}
+    result = quota_gate.evaluate(
+        roster,
+        payload_for(
+            {"cuenta": "target", "block_pct": 10},
+            {"cuenta": "other", "block_pct": None, "calidad_medida": "NO_MEDIDO"},
+            {"cuenta": "supervisor", "block_pct": 10},
+        ),
+        "target-instance",
+        supervision_policy=quota_gate.SUPERVISION_DEFERRED,
+    )
+    assert result["rc"] == 0 and result["cuenta"]["cuenta"] == "target"
+
+
+def test_m05_gate_sonda_repite_causa_de_payload_no_medido():
+    """m-05: una sonda no medida conserva su causa específica en el gate."""
+    roster = roster_for(
+        accounts={"target-instance": "codex", "supervisor-instance": "supervisor"}
+    )
+    roster["quota"]["account_policy"]["account_sources"] = {"codex": "sonda_codex"}
+    payload = payload_for(
+        {"cuenta": "codex", "block_pct": None, "calidad_medida": "NO_MEDIDO"},
+        {"cuenta": "supervisor", "block_pct": 10},
+    )
+    payload["fuentes_cupo"] = {
+        "codex": {"fuente": "sonda_codex", "causa": "SONDA_NO_MEDIDA"}
+    }
+    result = quota_gate.evaluate(
+        roster,
+        payload,
+        "target-instance",
+        supervision_policy=quota_gate.SUPERVISION_DEFERRED,
+    )
+    assert result["rc"] == 9 and "SONDA_NO_MEDIDA" in result["motivo"]
+
+
+def test_m04_measure_conserva_payload_de_fuente_declarada_para_el_motivo(
+    tmp_path, monkeypatch
+):
+    """m-04: measure no pierde la causa declarada al recibir rc 9 del tick."""
+    flight_dir = tmp_path / "flight"
+    flight_dir.mkdir()
+    payload = {
+        "QUOTA_JSON_SCHEMA": 2,
+        "accounts": [
+            {"cuenta": "target", "calidad_medida": "NO_MEDIDO", "block_pct": None}
+        ],
+        "fuentes_cupo": {
+            "target": {"fuente": "gasto_local", "causa": "SIN_FUENTE_CUPO"}
+        },
+    }
+    monkeypatch.setattr(
+        quota_gate.subprocess,
+        "run",
+        lambda *args, **kwargs: type(
+            "Completed", (), {"returncode": 9, "stdout": json.dumps(payload)}
+        )(),
+    )
+    assert quota_gate.measure(flight_dir) == payload
+
+
 def test_quota_gate_medida_fresca_subprocess(tmp_path, monkeypatch):  # noqa: C901
     """Verify fresh quota_tick invocation and subprocess failure labeling.
 

@@ -1512,6 +1512,8 @@ NUMERICOS_QUOTA: dict[str, str] = {
 EXENTAS_POR_CLAVE: tuple[str, ...] = (
     "quota.account_policy.provider_map.claudeAgent",
     "quota.account_policy.provider_map.claudeAgent_alvarovans",
+    "quota.account_policy.provider_map.BA05",
+    "quota.account_policy.provider_map.BA258",
 )
 ENCABEZADO_INDICE = "Indice de campos de quota"
 ENCABEZADOS_AMBITO_INDICE: dict[str, str] = {
@@ -1575,6 +1577,11 @@ def _indice_quota(num: dict[str, str]) -> list[FilaIndice]:
             pol + "provider_map",
             "Seccion 5 (contrato); sus claves hijas: exenta (padre)",
             (("Seccion 5 (contrato)", "`quota.account_policy.provider_map`"),),
+        ),
+        (
+            pol + "account_sources",
+            "Estado de las fuentes; sus claves hijas: exenta (padre)",
+            (("Estado de las fuentes", "`quota.account_policy.account_sources`"),),
         ),
         (
             pol + "provider_map_status",
@@ -1719,11 +1726,11 @@ def test_dod_136h_protocolo_indice_de_campos_de_quota():
     assert _extract_section(texto, ENCABEZADO_INDICE), (
         "Control positivo: falta el indice."
     )
-    assert len(indice) == 31 and len(EXENTAS_POR_CLAVE) == 2, (
+    assert len(indice) == 32 and len(EXENTAS_POR_CLAVE) == 4, (
         len(indice),
         EXENTAS_POR_CLAVE,
     )
-    assert len({c for c, _, _ in indice}) == 31, (
+    assert len({c for c, _, _ in indice}) == 32, (
         "claves duplicadas en la especificacion."
     )
     assert all("*" not in c for c in EXENTAS_POR_CLAVE), (

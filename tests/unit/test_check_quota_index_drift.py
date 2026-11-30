@@ -41,13 +41,18 @@ EXENTAS = MOD.PROVIDER_MAP_HIJAS_EXENTAS
 HIJAS = [ruta.rsplit(".", 1)[1] for ruta in EXENTAS]
 BASE_QUOTA = {
     "source": "monitor",
-    "account_policy": {"scope": "s", "provider_map": dict.fromkeys(HIJAS, "prov")},
+    "account_policy": {
+        "scope": "s",
+        "provider_map": dict.fromkeys(HIJAS, "prov"),
+        "account_sources": {"codex": "sonda_codex"},
+    },
 }
 BASE_INDICE = [
     "quota.source",
     "quota.account_policy",
     "quota.account_policy.scope",
     "quota.account_policy.provider_map",
+    "quota.account_policy.account_sources",
 ]
 
 
@@ -97,8 +102,8 @@ def test_sin_deriva_imprime_ok_rc0(tmp_path):
     roster, proto = _escribe(tmp_path, BASE_QUOTA, BASE_INDICE)
     rc, lineas = _corre(roster, proto)
     assert rc == 0
-    assert lineas[0].startswith("OK 4 claves"), lineas
-    assert "2 exentas" in lineas[0]
+    assert lineas[0].startswith("OK 5 claves"), lineas
+    assert "5 exentas" in lineas[0]
 
 
 def test_clave_nueva_en_roster_avisa(tmp_path):
@@ -250,9 +255,27 @@ def test_indice_real_del_protocolo_se_parsea_y_no_incluye_exentas():
     """Lee el protocolo REAL (no el roster): 31 filas, ninguna exenta, y la ruta entre
     comillas invertidas en la PROSA del protocolo no entra como fila."""
     claves = MOD.parse_index_keys(_PROTOCOL.read_text(encoding="utf-8"))
-    assert len(claves) == 31
+    assert len(claves) == 32
     assert not claves & set(EXENTAS)
     assert "scripts/flight/check_quota_index_drift.py" not in claves
+
+
+def test_m07_account_sources_y_provider_map_ampliados_son_rutas_exentas(tmp_path):
+    """m-07: las hijas dinámicas se eximen por ruta completa y los padres sí se indexan."""
+    quota = {
+        **BASE_QUOTA,
+        "account_policy": {
+            **BASE_QUOTA["account_policy"],
+            "account_sources": {
+                "codex": "sonda_codex",
+                "otra": "gasto_local",
+            },
+        },
+    }
+    roster, proto = _escribe(tmp_path, quota, [*BASE_INDICE])
+    rc, lineas = _corre(roster, proto)
+    assert rc == 0, lineas
+    assert lineas[0].startswith("OK")
 
 
 def test_el_protocolo_ya_no_dice_que_el_chequeo_queda_fuera():
