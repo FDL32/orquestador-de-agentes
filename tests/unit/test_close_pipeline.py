@@ -291,7 +291,7 @@ def _remote_repositories(tmp_path):
     for root in (motor, destino):
         remote = tmp_path / f"{root.name}.bare"
         remotes[root.name] = remote
-        _git(tmp_path, "init", "--bare", str(remote))
+        _git(tmp_path, "init", "--bare", "--initial-branch=main", str(remote))
         _git(root, "remote", "add", "origin", str(remote))
         _git(root, "push", "-u", "origin", "main")
     return motor, destino, remotes
