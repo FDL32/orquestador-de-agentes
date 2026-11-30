@@ -41,6 +41,36 @@ _STUBS = (
     "check_latido_alert_wiring.py",
 )
 
+# Suelo literal de 153k: no se importa del gate para que una reduccion del
+# inventario no pueda ocultarse al cambiar la fuente derivada.
+INVENTORY_FLOOR = {
+    "coordinadora": (
+        ("comms_alert.py", frozenset({"--scan"})),
+        ("comms_alert.py", frozenset({"--event"})),
+        ("flight_stall_check.py", frozenset()),
+        ("flight_stall_check.py", frozenset({"--self-check"})),
+        ("quota_tick.py", frozenset()),
+        (
+            "tick_trace.py",
+            frozenset(
+                {
+                    "--ops-dir",
+                    "--coordinator",
+                    "--roster-sha12",
+                    "--guard-rc",
+                    "--quota-rc",
+                    "--quota-summary",
+                }
+            ),
+        ),
+        ("check_latido_alert_wiring.py", frozenset({"--alert"})),
+    ),
+    "supervisora": (
+        ("notify_user.ps1", frozenset()),
+        ("quota_tick.py", frozenset()),
+    ),
+}
+
 
 def _powershell_path() -> str:
     """Before: SYSTEMROOT puede faltar. During: elige una raiz real o falsa absoluta.
@@ -80,6 +110,8 @@ class Box:
         self.flight.mkdir(parents=True)
         for name in _STUBS:
             (self.flight / name).write_text(f"# stub {name}\n", encoding="utf-8")
+        self.template.parent.mkdir(parents=True)
+        self.template.write_text(self._template_text(), encoding="utf-8")
         _git(self.motor, "init", "-q")
         _git(self.motor, "config", "user.email", "t@example.invalid")
         _git(self.motor, "config", "user.name", "t")
@@ -87,6 +119,32 @@ class Box:
         _git(self.motor, "commit", "-q", "-m", "stubs")
         self.roster.write_text("{}", encoding="utf-8")
         self.ops.mkdir()
+
+    @staticmethod
+    def _template_text() -> str:
+        """Construye la plantilla sintética con el suelo literal de 153k."""
+        return """<!-- Marcadores declarados: {{PYTHON}} {{MOTOR_ROOT}} {{POWERSHELL}} -->
+# Plantilla sintetica de Box
+
+<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->
+```text
+{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/comms_alert.py --scan
+{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/comms_alert.py --event
+{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py
+{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py --self-check
+{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/quota_tick.py
+{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/tick_trace.py --ops-dir <ops-dir> --coordinator <coordinator> --roster-sha12 <roster-sha12> --guard-rc <guard-rc> --quota-rc <quota-rc> --quota-summary <quota-summary>
+{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/check_latido_alert_wiring.py --alert
+```
+<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->
+
+<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->
+```text
+{{POWERSHELL}} {{MOTOR_ROOT}}/scripts/flight/notify_user.ps1
+{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/quota_tick.py
+```
+<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->
+"""
 
     @classmethod
     def _bound(cls, root: Path) -> Box:
@@ -100,6 +158,9 @@ class Box:
         self.root = root
         self.motor = root / "motor"
         self.flight = self.motor / "scripts" / "flight"
+        self.template = (
+            self.motor / "prompts" / "vuelo_pilares_templates" / "LATIDO_PLANTILLA.md"
+        )
         self.py = sys.executable
         self.ps = _powershell_path()
         self.roster = root / "roster.json"
@@ -308,6 +369,16 @@ def test_m01_ruta_powershell_absoluta_sin_systemroot(monkeypatch, tmp_path):
     assert source.count('"' + route_segment + '"') == 1
     assert source.count(old_inline) == 0
     assert source.count(helper_call) == 10
+
+
+def test_box_template_fixture_fija_el_suelo_literal_de_153k(box):
+    """El motor sintetico conserva orden a orden el suelo literal del gate."""
+    text = box.template.read_text(encoding="utf-8")
+    for floor in INVENTORY_FLOOR.values():
+        for script, required in floor:
+            assert f"{script}" in text
+            for flag in required:
+                assert flag in text
 
 
 # ------------------------------------------------------------------ ejemplos resueltos
