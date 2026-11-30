@@ -3146,9 +3146,12 @@
           "familia": "claude",
           "nivel": "alto",
           "instanceId": "claudeAgent",
-          "model": "claude-opus-5-5",
+          "model": "claude-sonnet-5-5",
           "effort": "high",
-          "cuenta": "brabander"
+          "cuenta": "brabander",
+          "orden": {
+            "messageId": "65186640-db5c-488c-8ae6-d7d5d014dc27"
+          }
         }
       ],
       "nivel": "alto",
@@ -3333,23 +3336,29 @@
         {
           "tipo": "t3_session",
           "familia": "claude",
-          "nivel": "alto",
+          "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
-          "model": "claude-sonnet-5-5",
+          "model": "claude-sonnet-5",
           "effort": "high",
-          "cuenta": "alvarovans"
+          "cuenta": "alvarovans",
+          "orden": {
+            "messageId": "de725ecb-37ee-46c7-8540-ea3c40b86b83"
+          }
         },
         {
           "tipo": "t3_session",
           "familia": "claude",
-          "nivel": "alto",
+          "nivel": "medio",
           "instanceId": "claudeAgent",
-          "model": "claude-sonnet-5-5",
+          "model": "claude-sonnet-5",
           "effort": "high",
-          "cuenta": "brabander"
+          "cuenta": "brabander",
+          "orden": {
+            "messageId": "de725ecb-37ee-46c7-8540-ea3c40b86b83"
+          }
         }
       ],
-      "nivel": "alto",
+      "nivel": "medio",
       "refugio": [
         {
           "backend_key": "BA05",
