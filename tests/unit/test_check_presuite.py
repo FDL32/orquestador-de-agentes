@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import itertools
 import json
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import pytest
@@ -762,7 +762,11 @@ def test_receipt_uses_last_run_window_for_suite_phase(tmp_path, monkeypatch):
         ),
     )
 
-    pp_started = time.monotonic()
+    monotonic_values = itertools.chain([100.0], itertools.repeat(103.5))
+    monkeypatch.setattr(
+        check_presuite.time, "monotonic", lambda: next(monotonic_values)
+    )
+    pp_started = next(monotonic_values)
     payload, rc = check_presuite._receipt(
         "motor", root, motor, sha, state, True, pp_started=pp_started
     )
@@ -776,8 +780,7 @@ def test_receipt_uses_last_run_window_for_suite_phase(tmp_path, monkeypatch):
         payload["phases"]["PS"]["duration_s"] == state[f"ps.motor.{sha}"]["duration_s"]
     )
     assert payload["phases"]["S"]["duration_s"] == 3.5
-    assert isinstance(payload["phases"]["PP"]["duration_s"], float)
-    assert payload["phases"]["PP"]["duration_s"] >= 0
+    assert payload["phases"]["PP"]["duration_s"] > 0
 
 
 def test_receipt_marks_absent_state_field_without_inventing_value(
@@ -1535,6 +1538,61 @@ def test_ps6b_accepts_matching_green_canonical_row(tmp_path):
     assert text.startswith("GREEN")
 
 
+def test_ps6b_selects_canonical_row_from_multiple_history_runs(tmp_path):
+    """m-28: una fila histórica ajena no desplaza la fila canónica."""
+    node_id = "tests/test_red.py::test_canonical"
+    _write_ps6b_source(
+        tmp_path,
+        sha="b" * 40,
+        started="start-canonical",
+        finished="finish-canonical",
+        failed=[node_id],
+    )
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    canonical = json.loads((runtime / "last-run.json").read_text(encoding="utf-8"))
+    foreign = dict(canonical)
+    foreign.update(
+        {
+            "tested_commit_sha": "a" * 40,
+            "started_at": "start-foreign",
+            "finished_at": "finish-foreign",
+            "exit_code": 0,
+            "failed_test_ids": [],
+        }
+    )
+    (runtime / "run_history.jsonl").write_text(
+        json.dumps(foreign) + "\n" + json.dumps(canonical) + "\n", encoding="utf-8"
+    )
+    state = {
+        "ps6b_sources": [
+            {"pipeline_id": "old", "delivery_tree": {"motor": str(tmp_path)}}
+        ]
+    }
+
+    rc, text, _ = check_presuite._ps6b_observation(state)
+
+    assert rc == 1
+    assert "rojo conocido no resuelto: 1 tests" in text
+
+
+def test_ps6b_registered_source_with_corrupt_last_run_fails(tmp_path):
+    """m-29: una fuente registrada ilegible es FAIL, no NO_VERIFICABLE."""
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    (runtime / "last-run.json").write_text("not-json", encoding="utf-8")
+    state = {
+        "ps6b_sources": [
+            {"pipeline_id": "old", "delivery_tree": {"motor": str(tmp_path)}}
+        ]
+    }
+
+    rc, text, _ = check_presuite._ps6b_observation(state)
+
+    assert rc == 1
+    assert "fuente ilegible" in text
+    assert "NO_VERIFICABLE" not in text
+
+
 def test_ps6b_known_red_blocks_ps6c(tmp_path, monkeypatch):
     """Before: last-run records an unresolved inherited red.
     During: run the real PS6b/PS6c decision path with unrelated checks stubbed.
@@ -1603,6 +1661,33 @@ def test_close_pipeline_records_prior_delivery_trees_once(tmp_path):
         {
             "pipeline_id": "old",
             "delivery_tree": {"motor": "C:/old-motor", "destino": "C:/old-destino"},
+        }
+    ]
+
+
+def test_new_state_wires_prior_ps6b_sources(tmp_path):
+    """m-29: _new_state conserva las fuentes PS6b históricas reales."""
+    motor = _init_repo(tmp_path / "motor")
+    destino = _init_repo(tmp_path / "destino")
+    _add_main_remote(motor, tmp_path)
+    _add_main_remote(destino, tmp_path)
+    previous = destino / ".agent" / "runtime" / "pipeline_close" / "previous"
+    previous.mkdir(parents=True)
+    (previous / "state.json").write_text(
+        json.dumps({"delivery_tree": {"motor": str(motor), "destino": str(destino)}}),
+        encoding="utf-8",
+    )
+    module = _load_close_pipeline()
+    state_path = (
+        destino / ".agent" / "runtime" / "pipeline_close" / "current" / "state.json"
+    )
+
+    state = module._new_state(destino, motor, "current", state_path)
+
+    assert state["ps6b_sources"] == [
+        {
+            "pipeline_id": "previous",
+            "delivery_tree": {"motor": str(motor), "destino": str(destino)},
         }
     ]
 
