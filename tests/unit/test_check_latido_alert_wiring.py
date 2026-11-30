@@ -680,6 +680,29 @@ def test_real_template_coordinator_mutations_are_named_and_rc1(
     assert expected in result.stdout
 
 
+def test_real_template_missing_post_relevo_is_named_and_rc1(tmp_path):
+    """D7/M7: quitar una orden real del latido deja la exigencia derivada.
+
+    Before: ambos latidos se renderizan desde la plantilla real.
+    During: retira solo la línea de ``post_relevo_check.py`` del latido de
+    coordinadora y ejecuta el gate contra el motor real.
+    After: el gate devuelve rc 1 y nombra la orden ausente.
+    """
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    text = coordinator.read_text(encoding="utf-8")
+    lines = [line for line in text.splitlines() if "post_relevo_check.py" in line]
+    assert len(lines) == 1
+    coordinator.write_text(
+        "\n".join(line for line in text.splitlines() if line != lines[0]) + "\n",
+        encoding="utf-8",
+    )
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "falta una orden VALIDA de post_relevo_check.py" in result.stdout
+
+
 def test_real_roster_guard_rejects_visible_supervisora_role(tmp_path):
     """D4: el guard real acepta claves y rechaza el nombre visible del rol."""
     roster = tmp_path / "flight_roster.json"
