@@ -10,7 +10,11 @@ raises ``ValueError`` with an actionable reason.
 
 from __future__ import annotations
 
+import json
 import re
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -275,6 +279,67 @@ def test_latido_tick_blocks_are_versioned_and_addendum_is_empty_by_default() -> 
     assert "- dueno:" in text
     assert "- fecha de alta:" in text
     assert "- caducidad o ticket de promocion:" in text
+
+
+def test_real_template_role_roster_key_vs_visible_name(tmp_path: Path) -> None:
+    """D4/H7: the rendered roster key is checked by the real guard CLI.
+
+    Before: the real LATIDO template and a minimal roster fixture exist.
+    During: renders its roster-check order for both canonical keys and the
+    visible supervisor name, then runs the real script as a subprocess.
+    After: canonical keys pass and ``supervisora`` fails with rc 1.
+    """
+    roster_path = tmp_path / "flight_roster.json"
+    roster_path.write_text(
+        json.dumps(
+            {
+                "active_roles": {
+                    "orquestador": {"threadId": "mcp:thread-co"},
+                    "supervisor": {"threadId": "mcp:thread-sup"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "session_registry.json").write_text(
+        json.dumps({"sessions": []}), encoding="utf-8"
+    )
+    (tmp_path / "roster_changes.jsonl").write_text("", encoding="utf-8")
+    template = TEMPLATE_PATHS[0].read_text(encoding="utf-8")
+    order = next(
+        line.strip()
+        for line in template.splitlines()
+        if "check_roster_matches_acting_thread.py" in line
+        and "--role {{ROL_ROSTER}}" in line
+    )
+    script = (
+        Path(__file__).parents[2] / "scripts" / "check_roster_matches_acting_thread.py"
+    )
+    assert "{{PYTHON}}" in order and "{{MOTOR_ROOT}}" in order
+
+    for role_value, acting_thread, expected_rc in (
+        ("orquestador", "mcp:thread-co", 0),
+        ("supervisor", "mcp:thread-sup", 0),
+        ("supervisora", "mcp:thread-sup", 1),
+    ):
+        rendered = order
+        for marker, value in {
+            "{{PYTHON}}": sys.executable,
+            "{{MOTOR_ROOT}}": Path(__file__).parents[2].as_posix(),
+            "{{FLIGHT_DIR}}": tmp_path.as_posix(),
+            "{{HILO_PROPIO}}": acting_thread,
+            "{{ROL_ROSTER}}": role_value,
+        }.items():
+            rendered = rendered.replace(marker, value)
+        argv = shlex.split(rendered, posix=False)
+        result = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert Path(argv[1]).resolve() == script.resolve()
+        assert result.returncode == expected_rc, result.stdout + result.stderr
 
 
 @pytest.fixture
