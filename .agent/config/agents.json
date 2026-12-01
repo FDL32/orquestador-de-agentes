@@ -2,7 +2,8 @@
   "schema_version": "1.4",
   "cuentas_claude": {
     "claudeAgent": "brabander",
-    "claudeAgent_alvarovans": "alvarovans"
+    "claudeAgent_alvarovans": "alvarovans",
+    "claudeAgent_claude_api_bbd_2": "claude_api_bbd_2"
   },
   "_migrations": [
     "1.0_to_1.1",
@@ -3256,10 +3257,10 @@
           "tipo": "t3_session",
           "familia": "claude",
           "nivel": "medio",
-          "instanceId": "claudeAgent",
+          "instanceId": "claudeAgent_claude_api_bbd_2",
           "model": "claude-sonnet-5",
           "effort": "high",
-          "cuenta": "brabander"
+          "cuenta": "claude_api_bbd_2"
         }
       ],
       "nivel": "medio",
@@ -3349,10 +3350,10 @@
           "tipo": "t3_session",
           "familia": "claude",
           "nivel": "medio",
-          "instanceId": "claudeAgent",
+          "instanceId": "claudeAgent_claude_api_bbd_2",
           "model": "claude-sonnet-5",
           "effort": "high",
-          "cuenta": "brabander",
+          "cuenta": "claude_api_bbd_2",
           "orden": {
             "messageId": "de725ecb-37ee-46c7-8540-ea3c40b86b83"
           }
