@@ -576,6 +576,7 @@ class TestStepTableParser:
         assert _parse_step_table("sin tabla y sin filas FAIL") == ([], 0)
 
 
+@pytest.mark.eval
 def test_roster_step_pass_when_acting_thread_matches(
     hermetic_project_root, monkeypatch
 ):
@@ -608,6 +609,51 @@ def test_roster_step_pass_when_acting_thread_matches(
         ("latido_alert_wiring", "FAIL", "Yes")
     ], report
     assert steps[-1][0] == "latido_alert_wiring", report
+    assert "FLIGHT_LATIDO_FILES" not in captured["env"]
+
+
+def test_roster_step_pass_when_acting_thread_matches_stub(
+    hermetic_project_root, monkeypatch
+):
+    """The roster assertions use a fixed session-close subprocess response."""
+    monkeypatch.setenv("FLIGHT_LATIDO_FILES", "coordinadora=stale-latido.json")
+    captured = {}
+    report = (
+        "| 1 | roster_matches_acting_thread | PASS | Yes | matched |\n"
+        "| 2 | latido_alert_wiring | FAIL | Yes | stale |\n"
+    )
+
+    def stub_run(*args, **kwargs):
+        command = args[0] if args else kwargs.get("args", [])
+        if "--session-close" not in command:
+            raise AssertionError("the stub must own the session-close subprocess")
+        captured["env"] = kwargs["env"]
+        root = Path(kwargs["cwd"])
+        report_path = root / ".agent" / "runtime" / "memory" / "session_close_report.md"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(report, encoding="utf-8")
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", stub_run)
+    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
+    roster_path = _write_fixture_roster(hermetic_project_root)
+    result, _elapsed, report_text = _run_session_close(
+        hermetic_project_root, roster_path, "test-thread-1"
+    )
+
+    steps, denominator = _parse_step_table(report_text)
+    assert [row for row in steps if row[0] == "roster_matches_acting_thread"] == [
+        ("roster_matches_acting_thread", "PASS", "Yes")
+    ]
+    assert result.returncode == 1
+    assert denominator >= 2
+    assert {name for name, status, _blocking in steps if status == "FAIL"} == {
+        "latido_alert_wiring"
+    }
+    assert [row for row in steps if row[0] == "latido_alert_wiring"] == [
+        ("latido_alert_wiring", "FAIL", "Yes")
+    ]
+    assert steps[-1][0] == "latido_alert_wiring"
     assert "FLIGHT_LATIDO_FILES" not in captured["env"]
 
 

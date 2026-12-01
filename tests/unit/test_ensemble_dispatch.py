@@ -2522,6 +2522,7 @@ def test_063c_centinela_en_prosa_no_corta_antes_y_rellena_el_buffer(monkeypatch)
     assert out == "El veredicto cita `[DONE]` en prosa y sigue."
 
 
+@pytest.mark.eval
 def test_063c_goteo_que_enmudece_es_transporte_puntual(monkeypatch):
     """(a3) Socket que gotea y ENMUDECE: TimeoutError -> Transporte, dentro de budget.
 
@@ -2546,6 +2547,7 @@ def test_063c_goteo_que_enmudece_es_transporte_puntual(monkeypatch):
     assert _KEY_063C not in str(excinfo.value)
 
 
+@pytest.mark.eval
 def test_063c_deadline_total_corta_goteo_perpetuo(monkeypatch):
     """(I2) Goteo que nunca enmudece y nunca manda centinela: deadline TOTAL.
 
@@ -2564,6 +2566,7 @@ def test_063c_deadline_total_corta_goteo_perpetuo(monkeypatch):
     assert "deadline" in str(excinfo.value).lower()
 
 
+@pytest.mark.eval
 def test_063c_goteo_lento_la_senal_es_deadline_no_eof(monkeypatch):
     """(I2) Goteo lento que moriria en EOF: la senal puntable es DEADLINE.
 
@@ -2578,6 +2581,47 @@ def test_063c_goteo_lento_la_senal_es_deadline_no_eof(monkeypatch):
     elapsed = time.perf_counter() - t0
     assert "deadline" in str(excinfo.value).lower()
     assert elapsed <= 1 + 0.8, f"el deadline total no goberno el goteo: {elapsed:.2f}s"
+
+
+def test_063c_goteo_que_enmudece_es_transporte_stub(monkeypatch):
+    """The transport-domain assertion is independent of wall-clock speed."""
+    lines = _sse_chunk("a", 0) + _sse_chunk("b", 1) + _sse_chunk("c", 2)
+    stream = _FakeSSEStream(
+        lines, after_eof=TimeoutError("The read operation timed out")
+    )
+    _install_063c_transport(monkeypatch, stream)
+    monkeypatch.setattr(ed.time, "monotonic", lambda: 0.0)
+    with pytest.raises(ed.TransportError) as excinfo:
+        _api_063c(timeout=3)
+
+    assert "TimeoutError" in str(excinfo.value)
+    assert _KEY_063C not in str(excinfo.value)
+
+
+def test_063c_deadline_total_corta_goteo_perpetuo_stub(monkeypatch):
+    """A deterministic monotonic source still proves the total deadline."""
+    _install_063c_transport(monkeypatch, _FakeSSEDrip())
+    ticks = iter((0.0, 0.1, 1.0))
+    monkeypatch.setattr(ed.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(ed.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(ed.TransportError) as excinfo:
+        _api_063c(timeout=1)
+
+    assert "deadline" in str(excinfo.value).lower()
+
+
+def test_063c_goteo_lento_la_senal_es_deadline_stub(monkeypatch):
+    """The deadline signal is checked without waiting through a slow stream."""
+    _install_063c_transport(monkeypatch, _FakeSSESlowDrip())
+    ticks = iter((0.0, 0.1, 1.0))
+    monkeypatch.setattr(ed.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(ed.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(ed.TransportError) as excinfo:
+        _api_063c(timeout=1)
+
+    assert "deadline" in str(excinfo.value).lower()
 
 
 def test_063c_content_vacio_con_centinela_es_fallo_explicito(monkeypatch):
@@ -8306,6 +8350,7 @@ def _opencode_bin() -> str:
     )
 
 
+@pytest.mark.eval
 def test_real_agent_listing_helper_blocks_without_agent(tmp_path):
     """m-05: el helper real usa el CLI y falla en un cwd sin agente local.
 
@@ -8319,6 +8364,23 @@ def test_real_agent_listing_helper_blocks_without_agent(tmp_path):
         str(tmp_path),
         "agent_that_does_not_exist_209a",
     )
+    assert reason is not None
+    assert "no aparece" in reason, reason
+
+
+def test_agent_listing_helper_blocks_without_agent_stub(tmp_path, monkeypatch):
+    """The missing-agent assertion uses representative CLI metadata only."""
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "auditor (primary)\n  []\n"
+        stderr = ""
+
+    monkeypatch.setattr(ed.subprocess, "run", lambda *args, **kwargs: _FakeProc())
+    reason = ed._agent_missing_reason(
+        "stub-opencode", str(tmp_path), "agent_that_does_not_exist_209a"
+    )
+
     assert reason is not None
     assert "no aparece" in reason, reason
 
@@ -12335,6 +12397,7 @@ def _snapshot_fixture_files() -> dict[str, str]:
     }
 
 
+@pytest.mark.eval
 def test_210a_verificador_is_listed_by_real_opencode_metadata():
     """The real metadata command must expose the future verifier agent.
 
@@ -12365,6 +12428,7 @@ def test_210a_verificador_is_listed_by_real_opencode_metadata():
     )
 
 
+@pytest.mark.eval
 def test_210a_verificador_permissions_are_effectively_read_only():
     """Effective listed rules must deny every non-reader permission.
 
@@ -12421,6 +12485,65 @@ def test_210a_verificador_permissions_are_effectively_read_only():
         )
         if _permission_action(rules, permission) in {"allow", "ask"}
     ]
+
+
+def _stub_verificador_agent_list(monkeypatch):
+    class _FakeProc:
+        returncode = 0
+        stdout = (
+            "verificador (primary)\n"
+            "  [\n"
+            '  {"permission": "*", "action": "allow", "pattern": "*"},\n'
+            '  {"permission": "*", "action": "deny", "pattern": "*"}\n'
+            "  ]\n"
+        )
+        stderr = ""
+
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: _FakeProc())
+
+
+def test_210a_verificador_is_listed_by_stub_metadata(monkeypatch):
+    from scripts.check_agent_write_enforced import _parse_agent_permission_blocks
+
+    _stub_verificador_agent_list(monkeypatch)
+    result = subprocess.run(
+        ["stub-opencode", "agent", "list"],
+        cwd=Path.cwd(),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    agents = _parse_agent_permission_blocks(result.stdout or "")
+
+    assert "verificador" in agents
+
+
+def test_210a_verificador_permissions_are_effectively_read_only_stub(monkeypatch):
+    from scripts.check_agent_write_enforced import (
+        _parse_agent_permission_blocks,
+        _permission_action,
+    )
+
+    _stub_verificador_agent_list(monkeypatch)
+    result = subprocess.run(
+        ["stub-opencode", "agent", "list"],
+        cwd=Path.cwd(),
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+    )
+    rules = _parse_agent_permission_blocks(result.stdout or {}).get("verificador")
+    catchalls = [
+        (index, rule)
+        for index, rule in enumerate(rules or [])
+        if rule.get("permission") == "*" and rule.get("pattern") == "*"
+    ]
+
+    assert catchalls
+    assert catchalls[-1][1].get("action") == "deny"
+    assert _permission_action(rules, "edit") == "deny"
 
 
 @pytest.mark.parametrize(

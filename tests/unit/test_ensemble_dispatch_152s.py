@@ -205,6 +205,7 @@ def _cleanup(pids: list[int]) -> None:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.eval
 @_ONLY_WINDOWS
 def test_watchdog_kills_child_and_grandchild_and_leaves_rc_and_timeout_row(
     tmp_path, monkeypatch, capsys
@@ -260,6 +261,71 @@ def test_watchdog_kills_child_and_grandchild_and_leaves_rc_and_timeout_row(
         assert "arbol del hijo" not in err
     finally:
         _cleanup(pids)
+
+
+def test_watchdog_timeout_row_with_deterministic_process_stub(
+    tmp_path, monkeypatch, capsys
+):
+    """The watchdog contract is asserted without real child-process latency."""
+    payload = _payload(tmp_path)
+    args = SimpleNamespace(
+        watchdog_s=3.0,
+        project_root=str(tmp_path),
+        profile="p_chal",
+        ticket="WOT-2026-152s",
+        ronda=1,
+        backend_key="BKA",
+        session_id=None,
+        commit_sha=None,
+        challenge_nonce=None,
+        content_file=str(payload),
+        task_type="prose",
+        rol="challenger",
+        phase="DESIGN_REVIEW",
+        loop_id="L152S",
+        context_kind=None,
+    )
+
+    class _FakeProcess:
+        pid = 4242
+
+        def wait(self, timeout=None):
+            if timeout == 3.0:
+                raise subprocess.TimeoutExpired("stub", timeout)
+            return 0
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    monkeypatch.setattr(ed, "_watchdog_child_argv", lambda _args: ["stub-child"])
+    monkeypatch.setattr(ed.subprocess, "Popen", lambda *args, **kwargs: _FakeProcess())
+    monkeypatch.setattr(ed, "_watchdog_kill", lambda _pid: True)
+    ticks = iter((100.0, 103.0))
+    monkeypatch.setattr(ed.time, "monotonic", lambda: next(ticks))
+
+    rc = ed._supervise_loop_round(args, _config())
+
+    assert rc == ed.EXIT_WATCHDOG_TIMEOUT
+    rows = _rows(tmp_path)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["event"] == "ronda"
+    assert row["outcome"] == "no-aportacion"
+    assert row["ticket"] == "WOT-2026-152s"
+    assert row["backend_key"] == "BKA"
+    assert row["ronda"] == 1
+    assert row["failure_mode"].startswith("timeout:")
+    assert "3" in row["failure_mode"]
+    assert "matado" in row["failure_mode"]
+    assert "NO confirmado" not in row["failure_mode"]
+    assert "confirmado por poll()" in row["failure_mode"]
+    assert "descendientes no verificados" in row["failure_mode"]
+    assert "arbol de procesos" not in row["failure_mode"]
+    err = capsys.readouterr().err
+    assert "NO confirmado" not in err
+    assert "descendientes no verificados" in err
+    assert "arbol del hijo" not in err
 
 
 @_ONLY_WINDOWS

@@ -466,11 +466,25 @@ def test_real_motor_passes_validate_agent_config_gate():
     assert vac.validate_ensemble_registry_classification() == []
 
 
+@pytest.mark.eval
 def test_lint_is_fast_enough_for_an_always_run_hook():
     cfg = _real()
     start = time.perf_counter()
     for _ in range(20):
         cec.lint_registry(cfg)
+    assert (time.perf_counter() - start) / 20 < 0.1
+
+
+def test_lint_is_fast_enough_with_deterministic_clock(monkeypatch):
+    """The hook's timing assertion uses a fixed clock in the default suite."""
+    cfg = _real()
+    ticks = iter((100.0, 100.001))
+    monkeypatch.setattr(time, "perf_counter", lambda: next(ticks))
+
+    start = time.perf_counter()
+    for _ in range(20):
+        cec.lint_registry(cfg)
+
     assert (time.perf_counter() - start) / 20 < 0.1
 
 

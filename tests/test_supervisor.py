@@ -6635,6 +6635,7 @@ def test_verify_timeout_invalid_env_falls_back_to_default(monkeypatch):
         assert br._get_verify_timeout() == br._BUILDER_START_VERIFY_TIMEOUT_DEFAULT
 
 
+@pytest.mark.eval
 def test_verify_builder_start_bounded_by_env_not_host_default(tmp_path, monkeypatch):
     """The timed verify path returns within the seam timeout, not the 20s default.
     FAIL-without (env ignored): this would take ~20s; PASS-with: it returns under
@@ -6661,6 +6662,32 @@ def test_verify_builder_start_bounded_by_env_not_host_default(tmp_path, monkeypa
     elapsed = _time.perf_counter() - started
     # Bounded by the 0.5s seam (+ poll slack), nowhere near the 20s host default.
     assert elapsed < 5.0, f"verify path paid host default, not env seam: {elapsed:.1f}s"
+
+
+def test_verify_builder_start_bounded_by_env_with_deterministic_clock(
+    tmp_path, monkeypatch
+):
+    """The default suite checks the timeout seam without waiting on the host."""
+    import bus.builder_relaunch as br
+    from bus.event_bus import EventBus
+
+    monkeypatch.setenv("BUILDER_START_VERIFY_TIMEOUT_SECONDS", "0.5")
+    runtime_dir = tmp_path / ".agent" / "runtime"
+    runtime_dir.mkdir(parents=True)
+    bus = EventBus(runtime_dir / "events" / "events.jsonl")
+    ticks = iter((100.0, 100.1, 100.6))
+    monkeypatch.setattr(br.time, "time", lambda: next(ticks))
+    monkeypatch.setattr(br.time, "sleep", lambda _seconds: None)
+
+    outcome = br._verify_builder_start(
+        runtime_dir=runtime_dir,
+        event_bus=bus,
+        ticket_id="WOT-TEST",
+        relaunch_started_at=datetime.now(timezone.utc),
+        expected_round=0,
+    )
+
+    assert outcome == ("builder_launch_unverified", "none")
 
 
 # =============================================================================

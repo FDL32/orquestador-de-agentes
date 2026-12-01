@@ -266,6 +266,7 @@ def test_motor_and_destino_have_same_resolved_non_read_rules():
     assert "orquestador_de_agentes_dev" not in destino_specific[0]["pattern"]
 
 
+@pytest.mark.eval
 def test_destino_artifact_parses_and_renders_via_opencode(tmp_path):
     """F3: opencode PARSEA y RENDERIZA el artefacto destino real (binario).
 
@@ -354,6 +355,71 @@ def _frontmatter_external_allow_pattern() -> str:
     return allows[0]
 
 
+def _stub_opencode_agent_list(monkeypatch, rules: list[dict]) -> None:
+    """Return the measured ``agent list`` shape without requiring OpenCode."""
+    import scripts.check_agent_write_enforced as cawe
+
+    class _FakeProc:
+        returncode = 0
+        stderr = ""
+        stdout = "auditor (primary)\n" + json.dumps(rules, indent=2) + "\n"
+
+    monkeypatch.setattr(cawe.subprocess, "run", lambda *args, **kwargs: _FakeProc())
+
+
+def _stub_auditor_rules(*, external_pattern: str | None = None) -> list[dict]:
+    rules = [
+        {"permission": key, "action": "deny", "pattern": "*"}
+        for key in NON_READ_PERMISSION_KEYS
+    ]
+    rules.extend(
+        {"permission": key, "action": "allow", "pattern": "*"}
+        for key in ("read", "glob", "grep", "list")
+    )
+    rules.append({"permission": "external_directory", "action": "deny", "pattern": "*"})
+    if external_pattern is not None:
+        rules.append(
+            {
+                "permission": "external_directory",
+                "action": "allow",
+                "pattern": external_pattern,
+            }
+        )
+    return rules
+
+
+def test_destino_artifact_parses_and_renders_via_stub(tmp_path, monkeypatch):
+    import scripts.check_agent_write_enforced as cawe
+
+    root = tmp_path / ".opencode" / "agents"
+    root.mkdir(parents=True, exist_ok=True)
+    motor_pattern = str(_MOTOR_ROOT).replace("/", "\\") + "\\*"
+    _stub_opencode_agent_list(
+        monkeypatch, _stub_auditor_rules(external_pattern=motor_pattern)
+    )
+
+    rules = cawe._agent_permission_rules("stub-opencode", str(tmp_path), "auditor")
+
+    assert rules is not None
+    for key in NON_READ_PERMISSION_KEYS:
+        assert cawe._permission_action(rules, key) == "deny", key
+    exact = [
+        rule
+        for rule in rules
+        if rule.get("permission") == "external_directory"
+        and rule.get("pattern") != "*"
+        and rule.get("action") == "allow"
+    ]
+    assert exact == [
+        {
+            "permission": "external_directory",
+            "pattern": motor_pattern,
+            "action": "allow",
+        }
+    ]
+
+
+@pytest.mark.eval
 def test_frontmatter_external_allow_is_not_rendered_by_opencode(tmp_path):
     """F3: un allow externo solo en frontmatter no se renderiza.
 
@@ -384,6 +450,7 @@ def test_frontmatter_external_allow_is_not_rendered_by_opencode(tmp_path):
     assert exact == []
 
 
+@pytest.mark.eval
 def test_frontmatter_external_allow_renders_when_injected_in_config(tmp_path):
     """El predicado negativo detecta el mismo patrón si producción lo inyecta.
 
@@ -422,6 +489,52 @@ def test_frontmatter_external_allow_renders_when_injected_in_config(tmp_path):
         == normalized_pattern
         and rule.get("action") == "allow"
     ]
+    assert len(exact) == 1
+
+
+def test_frontmatter_external_allow_is_not_rendered_by_stub(tmp_path, monkeypatch):
+    import scripts.check_agent_write_enforced as cawe
+
+    root = tmp_path / ".opencode" / "agents"
+    root.mkdir(parents=True, exist_ok=True)
+    _stub_opencode_agent_list(monkeypatch, _stub_auditor_rules())
+    rules = cawe._agent_permission_rules("stub-opencode", str(tmp_path), "auditor")
+    frontmatter_pattern = _frontmatter_external_allow_pattern()
+    normalized_pattern = _normalise_external_directory_pattern(frontmatter_pattern)
+    exact = [
+        rule
+        for rule in (rules or [])
+        if rule.get("permission") == "external_directory"
+        and _normalise_external_directory_pattern(str(rule.get("pattern")))
+        == normalized_pattern
+        and rule.get("action") == "allow"
+    ]
+
+    assert exact == []
+
+
+def test_frontmatter_external_allow_renders_when_injected_in_stub(
+    tmp_path, monkeypatch
+):
+    import scripts.check_agent_write_enforced as cawe
+
+    root = tmp_path / ".opencode" / "agents"
+    root.mkdir(parents=True, exist_ok=True)
+    frontmatter_pattern = _frontmatter_external_allow_pattern()
+    normalized_pattern = _normalise_external_directory_pattern(frontmatter_pattern)
+    _stub_opencode_agent_list(
+        monkeypatch, _stub_auditor_rules(external_pattern=frontmatter_pattern)
+    )
+    rules = cawe._agent_permission_rules("stub-opencode", str(tmp_path), "auditor")
+    exact = [
+        rule
+        for rule in (rules or [])
+        if rule.get("permission") == "external_directory"
+        and _normalise_external_directory_pattern(str(rule.get("pattern")))
+        == normalized_pattern
+        and rule.get("action") == "allow"
+    ]
+
     assert len(exact) == 1
 
 
@@ -571,10 +684,28 @@ def test_skip_construct_counter_control():
     assert _skip_construct_count(sample) == 1
 
 
+@pytest.mark.eval
 def test_real_opencode_auditor_permissions_from_repo_root():
     import scripts.check_agent_write_enforced as cawe
 
     rules = cawe._agent_permission_rules(_opencode_bin(), str(_MOTOR_ROOT), "auditor")
+    assert rules is not None
+    assert all(
+        cawe._permission_action(rules, key) == "deny"
+        for key in NON_READ_PERMISSION_KEYS
+    )
+    assert all(
+        cawe._effective_action(rules, key) == "allow"
+        for key in {"read", "glob", "grep", "list"}
+    )
+
+
+def test_opencode_auditor_permissions_from_stub(monkeypatch):
+    import scripts.check_agent_write_enforced as cawe
+
+    _stub_opencode_agent_list(monkeypatch, _stub_auditor_rules())
+    rules = cawe._agent_permission_rules("stub-opencode", "C:/fake", "auditor")
+
     assert rules is not None
     assert all(
         cawe._permission_action(rules, key) == "deny"

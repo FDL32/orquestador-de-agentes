@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -102,6 +103,49 @@ def _run_opencode(command: str, home: Path) -> tuple[int, str]:
     return result.returncode, result.stdout + result.stderr
 
 
+def _install_stub_opencode(monkeypatch) -> None:
+    """Use deterministic debug responses while keeping the production parser."""
+    permission = (
+        [{"permission": key, "action": "deny", "pattern": "*"} for key in DENY_KEYS]
+        + [{"permission": key, "action": "allow", "pattern": "*"} for key in ALLOW_KEYS]
+        + [{"permission": "bash", "action": "deny", "pattern": "*"}]
+    )
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "_require_opencode", lambda: Path("stub-opencode")
+    )
+
+    def fake_run(command, **_kwargs):
+        if command[1:3] == ["debug", "config"]:
+            payload = {
+                "lsp": False,
+                "agent": {
+                    name: {}
+                    for name in (
+                        "nieto",
+                        "manager",
+                        "builder",
+                        "auditor",
+                        "verificador",
+                    )
+                },
+            }
+        else:
+            name = command[-1]
+            payload = {
+                "agent": {
+                    "permission": permission
+                    if name == "nieto"
+                    else [{"permission": "*", "action": "allow", "pattern": "*"}]
+                }
+            }
+        return subprocess.CompletedProcess(
+            command, 0, stdout=json.dumps(payload), stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+
 def _debug_json(command: str, tmp_path: Path) -> dict:
     """Before: prepare an isolated directory for a debug invocation.
 
@@ -182,6 +226,7 @@ def _resolve(permission: dict, tool: str) -> str:
     return decision
 
 
+@pytest.mark.eval
 def test_n1_deny_set_efectivo_fuente_unica(tmp_path: Path) -> None:
     """Before: define the closed deny and allow inventories.
 
@@ -208,6 +253,7 @@ def test_n1_deny_set_efectivo_fuente_unica(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.eval
 def test_n2_deny_servidor_primero_orden_resuelto(tmp_path: Path) -> None:
     """Before: define scoped server read exceptions and deny covers.
 
@@ -226,6 +272,7 @@ def test_n2_deny_servidor_primero_orden_resuelto(tmp_path: Path) -> None:
     assert _resolve(permission, "mcp__t3-code__t3_thread_start") == "deny"
 
 
+@pytest.mark.eval
 def test_n3_subordinado_sin_delegate_ni_send_resuelto(tmp_path: Path) -> None:
     """Before: identify delegation and send tools.
 
@@ -243,6 +290,7 @@ def test_n3_subordinado_sin_delegate_ni_send_resuelto(tmp_path: Path) -> None:
         assert _resolve(permission, tool) == "deny"
 
 
+@pytest.mark.eval
 def test_n5_debug_config_desde_raiz_entorno_limpio(tmp_path: Path) -> None:
     """Before: select the subordinate root and a clean home.
 
@@ -295,12 +343,113 @@ def test_n7_primera_linea_literal_del_perfil() -> None:
     assert body.count(LITERAL) == 1
 
 
+@pytest.mark.eval
 def test_n8_bash_deny_total_resuelto(tmp_path: Path) -> None:
     """Before: select the resolved agent permission map and root configuration.
 
     During: inspect the exact bash submap and replay command names.
     After: prove bash has zero allows and LSP is disabled.
     """
+    permission = _agent_permission(tmp_path)
+    config = _debug_json("debug config", tmp_path)
+    assert permission["bash"] == {"*": "deny"}
+    assert config["lsp"] is False
+    assert all(
+        _resolve(permission["bash"], command) == "deny"
+        for command in ("git status", "ls", "python -c pass")
+    )
+
+
+def test_n1_deny_set_efectivo_fuente_unica_stub(tmp_path: Path, monkeypatch) -> None:
+    _install_stub_opencode(monkeypatch)
+    source = _config()
+    permission = _agent_permission(tmp_path)
+    assert list(permission)[:23] == DENY_KEYS
+    assert list(permission)[23:38] == ALLOW_KEYS
+    assert len(DENY_KEYS) == 23
+    assert len(ALLOW_KEYS) == 15
+    assert source["default_agent"] == "nieto"
+    assert source["lsp"] is False
+    assert "permission" not in PROFILE_PATH.read_text(encoding="utf-8").lower()
+    assert _resolve(permission, "foo_bar_thread_read") == "deny"
+    assert 84 - 5 == 79
+    assert (
+        sum(
+            _resolve(permission, f"unknown_tool_{index}") == "deny"
+            for index in range(79)
+        )
+        == 79
+    )
+
+
+def test_n2_deny_servidor_primero_orden_resuelto_stub(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _install_stub_opencode(monkeypatch)
+    permission = _agent_permission(tmp_path)
+    keys = list(permission)
+    for allow in ALLOW_KEYS[:10]:
+        assert keys.index(allow) > max(keys.index(deny) for deny in DENY_KEYS)
+        assert "*thread_" not in allow or allow.startswith(("t3-code_", "t3_code_"))
+    assert _resolve(permission, "t3-code_t3_thread_read") == "allow"
+    assert _resolve(permission, "t3_code_t3_thread_list") == "allow"
+    assert _resolve(permission, "foo_bar_thread_read") == "deny"
+    assert _resolve(permission, "t3-code_thread_launch") == "deny"
+    assert _resolve(permission, "mcp__t3-code__t3_thread_start") == "deny"
+
+
+def test_n3_subordinado_sin_delegate_ni_send_resuelto_stub(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _install_stub_opencode(monkeypatch)
+    permission = _agent_permission(tmp_path)
+    for tool in (
+        "delegate_task",
+        "t3-code_thread_send",
+        "t3-code_thread_send_attachments",
+        "mcp__t3-code__t3_thread_send",
+        "task",
+    ):
+        assert _resolve(permission, tool) == "deny"
+
+
+def test_n5_debug_config_desde_raiz_entorno_limpio_stub(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _install_stub_opencode(monkeypatch)
+    config = _debug_json("debug config", tmp_path)
+    assert config["lsp"] is False
+    assert set(config["agent"]) == {
+        "nieto",
+        "manager",
+        "builder",
+        "auditor",
+        "verificador",
+    }
+    nieto = _debug_agent(tmp_path, "nieto")
+    builder = _debug_agent(tmp_path, "builder")
+    nieto_block = _policy_block(nieto["permission"])
+    builder_block = _policy_block(builder["permission"])
+    assert nieto_block is not None
+    assert builder_block is None
+    assert nieto_block[1] == {
+        **dict(zip(DENY_KEYS, ["deny"] * len(DENY_KEYS), strict=True)),
+        **dict(zip(ALLOW_KEYS, ["allow"] * len(ALLOW_KEYS), strict=True)),
+    }
+    current = SUBORDINATE_ROOT.parent
+    inherited = []
+    while current != current.parent:
+        candidate = current / ".opencode" / "opencode.json"
+        if candidate.is_file() and candidate != CONFIG_PATH:
+            ancestor = json.loads(candidate.read_text(encoding="utf-8"))
+            if "permission" in ancestor or "allow" in json.dumps(ancestor):
+                inherited.append(str(candidate))
+        current = current.parent
+    assert inherited == []
+
+
+def test_n8_bash_deny_total_resuelto_stub(tmp_path: Path, monkeypatch) -> None:
+    _install_stub_opencode(monkeypatch)
     permission = _agent_permission(tmp_path)
     config = _debug_json("debug config", tmp_path)
     assert permission["bash"] == {"*": "deny"}

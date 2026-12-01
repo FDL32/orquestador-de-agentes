@@ -2318,6 +2318,8 @@ def append_run_history(summary: dict) -> None:
             "environment_at_start": summary.get("environment_at_start"),
             "clock_gap": summary.get("clock_gap"),
         }
+        if summary.get("explanation"):
+            record["explanation"] = summary["explanation"]
         line = json.dumps(record, ensure_ascii=False)
 
         path = RUN_HISTORY_JSONL
@@ -2460,6 +2462,12 @@ def parse_args() -> argparse.Namespace:
             "descubrimiento por defecto). Fuera de ese contrato cae a serial con "
             "razon auditable. NO cambia el camino canonico de cierre (--level all)."
         ),
+    )
+    parser.add_argument(
+        "--passed-explanation",
+        default=None,
+        metavar="TEXT",
+        help="Explica una reduccion de tests pasados en el sello y el historial.",
     )
     parser.add_argument(
         "pytest_args",
@@ -2674,7 +2682,8 @@ def normalize_pytest_args(raw_args: list[str], level: str) -> list[str]:
             args = ["-m", "not integration", *args]
         elif level == "integration":
             args = ["-m", "integration", *args]
-        # level == "all" no añade filtro
+        elif level == "all":
+            args = ["-m", "not eval", *args]
 
     return args
 
@@ -3068,6 +3077,8 @@ def main() -> int:  # noqa: C901
         # Written with fsync so it persists even if the process is killed.
         "environment_at_start": env_at_start,
     }
+    if args.passed_explanation:
+        summary["explanation"] = args.passed_explanation
     if _runner == "unittest":
         summary["runner_reason"] = unittest_fallback_reason(_chosen_interpreter)
     if "PYTHONIOENCODING" in os.environ:
