@@ -441,6 +441,10 @@ guards:
     clase: no_denominator
     skip_explicito: 'no'
     nota: estado del lock de la suite; exit 0 siempre
+  scripts/check_test_load_independence.py:
+    clase: staged_files
+    skip_explicito: 'si'
+    nota: 'modo automatico = pre-commit (indice staged, acotado a tests/.*\.py$); con argumentos explicitos conserva el modo arbol completo'
   scripts/check_ticket_nomenclature.py:
     clase: fixed_denominator
     skip_explicito: 'no'

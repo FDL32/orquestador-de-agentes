@@ -75,6 +75,8 @@ EXPECTED_WIRED_REAL = {
     "check_counter_budget_gate",
     # WOT-2026-143h: cableado via hook local always_run en .pre-commit-config.yaml.
     "check_cold_script_imports",
+    # WOT-2026-251b: cableado via hook en .pre-commit-config.yaml (deteccion AST de 1 salto)
+    "check_test_load_independence",
     # WOT-2026-044m: cableado via hook local en .pre-commit-config.yaml
     "check_prompt_gitignored_paths",
     "pretooluse_bash_wait_guard",
