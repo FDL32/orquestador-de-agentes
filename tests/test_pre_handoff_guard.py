@@ -2241,6 +2241,33 @@ class TestPreExistingSuiteRed:
             == "nonzero_exit_but_no_failed_ids (state-leak suspected)"
         ), diag2
 
+    def test_t6c_incomplete_junit_enumeration_keeps_fail_closed_behavior(
+        self, tmp_path: Path
+    ) -> None:
+        """An incomplete XML enumeration remains blocked like an empty one."""
+        guard = self._import_guard()
+        motor = tmp_path / "motor"
+        init_git_repo(motor)
+        commit_ticket_marker(motor, "WOT-2026-017c")
+
+        payload = self._base_payload(motor, exit_code=1)
+        payload["failed_test_ids"] = []
+        payload["error_test_ids"] = []
+        payload["failure_details"] = {}
+        payload["enumeration_status"] = "incomplete"
+        payload["baseline_failed_test_ids"] = [
+            "tests/foo/test_bar.py::TestFoo::test_one"
+        ]
+        self._write_last_run(motor, payload)
+
+        ok, diag = guard.assert_canonical_suite_green(motor, "code")
+
+        assert ok is False
+        assert (
+            diag.get("reason")
+            == "nonzero_exit_but_no_failed_ids (state-leak suspected)"
+        ), diag
+
     def test_t6b_absent_failed_ids_still_blocks_after_refactor(
         self, tmp_path: Path
     ) -> None:

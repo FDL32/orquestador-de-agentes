@@ -32,6 +32,7 @@ import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
+from xml.etree import ElementTree
 
 
 # Bootstrap: project root must be on sys.path before importing runtime.project_root.
@@ -1847,6 +1848,8 @@ def select_test_runner(
             "pytest",
             *xdist_flags,
             "--durations=0",
+            "--override-ini=junit_family=legacy",
+            f"--junitxml={run_dir / 'junit.xml'}",
             *pytest_args,
             f"--basetemp={run_dir}",
         ]
@@ -2027,6 +2030,157 @@ def stream_pytest(  # noqa: C901
             error_ids.append(m.group(1))
 
     return returncode, failed_ids, error_ids, timed_out
+
+
+def _junit_node_id(classname: str, name: str, project_root: Path) -> str:
+    """Reconstruct a pytest node-id from a legacy JUnit testcase.
+
+    Before: ``classname`` and ``name`` come from one ``<testcase>`` and
+        ``project_root`` is the rootdir used by the runner.
+    During: resolves the module boundary by checking candidate ``.py`` files
+        from the most specific classname prefix to the least specific one.
+        Parameter text in ``name`` is never normalized.
+    After: returns the pytest node-id for a function, class method,
+        parametrized test, or collection error.
+    """
+    if not classname:
+        if name.endswith(".py"):
+            return name.replace("\\", "/")
+        module_name = name.replace(".", "/")
+        return module_name if module_name.endswith(".py") else f"{module_name}.py"
+
+    segments = classname.split(".")
+    root = project_root.resolve()
+    for prefix_length in range(len(segments), 0, -1):
+        candidate = root.joinpath(*segments[:prefix_length]).with_suffix(".py")
+        try:
+            exists = candidate.is_file()
+        except OSError:
+            exists = False
+        if exists:
+            module_id = candidate.relative_to(root).as_posix()
+            suffix = [*segments[prefix_length:], name]
+            return "::".join([module_id, *suffix])
+
+    module_id = "/".join(segments) + ".py"
+    return "::".join([module_id, name]) if name else module_id
+
+
+_JUNIT_EXCEPTION_RE = re.compile(
+    r"^\s*E\s+(?P<tipo>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*:\s*(?P<firma>.*)$"
+)
+_JUNIT_MESSAGE_RE = re.compile(
+    r"(?<![\w.])(?P<tipo>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*:\s*(?P<firma>.+)$"
+)
+
+
+def _junit_failure_detail(element: ElementTree.Element) -> dict[str, str]:
+    """Extract the exception type and signature from a JUnit result node.
+
+    Before: ``element`` is a ``failure`` or ``error`` element parsed by
+        ``xml.etree.ElementTree``.
+    During: examines decoded element text first, then the decoded ``message``
+        attribute; collection errors therefore use the traceback body instead
+        of pytest's generic ``collection failure`` attribute.
+    After: returns a dictionary with string ``tipo`` and ``firma`` fields.
+        Missing type information is represented explicitly, never by ``None``.
+    """
+    body = "".join(element.itertext()).strip()
+    message = (element.get("message") or "").strip()
+    for line in body.splitlines():
+        match = _JUNIT_EXCEPTION_RE.match(line)
+        if match:
+            return {
+                "tipo": match.group("tipo"),
+                "firma": match.group("firma").strip() or match.group("tipo"),
+            }
+
+    match = _JUNIT_MESSAGE_RE.search(message)
+    if match:
+        return {
+            "tipo": match.group("tipo"),
+            "firma": match.group("firma").strip() or match.group("tipo"),
+        }
+
+    tipo = "AssertionError" if element.tag == "failure" else "UnknownError"
+    return {"tipo": tipo, "firma": message or body or tipo}
+
+
+def _empty_junit_result() -> dict[str, object]:
+    """Return the fail-closed result shape used for an unreadable report.
+
+    Before: no assumptions about the XML file are available.
+    During: creates fresh list and dictionary values for one runner invocation.
+    After: returns a complete result payload marked ``incomplete``.
+    """
+    return {
+        "failed_test_ids": [],
+        "error_test_ids": [],
+        "failure_details": {},
+        "enumeration_status": "incomplete",
+    }
+
+
+def _parse_junit_report(
+    report_path: Path,
+    *,
+    project_root: Path,
+    failed_count: int | None,
+    errors: int | None,
+) -> dict[str, object]:
+    """Parse one ephemeral legacy-JUnit report into runner result fields.
+
+    Before: pytest has finished, ``report_path`` points at its XML output, and
+        ``failed_count``/``errors`` are the counts parsed from this run's
+        pytest summary line.
+    During: parses XML with ElementTree, reconstructs ids from each testcase,
+        and compares the enumerated result count with ``failed_count + errors``.
+    After: returns failed/error string lists, a parallel details dictionary,
+        and ``enumeration_status``; any I/O, XML, or count mismatch is
+        fail-closed as ``incomplete`` with empty ids.
+    """
+    result = _empty_junit_result()
+    try:
+        root = ElementTree.parse(report_path).getroot()  # noqa: S314 - stdlib XML contract
+    except (ElementTree.ParseError, OSError, ValueError):
+        return result
+
+    failed_ids: list[str] = []
+    error_ids: list[str] = []
+    failure_details: dict[str, dict[str, str]] = {}
+    for testcase in root.iter("testcase"):
+        failure = testcase.find("failure")
+        error = testcase.find("error")
+        if failure is None and error is None:
+            continue
+        element = error if error is not None else failure
+        if element is None:
+            continue
+        node_id = _junit_node_id(
+            testcase.get("classname", ""),
+            testcase.get("name", ""),
+            project_root,
+        )
+        if error is not None:
+            error_ids.append(node_id)
+        else:
+            failed_ids.append(node_id)
+        failure_details[node_id] = _junit_failure_detail(element)
+
+    expected = (
+        failed_count + errors
+        if failed_count is not None and errors is not None
+        else None
+    )
+    if expected is None or expected != len(failed_ids) + len(error_ids):
+        return result
+
+    return {
+        "failed_test_ids": failed_ids,
+        "error_test_ids": error_ids,
+        "failure_details": failure_details,
+        "enumeration_status": "complete",
+    }
 
 
 _COUNT_RE = re.compile(r"(\d+)\s+(passed|failed|skipped|errors?)\b")
@@ -3183,9 +3337,33 @@ def main() -> int:  # noqa: C901
         # WOT-2026-017a: persist node-ids of failed tests so pre_handoff_guard
         # can compare them against the baseline (D2/D3). Always a list; empty
         # when exit_code==0 or when no FAILED lines appeared in the stream.
-        summary["failed_test_ids"] = failed_ids
-        # WOT-2026-016k: separate field for ERROR teardown crashes.
-        summary["error_test_ids"] = error_ids
+        if _runner == "pytest":
+            # WOT-2026-017c: the XML is the authoritative source for failed
+            # and error node-ids. The stream regexes remain visual telemetry,
+            # but cannot safely identify results when pytest's ``-rs`` hides
+            # the short summary.
+            _summary_failed_count = summary.get("failed_count")
+            _summary_errors = summary.get("errors")
+            if summary.get("duration_s") is not None:
+                # Pytest omits zero-valued categories from its summary line;
+                # a parsed duration proves that the count line itself exists.
+                _summary_failed_count = _summary_failed_count or 0
+                _summary_errors = _summary_errors or 0
+            summary.update(
+                _parse_junit_report(
+                    run_dir / "junit.xml",
+                    project_root=Path(PROJECT_ROOT),
+                    failed_count=_summary_failed_count,
+                    errors=_summary_errors,
+                )
+            )
+        else:
+            # unittest has no JUnit report. Preserve its existing stream
+            # fields while keeping the new details field type-stable.
+            summary["failed_test_ids"] = failed_ids
+            summary["error_test_ids"] = error_ids
+            summary["failure_details"] = {}
+            summary["enumeration_status"] = "not_applicable"
         # WOT-2026-017a: persist the failed_test_ids that were on disk before
         # this run so the guard can use them as baseline B for subset comparison.
         summary["baseline_failed_test_ids"] = _baseline_failed

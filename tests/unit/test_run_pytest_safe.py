@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import patch
 
@@ -157,6 +158,404 @@ def test_explicit_args_are_not_reported_as_default_discovery() -> None:
 
     assert runner.pytest_args_mode(["--", "tests"]) == runner.EXPLICIT_ARGS_MODE
     assert runner.pytest_args_mode(["tests/unit"]) == runner.EXPLICIT_ARGS_MODE
+
+
+def _write_junit_xml(path: Path, cases: str, *, failures: int, errors: int) -> None:
+    path.write_text(
+        f"""<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="synthetic" tests="4" failures="{failures}" errors="{errors}">
+{cases}
+  </testsuite>
+</testsuites>
+""",
+        encoding="utf-8",
+    )
+
+
+def test_junit_parser_reconstructs_all_supported_node_ids(tmp_path: Path) -> None:
+    """The XML parser preserves class boundaries and parameter dots."""
+    runner = load_runner_module()
+    for relative in (
+        "tests/test_functions.py",
+        "tests/test_class_and_param.py",
+        "tests/test_collect_error.py",
+    ):
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+
+    cases = """
+    <testcase classname="tests.test_functions" name="test_call_fails">
+      <failure message="assert 1 == 2">E   AssertionError: assert 1 == 2</failure>
+    </testcase>
+    <testcase classname="tests.test_class_and_param.TestFoo" name="test_method_fails">
+      <error message="RuntimeError: setup boom">E   RuntimeError: setup boom</error>
+    </testcase>
+    <testcase classname="tests.test_functions" name="test_param_fails[a.b.c]">
+      <failure message="assert False">E   AssertionError: assert False</failure>
+    </testcase>
+    <testcase classname="" name="tests.test_collect_error">
+      <error message="collection failure">E   ModuleNotFoundError: No module named 'missing'</error>
+    </testcase>
+"""
+    report = tmp_path / "junit.xml"
+    _write_junit_xml(report, cases, failures=2, errors=2)
+
+    result = runner._parse_junit_report(
+        report,
+        project_root=tmp_path,
+        failed_count=2,
+        errors=2,
+    )
+
+    assert result["failed_test_ids"] == [
+        "tests/test_functions.py::test_call_fails",
+        "tests/test_functions.py::test_param_fails[a.b.c]",
+    ]
+    assert result["error_test_ids"] == [
+        "tests/test_class_and_param.py::TestFoo::test_method_fails",
+        "tests/test_collect_error.py",
+    ]
+    assert result["failure_details"] == {
+        "tests/test_functions.py::test_call_fails": {
+            "tipo": "AssertionError",
+            "firma": "assert 1 == 2",
+        },
+        "tests/test_functions.py::test_param_fails[a.b.c]": {
+            "tipo": "AssertionError",
+            "firma": "assert False",
+        },
+        "tests/test_class_and_param.py::TestFoo::test_method_fails": {
+            "tipo": "RuntimeError",
+            "firma": "setup boom",
+        },
+        "tests/test_collect_error.py": {
+            "tipo": "ModuleNotFoundError",
+            "firma": "No module named 'missing'",
+        },
+    }
+    assert result["enumeration_status"] == "complete"
+
+
+@pytest.mark.parametrize("contents", ["", "<testsuites><testsuite>"])
+def test_junit_parser_is_fail_closed_for_missing_or_truncated_xml(
+    tmp_path: Path, contents: str
+) -> None:
+    """A missing or malformed report cannot produce an apparently complete run."""
+    runner = load_runner_module()
+    report = tmp_path / "junit.xml"
+    if contents:
+        report.write_text(contents, encoding="utf-8")
+
+    result = runner._parse_junit_report(
+        report,
+        project_root=tmp_path,
+        failed_count=1,
+        errors=1,
+    )
+
+    assert result["enumeration_status"] == "incomplete"
+    assert result["failed_test_ids"] == []
+    assert result["error_test_ids"] == []
+    assert result["failure_details"] == {}
+
+
+def test_junit_parser_re_reads_type_for_each_run(tmp_path: Path) -> None:
+    """The same node-id gets details from the XML of the current run."""
+    runner = load_runner_module()
+    test_file = tmp_path / "tests" / "test_same_id.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("", encoding="utf-8")
+    report = tmp_path / "junit.xml"
+
+    for exception_type in ("AssertionError", "TypeError"):
+        _write_junit_xml(
+            report,
+            f'''\n    <testcase classname="tests.test_same_id" name="test_same_id">
+      <failure message="{exception_type}: changed">E   {exception_type}: changed</failure>
+    </testcase>\n''',
+            failures=1,
+            errors=0,
+        )
+        result = runner._parse_junit_report(
+            report,
+            project_root=tmp_path,
+            failed_count=1,
+            errors=0,
+        )
+        assert (
+            result["failure_details"]["tests/test_same_id.py::test_same_id"]["tipo"]
+            == exception_type
+        )
+
+
+def test_select_test_runner_injects_junit_xml_without_changing_pytest_args(
+    tmp_path: Path,
+) -> None:
+    """The XML flags belong to the final command, not normalized user args."""
+    runner = load_runner_module()
+    pytest_args = ["tests", "-q", "-p", "no:cacheprovider"]
+
+    command, selected_runner = runner.select_test_runner(
+        sys.executable,
+        pytest_args,
+        [],
+        tmp_path / "run",
+        _probe=True,
+    )
+
+    assert selected_runner == "pytest"
+    assert pytest_args == ["tests", "-q", "-p", "no:cacheprovider"]
+    assert f"--junitxml={tmp_path / 'run' / 'junit.xml'}" in command
+    assert "--override-ini=junit_family=legacy" in command
+
+
+@pytest.mark.parametrize(
+    (
+        "case_name",
+        "source",
+        "expected_failed",
+        "expected_errors",
+        "expected_type",
+        "expected_node_id",
+    ),
+    [
+        (
+            "call",
+            "def test_call_fails():\n    assert 1 == 2\n",
+            1,
+            0,
+            "AssertionError",
+            "tests/test_call.py::test_call_fails",
+        ),
+        (
+            "setup",
+            """import pytest
+
+@pytest.fixture
+def boom():
+    raise RuntimeError("setup boom")
+
+def test_setup(boom):
+    pass
+""",
+            0,
+            1,
+            "RuntimeError",
+            "tests/test_setup.py::test_setup",
+        ),
+        (
+            "teardown",
+            """import pytest
+
+@pytest.fixture
+def boom():
+    yield
+    raise RuntimeError("teardown boom")
+
+def test_teardown(boom):
+    pass
+""",
+            0,
+            1,
+            "RuntimeError",
+            "tests/test_teardown.py::test_teardown",
+        ),
+        (
+            "collect",
+            "import missing_module_for_junit_parser\n",
+            0,
+            1,
+            "ModuleNotFoundError",
+            "tests/test_collect.py",
+        ),
+    ],
+)
+def test_real_pytest_junit_results_are_enumerated(
+    tmp_path: Path,
+    monkeypatch,
+    case_name: str,
+    source: str,
+    expected_failed: int,
+    expected_errors: int,
+    expected_type: str,
+    expected_node_id: str,
+) -> None:
+    """Real pytest output supplies each failure phase and its exception type."""
+    runner = load_runner_module()
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\naddopts = -p no:cacheprovider -rs\n",
+        encoding="utf-8",
+    )
+    test_file = tests_dir / f"test_{case_name}.py"
+    test_file.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(runner, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT_BOOTSTRAP", tmp_path)
+    monkeypatch.setattr(
+        runner,
+        "LAST_RUN_LOG",
+        tmp_path / ".agent" / "runtime" / "pytest-safe" / "last-run.log",
+    )
+    runner.LAST_RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
+    run_dir = tmp_path / "run"
+    command, selected_runner = runner.select_test_runner(
+        sys.executable,
+        ["tests", "-q", "-p", "no:cacheprovider"],
+        [],
+        run_dir,
+        _probe=True,
+    )
+    assert selected_runner == "pytest"
+
+    exit_code, _stream_failed, _stream_errors, timed_out = runner.stream_pytest(command)
+    assert exit_code != 0
+    assert timed_out is False
+    result = runner._parse_junit_report(
+        run_dir / "junit.xml",
+        project_root=tmp_path,
+        failed_count=expected_failed,
+        errors=expected_errors,
+    )
+
+    assert result["enumeration_status"] == "complete"
+    assert len(result["failed_test_ids"]) == expected_failed
+    assert len(result["error_test_ids"]) == expected_errors
+    ids = result["failed_test_ids"] + result["error_test_ids"]
+    assert ids == [expected_node_id]
+    assert result["failure_details"][ids[0]]["tipo"] == expected_type
+    assert "generated xml file:" not in runner.LAST_RUN_LOG.read_text(encoding="utf-8")
+
+
+def test_explicit_pytest_xml_adds_only_generated_file_line(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Explicit args expose pytest's one XML announcement without -q."""
+    runner = load_runner_module()
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tmp_path / "pytest.ini").write_text(
+        "[pytest]\naddopts = -p no:cacheprovider -rs\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_ok.py").write_text(
+        "def test_ok():\n    pass\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(runner, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT_BOOTSTRAP", tmp_path)
+    monkeypatch.setattr(
+        runner,
+        "LAST_RUN_LOG",
+        tmp_path / ".agent" / "runtime" / "pytest-safe" / "last-run.log",
+    )
+    runner.LAST_RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
+    command, selected_runner = runner.select_test_runner(
+        sys.executable,
+        ["tests"],
+        [],
+        tmp_path / "run",
+        _probe=True,
+    )
+
+    exit_code, _failed, _errors, timed_out = runner.stream_pytest(command)
+    log_lines = runner.LAST_RUN_LOG.read_text(encoding="utf-8").splitlines()
+
+    assert selected_runner == "pytest"
+    assert exit_code == 0
+    assert timed_out is False
+    assert sum("generated xml file:" in line for line in log_lines) == 1
+    assert not any(line.startswith(("FAILED ", "ERROR ")) for line in log_lines)
+
+
+def test_main_persists_xml_ids_instead_of_stream_ids(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The main path uses this run's XML and keeps details dict-shaped."""
+    runner = load_runner_module()
+    agent_dir = tmp_path / ".agent"
+    last_run_json = agent_dir / "runtime" / "pytest-safe" / "last-run.json"
+    last_run_log = agent_dir / "runtime" / "pytest-safe" / "last-run.log"
+    run_dir = tmp_path / "run"
+    test_file = tmp_path / "tests" / "test_from_xml.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(runner, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT_BOOTSTRAP", tmp_path)
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr(runner, "_AGENT_DIR", agent_dir)
+    monkeypatch.setattr(runner, "LAST_RUN_JSON", last_run_json)
+    monkeypatch.setattr(runner, "LAST_RUN_LOG", last_run_log)
+    monkeypatch.setattr(runner, "RUN_HISTORY_JSONL", agent_dir / "history.jsonl")
+    monkeypatch.setattr(runner, "make_run_dir", lambda: run_dir)
+    monkeypatch.setattr(runner, "resolve_test_interpreter", lambda: sys.executable)
+    monkeypatch.setattr(runner, "_delivery_head_sha", lambda: "abc123")
+    monkeypatch.setattr(runner, "acquire_lock", lambda force_unlock=False: {})
+    monkeypatch.setattr(runner, "release_lock", lambda: None)
+    monkeypatch.setattr(runner, "release_cross_worktree_lock", lambda: None)
+    monkeypatch.setattr(
+        runner,
+        "ensure_cross_worktree_slot",
+        lambda force_parallel, wait_lock: (
+            None,
+            runner.CrossWorktreeLockResult(acquired=True),
+        ),
+    )
+    monkeypatch.setattr(
+        runner, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+    )
+    monkeypatch.setattr(runner, "snapshot_canonical_state", lambda: {})
+    monkeypatch.setattr(runner, "check_canonical_state_leak", lambda snapshot: [])
+    state = SimpleNamespace(head="abc123", status="", head_reflog_len=0)
+    monkeypatch.setattr(runner, "_invariant_capture_state", lambda *a, **k: state)
+    monkeypatch.setattr(runner, "_invariant_verify_unchanged", lambda *a, **k: None)
+    monkeypatch.setattr(
+        runner,
+        "_start_clock_gap_monitor",
+        lambda level: SimpleNamespace(stop=lambda: None),
+    )
+    monkeypatch.setattr(runner, "append_run_history", lambda summary: None)
+    monkeypatch.setattr(runner, "emit_suite_regression_report", lambda: None)
+
+    def fake_stream(command):
+        xml_path = Path(
+            next(
+                arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
+            )
+        )
+        xml_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_junit_xml(
+            xml_path,
+            """
+    <testcase classname="tests.test_from_xml" name="test_from_xml">
+      <failure message="AssertionError: from xml">E   AssertionError: from xml</failure>
+    </testcase>
+""",
+            failures=1,
+            errors=0,
+        )
+        last_run_log.parent.mkdir(parents=True, exist_ok=True)
+        last_run_log.write_text("1 failed in 0.1s\n", encoding="utf-8")
+        return 1, ["tests/wrong.py::stream_id"], [], False
+
+    monkeypatch.setattr(runner, "stream_pytest", fake_stream)
+    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--", "tests"])
+
+    assert runner.main() == 1
+    result = json.loads(last_run_json.read_text(encoding="utf-8"))
+    assert result["failed_test_ids"] == ["tests/test_from_xml.py::test_from_xml"]
+    assert result["error_test_ids"] == []
+    assert result["failure_details"] == {
+        "tests/test_from_xml.py::test_from_xml": {
+            "tipo": "AssertionError",
+            "firma": "from xml",
+        }
+    }
+    assert result["enumeration_status"] == "complete"
 
 
 # WOT-2026-010l: focal diff-driven test selector barriers.
@@ -693,7 +1092,7 @@ class TestFailedTestIdsInSummary:
         monkeypatch.setattr(
             mod,
             "select_test_runner",
-            lambda interp, args, xdist, run_dir, test_dir: (["echo"], "pytest"),
+            lambda interp, args, xdist, run_dir, test_dir: (["echo"], "unittest"),
         )
         monkeypatch.setattr(mod, "resolve_test_interpreter", lambda: sys.executable)
         monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--level", "all"])
@@ -793,7 +1192,7 @@ class TestFailedTestIdsInSummary:
         monkeypatch.setattr(
             mod,
             "select_test_runner",
-            lambda interp, args, xdist, run_dir, test_dir: (["echo"], "pytest"),
+            lambda interp, args, xdist, run_dir, test_dir: (["echo"], "unittest"),
         )
         monkeypatch.setattr(mod, "resolve_test_interpreter", lambda: sys.executable)
         monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--level", "all"])
@@ -974,7 +1373,7 @@ class TestErrorTestIdsInSummary:
         monkeypatch.setattr(
             mod,
             "select_test_runner",
-            lambda interp, args, xdist, run_dir, test_dir: (["echo"], "pytest"),
+            lambda interp, args, xdist, run_dir, test_dir: (["echo"], "unittest"),
         )
         monkeypatch.setattr(mod, "resolve_test_interpreter", lambda: sys.executable)
         monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--level", "all"])
