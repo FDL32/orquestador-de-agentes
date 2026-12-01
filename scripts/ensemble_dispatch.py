@@ -771,6 +771,12 @@ MODEL_FAMILY_MAP: dict[tuple[str, str | None], str] = {
     # challenger_kilo_glm* ahora legacy).
     ("opencode", "nan/glm5.3-flash"): "glm",
     ("opencode", "nan/glm5.3"): "glm",
+    # WOT: orden del usuario 7922c951 (2026-12-01): opencode como backend de
+    # sesion T3 completa (co/supervisora/im.revisor/tr.triador) con el modelo
+    # anthropic/claude-sonnet-5 via API directa, no suscripcion claudeAgent.
+    # Detectado como hueco real por TR-244 (--check-tr-lenses rc=2,
+    # FamilyResolutionError) al triar la celda nueva.
+    ("opencode", "anthropic/claude-sonnet-5"): "claude",
     ("nvidia_api", "z-ai/glm-5.3"): "glm",
     ("nvidia_api", "z-ai/glm-5.3-flash"): "glm",
     ("nvidia_api", "deepseek-ai/deepseek-v4.1-flash"): "deepseek",
