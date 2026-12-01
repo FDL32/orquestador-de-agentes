@@ -898,12 +898,15 @@ def test_m12_real_backends_and_required_assignments():
     assert list(document["backends"]) == expected
     revisor = assignments["im.revisor"]["candidatos"][0]
     assert revisor["familia"] == "claude"
-    assert revisor["instanceId"] == "claudeAgent_alvarovans"
-    assert revisor["cuenta"] == "alvarovans"
-    assert revisor["model"] == "claude-sonnet-5"
+    # Orden 7922c951 (2026-12-01): opencode/anthropic-claude-sonnet-5 (API
+    # directa) pasa a ser el primer candidato de im.revisor, por delante de
+    # claudeAgent_alvarovans, mientras alvarovans/brabander siguen agotadas.
+    assert revisor["instanceId"] == "opencode"
+    assert revisor["cuenta"] == "api_directa"
+    assert revisor["model"] == "anthropic/claude-sonnet-5"
     assert (
         module.effective_orden(assignments["im.revisor"], revisor)
-        == "2ebbe20e-2f64-48ad-b298-3187da4861cc"
+        == "7922c951-a0a3-42e5-b8af-023c0101c161"
     )
     assert assignments["im.revisor"]["refugio"] == [
         {"backend_key": "BA05", "cuenta": "codex"},
@@ -975,7 +978,6 @@ def test_real_derived_eligible_and_pending_posts():
     backends = document["ensemble_registry"]["backend_keys"]
     for post in (
         "co_subagentes",
-        "supervisora",
         "im.subagentes",
         "tr.subagentes",
     ):
@@ -984,6 +986,19 @@ def test_real_derived_eligible_and_pending_posts():
         assert error.value.saltados and all(
             item["motivo"] == "pendiente_confirmacion" for item in error.value.saltados
         )
+    # Orden 7922c951 (2026-12-01): co/supervisora/im.revisor/tr.triador ganan un
+    # primer candidato opencode/anthropic-claude-sonnet-5 (API directa, no
+    # suscripcion) por delante de claudeAgent, mientras alvarovans/brabander
+    # siguen agotadas; "supervisora" deja de estar bloqueada en
+    # pendiente_confirmacion porque este candidato trae su propio orden.
+    orden_opencode = "7922c951-a0a3-42e5-b8af-023c0101c161"
+    supervisora = module.resolve(assignments, "supervisora", backends)
+    assert (
+        supervisora["candidato"]["instanceId"],
+        supervisora["candidato"]["model"],
+        supervisora["candidato"]["cuenta"],
+        supervisora["orden"],
+    ) == ("opencode", "anthropic/claude-sonnet-5", "api_directa", orden_opencode)
     # Orden c777967d (2026-11-27): lente_de_cierre y bucle_retro confirmados,
     # con reservas qwen3.6 > gemma4 > deepseek-free detras de la primera opcion.
     orden_reservas = "c777967d-7de0-4c0b-ab6a-4790fb8d6285"

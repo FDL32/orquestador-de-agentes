@@ -2,7 +2,8 @@
   "schema_version": "1.4",
   "cuentas_claude": {
     "claudeAgent": "brabander",
-    "claudeAgent_alvarovans": "alvarovans"
+    "claudeAgent_alvarovans": "alvarovans",
+    "opencode": "api_directa"
   },
   "_migrations": [
     "1.0_to_1.1",
@@ -3145,6 +3146,18 @@
           "tipo": "t3_session",
           "familia": "claude",
           "nivel": "alto",
+          "instanceId": "opencode",
+          "model": "anthropic/claude-sonnet-5",
+          "effort": "high",
+          "cuenta": "api_directa",
+          "orden": {
+            "messageId": "7922c951-a0a3-42e5-b8af-023c0101c161"
+          }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-5",
           "effort": "high",
@@ -3199,6 +3212,18 @@
           "tipo": "t3_session",
           "familia": "claude",
           "nivel": "alto",
+          "instanceId": "opencode",
+          "model": "anthropic/claude-sonnet-5",
+          "effort": "high",
+          "cuenta": "api_directa",
+          "orden": {
+            "messageId": "7922c951-a0a3-42e5-b8af-023c0101c161"
+          }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-5",
           "effort": "high",
@@ -3243,6 +3268,18 @@
     },
     "im.revisor": {
       "candidatos": [
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "opencode",
+          "model": "anthropic/claude-sonnet-5",
+          "effort": "high",
+          "cuenta": "api_directa",
+          "orden": {
+            "messageId": "7922c951-a0a3-42e5-b8af-023c0101c161"
+          }
+        },
         {
           "tipo": "t3_session",
           "familia": "claude",
@@ -3333,6 +3370,18 @@
     },
     "tr.triador": {
       "candidatos": [
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "opencode",
+          "model": "anthropic/claude-sonnet-5",
+          "effort": "high",
+          "cuenta": "api_directa",
+          "orden": {
+            "messageId": "7922c951-a0a3-42e5-b8af-023c0101c161"
+          }
+        },
         {
           "tipo": "t3_session",
           "familia": "claude",

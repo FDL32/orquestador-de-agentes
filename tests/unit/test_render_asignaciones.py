@@ -354,7 +354,7 @@ def test_mutation_bootstrap_without_block_fails(tmp_path):
 
 
 def test_render_block_is_deterministic_and_bounded():
-    """Before: hay una declaracion real. During: renderiza dos veces. After: bytes deterministas y <= 1700 caracteres."""
+    """Before: hay una declaracion real. During: renderiza dos veces. After: bytes deterministas y <= 1900 caracteres."""
     render = _load(RENDER_PATH, "render_size")
     document = json.loads(
         (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
@@ -365,7 +365,11 @@ def test_render_block_is_deterministic_and_bounded():
     assert block == render.render_block(
         document["asignaciones"], document["ensemble_registry"]["backend_keys"]
     )
-    assert len(block) <= 1700
+    # Cota subida de 1700 a 1900 por orden 7922c951 (2026-12-01): 4 puestos
+    # (co, supervisora, im.revisor, tr.triador) ganan un candidato real
+    # adicional (opencode/anthropic-claude-sonnet-5, API directa); tamano real
+    # tras el cambio ~1813, margen deliberado para no fijar un umbral en meseta.
+    assert len(block) <= 1900
 
 
 def test_run_asignaciones_check_wiring_with_fixture(tmp_path, monkeypatch):
