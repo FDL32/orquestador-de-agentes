@@ -91,6 +91,8 @@ def load_runner_module():
         # the per-session tmp like the telemetry paths.
         module.CROSS_WORKTREE_LOCK_DIR = _RUN_HISTORY_REDIRECT["cross_lock_dir"]
         module.CROSS_WORKTREE_LOCK_FILE = _RUN_HISTORY_REDIRECT["cross_lock_file"]
+        module.RELEVO_LOCK_FILE = _RUN_HISTORY_REDIRECT["relevo_lock_file"]
+        module.RELEVO_SUITE_MUTEX = _RUN_HISTORY_REDIRECT["relevo_suite_mutex"]
     _LOADED_RUNNERS.append(module)
     return module
 
@@ -119,6 +121,8 @@ def _isolate_run_history(tmp_path):
             # creates the dir itself, so it does not need to pre-exist here.
             "cross_lock_dir": base / "agent-runtime",
             "cross_lock_file": base / "agent-runtime" / "pytest-canonical.lock",
+            "relevo_lock_file": base / "agent-runtime" / "relevo.lock",
+            "relevo_suite_mutex": base / "agent-runtime" / "relevo_suite.mutex",
         }
     )
     # Redirect any runner already loaded during THIS test (rare: load happens in
@@ -129,6 +133,8 @@ def _isolate_run_history(tmp_path):
         mod.LAST_RUN_LOG = _RUN_HISTORY_REDIRECT["last_run_log"]
         mod.CROSS_WORKTREE_LOCK_DIR = _RUN_HISTORY_REDIRECT["cross_lock_dir"]
         mod.CROSS_WORKTREE_LOCK_FILE = _RUN_HISTORY_REDIRECT["cross_lock_file"]
+        mod.RELEVO_LOCK_FILE = _RUN_HISTORY_REDIRECT["relevo_lock_file"]
+        mod.RELEVO_SUITE_MUTEX = _RUN_HISTORY_REDIRECT["relevo_suite_mutex"]
     yield
     _LOADED_RUNNERS.clear()
     _RUN_HISTORY_REDIRECT.clear()
@@ -542,7 +548,7 @@ def test_main_persists_xml_ids_instead_of_stream_ids(
     monkeypatch.setattr(
         runner,
         "ensure_cross_worktree_slot",
-        lambda force_parallel, wait_lock: (
+        lambda force_parallel, wait_lock, **kwargs: (
             None,
             runner.CrossWorktreeLockResult(acquired=True),
         ),
@@ -4321,10 +4327,19 @@ def _wire_cross_lock(mod, monkeypatch, tmp_path: Path) -> Path:
     monkeypatch.setattr(mod, "PROJECT_ROOT", worktree)
     monkeypatch.setattr(mod, "CROSS_WORKTREE_LOCK_DIR", lock_dir)
     monkeypatch.setattr(mod, "CROSS_WORKTREE_LOCK_FILE", lock_file)
+    monkeypatch.setattr(mod, "RELEVO_LOCK_FILE", lock_dir / "relevo.lock")
+    monkeypatch.setattr(mod, "RELEVO_SUITE_MUTEX", lock_dir / "relevo_suite.mutex")
+    mod.RELEVO_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
     return lock_file
 
 
-def _write_lock(lock_file: Path, pid: int, worktree: str) -> None:
+def _write_lock(
+    lock_file: Path,
+    pid: int,
+    worktree: str,
+    *,
+    level: str | None = "all",
+) -> None:
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     lock_file.write_text(
         json.dumps(
@@ -4333,6 +4348,7 @@ def _write_lock(lock_file: Path, pid: int, worktree: str) -> None:
                 "started_at": "2026-10-19T00:00:00+00:00",
                 "cwd": worktree,
                 "worktree": worktree,
+                **({"level": level} if level is not None else {}),
             }
         ),
         encoding="utf-8",
@@ -4362,6 +4378,32 @@ class TestCrossWorktreeCoordination:
             Path(str(tmp_path / "checkout-own")).resolve()
         )
         assert payload["started_at"]
+
+    def test_acquire_records_requested_level(self, tmp_path: Path, monkeypatch) -> None:
+        mod = load_runner_module()
+        lock_file = _wire_cross_lock(mod, monkeypatch, tmp_path)
+
+        result = mod.acquire_cross_worktree_lock(level="integration")
+
+        assert result.acquired is True
+        assert (
+            json.loads(lock_file.read_text(encoding="utf-8"))["level"] == "integration"
+        )
+
+    def test_relevo_suite_mutex_recovers_dead_owner(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        _wire_cross_lock(mod, monkeypatch, tmp_path)
+        mutex = mod.RELEVO_SUITE_MUTEX
+        mutex.parent.mkdir(parents=True, exist_ok=True)
+        mutex.write_text(json.dumps({"pid": 999999}), encoding="utf-8")
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: False)
+
+        assert mod.acquire_relevo_suite_mutex(mutex) is True
+        assert json.loads(mutex.read_text(encoding="utf-8"))["pid"] == os.getpid()
+        mod.release_relevo_suite_mutex(mutex)
+        assert not mutex.exists()
 
     def test_malformed_lock_file_degrades_to_stale_and_is_replaced(
         self, tmp_path: Path, monkeypatch
@@ -4456,6 +4498,19 @@ class TestCrossWorktreeCoordination:
         assert result.acquired is True
         payload = json.loads(lock_file.read_text(encoding="utf-8"))
         assert payload["pid"] == os.getpid()
+
+    def test_missing_level_is_fail_closed_for_suite_readers(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        lock_file = _wire_cross_lock(mod, monkeypatch, tmp_path)
+        _write_lock(lock_file, os.getpid(), str(tmp_path / "otro"), level=None)
+
+        holder = mod._read_cross_worktree_holder(lock_file)
+
+        assert holder is not None
+        assert holder.level is None
+        assert mod.is_suite_lock_blocking(holder) is True
 
     def test_stale_cleanup_path_with_mocked_dead_pid(
         self, tmp_path: Path, monkeypatch
@@ -4636,6 +4691,52 @@ class TestCrossWorktreeCoordination:
         assert exit_code == mod.EX_TEMPFAIL
         assert len(calls) == 3  # poll cada <=10s hasta agotar los 15s
 
+    def test_live_relevo_blocks_slot_with_dedicated_rc(
+        self, tmp_path: Path, monkeypatch
+    ):
+        mod = load_runner_module()
+        lock_file = _wire_cross_lock(mod, monkeypatch, tmp_path)
+        mod.RELEVO_LOCK_FILE.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "started_at": "2026-12-01T10:00:00+00:00",
+                    "phase": "A",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        exit_code, result = mod.ensure_cross_worktree_slot(
+            force_parallel=False, wait_lock=None, level="unit"
+        )
+
+        assert exit_code == mod.EX_RELEVO_IN_PROGRESS
+        assert result.relevo_holder is not None
+        assert result.relevo_holder.phase == "A"
+        assert not lock_file.exists()
+
+    def test_force_relevo_requires_and_records_motive(
+        self, tmp_path: Path, monkeypatch
+    ):
+        mod = load_runner_module()
+        lock_file = _wire_cross_lock(mod, monkeypatch, tmp_path)
+        mod.RELEVO_LOCK_FILE.write_text(
+            json.dumps({"pid": os.getpid(), "phase": "B"}), encoding="utf-8"
+        )
+
+        exit_code, result = mod.ensure_cross_worktree_slot(
+            force_parallel=False,
+            wait_lock=None,
+            level="unit",
+            force_relevo="motivo de prueba",
+        )
+
+        assert exit_code is None
+        assert result.acquired is True
+        assert result.forced_relevo_override["motivo"] == "motivo de prueba"
+        assert json.loads(lock_file.read_text(encoding="utf-8"))["level"] == "unit"
+
 
 class TestCrossWorktreeCliWiring:
     """Flags nuevos parseables y marcador de override en el summary."""
@@ -4664,6 +4765,15 @@ class TestCrossWorktreeCliWiring:
         args = mod.parse_args()
         assert args.force_parallel is False
         assert args.wait_lock is None
+
+    def test_force_relevo_requires_non_empty_motive(self, monkeypatch) -> None:
+        mod = load_runner_module()
+        monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--force-relevo", "  "])
+
+        with pytest.raises(SystemExit) as exc_info:
+            mod.parse_args()
+
+        assert exc_info.value.code == 2
 
     def test_main_records_forced_parallel_override_in_summary(
         self, tmp_path: Path, monkeypatch
@@ -4725,6 +4835,69 @@ class TestCrossWorktreeCliWiring:
             # el marcador es SEPARADO: el lock ajeno sigue en disco, intacto,
             # incluso tras el release del finally de main() (ownership check).
             assert lock_file.read_bytes() == before
+
+    def test_main_records_forced_relevo_override_with_motive(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        worktree = tmp_path / "checkout-own"
+        worktree.mkdir(parents=True, exist_ok=True)
+        base = tmp_path / ".agent" / "runtime" / "pytest-safe"
+        base.mkdir(parents=True, exist_ok=True)
+        cross_dir = tmp_path / "shared" / "agent-runtime"
+        cross_file = cross_dir / "pytest-canonical.lock"
+        relevo_file = cross_dir / "relevo.lock"
+        mutex_file = cross_dir / "relevo_suite.mutex"
+        relevo_file.parent.mkdir(parents=True, exist_ok=True)
+        relevo_file.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "started_at": "2026-12-01T10:00:00+00:00",
+                    "phase": "A",
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(mod, "PROJECT_ROOT", worktree)
+        monkeypatch.setattr(mod, "_PROJECT_ROOT", worktree)
+        monkeypatch.setattr(mod, "_PROJECT_ROOT_BOOTSTRAP", worktree)
+        monkeypatch.setattr(mod, "CROSS_WORKTREE_LOCK_DIR", cross_dir)
+        monkeypatch.setattr(mod, "CROSS_WORKTREE_LOCK_FILE", cross_file)
+        monkeypatch.setattr(mod, "RELEVO_LOCK_FILE", relevo_file)
+        monkeypatch.setattr(mod, "RELEVO_SUITE_MUTEX", mutex_file)
+        monkeypatch.setattr(mod, "LAST_RUN_JSON", base / "last-run.json")
+        monkeypatch.setattr(mod, "LAST_RUN_LOG", base / "last-run.log")
+        monkeypatch.setattr(mod, "RUN_HISTORY_JSONL", base / "run_history.jsonl")
+        monkeypatch.setattr(mod, "stream_pytest", lambda cmd: (0, [], [], False))
+        monkeypatch.setattr(mod, "_delivery_head_sha", lambda: "abc123")
+        monkeypatch.setattr(mod, "acquire_lock", lambda force_unlock=False: {"pid": 0})
+        monkeypatch.setattr(mod, "release_lock", lambda: None)
+        monkeypatch.setattr(
+            mod, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+        )
+        monkeypatch.setattr(mod, "check_canonical_state_leak", lambda snap: [])
+        monkeypatch.setattr(mod, "snapshot_canonical_state", lambda: {})
+        monkeypatch.setattr(
+            mod,
+            "select_test_runner",
+            lambda interp, args, xdist, run_dir, test_dir: (["echo"], "pytest"),
+        )
+        monkeypatch.setattr(mod, "resolve_test_interpreter", lambda: sys.executable)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["run_pytest_safe.py", "--force-relevo", "motivo runner"],
+        )
+
+        assert mod.main() == 0
+        summary = json.loads((base / "last-run.json").read_text(encoding="utf-8"))
+        override = summary["relevo_lock"]["forced_relevo_override"]
+        assert summary["relevo_lock"]["acquired"] is True
+        assert summary["relevo_lock"]["conflict_holder"]["phase"] == "A"
+        assert override["motivo"] == "motivo runner"
+        assert override["actor"]
+        assert override["ts"]
 
 
 # ---------------------------------------------------------------------------

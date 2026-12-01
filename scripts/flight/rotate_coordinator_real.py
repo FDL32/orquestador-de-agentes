@@ -68,8 +68,37 @@ W = None
 FILES = ("flight_roster.json", "session_registry.json", "roster_changes.jsonl")
 
 
+def _load_coordination_module():
+    """Load the runner's shared coordination primitives without a package cycle."""
+    try:
+        from scripts import run_pytest_safe
+
+        return run_pytest_safe
+    except ModuleNotFoundError:
+        path = Path(__file__).resolve().parents[1] / "run_pytest_safe.py"
+        spec = importlib.util.spec_from_file_location(
+            "_rotate_coordination_run_pytest_safe", path
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError("no se pudo cargar run_pytest_safe.py") from None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+
+
+_coordination = _load_coordination_module()
+
+
 def now():
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _non_empty_motive(value):
+    """Argparse converter enforcing the mandatory override motive."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("el motivo no puede estar vacio")
+    return value
 
 
 def sha(p):
@@ -106,7 +135,7 @@ def save_registry(path, data):
     os.replace(tmp, path)
 
 
-def phase_a(fl, a, backups, actor):
+def _phase_a_impl(fl, a, backups, actor):
     roster_p, reg_p, log_p = (
         fl / "flight_roster.json",
         fl / "session_registry.json",
@@ -282,7 +311,7 @@ def phase_a(fl, a, backups, actor):
     )
 
 
-def phase_b(fl, a, actor):
+def _phase_b_impl(fl, a, actor):
     """Activate the incoming coordinator and record its post-rotation window.
 
     Before: phase A has installed the incoming identity in roster and registry.
@@ -312,6 +341,115 @@ def phase_b(fl, a, actor):
     save_registry(reg_p, reg)
 
 
+def _suite_override(args, actor: str) -> str | None:
+    """Return the validated rotation override motive, if any."""
+    motive = getattr(args, "force_rotacion_con_suite_viva", None)
+    if motive is None:
+        return None
+    if not motive.strip():
+        raise RotationRejectedError("force-rotacion-con-suite-viva-requiere-motivo")
+    return motive.strip()
+
+
+def _start_relevo(fl, phase: str, actor: str, args):
+    """Atomically check suite state and write the handoff marker."""
+    paths = _coordination.resolve_coordination_paths(fl)
+    if not _coordination.acquire_relevo_suite_mutex(paths.relevo_suite_mutex):
+        raise RotationRejectedError("mutex de coordinacion no disponible")
+    try:
+        holder = _coordination.read_live_cross_worktree_holder(
+            paths.cross_worktree_lock
+        )
+        override = None
+        if (
+            holder is not None
+            and holder.worktree != str(paths.worktree_root)
+            and _coordination.is_suite_lock_blocking(holder)
+        ):
+            motive = _suite_override(args, actor)
+            if motive is None:
+                raise RotationRejectedError(
+                    f"suite canonica viva: pid={holder.pid}, worktree={holder.worktree}"
+                )
+            override = _coordination.build_override(motive, actor)
+        existing = _coordination.read_live_relevo_holder(paths.relevo_lock)
+        if phase == "A" and existing is not None and existing.pid != os.getpid():
+            raise RotationRejectedError(
+                f"relevo ya en curso: pid={existing.pid}, fase={existing.phase}"
+            )
+        paths.relevo_lock.parent.mkdir(parents=True, exist_ok=True)
+        paths.relevo_lock.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "started_at": now(),
+                    "phase": phase,
+                    "worktree": str(paths.worktree_root),
+                    "actor": actor,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return paths, override
+    finally:
+        _coordination.release_relevo_suite_mutex(paths.relevo_suite_mutex)
+
+
+def _finish_relevo(paths) -> None:
+    """Remove only this process's handoff marker under the short mutex."""
+    if not _coordination.acquire_relevo_suite_mutex(paths.relevo_suite_mutex):
+        return
+    try:
+        holder = _coordination.read_live_relevo_holder(paths.relevo_lock)
+        if holder is not None and holder.pid == os.getpid():
+            paths.relevo_lock.unlink(missing_ok=True)
+    finally:
+        _coordination.release_relevo_suite_mutex(paths.relevo_suite_mutex)
+
+
+def _append_override(log_path: Path, override: dict) -> None:
+    """Append the structured suite override to the existing rotation ledger."""
+    with log_path.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "ts": override["ts"],
+                    "by": override["actor"],
+                    "change": "relevo_override",
+                    "detail": "suite canonica viva aceptada por override",
+                    "reason": override["motivo"],
+                    "forced_suite_override": override,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+
+
+def phase_a(fl, a, backups, actor):
+    """Run phase A behind the suite barrier and leave its marker for phase B."""
+    paths, override = _start_relevo(fl, "A", actor, a)
+    try:
+        _phase_a_impl(fl, a, backups, actor)
+        if override is not None:
+            _append_override(Path(fl) / "roster_changes.jsonl", override)
+    except Exception:
+        _finish_relevo(paths)
+        raise
+
+
+def phase_b(fl, a, actor):
+    """Run phase B behind the suite barrier and complete the handoff marker."""
+    paths, override = _start_relevo(fl, "B", actor, a)
+    try:
+        _phase_b_impl(fl, a, actor)
+        if override is not None:
+            _append_override(Path(fl) / "roster_changes.jsonl", override)
+    finally:
+        _finish_relevo(paths)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--motor-root", default=Path(__file__).resolve().parents[2])
@@ -335,6 +473,13 @@ def main():
     ap.add_argument(
         "--reason",
         default="relevo planificado de la coordinadora por contexto agotado (ventana de no-relevo medida abierta), acordado con la supervisora",
+    )
+    ap.add_argument(
+        "--force-rotacion-con-suite-viva",
+        type=_non_empty_motive,
+        metavar="MOTIVO",
+        default=None,
+        help="Permite rotar con suite viva registrando el motivo.",
     )
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--rehearsal", action="store_true")

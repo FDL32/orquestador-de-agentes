@@ -134,6 +134,57 @@ def _resolve_git_common_dir() -> Path | None:
     return Path(raw)
 
 
+@dataclasses.dataclass(frozen=True)
+class CoordinationPaths:
+    """Shared paths and worktree identity used by suite/handoff coordination."""
+
+    cross_worktree_lock: Path
+    relevo_lock: Path
+    relevo_suite_mutex: Path
+    worktree_root: Path
+
+
+def _resolve_coordination_git_root(project_root: Path) -> tuple[Path | None, Path]:
+    """Resolve common git dir and repository root for an arbitrary fixture/root."""
+    root = Path(project_root).resolve()
+    try:
+        result = subprocess.run(
+            [  # noqa: S607
+                "git",
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+                "--show-toplevel",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(root),
+            timeout=10,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return None, root
+    if result.returncode != 0:
+        return None, root
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None, root
+    return Path(lines[0]), Path(lines[1]).resolve()
+
+
+def resolve_coordination_paths(project_root: Path) -> CoordinationPaths:
+    """Resolve the same git-common-dir based paths for runner and flight tools."""
+    common_dir, worktree_root = _resolve_coordination_git_root(Path(project_root))
+    lock_dir = (common_dir or Path(project_root).resolve()) / "agent-runtime"
+    return CoordinationPaths(
+        cross_worktree_lock=lock_dir / "pytest-canonical.lock",
+        relevo_lock=lock_dir / "relevo.lock",
+        relevo_suite_mutex=lock_dir / "relevo_suite.mutex",
+        worktree_root=worktree_root,
+    )
+
+
 # WOT-2026 (coordinacion cross-worktree): directorio PROPIO dentro del
 # git-common-dir (nunca directamente en .git/, para no colisionar con locks
 # internos de Git -- hallazgo convergente deepseek en la Fase C del bucle de
@@ -147,6 +198,10 @@ CROSS_WORKTREE_LOCK_DIR = _LazyPath(
 CROSS_WORKTREE_LOCK_FILE = _LazyPath(
     lambda: CROSS_WORKTREE_LOCK_DIR.resolve() / "pytest-canonical.lock"
 )
+RELEVO_LOCK_FILE = _LazyPath(lambda: CROSS_WORKTREE_LOCK_DIR.resolve() / "relevo.lock")
+RELEVO_SUITE_MUTEX = _LazyPath(
+    lambda: CROSS_WORKTREE_LOCK_DIR.resolve() / "relevo_suite.mutex"
+)
 
 # sysexits(3) EX_TEMPFAIL: condicion temporal, reintentable -- distinguible de
 # un fallo real de la suite (exit_code de pytest) o de un error de uso (2).
@@ -159,6 +214,10 @@ EX_ROLE_NOT_PERMITTED = 77
 # sysexits(3) EX_CONFIG: configuration inherited from the parent blocks the
 # canonical pre-suite stage (WOT-2026-191a).
 EX_PRE_SUITE_BLOCKED = 78
+# Dedicated fail-closed signal for an in-progress coordinator handoff. 76 is
+# unused by this runner and stays distinct from the existing suite conflict
+# (75), role (77), and pre-suite configuration (78) exits.
+EX_RELEVO_IN_PROGRESS = 76
 # WOT-2026-021w: append-only run-history (one JSON line per run). Lives under the
 # already-gitignored RUNTIME_DIR (.gitignore .agent/runtime/pytest-safe/), so it
 # NEVER enters git (defense-in-depth). The record schema itself is deliberately
@@ -1481,6 +1540,17 @@ class CrossWorktreeHolder:
     started_at: str
     worktree: str
     cwd: str
+    level: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class RelevoHolder:
+    """Payload of a coordinator handoff marker."""
+
+    pid: int
+    started_at: str
+    phase: str
+    worktree: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1496,6 +1566,8 @@ class CrossWorktreeLockResult:
 
     acquired: bool
     holder: CrossWorktreeHolder | None = None
+    relevo_holder: RelevoHolder | None = None
+    forced_relevo_override: dict | None = None
 
 
 def _normalize_worktree(path: object) -> str:
@@ -1509,10 +1581,98 @@ def _read_cross_worktree_holder(lock_file: Path) -> CrossWorktreeHolder:
         started_at=str(data.get("started_at", "")),
         worktree=str(data.get("worktree", "")),
         cwd=str(data.get("cwd", "")),
+        level=data.get("level"),
     )
 
 
-def acquire_cross_worktree_lock() -> CrossWorktreeLockResult:
+def is_suite_lock_blocking(holder: CrossWorktreeHolder) -> bool:
+    """Return whether a cross-worktree payload must block coordinator work."""
+    return holder.level is None or holder.level == "all"
+
+
+def _read_relevo_holder(lock_file: Path) -> RelevoHolder:
+    data = read_json(lock_file)
+    return RelevoHolder(
+        pid=int(data.get("pid", 0) or 0),
+        started_at=str(data.get("started_at", data.get("ts", ""))),
+        phase=str(data.get("phase", data.get("operation", ""))),
+        worktree=str(data.get("worktree", "")),
+    )
+
+
+def read_live_cross_worktree_holder(lock_file: Path) -> CrossWorktreeHolder | None:
+    """Read a shared suite lock and remove it only when its PID is stale."""
+    path = Path(lock_file).resolve()
+    if not path.exists():
+        return None
+    holder = _read_cross_worktree_holder(path)
+    if is_pid_running(holder.pid):
+        return holder
+    path.unlink(missing_ok=True)
+    return None
+
+
+def read_live_relevo_holder(lock_file: Path) -> RelevoHolder | None:
+    """Read a handoff marker and apply the suite lock's stale-PID policy."""
+    path = Path(lock_file).resolve()
+    if not path.exists():
+        return None
+    holder = _read_relevo_holder(path)
+    if is_pid_running(holder.pid):
+        return holder
+    path.unlink(missing_ok=True)
+    return None
+
+
+def build_override(motivo: str, actor: str) -> dict:
+    """Build the fixed, auditable override payload required by the ticket."""
+    cleaned = motivo.strip()
+    if not cleaned:
+        raise ValueError("el motivo del override no puede estar vacio")
+    return {"motivo": cleaned, "actor": actor, "ts": iso_now()}
+
+
+def acquire_relevo_suite_mutex(mutex_file: Path) -> bool:
+    """Acquire the short-lived atomic suite/handoff coordination mutex."""
+    path = Path(mutex_file).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for _attempt in range(20):
+        try:
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            owner = read_json(path)
+            pid = int(owner.get("pid", 0) or 0)
+            first_alive = bool(pid and is_pid_running(pid))
+            if not first_alive:
+                time.sleep(0.05)
+                second_alive = bool(pid and is_pid_running(pid))
+                if not second_alive:
+                    path.unlink(missing_ok=True)
+                    continue
+            time.sleep(0.05)
+            continue
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"pid": os.getpid(), "started_at": iso_now()}, handle)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        return True
+    return False
+
+
+def release_relevo_suite_mutex(mutex_file: Path) -> None:
+    """Release the mutex only when this process owns its PID marker."""
+    path = Path(mutex_file).resolve()
+    if not path.exists():
+        return
+    if int(read_json(path).get("pid", 0) or 0) == os.getpid():
+        path.unlink(missing_ok=True)
+
+
+def acquire_cross_worktree_lock(
+    *, level: str = "unit", force_relevo: str | None = None
+) -> CrossWorktreeLockResult:
     """Acquire the lock shared across ALL worktrees of this repo (via the
     common ``.git`` dir), coordinating the canonical suite across sessions
     that each operate their own `.agent/` checkout.
@@ -1535,42 +1695,72 @@ def acquire_cross_worktree_lock() -> CrossWorktreeLockResult:
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_file = CROSS_WORKTREE_LOCK_FILE.resolve()
     own_worktree = _normalize_worktree(PROJECT_ROOT)
-
-    if lock_file.exists():
-        holder = _read_cross_worktree_holder(lock_file)
-        if is_pid_running(holder.pid):
-            if holder.worktree != own_worktree:
-                return CrossWorktreeLockResult(acquired=False, holder=holder)
-            # Same worktree holding it already (re-entrant call, or the
-            # intra-checkout lock already governs this case): clear it and
-            # fall through to re-write our own payload below.
-            lock_file.unlink(missing_ok=True)
-        else:
-            # Unambiguously dead PID: same stale criterion as the existing
-            # intra-checkout lock, never a weaker one.
-            lock_file.unlink(missing_ok=True)
-
-    payload = {
-        "pid": os.getpid(),
-        "started_at": iso_now(),
-        "cwd": str(PROJECT_ROOT),
-        "worktree": own_worktree,
-    }
-    try:
-        fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        # Lost a race against another process that wrote between our read
-        # and our open(): report it as a conflict instead of crashing.
+    mutex = RELEVO_SUITE_MUTEX.resolve()
+    if not acquire_relevo_suite_mutex(mutex):
         return CrossWorktreeLockResult(
-            acquired=False, holder=_read_cross_worktree_holder(lock_file)
+            acquired=False,
+            relevo_holder=RelevoHolder(os.getpid(), "", "mutex"),
         )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, ensure_ascii=False)
-    except Exception:
-        lock_file.unlink(missing_ok=True)
-        raise
-    return CrossWorktreeLockResult(acquired=True)
+        relevo_holder = read_live_relevo_holder(RELEVO_LOCK_FILE.resolve())
+        forced_override = None
+        if relevo_holder is not None:
+            if force_relevo is None:
+                return CrossWorktreeLockResult(
+                    acquired=False, relevo_holder=relevo_holder
+                )
+            forced_override = build_override(
+                force_relevo,
+                os.environ.get("USERNAME") or os.environ.get("USER") or "unknown",
+            )
+
+        if lock_file.exists():
+            holder = _read_cross_worktree_holder(lock_file)
+            if is_pid_running(holder.pid):
+                if holder.worktree != own_worktree:
+                    return CrossWorktreeLockResult(
+                        acquired=False,
+                        holder=holder,
+                        relevo_holder=relevo_holder,
+                        forced_relevo_override=forced_override,
+                    )
+                # Same worktree holding it already (re-entrant call, or the
+                # intra-checkout lock already governs this case): clear it and
+                # fall through to re-write our own payload below.
+                lock_file.unlink(missing_ok=True)
+            else:
+                # Unambiguously dead PID: same stale criterion as the existing
+                # intra-checkout lock, never a weaker one.
+                lock_file.unlink(missing_ok=True)
+
+        payload = {
+            "pid": os.getpid(),
+            "started_at": iso_now(),
+            "cwd": str(PROJECT_ROOT),
+            "worktree": own_worktree,
+            "level": level,
+        }
+        try:
+            fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            # The mutex should make this unreachable, but fail closed if an
+            # external writer violates the protocol.
+            return CrossWorktreeLockResult(
+                acquired=False, holder=_read_cross_worktree_holder(lock_file)
+            )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, indent=2, ensure_ascii=False)
+        except Exception:
+            lock_file.unlink(missing_ok=True)
+            raise
+        return CrossWorktreeLockResult(
+            acquired=True,
+            relevo_holder=relevo_holder,
+            forced_relevo_override=forced_override,
+        )
+    finally:
+        release_relevo_suite_mutex(mutex)
 
 
 def release_cross_worktree_lock() -> None:
@@ -1607,7 +1797,11 @@ def _describe_cross_worktree_conflict(holder: CrossWorktreeHolder) -> str:
 
 
 def ensure_cross_worktree_slot(
-    force_parallel: bool, wait_lock: int | None
+    force_parallel: bool,
+    wait_lock: int | None,
+    *,
+    level: str = "unit",
+    force_relevo: str | None = None,
 ) -> tuple[int | None, CrossWorktreeLockResult]:
     """Acquire (or explicitly bypass) the cross-worktree suite slot.
 
@@ -1630,7 +1824,19 @@ def ensure_cross_worktree_slot(
     """
     deadline = time.monotonic() + wait_lock if wait_lock else None
     while True:
-        result = acquire_cross_worktree_lock()
+        if level == "unit" and force_relevo is None:
+            result = acquire_cross_worktree_lock()
+        else:
+            result = acquire_cross_worktree_lock(level=level, force_relevo=force_relevo)
+        if result.relevo_holder is not None and result.forced_relevo_override is None:
+            print(
+                f"[run_pytest_safe] FALLO CERRADO (exit {EX_RELEVO_IN_PROGRESS}): "
+                "relevo de coordinadora en curso: "
+                f"pid={result.relevo_holder.pid}, fase={result.relevo_holder.phase}. "
+                'Usa --force-relevo "<motivo>" solo con una razon operativa.',
+                file=sys.stderr,
+            )
+            return EX_RELEVO_IN_PROGRESS, result
         if result.acquired or result.holder is None:
             return None, result
         if force_parallel:
@@ -2561,6 +2767,12 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--force-relevo",
+        metavar="MOTIVO",
+        default=None,
+        help="Permite continuar pese a un relevo vivo, registrando el motivo.",
+    )
+    parser.add_argument(
         "--wait-lock",
         type=int,
         default=None,
@@ -2628,7 +2840,10 @@ def parse_args() -> argparse.Namespace:
         nargs=argparse.REMAINDER,
         help="Argumentos extra para pytest. Usa -- para separarlos.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.force_relevo is not None and not args.force_relevo.strip():
+        parser.error("--force-relevo requiere un motivo no vacio")
+    return args
 
 
 def resolve_focal_args(raw_args: list[str]) -> tuple[list[str], str | None]:
@@ -3021,7 +3236,10 @@ def main() -> int:  # noqa: C901
     _reconcile_dead_run()
 
     cross_exit, _cross_lock_result = ensure_cross_worktree_slot(
-        force_parallel=args.force_parallel, wait_lock=args.wait_lock
+        force_parallel=args.force_parallel,
+        wait_lock=args.wait_lock,
+        level=args.level,
+        force_relevo=args.force_relevo,
     )
     if cross_exit is not None:
         return cross_exit
@@ -3182,6 +3400,18 @@ def main() -> int:  # noqa: C901
                 None
                 if _cross_lock_result.holder is None
                 else dataclasses.asdict(_cross_lock_result.holder)
+            ),
+        },
+        "relevo_lock": {
+            "acquired": getattr(_cross_lock_result, "relevo_holder", None) is None
+            or getattr(_cross_lock_result, "forced_relevo_override", None) is not None,
+            "forced_relevo_override": getattr(
+                _cross_lock_result, "forced_relevo_override", None
+            ),
+            "conflict_holder": (
+                None
+                if getattr(_cross_lock_result, "relevo_holder", None) is None
+                else dataclasses.asdict(_cross_lock_result.relevo_holder)
             ),
         },
         "level": args.level,

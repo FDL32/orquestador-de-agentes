@@ -58,6 +58,31 @@ def _write_json(path: Path, data: object) -> None:
     )
 
 
+def _init_fixture_git(path: Path) -> None:
+    """Give a coordination fixture its own git-common-dir."""
+    result = subprocess.run(
+        ["git", "init"], cwd=path, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _write_suite_lock(module, fl_dir: Path, *, level: str | None = "all") -> Path:
+    """Write a live synthetic suite lock under the fixture's own git dir."""
+    paths = module._coordination.resolve_coordination_paths(fl_dir)
+    lock_file = paths.cross_worktree_lock
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "pid": os.getpid(),
+        "started_at": "2026-12-01T10:00:00+00:00",
+        "cwd": str(fl_dir),
+        "worktree": str(fl_dir / "other-worktree"),
+    }
+    if level is not None:
+        payload["level"] = level
+    lock_file.write_text(json.dumps(payload), encoding="utf-8")
+    return lock_file
+
+
 def _make_fixtures(
     tmp_path: Path,
     *,
@@ -547,3 +572,84 @@ def test_phase_a_fallo_en_escritura_atomica_deja_roster_valido_y_sin_campo(
     assert after == snapshot["bytes"]
     roster = json.loads(after.decode("utf-8"))
     assert "ancestro_directo" not in roster["active_roles"]
+
+
+def test_phase_a_blocks_live_canonical_suite_before_writing(tmp_path: Path) -> None:
+    module = _load_module_under_test()
+    fl_dir = _make_fixtures(tmp_path)
+    _init_fixture_git(fl_dir)
+    lock_file = _write_suite_lock(module, fl_dir, level="all")
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+
+    with pytest.raises(module.RotationRejectedError, match="suite canonica"):
+        module.phase_a(fl_dir, _make_phase_a_args(), tmp_path / "backups", "TEST")
+
+    assert not module._coordination.resolve_coordination_paths(
+        fl_dir
+    ).relevo_lock.exists()
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+    assert lock_file.exists()
+
+
+def test_phase_b_blocks_live_suite_without_clearing_relevo_marker(
+    tmp_path: Path,
+) -> None:
+    module = _load_module_under_test()
+    fl_dir = _make_fixtures(tmp_path)
+    _init_fixture_git(fl_dir)
+    paths = module._coordination.resolve_coordination_paths(fl_dir)
+    paths.relevo_lock.parent.mkdir(parents=True, exist_ok=True)
+    paths.relevo_lock.write_text(
+        json.dumps({"pid": os.getpid(), "phase": "A"}), encoding="utf-8"
+    )
+    _write_suite_lock(module, fl_dir, level="all")
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+
+    with pytest.raises(module.RotationRejectedError, match="suite canonica"):
+        module.phase_b(fl_dir, _make_phase_a_args(), "TEST")
+
+    assert paths.relevo_lock.read_text(encoding="utf-8") == json.dumps(
+        {"pid": os.getpid(), "phase": "A"}
+    )
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+
+
+def test_phase_a_allows_unit_suite_and_records_forced_override(
+    tmp_path: Path,
+) -> None:
+    module = _load_module_under_test()
+    fl_dir = _make_fixtures(tmp_path)
+    _init_fixture_git(fl_dir)
+    _write_suite_lock(module, fl_dir, level="all")
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    args = _make_phase_a_args(force_rotacion_con_suite_viva="motivo fixture")
+
+    module.phase_a(fl_dir, args, backups_dir, "TEST")
+
+    rows = [
+        json.loads(line)
+        for line in (fl_dir / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    override = next(row for row in rows if "forced_suite_override" in row)
+    assert override["forced_suite_override"]["motivo"] == "motivo fixture"
+    assert override["forced_suite_override"]["actor"] == "TEST"
+    assert override["forced_suite_override"]["ts"]
+
+    module.phase_b(fl_dir, args, "TEST")
+    assert not module._coordination.resolve_coordination_paths(
+        fl_dir
+    ).relevo_lock.exists()
+
+
+def test_phase_a_missing_level_blocks_fail_closed(tmp_path: Path) -> None:
+    module = _load_module_under_test()
+    fl_dir = _make_fixtures(tmp_path)
+    _init_fixture_git(fl_dir)
+    _write_suite_lock(module, fl_dir, level=None)
+
+    with pytest.raises(module.RotationRejectedError, match="suite canonica"):
+        module.phase_a(fl_dir, _make_phase_a_args(), tmp_path / "backups", "TEST")

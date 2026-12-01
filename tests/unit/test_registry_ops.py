@@ -5273,6 +5273,187 @@ def test_traspaso_apply_changes_only_live_rows_and_logs_each(tmp_path):
     }
 
 
+def test_traspaso_apply_blocks_live_canonical_suite(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    paths = _REGISTRY_OPS_MODULE._coordination.resolve_coordination_paths(tmp_path)
+    paths.cross_worktree_lock.parent.mkdir(parents=True, exist_ok=True)
+    paths.cross_worktree_lock.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "started_at": "2026-12-01T10:00:00+00:00",
+                "cwd": str(tmp_path / "other"),
+                "worktree": str(tmp_path / "other"),
+                "level": "all",
+            }
+        ),
+        encoding="utf-8",
+    )
+    before = registry.read_bytes()
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        ledger=ledger,
+        roster=roster,
+    )
+
+    assert result.returncode != 0
+    assert "suite canonica" in result.stderr.casefold()
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+
+
+def test_traspaso_apply_records_forced_suite_override(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    paths = _REGISTRY_OPS_MODULE._coordination.resolve_coordination_paths(tmp_path)
+    paths.cross_worktree_lock.parent.mkdir(parents=True, exist_ok=True)
+    paths.cross_worktree_lock.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "started_at": "2026-12-01T10:00:00+00:00",
+                "cwd": str(tmp_path / "other"),
+                "worktree": str(tmp_path / "other"),
+                "level": "all",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--force-rotacion-con-suite-viva",
+        "motivo fixture",
+        "--apply",
+        ledger=ledger,
+        roster=roster,
+    )
+
+    assert result.returncode == 0, result.stderr
+    changes = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert all(
+        row["forced_suite_override"]["motivo"] == "motivo fixture" for row in changes
+    )
+    assert all(row["forced_suite_override"]["actor"] == "tester" for row in changes)
+    assert all(row["forced_suite_override"]["ts"] for row in changes)
+
+
+def test_traspaso_apply_allows_unit_suite(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    paths = _REGISTRY_OPS_MODULE._coordination.resolve_coordination_paths(tmp_path)
+    paths.cross_worktree_lock.parent.mkdir(parents=True, exist_ok=True)
+    paths.cross_worktree_lock.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "started_at": "2026-12-01T10:00:00+00:00",
+                "cwd": str(tmp_path / "other"),
+                "worktree": str(tmp_path / "other"),
+                "level": "unit",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        ledger=ledger,
+        roster=roster,
+    )
+
+    assert result.returncode == 0, result.stderr
+    rows = json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+    assert {
+        row["reporta_a"] for row in rows if row["code"] in {"IM-LIVE", "TR-LIVE"}
+    } == {"CO-B"}
+
+
+def test_traspaso_apply_missing_level_blocks_fail_closed(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    paths = _REGISTRY_OPS_MODULE._coordination.resolve_coordination_paths(tmp_path)
+    paths.cross_worktree_lock.parent.mkdir(parents=True, exist_ok=True)
+    paths.cross_worktree_lock.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "started_at": "2026-12-01T10:00:00+00:00",
+                "cwd": str(tmp_path / "other"),
+                "worktree": str(tmp_path / "other"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        ledger=ledger,
+        roster=roster,
+    )
+
+    assert result.returncode != 0
+    assert "suite canonica" in result.stderr.casefold()
+    assert not ledger.exists()
+
+
 @pytest.mark.parametrize("apply", [False, True])
 def test_asiento_reporta_a_rejects_live_im_or_triaje(apply, tmp_path):
     """D-02/H4: live IM/TR reassignment must use traspaso."""

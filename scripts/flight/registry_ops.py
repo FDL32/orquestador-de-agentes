@@ -54,6 +54,28 @@ except ImportError:
     fcntl = None
 
 
+def _load_coordination_module():
+    """Load runner coordination helpers without introducing an import cycle."""
+    try:
+        from scripts import run_pytest_safe
+
+        return run_pytest_safe
+    except ModuleNotFoundError:
+        path = Path(__file__).resolve().parents[1] / "run_pytest_safe.py"
+        spec = importlib.util.spec_from_file_location(
+            "_registry_coordination_run_pytest_safe", path
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError("no se pudo cargar run_pytest_safe.py") from None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+
+
+_coordination = _load_coordination_module()
+
+
 RC_OK = 0
 RC_INVALID = 2
 RC_ROSTER_GATE = 3
@@ -80,6 +102,15 @@ MUTABLE_FIELDS = (
 SNAPSHOT_FIELDS = ("threadId", "settled", "status", "updatedAt", "modelo", "cuenta")
 RECONCILE_FIELDS = ("settled", "status", "updatedAt", "modelo", "cuenta")
 T3_OVERLAY_FIELDS = {field: "t3_" + field for field in RECONCILE_FIELDS}
+
+
+def _non_empty_motive(value):
+    """Argparse converter enforcing the mandatory override motive."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("el motivo no puede estar vacio")
+    return value
+
+
 OPTIONAL_FIELDS = (
     "nota",
     "started_nota",
@@ -569,7 +600,7 @@ def _open_ledger(path):
         raise
 
 
-def _append_ledger_handle(handle, by, change, detail, reason):
+def _append_ledger_handle(handle, by, change, detail, reason, metadata=None):
     """Escribe una fila en un handle de ledger ya abierto bajo el lock.
 
     Before: ``handle`` procede de ``_open_ledger`` y esta al final del fichero.
@@ -578,6 +609,8 @@ def _append_ledger_handle(handle, by, change, detail, reason):
         de la seccion critica.
     """
     row = {"ts": _now(), "by": by, "change": change, "detail": detail, "reason": reason}
+    if metadata:
+        row.update(metadata)
     handle.seek(0, 2)
     handle.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
     handle.flush()
@@ -626,7 +659,9 @@ def _write_registry(path, data):
         raise
 
 
-def _apply_change(path, ledger, roster, by, reason, change, detail, mutate):
+def _apply_change(
+    path, ledger, roster, by, reason, change, detail, mutate, metadata=None
+):
     """Ejecuta una mutacion bajo lock, backup, escritura y ledger.
 
     Before: ``path`` existe, ``roster`` pasa el gate y ``mutate`` puede modificar
@@ -666,7 +701,9 @@ def _apply_change(path, ledger, roster, by, reason, change, detail, mutate):
                 else [actual_detail]
             )
             for row_detail in details:
-                _append_ledger_handle(ledger_handle, by, change, row_detail, reason)
+                _append_ledger_handle(
+                    ledger_handle, by, change, row_detail, reason, metadata
+                )
             _rotate_backups(path, current)
             _write_registry(path, data)
             lock.committed = True
@@ -1198,7 +1235,81 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
     return RC_OK
 
 
-def _handle_traspaso(args):
+def _validated_suite_motive(args):
+    """Return the non-empty suite override motive from argparse."""
+    motive = getattr(args, "force_rotacion_con_suite_viva", None)
+    if motive is None:
+        return None
+    if not motive.strip():
+        raise RegistryError(
+            "--force-rotacion-con-suite-viva requiere un motivo no vacio",
+            RC_INVALID,
+        )
+    return motive.strip()
+
+
+def _start_relevo(args):
+    """Atomically gate R6 and write the handoff marker for apply mode."""
+    paths = _coordination.resolve_coordination_paths(Path(args.registry).parent)
+    if not _coordination.acquire_relevo_suite_mutex(paths.relevo_suite_mutex):
+        raise RegistryError("mutex de coordinacion no disponible", RC_LOCK)
+    try:
+        holder = _coordination.read_live_cross_worktree_holder(
+            paths.cross_worktree_lock
+        )
+        override = None
+        if (
+            holder is not None
+            and holder.worktree != str(paths.worktree_root)
+            and _coordination.is_suite_lock_blocking(holder)
+        ):
+            motive = _validated_suite_motive(args)
+            if motive is None:
+                raise RegistryError(
+                    "suite canonica viva: "
+                    f"pid={holder.pid}, worktree={holder.worktree}",
+                    RC_LOCK,
+                )
+            override = _coordination.build_override(motive, args.by)
+        existing = _coordination.read_live_relevo_holder(paths.relevo_lock)
+        if existing is not None and existing.pid != os.getpid():
+            raise RegistryError(
+                f"relevo ya en curso: pid={existing.pid}, fase={existing.phase}",
+                RC_LOCK,
+            )
+        paths.relevo_lock.parent.mkdir(parents=True, exist_ok=True)
+        paths.relevo_lock.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "started_at": _now(),
+                    "phase": "traspaso",
+                    "operation": "registry_ops.traspaso",
+                    "worktree": str(paths.worktree_root),
+                    "actor": args.by,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return paths, override
+    finally:
+        _coordination.release_relevo_suite_mutex(paths.relevo_suite_mutex)
+
+
+def _finish_relevo(paths):
+    """Remove R6's marker only when this process owns it."""
+    if not _coordination.acquire_relevo_suite_mutex(paths.relevo_suite_mutex):
+        return
+    try:
+        holder = _coordination.read_live_relevo_holder(paths.relevo_lock)
+        if holder is not None and holder.pid == os.getpid():
+            paths.relevo_lock.unlink(missing_ok=True)
+    finally:
+        _coordination.release_relevo_suite_mutex(paths.relevo_suite_mutex)
+
+
+def _handle_traspaso(args, forced_suite_override=None):
     """Inventory or atomically reassign live IM/TR rows between coordinators.
 
     Before: ``args`` names two distinct CO codes, a registry, and audit
@@ -1264,6 +1375,11 @@ def _handle_traspaso(args):
         "traspaso",
         lambda _data: details,
         mutate,
+        metadata=(
+            {"forced_suite_override": forced_suite_override}
+            if forced_suite_override is not None
+            else None
+        ),
     )
     return RC_OK
 
@@ -1523,6 +1639,13 @@ def _add_common(parser, writes=True):
     if writes:
         parser.add_argument("--by", required=True)
         parser.add_argument("--reason", required=True)
+        parser.add_argument(
+            "--force-rotacion-con-suite-viva",
+            type=_non_empty_motive,
+            metavar="MOTIVO",
+            default=None,
+            help="Permite operar con suite viva registrando el motivo.",
+        )
     parser.add_argument("--apply", action="store_true")
     return parser
 
@@ -1645,7 +1768,13 @@ def main(argv=None):
         if args.command == "asiento":
             return _handle_asiento(args)
         if args.command == "traspaso":
-            return _handle_traspaso(args)
+            if not args.apply:
+                return _handle_traspaso(args)
+            paths, override = _start_relevo(args)
+            try:
+                return _handle_traspaso(args, override)
+            finally:
+                _finish_relevo(paths)
         if args.command == "nota":
             return _handle_nota(args)
         return _handle_reconcile(args)
