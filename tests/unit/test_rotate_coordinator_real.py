@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,50 @@ def _init_fixture_git(path: Path) -> None:
         ["git", "init"], cwd=path, capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+def _init_fixture_git_worktrees(tmp_path: Path) -> tuple[Path, Path]:
+    """Create two temporary worktrees sharing one toy git-common-dir.
+
+    Before: tmp_path is a pytest-owned temporary directory.
+    During: initializes one repository, creates an empty commit, and adds a
+        detached second worktree.
+    After: returns two distinct worktree roots backed by the same git-common-dir.
+    """
+    phase_root = tmp_path / "phase-worktree"
+    runner_root = tmp_path / "runner-worktree"
+    phase_root.mkdir()
+    initialized = subprocess.run(
+        ["git", "init"], cwd=phase_root, capture_output=True, text=True, check=False
+    )
+    assert initialized.returncode == 0, initialized.stderr
+    committed = subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ],
+        cwd=phase_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert committed.returncode == 0, committed.stderr
+    added = subprocess.run(
+        ["git", "worktree", "add", "--detach", str(runner_root), "HEAD"],
+        cwd=phase_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert added.returncode == 0, added.stderr
+    return phase_root, runner_root
 
 
 def _write_suite_lock(module, fl_dir: Path, *, level: str | None = "all") -> Path:
@@ -572,6 +617,208 @@ def test_phase_a_fallo_en_escritura_atomica_deja_roster_valido_y_sin_campo(
     assert after == snapshot["bytes"]
     roster = json.loads(after.decode("utf-8"))
     assert "ancestro_directo" not in roster["active_roles"]
+
+
+def test_relevo_suite_mutex_cierra_toctou_bajo_concurrencia_real(  # noqa: C901
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The suite mutex serializes the real phase-A/runner race.
+
+    Before: two temporary Git worktrees share one toy git-common-dir and both
+        contenders are released from a barrier immediately before acquiring
+        the suite mutex.
+    During: repeat the race 50 times, keeping any marker alive until both
+        contenders have observed their result; then run the same synchronized
+        read/write protocol without the mutex as a positive race control.
+    After: the production protocol has exactly one winner in every round and
+        zero rounds where both contenders proceed, while the old two-lock
+        protocol reproduces at least one collision.
+    """
+    module = _load_module()
+    coordination = module._coordination
+    phase_root, runner_root = _init_fixture_git_worktrees(tmp_path)
+    phase_paths = coordination.resolve_coordination_paths(phase_root)
+    runner_paths = coordination.resolve_coordination_paths(runner_root)
+    assert phase_paths.cross_worktree_lock == runner_paths.cross_worktree_lock
+    assert phase_paths.worktree_root != runner_paths.worktree_root
+
+    monkeypatch.setattr(coordination, "PROJECT_ROOT", runner_root)
+    monkeypatch.setattr(
+        coordination, "CROSS_WORKTREE_LOCK_DIR", phase_paths.cross_worktree_lock.parent
+    )
+    monkeypatch.setattr(
+        coordination, "CROSS_WORKTREE_LOCK_FILE", phase_paths.cross_worktree_lock
+    )
+    monkeypatch.setattr(coordination, "RELEVO_LOCK_FILE", phase_paths.relevo_lock)
+    monkeypatch.setattr(
+        coordination, "RELEVO_SUITE_MUTEX", phase_paths.relevo_suite_mutex
+    )
+    phase_paths.cross_worktree_lock.parent.mkdir(parents=True, exist_ok=True)
+    rounds = 50
+    args = _make_phase_a_args()
+
+    def run_production_race() -> list[tuple[bool, bool]]:  # noqa: C901
+        """Run synchronized production contenders and return per-round results."""
+        start = threading.Barrier(2)
+        observed = [[False, False] for _ in range(rounds)]
+        errors: list[BaseException] = []
+
+        def phase_worker() -> None:
+            for index in range(rounds):
+                paths = None
+                proceeded = False
+                try:
+                    start.wait(timeout=10)
+                    try:
+                        paths, _ = module._start_relevo(phase_root, "A", "TEST", args)
+                    except module.RotationRejectedError:
+                        pass
+                    else:
+                        proceeded = True
+                        observed[index][0] = True
+                except BaseException as exc:  # pragma: no cover - failure relay
+                    errors.append(exc)
+                finally:
+                    try:
+                        start.wait(timeout=10)
+                    except (threading.BrokenBarrierError, TimeoutError) as exc:
+                        errors.append(exc)
+                if proceeded and paths is not None:
+                    try:
+                        module._finish_relevo(paths)
+                    except BaseException as exc:  # pragma: no cover - failure relay
+                        errors.append(exc)
+
+        def runner_worker() -> None:
+            for index in range(rounds):
+                acquired = False
+                try:
+                    start.wait(timeout=10)
+                    result = coordination.acquire_cross_worktree_lock(level="all")
+                    acquired = result.acquired
+                    observed[index][1] = acquired
+                except BaseException as exc:  # pragma: no cover - failure relay
+                    errors.append(exc)
+                finally:
+                    try:
+                        start.wait(timeout=10)
+                    except (threading.BrokenBarrierError, TimeoutError) as exc:
+                        errors.append(exc)
+                if acquired:
+                    try:
+                        coordination.release_cross_worktree_lock()
+                    except BaseException as exc:  # pragma: no cover - failure relay
+                        errors.append(exc)
+
+        threads = [
+            threading.Thread(target=phase_worker, name="phase-a-race"),
+            threading.Thread(target=runner_worker, name="runner-race"),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+            assert not thread.is_alive(), f"hilo bloqueado: {thread.name}"
+        assert not errors, errors
+        return [tuple(pair) for pair in observed]
+
+    production_results = run_production_race()
+    assert all(sum(result) == 1 for result in production_results)
+    assert sum(all(result) for result in production_results) == 0
+    assert not phase_paths.relevo_lock.exists()
+    assert not phase_paths.cross_worktree_lock.exists()
+    assert not phase_paths.relevo_suite_mutex.exists()
+
+    def run_legacy_two_lock_control() -> list[tuple[bool, bool]]:  # noqa: C901
+        """Reproduce the old race by synchronizing both reads before writes."""
+        start = threading.Barrier(2)
+        after_read = threading.Barrier(2)
+        observed = [[False, False] for _ in range(rounds)]
+        errors: list[BaseException] = []
+
+        def legacy_phase_worker() -> None:
+            for index in range(rounds):
+                saw_free = False
+                try:
+                    start.wait(timeout=10)
+                    saw_free = (
+                        coordination.read_live_cross_worktree_holder(
+                            phase_paths.cross_worktree_lock
+                        )
+                        is None
+                    )
+                    after_read.wait(timeout=10)
+                    if saw_free:
+                        phase_paths.relevo_lock.write_text(
+                            json.dumps(
+                                {
+                                    "pid": os.getpid(),
+                                    "started_at": "fixture",
+                                    "phase": "A",
+                                    "worktree": str(phase_paths.worktree_root),
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        observed[index][0] = True
+                except BaseException as exc:  # pragma: no cover - failure relay
+                    errors.append(exc)
+                finally:
+                    try:
+                        start.wait(timeout=10)
+                    except (threading.BrokenBarrierError, TimeoutError) as exc:
+                        errors.append(exc)
+                if saw_free:
+                    phase_paths.relevo_lock.unlink(missing_ok=True)
+
+        def legacy_runner_worker() -> None:
+            for index in range(rounds):
+                saw_free = False
+                try:
+                    start.wait(timeout=10)
+                    saw_free = (
+                        coordination.read_live_relevo_holder(phase_paths.relevo_lock)
+                        is None
+                    )
+                    after_read.wait(timeout=10)
+                    if saw_free:
+                        phase_paths.cross_worktree_lock.write_text(
+                            json.dumps(
+                                {
+                                    "pid": os.getpid(),
+                                    "started_at": "fixture",
+                                    "cwd": str(runner_root),
+                                    "worktree": str(runner_paths.worktree_root),
+                                    "level": "all",
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        observed[index][1] = True
+                except BaseException as exc:  # pragma: no cover - failure relay
+                    errors.append(exc)
+                finally:
+                    try:
+                        start.wait(timeout=10)
+                    except (threading.BrokenBarrierError, TimeoutError) as exc:
+                        errors.append(exc)
+                if saw_free:
+                    phase_paths.cross_worktree_lock.unlink(missing_ok=True)
+
+        threads = [
+            threading.Thread(target=legacy_phase_worker, name="legacy-phase-a"),
+            threading.Thread(target=legacy_runner_worker, name="legacy-runner"),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+            assert not thread.is_alive(), f"hilo bloqueado: {thread.name}"
+        assert not errors, errors
+        return [tuple(pair) for pair in observed]
+
+    legacy_results = run_legacy_two_lock_control()
+    assert sum(all(result) for result in legacy_results) >= 1
 
 
 def test_phase_a_blocks_live_canonical_suite_before_writing(tmp_path: Path) -> None:
