@@ -1937,6 +1937,38 @@ class TestPreExistingSuiteRed:
         assert node_id in diag.get("inherited_test_ids", []), diag
         assert "baseline_run_sha" in diag, diag
 
+    def test_f06_nonempty_inherited_subset_permits_handoff(
+        self, tmp_path: Path
+    ) -> None:
+        """f-06: real non-empty node-id subset keeps carry-forward green.
+
+        Both lists contain real pytest node-id strings, the current failures
+        are a proper subset of the baseline, and the canonical-run guards are
+        explicitly satisfied: fresh SHA, valid audit window, and pytest runner.
+        """
+        guard = self._import_guard()
+        motor = tmp_path / "motor"
+        init_git_repo(motor)
+
+        inherited_id = "tests/foo/test_bar.py::TestFoo::test_one"
+        other_baseline_id = "tests/foo/test_bar.py::TestFoo::test_two"
+        payload = self._base_payload(motor, exit_code=1)
+        payload.update(
+            {
+                "failed_test_ids": [inherited_id],
+                "baseline_failed_test_ids": [inherited_id, other_baseline_id],
+                "audit_window_invalidated": "",
+                "audit_window_check_error": "",
+                "runner": "pytest",
+            }
+        )
+        self._write_last_run(motor, payload)
+
+        ok, diag = guard.assert_canonical_suite_green(motor, "code")
+
+        assert ok is True, f"inherited failures must permit handoff: {diag}"
+        assert diag["reason"] == "inherited_failures_subset"
+
     # ------------------------------------------------------------------
     # T2: new failure -> handoff BLOCKED
     # ------------------------------------------------------------------
