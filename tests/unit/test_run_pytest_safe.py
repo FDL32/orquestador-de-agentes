@@ -153,6 +153,13 @@ def test_default_args_are_reported_as_default_discovery() -> None:
     assert runner.default_test_target() == "tests/"
 
 
+def test_default_pytest_args_keep_quiet_for_canonical_xml_output() -> None:
+    """The canonical ``-q`` suppresses pytest's generated-XML announcement."""
+    runner = load_runner_module()
+
+    assert "-q" in runner.DEFAULT_PYTEST_ARGS
+
+
 def test_explicit_args_are_not_reported_as_default_discovery() -> None:
     runner = load_runner_module()
 
@@ -253,6 +260,39 @@ def test_junit_parser_is_fail_closed_for_missing_or_truncated_xml(
         project_root=tmp_path,
         failed_count=1,
         errors=1,
+    )
+
+    assert result["enumeration_status"] == "incomplete"
+    assert result["failed_test_ids"] == []
+    assert result["error_test_ids"] == []
+    assert result["failure_details"] == {}
+
+
+def test_junit_parser_is_fail_closed_when_valid_xml_underenumerates(
+    tmp_path: Path,
+) -> None:
+    """A parseable report with too few results still fails closed."""
+    runner = load_runner_module()
+    test_file = tmp_path / "tests" / "test_underenumerated.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("", encoding="utf-8")
+    report = tmp_path / "junit.xml"
+    _write_junit_xml(
+        report,
+        """
+    <testcase classname="tests.test_underenumerated" name="test_one">
+      <failure message="AssertionError: one">E   AssertionError: one</failure>
+    </testcase>
+""",
+        failures=1,
+        errors=0,
+    )
+
+    result = runner._parse_junit_report(
+        report,
+        project_root=tmp_path,
+        failed_count=2,
+        errors=0,
     )
 
     assert result["enumeration_status"] == "incomplete"
@@ -427,7 +467,9 @@ def test_real_pytest_junit_results_are_enumerated(
     ids = result["failed_test_ids"] + result["error_test_ids"]
     assert ids == [expected_node_id]
     assert result["failure_details"][ids[0]]["tipo"] == expected_type
-    assert "generated xml file:" not in runner.LAST_RUN_LOG.read_text(encoding="utf-8")
+    log_lines = runner.LAST_RUN_LOG.read_text(encoding="utf-8").splitlines()
+    assert "generated xml file:" not in "\n".join(log_lines)
+    assert not any(line.startswith(("FAILED ", "ERROR ")) for line in log_lines)
 
 
 def test_explicit_pytest_xml_adds_only_generated_file_line(
