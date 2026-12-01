@@ -3147,11 +3147,11 @@
           "familia": "claude",
           "nivel": "alto",
           "instanceId": "opencode",
-          "model": "anthropic/claude-sonnet-5",
-          "effort": "high",
+          "model": "anthropic/claude-sonnet-5-5",
+          "effort": "medium",
           "cuenta": "api_directa",
           "orden": {
-            "messageId": "7922c951-a0a3-42e5-b8af-023c0101c161"
+            "messageId": "dd760f73-f430-4532-8104-af7485d0cf9d"
           }
         },
         {
@@ -3213,11 +3213,11 @@
           "familia": "claude",
           "nivel": "alto",
           "instanceId": "opencode",
-          "model": "anthropic/claude-sonnet-5",
-          "effort": "high",
+          "model": "anthropic/claude-sonnet-5-5",
+          "effort": "medium",
           "cuenta": "api_directa",
           "orden": {
-            "messageId": "7922c951-a0a3-42e5-b8af-023c0101c161"
+            "messageId": "dd760f73-f430-4532-8104-af7485d0cf9d"
           }
         },
         {

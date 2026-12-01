@@ -991,14 +991,34 @@ def test_real_derived_eligible_and_pending_posts():
     # suscripcion) por delante de claudeAgent, mientras alvarovans/brabander
     # siguen agotadas; "supervisora" deja de estar bloqueada en
     # pendiente_confirmacion porque este candidato trae su propio orden.
+    # Orden dd760f73 (2026-12-02) la SUSTITUYE solo para "co" y "supervisora":
+    # los CO van por opencode/anthropic-claude-sonnet-5-5 con esfuerzo medium;
+    # im.revisor y tr.triador conservan sonnet-5 high de la orden 7922c951.
     orden_opencode = "7922c951-a0a3-42e5-b8af-023c0101c161"
-    supervisora = module.resolve(assignments, "supervisora", backends)
-    assert (
-        supervisora["candidato"]["instanceId"],
-        supervisora["candidato"]["model"],
-        supervisora["candidato"]["cuenta"],
-        supervisora["orden"],
-    ) == ("opencode", "anthropic/claude-sonnet-5", "api_directa", orden_opencode)
+    orden_co = "dd760f73-f430-4532-8104-af7485d0cf9d"
+    for puesto in ("co", "supervisora"):
+        resuelto = module.resolve(assignments, puesto, backends)
+        assert (
+            resuelto["candidato"]["instanceId"],
+            resuelto["candidato"]["model"],
+            resuelto["candidato"]["effort"],
+            resuelto["candidato"]["cuenta"],
+            resuelto["orden"],
+        ) == (
+            "opencode",
+            "anthropic/claude-sonnet-5-5",
+            "medium",
+            "api_directa",
+            orden_co,
+        )
+    for puesto in ("im.revisor", "tr.triador"):
+        resuelto = module.resolve(assignments, puesto, backends)
+        assert (
+            resuelto["candidato"]["instanceId"],
+            resuelto["candidato"]["model"],
+            resuelto["candidato"]["effort"],
+            resuelto["orden"],
+        ) == ("opencode", "anthropic/claude-sonnet-5", "high", orden_opencode)
     # Orden c777967d (2026-11-27): lente_de_cierre y bucle_retro confirmados,
     # con reservas qwen3.6 > gemma4 > deepseek-free detras de la primera opcion.
     orden_reservas = "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
