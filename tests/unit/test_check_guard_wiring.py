@@ -121,6 +121,7 @@ EXPECTED_WIRED_REAL = {
     # prepush_check.py::run_backlog_admission_check (closeout, BLOQUEANTE --
     # el gate nace bloqueante: sin deuda que amnistiar, rango real 0 commits).
     "check_backlog_admission",
+    "check_last_run_untracked",  # WOT-2026-073c: cableado via import estatico en prepush_check.py (closeout, bloqueante)
     # WOT-2026-040g: cableado via import de nivel de funcion en
     # session_closeout.py::_step_report_non_attributable_rounds
     # (`from scripts.ensemble_dispatch import _read_scorecard`), que mete

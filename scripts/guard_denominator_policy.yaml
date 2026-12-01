@@ -280,6 +280,13 @@ guards:
     clase: external_targets
     skip_explicito: si
     nota: 'SKIP: 0 fichas pendientes en el canonico. No es un PASS y SKIP move-strays'
+  scripts/check_last_run_untracked.py:
+    clase: external_targets
+    skip_explicito: si
+    nota: 'universo = --project-root dado; mide si last-run.json (pytest-safe)
+      esta en git ls-files; SKIP nombrado si --project-root no es un
+      repositorio git (WOT-2026-073c, decision pendiente de confirmar por
+      CO-247)'
   scripts/check_launch_prompt_paths.py:
     clase: external_targets
     skip_explicito: 'no'

@@ -15,7 +15,8 @@ During (Proceso y Recursos):
       (5) git status --short
       (6) checks adicionales bloqueantes solo en closeout_mode (backlog contract,
           reconcile, handoff SHA, destination PII, closeout reconciliation,
-          motor<->destino integration, sibling-commit parity WOT-2026-056d)
+          motor<->destino integration, sibling-commit parity WOT-2026-056d,
+          last-run untracked guard WOT-2026-073c)
       (7) check_portable_memory_archive_schema.py --motor-root <root>
           (WOT-2026-035b; siempre, no solo en closeout_mode)
     - Ejecuta skills/validate_all.py de forma informacional (no bloqueante).
@@ -4434,6 +4435,54 @@ def run_unblock_trace_check(project_root: Path) -> CheckResult:
     )
 
 
+def run_last_run_untracked_check(project_root: Path) -> CheckResult:
+    """WOT-2026-073c: reject tracked pytest-safe runtime state.
+
+    Before: ``project_root`` identifies the repository whose index is being
+    closed, including an external destination repository.
+    During: invoke ``check_last_run_untracked.py`` and preserve its Git-based
+    measurement without inspecting the runtime file on disk.
+    After: return a blocking CheckResult so a tracked last-run stamp fails
+    closeout and an untracked or absent stamp passes this specific guard.
+
+    CO-247, WOT-2026-073c s.12 (L-233-04): a caller using a temporary non-Git
+    root receives an explicit non-blocking SKIP. A real Git measurement error
+    remains blocking; this compatibility path exists because prepush unit seams
+    intentionally use non-repository temp paths.
+    """
+    try:
+        from scripts import check_last_run_untracked
+    except ImportError:
+        import check_last_run_untracked  # type: ignore[no-redef]
+
+    result = run_subprocess_check(
+        cmd=[
+            sys.executable,
+            str(Path(check_last_run_untracked.__file__).resolve()),
+            "--project-root",
+            str(project_root),
+        ],
+        name="Last-run untracked guard (WOT-2026-073c)",
+        project_root=project_root,
+    )
+    result_detail = result.output.lower()
+    if not result.passed and (
+        "not a git repository" in result_detail
+        or "no es un repositorio git" in result_detail
+    ):
+        return CheckResult(
+            name=result.name,
+            passed=True,
+            output=(
+                f"SKIP: {project_root} no es un repositorio git, nada que auditar "
+                "(last-run untracked guard WOT-2026-073c)"
+            ),
+            is_blocking=False,
+            skipped=True,
+        )
+    return result
+
+
 def run_backlog_admission_check(project_root: Path) -> CheckResult:
     """WOT-2026-054m: puerta de admision anti-duplicado (PASO 0 cableado).
 
@@ -5281,6 +5330,9 @@ def run_preflight_check(
         # segunda mitad ocurre en el mismo cierre que ejecuta este gate.
         # SKIP nombrado si ningun commit de la ventana declara el trailer.
         results.append(run_sibling_commit_parity_check(project_root))
+        # 6r. Last-run untracked guard (WOT-2026-073c; BLOQUEANTE): el sello
+        # mutable de pytest-safe nunca debe mover HEAD en un closeout.
+        results.append(run_last_run_untracked_check(project_root))
 
     # 7. Portable Memory Archive Schema (WOT-2026-035b; bloqueante siempre,
     # no solo en closeout_mode: el archive puede corromperse en cualquier push)

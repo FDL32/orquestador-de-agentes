@@ -646,7 +646,8 @@ NOT_THE_LINK = {
 # never names motor_destination_link).
 # 220 -> 221: WOT-2026-143h added scripts/check_cold_script_imports.py (clean file: it never names motor_destination_link, so no new exemption).
 # 221 -> 222: WOT-2026-251b added scripts/check_test_load_independence.py (clean file: it never names motor_destination_link, so no new exemption).
-SCRIPTS_COUNT = 222
+# 222 -> 223: WOT-2026-073c added scripts/check_last_run_untracked.py (clean file: it never names motor_destination_link, so no new exemption).
+SCRIPTS_COUNT = 223
 CENSUS_DENOMINATOR = SCRIPTS_COUNT + 1
 
 # MEASURED on the 212 files (211 scripts/*.py + .agent/motor_checkpoint.py), 2026-11-02:
