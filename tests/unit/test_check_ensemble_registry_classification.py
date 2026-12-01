@@ -475,17 +475,13 @@ def test_lint_is_fast_enough_for_an_always_run_hook():
     assert (time.perf_counter() - start) / 20 < 0.1
 
 
-def test_lint_is_fast_enough_with_deterministic_clock(monkeypatch):
-    """The hook's timing assertion uses a fixed clock in the default suite."""
+def test_lint_is_stable_in_the_default_suite():
+    """The default suite exercises the hook and checks its domain result."""
     cfg = _real()
-    ticks = iter((100.0, 100.001))
-    monkeypatch.setattr(time, "perf_counter", lambda: next(ticks))
+    results = [cec.lint_registry(cfg) for _ in range(20)]
 
-    start = time.perf_counter()
-    for _ in range(20):
-        cec.lint_registry(cfg)
-
-    assert (time.perf_counter() - start) / 20 < 0.1
+    assert all(result == results[0] for result in results)
+    assert results[0] == []
 
 
 def test_lint_does_not_mutate_its_input():
