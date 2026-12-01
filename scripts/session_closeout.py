@@ -2067,20 +2067,21 @@ def _glob_work_plans(base: Path, ticket_id: str) -> list[Path]:
 
 
 def _root_authority_surfaces(root: Path, ticket_id: str) -> list[Path]:
-    """Superficies de `root` para `ticket_id`, en orden de precedencia
-    (review del Manager, B2 de WOT-2026-066i): el plan vivo activo es el
-    contrato en fuerza; los ficheros per-ticket vivos le siguen; el contrato
-    FROZEN es la fuente canonica cuando no hay nada vivo; el work_plan
-    ARCHIVADO es el ultimo recurso historico y NUNCA pisa al frozen.
+    """Superficies de `root` para `ticket_id`, en orden de precedencia.
 
-    Los work_plan per-ticket vivos se buscan en las DOS superficies donde
-    existen: `collaboration/` y `planning/` (WOT-2026-067k). Consultar solo la
-    primera dejaba fuera la que de verdad los aloja -- censo en ruta productiva
-    2026-09-09: `planning/` 9, `collaboration/` 0, `_archive/` 0 --, asi que el
-    lector miraba dos directorios VACIOS y un fail-closed correcto rechazaba un
-    campo que SI estaba declarado. Ambas son planes VIVOS y preceden al frozen;
-    su orden relativo entre si es indiferente porque una discordancia entre dos
-    superficies no se resuelve por orden, sino que es indecidible (D2).
+    Before: `root` es la raiz del repositorio y `ticket_id` el identificador
+        completo. El plan vivo activo es el contrato en fuerza; los ficheros
+        per-ticket vivos le siguen; el contrato FROZEN es la fuente canonica
+        cuando no hay nada vivo; el work_plan ARCHIVADO es el ultimo recurso
+        historico y NUNCA pisa al frozen.
+    During: busca los work_plan per-ticket vivos en `collaboration/` y
+        `planning/` (WOT-2026-067k), despues los contratos frozen y archivados,
+        y anade `FICHA_<ID>.md` como superficie normal inmediatamente despues
+        de los work_plan archivados y antes de `backlog.md`. Una discordancia
+        entre superficies no se resuelve por orden, sino que es indecidible
+        (D2).
+    After: devuelve la lista ordenada de superficies, con `backlog.md` como
+        ultimo recurso; no lee ni modifica el contenido y nunca lanza.
     """
     surfaces = [root / ".agent" / "collaboration" / "work_plan.md"]
     surfaces.extend(_glob_work_plans(root / ".agent" / "collaboration", ticket_id))
@@ -2089,6 +2090,7 @@ def _root_authority_surfaces(root: Path, ticket_id: str) -> list[Path]:
     surfaces.extend(
         _glob_work_plans(root / ".agent" / "collaboration" / "_archive", ticket_id)
     )
+    surfaces.append(root / ".agent" / "collaboration" / f"FICHA_{ticket_id}.md")
     # Ultimo recurso (WOT-2026-089m): la ficha del backlog. Solo la consulta
     # `_declared_authority_from_surfaces` cuando NINGUNA superficie anterior
     # declara, asi que no puede cambiar el veredicto de un ticket con contrato.
@@ -2133,11 +2135,14 @@ def _read_declared_delivery_authority(
 ) -> str | None:
     """Lee el `delivery_authority` DECLARADO para `ticket_id` (WOT-2026-066i D1).
 
-    Superficies de cada raiz, en orden de precedencia (B2 del review): el plan
-    vivo activo, los ficheros per-ticket vivos, el contrato frozen
-    (`ticket_contracts.md`), y los work_plan archivados al final -- un plan
-    archivado NUNCA pisa al contrato frozen vigente. Si dos superficies
-    declaran valores distintos, el lector devuelve None (fail-closed, D2).
+    Before: `ticket_id` es el identificador completo; `project_root` es la raiz
+        del proyecto que se consulta primero y `motor_root` la raiz del motor.
+    During: recorre, por raiz, el plan vivo activo, los ficheros per-ticket
+        vivos, el contrato frozen (`ticket_contracts.md`), los work_plan
+        archivados, la superficie normal exacta `FICHA_<ID>.md` inmediatamente
+        despues de los archivados y antes de `backlog.md`, y finalmente
+        `backlog.md` como ultimo recurso (B2 del review). Si dos superficies
+        declaran valores distintos, devuelve None (fail-closed, D2).
 
     Raices consultadas, en orden; la primera que declara un valor univoco gana:
 
@@ -2148,7 +2153,9 @@ def _read_declared_delivery_authority(
          (medido 2026-09-06: el contrato de un ticket de prefijo ajeno
          entregado al motor vive en el work_plan archivado del propio destino,
          con el campo declarado).
-      3. El DESTINO propio del ticket (`resolve_prefix`), mismas superficies --
+      3. La FICHA exacta `FICHA_<ID>.md` del destino, antes del `backlog.md`
+         ultimo recurso y sin glob ni fallback por prefijo.
+      4. El DESTINO propio del ticket (`resolve_prefix`), mismas superficies --
          leer contratos alojados en un destino es explicitamente legitimo
          (contrato WOT-2026-066i). Se omite cuando resuelve a project_root
          (ya cubierto por 1-2).

@@ -1773,6 +1773,16 @@ def _write_backlog(destino: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+def _write_ficha(destino: Path, ticket_id: str, authority: str | None = None) -> None:
+    """Write the exact per-ticket FICHA surface used by WOT-2026-089w."""
+    path = destino / ".agent" / "collaboration" / f"FICHA_{ticket_id}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = f"# Ficha {ticket_id}\n"
+    if authority is not None:
+        content += f"- delivery_authority: {authority}\n"
+    path.write_text(content, encoding="utf-8")
+
+
 _FICHA_902C = (
     "# Backlog\n\n"
     "### WOT-2026-902c - ficha sin contrato formado\n\n"
@@ -1837,6 +1847,108 @@ def test_backlog_table_row_mention_is_not_a_declaration(tmp_path: Path) -> None:
 
     assert result.status == "FAIL", result.detail
     assert "FAIL_TARGETS_MISSING" in result.detail
+
+
+def test_backlog_table_row_plus_exact_ficha_declares_authority(
+    tmp_path: Path,
+) -> None:
+    """m-01: an exact per-ticket FICHA supplies authority for a table row."""
+    motor, destino = _setup_two_repos(tmp_path)
+    ticket = "WOT-2026-903a"
+    _write_backlog(destino, f"| Alta | {ticket} | ficha separada |\n")
+    _write_ficha(destino, ticket, "repo_motor")
+    sha = _commit_file(motor, "src/a.py", "x = 1", f"{ticket}: feature")
+
+    result = session_closeout._step_write_loop_execution_targets(
+        destino, [ticket], None, False
+    )
+
+    assert result.status == "PASS", result.detail
+    assert sha in (destino / TARGETS_REL).read_text(encoding="utf-8")
+
+
+def test_ficha_conflicting_with_work_plan_fails_closed(tmp_path: Path) -> None:
+    """m-02: an exact FICHA conflicts with a work_plan and remains D2 None."""
+    root = tmp_path / "repo"
+    collab = root / ".agent" / "collaboration"
+    collab.mkdir(parents=True)
+    ticket = "WOT-2026-903d"
+    (collab / f"work_plan_{ticket}.md").write_text(
+        f"# Plan de Trabajo: {ticket}\n\n"
+        f"- **ID:** {ticket}\n"
+        "- delivery_authority: repo_destino\n",
+        encoding="utf-8",
+    )
+    _write_ficha(root, ticket, "repo_motor")
+
+    got = session_closeout._read_declared_delivery_authority(
+        ticket, root, root, None, None
+    )
+
+    assert got is None
+
+
+def test_neighbor_ficha_does_not_declare_for_ticket(tmp_path: Path) -> None:
+    """m-03: a FICHA whose filename has an extra suffix is not a declaration."""
+    root = tmp_path / "repo"
+    ticket = "WOT-2026-903b"
+    _write_ficha(root, f"{ticket}b", "repo_motor")
+
+    got = session_closeout._read_declared_delivery_authority(
+        ticket, root, root, None, None
+    )
+
+    assert got is None
+
+
+def test_missing_exact_ficha_keeps_targets_blocked(tmp_path: Path) -> None:
+    """m-04a: a table row without its exact FICHA remains blocking D2."""
+    motor, destino = _setup_two_repos(tmp_path)
+    ticket = "WOT-2026-903e"
+    _write_backlog(destino, f"| Alta | {ticket} | sin ficha |\n")
+    _commit_file(motor, "src/e.py", "x = 5", f"{ticket}: feature")
+
+    result = session_closeout._step_write_loop_execution_targets(
+        destino, [ticket], None, False
+    )
+
+    assert result.status == "FAIL", result.detail
+    assert result.blocking is True
+    assert "FAIL_TARGETS_MISSING" in result.detail
+
+
+def test_ficha_without_authority_keeps_targets_blocked(tmp_path: Path) -> None:
+    """m-04b: an exact FICHA without the field remains blocking D2."""
+    motor, destino = _setup_two_repos(tmp_path)
+    ticket = "WOT-2026-903f"
+    _write_backlog(destino, f"| Alta | {ticket} | ficha incompleta |\n")
+    _write_ficha(destino, ticket)
+    _commit_file(motor, "src/f.py", "x = 6", f"{ticket}: feature")
+
+    result = session_closeout._step_write_loop_execution_targets(
+        destino, [ticket], None, False
+    )
+
+    assert result.status == "FAIL", result.detail
+    assert result.blocking is True
+    assert "FAIL_TARGETS_MISSING" in result.detail
+
+
+def test_exact_ficha_precedes_backlog_ficha(tmp_path: Path) -> None:
+    """m-05: the exact FICHA wins over a conflicting backlog ficha."""
+    root = tmp_path / "repo"
+    ticket = "WOT-2026-903g"
+    _write_ficha(root, ticket, "repo_motor")
+    _write_backlog(
+        root,
+        f"### {ticket} - ficha legacy\n\n- delivery_authority: repo_destino\n",
+    )
+
+    got = session_closeout._read_declared_delivery_authority(
+        ticket, root, root, None, None
+    )
+
+    assert got == "repo_motor"
 
 
 def test_backlog_ficha_never_overrides_a_contract_surface(tmp_path: Path) -> None:
