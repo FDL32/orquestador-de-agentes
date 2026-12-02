@@ -379,6 +379,18 @@ def _materialized_real_template(  # noqa: C901 - marker-value fixture cases are 
             value = "ok"
         elif "DATE" in upper or "FECHA" in upper:
             value = "2026-12-02"
+        elif any(
+            name in upper
+            for name in (
+                "ID_COORDINADORA",
+                "HILO_PROPIO",
+                "OBJETIVO_TEXTO",
+                "CASCADA_CONTEXTO",
+            )
+        ):
+            value = "CO-245 (ancestro directo; el resto de la cadena y su estado de asiento: session_registry.json)"
+        elif "CADENCIA_MIN" in upper:
+            value = "15"
         else:
             value = "VALUE_" + re.sub(r"[^A-Za-z0-9]+", "_", marker).strip("_")
         values[marker] = value
@@ -4976,6 +4988,33 @@ def test_wot_2026_232e_d01_materialized_real_latido_has_parity(tmp_path, capsys,
     assert "parity-check: OK" in out
 
 
+@pytest.mark.parametrize("kind", ["latido", "arranque"])
+@pytest.mark.parametrize("heading_count", [0, 2])
+def test_wot_2026_232e_unreadable_addendum_is_rc2(
+    tmp_path, capsys, kind, heading_count
+):
+    """Una cardinalidad invalida del addendum es ilegible, no un traceback."""
+    template_name = (
+        "LATIDO_PLANTILLA.md" if kind == "latido" else "ARRANQUE_PLANTILLA.md"
+    )
+    if kind == "arranque" and heading_count == 0:
+        pytest.skip("ARRANQUE canonico no declara addendum y permite cero encabezados")
+    template, actual, _ = _materialized_real_template(tmp_path, template_name)
+    text = actual.read_text(encoding="utf-8")
+    text = re.sub(r"(?mi)^## .*addendum.*$", "", text)
+    if heading_count == 2:
+        text += "\n## Addendum del vuelo\n## Addendum del vuelo\n"
+    actual.write_text(text, encoding="utf-8")
+    args = (
+        _parity_argv(template, actual, role="coordinadora")
+        if kind == "latido"
+        else ["--motor-root", str(_ROOT), "--arranque-file", str(actual)]
+    )
+    rc, out = run(args, capsys)
+    assert rc == 2, out
+    assert "parity-check: ILEGIBLE" in out
+
+
 @pytest.mark.parametrize(
     ("case", "mutate", "needle"),
     [
@@ -5098,6 +5137,26 @@ def test_wot_2026_232e_d04_real_parity_wrapper_warn_is_nonblocking(
     assert "COMO reproducirlo" in result.detail
     assert "COMO revalidar" in result.detail
     assert "--parity" in result.detail
+
+
+def test_wot_2026_232e_parity_unexpected_exception_is_warn_nonblocking():
+    """Cualquier fallo inesperado del hijo mantiene el cierre no bloqueante."""
+    from scripts.closeout_steps.gates import step_latido_parity
+
+    def explode(*_args, **_kwargs):
+        raise ValueError("link corrupto")
+
+    result = step_latido_parity(
+        _ROOT,
+        False,
+        roster_path=None,
+        latido_files=["coordinadora=/tmp/latido.md"],
+        run_script_fn=explode,
+        process_diagnostic_fn=lambda _result: "diag",
+        step_result_cls=StepResult,
+    )
+    assert result.status == "WARN"
+    assert result.blocking is False
 
 
 def test_wot_2026_232e_d04_run_closeout_warn_does_not_return_one(tmp_path, monkeypatch):

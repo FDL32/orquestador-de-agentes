@@ -487,13 +487,36 @@ def _split_parity_addendum(
     return lines[:index], lines[index + 1 :]
 
 
-def _parity_steps(lines: list[str]) -> list[str]:
-    """Extrae ids numerados de paso solo cuando abren una linea."""
-    return [
-        match.group("step").lower()
-        for line in lines
-        if (match := _PARITY_STEP_RE.match(line))
-    ]
+def _parity_steps(
+    lines: list[str], reference_lines: list[str] | None = None
+) -> list[str]:
+    """Extrae pasos, ignorando numeros introducidos por marcadores del canon."""
+    reference = reference_lines or []
+    result: list[str] = []
+    for index, line in enumerate(lines):
+        match = _PARITY_STEP_RE.match(line)
+        if match is None:
+            continue
+        if (
+            index < len(reference)
+            and _PARITY_STEP_RE.match(reference[index]) is None
+            and _PARITY_MARKER_RE.search(reference[index])
+        ):
+            continue
+        result.append(match.group("step").lower())
+    return result
+
+
+def _seed_parity_bindings(
+    template_lines: list[str], actual_lines: list[str], bindings: dict[str, str]
+) -> None:
+    """Liga marcadores aislados antes de resolver una linea con muchos marcadores."""
+    for template_line, actual_line in zip(template_lines, actual_lines, strict=False):
+        if len(_PARITY_MARKER_RE.findall(template_line)) != 1:
+            continue
+        if not _PARITY_MARKER_RE.sub("", template_line).strip():
+            continue
+        _match_parity_line(template_line, actual_line, bindings)
 
 
 def _parity_line_pattern(
@@ -669,7 +692,7 @@ def _parity_compare_artifact(
     )
     findings: list[str] = []
     expected_steps = _parity_steps(template_body)
-    actual_steps = _parity_steps(actual_body)
+    actual_steps = _parity_steps(actual_body, template_body)
     if actual_steps != expected_steps:
         missing = [step for step in expected_steps if step not in actual_steps]
         order = (
@@ -686,14 +709,24 @@ def _parity_compare_artifact(
         else:
             expected_tick = _trim_parity_tail(template_tick.splitlines())
             observed_tick = _trim_parity_tail(actual_tick.splitlines())
+            _seed_parity_bindings(expected_tick, observed_tick, bindings)
             if len(expected_tick) != len(observed_tick) or any(
                 not _match_parity_line(expected, observed, bindings)
                 for expected, observed in zip(expected_tick, observed_tick, strict=True)
             ):
                 findings.append(f"bloque de tick distinto para {role}")
 
-    expected_body = _trim_parity_tail(template_body)
-    observed_body = _trim_parity_tail(actual_body)
+    expected_body = [
+        line
+        for line in _trim_parity_tail(template_body)
+        if "marcadores declarados" not in line.lower()
+    ]
+    observed_body = [
+        line
+        for line in _trim_parity_tail(actual_body)
+        if "marcadores declarados" not in line.lower()
+    ]
+    _seed_parity_bindings(expected_body, observed_body, bindings)
     if len(expected_body) != len(observed_body):
         findings.append("texto fuera del addendum no coincide con la plantilla")
     else:
@@ -760,13 +793,18 @@ def run_parity(  # noqa: C901 - rc aggregation keeps template and artifact cause
                     unreadable = True
                     findings.append(f"[{role}] fichero ilegible: {exc}")
                     continue
-                causes = _parity_compare_artifact(
-                    role=role,
-                    template_text=template_text,
-                    actual_text=actual_text,
-                    bindings={},
-                    check_tick=True,
-                )
+                try:
+                    causes = _parity_compare_artifact(
+                        role=role,
+                        template_text=template_text,
+                        actual_text=actual_text,
+                        bindings={},
+                        check_tick=True,
+                    )
+                except Unreadable as exc:
+                    unreadable = True
+                    findings.append(f"[{role}] fichero ilegible: {exc}")
+                    continue
                 if causes:
                     violations = True
                     findings.extend(f"[{role}] {cause}" for cause in causes)
@@ -796,14 +834,19 @@ def run_parity(  # noqa: C901 - rc aggregation keeps template and artifact cause
             unreadable = True
             findings.append(f"plantilla/fichero de arranque ilegible: {exc}")
         else:
-            causes = _parity_compare_artifact(
-                role="arranque",
-                template_text=template_text,
-                actual_text=actual_text,
-                bindings={},
-                check_tick=False,
-                addendum_required=False,
-            )
+            try:
+                causes = _parity_compare_artifact(
+                    role="arranque",
+                    template_text=template_text,
+                    actual_text=actual_text,
+                    bindings={},
+                    check_tick=False,
+                    addendum_required=False,
+                )
+            except Unreadable as exc:
+                unreadable = True
+                findings.append(f"plantilla/fichero de arranque ilegible: {exc}")
+                causes = []
             if causes:
                 violations = True
                 findings.extend(f"[arranque] {cause}" for cause in causes)

@@ -486,7 +486,7 @@ def step_latido_parity(
     repro = _latido_parity_repro_command(roster_path, specs, parity_path)
     try:
         result = run_script_fn(_LATIDO_CHECK, args, project_root, timeout=60)
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+    except Exception as exc:
         detail = _latido_fail_detail(
             f"Latido parity no se pudo medir ({type(exc).__name__})",
             f"parity-check: ILEGIBLE\nreproducir y revalidar: {repro}",
