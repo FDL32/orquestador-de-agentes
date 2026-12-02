@@ -62,12 +62,14 @@ def _from_template_args(
     *,
     role: str = "coordinadora",
     template: Path = LATIDO_TEMPLATE,
+    powershell: str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
 ) -> list[str]:
     """Build the complete explicit D2 command-line argument set.
 
     Before: ``roster`` and ``out`` identify the invocation's input and output.
     During: provide every non-roster marker as an explicit flag, including the
-    absolute PowerShell path and both heartbeat destinations.
+    PowerShell value (absolute by default, overridable by callers that need a
+    bare basename to exercise the d-03 mutant) and both heartbeat destinations.
     After: return arguments ready to append to the renderer command.
     """
 
@@ -92,7 +94,7 @@ def _from_template_args(
         "--python",
         sys.executable,
         "--powershell",
-        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        powershell,
         "--latido-coordinadora",
         str(tmp_path / "latido-coordinadora.md"),
         "--latido-supervisora",
@@ -127,7 +129,10 @@ def _run_wiring_gate(roster: Path, coordinator: Path, supervisor: Path):
 
     Before: ``roster`` and both role-specific heartbeat files are materialized.
     During: invoke the same CLI used by the flight heartbeat with the current
-    motor root, preserving subprocess boundaries and the literal return code.
+    motor root, pinning ``--python-exe`` to the interpreter that rendered the
+    heartbeats under test so the gate never resolves a different one via
+    ``FLIGHT_PYTHON``/``.venv``, preserving subprocess boundaries and the
+    literal return code.
     After: return the completed gate process for positive and negative controls.
     """
 
@@ -142,6 +147,8 @@ def _run_wiring_gate(roster: Path, coordinator: Path, supervisor: Path):
         f"supervisora={supervisor}",
         "--motor-root",
         str(ROOT),
+        "--python-exe",
+        sys.executable,
     ]
     return subprocess.run(command, capture_output=True, check=False)
 
@@ -266,14 +273,16 @@ def test_from_template_d02_rejects_predecessor_without_writing_out(
 def test_from_template_d03_wiring_gate_and_tr194_negative_control(
     tmp_path: Path,
 ) -> None:
-    """D3: both generated roles pass wiring and the TR-194 mutant fixture fails.
+    """D3: both generated roles pass wiring; the R5 mutant pair fails hermetically.
 
-    Before: the canonical template, a production-shaped roster, and the known
-    TR-194 synthetic violation fixture are available.
-    During: generate both roles, run the real gate, then run that same gate on
-    the synthetic negative control copied to both role paths.
-    After: the canonical pair returns rc 0 while the known violation returns
-    rc 1, so a permanently-green test harness is rejected.
+    Before: the canonical template and a production-shaped roster are available.
+    During: generate both roles canonically and run the real gate, then render
+    the same pair again with a bare (non-absolute) ``--powershell`` value --
+    mutant R5 declared in FICHA_WOT-2026-232c.md s.7 -- and run the same gate on
+    that mutated pair.
+    After: the canonical pair returns rc 0 while the mutated pair returns rc 1,
+    entirely in ``tmp_path`` via the renderer under test, with no external
+    fixture or sibling-worktree dependency (enmienda TR-247, 2026-12-02).
     """
 
     roster = _from_template_roster(tmp_path)
@@ -290,27 +299,18 @@ def test_from_template_d03_wiring_gate_and_tr194_negative_control(
     gate_output = gate.stdout.decode("utf-8") + gate.stderr.decode("utf-8")
     assert gate.returncode == 0, gate_output
 
-    synthetic_candidates = (
-        ROOT / "tests/sandbox/tr194/med_plantilla_sintetica.txt",
-        ROOT.parent / "triaje-tr194-20261129/tests/sandbox/tr194/"
-        "med_plantilla_sintetica.txt",
-    )
-    synthetic = next(
-        (candidate for candidate in synthetic_candidates if candidate.is_file()),
-        None,
-    )
-    assert synthetic is not None, "falta el control positivo sintético de TR-194"
-    synthetic_text = synthetic.read_text(encoding="utf-8")
-    synthetic_coordinator = tmp_path / "synthetic-coordinadora.md"
-    synthetic_supervisor = tmp_path / "synthetic-supervisora.md"
-    synthetic_coordinator.write_text(synthetic_text, encoding="utf-8")
-    synthetic_supervisor.write_text(synthetic_text, encoding="utf-8")
+    mutated_coordinator = tmp_path / "mutated-coordinadora.md"
+    mutated_supervisor = tmp_path / "mutated-supervisora.md"
+    for role, output in (
+        ("coordinadora", mutated_coordinator),
+        ("supervisora", mutated_supervisor),
+    ):
+        result = _run_from_template(
+            tmp_path, roster, output, role=role, powershell="powershell"
+        )
+        assert result.returncode == 0, result.stdout.decode("utf-8")
 
-    negative = _run_wiring_gate(
-        roster,
-        synthetic_coordinator,
-        synthetic_supervisor,
-    )
+    negative = _run_wiring_gate(roster, mutated_coordinator, mutated_supervisor)
     negative_output = negative.stdout.decode("utf-8") + negative.stderr.decode("utf-8")
     assert negative.returncode == 1, negative_output
 
