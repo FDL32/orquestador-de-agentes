@@ -119,6 +119,7 @@ _LIVE_STATE_GUARD_ALLOWLIST_PATH = (
 )
 _LIVE_STATE_GUARD_SYS_INSTALLED = "_codex_live_state_guard_installed"
 _LIVE_STATE_GUARD_SYS_CLASSIFIER = "_codex_live_state_guard_classifier"
+_LIVE_STATE_GUARD_SYS_OWNER = "_codex_live_state_guard_owner"
 _LIVE_STATE_GUARD_MODE = "record"
 _LIVE_STATE_CURRENT_NODEID: str | None = None
 _LIVE_STATE_CURRENT_PHASE = "import"
@@ -371,10 +372,16 @@ def _live_state_guard_bridge(event: str, args: tuple[object, ...]) -> None:
         return
 
 
-setattr(sys, _LIVE_STATE_GUARD_SYS_CLASSIFIER, _live_state_guard_callback)
-if not getattr(sys, _LIVE_STATE_GUARD_SYS_INSTALLED, False):
-    setattr(sys, _LIVE_STATE_GUARD_SYS_INSTALLED, True)
-    sys.addaudithook(_live_state_guard_bridge)
+_LIVE_STATE_GUARD_NAMESPACE = globals()
+_LIVE_STATE_GUARD_OWNER_NAMESPACE = getattr(sys, _LIVE_STATE_GUARD_SYS_OWNER, None)
+if _LIVE_STATE_GUARD_OWNER_NAMESPACE is None:
+    setattr(sys, _LIVE_STATE_GUARD_SYS_OWNER, _LIVE_STATE_GUARD_NAMESPACE)
+    setattr(sys, _LIVE_STATE_GUARD_SYS_CLASSIFIER, _live_state_guard_callback)
+    if not getattr(sys, _LIVE_STATE_GUARD_SYS_INSTALLED, False):
+        setattr(sys, _LIVE_STATE_GUARD_SYS_INSTALLED, True)
+        sys.addaudithook(_live_state_guard_bridge)
+elif _LIVE_STATE_GUARD_OWNER_NAMESPACE is _LIVE_STATE_GUARD_NAMESPACE:
+    setattr(sys, _LIVE_STATE_GUARD_SYS_CLASSIFIER, _live_state_guard_callback)
 
 
 # Add project root FIRST, then .agent directory to path so tests can import

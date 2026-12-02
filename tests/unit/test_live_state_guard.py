@@ -92,7 +92,9 @@ assert calls[0].__name__ == '_live_state_guard_bridge'
     assert result.returncode == 0, result.stderr
 
 
-def test_live_roots_are_narrow_and_exclusions_have_priority() -> None:
+def test_live_roots_are_narrow_and_exclusions_have_priority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Included roots are live, while repo/TEMP/worktrees always stay excluded."""
     assert guard._is_live_state_path(Path.home() / ".codex" / "state.json")
     assert guard._is_live_state_path(
@@ -106,7 +108,17 @@ def test_live_roots_are_narrow_and_exclusions_have_priority() -> None:
     assert not guard._is_live_state_path(
         Path.home() / "fake_.t3" / "userdata" / "logs" / "fixture.txt"
     )
-    repo_path_with_t3_prefix = guard.PROJECT_ROOT / "inside-worktree.txt"
+    fake_project_root = Path.home() / ".t3" / "worktrees" / "fake-motor-checkout"
+    normalized_fake_project_root = guard._live_state_guard_normalize_path(
+        fake_project_root
+    )
+    assert normalized_fake_project_root is not None
+    monkeypatch.setattr(
+        guard,
+        "_LIVE_STATE_GUARD_EXCLUDED_ROOTS",
+        (*guard._LIVE_STATE_GUARD_EXCLUDED_ROOTS, normalized_fake_project_root),
+    )
+    repo_path_with_t3_prefix = fake_project_root / "inside-worktree.txt"
     assert (
         str(repo_path_with_t3_prefix)
         .lower()
@@ -375,6 +387,59 @@ assert len(calls) == 1, len(calls)
 sys._codex_live_state_guard_classifier = lambda event, args: seen.append('current')
 bridge('open', ('ignored', 'r', 0))
 assert seen == ['current'], seen
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=guard.PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("mode", ["block", "record"])
+def test_secondary_conftest_load_cannot_replace_active_guard(mode: str) -> None:
+    """A second conftest namespace cannot usurp the live classifier."""
+    script = f"""
+import importlib
+import importlib.util
+import pathlib
+import sys
+
+calls = []
+native_addaudithook = sys.addaudithook
+def counting_addaudithook(callback):
+    calls.append(callback)
+    native_addaudithook(callback)
+sys.addaudithook = counting_addaudithook
+path = pathlib.Path({str(guard.PROJECT_ROOT / "tests" / "conftest.py")!r})
+sys.path.insert(0, str(path.parent))
+import conftest as canonical
+canonical._LIVE_STATE_GUARD_MODE = {mode!r}
+canonical._LIVE_STATE_CURRENT_NODEID = 'secondary-load-node'
+canonical._LIVE_STATE_CURRENT_PHASE = 'call'
+spec = importlib.util.spec_from_file_location('conftest_secondary', path)
+secondary = importlib.util.module_from_spec(spec)
+assert spec.loader is not None
+spec.loader.exec_module(secondary)
+assert len(calls) == 1, len(calls)
+assert sys._codex_live_state_guard_classifier is canonical._live_state_guard_callback
+target = pathlib.Path.home() / '.codex' / 'wot-2026-176h-secondary.txt'
+if {mode!r} == 'block':
+    try:
+        target.write_text('probe', encoding='utf-8')
+    except canonical.LiveStateGuardError:
+        pass
+    else:
+        raise AssertionError('secondary conftest load bypassed block mode')
+else:
+    target.write_text('probe', encoding='utf-8')
+    target.unlink()
+    entries = list(canonical._LIVE_STATE_GUARD_ENTRIES.values())
+    assert entries, entries
+    assert entries[-1]['nodeid'] == 'secondary-load-node', entries[-1]
+    assert entries[-1]['phase'] == 'call', entries[-1]
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
