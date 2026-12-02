@@ -104,6 +104,30 @@ La supervisora verifica en su latido que ningún worker Claude parado por límit
 quede sin atención con `parados_pendientes` falso. Si persiste, avisa primero a
 la coordinadora y después al usuario.
 
+## Despertar programado de la coordinadora
+
+Orden de usuario `7c1ff621-a7f1-4b98-bc16-f9561f618fc9` (2026-12-02). El latido
+periodico no basta para el retorno: detecta la renovacion con retraso.
+
+1. Mientras haya workers en `brabander` por agotamiento de `alvarovans`, la
+   coordinadora mantiene una tarea programada puntual ligada a su hilo
+   (`schedule_task` con `schedule.type` igual a `once` y `bindToCurrentThread`)
+   entre uno y dos minutos despues del reset medido de la ventana agotada
+   (`despertar_en` del estado v2). La crea en el mismo turno en que registra
+   `workers_en_refugio`, o en el primer tick que encuentre refugio sin una
+   tarea puntual futura.
+2. Al despertar mide el cupo con el guard y con las lineas de cupo del tick.
+3. Si `alvarovans` esta renovada (por debajo de la cuota de retorno de P41),
+   mueve a `claudeAgent_alvarovans`, con el mismo modelo y entre turnos
+   (P-1.5, nunca interrumpiendo un turno), los IM y TR vivos que esten en
+   `claudeAgent`, aplica el deber de revivir y registra
+   `workers_en_preferida`.
+4. Si no esta renovada, o la lectura no trae dato numerico, no la da por
+   renovada: informa al usuario de la hora nueva, o de que no se pudo medir, y
+   programa otro despertar (o aplica `REINTENTAR_DESPERTAR`).
+5. En un relevo, la tarea queda ligada al hilo de la saliente: la entrante crea
+   la suya y la saliente borra la anterior.
+
 ## Límite del refugio y cableado
 
 `brabander` es el refugio operativo de la coordinadora y de la supervisora. Si

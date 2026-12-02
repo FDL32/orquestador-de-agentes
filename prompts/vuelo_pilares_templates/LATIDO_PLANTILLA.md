@@ -29,7 +29,7 @@
 
 7. Mide cupo y cuenta con `{{COMANDO_CUPO_OPCIONAL}}`. Si queda vacío o no
    hay proveedor configurado, declara «NO MEDIDO» con aviso: nunca verde
-   silencioso.
+   silencioso. Con IM o TR en refugio, asegura el despertar puntual: «Despertar programado de la coordinadora», `docs/protocol/ciclo_cuentas_madre_hija.md`.
 
 8. En los envíos usa prefijo `mcp:`, modo queue y comprueba la entrega.
 
