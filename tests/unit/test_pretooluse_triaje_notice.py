@@ -8,6 +8,7 @@ case remains silent and successful.
 """
 
 import importlib.util
+import io
 import json
 import os
 import re
@@ -650,3 +651,167 @@ def test_m02_recursive_string_pattern_is_casefolded(tmp_path):
         userprofile=home,
     )
     assert _output(result)["additionalContext"]
+
+
+def _write_base_provider_log(
+    userprofile: Path, uuid_: str, content: bytes = b""
+) -> Path:
+    """Create a present base log for direct bounded-probe tests."""
+    log_dir = userprofile / ".t3" / "userdata" / "logs" / "provider"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log = log_dir / f"events.mcp-{uuid_}.log"
+    log.write_bytes(content)
+    return log
+
+
+def test_g01_thread_probe_includes_rotated_segments(tmp_path, monkeypatch):
+    """A session id in a numeric rotation resolves its base MCP thread."""
+    hook = _load_hook_module()
+    uuid_ = "12345678-1234-4123-8123-123456789012"
+    home = tmp_path / "home"
+    _write_base_provider_log(home, uuid_)
+    rotated = (
+        home / ".t3" / "userdata" / "logs" / "provider" / (f"events.mcp-{uuid_}.log.1")
+    )
+    rotated.write_text(
+        json.dumps({"session_id": SYNTHETIC_SESSION_ID}), encoding="utf-8"
+    )
+    monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: home))
+
+    assert hook._thread_for_session(SYNTHETIC_SESSION_ID) == f"mcp:{uuid_}"
+
+
+def test_g02_thread_probe_matches_structured_session_field_only(tmp_path, monkeypatch):
+    """A raw UUID in another event cannot select the wrong thread."""
+    hook = _load_hook_module()
+    wrong_uuid = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+    right_uuid = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb"
+    home = tmp_path / "home"
+    wrong = _write_base_provider_log(
+        home,
+        wrong_uuid,
+        json.dumps({"payload": f"foreign session {SYNTHETIC_SESSION_ID}"}).encode(),
+    )
+    right = _write_base_provider_log(
+        home,
+        right_uuid,
+        json.dumps({"session_id": SYNTHETIC_SESSION_ID}).encode(),
+    )
+    now = right.stat().st_mtime
+    os.utime(wrong, (now + 2, now + 2))
+    os.utime(right, (now + 1, now + 1))
+    monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: home))
+
+    assert hook._thread_for_session(SYNTHETIC_SESSION_ID) == f"mcp:{right_uuid}"
+
+
+def test_g03_thread_probe_normalizes_rotated_name_to_base_uuid(tmp_path, monkeypatch):
+    """A complete base-plus-rotation fixture returns no rotation suffix."""
+    hook = _load_hook_module()
+    uuid_ = "cccccccc-3333-4333-8333-cccccccccccc"
+    home = tmp_path / "home"
+    _write_base_provider_log(home, uuid_)
+    rotated = (
+        home / ".t3" / "userdata" / "logs" / "provider" / (f"events.mcp-{uuid_}.log.1")
+    )
+    rotated.write_text(
+        '{ "session_id" : "' + SYNTHETIC_SESSION_ID + '" }', encoding="utf-8"
+    )
+    monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: home))
+
+    assert hook._thread_for_session(SYNTHETIC_SESSION_ID) == f"mcp:{uuid_}"
+
+
+@pytest.mark.parametrize("case", ["boundary", "deep", "budget"])
+def test_g04_thread_probe_reads_backwards_with_overlap_and_budget(
+    tmp_path, monkeypatch, case
+):
+    """The probe finds boundary/deep matches without reading a whole log."""
+    hook = _load_hook_module()
+    uuid_ = "dddddddd-4444-4444-8444-dddddddddddd"
+    home = tmp_path / "home"
+    log = _write_base_provider_log(home, uuid_)
+    block = 64 * 1024
+    if case == "boundary":
+        payload = bytearray(b"x" * (block * 2 + 128))
+        marker = b'{"session_id":"' + SYNTHETIC_SESSION_ID.encode() + b'"}'
+        boundary = block + 128
+        start = boundary - (len(marker) // 2)
+        payload[start : start + len(marker)] = marker
+    else:
+        total_size = 5 * 1024 * 1024 + 128
+        payload = bytearray(b"x" * total_size)
+        marker = b'{"session_id":"' + SYNTHETIC_SESSION_ID.encode() + b'"}'
+        payload[total_size - 1_500_000 : total_size - 1_500_000 + len(marker)] = marker
+    log.write_bytes(payload)
+
+    counters = {"read": 0, "seek": []}
+    original_open = hook.Path.open
+
+    class CountingHandle:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def __enter__(self):
+            self._handle.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._handle.__exit__(*args)
+
+        def read(self, size=-1):
+            data = self._handle.read(size)
+            counters["read"] += len(data)
+            return data
+
+        def seek(self, offset, whence=0):
+            counters["seek"].append((offset, whence))
+            return self._handle.seek(offset, whence)
+
+    def counting_open(path, *args, **kwargs):
+        return CountingHandle(original_open(path, *args, **kwargs))
+
+    monkeypatch.setattr(hook.Path, "open", counting_open)
+    monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: home))
+
+    assert hook._thread_for_session(SYNTHETIC_SESSION_ID) == f"mcp:{uuid_}"
+    assert counters["read"] <= 2 * 1024 * 1024
+    assert counters["read"] < len(payload)
+    assert any(whence == os.SEEK_END for _, whence in counters["seek"])
+
+
+def test_g05_main_match_emits_only_additional_context(tmp_path):
+    """A valid match emits exactly the informational hook payload."""
+    project, home = _synthetic_project_with_log(
+        tmp_path, [_synthetic_active_entry()], SYNTHETIC_ACTIVE_CODE
+    )
+    result = _run(
+        _event(SYNTHETIC_SESSION_ID, {"prompt": "triaje del backlog"}, cwd=project),
+        userprofile=home,
+    )
+    assert (result.returncode, result.stderr) == (0, "")
+    payload = json.loads(result.stdout)
+    assert set(payload) == {"hookSpecificOutput"}
+    output = payload["hookSpecificOutput"]
+    assert set(output) == {"hookEventName", "additionalContext"}
+    assert output["hookEventName"] == "PreToolUse"
+    assert output["additionalContext"]
+
+
+def test_g05_main_internal_error_stays_silent_and_successful(monkeypatch):
+    """An internal predicate error remains fail-open at the main boundary."""
+    hook = _load_hook_module()
+
+    def raise_internal_error(_payload):
+        raise RuntimeError("synthetic registry failure")
+
+    monkeypatch.setattr(hook, "_should_notice", raise_internal_error)
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    monkeypatch.setattr(hook.sys, "stdin", io.StringIO("{}"))
+    monkeypatch.setattr(hook.sys, "stdout", stdout)
+    monkeypatch.setattr(hook.sys, "stderr", stderr)
+
+    assert hook._main() == 0
+    assert stdout.getvalue() == ""
+    assert stderr.getvalue() == ""

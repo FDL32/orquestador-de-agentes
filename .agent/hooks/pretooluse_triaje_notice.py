@@ -12,6 +12,7 @@ successful; a match prints only additionalContext JSON.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from collections.abc import Iterator
@@ -22,6 +23,9 @@ from typing import Any
 SUPPORTED_TOOLS = {"Agent", "Task", "mcp__t3-code__delegate_task"}
 ACTIVE_PREFIX = re.compile(r"^ACTIVA(?:\s|$)")
 MCP_LOG_NAME = re.compile(r"events\.mcp-([0-9a-f-]+)\.log$", re.IGNORECASE)
+_MCP_LOG_BLOCK_SIZE = 64 * 1024
+_MCP_LOG_OVERLAP = 60
+_MCP_LOG_READ_BUDGET = 2 * 1024 * 1024
 
 
 def _find_project_root(cwd: Path) -> Path:
@@ -206,35 +210,60 @@ def _session_id(payload: dict[str, Any]) -> str | None:
 
 
 def _thread_for_session(session_id: str) -> str | None:
-    """Resolve a session id through a bounded, fragile provider-log probe.
+    """Resolve a session id through bounded reverse provider-log probes.
 
     Before: provider logs are an undocumented T3 source and may change format;
-        the bare-UUID match is also ambiguous because foreign UUIDs may be
-        quoted in another log's first 8 KB (declared attribution limit: first
-        match in mtime order wins, and failure stays silent).
-    During: an empty session id is rejected up front, at most the newest 16
-        logs are read, only through their first 8192 bytes; a matching
-        filename UUID supplies the thread id.
-    After: ``mcp:<uuid>`` is returned, or resolution fails silently without a
-        wider scan.
+        only base logs identify the newest sixteen candidate threads.
+    During: each selected base log expands to its numeric rotated segments;
+        every segment is scanned from its end in 64 KiB blocks with 60-byte
+        overlap and a 2 MiB per-segment budget for the structured session id.
+    After: ``mcp:<uuid>`` is returned for the first matching base thread, or
+        resolution fails silently without a wider scan.
     """
     if not session_id:
         return None
     try:
         log_dir = Path.home() / ".t3" / "userdata" / "logs" / "provider"
-        logs = sorted(
+        base_logs = sorted(
             log_dir.glob("events.mcp-*.log"),
             key=lambda path: path.stat().st_mtime,
             reverse=True,
         )[:16]
-        needle = session_id.encode("utf-8")
-        for path in logs:
-            with path.open("rb") as handle:
-                if needle not in handle.read(8192):
-                    continue
-            match = MCP_LOG_NAME.search(path.name)
-            if match:
-                return "mcp:" + match.group(1)
+        session_pattern = re.compile(
+            rb'"session_id"\s*:\s*"' + re.escape(session_id.encode("utf-8")) + rb'"'
+        )
+        for base_path in base_logs:
+            base_match = MCP_LOG_NAME.search(base_path.name)
+            if base_match is None:
+                continue
+            base_name = base_path.name
+            uuid_ = base_match.group(1)
+            segments = [
+                candidate
+                for candidate in log_dir.glob(f"events.mcp-{uuid_}.log*")
+                if candidate.name == base_name
+                or (
+                    candidate.name.startswith(base_name + ".")
+                    and candidate.name[len(base_name) + 1 :].isdigit()
+                )
+            ]
+            segments.sort(key=lambda path: (path.name != base_name, path.name))
+            for segment in segments:
+                with segment.open("rb") as handle:
+                    end = handle.seek(0, os.SEEK_END)
+                    remaining = _MCP_LOG_READ_BUDGET
+                    while end > 0 and remaining > 0:
+                        size = min(_MCP_LOG_BLOCK_SIZE, remaining, end)
+                        start = end - size
+                        handle.seek(start, os.SEEK_SET)
+                        chunk = handle.read(size)
+                        if session_pattern.search(chunk):
+                            return "mcp:" + uuid_
+                        consumed = len(chunk)
+                        if not consumed or start == 0:
+                            break
+                        remaining -= consumed
+                        end = start + _MCP_LOG_OVERLAP
     except (OSError, UnicodeError, RuntimeError, ValueError):
         pass
     return None
