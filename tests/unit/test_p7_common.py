@@ -392,6 +392,30 @@ def test_git_tracked_files_or_empty_requires_full_non_repo_diagnostic(
         p7_common.git_tracked_files_or_empty_if_no_repo(origin)
 
 
+def test_git_tracked_files_or_empty_preserves_unrelated_git_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    subprocess.run(["git", "-C", str(origin), "init", "-q"], check=True)
+    monkeypatch.setattr(
+        p7_common,
+        "_git",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            [],
+            1,
+            stdout="",
+            stderr="fatal: detected dubious ownership in repository",
+        ),
+    )
+
+    with pytest.raises(
+        p7_common.ArchiveError,
+        match=r"^git ls-files fallo \(rc=1\)$",
+    ):
+        p7_common.git_tracked_files_or_empty_if_no_repo(origin)
+
+
 def test_ttl_only_generates_candidates(tmp_path: Path) -> None:
     path = tmp_path / "candidate.txt"
     path.write_text("keep", encoding="utf-8")

@@ -218,11 +218,14 @@ def git_tracked_files_or_empty_if_no_repo(project_root: Path) -> set[str]:
     )
     if proc.returncode:
         stderr = (proc.stderr or "").lower()
-        git_entry = _git_discovery_dotgit_entry(Path(project_root))
-        if git_entry is not None:
-            raise ArchiveError(f".git presente pero git no lo reconoce: {git_entry}")
-        if "not a git repository (or any of the parent directories)" in stderr:
-            return set()
+        if "not a git repository" in stderr:
+            git_entry = _git_discovery_dotgit_entry(Path(project_root))
+            if git_entry is not None:
+                raise ArchiveError(
+                    f".git presente pero git no lo reconoce: {git_entry}"
+                )
+            if "not a git repository (or any of the parent directories)" in stderr:
+                return set()
         raise ArchiveError(f"git ls-files fallo (rc={proc.returncode})")
     return {item.replace("\\", "/") for item in (proc.stdout or "").split("\0") if item}
 
