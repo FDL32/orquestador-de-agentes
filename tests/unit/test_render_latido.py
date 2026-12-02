@@ -122,6 +122,30 @@ def _run_from_template(tmp_path: Path, roster: Path, out: Path, **kwargs: object
     return subprocess.run(command, capture_output=True, check=False)
 
 
+def _run_wiring_gate(roster: Path, coordinator: Path, supervisor: Path):
+    """Run the production wiring gate against two rendered heartbeats.
+
+    Before: ``roster`` and both role-specific heartbeat files are materialized.
+    During: invoke the same CLI used by the flight heartbeat with the current
+    motor root, preserving subprocess boundaries and the literal return code.
+    After: return the completed gate process for positive and negative controls.
+    """
+
+    command = [
+        sys.executable,
+        str(ROOT / "scripts/flight/check_latido_alert_wiring.py"),
+        "--roster-path",
+        str(roster),
+        "--latido-file",
+        f"coordinadora={coordinator}",
+        "--latido-file",
+        f"supervisora={supervisor}",
+        "--motor-root",
+        str(ROOT),
+    ]
+    return subprocess.run(command, capture_output=True, check=False)
+
+
 @pytest.mark.parametrize("role_key", ["orquestador", "coordinadora"])
 @pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
 def test_from_template_d01_renders_both_roles_and_roster_keys(
@@ -237,6 +261,58 @@ def test_from_template_d02_rejects_predecessor_without_writing_out(
     assert result.returncode == 2
     assert "DIFERENCIAS:" in result.stdout.decode("utf-8")
     assert not out.exists()
+
+
+def test_from_template_d03_wiring_gate_and_tr194_negative_control(
+    tmp_path: Path,
+) -> None:
+    """D3: both generated roles pass wiring and the TR-194 mutant fixture fails.
+
+    Before: the canonical template, a production-shaped roster, and the known
+    TR-194 synthetic violation fixture are available.
+    During: generate both roles, run the real gate, then run that same gate on
+    the synthetic negative control copied to both role paths.
+    After: the canonical pair returns rc 0 while the known violation returns
+    rc 1, so a permanently-green test harness is rejected.
+    """
+
+    roster = _from_template_roster(tmp_path)
+    coordinator = tmp_path / "latido-coordinadora.md"
+    supervisor = tmp_path / "latido-supervisora.md"
+    for role, output in (
+        ("coordinadora", coordinator),
+        ("supervisora", supervisor),
+    ):
+        result = _run_from_template(tmp_path, roster, output, role=role)
+        assert result.returncode == 0, result.stdout.decode("utf-8")
+
+    gate = _run_wiring_gate(roster, coordinator, supervisor)
+    gate_output = gate.stdout.decode("utf-8") + gate.stderr.decode("utf-8")
+    assert gate.returncode == 0, gate_output
+
+    synthetic_candidates = (
+        ROOT / "tests/sandbox/tr194/med_plantilla_sintetica.txt",
+        ROOT.parent / "triaje-tr194-20261129/tests/sandbox/tr194/"
+        "med_plantilla_sintetica.txt",
+    )
+    synthetic = next(
+        (candidate for candidate in synthetic_candidates if candidate.is_file()),
+        None,
+    )
+    assert synthetic is not None, "falta el control positivo sintético de TR-194"
+    synthetic_text = synthetic.read_text(encoding="utf-8")
+    synthetic_coordinator = tmp_path / "synthetic-coordinadora.md"
+    synthetic_supervisor = tmp_path / "synthetic-supervisora.md"
+    synthetic_coordinator.write_text(synthetic_text, encoding="utf-8")
+    synthetic_supervisor.write_text(synthetic_text, encoding="utf-8")
+
+    negative = _run_wiring_gate(
+        roster,
+        synthetic_coordinator,
+        synthetic_supervisor,
+    )
+    negative_output = negative.stdout.decode("utf-8") + negative.stderr.decode("utf-8")
+    assert negative.returncode == 1, negative_output
 
 
 _REAL_STEP9_CO_72 = "Procedimiento: ARRANQUE_CO-72 s.1 y PROTOCOLO_POSTCOMPACTACION_CO-54.md s.2 y PROTOCOLO_POSTCOMPACTACION_CO-55.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-56.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-57.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-58.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-59.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-60.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-61.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-62.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-63.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-64.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-65.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-66.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-67.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-68.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-69.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-70.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-71.md s.3 y s.4 (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor."
