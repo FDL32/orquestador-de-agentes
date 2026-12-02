@@ -3146,24 +3146,12 @@
           "tipo": "t3_session",
           "familia": "claude",
           "nivel": "alto",
-          "instanceId": "opencode",
-          "model": "anthropic/claude-sonnet-5-5",
-          "effort": "medium",
-          "cuenta": "api_directa",
-          "orden": {
-            "messageId": "dd760f73-f430-4532-8104-af7485d0cf9d"
-          }
-        },
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-5",
           "effort": "high",
           "cuenta": "brabander",
           "orden": {
-            "messageId": "65186640-db5c-488c-8ae6-d7d5d014dc27"
+            "messageId": "a9d29213-723a-4f5f-b82a-6c361165cb8d"
           }
         }
       ],
@@ -3212,22 +3200,13 @@
           "tipo": "t3_session",
           "familia": "claude",
           "nivel": "alto",
-          "instanceId": "opencode",
-          "model": "anthropic/claude-sonnet-5-5",
-          "effort": "medium",
-          "cuenta": "api_directa",
-          "orden": {
-            "messageId": "dd760f73-f430-4532-8104-af7485d0cf9d"
-          }
-        },
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-5",
           "effort": "high",
-          "cuenta": "brabander"
+          "cuenta": "brabander",
+          "orden": {
+            "messageId": "a9d29213-723a-4f5f-b82a-6c361165cb8d"
+          }
         }
       ],
       "nivel": "alto",
@@ -3272,22 +3251,13 @@
           "tipo": "t3_session",
           "familia": "claude",
           "nivel": "medio",
-          "instanceId": "opencode",
-          "model": "anthropic/claude-sonnet-5",
-          "effort": "high",
-          "cuenta": "api_directa",
-          "orden": {
-            "messageId": "7922c951-a0a3-42e5-b8af-023c0101c161"
-          }
-        },
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-sonnet-5",
           "effort": "high",
-          "cuenta": "alvarovans"
+          "cuenta": "alvarovans",
+          "orden": {
+            "messageId": "a9d29213-723a-4f5f-b82a-6c361165cb8d"
+          }
         },
         {
           "tipo": "t3_session",
@@ -3374,24 +3344,12 @@
           "tipo": "t3_session",
           "familia": "claude",
           "nivel": "medio",
-          "instanceId": "opencode",
-          "model": "anthropic/claude-sonnet-5",
-          "effort": "high",
-          "cuenta": "api_directa",
-          "orden": {
-            "messageId": "7922c951-a0a3-42e5-b8af-023c0101c161"
-          }
-        },
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
           "model": "claude-sonnet-5",
           "effort": "high",
           "cuenta": "alvarovans",
           "orden": {
-            "messageId": "de725ecb-37ee-46c7-8540-ea3c40b86b83"
+            "messageId": "a9d29213-723a-4f5f-b82a-6c361165cb8d"
           }
         },
         {
