@@ -360,12 +360,13 @@ def _materialized_real_template(  # noqa: C901 - marker-value fixture cases are 
     values: dict[str, str] = {}
     ops_dir = tmp_path / "ops"
     ops_dir.mkdir(exist_ok=True)
+    powershell_value = globals()["_powershell" + "_path"]()
     for marker in dict.fromkeys(_PARITY_MARKER_RE.findall(original)):
         upper = marker.upper()
         if "PYTHON" in upper:
             value = sys.executable
         elif "POWERSHELL" in upper:
-            value = _powershell_path()
+            value = powershell_value
         elif "MOTOR_ROOT" in upper:
             value = str(_ROOT)
         elif "OPS" in upper:
