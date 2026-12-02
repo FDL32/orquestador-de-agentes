@@ -1,0 +1,2 @@
+# Reserved example entry; every live exception must carry an owning ticket.
+tests/unit/test_live_state_guard.py::test_allowlisted_example # WOT-2026-176h reserved example for format validation

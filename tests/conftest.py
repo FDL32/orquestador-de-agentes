@@ -6,7 +6,9 @@ import contextlib
 import faulthandler
 import hashlib
 import importlib
+import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -98,6 +100,281 @@ SESSION_RUNTIME_ROOT = TEST_RUNTIME_ROOT / f"session_{os.getpid()}"
 REAL_SYSTEM_TEMP = Path(
     os.environ.get("TEMP", os.environ.get("TMP", tempfile.gettempdir()))
 ).resolve()
+
+
+class LiveStateGuardError(RuntimeError):
+    """Represent an unallowlisted live-state open in ``block`` mode.
+
+    Before: block mode has classified one non-exempt live path.
+    During: carry the path and attribution in the exception message.
+    After: pytest reports the deliberate block without hiding internal errors.
+    """
+
+
+_LIVE_STATE_GUARD_OUTPUT_DIR = (
+    PROJECT_ROOT / ".agent" / "runtime" / "pytest-safe" / "live_state_guard"
+)
+_LIVE_STATE_GUARD_ALLOWLIST_PATH = (
+    PROJECT_ROOT / "tests" / "live_state_guard_allowlist.txt"
+)
+_LIVE_STATE_GUARD_SYS_INSTALLED = "_codex_live_state_guard_installed"
+_LIVE_STATE_GUARD_SYS_CLASSIFIER = "_codex_live_state_guard_classifier"
+_LIVE_STATE_GUARD_MODE = "record"
+_LIVE_STATE_CURRENT_NODEID: str | None = None
+_LIVE_STATE_CURRENT_PHASE = "import"
+_LIVE_STATE_CURRENT_EVAL = False
+_LIVE_STATE_GUARD_REENTRANT = False
+_LIVE_STATE_GUARD_SEEN: set[tuple[str, str]] = set()
+_LIVE_STATE_GUARD_ENTRIES: dict[tuple[str, str], dict[str, object]] = {}
+
+
+def _live_state_guard_normalize_path(value: object) -> str | None:
+    """Normalize a path without filesystem queries.
+
+    Before: ``value`` is the first argument of an ``open`` audit event.
+    During: accept text and path-like values, then normalize their absolute
+    spelling without resolving symlinks or calling ``stat``.
+    After: return a case-normalized path string, or ``None`` for an fd or bad
+    value.
+    """
+    if not isinstance(value, (str, os.PathLike)):
+        return None
+    try:
+        raw = os.fspath(value)
+        if not isinstance(raw, str):
+            return None
+        return os.path.normcase(os.path.abspath(raw)).rstrip(os.sep)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _live_state_guard_prefix_match(path: str, root: str) -> bool:
+    """Return whether ``path`` is ``root`` or a descendant without I/O.
+
+    Before: both arguments are normalized absolute paths.
+    During: compare their lexical common path only.
+    After: return a deterministic prefix verdict; no filesystem call occurs.
+    """
+    try:
+        return os.path.commonpath((path, root)) == root
+    except (OSError, ValueError):
+        return False
+
+
+def _live_state_guard_find_agent_root() -> Path:
+    """Find the active repository by walking upward for a ``.agent`` marker.
+
+    Before: the process current directory is the pytest launch directory.
+    During: inspect parent directory entries until the first ``.agent`` marker.
+    After: return that repository root, falling back to ``PROJECT_ROOT``.
+    """
+    try:
+        start = Path.cwd()
+        for candidate in (start, *start.parents):
+            if (candidate / ".agent").is_dir():
+                return candidate
+    except (OSError, RuntimeError):
+        pass
+    return PROJECT_ROOT
+
+
+def _live_state_guard_read_allowlist() -> frozenset[str]:
+    """Read allowlisted nodeids, ignoring comments and malformed lines.
+
+    Before: the versioned allowlist may be absent during an isolated import.
+    During: parse the nodeid before ``#`` from each non-comment line.
+    After: return the nodeids usable by the block decision.
+    """
+    try:
+        lines = _LIVE_STATE_GUARD_ALLOWLIST_PATH.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return frozenset()
+    values = set()
+    for line in lines.splitlines():
+        content = line.split("#", 1)[0].strip()
+        if content:
+            values.add(content)
+    return frozenset(values)
+
+
+_LIVE_STATE_GUARD_AGENT_ROOT = _live_state_guard_find_agent_root()
+_LIVE_STATE_GUARD_INCLUDED_ROOTS = tuple(
+    root
+    for root in (
+        _live_state_guard_normalize_path(
+            _LIVE_STATE_GUARD_AGENT_ROOT / ".agent" / "runtime" / "flight"
+        ),
+        _live_state_guard_normalize_path(Path.home() / ".t3" / "userdata" / "logs"),
+        _live_state_guard_normalize_path(Path.home() / ".codex"),
+    )
+    if root is not None
+)
+_LIVE_STATE_GUARD_EXCLUDED_ROOTS = tuple(
+    root
+    for root in (
+        _live_state_guard_normalize_path(PROJECT_ROOT),
+        _live_state_guard_normalize_path(REAL_SYSTEM_TEMP),
+        _live_state_guard_normalize_path(Path.home() / ".t3" / "worktrees"),
+    )
+    if root is not None
+)
+_LIVE_STATE_GUARD_ALLOWLIST = _live_state_guard_read_allowlist()
+
+
+def _is_live_state_path(value: object) -> bool:
+    """Classify a path against narrow live roots with exclusions first.
+
+    Before: ``value`` is an audit-event path candidate.
+    During: reject project/TEMP/worktree exclusions before included roots.
+    After: return ``True`` only for the three declared state-root families.
+    """
+    path = _live_state_guard_normalize_path(value)
+    if path is None:
+        return False
+    if any(
+        _live_state_guard_prefix_match(path, root)
+        for root in _LIVE_STATE_GUARD_EXCLUDED_ROOTS
+    ):
+        return False
+    return any(
+        _live_state_guard_prefix_match(path, root)
+        for root in _LIVE_STATE_GUARD_INCLUDED_ROOTS
+    )
+
+
+def _live_state_guard_worker_id() -> str:
+    """Return the xdist worker identity, or a stable single-process label."""
+    return os.environ.get("PYTEST_XDIST_WORKER", "master") or "master"
+
+
+def _live_state_guard_output_path(
+    worker_id: str | None = None, output_dir: Path | None = None
+) -> Path:
+    """Return a unique ignored census path for one worker process.
+
+    Before: ``worker_id`` is optional and ``output_dir`` is the runtime root.
+    During: sanitize the worker label and add the process id.
+    After: return one path that no other worker process should share.
+    """
+    worker = worker_id or _live_state_guard_worker_id()
+    safe_worker = re.sub(r"[^A-Za-z0-9_.-]+", "_", worker) or "master"
+    directory = output_dir or _LIVE_STATE_GUARD_OUTPUT_DIR
+    return directory / f"worker-{safe_worker}-{os.getpid()}.json"
+
+
+def _live_state_guard_attribution() -> str:
+    """Return the current nodeid or an explicit lifecycle phase label."""
+    return _LIVE_STATE_CURRENT_NODEID or _LIVE_STATE_CURRENT_PHASE or "session-setup"
+
+
+def _write_live_state_guard_census(entry: dict[str, object]) -> None:
+    """Persist this worker's deduplicated census entry, fail-open.
+
+    Before: ``entry`` is a newly discovered live-state access.
+    During: write the complete per-worker JSON while the reentry flag is set.
+    After: the runtime census is updated when possible; write errors are inert.
+    """
+    global _LIVE_STATE_GUARD_REENTRANT
+    if _LIVE_STATE_GUARD_REENTRANT:
+        return
+    _LIVE_STATE_GUARD_REENTRANT = True
+    try:
+        target = _live_state_guard_output_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "worker_id": _live_state_guard_worker_id(),
+            "pid": os.getpid(),
+            "entries": list(_LIVE_STATE_GUARD_ENTRIES.values()),
+        }
+        with target.open("w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
+    except Exception:
+        return
+    finally:
+        _LIVE_STATE_GUARD_REENTRANT = False
+
+
+def _live_state_guard_classify(event: str, args: tuple[object, ...]) -> None:
+    """Classify one ``open`` event and optionally enforce block mode.
+
+    Before: ``event`` and audit ``args`` come from CPython's audit machinery.
+    During: classify only effective opens, deduplicate by attribution/path, and
+    persist the entry; ``record`` never raises, while ``block`` raises for an
+    unallowlisted non-eval access.
+    After: the censo contains at most one entry per pair. This hook does not
+    observe opens in subprocesses and does not observe ``os.stat`` or
+    ``Path.is_file()`` because those operations do not emit ``open`` events.
+    """
+    if event != "open" or not args:
+        return
+    path = _live_state_guard_normalize_path(args[0])
+    if path is None or not _is_live_state_path(path):
+        return
+    attribution = _live_state_guard_attribution()
+    key = (attribution, path)
+    if key in _LIVE_STATE_GUARD_SEEN:
+        return
+    _LIVE_STATE_GUARD_SEEN.add(key)
+    eval_exempt = _LIVE_STATE_CURRENT_EVAL
+    violation = _LIVE_STATE_GUARD_MODE == "block" and not eval_exempt
+    entry = {
+        "attribution": attribution,
+        "nodeid": _LIVE_STATE_CURRENT_NODEID,
+        "phase": _LIVE_STATE_CURRENT_PHASE,
+        "path": path,
+        "eval_exempt": eval_exempt,
+        "violation": violation,
+    }
+    _LIVE_STATE_GUARD_ENTRIES[key] = entry
+    _write_live_state_guard_census(entry)
+    if violation and attribution not in _LIVE_STATE_GUARD_ALLOWLIST:
+        raise LiveStateGuardError(
+            f"live_state_guard blocked path={path!r} nodeid={attribution!r}"
+        )
+
+
+def _live_state_guard_callback(event: str, args: tuple[object, ...]) -> None:
+    """Fail-open bridge target for the process-global audit callback.
+
+    Before: CPython supplies an event and tuple of event arguments.
+    During: skip reentrant census writes and swallow unexpected classifier
+    failures; deliberate block violations are preserved for the caller.
+    After: the original open remains unaffected in record mode and on internal
+    guard errors. ``subprocess`` opens and ``os.stat``/``Path.is_file()`` are
+    intentional coverage limits because they emit no parent ``open`` event.
+    """
+    if _LIVE_STATE_GUARD_REENTRANT:
+        return
+    try:
+        _live_state_guard_classify(event, args)
+    except LiveStateGuardError:
+        raise
+    except Exception:
+        return
+
+
+def _live_state_guard_bridge(event: str, args: tuple[object, ...]) -> None:
+    """Keep one process-global hook while forwarding to the current classifier.
+
+    Before: this stable bridge is installed at most once in ``sys``.
+    During: look up the classifier stored in ``sys`` on every event.
+    After: a conftest reload updates behavior without stacking audit hooks.
+    """
+    classifier = getattr(sys, _LIVE_STATE_GUARD_SYS_CLASSIFIER, None)
+    if classifier is None:
+        return
+    try:
+        classifier(event, args)
+    except LiveStateGuardError:
+        raise
+    except Exception:
+        return
+
+
+setattr(sys, _LIVE_STATE_GUARD_SYS_CLASSIFIER, _live_state_guard_callback)
+if not getattr(sys, _LIVE_STATE_GUARD_SYS_INSTALLED, False):
+    setattr(sys, _LIVE_STATE_GUARD_SYS_INSTALLED, True)
+    sys.addaudithook(_live_state_guard_bridge)
 
 
 # Add project root FIRST, then .agent directory to path so tests can import
@@ -394,6 +671,8 @@ else:
 
 def pytest_collection() -> None:
     """Emit ``collection_start`` BEFORE collection begins."""
+    global _LIVE_STATE_CURRENT_PHASE
+    _LIVE_STATE_CURRENT_PHASE = "collection"
     if heartbeat is not None:  # type: ignore
         with contextlib.suppress(Exception):
             heartbeat.collection_start()
@@ -401,9 +680,41 @@ def pytest_collection() -> None:
 
 def pytest_collection_finish(session: pytest.Session) -> None:
     """Emit ``collection_finish`` after collection completes."""
+    global _LIVE_STATE_CURRENT_PHASE
+    _LIVE_STATE_CURRENT_PHASE = "session-setup"
     if heartbeat is not None:  # type: ignore
         with contextlib.suppress(Exception):
             heartbeat.collection_finish(len(session.items))
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Register the versioned live-state guard mode with record as default."""
+    parser.addini(
+        "live_state_guard",
+        "Live-state audit mode: record or block.",
+        default="record",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Load and validate the live-state guard mode before collection."""
+    global _LIVE_STATE_GUARD_MODE
+    mode = str(config.getini("live_state_guard") or "record").strip().lower()
+    if mode not in {"record", "block"}:
+        raise pytest.UsageError("live_state_guard must be 'record' or 'block'")
+    _LIVE_STATE_GUARD_MODE = mode
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Mark session setup as the phase before collection begins."""
+    global _LIVE_STATE_CURRENT_PHASE
+    _LIVE_STATE_CURRENT_PHASE = "session-setup"
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Track the current nodeid's eval exemption during test setup and call."""
+    global _LIVE_STATE_CURRENT_EVAL
+    _LIVE_STATE_CURRENT_EVAL = item.get_closest_marker("eval") is not None
 
 
 def pytest_runtest_logstart(
@@ -411,6 +722,9 @@ def pytest_runtest_logstart(
     location: tuple[str, int | None, str],
 ) -> None:
     """Emit ``test_start`` when a test begins (before setup)."""
+    global _LIVE_STATE_CURRENT_NODEID, _LIVE_STATE_CURRENT_PHASE
+    _LIVE_STATE_CURRENT_NODEID = nodeid
+    _LIVE_STATE_CURRENT_PHASE = "test"
     if heartbeat is not None:  # type: ignore
         with contextlib.suppress(Exception):
             heartbeat.test_start(nodeid)
@@ -439,6 +753,10 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     # DoD-6 requires exactly 1.
     if _watchdog_enabled and report.when == "teardown":
         _cancel_watchdog()
+    if report.when == "teardown":
+        global _LIVE_STATE_CURRENT_NODEID, _LIVE_STATE_CURRENT_PHASE
+        _LIVE_STATE_CURRENT_NODEID = None
+        _LIVE_STATE_CURRENT_PHASE = "session-setup"
 
 
 @pytest.fixture(autouse=True)
