@@ -481,7 +481,28 @@ def _sweep_corpus(
         coverage.append(f"{len(entries):5} de {path}")
     # La misma leccion vive en varias copias del archive: sin esto ocupaba 4 de los
     # 5 vecinos (medido) y el barrido ensenaba dos candidatos.
-    return list(dict.fromkeys(corpus)), coverage
+    deduplicated = list(dict.fromkeys(corpus))
+    reserved_labels = {(surface, label) for surface, label, _text in deduplicated}
+    used_labels: set[tuple[str, str]] = set()
+    next_suffix: dict[tuple[str, str], int] = {}
+    uniquely_labelled: list[tuple[str, str, str]] = []
+    for surface, label, text in deduplicated:
+        base_key = (surface, label)
+        unique_label = label
+        if base_key in used_labels:
+            suffix = next_suffix.get(base_key, 1) + 1
+            while (surface, f"{label}#{suffix}") in reserved_labels or (
+                surface,
+                f"{label}#{suffix}",
+            ) in used_labels:
+                suffix += 1
+            unique_label = f"{label}#{suffix}"
+            next_suffix[base_key] = suffix
+        else:
+            next_suffix[base_key] = 1
+        used_labels.add((surface, unique_label))
+        uniquely_labelled.append((surface, unique_label, text))
+    return uniquely_labelled, coverage
 
 
 def _levels_table(motor_root: Path) -> str:

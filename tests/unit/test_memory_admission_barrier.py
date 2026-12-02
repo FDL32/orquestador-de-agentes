@@ -273,3 +273,39 @@ def test_the_same_lesson_in_two_copies_is_listed_once(tmp_path: Path) -> None:
     r = _promote(canon, "--project-root", project)
 
     assert r.stdout.count("archive:obs-vieja") == 1, r.stdout
+
+
+def test_distinct_archive_texts_with_same_label_keep_their_own_neighbour_text(
+    tmp_path: Path,
+) -> None:
+    """Cada vecino del archive conserva su texto aunque comparta etiqueta."""
+    from scripts import reconcile_portable_memory as module
+
+    canon, _ = _make_worktree_pair(tmp_path)
+    project = _project(canon)
+    motor = _isolated_motor(tmp_path)
+    first = _obs("architecture", "WOT-2026-041j")
+    first["signal"] = "senal compartida texto primero"
+    second = _obs("architecture", "WOT-2026-041k")
+    second["signal"] = "senal compartida texto segundo"
+    archive = canon / _archive_rel("2026-01")
+    _write(archive, [first])
+
+    _single_sheet, single_digest = module.admission_sheet(
+        [{"id": "obs-candidato", "signal": "senal compartida"}],
+        motor_root=motor,
+        dest=canon,
+        project_root=str(project),
+    )
+    _write(archive, [first, second])
+
+    sheet, digest = module.admission_sheet(
+        [{"id": "obs-candidato", "signal": "senal compartida"}],
+        motor_root=motor,
+        dest=canon,
+        project_root=str(project),
+    )
+
+    assert digest == single_digest
+    assert "archive:architecture\nsenal compartida texto primero" in sheet
+    assert "archive:architecture#2\nsenal compartida texto segundo" in sheet
