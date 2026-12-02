@@ -64,3 +64,12 @@ d74fa2e9cfa3302c6a4353a8739664be10bbaa55:tests/unit/test_comms_alert.py:generic-
 # -> 1 hallazgo; con esta huella -> no leaks found. Decision del usuario 81d6acec (2026-11-30T08:42:38Z).
 # Deuda: la fixture debe construir la cabecera PEM en ejecucion (ficha pendiente de alta, K-158).
 94b00f1a26b8808c2ca73af801acf4be4daf66e8:tests/unit/test_check_presuite.py:private-key:427
+
+# WOT-2026-252a (commit 3b20d54e): falso positivo de gitleaks en tests/unit/test_flight_stall_check.py,
+# linea 7152 (detalle completo en FICHA_WOT-2026-252a.md del ticket; no se reproduce aqui el texto
+# exacto de la linea para no generar un nuevo hallazgo autorreferencial sobre este mismo comentario).
+# No es una credencial: es un identificador de la libreria estandar winreg usado dentro de una fixture
+# de test del detector del indexador de Windows Search. Decision del usuario (T3
+# 4bf6b006-73c0-47b9-a540-67d5c2b19e6c, hilo de CO-247, "A."; confirmada por Telegram
+# 2026-12-02T20:09:34Z, "Las dos.").
+3b20d54ebc5ed8ca566c117276f43a62f970f0cc:tests/unit/test_flight_stall_check.py:generic-api-key:7152
