@@ -62,14 +62,23 @@ def is_reparse_or_link(path: Path) -> bool:
 
 def walk_files_no_links(top: Path) -> list[Path]:
     """Before: ``top`` is a directory whose links must not be traversed.
-    During: walk with link-following disabled and prune reparse directories.
-    After: return sorted regular files, excluding every link or failed probe.
+    During: walk with link-following disabled, prune reparse directories, and
+    convert directory-listing failures into ``ArchiveError``.
+    After: return sorted regular files, excluding links, or fail closed when a
+    directory cannot be listed.
     """
     top = Path(top)
     if not top.is_dir() or is_reparse_or_link(top):
         return []
     result: list[Path] = []
-    for root, dirs, files in os.walk(top, topdown=True, followlinks=False):
+
+    def raise_walk_error(error: OSError) -> None:
+        failed_path = getattr(error, "filename", None) or top
+        raise ArchiveError(f"no se pudo listar {failed_path}: {error}") from error
+
+    for root, dirs, files in os.walk(
+        top, topdown=True, onerror=raise_walk_error, followlinks=False
+    ):
         root_path = Path(root)
         dirs[:] = [d for d in dirs if not is_reparse_or_link(root_path / d)]
         for name in files:

@@ -226,13 +226,22 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _tree_rows(root: Path) -> list[dict[str, Any]]:
     """Before: ``root`` is a real directory.
-    During: enumerate files and empty directories without following links.
-    After: return deterministic rows including metadata and digests.
+    During: enumerate files and empty directories without following links, and
+    convert directory-listing failures into ``ArchiveTreeError``.
+    After: return deterministic rows including metadata and digests, or fail
+    closed when a directory cannot be listed.
     """
     if not root.is_dir() or p7_common.is_reparse_or_link(root):
         raise ArchiveTreeError(f"invalid origin: {root}")
     rows: list[dict[str, Any]] = []
-    for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+
+    def raise_walk_error(error: OSError) -> None:
+        failed_path = getattr(error, "filename", None) or root
+        raise ArchiveTreeError(f"no se pudo listar {failed_path}: {error}") from error
+
+    for current, dirs, files in os.walk(
+        root, topdown=True, onerror=raise_walk_error, followlinks=False
+    ):
         current_path = Path(current)
         dirs[:] = [
             name

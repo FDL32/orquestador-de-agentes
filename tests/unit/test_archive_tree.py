@@ -7,7 +7,6 @@ After: the test file documents the fail-closed archive contract.
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import inspect
 import json
@@ -2066,7 +2065,7 @@ def test_a03_characterizes_current_direct_unreadable_retire(
 ) -> None:
     """Before: a direct child becomes unreadable during retirement.
     During: run the current retirement path with an incomplete manifest.
-    After: characterize the pre-fix late OSError and the already removed file.
+    After: verify the fix rejects the incomplete tree before deleting files.
 
     The unreadable directory is simulated by intercepting ``os.scandir`` only
     for this temporary path.  This keeps the characterization independent from
@@ -2098,11 +2097,10 @@ def test_a03_characterizes_current_direct_unreadable_retire(
     monkeypatch.setattr(archive_tree, "active_processes", lambda _origin: [])
     monkeypatch.setattr(archive_tree.os, "scandir", deny_secret)
 
-    with pytest.raises(OSError) as failure:
+    with pytest.raises(archive_tree.ArchiveTreeError, match="no se pudo listar"):
         archive_tree._retire(origin, archive, "family", record, manifest)
 
-    assert failure.value.errno in {errno.ENOTEMPTY, errno.EEXIST, 145}
-    assert not visible.exists()
+    assert visible.exists()
     assert hidden.exists()
     assert secret.exists()
 
