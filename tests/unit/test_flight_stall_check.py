@@ -7,6 +7,7 @@ lleva comms_alert.py y notify_user.ps1 al lado). Nada avisa de verdad: ``notify`
 """
 
 import ast
+import builtins
 import datetime as dt
 import importlib.util
 import json
@@ -243,6 +244,14 @@ class Box:
         self.monkeypatch = monkeypatch
         self.clock = Clock()
         self.m = _load()
+        # All legacy heartbeat tests stay hermetic: indexer-specific tests use
+        # the real probe module with an injected registry double below.
+        self.m.read_indexer_registry = lambda **_kwargs: {
+            "label": "OK",
+            "findings": [],
+            "item_count": 0,
+            "num_subkeys": 0,
+        }
         self.ca = self.m._load_alert()
         self.ca.configure(str(self.ops))  # para sembrar claves antes del primer tick
         self.sent = []
@@ -2616,9 +2625,10 @@ def test_m03_resto_de_detectores_sigue_registrado_igual(box):
         "im-sin-asentar",
         "busqueda-huerfana",
         "l6",
+        "indexador",
     }
     assert set(box.m.DETECTOR_NAMES) == expected
-    assert len(box.m.DETECTOR_NAMES) == len(expected) == 14
+    assert len(box.m.DETECTOR_NAMES) == len(expected) == 15
 
 
 def test_m04_estado_con_eventos_abiertos_retirados_se_resuelven_y_otros_siguen_abiertos(
@@ -3863,6 +3873,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
         "im-sin-asentar",
         "busqueda-huerfana",
         "l6",
+        "indexador",
     }
     cases = [
         ("ACTIVO", {"enabled": True, "chat_ids": [111]}, None, []),
@@ -3900,7 +3911,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
             == 0
         )
         assert [call[0][0] for call in calls] == expected_keys
-        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 14
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 15
 
 
 def test_wot248a_tick_sin_marcador_es_identico_a_base_real(
@@ -7099,3 +7110,302 @@ def test_im_sin_asentar_m05_public_alert_repeats_acknowledges_and_resolves(box):
     box.m._reconcile(box.ca, {}, [], args)
     assert "event:" + key not in box.ca.load_state()
     assert "event:other-session" in box.ca.load_state()
+
+
+class _IndexerFakeKey:
+    def __init__(self, kind, name="", values=None):
+        self.kind = kind
+        self.name = name
+        self.values = values or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+class _IndexerFakeWinreg:
+    HKEY_LOCAL_MACHINE = object()
+    KEY_WOW64_64KEY = 0x0100
+    KEY_READ = 0x0001
+
+    def __init__(self, item_count, rules=None, open_error=None):
+        self.item_count = item_count
+        self.rules = rules or []
+        self.open_error = open_error
+        self.open_calls = []
+        self.parent = _IndexerFakeKey("parent")
+        self.children = {
+            name: _IndexerFakeKey("child", name, values) for name, values in self.rules
+        }
+
+    def OpenKey(self, root, path, reserved=0, access=0):  # noqa: N802
+        self.open_calls.append((root, path, reserved, access))
+        if self.open_error is not None:
+            raise self.open_error
+        if root is self.HKEY_LOCAL_MACHINE:
+            assert path == (
+                "SOFTWARE\\Microsoft\\Windows Search\\CrawlScopeManager\\"
+                "Windows\\SystemIndex\\WorkingSetRules"
+            )
+            assert access == self.KEY_WOW64_64KEY | self.KEY_READ
+            return self.parent
+        assert root is self.parent
+        return self.children[path]
+
+    def QueryValueEx(self, key, name):  # noqa: N802
+        if key is self.parent:
+            assert name == "ItemCount"
+            return self.item_count, 4
+        return key.values[name], 4
+
+    def QueryInfoKey(self, key):  # noqa: N802
+        if key is self.parent:
+            return len(self.rules), 0, 0
+        return 0, len(key.values), 0
+
+    def EnumKey(self, key, index):  # noqa: N802
+        assert key is self.parent
+        return self.rules[index][0]
+
+    def EnumValue(self, key, index):  # noqa: N802
+        name, value = list(key.values.items())[index]
+        return name, value, 4
+
+
+def _indexer_rules(paths, include=0):
+    return [
+        (
+            f"rule-{index}",
+            {"Url": path, "Include": include},
+        )
+        for index, path in enumerate(paths)
+    ]
+
+
+def test_wot252a_registry_reads_value_and_subkeys_with_64_bit_access(box, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    fake = _IndexerFakeWinreg(4, _indexer_rules(["C:/other"] * 4, include=1))
+
+    result = box.m._load_indexer_probe().read_indexer_registry(winreg_module=fake)
+
+    assert result["item_count"] == 4
+    assert result["num_subkeys"] == 4
+    assert [call[1] for call in fake.open_calls] == [
+        "SOFTWARE\\Microsoft\\Windows Search\\CrawlScopeManager\\"
+        "Windows\\SystemIndex\\WorkingSetRules",
+        "rule-0",
+        "rule-1",
+        "rule-2",
+        "rule-3",
+    ]
+
+
+def test_wot252a_item_count_discrepancy_is_own_finding(box, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    fake = _IndexerFakeWinreg(5, _indexer_rules(["C:/other"] * 4, include=1))
+
+    result = box.m._load_indexer_probe().read_indexer_registry(
+        winreg_module=fake, roots=()
+    )
+
+    assert "indexador-discrepancia-conteo" in [item[0] for item in result["findings"]]
+    assert result["label"] == "AVISO"
+
+
+@pytest.mark.parametrize("error", [PermissionError("denied"), OSError("broken")])
+def test_wot252a_registry_open_failure_is_visible_blind_finding(
+    box, monkeypatch, error
+):
+    monkeypatch.setattr(sys, "platform", "win32")
+    fake = _IndexerFakeWinreg(0, open_error=error)
+
+    result = box.m._load_indexer_probe().read_indexer_registry(winreg_module=fake)
+
+    assert result["label"] == "CIEGO"
+    assert result["findings"] == [
+        ("indexador-ciego", "AVISO", "No se pudo leer WorkingSetRules")
+    ]
+
+
+def test_wot252a_file_not_found_is_also_blind(box, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    fake = _IndexerFakeWinreg(0, open_error=FileNotFoundError("missing"))
+
+    result = box.m._load_indexer_probe().read_indexer_registry(winreg_module=fake)
+
+    assert result["label"] == "CIEGO"
+    assert result["findings"][0][0] == "indexador-ciego"
+
+
+def test_wot252a_non_windows_is_explicit_and_does_not_import_winreg(box, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    real_import = builtins.__import__
+
+    def fail_winreg_import(name, *args, **kwargs):
+        if name == "winreg":
+            raise AssertionError("winreg no debe importarse fuera de Windows")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_winreg_import)
+    result = box.m._load_indexer_probe().read_indexer_registry()
+
+    assert result["label"] == "NO-APLICA"
+    assert result["findings"][0][0] == "indexador-no-aplica"
+
+
+def test_wot252a_control_positive_blocks_real_winreg_import_for_test_doubles(
+    box, monkeypatch
+):
+    monkeypatch.setattr(sys, "platform", "win32")
+    real_import = builtins.__import__
+
+    def fail_real_winreg(name, *args, **kwargs):
+        if name == "winreg":
+            raise AssertionError("los tests no pueden importar el winreg real")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_real_winreg)
+    fake = _IndexerFakeWinreg(0, [])
+    result = box.m._load_indexer_probe().read_indexer_registry(
+        winreg_module=fake, roots=()
+    )
+
+    assert result["label"] == "OK"
+    assert fake.open_calls
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [(501, "AVISO"), (1001, "ACCION")],
+)
+def test_wot252a_named_thresholds_are_observable(box, monkeypatch, count, expected):
+    monkeypatch.setattr(sys, "platform", "win32")
+    fake = _IndexerFakeWinreg(
+        count,
+        _indexer_rules([f"C:/other/{index}" for index in range(count)], include=1),
+    )
+
+    result = box.m._load_indexer_probe().read_indexer_registry(
+        winreg_module=fake, roots=()
+    )
+
+    assert result["label"] == expected
+    assert result["findings"][-1][0] == "indexador-umbral-" + expected.casefold()
+
+
+def test_wot252a_ancestor_exclusions_do_not_warn_but_uncovered_root_does(
+    box, monkeypatch
+):
+    monkeypatch.setattr(sys, "platform", "win32")
+    paths = [
+        "C:/Users/test/repo/.agent",
+        "C:/Users/test/repo/tests",
+        "C:/Users/test/.t3",
+        "C:/Users/test/orca",
+        "C:/Users/test/orquestador_de_agentes_dev",
+        "C:/Users/test/" + "tmp_" + "or8",
+        "C:/Users/test/AppData/Local",
+        "C:/",
+        "C:/tmp",
+        "C:/w",
+    ]
+    fake = _IndexerFakeWinreg(10, _indexer_rules(paths, include=0))
+
+    result = box.m._load_indexer_probe().read_indexer_registry(winreg_module=fake)
+
+    missing = [
+        item for item in result["findings"] if item[0] == "indexador-raiz-sin-excluir"
+    ]
+    assert len(missing) == 1
+    assert "Proyectos_Python" in missing[0][2]
+
+
+def test_wot252a_detector_uses_existing_notify_channel_and_deduplicates(
+    box, monkeypatch
+):
+    monkeypatch.setattr(
+        box.m,
+        "read_indexer_registry",
+        lambda: {
+            "label": "ACCION",
+            "findings": [("indexador-umbral-accion", "AVISO", "too many")],
+            "item_count": 1001,
+            "num_subkeys": 1001,
+        },
+    )
+    found, broke = box.m._detect({}, {}, "indexador")
+    args = types.SimpleNamespace(baseline=False, dry_run=False)
+
+    assert not broke
+    assert box.m._notify_all(box.ca, found, args, {}) == 1
+    assert len(box.sent) == 1
+    assert box.m._notify_all(box.ca, found, args, {}) == 1
+    assert len(box.sent) == 1
+
+
+def test_wot252a_probe_is_lazy_and_documented_without_writes_or_com(box):
+    probe_path = Path(box.m.__file__).with_name("indexer_registry_probe.py")
+    source = probe_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    winreg_imports = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        and any(alias.name == "winreg" for alias in node.names)
+    ]
+    assert winreg_imports
+
+    def inside_function(node):
+        parent = parents.get(node)
+        while parent is not None:
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return True
+            parent = parents.get(parent)
+        return False
+
+    assert all(inside_function(node) for node in winreg_imports)
+    lowered = ast.get_docstring(tree).casefold()
+    for phrase in (
+        "winreg",
+        "64 bits",
+        "perezoso",
+        "500",
+        "1000",
+        "informe",
+        "aviso",
+        "accion",
+        "indexador-ciego",
+        "indexador-no-aplica",
+        "indexador-discrepancia-conteo",
+        "indexador-raiz-sin-excluir",
+    ):
+        assert phrase in lowered
+    for production_path in (
+        probe_path,
+        probe_path.with_name("flight_stall_check.py"),
+        probe_path.with_name("close_pipeline.py"),
+    ):
+        production_source = production_path.read_text(encoding="utf-8")
+        assert not re.search(
+            r"winreg\.(?:SetValue|SetValueEx|CreateKey|CreateKeyEx|DeleteKey)",
+            production_source,
+        )
+        assert not re.search(
+            r"(?:ISearchCrawlScopeManager|comtypes|win32com|pywin32|SaveAll)",
+            production_source,
+        )
+    comparisons = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Compare)
+        and any(
+            isinstance(value, ast.Constant) and value.value in {500, 1000}
+            for value in ast.walk(node)
+        )
+    ]
+    assert not comparisons

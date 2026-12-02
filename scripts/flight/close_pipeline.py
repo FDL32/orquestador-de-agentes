@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -68,6 +69,29 @@ ROTATION_TTL_SECONDS = 691_200
 PHASE_ORDER = ("K", "L1", "PS", "S", "PP", "P", "L2")
 REPOS = ("motor", "destino")
 _ATOMIC_TEST_HOOK: Callable[[], None] | None = None
+_INDEXER_PROBE = None
+
+
+def _load_indexer_probe():
+    """Carga el lector del indexador por ruta, tambien en un import frio."""
+    global _INDEXER_PROBE
+    if _INDEXER_PROBE is None:
+        path = Path(__file__).resolve().with_name("indexer_registry_probe.py")
+        spec = importlib.util.spec_from_file_location(
+            "indexer_registry_probe_close", path
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"no se pudo cargar {path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _INDEXER_PROBE = module
+    return _INDEXER_PROBE
+
+
+def read_indexer_registry():
+    """Reutiliza el lector unico de WorkingSetRules para el diagnostico de cierre."""
+    return _load_indexer_probe().read_indexer_registry()
 
 
 class ClosePipelineError(RuntimeError):
@@ -903,6 +927,13 @@ def _execute_plan(
         runner_result["started_at"] = started_at
         runner_result["finished_at"] = finished_at
         result = _apply_result(state, context.state_path, phase, runner_result)
+        if phase == "K":
+            try:
+                indexer_report = read_indexer_registry()
+                indexer_label = indexer_report["label"]
+            except Exception:
+                indexer_label = "CIEGO"
+            state.setdefault("diagnostico", {})["indexador"] = indexer_label
         _write_state(context.state_path, state)
         if not _is_green(result):
             if phase == "S":

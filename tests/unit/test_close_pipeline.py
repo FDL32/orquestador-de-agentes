@@ -1470,3 +1470,41 @@ def test_m75_completed_green_resume_plan_remains_empty_and_docstring_declares_re
             "preserving the other sections",
         )
     )
+
+
+@pytest.mark.parametrize("label", ["OK", "AVISO", "ACCION", "CIEGO", "NO-APLICA"])
+def test_wot252a_indexer_diagnostic_is_additive_to_closed_verdict(
+    tmp_path, monkeypatch, label
+):
+    motor, destino = _context(tmp_path / label)
+    calls = []
+
+    def fake_probe():
+        calls.append("read")
+        return {"label": label, "findings": []}
+
+    monkeypatch.setattr(cp, "read_indexer_registry", fake_probe, raising=False)
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=f"wot252a-{label}",
+        phase_runner=_green_runner,
+    )
+
+    data = json.loads(result.state_path.read_text(encoding="utf-8"))
+    assert result.rc == 0
+    assert data["status"] == "CERRADO"
+    assert data["current_phase"] == "CERRADO"
+    assert data["diagnostico"]["indexador"] == label
+    assert calls == ["read"]
+
+
+def test_wot252a_close_and_heartbeat_name_same_read_helper():
+    close_source = Path(cp.__file__).read_text(encoding="utf-8")
+    heartbeat_source = (
+        ROOT / "scripts" / "flight" / "flight_stall_check.py"
+    ).read_text(encoding="utf-8")
+    assert "read_indexer_registry" in close_source
+    assert "read_indexer_registry" in heartbeat_source
+    assert "diagnostico" in close_source
+    assert "indexador" in close_source

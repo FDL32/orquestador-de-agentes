@@ -170,6 +170,7 @@ DETECTOR_NAMES += ("presupuesto-nan",)
 DETECTOR_NAMES += ("co-sin-asentar",)
 DETECTOR_NAMES += ("im-sin-asentar",)
 DETECTOR_NAMES += ("l6",)
+DETECTOR_NAMES += ("indexador",)
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme")
 
@@ -215,6 +216,27 @@ NAN_UNKNOWN_KEY = "nan_unknown_streak"
 NAN_SOURCE_ENV = ("NAN_OPENCODE_DB", "NAN_KILO_DB")
 NAN_AGENTS_ENV = "NAN_AGENTS_JSON"
 _CELL_CHECKER = None
+_INDEXER_PROBE = None
+
+
+def _load_indexer_probe():
+    """Carga el modulo de registro por ruta para soportar imports aislados."""
+    global _INDEXER_PROBE
+    if _INDEXER_PROBE is None:
+        path = Path(__file__).resolve().with_name("indexer_registry_probe.py")
+        spec = importlib.util.spec_from_file_location("indexer_registry_probe", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"no se pudo cargar {path}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _INDEXER_PROBE = module
+    return _INDEXER_PROBE
+
+
+def read_indexer_registry(**kwargs):
+    """Delega en el lector unico de WorkingSetRules, sin duplicar la apertura."""
+    return _load_indexer_probe().read_indexer_registry(**kwargs)
 
 
 def _load_alert():
@@ -1352,6 +1374,23 @@ def check_disk(out):
         label = str(anchor).rstrip("\\/") or str(anchor)
         return [("disco", "AVISO", f"Quedan {free_gb:.1f} GB libres en {label}")]
     return []
+
+
+def check_indexer(out):
+    """Adapta la lectura compartida del registro al canal de alertas del latido.
+
+    Before: ``out`` es el acumulador del tick y el lector usa solo ``winreg`` en
+        Windows, con import perezoso y vista explicita de 64 bits.
+    During: conserva el diagnostico y devuelve sus AVISO como hallazgos normales.
+    After: ``_notify_all`` entrega ``rc=1`` sin convertir ningun umbral en gate.
+    """
+    report = read_indexer_registry()
+    out["indexador"] = {
+        "label": report["label"],
+        "item_count": report["item_count"],
+        "num_subkeys": report["num_subkeys"],
+    }
+    return report["findings"]
 
 
 def check_hook(out):
@@ -3616,6 +3655,7 @@ def _detect(out, st, only=None):
         "ocio-con-cola": lambda: check_ocio_con_cola(out, st),
         "git": lambda: check_git(out, st),
         "disco": lambda: check_disk(out),
+        "indexador": lambda: check_indexer(out),
         "hook": lambda: check_hook(out),
         "im-ocioso": lambda: check_im_ocioso(out, st),
         "cola-despachable": lambda: check_cola_despachable(out, st),
