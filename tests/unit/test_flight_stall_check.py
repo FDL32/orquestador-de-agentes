@@ -7392,7 +7392,7 @@ def test_wot252a_probe_is_lazy_and_documented_without_writes_or_com(box):
     ):
         production_source = production_path.read_text(encoding="utf-8")
         assert not re.search(
-            r"winreg\.(?:SetValue|SetValueEx|CreateKey|CreateKeyEx|DeleteKey)",
+            r"\.(?:SetValue|SetValueEx|CreateKey|CreateKeyEx|DeleteKey)\s*\(",
             production_source,
         )
         assert not re.search(

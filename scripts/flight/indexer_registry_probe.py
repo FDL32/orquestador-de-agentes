@@ -201,19 +201,3 @@ def read_indexer_registry(*, winreg_module=None, roots=None):
         item_count=item_count,
         num_subkeys=num_subkeys,
     )
-
-
-def check_indexer(out):
-    """Adapt the shared registry report to the heartbeat finding protocol.
-
-    Before: ``out`` is the heartbeat accumulator and the registry probe is read-only.
-    During: copy diagnostic counters and return the probe's findings unchanged.
-    After: return findings for ``_notify_all``; no pipeline gate or registry write occurs.
-    """
-    report = read_indexer_registry()
-    out["indexador"] = {
-        "label": report["label"],
-        "item_count": report["item_count"],
-        "num_subkeys": report["num_subkeys"],
-    }
-    return report["findings"]
