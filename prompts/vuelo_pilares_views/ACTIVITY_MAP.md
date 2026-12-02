@@ -1,7 +1,7 @@
 <!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->
 <!-- ACTIVITY_UNIVERSE: mode=git ls-files; files=186 -->
 <!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->
-<!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md e284caae2028b2c41ec2c1121fd8ca87b42a2f68eb8f4a6a9163e9632380797e -->
+<!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md fbcc69ba423cfd0de131155ed54b5ec16ae35a24c7718b11fcd0abfa2fb62292 -->
 <!-- SOURCE_SHA256: .agent/rules/common/espera_trabajo_paralelo.md e881874c9393781173697b091cd38e677b74ecb3150d27026c779bd11a0bf54c -->
 <!-- la etiqueta la declara el ancla; la semantica no se comprueba -->
 
