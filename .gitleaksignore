@@ -73,3 +73,13 @@ d74fa2e9cfa3302c6a4353a8739664be10bbaa55:tests/unit/test_comms_alert.py:generic-
 # 4bf6b006-73c0-47b9-a540-67d5c2b19e6c, hilo de CO-247, "A."; confirmada por Telegram
 # 2026-12-02T20:09:34Z, "Las dos.").
 3b20d54ebc5ed8ca566c117276f43a62f970f0cc:tests/unit/test_flight_stall_check.py:generic-api-key:7152
+
+# WOT-2026-252a (commit 32273ba1, cherry-pick de 3b20d54e en la rama del vuelo): falso positivo de
+# gitleaks en tests/unit/test_flight_stall_check.py, linea 7152 (detalle completo en
+# FICHA_WOT-2026-252a.md del ticket; no se reproduce aqui el texto exacto de la linea para no
+# generar un hallazgo autorreferencial sobre este mismo comentario). No es una credencial: es un
+# identificador de la libreria estandar winreg usado dentro de una fixture de test del detector
+# del indexador de Windows Search. Decision del usuario (T3 4bf6b006-73c0-47b9-a540-67d5c2b19e6c,
+# hilo de CO-247, "A."; confirmada por Telegram 2026-12-02T20:09:34Z, "Las dos."; segunda huella
+# autorizada tambien por el usuario, ver mensaje 252a-huella2 de CO-248).
+32273ba139ca3f2532a1d597f4a3cb85048d02a4:tests/unit/test_flight_stall_check.py:generic-api-key:7152
