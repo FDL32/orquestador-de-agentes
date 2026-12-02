@@ -104,10 +104,15 @@ La supervisora verifica en su latido que ningún worker Claude parado por límit
 quede sin atención con `parados_pendientes` falso. Si persiste, avisa primero a
 la coordinadora y después al usuario.
 
-## Despertar programado de la coordinadora
+## Aviso programado de retorno de cuenta
 
 Orden de usuario `7c1ff621-a7f1-4b98-bc16-f9561f618fc9` (2026-12-02). El latido
 periodico no basta para el retorno: detecta la renovacion con retraso.
+
+El aviso sirve solo para pasar a `alvarovans` los IM y TR que esten vivos
+(orden `b3b445dd-53aa-4000-912e-ddc32a389501`). No es motivo para aplazar
+lanzamientos: un hueco libre se ocupa en cuanto aparece, en la cuenta que
+corresponda en ese momento. El aviso no pone en espera ningun trabajo.
 
 1. Mientras haya workers en `brabander` por agotamiento de `alvarovans`, la
    coordinadora mantiene una tarea programada puntual ligada a su hilo
@@ -124,7 +129,7 @@ periodico no basta para el retorno: detecta la renovacion con retraso.
    `workers_en_preferida`.
 4. Si no esta renovada, o la lectura no trae dato numerico, no la da por
    renovada: informa al usuario de la hora nueva, o de que no se pudo medir, y
-   programa otro despertar (o aplica `REINTENTAR_DESPERTAR`).
+   programa otro aviso (o aplica `REINTENTAR_DESPERTAR`).
 5. En un relevo, la tarea queda ligada al hilo de la saliente: la entrante crea
    la suya y la saliente borra la anterior.
 
