@@ -113,7 +113,7 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     Before: fresh Git sandboxes have one main commit and a real bare origin.
     During: run_pipeline invokes the real PS/PP subprocess path and _apply_result;
         only the aggregate is normalized green so receipt tests can reach S/PP
-        while retaining the actual parsed fifteen-step evidence.
+        while retaining the actual parsed sixteen-step evidence.
     After: return the selected repository, motor, state path, and decoded state.
     """
     module = _load_close_pipeline()
@@ -324,10 +324,375 @@ def _write_destination_backlog(root: Path, *, broken: bool) -> None:
     shutil.copytree(ROOT / "runtime", root / "runtime", dirs_exist_ok=True)
 
 
+def _ps11_row(
+    ticket: str,
+    title: str,
+    *,
+    priority: str = "Alta",
+    status: str = "pending",
+    origin: str = "-",
+) -> str:
+    """Before: PS11 needs one canonical eight-column backlog row.
+    During: render the row without consulting the destination backlog.
+    After: return a self-contained synthetic fixture row.
+    """
+    return (
+        f"| {priority} | {ticket} | {title} | synthetic | {status} | - | {origin} | - |"
+    )
+
+
+def _write_ps11_backlog(
+    root: Path, rows: list[str], *, intercalated_prose: bool = False
+) -> None:
+    """Before: ``rows`` are synthetic Vista rapida data rows.
+    During: write only the backlog file consumed by PS11 under ``tmp_path``.
+    After: the destination fixture has a real extractor-compatible table.
+    """
+    backlog = root / ".agent" / "collaboration" / "backlog.md"
+    backlog.parent.mkdir(parents=True, exist_ok=True)
+    body = []
+    for index, row in enumerate(rows):
+        body.append(row)
+        if intercalated_prose and index == 0:
+            body.append("> prosa intercalada dentro de la tabla Vista rapida")
+    content = (
+        "# Backlog fixture\n\n"
+        "## Vista rapida\n\n"
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "|-----------|--------|--------|-------|--------|------------|--------|--------------|\n"
+        + "\n".join(body)
+        + "\n\n## Fichas detalladas\n"
+    )
+    backlog.write_text(content, encoding="utf-8")
+
+
+def _ps11_marker(ticket: str, expiry: str = "2099-12-31") -> str:
+    """Before: a ticket and marker expiry are available.
+    During: render the exact risk marker syntax from the ticket contract.
+    After: return a title fragment suitable for a synthetic row.
+    """
+    return f"[RIESGO_ROJO_SUITE: ticket={ticket}; superficie=prepush; caduca={expiry}]"
+
+
+def _ps11_override(*, date: str = "2026-12-01", valid_until: str = "2099-12-31") -> str:
+    """Before: an override decision and its validity dates are known.
+    During: render the durable Origin annotation consumed by PS11.
+    After: return a valid or intentionally synthetic override fragment.
+    """
+    return (
+        "OVERRIDE_RIESGO_ROJO_SUITE: usuario=msg-176i; "
+        f"fecha={date}; vigente_hasta={valid_until}"
+    )
+
+
+def _run_ps11(root: Path) -> tuple[int, str, float]:
+    """Before: ``root`` contains a synthetic destination backlog.
+    During: invoke the production PS11 observation with the real motor loader.
+    After: return PS11's rc, evidence, and measured duration.
+    """
+    return check_presuite._ps11_observation(root, ROOT)
+
+
+def test_ps11_is_destination_only_and_blocking(tmp_path, monkeypatch, capsys):
+    """m4-01: PS11 is the sixteenth blocking step and is N/A for the motor."""
+    assert len(check_presuite.STEP_NAMES) == 16
+    assert check_presuite.STEP_NAMES[-1] == "PS11"
+    assert "PS11" in check_presuite.BLOCKING_STEPS
+
+    monkeypatch.setattr(
+        check_presuite, "_ps0a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *args: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_run", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite, "_run_precommit_prepush", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite, "_ps6b_observation", lambda *args, **kwargs: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps10_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}", encoding="utf-8")
+    rc = check_presuite.main(
+        [
+            "--phase",
+            "ps",
+            "--repo",
+            "motor",
+            "--repo-root",
+            str(tmp_path),
+            "--sha",
+            "a" * 40,
+            "--state-json",
+            str(state_path),
+        ]
+    )
+
+    output = capsys.readouterr().out
+    assert rc == 0
+    assert "STEP PS11: GREEN" in output
+    assert "not-applicable" in (tmp_path / "presuite" / "PS11.log").read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    ("title", "reason"),
+    [
+        (
+            "[RIESGO_ROJO_SUITE: ticket=WOT-2026-176i; superficie=prepush; caduca=2099-12-31",
+            "marcador-mal-formado",
+        ),
+        (
+            "[RIESGO_ROJO_SUITE: ticket=WOT-2026-176i; caduca=2099-12-31]",
+            "marcador-mal-formado",
+        ),
+        (_ps11_marker("WOT-2026-999x"), "marcador-ticket-no-coincide"),
+    ],
+)
+def test_ps11_rejects_malformed_or_mismatched_markers(tmp_path, title, reason):
+    """m4-02: malformed markers and ticket mismatches are never skipped."""
+    ticket = "WOT-2026-176i"
+    _write_ps11_backlog(tmp_path, [_ps11_row(ticket, title, priority="Alta")])
+
+    rc, evidence, _ = _run_ps11(tmp_path)
+
+    assert rc == 1
+    assert f"{ticket}: {reason}" in evidence
+
+
+def test_ps11_requires_override_for_low_priority_or_deferred_rows(tmp_path):
+    """m4-03: Baja, blocked, and deferred marked rows require an override."""
+    rows = [
+        _ps11_row("WOT-2026-176i", _ps11_marker("WOT-2026-176i"), priority="Baja"),
+        _ps11_row("WOT-2026-176j", _ps11_marker("WOT-2026-176j"), status="blocked"),
+        _ps11_row("WOT-2026-176k", _ps11_marker("WOT-2026-176k"), status="deferred"),
+    ]
+    _write_ps11_backlog(tmp_path, rows)
+
+    rc, evidence, _ = _run_ps11(tmp_path)
+
+    assert rc == 1
+    assert evidence.count("sin-override") == 3
+    for ticket in ("WOT-2026-176i", "WOT-2026-176j", "WOT-2026-176k"):
+        assert f"{ticket}: sin-override" in evidence
+
+
+def test_ps11_accepts_a_current_override(tmp_path):
+    """m4-04: a marked low-priority row with both future cutoffs is GREEN."""
+    ticket = "WOT-2026-176i"
+    row = _ps11_row(
+        ticket,
+        _ps11_marker(ticket),
+        priority="Baja",
+        origin=_ps11_override(),
+    )
+    _write_ps11_backlog(tmp_path, [row])
+
+    rc, evidence, _ = _run_ps11(tmp_path)
+
+    assert rc == 0
+    assert "GREEN" in evidence
+    assert ticket not in evidence
+
+
+@pytest.mark.parametrize(
+    "marker_expiry,override_valid_until",
+    [("2020-01-01", "2099-12-31"), ("2099-12-31", "2020-01-01")],
+)
+def test_ps11_rejects_the_earlier_expired_cutoff(
+    tmp_path, marker_expiry, override_valid_until
+):
+    """m4-05: either expired cutoff makes the override non-current."""
+    ticket = "WOT-2026-176i"
+    row = _ps11_row(
+        ticket,
+        _ps11_marker(ticket, marker_expiry),
+        priority="Baja",
+        origin=_ps11_override(valid_until=override_valid_until),
+    )
+    _write_ps11_backlog(tmp_path, [row])
+
+    rc, evidence, _ = _run_ps11(tmp_path)
+
+    assert rc == 1
+    assert f"{ticket}: override-caducado" in evidence
+
+
+def test_ps11_does_not_require_override_for_high_pending_rows(tmp_path):
+    """m4-06: Alta/pending marked rows pass without an override."""
+    ticket = "WOT-2026-176i"
+    _write_ps11_backlog(tmp_path, [_ps11_row(ticket, _ps11_marker(ticket))])
+
+    rc, evidence, _ = _run_ps11(tmp_path)
+
+    assert rc == 0
+    assert "GREEN" in evidence
+
+
+def test_ps11_is_green_when_no_row_is_marked(tmp_path):
+    """m4-07: no risk markers means no PS11 violation."""
+    _write_ps11_backlog(tmp_path, [_ps11_row("WOT-2026-176i", "ordinary pending work")])
+
+    rc, evidence, _ = _run_ps11(tmp_path)
+
+    assert rc == 0
+    assert "GREEN" in evidence
+
+
+@pytest.mark.parametrize("fixture_kind", ["missing", "invalid-utf8"])
+def test_ps11_returns_no_verifiable_for_unreadable_backlog(tmp_path, fixture_kind):
+    """m4-08: missing or undecodable backlog never claims GREEN or FAIL."""
+    backlog = tmp_path / ".agent" / "collaboration" / "backlog.md"
+    if fixture_kind == "invalid-utf8":
+        backlog.parent.mkdir(parents=True, exist_ok=True)
+        backlog.write_bytes(b"\xff\xfe\xfa")
+
+    rc, evidence, _ = _run_ps11(tmp_path)
+
+    assert rc == 3
+    assert "NO_VERIFICABLE" in evidence
+
+
+def test_ps11_control_positive_uses_the_original_176f_row(tmp_path):
+    """m4-09: the archived 176f row would fail without, then pass with, override."""
+    ticket = "WOT-2026-176f"
+    original_title = (
+        "LOS TESTS DE test_pretooluse_triaje_notice.py FIJAN LA IDENTIDAD DE LA "
+        "COORDINADORA ACTIVA AL COLECCIONAR EL MODULO (`:146`), PERO EL AVISO DE "
+        "TRIAJE DECIDE CON EL ESTADO VIVO AL EJECUTAR (`_should_notice`, subproceso): "
+        "UN RELEVO DE COORDINADORA ENTRE AMBOS MOMENTOS RECHAZA LA IDENTIDAD VIEJA Y "
+        "PONE EN ROJO LOS 7 CASOS QUE DEPENDEN DE `REAL_SESSION_ID` (5 fallos reales "
+        "medidos 05:53:44-46Z); DECISION: (c) MIXTO -- hermetico en la suite "
+        "canonica (registry sintetico + `USERPROFILE` del subproceso para redirigir "
+        "`Path.home()` sin tocar el hook) + tripwire vivo de formato de log reubicado "
+        "opt-in con el marcador `eval` de WOT-2026-251a; DoD de mecanismo "
+        "f5-01..f5-09 con 5 mutantes; cola POST-PUSH, sin dependencia dura."
+    )
+    base = _ps11_row(ticket, original_title, priority="Baja", status="pending")
+    _write_ps11_backlog(tmp_path, [base])
+    rc_without, evidence_without, _ = _run_ps11(tmp_path)
+    assert rc_without == 0
+    assert "GREEN" in evidence_without
+
+    marked = _ps11_row(
+        ticket,
+        f"{original_title} {_ps11_marker(ticket)}",
+        priority="Baja",
+        status="pending",
+    )
+    _write_ps11_backlog(tmp_path, [marked])
+    rc_without_override, evidence_without_override, _ = _run_ps11(tmp_path)
+    assert rc_without_override == 1
+    assert f"{ticket}: sin-override" in evidence_without_override
+
+    marked_with_override = _ps11_row(
+        ticket,
+        f"{original_title} {_ps11_marker(ticket)}",
+        priority="Baja",
+        status="pending",
+        origin=_ps11_override(),
+    )
+    _write_ps11_backlog(tmp_path, [marked_with_override])
+    rc_with_override, evidence_with_override, _ = _run_ps11(tmp_path)
+    assert rc_with_override == 0
+    assert "GREEN" in evidence_with_override
+
+
+def test_ps11_reads_rows_after_intercalated_prose(tmp_path):
+    """m4-11: the real extractor keeps a marked row after a ``>`` line."""
+    ticket = "WOT-2026-176i"
+    _write_ps11_backlog(
+        tmp_path,
+        [
+            _ps11_row("WOT-2026-176j", "ordinary pending work"),
+            _ps11_row(ticket, _ps11_marker(ticket), priority="Baja"),
+        ],
+        intercalated_prose=True,
+    )
+
+    rc, evidence, _ = _run_ps11(tmp_path)
+
+    assert rc == 1
+    assert f"{ticket}: sin-override" in evidence
+
+
+def test_ps11_preserves_close_pipeline_and_contract_files():
+    """m4-10: PS11 changes neither its caller nor the canonical backlog parser."""
+    result = subprocess.run(
+        [
+            "git",
+            "diff",
+            "--stat",
+            "--",
+            "scripts/flight/close_pipeline.py",
+            "scripts/check_backlog_contract.py",
+        ],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+    assert result.stdout == ""
+
+
+def test_ps11_reports_calendar_invalid_marker_and_override_dates(tmp_path):
+    """m4-12: impossible ISO-shaped dates are typed failures, never exceptions."""
+    marker_ticket = "WOT-2026-176i"
+    _write_ps11_backlog(
+        tmp_path,
+        [
+            _ps11_row(
+                marker_ticket,
+                _ps11_marker(marker_ticket, "2026-02-30"),
+                priority="Baja",
+            )
+        ],
+    )
+    marker_rc, marker_evidence, _ = _run_ps11(tmp_path)
+    assert marker_rc == 1
+    assert f"{marker_ticket}: marcador-mal-formado" in marker_evidence
+
+    override_ticket = "WOT-2026-176j"
+    _write_ps11_backlog(
+        tmp_path,
+        [
+            _ps11_row(
+                override_ticket,
+                _ps11_marker(override_ticket),
+                priority="Baja",
+                origin=_ps11_override(valid_until="2026-02-30"),
+            )
+        ],
+    )
+    override_rc, override_evidence, _ = _run_ps11(tmp_path)
+    assert override_rc == 1
+    assert f"{override_ticket}: override-mal-formado" in override_evidence
+
+
 def test_run_ps_measures_all_steps_after_failures(tmp_path, monkeypatch, capsys):
     """Before: one early step fails and later steps remain measurable.
     During: run the production PS formatter with deterministic observations.
-    After: all fifteen step records exist and the aggregate is fail-closed.
+    After: all sixteen step records exist and the aggregate is fail-closed.
     """
     observations = {
         name: (1 if name == "PS1" else 0, f"output-{name}\n", 0.01)
@@ -341,15 +706,15 @@ def test_run_ps_measures_all_steps_after_failures(tmp_path, monkeypatch, capsys)
 
     assert rc == 1
     output = capsys.readouterr().out
-    assert output.count("STEP ") == 15
+    assert output.count("STEP ") == 16
     assert "STEP PS10:" in output
     assert "VERDICT: FAIL" in output
-    assert len(list((tmp_path / "evidence").glob("*.log"))) == 15
+    assert len(list((tmp_path / "evidence").glob("*.log"))) == 16
 
 
 def test_run_ps_prints_duration_for_each_step(tmp_path, monkeypatch, capsys):
     """Before: every PS step has a measured duration in its observation.
-    During: run the production PS formatter over all fifteen observations.
+    During: run the production PS formatter over all sixteen observations.
     After: every emitted STEP line carries the literal duration field required by d-02.
     """
     observations = {
@@ -1972,11 +2337,11 @@ def test_wired_via_has_the_only_code_literal_at_its_call_site():
     assert f"close_pipeline.py:{line}" in policy
 
 
-def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
+def test_run_pipeline_records_sixteen_real_presuite_steps(tmp_path):
     """Before: K/L1/S/P/L2 are simulated green while PS/PP use _default_phase.
     During: load close_pipeline by file location and invoke the copied guard
     subprocess without fabricating its output.
-    After: each PS repository state has all fifteen parsed step records, including
+    After: each PS repository state has all sixteen parsed step records, including
         the real PS2 result and honest deferred checks.
     """
     spec = importlib.util.spec_from_file_location(
@@ -2043,7 +2408,7 @@ def test_run_pipeline_records_fifteen_real_presuite_steps(tmp_path):
     data = json.loads(result.state_path.read_text(encoding="utf-8"))
     for repo in ("motor", "destino"):
         sha = data["sha_by_repo"][repo]
-        assert len(data[f"ps.{repo}.{sha}"]["steps"]) == 15
+        assert len(data[f"ps.{repo}.{sha}"]["steps"]) == 16
         steps = data[f"ps.{repo}.{sha}"]["steps"]
         assert {step["name"] for step in steps} == set(check_presuite.STEP_NAMES)
         ps2 = next(step for step in steps if step["name"] == "PS2")

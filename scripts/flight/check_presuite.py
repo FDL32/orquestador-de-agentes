@@ -15,11 +15,12 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ STEP_NAMES = (
     "PS8",
     "PS9",
     "PS10",
+    "PS11",
 )
 BLOCKING_STEPS = set(STEP_NAMES) - {"PS6a", "PS6b", "PS10"}
 BINARY_VERDICT_STEPS = frozenset({"PS2"})
@@ -51,6 +53,30 @@ COLD_IMPORT_MODULES = (
 MIN_FREE_DISK_BYTES = 100 * 1024 * 1024
 PS6B_NO_SOURCE_MESSAGE = (
     "NO_VERIFICABLE WARN: no hay fuente PS6b anterior; K-delta no verificable"
+)
+_PS11_LIVE_STATES = frozenset(
+    {
+        "pending",
+        "blocked",
+        "deferred",
+        "ready-for-review",
+        "awaiting-manager",
+        "completed-partial",
+    }
+)
+_PS11_MARKER_OPEN_RE = re.compile(r"\[RIESGO_ROJO_SUITE")
+_PS11_MARKER_RE = re.compile(
+    r"\[RIESGO_ROJO_SUITE:\s*"
+    r"ticket=(?P<ticket>[^;]+);\s*"
+    r"superficie=(?P<surface>[^;]+);\s*"
+    r"caduca=(?P<expiry>\d{4}-\d{2}-\d{2})\]"
+)
+_PS11_OVERRIDE_OPEN_RE = re.compile(r"OVERRIDE_RIESGO_ROJO_SUITE")
+_PS11_OVERRIDE_RE = re.compile(
+    r"OVERRIDE_RIESGO_ROJO_SUITE:\s*"
+    r"usuario=(?P<user>[^;]+);\s*"
+    r"fecha=(?P<date>\d{4}-\d{2}-\d{2});\s*"
+    r"vigente_hasta=(?P<valid_until>\d{4}-\d{2}-\d{2})"
 )
 
 
@@ -456,6 +482,104 @@ def _ps10_observation(root: Path) -> tuple[int, str, float]:
     )
 
 
+def _ps11_read_rows(
+    root: Path, motor_root: Path
+) -> tuple[list[str] | None, str | None]:
+    """Before: destination and motor roots identify the two read-only inputs.
+    During: read only the destination backlog and reuse its canonical extractor.
+    After: return extracted rows, or a typed no-verifiable message.
+    """
+    backlog_path = root / ".agent" / "collaboration" / "backlog.md"
+    try:
+        content = backlog_path.read_text(encoding="utf-8-sig")
+        backlog_contract = _load_script(
+            motor_root,
+            _script_path("scripts", "check_backlog_contract.py"),
+            "check_backlog_contract_presuite",
+        )
+        rows, table_error = backlog_contract._extract_active_table(content)
+    except (OSError, UnicodeError, ImportError, AttributeError) as exc:
+        return (
+            None,
+            f"NO_VERIFICABLE: backlog PS11 no legible ({type(exc).__name__}: {exc})",
+        )
+    if table_error:
+        return None, f"NO_VERIFICABLE: tabla Vista rapida no verificable: {table_error}"
+    return rows, None
+
+
+def _ps11_override_violation(origin: str, marker_expiry: date) -> str | None:
+    """Before: a marked row requires an override and has a parsed expiry date.
+    During: parse the Origin override and compare its strictest cutoff with UTC.
+    After: return the typed violation reason, or None for a current override.
+    """
+    if not _PS11_OVERRIDE_OPEN_RE.search(origin):
+        return "sin-override"
+    override = _PS11_OVERRIDE_RE.search(origin)
+    if override is None:
+        return "override-mal-formado"
+    try:
+        date.fromisoformat(override.group("date"))
+        override_valid_until = date.fromisoformat(override.group("valid_until"))
+    except ValueError:
+        return "override-mal-formado"
+    if min(marker_expiry, override_valid_until) < datetime.now(timezone.utc).date():
+        return "override-caducado"
+    return None
+
+
+def _ps11_row_violation(row: str) -> str | None:
+    """Before: ``row`` is one raw row returned by the canonical extractor.
+    During: validate live-state marker syntax, ownership, and override policy.
+    After: return one reason without a ticket prefix, or None for a green row.
+    """
+    cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
+    if len(cells) != 8:
+        return None
+    priority, ticket, title, _scope, status, _depends_on, origin, _reactivation = cells
+    if status not in _PS11_LIVE_STATES:
+        return None
+    if not _PS11_MARKER_OPEN_RE.search(title):
+        return None
+    marker = _PS11_MARKER_RE.search(title)
+    if marker is None:
+        return f"{ticket}: marcador-mal-formado"
+    if marker.group("ticket").strip() != ticket:
+        return f"{ticket}: marcador-ticket-no-coincide"
+    try:
+        marker_expiry = date.fromisoformat(marker.group("expiry"))
+    except ValueError:
+        return f"{ticket}: marcador-mal-formado"
+    if priority != "Baja" and status not in {"blocked", "deferred"}:
+        return None
+    reason = _ps11_override_violation(origin, marker_expiry)
+    return f"{ticket}: {reason}" if reason else None
+
+
+def _ps11_observation(root: Path, motor_root: Path) -> tuple[int, str, float]:
+    """Before: ``root`` is a destination checkout with its live backlog.
+    During: read only ``backlog.md``, reuse its canonical table extractor, and
+        validate marked live rows against their durable override annotations.
+    After: return GREEN, a typed FAIL listing every violating ticket, or
+        NO_VERIFICABLE when the backlog or canonical extractor is unreadable.
+    """
+    started = time.monotonic()
+    rows, read_error = _ps11_read_rows(root, motor_root)
+    if read_error:
+        return 3, read_error, time.monotonic() - started
+
+    violations: list[str] = []
+    for row in rows or []:
+        violation = _ps11_row_violation(row)
+        if violation:
+            violations.append(violation)
+
+    duration = time.monotonic() - started
+    if violations:
+        return 1, "FAIL: " + "; ".join(violations), duration
+    return 0, "GREEN: PS11 riesgo rojo de suite sin violaciones", duration
+
+
 def _step_commands(
     repo: str,
     root: Path,
@@ -542,6 +666,10 @@ def _step_commands(
     else:
         result["PS9"] = (0, "not-applicable", 0.0)
     result["PS10"] = _ps10_observation(root)
+    if repo == "destino":
+        result["PS11"] = _ps11_observation(root, motor_root)
+    else:
+        result["PS11"] = (0, "not-applicable", 0.0)
     return result
 
 
@@ -555,7 +683,7 @@ def run_ps(
 ) -> int:
     """Before: PS arguments identify a repository and tested SHA.
     During: measure every named step and write complete evidence files.
-    After: print exactly one aggregate verdict and all fifteen STEP lines.
+    After: print exactly one aggregate verdict and all sixteen STEP lines.
     """
     observations = _step_commands(repo, root, motor_root, sha, state)
     failures = []
