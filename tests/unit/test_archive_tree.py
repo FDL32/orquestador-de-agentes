@@ -7,6 +7,7 @@ After: the test file documents the fail-closed archive contract.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import inspect
 import json
@@ -2058,6 +2059,52 @@ def test_b06_permission_error_leaves_recoverable_ledger(
         == "IN_PROGRESS"
     )
     assert any(origin.rglob("*"))
+
+
+def test_a03_characterizes_current_direct_unreadable_retire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: a direct child becomes unreadable during retirement.
+    During: run the current retirement path with an incomplete manifest.
+    After: characterize the pre-fix late OSError and the already removed file.
+
+    The unreadable directory is simulated by intercepting ``os.scandir`` only
+    for this temporary path.  This keeps the characterization independent from
+    the machine ACL state while exercising the real ``os.walk`` call.
+    """
+    origin = tmp_path / "origin"
+    secret = origin / "secret"
+    archive = tmp_path / "archive"
+    origin.mkdir()
+    secret.mkdir()
+    archive.mkdir()
+    visible = origin / "visible.txt"
+    hidden = secret / "hidden.txt"
+    visible.write_text("visible", encoding="utf-8")
+    hidden.write_text("hidden", encoding="utf-8")
+
+    full_manifest = archive_tree._tree_rows(origin)
+    manifest = [row for row in full_manifest if row["rel"] == "visible.txt"]
+    record = {"zip": str(archive / "evidence.zip"), "manifest_sha256": "digest"}
+    p7_common.write_jsonl_index_atomic(archive / "index.jsonl", [])
+    real_scandir = archive_tree.os.scandir
+
+    def deny_secret(path: object, *args: object, **kwargs: object) -> object:
+        if Path(path).resolve() == secret.resolve():
+            raise PermissionError("simulated unreadable child")
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive_tree, "_get_git_common_dir", lambda _origin: None)
+    monkeypatch.setattr(archive_tree, "active_processes", lambda _origin: [])
+    monkeypatch.setattr(archive_tree.os, "scandir", deny_secret)
+
+    with pytest.raises(OSError) as failure:
+        archive_tree._retire(origin, archive, "family", record, manifest)
+
+    assert failure.value.errno in {errno.ENOTEMPTY, errno.EEXIST, 145}
+    assert not visible.exists()
+    assert hidden.exists()
+    assert secret.exists()
 
 
 def test_b10_mixed_archive_tree_and_p7_retire_index(tmp_path: Path) -> None:
