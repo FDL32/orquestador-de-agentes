@@ -726,23 +726,36 @@ def test_g03_thread_probe_normalizes_rotated_name_to_base_uuid(tmp_path, monkeyp
 def test_g04_thread_probe_reads_backwards_with_overlap_and_budget(
     tmp_path, monkeypatch, case
 ):
-    """The probe finds boundary/deep matches without reading a whole log."""
+    """The probe finds reachable matches and respects the budget otherwise.
+
+    "boundary" and "deep" each place the marker within the 2 MiB window read
+    from the end and must resolve; "budget" places it OUTSIDE that window (near
+    the start of a >5 MiB file) and must NOT resolve, proving the budget is a
+    real stop condition and not just an unreachable ceiling (WOT-2026-176g P28:
+    a mutant widening the budget to 100 MiB left the prior "deep"/"budget" pair
+    both green because they shared the same in-budget fixture).
+    """
     hook = _load_hook_module()
     uuid_ = "dddddddd-4444-4444-8444-dddddddddddd"
     home = tmp_path / "home"
     log = _write_base_provider_log(home, uuid_)
     block = 64 * 1024
+    marker = b'{"session_id":"' + SYNTHETIC_SESSION_ID.encode() + b'"}'
+    expect_match = True
     if case == "boundary":
         payload = bytearray(b"x" * (block * 2 + 128))
-        marker = b'{"session_id":"' + SYNTHETIC_SESSION_ID.encode() + b'"}'
         boundary = block + 128
         start = boundary - (len(marker) // 2)
         payload[start : start + len(marker)] = marker
+    elif case == "deep":
+        total_size = 5 * 1024 * 1024 + 128
+        payload = bytearray(b"x" * total_size)
+        payload[total_size - 1_500_000 : total_size - 1_500_000 + len(marker)] = marker
     else:
         total_size = 5 * 1024 * 1024 + 128
         payload = bytearray(b"x" * total_size)
-        marker = b'{"session_id":"' + SYNTHETIC_SESSION_ID.encode() + b'"}'
-        payload[total_size - 1_500_000 : total_size - 1_500_000 + len(marker)] = marker
+        payload[100 : 100 + len(marker)] = marker
+        expect_match = False
     log.write_bytes(payload)
 
     counters = {"read": 0, "seek": []}
@@ -774,7 +787,11 @@ def test_g04_thread_probe_reads_backwards_with_overlap_and_budget(
     monkeypatch.setattr(hook.Path, "open", counting_open)
     monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: home))
 
-    assert hook._thread_for_session(SYNTHETIC_SESSION_ID) == f"mcp:{uuid_}"
+    result = hook._thread_for_session(SYNTHETIC_SESSION_ID)
+    if expect_match:
+        assert result == f"mcp:{uuid_}"
+    else:
+        assert result is None
     assert counters["read"] <= 2 * 1024 * 1024
     assert counters["read"] < len(payload)
     assert any(whence == os.SEEK_END for _, whence in counters["seek"])
