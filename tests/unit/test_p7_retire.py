@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 from scripts.flight import p7_common, p7_retire
 
+from tests.conftest import _rmtree_robust
+
 
 def _git(root: Path, *args: str) -> None:
     result = subprocess.run(
@@ -240,6 +242,94 @@ def test_retire_sin_archivo_no_git_borra_y_registra_ambas_entradas(
         "RETIRADA",
         "RETIRADA",
     ]
+
+
+@pytest.mark.parametrize("apply_flag", ["--apply-retire-sin-archivo", "--apply-retire"])
+def test_retire_rejects_hanging_gitfile_without_side_effects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    apply_flag: str,
+) -> None:
+    origin, archive, _entries, digest, approved, paths = _sin_archivo_fixture(tmp_path)
+    archive.mkdir()
+    if apply_flag == "--apply-retire":
+        assert (
+            p7_retire.main(
+                _sin_archivo_args(origin, archive, digest, approved, "--apply-archive")
+            )
+            == 0
+        )
+    assert _rmtree_robust(origin / ".git")
+    (origin / ".git").write_text("gitdir: missing-worktree", encoding="utf-8")
+    rows_before = p7_common.load_jsonl_index(archive / "index.jsonl")
+
+    args = (
+        _sin_archivo_args(origin, archive, digest, approved, apply_flag)
+        if apply_flag == "--apply-retire-sin-archivo"
+        else _args(origin, archive, digest, approved, apply_flag)
+    )
+    assert p7_retire.main(args) == 1
+    assert all(path.exists() for path in paths)
+    assert p7_common.load_jsonl_index(archive / "index.jsonl") == rows_before
+
+
+def test_retire_sin_archivo_rejects_repo_without_head_without_side_effects(
+    tmp_path: Path,
+) -> None:
+    origin, archive, _entries, digest, approved, paths = _sin_archivo_fixture(tmp_path)
+    _git(origin, "add", paths[0].name)
+    (origin / ".git" / "HEAD").unlink()
+    archive.mkdir()
+
+    assert (
+        p7_retire.main(
+            _sin_archivo_args(
+                origin,
+                archive,
+                digest,
+                approved,
+                "--apply-retire-sin-archivo",
+            )
+        )
+        == 1
+    )
+    assert all(path.exists() for path in paths)
+    assert not (archive / "index.jsonl").exists()
+
+
+def test_retire_dry_run_and_apply_report_same_hanging_gitfile_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    origin, archive, _entries, digest, approved, _paths = _sin_archivo_fixture(tmp_path)
+    archive.mkdir()
+    assert _rmtree_robust(origin / ".git")
+    (origin / ".git").write_text("gitdir: missing-worktree", encoding="utf-8")
+
+    apply_rc, _apply_out, apply_err = _capture_main(
+        capsys,
+        _sin_archivo_args(
+            origin,
+            archive,
+            digest,
+            approved,
+            "--apply-retire-sin-archivo",
+        ),
+    )
+    dry_rc, _dry_out, dry_err = _capture_main(
+        capsys,
+        _sin_archivo_args(
+            origin,
+            archive,
+            digest,
+            approved,
+            "--json",
+        ),
+    )
+
+    assert apply_rc == dry_rc == 1
+    assert apply_err == dry_err
+    assert apply_err.startswith("ERROR: ")
+    assert str(origin / ".git") in apply_err
 
 
 @pytest.mark.parametrize("apply_flag", ["--apply-retire-sin-archivo", "--apply-retire"])

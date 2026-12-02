@@ -165,6 +165,44 @@ def git_tracked_files(project_root: Path) -> set[str]:
     return {item.replace("\\", "/") for item in (proc.stdout or "").split("\0") if item}
 
 
+def _git_discovery_dotgit_entry(project_root: Path) -> Path | None:
+    """Before: ``project_root`` is the path Git tried to discover from.
+    During: scan absolute and resolved parent chains, stopping before any
+        absolute ``GIT_CEILING_DIRECTORIES`` entry, with ``lexists`` semantics.
+    After: return the first visible ``.git`` entry or ``None`` if none exists.
+    """
+    absolute_root = Path(os.path.abspath(str(project_root)))
+    try:
+        resolved_root = Path(project_root).resolve()
+    except (OSError, RuntimeError):
+        resolved_root = absolute_root
+
+    starts = (
+        (absolute_root,)
+        if resolved_root == absolute_root
+        else (
+            absolute_root,
+            resolved_root,
+        )
+    )
+    ceilings: set[Path] = set()
+    for raw_ceiling in os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep):
+        if raw_ceiling and Path(raw_ceiling).is_absolute():
+            ceilings.add(Path(os.path.abspath(raw_ceiling)))
+
+    for start in starts:
+        current = start
+        while current not in ceilings:
+            candidate = current / ".git"
+            if os.path.lexists(str(candidate)):
+                return candidate
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+    return None
+
+
 def git_tracked_files_or_empty_if_no_repo(project_root: Path) -> set[str]:
     """Before: ``project_root`` may be a git repository or a derived copy outside git.
     During: query tracked paths with a stable locale and tolerate only Git's
@@ -179,7 +217,11 @@ def git_tracked_files_or_empty_if_no_repo(project_root: Path) -> set[str]:
         extra_env={"LC_ALL": "C", "LANGUAGE": "C"},
     )
     if proc.returncode:
-        if "not a git repository" in (proc.stderr or "").lower():
+        stderr = (proc.stderr or "").lower()
+        git_entry = _git_discovery_dotgit_entry(Path(project_root))
+        if git_entry is not None:
+            raise ArchiveError(f".git presente pero git no lo reconoce: {git_entry}")
+        if "not a git repository (or any of the parent directories)" in stderr:
             return set()
         raise ArchiveError(f"git ls-files fallo (rc={proc.returncode})")
     return {item.replace("\\", "/") for item in (proc.stdout or "").split("\0") if item}

@@ -4,12 +4,15 @@ import ast
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from scripts.flight import p7_common
+
+from tests.conftest import _rmtree_robust
 
 
 def _write_list(path: Path, entries: list[dict[str, object]]) -> str:
@@ -218,6 +221,175 @@ def test_git_tracked_files_or_empty_forces_locale_and_inherits_environment(
     assert env["LC_ALL"] == "C"
     assert env["LANGUAGE"] == "C"
     assert env["P7_TEST_INHERITED"] == "yes"
+
+
+def test_git_tracked_files_or_empty_rejects_hanging_gitfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git_entry = origin / ".git"
+    git_entry.write_text("gitdir: missing-worktree", encoding="utf-8")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+
+    with pytest.raises(
+        p7_common.ArchiveError,
+        match=re.escape(f".git presente pero git no lo reconoce: {git_entry}"),
+    ):
+        p7_common.git_tracked_files_or_empty_if_no_repo(origin)
+
+
+def test_git_tracked_files_or_empty_uses_gitfile_check_with_full_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git_entry = origin / ".git"
+    git_entry.write_text("gitdir: missing-worktree", encoding="utf-8")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setattr(p7_common.shutil, "which", lambda _name: "git")
+
+    def fake_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            [],
+            128,
+            stdout="",
+            stderr="fatal: not a git repository (or any of the parent directories): .git",
+        )
+
+    monkeypatch.setattr(p7_common.subprocess, "run", fake_run)
+
+    with pytest.raises(
+        p7_common.ArchiveError,
+        match=re.escape(f".git presente pero git no lo reconoce: {git_entry}"),
+    ):
+        p7_common.git_tracked_files_or_empty_if_no_repo(origin)
+
+
+@pytest.mark.parametrize("broken_kind", ["empty", "no-head", "no-objects"])
+def test_git_tracked_files_or_empty_rejects_broken_git_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken_kind: str
+) -> None:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    (origin / "tracked.txt").write_text("tracked", encoding="utf-8")
+    subprocess.run(["git", "-C", str(origin), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(origin), "add", "tracked.txt"], check=True)
+    git_entry = origin / ".git"
+    if broken_kind == "empty":
+        assert _rmtree_robust(git_entry)
+        git_entry.mkdir()
+    elif broken_kind == "no-head":
+        (git_entry / "HEAD").unlink()
+    else:
+        assert _rmtree_robust(git_entry / "objects")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+
+    with pytest.raises(
+        p7_common.ArchiveError,
+        match=re.escape(f".git presente pero git no lo reconoce: {git_entry}"),
+    ):
+        p7_common.git_tracked_files_or_empty_if_no_repo(origin)
+
+
+@pytest.mark.parametrize("relative_origin", [False, True])
+@pytest.mark.parametrize("git_kind", ["directory", "gitfile"])
+def test_git_tracked_files_or_empty_rejects_broken_parent_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative_origin: bool,
+    git_kind: str,
+) -> None:
+    parent = tmp_path / "parent"
+    origin = parent / "origin"
+    origin.mkdir(parents=True)
+    git_entry = parent / ".git"
+    if git_kind == "directory":
+        git_entry.mkdir()
+        (git_entry / "config").write_text("broken", encoding="utf-8")
+        (git_entry / "HEAD").unlink(missing_ok=True)
+    else:
+        git_entry.write_text("gitdir: missing-parent-worktree", encoding="utf-8")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    project_root = origin
+    if relative_origin:
+        monkeypatch.chdir(tmp_path)
+        project_root = Path("parent") / "origin"
+
+    with pytest.raises(
+        p7_common.ArchiveError,
+        match=re.escape(f".git presente pero git no lo reconoce: {git_entry}"),
+    ):
+        p7_common.git_tracked_files_or_empty_if_no_repo(project_root)
+
+
+def test_git_tracked_files_or_empty_stops_before_ceiling_git_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ceiling = tmp_path / "ceiling"
+    origin = ceiling / "origin"
+    origin.mkdir(parents=True)
+    (ceiling / ".git").mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(ceiling))
+
+    assert p7_common.git_tracked_files_or_empty_if_no_repo(origin) == set()
+
+
+def test_git_tracked_files_or_empty_uses_later_ceiling_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ceiling = tmp_path / "ceiling"
+    origin = ceiling / "origin"
+    origin.mkdir(parents=True)
+    (ceiling / ".git").mkdir()
+    missing = tmp_path / "missing-ceiling"
+    monkeypatch.setenv(
+        "GIT_CEILING_DIRECTORIES", os.pathsep.join((str(missing), str(ceiling)))
+    )
+
+    assert p7_common.git_tracked_files_or_empty_if_no_repo(origin) == set()
+
+
+def test_git_tracked_files_or_empty_ignores_relative_ceiling_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / "parent"
+    origin = parent / "origin"
+    origin.mkdir(parents=True)
+    git_entry = parent / ".git"
+    git_entry.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(
+        "GIT_CEILING_DIRECTORIES", os.pathsep.join(("parent", str(tmp_path.parent)))
+    )
+
+    with pytest.raises(
+        p7_common.ArchiveError,
+        match=re.escape(f".git presente pero git no lo reconoce: {git_entry}"),
+    ):
+        p7_common.git_tracked_files_or_empty_if_no_repo(Path("parent") / "origin")
+
+
+def test_git_tracked_files_or_empty_requires_full_non_repo_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setattr(p7_common.shutil, "which", lambda _name: "git")
+
+    def fake_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            [],
+            128,
+            stdout="",
+            stderr="fatal: not a git repository: /missing/gitdir",
+        )
+
+    monkeypatch.setattr(p7_common.subprocess, "run", fake_run)
+
+    with pytest.raises(p7_common.ArchiveError, match=r"git ls-files fallo \(rc=128\)"):
+        p7_common.git_tracked_files_or_empty_if_no_repo(origin)
 
 
 def test_ttl_only_generates_candidates(tmp_path: Path) -> None:
