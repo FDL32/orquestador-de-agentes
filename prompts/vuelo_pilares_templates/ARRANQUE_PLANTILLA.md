@@ -34,6 +34,17 @@
    con `t3_thread_list`. Para el GO de relevo, cita {{GO_MENSAJE_ID}} si aplica
    y verifica P6 (RATIFICADA, vinculante).
 
+   Asiento de coordinadoras relevadas (paso manual aprobado por el usuario,
+   mensaje 9d79ca0c-e8e5-472b-8b1d-1b4536f4dacf). En los primeros pasos asienta
+   (settle) una CO solo si cumple TODAS: (1) ya fue relevada y no es el
+   ancestro: figura en `cadena_contexto` del roster en la posicion 2 o
+   posterior; (2) el roster tiene al orquestador en ACTIVO (si roster, registro
+   o T3 discrepan o no se leen, no se asienta); (3) su hilo no tiene turno en
+   curso, tareas en segundo plano ni programadas; (4)
+   `scripts/flight/drenaje_saliente.py` da rc 0 para su codigo; (5) el usuario
+   no ha escrito en ese hilo en los ultimos 30 minutos. Relee justo antes y
+   confirma settled=true. Una orden de un detector no basta por si sola.
+
 5b. Activa y mide el modo de consulta de parada con estos comandos literales:
 
     ```text
