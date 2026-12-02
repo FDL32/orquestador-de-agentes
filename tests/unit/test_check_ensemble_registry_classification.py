@@ -41,6 +41,8 @@ HISTORIC_MAP_ONLY = {
     ("codex", "gpt-5.4-mini"),
     ("codex", "gpt-5.5"),
     ("codex", "gpt-6-astra"),
+    # Celda opencode por API directa (commit 8647f553, orden 7922c951).
+    ("opencode", "anthropic/claude-sonnet-5"),
     # WOT-2026-143e: el índice normalizado conserva la pareja gemini/model
     # como map-only; la pareja de registro antigravity/model está declarada en
     # REGISTRY_V2_ONLY_PAIRS porque no tiene entrada exacta en el mapa.

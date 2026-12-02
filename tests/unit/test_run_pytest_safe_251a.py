@@ -101,6 +101,7 @@ def test_dry_run_writes_explanation_to_seal_and_history(tmp_path, monkeypatch):
             status=False,
             force_unlock=False,
             force_parallel=False,
+            force_relevo=None,
             wait_lock=None,
             dry_run=True,
             allow_env=False,

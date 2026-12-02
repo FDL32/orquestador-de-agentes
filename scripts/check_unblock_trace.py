@@ -44,17 +44,23 @@ GATE_SURFACES = frozenset(
     }
 )
 GRANDFATHERED_SHAS = (
-    # Closed four-SHA baseline re-measured against origin/main.  The first
-    # entry is the pre-existing L6 gate commit in this flight range; the
-    # remaining entries preserve the historical hotfix/unblock control set.
-    # Grandfathering is applied to both channels because these commits predate
-    # this verifier and cannot be retrofitted with a message marker.
+    # Closed five-SHA baseline re-measured against origin/main.  The first
+    # entry is the pre-existing L6 gate commit in this flight range; the next
+    # three preserve the historical hotfix/unblock control set.  Those four
+    # predate this verifier and cannot be retrofitted with a message marker.
     "8c939150fdfdb86917986281ff1bc64829d7a9bf",
     "5939847e999004805b19a371a534a6bcc9d3b46b",
     "dab5b66274bbd4ef76a9f7a49e4b240f48f71ad5",
     "c344854e975c5932d5c75813796ce96f4c359c4e",
+    # Fifth entry, a different case: WOT-2026-251b (cherry-pick, 2026-12-01)
+    # is LATER than this verifier and omitted its NOT_PREEXISTING_UNBLOCK
+    # marker.  Re-measured on 2026-12-02 over origin/main..ffd4c459 (76
+    # commits): it was the only finding.  Admitted by explicit user decision
+    # instead of rewriting the flight history.  Not a precedent: a new commit
+    # without marker must be fixed before it lands.
+    "68bd78404a455e0834057df3697920e2cbdacd92",
 )
-GRANDFATHERED_COUNT = 4
+GRANDFATHERED_COUNT = 5
 DECLARATIVE_SUBJECT = re.compile(r"\b(?:hotfix|desbloqueo|unblock)\b", re.I)
 TRACE_MARKER = re.compile(
     r"^\s*(?:PREEXISTING_GATE_UNBLOCK|NOT_PREEXISTING_UNBLOCK)\s*:", re.I | re.M
