@@ -76,6 +76,37 @@ def test_w02_cli_reports_no_measured_for_non_git_root(capsys, tmp_path):
     assert capsys.readouterr().out == (f"NO MEDIDO: {root} no es un repositorio git\n")
 
 
+def test_w02_cli_reports_generic_message_for_other_git_failure(
+    capsys, monkeypatch, tmp_path
+):
+    """w-02 contrast: only ``not a git repository`` gets ``NO MEDIDO``.
+
+    The preceding ``test_w02_cli_reports_no_measured_for_non_git_root`` is the
+    positive control for the special diagnostic. This direct same-process CLI
+    test keeps a different Git failure on the generic measurement-error path.
+    """
+
+    def fake_run(*_args, **_kwargs):
+        return type(
+            "Completed",
+            (),
+            {
+                "returncode": 128,
+                "stdout": "",
+                "stderr": "fatal: bad object HEAD",
+            },
+        )()
+
+    monkeypatch.setattr(check_last_run_untracked.subprocess, "run", fake_run)
+
+    rc = guard_main(["--project-root", str(tmp_path)])
+    output = capsys.readouterr().out
+
+    assert rc == 2
+    assert output == ("ERROR: no se pudo medir git ls-files: fatal: bad object HEAD\n")
+    assert "NO MEDIDO" not in output
+
+
 def test_w04_real_wrapper_skips_non_git_root(tmp_path):
     """CO-247: prepush wrapper returns a non-blocking SKIP for no-Git roots."""
     result = prepush_check.run_last_run_untracked_check(tmp_path)
