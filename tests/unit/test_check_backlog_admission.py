@@ -1103,6 +1103,22 @@ def test_m01_to_m06_check_ficha_carril_contract_and_cli(tmp_path: Path, capsys) 
             cba.CAUSA_TABLA_L1_L10_INCOMPLETA,
             "L5",
         ),
+        (
+            "tabla_repetida",
+            valid.replace(
+                "| L5 | cumple | medida |\n",
+                "| L5 | cumple | medida |\n| L5 | cumple | medida |\n",
+                1,
+            ),
+            cba.CAUSA_TABLA_L1_L10_INCOMPLETA,
+            "L5",
+        ),
+        (
+            "tabla_sin_estado",
+            valid.replace("| L5 | cumple | medida |\n", "| L5 |  | medida |\n", 1),
+            cba.CAUSA_TABLA_L1_L10_INCOMPLETA,
+            "L5",
+        ),
     )
     for name, text, expected_cause, detail in cases:
         rc, lines, _value, cause = cba.check_ficha_carril(text)
