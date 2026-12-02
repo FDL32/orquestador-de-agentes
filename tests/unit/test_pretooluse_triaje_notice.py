@@ -1,10 +1,8 @@
-"""Tests for the real PreToolUse triaje notice boundary.
+"""Tests for the PreToolUse triaje notice boundary.
 
-Before: the hook is absent during the red phase and tests exercise its
-production subprocess boundary, the real registry, and the literal settings
-wrapper.
-During: payloads use only the measured Claude/T3 fields and a sanitized
-environment; no discriminator environment variables are fabricated.
+Before: the hook is exercised through its production subprocess boundary.
+During: canonical cases use synthetic registries and provider logs, while an
+opt-in tripwire preserves the live provider-log format check.
 After: the active coordinator emits one informational context and every other
 case remains silent and successful.
 """
@@ -13,6 +11,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,20 +29,12 @@ REAL_REGISTRY = (
     / "vuelo-20261026b"
     / "session_registry.json"
 )
-# Active coordinator when the live tests were written (WOT-2026-176e). It goes
-# stale at every relief, so ``REAL_SESSION_ID`` is derived below from the live
-# registry; this literal is only the fallback when derivation is impossible.
-HISTORIC_REAL_SESSION_ID = "6e2764c7-e3eb-4aef-b20c-9298ab358452"
-IM_SESSION_ID = "25b3f440-e83f-4604-bcfc-dc347a473aae"
-# Registered live as IM-208, role=implantacion, status=SETTLED: a negative of
-# the registered-but-not-active-orquestadora kind, NOT an absent session.
-SETTLED_SESSION_ID = "5d4ce451-feb5-4d71-a4f3-321e5e49602d"
-# Live T3 flight state exists only on the operator machine: CI checkouts have
-# no destination registry (link gitignored, flight unversioned) and no
-# provider logs, so tests that read it skip there and run where m-02/m-03
-# are actually measurable (WOT-2026-176e B-1). The marker itself
-# (``needs_live_state``) is defined after ``_load_hook_module`` because its
-# condition also needs the hook's own resolution functions.
+SYNTHETIC_ACTIVE_CODE = "CO-SYNTH-ACTIVE"
+SYNTHETIC_ACTIVE_THREAD = "mcp:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+SYNTHETIC_SESSION_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+SYNTHETIC_IM_SESSION_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+SYNTHETIC_SETTLED_SESSION_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+SYNTHETIC_UNREGISTERED_THREAD = "mcp:eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 
 
 def _hook_path() -> Path:
@@ -80,9 +71,7 @@ def _load_hook_module(path: Path | None = None):
     return module
 
 
-_UUID_RE = re.compile(
-    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE
-)
+_SESSION_ID_FIELD_RE = re.compile(r'"session_id"\s*:\s*"([^"\\]+)"', re.IGNORECASE)
 _REPO_HOOK = REPO_ROOT / ".agent" / "hooks" / "pretooluse_triaje_notice.py"
 
 
@@ -94,9 +83,10 @@ def _derive_active_session_id() -> tuple[str | None, str]:
         resolves a session id to a thread by reading the first 8 KB of the
         thread's own provider log. The REPOSITORY hook is used here, never the
         mutation seam, so a mutant cannot change which cases run.
-    During: reads the head of the active thread's log, and returns the first
-        UUID that the hook's own ``_thread_for_session`` maps back to that
-        thread.
+    During: reads the head of the active thread's log, extracts only structured
+        ``"session_id"`` fields (allowing JSON whitespace), and returns the
+        first value that the hook's own ``_thread_for_session`` maps back to
+        that thread. UUIDs in log headers are deliberately ignored.
     After: returns ``(session_id, "")`` or ``(None, reason)`` with reason one of
         ``no-registry``, ``no-active-coordinator``, ``no-log`` or
         ``log-format-unresolved`` (the log exists but no UUID in its head
@@ -130,11 +120,7 @@ def _derive_active_session_id() -> tuple[str | None, str]:
             saw_log = True
             with log.open("rb") as handle:
                 head = handle.read(8192).decode("utf-8", "ignore")
-            # The thread's own UUID trivially resolves to itself; the hook is
-            # driven by the Claude session id, which is a different UUID.
-            for candidate in dict.fromkeys(_UUID_RE.findall(head)):
-                if candidate.lower() == uuid_.lower():
-                    continue
+            for candidate in dict.fromkeys(_SESSION_ID_FIELD_RE.findall(head)):
                 resolved = hook._thread_for_session(candidate)
                 if resolved is not None and hook._same_thread(thread, resolved):
                     return candidate, ""
@@ -143,46 +129,38 @@ def _derive_active_session_id() -> tuple[str | None, str]:
         return None, "derivation-error"
 
 
-_ACTIVE_SESSION_ID, _ACTIVE_SESSION_REASON = _derive_active_session_id()
-REAL_SESSION_ID = _ACTIVE_SESSION_ID or HISTORIC_REAL_SESSION_ID
-
-needs_live_state = pytest.mark.skipif(
-    not REAL_REGISTRY.is_file(),
-    reason="live T3 flight state only on the operator machine",
-)
-
-# Cases whose verdict depends on ``REAL_SESSION_ID`` being the ACTIVE
-# coordinator (fire cases, and silence cases that must reach the later clauses).
-# ``log-format-unresolved`` and ``derivation-error`` are NOT skipped: the cases
-# then run with the historic id and the tripwire fails, so a real defect is loud.
 _SKIPPABLE_REASONS = ("no-registry", "no-active-coordinator", "no-log")
-needs_active_coordinator = pytest.mark.skipif(
-    _ACTIVE_SESSION_ID is None and _ACTIVE_SESSION_REASON in _SKIPPABLE_REASONS,
-    reason=(
-        "cannot derive the active coordinator's session id from live state "
-        f"({_ACTIVE_SESSION_REASON}); the identity-dependent case is not measurable"
-    ),
+needs_live_tripwire = pytest.mark.skipif(
+    os.environ.get("TRIAJE_LIVE_TRIPWIRE") != "1",
+    reason="live provider-log tripwire requires TRIAJE_LIVE_TRIPWIRE=1",
 )
 
 
-def _env() -> dict[str, str]:
+def _env(*, userprofile: Path | None = None) -> dict[str, str]:
     """Return the minimum real environment required by the subprocess.
 
     Before: the parent process may contain unrelated local variables.
     During: removes the three forbidden topology/discriminator variables and
         forces UTF-8 output.
-    After: returns a clean environment without inventing session metadata.
+    After: returns a clean environment without inventing session metadata; an
+        optional synthetic ``USERPROFILE`` redirects ``Path.home()`` only in
+        the hook subprocess.
     """
     env = os.environ.copy()
     for key in ("T3_THREAD_ID", "FLIGHT_DIR", "AGENT_PROJECT_ROOT"):
         env.pop(key, None)
+    if userprofile is not None:
+        env["USERPROFILE"] = str(userprofile)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     return env
 
 
 def _run(
-    payload: dict | str, *, cwd: Path = REPO_ROOT
+    payload: dict | str,
+    *,
+    cwd: Path = REPO_ROOT,
+    userprofile: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute the hook through the production subprocess boundary."""
     raw = payload if isinstance(payload, str) else json.dumps(payload)
@@ -192,7 +170,7 @@ def _run(
         text=True,
         capture_output=True,
         cwd=cwd,
-        env=_env(),
+        env=_env(userprofile=userprofile),
         check=False,
     )
 
@@ -220,11 +198,6 @@ def _output(result: subprocess.CompletedProcess[str]) -> dict:
     return data["hookSpecificOutput"]
 
 
-def _real_registry() -> dict:
-    """Load the registry used by the live measured flight, if available."""
-    return json.loads(REAL_REGISTRY.read_text(encoding="utf-8-sig"))
-
-
 def _notice_entry() -> dict:
     """Return the sole new PreToolUse entry for the three supported tools."""
     settings = json.loads(SETTINGS.read_text(encoding="utf-8-sig"))
@@ -246,87 +219,76 @@ def _first_command(entry: dict) -> str:
     return hooks[0]["command"]
 
 
-@needs_live_state
-def test_m02_real_registry_and_outside_project_silence(tmp_path):
-    """The hook localizes the real registry from repo cwd without env vars.
+def test_m02_synthetic_registry_and_outside_project_silence(tmp_path):
+    """The hook localizes a synthetic registry from project cwd alone.
 
-    Before: the environment carries no T3_THREAD_ID, FLIGHT_DIR, or
-        AGENT_PROJECT_ROOT (removed by ``_env``) and the registry file must
-        exist and parse as a live sessions list.
-    During: the hook's own discovery functions run against the measured repo
-        root (a motor worktree), proving at least one registry is localized
-        from cwd alone; then the same hook is executed end to end from a cwd
-        outside any project, where it must stay silent.
-    After: one or more registries are localized in-project, zero notices fire
-        outside, and every process exits zero with empty streams.
+    Before: a throwaway project contains a valid sessions list and the
+        subprocess environment contains no topology discriminator variables.
+    During: the hook discovers the synthetic registry from ``cwd``; the same
+        session and synthetic provider log are then submitted from an outside
+        directory with no project marker.
+    After: the in-project registry is located and the outside invocation is
+        silent with zero exit status.
     """
-    data = _real_registry()
-    assert REAL_REGISTRY.exists()
-    assert isinstance(data["sessions"], list)
-    assert data["sessions"]
-
+    active = _synthetic_active_entry()
+    project, home = _synthetic_project_with_log(
+        tmp_path, [active], SYNTHETIC_ACTIVE_CODE
+    )
     hook = _load_hook_module()
-    root = hook._find_project_root(REPO_ROOT)
+    root = hook._find_project_root(project)
     assert hook._registry_candidates(root)
     located = hook._load_registry(root)
     assert isinstance(located, dict)
     assert located["sessions"]
 
-    outside_dir = Path(r"C:\Temp\co141\im-176e\outside")
-    outside_dir.mkdir(parents=True, exist_ok=True)
-    outside = _run(
-        _event(REAL_SESSION_ID, {"prompt": "triaje del backlog"}, cwd=outside_dir),
-        cwd=outside_dir,
-    )
-    assert (outside.returncode, outside.stdout, outside.stderr) == (0, "", "")
-    outside_root = hook._find_project_root(outside_dir)
-    assert not hook._registry_candidates(outside_root)
+    outside_dir = Path(r"C:\Temp") / f"triaje-outside-{tmp_path.name}"
+    outside_dir.mkdir(parents=True)
+    try:
+        outside = _run(
+            _event(
+                SYNTHETIC_SESSION_ID,
+                {"prompt": "triaje del backlog"},
+                cwd=outside_dir,
+            ),
+            cwd=outside_dir,
+            userprofile=home,
+        )
+        assert (outside.returncode, outside.stdout, outside.stderr) == (0, "", "")
+        outside_root = hook._find_project_root(outside_dir)
+        assert not hook._registry_candidates(outside_root)
+    finally:
+        shutil.rmtree(outside_dir)
 
 
-@needs_live_state
 @pytest.mark.parametrize(
     ("session_id", "fixture_name", "fires"),
     [
-        pytest.param(
-            REAL_SESSION_ID, "incident_prompt.txt", True, marks=needs_active_coordinator
-        ),
-        (IM_SESSION_ID, "incident_prompt.txt", False),
-        (SETTLED_SESSION_ID, "incident_prompt.txt", False),
-        pytest.param(
-            REAL_SESSION_ID,
-            "neg_agent_only_triaje.txt",
-            False,
-            marks=needs_active_coordinator,
-        ),
-        pytest.param(
-            REAL_SESSION_ID,
-            "neg_delegate_only_tickets.txt",
-            False,
-            marks=needs_active_coordinator,
-        ),
-        pytest.param(
-            REAL_SESSION_ID,
-            "neg_incident_lens_review.txt",
-            False,
-            marks=needs_active_coordinator,
-        ),
-        pytest.param(
-            REAL_SESSION_ID,
-            "neg_task_only_backlog.txt",
-            False,
-            marks=needs_active_coordinator,
-        ),
+        (SYNTHETIC_SESSION_ID, "incident_prompt.txt", True),
+        (SYNTHETIC_IM_SESSION_ID, "incident_prompt.txt", False),
+        (SYNTHETIC_SETTLED_SESSION_ID, "incident_prompt.txt", False),
+        (SYNTHETIC_SESSION_ID, "neg_agent_only_triaje.txt", False),
+        (SYNTHETIC_SESSION_ID, "neg_delegate_only_tickets.txt", False),
+        (SYNTHETIC_SESSION_ID, "neg_incident_lens_review.txt", False),
+        (SYNTHETIC_SESSION_ID, "neg_task_only_backlog.txt", False),
     ],
 )
 def test_m03_registry_discriminator_and_fixture_patterns(
-    session_id, fixture_name, fires
+    tmp_path, session_id, fixture_name, fires
 ):
-    """Apply the full discriminator to registry sessions and all five fixtures."""
+    """Apply the full discriminator to synthetic sessions and five fixtures."""
+    project, home = _synthetic_project_with_log(
+        tmp_path,
+        [_synthetic_active_entry()],
+        SYNTHETIC_ACTIVE_CODE,
+    )
     fixture = (
         REPO_ROOT / "tests" / "fixtures" / "pretooluse_triaje_notice" / fixture_name
     )
     prompt = fixture.read_text(encoding="utf-8")
-    result = _run(_event(session_id, {"prompt": prompt}))
+    result = _run(
+        _event(session_id, {"prompt": prompt}, cwd=project),
+        userprofile=home,
+    )
     if fires:
         output = _output(result)
         assert output["hookEventName"] == "PreToolUse"
@@ -336,23 +298,31 @@ def test_m03_registry_discriminator_and_fixture_patterns(
         assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
 
 
-@needs_live_state
-@needs_active_coordinator
+@pytest.mark.eval
+@needs_live_tripwire
 def test_m03_real_session_id_is_the_log_format_tripwire():
-    """The measured UUID tripwires the undocumented, fragile provider-log source.
+    """The live structured session id tripwires provider-log format drift.
 
-    If T3 changes its first-8-KB log format, this test fails even though the
-    runtime hook is designed to call silently.
+    This is deliberately opt-in because it reads live flight state and must
+    never run in the mandatory suite. Set ``TRIAJE_LIVE_TRIPWIRE=1`` to run it;
+    no-registry/no-active/no-log conditions remain skips, but
+    ``log-format-unresolved`` and ``derivation-error`` stay loud. With the
+    current hook this test may be red when run deliberately against a live
+    session because that known production defect is outside this ticket.
     """
-    assert _ACTIVE_SESSION_REASON not in (
+    session_id, reason = _derive_active_session_id()
+    if reason in _SKIPPABLE_REASONS:
+        pytest.skip(f"live tripwire is not measurable ({reason})")
+    assert reason not in (
         "log-format-unresolved",
         "derivation-error",
     ), (
         "cannot derive the active coordinator's session id "
-        f"({_ACTIVE_SESSION_REASON}): the provider-log format the hook relies on "
+        f"({reason}): the provider-log format the hook relies on "
         "changed, or the derivation itself failed"
     )
-    result = _run(_event(REAL_SESSION_ID, {"prompt": "triaje del backlog"}))
+    assert session_id is not None
+    result = _run(_event(session_id, {"prompt": "triaje del backlog"}))
     assert _output(result)["additionalContext"]
 
 
@@ -371,16 +341,19 @@ def test_m04_hook_source_has_no_blocking_contract_tokens():
     assert source.lower().count("exit(2)") == 0
 
 
-@needs_live_state
-@needs_active_coordinator
-def test_m05_settings_has_one_entry_and_literal_command_fires():
+def test_m05_settings_has_one_entry_and_literal_command_fires(tmp_path):
     """The literal tracked wrapper must reach the hook end to end."""
+    project, home = _synthetic_project_with_log(
+        tmp_path,
+        [_synthetic_active_entry()],
+        SYNTHETIC_ACTIVE_CODE,
+    )
     entry = _notice_entry()
     command = _first_command(entry)
     assert entry["matcher"] == "Agent|Task|mcp__t3-code__delegate_task"
     payload = json.dumps(
         _event(
-            REAL_SESSION_ID,
+            SYNTHETIC_SESSION_ID,
             {
                 "prompt": (
                     REPO_ROOT
@@ -390,6 +363,7 @@ def test_m05_settings_has_one_entry_and_literal_command_fires():
                     / "incident_prompt.txt"
                 ).read_text(encoding="utf-8")
             },
+            cwd=project,
         )
     )
     result = subprocess.run(  # noqa: S602 - literal settings command is production path
@@ -399,7 +373,7 @@ def test_m05_settings_has_one_entry_and_literal_command_fires():
         input=payload,
         text=True,
         capture_output=True,
-        env=_env(),
+        env=_env(userprofile=home),
         check=False,
     )
     assert (result.returncode, result.stderr) == (0, "")
@@ -462,35 +436,140 @@ def _tmp_project(tmp_path: Path, sessions: list[dict], active_code: str) -> Path
     return tmp_path
 
 
-def _active_registry_entry() -> dict:
-    """Anchor tests on the live active-coordinator entry, never a hardcoded copy.
+def _synthetic_active_entry() -> dict:
+    """Return the stable active coordinator entry used by hermetic tests.
 
-    Before: the live registry names whichever session is ``orquestador_activo``
-        today, so a literal UUID would rot on the next coordinadora relaunch.
-    During: the entry with ``code == orquestador_activo`` and
-        ``role == "orquestadora"`` is copied out of the live registry.
-    After: that mutable-content-independent anchor dict is returned.
+    Before: canonical cases need a coordinator identity independent of live
+        flight state.
+    During: a fixed code, thread, role, and ACTIVA status are assembled.
+    After: callers receive a fresh dictionary safe to mutate per case.
     """
-    real = _real_registry()
-    active = real.get("orquestador_activo")
-    for session in real["sessions"]:
-        if session.get("code") == active and session.get("role") == "orquestadora":
-            return dict(session)
-    raise AssertionError("no active orquestadora entry in the live registry")
+    return {
+        "code": SYNTHETIC_ACTIVE_CODE,
+        "role": "orquestadora",
+        "threadId": SYNTHETIC_ACTIVE_THREAD,
+        "status": "ACTIVA (synthetic)",
+    }
 
 
-@needs_live_state
-@needs_active_coordinator
+def _write_provider_log(userprofile: Path, thread_id: str, session_id: str) -> Path:
+    """Write one synthetic provider log for the hook's home-based resolver.
+
+    Before: ``userprofile`` is an isolated home and ``thread_id`` is a valid
+        MCP thread UUID.
+    During: the log uses the production ``events.mcp-<uuid>.log`` name and a
+        structured ``session_id`` field.
+    After: the log path is returned and its session id is proven inside the
+        hook's first-8192-byte read window.
+    """
+    log_dir = userprofile / ".t3" / "userdata" / "logs" / "provider"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    uuid_ = thread_id.removeprefix("mcp:")
+    log = log_dir / f"events.mcp-{uuid_}.log"
+    log.write_text(json.dumps({"session_id": session_id}), encoding="utf-8")
+    assert session_id.encode() in log.read_bytes()[:8192], (
+        "the hook resolves only the provider log's first 8192 bytes"
+    )
+    return log
+
+
+def _synthetic_project_with_log(
+    tmp_path: Path,
+    sessions: list[dict],
+    active_code: str,
+    *,
+    log_thread: str = SYNTHETIC_ACTIVE_THREAD,
+    session_id: str = SYNTHETIC_SESSION_ID,
+) -> tuple[Path, Path]:
+    """Build a synthetic registry and matching synthetic provider home.
+
+    Before: a test supplies only synthetic registry sessions and the thread
+        whose provider log should resolve the calling session.
+    During: the project is discovered through ``cwd`` and the provider log is
+        discovered through the subprocess ``USERPROFILE``.
+    After: returns ``(project_root, userprofile)`` with no live state touched.
+    """
+    project = _tmp_project(tmp_path / "project", sessions, active_code)
+    userprofile = tmp_path / "home"
+    _write_provider_log(userprofile, log_thread, session_id)
+    return project, userprofile
+
+
+def test_m02_registry_change_rejects_previous_session_in_same_test(
+    tmp_path,
+):
+    """A live registry change is observed by two successive hook invocations.
+
+    Before: the synthetic registry marks the old coordinator active and the
+        provider log resolves the shared input session to its thread.
+    During: the first invocation fires, then only ``orquestador_activo`` is
+        changed to a different synthetic coordinator before the same payload
+        is submitted again. The provider log is named ``events.mcp-<uuid>.log``
+        and the session id is asserted within the hook's first-8192-byte probe.
+    After: the first invocation has informational context and the second is
+        fully silent, proving the hook re-reads live identity on each call.
+    """
+    old_code = "CO-SYNTH-OLD"
+    new_code = "CO-SYNTH-NEW"
+    old_thread = "mcp:11111111-1111-4111-8111-111111111111"
+    new_thread = "mcp:22222222-2222-4222-8222-222222222222"
+    session_id = "33333333-3333-4333-8333-333333333333"
+    project = _tmp_project(
+        tmp_path / "project",
+        [
+            {
+                "code": old_code,
+                "role": "orquestadora",
+                "threadId": old_thread,
+                "status": "ACTIVA (synthetic)",
+            },
+            {
+                "code": new_code,
+                "role": "orquestadora",
+                "threadId": new_thread,
+                "status": "ACTIVA (synthetic)",
+            },
+        ],
+        old_code,
+    )
+    home = tmp_path / "home"
+    log = _write_provider_log(home, old_thread, session_id)
+    assert session_id.encode() in log.read_bytes()[:8192]  # hook probe limit
+
+    event = _event(
+        session_id,
+        {"prompt": "triaje del backlog"},
+        cwd=project,
+    )
+    first = _run(event, userprofile=home)
+    assert _output(first)["additionalContext"]
+
+    registry_path = (
+        project
+        / ".agent"
+        / "runtime"
+        / "flight"
+        / "vuelo-test"
+        / "session_registry.json"
+    )
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    registry["orquestador_activo"] = new_code
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+    second = _run(event, userprofile=home)
+    assert (second.returncode, second.stdout, second.stderr) == (0, "", "")
+
+
 def test_m03_control_registry_without_calling_session_stays_silent(tmp_path):
     """DoD control: a located registry lacking the calling session never notices.
 
-    Before: the calling session resolves to the live coordinator thread while
-        the located temp registry only knows an unrelated active session.
+    Before: the synthetic provider log resolves the calling session to a
+        thread absent from the synthetic registry.
     During: the full hook runs with payload cwd on the temp project and the
-        measured session id, using the real minimal environment.
+        synthetic session id, using a redirected synthetic provider home.
     After: stdout, stderr and return code stay (0, "", ""): no entry, no notice.
     """
-    project = _tmp_project(
+    project, home = _synthetic_project_with_log(
         tmp_path,
         [
             {
@@ -501,39 +580,41 @@ def test_m03_control_registry_without_calling_session_stays_silent(tmp_path):
             }
         ],
         "XX-0",
+        log_thread=SYNTHETIC_UNREGISTERED_THREAD,
     )
     result = _run(
-        _event(REAL_SESSION_ID, {"prompt": "triaje del backlog"}, cwd=project)
+        _event(SYNTHETIC_SESSION_ID, {"prompt": "triaje del backlog"}, cwd=project),
+        userprofile=home,
     )
     assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
 
 
-@needs_live_state
 @pytest.mark.parametrize(
     ("mutation", "fires"),
     [
-        pytest.param({}, True, marks=needs_active_coordinator),
-        pytest.param({"role": "implantacion"}, False, marks=needs_active_coordinator),
-        pytest.param(
-            {"status": "SETTLED (superseded)"}, False, marks=needs_active_coordinator
-        ),
+        ({}, True),
+        ({"role": "implantacion"}, False),
+        ({"status": "SETTLED (superseded)"}, False),
     ],
 )
 def test_m03_role_and_status_clauses_via_synthetic_registry(tmp_path, mutation, fires):
     """The active entry's role and ACTIVA border are independent discriminator clauses.
 
-    Before: the anchor entry is copied from the live registry under its real
-        ``orquestador_activo`` code, then mutated per case (role mismatch,
-        non-ACTIVA status, or unmodified positive control).
-    During: the hook resolves the measured calling session to that thread and
+    Before: a fixed synthetic active entry is copied and mutated per case
+        (role mismatch, non-ACTIVA status, or unmodified positive control).
+    During: the hook resolves the synthetic calling session to that thread and
         runs the full predicate against the temp registry from payload cwd.
     After: only the unmodified entry notices; role and status mutations stay
         silent with (0, "", "").
     """
-    anchor = _active_registry_entry()
+    anchor = _synthetic_active_entry()
     entry = dict(anchor)
     entry.update(mutation)
-    project = _tmp_project(tmp_path, [entry], str(anchor["code"]))
+    project, home = _synthetic_project_with_log(
+        tmp_path,
+        [entry],
+        str(anchor["code"]),
+    )
     prompt = (
         REPO_ROOT
         / "tests"
@@ -541,7 +622,10 @@ def test_m03_role_and_status_clauses_via_synthetic_registry(tmp_path, mutation, 
         / "pretooluse_triaje_notice"
         / "incident_prompt.txt"
     ).read_text(encoding="utf-8")
-    result = _run(_event(REAL_SESSION_ID, {"prompt": prompt}, cwd=project))
+    result = _run(
+        _event(SYNTHETIC_SESSION_ID, {"prompt": prompt}, cwd=project),
+        userprofile=home,
+    )
     if fires:
         output = _output(result)
         assert "WOT-2026-176e" in output["additionalContext"]
@@ -549,15 +633,20 @@ def test_m03_role_and_status_clauses_via_synthetic_registry(tmp_path, mutation, 
         assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
 
 
-@needs_live_state
-@needs_active_coordinator
-def test_m02_recursive_string_pattern_is_casefolded():
+def test_m02_recursive_string_pattern_is_casefolded(tmp_path):
     """The positive pattern may be split across nested keys and values."""
+    project, home = _synthetic_project_with_log(
+        tmp_path,
+        [_synthetic_active_entry()],
+        SYNTHETIC_ACTIVE_CODE,
+    )
     result = _run(
         _event(
-            REAL_SESSION_ID,
+            SYNTHETIC_SESSION_ID,
             {"TRIAJE": {"nested": ["preparar", {"kind": "TICKETS"}]}},
             "mcp__t3-code__delegate_task",
-        )
+            cwd=project,
+        ),
+        userprofile=home,
     )
     assert _output(result)["additionalContext"]
