@@ -2107,6 +2107,59 @@ def test_a03_characterizes_current_direct_unreadable_retire(
     assert secret.exists()
 
 
+def test_a02_tree_rows_fails_closed_on_unreadable_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: a child directory raises while ``os.walk`` lists it.
+    During: enumerate a temporary archive tree with that child blocked.
+    After: raise ``ArchiveTreeError`` instead of omitting its rows.
+    """
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (tmp_path / "visible.txt").write_text("visible", encoding="utf-8")
+    (secret / "hidden.txt").write_text("hidden", encoding="utf-8")
+    real_scandir = archive_tree.os.scandir
+
+    def deny_secret(path: object, *args: object, **kwargs: object) -> object:
+        if Path(path).resolve() == secret.resolve():
+            raise PermissionError("simulated unreadable child")
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive_tree.os, "scandir", deny_secret)
+
+    with pytest.raises(archive_tree.ArchiveTreeError, match="no se pudo listar"):
+        archive_tree._tree_rows(tmp_path)
+
+
+def test_a02_preflight_inherits_unreadable_tree_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: retirement receives a manifest missing an unreadable child.
+    During: run the real preflight against the blocked temporary tree.
+    After: fail before validating or deleting any manifest member.
+    """
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    visible = tmp_path / "visible.txt"
+    visible.write_text("visible", encoding="utf-8")
+    (secret / "hidden.txt").write_text("hidden", encoding="utf-8")
+    full_manifest = archive_tree._tree_rows(tmp_path)
+    manifest = [row for row in full_manifest if row["rel"] == "visible.txt"]
+    real_scandir = archive_tree.os.scandir
+
+    def deny_secret(path: object, *args: object, **kwargs: object) -> object:
+        if Path(path).resolve() == secret.resolve():
+            raise PermissionError("simulated unreadable child")
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(archive_tree, "active_processes", lambda _origin: [])
+    monkeypatch.setattr(archive_tree.os, "scandir", deny_secret)
+
+    with pytest.raises(archive_tree.ArchiveTreeError, match="no se pudo listar"):
+        archive_tree._preflight_retirement(tmp_path, manifest)
+    assert visible.exists()
+
+
 def test_b10_mixed_archive_tree_and_p7_retire_index(tmp_path: Path) -> None:
     """Before: one clone batch and one regular P7 repository share an archive root.
     During: archive both writers and run real p7_retire dry-runs for both families.

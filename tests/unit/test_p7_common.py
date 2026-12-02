@@ -37,6 +37,30 @@ def test_manifiesto_arbol(tmp_path: Path) -> None:
     assert p7_common.verify_manifest_entries(tmp_path, manifest) is None
 
 
+def test_walk_files_no_links_fails_closed_on_unreadable_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: a child directory raises while ``os.walk`` lists it.
+    During: enumerate a temporary tree with that child made unreadable.
+    After: raise ``ArchiveError`` instead of returning a shortened list.
+    """
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (tmp_path / "visible.txt").write_text("visible", encoding="utf-8")
+    (secret / "hidden.txt").write_text("hidden", encoding="utf-8")
+    real_scandir = p7_common.os.scandir
+
+    def deny_secret(path: object, *args: object, **kwargs: object) -> object:
+        if Path(path).resolve() == secret.resolve():
+            raise PermissionError("simulated unreadable child")
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(p7_common.os, "scandir", deny_secret)
+
+    with pytest.raises(p7_common.ArchiveError, match="no se pudo listar"):
+        p7_common.walk_files_no_links(tmp_path)
+
+
 def test_guardas_locks(tmp_path: Path) -> None:
     lock = tmp_path / "p7.lock"
     with pytest.raises(p7_common.ArchiveError):
