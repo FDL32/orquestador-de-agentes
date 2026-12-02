@@ -172,7 +172,7 @@ def _workspace_heartbeat(workspace: Path) -> tuple[Path | None, str | None]:
     flight_root = workspace / ".agent/runtime/flight"
     if not flight_root.is_dir():
         return None, f"NO MEDIDO: falta el directorio de vuelos en {flight_root}"
-    rosters = list(flight_root.rglob("flight_roster.json"))
+    rosters = list(flight_root.glob("*/flight_roster.json"))
     if not rosters:
         return None, f"NO MEDIDO: no se encontro flight_roster.json en {flight_root}"
     for roster_path in sorted(
@@ -192,10 +192,21 @@ def _workspace_heartbeat(workspace: Path) -> tuple[Path | None, str | None]:
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             return None, f"NO MEDIDO: roster roto en {roster_path}: {exc}"
         flight_dir = roster_path.parent
-        pattern = f"LATIDO_SUPERVISORA_{supervisor}_sobre_{coordinator}*.md"
-        candidates = list((flight_dir / "diseno").glob(pattern))
+        patterns = (
+            f"LATIDO_{supervisor}_supervisora_v*.md",
+            f"LATIDO_SUPERVISORA_{supervisor}_sobre_{coordinator}*.md",
+        )
+        candidates = [
+            candidate
+            for pattern in patterns
+            for candidate in (flight_dir / "diseno").glob(pattern)
+        ]
         if not candidates:
-            return None, f"NO MEDIDO: no se encontro latido vivo {pattern}"
+            return (
+                None,
+                "NO MEDIDO: no se encontro latido vivo; patrones buscados: "
+                + " y ".join(patterns),
+            )
         return max(candidates, key=lambda item: item.stat().st_mtime), None
     return None, f"NO MEDIDO: no se pudo resolver roster en {flight_root}"
 

@@ -7,7 +7,12 @@ After: the guard result proves the named authority invariant.
 
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -103,6 +108,42 @@ def _live_workspace(root, cited):
     heartbeat.parent.mkdir(parents=True)
     heartbeat.write_text(MARK if cited else "sin cita", encoding="utf-8")
     return heartbeat
+
+
+def _write_roster(workspace, supervisor="CO-111", coordinator="CO-112"):
+    """Before: workspace is empty. During: write a production-shaped direct roster. After: return its path."""
+    roster = workspace / ".agent/runtime/flight/vuelo/flight_roster.json"
+    roster.parent.mkdir(parents=True, exist_ok=True)
+    roster.write_text(
+        json.dumps(
+            {
+                "active_roles": {
+                    "supervisor": {"session_code": supervisor},
+                    "orquestador": {"session_code": coordinator},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return roster
+
+
+def _live_workspace_shape(
+    workspace,
+    heartbeat_names=(),
+    cited_names=(),
+    supervisor="CO-111",
+    coordinator="CO-112",
+):
+    """Before: workspace is empty. During: create the exact flight roster and named heartbeats. After: return the flight directory."""
+    _write_roster(workspace, supervisor=supervisor, coordinator=coordinator)
+    diseno = workspace / ".agent/runtime/flight/vuelo/diseno"
+    diseno.mkdir(parents=True, exist_ok=True)
+    for name in heartbeat_names:
+        (diseno / name).write_text(
+            MARK if name in cited_names else "sin cita", encoding="utf-8"
+        )
+    return workspace / ".agent/runtime/flight/vuelo"
 
 
 def test_clausula_unica_en_protocolo():
@@ -309,3 +350,147 @@ def test_scan_conserva_duplicado_real_y_protocolo(tmp_path):
 
     assert rc == 0
     assert not any("barrido D-6" in message for message in messages)
+
+
+@pytest.mark.parametrize("cited", [True, False])
+def test_m01_descubre_latido_vigente_hijo_directo(tmp_path, cited):
+    """Before: the direct roster names CO-111/CO-112. During: discover the current heartbeat form. After: citation controls rc 0 versus rc 1."""
+    root = _fixture(tmp_path / "motor")
+    workspace = tmp_path / "workspace"
+    _live_workspace_shape(
+        workspace,
+        heartbeat_names=("LATIDO_CO-111_supervisora_v7.6_20261127.md",),
+        cited_names=("LATIDO_CO-111_supervisora_v7.6_20261127.md",) if cited else (),
+    )
+
+    rc, _ = guard.check_repository(root, workspace_root=workspace)
+
+    assert rc == (0 if cited else 1)
+
+
+@pytest.mark.parametrize("cited", [True, False])
+def test_m02_descubre_latido_historico_hijo_directo(tmp_path, cited):
+    """Before: the direct roster names CO-111/CO-112. During: discover the historical heartbeat form. After: citation controls rc 0 versus rc 1."""
+    root = _fixture(tmp_path / "motor")
+    workspace = tmp_path / "workspace"
+    _live_workspace_shape(
+        workspace,
+        heartbeat_names=("LATIDO_SUPERVISORA_CO-111_sobre_CO-112_20261112.md",),
+        cited_names=("LATIDO_SUPERVISORA_CO-111_sobre_CO-112_20261112.md",)
+        if cited
+        else (),
+    )
+
+    rc, _ = guard.check_repository(root, workspace_root=workspace)
+
+    assert rc == (0 if cited else 1)
+
+
+def test_m03_ausencia_nombra_los_dos_patrones(tmp_path):
+    """Before: the direct roster exists without a heartbeat. During: run live discovery. After: rc 2 names both accepted patterns."""
+    root = _fixture(tmp_path / "motor")
+    workspace = tmp_path / "workspace"
+    _live_workspace_shape(workspace)
+
+    rc, messages = guard.check_repository(root, workspace_root=workspace)
+
+    assert rc == 2
+    message = "\n".join(messages)
+    assert "LATIDO_CO-111_supervisora_v*.md" in message
+    assert "LATIDO_SUPERVISORA_CO-111_sobre_CO-112*.md" in message
+
+
+def test_m04_roster_directo_gana_a_copia_profunda_mas_reciente(tmp_path):
+    """Before: a direct real roster and a newer nested copy name different supervisors. During: resolve the roster. After: only the direct roster's heartbeat decides."""
+    root = _fixture(tmp_path / "motor")
+    workspace = tmp_path / "workspace"
+    direct_roster = _write_roster(workspace)
+    flight = direct_roster.parent
+    heartbeat = flight / "diseno/LATIDO_CO-111_supervisora_v7.6_20261127.md"
+    heartbeat.parent.mkdir(parents=True, exist_ok=True)
+    heartbeat.write_text(MARK, encoding="utf-8")
+    nested_roster = flight / "diseno/snap/flight_roster.json"
+    nested_roster.parent.mkdir(parents=True)
+    nested_roster.write_text(
+        json.dumps(
+            {
+                "active_roles": {
+                    "supervisor": {"session_code": "CO-999"},
+                    "orquestador": {"session_code": "CO-998"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(nested_roster, (2_000_000_100, 2_000_000_100))
+
+    rc, _ = guard.check_repository(root, workspace_root=workspace)
+
+    assert rc == 0
+
+
+@pytest.mark.parametrize("heartbeat_present", [True, False])
+def test_m06_subprocess_sigue_la_ruta_productiva(tmp_path, heartbeat_present):
+    """Before: static surfaces live in the motor and live state lives in a separate workspace. During: invoke the real script subprocess. After: present state is rc 0 and absent state is rc 2."""
+    workspace = tmp_path / "workspace"
+    if heartbeat_present:
+        _live_workspace_shape(
+            workspace,
+            heartbeat_names=("LATIDO_CO-111_supervisora_v7.6_20261127.md",),
+            cited_names=("LATIDO_CO-111_supervisora_v7.6_20261127.md",),
+        )
+    else:
+        _live_workspace_shape(workspace)
+    env = os.environ.copy()
+    env["AGENT_PROJECT_ROOT"] = str(workspace)
+
+    completed = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/check_user_order_authority.py")],
+        env=env,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == (0 if heartbeat_present else 2)
+
+
+@pytest.mark.parametrize(
+    ("newer_form", "newer_cited"),
+    [
+        ("vigente", True),
+        ("vigente", False),
+        ("historica", True),
+        ("historica", False),
+    ],
+)
+def test_m09_ambas_formas_el_mtime_mas_reciente_decide(
+    tmp_path, newer_form, newer_cited
+):
+    """Before: both heartbeat forms exist for one supervisor. During: vary mtime order and citation. After: only the newest form controls rc."""
+    root = _fixture(tmp_path / "motor")
+    workspace = tmp_path / "workspace"
+    current_name = "LATIDO_CO-111_supervisora_v7.6_20261127.md"
+    historical_name = "LATIDO_SUPERVISORA_CO-111_sobre_CO-112_20261112.md"
+    newer_name = current_name if newer_form == "vigente" else historical_name
+    older_name = historical_name if newer_form == "vigente" else current_name
+    flight = _live_workspace_shape(
+        workspace,
+        heartbeat_names=(current_name, historical_name),
+        cited_names=(newer_name if newer_cited else older_name,),
+    )
+    current = flight / "diseno" / current_name
+    historical = flight / "diseno" / historical_name
+    old_mtime = 2_000_000_200
+    new_mtime = 2_000_000_300
+    if newer_form == "vigente":
+        os.utime(current, (new_mtime, new_mtime))
+        os.utime(historical, (old_mtime, old_mtime))
+    else:
+        os.utime(current, (old_mtime, old_mtime))
+        os.utime(historical, (new_mtime, new_mtime))
+
+    rc, _ = guard.check_repository(root, workspace_root=workspace)
+
+    assert rc == (0 if newer_cited else 1)
