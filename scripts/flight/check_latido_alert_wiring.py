@@ -132,6 +132,17 @@ _TICK_BLOCK_MARKERS = {
         "<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
     ),
 }
+_PARITY_MARKER_RE = re.compile(r"\{\{[^{}\r\n]+\}\}|<[A-Za-z][A-Za-z0-9_.:-]*>")
+_PARITY_STEP_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:paso\s+)?(?P<step>\d+[a-z]?)(?=\s|[.):\-])",
+    re.IGNORECASE,
+)
+_PARITY_ADDENDUM_RE = re.compile(r"^\s*##\s+.*addendum.*$", re.IGNORECASE)
+_PARITY_FIELD_RE = re.compile(
+    r"^\s*[-*]?\s*(?P<name>fuente|dueno|dueño|fecha\s+de\s+alta|"
+    r"caducidad\s+o\s+ticket\s+de\s+promocion)\s*:\s*(?P<value>.*?)\s*$",
+    re.IGNORECASE,
+)
 _SCRIPT_FORBIDDEN: dict[str, frozenset[str]] = {
     "tick_trace.py": frozenset({"--ts"}),
 }
@@ -424,6 +435,391 @@ def _template_tick_block(text: str, role: str) -> str:
     if end <= start:
         raise Unreadable(f"bloque de tick invalido para {role}")
     return text[start:end]
+
+
+def _read_parity_file(raw: str, motor_root: Path, what: str) -> tuple[Path, str]:
+    """Lee una entrada de paridad con la misma base de rutas que el check heredado.
+
+    Before: ``raw`` identifica una plantilla o artefacto de vuelo y ``motor_root`` es la raiz
+        autorizada.
+    During: resuelve rutas relativas contra ``motor_root`` y decodifica UTF-8 estricto.
+    After: devuelve la ruta resuelta y el texto; cualquier error se convierte en ``Unreadable``
+        para que la paridad nunca falle abierta.
+    """
+    if is_unc(raw):
+        raise Unreadable(f"{what} en ruta de red/dispositivo no admitida: {raw}")
+    path = Path(raw)
+    if not path.is_absolute():
+        path = motor_root / path
+    try:
+        if path.is_dir():
+            raise Unreadable(f"{what} es un directorio: {raw}")
+        return path.resolve(strict=True), path.read_bytes().decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise Unreadable(f"{what} no es UTF-8: {raw}") from exc
+    except OSError as exc:
+        raise Unreadable(
+            f"{what} no se puede leer: {raw} ({type(exc).__name__})"
+        ) from exc
+
+
+def _parity_template_path(raw: str | None, motor_root: Path, *, arranque: bool) -> Path:
+    """Resuelve la plantilla por defecto sin depender del cwd del invocador."""
+    if raw:
+        return Path(raw) if Path(raw).is_absolute() else motor_root / raw
+    name = "ARRANQUE_PLANTILLA.md" if arranque else "LATIDO_PLANTILLA.md"
+    return motor_root / "prompts" / "vuelo_pilares_templates" / name
+
+
+def _split_parity_addendum(
+    text: str, what: str, *, required: bool = True
+) -> tuple[list[str], list[str]]:
+    """Separa el esqueleto de un artefacto de su addendum declarado."""
+    lines = text.splitlines()
+    headings = [
+        index for index, line in enumerate(lines) if _PARITY_ADDENDUM_RE.match(line)
+    ]
+    if not headings and not required:
+        return lines, []
+    if len(headings) != 1:
+        raise Unreadable(f"{what} debe tener exactamente un encabezado de addendum")
+    index = headings[0]
+    return lines[:index], lines[index + 1 :]
+
+
+def _parity_steps(lines: list[str]) -> list[str]:
+    """Extrae ids numerados de paso solo cuando abren una linea."""
+    return [
+        match.group("step").lower()
+        for line in lines
+        if (match := _PARITY_STEP_RE.match(line))
+    ]
+
+
+def _parity_line_pattern(
+    template_line: str, bindings: dict[str, str]
+) -> tuple[str, list[tuple[str, str]]]:
+    """Construye una expresion de una linea y conserva marcadores aun no ligados."""
+    parts: list[str] = []
+    fresh: list[tuple[str, str]] = []
+    cursor = 0
+    local_names: dict[str, str] = {}
+    for index, match in enumerate(_PARITY_MARKER_RE.finditer(template_line)):
+        parts.append(re.escape(template_line[cursor : match.start()]))
+        marker = match.group(0)
+        if marker in bindings:
+            parts.append(re.escape(bindings[marker]))
+        elif marker in local_names:
+            parts.append(f"(?P={local_names[marker]})")
+        else:
+            name = f"marker_{len(bindings)}_{index}"
+            local_names[marker] = name
+            fresh.append((marker, name))
+            parts.append(f"(?P<{name}>.+?)")
+        cursor = match.end()
+    parts.append(re.escape(template_line[cursor:]))
+    return "".join(parts), fresh
+
+
+def _match_parity_line(
+    template_line: str, actual_line: str, bindings: dict[str, str]
+) -> bool:
+    """Comprueba una linea y actualiza el valor unico de cada marcador."""
+    pattern, fresh = _parity_line_pattern(template_line, bindings)
+    match = re.fullmatch(pattern, actual_line)
+    if match is None:
+        return False
+    for marker, name in fresh:
+        value = match.group(name)
+        if not value or (marker.startswith("{{") and value == marker):
+            return False
+        bindings[marker] = value
+    return True
+
+
+def _trim_parity_tail(lines: list[str]) -> list[str]:
+    """Ignora solo lineas vacias finales, no texto vacio en el cuerpo."""
+    result = list(lines)
+    while result and not result[-1].strip():
+        result.pop()
+    return result
+
+
+def _parity_fields_valid(fields: list[str]) -> bool:
+    """Valida valores ya separados para los cuatro campos de una alta."""
+    parsed: dict[str, str] = {}
+    for field in fields:
+        match = _PARITY_FIELD_RE.match(field)
+        if match is None:
+            return False
+        parsed[match.group("name").lower().replace("dueño", "dueno")] = match.group(
+            "value"
+        ).strip()
+    source = parsed.get("fuente", "")
+    expiry = parsed.get("caducidad o ticket de promocion", "")
+    source_ok = bool(
+        re.search(r"(?:[^|\s]+:\d+|messageid\s*[:=]?\s*\S+)$", source, re.I)
+    )
+    date_ok = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", parsed.get("fecha de alta", "")))
+    expiry_ok = bool(
+        re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiry)
+        or re.fullmatch(r"(?:WOT|WP)-\d{4}-\d{3}[a-z]?", expiry, re.I)
+    )
+    return bool(parsed.get("dueno")) and source_ok and date_ok and expiry_ok
+
+
+def _parity_addendum_entry(line: str) -> bool:
+    """Valida la forma compacta de cuatro campos de una alta del addendum."""
+    fields = [part.strip() for part in line.strip().lstrip("-* ").split("|")]
+    return len(fields) == 4 and _parity_fields_valid(fields)
+
+
+def _parity_addendum_block(lines: list[str], start: int) -> bool:
+    """Valida la forma materializada en cuatro lineas que declara la plantilla."""
+    if start + 4 > len(lines):
+        return False
+    parsed = []
+    expected_names = (
+        "fuente",
+        "dueno",
+        "fecha de alta",
+        "caducidad o ticket de promocion",
+    )
+    for line, expected in zip(lines[start : start + 4], expected_names, strict=True):
+        match = _PARITY_FIELD_RE.match(line)
+        if (
+            match is None
+            or match.group("name").lower().replace("dueño", "dueno") != expected
+        ):
+            return False
+        parsed.append(f"{expected}: {match.group('value').strip()}")
+    return _parity_fields_valid(parsed)
+
+
+def _parity_addendum_ok(
+    template_lines: list[str], actual_lines: list[str], bindings: dict[str, str]
+) -> list[str]:
+    """Devuelve causas de addendum no conforme, permitiendo altas compactas validas."""
+    template_nonempty = [line for line in template_lines if line.strip()]
+    findings: list[str] = []
+    consumed_template: set[int] = set()
+    required_labels = {
+        match.group("name").lower().replace("dueño", "dueno")
+        for line in template_nonempty
+        if (match := _PARITY_FIELD_RE.match(line))
+    }
+    observed_labels = {
+        match.group("name").lower().replace("dueño", "dueno")
+        for line in actual_lines
+        if (match := _PARITY_FIELD_RE.match(line))
+    }
+    missing_labels = sorted(required_labels - observed_labels)
+    if missing_labels:
+        findings.append(
+            "addendum sin campos materializados: " + ", ".join(missing_labels)
+        )
+    index = 0
+    while index < len(actual_lines):
+        line = actual_lines[index]
+        if not line.strip():
+            index += 1
+            continue
+        matched = False
+        for template_index, template_line in enumerate(template_nonempty):
+            if template_index in consumed_template:
+                continue
+            trial = dict(bindings)
+            if _match_parity_line(template_line, line, trial):
+                bindings.update(trial)
+                consumed_template.add(template_index)
+                matched = True
+                break
+        if matched:
+            index += 1
+            continue
+        if _parity_addendum_block(actual_lines, index):
+            index += 4
+            continue
+        if _parity_addendum_entry(line):
+            index += 1
+            continue
+        findings.append(
+            f"linea {index + 1} del addendum sin esquema de 4 campos "
+            "(fuente, dueno, fecha de alta, caducidad o ticket de promocion)"
+        )
+        index += 1
+    return findings
+
+
+def _parity_compare_artifact(
+    *,
+    role: str,
+    template_text: str,
+    actual_text: str,
+    bindings: dict[str, str],
+    check_tick: bool,
+    addendum_required: bool = True,
+) -> list[str]:
+    """Compara pasos, esqueleto, bloque de tick y addendum de un artefacto."""
+    template_body, template_addendum = _split_parity_addendum(
+        template_text, "plantilla", required=addendum_required
+    )
+    actual_body, actual_addendum = _split_parity_addendum(
+        actual_text, role, required=addendum_required
+    )
+    findings: list[str] = []
+    expected_steps = _parity_steps(template_body)
+    actual_steps = _parity_steps(actual_body)
+    if actual_steps != expected_steps:
+        missing = [step for step in expected_steps if step not in actual_steps]
+        order = (
+            "orden distinto" if not missing else f"faltan pasos: {', '.join(missing)}"
+        )
+        findings.append(f"pasos numerados con paridad rota ({order})")
+
+    if check_tick:
+        try:
+            template_tick = _template_tick_block(template_text, role)
+            actual_tick = _template_tick_block(actual_text, role)
+        except Unreadable as exc:
+            findings.append(f"bloque de tick distinto o ausente: {exc}")
+        else:
+            expected_tick = _trim_parity_tail(template_tick.splitlines())
+            observed_tick = _trim_parity_tail(actual_tick.splitlines())
+            if len(expected_tick) != len(observed_tick) or any(
+                not _match_parity_line(expected, observed, bindings)
+                for expected, observed in zip(expected_tick, observed_tick, strict=True)
+            ):
+                findings.append(f"bloque de tick distinto para {role}")
+
+    expected_body = _trim_parity_tail(template_body)
+    observed_body = _trim_parity_tail(actual_body)
+    if len(expected_body) != len(observed_body):
+        findings.append("texto fuera del addendum no coincide con la plantilla")
+    else:
+        for line_number, (expected, observed) in enumerate(
+            zip(expected_body, observed_body, strict=True), 1
+        ):
+            if not _match_parity_line(expected, observed, bindings):
+                if _PARITY_MARKER_RE.search(expected):
+                    findings.append(
+                        "mismo marcador toma valores distintos en el artefacto"
+                    )
+                findings.append(
+                    f"texto fuera del addendum no coincide con la plantilla en linea {line_number}"
+                )
+                break
+    findings.extend(_parity_addendum_ok(template_addendum, actual_addendum, bindings))
+    return findings
+
+
+def run_parity(  # noqa: C901 - rc aggregation keeps template and artifact causes together
+    *,
+    motor_root: Path,
+    parity_template: str | None,
+    latido_specs: dict[str, str],
+    arranque_file: str | None,
+) -> tuple[int, list[str]]:
+    """Ejecuta la comparacion opcional LATIDO/ARRANQUE y agrega sus rc.
+
+    Before: las rutas CLI ya fueron parseadas y ``motor_root`` es la raiz autorizada.
+    During: carga las plantillas, exige cabecera de marcadores y compara cada fichero pedido.
+    After: devuelve ``parity-check`` con rc 0, 1 o 2; no ejecuta el diagnostico heredado.
+    """
+    findings: list[str] = []
+    unreadable = False
+    violations = False
+    if parity_template is not None:
+        try:
+            template_path, template_text = _read_parity_file(
+                parity_template
+                or str(_parity_template_path(None, motor_root, arranque=False)),
+                motor_root,
+                "plantilla de latido",
+            )
+            header_ok = any(
+                "marcadores declarados" in line.lower()
+                and _PARITY_MARKER_RE.search(line)
+                for line in template_text.splitlines()
+            )
+            if not header_ok:
+                raise Unreadable(
+                    f"plantilla sin cabecera de marcadores: {template_path}"
+                )
+            _split_parity_addendum(template_text, "plantilla")
+        except Unreadable as exc:
+            unreadable = True
+            findings.append(f"plantilla de latido ilegible: {exc}")
+        else:
+            for role, raw in latido_specs.items():
+                try:
+                    _path, actual_text = _read_parity_file(
+                        raw, motor_root, f"latido de {role}"
+                    )
+                except Unreadable as exc:
+                    unreadable = True
+                    findings.append(f"[{role}] fichero ilegible: {exc}")
+                    continue
+                causes = _parity_compare_artifact(
+                    role=role,
+                    template_text=template_text,
+                    actual_text=actual_text,
+                    bindings={},
+                    check_tick=True,
+                )
+                if causes:
+                    violations = True
+                    findings.extend(f"[{role}] {cause}" for cause in causes)
+    if arranque_file is not None:
+        try:
+            template_path, template_text = _read_parity_file(
+                str(_parity_template_path(None, motor_root, arranque=True)),
+                motor_root,
+                "plantilla de arranque",
+            )
+            header_ok = any(
+                "marcadores declarados" in line.lower()
+                and _PARITY_MARKER_RE.search(line)
+                for line in template_text.splitlines()
+            )
+            if not header_ok:
+                raise Unreadable(
+                    f"plantilla sin cabecera de marcadores: {template_path}"
+                )
+            _split_parity_addendum(
+                template_text, "plantilla de arranque", required=False
+            )
+            _path, actual_text = _read_parity_file(
+                arranque_file, motor_root, "fichero de arranque"
+            )
+        except Unreadable as exc:
+            unreadable = True
+            findings.append(f"plantilla/fichero de arranque ilegible: {exc}")
+        else:
+            causes = _parity_compare_artifact(
+                role="arranque",
+                template_text=template_text,
+                actual_text=actual_text,
+                bindings={},
+                check_tick=False,
+                addendum_required=False,
+            )
+            if causes:
+                violations = True
+                findings.extend(f"[arranque] {cause}" for cause in causes)
+    if unreadable:
+        rc = EXIT_UNREADABLE
+        label = "ILEGIBLE"
+    elif violations:
+        rc = EXIT_VIOLATION
+        label = "VIOLACION"
+    else:
+        rc = EXIT_OK
+        label = "OK"
+    return rc, [
+        f"parity-check: {label}",
+        *[f"  - [V] parity: {item}" for item in findings],
+    ]
 
 
 def _template_inventory_entry(
@@ -1545,6 +1941,19 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--dry-run", action="store_true", help="con --alert: no avisa ni guarda estado"
     )
+    ap.add_argument(
+        "--parity",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PLANTILLA",
+        help="compara cada latido con LATIDO_PLANTILLA.md o con PLANTILLA",
+    )
+    ap.add_argument(
+        "--arranque-file",
+        metavar="RUTA",
+        help="compara un ARRANQUE con ARRANQUE_PLANTILLA.md",
+    )
     ap.add_argument("--emit-child", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--emit", help=argparse.SUPPRESS)
     ap.add_argument("--what", help=argparse.SUPPRESS)
@@ -1823,7 +2232,8 @@ def _alert_and_report(
 def _diagnose(args: argparse.Namespace, env: dict[str, str]) -> tuple[int, list[str]]:
     """Resuelve motor, roster y latidos y diagnostica; los errores de uso son rc 2."""
     roster = args.roster_path or env.get(ROSTER_ENV) or None
-    if not roster:
+    parity_requested = args.parity is not None or args.arranque_file is not None
+    if not roster and not parity_requested:
         return EXIT_NA, [
             "latido-check: N/A (sin roster: ni --roster-path ni " + ROSTER_ENV + ")"
         ]
@@ -1837,6 +2247,13 @@ def _diagnose(args: argparse.Namespace, env: dict[str, str]) -> tuple[int, list[
         motor = motor.resolve(strict=True)
     except (UsageError, OSError) as exc:
         return EXIT_UNREADABLE, [f"latido-check: ILEGIBLE (uso): {exc}"]
+    if not roster:
+        return run_parity(
+            motor_root=motor,
+            parity_template=args.parity,
+            latido_specs=specs,
+            arranque_file=args.arranque_file,
+        )
     rc, lines = run_check(
         roster=roster,
         specs=specs,
@@ -1845,11 +2262,30 @@ def _diagnose(args: argparse.Namespace, env: dict[str, str]) -> tuple[int, list[
         git_exe=args.git_exe,
         environ=env,
     )
+    if parity_requested:
+        parity_rc, parity_lines = run_parity(
+            motor_root=motor,
+            parity_template=args.parity,
+            latido_specs=specs,
+            arranque_file=args.arranque_file,
+        )
+        rc = max(rc, parity_rc)
+        label = {
+            EXIT_OK: "OK",
+            EXIT_VIOLATION: "VIOLACION",
+            EXIT_UNREADABLE: "ILEGIBLE",
+        }.get(rc, "ILEGIBLE")
+        lines[0] = f"latido-check: {label}"
+        lines.extend(parity_lines)
     extra = ["--alert"] if args.alert else []
     if args.python_exe:
         extra += ["--python-exe", _quote(args.python_exe)]
     if args.git_exe:
         extra += ["--git-exe", _quote(args.git_exe)]
+    if args.parity is not None:
+        extra += ["--parity", _quote(args.parity)] if args.parity else ["--parity"]
+    if args.arranque_file:
+        extra += ["--arranque-file", _quote(args.arranque_file)]
     lines.append(
         "reproducir y revalidar: " + reproduce_command(roster, specs, motor, extra)
     )

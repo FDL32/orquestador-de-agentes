@@ -11,6 +11,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -343,6 +344,57 @@ def run(argv: list[str], capsys) -> tuple[int, str]:
     """main(argv) en proceso: (rc, stdout)."""
     rc = chk.main(argv)
     return rc, capsys.readouterr().out
+
+
+_PARITY_MARKER_RE = re.compile(r"\{\{[^{}\r\n]+\}\}|<[A-Za-z][A-Za-z0-9_.:-]*>")
+
+
+def _materialized_real_template(  # noqa: C901 - marker-value fixture cases are explicit
+    tmp_path: Path, name: str
+) -> tuple[Path, Path, dict[str, str]]:
+    """Copia una plantilla real y materializa sus marcadores en otro fichero temporal."""
+    source = _ROOT / "prompts" / "vuelo_pilares_templates" / name
+    original = source.read_text(encoding="utf-8")
+    template = tmp_path / f"template-{name}"
+    template.write_text(original, encoding="utf-8")
+    values: dict[str, str] = {}
+    ops_dir = tmp_path / "ops"
+    ops_dir.mkdir(exist_ok=True)
+    for marker in dict.fromkeys(_PARITY_MARKER_RE.findall(original)):
+        upper = marker.upper()
+        if "PYTHON" in upper:
+            value = sys.executable
+        elif "POWERSHELL" in upper:
+            value = _powershell_path()
+        elif "MOTOR_ROOT" in upper:
+            value = str(_ROOT)
+        elif "OPS" in upper:
+            value = str(ops_dir)
+        elif "ROSTER" in upper and "SHA" in upper:
+            value = "0123456789ab"
+        elif "RC" in upper:
+            value = "0"
+        elif "SUMMARY" in upper:
+            value = "ok"
+        elif "DATE" in upper or "FECHA" in upper:
+            value = "2026-12-02"
+        else:
+            value = "VALUE_" + re.sub(r"[^A-Za-z0-9]+", "_", marker).strip("_")
+        values[marker] = value
+    materialized = original
+    for marker, value in values.items():
+        materialized = materialized.replace(marker, value)
+    actual = tmp_path / f"materialized-{name}"
+    actual.write_text(materialized, encoding="utf-8")
+    return template, actual, values
+
+
+def _parity_argv(template: Path, actual: Path, *, role: str | None = None) -> list[str]:
+    """CLI arguments for the parity-only path, without consulting a real roster."""
+    args = ["--motor-root", str(_ROOT), "--parity", str(template)]
+    if role is not None:
+        args += ["--latido-file", f"{role}={actual}"]
+    return args
 
 
 def test_m01_ruta_powershell_absoluta_sin_systemroot(monkeypatch, tmp_path):
@@ -4639,8 +4691,23 @@ def _closeout_aislado(tmp_path, monkeypatch, **kwargs):
         )
 
     visto["status"] = kwargs.pop("status", "PASS")
+    visto["parity_status"] = kwargs.pop("parity_status", "PASS")
     roster_status = kwargs.pop("roster_status", "PASS")
     monkeypatch.setattr(sc, "_step_latido_alert_wiring", falso)
+
+    def falso_parity(project_root, dry_run, *, roster_path=None, latido_files=None):
+        visto.update(
+            parity_dry_run=dry_run,
+            parity_roster_path=roster_path,
+            parity_latido_files=latido_files,
+        )
+        return StepResult(
+            name="latido_parity",
+            status=visto["parity_status"],
+            blocking=False,
+        )
+
+    monkeypatch.setattr(sc, "_step_latido_parity", falso_parity, raising=False)
     monkeypatch.setattr(
         sc,
         "_step_quota_index_drift",
@@ -4897,3 +4964,196 @@ def test_fila_165_el_envoltorio_reenvia_roster_y_latidos_al_paso(tmp_path, monke
             60,
         )
     ]
+
+
+@pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
+def test_wot_2026_232e_d01_materialized_real_latido_has_parity(tmp_path, capsys, role):
+    """d-01: una copia materializada de la plantilla real pasa para cada rol."""
+    template, actual, _ = _materialized_real_template(tmp_path, "LATIDO_PLANTILLA.md")
+    rc, out = run(_parity_argv(template, actual, role=role), capsys)
+    assert rc == 0
+    assert "parity-check: OK" in out
+
+
+@pytest.mark.parametrize(
+    ("case", "mutate", "needle"),
+    [
+        (
+            "v76_without_12c_12d",
+            lambda text, _values: re.sub(r"(?mi)^\s*12[cd]\..*(?:\r?\n|$)", "", text),
+            "12c",
+        ),
+        (
+            "generated_without_12c",
+            lambda text, _values: re.sub(
+                r"(?mi)^\s*12c\..*(?:\r?\n|$)", "", text, count=1
+            ),
+            "12c",
+        ),
+        (
+            "text_outside_addendum",
+            lambda text, _values: re.sub(
+                r"(?mi)^## .*addendum.*$",
+                "linea no autorizada\n\n\\g<0>",
+                text,
+                count=1,
+            ),
+            "texto fuera del addendum",
+        ),
+        (
+            "addendum_without_source_or_expiry",
+            lambda text, _values: re.sub(
+                r"(?mi)^## .*addendum.*$",
+                "\\g<0>\n\n- fuente: ruta:1",
+                text,
+                count=1,
+            ),
+            "addendum",
+        ),
+        (
+            "same_marker_two_values",
+            lambda text, values: text.replace(
+                next(iter(values.values())), "OTHER_MARKER_VALUE", 1
+            ),
+            "marcador",
+        ),
+    ],
+)
+def test_wot_2026_232e_d02_parity_violations_are_red(
+    tmp_path, capsys, case, mutate, needle
+):
+    """d-02: cada mutación contractual produce rc 1 con una causa accionable."""
+    template, actual, values = _materialized_real_template(
+        tmp_path, "LATIDO_PLANTILLA.md"
+    )
+    actual.write_text(
+        mutate(actual.read_text(encoding="utf-8"), values), encoding="utf-8"
+    )
+    rc, out = run(_parity_argv(template, actual, role="coordinadora"), capsys)
+    assert rc == 1
+    assert needle.lower() in out.lower()
+
+
+@pytest.mark.parametrize("missing", ["missing_template", "missing_marker_header"])
+def test_wot_2026_232e_d03_unreadable_template_is_rc2(tmp_path, capsys, missing):
+    """d-03: una plantilla ausente o sin cabecera de marcadores nunca pasa."""
+    template, actual, _ = _materialized_real_template(tmp_path, "LATIDO_PLANTILLA.md")
+    if missing == "missing_template":
+        template.unlink()
+    else:
+        text = template.read_text(encoding="utf-8")
+        template.write_text(
+            "\n".join(
+                line
+                for line in text.splitlines()
+                if "Marcadores declarados" not in line
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    rc, out = run(_parity_argv(template, actual, role="coordinadora"), capsys)
+    assert rc == 2
+    assert "ILEGIBLE" in out or "ilegible" in out.lower()
+
+
+def test_wot_2026_232e_d04_real_parity_wrapper_warn_is_nonblocking(
+    tmp_path, monkeypatch
+):
+    """d-04: el wrapper real ejecuta el CLI y degrada una violación a WARN no bloqueante."""
+    import scripts.session_closeout as sc
+
+    template, actual, _ = _materialized_real_template(tmp_path, "LATIDO_PLANTILLA.md")
+    actual.write_text(
+        re.sub(
+            r"(?mi)^## .*addendum.*$",
+            "texto fuera del addendum\n\n\\g<0>",
+            actual.read_text(encoding="utf-8"),
+            count=1,
+        ),
+        encoding="utf-8",
+    )
+
+    def run_script(_name, args, cwd, timeout=None):
+        result = subprocess.run(
+            [sys.executable, str(_SCRIPT), *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+        return result
+
+    monkeypatch.setattr(sc, "_run_script", run_script)
+    result = sc._step_latido_parity(
+        _ROOT,
+        False,
+        latido_files=[f"coordinadora={actual}"],
+        parity_path=str(template),
+    )
+    assert result.status == "WARN"
+    assert result.blocking is False
+    assert "QUE falla" in result.detail
+    assert "COMO reproducirlo" in result.detail
+    assert "COMO revalidar" in result.detail
+    assert "--parity" in result.detail
+
+
+def test_wot_2026_232e_d04_run_closeout_warn_does_not_return_one(tmp_path, monkeypatch):
+    """d-04: el paso aparece en el flujo real y no aborta el cierre cuando WARN."""
+    rc, visto = _closeout_aislado(
+        tmp_path,
+        monkeypatch,
+        parity_status="WARN",
+        latido_files=["coordinadora=/l/c.md"],
+    )
+    parity_steps = [
+        step for step in visto["report"].steps if step.name == "latido_parity"
+    ]
+    assert rc == 0
+    assert len(parity_steps) == 1
+    assert parity_steps[0].status == "WARN"
+    assert parity_steps[0].blocking is False
+
+
+def test_wot_2026_232e_d05_without_parity_keeps_na_behavior(box, capsys):
+    """d-05: el camino heredado no activa la comparación por defecto."""
+    coord, sup = box.good()
+    rc, out = run(box.argv(coord, sup), capsys)
+    assert rc == 0
+    assert "latido-check: OK" in out
+    assert "parity-check:" not in out
+
+
+@pytest.mark.parametrize("mutation", ["without_3b", "outside_addendum"])
+def test_wot_2026_232e_d07_arranque_parity_violations(tmp_path, capsys, mutation):
+    """d-07: ARRANQUE materializado pasa; falta 3b o texto ajeno produce rc 1."""
+    _template, actual, _ = _materialized_real_template(
+        tmp_path, "ARRANQUE_PLANTILLA.md"
+    )
+    text = actual.read_text(encoding="utf-8")
+    if mutation == "without_3b":
+        text = re.sub(r"(?mi)^\s*3b\..*(?:\r?\n|$)", "", text, count=1)
+    else:
+        text, replaced = re.subn(
+            r"(?mi)^## .*addendum.*$",
+            "texto fuera del addendum\n\n\\g<0>",
+            text,
+            count=1,
+        )
+        if not replaced:
+            text = "texto fuera del addendum\n" + text
+    actual.write_text(text, encoding="utf-8")
+    rc, out = run(["--motor-root", str(_ROOT), "--arranque-file", str(actual)], capsys)
+    assert rc == 1
+    assert "3b" in out or "addendum" in out.lower()
+
+
+def test_wot_2026_232e_d07_arranque_materialized_passes(tmp_path, capsys):
+    """d-07: ARRANQUE generado solo sustituyendo marcadores da rc 0."""
+    _template, actual, _ = _materialized_real_template(
+        tmp_path, "ARRANQUE_PLANTILLA.md"
+    )
+    rc, out = run(["--motor-root", str(_ROOT), "--arranque-file", str(actual)], capsys)
+    assert rc == 0
+    assert "parity-check: OK" in out

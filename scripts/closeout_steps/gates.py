@@ -261,7 +261,12 @@ _HILO_FAILED_DETECTOR = "flight/hilo_failed_detector.py"
 _LATIDO_REPRO_PREFIX = "reproducir y revalidar:"
 
 
-def _latido_repro_command(roster_path: str | None, latido_files: list[str]) -> str:
+def _latido_repro_command(
+    roster_path: str | None,
+    latido_files: list[str],
+    *,
+    extra: list[str] | None = None,
+) -> str:
     """Orden exacta (reproducir y revalidar) con los mismos argumentos que recibio el paso."""
     motor_root = Path(__file__).resolve().parents[2]
     git_exe = shutil.which("git") or "git"
@@ -279,7 +284,20 @@ def _latido_repro_command(roster_path: str | None, latido_files: list[str]) -> s
         parts += ["--roster-path", roster_path]
     for spec in latido_files:
         parts += ["--latido-file", spec]
+    parts += list(extra or [])
     return subprocess.list2cmdline(parts)
+
+
+def _latido_parity_repro_command(
+    roster_path: str | None,
+    latido_files: list[str],
+    parity_path: str | None = None,
+) -> str:
+    """Construye la orden exacta del paso informativo de paridad."""
+    extra = ["--parity"]
+    if parity_path:
+        extra.append(parity_path)
+    return _latido_repro_command(roster_path, latido_files, extra=extra)
 
 
 def _latido_fail_detail(
@@ -420,6 +438,79 @@ def step_latido_alert_wiring(
         ),
         blocking=True,
     )
+
+
+def step_latido_parity(
+    project_root: Path,
+    dry_run: bool,
+    *,
+    roster_path: str | None,
+    latido_files: list[str] | None,
+    parity_path: str | None = None,
+    run_script_fn,
+    process_diagnostic_fn,
+    step_result_cls: type[StepResult],
+) -> StepResult:
+    """Run the optional latido parity check as a non-blocking closeout warning.
+
+    Before: the closeout has the same roster/latido inputs as the blocking wiring step.
+    During: invokes the real checker with ``--parity`` and records a self-service warning
+        for every non-zero or unreadable result; dry-run performs no child execution.
+    After: returns PASS, WARN, or SKIP with ``blocking=False`` in every branch, so this
+        measurement cannot abort the closeout during its observation cycle.
+    """
+    name = "latido_parity"
+    specs = list(latido_files or [])
+    if dry_run:
+        return step_result_cls(
+            name=name,
+            status="SKIP",
+            detail="Not run in dry-run mode: latido parity was not measured",
+            blocking=False,
+        )
+    if not specs:
+        return step_result_cls(
+            name=name,
+            status="SKIP",
+            detail="No latido files supplied: latido parity not applicable",
+            blocking=False,
+        )
+    args: list[str] = []
+    if roster_path:
+        args += ["--roster-path", roster_path]
+    for spec in specs:
+        args += ["--latido-file", spec]
+    args += ["--parity"]
+    if parity_path:
+        args.append(parity_path)
+    repro = _latido_parity_repro_command(roster_path, specs, parity_path)
+    try:
+        result = run_script_fn(_LATIDO_CHECK, args, project_root, timeout=60)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
+        detail = _latido_fail_detail(
+            f"Latido parity no se pudo medir ({type(exc).__name__})",
+            f"parity-check: ILEGIBLE\nreproducir y revalidar: {repro}",
+            roster_path,
+            specs,
+        )
+        return step_result_cls(name=name, status="WARN", detail=detail, blocking=False)
+    if result.returncode == 0:
+        return step_result_cls(
+            name=name,
+            status="PASS",
+            detail="Latidos mantienen paridad con la plantilla vigente",
+            blocking=False,
+        )
+    stdout = result.stdout or process_diagnostic_fn(result)
+    if "reproducir y revalidar:" not in stdout:
+        stdout = f"{stdout}\nreproducir y revalidar: {repro}"
+    detail = _latido_fail_detail(
+        f"Latido sin paridad con la plantilla vigente (exit {result.returncode})",
+        stdout,
+        roster_path,
+        specs,
+    )
+    return step_result_cls(name=name, status="WARN", detail=detail, blocking=False)
 
 
 def step_hilo_failed_detector(  # noqa: C901 - rc mapping and self-service diagnostics

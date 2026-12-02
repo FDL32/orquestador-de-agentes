@@ -60,6 +60,7 @@ from scripts.closeout_steps.gates import (  # noqa: E402
     step_hilo_failed_detector as _step_hilo_failed_detector_impl,
     step_integration_receipts as _step_integration_receipts_impl,
     step_latido_alert_wiring as _step_latido_alert_wiring_impl,
+    step_latido_parity as _step_latido_parity_impl,
     step_local_audit as _step_local_audit_impl,
     step_manifest_check as _step_manifest_check_impl,
     step_prepush_check as _step_prepush_check_impl,
@@ -1147,6 +1148,27 @@ def _step_latido_alert_wiring(
         dry_run,
         roster_path=roster_path,
         latido_files=latido_files,
+        run_script_fn=_run_script,
+        process_diagnostic_fn=_process_diagnostic,
+        step_result_cls=StepResult,
+    )
+
+
+def _step_latido_parity(
+    project_root: Path,
+    dry_run: bool,
+    *,
+    roster_path: str | None = None,
+    latido_files: list[str] | None = None,
+    parity_path: str | None = None,
+) -> StepResult:
+    """Run the non-blocking parity measurement beside the blocking wiring gate."""
+    return _step_latido_parity_impl(
+        project_root,
+        dry_run,
+        roster_path=roster_path,
+        latido_files=latido_files,
+        parity_path=parity_path,
         run_script_fn=_run_script,
         process_diagnostic_fn=_process_diagnostic,
         step_result_cls=StepResult,
@@ -3313,6 +3335,11 @@ def run_closeout(  # noqa: C901 - already complex, new step adds to it
         project_root, dry_run, roster_path=roster_path, latido_files=latido_files
     )
     report.steps.append(latido)
+    report.steps.append(
+        _step_latido_parity(
+            project_root, dry_run, roster_path=roster_path, latido_files=latido_files
+        )
+    )
     if latido.status == "FAIL":
         report_path = _generate_report(report, project_root)
         print(f"[closeout] Report (FAIL): {report_path}", file=sys.stderr)
