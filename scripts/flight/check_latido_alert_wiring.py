@@ -138,6 +138,10 @@ _PARITY_STEP_RE = re.compile(
     re.IGNORECASE,
 )
 _PARITY_ADDENDUM_RE = re.compile(r"^\s*##\s+.*addendum.*$", re.IGNORECASE)
+_PARITY_ANCHOR_RE = re.compile(r"^\s*<!--\s*Marcadores declarados:", re.IGNORECASE)
+_PARITY_GENERATED_RE = re.compile(r"^\s*<!--\s*GENERADO\b.*-->\s*$", re.IGNORECASE)
+_PARITY_STATE_RE = re.compile(r"^\s*ESTADO:\s*.+$", re.IGNORECASE)
+_PARITY_HEADING_RE = re.compile(r"^\s*#\s+\S.*$")
 _PARITY_FIELD_RE = re.compile(
     r"^\s*[-*]?\s*(?P<name>fuente|dueno|dueño|fecha\s+de\s+alta|"
     r"caducidad\s+o\s+ticket\s+de\s+promocion)\s*:\s*(?P<value>.*?)\s*$",
@@ -568,6 +572,73 @@ def _trim_parity_tail(lines: list[str]) -> list[str]:
     return result
 
 
+def _anchor_parity_body(
+    lines: list[str], what: str, *, arranque: bool
+) -> tuple[list[str], list[str]]:
+    """Ancla el cuerpo y valida el preámbulo cerrado del artefacto.
+
+    Before: ``lines`` contiene el cuerpo completo, incluido el comentario de marcadores.
+    During: encuentra exactamente una ancla al inicio de línea y valida el prefijo
+        según la forma cerrada medida para ARRANQUE o LATIDO. El prefijo no se compara
+        por paridad de contenido, pero tampoco se acepta silenciosamente.
+    After: devuelve el cuerpo desde la ancla (con la ancla en posición cero) y las
+        violaciones de forma; una ancla ausente, duplicada o sin marcadores es ilegible.
+    """
+    anchors = [
+        index for index, line in enumerate(lines) if _PARITY_ANCHOR_RE.match(line)
+    ]
+    if len(anchors) != 1:
+        raise Unreadable(f"{what} debe tener exactamente una ancla de marcadores")
+    anchor = anchors[0]
+    if not _PARITY_MARKER_RE.search(lines[anchor]) and what == "plantilla":
+        raise Unreadable(f"{what} tiene un ancla sin marcadores declarados")
+
+    prefix = lines[:anchor]
+    findings: list[str] = []
+    generated = [
+        index for index, line in enumerate(prefix) if _PARITY_GENERATED_RE.match(line)
+    ]
+    states = [
+        index for index, line in enumerate(prefix) if _PARITY_STATE_RE.match(line)
+    ]
+    headings = [
+        index for index, line in enumerate(prefix) if _PARITY_HEADING_RE.match(line)
+    ]
+    nonempty = [index for index, line in enumerate(prefix) if line.strip()]
+    if arranque:
+        valid = (
+            len(prefix) == 3
+            and len(generated) == 1
+            and len(states) == 1
+            and not headings
+            and _PARITY_STATE_RE.match(prefix[0])
+            and _PARITY_GENERATED_RE.match(prefix[1])
+            and not prefix[2].strip()
+            and nonempty == [0, 1]
+        )
+    else:
+        valid = (
+            len(generated) == 1
+            and len(states) <= 1
+            and len(headings) <= 1
+            and all(
+                not line.strip()
+                or _PARITY_GENERATED_RE.match(line)
+                or _PARITY_STATE_RE.match(line)
+                or _PARITY_HEADING_RE.match(line)
+                for line in prefix
+            )
+            and (not states or states[0] < generated[0])
+            and (not headings or headings[0] > generated[0])
+        )
+    if prefix and not valid:
+        findings.append(
+            f"{what} tiene un preámbulo con forma no permitida; "
+            "texto fuera del addendum"
+        )
+    return lines[anchor:], findings
+
+
 def _parity_fields_valid(fields: list[str]) -> bool:
     """Valida valores ya separados para los cuatro campos de una alta."""
     parsed: dict[str, str] = {}
@@ -682,6 +753,7 @@ def _parity_compare_artifact(
     bindings: dict[str, str],
     check_tick: bool,
     addendum_required: bool = True,
+    arranque: bool = False,
 ) -> list[str]:
     """Compara pasos, esqueleto, bloque de tick y addendum de un artefacto."""
     template_body, template_addendum = _split_parity_addendum(
@@ -691,6 +763,19 @@ def _parity_compare_artifact(
         actual_text, role, required=addendum_required
     )
     findings: list[str] = []
+    template_body, template_prefix_findings = _anchor_parity_body(
+        template_body, "plantilla", arranque=arranque
+    )
+    actual_body, actual_prefix_findings = _anchor_parity_body(
+        actual_body, role, arranque=arranque
+    )
+    findings.extend(template_prefix_findings)
+    findings.extend(actual_prefix_findings)
+    # El preámbulo ESTADO/GENERADO/heading se valida por forma arriba, pero queda
+    # fuera de esta paridad: el ancla estructural evita que su longitud desplace
+    # pasos, bindings o el cuerpo comparado. La línea ancla queda en índice cero.
+    template_body = template_body[1:]
+    actual_body = actual_body[1:]
     expected_steps = _parity_steps(template_body)
     actual_steps = _parity_steps(actual_body, template_body)
     if actual_steps != expected_steps:
@@ -716,16 +801,8 @@ def _parity_compare_artifact(
             ):
                 findings.append(f"bloque de tick distinto para {role}")
 
-    expected_body = [
-        line
-        for line in _trim_parity_tail(template_body)
-        if "marcadores declarados" not in line.lower()
-    ]
-    observed_body = [
-        line
-        for line in _trim_parity_tail(actual_body)
-        if "marcadores declarados" not in line.lower()
-    ]
+    expected_body = _trim_parity_tail(template_body)
+    observed_body = _trim_parity_tail(actual_body)
     _seed_parity_bindings(expected_body, observed_body, bindings)
     if len(expected_body) != len(observed_body):
         findings.append("texto fuera del addendum no coincide con la plantilla")
@@ -842,6 +919,7 @@ def run_parity(  # noqa: C901 - rc aggregation keeps template and artifact cause
                     bindings={},
                     check_tick=False,
                     addendum_required=False,
+                    arranque=True,
                 )
             except Unreadable as exc:
                 unreadable = True

@@ -5233,3 +5233,123 @@ def test_wot_2026_232e_d07_arranque_materialized_passes(tmp_path, capsys):
     rc, out = run(["--motor-root", str(_ROOT), "--arranque-file", str(actual)], capsys)
     assert rc == 0
     assert "parity-check: OK" in out
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "ESTADO: VIGENTE\n<!-- GENERADO por CO-246 -->\n\n",
+        "ESTADO: VIGENTE\n<!-- GENERADO por CO-246 -->\n\n",
+    ],
+)
+def test_wot_2026_232e_parity_anchors_body_after_arbitrary_preamble(
+    tmp_path, capsys, prefix
+):
+    """El preámbulo real y offsets sintéticos no desplazan la paridad del cuerpo."""
+    _template, actual, _ = _materialized_real_template(
+        tmp_path, "ARRANQUE_PLANTILLA.md"
+    )
+    actual.write_text(prefix + actual.read_text(encoding="utf-8"), encoding="utf-8")
+
+    rc, out = run(["--motor-root", str(_ROOT), "--arranque-file", str(actual)], capsys)
+
+    assert rc == 0, out
+    assert "pasos numerados con paridad rota" not in out
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "ESTADO: VIGENTE\n<!-- GENERADO por CO-247 -->\n\n"
+        "# LATIDO_CO-247_v2_20261201\n\n",
+        "<!-- GENERADO por CO-233 -->\n\n# LATIDO_CO-233_supervisora_v1_20261130\n\n",
+    ],
+)
+def test_wot_2026_232e_latido_closed_preamble_forms_are_accepted(
+    tmp_path, capsys, prefix
+):
+    """Las dos formas cerradas medidas para LATIDO conservan la paridad."""
+    _template, actual, _ = _materialized_real_template(tmp_path, "LATIDO_PLANTILLA.md")
+    actual.write_text(prefix + actual.read_text(encoding="utf-8"), encoding="utf-8")
+
+    rc, out = run(_parity_argv(_template, actual, role="supervisora"), capsys)
+
+    assert rc == 0, out
+
+
+def test_wot_2026_232e_free_text_anchor_phrase_outside_addendum_is_red(
+    tmp_path, capsys
+):
+    """Una segunda frase de anclaje libre no puede colarse como cuerpo válido."""
+    _template, actual, _ = _materialized_real_template(
+        tmp_path, "ARRANQUE_PLANTILLA.md"
+    )
+    actual.write_text(
+        actual.read_text(encoding="utf-8").replace(
+            "\n# Plantilla de ARRANQUE",
+            "\nmarcadores declarados como texto libre\n# Plantilla de ARRANQUE",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+    rc, out = run(["--motor-root", str(_ROOT), "--arranque-file", str(actual)], capsys)
+
+    assert rc in (1, 2), out
+    assert "parity-check: OK" not in out
+
+
+def test_wot_2026_232e_free_text_in_preamble_is_red(tmp_path, capsys):
+    """Una línea libre en el prefijo cerrado no puede ser ignorada."""
+    _template, actual, _ = _materialized_real_template(
+        tmp_path, "ARRANQUE_PLANTILLA.md"
+    )
+    actual.write_text(
+        "ESTADO: VIGENTE\ntexto libre no autorizado\n"
+        "<!-- GENERADO por CO-246 -->\n\n" + actual.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    rc, out = run(["--motor-root", str(_ROOT), "--arranque-file", str(actual)], capsys)
+
+    assert rc == 1, out
+    assert "preámbulo" in out
+
+
+def test_wot_2026_232e_duplicate_anchor_is_unreadable(tmp_path, capsys):
+    """Una segunda ancla canónica no se resuelve por posición y da ILEGIBLE."""
+    _template, actual, _ = _materialized_real_template(
+        tmp_path, "ARRANQUE_PLANTILLA.md"
+    )
+    text = actual.read_text(encoding="utf-8")
+    anchor = next(
+        line
+        for line in text.splitlines()
+        if line.startswith("<!-- Marcadores declarados:")
+    )
+    actual.write_text(anchor + "\n" + text, encoding="utf-8")
+
+    rc, out = run(["--motor-root", str(_ROOT), "--arranque-file", str(actual)], capsys)
+
+    assert rc == 2, out
+    assert "parity-check: ILEGIBLE" in out
+
+
+def test_wot_2026_232e_missing_body_anchor_is_not_silent_pass(tmp_path, capsys):
+    """Quitar la línea canónica produce ILEGIBLE, nunca un pase silencioso."""
+    _template, actual, _ = _materialized_real_template(
+        tmp_path, "ARRANQUE_PLANTILLA.md"
+    )
+    text = actual.read_text(encoding="utf-8")
+    actual.write_text(
+        "\n".join(
+            line for line in text.splitlines() if "Marcadores declarados" not in line
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rc, out = run(["--motor-root", str(_ROOT), "--arranque-file", str(actual)], capsys)
+
+    assert rc == 2, out
+    assert "parity-check: ILEGIBLE" in out
