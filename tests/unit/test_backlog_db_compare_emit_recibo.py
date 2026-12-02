@@ -24,6 +24,8 @@ from pathlib import Path
 
 from scripts import backlog_db_compare as bdc, check_backlog_admission as cba
 
+from tests.unit.test_check_backlog_admission import FICHA_CARRIL_CONFORME
+
 
 BACKLOG_REL = ".agent/collaboration/backlog.md"
 ARCHIVE_REL = ".agent/collaboration/_archive/backlog_done.md"
@@ -73,7 +75,7 @@ def init_repo(tmp_path: Path, backlog_extra: str = "", archive_extra: str = "") 
     return repo
 
 
-def _emit_ficha(repo: Path, cid: str, text: str = "redactada_por: co\n") -> None:
+def _emit_ficha(repo: Path, cid: str, text: str = FICHA_CARRIL_CONFORME) -> None:
     (repo / ".agent" / "collaboration" / f"FICHA_{cid}.md").write_text(
         text, encoding="utf-8"
     )
@@ -90,7 +92,7 @@ def run_emit_recibo(repo: Path, *args: str) -> tuple[int, str]:
 def run_emit_recibo_capture(
     repo: Path,
     *args: str,
-    ficha_text: str | None = "redactada_por: co\n",
+    ficha_text: str | None = FICHA_CARRIL_CONFORME,
     create_ficha: bool = True,
 ) -> tuple[int, str, str]:
     """Ejecuta emit-recibo conservando stdout y stderr por separado."""
@@ -320,10 +322,40 @@ def test_mutation_m01_ficha_no_permitida_rechaza_y_co_emite(tmp_path: Path) -> N
     assert cba.CAUSA_VALOR_FUERA_VOCAB in stderr
 
     rc_ok, stdout_ok, _stderr_ok = run_emit_recibo_capture(
-        repo, *_ficha_args(cid), ficha_text="redactada_por: co\n"
+        repo, *_ficha_args(cid), ficha_text=FICHA_CARRIL_CONFORME
     )
     assert rc_ok == 0
     assert json.loads(stdout_ok)["candidato_id"] == cid
+
+
+def test_m08_ficha_sin_carril_rechaza_y_bypass_avisa(tmp_path: Path) -> None:
+    """m-08: emit-recibo applies carril and the named bypass remains explicit."""
+    repo = init_repo(tmp_path)
+    cid = "WOT-2026-246a"
+    rc, stdout, stderr = run_emit_recibo_capture(
+        repo, *_ficha_args(cid), ficha_text="redactada_por: co\n"
+    )
+    assert rc == 1
+    assert stdout == ""
+    assert cba.CAUSA_CARRIL_AUSENTE in stderr
+    assert "P42" in stderr
+
+    rc_ok, stdout_ok, stderr_ok = run_emit_recibo_capture(
+        repo, *_ficha_args(cid), ficha_text=FICHA_CARRIL_CONFORME
+    )
+    assert rc_ok == 0
+    assert stderr_ok == ""
+    assert json.loads(stdout_ok)["candidato_id"] == cid
+
+    rc_bypass, stdout_bypass, stderr_bypass = run_emit_recibo_capture(
+        repo,
+        *_ficha_args(cid),
+        "--sin-ficha-contrato",
+        ficha_text="redactada_por: co\n",
+    )
+    assert rc_bypass == 0
+    assert json.loads(stdout_bypass)["candidato_id"] == cid
+    assert stderr_bypass.count("AVISO: --sin-ficha-contrato activo") == 1
 
 
 def test_mutation_m02_causas_distintas_en_stderr(tmp_path: Path) -> None:
@@ -374,7 +406,17 @@ def test_mutation_m04_importa_check_ficha_contract_una_vez() -> None:
         if alias.name == "check_ficha_contract"
     ]
     assert len(imports) == 1
+    carril_imports = [
+        alias
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "scripts.check_backlog_admission"
+        for alias in node.names
+        if alias.name == "check_ficha_carril"
+    ]
+    assert len(carril_imports) == 1
     assert "def check_ficha_contract" not in source
+    assert "def check_ficha_carril" not in source
 
 
 def test_mutation_m05_json_identico_con_y_sin_comprobacion(tmp_path: Path) -> None:
@@ -463,7 +505,10 @@ def test_ficha_opcion_relativa_y_absoluta_se_resuelven_contra_git_root(
     assert out_abs == ""
     assert cba.CAUSA_VALOR_FUERA_VOCAB in err_abs
 
-    otra.write_text("redactada_por: im\n", encoding="utf-8")
+    otra.write_text(
+        FICHA_CARRIL_CONFORME.replace("redactada_por: co", "redactada_por: im", 1),
+        encoding="utf-8",
+    )
     rc_ok, out_ok, _err_ok = run_emit_recibo_capture(
         repo, *_ficha_args(cid), "--ficha", "otra_ficha.md"
     )

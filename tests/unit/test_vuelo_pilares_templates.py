@@ -1067,6 +1067,13 @@ def test_m07_templates_cite_views_and_not_full_canon() -> None:
     assert "prompts/vuelo_pilares_views/vista_CO.md" in manifiesto
     assert "prompts/vuelo_pilares_views/vista_TR.md" in manifiesto
     assert "prompts/vuelo_pilares_views/vista_IM.md" in manifiesto
+    assert (
+        "| carril de la ficha | <motor>/prompts/vuelo_pilares_views/vista_TR.md | "
+        "Pilar del carril (P42): toda ficha nueva o revalidada declara carril "
+        "(L, E, E-r o D) con la tabla L1-L10 medida; se comprueba con python "
+        "<motor>/scripts/check_backlog_admission.py --check-ficha <ficha> (rc 0). |"
+        in manifiesto
+    )
 
 
 def test_mutation_m07_reintroducing_canon_citation_fails() -> None:

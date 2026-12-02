@@ -67,6 +67,7 @@ triage y usa esta tabla como inventario mínimo del paquete TR.
 | artefacto | ruta | nota |
 |---|---|---|
 | brief TR | `<flight>/diseno/BRIEF_TR_<detalle>_<fecha>.md` | Existe; ejemplos `BRIEF_TR_MEMORIA_20261120.md` y `BRIEF_triaje_TR25_TR26_pasada2_20261109.md`. |
+| carril de la ficha | <motor>/prompts/vuelo_pilares_views/vista_TR.md | Pilar del carril (P42): toda ficha nueva o revalidada declara carril (L, E, E-r o D) con la tabla L1-L10 medida; se comprueba con python <motor>/scripts/check_backlog_admission.py --check-ficha <ficha> (rc 0). |
 | backlog vivo | `<flight>/../../../collaboration/backlog.md` | Existe; resuelve al backlog del workspace. |
 | prompt de triaje | `<motor>/prompts/backlog_triage.md` | Existe. |
 | prompt de admisión | `<motor>/prompts/backlog_admit.md` | Existe. |

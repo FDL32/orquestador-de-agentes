@@ -20,6 +20,20 @@ import pytest
 CANON_PATH = (
     Path(__file__).parents[2] / ".agent" / "rules" / "common" / "vuelo_pilares.md"
 )
+TEMPLATE_PATH = (
+    Path(__file__).parents[2]
+    / "prompts"
+    / "vuelo_pilares_templates"
+    / "MANIFIESTO_ARRANQUE_ROLES.md"
+)
+GUARD_PATH = Path(__file__).parents[2] / "scripts" / "check_backlog_admission.py"
+FICHA_CONTRACT_PATH = (
+    Path(__file__).parents[2]
+    / ".agent"
+    / "rules"
+    / "common"
+    / "backlog_ficha_contract.md"
+)
 ALLOWED_STATES = {"RATIFICADA", "PILOTO", "NO RATIFICADA", "SUPERADA"}
 UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
@@ -577,19 +591,19 @@ def test_real_canon_rows_are_well_formed_and_portable() -> None:
 
 
 def test_m01_real_canon_has_38_rows_with_eight_columns() -> None:
-    """m-01: the canonical table has 41 data rows, each with eight columns."""
+    """m-01: the canonical table has 42 data rows, each with eight columns."""
     text = _real_canon_text()
     raw_rows = [
         line
         for line in text.splitlines()
         if line.startswith("| P") and not line.startswith("| Pilar")
     ]
-    assert len(raw_rows) == 41
+    assert len(raw_rows) == 42
     assert all(len(_row_cells(line)) == 8 for line in raw_rows)
 
 
 def test_m10_ratified_rows_have_nonempty_operational_ambito() -> None:
-    """m-10: all 35 RATIFICADA rows use only operational ambito tokens."""
+    """m-10: all 39 RATIFICADA rows use only operational ambito tokens."""
     _assert_operational_ambito(load_canon(_real_canon_text()))
 
 
@@ -988,7 +1002,7 @@ def _assert_operational_ambito(rows: list[dict[str, str]]) -> None:
     After: return only when all ratified rows satisfy the DoD invariant.
     """
     ratified = [row for row in rows if row["state"] == "RATIFICADA"]
-    assert len(ratified) == 38
+    assert len(ratified) == 39
     for row in ratified:
         assert row["ambito"]
         assert {
@@ -1111,6 +1125,38 @@ def test_m09_canon_pointers_resolve_against_motor() -> None:
     )
     for route in routes:
         assert (root / route).exists(), f"unresolved route: {route}"
+
+
+def test_m14_carril_pillar_is_consistent_across_public_surfaces() -> None:
+    """m-14: P42 and all four carril causes agree across public surfaces.
+
+    Before: canon, template, guard, and contract are versioned independently.
+    During: read the P42 row and the corresponding public references.
+    After: the same pillar and every mecanized cause are present everywhere
+        required by the ficha contract.
+    """
+    canon = CANON_PATH.read_text(encoding="utf-8")
+    template = TEMPLATE_PATH.read_text(encoding="utf-8")
+    guard = GUARD_PATH.read_text(encoding="utf-8")
+    contract = FICHA_CONTRACT_PATH.read_text(encoding="utf-8")
+    p42 = [line for line in canon.splitlines() if line.startswith("| P42 |")]
+    assert len(p42) == 1
+    assert "RATIFICADA" in p42[0]
+    assert "ef7919e9-5f1a-4c9f-90b1-c0bb5dd56a5b" in p42[0]
+    assert "502c4e02-cbe5-4e8a-addc-0c41f710bf13" in p42[0]
+    assert "scripts/check_backlog_admission.py --check-ficha" in p42[0]
+    assert "scripts/backlog_db_compare.py --emit-recibo" in p42[0]
+    assert "P42" in template
+    assert "vista_TR.md" in template
+    assert "--check-ficha <ficha>" in template
+    assert 'CARRIL_PILAR = "P42"' in guard
+    for cause in (
+        "carril_ausente_o_mal_escrito",
+        "carril_duplicado",
+        "carril_fuera_de_vocabulario",
+        "tabla_l1_l10_incompleta",
+    ):
+        assert cause in contract
 
 
 def test_mutation_m01_altered_p15_word_fails() -> None:

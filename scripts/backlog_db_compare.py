@@ -1305,8 +1305,9 @@ def _check_recibo_ficha(
     Before: ``ficha_path`` apunta a la ficha derivada o solicitada; el
         validador y las constantes se importan aquí de ``check_backlog_admission``
         (import diferido: evita el import circular y no copia nada).
-    During: lee UTF-8 y valida la única declaración ``redactada_por``; todo
-        mensaje va a stderr para que stdout siga siendo solo el JSON del recibo.
+    During: lee UTF-8 y valida las declaraciones estructurales ``redactada_por``
+        y ``carril``; todo mensaje va a stderr para que stdout siga siendo solo
+        el JSON del recibo.
         ``sin_ficha_contrato`` convierte el rechazo en un aviso en stderr.
     After: devuelve 0 para continuar, 1 si la ficha falta o no es conforme y 2
         si no se puede leer.
@@ -1314,6 +1315,7 @@ def _check_recibo_ficha(
     from scripts.check_backlog_admission import (
         CAUSA_FICHA_NO_PRESENTE,
         FICHA_CONTRACT_REL,
+        check_ficha_carril,
         check_ficha_contract,
     )
 
@@ -1342,6 +1344,9 @@ def _check_recibo_ficha(
     ficha_rc, lines_f, _valor, _causa = check_ficha_contract(ficha_text)
     if ficha_rc != 0:
         return _bypass_or(1, "\n".join(lines_f))
+    carril_rc, carril_lines, _carril, _carril_cause = check_ficha_carril(ficha_text)
+    if carril_rc != 0:
+        return _bypass_or(1, "\n".join(carril_lines))
     return 0
 
 
@@ -1356,8 +1361,9 @@ def _emit_recibo(args: argparse.Namespace) -> int:
     obligatorio, el generador falla explicito y NO emite recibo (NG-RAIZ
     aplicado al emisor).
 
-    **Contrato de la ficha (WOT-2026-161y):** tras validar los argumentos y
-    antes de construir el corpus, comprueba con `check_ficha_contract` la ficha
+    **Contrato de la ficha (WOT-2026-161y / WOT-2026-246a):** tras validar los
+    argumentos y antes de construir el corpus, comprueba con
+    `check_ficha_contract` y `check_ficha_carril` la ficha
     `FICHA_<candidato-id>.md` junto a `DEFAULT_BACKLOG` (o la de `--ficha`).
     Ficha ausente o no conforme -> rc 1, mensaje a stderr, stdout vacio y sin
     shadow log; solo `--sin-ficha-contrato` lo degrada a un aviso en stderr.

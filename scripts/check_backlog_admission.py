@@ -66,8 +66,9 @@ After (Post-condiciones y Errores):
     - LIMITE DECLARADO (WOT-2026-231c): el disparador FLT normativo (b') es
       evadible por omision de la ruta en la ficha commiteada; no se amplia a
       toda alta sin `DECISION DE PROCESO:` ni FLT normativo.
-    - `--check-ficha` valida solo el contrato de `redactada_por`; c-14 en el
-      closeout lee la ficha desde el commit de alta, no desde el arbol.
+    - `--check-ficha` valida el contrato estructural de `redactada_por` y
+      `carril`; c-14 en el closeout lee la ficha desde el commit de alta, no
+      desde el arbol.
     - LIMIT declarado (contrato T-054M-001 D3): las superficies FUERA del
       repo del alta (`repo: externo`) se DECLARAN en `corpus`, cuentan en la
       coherencia interna, pero NO se re-cuentan ni se pinean mecanicamente.
@@ -155,6 +156,13 @@ CAUSA_CLAVE_AUSENTE = "clave_ausente_o_mal_escrita"
 CAUSA_CLAVE_DUPLICADA = "clave_duplicada"
 CAUSA_VALOR_FUERA_VOCAB = "valor_fuera_de_vocabulario"
 CAUSA_FICHA_NO_PRESENTE = "ficha_no_presente_en_commit_de_alta"
+CARRIL_KEY = "carril"
+CARRIL_VALUES = ("L", "E", "E-r", "D")
+CARRIL_PILAR = "P42"
+CAUSA_CARRIL_AUSENTE = "carril_ausente_o_mal_escrito"
+CAUSA_CARRIL_DUPLICADO = "carril_duplicado"
+CAUSA_CARRIL_FUERA_VOCAB = "carril_fuera_de_vocabulario"
+CAUSA_TABLA_L1_L10_INCOMPLETA = "tabla_l1_l10_incompleta"
 # Forma canonica de id del contrato (requisito F2.1): acepta legacy WP-/WT-.
 ID_RE = re.compile(r"\b[A-Z]{2,6}-\d{4}-\d{2,3}[a-z]?\b")
 
@@ -428,6 +436,133 @@ def check_ficha_contract(
     )
 
 
+def check_ficha_carril(  # noqa: C901
+    ficha_text: str,
+) -> tuple[int, list[str], str | None, str | None]:
+    """Comprueba la declaracion de ``carril`` y la tabla L1-L10.
+
+    Before: ``ficha_text`` contiene una ficha UTF-8 completa, sin escribir
+        nada en disco.
+    During: localiza una unica clave ``carril`` exacta en la cabecera, valida
+        su vocabulario y exige exactamente una fila con estado para cada
+        clausula L1..L10.
+    After: devuelve ``(rc, lineas, valor, causa)``; rc 0 solo representa un
+        carril valido y una tabla completa, mientras que rc 1 nombra una de
+        las cuatro causas accionables del contrato publico.
+    """
+    header_lines: list[tuple[int, str]] = []
+    for line_number, line in enumerate(ficha_text.splitlines(), start=1):
+        if line.startswith("## "):
+            break
+        header_lines.append((line_number, line))
+
+    exact_markers = [
+        (line_number, line, line.partition(":")[2].strip())
+        for line_number, line in header_lines
+        if line.startswith(f"{CARRIL_KEY}:")
+    ]
+    malformed_pattern = re.compile(r"^\s*(?:[-*+]\s*)?carril\s*:", re.IGNORECASE)
+    malformed_markers = [
+        (line_number, line)
+        for line_number, line in header_lines
+        if malformed_pattern.match(line) is not None
+        and not line.startswith(f"{CARRIL_KEY}:")
+    ]
+    value: str | None = None
+    if len(exact_markers) >= 2:
+        found = "; ".join(
+            f"linea {line_number}: {line!r}"
+            for line_number, line, _value in exact_markers
+        )
+        return _carril_failure(
+            CAUSA_CARRIL_DUPLICADO,
+            "hay varias lineas exactas ("
+            f"{found}); conserva una sola linea 'carril: L|E|E-r|D'",
+            None,
+        )
+    if len(exact_markers) == 1 and not malformed_markers:
+        line_number, _line, value = exact_markers[0]
+        if value not in CARRIL_VALUES:
+            return _carril_failure(
+                CAUSA_CARRIL_FUERA_VOCAB,
+                f"linea {line_number} declara '{value or '<vacio>'}'; usa E-ficha? "
+                f"No: el vocabulario exacto es {', '.join(CARRIL_VALUES)}",
+                value or None,
+            )
+    else:
+        malformed = malformed_markers[0] if malformed_markers else None
+        detail = (
+            f"linea {malformed[0]} encontrada: {malformed[1]!r}; la clave exacta "
+            "debe estar en columna 0"
+            if malformed
+            else "no se encontro una linea exacta en la cabecera"
+        )
+        return _carril_failure(CAUSA_CARRIL_AUSENTE, detail, None)
+
+    rows: dict[str, list[tuple[int, str]]] = {f"L{i}": [] for i in range(1, 11)}
+    row_pattern = re.compile(r"^\s*\|\s*(L(?:10|[1-9]))\s*\|")
+    for line_number, line in enumerate(ficha_text.splitlines(), start=1):
+        match = row_pattern.match(line)
+        if match is not None:
+            cells = [cell.strip() for cell in line.strip().split("|")]
+            if cells and cells[0] == "":
+                cells.pop(0)
+            if cells and cells[-1] == "":
+                cells.pop()
+            state = cells[1] if len(cells) > 1 else ""
+            rows[match.group(1)].append((line_number, state))
+
+    incomplete = next(
+        (
+            clause
+            for clause in (f"L{i}" for i in range(1, 11))
+            if len(rows[clause]) != 1 or not rows[clause][0][1]
+        ),
+        None,
+    )
+    if incomplete is not None:
+        occurrences = rows[incomplete]
+        if len(occurrences) == 0:
+            detail = f"falta la clausula {incomplete}"
+        elif len(occurrences) > 1:
+            detail = f"la clausula {incomplete} esta repetida"
+        else:
+            detail = f"la clausula {incomplete} no tiene celda de estado"
+        return _carril_failure(CAUSA_TABLA_L1_L10_INCOMPLETA, detail, value)
+
+    return (
+        0,
+        [
+            "VEREDICTO: CARRIL_FICHA_CONFORME",
+            f"{CARRIL_KEY}={value}; tabla L1-L10 completa",
+        ],
+        value,
+        None,
+    )
+
+
+def _carril_failure(
+    cause: str, detail: str, value: str | None
+) -> tuple[int, list[str], str | None, str]:
+    """Build one actionable carril failure with all public references.
+
+    Before: ``cause`` and ``detail`` identify one structural violation.
+    During: compose the stable pilar, contract, and revalidation pointers.
+    After: return the fail-closed tuple consumed by both admission paths.
+    """
+    return (
+        1,
+        [
+            "VEREDICTO: CARRIL_FICHA_NO_CONFORME",
+            f"CAUSA {cause}: {detail}; pilar {CARRIL_PILAR}; "
+            f"consulta {FICHA_CONTRACT_REL}; revalida con "
+            "python scripts/check_backlog_admission.py --check-ficha <ficha>",
+        ],
+        value,
+        cause,
+    )
+
+
 _NORMATIVE_FLT_PREFIXES = (
     "prompts/",
     ".claude/rules/",
@@ -636,20 +771,21 @@ def _run_ficha_contract_cli(parser: argparse.ArgumentParser, ficha: Path | None)
     """Ejecuta el modo CLI del contrato estructural de la ficha.
 
     Before: ``ficha`` es la ruta pasada con ``--check-ficha``.
-    During: lee UTF-8 y delega en ``check_ficha_contract`` sin validar lentes.
-    After: imprime las lineas del contrato y devuelve rc 0/1/2.
+    During: lee UTF-8 y delega en los contratos de ``redactada_por`` y
+        ``carril`` sin validar lentes.
+    After: imprime ambos bloques y devuelve el mayor rc 0/1/2.
     """
     if ficha is None:
         parser.error("--check-ficha exige una ruta")
     try:
-        code, lines, _value, _cause = check_ficha_contract(
-            ficha.read_text(encoding="utf-8")
-        )
+        text = ficha.read_text(encoding="utf-8")
+        code, contract_lines, _value, _cause = check_ficha_contract(text)
+        carril_code, carril_lines, _carril, _carril_cause = check_ficha_carril(text)
     except (OSError, UnicodeDecodeError) as exc:
         print(f"MEDICION_FALLIDA: {exc}")
         return 2
-    print("\n".join(lines))
-    return code
+    print("\n".join([*contract_lines, *carril_lines]))
+    return max(code, carril_code)
 
 
 def git(repo: Path, *args: str) -> str:

@@ -45,7 +45,32 @@ La CLI `--check-ficha` sigue disponible para comprobar a mano, y la barrera
 automatica del commit ya integrado sigue siendo closeout/pre-push
 (`prepush_check.run_backlog_admission_check` y el hook del destino).
 
-## 5. Residuo de hook de push (m-06)
+## 5. Carril de la ficha (P42)
+
+Cada ficha nueva o revalidada debe declarar, antes del primer encabezado `##`,
+una sola linea exacta `carril: <valor>` en columna 0. Los valores publicos son
+`L`, `E`, `E-r` y `D`. La misma ficha debe incluir exactamente una fila para
+cada clausula de la tabla `L1` a `L10`, con la celda de estado no vacia; el
+contenido de esos estados lo revisa la persona responsable del carril.
+
+Las cuatro causas mecanizadas y su accion son:
+
+- `carril_ausente_o_mal_escrito`: anadir o corregir la unica linea exacta
+  `carril:` en la cabecera, en columna 0.
+- `carril_duplicado`: conservar una sola linea `carril:` en la cabecera.
+- `carril_fuera_de_vocabulario`: corregir el valor a `L`, `E`, `E-r` o `D`.
+- `tabla_l1_l10_incompleta`: completar, sin duplicar, las diez filas `L1` a
+  `L10` y su celda de estado.
+
+Antes de commitear el alta, ejecutar la comprobacion completa:
+
+`python scripts/check_backlog_admission.py --check-ficha <ruta>`
+
+El alta con recibo ejecuta la misma barrera de carril despues de
+`check_ficha_contract`; si falla, no emite JSON. `--sin-ficha-contrato` sigue
+siendo la unica salida de emergencia y deja un `AVISO` explicito en `stderr`.
+
+## 6. Residuo de hook de push (m-06)
 
 NORMA: un rc distinto de cero conocido de un hook de push no se difiere como residual sin ticket y dueno.
 El informe del push debe nombrar ticket y dueno; si no existen, se abren antes de diferir.

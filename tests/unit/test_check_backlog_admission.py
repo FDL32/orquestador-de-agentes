@@ -32,6 +32,14 @@ from scripts import check_backlog_admission as cba
 from scripts.prepush_check import run_backlog_admission_check
 
 
+FICHA_CARRIL_CONFORME = (
+    "redactada_por: co\n"
+    "carril: E\n"
+    "| Clausula | Estado | Evidencia |\n"
+    "|---|---|---|\n" + "".join(f"| L{i} | cumple | medida |\n" for i in range(1, 11))
+)
+
+
 def test_check_tr_lenses_requires_two_families_distinct_from_triador():
     ficha = (
         "triador_modelo: kilo|nan/gemma4\n"
@@ -998,7 +1006,7 @@ def test_mutation_c14_and_cli_call_same_public_contract_function(tmp_path, monke
     repo = init_repo(tmp_path / "repo")
     cutoff = git(repo, "rev-parse", "HEAD").strip()
     ticket = "WOT-2026-161x"
-    ficha_text = "redactada_por: co\n"
+    ficha_text = FICHA_CARRIL_CONFORME
     commit_alta_with_ficha(repo, row(ticket), "alta", ticket, ficha_text)
     original = cba.check_ficha_contract
     calls: list[str] = []
@@ -1016,6 +1024,142 @@ def test_mutation_c14_and_cli_call_same_public_contract_function(tmp_path, monke
     path.write_text(ficha_text, encoding="utf-8")
     assert cba.main(["--check-ficha", str(path)]) == 0
     assert calls[-1] == ficha_text
+
+
+def test_m09_c14_keeps_grandfathering_without_carril_call(tmp_path, monkeypatch):
+    """m-09: closeout keeps c-14 orthogonal; only --check-ficha checks carril."""
+    repo = init_repo(tmp_path / "repo")
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-246a"
+    ficha_text = "redactada_por: co\n"
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    commit_alta_with_ficha(
+        repo,
+        candidate,
+        msg_with_recibo("alta co sin carril", receipt),
+        ticket,
+        ficha_text,
+    )
+    calls: list[str] = []
+    original = cba.check_ficha_carril
+
+    def spy(text: str):
+        calls.append(text)
+        return original(text)
+
+    monkeypatch.setattr(cba, "check_ficha_carril", spy)
+    monkeypatch.setattr(cba, "LENSES_CUTOFF_SHA", cutoff)
+    code, _lines, _skipped, findings = cba._audit_closeout(repo, cutoff_sha=cutoff)
+    assert code == 0
+    assert calls == []
+    assert any(
+        finding.get("veredicto") == cba.LENTES_TR_CONFORME for finding in findings
+    )
+
+    path = tmp_path / "ficha.md"
+    path.write_text(ficha_text, encoding="utf-8")
+    assert cba.main(["--check-ficha", str(path)]) == 1
+    assert len(calls) == 1
+
+
+def test_m01_to_m06_check_ficha_carril_contract_and_cli(tmp_path: Path, capsys) -> None:
+    """m-01..m-06: enforce the header vocabulary and exact L1-L10 table."""
+    valid = FICHA_CARRIL_CONFORME
+    cases = (
+        (
+            "ausente",
+            valid.replace("carril: E\n", "", 1),
+            cba.CAUSA_CARRIL_AUSENTE,
+            "pilar P42",
+        ),
+        (
+            "valor",
+            valid.replace("carril: E", "carril: X", 1),
+            cba.CAUSA_CARRIL_FUERA_VOCAB,
+            "E-ficha",
+        ),
+        (
+            "duplicado",
+            valid.replace("carril: E\n", "carril: E\ncarril: E\n", 1),
+            cba.CAUSA_CARRIL_DUPLICADO,
+            "carril: E",
+        ),
+        (
+            "mayuscula",
+            valid.replace("carril: E", "Carril: E", 1),
+            cba.CAUSA_CARRIL_AUSENTE,
+            "Carril: E",
+        ),
+        (
+            "vineta",
+            valid.replace("carril: E", "- carril: E", 1),
+            cba.CAUSA_CARRIL_AUSENTE,
+            "- carril: E",
+        ),
+        (
+            "tabla",
+            valid.replace("| L5 | cumple | medida |\n", "", 1),
+            cba.CAUSA_TABLA_L1_L10_INCOMPLETA,
+            "L5",
+        ),
+    )
+    for name, text, expected_cause, detail in cases:
+        rc, lines, _value, cause = cba.check_ficha_carril(text)
+        output = "\n".join(lines)
+        assert rc == 1, name
+        assert cause == expected_cause, name
+        assert expected_cause in output
+        assert "P42" in output
+        assert cba.FICHA_CONTRACT_REL in output
+        assert "--check-ficha" in output
+        assert detail in output
+
+        path = tmp_path / f"{name}.md"
+        path.write_text(text, encoding="utf-8")
+        assert cba.main(["--check-ficha", str(path)]) == 1
+        cli_output = capsys.readouterr().out
+        assert expected_cause in cli_output
+
+    rc, lines, value, cause = cba.check_ficha_carril(valid)
+    assert rc == 0
+    assert value == "E"
+    assert cause is None
+    assert lines[0] == "VEREDICTO: CARRIL_FICHA_CONFORME"
+
+
+@pytest.mark.parametrize("value", ("E-ficha", "X"))
+def test_m02_valid_carril_vocabulary_is_exact(value: str) -> None:
+    """m-02: only L, E, E-r and D are accepted as carril values."""
+    text = FICHA_CARRIL_CONFORME.replace("carril: E", f"carril: {value}", 1)
+    rc, _lines, actual, cause = cba.check_ficha_carril(text)
+    assert rc == 1
+    assert actual == value
+    assert cause == cba.CAUSA_CARRIL_FUERA_VOCAB
+
+
+@pytest.mark.parametrize("value", ("L", "E", "E-r", "D"))
+def test_m02_valid_carril_values_pass(value: str) -> None:
+    """m-02 positive controls: all four public carril values pass."""
+    text = FICHA_CARRIL_CONFORME.replace("carril: E", f"carril: {value}", 1)
+    rc, _lines, actual, cause = cba.check_ficha_carril(text)
+    assert rc == 0
+    assert actual == value
+    assert cause is None
+
+
+def test_m05_body_prose_does_not_count_as_header_carril() -> None:
+    """m-05: a carril after the first level-two heading is not a header key."""
+    late = "redactada_por: co\n## Carril\ncarril: E\n" + "".join(
+        f"| L{i} | cumple | medida |\n" for i in range(1, 11)
+    )
+    prose = "redactada_por: co\nCarril: **E**\n" + "".join(
+        f"| L{i} | cumple | medida |\n" for i in range(1, 11)
+    )
+    late_rc, _late_lines, _late_value, late_cause = cba.check_ficha_carril(late)
+    prose_rc, _prose_lines, _prose_value, prose_cause = cba.check_ficha_carril(prose)
+    assert late_rc == prose_rc == 1
+    assert late_cause == prose_cause == cba.CAUSA_CARRIL_AUSENTE
 
 
 def _definition_units(text: str) -> list[str]:
