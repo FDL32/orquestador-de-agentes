@@ -20,11 +20,225 @@ ROOT = Path(__file__).parents[2]
 PREDECESSOR = ROOT / "tests/fixtures/render_latido/latido_predecesor.md"
 SUCCESSOR = ROOT / "tests/fixtures/render_latido/latido_sucesor.md"
 ROSTER = ROOT / "tests/fixtures/render_latido/flight_roster.json"
+LATIDO_TEMPLATE = ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
 REAL_CO_143 = Path(
     "C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/"
     ".agent/runtime/flight/vuelo-20261026b/diseno/"
     "LATIDO_CO-143_v7.1_20261120.md"
 )
+
+
+def _from_template_roster(tmp_path: Path, *, role_key: str = "orquestador") -> Path:
+    """Return a production-shaped roster fixture path for template rendering.
+
+    Before: the shared fixture contains UUID-shaped thread identifiers and the
+    historical ``orquestador`` compatibility key.
+    During: replace identities with launch-shaped identifiers and optionally
+    rename the coordinator compatibility key in a temporary JSON file.
+    After: return a path whose JSON has the live roster shape required by D1.
+    """
+
+    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
+    hex_ids = {
+        "orquestador": "a" * 64,
+        "supervisor": "b" * 64,
+        "contexto": "c" * 64,
+    }
+    roles = roster["active_roles"]
+    roles["orquestador"]["threadId"] = f"mcp:launch:{hex_ids['orquestador']}"
+    roles["supervisor"]["threadId"] = f"mcp:launch:{hex_ids['supervisor']}"
+    roster["cadena_contexto"][0]["threadId"] = f"mcp:launch:{hex_ids['contexto']}"
+    if role_key == "coordinadora":
+        roles[role_key] = roles.pop("orquestador")
+    path = tmp_path / f"flight-roster-{role_key}.json"
+    path.write_text(json.dumps(roster), encoding="utf-8")
+    return path
+
+
+def _from_template_args(
+    tmp_path: Path,
+    roster: Path,
+    out: Path,
+    *,
+    role: str = "coordinadora",
+    template: Path = LATIDO_TEMPLATE,
+) -> list[str]:
+    """Build the complete explicit D2 command-line argument set.
+
+    Before: ``roster`` and ``out`` identify the invocation's input and output.
+    During: provide every non-roster marker as an explicit flag, including the
+    absolute PowerShell path and both heartbeat destinations.
+    After: return arguments ready to append to the renderer command.
+    """
+
+    return [
+        "--from-template",
+        "--template",
+        str(template),
+        "--roster",
+        str(roster),
+        "--rol",
+        role,
+        "--vuelo-id",
+        "vuelo-20261026b",
+        "--motor-root",
+        str(ROOT),
+        "--flight-dir",
+        str(tmp_path / "flight"),
+        "--ops-dir",
+        str(tmp_path / "ops"),
+        "--backlog",
+        str(tmp_path / "backlog.md"),
+        "--python",
+        sys.executable,
+        "--powershell",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        "--latido-coordinadora",
+        str(tmp_path / "latido-coordinadora.md"),
+        "--latido-supervisora",
+        str(tmp_path / "latido-supervisora.md"),
+        "--cadencia-min",
+        "5",
+        "--comando-cupo-opcional",
+        "",
+        "--out",
+        str(out),
+    ]
+
+
+def _run_from_template(tmp_path: Path, roster: Path, out: Path, **kwargs: object):
+    """Run the renderer in the new template mode.
+
+    Before: ``kwargs`` optionally selects the role or test template.
+    During: invoke the production CLI through the current Python interpreter.
+    After: return the completed subprocess result for rc/output assertions.
+    """
+
+    command = [
+        sys.executable,
+        str(ROOT / "scripts/flight/render_latido.py"),
+        *_from_template_args(tmp_path, roster, out, **kwargs),
+    ]
+    return subprocess.run(command, capture_output=True, check=False)
+
+
+@pytest.mark.parametrize("role_key", ["orquestador", "coordinadora"])
+@pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
+def test_from_template_d01_renders_both_roles_and_roster_keys(
+    tmp_path: Path, role_key: str, role: str
+) -> None:
+    """D1: render both requested roles from either roster compatibility key."""
+
+    roster = _from_template_roster(tmp_path, role_key=role_key)
+    out = tmp_path / f"latido-{role_key}-{role}.md"
+
+    result = _run_from_template(tmp_path, roster, out, role=role)
+
+    output = result.stdout.decode("utf-8")
+    assert result.returncode == 0, output
+    rendered = out.read_text(encoding="utf-8")
+    assert rendered.splitlines()[0] == "ESTADO: VIGENTE"
+    assert rendered.splitlines()[1].startswith("Fuente: plantilla=")
+    assert hashlib.sha256(LATIDO_TEMPLATE.read_bytes()).hexdigest()[:12] in rendered
+    assert hashlib.sha256(roster.read_bytes()).hexdigest()[:12] in rendered
+    assert "{{" not in rendered
+    assert "}}" not in rendered
+
+
+def test_from_template_d02_missing_marker_value_is_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """D2: an undeclared explicit marker value prevents writing --out."""
+
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "missing-marker.md"
+    args = _from_template_args(tmp_path, roster, out)
+    marker_flag = "--comando-cupo-opcional"
+    marker_index = args.index(marker_flag)
+    del args[marker_index : marker_index + 2]
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/flight/render_latido.py"), *args],
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "DIFERENCIAS:" in result.stdout.decode("utf-8")
+    assert not out.exists()
+
+
+def test_from_template_d02_template_sha12_mismatch_is_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """D2: a mismatching template digest prevents writing --out."""
+
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "wrong-template-sha.md"
+    args = _from_template_args(tmp_path, roster, out)
+    args.extend(["--template-sha12", "0" * 12])
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/flight/render_latido.py"), *args],
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "DIFERENCIAS:" in result.stdout.decode("utf-8")
+    assert not out.exists()
+
+
+def test_from_template_d02_unreadable_roster_is_fail_closed(tmp_path: Path) -> None:
+    """D2: unreadable JSON is reported without creating --out."""
+
+    roster = tmp_path / "unreadable-roster.json"
+    roster.write_text("{not-json", encoding="utf-8")
+    out = tmp_path / "unreadable-roster.md"
+
+    result = _run_from_template(tmp_path, roster, out)
+
+    assert result.returncode == 2
+    assert "DIFERENCIAS:" in result.stdout.decode("utf-8")
+    assert not out.exists()
+
+
+def test_from_template_d02_both_coordinator_keys_are_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """D2: both coordinator roster keys are ambiguous and cannot render."""
+
+    roster = json.loads(_from_template_roster(tmp_path).read_text(encoding="utf-8"))
+    roster["active_roles"]["coordinadora"] = dict(roster["active_roles"]["orquestador"])
+    roster_path = tmp_path / "both-coordinator-keys.json"
+    roster_path.write_text(json.dumps(roster), encoding="utf-8")
+    out = tmp_path / "both-coordinator-keys.md"
+
+    result = _run_from_template(tmp_path, roster_path, out)
+
+    assert result.returncode == 2
+    assert "DIFERENCIAS:" in result.stdout.decode("utf-8")
+    assert not out.exists()
+
+
+def test_from_template_d02_rejects_predecessor_without_writing_out(
+    tmp_path: Path,
+) -> None:
+    """D2: the new mode is exclusive with the historical predecessor mode."""
+
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "exclusive-mode.md"
+    args = _from_template_args(tmp_path, roster, out)
+    args.extend(["--predecessor", str(PREDECESSOR)])
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/flight/render_latido.py"), *args],
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "DIFERENCIAS:" in result.stdout.decode("utf-8")
+    assert not out.exists()
+
+
 _REAL_STEP9_CO_72 = "Procedimiento: ARRANQUE_CO-72 s.1 y PROTOCOLO_POSTCOMPACTACION_CO-54.md s.2 y PROTOCOLO_POSTCOMPACTACION_CO-55.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-56.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-57.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-58.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-59.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-60.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-61.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-62.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-63.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-64.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-65.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-66.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-67.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-68.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-69.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-70.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-71.md s.3 y s.4 (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-72 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor."
 _REAL_STEP9_CO_67 = "Procedimiento: ARRANQUE_CO-67 s.1 y PROTOCOLO_POSTCOMPACTACION_CO-54.md s.2 y PROTOCOLO_POSTCOMPACTACION_CO-55.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-56.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-57.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-58.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-59.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-60.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-61.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-62.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-63.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-64.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-65.md s.3 y s.4 y PROTOCOLO_POSTCOMPACTACION_CO-66.md s.3 y s.4 (procedimiento de ticket; el ARRANQUE de CO-67 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor. (procedimiento de ticket; el ARRANQUE de CO-67 no tiene s.8) y prompts/t3_role_session_relief.md s.9; el rotador (rotate_coordinator_v2.py) lo ejecuta la SUPERVISORA vigente con --actor."
 

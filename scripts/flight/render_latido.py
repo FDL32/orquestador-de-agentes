@@ -1036,15 +1036,240 @@ def _next_session_code(code: str) -> str:
     return f"{match.group(1)}{int(match.group(2)) + 1}"
 
 
+_TEMPLATE_MARKER_HEADER = re.compile(
+    r"^\s*<!--\s*Marcadores declarados:\s*(.*?)\s*-->\s*$"
+)
+_TEMPLATE_MARKER = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
+_TEMPLATE_ROLES = ("coordinadora", "supervisora")
+_TEMPLATE_FLAG_MARKERS = {
+    "VUELO_ID": "vuelo_id",
+    "MOTOR_ROOT": "motor_root",
+    "FLIGHT_DIR": "flight_dir",
+    "OPS_DIR": "ops_dir",
+    "BACKLOG": "backlog",
+    "PYTHON": "python",
+    "POWERSHELL": "powershell",
+    "LATIDO_COORDINADORA": "latido_coordinadora",
+    "LATIDO_SUPERVISORA": "latido_supervisora",
+    "CADENCIA_MIN": "cadencia_min",
+    "COMANDO_CUPO_OPCIONAL": "comando_cupo_opcional",
+}
+
+
+def _template_roster_values(  # noqa: C901
+    roster: object, role: str
+) -> tuple[dict[str, str], list[str]]:
+    """Extract template identities from the full flight roster.
+
+    Before: ``roster`` is decoded JSON and ``role`` is one of the two
+    heartbeat roles.
+    During: resolve the coordinator compatibility key through the shared
+    resolver, validate all three required identity objects, and derive only
+    roster-owned marker values.
+    After: return marker values and plain diagnostics; no cwd or other file is
+    consulted to fill a missing roster value.
+    """
+
+    errors: list[str] = []
+    if role not in _TEMPLATE_ROLES:
+        return {}, [f"rol no valido: {role}"]
+    if not isinstance(roster, dict):
+        return {}, ["roster ilegible: la raiz debe ser un objeto JSON"]
+    active_roles = roster.get("active_roles")
+    if not isinstance(active_roles, dict):
+        return {}, ["roster ilegible: active_roles debe ser un objeto"]
+    try:
+        coordinator_key = resolve_orchestrator_role(active_roles)
+    except (RosterRoleKeyError, TypeError) as exc:
+        return {}, [f"roster invalido: {exc}"]
+    if coordinator_key is None:
+        errors.append(
+            "roster invalido: falta active_roles.orquestador o "
+            "active_roles.coordinadora"
+        )
+    coordinator = active_roles.get(coordinator_key) if coordinator_key else None
+    supervisor = active_roles.get("supervisor")
+    context_items = roster.get("cadena_contexto")
+    context = (
+        context_items[0] if isinstance(context_items, list) and context_items else None
+    )
+
+    entries = {
+        "coordinadora": (
+            coordinator,
+            "active_roles." + (coordinator_key or "coordinadora"),
+        ),
+        "supervisora": (supervisor, "active_roles.supervisor"),
+        "contexto": (context, "cadena_contexto[0]"),
+    }
+    normalized: dict[str, dict[str, str]] = {}
+    for name, (entry, location) in entries.items():
+        if not isinstance(entry, dict):
+            errors.append(f"roster invalido: objeto ausente en {location}")
+            continue
+        values: dict[str, str] = {}
+        for field in ("threadId", "session_code"):
+            value = entry.get(field)
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"roster invalido: {field} ausente o vacio en {location}")
+            else:
+                values[field] = value
+        normalized[name] = values
+    if errors:
+        return {}, errors
+
+    own = normalized[role]
+    values = {
+        "ID_PROPIO": own["session_code"],
+        "HILO_PROPIO": own["threadId"],
+        "ID_SUPERVISORA": normalized["supervisora"]["session_code"],
+        "HILO_SUPERVISORA": normalized["supervisora"]["threadId"],
+        "ID_COORDINADORA": normalized["coordinadora"]["session_code"],
+        "HILO_COORDINADORA": normalized["coordinadora"]["threadId"],
+        "CASCADA_CONTEXTO": (
+            f"{normalized['contexto']['session_code']} "
+            f"({normalized['contexto']['threadId']})"
+        ),
+        "ROL_ROSTER": (coordinator_key if role == "coordinadora" else "supervisor"),
+    }
+    return values, []
+
+
+def _read_template_source(template: Path) -> tuple[str, str, list[str]]:
+    """Read and validate the declared marker header of a template.
+
+    Before: ``template`` identifies a UTF-8 markdown template.
+    During: read bytes for the digest, decode UTF-8, and require a first-line
+    marker declaration containing only named ``{{...}}`` markers.
+    After: return text, SHA-256 prefix, and marker names or diagnostics.
+    """
+
+    try:
+        raw = template.read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        return "", "", [f"no se pudo leer --template: {exc}"]
+    first_line = text.splitlines()[0] if text.splitlines() else ""
+    header = _TEMPLATE_MARKER_HEADER.fullmatch(first_line)
+    if header is None:
+        return "", "", ["plantilla sin cabecera de marcadores declarados"]
+    markers = _TEMPLATE_MARKER.findall(header.group(1))
+    if not markers:
+        return "", "", ["plantilla sin marcadores declarados"]
+    return text, hashlib.sha256(raw).hexdigest()[:12], markers
+
+
+def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
+    """Render a heartbeat by substituting the canonical template markers.
+
+    Before: ``args`` contains the new mode's template, full roster, role, and
+    explicit D2 flag values; historical mode arguments are already excluded.
+    During: validate template/roster/digest/value completeness, substitute only
+    declared markers, and prepend the D4 source header.
+    After: return rc 0 and a marker-free document, or rc 2 with DIFERENCIAS
+    diagnostics and no write side effect.
+    """
+
+    template = args.template if args.template is not None else _TICK_TEMPLATE_PATH
+    text, template_sha12, declared_markers = _read_template_source(template)
+    problems: list[str] = []
+    if not text:
+        problems.extend(declared_markers)
+        return 2, _failure("", problems)
+    if args.template_sha12 is not None and args.template_sha12 != template_sha12:
+        problems.append(
+            "--template-sha12 no coincide: "
+            f"esperado {args.template_sha12}, real {template_sha12}"
+        )
+    try:
+        roster = json.loads(args.roster.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        problems.append(f"roster ilegible: {exc}")
+        roster = None
+    roster_values, roster_errors = _template_roster_values(roster, args.rol)
+    problems.extend(roster_errors)
+
+    values = {
+        **roster_values,
+        "ROL": args.rol,
+        **{
+            marker: getattr(args, attribute)
+            for marker, attribute in _TEMPLATE_FLAG_MARKERS.items()
+        },
+    }
+    missing = sorted(
+        marker
+        for marker in declared_markers
+        if marker not in values or values[marker] is None
+    )
+    problems.extend(f"marcador sin valor: {marker}" for marker in missing)
+    if problems:
+        return 2, _failure("", problems)
+
+    rendered = text
+    for marker in declared_markers:
+        rendered = rendered.replace("{{" + marker + "}}", str(values[marker]))
+    if "{{" in rendered or "}}" in rendered:
+        problems.append("quedan marcadores sin sustituir en la plantilla")
+        return 2, _failure("", problems)
+    roster_sha12 = hashlib.sha256(args.roster.read_bytes()).hexdigest()[:12]
+    source = (
+        f"Fuente: plantilla={template} sha12={template_sha12}; "
+        f"roster={args.roster} sha12={roster_sha12}; rol={args.rol}; "
+        "comando=render_latido.py --from-template"
+    )
+    return 0, f"ESTADO: VIGENTE\n{source}\n{rendered}"
+
+
 def _main(argv: list[str] | None = None) -> int:  # noqa: C901
     parser = argparse.ArgumentParser()
-    parser.add_argument("--predecessor", required=True, type=Path)
+    parser.add_argument("--from-template", action="store_true")
+    parser.add_argument("--predecessor", type=Path)
     parser.add_argument("--roster", required=True, type=Path)
-    parser.add_argument("--go-index", required=True, type=int)
+    parser.add_argument("--go-index", type=int)
     parser.add_argument("--juicio", action="append", default=[])
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resolve-dir", type=Path, default=None)
+    parser.add_argument("--template", type=Path, default=None)
+    parser.add_argument("--template-sha12", default=None)
+    parser.add_argument("--rol", choices=_TEMPLATE_ROLES, default=None)
+    for attribute in _TEMPLATE_FLAG_MARKERS.values():
+        parser.add_argument(
+            "--" + attribute.replace("_", "-"),
+            dest=attribute,
+            default=None,
+        )
     args = parser.parse_args(argv)
+    if args.from_template:
+        mode_problems = []
+        if args.predecessor is not None:
+            mode_problems.append("--from-template es excluyente con --predecessor")
+        if args.go_index is not None:
+            mode_problems.append("--from-template es excluyente con --go-index")
+        if args.juicio:
+            mode_problems.append("--from-template es excluyente con --juicio")
+        if args.rol is None:
+            mode_problems.append("--rol es obligatorio con --from-template")
+        if mode_problems:
+            output = _failure("", mode_problems)
+            sys.stdout.write(output)
+            return 2
+        rc, output = _render_from_template(args)
+        if args.out is None:
+            sys.stdout.buffer.write(output.encode("utf-8"))
+        elif rc == 0:
+            try:
+                args.out.write_text(output, encoding="utf-8", newline="")
+            except (OSError, UnicodeError) as exc:
+                sys.stdout.write(_failure("", [f"no se pudo escribir --out: {exc}"]))
+                return 2
+        else:
+            sys.stdout.write(output)
+        return rc
+    if args.predecessor is None or args.go_index is None:
+        parser.error(
+            "--predecessor y --go-index son obligatorios fuera de --from-template"
+        )
     try:
         roster = json.loads(args.roster.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
