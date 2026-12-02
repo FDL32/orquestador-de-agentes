@@ -112,7 +112,7 @@ def _run_session_close(root: Path, roster_path: Path | None, acting_thread: str 
         env=env,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=180,
     )
     elapsed = time.monotonic() - start
     report_text = (

@@ -3335,15 +3335,15 @@ def run_closeout(  # noqa: C901 - already complex, new step adds to it
         project_root, dry_run, roster_path=roster_path, latido_files=latido_files
     )
     report.steps.append(latido)
+    if latido.status == "FAIL":
+        report_path = _generate_report(report, project_root)
+        print(f"[closeout] Report (FAIL): {report_path}", file=sys.stderr)
+        return 1
     report.steps.append(
         _step_latido_parity(
             project_root, dry_run, roster_path=roster_path, latido_files=latido_files
         )
     )
-    if latido.status == "FAIL":
-        report_path = _generate_report(report, project_root)
-        print(f"[closeout] Report (FAIL): {report_path}", file=sys.stderr)
-        return 1
     hilo_failed = _step_hilo_failed_detector(
         project_root,
         dry_run,
