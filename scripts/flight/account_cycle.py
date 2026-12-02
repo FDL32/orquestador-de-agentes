@@ -298,6 +298,19 @@ def decide(lecturas, estado, ahora, eventos):  # noqa: C901
     if nuevo.get("workers_en_refugio") and refugio_agotado:
         return nuevo, _action("REFUGIO_AGOTADO_CON_WORKERS")
 
+    if (
+        nuevo.get("workers_en_refugio")
+        and nuevo.get("agotada") == "5h"
+        and _numeric(lecturas.get("weekly_pct"))
+        and lecturas["weekly_pct"] >= 100
+    ):
+        nuevo["agotada"] = "semanal"
+        nuevo["reintentos"] = 0
+        reset = lecturas.get("weekly_resets")
+        if not _numeric(reset):
+            return nuevo, _action("AVISAR_RESET_NO_OBSERVADO")
+        nuevo["despertar_en"] = reset + 60
+
     if not nuevo.get("workers_en_refugio") and preferida_agotada:
         cuota = (
             "semanal"

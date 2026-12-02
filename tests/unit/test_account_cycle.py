@@ -356,6 +356,139 @@ def test_c06_latch_semanal_y_retorno_tardio():
     assert before["workers_en_refugio"] is True
 
 
+def test_f01_reclasifica_5h_a_semanal_en_refugio():
+    """Before: la ventana de cinco horas esta agotada y la semanal llega al 100.
+
+    During: decide reevalua la ventana semanal con workers en refugio y reset observado.
+    After: reclasifica el agotamiento, reinicia reintentos y espera al reset semanal.
+    """
+    module = load_module()
+    weekly_reset = 2000
+    nuevo, action = module.decide(
+        readings(
+            pct=0,
+            weekly_pct=100,
+            now=1000,
+            resets=990,
+            weekly_resets=weekly_reset,
+        ),
+        state(
+            workers_en_refugio=True,
+            agotada="5h",
+            despertar_en=990,
+            reintentos=3,
+        ),
+        1000,
+        [],
+    )
+    assert action["tipo"] != "MOVE_WORKERS_PREFERIDA"
+    assert nuevo["agotada"] == "semanal"
+    assert nuevo["despertar_en"] == weekly_reset + 60
+    assert nuevo["reintentos"] == 0
+
+
+def test_f02_reclasificacion_semanal_sin_reset_alega_reset_no_observado():
+    """Before: la semanal llega al 100 mientras el reset semanal no se observa.
+
+    During: decide procesa una espera de cinco horas con ``weekly_resets`` nulo.
+    After: informa de la ausencia del reset y no inventa un despertar.
+    """
+    module = load_module()
+    nuevo, action = module.decide(
+        readings(pct=0, weekly_pct=100, now=1000, resets=990, weekly_resets=None),
+        state(
+            workers_en_refugio=True,
+            agotada="5h",
+            despertar_en=990,
+            reintentos=3,
+        ),
+        1000,
+        [],
+    )
+    assert action["tipo"] == "AVISAR_RESET_NO_OBSERVADO"
+    assert nuevo["despertar_en"] == 990
+
+
+def test_f03_cuota_semanal_97_no_reclasifica_5h():
+    """Before: la espera de cinco horas sigue activa con una cuota semanal del 97.
+
+    During: decide procesa el wake ya vencido sin alcanzar el umbral terminal semanal.
+    After: conserva la ventana, el wake y los reintentos, y autoriza el retorno.
+    """
+    module = load_module()
+    nuevo, action = module.decide(
+        readings(pct=50, weekly_pct=97, now=1000, resets=990, weekly_resets=2000),
+        state(
+            workers_en_refugio=True,
+            agotada="5h",
+            despertar_en=990,
+            reintentos=3,
+        ),
+        1000,
+        [],
+    )
+    assert action["tipo"] == "MOVE_WORKERS_PREFERIDA"
+    assert nuevo["agotada"] == "5h"
+    assert nuevo["despertar_en"] == 990
+    assert nuevo["reintentos"] == 3
+
+
+def test_f09_ambas_agotadas_precede_reclasificacion_en_refugio():
+    """Before: preferida y refugio estan agotadas durante una espera de cinco horas.
+
+    During: decide evalua el terminal de ambas cuentas antes de la reclasificacion semanal.
+    After: devuelve ``AMBAS_AGOTADAS`` y conserva ``agotada`` en ``5h``.
+    """
+    module = load_module()
+    nuevo, action = module.decide(
+        readings(
+            pct=0,
+            weekly_pct=100,
+            now=1000,
+            resets=990,
+            weekly_resets=2000,
+            refugio_pct=100,
+            refugio_weekly_pct=20,
+        ),
+        state(
+            workers_en_refugio=True,
+            agotada="5h",
+            despertar_en=990,
+            reintentos=3,
+        ),
+        1000,
+        [],
+    )
+    assert action["tipo"] == "AMBAS_AGOTADAS"
+    assert nuevo["agotada"] == "5h"
+
+
+def test_f04_salida_fresca_con_ambas_ventanas_agotadas():
+    """Before: el estado inicial observa agotadas las ventanas de cinco horas y semanal.
+
+    During: decide mueve los workers al refugio y selecciona el reset semanal.
+    After: programa exactamente el despertar semanal mas 60 segundos.
+    """
+    module = load_module()
+    weekly_reset = 2000
+    nuevo, action = module.decide(
+        readings(
+            pct=100,
+            weekly_pct=100,
+            now=1000,
+            resets=990,
+            weekly_resets=weekly_reset,
+        ),
+        state(),
+        1000,
+        [],
+    )
+    assert action["tipo"] == "MOVE_WORKERS_REFUGE_Y_PROGRAMAR_DESPERTAR"
+    assert nuevo["agotada"] == "semanal"
+    assert nuevo["despertar_en"] == weekly_reset + 60
+    assert action["wake_at"] == weekly_reset + 60
+
+
 def test_c07_revive_workers_parados_antes_del_wake_y_hasta_confirmacion():
     """Before: hay workers parados aunque el wake todavía no haya llegado.
 

@@ -76,8 +76,7 @@ workers parados en refugio; wake, reintentos y retorno; y movimiento manual.
 No hay una fase intermedia de cambio: al despertar con saldo de la ventana
 agotada se emite `MOVE_WORKERS_PREFERIDA` en un único paso.
 
-Con agotamiento de cinco horas, una cuota semanal alta no bloquea el retorno.
-El latch semanal solo se considera cuando la ventana agotada es la semanal.
+Con agotamiento de cinco horas, una cuota semanal alta no bloquea el retorno mientras no llegue al 100 por ciento (por ejemplo, 97, cubierto por `test_c06_latch_semanal_y_retorno_tardio`). Si la ventana semanal llega al 100 por ciento (agotamiento terminal) mientras se espera el reset de cinco horas, la identidad de agotamiento pasa a `semanal` y el despertar se reprograma al reset semanal más 60 segundos; en ese caso se aplica el latch semanal.
 Un movimiento manual desde refugio requiere saldo preferido: la cuota de cinco
 horas debe estar por debajo de la cuota de retorno y la ventana semanal no debe
 estar agotada.
