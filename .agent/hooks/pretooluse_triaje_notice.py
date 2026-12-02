@@ -22,7 +22,9 @@ from typing import Any
 
 SUPPORTED_TOOLS = {"Agent", "Task", "mcp__t3-code__delegate_task"}
 ACTIVE_PREFIX = re.compile(r"^ACTIVA(?:\s|$)")
-MCP_LOG_NAME = re.compile(r"events\.mcp-([0-9a-f-]+)\.log$", re.IGNORECASE)
+MCP_LOG_NAME = re.compile(
+    r"events\.mcp-(launch-[0-9a-f]{64}|[0-9a-f-]+)\.log$", re.IGNORECASE
+)
 _MCP_LOG_BLOCK_SIZE = 64 * 1024
 _MCP_LOG_OVERLAP = 60
 _MCP_LOG_READ_BUDGET = 2 * 1024 * 1024
@@ -217,7 +219,8 @@ def _thread_for_session(session_id: str) -> str | None:
     During: each selected base log expands to its numeric rotated segments;
         every segment is scanned from its end in 64 KiB blocks with 60-byte
         overlap and a 2 MiB per-segment budget for the structured session id.
-    After: ``mcp:<uuid>`` is returned for the first matching base thread, or
+    After: ``mcp:<uuid>`` or ``mcp:launch:<hash>`` is returned for the first
+        matching base thread, according to the resolved log format, or
         resolution fails silently without a wider scan.
     """
     if not session_id:
@@ -258,6 +261,8 @@ def _thread_for_session(session_id: str) -> str | None:
                         handle.seek(start, os.SEEK_SET)
                         chunk = handle.read(size)
                         if session_pattern.search(chunk):
+                            if uuid_.startswith("launch-"):
+                                uuid_ = uuid_.replace("launch-", "launch:", 1)
                             return "mcp:" + uuid_
                         consumed = len(chunk)
                         if not consumed or start == 0:

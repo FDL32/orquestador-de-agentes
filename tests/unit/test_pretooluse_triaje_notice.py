@@ -457,15 +457,18 @@ def _write_provider_log(userprofile: Path, thread_id: str, session_id: str) -> P
     """Write one synthetic provider log for the hook's home-based resolver.
 
     Before: ``userprofile`` is an isolated home and ``thread_id`` is a valid
-        MCP thread UUID.
-    During: the log uses the production ``events.mcp-<uuid>.log`` name and a
-        structured ``session_id`` field.
+        legacy UUID or launch MCP thread identifier.
+    During: the log uses the production ``events.mcp-<uuid>.log`` or
+        ``events.mcp-launch-<hash>.log`` name and a structured ``session_id``
+        field.
     After: the log path is returned and its session id is proven inside the
         hook's first-8192-byte read window.
     """
     log_dir = userprofile / ".t3" / "userdata" / "logs" / "provider"
     log_dir.mkdir(parents=True, exist_ok=True)
     uuid_ = thread_id.removeprefix("mcp:")
+    if uuid_.startswith("launch:"):
+        uuid_ = uuid_.replace("launch:", "launch-", 1)
     log = log_dir / f"events.mcp-{uuid_}.log"
     log.write_text(json.dumps({"session_id": session_id}), encoding="utf-8")
     assert session_id.encode() in log.read_bytes()[:8192], (
@@ -494,6 +497,142 @@ def _synthetic_project_with_log(
     userprofile = tmp_path / "home"
     _write_provider_log(userprofile, log_thread, session_id)
     return project, userprofile
+
+
+def test_k01_mcp_log_name_matches_launch_hash(tmp_path, monkeypatch):
+    """The MCP log pattern recognizes a launch hash with exactly 64 hex chars.
+
+    Before: the hook pattern only recognizes the legacy UUID-shaped suffix.
+    During: a synthetic home is installed so this direct pattern assertion
+        remains hermetic even though the case does not need filesystem state.
+    After: the complete ``launch-<hash>`` capture is returned.
+    """
+    hook = _load_hook_module()
+    monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: tmp_path))
+    hash_ = "a" * 64
+
+    match = hook.MCP_LOG_NAME.search(f"events.mcp-launch-{hash_}.log")
+
+    assert match is not None
+    assert match.group(1) == f"launch-{hash_}"
+
+
+def test_k02_mcp_log_name_preserves_uuid_format(tmp_path, monkeypatch):
+    """The MCP log pattern keeps matching the legacy UUID format unchanged.
+
+    Before: adding launch-log support must not narrow the existing UUID form.
+    During: a synthetic home is installed to keep the direct pattern case
+        isolated from the real provider-log directory.
+    After: the full legacy UUID remains the first capture group.
+    """
+    hook = _load_hook_module()
+    monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: tmp_path))
+    uuid_ = "9c2d5a5d-01b3-480c-90be-dc72d94930f7"
+
+    match = hook.MCP_LOG_NAME.search(f"events.mcp-{uuid_}.log")
+
+    assert match is not None
+    assert match.group(1) == uuid_
+
+
+def test_k03_thread_probe_normalizes_launch_hash_to_colon(tmp_path, monkeypatch):
+    """A launch log resolves to the registry's colon-separated thread id.
+
+    Before: a synthetic launch log contains the requested structured session
+        id in an isolated provider-log directory.
+    During: the real resolver scans that log after ``Path.home`` is redirected.
+    After: the returned thread id is exactly ``mcp:launch:<hash>``.
+    """
+    hook = _load_hook_module()
+    hash_ = "0123456789abcdef" * 4
+    home = tmp_path / "home"
+    log_dir = home / ".t3" / "userdata" / "logs" / "provider"
+    log_dir.mkdir(parents=True)
+    log = log_dir / f"events.mcp-launch-{hash_}.log"
+    log.write_text(json.dumps({"session_id": SYNTHETIC_SESSION_ID}), encoding="utf-8")
+    monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: home))
+
+    assert hook._thread_for_session(SYNTHETIC_SESSION_ID) == f"mcp:launch:{hash_}"
+
+
+def test_k04_thread_probe_groups_rotated_launch_segments(tmp_path, monkeypatch):
+    """A rotated launch log segment resolves through its unrotated base name.
+
+    Before: the base launch log exists and its ``.1`` segment alone carries
+        the structured session id.
+    During: the resolver groups the numeric rotation with the base log and
+        scans the isolated provider-log directory.
+    After: the base launch thread id is returned in registry format.
+    """
+    hook = _load_hook_module()
+    hash_ = "fedcba9876543210" * 4
+    home = tmp_path / "home"
+    log_dir = home / ".t3" / "userdata" / "logs" / "provider"
+    log_dir.mkdir(parents=True)
+    base = log_dir / f"events.mcp-launch-{hash_}.log"
+    base.write_bytes(b"")
+    rotated = log_dir / f"events.mcp-launch-{hash_}.log.1"
+    rotated.write_text(
+        json.dumps({"session_id": SYNTHETIC_SESSION_ID}), encoding="utf-8"
+    )
+    monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: home))
+
+    assert hook._thread_for_session(SYNTHETIC_SESSION_ID) == f"mcp:launch:{hash_}"
+
+
+def test_k05_should_notice_matches_active_launch_thread(tmp_path, monkeypatch):
+    """The end-to-end predicate fires for an active launch-backed coordinator.
+
+    Before: a synthetic registry and provider log share a launch hash, with an
+        active orquestadora entry and a known triaje prompt.
+    During: ``_should_notice`` resolves the session through the redirected
+        provider home and evaluates the production discriminator.
+    After: the informational predicate returns true.
+    """
+    hook = _load_hook_module()
+    hash_ = "abcdef0123456789" * 4
+    launch_thread = f"mcp:launch:{hash_}"
+    active = _synthetic_active_entry()
+    active["threadId"] = launch_thread
+    project, home = _synthetic_project_with_log(
+        tmp_path, [active], SYNTHETIC_ACTIVE_CODE, log_thread=launch_thread
+    )
+    monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: home))
+
+    assert hook._should_notice(
+        _event(
+            SYNTHETIC_SESSION_ID,
+            {"prompt": "triaje del backlog"},
+            cwd=project,
+        )
+    )
+
+
+def test_k06_should_notice_preserves_uuid_thread_matching(tmp_path, monkeypatch):
+    """The end-to-end predicate still fires for a legacy UUID-backed thread.
+
+    Before: a synthetic registry and provider log use the pre-existing UUID
+        thread representation and the same known triaje prompt.
+    During: the full predicate resolves the synthetic provider log under a
+        redirected home and compares the unchanged UUID thread id.
+    After: the informational predicate returns true as it did before launch
+        support was added.
+    """
+    hook = _load_hook_module()
+    project, home = _synthetic_project_with_log(
+        tmp_path,
+        [_synthetic_active_entry()],
+        SYNTHETIC_ACTIVE_CODE,
+    )
+    monkeypatch.setattr(hook.Path, "home", staticmethod(lambda: home))
+
+    assert hook._should_notice(
+        _event(
+            SYNTHETIC_SESSION_ID,
+            {"prompt": "triaje del backlog"},
+            cwd=project,
+        )
+    )
 
 
 def test_m02_registry_change_rejects_previous_session_in_same_test(
