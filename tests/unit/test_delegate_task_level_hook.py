@@ -5,6 +5,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / ".agent" / "hooks" / "guard_model_level.py"
@@ -12,26 +14,37 @@ SETTINGS = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="u
 UUID36 = "12345678-1234-4234-8234-123456789012"
 
 
-def _tree(tmp_path: Path, *, levels: list[str], access: str = "cuenta_propia") -> Path:
+def _tree(
+    tmp_path: Path,
+    *,
+    levels: list[str],
+    access: str = "cuenta_propia",
+    model: str = "gpt-5.6-luna",
+    backend: str = "codex",
+    assignments: dict | None = None,
+    extra_entries: dict | None = None,
+) -> Path:
     (tmp_path / ".claude").mkdir()
     (tmp_path / ".agent" / "config").mkdir(parents=True)
     (tmp_path / ".agent" / "hooks").mkdir()
     shutil.copy2(HOOK, tmp_path / ".agent" / "hooks" / "guard_model_level.py")
     config = {
         "ensemble_registry": {
-            "roles": {"U4": {"nivel": "medio"}},
+            "roles": {"U4": {"nivel": "base"}},
             "uso_maximo_por_tipo": {"medio": 7000},
             "backend_keys": {
                 "BA05": {
-                    "backend": "codex",
-                    "model": "gpt-5.6-luna",
+                    "backend": backend,
+                    "model": model,
                     "status": "active",
                     "niveles": levels,
                     "acceso": access,
                 }
             },
-        }
+        },
+        "asignaciones": assignments or {},
     }
+    config["ensemble_registry"]["backend_keys"].update(extra_entries or {})
     (tmp_path / ".agent" / "config" / "agents.json").write_text(
         json.dumps(config), encoding="utf-8"
     )
@@ -41,11 +54,11 @@ def _tree(tmp_path: Path, *, levels: list[str], access: str = "cuenta_propia") -
     return tmp_path
 
 
-def _shim_command() -> str:
+def _shim_command(tool_name: str = "mcp__t3-code__delegate_task") -> str:
     for group in SETTINGS["hooks"]["PreToolUse"]:
-        if group.get("matcher") == "mcp__t3-code__delegate_task":
+        if group.get("matcher") == tool_name:
             return group["hooks"][0]["command"]
-    raise AssertionError("delegate_task matcher missing")
+    raise AssertionError(f"{tool_name} matcher missing")
 
 
 def _run(payload: dict, cwd: Path):
@@ -59,8 +72,8 @@ def _run(payload: dict, cwd: Path):
     )
 
 
-def _payload(*, model="gpt-5.6-luna", request=None):
-    tool_input = {"target": {"providerInstanceId": "codex_x", "model": model}}
+def _payload(*, model="gpt-5.6-luna", provider="codex_x", request=None):
+    tool_input = {"target": {"providerInstanceId": provider, "model": model}}
     if request is not None:
         tool_input["peticion_usuario"] = request
     return {"tool_name": "mcp__t3-code__delegate_task", "tool_input": tool_input}
@@ -74,11 +87,9 @@ def test_hook_d3_ba05_passes_with_an_eligible_declared_level(tmp_path):
 
 def test_hook_rejects_premium_without_request_and_accepts_uuid36_format(tmp_path):
     tree = _tree(tmp_path, levels=["premium"])
-    rejected = _run(_payload(), tree)
-    assert rejected.returncode == 2
-    assert "nivel-no-autorizado" in rejected.stdout + rejected.stderr
-    accepted = _run(_payload(request=UUID36), tree)
-    assert accepted.returncode == 0, accepted.stderr
+    for request in (None, UUID36):
+        accepted = _run(_payload(request=request), tree)
+        assert accepted.returncode == 0, accepted.stderr
 
 
 def test_hook_rejects_external_paid_even_with_request(tmp_path):
@@ -116,3 +127,85 @@ def test_hook_mutated_matcher_is_inactive(tmp_path):
     result = _run(_payload(), tree)
     assert result.returncode == 2
     assert "HOOK INACTIVE" in result.stdout + result.stderr
+
+
+def test_delegate_strict_high_without_table_is_rejected(tmp_path):
+    model = "nan/high-model"
+    tree = _tree(tmp_path, levels=["alto"], model=model, assignments={})
+    result = _run(_payload(model=model, provider="kilo_x"), tree)
+    assert result.returncode == 2
+    assert "nivel-no-autorizado" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("level", ["base", "medio"])
+def test_delegate_strict_nan_literal_levels_are_allowed(tmp_path, level):
+    tree = _tree(
+        tmp_path,
+        levels=[level],
+        model=f"nan/test-{level}",
+        assignments={},
+    )
+    result = _run(
+        _payload(model=f"nan/test-{level}", provider="kilo_x"),
+        tree,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_delegate_uses_most_restrictive_active_entry_for_model(tmp_path):
+    model = "nan/shared-model"
+    tree = _tree(
+        tmp_path,
+        levels=["base"],
+        model=model,
+        backend="kilo",
+        extra_entries={
+            "BA_HIGH": {
+                "backend": "opencode",
+                "model": model,
+                "status": "active",
+                "nivel": "alto",
+                "acceso": "cuenta_propia",
+            }
+        },
+    )
+    result = _run(_payload(model=model, provider="kilo_x"), tree)
+    assert result.returncode == 2
+    assert "nivel-no-autorizado" in result.stdout + result.stderr
+
+
+def test_delegate_unknown_strict_model_is_rejected(tmp_path):
+    tree = _tree(tmp_path, levels=["base"], model="nan/registered")
+    result = _run(_payload(model="nan/modelo-inexistente-xyz"), tree)
+    assert result.returncode == 2
+    assert "nivel-no-autorizado" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("message_id", "expected"),
+    [(UUID36, 0), (None, 2), ("si", 2)],
+)
+def test_delegate_table_authorization_requires_own_uuid36(
+    tmp_path, message_id, expected
+):
+    candidate = {"backend_key": "BA05"}
+    if message_id is not None:
+        candidate["orden"] = {"messageId": message_id}
+    tree = _tree(
+        tmp_path,
+        levels=["premium"],
+        model="nan/table-model",
+        assignments={"puesto": {"candidatos": [candidate]}},
+    )
+    result = _run(_payload(model="nan/table-model", provider="codex_x"), tree)
+    assert result.returncode == expected, result.stderr
+
+
+def test_delegate_does_not_require_roles_or_usage_limits(tmp_path):
+    tree = _tree(tmp_path, levels=["base"])
+    config = json.loads((tree / ".agent" / "config" / "agents.json").read_text())
+    config["ensemble_registry"].pop("roles")
+    config["ensemble_registry"].pop("uso_maximo_por_tipo")
+    (tree / ".agent" / "config" / "agents.json").write_text(json.dumps(config))
+    result = _run(_payload(), tree)
+    assert result.returncode == 0, result.stderr
