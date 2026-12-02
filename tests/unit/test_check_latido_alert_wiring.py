@@ -4988,6 +4988,18 @@ def test_wot_2026_232e_d01_materialized_real_latido_has_parity(tmp_path, capsys,
     assert "parity-check: OK" in out
 
 
+def test_wot_2026_232e_realistic_values_do_not_create_phantom_step(tmp_path, capsys):
+    """Los valores con espacios y ``CADENCIA_MIN=15`` no rompen la paridad."""
+    template, actual, values = _materialized_real_template(
+        tmp_path, "LATIDO_PLANTILLA.md"
+    )
+    assert "(" in values["{{CASCADA_CONTEXTO}}"]
+    assert values["{{CADENCIA_MIN}}"] == "15"
+    rc, out = run(_parity_argv(template, actual, role="coordinadora"), capsys)
+    assert rc == 0, out
+    assert "pasos numerados con paridad rota" not in out
+
+
 @pytest.mark.parametrize("kind", ["latido", "arranque"])
 @pytest.mark.parametrize("heading_count", [0, 2])
 def test_wot_2026_232e_unreadable_addendum_is_rc2(
