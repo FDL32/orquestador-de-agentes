@@ -71,8 +71,7 @@ Cumplimiento estricto de los protocolos P33/P34 de revision y triaje adversarial
 
 - Monitorear el consumo de contexto del hilo propio en cada ciclo de latido.
 - Planificar el relevo con antelacion antes de alcanzar saturacion de ventana.
-- Ejecutar la rotacion mediante `scripts/flight/rotate_coordinator.py` (o
-  `rotate_coordinator_real.py` / script de relevo del vuelo en repo_destino).
+- Ejecutar la rotacion mediante `scripts/flight/rotate_coordinator_real.py`.
 - Consultar `docs/protocol/flight_supervision.md` para el protocolo formal.
 - Mantener la directriz de backend vigente establecida para el vuelo.
 
