@@ -212,9 +212,7 @@ def run_integration(
 
     # 5. Optional first-publication audit (explicit flag only).
     if audit_publication:
-        link = resolve_motor_link(project_root)
-        motor_root = Path(link["motor_root"])
-        ok, diag = run_publication_audit(motor_root)
+        ok, diag = run_publication_audit(project_root)
         print(diag)
         if not ok:
             return EXIT_CHECK_FAILED

@@ -280,6 +280,28 @@ class TestPublicationAuditOptIn:
         rc = run_integration(destino, None, audit_publication=True)
         assert rc == EXIT_CHECK_FAILED
 
+    def test_audit_uses_project_root_not_motor_root(self, tmp_path, monkeypatch):
+        motor_root = tmp_path / "motor"
+        motor_root.mkdir()
+        destino = _seed_destino(tmp_path, motor_root=motor_root)
+        monkeypatch.setattr(wrapper, "publish_ready_main", lambda argv: 0)
+        received = {}
+
+        def _spy_build_manifest(repo_root, scan_history=True, out_path=None):
+            received["repo_root"] = repo_root
+            return {
+                "verdict": "LISTO_PARA_PUBLICAR",
+                "tree_secret_scan": {"findings": []},
+                "history_secret_scan": {"findings": []},
+                "blocked_reasons": [],
+            }
+
+        monkeypatch.setattr(wrapper, "build_manifest", _spy_build_manifest)
+        rc = run_integration(destino, None, audit_publication=True)
+        assert rc == EXIT_OK
+        assert received["repo_root"] == destino
+        assert received["repo_root"] != motor_root
+
 
 class TestPublicationAuditVerdict:
     """run_publication_audit must honor the manifest verdict, not just secrets."""
