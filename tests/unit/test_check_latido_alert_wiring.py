@@ -5052,8 +5052,12 @@ def test_wot_2026_232e_unreadable_addendum_is_rc2(
         ),
         (
             "same_marker_two_values",
-            lambda text, values: text.replace(
-                next(iter(values.values())), "OTHER_MARKER_VALUE", 1
+            lambda text, values: (
+                text.split("\n", 1)[0]
+                + "\n"
+                + text.split("\n", 1)[1].replace(
+                    values["{{ID_COORDINADORA}}"], "OTHER_MARKER_VALUE", 1
+                )
             ),
             "marcador",
         ),
