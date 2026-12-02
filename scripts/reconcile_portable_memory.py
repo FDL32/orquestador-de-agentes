@@ -62,6 +62,7 @@ Salida:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -393,6 +394,10 @@ def main(argv: list[str] | None = None) -> int:
     """
     try:
         return _run(argv)
+    except AdmissionError as exc:
+        print(f"[reconcile] ERROR: admision: {exc}")
+        print("[reconcile] no se escribe sin admision completa (fail-closed)")
+        return 1
     except CorruptMemoryError as exc:
         print(f"[reconcile] ERROR: memoria corrupta: {exc}")
         print("[reconcile] no se escribe sobre una memoria ilegible (fail-closed)")
@@ -412,6 +417,156 @@ class _IdentityCollisionError(Exception):
     contrato WOT-2026-045e: ninguna ruta puede devolver exit 0 cuando esto
     se lanza).
     """
+
+
+# BARRERA DE ADMISION: antes de escribir en el archive, la herramienta imprime la
+# jerarquia de memoria, ejecuta ELLA el barrido anti-duplicado y exige el nivel.
+# Lo que `prompts/memory_upload.md` pedia como norma se hace aqui. Alcance: la
+# promocion deliberada; no cubre ediciones a mano (WOT-2026-041g) ni la
+# consolidacion automatica.
+
+HIERARCHY_REL = Path(".agent/rules/common/memory_hierarchy.md")
+UPLOAD_PROMPT_REL = Path("prompts/memory_upload.md")
+LEVELS_HEADING = "## Decisión de destino de memoria"
+BACKLOG_REL = Path(".agent/collaboration/backlog.md")
+BACKLOG_DONE_REL = Path(".agent/collaboration/_archive/backlog_done.md")
+NEIGHBOURS = 5
+
+
+class AdmissionError(Exception):
+    """La admision no se puede preparar (falta jerarquia o backlog): fail-closed."""
+
+
+def required_level(dest: Path) -> str:
+    """Nivel DERIVADO del destino real, no declarado: motor si lleva este script."""
+    es_motor = (dest / "scripts" / "reconcile_portable_memory.py").is_file()
+    return "portable-motor" if es_motor else "portable-destino"
+
+
+def _project_with_backlog(explicit: str | None, dest: Path) -> Path:
+    for raw in (explicit, os.environ.get("AGENT_PROJECT_ROOT"), str(dest)):
+        if raw and (Path(raw) / BACKLOG_REL).is_file():
+            return Path(raw).resolve()
+        if raw and raw == explicit:
+            break
+    raise AdmissionError(
+        f"no encuentro {BACKLOG_REL.as_posix()}: pasa --project-root <raiz> "
+        "(el barrido exige memoria Y backlog)"
+    )
+
+
+def _sweep_corpus(
+    motor_root: Path, dest: Path, project: Path
+) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Todos los meses de archive (motor, destino, proyecto) y los dos backlogs."""
+    from scripts.find_similar_signals import ParseError, load_archive, load_backlog
+
+    files: list[tuple[str, Path]] = []
+    for root in dict.fromkeys((motor_root.resolve(), dest.resolve(), project)):
+        files += [("archive", path) for path in iter_archive_months(root)]
+    files += [("backlog", project / rel) for rel in (BACKLOG_REL, BACKLOG_DONE_REL)]
+
+    corpus: list[tuple[str, str, str]] = []
+    coverage: list[str] = []
+    for surface, path in files:
+        if not path.is_file():
+            coverage.append(f"AUSENTE {surface}: {path}")
+            continue
+        loader = load_archive if surface == "archive" else load_backlog
+        try:
+            entries = loader(path)
+        except ParseError as exc:
+            raise AdmissionError(f"no se puede barrer {path}: {exc}") from exc
+        corpus += [(surface, label, text) for label, text in entries]
+        coverage.append(f"{len(entries):5} de {path}")
+    # La misma leccion vive en varias copias del archive: sin esto ocupaba 4 de los
+    # 5 vecinos (medido) y el barrido ensenaba dos candidatos.
+    return list(dict.fromkeys(corpus)), coverage
+
+
+def _levels_table(motor_root: Path) -> str:
+    prompt = motor_root / UPLOAD_PROMPT_REL
+    text = prompt.read_text(encoding="utf-8") if prompt.is_file() else ""
+    start = text.find(LEVELS_HEADING)
+    if start < 0:
+        raise AdmissionError(f"{prompt} no tiene la seccion de destinos de memoria")
+    end = text.find("\n### ", start)
+    return text[start : end if end > 0 else None].strip()
+
+
+def admission_sheet(
+    records: list[dict],
+    *,
+    motor_root: Path,
+    dest: Path,
+    project_root: str | None,
+) -> tuple[str, str]:
+    """Ficha de admision (texto) y su huella.
+
+    Before: `records` son las lecciones a escribir, ya con `id`.
+    During: lee la jerarquia y la tabla de destinos del motor y barre memoria y
+        backlog. No escribe.
+    After: (texto, huella de 12 hex). La huella ata contenido, nivel y jerarquia;
+        no el corpus barrido, que cambia entre la aprobacion y la escritura.
+        Lanza `AdmissionError` si falta la jerarquia, la tabla o el backlog.
+    """
+    from scripts.find_similar_signals import rank_neighbours
+
+    hierarchy_file = motor_root / HIERARCHY_REL
+    if not hierarchy_file.is_file():
+        raise AdmissionError(f"falta la jerarquia de memoria: {hierarchy_file}")
+    hierarchy = hierarchy_file.read_text(encoding="utf-8")
+    levels = _levels_table(motor_root)
+    level = required_level(dest)
+    corpus, coverage = _sweep_corpus(
+        motor_root, dest, _project_with_backlog(project_root, dest)
+    )
+    texts = {(surface, label): text for surface, label, text in corpus}
+    body = json.dumps(
+        [
+            level,
+            hierarchy,
+            levels,
+            sorted(json.dumps(r, sort_keys=True) for r in records),
+        ]
+    )
+    digest = hashlib.sha256(body.encode()).hexdigest()[:12]
+
+    out = ["===== JERARQUIA DE MEMORIA =====", hierarchy.strip(), ""]
+    out += ["===== DESTINOS DE MEMORIA =====", levels, ""]
+    out += ["===== BARRIDO ANTI-DUPLICADO =====", *coverage, ""]
+    for record in records:
+        out += [f"===== ENTRADA {record.get('id')} =====", json.dumps(record, indent=1)]
+        out += [f"--- hasta {NEIGHBOURS} vecinos: senal de vocabulario, NO veredicto"]
+        ranked = rank_neighbours(str(record.get("signal", "")), corpus, NEIGHBOURS)
+        for score, surface, label, _terms, _shared in ranked:
+            out += [f"[{score:.3f}] {surface}:{label}", texts[(surface, label)], ""]
+    out += [f"===== NIVEL: {level} | ficha: {digest} ====="]
+    return "\n".join(out), digest
+
+
+def _admit(
+    records: list[dict], *, args: argparse.Namespace, motor_root: Path, dest: Path
+) -> bool:
+    """True solo si se puede escribir. En cualquier otro caso imprime la ficha."""
+    level = required_level(dest)
+    text, digest = admission_sheet(
+        records, motor_root=motor_root, dest=dest, project_root=args.project_root
+    )
+    if args.apply and args.nivel == level and args.ficha == digest:
+        print(f"[reconcile] admision OK: nivel {level}, ficha {digest}")
+        return True
+    print(text.encode("ascii", "backslashreplace").decode("ascii"))
+    if args.apply:
+        print(
+            f"[reconcile] ERROR: no se escribe. --nivel={args.nivel} (debe ser "
+            f"{level}), --ficha={args.ficha} (debe ser {digest})"
+        )
+    print(
+        "[reconcile] ensena esta ficha al usuario y, con su aprobacion, repite con "
+        f"--apply --nivel {level} --ficha {digest}"
+    )
+    return False
 
 
 def _classify_against_destination(record: dict, dst: list[dict]) -> str:
@@ -496,7 +651,7 @@ def _promote_one(
     source: Path,
     dest: Path,
     obs_id: str,
-    apply: bool,
+    args: argparse.Namespace,
 ) -> int:
     """VIA CURADA: promueve UNA leccion por `id` (WOT-2026-026f / DEC-026F-001).
 
@@ -578,7 +733,9 @@ def _promote_one(
         f"[reconcile]   + [{record.get('domain')}] {record.get('topic')} "
         f"({record.get('source_ticket')})"
     )
-    if not apply:
+    if not _admit([record], args=args, motor_root=motor_root, dest=dest):
+        if args.apply:
+            return 1
         print("[reconcile] DRY-RUN: no se ha escrito nada (usa --apply)")
         return 0
 
@@ -618,6 +775,17 @@ def _build_parser() -> argparse.ArgumentParser:
             "leccion sin `id`. Requiere --apply para escribir."
         ),
     )
+    parser.add_argument(
+        "--nivel",
+        choices=("portable-motor", "portable-destino"),
+        help="obligatorio con --apply; se verifica contra el destino real",
+    )
+    parser.add_argument(
+        "--ficha", help="huella de la ficha de admision que imprime el dry-run"
+    )
+    parser.add_argument(
+        "--project-root", help="raiz cuyo backlog entra en el barrido anti-duplicado"
+    )
     return parser
 
 
@@ -641,7 +809,7 @@ def _run(argv: list[str] | None = None) -> int:
             source=source,
             dest=dest,
             obs_id=args.promote_id,
-            apply=args.apply,
+            args=args,
         )
 
     if source == dest:
@@ -652,9 +820,7 @@ def _run(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    return _reconcile_all(
-        motor_root=motor_root, source=source, dest=dest, apply=args.apply
-    )
+    return _reconcile_all(motor_root=motor_root, source=source, dest=dest, args=args)
 
 
 def _classify_and_report_lessons(
@@ -729,7 +895,9 @@ def _classify_and_report_lessons(
     return promote, None
 
 
-def _reconcile_all(*, motor_root: Path, source: Path, dest: Path, apply: bool) -> int:
+def _reconcile_all(
+    *, motor_root: Path, source: Path, dest: Path, args: argparse.Namespace
+) -> int:
     """Via AUTOMATICA (historica): promueve TODAS las lecciones nuevas de un
     worktree NO canonico al archive del canonico.
 
@@ -779,12 +947,14 @@ def _reconcile_all(*, motor_root: Path, source: Path, dest: Path, apply: bool) -
     if error_rc is not None:
         return error_rc
 
-    if not apply:
-        print("[reconcile] DRY-RUN: no se ha escrito nada (usa --apply)")
-        return 0
-
     if not promote:
         print("[reconcile] nada que promover")
+        return 0
+
+    if not _admit(promote, args=args, motor_root=motor_root, dest=dest):
+        if args.apply:
+            return 1
+        print("[reconcile] DRY-RUN: no se ha escrito nada (usa --apply)")
         return 0
 
     rc = append_records_atomically(

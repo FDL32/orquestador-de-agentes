@@ -192,6 +192,14 @@ Procedimiento de promoción (con confirmación humana explícita):
    > por la vía curada. Medido 2026-07-21: 2 lecciones de 45 minutos promovidas ->
    > `validate_observations --strict` exit 0, 0 huérfanas, commit `0562f78`.
 
+   **Barrera de admisión (las dos vías).** Sin `--apply` la herramienta imprime la
+   ficha: jerarquía de memoria, destinos, barrido de memoria y backlog
+   (`--project-root <raíz con backlog>`), el JSON exacto, sus vecinos y el nivel. Esa
+   ficha es lo que se le enseña al usuario en el paso 1. Para escribir hay que repetir
+   con `--apply --nivel <portable-motor|portable-destino> --ficha <huella>`; si el
+   texto, el nivel o la jerarquía cambian, la huella deja de valer. No cubre ediciones
+   a mano del archive (WOT-2026-041g) ni la consolidación automática.
+
 4. **COMMITEA el archive.** Sin commit, la promoción no existe.
 5. Barrera de verificación: `python scripts/check_portable_memory_promotion.py
    --project-root <repo>` reporta toda lección que esté en `observations.jsonl` y NO en

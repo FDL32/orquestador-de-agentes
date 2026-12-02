@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -135,12 +136,47 @@ def _make_multi_worktree_topology(tmp_path: Path) -> tuple[Path, Path, Path]:
     return primary, dev, source
 
 
-def _run(source: Path, apply: bool = True) -> subprocess.CompletedProcess:
-    args = [sys.executable, str(SCRIPT), "--source", str(source)]
-    if apply:
-        args.append("--apply")
+def _project(source: Path) -> Path:
+    """Raiz con backlog para el barrido de admision (fuera de la topologia git)."""
+    project = source.parent / "project"
+    backlog = project / ".agent" / "collaboration" / "backlog.md"
+    backlog.parent.mkdir(parents=True, exist_ok=True)
+    backlog.write_text(
+        "| Ticket | Titulo |\n|---|---|\n| WOT-2026-001a | fila de relleno |\n",
+        encoding="utf-8",
+    )
+    return project
+
+
+def _invoke(args: list[str]) -> subprocess.CompletedProcess:
     # returncode read directly -- never `$?` after a pipe.
     return subprocess.run(args, capture_output=True, text=True, check=False)
+
+
+def _admitted(args: list[str]) -> subprocess.CompletedProcess:
+    """Dry-run para obtener la ficha y despues --apply con nivel y ficha.
+
+    Si el dry-run no llega a producir ficha (errores previos, nada que promover),
+    aplica sin ella: el test sigue viendo el comportamiento de esa ruta.
+
+    f-05: todos los `_run` y `_run_promote` de este modulo usan destinos
+    temporales de `_make_worktree_pair`/`_make_multi_worktree_topology`; esos
+    destinos no contienen `scripts/reconcile_portable_memory.py`, por lo que
+    `required_level(dest)` siempre devuelve `portable-destino`. El caso
+    `portable-motor` es un control positivo aislado en
+    `test_memory_admission_barrier.py`, no un call-site de estos helpers.
+    """
+    found = re.search(r"\| ficha: ([0-9a-f]{12})", _invoke(args).stdout)
+    admission = ["--apply"]
+    if found:
+        admission += ["--nivel", "portable-destino", "--ficha", found.group(1)]
+    return _invoke(args + admission)
+
+
+def _run(source: Path, apply: bool = True) -> subprocess.CompletedProcess:
+    args = [sys.executable, str(SCRIPT), "--source", str(source)]
+    args += ["--project-root", str(_project(source))]
+    return _admitted(args) if apply else _invoke(args)
 
 
 def _load(path: Path) -> list[dict]:
@@ -554,10 +590,10 @@ def _run_promote(source: Path, obs_id: str, apply: bool = True):
         str(source),
         "--promote-id",
         obs_id,
+        "--project-root",
+        str(_project(source)),
     ]
-    if apply:
-        args.append("--apply")
-    return subprocess.run(args, capture_output=True, text=True, check=False)
+    return _admitted(args) if apply else _invoke(args)
 
 
 def test_promote_id_works_in_the_canonical_checkout(tmp_path: Path) -> None:
