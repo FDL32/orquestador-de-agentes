@@ -109,6 +109,7 @@ def test_check_is_wired_into_closeout(tmp_path, monkeypatch):
 
     ok = pc.CheckResult(name="stub", passed=True, output="", is_blocking=True)
     for fn in (
+        "run_unblock_trace_check",
         "run_delivery_hygiene_check",
         "run_portable_memory_archive_check",
         "run_ruff_check",

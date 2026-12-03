@@ -800,6 +800,7 @@ def test_sibling_parity_is_wired_into_closeout(tmp_path, monkeypatch):
 
     ok = CheckResult(name="stub", passed=True, output="", is_blocking=True)
     for fn in (
+        "run_unblock_trace_check",
         "run_delivery_hygiene_check",
         "run_portable_memory_archive_check",
         "run_ruff_check",
@@ -1058,6 +1059,7 @@ def test_sibling_audit_is_wired_into_closeout(tmp_path, monkeypatch):
 
     ok = CheckResult(name="stub", passed=True, output="", is_blocking=True)
     for fn in (
+        "run_unblock_trace_check",
         "run_delivery_hygiene_check",
         "run_portable_memory_archive_check",
         "run_ruff_check",
@@ -1135,6 +1137,7 @@ def test_escalation_receipt_resolution_is_wired_into_closeout(tmp_path, monkeypa
 
     ok = CheckResult(name="stub", passed=True, output="", is_blocking=True)
     for fn in (
+        "run_unblock_trace_check",
         "run_delivery_hygiene_check",
         "run_portable_memory_archive_check",
         "run_ruff_check",

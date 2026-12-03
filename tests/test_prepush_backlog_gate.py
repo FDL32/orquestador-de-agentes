@@ -69,6 +69,8 @@ def test_preflight_closeout_mode_includes_gate(tmp_path: Path, monkeypatch) -> N
 
     ok = pc.CheckResult(name="stub", passed=True, output="", is_blocking=True)
     for fn in (
+        "run_unblock_trace_check",
+        "run_handoff_committed_check",
         "run_delivery_hygiene_check",
         "run_portable_memory_archive_check",
         "run_ruff_check",

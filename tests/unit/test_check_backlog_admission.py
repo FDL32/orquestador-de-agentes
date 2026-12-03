@@ -2361,6 +2361,7 @@ def test_wiring_propagacion_closeout(tmp_path: Path, monkeypatch) -> None:
 
     ok = pc.CheckResult(name="stub", passed=True, output="", is_blocking=True)
     for fn in (
+        "run_unblock_trace_check",
         "run_delivery_hygiene_check",
         "run_ruff_check",
         "run_ruff_format_check",
