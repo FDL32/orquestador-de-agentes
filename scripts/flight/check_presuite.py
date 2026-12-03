@@ -1035,7 +1035,12 @@ def _receipt(  # noqa: C901
         "started_at": _now(),
         "finished_at": _now(),
         "duration_s": time.monotonic() - pp_started if pp_started is not None else None,
-        "sha256": "",
+        "sha256": hashlib.sha256(
+            json.dumps(
+                {"remote_sha": remote_sha, "reasons": sorted(reasons), "pp_ok": pp_ok},
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest(),
         "tested_sha": sha,
     }
     phrase_collector = getattr(auth, "collect_push_context", None)

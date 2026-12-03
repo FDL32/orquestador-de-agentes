@@ -952,6 +952,10 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
     After: the receipt is discoverable and state.json bytes are unchanged.
     """
     _, root, motor, state_path, _state, sha = _real_state_fixture(tmp_path)
+    _write_last_run(root)
+    receipt_dir = root / ".agent" / "runtime" / "pipeline_close"
+    for existing in receipt_dir.glob("receipt_*.json"):
+        existing.unlink()
     baseline_state = json.loads(state_path.read_text(encoding="utf-8"))
     baseline_state["remote_sha_by_repo"]["motor"] = "c" * 40
     state_path.write_text(json.dumps(baseline_state), encoding="utf-8")
@@ -963,6 +967,15 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
             return "actual"
 
     monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(
+        check_presuite,
+        "_suite_record",
+        lambda _root: {
+            "started_at": "2099-01-01T00:00:00+00:00",
+            "finished_at": "2099-01-01T00:01:00+00:00",
+            "duration_s": 60.0,
+        },
+    )
 
     def fake_git(root, *args):
         if args[:3] == ("remote", "get-url", "--push"):
@@ -974,7 +987,7 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
         return 0, "", 0.0
 
     monkeypatch.setattr(check_presuite, "_git", fake_git)
-    monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:00:00+00:00")
+    monkeypatch.setattr(check_presuite, "_now", lambda: "2099-01-01T00:02:00+00:00")
     rc = check_presuite.run_pp("motor", root, motor, sha, state_path)
 
     assert rc == 0
@@ -982,7 +995,12 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
     receipt = (
         root / ".agent" / "runtime" / "pipeline_close" / f"receipt_actual_{sha}.json"
     )
-    assert json.loads(receipt.read_text(encoding="utf-8"))["repo"] == "actual"
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    assert payload["repo"] == "actual"
+    assert payload["phases"]["PP"]["sha256"]
+    from scripts.flight import check_pipeline_close_receipt
+
+    assert check_pipeline_close_receipt.verify(root, sha, root).ok
     assert "VERDICT: GREEN" in capsys.readouterr().out
 
 

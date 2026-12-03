@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -55,18 +56,21 @@ def _write_real_receipt(work: Path, sha: str) -> None:
     phases = {
         "K": {
             "verdict": "GREEN",
+            "rc": 0,
             "started_at": "2026-01-01T00:00:00+00:00",
             "finished_at": "2026-01-01T00:01:00+00:00",
             "sha256": "k",
         },
         "L1": {
             "verdict": "GREEN",
+            "rc": 0,
             "started_at": "2026-01-01T00:01:01+00:00",
             "finished_at": "2026-01-01T00:02:00+00:00",
             "sha256": "l",
         },
         "PS": {
             "verdict": "GREEN",
+            "rc": 0,
             "started_at": "2026-01-01T00:02:01+00:00",
             "finished_at": "2026-01-01T00:03:00+00:00",
             "sha256": "p",
@@ -74,6 +78,7 @@ def _write_real_receipt(work: Path, sha: str) -> None:
         },
         "S": {
             "verdict": "GREEN",
+            "rc": 0,
             "started_at": "2026-01-01T00:03:01+00:00",
             "finished_at": "2026-01-01T00:04:00+00:00",
             "sha256": "s",
@@ -81,6 +86,7 @@ def _write_real_receipt(work: Path, sha: str) -> None:
         },
         "PP": {
             "verdict": "GREEN",
+            "rc": 0,
             "started_at": "2026-01-01T00:04:01+00:00",
             "finished_at": "2026-01-01T00:05:00+00:00",
             "sha256": "q",
@@ -90,7 +96,9 @@ def _write_real_receipt(work: Path, sha: str) -> None:
     path = work / ".agent" / "runtime" / "pipeline_close"
     path.mkdir(parents=True, exist_ok=True)
     (path / f"receipt_{work.name}_{sha}.json").write_text(
-        json.dumps({"sha40": sha, "remote_sha": "b" * 40, "phases": phases}),
+        json.dumps(
+            {"sha40": sha, "remote_sha": "b" * 40, "verdict": "PASS", "phases": phases}
+        ),
         encoding="utf-8",
     )
 
@@ -230,6 +238,61 @@ def test_real_bare_push_with_receipt_passes_in_both_modes(tmp_path: Path) -> Non
     new_sha = _git(work, "rev-parse", "HEAD").stdout.strip()
     _write_real_receipt(work, new_sha)
     assert _push(work, enforce=True).returncode == 0
+
+
+def test_real_precommit_push_warns_visibly_without_native_manifest(
+    tmp_path: Path,
+) -> None:
+    """B2(d): pre-commit's real pre-push hook warns visibly and stays fail-open."""
+    remote = tmp_path / "remote.git"
+    work = tmp_path / "work"
+    assert _git(tmp_path, "init", "--bare", str(remote)).returncode == 0
+    assert _git(tmp_path, "init", "-b", "main", str(work)).returncode == 0
+    assert _git(work, "config", "user.name", "239d-test").returncode == 0
+    assert _git(work, "config", "user.email", "239d@example.invalid").returncode == 0
+    (work / "README").write_text("initial\n", encoding="utf-8")
+    session = work / ".agent" / "runtime" / "session"
+    session.mkdir(parents=True)
+    (session / "session_type.json").write_text(
+        json.dumps({"tipo": "desarrollo"}), encoding="utf-8"
+    )
+    config = work / ".pre-commit-config.yaml"
+    config.write_text(
+        """repos:
+  - repo: local
+    hooks:
+      - id: check-push-authority
+        name: check push authority
+        entry: python {}
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+        verbose: true
+""".format(str(MOTOR_ROOT / "scripts" / "check_push_authority.py").replace("\\", "/")),
+        encoding="utf-8",
+    )
+    assert (
+        _git(work, "add", "README", ".agent", ".pre-commit-config.yaml").returncode == 0
+    )
+    assert _git(work, "commit", "-m", "initial").returncode == 0
+    assert _git(work, "remote", "add", "origin", str(remote)).returncode == 0
+    env = os.environ.copy()
+    env["PRE_COMMIT_HOME"] = str(tmp_path / "pre-commit-home")
+    installed = subprocess.run(
+        [sys.executable, "-m", "pre_commit", "install", "-t", "pre-push"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert installed.returncode == 0, installed.stderr
+    assert not (work / ".git" / "hooks" / "pre-push.legacy").exists()
+    result = _git(work, "push", "-u", "origin", "main", env=env)
+    combined = result.stdout + result.stderr
+    assert result.returncode == 0, combined
+    assert "recibo de cierre NO VERIFICADO" in combined
 
 
 @pytest.mark.parametrize("enforce", [False, True])

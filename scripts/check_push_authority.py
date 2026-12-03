@@ -41,7 +41,9 @@ ya remotos). La unica fuente completa de refs es un hook NATIVO. Forma:
    `diseno` (o su declaracion es invalida) y no hay manifiesto, el push se
    bloquea aunque la ref visible sea una rama feature, con la instruccion
    exacta de instalacion (modo B degradado: solo DESIGN_PUSH_REASON desbloquea).
-   Sesiones desarrollo/orquestacion y sin declaracion NO cambian (PASS/WARN).
+   Sesiones desarrollo/orquestacion y sin declaracion conservan PASS/WARN para
+   autoridad, pero reciben tambien el aviso warning-only del recibo si el push
+   a main se puede identificar.
 
 Limitaciones declaradas:
 - `git push --no-verify` salta todo hook cliente: la barrera dura es el
@@ -63,8 +65,9 @@ session_type.json que existe pero esta corrupto es declaracion INVALIDA
 (fail-closed), no legacy: legacy es solo el fichero ausente.
 
 Before: cwd o --project-root es la raiz del repo empujado. During: lee la
-declaracion; solo si es diseno/invalida resuelve las refs (inyectadas, o del
-manifiesto) y las compara por IGUALDAD EXACTA con `refs/heads/main`. After:
+declaracion; siempre intenta verificar en modo aviso el recibo de una ref main
+mediante manifiesto nativo o fallback pre-commit, y solo si es diseno/invalida
+resuelve las refs (inyectadas o del manifiesto) para autoridad. After:
 0 = autorizado/legacy/no-main; 1 = bloqueado; 2 = error de infraestructura
 (incluido no poder escribir el manifiesto). Nunca determina el tipo por si solo.
 """
@@ -225,6 +228,49 @@ def git_common_dir(project_root: Path) -> Path | None:
     if not path.is_absolute():
         path = project_root / path
     return path.resolve()
+
+
+def _fallback_main_lines(
+    project_root: Path, environment: dict[str, str]
+) -> list[dict[str, str]]:
+    """Infer a main push from pre-commit's candidate SHA when no manifest exists.
+
+    Before: pre-commit commonly exposes the candidate SHA and, on the measured
+        4.5.1 path, ``PRE_COMMIT_REMOTE_BRANCH``; some versions omit both.
+    During: require the checked-out branch to be exactly ``main`` and use the
+        measured remote-branch marker when present, otherwise require the
+        candidate to equal ``HEAD``.  This remains a fallback, not a complete
+        replacement for native stdin parsing of multi-ref pushes.
+    After: return one production-shaped main line, or no lines if unresolved.
+    """
+    to_ref = environment.get("PRE_COMMIT_TO_REF", "").strip()
+    remote_branch = environment.get("PRE_COMMIT_REMOTE_BRANCH", "").strip()
+    try:
+        branch = subprocess.run(
+            ["git", "symbolic-ref", "--short", "-q", "HEAD"],  # noqa: S607
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],  # noqa: S607
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return []
+    if branch.returncode != 0 or branch.stdout.strip() != "main":
+        return []
+    if remote_branch and remote_branch != MAIN_REF:
+        return []
+    if not to_ref:
+        to_ref = head.stdout.strip()
+    if head.returncode != 0 or head.stdout.strip() != to_ref:
+        return []
+    return [{"local_sha": to_ref, "remote_ref": MAIN_REF}]
 
 
 def write_manifest(
@@ -423,9 +469,9 @@ def run(
 
     Before: project_root = raiz del repo empujado; stdin_remote_refs = refs
         remotas ya resueltas (tests / uso programatico) o None = resolverlas
-        del manifiesto del hook nativo. During: evaluate(); solo si la sesion es
-        diseno/invalida se busca el manifiesto de este push. After: 0/1/2 segun
-        el docstring del modulo.
+        del manifiesto del hook nativo. During: verifica siempre el recibo en
+        modo aviso con manifiesto o fallback y conserva evaluate() como
+        decision de autoridad. After: 0/1/2 segun el docstring del modulo.
     """
     environment = env if env is not None else dict(os.environ)
     try:
@@ -433,22 +479,37 @@ def run(
             return evaluate(project_root, stdin_remote_refs, environment)
         refs: list[str] | None = None
         from_native = False
+        common = git_common_dir(project_root)
+        manifests = consume_manifests(common, environment, now) if common else []
+        receipt_lines = [
+            line
+            for data in manifests
+            for line in data.get("lines", [])
+            if isinstance(line, dict)
+        ]
+        if manifests:
+            from_native = True
+        else:
+            receipt_lines = _fallback_main_lines(project_root, environment)
+        receipt_error = _check_main_receipt(project_root, receipt_lines, environment)
+        if receipt_error:
+            print(
+                "[push-authority] WARN: recibo de cierre NO VERIFICADO; "
+                f"el push continua en modo aviso: {receipt_error}",
+                file=sys.stderr,
+            )
         declaration = _read_declaration(project_root)
         tipo = str((declaration or {}).get("tipo", ""))
         needs_refs = declaration is not None and (
             tipo not in VALID_TYPES or tipo == "diseno"
         )
-        if needs_refs:
-            common = git_common_dir(project_root)
-            manifests = consume_manifests(common, environment, now) if common else []
-            if manifests:
-                from_native = True
-                refs = [
-                    str(ln.get("remote_ref", ""))
-                    for data in manifests
-                    for ln in data["lines"]
-                    if isinstance(ln, dict)
-                ]
+        if needs_refs and manifests:
+            refs = [
+                str(ln.get("remote_ref", ""))
+                for data in manifests
+                for ln in data["lines"]
+                if isinstance(ln, dict)
+            ]
         return evaluate(project_root, refs, environment, log_escape=not from_native)
     except OSError as exc:
         print(f"[push-authority] ERROR: {exc}", file=sys.stderr)

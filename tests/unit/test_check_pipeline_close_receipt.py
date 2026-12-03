@@ -11,18 +11,21 @@ def _write_receipt(root: Path, sha: str = "a" * 40) -> Path:
     phases = {
         "K": {
             "verdict": "GREEN",
+            "rc": 0,
             "started_at": "2026-01-01T00:00:00+00:00",
             "finished_at": "2026-01-01T00:01:00+00:00",
             "sha256": "k",
         },
         "L1": {
             "verdict": "GREEN",
+            "rc": 0,
             "started_at": "2026-01-01T00:01:01+00:00",
             "finished_at": "2026-01-01T00:02:00+00:00",
             "sha256": "l",
         },
         "PS": {
             "verdict": "GREEN",
+            "rc": 0,
             "started_at": "2026-01-01T00:02:01+00:00",
             "finished_at": "2026-01-01T00:03:00+00:00",
             "sha256": "p",
@@ -30,6 +33,7 @@ def _write_receipt(root: Path, sha: str = "a" * 40) -> Path:
         },
         "S": {
             "verdict": "GREEN",
+            "rc": 0,
             "started_at": "2026-01-01T00:03:01+00:00",
             "finished_at": "2026-01-01T00:04:00+00:00",
             "sha256": "s",
@@ -37,6 +41,7 @@ def _write_receipt(root: Path, sha: str = "a" * 40) -> Path:
         },
         "PP": {
             "verdict": "GREEN",
+            "rc": 0,
             "started_at": "2026-01-01T00:04:01+00:00",
             "finished_at": "2026-01-01T00:05:00+00:00",
             "sha256": "q",
@@ -52,7 +57,9 @@ def _write_receipt(root: Path, sha: str = "a" * 40) -> Path:
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        json.dumps({"sha40": sha, "remote_sha": "b" * 40, "phases": phases}),
+        json.dumps(
+            {"sha40": sha, "remote_sha": "b" * 40, "verdict": "PASS", "phases": phases}
+        ),
         encoding="utf-8",
     )
     return path
@@ -142,6 +149,52 @@ def test_verify_rejects_missing_verdict_for_every_phase(
     result = receipt.verify(tmp_path, sha, tmp_path)
     assert not result.ok
     assert f"veredicto ausente para {phase}" in result.reason
+
+
+@pytest.mark.parametrize("phase", ["K", "L1", "PS", "S", "PP"])
+def test_verify_rejects_failed_verdict_for_every_phase(
+    phase: str, tmp_path: Path
+) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    data["phases"][phase]["verdict"] = "FAIL"
+    _write_receipt_data(tmp_path, sha, data)
+    result = receipt.verify(tmp_path, sha, tmp_path)
+    assert not result.ok
+    assert f"veredicto invalido para {phase}" in result.reason
+
+
+@pytest.mark.parametrize("phase", ["K", "L1", "PS", "S", "PP"])
+def test_verify_rejects_nonzero_rc_for_every_phase(phase: str, tmp_path: Path) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    data["phases"][phase]["rc"] = 1
+    _write_receipt_data(tmp_path, sha, data)
+    result = receipt.verify(tmp_path, sha, tmp_path)
+    assert not result.ok
+    assert f"rc invalido para {phase}" in result.reason
+
+
+def test_verify_rejects_failed_global_verdict(tmp_path: Path) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    data["verdict"] = "FAIL"
+    _write_receipt_data(tmp_path, sha, data)
+    result = receipt.verify(tmp_path, sha, tmp_path)
+    assert not result.ok
+    assert "veredicto global invalido" in result.reason
+
+
+def test_verify_rejects_complete_red_receipt(tmp_path: Path) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    data["verdict"] = "FAIL"
+    for phase in data["phases"].values():
+        phase["verdict"] = "FAIL"
+        phase["rc"] = 1
+    _write_receipt_data(tmp_path, sha, data)
+    result = receipt.verify(tmp_path, sha, tmp_path)
+    assert not result.ok
 
 
 def test_ensayo_still_rejects_broken_present_receipt(tmp_path: Path) -> None:

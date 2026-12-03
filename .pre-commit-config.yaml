@@ -216,6 +216,7 @@ repos:
         pass_filenames: false
         always_run: true
         stages: [pre-push]
+        verbose: true
 
       # WOT-2026-104b: cablea AGENTS.md 'Decision de proceso sin
       # instruccion exacta => BUSCA protocolo documentado antes de

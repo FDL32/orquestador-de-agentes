@@ -93,14 +93,25 @@ def _validate_phases(data: dict[str, Any], sha: str) -> list[str]:  # noqa: C901
     if phases is None:
         return ["recibo invalido: faltan las fases K/L1/PS/S/PP"]
     errors: list[str] = []
+    if data.get("verdict") != "PASS":
+        if "verdict" not in data:
+            errors.append("veredicto global ausente")
+        else:
+            errors.append(f"veredicto global invalido: {data.get('verdict')!r}")
     parsed: dict[str, dict[str, datetime]] = {}
     for name in PHASES:
         entry = phases.get(name)
         if not isinstance(entry, dict):
             errors.append(f"veredicto ausente para {name}")
             continue
-        if not str(entry.get("verdict", "")).strip():
-            errors.append(f"veredicto ausente para {name}")
+        phase_verdict = entry.get("verdict")
+        if phase_verdict not in {"GREEN", "PASS"}:
+            if not str(phase_verdict or "").strip():
+                errors.append(f"veredicto ausente para {name}")
+            else:
+                errors.append(f"veredicto invalido para {name}: {phase_verdict!r}")
+        if "rc" in entry and entry.get("rc") != 0:
+            errors.append(f"rc invalido para {name}: {entry.get('rc')!r}")
         for field in ("started_at", "finished_at", "sha256"):
             if field == "sha256":
                 if not str(entry.get(field, "")).strip():
