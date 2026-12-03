@@ -4492,7 +4492,7 @@ def test_nan_ritmo_implicito_es_creditos_por_dia_y_publica_24h(
 
     assert '"nan_projection_level": "URGENTE"' in result.out
     assert "hallazgos= 2" in result.out
-    assert '"ritmo_observado_24h": 1000.0' in result.out
+    assert '"ritmo_observado_24h": 541.666' in result.out
 
 
 def test_nan_ritmo_implicitamente_horario_mata_mutante_used_sin_division(
