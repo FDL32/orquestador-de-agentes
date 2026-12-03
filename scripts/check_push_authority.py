@@ -510,18 +510,18 @@ def _check_main_receipt(
     """Return a concrete receipt failure for main refs, or ``None``.
 
     Before: ``lines`` are the complete native pre-push records. During: select
-    the new SHA for creations/updates and the old SHA for deletions, then call
-    the in-process verifier. After: return a warning reason; exceptions are
+    the new SHA for creations/updates and reject deletions without consulting
+    any receipt. After: return a warning reason; exceptions are
     deliberately converted into a reason so warning mode remains fail-open.
     """
     for line in lines:
         if line.get("remote_ref") != MAIN_REF:
             continue
-        sha = (
-            line.get("remote_sha", "")
-            if line.get("local_sha") == ZERO_SHA
-            else line.get("local_sha", "")
-        )
+        if line.get("local_sha") == ZERO_SHA:
+            return (
+                "borrado de refs/heads/main: un borrado nunca tiene SHA que autorizar"
+            )
+        sha = line.get("local_sha", "")
         try:
             result = check_pipeline_close_receipt.verify(
                 project_root, sha, project_root, ensayo=False

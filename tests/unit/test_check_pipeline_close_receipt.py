@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from scripts.flight import check_pipeline_close_receipt as receipt
 
 
@@ -84,3 +85,134 @@ def test_verify_rejects_sha_mismatch(tmp_path: Path) -> None:
     result = receipt.verify(tmp_path, sha, tmp_path)
     assert not result.ok
     assert "sha" in result.reason.lower()
+
+
+def _receipt_data(root: Path, sha: str = "a" * 40) -> dict:
+    path = _write_receipt(root, sha)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_receipt_data(root: Path, sha: str, data: dict) -> Path:
+    path = next((root / receipt.PIPELINE_CLOSE).glob(f"receipt_*_{sha}.json"))
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (("K", "finished_at"), ("PS", "finished_at")),
+        (("PS", "finished_at"), ("S", "started_at")),
+        (("S", "started_at"), ("S", "finished_at")),
+        (("S", "finished_at"), ("PP", "finished_at")),
+    ],
+)
+def test_verify_rejects_each_temporal_link_independently(
+    tmp_path: Path, left: tuple[str, str], right: tuple[str, str]
+) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    data["phases"][right[0]][right[1]] = data["phases"][left[0]][left[1]]
+    _write_receipt_data(tmp_path, sha, data)
+    result = receipt.verify(tmp_path, sha, tmp_path)
+    assert not result.ok
+    assert "orden temporal invalido" in result.reason
+
+
+@pytest.mark.parametrize("phase", ["PS", "S", "PP"])
+def test_verify_rejects_each_sha_link(phase: str, tmp_path: Path) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    field = "sha" if phase == "PS" else "tested_sha"
+    data["phases"][phase][field] = "c" * 40
+    _write_receipt_data(tmp_path, sha, data)
+    result = receipt.verify(tmp_path, sha, tmp_path)
+    assert not result.ok
+    assert f"SHA no coincide en {phase}" in result.reason
+
+
+@pytest.mark.parametrize("phase", ["K", "L1", "PS", "S", "PP"])
+def test_verify_rejects_missing_verdict_for_every_phase(
+    phase: str, tmp_path: Path
+) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    del data["phases"][phase]["verdict"]
+    _write_receipt_data(tmp_path, sha, data)
+    result = receipt.verify(tmp_path, sha, tmp_path)
+    assert not result.ok
+    assert f"veredicto ausente para {phase}" in result.reason
+
+
+def test_ensayo_still_rejects_broken_present_receipt(tmp_path: Path) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    data["phases"]["S"]["tested_sha"] = "c" * 40
+    _write_receipt_data(tmp_path, sha, data)
+    result = receipt.verify(tmp_path, sha, tmp_path, ensayo=True)
+    assert not result.ok
+    assert "sha" in result.reason.lower()
+
+
+def test_destination_link_must_match_receipt_motor_sha(tmp_path: Path) -> None:
+    motor = tmp_path / "motor"
+    destination = tmp_path / "destination"
+    motor.mkdir()
+    destination.mkdir()
+    sha = "a" * 40
+    data = _receipt_data(destination, sha)
+    data["motor_sha"] = "b" * 40
+    _write_receipt_data(destination, sha, data)
+    link = destination / receipt.LINK_PATH
+    link.parent.mkdir(parents=True)
+    link.write_text(json.dumps({"motor_checkout": "b" * 40}), encoding="utf-8")
+    assert receipt.verify(destination, sha, motor).ok
+    link.write_text(json.dumps({"motor_checkout": "c" * 40}), encoding="utf-8")
+    result = receipt.verify(destination, sha, motor)
+    assert not result.ok
+    assert "motor_checkout no coincide" in result.reason
+
+
+def test_destination_link_is_required_when_repo_is_not_motor(tmp_path: Path) -> None:
+    motor = tmp_path / "motor"
+    destination = tmp_path / "destination"
+    motor.mkdir()
+    destination.mkdir()
+    sha = "a" * 40
+    _write_receipt(destination, sha)
+    result = receipt.verify(destination, sha, motor)
+    assert not result.ok
+    assert "ausente" in result.reason
+
+
+@pytest.mark.parametrize("phase", ["K", "L1", "PS", "S", "PP"])
+def test_wired_probe_phase_mutation_is_rejected(phase: str, tmp_path: Path) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    del data["phases"][phase]["verdict"]
+    _write_receipt_data(tmp_path, sha, data)
+    assert not receipt.verify(tmp_path, sha, tmp_path).ok
+
+
+def test_cli_project_root_resolves_motor_from_destination_link(tmp_path: Path) -> None:
+    motor = tmp_path / "motor"
+    destination = tmp_path / "destination"
+    motor.mkdir()
+    destination.mkdir()
+    sha = "a" * 40
+    _write_receipt(destination, sha)
+    link = destination / receipt.LINK_PATH
+    link.parent.mkdir(parents=True)
+    link.write_text(
+        json.dumps({"motor_root": str(motor), "motor_checkout": "a" * 40}),
+        encoding="utf-8",
+    )
+    assert receipt.main(["--project-root", str(destination), "--sha", sha]) == 0
+
+
+def test_cli_without_destination_link_returns_actionable_error(
+    tmp_path: Path, capsys
+) -> None:
+    sha = "a" * 40
+    assert receipt.main(["--project-root", str(tmp_path), "--sha", sha]) == 2
+    assert "no se puede resolver el motor" in capsys.readouterr().out.lower()

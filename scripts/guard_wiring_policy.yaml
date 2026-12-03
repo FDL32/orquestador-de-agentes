@@ -411,7 +411,7 @@ wired_via:
     scripts/flight/check_pipeline_close_receipt.py --sha <sha>.
   check_pipeline_residues: >-
     scripts/flight/close_pipeline.py:762 (call-site del guard del cierre).
-    Probe: borrar el veredicto L2/PP del recibo y ejecutar
+    Probe: borrar el veredicto PP del recibo y ejecutar
     scripts/flight/check_pipeline_close_receipt.py --sha <sha>.
   check_presuite: >-
     scripts/flight/close_pipeline.py:510 (call-site de _invoke_presuite).
