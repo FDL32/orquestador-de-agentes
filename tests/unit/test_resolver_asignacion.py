@@ -1010,6 +1010,46 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
     module = _load_module()
     document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
     backend_keys = document["ensemble_registry"]["backend_keys"]
+    panel_candidates = assignments["lentes_p34"]["candidatos"]
+    # La declaracion compartida de im.v1 identifica el papel lector sin
+    # repetir claves de produccion en este test.
+    reader_keys = {
+        candidate.get("backend_key")
+        for candidate in assignments["im.v1"]["candidatos"]
+        if candidate.get("backend_key")
+    }
+    assert reader_keys
+
+    def resolve_isolated(candidates, excluded_families=()):
+        """Before: candidates define one papel aislado del panel.
+        During: delega en el mismo resolver con una copia de la declaración.
+        After: devuelve la primera resolución válida para ese papel.
+        """
+        isolated = json.loads(json.dumps(assignments))
+        isolated["lentes_p34"]["candidatos"] = candidates
+        return module.resolve(
+            isolated,
+            "lentes_p34",
+            backend_keys,
+            excluir_familias=excluded_families,
+        )
+
+    expected_reader = resolve_isolated(
+        [
+            candidate
+            for candidate in panel_candidates
+            if candidate.get("backend_key") in reader_keys
+        ],
+        ("codex", "claude"),
+    )
+    expected_verifier = resolve_isolated(
+        [
+            candidate
+            for candidate in panel_candidates
+            if candidate.get("backend_key") not in reader_keys
+        ],
+        ("codex", "claude", expected_reader["info"]["familia"]),
+    )
 
     for _cell in ("tr", "im"):
         panel = module.resolve_panel_lentes_p34(
@@ -1020,6 +1060,14 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
             panel["revision_2"]["info"],
         ]
         selected_keys = [info["backend_key"] for info in selected]
+        assert (
+            panel["revision_1"]["info"]["backend_key"]
+            == expected_reader["info"]["backend_key"]
+        )
+        assert (
+            panel["revision_2"]["info"]["backend_key"]
+            == expected_verifier["info"]["backend_key"]
+        )
         assert len(selected_keys) == len(set(selected_keys)) == 2
         assert all(key in backend_keys for key in selected_keys)
         assert all(
