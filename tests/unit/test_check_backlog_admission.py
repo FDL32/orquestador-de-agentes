@@ -358,6 +358,8 @@ def test_wot_2026_231f_exempt_conforming_primary_stays_conforme(monkeypatch, tmp
             "WOT-2026-146b",
             "WOT-2026-174b",
             "WOT-2026-215c",
+            "WOT-2026-088p",
+            "WOT-2026-141b",
         }
     )
     assert isinstance(cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT, frozenset)
@@ -3384,7 +3386,7 @@ def test_6p_exempt_list_contract_is_the_closed_13():
     DEC 5ed73b6a + 2 de 231e por DEC bc710729); solo el RECIBO_INCOHERENTE de
     231e va sin id (su recibo no parsea)."""
     exempt = cba.ADMISSION_6P_RETROACTIVE_EXEMPT
-    assert len(exempt) == 13
+    assert len(exempt) == 14
     for candidate_id, sha12, verdict in exempt:
         if candidate_id is None:
             assert (sha12, verdict) == ("2ef767a50dcb", cba.VER_INCOHERENTE)
@@ -3395,6 +3397,11 @@ def test_6p_exempt_list_contract_is_the_closed_13():
     assert cba.VER_ADMISSION_WARN_RETROACTIVE not in cba.FAIL_VERDICTS
     assert sum(1 for entry in exempt if entry[0] is None) == 1
     assert ("WOT-2026-231e", "2ef767a50dcb", "SIN_RECIBO") in exempt
+    # WOT-2026-231r: solo el commit de alta exacto de 141b, y solo c-14.
+    assert [entry for entry in exempt if entry[0] == "WOT-2026-141b"] == [
+        ("WOT-2026-141b", "b54bf8cb23db", "LENTES_TR_NO_CONFORME")
+    ]
+    assert all(entry[0] != "WOT-2026-088p" for entry in exempt)
 
 
 def test_6p_new_alta_without_receipt_not_in_list_still_fails(tmp_path):

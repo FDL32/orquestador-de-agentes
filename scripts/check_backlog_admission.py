@@ -181,6 +181,10 @@ PRIMARY_SOURCE_RETROACTIVE_EXEMPT = frozenset(
         "WOT-2026-146b",
         "WOT-2026-174b",
         "WOT-2026-215c",
+        # DEC 2026-12-04, messageId 5be64f90-3d38-4669-9fe5-4f6f300c5a00 (usuario): altas de
+        # 088p y 141b sin recibo de fuente primaria en el commit de alta. WOT-2026-231r.
+        "WOT-2026-088p",
+        "WOT-2026-141b",
     }
 )  # DEC 2026-11-27, messageId ee81f56e-9921-46df-af71-e2e01b6030fd (usuario, '1', opcion 1): exencion retroactiva nombrada, nunca por fecha/corte. WOT-2026-231f.
 VER_PRIMARY_SOURCE_WARN_RETROACTIVE = "PRIMARY_SOURCE_CHECK_WARN_RETROACTIVE"
@@ -207,6 +211,9 @@ ADMISSION_6P_RETROACTIVE_EXEMPT = frozenset(
         # es (None, sha12, veredicto) y solo casa en ese commit.
         ("WOT-2026-231e", "2ef767a50dcb", "SIN_RECIBO"),
         (None, "2ef767a50dcb", "RECIBO_INCOHERENTE"),
+        # DEC 2026-12-04, messageId 5be64f90-3d38-4669-9fe5-4f6f300c5a00 (usuario): c-14 del commit
+        # de alta de 141b. WOT-2026-231r.
+        ("WOT-2026-141b", "b54bf8cb23db", "LENTES_TR_NO_CONFORME"),
     }
 )
 VER_ADMISSION_WARN_RETROACTIVE = "ADMISSION_6P_WARN_RETROACTIVE"
@@ -648,9 +655,10 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
     else:
         if alta["id"] in PRIMARY_SOURCE_RETROACTIVE_EXEMPT:
             verdict = VER_PRIMARY_SOURCE_WARN_RETROACTIVE
-            reason = (
-                f"trigger={trigger}; {defect}; exencion retroactiva DEC ee81f56e "
-                "(WOT-2026-231f)"
+            reason = f"trigger={trigger}; {defect}; exencion retroactiva " + (
+                "DEC 5be64f90 (WOT-2026-231r)"
+                if alta["id"] in {"WOT-2026-088p", "WOT-2026-141b"}
+                else "DEC ee81f56e (WOT-2026-231f)"
             )
         else:
             verdict = VER_PRIMARY_SOURCE_NO_CONFORME
@@ -2104,6 +2112,18 @@ def _audit_contract_delta(
     return len(new_violations)
 
 
+def _exemption_dec(candidate_id: str | None) -> str:
+    """DEC que ampara la exencion nombrada de un id.
+
+    Before: ``candidate_id`` es el id de un hallazgo exento (o None).
+    During: las altas de WOT-2026-231r citan su DEC; el resto conserva la suya.
+    After: devuelve el texto de la DEC; no lee ni escribe nada.
+    """
+    if candidate_id in {"WOT-2026-088p", "WOT-2026-141b"}:
+        return "DEC 5be64f90 (WOT-2026-231r)"
+    return "DEC 5ed73b6a (WOT-2026-161c)"
+
+
 def _apply_admission_6p_exemption(findings: list[dict], lines: list[str]) -> int:
     """Degrada a WARN los hallazgos de la lista cerrada de exencion retroactiva.
 
@@ -2128,7 +2148,7 @@ def _apply_admission_6p_exemption(findings: list[dict], lines: list[str]) -> int
             continue
         reason = (
             f"{VER_ADMISSION_WARN_RETROACTIVE}: {original}; exencion retroactiva "
-            "DEC 5ed73b6a (WOT-2026-161c)"
+            f"{_exemption_dec(key[0])}"
         )
         finding["veredicto_original"] = original
         finding["veredicto"] = VER_ADMISSION_WARN_RETROACTIVE
