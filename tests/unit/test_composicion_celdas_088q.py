@@ -349,3 +349,99 @@ def test_q15_tr_escritor_alterna_cuenta_agotada():
         cuentas_agotadas=candidates[0]["cuenta"],
     )
     assert result["candidato"] == candidates[1]
+
+
+def test_q16_ba272_opencode_go_va_detras_de_ba268():
+    """q-16: BA272 es la reserva manual de GLM completo despues de BA268."""
+    config = _config()
+    registry = config["ensemble_registry"]["backend_keys"]
+    candidate_by_key = {
+        candidate["backend_key"]: candidate
+        for candidate in config["asignaciones"]["lentes_p34"]["candidatos"]
+    }
+    assert registry["BA272"]["model"] == "opencode-go/glm-5.3"
+    assert registry["BA272"]["family"] == "glm"
+    assert candidate_by_key["BA272"]["auto_select"] is False
+    assert (
+        candidate_by_key["BA272"]["orden"]["messageId"]
+        == "ed3c6e44-653c-4e02-ae94-803455c25545"
+    )
+    ordered = [
+        candidate["backend_key"]
+        for candidate in config["asignaciones"]["lentes_p34"]["candidatos"]
+    ]
+    assert ordered.index("BA268") < ordered.index("BA272")
+    assert (
+        resolver.next_reserve(config["asignaciones"], registry, "riesgo", ["BA271"])[
+            "candidato"
+        ]["backend_key"]
+        == "BA268"
+    )
+
+
+def test_q17_reserva_asistida_escribe_una_linea_y_no_repite_fallidos(tmp_path):
+    """q-17: sugiere cero/una/todas las reservas y deja ledger solo al sugerir."""
+    ledger = tmp_path / "reserve-receipts.jsonl"
+    command = [
+        sys.executable,
+        "scripts/flight/resolver_asignacion.py",
+        "--siguiente-reserva",
+        "riesgo",
+        "--constancia",
+        str(ledger),
+        "--json",
+    ]
+    first = subprocess.run(
+        command, cwd=ROOT, capture_output=True, text=True, check=False
+    )
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout)["candidato"]["backend_key"] == "BA271"
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 1
+
+    second = subprocess.run(
+        [*command, "--fallido", "BA271"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout)["candidato"]["backend_key"] == "BA268"
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 2
+
+    exhausted = subprocess.run(
+        [
+            *command,
+            "--fallido",
+            "BA271",
+            "--fallido",
+            "BA268",
+            "--fallido",
+            "BA272",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert exhausted.returncode != 0
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 2
+
+    assert (
+        resolver.next_reserve(
+            _config()["asignaciones"],
+            _config()["ensemble_registry"]["backend_keys"],
+            "tr",
+            ["BA257"],
+            excluir_familias=["mimo"],
+        )["candidato"]["backend_key"]
+        == "BA271"
+    )
+    with pytest.raises(resolver.SinCandidatoError):
+        resolver.next_reserve(
+            _config()["asignaciones"],
+            _config()["ensemble_registry"]["backend_keys"],
+            "riesgo",
+            [],
+            excluir_familias=["gemini", "glm"],
+        )

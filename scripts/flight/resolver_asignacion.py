@@ -45,6 +45,11 @@ DEFAULT_AGENTS_JSON = (
     Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
 )
 ROTACION_DUENA = "coordinadora del vuelo"
+RESERVE_CHAINS = {
+    "tr": ("BA257", "BA271", "BA267", "BA268", "BA272"),
+    "im": ("BA256", "BA257"),
+    "riesgo": ("BA271", "BA268", "BA272"),
+}
 
 
 def normalize_effort(value):
@@ -468,6 +473,108 @@ def resolve_panel_lentes_p34(
     return {"revision_1": revision_1, "revision_2": revision_2}
 
 
+def _reserve_chain(asignaciones, cadena):
+    """Before: ``cadena`` identifica una celda o riesgo y P34 esta declarada.
+    During: conserva solo sus claves en el orden materializado de candidatos.
+    After: devuelve la secuencia declarada, sin inventar reservas nuevas.
+    """
+    _require(cadena in RESERVE_CHAINS, f"cadena desconocida: {cadena}")
+    declared = {
+        candidate.get("backend_key"): candidate
+        for candidate in asignaciones["lentes_p34"]["candidatos"]
+        if isinstance(candidate, dict) and isinstance(candidate.get("backend_key"), str)
+    }
+    return [(key, declared[key]) for key in RESERVE_CHAINS[cadena] if key in declared]
+
+
+def next_reserve(
+    asignaciones,
+    backend_keys,
+    cadena,
+    fallidos=(),
+    excluir_familias=(),
+    nivel=None,
+):
+    """Sugiere la siguiente reserva sin lanzarla ni mutar la declaracion.
+
+    Before: ``asignaciones`` contiene la secuencia P34 y ``fallidos`` son
+        claves ya intentadas.
+    During: recorre el orden declarado, aplica familia, nivel y autorizacion
+        manual; una excepcion de nivel valida permite superar el techo.
+    After: devuelve la primera sugerencia elegible o lanza
+        ``SinCandidatoError`` sin producir efectos externos.
+    """
+    data = asignaciones["lentes_p34"]
+    allowed = (
+        min((data["nivel"], nivel), key=NIVELES.index)
+        if nivel is not None
+        else data["nivel"]
+    )
+    failed = {
+        item.strip().casefold()
+        for item in (fallidos.split(",") if isinstance(fallidos, str) else fallidos)
+        if isinstance(item, str) and item.strip()
+    }
+    excluded_families = {item.casefold() for item in excluir_familias}
+    skipped = []
+    for key, candidate in _reserve_chain(asignaciones, cadena):
+        if key.casefold() in failed:
+            skipped.append({"candidato": candidate, "motivo": "ya_fallido"})
+            continue
+        info = candidate_info(candidate, backend_keys)
+        if info["familia"].casefold() in excluded_families:
+            skipped.append({"candidato": candidate, "motivo": "familia"})
+            continue
+        manual = candidate.get("auto_select") is False
+        authorized = effective_orden(data, candidate) is not None if manual else True
+        if not authorized:
+            skipped.append({"candidato": candidate, "motivo": "orden"})
+            continue
+        if not _level_allowed(candidate, info, allowed) and not manual:
+            skipped.append({"candidato": candidate, "motivo": "nivel"})
+            continue
+        return {
+            "cadena": cadena,
+            "candidato": candidate,
+            "info": info,
+            "orden": effective_orden(data, candidate),
+            "manual": manual,
+            "fallidos": sorted(failed),
+            "saltados": skipped,
+        }
+    motivos = ", ".join(item["motivo"] for item in skipped)
+    raise SinCandidatoError(f"sin reserva elegible para {cadena}: {motivos}", skipped)
+
+
+def append_reserve_receipt(path, result):
+    """Before: ``path`` es el ledger indicado y ``result`` una sugerencia.
+    During: anade exactamente un objeto JSON serializado en una linea.
+    After: la constancia queda persistida y devuelve su objeto serializado.
+    """
+    receipt = {
+        "evento": "sugerencia_reserva",
+        "cadena": result["cadena"],
+        "backend_key": result["candidato"]["backend_key"],
+        "fallidos": result["fallidos"],
+        "manual": result["manual"],
+        "orden": result["orden"],
+    }
+    line = json.dumps(receipt, ensure_ascii=True, sort_keys=True)
+    try:
+        needs_separator = path.exists() and path.stat().st_size > 0
+        if needs_separator:
+            with path.open("rb") as stream:
+                stream.seek(-1, 2)
+                needs_separator = stream.read(1) != b"\n"
+        with path.open("a", encoding="utf-8", newline="\n") as stream:
+            if needs_separator:
+                stream.write("\n")
+            stream.write(line + "\n")
+    except OSError as exc:
+        raise AsignacionError(f"no se pudo escribir constancia: {path}") from exc
+    return receipt
+
+
 def derive_role_models_builder(asignaciones, backend_keys):
     """Before: im.builder tiene candidatos. During: resuelve el primero valido. After: devuelve su modelo."""
     return resolve(asignaciones, "im.builder", backend_keys)["info"]["model"]
@@ -481,11 +588,26 @@ def derive_role_assignments_builder(asignaciones, backend_keys):
 def _parser():
     """Before: se invoca desde main. During: declara argumentos CLI. After: devuelve el parser configurado."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("puesto", choices=PUESTOS)
+    parser.add_argument("puesto", choices=PUESTOS, nargs="?")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--siguiente-reserva",
+        "--reserva",
+        choices=tuple(RESERVE_CHAINS),
+        dest="cadena_reserva",
+    )
+    mode.add_argument(
+        "--cadena-riesgo",
+        action="store_const",
+        const="riesgo",
+        dest="cadena_reserva",
+    )
     parser.add_argument("--excluir-familia", action="append", default=[])
     parser.add_argument("--nivel", choices=NIVELES)
     parser.add_argument("--cuenta")
     parser.add_argument("--cuentas-agotadas", default="")
+    parser.add_argument("--fallido", "--fallidos", action="append", default=[])
+    parser.add_argument("--constancia", type=Path)
     parser.add_argument("--agents-json", type=Path, default=DEFAULT_AGENTS_JSON)
     parser.add_argument("--json", action="store_true")
     return parser
@@ -496,10 +618,44 @@ def main(argv=None):
     args = _parser().parse_args(argv)
     try:
         document, assignments = load_declaration(args.agents_json)
+        backend_keys = document["ensemble_registry"]["backend_keys"]
+        if args.cadena_reserva is not None:
+            if args.constancia is None:
+                print("--constancia es obligatoria para una reserva", file=sys.stderr)
+                return 2
+            result = next_reserve(
+                assignments,
+                backend_keys,
+                args.cadena_reserva,
+                args.fallido,
+                args.excluir_familia,
+                args.nivel,
+            )
+            receipt = append_reserve_receipt(args.constancia, result)
+            output = {
+                "cadena": result["cadena"],
+                "candidato": result["candidato"],
+                "constancia": receipt,
+                "familia": result["info"]["familia"],
+                "nivel": result["info"]["nivel_min"],
+                "orden": result["orden"],
+                "saltados": result["saltados"],
+            }
+            if args.json:
+                print(json.dumps(output, ensure_ascii=True, sort_keys=True))
+            else:
+                print(
+                    f"{output['cadena']}: {output['candidato']['backend_key']} "
+                    f"{output['familia']} {output['nivel']} ({output['orden']})"
+                )
+            return 0
+        if args.puesto is None:
+            print("puesto o --siguiente-reserva es obligatorio", file=sys.stderr)
+            return 2
         result = resolve(
             assignments,
             args.puesto,
-            document["ensemble_registry"]["backend_keys"],
+            backend_keys,
             args.excluir_familia,
             args.nivel,
             args.cuenta,

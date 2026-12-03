@@ -2416,6 +2416,28 @@
         ],
         "nivel_max": "premium"
       },
+      "BA272": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "opencode-go/glm-5.3",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Zhipu",
+        "family": "glm",
+        "tier": "full",
+        "generation": 1,
+        "nivel": "premium",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "premium",
+        "nivel_decidido_por": "CO-256: alta provisional de opencode-go/glm-5.3",
+        "niveles": [
+          "premium"
+        ],
+        "nivel_max": "premium"
+      },
       "BA269": {
         "backend": "claude",
         "lens_class": "texto",
@@ -3675,6 +3697,13 @@
           "auto_select": false,
           "orden": {
             "messageId": "dfb52e0e-a467-438e-a5ce-800a07e358ed"
+          }
+        },
+        {
+          "backend_key": "BA272",
+          "auto_select": false,
+          "orden": {
+            "messageId": "ed3c6e44-653c-4e02-ae94-803455c25545"
           }
         }
       ],

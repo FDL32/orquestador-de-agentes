@@ -64,10 +64,8 @@ def render_block(asignaciones, backend_keys):
                 label += " PENDIENTE"
             candidates.append(label)
         lines.append(f"- {post} [{data['nivel']}]: {' > '.join(candidates)}")
-    lines.append(
-        "cambio: pega messageId; edita asignaciones.<puesto>.candidatos; ejecuta render_asignaciones.py --apply."
-    )
-    lines.append("no derivados: " + ", ".join(resolver.CLAVES_NO_DERIVADAS))
+    lines.append("cambio: edita candidatos y ejecuta render_asignaciones.py --apply.")
+    lines.append("no derivados: role_models y role_assignments reservados.")
     return "\n".join(lines)
 
 
