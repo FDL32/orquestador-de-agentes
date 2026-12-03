@@ -2975,49 +2975,71 @@ def test_088i_d05_subq_backend_limits_reach_transport(monkeypatch):
     assert captured["timeout"] == 240
 
 
-@pytest.mark.parametrize(
-    "response",
-    [{"choices": [{"message": {"content": "ok"}}]}, {}],
-    ids=["valida", "vacia"],
-)
-def test_088i_d07_respuestas_subq_validas_o_vacias_son_observables(
-    monkeypatch, response, tmp_path
-):
-    """d-07: una respuesta valida o vacia no toca red real ni queda silenciosa."""
+def test_088i_d07_respuesta_subq_valida_produce_contenido(monkeypatch):
+    """d-07 (valida): un 200 con `choices[0].message.content` se devuelve tal cual."""
     monkeypatch.setenv("SUBQ_API_KEY", "fake-test-key")
     monkeypatch.setattr(
         ed.urllib.request,
         "urlopen",
-        lambda req, timeout=None: _FakePlainResp(json.dumps(response).encode()),
+        lambda req, timeout=None: _FakePlainResp(
+            json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+        ),
     )
     config = _subq_config()
     profile = config["ensemble_profiles"]["challenger_subq_savant"]
     backend = config["backends"]["subq_api"]
-    if response:
-        assert (
-            ed._transport_api(profile, backend, [{"role": "user", "content": "x"}], 5)
-            == "ok"
+    assert (
+        ed._transport_api(profile, backend, [{"role": "user", "content": "x"}], 5)
+        == "ok"
+    )
+
+
+def test_088i_d07_respuesta_subq_vacia_no_se_cuenta_como_aprobacion(
+    monkeypatch, tmp_path
+):
+    """d-07 (vacia): un 200 con cuerpo `{}` NO es una aprobacion inventada.
+
+    REVISOR (WOT-2026-088i, Matriz FASE 3): la version original de este test
+    forzaba `transport=lambda *args: ""` en `run_loop_round`, que IGNORA el
+    `urlopen` falseado por completo -- nunca ejercia `_transport_api` con el
+    cuerpo vacio real, asi que no probaba nada especifico de SubQ (ya cubierto
+    por cualquier otro perfil con transporte inyectado). Control positivo
+    REAL: sin `transport=` (dispatch real por `channel`), `_transport_api`
+    conserva el `KeyError` historico cuando faltan `choices` (comentario junto
+    a la linea ~2020 de ensemble_dispatch.py: 'no se silencia'); `run_loop_round`
+    lo atrapa como clase `unexpected`, deja una fila en el scorecard con su
+    `backend_key` y RE-LANZA -- nunca sintetiza un `content` ni una aprobacion.
+    MUTATION: si `run_loop_round` dejara de registrar antes de re-lanzar, o si
+    `_transport_api` tragase el KeyError y devolviera texto vacio sin fila,
+    este test cae en rojo.
+    """
+    monkeypatch.setenv("SUBQ_API_KEY", "fake-test-key")
+    monkeypatch.setattr(
+        ed.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _FakePlainResp(json.dumps({}).encode()),
+    )
+    config = _subq_config()
+    with pytest.raises(KeyError):
+        ed.run_loop_round(
+            "challenger_subq_savant",
+            "x",
+            config=config,
+            project_root=tmp_path,
+            ticket="WOT-2026-088i-test",
+            task_type="prose",
+            rol="challenger",
+            phase="fanout-dif",
+            loop_id="L700",
+            backend_key="BA210",
+            sensitivity="public",
         )
-    else:
-        assert (
-            ed.run_loop_round(
-                "challenger_subq_savant",
-                "x",
-                config=config,
-                project_root=tmp_path,
-                ticket="WOT-2026-088i-test",
-                task_type="prose",
-                rol="challenger",
-                phase="fanout-dif",
-                loop_id="L700",
-                backend_key="BA210",
-                sensitivity="public",
-                transport=lambda *args: "",
-            )
-            == ""
-        )
-        rows = _rows(tmp_path)
-        assert rows[0]["outcome"] == "no-aportacion"
+    rows = _rows(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["backend_key"] == "BA210"
+    assert "unexpected" in rows[0]["failure_mode"]
+    assert rows[0]["outcome"] == "no-aportacion"
+    assert rows[0]["output_chars"] == 0
 
 
 @pytest.mark.parametrize(
