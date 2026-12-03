@@ -1,0 +1,59 @@
+# Registro inicial L1 (WOT-2026-239f). Las deudas de T-e son deliberadas:
+# falta el mapa de duenos/productores de CO-189 y no se inventa un owner.
+version: 1
+productores:
+  - ruta_o_patron: ".agent/collaboration/OPERACION_EN_CURSO*|.agent/collaboration/LATIDO*|.agent/collaboration/ARRANQUE*|.agent/collaboration/HANDOFF*"
+    script_linea: "scripts/flight/start_ticket.py:74"
+    dueno: "T-e / mapa CO-189 pendiente"
+    clase: fundamental
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e, sin alta de backlog"
+
+  - ruta_o_patron: ".agent/runtime/sandboxes/**|.agent/runtime/mutation-clones/**"
+    script_linea: "scripts/flight/start_ticket.py:74"
+    dueno: "T-e / mapa CO-189 pendiente"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e, sin alta de backlog"
+
+  - ruta_o_patron: ".t3/**/implantador-*|.agent/runtime/ensemble/**"
+    script_linea: "scripts/flight/start_ticket.py:74"
+    dueno: "start_ticket.py"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/flight/close_pipeline.py:63"
+      parametro: "ROTATION_KEEP_COUNT"
+
+  - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
+    script_linea: "scripts/run_pytest_safe.py:236"
+    dueno: "run_pytest_safe.py"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/run_pytest_safe.py:237"
+      parametro: "RUN_HISTORY_MAX=500"
+
+  - ruta_o_patron: ".agent/runtime/pytest-safe/last-run.*"
+    script_linea: "scripts/run_pytest_safe.py:107"
+    dueno: "run_pytest_safe.py"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/run_pytest_safe.py:237"
+      parametro: "RUN_HISTORY_MAX=500"
+
+  - ruta_o_patron: ".agent/runtime/integration_receipts/*.json"
+    script_linea: "scripts/flight/integrate_ticket.py:61"
+    dueno: "integrate_ticket.py"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e, sin alta de backlog"
+
+  - ruta_o_patron: ".agent/runtime/pipeline_close/**"
+    script_linea: "scripts/flight/close_pipeline.py:296"
+    dueno: "close_pipeline.py / PIPE-B"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/flight/close_pipeline.py:63"
+      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS"

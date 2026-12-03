@@ -353,6 +353,14 @@ guards:
     nota: universo = --repo-root recibido de close_pipeline.py (el llamador); repo-root
       ausente o invalido hace fallar PS0a cerrado, nunca SKIP (mismo patron que
       check_arranque_material_paths.py)
+  scripts/flight/check_producer_registry.py:
+    clase: external_targets
+    skip_explicito: 'no'
+    nota: universo = entradas de .agent/config/producer_registry.yaml bajo --motor-root
+      mas la foto de inventario acotada a --project-root/--pipeline (ambos recibidos
+      de close_pipeline.py); registro ausente o entrada incompleta hace fallar FAIL
+      cerrado, nunca SKIP (WOT-2026-239f, fase L1; wired_via declarado por WOT-2026-239d
+      en scripts/guard_wiring_policy.yaml)
   scripts/check_prompt_bias.py:
     clase: external_targets
     skip_explicito: 'no'
