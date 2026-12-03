@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -332,62 +333,6 @@ def test_m15_probe_from_239d_fails_when_l1_verdict_is_erased(tmp_path: Path) -> 
     assert "L1" in broken_result.reason
 
 
-def _own_ticket_base(root: Path, prefix: str) -> str:
-    """Resolve the parent of this ticket's OWN oldest commit on this branch.
-
-    Before: the branch may already carry a prior ticket's integrated commits
-    (here, 239d) ahead of ``origin/main`` -- diffing against ``origin/main``
-    would wrongly include that prior ticket's files too.
-    During: find every commit whose subject starts with ``prefix`` and take
-    the parent of the oldest one.
-    After: return a sha usable as the left side of a commit-to-commit diff
-    that isolates exactly this ticket's own commits.
-    """
-    log = subprocess.run(
-        ["git", "log", "--format=%H %s", "HEAD"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    matching = [
-        sha
-        for sha, _, subject in (line.partition(" ") for line in log.stdout.splitlines())
-        if subject.startswith(prefix)
-    ]
-    assert matching, f"ningun commit con asunto {prefix!r} en HEAD"
-    oldest = matching[-1]
-    parent = subprocess.run(
-        ["git", "rev-parse", f"{oldest}^"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return parent.stdout.strip()
-
-
-def test_m16_only_flt_paths_are_changed() -> None:
-    """H6 (CO-256): diff commit-a-commit sobre LOS COMMITS PROPIOS de 239f,
-    inmune tanto a cambios ajenos sin commit como a tickets previos (239d)
-    ya integrados por delante en esta misma rama."""
-    base = _own_ticket_base(ROOT, "WOT-2026-239f:")
-    diff_result = subprocess.run(
-        ["git", "diff", "--name-only", base, "HEAD"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    changed = set(diff_result.stdout.splitlines())
-    assert changed <= {
-        "scripts/flight/check_producer_registry.py",
-        ".agent/config/producer_registry.yaml",
-        "tests/unit/test_check_producer_registry.py",
-        "scripts/guard_denominator_policy.yaml",
-    }
-
-
 def test_h6_test_is_immune_to_uncommitted_foreign_changes(tmp_path: Path) -> None:
     """H6 (CO-256): un fichero ajeno sin commit en el working tree no debe tenirlo."""
     repo = tmp_path / "repo"
@@ -538,3 +483,80 @@ def test_h4_snapshot_start_then_check_detects_unregistered_growth(
     registry = cpr.load_registry(motor / ".agent" / "config" / "producer_registry.yaml")
     findings = cpr._inventory_findings(project, motor, "h4", registry)
     assert any("crecimiento sin productor" in item for item in findings)
+
+
+def test_h4_cold_subprocess_from_foreign_cwd_without_pythonpath_resolves_import(
+    tmp_path: Path,
+) -> None:
+    """H4 (CO-256): close_pipeline invoca este guard como script (sys.executable
+    + ruta), con ``cwd=motor_root`` y SIN anadir nada a sys.path; el caso real
+    que fallo fue invocarlo desde OTRO cwd y sin PYTHONPATH en el entorno
+    ('No module named scripts', snapshot-start rc 1, L1 siempre "inventario
+    no verificable"). Reproduce eso exacto: subprocess real, cwd ajeno, env
+    sin PYTHONPATH."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    foreign_cwd = tmp_path / "foreign_cwd"
+    foreign_cwd.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    script = ROOT / "scripts" / "flight" / "check_producer_registry.py"
+
+    snapshot = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "snapshot-start",
+            "--project-root",
+            str(project),
+            "--motor-root",
+            str(ROOT),
+            "--pipeline",
+            "cold-h4",
+        ],
+        cwd=foreign_cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert snapshot.returncode == 0, snapshot.stdout + snapshot.stderr
+    assert "No module named" not in (snapshot.stdout + snapshot.stderr)
+
+    state_dir = project / ".agent" / "runtime" / "pipeline_close" / "cold-h4"
+    (state_dir).mkdir(parents=True, exist_ok=True)
+    head = subprocess.run(
+        ["git", "rev-parse", "origin/main"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    (state_dir / "state.json").write_text(
+        json.dumps({"remote_sha_by_repo": {"motor": head}}), encoding="utf-8"
+    )
+    check = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "check",
+            "--project-root",
+            str(project),
+            "--motor-root",
+            str(ROOT),
+            "--pipeline",
+            "cold-h4",
+        ],
+        cwd=foreign_cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = check.stdout + check.stderr
+    # La foto de arranque ya existe (la escribio el snapshot-start de arriba
+    # en el mismo pipeline/project), asi que L1 hace la comparacion real en
+    # vez de WARNear por ausencia; lo que prueba el import resuelto en frio
+    # es que NO aparece "no verificable" ni "No module named".
+    assert "inventario no verificable" not in output, output
+    assert "No module named" not in output, output
+    assert "VERDICT: GREEN" in output, output

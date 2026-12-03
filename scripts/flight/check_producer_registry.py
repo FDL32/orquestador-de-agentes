@@ -26,6 +26,16 @@ import yaml
 
 sys.dont_write_bytecode = True
 
+# close_pipeline.py invokes this guard as a bare script (sys.executable,
+# this file's path), never as `python -m`, and only sets ``cwd`` -- cwd does
+# not add anything to sys.path. Without this, `from scripts.flight import
+# measure_retention_inventory` only resolved by accident, when the caller's
+# own shell happened to carry this repo on PYTHONPATH (CO-256, measured: run
+# from another cwd with no PYTHONPATH -> ModuleNotFoundError).
+_MOTOR_ROOT = Path(__file__).resolve().parents[2]
+if str(_MOTOR_ROOT) not in sys.path:
+    sys.path.insert(0, str(_MOTOR_ROOT))
+
 REQUIRED = ("ruta_o_patron", "script_linea", "dueno", "clase")
 CLASSES = {"fundamental", "rotacion", "efimero"}
 TIPOS_PRODUCTOR = {"script", "sesion"}
