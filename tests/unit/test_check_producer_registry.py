@@ -15,15 +15,27 @@ from scripts.flight import check_producer_registry as cpr
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / ".agent" / "config" / "producer_registry.yaml"
+_GIT_IDENTITY = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"]
+
+
+def _commit(repo: Path, message: str) -> None:
+    subprocess.run(
+        ["git", *_GIT_IDENTITY, "commit", "-qm", message], cwd=repo, check=True
+    )
 
 
 def _entry(**changes: object) -> dict[str, object]:
     value: dict[str, object] = {
         "ruta_o_patron": "out/*.json",
         "script_linea": "scripts/producer.py:1",
+        "script_contiene": "write()",
         "dueno": "builder",
         "clase": "efimero",
-        "rotacion": {"herramienta_linea": "scripts/rotate.py:1", "parametro": "7 dias"},
+        "rotacion": {
+            "herramienta_linea": "scripts/rotate.py:1",
+            "herramienta_contiene": "rotate()",
+            "parametro": "7 dias",
+        },
     }
     value.update(changes)
     return value
@@ -40,6 +52,19 @@ def test_m01_m02_registry_has_documentation_and_sandboxes() -> None:
         if "document" in str(item["ruta_o_patron"]).lower()
         or "operacion" in str(item["ruta_o_patron"]).lower()
     )
+
+
+def test_m01_doc_family_without_script_cites_versioned_norm_with_tipo_sesion() -> None:
+    """ENMIENDA CO-256: OPERACION_EN_CURSO/HANDOFF no tienen script, cita norma."""
+    data = yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))
+    sesion_entries = [
+        item for item in data["productores"] if item.get("tipo_productor") == "sesion"
+    ]
+    assert sesion_entries
+    routes = " ".join(str(item["ruta_o_patron"]) for item in sesion_entries)
+    assert "OPERACION_EN_CURSO" in routes and "HANDOFF" in routes
+    for item in sesion_entries:
+        assert item.get("ticket_deuda") and not item.get("rotacion")
 
 
 def test_m03_m04_m05_m06_registry_covers_known_runtime_producers() -> None:
@@ -72,6 +97,15 @@ def test_m07_missing_required_field_fails(tmp_path: Path, missing: str) -> None:
     )
 
 
+def test_h2_tipo_productor_sesion_requires_ticket_deuda() -> None:
+    value = _entry(tipo_productor="sesion")
+    value.pop("rotacion")
+    findings = cpr.validate_registry({"productores": [value]})
+    assert any(
+        "tipo_productor sesion exige ticket_deuda" in finding for finding in findings
+    )
+
+
 def test_m08_broken_citation_is_named_and_re_resolved(tmp_path: Path) -> None:
     source = tmp_path / "producer.py"
     source.write_text("write()\n", encoding="utf-8")
@@ -97,6 +131,33 @@ def test_m09_mutating_real_citation_fails(tmp_path: Path) -> None:
     assert cpr.resolve_registry_citations(registry, tmp_path)
 
 
+def test_h2_missing_script_anchor_is_blocking(tmp_path: Path) -> None:
+    """H2 (CO-256): ancla obligatoria tambien cuando la cita SI resuelve."""
+    source = tmp_path / "producer.py"
+    source.write_text("write()\n", encoding="utf-8")
+    entry = _entry(script_linea="producer.py:1", ruta_o_patron="out/*")
+    entry["script_contiene"] = None
+    registry = {"productores": [entry]}
+    findings = cpr.resolve_registry_citations(registry, tmp_path)
+    assert any("sin ancla" in item and "script_linea" in item for item in findings)
+
+
+def test_h2_missing_rotation_anchor_is_blocking(tmp_path: Path) -> None:
+    """H2 (CO-256): la cita de rotacion exige ancla igual que script_linea."""
+    source = tmp_path / "producer.py"
+    source.write_text("write()\n", encoding="utf-8")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "rotate.py").write_text("rotate()\n", encoding="utf-8")
+    entry = _entry(script_linea="producer.py:1", ruta_o_patron="out/*")
+    entry["rotacion"] = {
+        "herramienta_linea": "scripts/rotate.py:1",
+        "parametro": "7 dias",
+    }
+    registry = {"productores": [entry]}
+    findings = cpr.resolve_registry_citations(registry, tmp_path)
+    assert any("sin ancla" in item and "rotacion" in item for item in findings)
+
+
 def test_m10_live_database_copy_fails_and_ro_read_passes(tmp_path: Path) -> None:
     bad = tmp_path / "bad.py"
     bad.write_text("shutil.copy('statev2.sqlite', 'x')\n", encoding="utf-8")
@@ -112,28 +173,33 @@ def test_m11_unregistered_new_writer_is_blocking(tmp_path: Path) -> None:
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True)
+    _commit(tmp_path, "base")
     script = scripts / "new_writer.py"
     script.write_text("Path('new-artifact.json').write_text('x')\n", encoding="utf-8")
-    subprocess.run(["git", "add", "scripts/new_writer.py"], cwd=tmp_path, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "base",
-        ],
-        cwd=tmp_path,
-        check=True,
-    )
-    script.write_text("Path('new-artifact.json').write_text('y')\n", encoding="utf-8")
     findings = cpr.detect_new_producers(
         tmp_path, "HEAD", {"productores": []}, exclude=set()
     )
     assert findings
+
+
+def test_h1_modified_pre_existing_script_is_not_a_new_producer(tmp_path: Path) -> None:
+    """H1 (CO-256): con --diff-filter=A, un script YA existente modificado no cuenta."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    script = scripts / "existing_writer.py"
+    script.write_text("Path('x.json').write_text('a')\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "add", "scripts/existing_writer.py"], cwd=tmp_path, check=True
+    )
+    _commit(tmp_path, "base")
+    script.write_text("Path('x.json').write_text('b')\n", encoding="utf-8")
+    findings = cpr.detect_new_producers(
+        tmp_path, "HEAD", {"productores": []}, exclude=set()
+    )
+    assert not findings
 
 
 def test_m12_inventory_growth_is_warning_when_family_is_unknown(tmp_path: Path) -> None:
@@ -154,7 +220,21 @@ def test_m12_inventory_growth_is_warning_when_family_is_unknown(tmp_path: Path) 
 
 def test_m13_verdict_blocks_only_blocking_causes() -> None:
     assert cpr.aggregate_verdict(["unowned producer"]) == ("FAIL", 1)
-    assert cpr.aggregate_verdict(["growth warning"]) == ("GREEN", 0)
+    assert cpr.aggregate_verdict([]) == ("GREEN", 0)
+
+
+def test_h5_blocking_message_containing_warning_word_still_blocks() -> None:
+    """H5 (CO-256): aggregate_verdict ya no clasifica por subcadena del texto."""
+    assert cpr.aggregate_verdict(
+        ["productor nuevo sin registro: warning_handler.py"]
+    ) == (
+        "FAIL",
+        1,
+    )
+    assert cpr.aggregate_verdict(["cita rota en modulo de crecimiento_disco.py:9"]) == (
+        "FAIL",
+        1,
+    )
 
 
 def test_m14_cli_is_read_only(tmp_path: Path) -> None:
@@ -178,7 +258,7 @@ def test_m14_cli_is_read_only(tmp_path: Path) -> None:
         for p in ROOT.rglob("*")
         if p.is_file()
     }
-    assert result in (0, 1)
+    assert result in (0, 1, 2)
     assert before == after
 
 
@@ -252,15 +332,54 @@ def test_m15_probe_from_239d_fails_when_l1_verdict_is_erased(tmp_path: Path) -> 
     assert "L1" in broken_result.reason
 
 
+def _own_ticket_base(root: Path, prefix: str) -> str:
+    """Resolve the parent of this ticket's OWN oldest commit on this branch.
+
+    Before: the branch may already carry a prior ticket's integrated commits
+    (here, 239d) ahead of ``origin/main`` -- diffing against ``origin/main``
+    would wrongly include that prior ticket's files too.
+    During: find every commit whose subject starts with ``prefix`` and take
+    the parent of the oldest one.
+    After: return a sha usable as the left side of a commit-to-commit diff
+    that isolates exactly this ticket's own commits.
+    """
+    log = subprocess.run(
+        ["git", "log", "--format=%H %s", "HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    matching = [
+        sha
+        for sha, _, subject in (line.partition(" ") for line in log.stdout.splitlines())
+        if subject.startswith(prefix)
+    ]
+    assert matching, f"ningun commit con asunto {prefix!r} en HEAD"
+    oldest = matching[-1]
+    parent = subprocess.run(
+        ["git", "rev-parse", f"{oldest}^"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return parent.stdout.strip()
+
+
 def test_m16_only_flt_paths_are_changed() -> None:
-    result = subprocess.run(
-        ["git", "diff", "--name-only", "HEAD"],
+    """H6 (CO-256): diff commit-a-commit sobre LOS COMMITS PROPIOS de 239f,
+    inmune tanto a cambios ajenos sin commit como a tickets previos (239d)
+    ya integrados por delante en esta misma rama."""
+    base = _own_ticket_base(ROOT, "WOT-2026-239f:")
+    diff_result = subprocess.run(
+        ["git", "diff", "--name-only", base, "HEAD"],
         cwd=ROOT,
         capture_output=True,
         text=True,
         check=True,
     )
-    changed = set(result.stdout.splitlines())
+    changed = set(diff_result.stdout.splitlines())
     assert changed <= {
         "scripts/flight/check_producer_registry.py",
         ".agent/config/producer_registry.yaml",
@@ -269,12 +388,47 @@ def test_m16_only_flt_paths_are_changed() -> None:
     }
 
 
+def test_h6_test_is_immune_to_uncommitted_foreign_changes(tmp_path: Path) -> None:
+    """H6 (CO-256): un fichero ajeno sin commit en el working tree no debe tenirlo."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    (repo / "a.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True)
+    _commit(repo, "base")
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    (repo / "allowed.txt").write_text("flt\n", encoding="utf-8")
+    subprocess.run(["git", "add", "allowed.txt"], cwd=repo, check=True)
+    _commit(repo, "flt change")
+    # Cambio ajeno SIN commit en el working tree (lo que tineria el viejo test).
+    (repo / "foreign.txt").write_text("ajeno sin commit\n", encoding="utf-8")
+    diff_result = subprocess.run(
+        ["git", "diff", "--name-only", base_sha, "HEAD"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    changed = set(diff_result.stdout.splitlines())
+    assert changed == {"allowed.txt"}
+
+
 def test_m17_tr269_real_close_pipeline_run_aggregates_fail(tmp_path: Path) -> None:
+    """H1 (CO-256): un productor YA commiteado y NO empujado hace FAIL via close_pipeline real."""
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
     project = tmp_path / "project"
     project.mkdir()
     motor = tmp_path / "motor"
     shutil.copytree(ROOT / "scripts", motor / "scripts")
     shutil.copytree(ROOT / ".agent" / "config", motor / ".agent" / "config")
+    shutil.copytree(ROOT / ".agent" / "rules", motor / ".agent" / "rules")
     for name in (
         "check_retro_p13.py",
         "check_pipeline_residues.py",
@@ -282,28 +436,18 @@ def test_m17_tr269_real_close_pipeline_run_aggregates_fail(tmp_path: Path) -> No
     ):
         path = motor / "scripts" / "flight" / name
         path.write_text("print('VERDICT: GREEN')\n", encoding="utf-8")
-    (motor / "scripts" / "new_writer.py").write_text(
-        "Path('unowned.json').write_text('x')\n", encoding="utf-8"
-    )
-    subprocess.run(["git", "init", "-q"], cwd=motor, check=True)
-    subprocess.run(["git", "add", "scripts", ".agent/config"], cwd=motor, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "commit",
-            "-qm",
-            "base",
-        ],
-        cwd=motor,
-        check=True,
-    )
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=motor, check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=motor, check=True)
+    subprocess.run(["git", "add", "scripts", ".agent"], cwd=motor, check=True)
+    _commit(motor, "base")
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=motor, check=True)
+    # Productor nuevo, sin registro, YA COMMITEADO localmente pero NUNCA empujado
+    # (H1: el corte debe seguir viendolo; antes, con base=HEAD, se volvia invisible).
     (motor / "scripts" / "new_writer.py").write_text(
         "Path('unowned.json').write_text('y')\n", encoding="utf-8"
     )
+    subprocess.run(["git", "add", "scripts/new_writer.py"], cwd=motor, check=True)
+    _commit(motor, "unpushed ticket")
     result = subprocess.run(
         [
             sys.executable,
@@ -328,3 +472,69 @@ def test_m17_tr269_real_close_pipeline_run_aggregates_fail(tmp_path: Path) -> No
     )
     assert result.returncode != 0
     assert state["phases"]["L1"]["verdict"] == "FAIL"
+    l1_output = state["phases"]["L1"].get("output", "")
+    assert "scripts/new_writer.py" in l1_output
+
+
+def test_h1_base_is_merge_base_not_head_no_state_is_no_verificable(
+    tmp_path: Path,
+) -> None:
+    """H1 (CO-256): sin estado (sin remote_sha_by_repo), jamas caer a HEAD."""
+    verdict, rc, _blocking, warnings = cpr.run_guard(tmp_path, ROOT, "no-such-pipeline")
+    assert verdict == "NO_VERIFICABLE"
+    assert rc == 2
+    assert not warnings
+
+
+def test_h4_absent_start_photo_is_explicit_warn(tmp_path: Path) -> None:
+    registry = {"productores": []}
+    findings = cpr._inventory_findings(tmp_path, tmp_path, "nope", registry)
+    assert findings == ["foto de arranque ausente (crecimiento no medido)"]
+
+
+def test_h4_snapshot_start_then_check_detects_unregistered_growth(
+    tmp_path: Path,
+) -> None:
+    """H4 (CO-256): subcomando propio escribe la foto de arranque; L1 compara."""
+    project = tmp_path / "project"
+    project.mkdir()
+    motor = tmp_path / "motor"
+    (motor / "scripts" / "flight").mkdir(parents=True)
+    (motor / ".agent" / "config").mkdir(parents=True)
+    shutil.copy(REGISTRY, motor / ".agent" / "config" / "producer_registry.yaml")
+
+    rc = cpr.main(
+        [
+            "snapshot-start",
+            "--project-root",
+            str(project),
+            "--motor-root",
+            str(motor),
+            "--pipeline",
+            "h4",
+        ]
+    )
+    assert rc == 0
+    photo_path = (
+        project / ".agent" / "runtime" / "pipeline_close" / "h4" / cpr.START_PHOTO_NAME
+    )
+    assert photo_path.is_file()
+
+    # Retry con el mismo pipeline debe fallar alto, no sobreescribir en silencio.
+    repeat_rc = cpr.main(
+        [
+            "snapshot-start",
+            "--project-root",
+            str(project),
+            "--motor-root",
+            str(motor),
+            "--pipeline",
+            "h4",
+        ]
+    )
+    assert repeat_rc == 1
+
+    (project / "crecioabc.txt").write_text("x", encoding="utf-8")
+    registry = cpr.load_registry(motor / ".agent" / "config" / "producer_registry.yaml")
+    findings = cpr._inventory_findings(project, motor, "h4", registry)
+    assert any("crecimiento sin productor" in item for item in findings)

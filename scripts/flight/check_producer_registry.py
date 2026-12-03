@@ -2,10 +2,12 @@
 
 Before: the motor, destination and pipeline identity are supplied by the
 canonical close-pipeline caller.
-During: validate the versioned registry, resolve every citation, reuse the
-read-only inventory scanner, and inspect newly added scripts for unregistered
-writes or live-database copies.
-After: print exactly one aggregate ``VERDICT`` and return a matching status.
+During: validate the versioned registry, resolve every citation against a
+pre-flight baseline, reuse the read-only inventory scanner against a start
+photo captured by the separate ``snapshot-start`` subcommand, and inspect
+newly added scripts for unregistered writes or live-database copies.
+After: print exactly one aggregate ``VERDICT`` and return a matching status;
+the ``snapshot-start`` subcommand is the only part of this module that writes.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ sys.dont_write_bytecode = True
 
 REQUIRED = ("ruta_o_patron", "script_linea", "dueno", "clase")
 CLASSES = {"fundamental", "rotacion", "efimero"}
+TIPOS_PRODUCTOR = {"script", "sesion"}
 _CITATION = re.compile(r"^(?P<path>.+):(?P<line>[1-9][0-9]*)$")
 _LIVE_DB = re.compile(r"(?:statev2\.sqlite|kilo\.db|opencode\.db)", re.I)
 _COPY = re.compile(r"(?:shutil\.(?:copy|copyfile|copy2|copytree)|copyfile\s*\()", re.I)
@@ -33,6 +36,7 @@ _WRITE = re.compile(
     r"(?:\.write_text\s*\(|\.write_bytes\s*\(|open\s*\([^\n]*['\"](?:w|a|x)|"
     r"json\.dump\s*\(|\.mkdir\s*\()"
 )
+START_PHOTO_NAME = "l1_start_photo.json"
 
 
 def load_registry(path: Path) -> dict[str, Any]:
@@ -62,10 +66,15 @@ def validate_registry(registry: dict[str, Any]) -> list[str]:  # noqa: C901
                 findings.extend([f"{label}: falta {field}"])
         if entry.get("clase") not in CLASSES:
             findings.append(f"{label}: clase invalida")
+        tipo = entry.get("tipo_productor", "script")
+        if tipo not in TIPOS_PRODUCTOR:
+            findings.append(f"{label}: tipo_productor invalido")
         has_rotation = isinstance(entry.get("rotacion"), dict)
         has_debt = isinstance(entry.get("ticket_deuda"), dict)
         if has_rotation == has_debt:
             findings.append(f"{label}: exige exactamente rotacion o ticket_deuda")
+        if tipo == "sesion" and not has_debt:
+            findings.append(f"{label}: tipo_productor sesion exige ticket_deuda")
         if has_rotation:
             rotation = entry["rotacion"]
             if not rotation.get("herramienta_linea") or not rotation.get("parametro"):
@@ -84,9 +93,16 @@ def _citation(value: object) -> tuple[str, int] | None:
     return match.group("path"), int(match.group("line"))
 
 
-def _resolve_one(
-    root: Path, value: object, label: str, expected: object = None
-) -> str | None:
+def _resolve_one(root: Path, value: object, label: str, expected: object) -> str | None:
+    """Resolve one citation and require a non-empty content anchor.
+
+    Before: ``value`` is a candidate ``path:line`` citation and ``expected``
+    is the declared anchor for it (may be falsy).
+    During: a missing or unresolved citation, and a citation with no anchor
+    declared at all, are both named findings -- never silently accepted.
+    After: return None only when the citation resolves AND its declared
+    anchor text is still present on that exact line.
+    """
     parsed = _citation(value)
     if parsed is None:
         return f"cita rota {label}: {value}"
@@ -100,13 +116,15 @@ def _resolve_one(
         return f"cita rota {label}: {value} ({type(exc).__name__})"
     if line_number > len(lines) or not lines[line_number - 1].strip():
         return f"cita rota {label}: {value}"
-    if expected and str(expected) not in lines[line_number - 1]:
+    if not expected:
+        return f"cita sin ancla {label}: {value}"
+    if str(expected) not in lines[line_number - 1]:
         return f"cita desplazada {label}: {value}"
     return None
 
 
 def resolve_registry_citations(registry: dict[str, Any], motor_root: Path) -> list[str]:
-    """Resolve all citations afresh on every call, with optional text anchors."""
+    """Resolve all citations afresh on every call, anchor mandatory on both kinds."""
     findings: list[str] = []
     for index, entry in enumerate(registry.get("productores", [])):
         label = f"productores[{index}]"
@@ -121,7 +139,10 @@ def resolve_registry_citations(registry: dict[str, Any], motor_root: Path) -> li
         rotation = entry.get("rotacion")
         if isinstance(rotation, dict):
             finding = _resolve_one(
-                motor_root, rotation.get("herramienta_linea"), f"{label}.rotacion"
+                motor_root,
+                rotation.get("herramienta_linea"),
+                f"{label}.rotacion",
+                rotation.get("herramienta_contiene"),
             )
             if finding:
                 findings.append(finding)
@@ -149,10 +170,17 @@ def detect_live_database_copies(paths: list[Path]) -> list[str]:
 
 
 def _new_script_paths(motor_root: Path, base: str) -> list[Path]:
-    """Collect added or untracked scripts relative to the pipeline baseline."""
+    """Collect scripts ADDED in ``base..HEAD`` (plus untracked), never modified ones.
+
+    Before: ``base`` names a commit that predates the pipeline's own local
+    commits (never the pipeline's own tip).
+    During: ``--diff-filter=A`` only, so a pre-existing script edited inside
+    the range is never mistaken for a brand-new, unregistered producer.
+    After: return the sorted, de-duplicated set of real added/untracked files.
+    """
     paths: set[Path] = set()
     commands = [
-        ["git", "diff", "--name-only", "--diff-filter=ACMR", base, "--", "scripts"],
+        ["git", "diff", "--name-only", "--diff-filter=A", base, "--", "scripts"],
         ["git", "ls-files", "--others", "--exclude-standard", "--", "scripts"],
     ]
     for command in commands:
@@ -212,32 +240,142 @@ def compare_inventory_photos(
 
 
 def aggregate_verdict(blocking: list[str]) -> tuple[str, int]:
-    """Map blocking findings to the close-pipeline verdict contract."""
-    actual_blocking = [
-        item
-        for item in blocking
-        if not any(
-            marker in item.lower()
-            for marker in ("warning", "crecimiento", "disco libre")
-        )
-    ]
-    return ("FAIL", 1) if actual_blocking else ("GREEN", 0)
+    """Map blocking findings to the close-pipeline verdict contract.
+
+    ``blocking`` already carries only blocking-category findings -- the
+    caller is responsible for keeping warnings in their own list. This
+    function never re-derives category by sniffing the finding's own text
+    (a path or a debt note that happens to contain a word like "warning" or
+    "crecimiento" must still block, H5).
+    """
+    return ("FAIL", 1) if blocking else ("GREEN", 0)
 
 
-def _inventory_warning(project_root: Path, registry: dict[str, Any]) -> str | None:
+def _rev_parse(root: Path, ref: str) -> str | None:
+    """Resolve one git ref to a full SHA, or None without raising."""
     try:
-        from scripts.flight import measure_retention_inventory as inventory
+        result = subprocess.run(  # noqa: S603
+            ["git", "rev-parse", "--verify", ref],  # noqa: S607
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    value = result.stdout.strip()
+    return value or None
 
-        record = inventory._scan_root(project_root.resolve(), 1.0, time.time())
-    except (OSError, ImportError, AttributeError):
-        return "inventario no verificable"
-    families = set(record.get("families", {}))
-    registered = {
+
+def _merge_base(root: Path, a: str, b: str) -> str | None:
+    """Resolve the merge-base of two refs, or None without raising."""
+    try:
+        result = subprocess.run(  # noqa: S603
+            ["git", "merge-base", a, b],  # noqa: S607
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    value = result.stdout.strip()
+    return value or None
+
+
+def _resolve_base(project_root: Path, motor_root: Path, pipeline: str) -> str | None:
+    """Resolve the pre-flight baseline, never the pipeline's own HEAD (H1).
+
+    Before: the pipeline state (when it exists) carries ``remote_sha_by_repo``
+    captured before this flight's local, unpushed commits.
+    During: merge-base that remote sha with the current motor HEAD, so the
+    range covers exactly the commits this flight added locally.
+    After: return the resolved base sha, or None when it cannot be
+    determined -- the caller must fail closed to NO_VERIFICABLE, never fall
+    back to HEAD.
+    """
+    state_path = (
+        project_root / ".agent" / "runtime" / "pipeline_close" / pipeline / "state.json"
+    )
+    remote_sha = None
+    try:
+        if state_path.is_file():
+            state = yaml.safe_load(state_path.read_text(encoding="utf-8")) or {}
+            remote_sha = state.get("remote_sha_by_repo", {}).get("motor") or None
+    except (OSError, yaml.YAMLError):
+        remote_sha = None
+    if not remote_sha:
+        return None
+    head = _rev_parse(motor_root, "HEAD")
+    if not head:
+        return None
+    return _merge_base(motor_root, remote_sha, head)
+
+
+def _registered_families(inventory: Any, registry: dict[str, Any]) -> set[str]:
+    """Before: ``inventory`` is the caller's already-imported scanner module.
+    During: never import here -- a second deferred import of the same
+    module in a function with no ``except ImportError`` handler is exactly
+    what the cold-script-imports guard rejects.
+    After: return the set of family keys the registry already covers.
+    """
+    return {
         inventory.family_key(Path(str(item.get("ruta_o_patron", ""))).name)
         for item in registry.get("productores", [])
     }
-    unknown = sorted(families - registered - {"(oculto)", "(sin-letras)"})
-    return f"crecimiento sin productor: {','.join(unknown)}" if unknown else None
+
+
+def _start_photo_path(project_root: Path, pipeline: str) -> Path:
+    return (
+        project_root
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / pipeline
+        / START_PHOTO_NAME
+    )
+
+
+def _inventory_findings(
+    project_root: Path, motor_root: Path, pipeline: str, registry: dict[str, Any]
+) -> list[str]:
+    """Compare the start photo (if any) against a fresh scan now (m-12, H4).
+
+    Before: the start photo, when present, was captured by the separate
+    ``snapshot-start`` subcommand before this flight's local commits grew.
+    During: this function never writes -- L1 stays read-only (m-14) -- it
+    only reads the existing photo and takes one in-memory scan of the same
+    labelled roots.
+    After: return WARN-only findings; an absent start photo is its own named
+    WARN, never silence.
+    """
+    try:
+        from scripts.flight import measure_retention_inventory as inventory
+    except ImportError:
+        return ["inventario no verificable"]
+    photo_path = _start_photo_path(project_root, pipeline)
+    if not photo_path.is_file():
+        return ["foto de arranque ausente (crecimiento no medido)"]
+    try:
+        before = inventory._load_photo(photo_path)
+    except (inventory.UsageError, OSError):
+        return ["foto de arranque ilegible (crecimiento no medido)"]
+    now = time.time()
+    after = {
+        "roots": {
+            "project": inventory._scan_root(project_root.resolve(), 1.0, now),
+            "motor": inventory._scan_root(motor_root.resolve(), 1.0, now),
+        }
+    }
+    registered = _registered_families(inventory, registry) | {
+        "(oculto)",
+        "(sin-letras)",
+    }
+    return compare_inventory_photos(before, after, registered)
 
 
 def run_guard(
@@ -253,19 +391,17 @@ def run_guard(
         return "FAIL", 1, [str(exc)], []
     blocking.extend(validate_registry(registry))
     blocking.extend(resolve_registry_citations(registry, motor_root))
-    state_path = (
-        project_root / ".agent" / "runtime" / "pipeline_close" / pipeline / "state.json"
-    )
-    base = "HEAD"
-    try:
-        state = (
-            yaml.safe_load(state_path.read_text(encoding="utf-8"))
-            if state_path.is_file()
-            else {}
+    base = _resolve_base(project_root, motor_root, pipeline)
+    if base is None:
+        return (
+            "NO_VERIFICABLE",
+            2,
+            [
+                "base del corte no determinable (remote_sha_by_repo.motor o HEAD "
+                "ausente, o merge-base no resuelve)"
+            ],
+            [],
         )
-        base = str(state.get("sha_by_repo", {}).get("motor") or "HEAD")
-    except (OSError, yaml.YAMLError):
-        pass
     scripts = _new_script_paths(motor_root, base)
     blocking.extend(detect_live_database_copies(scripts))
     blocking.extend(
@@ -276,9 +412,7 @@ def run_guard(
             exclude={motor_root / "scripts" / "flight" / "check_producer_registry.py"},
         )
     )
-    warning = _inventory_warning(project_root, registry)
-    if warning:
-        warnings.append(warning)
+    warnings.extend(_inventory_findings(project_root, motor_root, pipeline, registry))
     try:
         if shutil.disk_usage(project_root).free < 100 * 1024**3:
             warnings.append("disco libre bajo 100 GB")
@@ -288,13 +422,8 @@ def run_guard(
     return verdict, rc, blocking, warnings
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Parse the close-pipeline CLI and emit one exact aggregate verdict."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project-root", type=Path, required=True)
-    parser.add_argument("--motor-root", type=Path, required=True)
-    parser.add_argument("--pipeline", required=True)
-    args = parser.parse_args(argv)
+def _cmd_check(args: argparse.Namespace) -> int:
+    """Run the read-only L1 verdict and print it (default, unchanged CLI)."""
     try:
         verdict, rc, blocking, warnings = run_guard(
             args.project_root, args.motor_root, args.pipeline
@@ -307,6 +436,95 @@ def main(argv: list[str] | None = None) -> int:
         print(f"STEP warning: {warning}")
     print(f"VERDICT: {verdict}")
     return rc
+
+
+def _cmd_snapshot_start(args: argparse.Namespace) -> int:
+    """Capture the pipeline-start inventory photo (H4, separate from L1 itself).
+
+    Before: the pipeline has not yet grown locally; this is NOT invoked by
+    the L1 phase, which stays read-only.
+    During: reuse ``measure_retention_inventory``'s own scan/commit/write
+    primitives directly (never its ``_snapshot`` CLI wrapper, whose
+    ``--out``-outside-every-root rule would reject writing under
+    ``<project_root>/.agent/runtime/pipeline_close/`` while also scanning
+    ``project_root`` itself) and assemble the same schema-versioned photo
+    shape by hand, labelling the project and motor roots so L1 can later
+    diff by label.
+    After: the photo exists exclusively once; a repeat call for the same
+    pipeline fails loudly instead of silently overwriting evidence.
+    """
+    import datetime as dt
+
+    try:
+        from scripts.flight import measure_retention_inventory as inventory
+    except ImportError as exc:
+        print(f"STEP blocking: foto de arranque no escrita: {exc}")
+        print("VERDICT: FAIL")
+        return 1
+
+    out = _start_photo_path(args.project_root, args.pipeline)
+    now = time.time()
+    records = {
+        "project": inventory._scan_root(args.project_root.resolve(), 60.0, now),
+        "motor": inventory._scan_root(args.motor_root.resolve(), 60.0, now),
+    }
+    motor_sha, motor_reason = inventory._commit(args.motor_root)
+    commits: dict[str, Any] = {
+        "motor": motor_sha if motor_sha else {"sha": None, "reason": motor_reason}
+    }
+    measured = sum(not record["absent"] for record in records.values())
+    partial = any(record["partial"] for record in records.values())
+    stamp = dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(
+        timespec="seconds"
+    )
+    if stamp.endswith("+00:00"):
+        stamp = stamp[:-6] + "Z"
+    photo = {
+        "schema_version": inventory.SCHEMA_VERSION,
+        "captured_at": stamp,
+        "flight_id": args.pipeline,
+        "commits": commits,
+        "denominator": {"requested": len(records), "measured": measured},
+        "partial": partial,
+        "roots": records,
+        "reasons": [
+            f"{label}: {reason}"
+            for label, record in records.items()
+            for reason in record["reasons"]
+        ],
+    }
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        inventory._write_exclusive(out, photo)
+    except OSError as exc:
+        print(f"STEP blocking: foto de arranque no escrita: {exc}")
+        print("VERDICT: FAIL")
+        return 1
+    print(
+        f"STEP warning: foto de arranque {('parcial' if partial else 'completa')}: {out}"
+    )
+    print("VERDICT: GREEN")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse the close-pipeline CLI and emit one exact aggregate verdict.
+
+    ``command`` defaults to ``check`` so the existing close-pipeline call
+    site (``--project-root --motor-root --pipeline`` with no positional)
+    keeps behaving exactly as before.
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "command", nargs="?", default="check", choices=("check", "snapshot-start")
+    )
+    parser.add_argument("--project-root", type=Path, required=True)
+    parser.add_argument("--motor-root", type=Path, required=True)
+    parser.add_argument("--pipeline", required=True)
+    args = parser.parse_args(argv)
+    if args.command == "snapshot-start":
+        return _cmd_snapshot_start(args)
+    return _cmd_check(args)
 
 
 if __name__ == "__main__":

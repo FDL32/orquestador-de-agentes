@@ -1,49 +1,83 @@
 # Registro inicial L1 (WOT-2026-239f). Las deudas de T-e son deliberadas:
 # falta el mapa de duenos/productores de CO-189 y no se inventa un owner.
+# ENMIENDA CO-256 (2026-12-03, correccion autorizada): OPERACION_EN_CURSO y
+# HANDOFF no tienen script versionado que los escriba (lo escribe la sesion
+# coordinadora a mano); tipo_productor: sesion cita la norma vigente en vez
+# de fabricar una cita de script. LATIDO/ARRANQUE SI tienen productor real
+# (render_latido.py) y se separan en su propia fila.
 version: 1
 productores:
-  - ruta_o_patron: ".agent/collaboration/OPERACION_EN_CURSO*|.agent/collaboration/LATIDO*|.agent/collaboration/ARRANQUE*|.agent/collaboration/HANDOFF*"
-    script_linea: "scripts/flight/start_ticket.py:74"
-    dueno: "T-e / mapa CO-189 pendiente"
-    clase: fundamental
-    ticket_deuda:
-      ticket: "T-e"
-      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e, sin alta de backlog"
-
-  - ruta_o_patron: ".agent/runtime/sandboxes/**|.agent/runtime/mutation-clones/**"
-    script_linea: "scripts/flight/start_ticket.py:74"
-    dueno: "T-e / mapa CO-189 pendiente"
+  - ruta_o_patron: ".agent/runtime/flight/**/OPERACION_EN_CURSO*"
+    tipo_productor: sesion
+    script_linea: ".agent/rules/common/vuelo_pilares.md:26"
+    script_contiene: "OPERACION_EN_CURSO_CO-n"
+    dueno: "sesion coordinadora (vuelo_pilares P22, sin script versionado)"
     clase: efimero
     ticket_deuda:
       ticket: "T-e"
-      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e, sin alta de backlog"
+      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; herramienta de archivado 158c PENDIENTE, sin alta de backlog"
+
+  - ruta_o_patron: ".agent/runtime/flight/**/HANDOFF_*_a_siguiente_*.md"
+    tipo_productor: sesion
+    script_linea: ".agent/rules/common/vuelo_pilares.md:28"
+    script_contiene: "HANDOFF"
+    dueno: "sesion coordinadora (vuelo_pilares P24, sin script versionado)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; herramienta de archivado 158c PENDIENTE, sin alta de backlog"
+
+  - ruta_o_patron: ".agent/runtime/flight/**/LATIDO*|.agent/runtime/flight/**/ARRANQUE*"
+    script_linea: "scripts/flight/render_latido.py:1339"
+    script_contiene: "args.out.write_text"
+    dueno: "render_latido.py"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "herramienta de archivado 158c PENDIENTE; sin rotacion propia hasta entonces, sin alta de backlog"
+
+  - ruta_o_patron: ".agent/runtime/sandboxes/**|.agent/runtime/mutation-clones/**"
+    script_linea: "scripts/flight/start_ticket.py:74"
+    script_contiene: "--no-hardlinks"
+    dueno: "start_ticket.py"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; TTL 7 dias via P7 + prune_git_recoverable pendiente de aplicar (docs/protocol/rotacion_disco_vuelo.md m-10), sin alta de backlog"
 
   - ruta_o_patron: ".t3/**/implantador-*|.agent/runtime/ensemble/**"
     script_linea: "scripts/flight/start_ticket.py:74"
+    script_contiene: "--no-hardlinks"
     dueno: "start_ticket.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:63"
-      parametro: "ROTATION_KEEP_COUNT"
+      herramienta_linea: "scripts/flight/close_pipeline.py:1197"
+      herramienta_contiene: "ROTATION_KEEP_COUNT"
+      parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:63)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
-    script_linea: "scripts/run_pytest_safe.py:236"
+    script_linea: "scripts/run_pytest_safe.py:2702"
+    script_contiene: "path.write_text"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:237"
-      parametro: "RUN_HISTORY_MAX=500"
+      herramienta_linea: "scripts/run_pytest_safe.py:2701"
+      herramienta_contiene: "RUN_HISTORY_MAX"
+      parametro: "RUN_HISTORY_MAX=500 (tail-cap)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-run.*"
-    script_linea: "scripts/run_pytest_safe.py:107"
+    script_linea: "scripts/run_pytest_safe.py:3480"
+    script_contiene: "write_json(LAST_RUN_JSON"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:237"
-      parametro: "RUN_HISTORY_MAX=500"
+      herramienta_linea: "scripts/run_pytest_safe.py:1497"
+      herramienta_contiene: "path.write_text"
+      parametro: "sobrescritura completa por ejecucion (write_text sin append; 1 fichero vigente, sin acumulacion)"
 
   - ruta_o_patron: ".agent/runtime/integration_receipts/*.json"
-    script_linea: "scripts/flight/integrate_ticket.py:61"
+    script_linea: "scripts/flight/integrate_ticket.py:99"
+    script_contiene: "tmp.write_text"
     dueno: "integrate_ticket.py"
     clase: efimero
     ticket_deuda:
@@ -52,8 +86,10 @@ productores:
 
   - ruta_o_patron: ".agent/runtime/pipeline_close/**"
     script_linea: "scripts/flight/close_pipeline.py:296"
+    script_contiene: "_atomic_write_json"
     dueno: "close_pipeline.py / PIPE-B"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:63"
-      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS"
+      herramienta_linea: "scripts/flight/close_pipeline.py:1197"
+      herramienta_contiene: "ROTATION_KEEP_COUNT"
+      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :63-67)"
