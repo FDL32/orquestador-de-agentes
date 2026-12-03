@@ -89,7 +89,9 @@ def test_script_copied_alone_without_flight_imports_fine(tmp_path: Path) -> None
     assert "check_pipeline_close_receipt.py" not in output
 
 
-def test_receipt_verifier_missing_module_fails_closed(tmp_path: Path) -> None:
+def test_receipt_verifier_missing_module_warns_but_passes_in_warn_mode(
+    tmp_path: Path,
+) -> None:
     work, script, env, sha = _build_single_script_rig(tmp_path)
     proc = subprocess.run(
         [sys.executable, str(script), "--native", "origin", "unused"],
@@ -101,9 +103,76 @@ def test_receipt_verifier_missing_module_fails_closed(tmp_path: Path) -> None:
         check=False,
     )
     output = proc.stdout + proc.stderr
-    assert proc.returncode == 1
+    # Mutante: restaurar el override eliminado haria fallar este contrato (rc 1).
+    assert proc.returncode == 0
     assert "verificador no disponible" in output
     assert "check_pipeline_close_receipt.py" in output
+
+
+def test_receipt_verifier_missing_module_blocks_in_enforce_mode(tmp_path: Path) -> None:
+    work, script, env, sha = _build_single_script_rig(tmp_path)
+    enforce_env = {**env, "PIPELINE_CLOSE_RECEIPT_ENFORCE": "1"}
+    proc = subprocess.run(
+        [sys.executable, str(script), "--native", "origin", "unused"],
+        cwd=work,
+        env=enforce_env,
+        input=f"refs/heads/main {sha} refs/heads/main {'0' * 40}\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1
+    assert "verificador no disponible" in output
+
+
+def test_run_diseno_authority_remains_independent_of_missing_receipt_verifier(
+    tmp_path: Path,
+) -> None:
+    work, script, env, sha = _build_single_script_rig(tmp_path)
+    _declare(work, "diseno")
+    cpa.write_manifest(work / ".git", "origin", "unused", [_line(MAIN_REFS[0], sha)], 1)
+    run_env = {
+        **env,
+        "PRE_COMMIT_REMOTE_NAME": "origin",
+        "PRE_COMMIT_REMOTE_URL": "unused",
+        "PRE_COMMIT_REMOTE_BRANCH": "refs/heads/main",
+        "PRE_COMMIT_TO_REF": sha,
+    }
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=work,
+        env=run_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode != 0
+    assert "FAIL: sesion declarada 'diseno'" in output
+    assert "verificador no disponible" in output
+
+
+def test_run_legacy_warns_but_passes_with_missing_receipt_verifier(
+    tmp_path: Path,
+) -> None:
+    work, script, env, sha = _build_single_script_rig(tmp_path)
+    run_env = {
+        **env,
+        "PRE_COMMIT_REMOTE_BRANCH": "refs/heads/main",
+        "PRE_COMMIT_TO_REF": sha,
+    }
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=work,
+        env=run_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 0
+    assert "verificador no disponible" in output
 
 
 def test_040z_diseno_push_a_main_bloquea(tmp_path: Path) -> None:

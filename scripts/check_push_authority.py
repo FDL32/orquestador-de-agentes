@@ -545,8 +545,6 @@ def run(
                 if isinstance(ln, dict)
             ]
         verdict = evaluate(project_root, refs, environment, log_escape=not from_native)
-        if _receipt_verifier_unavailable(receipt_error) and verdict == 0:
-            return 1
         return verdict
     except OSError as exc:
         print(f"[push-authority] ERROR: {exc}", file=sys.stderr)
@@ -594,8 +592,6 @@ def native_gate(
         if common is None:
             raise OSError("no se pudo resolver el git-common-dir")
         write_manifest(common, remote_name, remote_url, lines, verdict)
-        if _receipt_verifier_unavailable(receipt_error) and verdict == 0:
-            return 1
         return verdict
     except OSError as exc:
         print(f"[push-authority] ERROR (manifiesto): {exc}", file=sys.stderr)
@@ -633,13 +629,6 @@ def _check_main_receipt(
         if not result.ok:
             return result.reason
     return None
-
-
-def _receipt_verifier_unavailable(receipt_error: str | None) -> bool:
-    """True si `receipt_error` viene de que el modulo verificador no cargo."""
-    return bool(receipt_error) and receipt_error.startswith(
-        "verificador no disponible:"
-    )
 
 
 def effective_hooks_dir(project_root: Path) -> Path | None:
