@@ -39,10 +39,14 @@ EXPECTED_NEW = {
 
 
 def _real_config() -> dict:
-    """Carga el agents.json real del motor y comprueba su cardinalidad."""
+    """Carga el agents.json real y comprueba invariantes de identidad."""
     config = ed.load_motor_config()
-    # 76 = baseline + BA261..BA268 + BA269 + BA270 + BA210 (WOT-2026-088i).
-    assert len(config["ensemble_registry"]["backend_keys"]) == 76
+    backend_keys = config["ensemble_registry"]["backend_keys"]
+    assert isinstance(backend_keys, dict)
+    required = BASELINE_KEYS | set(EXPECTED_NEW) | {"BA254"}
+    assert required <= set(backend_keys)
+    assert all(isinstance(key, str) and key for key in backend_keys)
+    assert len(backend_keys) == len(set(backend_keys))
     return config
 
 

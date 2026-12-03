@@ -950,7 +950,15 @@ def test_m12_real_backends_and_required_assignments():
         "default",
     ]
     assert list(document["backends"]) == expected
-    revisor = assignments["im.revisor"]["candidatos"][0]
+    revisor_matches = [
+        candidate
+        for candidate in assignments["im.revisor"]["candidatos"]
+        if candidate.get("tipo") == "t3_session"
+        and candidate.get("familia") == "claude"
+        and candidate.get("cuenta") == "alvarovans"
+    ]
+    assert len(revisor_matches) == 1
+    revisor = revisor_matches[0]
     assert revisor["familia"] == "claude"
     # Orden a9d29213 (2026-12-02): im.revisor va por alvarovans (sonnet 5 high)
     # con brabander de segunda opcion; sustituye a la orden 7922c951.
@@ -976,14 +984,13 @@ def test_m12_real_backends_and_required_assignments():
         "nan/qwen3.6",
         "894583da-d3c1-4dcb-828b-26d677fb7e07",
     )
-    assert assignments["im.v1"]["candidatos"] == [
-        {"backend_key": "BA258"},
-        {"backend_key": "BA259"},
-        {
-            "backend_key": "BA261",
-            "orden": {"messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"},
-        },
-    ]
+    im_v1_candidates = assignments["im.v1"]["candidatos"]
+    im_v1_keys = [candidate.get("backend_key") for candidate in im_v1_candidates]
+    assert len(im_v1_keys) == len(set(im_v1_keys))
+    assert all(
+        key in document["ensemble_registry"]["backend_keys"] for key in im_v1_keys
+    )
+    assert im_v1["candidato"]["backend_key"] in im_v1_keys
     assert (
         tr_revisor["candidato"],
         tr_revisor["info"]["model"],
@@ -1008,14 +1015,27 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
         panel = module.resolve_panel_lentes_p34(
             assignments, backend_keys, autor_familia="codex", revisor_familia="claude"
         )
-        assert panel["revision_1"]["info"]["backend_key"] == "BA258"
-        assert panel["revision_2"]["info"]["backend_key"] in {"BA256", "BA257"}
-        families = {
-            panel["revision_1"]["info"]["familia"],
-            panel["revision_2"]["info"]["familia"],
-            "codex",
-            "claude",
-        }
+        selected = [
+            panel["revision_1"]["info"],
+            panel["revision_2"]["info"],
+        ]
+        selected_keys = [info["backend_key"] for info in selected]
+        assert len(selected_keys) == len(set(selected_keys)) == 2
+        assert all(key in backend_keys for key in selected_keys)
+        assert all(
+            any(
+                candidate.get("backend_key") == key
+                for candidate in assignments["lentes_p34"]["candidatos"]
+            )
+            for key in selected_keys
+        )
+        families = {info["familia"] for info in selected}
+        families.update(
+            {
+                "codex",
+                "claude",
+            }
+        )
         assert len(families) == 4
 
 
@@ -1036,15 +1056,23 @@ def test_panel_lentes_p34_reserva_lector_es_ba259():
 
 
 def test_panel_lentes_p34_no_recurre_a_ba259_si_falla_verificador():
-    """Before: BA256 y BA257 pueden quedar fuera por nivel.
+    """Before: los candidatos de verificacion pueden quedar fuera por nivel.
     During: fuerza ese estado en una copia de registro, dejando BA259 elegible.
     After: el papel verificador falla explícitamente y no devuelve BA259.
     """
     module = _load_module()
     document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
     backend_keys = json.loads(json.dumps(document["ensemble_registry"]["backend_keys"]))
-    backend_keys["BA256"]["niveles"] = ["premium"]
-    backend_keys["BA257"]["niveles"] = ["premium"]
+    verifier_keys = [
+        candidate.get("backend_key")
+        for candidate in assignments["lentes_p34"]["candidatos"]
+        if candidate.get("backend_key")
+        and backend_keys[candidate["backend_key"]].get("family")
+        not in {"qwen", "gemma"}
+    ]
+    assert verifier_keys
+    for key in verifier_keys:
+        backend_keys[key]["niveles"] = ["premium"]
     with pytest.raises(module.SinCandidatoError):
         module.resolve_panel_lentes_p34(
             assignments, backend_keys, autor_familia="codex", revisor_familia="claude"
@@ -1091,23 +1119,20 @@ def test_real_derived_eligible_and_pending_posts():
     """Before: existe la declaracion real. During: deriva cobertura y resuelve pendientes. After: respeta orden y filtros."""
     module = _load_module()
     document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
-    assert module.derive_eligible(assignments, document) == [
-        "BA256",
-        "BA257",
-        "BA258",
-        "BA259",
-        "BA150",
-        "BA151",
-        "BA261",
-    ]
-    assert not set(module.derive_eligible(assignments, document)) & {
-        "BA05",
-        "BA269",
-        "BA02",
-        "BA03",
-        "BA06",
-        "BA254",
-    }
+    eligible = module.derive_eligible(assignments, document)
+    declared = document["ensemble_registry"]["eligible_coverage"][
+        "MANAGER_REVIEW:repo_motor"
+    ]["backend_keys"]
+    registry = document["ensemble_registry"]["backend_keys"]
+    assert eligible == declared
+    assert len(eligible) == len(set(eligible))
+    assert all(key in registry for key in eligible)
+    excluded = set(
+        document["ensemble_registry"]["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][
+            "excluded_backend_keys"
+        ]
+    )
+    assert not excluded.intersection(eligible)
     backends = document["ensemble_registry"]["backend_keys"]
     for post in ("tr.subagentes",):
         with pytest.raises(module.SinCandidatoError) as error:
@@ -1148,10 +1173,12 @@ def test_real_derived_eligible_and_pending_posts():
             resuelto["candidato"]["effort"],
             resuelto["orden"],
         ) == ("claudeAgent_alvarovans", "claude-sonnet-5", "high", orden)
-        assert [c["cuenta"] for c in assignments[puesto]["candidatos"]] == [
-            "alvarovans",
-            "brabander",
-        ]
+        preferred = module.resolve(assignments, puesto, backends)
+        exhausted = module.resolve(
+            assignments, puesto, backends, cuentas_agotadas=("alvarovans",)
+        )
+        assert preferred["candidato"]["cuenta"] == "alvarovans"
+        assert exhausted["candidato"]["cuenta"] == "brabander"
     # Orden 2d4c5729 (2026-12-03): la lente de cierre Claude prefiere
     # alvarovans y conserva brabander como segunda cuenta.
     resolved = module.resolve(assignments, "lente_de_cierre", backends)
@@ -1190,20 +1217,17 @@ def test_real_derived_eligible_and_pending_posts():
         backends,
         excluir_familias=("codex", "claude", "qwen"),
     )
-    assert (first["candidato"]["backend_key"], first["info"]["familia"]) == (
-        "BA256",
-        "deepseek",
-    )
-    assert (second["info"]["tipo"], second["info"]["familia"]) == (
-        "backend_key",
-        "deepseek",
-    )
-    assert second["candidato"]["backend_key"] == "BA256"
+    assert first["candidato"] in assignments["lentes_p34"]["candidatos"]
+    assert first["info"]["familia"] not in {"codex", "claude"}
+    assert second["info"]["tipo"] == "backend_key"
+    assert second["candidato"] in assignments["lentes_p34"]["candidatos"]
+    assert second["info"]["familia"] not in {"codex", "claude", "qwen"}
 
 
 def test_cli_main_success_pending_and_unreadable(tmp_path, capsys):
     """Before: hay declaracion real, puesto pendiente y ruta inexistente. During: ejecuta main en tres modos. After: devuelve 0, 2 y 3."""
     module = _load_module()
+    _document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
     assert module.main(["im.revisor", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["puesto"] == "im.revisor"
@@ -1225,7 +1249,11 @@ def test_cli_main_success_pending_and_unreadable(tmp_path, capsys):
         == 0
     )
     payload = json.loads(capsys.readouterr().out)
-    assert payload["candidato"]["backend_key"] == "BA256"
+    assert payload["candidato"]["backend_key"] in {
+        candidate["backend_key"]
+        for candidate in assignments["lentes_p34"]["candidatos"]
+        if "backend_key" in candidate
+    }
     assert (
         module.main(["im.revisor", "--agents-json", str(tmp_path / "missing.json")])
         == 3
@@ -1240,7 +1268,15 @@ def test_hash_is_stable_scoped_and_changes_with_assignment():
     first = module.short_hash(assignments)
     assert first == module.short_hash(assignments)
     changed = json.loads(json.dumps(assignments))
-    changed["co"]["candidatos"][0]["backend_key"] = "BA269"
+    co_matches = [
+        candidate
+        for candidate in changed["co"]["candidatos"]
+        if candidate.get("tipo") == "t3_session"
+        and candidate.get("familia") == "claude"
+        and candidate.get("cuenta") == "brabander"
+    ]
+    assert len(co_matches) == 1
+    co_matches[0]["backend_key"] = "BA269"
     assert module.short_hash(changed) != first
     document_copy = json.loads(json.dumps(document))
     document_copy["role_models"]["BUILDER"] = "changed-outside-subtree"

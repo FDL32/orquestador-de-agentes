@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from scripts import check_loop_execution as cle, ensemble_dispatch as ed
-from scripts.flight import record_t3_lens as rtl
+from scripts.flight import record_t3_lens as rtl, resolver_asignacion
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +20,42 @@ SCRIPT = ROOT / "scripts" / "flight" / "record_t3_lens.py"
 COMMIT = "a" * 40
 LOOP_ID = "UNI-2"
 INTEGRATE = ROOT / "scripts" / "flight" / "integrate_ticket.py"
+
+
+def _distinct_registered_lens_key(config: dict, anchor_key: str = "BA258") -> str:
+    """Before: el panel declara candidatos y el registro sus familias.
+    During: deriva las claves elegibles y escoge la primera de familia distinta.
+    After: devuelve una identidad determinista o falla ruidosamente.
+    """
+    registry = config["ensemble_registry"]["backend_keys"]
+    anchor = registry.get(anchor_key)
+    assert isinstance(anchor, dict), f"falta la clave ancla del registro: {anchor_key}"
+    eligible = resolver_asignacion.derive_eligible(config["asignaciones"], config)
+    matches = [
+        key
+        for key in eligible
+        if key != anchor_key
+        and isinstance(registry.get(key), dict)
+        and registry[key].get("family") != anchor.get("family")
+    ]
+    assert matches, (
+        "no existe una lente elegible de familia distinta a "
+        f"{anchor_key} ({anchor.get('family')!r})"
+    )
+    return matches[0]
+
+
+def _reject_duplicate_json_keys(pairs):
+    """Before: ``pairs`` conserva el texto antes de construir el dict.
+    During: rechaza la segunda aparicion de cada clave JSON.
+    After: devuelve un dict solo cuando todas las claves son unicas.
+    """
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"clave JSON duplicada: {key}")
+        result[key] = value
+    return result
 
 
 def _record_command(
@@ -453,10 +489,27 @@ def test_identity_flags_are_rejected_by_argparse_without_write(tmp_path):
     assert _scorecard_bytes(tmp_path) == before
 
 
+def test_m02_duplicate_backend_key_in_json_copy_is_detected():
+    """m-02: el control positivo conserva una clave repetida antes del parseo."""
+    source = (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    parsed = json.loads(source, object_pairs_hook=_reject_duplicate_json_keys)
+    registry = parsed["ensemble_registry"]["backend_keys"]
+    key = next(iter(registry))
+    entry = json.dumps(registry[key], separators=(",", ":"))
+    duplicate = (
+        '{"ensemble_registry":{"backend_keys":{'
+        f"{json.dumps(key)}:{entry},{json.dumps(key)}:{entry}"
+        "}}}"
+    )
+
+    with pytest.raises(ValueError, match="clave JSON duplicada"):
+        json.loads(duplicate, object_pairs_hook=_reject_duplicate_json_keys)
+
+
 def test_backend_identity_comes_from_registry(tmp_path):
     """m-03: el candidato del panel usa identidad del registro v2."""
     config = ed.load_motor_config()
-    key = "BA256"
+    key = _distinct_registered_lens_key(config)
     nonce = _emit(tmp_path, nonce="nonce-gemini")
     output = tmp_path / "gemini.txt"
     output.write_text(nonce, encoding="utf-8")
@@ -485,7 +538,7 @@ def test_issuer_backend_key_is_not_counted_but_other_candidate_is(tmp_path):
     issuer_output.write_text(nonce, encoding="utf-8")
     assert _run(tmp_path, issuer_output, nonce=nonce, candidato="BA258").returncode == 0
 
-    gemini_key = "BA256"
+    gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
     other_output = tmp_path / "other.txt"
     other_output.write_text(nonce, encoding="utf-8")
     assert (
@@ -499,7 +552,7 @@ def test_issuer_backend_key_is_not_counted_but_other_candidate_is(tmp_path):
 def test_two_registered_lenses_pass_audit_commit_and_missing_receipt_fails(tmp_path):
     """m-13: dos filas válidas acreditan; quitar el recibo bloquea el audit."""
     nonce = _emit(tmp_path, nonce="nonce-audit")
-    gemini_key = "BA256"
+    gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
     for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
         output = tmp_path / f"{name}.txt"
         output.write_text(nonce, encoding="utf-8")
@@ -544,7 +597,7 @@ def test_m07_check_family_subprocess_counts_registered_t3_lenses(tmp_path):
     assert "cero lentes contadas" in empty.stdout
 
     nonce = _emit(destination, commit=tip, nonce="nonce-m07")
-    gemini_key = "BA256"
+    gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
     for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
         output = destination / f"{name}.txt"
         output.write_text(nonce, encoding="utf-8")

@@ -87,6 +87,16 @@ def _write_agents(path, mutate=None):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def _unique_candidate(candidates, predicate):
+    """Before: ``candidates`` contiene el panel de un puesto.
+    During: filtra por una propiedad de datos estable, no por posición.
+    After: devuelve un único candidato o falla con el diagnóstico del fixture.
+    """
+    matches = [candidate for candidate in candidates if predicate(candidate)]
+    assert len(matches) == 1, f"predicado ambiguo para candidatos: {matches!r}"
+    return matches[0]
+
+
 def _run_new(registry, store, agents, flag):
     return checker.main(
         [
@@ -1587,9 +1597,15 @@ def test_m05_hashed_and_legacy_sessions_are_measured_from_frozen_resolution(tmp_
         old_agents = tmp_path / f"{kind}-old.json"
         old_agents.write_bytes(agents.read_bytes())
         changed = json.loads(old_agents.read_text(encoding="utf-8"))
-        changed["asignaciones"]["im.revisor"]["candidatos"][0]["model"] = (
-            "gemini-old-declaration"
+        candidate = _unique_candidate(
+            changed["asignaciones"]["im.revisor"]["candidatos"],
+            lambda item: (
+                item.get("tipo") == "t3_session"
+                and item.get("familia") == "claude"
+                and item.get("cuenta") == "alvarovans"
+            ),
         )
+        candidate["model"] = "gemini-old-declaration"
         old_agents.write_text(json.dumps(changed), encoding="utf-8")
         old_registry = tmp_path / f"{kind}-old-registry.json"
         _write_registry(old_registry, [current])
@@ -1695,7 +1711,15 @@ def test_mutation_compare_against_current_hash_breaks_old_session(tmp_path):
     _write_agents(agents)
     registry, _session_value = _r3_hashed_session(tmp_path, "im", agents)
     changed = json.loads(agents.read_text(encoding="utf-8"))
-    changed["asignaciones"]["im.revisor"]["candidatos"][0]["model"] = "mutated-model"
+    candidate = _unique_candidate(
+        changed["asignaciones"]["im.revisor"]["candidatos"],
+        lambda item: (
+            item.get("tipo") == "t3_session"
+            and item.get("familia") == "claude"
+            and item.get("cuenta") == "alvarovans"
+        ),
+    )
+    candidate["model"] = "mutated-model"
     agents.write_text(json.dumps(changed), encoding="utf-8")
     assert _run_new(registry, tmp_path / "real.sqlite", agents, "--check-im") == 0
     source = Path(checker.__file__).read_text(encoding="utf-8")

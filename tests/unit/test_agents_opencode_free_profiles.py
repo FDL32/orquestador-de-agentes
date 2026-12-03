@@ -131,9 +131,8 @@ def m02_findings(cfg: dict) -> list[str]:
 
     Before: `cfg` es un agents.json (vivo o copia mutada); las claves nuevas
         son las que no existen en el commit base.
-    During: compara el conjunto nuevo con el lote BA261..BA266, busca
-        interseccion con las previas y exige total == base + lote (una clave
-        repetida desplaza otra y rompe el conteo).
+    During: compara el conjunto nuevo con el lote BA261..BA266 y exige que
+        todas las claves del registro base y del lote sigan presentes.
     After: lista de hallazgos legibles; vacia = conforme (m-02).
     """
     findings: list[str] = []
@@ -149,15 +148,13 @@ def m02_findings(cfg: dict) -> list[str]:
         findings.append(
             f"m-02: claves nuevas {sorted(new)} != lote esperado {sorted(expected_new)}"
         )
-    collision = sorted(new & baseline)
-    if collision:
-        findings.append(f"m-02: claves nuevas reutilizan claves previas: {collision}")
-    expected_total = len(baseline) + len(expected_new) + 2  # BA269 + BA270
-    if len(backend_keys) != expected_total:
-        findings.append(
-            f"m-02: total de claves {len(backend_keys)} != base+lote "
-            f"({expected_total}): clave duplicada o faltante"
-        )
+    expected_keys = baseline | expected_new | {"BA269", "BA270"}
+    missing = sorted(expected_keys - set(backend_keys))
+    unexpected = sorted(set(backend_keys) - expected_keys)
+    if missing:
+        findings.append(f"m-02: faltan claves del registro base o lote: {missing}")
+    if unexpected:
+        findings.append(f"m-02: claves no declaradas en base o lote: {unexpected}")
     return findings
 
 
