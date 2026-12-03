@@ -445,3 +445,40 @@ def test_q17_reserva_asistida_escribe_una_linea_y_no_repite_fallidos(tmp_path):
             [],
             excluir_familias=["gemini", "glm"],
         )
+
+
+@pytest.mark.parametrize(
+    ("celda", "caidas", "esperado"),
+    [
+        ("im", (), ("BA258", "BA256")),
+        ("im", ("BA258",), ("BA259", "BA256")),
+        ("im", ("BA256",), ("BA258", "BA257")),
+        ("im", ("BA256", "BA257"), None),
+        ("im", ("BA258", "BA259"), None),
+        ("tr", (), ("BA258", "BA257")),
+        ("tr", ("BA258",), ("BA259", "BA257")),
+        ("tr", ("BA257",), ("BA258", "BA271")),
+        ("tr", ("BA257", "BA271"), ("BA258", "BA267")),
+        ("tr", ("BA257", "BA271", "BA267"), None),
+        ("tr", ("BA258", "BA259"), None),
+    ],
+)
+def test_orden_exacto_del_panel_por_papel_y_celda(celda, caidas, esperado):
+    """El orden de lector y verificador queda fijado con claves literales."""
+    document, assignments = resolver.load_declaration(CONFIG_PATH)
+    backend_keys = copy.deepcopy(document["ensemble_registry"]["backend_keys"])
+    for key in caidas:
+        backend_keys[key]["niveles"] = ["premium"]
+    if esperado is None:
+        with pytest.raises(resolver.SinCandidatoError):
+            resolver.resolve_panel_lentes_p34(
+                assignments, backend_keys, "codex", "claude", celda=celda
+            )
+        return
+    panel = resolver.resolve_panel_lentes_p34(
+        assignments, backend_keys, "codex", "claude", celda=celda
+    )
+    assert (
+        panel["revision_1"]["info"]["backend_key"],
+        panel["revision_2"]["info"]["backend_key"],
+    ) == esperado
