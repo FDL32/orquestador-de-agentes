@@ -384,6 +384,57 @@ def derive_eligible(asignaciones, config):
     return result
 
 
+def resolve_panel_lentes_p34(
+    asignaciones, backend_keys, autor_familia, revisor_familia
+):
+    """Resuelve el panel P34 por papel fijo, con reserva solo para el lector.
+
+    Before: ``asignaciones`` declara ``lentes_p34`` y ``backend_keys`` contiene
+        el registro de identidad; las familias de autor y revisor son texto.
+    During: intenta BA258 y luego BA259 para el lector, y BA256/BA257 para el
+        verificador, reutilizando los filtros y la forma de ``resolve``.
+    After: devuelve dos resoluciones con las claves ``revision_1`` y
+        ``revision_2`` o lanza ``SinCandidatoError`` sin cruzar papeles.
+    """
+    excluded = {autor_familia.casefold(), revisor_familia.casefold()}
+
+    def resolve_role(role, candidates, extra_excluded=()):
+        """Before: candidates está ordenado por preferencia.
+        During: restringe el panel y delega todos los filtros a ``resolve``.
+        After: devuelve la primera resolución válida o conserva los descartes.
+        """
+        skipped = []
+        for backend_key in candidates:
+            panel = dict(asignaciones)
+            data = dict(asignaciones["lentes_p34"])
+            data["candidatos"] = [
+                candidate
+                for candidate in data["candidatos"]
+                if candidate.get("backend_key") == backend_key
+            ]
+            panel["lentes_p34"] = data
+            try:
+                return resolve(
+                    panel,
+                    "lentes_p34",
+                    backend_keys,
+                    excluir_familias=tuple(
+                        excluded | {family.casefold() for family in extra_excluded}
+                    ),
+                )
+            except SinCandidatoError as exc:
+                skipped.extend(exc.saltados)
+            except AsignacionError as exc:
+                skipped.append({"candidato": backend_key, "motivo": str(exc)})
+        raise SinCandidatoError(f"sin candidato valido para papel {role}", skipped)
+
+    revision_1 = resolve_role("lector", ("BA258", "BA259"))
+    revision_2 = resolve_role(
+        "verificador", ("BA256", "BA257"), (revision_1["info"]["familia"],)
+    )
+    return {"revision_1": revision_1, "revision_2": revision_2}
+
+
 def derive_role_models_builder(asignaciones, backend_keys):
     """Before: im.builder tiene candidatos. During: resuelve el primero valido. After: devuelve su modelo."""
     return resolve(asignaciones, "im.builder", backend_keys)["info"]["model"]

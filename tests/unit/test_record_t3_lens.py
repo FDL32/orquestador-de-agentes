@@ -453,11 +453,10 @@ def test_identity_flags_are_rejected_by_argparse_without_write(tmp_path):
     assert _scorecard_bytes(tmp_path) == before
 
 
-def test_t3_session_identity_comes_from_registry(tmp_path):
-    """m-03: el candidato t3_session usa registro_backend_key y registro v2."""
+def test_backend_identity_comes_from_registry(tmp_path):
+    """m-03: el candidato del panel usa identidad del registro v2."""
     config = ed.load_motor_config()
-    candidate = config["asignaciones"]["lentes_p34"]["candidatos"][1]
-    key = candidate["registro_backend_key"]
+    key = "BA256"
     nonce = _emit(tmp_path, nonce="nonce-gemini")
     output = tmp_path / "gemini.txt"
     output.write_text(nonce, encoding="utf-8")
@@ -470,7 +469,6 @@ def test_t3_session_identity_comes_from_registry(tmp_path):
     assert row["backend_key"] == key
     assert row["backend"] == registry["backend"]
     assert row["model"] == registry["model"]
-    assert registry["canal"] == "t3_session"
 
 
 def test_issuer_backend_key_is_not_counted_but_other_candidate_is(tmp_path):
@@ -487,9 +485,7 @@ def test_issuer_backend_key_is_not_counted_but_other_candidate_is(tmp_path):
     issuer_output.write_text(nonce, encoding="utf-8")
     assert _run(tmp_path, issuer_output, nonce=nonce, candidato="BA258").returncode == 0
 
-    gemini_key = ed.load_motor_config()["asignaciones"]["lentes_p34"]["candidatos"][1][
-        "registro_backend_key"
-    ]
+    gemini_key = "BA256"
     other_output = tmp_path / "other.txt"
     other_output.write_text(nonce, encoding="utf-8")
     assert (
@@ -503,10 +499,7 @@ def test_issuer_backend_key_is_not_counted_but_other_candidate_is(tmp_path):
 def test_two_registered_lenses_pass_audit_commit_and_missing_receipt_fails(tmp_path):
     """m-13: dos filas válidas acreditan; quitar el recibo bloquea el audit."""
     nonce = _emit(tmp_path, nonce="nonce-audit")
-    config = ed.load_motor_config()
-    gemini_key = config["asignaciones"]["lentes_p34"]["candidatos"][1][
-        "registro_backend_key"
-    ]
+    gemini_key = "BA256"
     for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
         output = tmp_path / f"{name}.txt"
         output.write_text(nonce, encoding="utf-8")
@@ -551,10 +544,7 @@ def test_m07_check_family_subprocess_counts_registered_t3_lenses(tmp_path):
     assert "cero lentes contadas" in empty.stdout
 
     nonce = _emit(destination, commit=tip, nonce="nonce-m07")
-    config = ed.load_motor_config()
-    gemini_key = config["asignaciones"]["lentes_p34"]["candidatos"][1][
-        "registro_backend_key"
-    ]
+    gemini_key = "BA256"
     for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
         output = destination / f"{name}.txt"
         output.write_text(nonce, encoding="utf-8")

@@ -477,7 +477,7 @@ def _health_line(root: Path) -> str:
 _LAYER_ROLES = ("orchestrator", "manager", "revisor", "builder")
 
 
-# ASIGNACIONES:BEGIN sha=2c31677458a795bc
+# ASIGNACIONES:BEGIN sha=6c475bffb7c4c096
 # **Asignaciones del vuelo**:
 # refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 # - co [alto]: claude:claudeAgent/claude-sonnet-5-5
@@ -490,7 +490,7 @@ _LAYER_ROLES = ("orchestrator", "manager", "revisor", "builder")
 # - tr.triador [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
 # - tr.revisor [medio]: codex gpt-5.6-luna > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 # - tr.subagentes [base]: gemma nan/gemma4 PENDIENTE > qwen nan/qwen3.6 PENDIENTE
-# - lentes_p34 [medio]: qwen nan/qwen3.6 > gemini:antigravity/gemini-3.8-flash-high > gemma nan/gemma4 PENDIENTE > mistral mistral-large-2512 PENDIENTE > codestral codestral-2508 PENDIENTE > deepseek opencode/deepseek-v4.1-flash-free > glm nan/glm5.3
+# - lentes_p34 [medio]: deepseek nan/deepseek-v4-flash > mimo nan/mimo-v2.6-flash > qwen nan/qwen3.6 > gemma nan/gemma4 > mistral mistral-large-2512 PENDIENTE > codestral codestral-2508 PENDIENTE > deepseek opencode/deepseek-v4.1-flash-free > glm nan/glm5.3
 # - lente_de_cierre [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5 > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 # - bucle_retro [medio]: codex gpt-5.6-luna > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 # cambio: pega messageId; edita asignaciones.<puesto>.candidatos; ejecuta render_asignaciones.py --apply.

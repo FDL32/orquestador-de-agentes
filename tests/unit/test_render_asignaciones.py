@@ -287,7 +287,7 @@ def test_m08_hook_uses_assignments_and_keeps_legacy_fallback(tmp_path):
     root, _ = _hook_fixture(tmp_path)
     section = hook._role_section(root)
     assert "Asignaciones del vuelo" in section
-    assert "gemini:antigravity/gemini-3.8-flash-high" in section
+    assert "deepseek nan/deepseek-v4-flash" in section
     assert "codex gpt-5.6-luna" in section
     assert "role-model-builder" not in section
     assert "role-model-reviewer" not in section

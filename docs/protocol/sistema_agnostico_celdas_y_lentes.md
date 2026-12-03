@@ -40,7 +40,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=2c31677458a795bc -->
+<!-- ASIGNACIONES:BEGIN sha=6c475bffb7c4c096 -->
 **Asignaciones del vuelo**:
 refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 - co [alto]: claude:claudeAgent/claude-sonnet-5-5
@@ -53,7 +53,7 @@ refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 - tr.triador [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
 - tr.revisor [medio]: codex gpt-5.6-luna > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 - tr.subagentes [base]: gemma nan/gemma4 PENDIENTE > qwen nan/qwen3.6 PENDIENTE
-- lentes_p34 [medio]: qwen nan/qwen3.6 > gemini:antigravity/gemini-3.8-flash-high > gemma nan/gemma4 PENDIENTE > mistral mistral-large-2512 PENDIENTE > codestral codestral-2508 PENDIENTE > deepseek opencode/deepseek-v4.1-flash-free > glm nan/glm5.3
+- lentes_p34 [medio]: deepseek nan/deepseek-v4-flash > mimo nan/mimo-v2.6-flash > qwen nan/qwen3.6 > gemma nan/gemma4 > mistral mistral-large-2512 PENDIENTE > codestral codestral-2508 PENDIENTE > deepseek opencode/deepseek-v4.1-flash-free > glm nan/glm5.3
 - lente_de_cierre [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5 > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 - bucle_retro [medio]: codex gpt-5.6-luna > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 cambio: pega messageId; edita asignaciones.<puesto>.candidatos; ejecuta render_asignaciones.py --apply.
@@ -86,6 +86,15 @@ El registrador ata la fila del scorecard al commit, al nonce, a la identidad
 del panel y al hilo T3; la independencia es operacional, no criptográfica. La
 integración vuelve a ser scripts/flight/integrate_ticket.py, por fast-forward
 o por --cherry-pick del wrapper; nunca se ejecuta git cherry-pick manual.
+
+### 4.2 Papeles fijos del panel P34
+
+El esquema aprobado de P34 resuelve dos revisiones con papel, no solo por
+familia. La revision 1 es el lector/triador: se intenta BA258 (qwen) y su
+unica reserva es BA259 (gemma4). La revision 2 es el verificador: se intenta
+BA256 (deepseek) y despues BA257 (mimo), excluyendo las familias ya usadas y
+las del autor y del revisor. Si BA256 y BA257 no son elegibles, el resolvedor
+falla; nunca recicla BA259 ni otro candidato del panel para cubrir ese papel.
 
 ## 5. Riesgos y limites
 - Un selector demasiado flexible esconde cambios: el plan resuelto se imprime y se guarda en el ledger del vuelo con su hash.

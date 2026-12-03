@@ -2653,8 +2653,9 @@
     "eligible_coverage": {
       "MANAGER_REVIEW:repo_motor": {
         "backend_keys": [
+          "BA256",
+          "BA257",
           "BA258",
-          "BA270",
           "BA259",
           "BA150",
           "BA151",
@@ -3536,25 +3537,28 @@
     "lentes_p34": {
       "candidatos": [
         {
+          "backend_key": "BA256",
+          "orden": {
+            "messageId": "cd332b51-64f7-4a79-92c5-2b88a4e8c623"
+          }
+        },
+        {
+          "backend_key": "BA257",
+          "orden": {
+            "messageId": "cd332b51-64f7-4a79-92c5-2b88a4e8c623"
+          }
+        },
+        {
           "backend_key": "BA258",
           "orden": {
             "messageId": "0ab5373a-0d35-49e7-af4f-e3e7c38d8c15"
           }
         },
         {
-          "tipo": "t3_session",
-          "familia": "gemini",
-          "nivel": "medio",
-          "instanceId": "antigravity",
-          "model": "gemini-3.8-flash-high",
-          "effort": "high",
-          "registro_backend_key": "BA270",
+          "backend_key": "BA259",
           "orden": {
-            "messageId": "2ebbe20e-2f64-48ad-b298-3187da4861cc"
+            "messageId": "cd332b51-64f7-4a79-92c5-2b88a4e8c623"
           }
-        },
-        {
-          "backend_key": "BA259"
         },
         {
           "backend_key": "BA150"

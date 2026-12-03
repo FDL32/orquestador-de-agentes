@@ -133,7 +133,7 @@ def test_real_registry_ceiling_ignores_backend_specific_usage_field():
     assert (
         result["techo"]
         == cfg["ensemble_registry"]["uso_maximo_por_tipo"]["medio"]
-        == 7000
+        == 14000
     )
 
 

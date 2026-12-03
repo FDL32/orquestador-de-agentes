@@ -995,6 +995,85 @@ def test_m12_real_backends_and_required_assignments():
     )
 
 
+def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
+    """Before: el panel comparte candidatos pero no papeles explícitos.
+    During: resuelve lector y verificador excluyendo las familias de la celda.
+    After: ambos papeles son deterministas y todas las familias son distintas.
+    """
+    module = _load_module()
+    document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+
+    for _cell in ("tr", "im"):
+        panel = module.resolve_panel_lentes_p34(
+            assignments, backend_keys, autor_familia="codex", revisor_familia="claude"
+        )
+        assert panel["revision_1"]["info"]["backend_key"] == "BA258"
+        assert panel["revision_2"]["info"]["backend_key"] in {"BA256", "BA257"}
+        families = {
+            panel["revision_1"]["info"]["familia"],
+            panel["revision_2"]["info"]["familia"],
+            "codex",
+            "claude",
+        }
+        assert len(families) == 4
+
+
+def test_panel_lentes_p34_reserva_lector_es_ba259():
+    """Before: BA258 queda excluido por la familia del autor.
+    During: resuelve el papel lector con su única reserva declarada.
+    After: revision_1 es BA259, nunca un candidato distinto.
+    """
+    module = _load_module()
+    document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    result = module.resolve_panel_lentes_p34(
+        assignments,
+        document["ensemble_registry"]["backend_keys"],
+        autor_familia="qwen",
+        revisor_familia="claude",
+    )
+    assert result["revision_1"]["info"]["backend_key"] == "BA259"
+
+
+def test_panel_lentes_p34_no_recurre_a_ba259_si_falla_verificador():
+    """Before: BA256 y BA257 pueden quedar fuera por nivel.
+    During: fuerza ese estado en una copia de registro, dejando BA259 elegible.
+    After: el papel verificador falla explícitamente y no devuelve BA259.
+    """
+    module = _load_module()
+    document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    backend_keys = json.loads(json.dumps(document["ensemble_registry"]["backend_keys"]))
+    backend_keys["BA256"]["niveles"] = ["premium"]
+    backend_keys["BA257"]["niveles"] = ["premium"]
+    with pytest.raises(module.SinCandidatoError):
+        module.resolve_panel_lentes_p34(
+            assignments, backend_keys, autor_familia="codex", revisor_familia="claude"
+        )
+
+
+def test_panel_lentes_p34_reserva_lector_requiere_orden():
+    """Before: BA259 es la única reserva del lector pero no tiene orden.
+    During: elimina su orden efectiva en una copia de asignaciones.
+    After: la reserva no se considera elegible y la resolución falla.
+    """
+    module = _load_module()
+    document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    assignments = json.loads(json.dumps(assignments))
+    ba259 = next(
+        item
+        for item in assignments["lentes_p34"]["candidatos"]
+        if item.get("backend_key") == "BA259"
+    )
+    ba259.pop("orden", None)
+    with pytest.raises(module.SinCandidatoError):
+        module.resolve_panel_lentes_p34(
+            assignments,
+            document["ensemble_registry"]["backend_keys"],
+            autor_familia="qwen",
+            revisor_familia="claude",
+        )
+
+
 def test_mutation_extra_backend_key_changes_backends_list(tmp_path):
     """Before: hay una lista base de backends. During: anade una clave solo en una copia. After: la lista deja de coincidir."""
     module = _load_module()
@@ -1013,8 +1092,9 @@ def test_real_derived_eligible_and_pending_posts():
     module = _load_module()
     document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
     assert module.derive_eligible(assignments, document) == [
+        "BA256",
+        "BA257",
         "BA258",
-        "BA270",
         "BA259",
         "BA150",
         "BA151",
@@ -1111,14 +1191,14 @@ def test_real_derived_eligible_and_pending_posts():
         excluir_familias=("codex", "claude", "qwen"),
     )
     assert (first["candidato"]["backend_key"], first["info"]["familia"]) == (
-        "BA258",
-        "qwen",
+        "BA256",
+        "deepseek",
     )
     assert (second["info"]["tipo"], second["info"]["familia"]) == (
-        "t3_session",
-        "gemini",
+        "backend_key",
+        "deepseek",
     )
-    assert second["candidato"]["instanceId"] == "antigravity"
+    assert second["candidato"]["backend_key"] == "BA256"
 
 
 def test_cli_main_success_pending_and_unreadable(tmp_path, capsys):
@@ -1145,7 +1225,7 @@ def test_cli_main_success_pending_and_unreadable(tmp_path, capsys):
         == 0
     )
     payload = json.loads(capsys.readouterr().out)
-    assert payload["candidato"]["backend_key"] == "BA258"
+    assert payload["candidato"]["backend_key"] == "BA256"
     assert (
         module.main(["im.revisor", "--agents-json", str(tmp_path / "missing.json")])
         == 3
