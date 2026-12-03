@@ -94,7 +94,12 @@ def _load_receipt_module():
     After: return the loaded module, or raise OSError if it cannot load.
     """
     if __package__:
-        from scripts.flight import check_pipeline_close_receipt as module
+        try:
+            from scripts.flight import check_pipeline_close_receipt as module
+        except ImportError as exc:
+            raise OSError(
+                f"no se pudo cargar scripts.flight.check_pipeline_close_receipt: {exc}"
+            ) from exc
 
         return module
     receipt_path = (
@@ -114,6 +119,22 @@ def _load_receipt_module():
     except Exception as exc:  # pragma: no cover - defensivo
         raise OSError(f"no se pudo cargar {receipt_path}: {exc}") from exc
     return module
+
+
+class _LazyReceiptModule:
+    """Before: tests pueden monkeypatchear atributos de este nombre ANTES de
+        que nada lo use de verdad.
+    During: cualquier atributo leido (salvo que ya este monkeypatcheado como
+        atributo de instancia) dispara la carga perezosa real.
+    After: delega al modulo real; un fallo de carga propaga como OSError.
+    """
+
+    def __getattr__(self, name: str):
+        module = _load_receipt_module()
+        return getattr(module, name)
+
+
+check_pipeline_close_receipt = _LazyReceiptModule()
 
 
 SESSION_TYPE_RELPATH = Path(".agent") / "runtime" / "session" / "session_type.json"
@@ -602,13 +623,11 @@ def _check_main_receipt(
             )
         sha = line.get("local_sha", "")
         try:
-            receipt_module = _load_receipt_module()
-        except OSError as exc:
-            return f"verificador no disponible: {exc}"
-        try:
-            result = receipt_module.verify(
+            result = check_pipeline_close_receipt.verify(
                 project_root, sha, project_root, ensayo=False
             )
+        except OSError as exc:
+            return f"verificador no disponible: {exc}"
         except Exception as exc:
             return f"excepcion del verificador: {type(exc).__name__}: {exc}"
         if not result.ok:
