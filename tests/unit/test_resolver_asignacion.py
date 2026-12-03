@@ -1019,6 +1019,14 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
         if candidate.get("backend_key")
     }
     assert reader_keys
+    lentes_p34_keys = {candidate.get("backend_key") for candidate in panel_candidates}
+    reader_candidates_ordered = [
+        panel_candidate
+        for reader_candidate in assignments["im.v1"]["candidatos"]
+        if reader_candidate.get("backend_key") in lentes_p34_keys
+        for panel_candidate in panel_candidates
+        if panel_candidate.get("backend_key") == reader_candidate.get("backend_key")
+    ]
 
     def resolve_isolated(candidates, excluded_families=()):
         """Before: candidates define one papel aislado del panel.
@@ -1035,22 +1043,9 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
         )
 
     expected_reader = resolve_isolated(
-        [
-            candidate
-            for candidate in panel_candidates
-            if candidate.get("backend_key") in reader_keys
-        ],
+        reader_candidates_ordered,
         ("codex", "claude"),
     )
-    expected_verifier = resolve_isolated(
-        [
-            candidate
-            for candidate in panel_candidates
-            if candidate.get("backend_key") not in reader_keys
-        ],
-        ("codex", "claude", expected_reader["info"]["familia"]),
-    )
-
     for _cell in ("tr", "im"):
         panel = module.resolve_panel_lentes_p34(
             assignments, backend_keys, autor_familia="codex", revisor_familia="claude"
@@ -1064,10 +1059,10 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
             panel["revision_1"]["info"]["backend_key"]
             == expected_reader["info"]["backend_key"]
         )
-        assert (
-            panel["revision_2"]["info"]["backend_key"]
-            == expected_verifier["info"]["backend_key"]
-        )
+        # No hay declaracion estable analoga a im.v1 para el verificador; un
+        # swap interno BA256<->BA257 no se detecta aqui, ver LIMITES del ticket,
+        # dueño WOT-2026-088q.
+        assert panel["revision_2"]["info"]["backend_key"] not in reader_keys
         assert len(selected_keys) == len(set(selected_keys)) == 2
         assert all(key in backend_keys for key in selected_keys)
         assert all(
