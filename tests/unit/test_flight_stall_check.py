@@ -4221,7 +4221,7 @@ def test_nan_projected_exhaustion_aviso_antes_del_reinicio_y_urgente_bajo_siete_
     source = tmp_path / "source.json"
     _nan_source(
         source,
-        [{"credits": 6000, "rate_24h": 100, "nivel": "medio", "autorizacion": "m1"}],
+        [{"credits": 13000, "rate_24h": 100, "nivel": "medio", "autorizacion": "m1"}],
     )
     kilo = tmp_path / "kilo.json"
     _nan_source(kilo, [])
@@ -4234,7 +4234,7 @@ def test_nan_projected_exhaustion_aviso_antes_del_reinicio_y_urgente_bajo_siete_
     assert '"nan_projection_level": "AVISO"' in aviso.out
     _nan_source(
         source,
-        [{"credits": 6000, "rate_24h": 200, "nivel": "medio", "autorizacion": "m1"}],
+        [{"credits": 13000, "rate_24h": 200, "nivel": "medio", "autorizacion": "m1"}],
     )
     urgente = box.tick("--test-detector", "presupuesto-nan")
     assert '"nan_projection_level": "URGENTE"' in urgente.out
@@ -4261,7 +4261,7 @@ def test_nan_user_request_se_permite_y_conserva_recibo(box, monkeypatch, tmp_pat
         source,
         [
             {
-                "credits": 6000,
+                "credits": 13000,
                 "rate_24h": 50,
                 "nivel": "medio",
                 "autorizacion": "user-msg-1",
@@ -4366,13 +4366,13 @@ def test_nan_mutation_fecha_de_agotamiento_aplica_umbrales(box, monkeypatch, tmp
     ).isoformat()
     _nan_source(
         source,
-        [{"credits": 6000, "rate_24h": 100, "nivel": "medio", "autorizacion": "m1"}],
+        [{"credits": 13000, "rate_24h": 100, "nivel": "medio", "autorizacion": "m1"}],
     )
     aviso = box.tick("--test-detector", "presupuesto-nan")
     assert '"nan_projection_level": "AVISO"' in aviso.out
     _nan_source(
         source,
-        [{"credits": 6000, "rate_24h": 200, "nivel": "medio", "autorizacion": "m1"}],
+        [{"credits": 13000, "rate_24h": 200, "nivel": "medio", "autorizacion": "m1"}],
     )
     urgente = box.tick("--test-detector", "presupuesto-nan")
     assert '"nan_projection_level": "URGENTE"' in urgente.out
@@ -4479,7 +4479,7 @@ def test_nan_ritmo_implicito_es_creditos_por_dia_y_publica_24h(
 ):
     """221a R2 B1: el fallback used/24.0 es horario, pero la proyeccion usa dias."""
     source = tmp_path / "source.json"
-    _nan_source(source, [{"credits": 1000, "nivel": "medio"}])
+    _nan_source(source, [{"credits": 13000, "nivel": "medio"}])
     kilo = tmp_path / "kilo.json"
     _nan_source(kilo, [])
     _enable_nan_sources(box, monkeypatch, source, kilo)
@@ -4491,7 +4491,7 @@ def test_nan_ritmo_implicito_es_creditos_por_dia_y_publica_24h(
     result = box.tick("--test-detector", "presupuesto-nan")
 
     assert '"nan_projection_level": "URGENTE"' in result.out
-    assert "hallazgos= 1" in result.out
+    assert "hallazgos= 2" in result.out
     assert '"ritmo_observado_24h": 1000.0' in result.out
 
 
@@ -4626,7 +4626,7 @@ def test_nan_mutation_tope_es_por_registro_y_acepta_la_frontera(
     _nan_source(
         source,
         [
-            {"credits": 7000, "nivel": "medio"},
+            {"credits": 14000, "nivel": "medio"},
             {"credits": 100, "nivel": "alto"},
         ],
     )
@@ -4663,7 +4663,7 @@ def test_nan_projected_exhaustion_exactly_at_reset_is_not_warning(box):
     """221a R2 M2: agotamiento exactamente en el reinicio no avisa."""
     now = dt.datetime(2026, 11, 22, tzinfo=dt.timezone.utc)
     box.m.NAN_RESET_AT = (now + dt.timedelta(days=30)).isoformat()
-    projection = box.m._nan_projection(0, 7000 / (30 * 24), now)
+    projection = box.m._nan_projection(0, 14000 / (30 * 24), now)
 
     assert projection["nivel"] is None
 
@@ -4717,7 +4717,7 @@ def test_nan_sqlite_metadata_antiguo_mata_limit1(box, monkeypatch, tmp_path):
 def test_nan_pool_agotado_con_ritmo_cero_da_hallazgo(box, monkeypatch, tmp_path):
     """221a R2 H1/m3: used >= pool con ritmo 0 es agotamiento observable, no silencio."""
     source = tmp_path / "source.json"
-    _nan_source(source, [{"credits": 7000, "nivel": "medio", "ritmo_24h": 0}])
+    _nan_source(source, [{"credits": 14000, "nivel": "medio", "ritmo_24h": 0}])
     kilo = tmp_path / "kilo.json"
     _nan_source(kilo, [{"credits": 0, "nivel": "medio"}])
     _enable_nan_sources(box, monkeypatch, source, kilo)
@@ -5708,7 +5708,11 @@ def test_nan_pool_techo_14000_cubre_todas_las_declaraciones_y_frontera(box):
     limites = [
         item["limite"]
         for item in config["ensemble_registry"]["backend_keys"].values()
-        if isinstance(item, dict) and "limite" in item
+        if (
+            isinstance(item, dict)
+            and item.get("presupuesto") == "nan_creditos"
+            and isinstance(item.get("limite"), (int, float))
+        )
     ]
     assert len(limites) == 15
     assert limites == [14000] * len(limites)
@@ -5719,8 +5723,9 @@ def test_nan_pool_techo_14000_cubre_todas_las_declaraciones_y_frontera(box):
         "premium": 14000,
     }
     assert box.m.NAN_POOL_CREDITS == 14000.0
-    below = box.m._nan_projection(13999.0, 0.0, box.clock.now)
-    above = box.m._nan_projection(14000.0, 0.0, box.clock.now)
+    now = dt.datetime.fromtimestamp(box.clock.now, dt.timezone.utc)
+    below = box.m._nan_projection(13999.0, 0.0, now)
+    above = box.m._nan_projection(14000.0, 0.0, now)
     assert below["pool"] - 13999.0 == 1.0
     assert above["pool"] - 14000.0 == 0.0
 
