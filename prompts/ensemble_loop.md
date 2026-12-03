@@ -239,7 +239,7 @@ tests contra `ensemble_dispatch`):
    lente que cita `fichero:linea` REAL y aun asi afirma una premisa FALSA sobre esa cita -- porque
    el puntero es real y ningun filtro de "exige fichero:linea" lo atrapa (NON-GOAL declarado en el
    docstring de `filter_lens_output.py`). Ese caso sigue exigiendo lectura humana/Manager de la
-   cita contra el arbol real. Usa la plantilla `prompts/_shared/encargo_corto_template.md` para encargos cortos a lentes/V1.
+   cita contra el arbol real. Usa la plantilla `prompts/_shared/encargo_corto_template.md` para encargos cortos a lentes/V1. La disponibilidad previa de cada lente (ver 3.1) no la repite este punto.
 
 ### 3.7 Cuarentena por cuota/red/`unknown` del canal `agent` (WOT-2026-086k, ampliado por WOT-2026-086u)
 
