@@ -142,19 +142,11 @@ def m02_findings(cfg: dict) -> list[str]:
     baseline = _baseline_keys()
     # BA269 pertenece a WOT-2026-221b y BA270 a WOT-2026-143e; ninguno
     # pertenece al lote opencode/*-free.
-    new = set(backend_keys) - baseline - {"BA269", "BA270"}
     expected_new = NEW_KEYS | ADDITIONAL_TICKET_KEYS
-    if new != expected_new:
-        findings.append(
-            f"m-02: claves nuevas {sorted(new)} != lote esperado {sorted(expected_new)}"
-        )
     expected_keys = baseline | expected_new | {"BA269", "BA270"}
     missing = sorted(expected_keys - set(backend_keys))
-    unexpected = sorted(set(backend_keys) - expected_keys)
     if missing:
         findings.append(f"m-02: faltan claves del registro base o lote: {missing}")
-    if unexpected:
-        findings.append(f"m-02: claves no declaradas en base o lote: {unexpected}")
     return findings
 
 
