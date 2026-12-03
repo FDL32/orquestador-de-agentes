@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from scripts import check_guard_wiring as wiring, check_push_authority as authority
+from scripts.flight import check_pipeline_close_receipt as receipt, check_presuite
 
 
 MOTOR_ROOT = Path(__file__).resolve().parents[2]
@@ -318,13 +319,112 @@ def test_real_main_creation_without_receipt_is_warn_or_rejected(
     assert "recibo" in result.stderr.lower()
 
 
-def test_real_end_to_end_ensayo_receipt_then_blocking_push(tmp_path: Path) -> None:
-    _remote, work, sha = _real_push_sandbox(tmp_path)
-    from scripts.flight import check_pipeline_close_receipt as receipt
+def test_real_end_to_end_ensayo_receipt_then_blocking_push(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """PS ensayo precedes PP receipt creation and the enforced push accepts.
 
-    ensayo = receipt.verify(work, sha, work, ensayo=True)
-    assert ensayo.ok
-    _write_real_receipt(work, sha)
+    Before: a real Git push sandbox has no close receipt.
+    During: run the production PS and PP entry points, then perform the native
+        enforced push.  PS executes all named checks and can take tens of
+        seconds on a real machine; that cost is intentional for this path test.
+    After: ensayo tolerates the absent receipt, PP writes the real receipt, and
+        the enforced push returns zero.  A forced non-ensayo PS verifier fails
+        before receipt creation, proving that the ensayo branch is exercised.
+    """
+    _remote, work, sha = _real_push_sandbox(tmp_path)
+    assert _push(work).returncode == 0
+    (work / "README").write_text("candidate\n", encoding="utf-8")
+    assert _git(work, "add", "README").returncode == 0
+    assert _git(work, "commit", "-m", "candidate").returncode == 0
+    remote_sha = sha
+    sha = _git(work, "rev-parse", "HEAD").stdout.strip()
+
+    state = {
+        "pipeline_id": "WOT-2026-239d-test",
+        "sha_by_repo": {"motor": sha},
+        "remote_sha_by_repo": {"motor": remote_sha},
+        "phases": {
+            phase: {
+                "verdict": "GREEN",
+                "rc": 0,
+                "started_at": f"2026-01-01T00:0{index}:00+00:00",
+                "finished_at": f"2026-01-01T00:0{index}:30+00:00",
+                "duration_s": 30.0,
+                "sha256": phase.lower(),
+                "tested_sha": sha if phase == "S" else None,
+            }
+            for index, phase in enumerate(("K", "L1", "S"), start=1)
+        },
+        "evidence": {phase: {"sha256": phase.lower()} for phase in ("K", "L1", "S")},
+    }
+    state["ps.motor." + sha] = {
+        "verdict": "GREEN",
+        "rc": 0,
+        "started_at": "2026-01-01T00:02:00+00:00",
+        "finished_at": "2026-01-01T00:02:30+00:00",
+        "output": "PS: GREEN\n",
+        "sha": sha,
+    }
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(
+        check_presuite,
+        "_run_precommit_prepush",
+        lambda _root: (0, "pre-push checks green", 0.0),
+    )
+
+    ps_rc = check_presuite.run_ps(
+        "motor", work, MOTOR_ROOT, sha, tmp_path / "ps-evidence", state=state
+    )
+    ps_output = capsys.readouterr().out
+    assert ps_rc != 0  # Other sandbox-only PS checks are intentionally visible.
+    assert "STEP PS2: GREEN" in ps_output
+    assert "recibo-ensayo" not in ps_output
+    assert not list(
+        (work / ".agent" / "runtime" / "pipeline_close").glob("receipt_*.json")
+    )
+
+    original_receipt_verify = check_presuite._receipt_verify
+
+    def force_real_receipt(*args, **kwargs):
+        del kwargs
+        return receipt.verify(*args, ensayo=False)
+
+    monkeypatch.setattr(check_presuite, "_receipt_verify", force_real_receipt)
+    mutant_rc = check_presuite.run_ps(
+        "motor", work, MOTOR_ROOT, sha, tmp_path / "mutant-evidence", state=state
+    )
+    assert mutant_rc != 0
+    mutant_output = capsys.readouterr().out
+    assert "STEP PS2: FAIL" in mutant_output
+    assert "recibo" in (tmp_path / "mutant-evidence" / "PS2.log").read_text(
+        encoding="utf-8"
+    )
+    monkeypatch.setattr(check_presuite, "_receipt_verify", original_receipt_verify)
+
+    suite_record = work / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    suite_record.parent.mkdir(parents=True, exist_ok=True)
+    suite_record.write_text(
+        json.dumps(
+            {
+                "started_at": "2026-01-01T00:03:00+00:00",
+                "finished_at": "2026-01-01T00:04:00+00:00",
+                "duration_s": 60.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pp_rc = check_presuite.run_pp("motor", work, MOTOR_ROOT, sha, state_path)
+    receipt_files = list(
+        (work / ".agent" / "runtime" / "pipeline_close").glob("receipt_*.json")
+    )
+    assert pp_rc == 0, json.dumps(
+        json.loads(receipt_files[0].read_text(encoding="utf-8"))
+        if receipt_files
+        else {"receipt": "missing"}
+    )
     assert receipt.verify(work, sha, work).ok
     pushed = _push(work, enforce=True)
     assert pushed.returncode == 0, pushed.stderr

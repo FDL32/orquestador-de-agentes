@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 from scripts import check_push_authority as cpa
@@ -21,6 +25,85 @@ def _declare(root: Path, tipo: str) -> Path:
 
 MAIN_REFS = ["refs/heads/main"]
 BRANCH_REFS = ["refs/heads/feature-x"]
+
+
+def _build_single_script_rig(tmp_path: Path) -> tuple[Path, Path, dict[str, str], str]:
+    """Monta un repo real con solo el script de autoridad disponible."""
+    repo_root = Path(__file__).resolve().parents[2]
+    bare = tmp_path / "bare.git"
+    work = tmp_path / "work"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("GIT_", "PRE_COMMIT", "DESIGN_PUSH"))
+    }
+    subprocess.run(
+        ["git", "init", "--bare", "-q", "-b", "main", str(bare)],
+        env=env,
+        check=True,
+    )
+    work.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=work, env=env, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "t@example.invalid"],
+        cwd=work,
+        env=env,
+        check=True,
+    )
+    subprocess.run(["git", "config", "user.name", "t"], cwd=work, env=env, check=True)
+    scripts_dir = work / "scripts"
+    scripts_dir.mkdir()
+    script = scripts_dir / "check_push_authority.py"
+    shutil.copyfile(repo_root / "scripts" / "check_push_authority.py", script)
+    (work / "initial.txt").write_text("initial\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "initial.txt"], cwd=work, env=env, check=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "initial"], cwd=work, env=env, check=True
+    )
+    sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=work,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return work, script, env, sha
+
+
+def test_script_copied_alone_without_flight_imports_fine(tmp_path: Path) -> None:
+    work, script, env, sha = _build_single_script_rig(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, str(script), "--native", "origin", "unused"],
+        cwd=work,
+        env=env,
+        input=f"refs/heads/feature-x {sha} refs/heads/feature-x {'0' * 40}\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 0
+    assert "FileNotFoundError" not in output
+    assert "ModuleNotFoundError" not in output
+    assert "check_pipeline_close_receipt.py" not in output
+
+
+def test_receipt_verifier_missing_module_fails_closed(tmp_path: Path) -> None:
+    work, script, env, sha = _build_single_script_rig(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, str(script), "--native", "origin", "unused"],
+        cwd=work,
+        env=env,
+        input=f"refs/heads/main {sha} refs/heads/main {'0' * 40}\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 1
+    assert "verificador no disponible" in output
+    assert "check_pipeline_close_receipt.py" in output
 
 
 def test_040z_diseno_push_a_main_bloquea(tmp_path: Path) -> None:

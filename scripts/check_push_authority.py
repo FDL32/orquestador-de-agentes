@@ -87,20 +87,33 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-if __package__:
-    import scripts.flight.check_pipeline_close_receipt as check_pipeline_close_receipt
-else:
-    _receipt_path = (
+def _load_receipt_module():
+    """Before: the receipt verifier may not be imported yet.
+    During: import it lazily, as a package or by file location, only when a
+        main-ref push actually needs it.
+    After: return the loaded module, or raise OSError if it cannot load.
+    """
+    if __package__:
+        from scripts.flight import check_pipeline_close_receipt as module
+
+        return module
+    receipt_path = (
         Path(__file__).with_name("flight") / "check_pipeline_close_receipt.py"
     )
-    _receipt_spec = importlib.util.spec_from_file_location(
-        "check_pipeline_close_receipt_native", _receipt_path
+    spec = importlib.util.spec_from_file_location(
+        "check_pipeline_close_receipt_native", receipt_path
     )
-    if _receipt_spec is None or _receipt_spec.loader is None:
-        raise ImportError(f"no se pudo cargar {_receipt_path}")
-    check_pipeline_close_receipt = importlib.util.module_from_spec(_receipt_spec)
-    sys.modules[_receipt_spec.name] = check_pipeline_close_receipt
-    _receipt_spec.loader.exec_module(check_pipeline_close_receipt)
+    if spec is None or spec.loader is None:
+        raise OSError(f"no se pudo cargar {receipt_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except OSError:
+        raise
+    except Exception as exc:  # pragma: no cover - defensivo
+        raise OSError(f"no se pudo cargar {receipt_path}: {exc}") from exc
+    return module
 
 
 SESSION_TYPE_RELPATH = Path(".agent") / "runtime" / "session" / "session_type.json"
@@ -510,7 +523,10 @@ def run(
                 for ln in data["lines"]
                 if isinstance(ln, dict)
             ]
-        return evaluate(project_root, refs, environment, log_escape=not from_native)
+        verdict = evaluate(project_root, refs, environment, log_escape=not from_native)
+        if _receipt_verifier_unavailable(receipt_error) and verdict == 0:
+            return 1
+        return verdict
     except OSError as exc:
         print(f"[push-authority] ERROR: {exc}", file=sys.stderr)
         return 2
@@ -557,6 +573,8 @@ def native_gate(
         if common is None:
             raise OSError("no se pudo resolver el git-common-dir")
         write_manifest(common, remote_name, remote_url, lines, verdict)
+        if _receipt_verifier_unavailable(receipt_error) and verdict == 0:
+            return 1
         return verdict
     except OSError as exc:
         print(f"[push-authority] ERROR (manifiesto): {exc}", file=sys.stderr)
@@ -584,7 +602,11 @@ def _check_main_receipt(
             )
         sha = line.get("local_sha", "")
         try:
-            result = check_pipeline_close_receipt.verify(
+            receipt_module = _load_receipt_module()
+        except OSError as exc:
+            return f"verificador no disponible: {exc}"
+        try:
+            result = receipt_module.verify(
                 project_root, sha, project_root, ensayo=False
             )
         except Exception as exc:
@@ -592,6 +614,13 @@ def _check_main_receipt(
         if not result.ok:
             return result.reason
     return None
+
+
+def _receipt_verifier_unavailable(receipt_error: str | None) -> bool:
+    """True si `receipt_error` viene de que el modulo verificador no cargo."""
+    return bool(receipt_error) and receipt_error.startswith(
+        "verificador no disponible:"
+    )
 
 
 def effective_hooks_dir(project_root: Path) -> Path | None:

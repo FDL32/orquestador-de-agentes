@@ -207,6 +207,64 @@ def test_ensayo_still_rejects_broken_present_receipt(tmp_path: Path) -> None:
     assert "sha" in result.reason.lower()
 
 
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (("K", "finished_at"), ("PS", "finished_at")),
+        (("PS", "finished_at"), ("S", "started_at")),
+        (("S", "started_at"), ("S", "finished_at")),
+        (("S", "finished_at"), ("PP", "finished_at")),
+    ],
+)
+def test_ensayo_rejects_each_broken_temporal_link(
+    tmp_path: Path, left: tuple[str, str], right: tuple[str, str]
+) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    data["phases"][right[0]][right[1]] = data["phases"][left[0]][left[1]]
+    _write_receipt_data(tmp_path, sha, data)
+    result = receipt.verify(tmp_path, sha, tmp_path, ensayo=True)
+    assert not result.ok
+    assert "orden temporal invalido" in result.reason
+
+
+@pytest.mark.parametrize("phase", ["K", "L1", "PS", "S", "PP"])
+@pytest.mark.parametrize(
+    "mutation", ["missing_verdict", "failed_verdict", "nonzero_rc"]
+)
+def test_ensayo_rejects_broken_phase_verdict_or_rc(
+    tmp_path: Path, phase: str, mutation: str
+) -> None:
+    sha = "a" * 40
+    data = _receipt_data(tmp_path, sha)
+    if mutation == "missing_verdict":
+        del data["phases"][phase]["verdict"]
+    elif mutation == "failed_verdict":
+        data["phases"][phase]["verdict"] = "FAIL"
+    else:
+        data["phases"][phase]["rc"] = 1
+    _write_receipt_data(tmp_path, sha, data)
+    result = receipt.verify(tmp_path, sha, tmp_path, ensayo=True)
+    assert not result.ok
+
+
+def test_ensayo_rejects_mismatched_destination_link(tmp_path: Path) -> None:
+    motor = tmp_path / "motor"
+    destination = tmp_path / "destination"
+    motor.mkdir()
+    destination.mkdir()
+    sha = "a" * 40
+    data = _receipt_data(destination, sha)
+    data["motor_sha"] = "b" * 40
+    _write_receipt_data(destination, sha, data)
+    link = destination / receipt.LINK_PATH
+    link.parent.mkdir(parents=True)
+    link.write_text(json.dumps({"motor_checkout": "c" * 40}), encoding="utf-8")
+    result = receipt.verify(destination, sha, motor, ensayo=True)
+    assert not result.ok
+    assert "motor_checkout no coincide" in result.reason
+
+
 def test_destination_link_must_match_receipt_motor_sha(tmp_path: Path) -> None:
     motor = tmp_path / "motor"
     destination = tmp_path / "destination"
