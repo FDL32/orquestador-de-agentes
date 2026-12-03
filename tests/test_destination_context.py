@@ -1334,7 +1334,7 @@ def test_bare_root_warning_m01_m02_m03_diff_hashes(tmp_path):
     assert "prompts y scripts se leen del worktree propio" in warn
 
 
-def test_bare_root_warning_m04_equal_hashes_returns_none(tmp_path):
+def test_bare_root_warning_m04_equal_hashes_still_warns(tmp_path):
     """m-04: Raiz bare con HEAD == origin/main sigue emitiendo [WARN]."""
     bare_root, head_sha, origin_sha = _make_bare_motor_fixture(
         tmp_path, head_origin_diff=False
