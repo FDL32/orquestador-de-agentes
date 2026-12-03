@@ -72,6 +72,7 @@ Y como cualquier `status` distinto de `active` puede sacar al backend de los buc
 | BA191 | kiosapi_api | glm-5.3-flash-free | active |
 | BA20 | nvidia_api | z-ai/glm-5.3 | active |
 | BA21 | nvidia_api | z-ai/glm-5.3-flash | active |
+| BA210 | subq_api | subq-savant-1.4 | active |
 | BA22 | nvidia_api | deepseek-ai/deepseek-v4.1-flash | active |
 | BA23 | nvidia_api | moonshotai/kimi-k3 | active |
 | BA24 | nvidia_api | nvidia/nemotron-3-super-120b-a12b | active |

@@ -95,7 +95,7 @@ NEW_KEYS = {str(spec["key"]) for spec in LOT.values()}
 NEW_PROFILES = {str(spec["profile"]) for spec in LOT.values()}
 # WOT-2026-222a adds two non-free OpenCode nan registry keys in the same
 # agents.json; they are counted here but remain outside this free-profile LOT.
-ADDITIONAL_TICKET_KEYS = {"BA267", "BA268"}
+ADDITIONAL_TICKET_KEYS = {"BA267", "BA268", "BA210"}  # BA210 pertenece a WOT-2026-088i.
 # Forma rol_backend_familia[_caracteristica] (ensemble_profile_nomenclature.md):
 # solo minusculas; un digitos en cualquier segmento (version o tamano colado,
 # p.ej. ..._v41 o ..._40b) la rechaza; hasta 3 segmentos tras la familia

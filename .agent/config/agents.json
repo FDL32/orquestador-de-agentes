@@ -217,6 +217,18 @@
       "timeout_s": 900,
       "quota_scope": "cuenta"
     },
+    "subq_api": {
+      "executable": "",
+      "args": [],
+      "api_base_url": "https://api.subq.ai/v1/chat/completions",
+      "api_key_env": "SUBQ_API_KEY",
+      "max_tokens": 32768,
+      "discovery": {
+        "method": "path_only"
+      },
+      "timeout_s": 240,
+      "quota_scope": "cuenta"
+    },
     "default": {
       "executable": "",
       "args": [],
@@ -961,6 +973,19 @@
       "data_sensitivity": "public",
       "backend_key": "BA254",
       "repo_scope": "destino"
+    },
+    "challenger_subq_savant": {
+      "backend": "subq_api",
+      "lens_class": "texto",
+      "channel": "api",
+      "model": "subq-savant-1.4",
+      "api_key_env": "SUBQ_API_KEY",
+      "api_base_url": "https://api.subq.ai/v1/chat/completions",
+      "context": "diff-o-artefacto-publico",
+      "write": false,
+      "data_sensitivity": "public",
+      "auto_select": false,
+      "backend_key": "BA210"
     }
   },
   "ensemble_pipelines": {
@@ -2422,6 +2447,28 @@
         ],
         "nivel_max": "medio",
         "canal": "t3_session"
+      },
+      "BA210": {
+        "backend": "subq_api",
+        "lens_class": "texto",
+        "model": "subq-savant-1.4",
+        "backend_version": null,
+        "status": "active",
+        "lab": "SubQ",
+        "family": "subq",
+        "tier": "full",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "gratuito",
+        "presupuesto": "gratuito_limite",
+        "limite": null,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "WOT-2026-088i: decision de registro v2 (Regla B, nivel medio propuesto por lentes P34)",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
       }
     },
     "loop_shapes": {
@@ -2575,6 +2622,7 @@
         "Moonshot",
         "NVIDIA",
         "OpenAI",
+        "SubQ",
         "Tencent",
         "Xiaomi",
         "Zhipu"

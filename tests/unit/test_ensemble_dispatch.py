@@ -49,6 +49,9 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import check_loop_execution as cle  # noqa: E402  (WOT-2026-079a D12)
 import ensemble_dispatch as ed  # noqa: E402
 import pool_permanence_metric as ppm  # noqa: E402  (WOT-2026-079a D12)
+from ensemble_dispatch import (  # noqa: E402
+    _read_hkcu_api_key as _REAL_READ_HKCU_API_KEY,  # noqa: N812
+)
 
 
 _AGENT_DIR = _MOTOR_ROOT / ".agent"
@@ -61,6 +64,38 @@ from agents_config import (  # noqa: E402
     _migrate_1_2_to_1_3,
     _validate_ensemble,
 )
+
+
+@pytest.fixture(autouse=True)
+def _wot_088i_block_real_hkcu_lookup(monkeypatch):
+    """WOT-2026-088i (C1): aisla HKCU en este fichero de tests.
+
+    Before: esta maquina tiene claves *_API_KEY reales en HKCU\\Environment.
+    During: parchea solo las referencias propias de ``ensemble_dispatch`` y
+        ``scripts.ensemble_dispatch``; nunca modifica el modulo winreg global.
+    After: ningun test de este fichero puede leer HKCU real por accidente.
+    """
+
+    class _PoisonedWinreg:
+        HKEY_CURRENT_USER = 0
+
+        @staticmethod
+        def OpenKey(*_a, **_kw):  # noqa: N802
+            raise AssertionError(
+                "WOT-2026-088i: intento de lectura REAL de HKCU\\Environment "
+                "via ensemble_dispatch.winreg (sin doble inyectado)"
+            )
+
+    import sys as _sys
+
+    for _name in ("ensemble_dispatch", "scripts.ensemble_dispatch"):
+        _mod = _sys.modules.get(_name)
+        if _mod is None:
+            continue
+        if hasattr(_mod, "_read_hkcu_api_key"):
+            monkeypatch.setattr(_mod, "_read_hkcu_api_key", lambda key_env, **_kw: None)
+        if hasattr(_mod, "winreg"):
+            monkeypatch.setattr(_mod, "winreg", _PoisonedWinreg())
 
 
 def _config(*, trusted: bool = False, private_roots: list[str] | None = None):
@@ -2798,6 +2833,306 @@ def test_063d_control_negativo_ruta_no_sse_sigue_registrandose_igual(monkeypatch
     )
     assert reply == "hoy"
     assert profile.get(ed._SSE_ROUTE_KEY) == "no-sse"
+
+
+# --------------------------------------------------------------------------- #
+# WOT-2026-088i: SubQ API, reserva manual y fallback HKCU.
+# --------------------------------------------------------------------------- #
+
+
+def _subq_config() -> dict:
+    """Carga la configuracion real para los tests de WOT-2026-088i."""
+    return ed.load_motor_config()
+
+
+def test_088i_d01_subq_config_and_exact_endpoint(monkeypatch):
+    """d-01: el perfil SubQ usa API, credencial y endpoint exactos."""
+    config = _subq_config()
+    profile = config["ensemble_profiles"]["challenger_subq_savant"]
+    backend = config["backends"]["subq_api"]
+    assert profile["backend_key"] == "BA210"
+    assert profile["channel"] == "api"
+    assert profile["api_key_env"] == "SUBQ_API_KEY"
+    assert profile["write"] is False
+    assert profile["data_sensitivity"] == "public"
+    assert backend["max_tokens"] == 32768
+    assert backend["api_base_url"] == "https://api.subq.ai/v1/chat/completions"
+
+    captured = {}
+    monkeypatch.setenv("SUBQ_API_KEY", "fake-test-key")
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        return _FakePlainResp(
+            json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+        )
+
+    monkeypatch.setattr(ed.urllib.request, "urlopen", fake_urlopen)
+    assert (
+        ed._transport_api(profile, backend, [{"role": "user", "content": "x"}], 5)
+        == "ok"
+    )
+    assert captured["url"] == "https://api.subq.ai/v1/chat/completions"
+
+
+def test_088i_d02_ba210_tiene_todos_los_campos_obligatorios():
+    """d-02: BA210 conserva el schema completo del registro."""
+    entry = _subq_config()["ensemble_registry"]["backend_keys"]["BA210"]
+    expected = {
+        "backend": "subq_api",
+        "lens_class": "texto",
+        "model": "subq-savant-1.4",
+        "backend_version": None,
+        "status": "active",
+        "lab": "SubQ",
+        "family": "subq",
+        "tier": "full",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "gratuito",
+        "presupuesto": "gratuito_limite",
+        "limite": None,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "WOT-2026-088i: decision de registro v2 (Regla B, nivel medio propuesto por lentes P34)",
+        "niveles": ["medio"],
+        "nivel_max": "medio",
+    }
+    assert entry == expected
+
+
+def test_088i_d03_private_payload_never_reaches_subq_transport(monkeypatch):
+    """d-03: privacy_preflight bloquea antes del transporte."""
+    calls = []
+
+    def fake_transport(*args):
+        calls.append(args)
+        return "no deberia llegar"
+
+    with pytest.raises(ed.DispatchBlockedError):
+        ed.send_to_profile(
+            "challenger_subq_savant",
+            [{"role": "user", "content": "contenido privado"}],
+            config=_subq_config(),
+            sensitivity="private",
+            transport=fake_transport,
+        )
+    assert calls == []
+
+
+def test_088i_d04_subq_auth_url_and_error_no_filtran_clave(monkeypatch):
+    """d-04: auth correcta y error HTTP saneado, sin filtrar la clave."""
+    key = "fake-subq-key-never-leak"
+    captured = {}
+    monkeypatch.setenv("SUBQ_API_KEY", key)
+
+    def fake_urlopen(req, timeout=None):
+        captured["headers"] = dict(req.header_items())
+        captured["body"] = req.data
+        raise urllib.error.HTTPError(
+            req.full_url,
+            429,
+            "Too Many Requests",
+            {"Authorization": f"Bearer {key}"},
+            io.BytesIO(json.dumps({"error": {"message": key}}).encode()),
+        )
+
+    monkeypatch.setattr(ed.urllib.request, "urlopen", fake_urlopen)
+    config = _subq_config()
+    profile = config["ensemble_profiles"]["challenger_subq_savant"]
+    backend = config["backends"]["subq_api"]
+    with pytest.raises(ed.TransportError) as excinfo:
+        ed._transport_api(profile, backend, [{"role": "user", "content": "x"}], 5)
+    error = excinfo.value
+    assert captured["headers"]["Authorization"] == f"Bearer {key}"
+    assert "/v1/responses" not in profile["api_base_url"]
+    assert key not in captured["body"].decode()
+    assert key not in repr(error)
+    assert key not in repr(vars(error))
+
+
+def test_088i_d05_subq_backend_limits_reach_transport(monkeypatch):
+    """d-05: max_tokens y timeout_s llegan al transporte falso."""
+    config = _subq_config()
+    captured = {}
+
+    def fake_transport(profile, backend_cfg, messages, timeout):
+        captured["backend"] = backend_cfg
+        captured["timeout"] = timeout
+        return "ok"
+
+    assert (
+        ed.send_to_profile(
+            "challenger_subq_savant",
+            [{"role": "user", "content": "x"}],
+            config=config,
+            sensitivity="public",
+            transport=fake_transport,
+        )
+        == "ok"
+    )
+    assert captured["backend"]["max_tokens"] == 32768
+    assert captured["timeout"] == 240
+
+
+@pytest.mark.parametrize(
+    "response",
+    [{"choices": [{"message": {"content": "ok"}}]}, {}],
+    ids=["valida", "vacia"],
+)
+def test_088i_d07_respuestas_subq_validas_o_vacias_son_observables(
+    monkeypatch, response, tmp_path
+):
+    """d-07: una respuesta valida o vacia no toca red real ni queda silenciosa."""
+    monkeypatch.setenv("SUBQ_API_KEY", "fake-test-key")
+    monkeypatch.setattr(
+        ed.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _FakePlainResp(json.dumps(response).encode()),
+    )
+    config = _subq_config()
+    profile = config["ensemble_profiles"]["challenger_subq_savant"]
+    backend = config["backends"]["subq_api"]
+    if response:
+        assert (
+            ed._transport_api(profile, backend, [{"role": "user", "content": "x"}], 5)
+            == "ok"
+        )
+    else:
+        assert (
+            ed.run_loop_round(
+                "challenger_subq_savant",
+                "x",
+                config=config,
+                project_root=tmp_path,
+                ticket="WOT-2026-088i-test",
+                task_type="prose",
+                rol="challenger",
+                phase="fanout-dif",
+                loop_id="L700",
+                backend_key="BA210",
+                sensitivity="public",
+                transport=lambda *args: "",
+            )
+            == ""
+        )
+        rows = _rows(tmp_path)
+        assert rows[0]["outcome"] == "no-aportacion"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        TimeoutError("socket timeout"),
+        ed.TransportError("HTTP 503", status=503, body="down"),
+    ],
+    ids=["timeout", "http"],
+)
+def test_088i_d07_fallos_subq_quedan_saneados(monkeypatch, exc):
+    """d-07: timeout y HTTP quedan como errores de transporte saneados."""
+    monkeypatch.setenv("SUBQ_API_KEY", "fake-test-key")
+
+    def fake_urlopen(req, timeout=None):
+        raise exc
+
+    monkeypatch.setattr(ed.urllib.request, "urlopen", fake_urlopen)
+    config = _subq_config()
+    profile = config["ensemble_profiles"]["challenger_subq_savant"]
+    backend = config["backends"]["subq_api"]
+    with pytest.raises(ed.TransportError) as excinfo:
+        ed._transport_api(profile, backend, [{"role": "user", "content": "x"}], 5)
+    assert "fake-test-key" not in repr(excinfo.value)
+
+
+def test_088i_d08_proceso_no_consulta_hkcu(monkeypatch):
+    """d-08.1: el entorno del proceso tiene precedencia."""
+    monkeypatch.setenv("SUBQ_API_KEY", "v")
+    monkeypatch.setattr(
+        ed,
+        "_read_hkcu_api_key",
+        lambda *_a, **_kw: pytest.fail("HKCU no debe consultarse"),
+    )
+    assert ed._resolve_api_key("SUBQ_API_KEY") == "v"
+
+
+class _FakeWinreg:
+    """Doble hermetico minimo para HKCU\\Environment."""
+
+    HKEY_CURRENT_USER = object()
+
+    def __init__(self, values):
+        self.values = values
+
+    def OpenKey(self, root, path):  # noqa: N802
+        assert root is self.HKEY_CURRENT_USER
+        assert path == "Environment"
+        return self
+
+    def QueryValueEx(self, handle, name):  # noqa: N802
+        if name not in self.values:
+            raise OSError(name)
+        return self.values[name], 1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_088i_d08_hkcu_lee_solo_el_doble():
+    """d-08.2: lectura HKCU aislada con winreg falso."""
+    fake = _FakeWinreg({"SUBQ_API_KEY": "secreto-falso-hkcu"})
+    assert (
+        _REAL_READ_HKCU_API_KEY("SUBQ_API_KEY", winreg_module=fake)
+        == "secreto-falso-hkcu"
+    )
+
+
+def test_088i_d08_hkcu_ausente_es_none():
+    """d-08.3: clave ausente en HKCU falla cerrado a None."""
+    fake = _FakeWinreg({})
+    assert _REAL_READ_HKCU_API_KEY("SUBQ_API_KEY", winreg_module=fake) is None
+
+
+def test_088i_c1_bloquea_lectura_real_de_hkcu_por_defecto(monkeypatch):
+    """C1: la referencia propia queda protegida sin tocar winreg global."""
+    monkeypatch.setattr(ed, "_read_hkcu_api_key", _REAL_READ_HKCU_API_KEY)
+    with pytest.raises(AssertionError, match="HKCU"):
+        ed._read_hkcu_api_key("SUBQ_API_KEY")
+
+
+def test_088i_d09_subq_solo_es_invocable_explicito(tmp_path):
+    """d-09: BA210 queda fuera de seleccion automatica, pero se puede pedir."""
+    config = _subq_config()
+    assert "challenger_subq_savant" not in ed.selectable_profiles(config)
+
+    def alive(name, *, config):
+        return {"alive": True}
+
+    chosen_backend = ed.resolve_fallback_backend(
+        "subq_api", config=config, check_alive=alive, project_root=tmp_path
+    )
+    chosen_similar = ed.resolve_similar_fallback(
+        "challenger_subq_savant",
+        config=config,
+        project_root=tmp_path,
+        check_alive=alive,
+    )
+    assert chosen_backend != "challenger_subq_savant"
+    assert chosen_similar != "challenger_subq_savant"
+    calls = []
+    reply = ed.send_to_profile(
+        "challenger_subq_savant",
+        [{"role": "user", "content": "publico"}],
+        config=config,
+        sensitivity="public",
+        transport=lambda profile, backend, messages, timeout: (
+            calls.append(profile["backend_key"]) or "ok"
+        ),
+    )
+    assert reply == "ok"
+    assert calls == ["BA210"]
 
 
 # --------------------------------------------------------------------------- #
@@ -7391,6 +7726,7 @@ def test_direct_backends_removed_nan_is_sole_api_channel():
         "llm7_api",
         "kiosapi_api",
         "anthropic_api",
+        "subq_api",
     }
     api_profiles = [p for p in profiles.values() if p.get("channel") == "api"]
     assert api_profiles, "debe haber al menos un perfil api"

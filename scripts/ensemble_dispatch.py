@@ -105,6 +105,10 @@ if msvcrt is not None:  # Windows: tipos Win32 para `_win32_open_share_delete`
     from ctypes import wintypes as _ctypes_wintypes
 else:  # pragma: no cover -- POSIX
     _ctypes_wintypes = None  # type: ignore[assignment]  # type: ignore[assignment]
+if sys.platform == "win32":
+    import winreg
+else:  # pragma: no cover -- POSIX
+    winreg = None
 
 
 MOTOR_ROOT = Path(__file__).resolve().parent.parent
@@ -850,6 +854,8 @@ MODEL_FAMILY_MAP: dict[tuple[str, str | None], str] = {
     ("codex", "gpt-5.5"): "codex",
     ("codex", "gpt-5.6-luna"): "codex",
     ("codex", "gpt-6-astra"): "codex",
+    # WOT-2026-088i: alta SubQ (lente adversarial por API, reserva manual).
+    ("subq_api", "subq-savant-1.4"): "subq",
 }
 # Grupo "otros" (decision del usuario 2026-10-02): modelos SIN hermano de
 # familia en otro proveedor. Su fallback NO busca por familia: delega directo
@@ -1780,12 +1786,53 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _read_hkcu_api_key(
+    key_env: str, *, winreg_module: object | None = None
+) -> str | None:
+    """Lee ``key_env`` de ``HKCU\\Environment`` en Windows (d-08).
+
+    Before: ``key_env`` es el nombre de una variable de entorno, no su valor;
+        ``winreg_module`` permite inyectar un doble hermetico en tests.
+    During: fuera de Windows o sin referencia de registro devuelve ``None``;
+        en Windows abre ``HKEY_CURRENT_USER\\Environment`` en solo lectura y
+        convierte cualquier ``OSError`` en un resultado fail-closed.
+    After: devuelve un valor no vacio o ``None``; nunca imprime ni persiste la
+        clave leida.
+    """
+    module_winreg = winreg_module if winreg_module is not None else winreg
+    if module_winreg is None:
+        return None
+    try:
+        with module_winreg.OpenKey(
+            module_winreg.HKEY_CURRENT_USER, "Environment"
+        ) as hkey:
+            value, _ = module_winreg.QueryValueEx(hkey, key_env)
+    except OSError:
+        return None
+    return value or None
+
+
+def _resolve_api_key(key_env: str) -> str | None:
+    """Resuelve ``key_env`` desde el proceso y despues desde HKCU.
+
+    Before: ``key_env`` es el nombre de la variable ``api_key_env``.
+    During: consulta primero ``os.environ`` y solo si esta vacia usa el
+        fallback Windows de ``_read_hkcu_api_key``.
+    After: devuelve la clave o ``None``; el caller conserva la politica de
+        lanzar ``RuntimeError`` cuando falta autenticacion.
+    """
+    value = os.environ.get(key_env)
+    if value:
+        return value
+    return _read_hkcu_api_key(key_env)
+
+
 def _transport_anthropic(  # noqa: C901
     profile: dict, backend_cfg: dict, messages: list[dict], timeout: int
 ) -> str:
     """POST /v1/messages (API nativa de Anthropic) con auth x-api-key."""
     key_env = profile["api_key_env"]
-    api_key = os.environ.get(key_env)
+    api_key = _resolve_api_key(key_env)
     if not api_key:
         raise RuntimeError(
             f"auth por-invocacion: la variable {key_env} no esta en el entorno"
@@ -1895,7 +1942,7 @@ def _transport_api(
     if _is_anthropic(profile, backend_cfg):
         return _transport_anthropic(profile, backend_cfg, messages, timeout)
     key_env = profile["api_key_env"]
-    api_key = os.environ.get(key_env)
+    api_key = _resolve_api_key(key_env)
     if not api_key:
         raise RuntimeError(
             f"auth por-invocacion: la variable {key_env} no esta en el entorno"
@@ -5569,7 +5616,7 @@ def fetch_provider_models(
     After: set de ids `str`; `data` ausente o no-lista -> `TransportError`
         (contrato de respuesta incumplido, fail-closed en vez de adivinar).
     """
-    api_key = os.environ.get(api_key_env)
+    api_key = _resolve_api_key(api_key_env)
     if not api_key:
         raise RuntimeError(
             f"auth por-invocacion: la variable {api_key_env} no esta en el entorno"
