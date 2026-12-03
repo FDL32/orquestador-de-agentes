@@ -161,7 +161,7 @@ def _find_candidate(config: dict, requested_key: str) -> tuple[dict, dict]:
     return matches[0], info
 
 
-def _level_receipt(config: dict, backend_key: str) -> dict:
+def _level_receipt(config: dict, backend_key: str, candidate: dict) -> dict:
     """Before: la clave está en el registro y code-review usa MANAGER_REVIEW.
     During: deriva U4 y el mayor nivel autorizado sin invocar el gate de perfiles.
     After: devuelve exactamente el recibo exigido o rechaza la escritura.
@@ -178,16 +178,26 @@ def _level_receipt(config: dict, backend_key: str) -> dict:
         for level in levels
         if level in LEVEL_ORDER and LEVEL_ORDER[level] <= LEVEL_ORDER[max_usage]
     ]
-    if not eligible:
-        raise RecordError(f"ningún nivel autorizado para {backend_key}")
-    level = max(eligible, key=LEVEL_ORDER.__getitem__)
+    petition = None
+    if eligible:
+        level = max(eligible, key=LEVEL_ORDER.__getitem__)
+    else:
+        order = candidate.get("orden")
+        message_id = order.get("messageId") if isinstance(order, dict) else None
+        if candidate.get("auto_select") is not False or not (
+            isinstance(message_id, str)
+            and resolver_asignacion.UUID_RE.fullmatch(message_id)
+        ):
+            raise RecordError(f"ningún nivel autorizado para {backend_key}")
+        level = max(levels, key=LEVEL_ORDER.__getitem__)
+        petition = message_id
     ceiling = registry["uso_maximo_por_tipo"][max_usage]
     return {
         "nivel_gate_version": LEVEL_GATE_VERSION,
         "uso": usage,
         "nivel_max_uso": max_usage,
         "nivel_clave": level,
-        "peticion": None,
+        "peticion": petition,
         "techo": ceiling,
     }
 
@@ -223,11 +233,11 @@ def record(args: argparse.Namespace) -> int:
         if args.veredicto not in VERDICTS:
             raise RecordError(f"veredicto inválido: {args.veredicto}")
 
-        _candidate, info = _find_candidate(config, args.candidato)
+        candidate, info = _find_candidate(config, args.candidato)
         backend_key = info["backend_key"]
         if not backend_key:
             raise RecordError("el candidato no tiene backend_key de registro")
-        receipt = _level_receipt(config, backend_key)
+        receipt = _level_receipt(config, backend_key, candidate)
         row = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "event": "ronda",

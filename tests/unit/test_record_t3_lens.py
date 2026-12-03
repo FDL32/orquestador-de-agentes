@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from scripts import check_loop_execution as cle, ensemble_dispatch as ed
+from scripts.flight import record_t3_lens as rtl
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -133,6 +134,36 @@ def _read_rows(project_root: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def _record_args(project_root: Path, output: Path, nonce: str, candidato: str):
+    """Before: el destino temporal tiene nonce y salida preparados.
+    During: construye el Namespace con el parser productivo.
+    After: devuelve argumentos idénticos a los del CLI real.
+    """
+    return rtl._parser().parse_args(
+        [
+            "record",
+            "--project-root",
+            str(project_root),
+            "--ticket",
+            "WOT-2026-143e",
+            "--commit-sha",
+            COMMIT,
+            "--loop-id",
+            LOOP_ID,
+            "--nonce",
+            nonce,
+            "--candidato",
+            candidato,
+            "--veredicto",
+            "APPROVE",
+            "--salida",
+            str(output),
+            "--thread-id",
+            "mcp:launch:test-143e",
+        ]
+    )
+
+
 def _git(repo: Path, *args: str) -> str:
     """Before: repo es un git temporal.
     During: ejecuta una operación Git sin shell.
@@ -246,6 +277,66 @@ def test_record_registers_panel_identity_and_level_receipt(tmp_path):
     assert row["evidencia"]["salida"] == str(output)
     assert row["evidencia"]["thread_id"] == "mcp:launch:test-143e"
     assert cle.validate_level_receipt(row) == {"ok": True, "reason": "nivel-gate"}
+
+
+def test_ba268_orden_explicita_registra_premium_con_peticion(tmp_path):
+    """Before: BA268 es premium y supera el techo medio del MANAGER_REVIEW.
+    During: registra el candidato explícito cuya orden aporta autoridad UUID.
+    After: la fila conserva premium y pasa el validador de recibos.
+    """
+    nonce = _emit(tmp_path, nonce="nonce-ba268")
+    output = tmp_path / "ba268.txt"
+    output.write_text(nonce, encoding="utf-8")
+    result = rtl.record(_record_args(tmp_path, output, nonce, "BA268"))
+
+    assert result == 0
+    row = _read_rows(tmp_path)[0]
+    assert row["nivel_clave"] == "premium"
+    assert row["peticion"] == "dfb52e0e-a467-438e-a5ce-800a07e358ed"
+    assert cle.validate_level_receipt(row) == {"ok": True, "reason": "nivel-gate"}
+
+
+def test_ba268_sin_orden_rechaza_sin_escribir(tmp_path, monkeypatch):
+    """Before: BA268 no tiene orden efectiva en una configuración alterada.
+    During: ejecuta el registro contra esa configuración en memoria.
+    After: rechaza el premium fuera de techo y deja intacto el scorecard.
+    """
+    config = json.loads(
+        (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    ba268 = next(
+        item
+        for item in config["asignaciones"]["lentes_p34"]["candidatos"]
+        if item.get("backend_key") == "BA268"
+    )
+    ba268.pop("orden")
+    monkeypatch.setattr(rtl, "_load_config", lambda: config)
+    nonce = _emit(tmp_path, nonce="nonce-ba268-sin-orden")
+    output = tmp_path / "ba268-sin-orden.txt"
+    output.write_text(nonce, encoding="utf-8")
+    before = _scorecard_bytes(tmp_path)
+
+    assert rtl.record(_record_args(tmp_path, output, nonce, "BA268")) == 1
+    assert _scorecard_bytes(tmp_path) == before
+
+
+def test_candidato_alto_sin_orden_rechaza_sin_escribir(tmp_path, monkeypatch):
+    """Before: un candidato alto del panel carece de orden explícita.
+    During: lo añade solo a la configuración en memoria y usa la ruta productiva.
+    After: rechaza el nivel fuera de techo y no añade fila.
+    """
+    config = json.loads(
+        (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    config["asignaciones"]["lentes_p34"]["candidatos"].append({"backend_key": "BA267"})
+    monkeypatch.setattr(rtl, "_load_config", lambda: config)
+    nonce = _emit(tmp_path, nonce="nonce-ba150-sin-orden")
+    output = tmp_path / "ba150-sin-orden.txt"
+    output.write_text(nonce, encoding="utf-8")
+    before = _scorecard_bytes(tmp_path)
+
+    assert rtl.record(_record_args(tmp_path, output, nonce, "BA267")) == 1
+    assert _scorecard_bytes(tmp_path) == before
 
 
 def test_cli_bootstraps_from_cold_start_outside_repo(tmp_path):
