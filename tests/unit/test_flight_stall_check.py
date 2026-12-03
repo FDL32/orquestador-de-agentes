@@ -5674,8 +5674,8 @@ def test_nan_m05_fuente_ilegible_o_sin_tokens_no_cero(box, monkeypatch, tmp_path
 
 
 def test_nan_m06_pool_7000_constante_y_retrocompatibilidad(box, monkeypatch, tmp_path):
-    """230b m-06: NAN_POOL_CREDITS permanece en 7000.0 y las tablas con columna credits siguen funcionando."""
-    assert box.m.NAN_POOL_CREDITS == 7000.0
+    """230b m-06: NAN_POOL_CREDITS permanece en 14000.0 y las tablas con columna credits siguen funcionando."""
+    assert box.m.NAN_POOL_CREDITS == 14000.0
 
     source = tmp_path / "opencode.db"
     con = box.m.sqlite3.connect(source)
@@ -5695,6 +5695,34 @@ def test_nan_m06_pool_7000_constante_y_retrocompatibilidad(box, monkeypatch, tmp
     result = box.tick("--test-detector", "presupuesto-nan")
     assert '"nan_status": "MEASURED"' in result.out
     assert '"nan_used": 25.5' in result.out
+
+
+def test_nan_pool_techo_14000_cubre_todas_las_declaraciones_y_frontera(box):
+    """Before: los techos declarados y runtime pueden divergir.
+    During: recorre cada limite de agents.json y los cuatro tipos del registro.
+    After: todos expresan 14000 y la proyeccion distingue justo bajo/sobre techo.
+    """
+    config = json.loads(
+        (REPO_ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    limites = [
+        item["limite"]
+        for item in config["ensemble_registry"]["backend_keys"].values()
+        if isinstance(item, dict) and "limite" in item
+    ]
+    assert len(limites) == 15
+    assert limites == [14000] * len(limites)
+    assert config["ensemble_registry"]["uso_maximo_por_tipo"] == {
+        "base": 14000,
+        "medio": 14000,
+        "alto": 14000,
+        "premium": 14000,
+    }
+    assert box.m.NAN_POOL_CREDITS == 14000.0
+    below = box.m._nan_projection(13999.0, 0.0, box.clock.now)
+    above = box.m._nan_projection(14000.0, 0.0, box.clock.now)
+    assert below["pool"] - 13999.0 == 1.0
+    assert above["pool"] - 14000.0 == 0.0
 
 
 def test_nan_m07_tarifas_declaradas_y_unbilled_tokens(box):

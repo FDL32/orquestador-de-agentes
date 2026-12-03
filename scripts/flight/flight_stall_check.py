@@ -211,7 +211,7 @@ def _parse_t3_n(raw):
     return value
 
 
-NAN_POOL_CREDITS = 7000.0
+NAN_POOL_CREDITS = 14000.0
 NAN_RESET_AT = "2026-12-07T00:00:00+00:00"
 NAN_UNKNOWN_KEY = "nan_unknown_streak"
 NAN_SOURCE_ENV = ("NAN_OPENCODE_DB", "NAN_KILO_DB")

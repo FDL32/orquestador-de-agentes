@@ -1037,7 +1037,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "alto",
         "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
         "niveles": [
@@ -1059,7 +1059,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "alto",
         "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
         "niveles": [
@@ -1081,7 +1081,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "medio",
         "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
         "niveles": [
@@ -1127,7 +1127,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "medio",
         "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
         "niveles": [
@@ -1149,7 +1149,7 @@
         "esfuerzo": "maximo",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "base",
         "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
         "niveles": [
@@ -1171,7 +1171,7 @@
         "esfuerzo": "maximo",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "base",
         "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
         "niveles": [
@@ -1238,7 +1238,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "alto",
         "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
         "niveles": [
@@ -2102,7 +2102,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "premium",
         "nivel_decidido_por": "decision del usuario 2026-11-21 (DISENO s.8: glm5.3 completo premium)",
         "niveles": [
@@ -2124,7 +2124,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "medio",
         "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
         "niveles": [
@@ -2146,7 +2146,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "medio",
         "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
         "niveles": [
@@ -2168,7 +2168,7 @@
         "esfuerzo": "maximo",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "base",
         "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
         "niveles": [
@@ -2190,7 +2190,7 @@
         "esfuerzo": "maximo",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "base",
         "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
         "niveles": [
@@ -2212,7 +2212,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "alto",
         "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
         "niveles": [
@@ -2372,7 +2372,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "alto",
         "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
         "niveles": [
@@ -2394,7 +2394,7 @@
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
-        "limite": 7000,
+        "limite": 14000,
         "uso_maximo": "premium",
         "nivel_decidido_por": "decision del usuario 2026-11-21 (DISENO s.8: glm5.3 completo premium)",
         "niveles": [
@@ -2672,10 +2672,10 @@
       }
     },
     "uso_maximo_por_tipo": {
-      "base": 7000,
-      "medio": 7000,
-      "alto": 7000,
-      "premium": 7000
+      "base": 14000,
+      "medio": 14000,
+      "alto": 14000,
+      "premium": 14000
     },
     "precios": {
       "BA01": {
