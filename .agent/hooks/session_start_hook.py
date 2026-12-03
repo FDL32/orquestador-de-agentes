@@ -361,6 +361,47 @@ def _motor_root(root: Path) -> Path:
     return motor
 
 
+def _motor_pre_commit_containment_warning(root: Path) -> str:
+    """Detect a missing ``core.bare`` containment marker in the common hook.
+
+    Before: ``root`` is the project root for this session; the resolved motor
+        may be a primary checkout or a linked worktree with a file ``.git``.
+    During: verifies the motor marker, resolves ``hooks/pre-commit`` through
+        Git with the shared repository-identity sanitizer, and reads only that
+        hook's text. Every measurement failure is fail-open.
+    After: returns one visible warning when the literal is absent, otherwise
+        returns ``""`` without changing files or raising an exception.
+    """
+    try:
+        motor = _motor_root(root)
+        if not (motor / "scripts" / "check_guard_denominator_policy.py").is_file():
+            return ""
+        if str(motor) not in sys.path:
+            sys.path.insert(0, str(motor))
+        from scripts.prefix_resolver import _git_env_without_repo_identity
+
+        result = subprocess.run(
+            ["git", "rev-parse", "--git-path", "hooks/pre-commit"],  # noqa: S607
+            cwd=motor,
+            env=_git_env_without_repo_identity(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return ""
+        hook_path = Path(result.stdout.strip())
+        if not hook_path.is_absolute():
+            hook_path = motor / hook_path
+        hook_text = hook_path.read_text(encoding="utf-8")
+        if "contencion core.bare" in hook_text:
+            return ""
+        return "[WARN] falta contencion core.bare en el pre-commit comun del motor"
+    except Exception:
+        return ""
+
+
 def _health_line(root: Path) -> str:
     """Una linea con el estado de la memoria de motor y destino, o "" si no se puede medir.
 
@@ -938,7 +979,15 @@ def main() -> int:
     # 161g (F1/3): arma `observe` si no habia centinela. Va DESPUES del
     # ensamblado y ANTES del print: fail-open, no toca el return ni el payload.
     _arm_espera_observe(root)
-    warning = _espera_sentinel_warning(root)
+    warnings = [
+        warning
+        for warning in (
+            _espera_sentinel_warning(root),
+            _motor_pre_commit_containment_warning(root),
+        )
+        if warning
+    ]
+    warning = "\n\n".join(warnings)
     if warning:
         context = _with_espera_warning(context, warning)
         system_message = (

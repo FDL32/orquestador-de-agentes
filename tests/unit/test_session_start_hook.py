@@ -1426,6 +1426,103 @@ def _prepare_main(monkeypatch, hook) -> None:
     _set_stdin_bytes(monkeypatch, b'{"source":"startup"}')
 
 
+def _session_motor_fixture(
+    tmp_path: Path,
+    *,
+    linked: bool = False,
+    hook_text: str | None = None,
+) -> tuple[Path, Path]:
+    """Create a temporary motor checkout and optionally a linked worktree."""
+    primary = tmp_path / "motor-primary"
+    primary.mkdir()
+    (primary / ".claude").mkdir()
+    (primary / ".agent" / "runtime").mkdir(parents=True)
+    (primary / "scripts").mkdir()
+    (primary / "scripts" / "check_guard_denominator_policy.py").write_text(
+        "# motor marker\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "init", "-q"], cwd=primary, check=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=primary, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"],
+        cwd=primary,
+        check=True,
+    )
+    subprocess.run(["git", "add", "."], cwd=primary, check=True)
+    subprocess.run(["git", "commit", "-qm", "fixture"], cwd=primary, check=True)
+
+    hook_path = primary / ".git" / "hooks" / "pre-commit"
+    if hook_text is not None:
+        hook_path.write_text(hook_text, encoding="utf-8")
+
+    if not linked:
+        return primary, primary
+
+    linked_root = tmp_path / "motor-linked"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "linked", str(linked_root)],
+        cwd=primary,
+        check=True,
+    )
+    return linked_root, linked_root
+
+
+def _run_motor_warning(monkeypatch, capsys, hook, root: Path, motor: Path) -> str:
+    """Run the real hook entry point with a temporary motor resolver."""
+    _prepare_main(monkeypatch, hook)
+    monkeypatch.setattr(hook, "_motor_root", lambda _root: motor)
+    monkeypatch.chdir(root)
+    assert hook.main() == 0
+    return _ctx(json.loads(capsys.readouterr().out))
+
+
+def test_session_start_warns_when_motor_hook_lacks_bare_containment(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """c-05: a motor pre-commit without the marker emits a visible warning."""
+    root, motor = _session_motor_fixture(tmp_path, hook_text="# no marker\n")
+    ctx = _run_motor_warning(monkeypatch, capsys, _hook_module(), root, motor)
+    assert "[WARN] falta contencion core.bare" in ctx
+
+
+def test_session_start_warns_from_linked_worktree_when_motor_hook_lacks_marker(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """c-05: linked worktree resolution finds the shared hook and warns."""
+    root, motor = _session_motor_fixture(
+        tmp_path, linked=True, hook_text="# no marker\n"
+    )
+    ctx = _run_motor_warning(monkeypatch, capsys, _hook_module(), root, motor)
+    assert "[WARN] falta contencion core.bare" in ctx
+
+
+def test_session_start_is_silent_when_motor_hook_has_bare_containment(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """c-05: the exact containment marker suppresses the warning."""
+    root, motor = _session_motor_fixture(tmp_path, hook_text="# contencion core.bare\n")
+    ctx = _run_motor_warning(monkeypatch, capsys, _hook_module(), root, motor)
+    assert "[WARN] falta contencion core.bare" not in ctx
+
+
+def test_session_start_is_silent_when_motor_has_no_common_hook(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """c-05: an absent common hook is fail-open and silent."""
+    root, motor = _session_motor_fixture(tmp_path)
+    ctx = _run_motor_warning(monkeypatch, capsys, _hook_module(), root, motor)
+    assert "[WARN] falta contencion core.bare" not in ctx
+
+
+def test_session_start_is_silent_for_a_repo_that_is_not_the_motor(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """c-05: a project root without the motor marker is not inspected."""
+    root = _project_root(tmp_path, "not-a-motor")
+    ctx = _run_motor_warning(monkeypatch, capsys, _hook_module(), root, root)
+    assert "[WARN] falta contencion core.bare" not in ctx
+
+
 @pytest.fixture(autouse=True)
 def _centinela_real_intacto():
     """C4/161g: ningun test deja armado el centinela REAL del repo.

@@ -41,6 +41,55 @@ def _load_conftest():
     return module
 
 
+def test_conftest_import_removes_repo_identity_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """c-02: importing conftest removes only repo-substituting variables."""
+    for name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_CONFIG",
+        "GIT_IMPLICIT_WORK_TREE",
+    ):
+        monkeypatch.setenv(name, "foreign-repository")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.bare")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", "ceiling")
+
+    spec = importlib.util.spec_from_file_location(
+        "_conftest_sanitization_under_test",
+        PROJECT_ROOT / "tests" / "conftest.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    for name in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_CONFIG",
+        "GIT_IMPLICIT_WORK_TREE",
+    ):
+        assert name not in os.environ
+    assert os.environ["GIT_CONFIG_COUNT"] == "1"
+    assert os.environ["GIT_CONFIG_KEY_0"] == "core.bare"
+    assert os.environ["GIT_CONFIG_VALUE_0"] == "true"
+    assert os.environ["GIT_CEILING_DIRECTORIES"] == "ceiling"
+
+
 # WOT-2026-022g: every runner instance loaded during the test session gets its
 # write-path constants redirected to a per-session tmp dir by the autouse fixture
 # below. This registry lets the fixture reach instances created AFTER it ran
@@ -1644,6 +1693,84 @@ class TestErrorTestIdsInSummary:
         assert cap.env.get("PYTHONIOENCODING") == "utf-8", (
             "stream_pytest must NOT touch PYTHONIOENCODING (UNI-7 scope)"
         )
+
+    def test_stream_pytest_sanitizes_repo_identity_without_changing_locale(  # noqa: C901
+        self, monkeypatch
+    ) -> None:
+        """c-02: the pytest child loses repo identity but keeps config metadata."""
+        mod = load_runner_module()
+        for name in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_PREFIX",
+            "GIT_CONFIG",
+            "GIT_IMPLICIT_WORK_TREE",
+        ):
+            monkeypatch.setenv(name, "foreign-repository")
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.bare")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", "ceiling")
+        monkeypatch.setenv("LC_ALL", "es_ES")
+
+        class _MockProcess:
+            returncode = 0
+
+            @property
+            def stdout(self):
+                return self
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise StopIteration
+
+            def communicate(self, timeout=None):
+                return "", None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def poll(self):
+                return 0
+
+        captured: dict = {}
+
+        def mock_popen(command, *args, **kwargs):
+            captured["env"] = kwargs["env"]
+            return _MockProcess()
+
+        monkeypatch.setattr(mod.subprocess, "Popen", mock_popen)
+        mod.stream_pytest(["pytest", "tests/"])
+
+        child_env = captured["env"]
+        for name in (
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            "GIT_PREFIX",
+            "GIT_CONFIG",
+            "GIT_IMPLICIT_WORK_TREE",
+        ):
+            assert name not in child_env
+        assert child_env["GIT_CONFIG_COUNT"] == "1"
+        assert child_env["GIT_CONFIG_KEY_0"] == "core.bare"
+        assert child_env["GIT_CONFIG_VALUE_0"] == "true"
+        assert child_env["GIT_CEILING_DIRECTORIES"] == "ceiling"
+        assert child_env["LC_ALL"] == "es_ES"
 
     def test_stream_pytest_writes_last_run_log_with_real_newlines(
         self, tmp_path: Path, monkeypatch

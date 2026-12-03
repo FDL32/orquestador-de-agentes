@@ -17,6 +17,14 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from scripts.prefix_resolver import _GIT_REPO_SUBSTITUTING_ENV
+
+
+# WOT-2026-201b c-02: pytest itself must not inherit another repository's Git
+# identity before fixtures or test modules are imported. Keep the numbered
+# config and ceiling variables intact; they do not substitute a repository.
+for _git_environment_name in _GIT_REPO_SUBSTITUTING_ENV:
+    os.environ.pop(_git_environment_name, None)
 
 
 # WOT-2026-070i: faulthandler watchdog for hang detection.

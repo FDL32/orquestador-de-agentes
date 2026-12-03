@@ -8,6 +8,7 @@ verify detects duplicates/drift, project-name resolution.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -21,6 +22,43 @@ from scripts.prefix_resolver import (
     resolve_prefix,
     scan_links,
 )
+
+
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_CONFIG",
+        "GIT_IMPLICIT_WORK_TREE",
+    ],
+)
+def test_git_env_without_repo_identity_removes_substituting_variables(
+    monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    """c-01: the pure sanitizer removes every repo-substituting variable."""
+    monkeypatch.setenv(variable, "foreign-repository")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.bare")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", "ceiling")
+    monkeypatch.setenv("LC_ALL", "es_ES")
+
+    sanitized = prefix_resolver._git_env_without_repo_identity()
+
+    assert variable not in sanitized
+    assert sanitized["GIT_CONFIG_COUNT"] == "1"
+    assert sanitized["GIT_CONFIG_KEY_0"] == "core.bare"
+    assert sanitized["GIT_CONFIG_VALUE_0"] == "true"
+    assert sanitized["GIT_CEILING_DIRECTORIES"] == "ceiling"
+    assert sanitized["LC_ALL"] == "es_ES"
+    assert variable in os.environ
 
 
 def _make_link(

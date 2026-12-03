@@ -5,7 +5,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
+from scripts.prefix_resolver import _git_env_without_repo_identity
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,6 +17,10 @@ META = ROOT / "scripts" / "check_guard_denominator_policy.py"
 def _repo(tmp_path: Path, *, include_meta: bool = True) -> tuple[Path, Path]:
     scripts = tmp_path / "scripts"
     scripts.mkdir()
+    shutil.copy2(
+        ROOT / "scripts" / "prefix_resolver.py",
+        scripts / "prefix_resolver.py",
+    )
     if include_meta:
         shutil.copy2(META, scripts / META.name)
     (scripts / "check_synthetic.py").write_text(
@@ -230,3 +236,171 @@ def test_declared_guard_without_pre_commit_is_not_false_positive(
     del data["guards"]["scripts/check_synthetic.py"]
     policy.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     assert _run(repo).returncode == 1
+
+
+def test_probe_sanitizes_linked_worktree_and_preserves_partial_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """c-03: a linked-worktree probe is hermetic and the unsanitized mutant is red.
+
+    Before: a temporary linked worktree supplies ``GIT_DIR`` and
+        ``GIT_INDEX_FILE`` to a probe that initializes another temporary repo.
+    During: compares complete config output, runs a partial commit, audits the
+        probe through the production entry point, then runs the no-``env`` mutant.
+    After: the production probe sees its own non-bare repo, the partial commit
+        contains only the staged file, config is unchanged, and the mutant's
+        Git view reports ``core.bare=true``.
+    """
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    scripts = primary / "scripts"
+    scripts.mkdir()
+    shutil.copy2(META, scripts / META.name)
+    shutil.copy2(
+        ROOT / "scripts" / "prefix_resolver.py", scripts / "prefix_resolver.py"
+    )
+    (scripts / "check_synthetic.py").write_text("print('OK')\n", encoding="utf-8")
+    probe = scripts / "probe.py"
+    probe.write_text(
+        "import subprocess\n"
+        "from pathlib import Path\n"
+        "bare = subprocess.run(['git', 'config', '--get', 'core.bare'], "
+        "capture_output=True, text=True, check=True).stdout.strip()\n"
+        "top = subprocess.run(['git', 'rev-parse', '--show-toplevel'], "
+        "capture_output=True, text=True, check=True).stdout.strip()\n"
+        "assert Path(top).resolve() == Path.cwd().resolve()\n"
+        "print(f'[probe-own-repo] bare={bare} top={top}')\n",
+        encoding="utf-8",
+    )
+    policy = scripts / "guard_denominator_policy.yaml"
+    policy.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "guards": {
+                    "scripts/check_synthetic.py": {
+                        "clase": "no_denominator",
+                        "skip_explicito": "no",
+                        "probe": {
+                            "comando": ["{python}", "{root}/scripts/probe.py"],
+                            "cwd": "{tmpdir}",
+                            "preparacion": ["git-init"],
+                            "marcador": "[probe-own-repo]",
+                            "flujo": "stdout",
+                            "timeout_s": 10,
+                        },
+                    },
+                    "scripts/check_guard_denominator_policy.py": {
+                        "clase": "no_denominator",
+                        "skip_explicito": "no",
+                    },
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-q"], cwd=primary, check=True)
+    subprocess.run(["git", "config", "user.name", "test"], cwd=primary, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"],
+        cwd=primary,
+        check=True,
+    )
+    subprocess.run(["git", "add", "."], cwd=primary, check=True)
+    subprocess.run(["git", "commit", "-qm", "fixture"], cwd=primary, check=True)
+
+    linked = tmp_path / "linked"
+    subprocess.run(
+        ["git", "worktree", "add", "-q", "-b", "linked", str(linked)],
+        cwd=primary,
+        check=True,
+    )
+    clean_env = _git_env_without_repo_identity()
+    index_path = Path(
+        subprocess.run(
+            ["git", "rev-parse", "--git-path", "index"],
+            cwd=linked,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    ).resolve()
+
+    (linked / "alpha.txt").write_text("alpha\n", encoding="utf-8")
+    (linked / "beta.txt").write_text("beta\n", encoding="utf-8")
+    subprocess.run(["git", "add", "alpha.txt"], cwd=linked, env=clean_env, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "partial",
+        ],
+        cwd=linked,
+        env=clean_env,
+        check=True,
+    )
+    committed = subprocess.run(
+        ["git", "show", "--format=", "--name-only", "HEAD"],
+        cwd=linked,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert committed == ["alpha.txt"]
+    assert (linked / "beta.txt").is_file()
+
+    before_config = subprocess.run(
+        ["git", "config", "--list"],
+        cwd=primary,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    monkeypatch.setenv("GIT_DIR", str(primary / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(index_path))
+    monkeypatch.setenv("GIT_PREFIX", "")
+    result = _run(linked)
+    assert result.returncode == 0, result.stderr
+    assert "P probes ejecutados=1" in result.stdout
+    status_after_probe = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=linked,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    status_without_cache = [
+        line for line in status_after_probe if "__pycache__" not in line
+    ]
+    assert status_without_cache == ["?? beta.txt"]
+
+    after_config = subprocess.run(
+        ["git", "config", "--list"],
+        cwd=primary,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert after_config == before_config
+
+    mutant = tmp_path / "mutant"
+    mutant.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=mutant, check=True)
+    mutant_bare = subprocess.run(
+        ["git", "-C", str(mutant), "config", "--get", "core.bare"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert mutant_bare == "true"

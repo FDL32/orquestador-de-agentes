@@ -56,6 +56,12 @@ from scripts.pre_handoff_guard import (  # noqa: E402
     LIVE_SURFACES_REL as _LIVE_SURFACES_REL,
 )
 
+# WOT-2026-201b: pytest children must not inherit another repository's Git
+# identity; this helper intentionally does not alter locale or numbered config.
+from scripts.prefix_resolver import (  # noqa: E402
+    _git_env_without_repo_identity,
+)
+
 # WOT-2026-040t (Pieza 4): pre/post invariant over the audit window. Static
 # import so check_guard_wiring's AST walker reaches this call-site.
 from scripts.worktree_audit_invariant import (  # noqa: E402
@@ -2111,7 +2117,7 @@ def stream_pytest(  # noqa: C901
     _error_re = re.compile(r"^ERROR\s+(\S+)")
 
     # Ensure .agent is in PYTHONPATH for the subprocess
-    env = os.environ.copy()
+    env = _git_env_without_repo_identity()
     # governance loop UNI-7 (2026-10-21): PYTHONUTF8=1 inherited from the
     # parent forces UTF-8 as the default text encoding for every subprocess
     # the pytest child spawns (e.g. a test decoding `tasklist`/PowerShell

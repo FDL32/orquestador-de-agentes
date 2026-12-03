@@ -27,6 +27,15 @@ FLOWS = {"stdout", "stderr", "both"}
 MARKER = "[guard-denominator]"
 
 
+_PROJECT_ROOT_BOOTSTRAP = Path(__file__).resolve().parents[1]
+if str(_PROJECT_ROOT_BOOTSTRAP) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT_BOOTSTRAP))
+
+from scripts.prefix_resolver import (  # noqa: E402
+    _git_env_without_repo_identity,
+)
+
+
 def _universe(root: Path) -> list[str]:
     """Before: receive a motor root that should be a Git checkout.
 
@@ -172,14 +181,25 @@ def _validate_probe(  # noqa: C901
 
 
 def _run_probe(probe: dict[str, Any], root: Path, counter: list[int]) -> None:
+    """Run one declared probe in a fresh directory and sanitized Git context.
+
+    Before: ``probe`` has passed schema and executable-scope validation, and
+        ``root`` is the motor being audited.
+    During: creates preparation state and runs both ``git init`` and the probe
+        with one explicit environment copy that cannot substitute another repo.
+    After: increments the counter only after the marker-bearing probe succeeds;
+        temporary state is removed even when preparation or execution fails.
+    """
     tmpdir = Path(tempfile.mkdtemp(prefix="guard-denominator-"))
     try:
         argv, cwd, timeout, flow = _validate_probe(probe, root, tmpdir)
+        env = _git_env_without_repo_identity()
         for action in probe.get("preparacion", []):
             if action == "git-init":
                 subprocess.run(
                     ["git", "init"],  # noqa: S607
                     cwd=tmpdir,
+                    env=env,
                     shell=False,
                     capture_output=True,
                     text=True,
@@ -190,6 +210,7 @@ def _run_probe(probe: dict[str, Any], root: Path, counter: list[int]) -> None:
         result = subprocess.run(  # noqa: S603
             argv,
             cwd=cwd,
+            env=env,
             shell=False,
             capture_output=True,
             text=True,

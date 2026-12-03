@@ -1335,13 +1335,16 @@ def test_bare_root_warning_m01_m02_m03_diff_hashes(tmp_path):
 
 
 def test_bare_root_warning_m04_equal_hashes_returns_none(tmp_path):
-    """m-04: Raiz bare con HEAD == origin/main devuelve None."""
+    """m-04: Raiz bare con HEAD == origin/main sigue emitiendo [WARN]."""
     bare_root, head_sha, origin_sha = _make_bare_motor_fixture(
         tmp_path, head_origin_diff=False
     )
     assert head_sha == origin_sha
     warn = _bare_root_warning({"motor_root": str(bare_root)})
-    assert warn is None
+    assert warn is not None
+    assert "[WARN] motor_root bare" in warn
+    assert f"HEAD={head_sha[:7]}" in warn
+    assert f"origin/main={origin_sha[:7]}" in warn
 
 
 def test_bare_root_warning_m05_missing_origin_ref_warns_no_verificable(tmp_path):

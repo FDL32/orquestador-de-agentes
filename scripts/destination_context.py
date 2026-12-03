@@ -402,13 +402,14 @@ def _contract_surface_warning(motor_link: dict) -> str | None:
 
 
 def _bare_root_warning(motor_link: dict) -> str | None:
-    """Aviso binario cuando motor_root es una raiz bare y su HEAD difiere de origin/main (WOT-2026-201a).
+    """Aviso cuando ``motor_root`` es bare, incluso sin drift (WOT-2026-201b).
 
     Before: `motor_link` es el link parseado; puede no tener `motor_root`, o
         apuntar a una ruta inexistente o no git.
     During: comprueba si `motor_root` es bare (`git -C <motor_root> rev-parse --is-bare-repository` -> "true").
-        Si es bare, resuelve HEAD y origin/main. Si los hashes difieren, avisa con HEAD=<sha7> y origin/main=<sha7>.
-        Si HEAD u origin/main no son resolubles, avisa con 'no verificable'.
+        Si es bare, resuelve HEAD y origin/main. Avisa siempre: con hashes
+        resolubles incluye ambos, aunque sean iguales; si no son resolubles,
+        avisa con 'no verificable'.
     After: devuelve str de UNA linea con [WARN] o None. NUNCA lanza: cualquier fallo
         degrada a None silencioso. SENAL, no gate.
     """
@@ -454,9 +455,6 @@ def _bare_root_warning(motor_link: dict) -> str | None:
 
         head_sha = head_cmd.stdout.strip()
         origin_sha = origin_cmd.stdout.strip()
-
-        if head_sha == origin_sha:
-            return None
 
         return (
             f"[WARN] motor_root bare (HEAD={head_sha[:7]}, origin/main={origin_sha[:7]}): "

@@ -38,6 +38,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import NamedTuple
@@ -224,13 +225,35 @@ _GIT_REPO_SUBSTITUTING_ENV = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_NAMESPACE",
     "GIT_PREFIX",
+    "GIT_CONFIG",
+    "GIT_IMPLICIT_WORK_TREE",
 )
+
+
+def _git_env_without_repo_identity(
+    source: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a copy of an environment without repository-substituting names.
+
+    Before: ``source`` is an environment mapping, or ``os.environ`` when it is
+        omitted; it may contain variables that redirect Git to another repo.
+    During: copies every entry except ``_GIT_REPO_SUBSTITUTING_ENV`` without
+        mutating the source and without adding locale or config variables.
+    After: returns the sanitized copy, preserving ``GIT_CONFIG_COUNT``, its
+        numbered key/value entries, and ``GIT_CEILING_DIRECTORIES``.
+    """
+    environment = os.environ if source is None else source
+    return {
+        key: value
+        for key, value in environment.items()
+        if key not in _GIT_REPO_SUBSTITUTING_ENV
+    }
 
 
 def _git_env() -> dict[str, str]:
     """Environment for a repo-identity probe: inherited, minus the variables that
     substitute the repository, plus ``LC_ALL=C`` (stable git wording)."""
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_REPO_SUBSTITUTING_ENV}
+    env = _git_env_without_repo_identity()
     env["LC_ALL"] = "C"
     return env
 
