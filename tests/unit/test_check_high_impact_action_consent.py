@@ -27,6 +27,7 @@ _CONFIGURED_BACKEND_ALIASES = {
     "nvidia",
     "opencode",
     "openrouter",
+    "subq",
     "tokenharbor",
 }
 _CONFIGURED_FAMILY_PATTERNS = {
@@ -55,6 +56,7 @@ _CONFIGURED_FAMILY_PATTERNS = {
         "opus",
         "qwen",
         "sonnet",
+        "subq",
     )
 }
 _EXCLUDED_CONFIG_FAMILIES = {"sol": "common Spanish word; never a provider token"}
