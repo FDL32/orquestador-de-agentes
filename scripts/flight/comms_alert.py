@@ -89,6 +89,13 @@ TEXT_LIMIT = 160
 TELEGRAM_TEXT_LIMIT = 1000
 TELEGRAM_DIR_ENV = "FLIGHT_TELEGRAM_DIR"
 TELEGRAM_MARKER_NAME = "telegram_activo.json"
+_ROLE_NORMALIZATION = {
+    "orquestador": "orquestadora",
+    "coordinadora": "orquestadora",
+    "orquestadora": "orquestadora",
+    "supervisor": "supervisora",
+    "supervisora": "supervisora",
+}
 TELEGRAM_STATE_NAME = "telegram_canal_estado.json"
 TELEGRAM_SENT_NAME = "telegram_enviados.jsonl"
 TELEGRAM_QUESTIONS_NAME = "telegram_preguntas.json"
@@ -903,8 +910,14 @@ def resolve_sender(thread_id, roster, registry):
         ``estado = sesion no registrada`` y nunca inventan un remitente.
     """
     safe_thread = thread_id if isinstance(thread_id, str) and thread_id else None
-    roster_rows = _identity_rows(roster)
-    registry_rows = _identity_rows(registry, registry=True)
+    roster_rows = [
+        {**row, "role": _ROLE_NORMALIZATION.get(row["role"], row["role"])}
+        for row in _identity_rows(roster)
+    ]
+    registry_rows = [
+        {**row, "role": _ROLE_NORMALIZATION.get(row["role"], row["role"])}
+        for row in _identity_rows(registry, registry=True)
+    ]
     sources_valid = (
         isinstance(roster, dict)
         and isinstance(roster.get("active_roles"), dict)

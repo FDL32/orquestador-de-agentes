@@ -4873,3 +4873,195 @@ def test_wot248b_d17_notify_anade_envios_sin_tocar_transporte(telegram_env):
     assert (
         telegram_env.m._urllib_telegram_transport.__code__.co_consts.count(False) >= 1
     )
+
+
+def test_wot248d_d01_tabla_local_y_roles_normalizados(telegram_env):
+    """D2: alinea los roles cerrados sin introducir imports de paquete en el CLI."""
+    from scripts import check_roster_matches_acting_thread
+    from scripts.flight import roster_role_key
+
+    table = telegram_env.m._ROLE_NORMALIZATION
+    coordinator_keys = {
+        key for key, value in table.items() if value == table["orquestador"]
+    }
+    coordinator_keys.discard("orquestadora")
+    assert coordinator_keys == set(roster_role_key.ROLE_KEYS)
+    assert all(
+        table[key]
+        == check_roster_matches_acting_thread._ROSTER_TO_REGISTRY_ROLE["orquestador"]
+        for key in coordinator_keys
+    )
+
+    roster = {
+        "active_roles": {
+            "orquestador": {"threadId": "t-coord", "session_code": "CO-1"},
+            "supervisor": {"thread_id": "t-super", "code": "CO-2"},
+        }
+    }
+    registry = {
+        "sessions": [
+            {
+                "thread_id": "t-coord",
+                "code": "CO-1",
+                "role": "orquestadora",
+            },
+            {"threadId": "t-super", "code": "CO-2", "role": "supervisora"},
+        ]
+    }
+    coordinator = telegram_env.m.resolve_sender("t-coord", roster, registry)
+    supervisor = telegram_env.m.resolve_sender("t-super", roster, registry)
+    assert (coordinator["estado"], coordinator["role"]) == (
+        "resuelta",
+        "orquestadora",
+    )
+    assert (supervisor["estado"], supervisor["role"]) == (
+        "resuelta",
+        "supervisora",
+    )
+
+    alias_roster = {
+        "active_roles": {
+            "coordinadora": {"threadId": "t-coord", "session_code": "CO-1"}
+        }
+    }
+    alias = telegram_env.m.resolve_sender("t-coord", alias_roster, registry)
+    assert (alias["estado"], alias["role"]) == ("resuelta", "orquestadora")
+
+
+def test_wot248d_d02_ancestro_directo_sigue_fail_closed(telegram_env):
+    """D2: la clave histórica ancestro_directo no se convierte en supervisora."""
+    roster = {
+        "active_roles": {
+            "ancestro_directo": {
+                "threadId": "t-ancestor",
+                "session_code": "CO-3",
+            }
+        }
+    }
+    registry = {
+        "sessions": [
+            {
+                "thread_id": "t-ancestor",
+                "code": "CO-3",
+                "role": "supervisora",
+            }
+        ]
+    }
+    sender = telegram_env.m.resolve_sender("t-ancestor", roster, registry)
+    assert sender["estado"] == "sesion no registrada"
+
+
+def test_wot248d_d02_rol_desconocido_distinto_sigue_fail_closed(telegram_env):
+    """D2: roles fuera de la tabla cerrada se comparan literalmente."""
+    roster = {
+        "active_roles": {
+            "supervisor": {"threadId": "t-unknown", "session_code": "CO-9"}
+        }
+    }
+    registry = {
+        "sessions": [{"thread_id": "t-unknown", "code": "CO-9", "role": "triaje"}]
+    }
+
+    sender = telegram_env.m.resolve_sender("t-unknown", roster, registry)
+
+    assert sender["estado"] == "sesion no registrada"
+
+
+def test_wot248d_d02_dos_claves_coordinacion_mismo_hilo_sigue_fail_closed(
+    telegram_env,
+):
+    """D2: dos filas de coordinacion para el mismo hilo son ambiguas."""
+    roster = {
+        "active_roles": {
+            "orquestador": {"threadId": "t-duplicate", "session_code": "CO-10"},
+            "coordinadora": {"threadId": "t-duplicate", "session_code": "CO-10"},
+        }
+    }
+    registry = {
+        "sessions": [
+            {
+                "thread_id": "t-duplicate",
+                "code": "CO-10",
+                "role": "orquestadora",
+            }
+        ]
+    }
+
+    sender = telegram_env.m.resolve_sender("t-duplicate", roster, registry)
+
+    assert sender["estado"] == "sesion no registrada"
+
+
+def test_wot248d_d03_cli_ask_y_confirmar_resuelven_por_identidad_viva(
+    telegram_env, monkeypatch, capsys
+):
+    """d-03: la CLI resuelve ambas identidades vivas y rechaza una sesion ajena.
+
+    Before: el marcador, la configuracion y las fuentes de identidad son sintéticos.
+    During: ejecuta ``main`` in-process para ``--ask`` y ``--confirmar`` con cada hilo.
+    After: hay cuatro rc cero con transporte sintético y dos rc dos sin ningún envío.
+    """
+    _activate_telegram(telegram_env)
+    roster = {
+        "active_roles": {
+            "orquestador": {
+                "threadId": "t-coord",
+                "session_code": "CO-1",
+            },
+            "supervisor": {
+                "thread_id": "t-super",
+                "code": "SUP-1",
+            },
+        }
+    }
+    registry = {
+        "sessions": [
+            {
+                "thread_id": "t-coord",
+                "code": "CO-1",
+                "role": "orquestadora",
+            },
+            {
+                "threadId": "t-super",
+                "code": "SUP-1",
+                "role": "supervisora",
+            },
+        ]
+    }
+    roster_path = telegram_env.dir / "flight_roster.json"
+    registry_path = telegram_env.dir / "session_registry.json"
+    roster_path.write_text(json.dumps(roster), encoding="utf-8")
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    monkeypatch.setenv("FLIGHT_ROSTER_PATH", str(roster_path))
+    monkeypatch.setenv("SESSION_REGISTRY_PATH", str(registry_path))
+    telegram_env.m.decrypt_dpapi = lambda _path: "123456:synthetic-token-value"
+    sent = []
+    telegram_env.m.TELEGRAM_TRANSPORT = lambda **kwargs: (
+        sent.append(kwargs) or {"ok": True, "result": {"message_id": 1}}
+    )
+
+    success_rcs = []
+    for thread_id in ("t-coord", "t-super"):
+        monkeypatch.setenv("T3_THREAD_ID", thread_id)
+        for build_argv in (_ask_argv, _confirmar_argv):
+            sent.clear()
+            argv = build_argv(telegram_env)
+            if build_argv is _confirmar_argv:
+                argv[argv.index("--confirmar") + 1] = f"orden-1-{thread_id}"
+            success_rcs.append(telegram_env.m.main([*argv, "--dry-run"]))
+            assert success_rcs[-1] == 0
+            assert len(sent) >= 1
+
+    rejected_rcs = []
+    monkeypatch.setenv("T3_THREAD_ID", "t-foreign")
+    for build_argv in (_ask_argv, _confirmar_argv):
+        sent.clear()
+        rejected_rcs.append(
+            telegram_env.m.main([*build_argv(telegram_env), "--dry-run"])
+        )
+        assert rejected_rcs[-1] == 2
+        assert capsys.readouterr().err.strip() == "sesion no registrada"
+        assert sent == []
+
+    assert success_rcs == [0, 0, 0, 0]
+    assert rejected_rcs == [2, 2]

@@ -26,6 +26,7 @@ import datetime as dt
 import glob
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -3786,6 +3787,306 @@ def _check_telegram_channel(ca, a):
     return 2 if rc_canal == 2 else 0
 
 
+_DECISION_PREFIX = "DECISION_USUARIO_PENDIENTE:"
+_DECISION_Q_RE = re.compile(r"(?<![A-Za-z0-9])#q(?P<id>[0-9a-fA-F]{32})(?![0-9a-fA-F])")
+_DECISION_UUID_RE = re.compile(
+    r"(?<![0-9A-Za-z])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9A-Za-z])"
+)
+
+
+def _parse_decision_line(line):
+    """Parse one decision marker only when it starts the physical line.
+
+    Before: ``line`` is one decoded line from an operation or handoff document.
+    During: remove one optional ``- `` prefix and split the three D4 fields.
+    After: return a normalized record, or ``None`` for ordinary prose.
+    """
+    candidate = line.rstrip("\r\n")
+    if candidate.startswith("- "):
+        candidate = candidate[2:]
+    if not candidate.startswith(_DECISION_PREFIX):
+        return None
+    payload = candidate[len(_DECISION_PREFIX) :]
+    fields = payload.split(" | ", 2)
+    key = fields[0].strip() if fields else "MALFORMADA"
+    malformed = len(fields) < 3
+    if len(fields) >= 3:
+        key = fields[0].strip()
+        kind = fields[1].strip()
+        rest_field = fields[2].lstrip()
+        malformed = (
+            not key
+            or any(char.isspace() for char in key)
+            or not kind
+            or any(char.isspace() for char in kind)
+            or not rest_field.startswith("consulta=")
+        )
+        rest = (
+            rest_field[len("consulta=") :] if rest_field.startswith("consulta=") else ""
+        )
+    else:
+        rest = ""
+    if malformed:
+        key = key if key and not any(char.isspace() for char in key) else "MALFORMADA"
+    return {
+        "key": key or "MALFORMADA",
+        "rest": rest,
+        "malformed": malformed,
+        "closed": bool(re.search(r"\b(?:RESUELTA|SUPERADA)\b", rest)),
+    }
+
+
+def _handoff_sort_key(path):
+    """Order handoffs by their date suffix and then by filename.
+
+    Before: ``path`` is a candidate handoff selected for one roster code.
+    During: extract the last eight-digit date embedded in its stem.
+    After: return a deterministic key suitable for ``max``.
+    """
+    dates = re.findall(r"\d{8}", path.stem)
+    return (dates[-1] if dates else "", path.name)
+
+
+def _latest_vigente_handoff(flight_dir, code):
+    """Select only the latest VIGENTE handoff for one resolved session code.
+
+    Before: ``flight_dir`` is the already resolved flight directory and ``code``
+        comes from the roster or its predecessor registry row.
+    During: inspect only ``HANDOFF_<code>_a_siguiente_*.md`` and accept a first
+        line beginning with ``ESTADO: VIGENTE``.
+    After: return the selected path, or ``None`` when no matching document exists.
+    """
+    design_dir = flight_dir / "diseno"
+    candidates = []
+    try:
+        paths = design_dir.glob(f"HANDOFF_{code}_a_siguiente_*.md")
+        for path in paths:
+            if not path.is_file():
+                continue
+            try:
+                first_line = path.read_text(encoding="utf-8").splitlines()[0]
+            except (OSError, IndexError):
+                continue
+            if first_line.startswith("ESTADO: VIGENTE"):
+                candidates.append(path)
+    except OSError:
+        return None
+    return max(candidates, key=_handoff_sort_key) if candidates else None
+
+
+def _decision_source_paths():  # noqa: C901
+    """Resolve B1's operation and roster-selected handoff documents.
+
+    Before: ``CFG.cola`` and ``CFG.registry`` are the paths produced by
+        ``_resolve_paths`` for the current tick.
+    During: resolve the active coordinator, its predecessor, and only the three
+        permitted document families; retain ceguera causes instead of changing rc.
+    After: return ``(paths, blind_causes)`` with no writes to the flight tree.
+    """
+    blind = []
+    if CFG is None or CFG.cola is None:
+        return [], ["flight-dir no resuelto"]
+    flight_dir = CFG.cola.parent.parent
+    roster_path = flight_dir / FLIGHT_ROSTER_NAME
+    roster = _load_json_dict(roster_path)
+    if not roster:
+        return [], ["roster ilegible"]
+    active_roles = roster.get("active_roles")
+    try:
+        active_entry = orchestrator_entry(active_roles)
+    except (RosterRoleKeyError, TypeError) as exc:
+        return [], [str(exc)]
+    if not isinstance(active_entry, dict):
+        return [], ["sin coordinadora"]
+    active_code = active_entry.get("session_code") or active_entry.get("code")
+    if not isinstance(active_code, str) or not active_code:
+        return [], ["codigo de coordinadora ausente"]
+    paths = []
+    operation = flight_dir / f"OPERACION_EN_CURSO_{active_code}.md"
+    if operation.is_file():
+        paths.append(operation)
+
+    registry = _load_json_dict(CFG.registry)
+    sessions = registry.get("sessions") if isinstance(registry, dict) else None
+    if not isinstance(sessions, list):
+        blind.append("registry ilegible")
+    else:
+        predecessor_thread = active_entry.get(
+            "predecessor_threadId"
+        ) or active_entry.get("predecessor_thread_id")
+        predecessor = next(
+            (
+                row
+                for row in sessions
+                if isinstance(row, dict)
+                and (row.get("threadId") or row.get("thread_id")) == predecessor_thread
+            ),
+            None,
+        )
+        predecessor_code = (
+            predecessor.get("session_code") or predecessor.get("code")
+            if isinstance(predecessor, dict)
+            else None
+        )
+        if not isinstance(predecessor_code, str) or not predecessor_code:
+            blind.append("predecesor no resoluble")
+        else:
+            predecessor_handoff = _latest_vigente_handoff(flight_dir, predecessor_code)
+            if predecessor_handoff is not None:
+                paths.append(predecessor_handoff)
+    own_handoff = _latest_vigente_handoff(flight_dir, active_code)
+    if own_handoff is not None:
+        paths.append(own_handoff)
+    return paths, blind
+
+
+def _decision_documents(paths):
+    """Read selected B1 documents and retain one effective line per key per file.
+
+    Before: ``paths`` contains only files selected by ``_decision_source_paths``.
+    During: parse every line and let the last occurrence of a key win in each file.
+    After: return document snapshots plus read failures as ceguera causes.
+    """
+    documents = []
+    blind = []
+    for path in paths:
+        try:
+            snapshot = {}
+            for line in path.read_text(encoding="utf-8").splitlines():
+                parsed = _parse_decision_line(line)
+                if parsed is not None:
+                    snapshot[parsed["key"]] = parsed
+            documents.append(snapshot)
+        except (OSError, UnicodeError) as exc:  # noqa: PERF203
+            blind.append(f"fuente ilegible {path.name}: {type(exc).__name__}")
+    return documents, blind
+
+
+def _decision_level(marker, channel_status):
+    """Choose the B1 severity from marker presence and measured channel state."""
+    return "URGENTE" if marker and channel_status != "ACTIVO" else "AVISO"
+
+
+def _decision_cause(ca, parsed, questions, marker, channel_status):  # noqa: C901
+    """Classify one effective open decision according to D5 and D6."""
+    if parsed["malformed"]:
+        return "MALFORMADA"
+    rest = parsed["rest"]
+    key = parsed["key"]
+    q_match = _DECISION_Q_RE.search(rest)
+    has_q_marker = "#q" in rest
+    t3_match = _DECISION_UUID_RE.search(rest) or re.search(
+        r"(?<!\S)message:[^\s]+", rest
+    )
+    t3_only = bool(
+        re.search(rf"(?<!\S)aviso=decision-t3-{re.escape(key)}(?:\s|$)", rest)
+    )
+    if re.search(r"(?<!\w)SIN_ENVIAR(?!\w)", rest):
+        return "SIN_ENVIAR"
+    if has_q_marker and q_match is None:
+        return "q-no-correlable"
+    if q_match is not None:
+        question_id = q_match.group("id")
+        question = questions.get(question_id)
+        if not isinstance(question, dict):
+            return "q-inexistente"
+        question_key = question.get("clave")
+        if question_key is not None and question_key != key:
+            return "q-de-otra-clave"
+        state = str(question.get("estado", "")).lower()
+        if state == "expired":
+            return "q-caducada"
+        if state == "pending":
+            expires = question.get("expires_epoch")
+            try:
+                if expires is not None and float(expires) <= float(ca.time.time()):
+                    return "q-caducada"
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if state in {"answered", "respondida", "cancelled"}:
+            return None
+        return None
+    if t3_only:
+        if not marker:
+            return None
+        if f"event:decision-t3-{key}" not in ca.load_state():
+            return "aviso-t3-no-emitido"
+    if t3_match or t3_only:
+        if marker and t3_match and not t3_only:
+            return "sin-telegram"
+        return None
+    return "sin-consulta"
+
+
+def _check_decisiones_usuario(ca, a):  # noqa: C901
+    """Check pending user decisions through the coordinator's selected documents.
+
+    Before: ``ca`` is the configured comms_alert module and ``a`` contains dry-run.
+    During: read-only B1 parsing emits one aggregate event and suppresses resolve's
+        informational stdout; source blindness is reported only on stderr.
+    After: return 2 only when the aggregate event or its resolution fails; blindness
+        never changes the tick rc.
+    """
+    paths, blind = _decision_source_paths()
+    documents, read_blind = _decision_documents(paths)
+    blind.extend(read_blind)
+    for cause in blind:
+        print(f"b1-ciega: {cause}", file=sys.stderr)
+
+    closed = set()
+    effective = {}
+    for document in documents:
+        for key, parsed in document.items():
+            if parsed["closed"]:
+                closed.add(key)
+            else:
+                effective[key] = parsed
+    for key in closed:
+        effective.pop(key, None)
+
+    marker = ca.telegram_activation_present()
+    channel_status = ca.telegram_channel_status() if marker else None
+    questions = ca._question_state()
+    findings = []
+    for key, parsed in effective.items():
+        cause = _decision_cause(ca, parsed, questions, marker, channel_status)
+        if cause is not None:
+            findings.append((key, cause))
+    if findings:
+        entries = [f"{key}={cause}" for key, cause in findings]
+        summary = f"decisiones_usuario: {len(findings)} hallazgo(s): " + ", ".join(
+            entries
+        )
+        print(summary)
+        level = _decision_level(marker, channel_status)
+        event_text = summary
+        if (
+            marker
+            and channel_status != "ACTIVO"
+            and any(cause == "sin-telegram" for _, cause in findings)
+        ):
+            event_text = "La decision no ha salido por Telegram; " + summary
+        event_rc = ca.event(
+            "decision-usuario-pendiente",
+            level,
+            None,
+            event_text[: getattr(ca, "TEXT_LIMIT", 160)],
+            False,
+            a.dry_run,
+            owner="stall",
+            session_code=getattr(CFG, "session_code", None),
+        )
+        return 2 if event_rc == 2 else 0
+
+    if not blind and "event:decision-usuario-pendiente" in ca.load_state():
+        with contextlib.redirect_stdout(io.StringIO()):
+            resolve_rc = ca.resolve("decision-usuario-pendiente", a.dry_run)
+        if resolve_rc == 2:
+            return 2
+    return 0
+
+
 def _check_telegram_poller_liveness(ca, a):
     """Comprueba el heartbeat del poller sin convertirlo en detector seleccionable.
 
@@ -3865,6 +4166,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
             return 2
         return _heartbeat_check(a, ca)
     canal_rc = _check_telegram_channel(ca, a)
+    decisiones_rc = _check_decisiones_usuario(ca, a)
     poller_rc = _check_telegram_poller_liveness(ca, a)
     st, out = _state(), {}
     detector = None if a.test_detector == "todos" else a.test_detector
@@ -3902,7 +4204,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     if not found and not active_events and not ca.clear_group(a.dry_run):
         print("STALL_CHECK_WARNING: no se pudo limpiar nuestro Group de avisos")
     rc = _notify_all(ca, found, a, out)
-    rc = max(rc, canal_rc, poller_rc)
+    rc = max(rc, canal_rc, decisiones_rc, poller_rc)
     if out.get("huerfano_ciego"):
         rc = 2
     if not a.dry_run and not a.baseline and not broke:

@@ -7409,3 +7409,1039 @@ def test_wot252a_probe_is_lazy_and_documented_without_writes_or_com(box):
         )
     ]
     assert not comparisons
+
+
+_WOT248D_FIXTURE_LINES = """DECISION_USUARIO_PENDIENTE: fable-v3-D1 | proceso | consulta=T3 CO-219 (msgId pendiente) #q pendiente
+DECISION_USUARIO_PENDIENTE: fable-v3-D3 | proceso | consulta=T3 CO-219 (msgId pendiente) #q pendiente
+DECISION_USUARIO_PENDIENTE: fable-v3-D4b | proceso | consulta=T3 CO-219 (msgId pendiente) #q pendiente
+DECISION_USUARIO_PENDIENTE: fable-v3-D5 | proceso | consulta=T3 CO-219 (msgId pendiente) #q pendiente
+DECISION_USUARIO_PENDIENTE: fable-v3-D7 | proceso | consulta=T3 CO-219 (msgId pendiente) #q pendiente
+DECISION_USUARIO_PENDIENTE: fable-v3-D1 | proceso | consulta=message:provider:claudeAgent:native-item:msg_011ChY9TEfNBWX7yjR3SeMX1:text:0 #q pendiente
+DECISION_USUARIO_PENDIENTE: fable-v3-D3 | proceso | consulta=message:provider:claudeAgent:native-item:msg_011ChY9TEfNBWX7yjR3SeMX1:text:0 #q pendiente
+DECISION_USUARIO_PENDIENTE: fable-v3-D4b | proceso | consulta=message:provider:claudeAgent:native-item:msg_011ChY9TEfNBWX7yjR3SeMX1:text:0 #q pendiente
+DECISION_USUARIO_PENDIENTE: fable-v3-D5 | proceso | consulta=message:provider:claudeAgent:native-item:msg_011ChY9TEfNBWX7yjR3SeMX1:text:0 #q pendiente
+DECISION_USUARIO_PENDIENTE: fable-v3-D7 | proceso | consulta=message:provider:claudeAgent:native-item:msg_011ChY9TEfNBWX7yjR3SeMX1:text:0 #q pendiente
+DECISION_USUARIO_PENDIENTE: fable-v3-D1 | proceso | consulta=message:provider:claudeAgent:native-item:msg_011ChY9TEfNBWX7yjR3SeMX1:text:0 #q8c80188b167c98232564f082450dc3de
+DECISION_USUARIO_PENDIENTE: fable-v3-D3 | proceso | consulta=message:provider:claudeAgent:native-item:msg_011ChY9TEfNBWX7yjR3SeMX1:text:0 #q11d3721fc0b5caeed75c506eab37adf3
+DECISION_USUARIO_PENDIENTE: fable-v3-D4b | proceso | consulta=message:provider:claudeAgent:native-item:msg_011ChY9TEfNBWX7yjR3SeMX1:text:0 #q37422dacd45d6f7b88d427f7e380f0d8
+DECISION_USUARIO_PENDIENTE: fable-v3-D5 | proceso | consulta=message:provider:claudeAgent:native-item:msg_011ChY9TEfNBWX7yjR3SeMX1:text:0 #q7021316569c8a1295647a8d95400b862
+DECISION_USUARIO_PENDIENTE: fable-v3-D7 | proceso | consulta=message:provider:claudeAgent:native-item:msg_011ChY9TEfNBWX7yjR3SeMX1:text:0 #qa755ea5e202a215c5dc0ba0184e00902
+DECISION_USUARIO_PENDIENTE: fable-v3-D1 | proceso | consulta=#q8c80188b167c98232564f082450dc3de RESUELTA (telegram, message_id 350 opcion 2, 2026-11-30T00:19:14Z)
+DECISION_USUARIO_PENDIENTE: fable-v3-D3 | proceso | consulta=#q11d3721fc0b5caeed75c506eab37adf3 RESUELTA (telegram, message_id 351 opcion 1, 2026-11-30T00:19:14Z)
+DECISION_USUARIO_PENDIENTE: fable-v3-D4b | proceso | consulta=#q37422dacd45d6f7b88d427f7e380f0d8 RESUELTA (telegram, message_id 352 opcion 1, entre 2026-11-30T00:19:14Z y 00:21:20Z)
+DECISION_USUARIO_PENDIENTE: fable-v3-D5 | proceso | consulta=#q7021316569c8a1295647a8d95400b862 RESUELTA (telegram, message_id 353 opcion 1, entre 2026-11-30T00:19:14Z y 00:21:49Z)
+DECISION_USUARIO_PENDIENTE: fable-v3-D7 | proceso | consulta=#qa755ea5e202a215c5dc0ba0184e00902 RESUELTA (telegram, message_id 354 opcion 1, entre 2026-11-30T00:19:14Z y 00:21:49Z)"""
+
+
+def _wot248d_prepare(box, text, *, questions=None, own_handoff=None):
+    """Prepara las fuentes vivas mínimas para un tick de B1 en un árbol temporal."""
+    roster = {
+        "active_roles": {
+            "orquestador": {
+                "threadId": "t-active",
+                "session_code": "CO-1",
+                "predecessor_threadId": "t-prev",
+            }
+        }
+    }
+    registry = {
+        "sessions": [
+            {"thread_id": "t-prev", "code": "CO-0", "role": "triaje"},
+            {"threadId": "t-active", "code": "CO-1", "role": "orquestadora"},
+        ]
+    }
+    (box.flight / "flight_roster.json").write_text(json.dumps(roster), encoding="utf-8")
+    (box.flight / "session_registry.json").write_text(
+        json.dumps(registry), encoding="utf-8"
+    )
+    (box.flight / "OPERACION_EN_CURSO_CO-1.md").write_text(text, encoding="utf-8")
+    if own_handoff is not None:
+        (box.flight / "diseno" / "HANDOFF_CO-1_a_siguiente_20261201.md").write_text(
+            "ESTADO: VIGENTE (relevo)\n" + own_handoff, encoding="utf-8"
+        )
+    predecessor = box.flight / "diseno" / "HANDOFF_CO-0_a_siguiente_20261201.md"
+    predecessor.write_text("ESTADO: VIGENTE (recibido)\n" + text, encoding="utf-8")
+    box.m.CFG, causes, fatal = box.m._resolve_paths(
+        types.SimpleNamespace(
+            flight_dir=str(box.flight), motor_wt=str(box.wt), quota_file=None
+        ),
+        box.ops,
+    )
+    assert causes == [] and fatal is None
+    if questions is not None:
+        (box.ops / "telegram_preguntas.json").write_text(
+            json.dumps(questions), encoding="utf-8"
+        )
+
+
+def test_wot248d_d04_d05_base_rojo_para_rama_b1(box, capsys):
+    """D3-D5: BASE aún no expone la rama que lee y parsea las fuentes del roster."""
+    line = "- DECISION_USUARIO_PENDIENTE: clave-a | proceso | consulta=#q pendiente"
+    _wot248d_prepare(box, line)
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    assert result == 0
+    assert "decisiones_usuario:" in capsys.readouterr().out
+
+
+def test_wot248d_d06_d07_canal_y_evento_agregado_base_rojo(box, monkeypatch, capsys):
+    """D6-D7: una decisión T3 sin Telegram debe producir el aviso agregado."""
+    line = "DECISION_USUARIO_PENDIENTE: clave-a | proceso | consulta=message:synthetic"
+    _wot248d_prepare(box, line)
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ACTIVO")
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    assert result == 0
+    assert (
+        "decisiones_usuario: 1 hallazgo(s): clave-a=sin-telegram"
+        in capsys.readouterr().out
+    )
+
+
+def test_wot248d_d06_t3_only_sin_marcador_no_es_hallazgo(box, capsys):
+    """D6: sin activación, un aviso T3-only válido no abre una alerta Telegram."""
+    _wot248d_prepare(
+        box,
+        "DECISION_USUARIO_PENDIENTE: clave-a | relevo | "
+        "consulta=aviso=decision-t3-clave-a",
+    )
+    assert (
+        box.m._check_decisiones_usuario(box.ca, types.SimpleNamespace(dry_run=True))
+        == 0
+    )
+    assert capsys.readouterr().out == ""
+
+
+def test_wot248d_d08_fixture_real_literal_y_correlacion_base_rojo(box, capsys):
+    """D8: conserva las 20 líneas reales sin datos de identidad externos."""
+    assert all(
+        marker not in _WOT248D_FIXTURE_LINES
+        for marker in ("from.id", "chat_id", "token")
+    )
+    lines = _WOT248D_FIXTURE_LINES.splitlines()
+    questions = {
+        question_id: {"estado": "respondida", "clave": clave_decision}
+        for question_id, clave_decision in zip(
+            (
+                "8c80188b167c98232564f082450dc3de",
+                "11d3721fc0b5caeed75c506eab37adf3",
+                "37422dacd45d6f7b88d427f7e380f0d8",
+                "7021316569c8a1295647a8d95400b862",
+                "a755ea5e202a215c5dc0ba0184e00902",
+            ),
+            (
+                "fable-v3-D1",
+                "fable-v3-D3",
+                "fable-v3-D4b",
+                "fable-v3-D5",
+                "fable-v3-D7",
+            ),
+            strict=True,
+        )
+    }
+    _wot248d_prepare(box, "\n".join(lines), questions=questions)
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    assert result == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_wot248d_d07_nivel_urgente_incluye_causa_telegram(box, monkeypatch, capsys):
+    """D6: canal degradado eleva el aviso y explica el canal ausente."""
+    line = "DECISION_USUARIO_PENDIENTE: clave-a | proceso | consulta=message:synthetic"
+    _wot248d_prepare(box, line)
+    calls = []
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ROTO")
+    monkeypatch.setattr(
+        box.ca,
+        "event",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or 0,
+    )
+    assert (
+        box.m._check_decisiones_usuario(box.ca, types.SimpleNamespace(dry_run=True))
+        == 0
+    )
+    assert calls[0][0][1] == "URGENTE"
+    assert "no ha salido por Telegram" in calls[0][0][3]
+    assert capsys.readouterr().out.count("decisiones_usuario:") == 1
+
+
+def test_wot248d_d10_resuelve_evento_solo_sin_hallazgos_ni_ceguera(box, capsys):
+    """D7: el evento abierto se resuelve en silencio cuando las fuentes son legibles."""
+    _wot248d_prepare(box, "# prosa sin marcador")
+    box.ca.event(
+        "decision-usuario-pendiente",
+        "AVISO",
+        None,
+        "pendiente",
+        False,
+        False,
+        owner="stall",
+        session_code="CO-1",
+    )
+    box.resolved.clear()
+    assert (
+        box.m._check_decisiones_usuario(box.ca, types.SimpleNamespace(dry_run=False))
+        == 0
+    )
+    assert box.resolved == ["decision-usuario-pendiente"]
+    assert capsys.readouterr().out == ""
+
+
+def test_wot248d_d10_ceguera_no_resuelve_evento(box, capsys):
+    """D7: una fuente ciega se informa en stderr y bloquea solo la resolución."""
+    _wot248d_prepare(
+        box,
+        "DECISION_USUARIO_PENDIENTE: clave-a | proceso | consulta=message:synthetic",
+    )
+    (box.flight / "session_registry.json").write_text("{", encoding="utf-8")
+    box.ca.event(
+        "decision-usuario-pendiente",
+        "AVISO",
+        None,
+        "pendiente",
+        False,
+        False,
+        owner="stall",
+    )
+    box.resolved.clear()
+    assert (
+        box.m._check_decisiones_usuario(box.ca, types.SimpleNamespace(dry_run=False))
+        == 0
+    )
+    assert box.resolved == []
+    assert "b1-ciega:" in capsys.readouterr().err
+
+
+def test_wot248d_b1_ignora_handoffs_de_codigos_ajenos(box, capsys):
+    """B1: los handoffs ajenos al roster no contaminan las decisiones leidas.
+
+    Before: el roster resuelve CO-1 como activa y CO-0 como predecesora, mientras
+        tres handoffs vigentes de otros codigos contienen claves unicas.
+    During: ejecuta el lector B1 con una operacion propia sin marcadores ajenos.
+    After: ninguna clave de los tres handoffs ajenos aparece como hallazgo.
+    """
+    _wot248d_prepare(box, "# operacion propia sin decisiones ajenas")
+    (box.flight / "diseno" / "HANDOFF_CO-0_a_siguiente_20261201.md").write_text(
+        "ESTADO: VIGENTE (recibido)\n# handoff predecesor propio sin decisiones ajenas\n",
+        encoding="utf-8",
+    )
+    foreign = {
+        "CO-77": "clave-ajena-77",
+        "CO-88": "clave-ajena-88",
+        "CO-99": "clave-ajena-99",
+    }
+    for code, clave_decision in foreign.items():
+        (box.flight / "diseno" / f"HANDOFF_{code}_a_siguiente_20261202.md").write_text(
+            "ESTADO: VIGENTE\n"
+            f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | consulta=sin-resolver\n",
+            encoding="utf-8",
+        )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+    assert result == 0
+    assert all(clave_decision not in output for clave_decision in foreign.values())
+    assert output == ""
+
+
+def test_wot248d_b2_ultima_linea_por_clave_gana(box, capsys):
+    """B2: la ultima linea de una clave es la representacion efectiva.
+
+    Before: la primera aparicion de la clave es abierta y no correlable, y la
+        segunda aparicion posterior la marca como RESUELTA.
+    During: deja la clave exclusivamente en la operacion activa y ejecuta B1.
+    After: la clave resuelta no produce ningun hallazgo ni salida agregada.
+    """
+    clave_decision = "clave-b2-ultima"
+    _wot248d_prepare(box, "# operacion propia sin decisiones")
+    (box.flight / "OPERACION_EN_CURSO_CO-1.md").write_text(
+        "\n".join(
+            (
+                f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | consulta=#q pendiente",
+                f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | "
+                "consulta=#q pendiente RESUELTA (registrada)",
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    assert result == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_wot248d_b3_expired_es_q_caducada(box, capsys):
+    """B3: una pregunta Telegram expirada conserva la causa q-caducada.
+
+    Before: existe una unica decision abierta con una correlacion #q valida y
+        la pregunta correspondiente tiene estado expired.
+    During: clasifica la decision por el flujo completo de B1.
+    After: la salida contiene literalmente clave=q-caducada.
+    """
+    clave_decision = "clave-b3-expirada"
+    question_id = "0123456789abcdef0123456789abcdef"
+    line = (
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | "
+        f"consulta=#q{question_id} pendiente"
+    )
+    _wot248d_prepare(
+        box,
+        line,
+        questions={question_id: {"estado": "expired", "clave": clave_decision}},
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+    assert result == 0
+    assert f"{clave_decision}=q-caducada" in output
+
+
+def test_wot248d_b3_pending_vencida_es_q_caducada(box, capsys):
+    """B3: una pregunta pending vencida se clasifica como q-caducada.
+
+    Before: existe una decision abierta con una correlacion #q valida y la
+        pregunta correspondiente sigue pending, pero su vencimiento ya paso.
+    During: ejecuta la clasificacion completa con el reloj inyectado del fixture.
+    After: la salida contiene literalmente clave=q-caducada.
+    """
+    clave_decision = "clave-b3-pending-vencida"
+    question_id = "abcdef0123456789abcdef0123456789"
+    line = (
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | "
+        f"consulta=#q{question_id} pendiente"
+    )
+    _wot248d_prepare(
+        box,
+        line,
+        questions={
+            question_id: {
+                "estado": "pending",
+                "expires_epoch": box.clock.now - 1,
+                "clave": clave_decision,
+            }
+        },
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+    assert result == 0
+    assert f"{clave_decision}=q-caducada" in output
+
+
+def test_wot248d_b3_pending_vigente_no_es_hallazgo(box, capsys):
+    """B3: una pregunta pending cuyo vencimiento futuro sigue vigente.
+
+    Before: existe una decision abierta con una correlacion #q valida y la
+        pregunta correspondiente sigue pending con vencimiento futuro.
+    During: ejecuta la clasificacion completa con el mismo reloj inyectado.
+    After: no se emite ningun hallazgo para la decision vigente.
+    """
+    clave_decision = "clave-b3-pending-vigente"
+    question_id = "1234567890abcdef1234567890abcdef"
+    line = (
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | "
+        f"consulta=#q{question_id} pendiente"
+    )
+    _wot248d_prepare(
+        box,
+        line,
+        questions={
+            question_id: {
+                "estado": "pending",
+                "expires_epoch": box.clock.now + 60,
+                "clave": clave_decision,
+            }
+        },
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    assert result == 0
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("status_line", "clave_decision"),
+    (
+        ("ESTADO: VIGENTE", "clave-b7-exacto"),
+        ("ESTADO: VIGENTE (recibido)", "clave-b7-parentesis"),
+    ),
+)
+def test_wot248d_b7_lee_las_dos_formas_de_estado_vigente(
+    box, capsys, status_line, clave_decision
+):
+    """B7: el handoff predecesor acepta VIGENTE con y sin parentesis.
+
+    Before: la operacion activa contiene solo prosa y el handoff predecesor
+        contiene una clave exclusiva bajo una de las dos cabeceras canonicas.
+    During: ejecuta el lector B1 para la forma parametrizada.
+    After: la clave exclusiva del handoff aparece como sin-consulta.
+    """
+    _wot248d_prepare(box, "# operacion propia sin decisiones del handoff")
+    (box.flight / "diseno" / "HANDOFF_CO-0_a_siguiente_20261201.md").write_text(
+        f"{status_line}\n"
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | consulta=pendiente\n",
+        encoding="utf-8",
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+    assert result == 0
+    assert f"{clave_decision}=sin-consulta" in output
+
+
+def test_wot248d_b8_marcador_en_mitad_de_linea_es_prosa(box, capsys):
+    """B8: el marcador solo cuenta cuando inicia la linea fisica.
+
+    Before: una linea de bitacora contiene DECISION_USUARIO_PENDIENTE: en mitad
+        de la prosa y una clave que no existe en ningun documento valido.
+    During: ejecuta el parser B1 sobre la operacion y el handoff seleccionados.
+    After: la prosa no genera hallazgo ni salida decisiones_usuario.
+    """
+    clave_decision = "clave-b8-mitad"
+    _wot248d_prepare(
+        box,
+        "nota de bitacora: la DECISION_USUARIO_PENDIENTE: "
+        f"{clave_decision} | proceso | consulta=#q pendiente ya se registro antes",
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    assert result == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_wot248d_b9_cancelled_no_es_hallazgo(box, capsys):
+    """B9: una pregunta cancelada no mantiene abierta su decision.
+
+    Before: existe una decision con correlacion #q valida y su pregunta esta en
+        estado cancelled.
+    During: ejecuta la clasificacion completa y el agregado de B1.
+    After: la clave cancelada no aparece en salida ni en hallazgos.
+    """
+    clave_decision = "clave-b9-cancelada"
+    question_id = "fedcba9876543210fedcba9876543210"
+    line = (
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | "
+        f"consulta=#q{question_id} pendiente"
+    )
+    _wot248d_prepare(
+        box,
+        line,
+        questions={question_id: {"estado": "cancelled", "clave": clave_decision}},
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+    assert result == 0
+    assert clave_decision not in output
+    assert output == ""
+
+
+def test_wot248d_b10_propaga_rc_2_del_aviso(box, monkeypatch, capsys):
+    """B10: el fallo del aviso agregado propaga rc 2 al detector B1.
+
+    Before: hay al menos un hallazgo y el emisor agregado devuelve rc 2.
+    During: sustituye unicamente ca.event y ejecuta _check_decisiones_usuario.
+    After: el resultado del chequeo es exactamente 2.
+    """
+    clave_decision = "clave-b10-evento-fallido"
+    _wot248d_prepare(
+        box,
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | consulta=#q pendiente",
+    )
+    monkeypatch.setattr(box.ca, "event", lambda *args, **kwargs: 2)
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    assert result == 2
+    assert f"{clave_decision}=q-no-correlable" in capsys.readouterr().out
+
+
+# ---- WOT-2026-248d: cobertura permanente de d-04/d-09 ----
+
+
+def test_wot248d_d04_own_handoff_se_lee(box, capsys):
+    clave_decision = "clave-own-handoff"
+    _wot248d_prepare(
+        box,
+        "# operacion propia sin decisiones",
+        own_handoff=f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | consulta=#q pendiente\n",
+    )
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    out = capsys.readouterr().out
+    assert result == 0
+    assert f"{clave_decision}=q-no-correlable" in out
+
+
+def test_wot248d_d04_clave_coordinadora(box, capsys):
+    roster = {
+        "active_roles": {
+            "coordinadora": {
+                "threadId": "t-active",
+                "session_code": "CO-1",
+                "predecessor_threadId": "t-prev",
+            }
+        }
+    }
+    registry = {
+        "sessions": [
+            {"thread_id": "t-prev", "code": "CO-0", "role": "triaje"},
+            {"threadId": "t-active", "code": "CO-1", "role": "orquestadora"},
+        ]
+    }
+    (box.flight / "flight_roster.json").write_text(json.dumps(roster), encoding="utf-8")
+    (box.flight / "session_registry.json").write_text(
+        json.dumps(registry), encoding="utf-8"
+    )
+    clave_decision = "clave-coordinadora"
+    (box.flight / "OPERACION_EN_CURSO_CO-1.md").write_text(
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | consulta=#q pendiente",
+        encoding="utf-8",
+    )
+    (box.flight / "diseno" / "HANDOFF_CO-0_a_siguiente_20261201.md").write_text(
+        "ESTADO: VIGENTE\n", encoding="utf-8"
+    )
+    box.m.CFG, causes, fatal = box.m._resolve_paths(
+        types.SimpleNamespace(
+            flight_dir=str(box.flight), motor_wt=str(box.wt), quota_file=None
+        ),
+        box.ops,
+    )
+    assert causes == [] and fatal is None
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    out = capsys.readouterr().out
+    assert result == 0
+    assert f"{clave_decision}=q-no-correlable" in out
+
+
+def test_wot248d_d04_cuatro_causas_ciegas(box, capsys):
+    import types as _t
+
+    causas = []
+
+    # 1: roster ilegible
+    (box.flight / "flight_roster.json").write_text("{", encoding="utf-8")
+    box.m.CFG, _causes, _fatal = box.m._resolve_paths(
+        _t.SimpleNamespace(
+            flight_dir=str(box.flight), motor_wt=str(box.wt), quota_file=None
+        ),
+        box.ops,
+    )
+    box.m._check_decisiones_usuario(box.ca, _t.SimpleNamespace(dry_run=True))
+    causas.append(capsys.readouterr().err)
+
+    # 2: sin coordinadora
+    (box.flight / "flight_roster.json").write_text(
+        json.dumps({"active_roles": {}}), encoding="utf-8"
+    )
+    box.m._check_decisiones_usuario(box.ca, _t.SimpleNamespace(dry_run=True))
+    causas.append(capsys.readouterr().err)
+
+    # 3: dos claves de coordinacion
+    (box.flight / "flight_roster.json").write_text(
+        json.dumps(
+            {
+                "active_roles": {
+                    "orquestador": {"threadId": "a", "session_code": "CO-1"},
+                    "coordinadora": {"threadId": "b", "session_code": "CO-2"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    box.m._check_decisiones_usuario(box.ca, _t.SimpleNamespace(dry_run=True))
+    causas.append(capsys.readouterr().err)
+
+    # 4: predecesor no resoluble
+    (box.flight / "flight_roster.json").write_text(
+        json.dumps(
+            {
+                "active_roles": {
+                    "orquestador": {
+                        "threadId": "t-active",
+                        "session_code": "CO-1",
+                        "predecessor_threadId": "t-nowhere",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (box.flight / "session_registry.json").write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {"threadId": "t-active", "code": "CO-1", "role": "orquestadora"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (box.flight / "OPERACION_EN_CURSO_CO-1.md").write_text("# nada", encoding="utf-8")
+    result4 = box.m._check_decisiones_usuario(box.ca, _t.SimpleNamespace(dry_run=True))
+    causas.append(capsys.readouterr().err)
+
+    print("CAUSAS:", causas, "RESULT4:", result4, file=sys.stderr)
+    assert "roster ilegible" in causas[0]
+    assert "sin coordinadora" in causas[1]
+    assert "ambas claves de coordinacion" in causas[2]
+    assert "predecesor no resoluble" in causas[3]
+    assert result4 == 0
+
+
+def test_wot248d_d09_test_detector_rechaza(box):
+    import pytest as _pytest
+
+    with _pytest.raises(SystemExit) as exc_info:
+        box.m.main(
+            [
+                "--ops-dir",
+                str(box.ops),
+                "--flight-dir",
+                str(box.flight),
+                "--motor-wt",
+                str(box.wt),
+                "--test-detector",
+                "decision-usuario",
+            ]
+        )
+    assert exc_info.value.code == 2
+
+
+def test_wot248d_d09_heartbeat_no_llama_b1(box, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        box.m, "_check_decisiones_usuario", lambda *a, **k: calls.append(1) or 0
+    )
+    box.tick("--heartbeat-check")
+    assert calls == []
+
+
+def test_wot248d_d09_tick_normal_llama_una_vez(box, monkeypatch):
+    calls = []
+    real = box.m._check_decisiones_usuario
+    monkeypatch.setattr(
+        box.m,
+        "_check_decisiones_usuario",
+        lambda *a, **k: (calls.append(1), real(*a, **k))[1],
+    )
+    box.tick()
+    assert calls == [1]
+
+
+def test_wot248d_d05_superada_con_parentesis_libre_cierra(box, capsys):
+    """D5: una clausura SUPERADA con parentesis libre elimina el hallazgo.
+
+    Before: la misma clave aparece abierta y después cerrada en la operación activa.
+    During: ejecuta B1 con la línea de cierre SUPERADA y su texto libre.
+    After: no queda hallazgo ni salida agregada para la clave.
+    """
+    clave_decision = "clave-d05-superada"
+    _wot248d_prepare(
+        box,
+        "\n".join(
+            (
+                f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | consulta=#q pendiente",
+                f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | "
+                "consulta=#q SUPERADA (telegram, message_id 350 opcion 2, "
+                "2026-11-30T00:19:14Z)",
+            )
+        ),
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+
+    assert result == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_wot248d_d05_menos_de_tres_campos_es_malformada(box, capsys):
+    """D5: el marcador con menos de tres campos produce MALFORMADA literal.
+
+    Before: la línea tiene clave y proceso, pero carece del campo consulta.
+    During: ejecuta la clasificación end-to-end de B1 sobre esa línea.
+    After: el resumen contiene exactamente la causa MALFORMADA para la clave.
+    """
+    clave_decision = "clave-d05-malformada"
+    _wot248d_prepare(box, f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso")
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+
+    assert result == 0
+    assert f"{clave_decision}=MALFORMADA" in output
+
+
+def test_wot248d_d05_prosa_literal_de_co218_no_es_decision(box, capsys):
+    """D5/B8: la línea real de bitácora no se interpreta como marcador.
+
+    Before: se reproduce la línea literal de OPERACION_EN_CURSO_CO-218.md:240,
+        con el marcador incrustado después de prosa.
+    During: ejecuta B1 con esa línea tanto en operación como en handoff sintético.
+    After: no se emite ningún hallazgo ni resumen de decisiones.
+    """
+    prose_line = (
+        "- 2026-11-29T20:47:21Z (date) 239b LISTO 4c7bd6b71047 (IM-336, focal "
+        "559 passed/1 skipped, STATE LEAK falso positivo): con el estado de CIERRE "
+        "honesto por fila, la Matriz de la ficha NO esta cumplida. Sin test: m-25 PS3, "
+        "m-33 PS9, m-36 E02, m-38 E05, m-46 PS5; parcial m-44 PS1; no implementado: "
+        "m-34 PS10, m-37 E03, m-39 E09; NO_VERIFICABLE: m-22, m-24, m-26, m-28/29; "
+        "d-02 sin asercion; d-03 sin medir. Las lentes revisaban DELTAS y los LISTO "
+        'previos ponian "sin cambio": el hueco no se veia. NO integro como cerrado '
+        "sin decision del usuario. DECISION_USUARIO_PENDIENTE: 239b-dod-incompleto | "
+        "diseno | consulta=hilo T3 CO-218. Focal de integracion en C:/w/v26b sigue "
+        "(evidencia util en cualquier caso, tmp_"
+        + "or8"
+        + "/co218/integ239b/focal_integ.out)."
+    )
+    _wot248d_prepare(box, prose_line)
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+
+    assert result == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_wot248d_d06_q_inexistente(box, capsys):
+    """D6: un identificador #q sin entrada en el registro es q-inexistente.
+
+    Before: la decisión contiene un question id válido y el registro está vacío.
+    During: ejecuta la correlación completa con B1.
+    After: el resumen identifica literalmente q-inexistente.
+    """
+    clave_decision = "clave-d06-q-inexistente"
+    question_id = "0123456789abcdef0123456789abcdef"
+    line = (
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | "
+        f"consulta=#q{question_id} pendiente"
+    )
+    _wot248d_prepare(box, line, questions={})
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+
+    assert result == 0
+    assert f"{clave_decision}=q-inexistente" in output
+
+
+def test_wot248d_d06_q_de_otra_clave(box, capsys):
+    """D6: una entrada #q asociada a otra clave produce q-de-otra-clave.
+
+    Before: el question id existe, pero su campo clave no coincide con la línea.
+    During: ejecuta la correlación end-to-end sin alterar el estado de la pregunta.
+    After: el resumen identifica literalmente q-de-otra-clave.
+    """
+    clave_decision = "clave-d06-linea"
+    question_id = "abcdef0123456789abcdef0123456789"
+    line = (
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | "
+        f"consulta=#q{question_id} pendiente"
+    )
+    _wot248d_prepare(
+        box,
+        line,
+        questions={
+            question_id: {
+                "estado": "pending",
+                "expires_epoch": box.clock.now + 60,
+                "clave": "otra-clave",
+            }
+        },
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+
+    assert result == 0
+    assert f"{clave_decision}=q-de-otra-clave" in output
+
+
+def test_wot248d_d06_t3_only_marcador_sin_evento_es_aviso_no_emitido(
+    box, monkeypatch, capsys
+):
+    """D6: un aviso T3-only activo sin su evento produce aviso-t3-no-emitido.
+
+    Before: el marcador está activo, el canal se mide como ACTIVO y no existe el evento.
+    During: ejecuta B1 sobre una decisión de tipo T3-only.
+    After: la causa literal es aviso-t3-no-emitido.
+    """
+    clave_decision = "clave-d06-t3-no-emitido"
+    _wot248d_prepare(
+        box,
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | relevo | "
+        f"consulta=aviso=decision-t3-{clave_decision}",
+    )
+    (box.ops / "telegram_activo.json").write_text("", encoding="utf-8")
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ACTIVO")
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+
+    assert result == 0
+    assert f"{clave_decision}=aviso-t3-no-emitido" in output
+
+
+@pytest.mark.parametrize("state", ["answered", "respondida"])
+def test_wot248d_d06_pregunta_cerrada_no_hallazgo(box, capsys, state):
+    """D6/B9: los estados answered y respondida no mantienen abierta la decisión.
+
+    Before: una línea abierta referencia una pregunta con el estado parametrizado.
+    During: ejecuta la correlación de B1 con la clave coincidente.
+    After: no se imprime ningún hallazgo para la decisión.
+    """
+    clave_decision = f"clave-d06-{state}"
+    question_id = "fedcba9876543210fedcba9876543210"
+    line = (
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | "
+        f"consulta=#q{question_id} pendiente"
+    )
+    _wot248d_prepare(
+        box,
+        line,
+        questions={question_id: {"estado": state, "clave": clave_decision}},
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+
+    assert result == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_wot248d_d07_sin_enviar_sin_marcador_es_aviso(box, capsys):
+    """D7: SIN_ENVIAR sin activación se clasifica como AVISO.
+
+    Before: la decisión contiene exactamente el literal SIN_ENVIAR y no hay marcador.
+    During: ejecuta B1 y observa el evento agregado en la caja hermética.
+    After: la causa es SIN_ENVIAR y el nivel emitido es AVISO.
+    """
+    clave_decision = "clave-d07-sin-enviar"
+    _wot248d_prepare(
+        box,
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | consulta=SIN_ENVIAR",
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+
+    assert result == 0
+    assert f"{clave_decision}=SIN_ENVIAR" in output
+    assert box.events[-1][1] == "AVISO"
+
+
+@pytest.mark.parametrize("status", ["NO_MEDIDO", "APAGADO_DECLARADO"])
+def test_wot248d_d07_canal_no_activo_es_urgente(box, monkeypatch, capsys, status):
+    """D7/B4: cualquier estado de canal no ACTIVO eleva sin-telegram a URGENTE.
+
+    Before: hay marcador activo, una decisión T3-only por mensaje y el estado parametrizado.
+    During: ejecuta B1 con un emisor de eventos espiado y sin transporte real.
+    After: el nivel es URGENTE y el texto explica que no salió por Telegram.
+    """
+    clave_decision = f"clave-d07-{status.lower()}"
+    _wot248d_prepare(
+        box,
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | proceso | consulta=message:synthetic",
+    )
+    (box.ops / "telegram_activo.json").write_text("", encoding="utf-8")
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: status)
+    calls = []
+    monkeypatch.setattr(
+        box.ca, "event", lambda *args, **kwargs: calls.append((args, kwargs)) or 0
+    )
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+
+    assert result == 0
+    assert f"{clave_decision}=sin-telegram" in output
+    assert calls[0][0][1] == "URGENTE"
+    assert "no ha salido por Telegram" in calls[0][0][3]
+
+
+@pytest.mark.parametrize("kind", ["diseno", "eleccion_cola"])
+def test_wot248d_d07_tipo_no_cambia_sin_telegram(box, monkeypatch, capsys, kind):
+    """D7/B10: el tipo de decisión no cambia la clase sin-telegram.
+
+    Before: la misma decisión T3-only por mensaje usa cada tipo permitido por separado.
+    During: ejecuta B1 con canal ACTIVO y marcador explícito.
+    After: ambos casos producen sin-telegram con nivel AVISO.
+    """
+    clave_decision = f"clave-d07-{kind}"
+    _wot248d_prepare(
+        box,
+        f"DECISION_USUARIO_PENDIENTE: {clave_decision} | {kind} | consulta=message:synthetic",
+    )
+    (box.ops / "telegram_activo.json").write_text("", encoding="utf-8")
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ACTIVO")
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+
+    assert result == 0
+    assert f"{clave_decision}=sin-telegram" in output
+    assert box.events[-1][1] == "AVISO"
+
+
+def test_wot248d_d08_primeras_diez_sin_marcador_dan_cinco_hallazgos(
+    box, monkeypatch, capsys
+):
+    """D8/B2: las primeras diez líneas dejan exactamente cinco claves efectivas.
+
+    Before: se recorta la fixture literal a sus primeras diez líneas sin activación.
+    During: ejecuta B1 sobre el recorte, que conserva una última línea por clave.
+    After: el agregado reporta exactamente cinco hallazgos.
+    """
+    lines = _WOT248D_FIXTURE_LINES.splitlines()[:10]
+    _wot248d_prepare(box, "\n".join(lines))
+    parsed_rests = {}
+    real_cause = box.m._decision_cause
+
+    def spy_cause(ca, parsed, questions, marker, channel_status):
+        parsed_rests[parsed["key"]] = parsed["rest"]
+        return real_cause(ca, parsed, questions, marker, channel_status)
+
+    monkeypatch.setattr(box.m, "_decision_cause", spy_cause)
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+
+    assert result == 0
+    assert "decisiones_usuario: 5 hallazgo(s):" in output
+    assert output.count("=q-no-correlable") == 5
+    assert parsed_rests["fable-v3-D1"].startswith("message:provider:")
+
+
+def test_wot248d_d08_primeras_diez_con_marcador_dan_cinco_hallazgos(
+    box, monkeypatch, capsys
+):
+    """D8/B2: activar Telegram no cambia el conteo del recorte de diez líneas.
+
+    Before: se usa exactamente el mismo recorte de diez líneas con marcador y canal ACTIVO.
+    During: ejecuta B1 sin reescribir la fixture literal.
+    After: el agregado sigue reportando exactamente cinco hallazgos.
+    """
+    lines = _WOT248D_FIXTURE_LINES.splitlines()[:10]
+    _wot248d_prepare(box, "\n".join(lines))
+    (box.ops / "telegram_activo.json").write_text("", encoding="utf-8")
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ACTIVO")
+    parsed_rests = {}
+    real_cause = box.m._decision_cause
+
+    def spy_cause(ca, parsed, questions, marker, channel_status):
+        parsed_rests[parsed["key"]] = parsed["rest"]
+        return real_cause(ca, parsed, questions, marker, channel_status)
+
+    monkeypatch.setattr(box.m, "_decision_cause", spy_cause)
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+    output = capsys.readouterr().out
+
+    assert result == 0
+    assert "decisiones_usuario: 5 hallazgo(s):" in output
+    assert output.count("=q-no-correlable") == 5
+    assert parsed_rests["fable-v3-D1"].startswith("message:provider:")
+
+
+def test_wot248d_d08_primeras_quince_con_pending_vigente_no_hallan(box, capsys):
+    """D8/B3: las primeras quince líneas se correlacionan con cinco pending vigentes.
+
+    Before: se recorta la fixture literal a quince líneas y se cargan sus cinco preguntas.
+    During: ejecuta B1 con expires_epoch futuro respecto al reloj de la caja.
+    After: no se emite ningún hallazgo ni salida agregada.
+    """
+    lines = _WOT248D_FIXTURE_LINES.splitlines()[:15]
+    question_ids = (
+        "8c80188b167c98232564f082450dc3de",
+        "11d3721fc0b5caeed75c506eab37adf3",
+        "37422dacd45d6f7b88d427f7e380f0d8",
+        "7021316569c8a1295647a8d95400b862",
+        "a755ea5e202a215c5dc0ba0184e00902",
+    )
+    keys = ("fable-v3-D1", "fable-v3-D3", "fable-v3-D4b", "fable-v3-D5", "fable-v3-D7")
+    questions = {
+        question_id: {
+            "estado": "pending",
+            "expires_epoch": box.clock.now + 60,
+            "clave": clave_decision,
+        }
+        for question_id, clave_decision in zip(question_ids, keys, strict=True)
+    }
+    _wot248d_prepare(box, "\n".join(lines), questions=questions)
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+
+    assert result == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_wot248d_d10_sin_evento_previo_no_llama_resolve(box, capsys):
+    """D10/B11: sin evento abierto B1 no intenta resolver nada.
+
+    Before: las fuentes son legibles, no hay decisiones y nunca se abre el evento.
+    During: ejecuta una medición no dry-run con el espía de resolución de la caja.
+    After: el resultado es limpio y el espía confirma cero llamadas a resolve.
+    """
+    _wot248d_prepare(box, "# prosa sin marcador")
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=False)
+    )
+
+    assert result == 0
+    assert box.resolved == []
+    assert capsys.readouterr().out == ""
