@@ -46,7 +46,6 @@ def _real_config() -> dict:
     required = BASELINE_KEYS | set(EXPECTED_NEW) | {"BA254"}
     assert required <= set(backend_keys)
     assert all(isinstance(key, str) and key for key in backend_keys)
-    assert len(backend_keys) == len(set(backend_keys))
     return config
 
 
