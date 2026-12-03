@@ -305,6 +305,9 @@ def resolve(
     }
     skipped = []
     for candidate in data["candidatos"]:
+        if candidate.get("auto_select") is False:
+            skipped.append({"candidato": candidate, "motivo": "auto_select"})
+            continue
         info = candidate_info(candidate, backend_keys)
         if info["familia"].casefold() in excluded:
             skipped.append({"candidato": candidate, "motivo": "familia"})
@@ -361,6 +364,8 @@ def derive_eligible(asignaciones, config):
     allowed = asignaciones["lentes_p34"]["nivel"]
     result = []
     for candidate in asignaciones["lentes_p34"]["candidatos"]:
+        if candidate.get("auto_select") is False:
+            continue
         key = candidate.get("backend_key")
         if not key and candidate.get("tipo") == "t3_session":
             key = candidate.get("registro_backend_key")

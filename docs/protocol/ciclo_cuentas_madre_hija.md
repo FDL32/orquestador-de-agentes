@@ -21,9 +21,11 @@ La ventana semanal también se mueve a `brabander`. Los porcentajes intermedios
 no ordenan un cambio de cuenta: el ciclo sale únicamente al agotarse o cuando
 un evento externo observa el límite.
 
-La regla vigente de P41 punto 5 / P-1.3 de la propuesta de cuenta v3 se
-conserva: las lentes y los subagentes usan Codex y nunca Claude en
-`alvarovans`.
+La orden del usuario de 2026-12-03 (messageId
+`2d4c5729-cef1-488e-a5b2-727cac2d3690`) retira la prohibición de P41 punto 5 /
+P-1.3: cuando una lente o un subagente Claude sea la opción aplicable, consume
+primero `alvarovans` y después `brabander`. La coordinadora y la supervisora
+siguen en `brabander`, y el ciclo de IM/TR no cambia.
 
 ## Máquina v2
 

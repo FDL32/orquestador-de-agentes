@@ -245,6 +245,59 @@ def test_resolve_skips_exhausted_account_and_keeps_legacy_account_filter():
     assert co_result["candidato"].get("cuenta") != "alvarovans"
 
 
+def test_resolve_and_derive_skip_explicit_only_candidates():
+    """Before: un candidato premium esta declarado solo para autorizacion explicita.
+
+    During: resuelve el puesto y deriva la cobertura de lentes con ese candidato
+    al final de la cascada.
+    After: ninguna ruta automatica lo selecciona ni lo publica como elegible.
+    """
+    module = _load_module()
+    assignments = _declaration()
+    assignments["co"]["candidatos"] = [
+        {"backend_key": "PREMIUM", "auto_select": False, "orden": _valid_uuid()},
+        {"backend_key": "FALLBACK"},
+    ]
+    assignments["co"]["orden"] = _valid_uuid()
+    backends = {
+        "PREMIUM": _backend(
+            "PREMIUM",
+            "glm",
+            "premium",
+            "alto",
+            model="opencode-go/glm-5.3",
+            backend="opencode",
+        ),
+        "FALLBACK": _backend(
+            "FALLBACK",
+            "codex",
+            "medio",
+            "alto",
+            model="gpt-5.6-luna",
+            backend="codex",
+        ),
+    }
+    resolved = module.resolve(assignments, "co", backends)
+    assert resolved["candidato"]["backend_key"] == "FALLBACK"
+    assert resolved["saltados"][0]["motivo"] == "auto_select"
+
+    assignments["lentes_p34"]["candidatos"] = [
+        {"backend_key": "PREMIUM", "auto_select": False, "orden": _valid_uuid()},
+        {"backend_key": "FALLBACK"},
+    ]
+    config = {
+        "ensemble_registry": {
+            "backend_keys": backends,
+            "eligible_coverage": {"MANAGER_REVIEW:repo_motor": {}},
+        },
+        "ensemble_profiles": {
+            "premium": {"backend_key": "PREMIUM"},
+            "fallback": {"backend_key": "FALLBACK"},
+        },
+    }
+    assert module.derive_eligible(assignments, config) == ["FALLBACK"]
+
+
 def test_subtree_hash_is_canonical_and_short_hash_is_prefix():
     """Before: hay una declaracion estable. During: calcula ambos hashes. After: el corto es prefijo exacto."""
     module = _load_module()
@@ -975,16 +1028,18 @@ def test_real_derived_eligible_and_pending_posts():
         "BA254",
     }
     backends = document["ensemble_registry"]["backend_keys"]
-    for post in (
-        "co_subagentes",
-        "im.subagentes",
-        "tr.subagentes",
-    ):
+    for post in ("tr.subagentes",):
         with pytest.raises(module.SinCandidatoError) as error:
             module.resolve(assignments, post, backends)
         assert error.value.saltados and all(
             item["motivo"] == "pendiente_confirmacion" for item in error.value.saltados
         )
+    for post in ("co_subagentes", "im.subagentes"):
+        resolved = module.resolve(assignments, post, backends)
+        assert (
+            resolved["candidato"]["instanceId"],
+            resolved["candidato"]["cuenta"],
+        ) == ("claudeAgent_alvarovans", "alvarovans")
     # Orden a9d29213 (2026-12-02): "co" y "supervisora" van por brabander con
     # sonnet 5.5 high; im.revisor y tr.triador por alvarovans con sonnet 5 high
     # y brabander de segunda opcion. Ningun puesto conserva opencode.
@@ -1016,13 +1071,22 @@ def test_real_derived_eligible_and_pending_posts():
             "alvarovans",
             "brabander",
         ]
-    # Orden c777967d (2026-11-27): lente_de_cierre y bucle_retro confirmados,
-    # con reservas qwen3.6 > gemma4 > deepseek-free detras de la primera opcion.
+    # Orden 2d4c5729 (2026-12-03): la lente de cierre Claude prefiere
+    # alvarovans y conserva brabander como segunda cuenta.
+    resolved = module.resolve(assignments, "lente_de_cierre", backends)
+    assert (
+        resolved["candidato"]["instanceId"],
+        resolved["candidato"]["cuenta"],
+        resolved["orden"],
+    ) == (
+        "claudeAgent_alvarovans",
+        "alvarovans",
+        "2d4c5729-cef1-488e-a5b2-727cac2d3690",
+    )
+    # Orden c777967d (2026-11-27): bucle_retro confirmado, con reservas
+    # qwen3.6 > gemma4 > deepseek-free detras de la primera opcion.
     orden_reservas = "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
-    for post, primera, familia in (
-        ("lente_de_cierre", "BA269", "claude"),
-        ("bucle_retro", "BA05", "codex"),
-    ):
+    for post, primera, familia in (("bucle_retro", "BA05", "codex"),):
         resolved = module.resolve(assignments, post, backends)
         assert (resolved["candidato"]["backend_key"], resolved["orden"]) == (
             primera,
@@ -1062,8 +1126,10 @@ def test_cli_main_success_pending_and_unreadable(tmp_path, capsys):
     assert module.main(["im.revisor", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["puesto"] == "im.revisor"
-    assert module.main(["co_subagentes"]) == 2
-    assert "pendiente_confirmacion" in capsys.readouterr().err
+    assert module.main(["co_subagentes"]) == 0
+    output = capsys.readouterr()
+    assert "claude medio" in output.out
+    assert not output.err
     assert (
         module.main(
             [
