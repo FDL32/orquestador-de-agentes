@@ -946,6 +946,7 @@ def test_m12_real_backends_and_required_assignments():
         "llm7_api",
         "kiosapi_api",
         "anthropic_api",
+        "subq_api",
         "default",
     ]
     assert list(document["backends"]) == expected
