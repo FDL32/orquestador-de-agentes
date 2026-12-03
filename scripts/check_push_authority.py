@@ -73,6 +73,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import json
 import os
 import stat
@@ -83,10 +84,27 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+if __package__:
+    import scripts.flight.check_pipeline_close_receipt as check_pipeline_close_receipt
+else:
+    _receipt_path = (
+        Path(__file__).with_name("flight") / "check_pipeline_close_receipt.py"
+    )
+    _receipt_spec = importlib.util.spec_from_file_location(
+        "check_pipeline_close_receipt_native", _receipt_path
+    )
+    if _receipt_spec is None or _receipt_spec.loader is None:
+        raise ImportError(f"no se pudo cargar {_receipt_path}")
+    check_pipeline_close_receipt = importlib.util.module_from_spec(_receipt_spec)
+    sys.modules[_receipt_spec.name] = check_pipeline_close_receipt
+    _receipt_spec.loader.exec_module(check_pipeline_close_receipt)
+
+
 SESSION_TYPE_RELPATH = Path(".agent") / "runtime" / "session" / "session_type.json"
 PUSH_LOG_RELPATH = Path(".agent") / "runtime" / "session" / "design_push_log.jsonl"
 VALID_TYPES = ("diseno", "desarrollo", "orquestacion")
 MAIN_REF = "refs/heads/main"
+ZERO_SHA = "0" * 40
 MANIFEST_DIRNAME = "push_authority"
 MANIFEST_MAX_AGE_S = 120.0
 NATIVE_SENTINEL = "WOT-2026-152k native pre-push shim"
@@ -459,6 +477,20 @@ def native_gate(
         except PushRefsError as exc:
             print(f"[push-authority] {exc}", file=sys.stderr)
             lines, refs = [], None
+        receipt_error = _check_main_receipt(project_root, lines, environment)
+        if receipt_error:
+            enforce = (
+                environment.get("PIPELINE_CLOSE_RECEIPT_ENFORCE", "").strip() == "1"
+            )
+            prefix = "FAIL" if enforce else "WARN"
+            print(
+                f"[push-authority] {prefix}: recibo de cierre NO VERIFICADO; "
+                f"el push a main {'se rechaza' if enforce else 'continua en modo aviso'}: "
+                f"{receipt_error}",
+                file=sys.stderr,
+            )
+            if enforce:
+                return 1
         verdict = evaluate(project_root, refs, environment)
         common = git_common_dir(project_root)
         if common is None:
@@ -468,6 +500,37 @@ def native_gate(
     except OSError as exc:
         print(f"[push-authority] ERROR (manifiesto): {exc}", file=sys.stderr)
         return 2
+
+
+def _check_main_receipt(
+    project_root: Path,
+    lines: list[dict[str, str]],
+    environment: dict[str, str],
+) -> str | None:
+    """Return a concrete receipt failure for main refs, or ``None``.
+
+    Before: ``lines`` are the complete native pre-push records. During: select
+    the new SHA for creations/updates and the old SHA for deletions, then call
+    the in-process verifier. After: return a warning reason; exceptions are
+    deliberately converted into a reason so warning mode remains fail-open.
+    """
+    for line in lines:
+        if line.get("remote_ref") != MAIN_REF:
+            continue
+        sha = (
+            line.get("remote_sha", "")
+            if line.get("local_sha") == ZERO_SHA
+            else line.get("local_sha", "")
+        )
+        try:
+            result = check_pipeline_close_receipt.verify(
+                project_root, sha, project_root, ensayo=False
+            )
+        except Exception as exc:
+            return f"excepcion del verificador: {type(exc).__name__}: {exc}"
+        if not result.ok:
+            return result.reason
+    return None
 
 
 def effective_hooks_dir(project_root: Path) -> Path | None:

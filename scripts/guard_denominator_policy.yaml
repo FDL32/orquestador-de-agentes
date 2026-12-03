@@ -389,6 +389,10 @@ guards:
     skip_explicito: 'no'
     nota: 'hook pre-push: lee session registry/estado, decide por tipo de sesion;
       sin conjunto de ficheros'
+  scripts/flight/check_pipeline_close_receipt.py:
+    clase: external_targets
+    skip_explicito: 'no'
+    nota: 'verifica un recibo del --project-root y el SHA de la ref empujada; ausencia o formato invalido es FAIL'
   scripts/check_reference_keys.py:
     clase: fixed_denominator
     skip_explicito: 'no'

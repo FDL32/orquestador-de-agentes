@@ -88,6 +88,20 @@ def _script_path(*parts: str) -> str:
     return "/".join(parts)
 
 
+def _receipt_verify(repo: Path, sha: str, motor_root: Path, *, ensayo: bool) -> Any:
+    """Load the sibling receipt guard when this script runs from a copied tree."""
+    path = Path(__file__).with_name("check_pipeline_close_receipt.py")
+    spec = importlib.util.spec_from_file_location(
+        "check_pipeline_close_receipt_ps", path
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"no se pudo cargar {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.verify(repo, sha, motor_root, ensayo=ensayo)
+
+
 def _now() -> str:
     """Before: a receipt or step needs an audit timestamp.
     During: read the UTC clock.
@@ -613,6 +627,10 @@ def _step_commands(
     else:
         result["PS2-pre"] = (0, "not-applicable", 0.0)
     ps2_rc, ps2_text, ps2_duration = _run_precommit_prepush(root)
+    receipt_ensayo = _receipt_verify(root, sha, motor_root, ensayo=True)
+    if not receipt_ensayo.ok:
+        ps2_rc = max(ps2_rc, 1)
+        ps2_text = f"{ps2_text}\nrecibo-ensayo: {receipt_ensayo.reason}"
     if ps2_rc == 3:
         ps2_text = f"pre-commit-internal-error: {ps2_text}"
     result["PS2"] = (ps2_rc, ps2_text, ps2_duration)
@@ -1096,6 +1114,9 @@ def run_pp(repo: str, root: Path, motor_root: Path, sha: str, state_path: Path) 
         "PP": _git(root, "rev-parse", "HEAD"),
         "PP-clean": _git(root, "status", "--porcelain", "--untracked-files=no"),
     }
+    receipt_ensayo = _receipt_verify(root, sha, motor_root, ensayo=True)
+    if not receipt_ensayo.ok:
+        print(f"STEP PP: WARN recibo-ensayo: {receipt_ensayo.reason}")
     ok = (
         observations["PP"][0] == 0
         and observations["PP"][1].strip() == sha
