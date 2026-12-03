@@ -118,6 +118,20 @@
       },
       "trusted": true
     },
+    "antigravity": {
+      "executable": "agy",
+      "args": [
+        "--mode",
+        "plan"
+      ],
+      "model_flag": [
+        "--model",
+        "{model}"
+      ],
+      "discovery": {
+        "method": "path_only"
+      }
+    },
     "nan_api": {
       "_legacy_note": "LEGACY (orden del usuario 2026-11-16, endurecido por WOT-2026-222a 2026-11-22): los modelos nan solo se lanzan por opencode (primero) o kilo (respaldo HISTORICO, el propio backend kilo quedo legacy para lentes en WOT-2026-222a: no aporta contencion verificable). Los perfiles challenger_nan_*, challenger_kilo_* y las claves nan_api del registro quedan por historico (scorecard) y NO deben usarse para lentes. Sustitutos: challenger_opencode_* exclusivamente.",
       "executable": "",
@@ -2430,7 +2444,9 @@
         "lens_class": "texto",
         "model": "gemini-3.8-flash-high",
         "backend_version": null,
-        "status": "active",
+        "status": "deprecated",
+        "replaced_by": "BA271",
+        "replaced_at": "2026-12-04T00:00:00Z",
         "lab": "Google",
         "family": "gemini",
         "tier": "flash",
@@ -2447,6 +2463,30 @@
         ],
         "nivel_max": "medio",
         "canal": "t3_session"
+      },
+      "BA271": {
+        "backend": "antigravity",
+        "lens_class": "texto",
+        "model": "gemini-4-hydrogen-medium",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Google",
+        "family": "gemini",
+        "tier": "full",
+        "generation": 1,
+        "nivel": "alto",
+        "esfuerzo": "alto",
+        "acceso": "externo_pago",
+        "presupuesto": "externo_pago",
+        "limite": null,
+        "uso_maximo": "alto",
+        "nivel_decidido_por": "WOT-2026-088q: alta provisional para Hydrogen",
+        "niveles": [
+          "alto"
+        ],
+        "nivel_max": "alto",
+        "canal": "t3_session",
+        "variant": "medium"
       },
       "BA210": {
         "backend": "subq_api",
@@ -3178,6 +3218,9 @@
       "triador": {
         "backend_key": "BA09"
       },
+      "escritor": {
+        "backend_key": "BA05"
+      },
       "revisor": {
         "backend_key": "BA04"
       },
@@ -3432,27 +3475,9 @@
     "tr.triador": {
       "candidatos": [
         {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
-          "instanceId": "claudeAgent_alvarovans",
-          "model": "claude-sonnet-5",
-          "effort": "high",
-          "cuenta": "alvarovans",
+          "backend_key": "BA256",
           "orden": {
-            "messageId": "a9d29213-723a-4f5f-b82a-6c361165cb8d"
-          }
-        },
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
-          "instanceId": "claudeAgent",
-          "model": "claude-sonnet-5",
-          "effort": "high",
-          "cuenta": "brabander",
-          "orden": {
-            "messageId": "de725ecb-37ee-46c7-8540-ea3c40b86b83"
+            "messageId": "b5bf3d20-2518-4fa0-a5f0-040559571e31"
           }
         }
       ],
@@ -3471,10 +3496,63 @@
         "messageId": "d1cee4b5-c2a5-408c-a728-2c70aac19807"
       }
     },
+    "tr.escritor": {
+      "candidatos": [
+        {
+          "backend_key": "BA05",
+          "cuenta": "codex",
+          "orden": {
+            "messageId": "195d31d3-902b-417c-afba-42618754c8e2"
+          }
+        },
+        {
+          "backend_key": "BA05",
+          "cuenta": "gamsgo",
+          "orden": {
+            "messageId": "195d31d3-902b-417c-afba-42618754c8e2"
+          }
+        }
+      ],
+      "nivel": "alto",
+      "refugio": [
+        {
+          "backend_key": "BA05",
+          "cuenta": "codex"
+        },
+        {
+          "backend_key": "BA269",
+          "cuenta": "brabander"
+        }
+      ],
+      "orden": {
+        "messageId": "195d31d3-902b-417c-afba-42618754c8e2"
+      }
+    },
     "tr.revisor": {
       "candidatos": [
         {
-          "backend_key": "BA05"
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent_alvarovans",
+          "model": "claude-sonnet-5",
+          "effort": "high",
+          "cuenta": "alvarovans",
+          "orden": {
+            "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
+          }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
+          "model": "claude-sonnet-5",
+          "effort": "high",
+          "cuenta": "brabander",
+          "orden": {
+            "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
+          }
         },
         {
           "backend_key": "BA258",
@@ -3546,6 +3624,26 @@
           "backend_key": "BA257",
           "orden": {
             "messageId": "cd332b51-64f7-4a79-92c5-2b88a4e8c623"
+          }
+        },
+        {
+          "backend_key": "BA271",
+          "excepcion_nivel": {
+            "messageId": "a33de189-46d8-4ac9-8403-7c2ead5fcb3e",
+            "hasta": "alto"
+          },
+          "orden": {
+            "messageId": "a33de189-46d8-4ac9-8403-7c2ead5fcb3e"
+          }
+        },
+        {
+          "backend_key": "BA267",
+          "excepcion_nivel": {
+            "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131",
+            "hasta": "alto"
+          },
+          "orden": {
+            "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
           }
         },
         {

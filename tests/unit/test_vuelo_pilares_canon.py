@@ -957,10 +957,12 @@ EXPECTED_CONFIRMED_PHRASES = {
         "dos fuentes del mismo nivel chocan se aplica el desempate de este indice."
     ),
     "P35": (
-        "Celda del TR: cada TR es una celda formada por un TRIADOR y un REVISOR; sus "
-        "dos sesiones son las dos lentes de P34 para el TR. Asignacion vigente: ver "
-        "la tabla de lentes y celdas (panel unico, 229a), conservando las excepciones "
-        "con messageId (Builder y V1 = codex luna, orden 2026-11-21)."
+        "Celda del TR: cada TR es una celda formada por un TRIADOR que dirige sin "
+        "escribir, un ESCRITOR hijo delegado (tr.escritor) y un REVISOR en hilo "
+        "propio, dueno unico de la matriz P28; sus dos lentes de P34 son lector y "
+        "verificador, distintos de triador, escritor y revisor. Asignacion vigente: "
+        "ver la tabla de lentes y celdas (panel unico, 229a), conservando las "
+        "excepciones con messageId (Builder y V1 = codex luna, orden 2026-11-21)."
     ),
 }
 

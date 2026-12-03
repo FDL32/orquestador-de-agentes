@@ -27,6 +27,7 @@ RC_VIOLATION = 2
 RC_NOT_MEASURED = 3
 CUTOFF_DATE = "2026-11-10"
 CELLS_CUTOFF = datetime.fromisoformat("2026-11-24T00:00:00+01:00")
+TR_THIRD_POST_CUTOFF = datetime.fromisoformat("2026-12-05T00:00:00+01:00")
 REGISTRY_ENV = "FLIGHT_DIR"
 STORE_ENV = "T3_STATE_DB"
 THREADS_TABLE = "orchestration_v2_projection_threads"
@@ -185,6 +186,7 @@ def _load_cell_declaration(path, needed=("im", "tr")):  # noqa: C901
         if not isinstance(tr, dict):
             raise CellDeclarationError("celdas.tr ausente")
         triador_model, _ = resolve("tr", "triador")
+        escritor_model, _ = resolve("tr", "escritor")
         tr_revisor_model, _ = resolve("tr", "revisor")
         account_cycle = _load_account_cycle_module()
         expected_account = {
@@ -195,6 +197,7 @@ def _load_cell_declaration(path, needed=("im", "tr")):  # noqa: C901
             raise CellDeclarationError("cuenta TR diverge del ciclo")
         declaration["tr"] = {
             "triador": _model_pattern(triador_model),
+            "escritor": _model_pattern(escritor_model),
             "revisor": _model_pattern(tr_revisor_model),
             "cuenta": expected_account,
         }
@@ -227,6 +230,12 @@ def _uses_new_cell_rules(session):
     """
     started = _started_datetime(session)
     return started is None or started >= CELLS_CUTOFF
+
+
+def _requires_tr_escritor(session):
+    """Indica si TR ya esta bajo la regla del tercer puesto."""
+    started = _started_datetime(session)
+    return started is not None and started >= TR_THIRD_POST_CUTOFF
 
 
 def _default_agents_json_path():
@@ -597,7 +606,11 @@ def _hashed_session_conforms(session, kind, agents_json):  # noqa: C901
     posts = (
         ("im.builder", "im.revisor", "im.v1")
         if kind == "im"
-        else ("tr.triador", "tr.revisor")
+        else (
+            ("tr.triador", "tr.escritor", "tr.revisor")
+            if _requires_tr_escritor(session)
+            else ("tr.triador", "tr.revisor")
+        )
     )
     stored = resolution.get("puestos")
     if not isinstance(stored, dict) or set(stored) != set(posts):
@@ -629,11 +642,16 @@ def _hashed_session_conforms(session, kind, agents_json):  # noqa: C901
             for key in ("nivel", "esfuerzo", "cuenta", "fase")
         ):
             return False
-    elif (
-        cell.get("triador") != expected_labels["tr.triador"]
-        or cell.get("revisor") != expected_labels["tr.revisor"]
-    ):
-        return False
+    else:
+        if (
+            cell.get("triador") != expected_labels["tr.triador"]
+            or cell.get("revisor") != expected_labels["tr.revisor"]
+        ):
+            return False
+        if _requires_tr_escritor(session) and (
+            cell.get("escritor") != expected_labels["tr.escritor"]
+        ):
+            return False
     try:
         document, assignments = resolver.load_declaration(agents_json)
         current_hash = resolver.short_hash(assignments)
@@ -735,7 +753,38 @@ def check_im(sessions, cutoff, declaration=None, agents_json=None):
     return RC_OK
 
 
-def check_tr(sessions, cutoff, declaration=None, agents_json=None):
+def _tr_writer_conforms(cell, required):
+    """Before: cell y required representan una celda TR medida.
+    During: exige el modelo del escritor solo si required es verdadero.
+    After: devuelve conformidad booleana sin mutar la sesion.
+    """
+    if not required:
+        return True
+    escritor = cell.get("escritor")
+    return (
+        isinstance(escritor, str)
+        and bool(escritor.strip())
+        and required["escritor"].search(escritor.strip().casefold()) is not None
+    )
+
+
+def _tr_declared_models_conform(cell, required):
+    """Before: cell contiene los dos modelos base de una celda TR.
+    During: aplica las fronteras de familia declaradas para triador y revisor.
+    After: devuelve conformidad booleana para la rama de celdas nuevas.
+    """
+    triador_text = _builder_name(cell.get("triador"))
+    revisor = cell.get("revisor")
+    return (
+        bool(triador_text)
+        and isinstance(revisor, str)
+        and bool(revisor.strip())
+        and required["triador"].search(triador_text.casefold()) is not None
+        and required["revisor"].search(revisor.strip().casefold()) is not None
+    )
+
+
+def check_tr(sessions, cutoff, declaration=None, agents_json=None):  # noqa: C901
     """Comprueba TR legacy o los modelos de la declaracion nueva.
 
     Before: cada celda TR declara ``triador`` y ``revisor`` sin validar y el
@@ -771,9 +820,10 @@ def check_tr(sessions, cutoff, declaration=None, agents_json=None):
             if resolved is None:
                 return RC_VIOLATION
             required = resolved["tr"]
-            if not required["triador"].search(triador_text.casefold()) or not required[
-                "revisor"
-            ].search(revisor.strip().casefold()):
+            if not _tr_declared_models_conform(cell, required):
+                return RC_VIOLATION
+            writer_required = required if _requires_tr_escritor(session) else None
+            if not _tr_writer_conforms(cell, writer_required):
                 return RC_VIOLATION
         elif not RE_TRIADOR.search(triador_text.casefold()) or not RE_REVISOR_TR.search(
             revisor.casefold()

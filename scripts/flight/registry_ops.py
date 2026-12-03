@@ -54,6 +54,23 @@ except ImportError:
     fcntl = None
 
 
+TR_THIRD_POST_CUTOFF = datetime.fromisoformat("2026-12-05T00:00:00+01:00")
+
+
+def _requires_tr_escritor(started):
+    """Before: started puede ser ISO aware, invalido o ausente.
+    During: parsea el timestamp y compara la frontera inclusiva.
+    After: devuelve si la alta TR debe incluir escritor.
+    """
+    if not isinstance(started, str) or not started.strip():
+        return False
+    try:
+        parsed = datetime.fromisoformat(started.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed >= TR_THIRD_POST_CUTOFF
+
+
 def _load_coordination_module():
     """Load runner coordination helpers without introducing an import cycle."""
     try:
@@ -772,7 +789,7 @@ def _session_for_alta(args, data):  # noqa: C901
             )
         try:
             item["celda"], item["celda_asignacion"] = _hashed_cell(
-                agents_json, celda_de, order_id, motivo, builder_thread
+                agents_json, celda_de, order_id, motivo, builder_thread, args.started
             )
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             raise RegistryError(
@@ -1029,7 +1046,9 @@ def _validate_cell_requirements(  # noqa: C901 - cell, lens and T3 gates are one
             return
 
 
-def _hashed_cell(agents_json, kind, order_id, reason, builder_thread=None):
+def _hashed_cell(
+    agents_json, kind, order_id, reason, builder_thread=None, started=None
+):
     """Deriva una celda y su recibo desde ``asignaciones``.
 
     Before: ``agents_json`` es una declaracion validada y ``kind`` es IM o TR.
@@ -1041,7 +1060,11 @@ def _hashed_cell(agents_json, kind, order_id, reason, builder_thread=None):
     backend_keys = document["ensemble_registry"]["backend_keys"]
     posts = {
         "im": ("im.builder", "im.revisor", "im.v1"),
-        "tr": ("tr.triador", "tr.revisor"),
+        "tr": (
+            ("tr.triador", "tr.escritor", "tr.revisor")
+            if _requires_tr_escritor(started)
+            else ("tr.triador", "tr.revisor")
+        ),
     }[kind]
     resolved = [resolver.resolve(assignments, post, backend_keys) for post in posts]
 
@@ -1085,7 +1108,12 @@ def _hashed_cell(agents_json, kind, order_id, reason, builder_thread=None):
         }
     else:
         legacy = document["celdas"]["tr"]
-        cell = {"triador": label(resolved[0]), "revisor": label(resolved[1])}
+        cell = {
+            "triador": label(resolved[0]),
+            "revisor": label(resolved[-1]),
+        }
+        if _requires_tr_escritor(started):
+            cell["escritor"] = label(resolved[1])
         parameters = {}
     receipt = {
         "hash": resolver.short_hash(assignments),

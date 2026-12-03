@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=6c475bffb7c4c096 -->
+<!-- ASIGNACIONES:BEGIN sha=b70d65b87be9ae9c -->
 **Asignaciones del vuelo**:
 refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 - co [alto]: claude:claudeAgent/claude-sonnet-5-5
@@ -51,10 +51,11 @@ refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 - im.revisor [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
 - im.v1 [medio]: qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 - im.subagentes [medio]: codex gpt-5.6-luna PENDIENTE > claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
-- tr.triador [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
-- tr.revisor [medio]: codex gpt-5.6-luna > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
+- tr.triador [medio]: deepseek nan/deepseek-v4-flash
+- tr.escritor [alto]: codex gpt-5.6-luna > codex gpt-5.6-luna
+- tr.revisor [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5 > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 - tr.subagentes [base]: gemma nan/gemma4 PENDIENTE > qwen nan/qwen3.6 PENDIENTE
-- lentes_p34 [medio]: deepseek nan/deepseek-v4-flash > mimo nan/mimo-v2.6-flash > qwen nan/qwen3.6 > gemma nan/gemma4 > mistral mistral-large-2512 PENDIENTE > codestral codestral-2508 PENDIENTE > deepseek opencode/deepseek-v4.1-flash-free > glm nan/glm5.3
+- lentes_p34 [medio]: deepseek nan/deepseek-v4-flash > mimo nan/mimo-v2.6-flash > gemini gemini-4-hydrogen-medium > glm nan/glm5.3-flash > qwen nan/qwen3.6 > gemma nan/gemma4 > mistral mistral-large-2512 PENDIENTE > codestral codestral-2508 PENDIENTE > deepseek opencode/deepseek-v4.1-flash-free > glm nan/glm5.3
 - lente_de_cierre [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5 > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 - bucle_retro [medio]: codex gpt-5.6-luna > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 cambio: pega messageId; edita asignaciones.<puesto>.candidatos; ejecuta render_asignaciones.py --apply.
@@ -121,9 +122,10 @@ El guard de rol de `send_to_profile` (`enforce_profile_policy` en scripts/ensemb
 
 ## 8. Composicion y cuentas aprobadas el 2026-12-03 (WOT-2026-088p)
 
-Estado: APROBADA, **NO VIGENTE** en la composicion de celdas hasta que se integre el ticket de composicion
-(en ficha; cola: despues de WOT-2026-088k) que cambie panel, resolvedor, P35 y gates. Hasta entonces mandan las
-secciones 1.1 y 4.2 y el panel de `agents.json`. Excepcion: las reglas de cuentas de 8.3 se aplican ya a mano.
+Estado: VIGENTE desde la integracion de WOT-2026-088q.
+
+La composicion declarada aqui rige el panel, el resolvedor, P35 y los gates para
+las sesiones nuevas. Las sesiones ya iniciadas conservan su contrato congelado.
 
 Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026-12-03):
 - `b5bf3d20-2518-4fa0-a5f0-040559571e31`: "aprobamos la tabla y deepseek no hace falta prueba, ya lo iremos
@@ -132,6 +134,10 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 - `d786167c-cc24-41a6-9b14-64aee366068d`: razonamiento medio y registro de consumo por proveedor.
 - `195d31d3-902b-417c-afba-42618754c8e2`: reparto de cuentas.
 - `a33de189-46d8-4ac9-8403-7c2ead5fcb3e`: "Me parece bien tu propuesta de antigravity".
+- Orden vigente de composicion: TR = triador DeepSeek V4-Flash, escritor hijo
+  Codex gpt-5.6-luna y revisor Claude Sonnet; IM conserva su celda vigente.
+  P34 mantiene dos lentes separadas de los tres puestos TR. El verificador TR
+  sigue MiMo, con Hydrogen y GLM 5.3 Flash como reservas declaradas.
 
 ### 8.1 Composicion de las celdas TR e IM
 

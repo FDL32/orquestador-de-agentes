@@ -182,15 +182,34 @@ def _level_receipt(config: dict, backend_key: str, candidate: dict) -> dict:
     if eligible:
         level = max(eligible, key=LEVEL_ORDER.__getitem__)
     else:
-        order = candidate.get("orden")
-        message_id = order.get("messageId") if isinstance(order, dict) else None
-        if candidate.get("auto_select") is not False or not (
-            isinstance(message_id, str)
-            and resolver_asignacion.UUID_RE.fullmatch(message_id)
+        exception = candidate.get("excepcion_nivel")
+        exception_id = (
+            exception.get("messageId") if isinstance(exception, dict) else None
+        )
+        exception_until = (
+            exception.get("hasta") if isinstance(exception, dict) else None
+        )
+        highest = max(levels, key=LEVEL_ORDER.__getitem__) if levels else None
+        if (
+            isinstance(exception_id, str)
+            and resolver_asignacion.UUID_RE.fullmatch(exception_id)
+            and isinstance(exception_until, str)
+            and exception_until in LEVEL_ORDER
+            and highest in LEVEL_ORDER
+            and LEVEL_ORDER[highest] <= LEVEL_ORDER[exception_until]
         ):
-            raise RecordError(f"ningún nivel autorizado para {backend_key}")
-        level = max(levels, key=LEVEL_ORDER.__getitem__)
-        petition = message_id
+            level = highest
+            petition = exception_id
+        else:
+            order = candidate.get("orden")
+            message_id = order.get("messageId") if isinstance(order, dict) else None
+            if candidate.get("auto_select") is not False or not (
+                isinstance(message_id, str)
+                and resolver_asignacion.UUID_RE.fullmatch(message_id)
+            ):
+                raise RecordError(f"ningún nivel autorizado para {backend_key}")
+            level = highest
+            petition = message_id
     ceiling = registry["uso_maximo_por_tipo"][max_usage]
     return {
         "nivel_gate_version": LEVEL_GATE_VERSION,

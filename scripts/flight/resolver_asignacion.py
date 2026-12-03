@@ -28,6 +28,7 @@ PUESTOS = (
     "im.v1",
     "im.subagentes",
     "tr.triador",
+    "tr.escritor",
     "tr.revisor",
     "tr.subagentes",
     "lentes_p34",
@@ -267,6 +268,29 @@ def is_pendiente(puesto_data, candidate):
     return effective_orden(puesto_data, candidate) is None
 
 
+def _level_allowed(candidate, info, allowed):
+    """Before: candidate/info estan validados y allowed es el techo del puesto.
+    During: acepta el nivel ordinario o una excepcion de nivel propia y valida.
+    After: devuelve si el candidato puede superar el techo sin relajar el filtro.
+    """
+    if any(NIVELES.index(item) <= NIVELES.index(allowed) for item in info["niveles"]):
+        return True
+    exception = candidate.get("excepcion_nivel")
+    if not isinstance(exception, dict):
+        return False
+    message_id = exception.get("messageId")
+    until = exception.get("hasta")
+    if not (
+        isinstance(message_id, str)
+        and UUID_RE.fullmatch(message_id)
+        and isinstance(until, str)
+        and until in NIVELES
+    ):
+        return False
+    highest = max(info["niveles"], key=NIVELES.index)
+    return NIVELES.index(highest) <= NIVELES.index(until)
+
+
 def resolve(
     asignaciones,
     puesto,
@@ -312,9 +336,7 @@ def resolve(
         if info["familia"].casefold() in excluded:
             skipped.append({"candidato": candidate, "motivo": "familia"})
             continue
-        if not any(
-            NIVELES.index(item) <= NIVELES.index(allowed) for item in info["niveles"]
-        ):
+        if not _level_allowed(candidate, info, allowed):
             skipped.append({"candidato": candidate, "motivo": "nivel"})
             continue
         if is_pendiente(data, candidate):
@@ -371,9 +393,16 @@ def derive_eligible(asignaciones, config):
             key = candidate.get("registro_backend_key")
         if not key or key in result or key in excluded:
             continue
+        registered_t3 = (
+            isinstance(backend_keys.get(key), dict)
+            and backend_keys[key].get("canal") == "t3_session"
+        )
         if key not in profile_keys and not (
-            candidate.get("tipo") == "t3_session"
-            and candidate.get("registro_backend_key") == key
+            registered_t3
+            or (
+                candidate.get("tipo") == "t3_session"
+                and candidate.get("registro_backend_key") == key
+            )
         ):
             continue
         info = candidate_info(candidate, backend_keys)
@@ -385,7 +414,7 @@ def derive_eligible(asignaciones, config):
 
 
 def resolve_panel_lentes_p34(
-    asignaciones, backend_keys, autor_familia, revisor_familia
+    asignaciones, backend_keys, autor_familia, revisor_familia, celda="im"
 ):
     """Resuelve el panel P34 por papel fijo, con reserva solo para el lector.
 
@@ -396,6 +425,7 @@ def resolve_panel_lentes_p34(
     After: devuelve dos resoluciones con las claves ``revision_1`` y
         ``revision_2`` o lanza ``SinCandidatoError`` sin cruzar papeles.
     """
+    _require(celda in {"im", "tr"}, f"celda desconocida: {celda}")
     excluded = {autor_familia.casefold(), revisor_familia.casefold()}
 
     def resolve_role(role, candidates, extra_excluded=()):
@@ -429,8 +459,11 @@ def resolve_panel_lentes_p34(
         raise SinCandidatoError(f"sin candidato valido para papel {role}", skipped)
 
     revision_1 = resolve_role("lector", ("BA258", "BA259"))
+    verifier_candidates = (
+        ("BA257", "BA271", "BA267") if celda == "tr" else ("BA256", "BA257")
+    )
     revision_2 = resolve_role(
-        "verificador", ("BA256", "BA257"), (revision_1["info"]["familia"],)
+        "verificador", verifier_candidates, (revision_1["info"]["familia"],)
     )
     return {"revision_1": revision_1, "revision_2": revision_2}
 
