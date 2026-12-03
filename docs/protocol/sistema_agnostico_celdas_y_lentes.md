@@ -1,5 +1,6 @@
 # Estado y decisiones
 
+- 2026-12-03 (WOT-2026-088p): hay una composicion de celdas y un reparto de cuentas aprobados, todavia no vigentes en la composicion: ver la seccion 8.
 - Estado: APROBADO EN PRINCIPIO por el usuario (2026-11-09). Canon: filas P30 a P33 de `.agent/rules/common/vuelo_pilares.md`; este fichero es su fuente larga versionada.
 - Orden vigente del usuario (messageIds 6635ac64-d8c1-4684-9081-1258f406c801 y cf1548e2-edaf-4d98-912c-b923005f963a, web, 2026-11-19; la primera por consumo de tokens, la segunda por usar al nuevo revisor como supervisor de los IM): la celda del IM es BUILDER = codex gpt-5.6-luna (hijo de cada IM, lanzado con `delegate_task`; cuentas codex distintas entre IM, sin el modelo sol), REVISOR = opencode nan/mimo-v2.6-flash y V1 = opencode nan/deepseek-v4-flash (otro modelo que el builder y que el revisor, con acceso real a shell, revisa el diff antes de commitear). Un IM nunca se lanza como sesion unica. Niveles de estas claves en el registro v2 de `.agent/config/agents.json` (WOT-2026-221b); el prompt solo remite a esa fuente. Tension abierta registrada: `diseno/DISENO_NIVELES_MODELO_20261115.md` s.9 afirma que el V1 del canon fue sobrescrito por luna desde 2026-11-21 19:52, lo que no resuelve contra esta linea (medido en base 679649a0: V1 = deepseek); pendiente de decision del usuario. HISTORIA ya no vigente (conservada): Decision del usuario (messageId fe7a644c-0f51-491f-b7ec-e021109b0682, web): se aprueba el sistema agnostico y, por el momento, la celda del IM es: BUILDER = codex (hijo de cada IM, lanzado con `delegate_task`); IM#1 con REVISOR deepseek (nan); IM#2 con REVISOR glm 5.3 flash (nan). Un IM nunca se lanza como sesion unica.
 - Orden anterior del usuario (messageId 85feaef0-d2ba-449b-a434-3f4417e08fe8, web): terminar IM-106 e IM-107 como estaban y aplicar la celda completa a los siguientes tickets.
@@ -117,3 +118,67 @@ Ratificar este diseno, decidir U1/U3, abrir ficha (DISENO_PRIMERO) y despues imp
 
 ## 7. Retirada de Kilo y catalogo de dos fuentes (WOT-2026-222a)
 El guard de rol de `send_to_profile` (`enforce_profile_policy` en scripts/ensemble_dispatch.py) y el checker de catalogo `scripts/check_ensemble_profile_catalog.py` (dos fuentes: `.agent/config/agents.json` del motor y un snapshot de `opencode models` / `kilo models` via `scripts/refresh_ensemble_model_catalog.py`) son la fuente de verdad operativa de esa politica; este documento solo apunta a ellos y no repite su contrato (X-09).
+
+## 8. Composicion y cuentas aprobadas el 2026-12-03 (WOT-2026-088p)
+
+Estado: APROBADA, **NO VIGENTE** en la composicion de celdas hasta que se integre el ticket de composicion
+(en ficha; cola: despues de WOT-2026-088k) que cambie panel, resolvedor, P35 y gates. Hasta entonces mandan las
+secciones 1.1 y 4.2 y el panel de `agents.json`. Excepcion: las reglas de cuentas de 8.3 se aplican ya a mano.
+
+Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026-12-03):
+- `b5bf3d20-2518-4fa0-a5f0-040559571e31`: "aprobamos la tabla y deepseek no hace falta prueba, ya lo iremos
+  valorando segun el trabajo."
+- `5e1a9d97-fe97-4aae-8bc9-4510de7ba131`: decisiones D1 a D7, "de acuerdo, menos con el 5".
+- `d786167c-cc24-41a6-9b14-64aee366068d`: razonamiento medio y registro de consumo por proveedor.
+- `195d31d3-902b-417c-afba-42618754c8e2`: reparto de cuentas.
+- `a33de189-46d8-4ac9-8403-7c2ead5fcb3e`: "Me parece bien tu propuesta de antigravity".
+
+### 8.1 Composicion de las celdas TR e IM
+
+| Puesto | TR | IM |
+|---|---|---|
+| Dirige la celda | `tr.triador` = DeepSeek V4-Flash (nan) | `im.revisor` = Claude Sonnet (no cuenta como lente) |
+| Escribe | hijo Codex del triador (puesto nuevo) | `im.builder` = Codex |
+| Revisor de la celda, dueno unico de la matriz (P28) | `tr.revisor` = Claude Sonnet en hilo propio | el propio `im.revisor` |
+| P34 revision 1, lector, con shell | qwen3.6, reserva gemma4 | qwen3.6, reserva gemma4 (es `im.v1`) |
+| P34 revision 2, verificador, con shell | MiMo V2.6 Flash; reservas Antigravity Gemini 4 Hydrogen y despues GLM 5.3 Flash | DeepSeek V4-Flash; reserva MiMo V2.6 Flash |
+| Pasada de paquete, no cuenta para P34 | no hay | MiMo, si no actua ya de verificador |
+| Solo si el cambio es arriesgado, manual, una pasada | Antigravity Gemini 4 Hydrogen y detras GLM 5.3 completo | Antigravity Gemini 4 Hydrogen y detras GLM 5.3 completo |
+
+- Las revisiones y la pasada de paquete se lanzan a la vez sobre el MISMO commit y nonce; se corrige una vez; si hay
+  cambios, ronda nueva completa. El tope de 3 rondas con CHANGES (P38) es por ticket.
+- No se repite familia en una entrega (P33).
+- Qwen 3.8 Flash deja de ser reserva (D3).
+
+### 8.2 Decisiones D1 a D7
+
+| Id | Decision | Resultado |
+|---|---|---|
+| D1 | Composicion de 8.1 (pasada de paquete MiMo en el IM; Claude como revisor formal del TR) | SI |
+| D2 | GLM 5.3 Flash como reserva del verificador del TR | SI |
+| D3 | Retirar Qwen 3.8 Flash como reserva | SI |
+| D4 | Alternancia de cuentas Codex (8.3) | SI |
+| D5 | Freno o aviso automatico de gasto NaN | NO: el usuario revisa el consumo a diario |
+| D6 | Piloto de 20 entregas por celda antes de generalizar | SI |
+| D7 | Razonamiento en las lentes NaN | MEDIO. Decidido y **no aplicado**: el despacho todavia no envia ese parametro |
+
+DeepSeek dirigiendo el TR no necesita prueba previa: se valora con el trabajo (`b5bf3d20`).
+
+### 8.3 Cuentas
+
+- Claude: primero la cuenta alvarovans y despues brabander. La cuenta de coordinadora y supervisora no cambia (P41).
+- Codex: alternar las dos cuentas entre sesiones de IM y de TR mientras las dos tengan cupo, para igualar el consumo;
+  se elige la de menor porcentaje semanal medido y se alterna en caso de empate. Si una se agota, la otra.
+  Sin mecanismo en el codigo: lo aplica la coordinadora.
+
+### 8.4 Antigravity: pendiente antes de poder usarlo
+
+El ticket de composicion mide: alta de Gemini 4 Hydrogen en el registro de backends; si ejecuta comandos (P38 exige
+shell en las dos revisiones); su consumo (no medido); y que el resolvedor hoy solo tiene reserva para el lector.
+Igual para GLM 5.3 Flash: su nivel supera el tope actual del panel de lentes y hoy no se puede registrar como reserva.
+
+### 8.5 Registro de consumo por proveedor
+
+Ruta versionada: `.agent/collaboration/CONSUMO_PROVEEDORES.md` del `repo_destino` del vuelo. Es un registro manual:
+anade una lectura la sesion que recibe la foto del usuario (NaN) o que mide el cupo (Claude, Codex). No hay
+actualizacion automatica ni freno (D5).
