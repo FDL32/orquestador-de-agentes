@@ -1210,6 +1210,32 @@ def test_session_start_hint_derives_ticket_from_active_work_plan(tmp_path, monke
     )
 
 
+@pytest.mark.parametrize("ticket_id", ["WP-2026-111", "WOT-2026-090"])
+def test_session_start_hint_accepts_canonical_ticket_without_suffix(
+    tmp_path, monkeypatch, ticket_id
+):
+    hook = _hook_module()
+    _quiet_sections(monkeypatch, hook)
+    monkeypatch.setattr(hook, "_m4_m5_section", lambda root: "")
+    collaboration = tmp_path / ".agent" / "collaboration"
+    collaboration.mkdir(parents=True)
+    (collaboration / "work_plan.md").write_text(
+        f"# Work plan: {ticket_id}\n\nStatus: in_progress\n",
+        encoding="utf-8",
+    )
+
+    context, failed = hook.assemble_session_context(
+        tmp_path, lambda budget: "", max_chars=9_000
+    )
+
+    assert failed is False
+    assert f"--recall --ticket {ticket_id}" in context
+    assert (
+        'al empezar una tarea: python scripts/memory_context.py --recall --query "'
+        not in context
+    )
+
+
 def test_session_start_hint_keeps_generic_fallback_without_resolvable_ticket(
     tmp_path, monkeypatch
 ):

@@ -99,7 +99,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -157,9 +156,6 @@ def _with_cli(text: str, cli: str) -> str:
     return text.replace(_DEFAULT_CLI, cli) if cli != _DEFAULT_CLI else text
 
 
-_TICKET_ID_RE = re.compile(r"\b[A-Z]{2,5}-\d{4}-\d{3}[a-z]\b")
-
-
 def _active_ticket(root: Path) -> str | None:
     """Read the active ticket ID from the destination's work plan.
 
@@ -177,9 +173,17 @@ def _active_ticket(root: Path) -> str | None:
     except OSError:
         return None
 
+    try:
+        motor = _motor_root(root)
+        if str(motor) not in sys.path:
+            sys.path.insert(0, str(motor))
+        from bus.ticket_id import TICKET_ID_RE
+    except (ImportError, KeyError, OSError, TypeError, ValueError):
+        return None
+
     matches: list[str] = []
     for line in content.splitlines():
-        found = _TICKET_ID_RE.search(line)
+        found = TICKET_ID_RE.search(line)
         if found:
             matches.append(found.group(0))
             if line.lstrip().startswith("#") or "ticket" in line.lower():
