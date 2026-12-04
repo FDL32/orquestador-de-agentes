@@ -64,6 +64,53 @@ def _truncate_domain_rules(domain: str, content: str, quota: int) -> str:
     return rendered
 
 
+def _allocate_review_quotas(
+    contenidos: dict[str, str], disponible: int, total: int
+) -> dict[str, int]:
+    """Allocate fixed proportional quotas while preserving small domains.
+
+    Before: Sequential truncations reused an unchanged numerator and inflated later quotas.
+    During: Calculate every quota from the original total, then normalize protected small domains.
+    After: Return quotas whose sum never exceeds the available budget.
+    """
+    cuotas = {
+        domain: max(1, int(disponible * len(content) / total))
+        for domain, content in contenidos.items()
+    }
+    fair_share = max(1, disponible // len(contenidos))
+    for domain, content in contenidos.items():
+        if len(content) <= fair_share:
+            cuotas[domain] = len(content)
+    overage = sum(cuotas.values()) - disponible
+    for domain, content in contenidos.items():
+        if overage <= 0:
+            break
+        reducible = max(0, cuotas[domain] - 1)
+        if len(content) <= fair_share or not reducible:
+            continue
+        reduction = min(reducible, overage)
+        cuotas[domain] -= reduction
+        overage -= reduction
+    return cuotas
+
+
+def _render_domain_part(domain: str, content: str, quota: int) -> str:
+    """Render one domain and label it when its content has no domain name.
+
+    Before: Complete loader blocks could be present but indistinguishable by domain.
+    During: Truncate only when the fixed quota is smaller than the block.
+    After: Return a complete or line-truncated block with a domain label if needed.
+    """
+    rendered = (
+        content
+        if len(content) <= quota
+        else _truncate_domain_rules(domain, content, quota)
+    )
+    if domain not in rendered:
+        rendered = f"--- Memory Domain: {domain} ---\n{rendered}"
+    return rendered
+
+
 # Domain-to-deliverable_type relevance mapping (WP-2026-177).
 # Maps each domain to the set of deliverable_types it applies to.
 # Canonical entries use 'domain'; legacy entries use topic='manager-review-rubric'.
@@ -337,31 +384,24 @@ def render_loader_rules(dtype: str = "all", domains: set[str] | None = None) -> 
 
     total = sum(len(content) for content in contenidos.values())
     if total <= _REVIEW_TOTAL_BUDGET:
-        partes = list(contenidos.values())
+        partes = [
+            _render_domain_part(domain, content, len(content))
+            for domain, content in contenidos.items()
+        ]
     else:
         reserve = min(_STRUCTURAL_OVERHEAD_RESERVE, _REVIEW_TOTAL_BUDGET // 4)
         disponible = max(1, _REVIEW_TOTAL_BUDGET - reserve)
-        restantes = dict(contenidos)
-        partes = []
-        while restantes:
-            domain, content = next(iter(restantes.items()))
-            fair_share = max(1, disponible // len(restantes))
-            if len(content) <= fair_share:
-                partes.append(content)
-                disponible -= len(content)
-                restantes.pop(domain)
-                continue
-
-            cuota = max(
-                1,
-                int(disponible * len(content) / sum(map(len, restantes.values()))),
-            )
-            partes.append(_truncate_domain_rules(domain, content, cuota))
-            restantes.pop(domain)
+        cuotas = _allocate_review_quotas(contenidos, disponible, total)
+        partes = [
+            _render_domain_part(domain, content, cuotas[domain])
+            for domain, content in contenidos.items()
+        ]
 
     bloque = "\n--- Memory Rules (L2, from memory_loader) ---\n" + "\n\n".join(partes)
     if len(bloque) > _REVIEW_TOTAL_BUDGET:
-        bloque = bloque[:_REVIEW_TOTAL_BUDGET]
+        raise AssertionError(
+            "review memory budget exceeded after proportional allocation"
+        )
     return bloque
 
 

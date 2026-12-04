@@ -1108,6 +1108,49 @@ def test_260c_04_no_domain_with_rules_is_dropped_silently(tmp_path, monkeypatch)
     assert represented == set(payloads)
 
 
+def test_260c_realistic_non_uniform_corpus_represents_every_domain(
+    tmp_path, monkeypatch
+):
+    from bus import review_observations
+    from bus.event_bus import EventBus
+    from bus.review_bridge import ReviewBridge
+
+    bridge = ReviewBridge(
+        event_bus=EventBus(runtime_dir=tmp_path / "events"), project_root=tmp_path
+    )
+    sizes = {
+        "cross-phase-state": 400,
+        "integration-tests": 150,
+        "protocol-handlers": 150,
+        "review-quality": 90,
+        "security-gates": 90,
+        "testing": 60,
+        "warning-contracts": 60,
+        "builder-contract": 30,
+        "config-schema": 30,
+        "delivery-hygiene": 30,
+        "review-queue": 15,
+    }
+    payloads = {
+        domain: f"## Domain: {domain}\n" + ("x" * 99 + "\n") * count
+        for domain, count in sizes.items()
+    }
+    monkeypatch.setattr(
+        bridge, "_relevant_domains_for_dtype", lambda dtype: set(payloads)
+    )
+    monkeypatch.setattr(
+        review_observations,
+        "get_review_context",
+        lambda domain=None: payloads[domain],
+    )
+
+    rendered = bridge._render_loader_rules(dtype="code")
+
+    assert len(rendered) <= review_observations._REVIEW_TOTAL_BUDGET
+    assert all(f"Domain: {domain}" in rendered for domain in payloads)
+    assert rendered.count("linea(s) omitida(s) del dominio") >= 4
+
+
 def test_build_review_prompt_includes_allowed_skills_for_role(tmp_path, monkeypatch):
     """Test that review prompt includes only skills allowed for the current role (WP-2026-128)."""
     from bus.event_bus import EventBus
