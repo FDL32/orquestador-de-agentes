@@ -174,19 +174,25 @@ def redact_and_persist(candidates: list[Candidate], out_path: Path) -> None:
 
 
 def build_promotion_command(
-    *, source: Path, obs_id: str, nivel: str, project_root: Path
+    *, obs_id: str, nivel: str, project_root: Path, memory_source: Path | None = None
 ) -> list[str]:
     """Construye, sin ejecutar, el comando completo de promocion (260d-04).
 
     Before: `obs_id` es el id promocionable ya decidido (nunca el texto
     privado); `nivel` y `project_root` son los exigidos por
-    `reconcile_portable_memory.py --apply`.
+    `reconcile_portable_memory.py --apply`. `memory_source` (por defecto
+    `_MOTOR_ROOT`) es el worktree de MEMORIA que `reconcile_portable_memory.py
+    --source` espera (un worktree con `archive/observations.*.jsonl`) -- NUNCA
+    el directorio de reglas privadas candidatas: ese `--source` de ESTE script
+    y el `--source` de la puerta de promocion son conceptos distintos (hallazgo
+    de revision, WOT-2026-260d ronda 2).
     During: no hace I/O ni invoca `subprocess`; solo compone la lista de
     argv con TODOS los flags que ese script exige con `--apply`
     (`--source`, `--promote-id`, `--apply`, `--nivel`, `--project-root`).
     After: devuelve la lista de argv lista para que un humano o el
     Orquestador la ejecute; esta funcion nunca la ejecuta ella misma.
     """
+    source = memory_source if memory_source is not None else _MOTOR_ROOT
     return [
         sys.executable,
         str(_MOTOR_ROOT / "scripts" / "reconcile_portable_memory.py"),
@@ -200,6 +206,26 @@ def build_promotion_command(
         "--project-root",
         str(project_root),
     ]
+
+
+def assert_out_not_inside_source(out_path: Path, source: Path) -> None:
+    """Rechaza un `--out` que escribiria dentro de la fuente privada (260d-01).
+
+    Before: `out_path` es donde el llamador quiere persistir el reporte
+    redactado; `source` ya paso `assert_safe_source`.
+    During: resuelve ambas rutas y comprueba que `out_path` no coincide ni
+    esta contenida en `source` (hallazgo de revision, WOT-2026-260d ronda 2:
+    sin esta comprobacion, `--out <fichero-de-source>` sobrescribia una
+    candidata leida de la fuente, violando "solo lectura" a nivel de CLI
+    aunque `read_candidates` en si misma nunca escriba).
+    After: devuelve None si es seguro; lanza `ValueError` en caso contrario.
+    """
+    resolved_out = out_path.resolve()
+    resolved_source = source.resolve()
+    if resolved_out == resolved_source or resolved_source in resolved_out.parents:
+        raise ValueError(
+            f"--out no puede escribir dentro de la fuente privada: {resolved_out}"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -222,19 +248,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", type=Path)
     args = parser.parse_args(argv)
 
-    assert_safe_source(args.source, args.repo_root or [_MOTOR_ROOT])
+    assert_safe_source(args.source, [*args.repo_root, _MOTOR_ROOT])
     candidates = read_candidates(args.source)
     canonical_index = build_canonical_index(args.canonical_root)
     for item in classify(candidates, canonical_index):
         print(f"{item.rule_id}: {item.estado}")
 
     if args.out:
+        assert_out_not_inside_source(args.out, args.source)
         redact_and_persist(candidates, args.out)
         print(f"[promote_private_rules] muestra redactada escrita en {args.out}")
 
     if args.promote_id and args.nivel and args.project_root:
         command = build_promotion_command(
-            source=args.source,
             obs_id=args.promote_id,
             nivel=args.nivel,
             project_root=args.project_root,

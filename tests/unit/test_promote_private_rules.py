@@ -107,8 +107,16 @@ def test_classifies_three_states_by_normalized_content(tmp_path: Path) -> None:
 def test_redacts_sample_before_persisting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pii_marker = "contacto.sintetico@ejemplo-privado.test"
-    candidates = [ppr.Candidate(rule_id="r1", text=f"Avisar a {pii_marker} si falla.")]
+    # Dos candidatas distinguibles (hallazgo de revision, ronda 2): con una
+    # sola candidata, "redact se invoco antes de escribir" no distingue una
+    # unica redaccion repetida de una redaccion POR MUESTRA; con dos, el
+    # conteo exacto de llamadas y de marcadores desaparecidos si lo exige.
+    pii_marker_1 = "contacto.sintetico@ejemplo-privado.test"
+    pii_marker_2 = "otro.contacto.sintetico@ejemplo-privado.test"
+    candidates = [
+        ppr.Candidate(rule_id="r1", text=f"Avisar a {pii_marker_1} si falla."),
+        ppr.Candidate(rule_id="r2", text=f"Escalar a {pii_marker_2} si falla."),
+    ]
     out_path = tmp_path / "muestra_redactada.json"
 
     redact_calls: list[str] = []
@@ -122,7 +130,7 @@ def test_redacts_sample_before_persisting(
     original_write_text = Path.write_text
 
     def spy_write_text(self: Path, data: str, encoding: str | None = None) -> int:
-        if not redact_calls:
+        if len(redact_calls) < len(candidates):
             written_before_redact.append(True)
         return original_write_text(self, data, encoding=encoding)
 
@@ -131,11 +139,29 @@ def test_redacts_sample_before_persisting(
 
     ppr.redact_and_persist(candidates, out_path)
 
-    assert redact_calls, "redact() debe invocarse antes de escribir"
-    assert not written_before_redact, "se escribio en disco antes de redactar"
+    assert len(redact_calls) == len(candidates), (
+        "redact() debe invocarse una vez por muestra"
+    )
+    assert not written_before_redact, (
+        "se escribio en disco antes de redactar TODAS las muestras"
+    )
     content = out_path.read_text(encoding="utf-8")
-    assert pii_marker not in content
-    assert "***REDACTED***" in content
+    assert pii_marker_1 not in content
+    assert pii_marker_2 not in content
+    assert content.count("***REDACTED***") == 2
+
+
+# --------------------------------------------------------------------- 260d-01 (--out)
+def test_out_cannot_write_inside_source(tmp_path: Path) -> None:
+    source = tmp_path / "external_private_source"
+    source.mkdir()
+    (source / "r1.md").write_text("Regla sintetica.\n", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        ppr.assert_out_not_inside_source(source / "r1.md", source)
+
+    allowed_out = tmp_path / "reporte.json"
+    ppr.assert_out_not_inside_source(allowed_out, source)
 
 
 # --------------------------------------------------------------------- 260d-04
@@ -150,13 +176,16 @@ def test_builds_full_promotion_command_without_copying_private_text(
     project_root.mkdir()
 
     command = ppr.build_promotion_command(
-        source=source,
         obs_id="obs-sintetico-260d",
         nivel="portable-destino",
         project_root=project_root,
     )
 
-    assert "--source" in command and str(source) in command
+    # --source de reconcile_portable_memory.py es el worktree de MEMORIA
+    # (hallazgo de revision, ronda 2), nunca el directorio de reglas privadas
+    # candidatas: str(source) NO debe aparecer en el comando.
+    assert "--source" in command and str(ppr._MOTOR_ROOT) in command
+    assert str(source) not in command
     assert "--promote-id" in command and "obs-sintetico-260d" in command
     assert "--apply" in command
     assert "--nivel" in command and "portable-destino" in command
