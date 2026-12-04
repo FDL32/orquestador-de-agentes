@@ -3261,9 +3261,16 @@ def test_127b_fila_identica_en_backlog_no_exime_otra_distinta_en_el_archive(
     assert "(filas distintas leidas 2)" in out  # la identica y la distinta
 
 
-# Seccion exencion retroactiva 6p (DEC 5ed73b6a, WOT-2026-161c): lista cerrada.
+# Seccion exencion retroactiva 6p: lista cerrada.
 
 _TR_FICHA_SIN_LENTES = "redactada_por: TR\ntriador_modelo: kilo|nan/gemma4\n"
+
+_WOT_2026_262A_EXEMPTIONS = (
+    ("WOT-2026-017d", "91f75505ad31", cba.LENTES_TR_NO_CONFORME),
+    ("WOT-2026-109f", "060b4ded923c", cba.LENTES_TR_NO_CONFORME),
+    ("WOT-2026-088x", "9c0162d835c2", cba.LENTES_TR_NO_CONFORME),
+    ("WOT-2026-088y", "1b2f6c39d2f6", cba.LENTES_TR_NO_CONFORME),
+)
 
 
 def _exempt(monkeypatch, *tuples: tuple[str, str, str]) -> None:
@@ -3283,6 +3290,62 @@ def _alta_tr_sin_recibo(tmp_path: Path, monkeypatch, ticket: str) -> tuple[Path,
 
 def _verdicts(findings: list[dict], ticket: str) -> set[str]:
     return {f["veredicto"] for f in findings if f.get("candidato_id") == ticket}
+
+
+@pytest.mark.parametrize("candidate_id, sha12, verdict", _WOT_2026_262A_EXEMPTIONS)
+def test_6p_262a_exact_tuple_degrades_to_warn(candidate_id, sha12, verdict):
+    """Cada tupla exacta de 262a degrada c-14 a WARN retroactivo."""
+    finding = {
+        "candidato_id": candidate_id,
+        "commit": f"{sha12}deadbeef",
+        "veredicto": verdict,
+        "motivos": [],
+    }
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption([finding], lines) == 1
+    assert finding["veredicto"] == cba.VER_ADMISSION_WARN_RETROACTIVE
+    assert finding["veredicto_original"] == verdict
+    assert lines == [
+        f"ALTA {candidate_id} en {sha12} -> VEREDICTO: "
+        "ADMISSION_6P_WARN_RETROACTIVE: LENTES_TR_NO_CONFORME; "
+        "exencion retroactiva DEC bd521da6 (WOT-2026-262a)"
+    ]
+
+
+def test_6p_262a_same_id_other_sha_still_fails():
+    """El mismo id con otro sha no casa la exencion cerrada y sigue fallando."""
+    candidate_id, _sha12, verdict = _WOT_2026_262A_EXEMPTIONS[0]
+    finding = {
+        "candidato_id": candidate_id,
+        "commit": "0" * 12,
+        "veredicto": verdict,
+        "motivos": [],
+    }
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption([finding], lines) == 0
+    assert finding["veredicto"] == cba.LENTES_TR_NO_CONFORME
+    assert finding["veredicto"] in cba.FAIL_VERDICTS
+    assert "veredicto_original" not in finding
+    assert lines == []
+
+
+@pytest.mark.parametrize(
+    "candidate_id, expected",
+    [
+        *(
+            (candidate_id, "DEC bd521da6 (WOT-2026-262a)")
+            for candidate_id, _sha12, _verdict in _WOT_2026_262A_EXEMPTIONS
+        ),
+        ("WOT-2026-088p", "DEC 5be64f90 (WOT-2026-231r)"),
+        ("WOT-2026-141b", "DEC 5be64f90 (WOT-2026-231r)"),
+        ("WOT-2026-232b", "DEC 5ed73b6a (WOT-2026-161c)"),
+    ],
+)
+def test_6p_exemption_dec_preserves_named_decisions(candidate_id, expected):
+    """262a cita su DEC; 231r y 161c conservan sus DEC."""
+    assert cba._exemption_dec(candidate_id) == expected
 
 
 def test_6p_exempt_tuple_exact_match_degrades_and_global_passes(tmp_path, monkeypatch):
@@ -3382,12 +3445,11 @@ def test_6p_exempt_other_verdict_same_id_and_commit_not_degraded(tmp_path, monke
     assert cba.VER_SIN_RECIBO in _verdicts(findings2, ticket)
 
 
-def test_6p_exempt_list_contract_is_the_closed_13():
-    """(d) la lista es cerrada: exactamente 13 tuplas bien formadas (11 de
-    DEC 5ed73b6a + 2 de 231e por DEC bc710729); solo el RECIBO_INCOHERENTE de
-    231e va sin id (su recibo no parsea)."""
+def test_6p_exempt_list_contract_is_the_closed_18():
+    """(d) la lista es cerrada: 18 tuplas bien formadas, incluidas las cuatro
+    de 262a y la tupla sin id de RECIBO_INCOHERENTE."""
     exempt = cba.ADMISSION_6P_RETROACTIVE_EXEMPT
-    assert len(exempt) == 14
+    assert len(exempt) == 18
     for candidate_id, sha12, verdict in exempt:
         if candidate_id is None:
             assert (sha12, verdict) == ("2ef767a50dcb", cba.VER_INCOHERENTE)
@@ -3403,6 +3465,7 @@ def test_6p_exempt_list_contract_is_the_closed_13():
         ("WOT-2026-141b", "b54bf8cb23db", "LENTES_TR_NO_CONFORME")
     ]
     assert all(entry[0] != "WOT-2026-088p" for entry in exempt)
+    assert set(_WOT_2026_262A_EXEMPTIONS) <= exempt
 
 
 def test_6p_new_alta_without_receipt_not_in_list_still_fails(tmp_path):

@@ -214,6 +214,12 @@ ADMISSION_6P_RETROACTIVE_EXEMPT = frozenset(
         # DEC 2026-12-04, messageId 5be64f90-3d38-4669-9fe5-4f6f300c5a00 (usuario): c-14 del commit
         # de alta de 141b. WOT-2026-231r.
         ("WOT-2026-141b", "b54bf8cb23db", "LENTES_TR_NO_CONFORME"),
+        # DEC bd521da6 (WOT-2026-262a), messageId bd521da6-316d-4c3b-b576-98aa2256970c
+        # (usuario): c-14 de cuatro altas del destino. Lista cerrada: nunca por fecha ni corte.
+        ("WOT-2026-017d", "91f75505ad31", "LENTES_TR_NO_CONFORME"),
+        ("WOT-2026-109f", "060b4ded923c", "LENTES_TR_NO_CONFORME"),
+        ("WOT-2026-088x", "9c0162d835c2", "LENTES_TR_NO_CONFORME"),
+        ("WOT-2026-088y", "1b2f6c39d2f6", "LENTES_TR_NO_CONFORME"),
     }
 )
 VER_ADMISSION_WARN_RETROACTIVE = "ADMISSION_6P_WARN_RETROACTIVE"
@@ -2116,9 +2122,16 @@ def _exemption_dec(candidate_id: str | None) -> str:
     """DEC que ampara la exencion nombrada de un id.
 
     Before: ``candidate_id`` es el id de un hallazgo exento (o None).
-    During: las altas de WOT-2026-231r citan su DEC; el resto conserva la suya.
+    During: cada familia de altas cita su DEC autorizadora; el resto conserva la suya.
     After: devuelve el texto de la DEC; no lee ni escribe nada.
     """
+    if candidate_id in {
+        "WOT-2026-017d",
+        "WOT-2026-109f",
+        "WOT-2026-088x",
+        "WOT-2026-088y",
+    }:
+        return "DEC bd521da6 (WOT-2026-262a)"
     if candidate_id in {"WOT-2026-088p", "WOT-2026-141b"}:
         return "DEC 5be64f90 (WOT-2026-231r)"
     return "DEC 5ed73b6a (WOT-2026-161c)"
