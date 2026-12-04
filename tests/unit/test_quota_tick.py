@@ -742,6 +742,10 @@ def _real_historical_fixture(rig):
             r"C:\Users\fdl\Proyectos_Python\orquestador_de_agentes_workspace\.agent\runtime\flight\vuelo-20261026b",
         )
     )
+    if "WOT_2026_153C_REAL_FLIGHT_DIR" not in os.environ and not source.is_dir():
+        pytest.skip(
+            f"WOT_2026_153C_REAL_FLIGHT_DIR no esta seteada y el directorio por defecto no existe: {source}"
+        )
     roster_path = source / "flight_roster.json"
     registry_path = source / "session_registry.json"
     assert roster_path.is_file() and registry_path.is_file()

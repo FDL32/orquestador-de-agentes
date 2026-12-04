@@ -283,6 +283,7 @@ def test_block_and_record_modes_work_in_real_pytest_children(tmp_path: Path) -> 
         "from pathlib import Path\n"
         "def test_probe():\n"
         "    target = Path.home() / '.codex' / 'wot-2026-176h-child.txt'\n"
+        "    target.parent.mkdir(parents=True, exist_ok=True)\n"
         "    target.write_text('probe', encoding='utf-8')\n"
         "    target.unlink()\n",
         encoding="utf-8",
@@ -331,6 +332,7 @@ def test_limits_document_subprocess_and_stat_boundaries(
             "-c",
             "from pathlib import Path; "
             "p=Path.home()/'.codex'/'wot-2026-176h-grandchild.txt'; "
+            "p.parent.mkdir(parents=True, exist_ok=True); "
             "p.write_text('child', encoding='utf-8'); p.unlink()",
         ],
         cwd=guard.PROJECT_ROOT,
@@ -434,6 +436,7 @@ if {mode!r} == 'block':
     else:
         raise AssertionError('secondary conftest load bypassed block mode')
 else:
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text('probe', encoding='utf-8')
     target.unlink()
     entries = list(canonical._LIVE_STATE_GUARD_ENTRIES.values())

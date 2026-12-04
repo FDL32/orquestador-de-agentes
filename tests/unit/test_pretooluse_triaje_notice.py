@@ -152,6 +152,7 @@ def _env(*, userprofile: Path | None = None) -> dict[str, str]:
         env.pop(key, None)
     if userprofile is not None:
         env["USERPROFILE"] = str(userprofile)
+        env["HOME"] = str(userprofile)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     return env
