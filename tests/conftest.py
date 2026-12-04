@@ -101,6 +101,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 AGENT_DIR = PROJECT_ROOT / ".agent"
 TEST_RUNTIME_ROOT = PROJECT_ROOT / "tests" / "sandbox" / "test_runtime"
 SESSION_RUNTIME_ROOT = TEST_RUNTIME_ROOT / f"session_{os.getpid()}"
+MAX_PATH_BUDGET = 240
 # WOT-2026-021b: captured at import-time, BEFORE _project_temp_environment
 # (session-scoped autouse fixture below) hijacks os.environ["TEMP"/"TMP"] to
 # SESSION_RUNTIME_ROOT. pytest imports this module fully before collecting or
@@ -413,11 +414,10 @@ class ProjectTmpPathFactory:
     def mktemp(self, name: str, numbered: bool = True) -> Path:
         safe_name = name.replace("/", "_").replace("\\", "_")
         safe_name = (
-            safe_name[:16]
-            + "_"
+            safe_name[:8]
             + hashlib.sha1(
                 safe_name.encode("utf-8"), usedforsecurity=False
-            ).hexdigest()[:8]
+            ).hexdigest()[:4]
         )
         if numbered:
             self._counter += 1
@@ -601,7 +601,7 @@ def _restore_cwd() -> None:
 @pytest.fixture(scope="session")
 def tmp_path_factory() -> ProjectTmpPathFactory:
     """Project-local tmp_path factory."""
-    return ProjectTmpPathFactory(SESSION_RUNTIME_ROOT / "factory")
+    return ProjectTmpPathFactory(SESSION_RUNTIME_ROOT / "f")
 
 
 @pytest.fixture

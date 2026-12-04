@@ -1291,7 +1291,7 @@ def _collect_environment() -> dict:
         and measures spawn latency via 20 subprocess calls.
     After: returns a dict with keys: ram_free_mb, ram_used_pct, process_count,
         cpu_load_pct, foreign_pytest, spawn_ms_mean, probe_cost_s, probe_errors,
-        cwd_chars. ``cpu_load_pct`` and ``foreign_pytest`` are real since
+        cwd_chars, tmp_base_chars. ``cpu_load_pct`` and ``foreign_pytest`` are real since
         WOT-2026-109a (the CIM query behind the former was always empty).
 
     Cost measured in L1010: ~1.9 s total; WOT-2026-109a adds ~0.3 s (CPU
@@ -1337,6 +1337,16 @@ def _collect_environment() -> dict:
         "probe_cost_s": round(elapsed, 3),
         "probe_errors": all_errors if all_errors else [],
         "cwd_chars": len(str(Path.cwd())),
+        "tmp_base_chars": len(
+            str(
+                _PROJECT_ROOT
+                / "tests"
+                / "sandbox"
+                / "test_runtime"
+                / f"session_{os.getpid()}"
+                / "f"
+            )
+        ),
     }
 
 
@@ -1430,6 +1440,7 @@ def _reconcile_dead_run() -> None:
 # 53 is the longest green cwd measured (139/139); anything > 53 enters
 # un-certified territory.  >= 94 chars hits the Windows MAX_PATH bug.
 _CWD_MAXPATH_WARN_THRESHOLD = 53
+TMP_BASE_BUDGET = 130
 
 
 def _warn_cwd_maxpath(env: dict) -> None:
@@ -1464,17 +1475,38 @@ def _warn_cwd_maxpath(env: dict) -> None:
         )
 
 
+def _warn_tmp_base_maxpath(env: dict) -> None:
+    """Emit a non-blocking warning when the project tmp_path base is too long.
+
+    Before: *env* dict with an optional ``tmp_base_chars`` key.
+    During: compares the measured ``tmp_path`` prefix with ``TMP_BASE_BUDGET``
+        and writes one warning to stderr when the budget is exceeded.
+    After: no state files or exit codes are changed.
+    """
+    tmp_base_chars = env.get("tmp_base_chars")
+    if tmp_base_chars is None or tmp_base_chars <= TMP_BASE_BUDGET:
+        return
+    sys.stderr.write(
+        f"[pytest-safe] WARN: prefijo de tmp_path largo "
+        f"({tmp_base_chars} chars > presupuesto {TMP_BASE_BUDGET}): riesgo "
+        "de MAX_PATH en los fixtures de tests. WARN no bloqueante: no cambia "
+        "exit codes."
+        "\n"
+    )
+
+
 def _emit_env_preflight(env: dict) -> None:
-    """Print non-blocking warnings for RAM and cwd prefix length.
+    """Print non-blocking warnings for RAM and path prefix lengths.
 
     WOT-2026-062e (Pieza C): RAM threshold is NOT barrido (separate ticket).
     WOT-2026-100h: cwd prefix warning when its length exceeds the MAX_PATH
-    heuristic threshold.
+        heuristic threshold. WOT-2026-109f: tmp_path prefix warning when its
+        measured length exceeds ``TMP_BASE_BUDGET``.
 
     Before: *env* dict with at least *ram_free_mb* and optionally *cwd_chars*.
-    During: checks RAM below 2 GB and cwd prefix above 53 chars; prints WARNs
-        to stderr (cwd) or stdout (RAM).
-    After: at most two lines emitted; neither changes exit codes or state files.
+    During: checks RAM below 2 GB, cwd prefix above 53 chars, and tmp_path
+        prefix above 130 chars; prints WARNs to stderr (paths) or stdout (RAM).
+    After: at most three lines emitted; neither changes exit codes or state files.
     """
     ram_free = env.get("ram_free_mb")
     if ram_free is not None and ram_free < 2048:
@@ -1483,6 +1515,7 @@ def _emit_env_preflight(env: dict) -> None:
             "La suite puede ser mas lenta de lo normal."
         )
     _warn_cwd_maxpath(env)
+    _warn_tmp_base_maxpath(env)
 
 
 def write_json(path: Path, payload: dict, fsync: bool = False) -> None:

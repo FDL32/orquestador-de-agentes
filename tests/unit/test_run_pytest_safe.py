@@ -3900,6 +3900,22 @@ class TestEmitEnvPreflight:
         captured = capsys.readouterr()
         assert "WARN" not in captured.out
 
+    def test_warn_when_tmp_path_base_too_long(self, capsys) -> None:
+        """A long tmp_path base emits a non-blocking MAX_PATH warning."""
+        rps = load_runner_module()
+        rps._emit_env_preflight({"tmp_base_chars": 131})
+        captured = capsys.readouterr()
+        assert "WARN" in captured.err
+        assert "131" in captured.err
+        assert "tmp_path" in captured.err
+
+    def test_no_warning_when_tmp_path_base_is_short(self, capsys) -> None:
+        """A short tmp_path base stays silent."""
+        rps = load_runner_module()
+        rps._emit_env_preflight({"tmp_base_chars": 130})
+        captured = capsys.readouterr()
+        assert "WARN" not in captured.err
+
 
 def test_sleep_preflight_warns_and_records_when_ac_nonzero(capsys) -> None:
     """An active AC timeout is visible and remains non-blocking."""
