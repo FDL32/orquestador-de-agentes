@@ -272,11 +272,12 @@ def test_less_than_two_live_ims_triggers_alert(tmp_path, monkeypatch):
 def test_wot248f_nivel_base_aviso_y_integridad_urgente(
     tmp_path, monkeypatch, _t3_store
 ):
-    """D6: solo la clave base del post-relevo se degrada a AVISO.
+    """D6: la clave base y la de P24 son AVISO; las de integridad, URGENTE.
 
     Before: el fixture representa un relevo vencido con una clave base activa.
     During: intercepta las llamadas a _alert y evalúa el detector con sus rutas temporales.
-    After: la clave base usa AVISO y cualquier clave de integridad conserva URGENTE.
+    After: base y -p24 (limpieza de hilos, sin decision del usuario) usan AVISO y
+    cualquier clave de integridad conserva URGENTE.
     """
     module = _load_module()
     base_root = tmp_path / "base"
@@ -316,9 +317,45 @@ def test_wot248f_nivel_base_aviso_y_integridad_urgente(
         flight, ops, backlog, now="2026-11-16T17:20:00+00:00"
     )
     assert integrity_result.rc == 1
-    for args, kwargs in integrity_calls:
-        if args[0] != "post-relevo-CO-IN":
-            assert kwargs["level"] == "URGENTE"
+    levels = {args[0]: kwargs["level"] for args, kwargs in integrity_calls}
+    integrity = {
+        key: level
+        for key, level in levels.items()
+        if key not in ("post-relevo-CO-IN", "post-relevo-CO-IN-p24")
+    }
+    assert integrity
+    assert set(integrity.values()) == {"URGENTE"}
+
+
+def test_p24_alert_is_aviso(tmp_path, monkeypatch):
+    """Un CO sin asentar no pide ninguna decision: no debe interrumpir al usuario.
+
+    Before: hay un CO activo fuera de la terna tras un relevo.
+    During: evalua el detector capturando el nivel de cada alerta.
+    After: la clave -p24 se emite como AVISO (registrada, sin toast ni Telegram).
+    """
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    registry["sessions"].append(
+        {
+            "code": "CO-OUT-1",
+            "role": "orquestadora",
+            "threadId": "co-out-1",
+            "started": "2026-11-16T17:08:00+00:00",
+            "status": "ACTIVA",
+        }
+    )
+    _write_json(flight / "session_registry.json", registry)
+    levels = {}
+    monkeypatch.setattr(
+        module,
+        "_alert",
+        lambda *args, **kwargs: levels.update({args[0]: kwargs["level"]}) or 0,
+    )
+
+    module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert levels["post-relevo-CO-IN-p24"] == "AVISO"
 
 
 def test_reporta_a_counts_created_session_not_launched_by(tmp_path, monkeypatch):

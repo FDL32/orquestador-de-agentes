@@ -671,7 +671,8 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
         )
         for alert_key, alert_reason in alert_items:
             message = f"{incoming}: {alert_reason}"
-            level = "AVISO" if alert_key == key else "URGENTE"
+            # URGENTE interrumpe al usuario; la limpieza de CO (p24) no le pide nada.
+            level = "AVISO" if alert_key in (key, p24_key) else "URGENTE"
             if alert_dry_run:
                 rc = _alert(
                     alert_key,
