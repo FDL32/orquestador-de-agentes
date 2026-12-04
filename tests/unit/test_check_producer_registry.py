@@ -238,12 +238,61 @@ def test_h5_blocking_message_containing_warning_word_still_blocks() -> None:
     )
 
 
+def _tree_snapshot(root: Path, relatives: list[str] | None = None) -> dict:
+    """Foto de mtime y tamano bajo ``root``.
+
+    Before: ``root`` existe; ``relatives`` limita la foto a esas rutas.
+    During: sin ``relatives`` recorre todo el arbol, directorios incluidos.
+    After: un alta, un borrado o una reescritura cambian el diccionario.
+    """
+    paths = (
+        root.rglob("*")
+        if relatives is None
+        else (root / relative for relative in relatives)
+    )
+    photo = {}
+    for path in paths:
+        if path.is_file():
+            stat = path.stat()
+            photo[path.relative_to(root).as_posix()] = (stat.st_mtime_ns, stat.st_size)
+        elif path.is_dir():
+            photo[path.relative_to(root).as_posix()] = (0, 0)
+    return photo
+
+
+def _git_visible_snapshot(root: Path) -> dict:
+    """Foto de los ficheros versionados y de los nuevos sin ignorar.
+
+    Before: ``root`` es un arbol de trabajo git.
+    During: lista con ``git ls-files``; no barre lo ignorado, donde la propia
+    suite escribe mientras corre (WOT-2026-239x).
+    After: devuelve la foto de esas rutas.
+    """
+    listing = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=root,
+        capture_output=True,
+        check=True,
+    ).stdout.decode("utf-8")
+    return _tree_snapshot(root, [item for item in listing.split("\0") if item])
+
+
 def test_m14_cli_is_read_only(tmp_path: Path) -> None:
-    before = {
-        p.relative_to(ROOT).as_posix(): p.stat().st_mtime_ns
-        for p in ROOT.rglob("*")
-        if p.is_file()
-    }
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    # Con la base resoluble la CLI recorre L1 entero en vez de salir en rc 2.
+    state = tmp_path / ".agent/runtime/pipeline_close/readonly-test/state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        json.dumps({"remote_sha_by_repo": {"motor": head}}), encoding="utf-8"
+    )
+    motor_before = _git_visible_snapshot(ROOT)
+    project_before = _tree_snapshot(tmp_path)
     result = cpr.main(
         [
             "--project-root",
@@ -254,13 +303,35 @@ def test_m14_cli_is_read_only(tmp_path: Path) -> None:
             "readonly-test",
         ]
     )
-    after = {
-        p.relative_to(ROOT).as_posix(): p.stat().st_mtime_ns
-        for p in ROOT.rglob("*")
-        if p.is_file()
-    }
-    assert result in (0, 1, 2)
-    assert before == after
+    assert result in (0, 1)
+    assert "scripts/flight/check_producer_registry.py" in motor_before
+    assert _git_visible_snapshot(ROOT) == motor_before
+    assert _tree_snapshot(tmp_path) == project_before
+
+
+def test_m14_snapshot_sees_writes_but_not_ignored_files(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("runtime/\n", encoding="utf-8")
+    tracked = tmp_path / "tracked.txt"
+    tracked.write_text("a\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+    _commit(tmp_path, "base")
+    before = _git_visible_snapshot(tmp_path)
+
+    (tmp_path / "runtime").mkdir()
+    (tmp_path / "runtime" / "log.txt").write_text("x", encoding="utf-8")
+    assert _git_visible_snapshot(tmp_path) == before
+
+    tracked.write_text("ab\n", encoding="utf-8")
+    edited = _git_visible_snapshot(tmp_path)
+    assert edited != before
+
+    (tmp_path / "new.txt").write_text("n", encoding="utf-8")
+    added = _git_visible_snapshot(tmp_path)
+    assert added != edited
+
+    tracked.unlink()
+    assert _git_visible_snapshot(tmp_path) != added
 
 
 def test_m15_wired_via_declared_by_239d_without_this_ficha_touching_policy() -> None:
