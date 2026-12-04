@@ -35,6 +35,16 @@ revisar el otro en el mismo commit. No confundir con `.agent/runtime/memory/memo
   sus conteos; despues usa
   `python scripts/memory_context.py --family <dominio> --page N` para recorrer
   una familia completa, sin capar su cardinalidad.
+- **El universo inclusivo del indice y la navegacion** incluye tambien los
+  registros automaticos/no-leccion. La cabecera, el pie de omitidas, las
+  familias del indice y `--families`/`--family` comparten esa misma union
+  deduplicada de archive y L1, excluyendo solo estados stale. Es deliberado:
+  esas salidas describen todo el corpus activo y deben cambiar juntas cuando
+  se anade o quita un registro automatico.
+- **`--recall --query` usa otro pool, mas estrecho, deliberadamente.** La
+  busqueda por palabra clave filtra por `is_lesson` para no devolver la
+  telemetria automatica de L1 y no queda ampliada por el universo inclusivo de
+  navegacion.
 - **El archive portable se lee como UNION de MOTOR + root activo.** Son conjuntos
   DISJUNTOS y ambos importan: el motor trae las lecciones de ingenieria, el
   destino las de topologia. Medido 2026-08-17: 207 + 135, interseccion CERO.

@@ -1187,6 +1187,40 @@ def _quiet_sections(monkeypatch, hook) -> None:
     monkeypatch.setattr(hook, "_role_section", lambda root: "")
 
 
+def test_session_start_hint_derives_ticket_from_active_work_plan(tmp_path, monkeypatch):
+    hook = _hook_module()
+    _quiet_sections(monkeypatch, hook)
+    monkeypatch.setattr(hook, "_m4_m5_section", lambda root: "")
+    collaboration = tmp_path / ".agent" / "collaboration"
+    collaboration.mkdir(parents=True)
+    (collaboration / "work_plan.md").write_text(
+        "# Work plan: WOT-2026-260a\n\nStatus: in_progress\n",
+        encoding="utf-8",
+    )
+
+    context, failed = hook.assemble_session_context(
+        tmp_path, lambda budget: "", max_chars=9_000
+    )
+
+    assert failed is False
+    assert "--recall --ticket WOT-2026-260a" in context
+    assert (
+        'al empezar una tarea: python scripts/memory_context.py --recall --query "'
+        not in context
+    )
+
+
+def test_session_start_hint_keeps_generic_fallback_without_resolvable_ticket(
+    tmp_path, monkeypatch
+):
+    hook = _hook_module()
+    cli = "python scripts/memory_context.py"
+
+    hint = hook._expansion_hint(tmp_path, cli)
+
+    assert hint == hook._with_cli(hook._EXPANSION_HINT, cli)
+
+
 class TestSourceRouting:
     """Toda fuente abre el MISMO indice acotado, con el esquema documentado."""
 

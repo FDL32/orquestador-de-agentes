@@ -337,6 +337,82 @@ def test_cli_full_enumerates_every_lesson_in_the_same_wrapper(monkeypatch, capsy
     assert not missing, f"--full omite {len(missing)} lecciones, p.ej. {missing[:3]}"
 
 
+def test_cli_families_and_family_share_inclusive_universe(monkeypatch, capsys):
+    archive = [
+        _obs(1, topic="lesson", domain="testing", signal="lesson needle"),
+        _obs(2, topic="architecture", domain="testing", signal="automatic needle"),
+    ]
+    live = [
+        _obs(
+            3,
+            topic="tool_usage",
+            domain="testing",
+            signal="telemetry needle",
+            with_id=False,
+            source="post_tool_hook",
+        )
+    ]
+    monkeypatch.setattr(ml, "_read_portable_archive", lambda: list(archive))
+    monkeypatch.setattr(ml, "_read_observations", lambda limit=0: list(live))
+    monkeypatch.setattr(ml, "_try_read_file", lambda _path: "")
+    monkeypatch.setattr(memory_context, "_anchor_memory_root", lambda: None)
+    monkeypatch.setattr(memory_context, "_write_recall_log", lambda *args: None)
+
+    monkeypatch.setattr("sys.argv", ["memory_context.py", "--families"])
+    assert memory_context.main() == 0
+    families_output = capsys.readouterr().out
+    family_total = sum(
+        int(line.split(":", 1)[1].split()[0])
+        for line in families_output.splitlines()
+        if line.startswith("- ") and ":" in line
+    )
+    assert family_total == len(ml.vigent_universe()) == 3
+
+    monkeypatch.setattr(
+        "sys.argv", ["memory_context.py", "--family", "testing", "--page", "1"]
+    )
+    assert memory_context.main() == 0
+    family_output = capsys.readouterr().out
+    assert "Familia: testing (3 lecciones)" in family_output
+    assert "automatic needle" in family_output
+    assert "telemetry needle" in family_output
+
+
+def test_keyword_recall_remains_lesson_filtered_after_inclusive_navigation(
+    monkeypatch, capsys
+):
+    archive = [
+        _obs(1, topic="lesson", domain="testing", signal="lesson needle"),
+        _obs(2, topic="architecture", domain="testing", signal="automatic needle"),
+    ]
+    live = [
+        _obs(
+            3,
+            topic="tool_usage",
+            domain="testing",
+            signal="telemetry needle",
+            with_id=False,
+            source="post_tool_hook",
+        )
+    ]
+    monkeypatch.setattr(ml, "_read_portable_archive", lambda: list(archive))
+    monkeypatch.setattr(ml, "_read_observations", lambda limit=0: list(live))
+    monkeypatch.setattr(ml, "_try_read_file", lambda _path: "")
+    monkeypatch.setattr(memory_context, "_anchor_memory_root", lambda: None)
+    monkeypatch.setattr(memory_context, "_write_recall_log", lambda *args: None)
+
+    assert len(ml.vigent_universe()) == 3
+    monkeypatch.setattr(
+        "sys.argv",
+        ["memory_context.py", "--recall", "--query", "needle", "--limit", "20"],
+    )
+    assert memory_context.main() == 0
+    output = capsys.readouterr().out
+    assert "lesson needle" in output
+    assert "automatic needle" not in output
+    assert "telemetry needle" not in output
+
+
 @pytest.mark.parametrize("mode", ["--bootstrap", "--full"])
 def test_cli_empty_corpus_exits_zero_with_a_message(mode, monkeypatch, capsys):
     """Corpus vacio: rc 0 y mensaje explicito en AMBOS modos (ronda 5: antes

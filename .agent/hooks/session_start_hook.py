@@ -99,6 +99,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -154,6 +155,55 @@ def _memory_cli(root: Path, motor: Path) -> str:
 
 def _with_cli(text: str, cli: str) -> str:
     return text.replace(_DEFAULT_CLI, cli) if cli != _DEFAULT_CLI else text
+
+
+_TICKET_ID_RE = re.compile(r"\b[A-Z]{2,5}-\d{4}-\d{3}[a-z]\b")
+
+
+def _active_ticket(root: Path) -> str | None:
+    """Read the active ticket ID from the destination's work plan.
+
+    Before: ``root`` may have no operational work plan, or its contents may be
+        unreadable or use no canonical ticket ID.
+    During: reads ``.agent/collaboration/work_plan.md`` without importing
+        ``scripts``; prefers a ticket on a heading/metadata line and otherwise
+        uses the first canonical ID in the plan.
+    After: returns one ticket ID or ``None``. Any I/O or parsing failure is a
+        normal fallback condition and never escapes the hook.
+    """
+    plan_path = root / ".agent" / "collaboration" / "work_plan.md"
+    try:
+        content = plan_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    matches: list[str] = []
+    for line in content.splitlines():
+        found = _TICKET_ID_RE.search(line)
+        if found:
+            matches.append(found.group(0))
+            if line.lstrip().startswith("#") or "ticket" in line.lower():
+                return found.group(0)
+    return matches[0] if matches else None
+
+
+def _expansion_hint(root: Path, cli: str) -> str:
+    """Build the expansion hint, narrowing the first recall to the active ticket.
+
+    Before: ``root`` is the resolved destination and ``cli`` is the executable
+        memory-context command for that root.
+    During: replaces only the first generic task query when a ticket is
+        resolvable; all other expansion doors remain unchanged.
+    After: returns the ticket-derived hint or the unchanged generic fallback.
+        Never raises on an absent or malformed work plan.
+    """
+    rendered = _with_cli(_EXPANSION_HINT, cli)
+    ticket = _active_ticket(root)
+    if not ticket:
+        return rendered
+    lines = rendered.splitlines()
+    lines[1] = f"- al empezar una tarea: {cli} --recall --ticket {ticket}"
+    return "\n".join(lines)
 
 
 #: Por debajo de esto el indice no cabe con cabecera y pie utiles: se declara
@@ -844,7 +894,7 @@ def assemble_session_context(  # noqa: C901 - degradacion por prioridad + 3 esta
     # motor (ronda 6, kilo). El sobrecoste de las 2 apariciones del pie del
     # indice se descuenta de su presupuesto.
     cli = _memory_cli(root, Path(motor))
-    hint = _with_cli(_EXPANSION_HINT, cli)
+    hint = _expansion_hint(root, cli)
     footer_extra = 2 * (len(cli) - len(_DEFAULT_CLI))
 
     roles = _role_section(root)

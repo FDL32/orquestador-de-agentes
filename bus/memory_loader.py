@@ -1341,24 +1341,21 @@ def get_session_index(budget: int | None = INDEX_BUDGET_CHARS) -> str:
     command. Same selection of local tier and per-entry L1 precedence as A1.
 
     Before: memory files may or may not exist.
-    During: reads the archive union and the best local tier (L3 -> L2 -> L1);
-        no writes.
+    During: reads the inclusive active universe (archive union + all L1) and
+        the best local tier (L3 -> L2 -> L1); no writes.
     After: the wrapped index (`format_memory_index`), ``len <= budget``, or
         ``""`` when there is no memory at all. Errors reading files degrade as
         in the rest of the module; the caller decides how to report them.
     """
-    archived = _read_portable_archive()
+    universe = _inclusive_memory_universe()
     local = _try_read_file(_get_profile_file())
     if not local:
         local = _try_read_file(_get_rules_file())
     if not local:
         live = _read_observations()
-        if archived and live:
-            seen = {dedup_key(entry) for entry in live}
-            archived = [e for e in archived if dedup_key(e) not in seen]
         local = _format_observations_as_text(live)
     return format_memory_index(
-        archived, local_text=local or "", budget=budget, root=_get_repo_root()
+        universe, local_text=local or "", budget=budget, root=_get_repo_root()
     )
 
 
@@ -1422,24 +1419,55 @@ def _recallable_observations() -> list[dict[str, Any]]:
     )
 
 
+def _inclusive_memory_universe() -> list[dict[str, Any]]:
+    """Return the active union used by the index and family navigation.
+
+    Before: live L1 and the tracked archive may contain lessons, automatic
+        records, telemetry, duplicates, or stale statuses.
+    During: reads every live L1 record and the portable archive union, gives
+        live entries precedence on a duplicate key, deduplicates with the
+        canonical ``dedup_key`` via ``_dedup_newest``, and removes only stale
+        statuses. Live entries receive the same origin label used by the
+        archive formatter so paired motor/destination quotas remain stable.
+    After: returns one newest-first active entry per deduplication key,
+        including automatic/non-lesson records. Never applies ``is_lesson``;
+        keyword recall remains isolated in ``_recallable_observations``.
+    """
+    live = _read_observations(limit=0)
+    archived = _read_portable_archive()
+    if live:
+        active_root = _get_repo_root()
+        motor_root = _resolve_motor_root()
+        live_origin = (
+            "local" if motor_root is not None and motor_root != active_root else "motor"
+        )
+        live = [
+            {**entry, "_origin": entry.get("_origin") or live_origin} for entry in live
+        ]
+        seen = {dedup_key(entry) for entry in live}
+        archived = [entry for entry in archived if dedup_key(entry) not in seen]
+
+    return [
+        observation
+        for observation in _dedup_newest([*live, *archived])
+        if observation.get("status") not in _STALE_STATUSES
+    ]
+
+
 FAMILY_NO_DOMAIN = "sin-dominio"
 
 
 def vigent_universe() -> list[dict[str, Any]]:
-    """Return the deduplicated, non-stale lesson universe.
+    """Return the deduplicated, non-stale inclusive memory universe.
 
-    Before: the recallable pool may contain duplicate keys and observations
-        whose status is no longer active.
-    During: keep the newest observation for each ``dedup_key`` and remove the
-        statuses excluded from the active index.
-    After: return the complete active lesson universe, newest first, without a
+    Before: live L1 and the tracked archive may contain duplicate keys,
+        automatic records, or observations whose status is no longer active.
+    During: delegate to the single inclusive universe used by the session
+        index and family navigation.
+    After: return the complete active memory universe, newest first, without a
         cardinality cap. STALE-AFTER: WOT-2026-127h, WOT-2026-168a
     """
-    return [
-        observation
-        for observation in _dedup_newest(_recallable_observations())
-        if observation.get("status") not in _STALE_STATUSES
-    ]
+    return _inclusive_memory_universe()
 
 
 def observation_family(observation: dict[str, Any]) -> str:
