@@ -70,7 +70,7 @@ jobs:
     # Canonical serial run: the real gate. Must stay serial (no xdist), matching
     # the runner default and the --level all close path. Do NOT add --xdist-workers here.
     - name: Run Pytest Safe
-      run: uv run python scripts/run_pytest_safe.py
+      run: uv run python scripts/run_pytest_safe.py --level all
 
     # WOT-2026-010m: additive, non-blocking xdist pilot. Consumes the opt-in
     # capability from 011e (--xdist-workers) to observe parallel-run timing/health

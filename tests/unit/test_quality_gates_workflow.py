@@ -9,11 +9,18 @@ run accidentally adopts xdist.
 import copy
 import re
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+
+from run_pytest_safe import normalize_pytest_args
 
 
 def get_repo_root() -> Path:
@@ -186,3 +193,65 @@ class TestQualityGatesXdistPilot:
         else:
             with pytest.raises(AssertionError, match=expected_reason):
                 assert_ruff_steps_are_readonly(mutated)
+
+
+class TestQualityGatesLevelAllFilter:
+    """DoD-B (WOT-2026-235c): --level all en el paso canonico excluye eval."""
+
+    @staticmethod
+    def _extract_level(run: str) -> str:
+        tokens = shlex.split(run)
+        if "--level" in tokens:
+            return tokens[tokens.index("--level") + 1]
+        return "unit"
+
+    @staticmethod
+    def _collected_count(tmp_path: Path, marker_expr: str) -> int:
+        eval_test = tmp_path / "test_control_eval.py"
+        eval_test.write_text(
+            "import pytest\n\n"
+            "@pytest.mark.eval\n"
+            "def test_control_eval():\n"
+            "    assert True\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--collect-only",
+                "-q",
+                "-m",
+                marker_expr,
+                "-p",
+                "no:cacheprovider",
+                str(eval_test),
+            ],
+            cwd=get_repo_root(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result.stdout.count("test_control_eval")
+
+    def test_canonical_step_level_all_deselects_eval_control(self, workflow, tmp_path):
+        run = str(TestQualityGatesXdistPilot._canonical_step(workflow).get("run", ""))
+        level = self._extract_level(run)
+        assert level == "all", (
+            f"el paso canonico debe invocar --level all; nivel real detectado: {level!r}"
+        )
+        marker_expr = normalize_pytest_args([], level)[1]
+        assert self._collected_count(tmp_path, marker_expr) == 0, (
+            "con --level all, un test marcado @pytest.mark.eval no debe seleccionarse"
+        )
+
+    def test_mutant_without_level_all_selects_eval_control(self, workflow, tmp_path):
+        run = str(TestQualityGatesXdistPilot._canonical_step(workflow).get("run", ""))
+        mutated_run = run.replace("--level all", "")
+        mutated_level = self._extract_level(mutated_run)
+        marker_expr = normalize_pytest_args([], mutated_level)[1]
+        assert self._collected_count(tmp_path, marker_expr) == 1, (
+            "mutante (sin --level all): el test de control SI debe seleccionarse, "
+            "confirmando que el test mide el filtro real y no un artefacto"
+        )
