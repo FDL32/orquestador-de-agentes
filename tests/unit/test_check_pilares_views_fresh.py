@@ -342,6 +342,21 @@ def test_simple_external_sources_are_optional_and_flight_independent(
     }
 
 
+def test_clean_copy_without_flight_folders_is_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v-05: the real generated projection is fresh without flight folders."""
+    monkeypatch.delenv("FLIGHT_DIR", raising=False)
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: empty_home))
+
+    code, messages = run_pilares_views_fresh_check(project_root=ROOT)
+
+    assert code == 0
+    assert messages == ["pilares views are fresh"]
+
+
 @pytest.mark.parametrize(
     ("mutate", "label"),
     [
