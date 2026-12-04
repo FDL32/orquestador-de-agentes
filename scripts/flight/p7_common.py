@@ -227,7 +227,10 @@ def git_tracked_files_or_empty_if_no_repo(project_root: Path) -> set[str]:
     )
     if proc.returncode:
         stderr = (proc.stderr or "").lower()
-        if "not a git repository" in stderr:
+        if (
+            "not a git repository" in stderr
+            or "gitfile does not point to a valid repository" in stderr
+        ):
             git_entry = _git_discovery_dotgit_entry(Path(project_root))
             if git_entry is not None:
                 raise ArchiveError(

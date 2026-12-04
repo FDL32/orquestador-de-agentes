@@ -263,6 +263,67 @@ def test_git_tracked_files_or_empty_rejects_hanging_gitfile(
         p7_common.git_tracked_files_or_empty_if_no_repo(origin)
 
 
+@pytest.mark.parametrize(
+    "stderr_template",
+    [
+        pytest.param(
+            "fatal: not a git repository: {git_entry}",
+            id="git-2.53.0-literal",
+        ),
+        pytest.param(
+            "fatal: gitfile does not point to a valid repository: {git_entry}",
+            id="git-2.56.1-literal",
+        ),
+    ],
+)
+def test_git_tracked_files_or_empty_rejects_hanging_gitfile_both_git_literals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr_template: str
+) -> None:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git_entry = origin / ".git"
+    git_entry.write_text("gitdir: missing-worktree", encoding="utf-8")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    stderr = stderr_template.format(git_entry=git_entry)
+    monkeypatch.setattr(
+        p7_common,
+        "_git",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            [], 128, stdout="", stderr=stderr
+        ),
+    )
+    with pytest.raises(
+        p7_common.ArchiveError,
+        match=re.escape(f".git presente pero git no lo reconoce: {git_entry}"),
+    ):
+        p7_common.git_tracked_files_or_empty_if_no_repo(origin)
+
+
+def test_git_tracked_files_or_empty_rejects_dubious_ownership_with_gitfile_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git_entry = origin / ".git"
+    git_entry.write_text("gitdir: missing-worktree", encoding="utf-8")
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setattr(
+        p7_common,
+        "_git",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            [],
+            128,
+            stdout="",
+            stderr="fatal: detected dubious ownership in repository",
+        ),
+    )
+    with pytest.raises(
+        p7_common.ArchiveError,
+        match=r"^git ls-files fallo \(rc=128\)$",
+    ):
+        p7_common.git_tracked_files_or_empty_if_no_repo(origin)
+
+
 def test_git_tracked_files_or_empty_uses_gitfile_check_with_full_diagnostic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
