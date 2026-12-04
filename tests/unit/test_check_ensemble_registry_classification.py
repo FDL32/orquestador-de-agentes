@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -294,6 +295,173 @@ def test_a_family_belongs_to_a_single_lab():
     assert any(
         "BA02: la family 'glm' ya pertenece a lab 'Zhipu'" in e for e in errors
     ), errors
+
+
+# --- l-02: clave activa y perfil que la usa declaran un backend conocido ----
+
+
+def test_l02_real_active_key_names_the_orphaned_key_when_backend_is_removed():
+    """Control positivo literal de la ficha ("quitar backends.antigravity produce
+    fallo que nombra BA270"), adaptado a la clave activa real: BA270 ya quedo
+    `deprecated` (reemplazada por BA271) antes de esta implantacion, asi que la
+    clave activa que usa `antigravity` hoy es BA271.
+    """
+    cfg = _real()
+    del cfg["backends"]["antigravity"]
+    errors = cec.lint_registry(cfg)
+    assert any("BA271: backend 'antigravity' no esta declarado" in e for e in errors), (
+        errors
+    )
+    assert cec.lint_registry(_real()) == []
+
+
+def test_l02_profile_using_active_key_with_undeclared_backend_names_the_profile():
+    cfg = _good()
+    cfg["backends"] = {"p_api": {}}
+    cfg["ensemble_profiles"] = {
+        "sonda_deprecated": {"backend": "q_api", "backend_key": "BA02"},
+        "sonda_activa": {"backend": "r_api", "backend_key": "BA01"},
+    }
+    errors = cec.lint_registry(cfg)
+    assert any(
+        "sonda_activa: perfil usa clave activa 'BA01' pero su backend 'r_api' "
+        "no esta declarado" in e
+        for e in errors
+    ), errors
+    assert not any("sonda_deprecated" in e for e in errors), errors
+
+
+def test_l02_without_backends_declared_this_axis_publishes_no_findings():
+    """Fixtures sinteticas sin 'backends' (la mayoria de este fichero) quedan
+    fuera de este eje: no hay universo contra el que comprobar."""
+    assert cec.lint_registry(_good()) == []
+
+
+# --- l-04: el panel 'asignaciones' solo puede referenciar claves activas ----
+
+
+def test_l04_real_panel_has_zero_non_active_references():
+    assert not any(e.startswith("asignaciones.") for e in cec.lint_registry(_real()))
+
+
+def test_l04_panel_candidate_pointing_to_deprecated_key_is_named_and_removing_it_clears():
+    cfg = _real()
+    assert cfg["ensemble_registry"]["backend_keys"]["BA270"]["status"] == "deprecated"
+    cfg["asignaciones"]["lentes_p34"]["candidatos"].append({"backend_key": "BA270"})
+    errors = cec.lint_registry(cfg)
+    assert any(
+        "asignaciones.lentes_p34: candidato referencia clave 'BA270' no activa" in e
+        for e in errors
+    ), errors
+    cfg["asignaciones"]["lentes_p34"]["candidatos"].pop()
+    assert not any(e.startswith("asignaciones.") for e in cec.lint_registry(cfg))
+
+
+def test_l04_candidate_without_registry_key_is_unaffected():
+    cfg = _real()
+    cfg["asignaciones"]["lentes_p34"]["candidatos"].append(
+        {
+            "tipo": "t3_session",
+            "familia": "claude",
+            "nivel": "medio",
+            "instanceId": "claudeAgent",
+            "model": "claude-sonnet-5",
+            "effort": "high",
+        }
+    )
+    assert not any(e.startswith("asignaciones.") for e in cec.lint_registry(cfg))
+
+
+# --- l-03: backend_keys es append-only contra HEAD --------------------------
+
+
+def _git_repo_with_config(tmp_path: Path, config: dict, *, commit: bool = True) -> Path:
+    """Repo git real con `.agent/config/agents.json`, commiteado o no (l-03)."""
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    cfg_dir = tmp_path / ".agent" / "config"
+    cfg_dir.mkdir(parents=True)
+    cfg_path = cfg_dir / "agents.json"
+    cfg_path.write_text(json.dumps(config), encoding="utf-8")
+    if commit:
+        subprocess.run(
+            ["git", "add", "."], cwd=tmp_path, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "init"],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+        )
+    return cfg_path
+
+
+def test_l03_unchanged_registry_has_no_append_only_finding(tmp_path):
+    cfg_path = _git_repo_with_config(tmp_path, _good())
+    assert cec.lint_config_file(cfg_path) == []
+
+
+def test_l03_deleting_a_head_key_is_red(tmp_path):
+    cfg_path = _git_repo_with_config(tmp_path, _good())
+    config = json.loads(cfg_path.read_text(encoding="utf-8"))
+    del config["ensemble_registry"]["backend_keys"]["BA03"]
+    cfg_path.write_text(json.dumps(config), encoding="utf-8")
+    errors = cec.lint_config_file(cfg_path)
+    assert any("BA03: clave presente en HEAD fue borrada" in e for e in errors), errors
+
+
+@pytest.mark.parametrize(
+    "field,new_value", [("backend", "otro_api"), ("model", "otro-modelo")]
+)
+def test_l03_reassigning_backend_or_model_without_new_key_is_red(
+    tmp_path, field, new_value
+):
+    cfg_path = _git_repo_with_config(tmp_path, _good())
+    config = json.loads(cfg_path.read_text(encoding="utf-8"))
+    config["ensemble_registry"]["backend_keys"]["BA03"][field] = new_value
+    cfg_path.write_text(json.dumps(config), encoding="utf-8")
+    errors = cec.lint_config_file(cfg_path)
+    assert any(
+        f"BA03: campo '{field}' cambio" in e and "sin clave nueva" in e for e in errors
+    ), errors
+
+
+def test_l03_status_change_alone_is_not_an_append_only_violation(tmp_path):
+    """La baja legitima (l-01) cambia 'status'; eso NO es una violacion append-only."""
+    cfg_path = _git_repo_with_config(tmp_path, _good())
+    config = json.loads(cfg_path.read_text(encoding="utf-8"))
+    config["ensemble_registry"]["backend_keys"]["BA01"]["status"] = "deprecated"
+    cfg_path.write_text(json.dumps(config), encoding="utf-8")
+    assert cec.lint_config_file(cfg_path) == []
+
+
+def test_l03_no_head_is_no_verificable_rc2_in_lint_cli_and_rc1_via_validate_agent_config(
+    tmp_path, monkeypatch, capsys
+):
+    """CO-259 (correccion de FASE 0): sin HEAD legible, probar los DOS puntos de
+    entrada -- rc=2 en el CLI del lint, rc=1 con ese mensaje via
+    validate_agent_config.py -- nunca OK en ninguno de los dos.
+    """
+    cfg_path = _git_repo_with_config(tmp_path, _good(), commit=False)
+    assert cec.main(["--config", str(cfg_path)]) == 2
+    assert "NO VERIFICABLE" in capsys.readouterr().out
+    errors = cec.lint_config_file(cfg_path)
+    assert any(e.startswith("no verificable:") for e in errors), errors
+
+    _isolate_main(monkeypatch, vac)
+    monkeypatch.setattr(vac, "MOTOR_ROOT", tmp_path)
+    assert vac.main() == 1
 
 
 # --- (c) mapa derivado del registro == MODEL_FAMILY_MAP ---------------------

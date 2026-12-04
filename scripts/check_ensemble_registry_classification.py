@@ -26,8 +26,21 @@ Este lint NO enruta ni cuenta independencia (089i) y solo mira el agents.json
 del MOTOR; no se invoca desde `load_agents_config` para no volver ilegible el
 config de un destino desfasado.
 
-Exit codes: 0 (ok), 1 (hallazgos), 2 (no verificable: config ilegible o sin
-endpoints; nunca se imprime OK sin haber comprobado ninguno).
+Ademas de la clasificacion v1/v2 (WOT-2026-221b), este lint valida (WOT-2026-088l):
+  - l-01/l-04 (defensa, el filtro real vive en `resolver_asignacion.resolve`):
+    solo cuenta como activa una clave con `status: active` explicito.
+  - l-02: toda clave de registro `active` y todo perfil de `ensemble_profiles`
+    que la usa declaran un `backend` presente en el `backends` del MISMO
+    `config` (si `config` no declara `backends`, este eje se omite: no hay
+    universo contra el que comprobar).
+  - l-03: `backend_keys` es append-only contra `git show HEAD:<ruta>` cuando
+    `path` vive bajo un `.git` localizable; sin ese `.git`, el eje se omite
+    (fixture sintetica fuera de cualquier repo); con `.git` pero HEAD no
+    legible, es "no verificable", nunca OK.
+
+Exit codes: 0 (ok), 1 (hallazgos), 2 (no verificable: config ilegible, sin
+endpoints, o HEAD no legible para el eje append-only; nunca se imprime OK sin
+haber comprobado ninguno).
 """
 
 from __future__ import annotations
@@ -35,6 +48,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -314,7 +328,93 @@ def lint_registry(config: dict) -> list[str]:
         else ["active"],
     }
     effective["schema_version"] = block["schema_version"]
-    return errors + _lint_endpoints(registry, effective)
+    errors = errors + _lint_endpoints(registry, effective)
+    keys = registry["backend_keys"]
+    errors += _lint_backend_references(config, keys)
+    errors += _lint_panel_candidates(config, keys)
+    return errors
+
+
+def _lint_backend_references(config: dict, keys: dict) -> list[str]:
+    """l-02: toda clave activa y todo perfil que la usa declaran un backend conocido.
+
+    Before: `keys` es `ensemble_registry.backend_keys` ya validado como objeto.
+    During: si `config['backends']` no es un objeto, no hay universo contra el
+        que comprobar y la funcion no publica hallazgos (fixtures sinteticas
+        que no declaran `backends` quedan fuera de este eje, igual que otros
+        bloques opcionales de este modulo). Si lo es, por cada clave `active`
+        exige que su `backend` este en `backends`; por cada perfil de
+        `ensemble_profiles` cuyo `backend_key` referencia una clave `active`,
+        exige que el `backend` propio del perfil tambien lo este (una clave
+        sin `status` no cuenta como activa, igual que l-01/l-04).
+    After: hallazgos que nombran la clave o el perfil; lista vacia = conforme.
+    """
+    declared = config.get("backends") if isinstance(config, dict) else None
+    if not isinstance(declared, dict):
+        return []
+    errors: list[str] = []
+    for key, ent in keys.items():
+        if not isinstance(ent, dict) or ent.get("status") != "active":
+            continue
+        backend = ent.get("backend")
+        if backend not in declared:
+            errors.append(f"{key}: backend {backend!r} no esta declarado en 'backends'")
+    profiles = config.get("ensemble_profiles")
+    profiles = profiles if isinstance(profiles, dict) else {}
+    for name, profile in profiles.items():
+        if not isinstance(profile, dict):
+            continue
+        profile_key = profile.get("backend_key")
+        ent = keys.get(profile_key) if isinstance(profile_key, str) else None
+        if not isinstance(ent, dict) or ent.get("status") != "active":
+            continue
+        backend = profile.get("backend")
+        if backend not in declared:
+            errors.append(
+                f"{name}: perfil usa clave activa {profile_key!r} pero su backend "
+                f"{backend!r} no esta declarado en 'backends'"
+            )
+    return errors
+
+
+def _lint_panel_candidates(config: dict, keys: dict) -> list[str]:
+    """l-04: ningun candidato de `asignaciones` referencia una clave no activa.
+
+    Before: `keys` es `ensemble_registry.backend_keys` ya validado como objeto.
+    During: si `config['asignaciones']` no es un objeto, no hay panel que
+        medir y la funcion no publica hallazgos. Si lo es, por cada candidato
+        con `backend_key` o (t3_session con) `registro_backend_key`, exige que
+        la clave referenciada este `active` (ausente o no objeto == no activa,
+        igual que l-01). Un candidato sin clave de registro (invocacion legacy
+        por nombre) no se ve afectado.
+    After: hallazgos que nombran el puesto y la clave; lista vacia = conforme.
+    """
+    asignaciones = config.get("asignaciones") if isinstance(config, dict) else None
+    if not isinstance(asignaciones, dict):
+        return []
+    errors: list[str] = []
+    for puesto, data in asignaciones.items():
+        if not isinstance(data, dict):
+            continue
+        candidatos = data.get("candidatos")
+        if not isinstance(candidatos, list):
+            continue
+        for candidate in candidatos:
+            if not isinstance(candidate, dict):
+                continue
+            key = candidate.get("backend_key")
+            if key is None and candidate.get("tipo") == "t3_session":
+                key = candidate.get("registro_backend_key")
+            if key is None:
+                continue
+            ent = keys.get(key)
+            status = ent.get("status") if isinstance(ent, dict) else None
+            if status != "active":
+                errors.append(
+                    f"asignaciones.{puesto}: candidato referencia clave {key!r} "
+                    f"no activa (status={status!r})"
+                )
+    return errors
 
 
 def _lint_endpoints(registry: dict, block: dict) -> list[str]:
@@ -355,11 +455,112 @@ def _lint_endpoints(registry: dict, block: dict) -> list[str]:
     return errors
 
 
+_AGENTS_JSON_SUFFIX = Path(".agent") / "config" / "agents.json"
+
+
+def _git_root_for_agents_json(path: Path) -> Path | None:
+    """Raiz con `.git` SOLO si `path` es literalmente un `.agent/config/agents.json`.
+
+    Before: `path` es el fichero que el llamador quiere verificar.
+    During: exige que `path` termine exactamente en `.agent/config/agents.json`
+        (la forma que este lint declara que mira, segun su propio docstring:
+        "solo mira el agents.json del MOTOR") y que la raiz tres niveles
+        arriba tenga su PROPIO `.git`. Un `tmp_path` de pytest que ESTE
+        anidado dentro del arbol del motor (este repo redirige `tmp_path` a
+        `tests/sandbox/test_runtime/...`) no cuenta: ese directorio no tiene
+        `.git` propio, solo el repo real lo tiene varios niveles mas arriba, y
+        comparar esa ruta efimera contra el HEAD del motor real dio un falso
+        "borrado" (medido: WOT-2026-088l, el agents.json sintetico de un test
+        "existe en disco, pero no en HEAD").
+    After: la raiz del repo si el patron encaja; `None` si no (el eje
+        append-only se omite entonces, igual que una fixture sin `.git`).
+    """
+    resolved = path.resolve()
+    if len(resolved.parents) < 3:
+        return None
+    candidate_root = resolved.parents[2]
+    if resolved != candidate_root / _AGENTS_JSON_SUFFIX:
+        return None
+    if not (candidate_root / ".git").exists():
+        return None
+    return candidate_root
+
+
+def _read_head_backend_keys(
+    git_root: Path, rel_path: str
+) -> tuple[dict | None, str | None]:
+    """`backend_keys` tal como los tenia HEAD (l-03), sin mutar nada.
+
+    Before: `git_root` tiene un `.git`; `rel_path` es la ruta del agents.json
+        relativa a `git_root`.
+    During: ejecuta `git show HEAD:<rel_path>` y parsea su JSON.
+    After: `(backend_keys de HEAD, None)` si todo fue legible; `(None, motivo)`
+        si git fallo, el JSON es invalido o HEAD no declara ese bloque -- nunca
+        lanza (el llamador decide si eso es "no verificable").
+    """
+    try:
+        result = subprocess.run(  # noqa: S603
+            ["git", "show", f"HEAD:{rel_path}"],  # noqa: S607
+            cwd=git_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except OSError as exc:
+        return None, f"git no ejecutable: {exc}"
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"rc={result.returncode}"
+        return None, f"git show HEAD:{rel_path} fallo: {detail}"
+    try:
+        head_config = json.loads(result.stdout)
+    except ValueError as exc:
+        return None, f"HEAD:{rel_path} no es JSON valido: {exc}"
+    head_keys = (head_config.get("ensemble_registry") or {}).get("backend_keys")
+    if not isinstance(head_keys, dict):
+        return None, f"HEAD:{rel_path} sin ensemble_registry.backend_keys"
+    return head_keys, None
+
+
+def _lint_append_only(current_keys: dict, head_keys: dict) -> list[str]:
+    """l-03: una clave presente en HEAD no se borra ni cambia backend/modelo.
+
+    Before: `current_keys` es la copia de trabajo de `backend_keys`; `head_keys`
+        es la misma seccion leida de HEAD.
+    During: por cada clave de HEAD, exige que siga presente en `current_keys`
+        y que `backend`/`model` no hayan cambiado sin clave nueva; `status` SI
+        puede cambiar (esa es la baja legitima, l-01) y no se comprueba aqui.
+    After: hallazgos que nombran la clave; lista vacia = append-only conforme.
+    """
+    errors: list[str] = []
+    for key, head_ent in head_keys.items():
+        if not isinstance(head_ent, dict):
+            continue
+        current_ent = current_keys.get(key)
+        if current_ent is None:
+            errors.append(f"{key}: clave presente en HEAD fue borrada (append-only)")
+            continue
+        if not isinstance(current_ent, dict):
+            errors.append(f"{key}: clave presente en HEAD ya no es un objeto")
+            continue
+        errors.extend(
+            f"{key}: campo '{field}' cambio de {head_ent.get(field)!r} a "
+            f"{current_ent.get(field)!r} sin clave nueva (append-only)"
+            for field in ("backend", "model")
+            if field in head_ent and current_ent.get(field) != head_ent.get(field)
+        )
+    return errors
+
+
 def lint_config_file(path: Path) -> list[str]:
-    """Lee un agents.json y devuelve los hallazgos de `lint_registry`.
+    """Lee un agents.json y devuelve los hallazgos de `lint_registry` + l-03.
 
     Before: `path` apunta al agents.json a revisar (normalmente el del motor).
-    During: lee y parsea el JSON (solo lectura).
+    During: lee y parsea el JSON (solo lectura); si `path` es literalmente un
+        `.agent/config/agents.json` con `.git` propio tres niveles arriba,
+        compara `backend_keys` contra HEAD (l-03, append-only). Sin ese patron
+        exacto, el eje se omite (fixtures sinteticas, o un `tmp_path` anidado
+        dentro de OTRO repo). Con el patron pero HEAD no legible, publica "no
+        verificable" en vez de OK (M1: un rc fallido no es "no hallazgos").
     After: lista de hallazgos; un fichero ilegible o un registro sin endpoints se
         devuelve como hallazgo (nunca como lista vacia: no hay OK vacuo).
     """
@@ -370,7 +571,16 @@ def lint_config_file(path: Path) -> list[str]:
     keys = (config.get("ensemble_registry") or {}).get("backend_keys")
     if not isinstance(keys, dict) or not keys:
         return ["no verificable: ensemble_registry.backend_keys vacio o ausente"]
-    return lint_registry(config)
+    errors = lint_registry(config)
+    root = _git_root_for_agents_json(path)
+    if root is not None:
+        rel = path.resolve().relative_to(root.resolve()).as_posix()
+        head_keys, reason = _read_head_backend_keys(root, rel)
+        if head_keys is None:
+            errors.append(f"no verificable: {reason}")
+        else:
+            errors.extend(_lint_append_only(keys, head_keys))
+    return errors
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -386,7 +596,16 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(keys, dict) or not keys:
         print("[classification] NO VERIFICABLE: ensemble_registry.backend_keys vacio")
         return 2
-    errors = lint_registry(config)
+    root = _git_root_for_agents_json(args.config)
+    append_only_errors: list[str] = []
+    if root is not None:
+        rel = args.config.resolve().relative_to(root.resolve()).as_posix()
+        head_keys, reason = _read_head_backend_keys(root, rel)
+        if head_keys is None:
+            print(f"[classification] NO VERIFICABLE: {reason}")
+            return 2
+        append_only_errors = _lint_append_only(keys, head_keys)
+    errors = lint_registry(config) + append_only_errors
     if errors:
         print("[classification] FAIL:")
         for err in errors:

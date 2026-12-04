@@ -192,6 +192,7 @@ def candidate_info(candidate, backend_keys):
             "model": model,
             "backend_key": key,
             "backend": _nonempty_string(entry.get("backend"), "backend"),
+            "status": entry.get("status"),
             "instanceId": None,
             "lanzamiento": {
                 "backend_key": key,
@@ -237,6 +238,7 @@ def candidate_info(candidate, backend_keys):
             "model": model,
             "backend_key": registration_key,
             "backend": backend,
+            "status": entry.get("status"),
             "instanceId": instance,
             "lanzamiento": {
                 "instanceId": instance,
@@ -253,6 +255,7 @@ def candidate_info(candidate, backend_keys):
         "model": model,
         "backend_key": None,
         "backend": None,
+        "status": None,
         "instanceId": instance,
         "lanzamiento": {"instanceId": instance, "model": model, "effort": effort},
     }
@@ -305,12 +308,16 @@ def resolve(
     cuenta=None,
     cuentas_agotadas=(),
 ):
-    """Resuelve un puesto respetando filtros de cuenta y saldo.
+    """Resuelve un puesto respetando filtros de cuenta, saldo y status (l-01).
 
     Before: ``asignaciones`` y el registro de backends estan disponibles.
-    During: filtra candidatos en orden; ``cuenta`` conserva su filtro exacto
-        historico y ``cuentas_agotadas`` es un conjunto separado que salta
-        candidatos con motivo ``cuenta_agotada``.
+    During: filtra candidatos en orden; un candidato con clave de registro
+        (``backend_key`` o ``registro_backend_key``) cuyo ``status`` no sea
+        ``active`` se salta con motivo ``status_no_activo`` (una entrada sin
+        ``status`` tampoco cuenta como activa); candidatos sin clave de
+        registro (invocacion legacy por nombre) no se ven afectados. ``cuenta``
+        conserva su filtro exacto historico y ``cuentas_agotadas`` es un
+        conjunto separado que salta candidatos con motivo ``cuenta_agotada``.
     After: devuelve la primera resolucion valida o sus descartes detallados.
     """
     _require(
@@ -338,6 +345,9 @@ def resolve(
             skipped.append({"candidato": candidate, "motivo": "auto_select"})
             continue
         info = candidate_info(candidate, backend_keys)
+        if info["backend_key"] is not None and info.get("status") != "active":
+            skipped.append({"candidato": candidate, "motivo": "status_no_activo"})
+            continue
         if info["familia"].casefold() in excluded:
             skipped.append({"candidato": candidate, "motivo": "familia"})
             continue

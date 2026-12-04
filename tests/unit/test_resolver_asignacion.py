@@ -61,7 +61,15 @@ def _three_candidate_fixture():
     return module, assignments, backends
 
 
-def _backend(key, family, level="base", effort="maximo", model=None, backend="kilo"):
+def _backend(
+    key,
+    family,
+    level="base",
+    effort="maximo",
+    model=None,
+    backend="kilo",
+    status="active",
+):
     """Before: recibe los datos minimos de un backend. During: construye su entrada. After: devuelve un registro."""
     return {
         "backend": backend,
@@ -70,6 +78,7 @@ def _backend(key, family, level="base", effort="maximo", model=None, backend="ki
         "nivel": level,
         "niveles": [level],
         "esfuerzo": effort,
+        "status": status,
     }
 
 
@@ -327,8 +336,10 @@ def test_candidate_info_resolves_backend_and_t3_session():
     assert backend_info["familia"] == "codex"
     assert backend_info["niveles"] == ["medio"]
     assert backend_info["lanzamiento"]["backend_key"] == "BA05"
+    assert backend_info["status"] == "active"
     assert session_info["lanzamiento"]["instanceId"] == "antigravity"
     assert session_info["niveles"] == ["medio"]
+    assert session_info["status"] is None
 
 
 def test_resolve_applies_filters_in_order_and_reports_skips():
@@ -377,6 +388,115 @@ def test_resolve_no_candidate_carries_skips():
     with pytest.raises(module.SinCandidatoError) as error:
         module.resolve(assignments, "co", backends, excluir_familias=("codex",))
     assert error.value.saltados[0]["motivo"] == "familia"
+
+
+def test_resolve_skips_deprecated_key_and_selects_next_active(tmp_path):
+    """Before: un candidato deprecated precede a uno active (l-01).
+
+    During: resolve() consulta el registro en vez de ignorar ``status``.
+    After: salta el deprecated con motivo estable y resuelve el siguiente.
+    """
+    module = _load_module()
+    assignments = _declaration()
+    assignments["co"] = {
+        "candidatos": [{"backend_key": "OLD"}, {"backend_key": "NEW"}],
+        "nivel": "medio",
+        "refugio": [{"backend_key": "BA05", "cuenta": "codex"}],
+        "orden": _valid_uuid(),
+    }
+    backends = {
+        "OLD": _backend("OLD", "codex", status="deprecated"),
+        "NEW": _backend("NEW", "codex"),
+    }
+    result = module.resolve(assignments, "co", backends)
+    assert result["candidato"]["backend_key"] == "NEW"
+    assert result["saltados"] == [
+        {"candidato": {"backend_key": "OLD"}, "motivo": "status_no_activo"}
+    ]
+
+
+def test_resolve_treats_missing_status_as_not_active(tmp_path):
+    """Before: una entrada de registro no declara ``status`` (l-04 generalizada a l-01).
+
+    During: resolve() la trata como no activa, nunca como un OK por omision.
+    After: se salta con el mismo motivo estable que un status explicito.
+    """
+    module = _load_module()
+    assignments = _declaration()
+    assignments["co"] = {
+        "candidatos": [{"backend_key": "UNDECLARED"}],
+        "nivel": "medio",
+        "refugio": [{"backend_key": "BA05", "cuenta": "codex"}],
+        "orden": {"messageId": None},
+    }
+    backends = {
+        "UNDECLARED": {
+            "backend": "codex",
+            "model": "codex-model",
+            "family": "codex",
+            "nivel": "base",
+            "niveles": ["base"],
+            "esfuerzo": "maximo",
+        }
+    }
+    with pytest.raises(module.SinCandidatoError) as error:
+        module.resolve(assignments, "co", backends)
+    assert error.value.saltados[0]["motivo"] == "status_no_activo"
+
+
+def test_resolve_all_deprecated_raises_with_status_motivo():
+    """Before: todos los candidatos de un puesto estan retirados (l-01).
+
+    During: ninguno pasa el filtro de status.
+    After: SinCandidatoError expone el motivo estable para cada descarte.
+    """
+    module = _load_module()
+    assignments = _declaration()
+    assignments["co"] = {
+        "candidatos": [{"backend_key": "A"}, {"backend_key": "B"}],
+        "nivel": "medio",
+        "refugio": [{"backend_key": "BA05", "cuenta": "codex"}],
+        "orden": {"messageId": None},
+    }
+    backends = {
+        "A": _backend("A", "codex", status="deprecated"),
+        "B": _backend("B", "codex", status="archived"),
+    }
+    with pytest.raises(module.SinCandidatoError) as error:
+        module.resolve(assignments, "co", backends)
+    assert [item["motivo"] for item in error.value.saltados] == [
+        "status_no_activo",
+        "status_no_activo",
+    ]
+
+
+def test_resolve_status_filter_does_not_affect_legacy_name_invocation():
+    """Before: un candidato t3_session invoca un perfil legacy por nombre, sin
+    clave de registro (l-01, regla legacy no cambia).
+
+    During: resolve() no tiene status que consultar para ese candidato.
+    After: se resuelve igual que antes de esta clausula.
+    """
+    module = _load_module()
+    assignments = _declaration()
+    assignments["co"] = {
+        "candidatos": [
+            {
+                "tipo": "t3_session",
+                "familia": "claude",
+                "nivel": "medio",
+                "instanceId": "claudeAgent",
+                "model": "claude-sonnet-5",
+                "effort": "high",
+            }
+        ],
+        "nivel": "medio",
+        "refugio": [{"backend_key": "BA05", "cuenta": "codex"}],
+        "orden": _valid_uuid(),
+    }
+    result = module.resolve(assignments, "co", {})
+    assert result["candidato"]["instanceId"] == "claudeAgent"
+    assert result["saltados"] == []
 
 
 def test_derive_eligible_uses_profiles_and_exclusions():

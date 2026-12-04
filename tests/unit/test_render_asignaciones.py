@@ -32,7 +32,7 @@ def _resolver():
     return _load(RESOLVER_PATH, "resolver_for_render_tests")
 
 
-def _backend(family, model, level="medio", backend="kilo"):
+def _backend(family, model, level="medio", backend="kilo", status="active"):
     """Before: recibe los datos publicos de un backend. During: crea su registro minimo. After: devuelve un dict."""
     return {
         "backend": backend,
@@ -41,6 +41,7 @@ def _backend(family, model, level="medio", backend="kilo"):
         "nivel": level,
         "niveles": [level],
         "esfuerzo": "alto",
+        "status": status,
     }
 
 

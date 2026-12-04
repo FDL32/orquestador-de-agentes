@@ -220,8 +220,11 @@ guards:
   scripts/check_ensemble_registry_classification.py:
     clase: fixed_denominator
     skip_explicito: 'no'
-    nota: default = agents.json del motor (--config override); backend_keys vacio
-      => NO VERIFICABLE rc 2 (fail-closed, no SKIP); publica N endpoints
+    nota: 'default = agents.json del motor (--config override); backend_keys vacio
+      => NO VERIFICABLE rc 2 (fail-closed, no SKIP); publica N endpoints. WOT-2026-088l
+      l-03: si --config es literalmente .agent/config/agents.json con .git propio
+      tres niveles arriba, tambien compara contra HEAD (append-only); HEAD no
+      legible tambien da NO VERIFICABLE rc 2, nunca SKIP'
   scripts/check_escalation_receipt_resolution.py:
     clase: external_targets
     skip_explicito: si
