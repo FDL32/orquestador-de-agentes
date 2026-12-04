@@ -3101,7 +3101,9 @@ class TestSuiteRegressionReportWiring:
 class TestEmitFailureFooter:
     """WOT-2026-017d: print a final, fail-open summary only for red runs."""
 
-    def _prepare_main(self, mod, tmp_path: Path, monkeypatch) -> None:
+    def _prepare_main(
+        self, mod, tmp_path: Path, monkeypatch, *, mock_reporter: bool = True
+    ) -> None:
         """Isolate main() while keeping its real pytest subprocess path."""
         monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)
         monkeypatch.setattr(mod, "_PROJECT_ROOT", tmp_path)
@@ -3116,18 +3118,34 @@ class TestEmitFailureFooter:
         monkeypatch.setattr(mod, "release_lock", lambda: None)
         monkeypatch.setattr(mod, "release_cross_worktree_lock", lambda: None)
         monkeypatch.setattr(
+            mod,
+            "ensure_cross_worktree_slot",
+            lambda **kwargs: (
+                None,
+                SimpleNamespace(
+                    acquired=True,
+                    holder=None,
+                    relevo_holder=None,
+                    forced_relevo_override=None,
+                ),
+            ),
+        )
+        monkeypatch.setattr(
             mod, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
         )
         monkeypatch.setattr(mod, "check_canonical_state_leak", lambda snap: [])
         monkeypatch.setattr(mod, "snapshot_canonical_state", lambda: {})
-        monkeypatch.setattr(mod, "emit_suite_regression_report", lambda: None)
+        if mock_reporter:
+            monkeypatch.setattr(mod, "emit_suite_regression_report", lambda: None)
         monkeypatch.setattr(
             sys, "argv", ["run_pytest_safe.py", "--level", "unit", "--", "tests"]
         )
 
-    def _run_real_main(self, mod, tmp_path: Path, monkeypatch) -> tuple[int, str]:
+    def _run_real_main(
+        self, mod, tmp_path: Path, monkeypatch, *, mock_reporter: bool = True
+    ) -> tuple[int, str]:
         """Run main() with stream_pytest and test discovery left real."""
-        self._prepare_main(mod, tmp_path, monkeypatch)
+        self._prepare_main(mod, tmp_path, monkeypatch, mock_reporter=mock_reporter)
         import io
 
         buf = io.StringIO()
@@ -3147,10 +3165,66 @@ class TestEmitFailureFooter:
         mod = load_runner_module()
         code, out = self._run_real_main(mod, tmp_path, monkeypatch)
         lines = out.strip().splitlines()
-        assert code != 0
+        assert code == 1
         assert lines[-1].startswith("[pytest-safe] FALLO:")
+        assert "2 fallidos" in lines[-1]
         assert "tests/test_red.py::test_first" in lines[-1]
         assert "tests/test_red.py::test_second" in lines[-1]
+
+    def test_red_code_and_history_keys_match_without_footer(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """m-03/m-04: disabling only the footer preserves rc and JSONL schema."""
+
+        def _make_red_fixture(root: Path) -> None:
+            (root / "tests").mkdir(parents=True)
+            (root / "tests" / "test_red.py").write_text(
+                "def test_first():\n    assert False\n\ndef test_second():\n    assert False\n",
+                encoding="utf-8",
+            )
+
+        without_root = tmp_path / "without_footer"
+        with_root = tmp_path / "with_footer"
+        _make_red_fixture(without_root)
+        _make_red_fixture(with_root)
+
+        without_mod = load_runner_module()
+        monkeypatch.setattr(without_mod, "emit_failure_footer", lambda summary: None)
+        without_code, _ = self._run_real_main(without_mod, without_root, monkeypatch)
+        without_keys = set(
+            json.loads(
+                without_mod.RUN_HISTORY_JSONL.read_text(encoding="utf-8").splitlines()[
+                    -1
+                ]
+            )
+        )
+
+        with_mod = load_runner_module()
+        with_code, _ = self._run_real_main(with_mod, with_root, monkeypatch)
+        with_keys = set(
+            json.loads(
+                with_mod.RUN_HISTORY_JSONL.read_text(encoding="utf-8").splitlines()[-1]
+            )
+        )
+
+        assert without_code == with_code == 1
+        assert without_keys == with_keys
+
+    def test_footer_is_after_suite_regression_report(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """m-06: the real regression reporter precedes the final footer."""
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests" / "test_red.py").write_text(
+            "def test_first():\n    assert False\n\ndef test_second():\n    assert False\n",
+            encoding="utf-8",
+        )
+        mod = load_runner_module()
+        code, out = self._run_real_main(mod, tmp_path, monkeypatch, mock_reporter=False)
+        lines = out.strip().splitlines()
+        assert code == 1
+        assert "[suite-regression]" in out
+        assert lines[-1].startswith("[pytest-safe] FALLO:")
 
     def test_real_green_run_has_no_failure_footer(
         self, tmp_path: Path, monkeypatch
@@ -3169,7 +3243,12 @@ class TestEmitFailureFooter:
         """m-07: incomplete enumeration still reports counts and JSON path."""
         mod = load_runner_module()
         mod.emit_failure_footer(
-            {"failed_count": 1, "errors": 0, "enumeration_status": "incomplete"}
+            {
+                "status": "finished",
+                "failed_count": 1,
+                "errors": 0,
+                "enumeration_status": "incomplete",
+            }
         )
         line = capsys.readouterr().out.strip()
         assert "1 fallidos, 0 errores" in line

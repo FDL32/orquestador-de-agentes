@@ -2788,6 +2788,8 @@ def emit_failure_footer(summary: dict) -> None:
         data or output failures.
     """
     try:
+        if summary.get("status") != "finished":
+            return
         failed_count = summary.get("failed_count") or 0
         errors = summary.get("errors") or 0
         if failed_count <= 0 and errors <= 0:
