@@ -209,6 +209,26 @@ def _resolve(key: str, ops_dir: Path) -> int:
         return 2
 
 
+def _traspaso_level(key: str, ops_dir: Path, now: float | None = None) -> str:
+    """Calcula AVISO/URGENTE para una alerta compuesta de traspaso.
+
+    Before: ``key`` es una clave ``*-traspaso-pendiente`` o ``*-traspaso-sin-aviso``.
+    During: consulta el estado compartido; ACK conserva AVISO y una alerta no ACKED
+        escala exactamente al cumplir 900 segundos.
+    After: devuelve ``AVISO`` para nacimiento, ACK o edad menor de 900; ``URGENTE``
+        para edad igual o superior a 900.
+    """
+    try:
+        alerts = _load_sibling("comms_alert.py")
+        alerts.configure(str(ops_dir))
+        status = alerts.traspaso_estado(key, now=now)
+    except (OSError, ValueError, ImportError, AttributeError):
+        return "AVISO"
+    if status["acked"] or status["age"] is None or status["age"] < 900:
+        return "AVISO"
+    return "URGENTE"
+
+
 def _read_state(path: Path) -> dict:
     """Read or initialize the detector-owned state file."""
     if not path.exists():
@@ -672,7 +692,12 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
         for alert_key, alert_reason in alert_items:
             message = f"{incoming}: {alert_reason}"
             # URGENTE interrumpe al usuario; la limpieza de CO (p24) no le pide nada.
-            level = "AVISO" if alert_key in (key, p24_key) else "URGENTE"
+            if alert_key in (key, p24_key):
+                level = "AVISO"
+            elif alert_key.endswith(("-traspaso-pendiente", "-traspaso-sin-aviso")):
+                level = _traspaso_level(alert_key, ops_dir, observed.timestamp())
+            else:
+                level = "URGENTE"
             if alert_dry_run:
                 rc = _alert(
                     alert_key,

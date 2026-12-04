@@ -111,10 +111,20 @@ def test_fila76_noflash_omite_parpadeo_y_pitido_pero_no_el_toast():
 def test_fila76b_el_pitido_cuelga_de_noflash():
     """fila 76b: el pitido no suena en un test (no deja rastro en la salida), asi que se asevera la FORMA del guard."""
     assert re.search(
-        r"^if \(-not \$XmlOnly -and -not \$NoFlash\) \{ \[console\]::beep\(880,250\); \[console\]::beep\(660,250\) \}$",
+        r"^if \(-not \$XmlOnly -and -not \$NoFlash -and -not \$Discreet\) \{ \[console\]::beep\(880,250\); \[console\]::beep\(660,250\) \}$",
         _src(),
         re.MULTILINE,
     )
+
+
+def test_wot248k_discreet_xmlonly_es_silencioso_y_no_flash():
+    r = _run("-Title", "discreto", "-Message", "no es real", "-XmlOnly", "-Discreet")
+    assert r.returncode == 0
+    assert 'scenario="default"' in r.stdout
+    assert '<audio silent="true"/>' in r.stdout
+    assert "ms-winsoundevent:Notification.Reminder" not in r.stdout
+    src = _src()
+    assert "-not $NoFlash -and -not $Discreet" in src
 
 
 def test_fila77_sin_banner_ni_variables_notify_y_con_los_parametros_exactos():
@@ -139,6 +149,7 @@ def test_fila77_sin_banner_ni_variables_notify_y_con_los_parametros_exactos():
         "SimulateNotifierSetting",
         "SimulateToastFailure",
         "NoFlash",
+        "Discreet",
     ]
     # sin Zone.Identifier (flujo alterno NTFS de un fichero descargado): el censo de D26
     with pytest.raises(OSError):

@@ -937,6 +937,22 @@ def test_fila47_forma_de_la_orden_absoluta_sin_bypass_sin_ventana(
     assert cap["kw"]["creationflags"] == expected_flags
 
 
+@pytest.mark.skipif(
+    not WINDOWS,
+    reason="construccion de ruta de powershell.exe con separadores Windows",
+)
+@pytest.mark.parametrize(
+    ("presentation", "discreet"),
+    [("decision", False), ("integridad", False), ("discreta", True)],
+)
+def test_wot248k_notify_solo_cablea_discreet_para_categoria_discreta(
+    tmp_path, monkeypatch, presentation, discreet
+):
+    mod, cap = _real_notify_module(tmp_path, monkeypatch)
+    assert mod.notify("t", "m", False, presentation=presentation) == 0
+    assert ("-Discreet" in cap["cmd"]) is discreet
+
+
 def test_fila48_el_rc_del_proceso_se_devuelve_tal_cual(tmp_path, monkeypatch):
     mod, _ = _real_notify_module(tmp_path, monkeypatch, rc=3)
     assert mod.notify("t", "m", False) == 3
@@ -1002,6 +1018,123 @@ def test_fila56_event_dry_run_no_guarda_estado_ni_ledger(ca):
     assert ca.m.event("k", "AVISO", None, "x", False, True) == 0
     assert not ca.m.STATE.exists()
     assert not ca.m.LEDGER.exists()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "decision-usuario-pendiente",
+        "decision-t3-x",
+        "parada-pipeline-x",
+        "parada-pipeline-malformada",
+        "aprobacion-x",
+    ],
+)
+def test_wot248k_prefijos_de_decision_forzan_urgente(ca, monkeypatch, key):
+    calls = []
+    monkeypatch.setattr(
+        ca.m, "notify", lambda *args, **kwargs: calls.append(kwargs) or 0
+    )
+    assert ca.m.event(key, "AVISO", "t", "m", False, False, session_code="CO-1") == 0
+    assert calls[-1]["urgent"] is True
+
+
+@pytest.mark.parametrize(
+    ("key", "expected_presentation"),
+    [
+        ("decision-usuario-pendiente", "decision"),
+        ("cola-despachable-ociosa", "integridad"),
+        ("CO-1-traspaso-pendiente", "discreta"),
+    ],
+)
+def test_wot248k_event_cablea_presentation_category_real_a_notify(
+    ca, monkeypatch, key, expected_presentation
+):
+    calls = []
+    monkeypatch.setattr(
+        ca.m, "notify", lambda *args, **kwargs: calls.append(kwargs) or 0
+    )
+    assert ca.m.event(key, "AVISO", "t", "m", False, False, session_code="CO-1") == 0
+    assert calls[-1]["presentation"] == ca.m.presentation_category(key)
+    assert calls[-1]["presentation"] == expected_presentation
+
+
+def test_wot248k_nivel_aviso_neutro_e_integridad_y_telegram_unico(ca, monkeypatch):
+    calls = []
+    telegram = []
+    monkeypatch.setattr(
+        ca.m, "notify", lambda *args, **kwargs: calls.append(kwargs) or 0
+    )
+    monkeypatch.setattr(ca.m, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(
+        ca.m,
+        "notify_telegram",
+        lambda *args, **kwargs: telegram.append(kwargs) or {"ok": True},
+    )
+    for key in ("neutra", "cupo-97"):
+        assert (
+            ca.m.event(key, "AVISO", "t", "m", False, False, session_code="CO-1") == 0
+        )
+    assert calls[-2]["urgent"] is False and calls[-1]["urgent"] is False
+    assert (
+        ca.m.event(
+            "decision-sintetica", "AVISO", "t", "m", False, False, session_code="CO-1"
+        )
+        == 0
+    )
+    assert len(telegram) == 1 and telegram[0]["level"] == "URGENTE"
+
+
+def test_wot248k_traspaso_estado_reloj_ack_y_first_estables(ca):
+    ca.m.save_state(
+        {
+            "event:CO-1-traspaso-pendiente": {
+                "level": "AVISO",
+                "first": 100.0,
+                "last": 100.0,
+                "n": 1,
+                "acked": False,
+            }
+        }
+    )
+    assert ca.m.traspaso_estado("CO-1-traspaso-pendiente", now=999.0) == {
+        "first": 100.0,
+        "age": 899.0,
+        "acked": False,
+    }
+    assert ca.m.traspaso_estado("CO-1-traspaso-pendiente", now=1000.0)["age"] == 900.0
+    ca.m.save_state(
+        {
+            "event:CO-1-traspaso-pendiente": {
+                "level": "AVISO",
+                "first": 100.0,
+                "last": 999.0,
+                "n": 2,
+                "acked": True,
+            }
+        }
+    )
+    assert ca.m.traspaso_estado("CO-1-traspaso-pendiente", now=5000.0) == {
+        "first": 100.0,
+        "age": 4900.0,
+        "acked": True,
+    }
+
+
+def test_wot248k_presentacion_categorias_fail_closed():
+    mod = _load("presentation_categories")
+    for key in ("go-abc", "cola-0123abcd", "huerfano-abc", "ctx_cerrar_y_saltar"):
+        assert mod.presentation_category(key) == "decision"
+    for key in (
+        "cola-despachable-ociosa",
+        "telegram-poller-parado",
+        "indexador-abc",
+        "im-ocioso",
+        "latido-desviado",
+    ):
+        assert mod.presentation_category(key) == "integridad"
+    assert mod.presentation_category("CO-1-traspaso-pendiente") == "discreta"
+    assert mod.presentation_category("neutra") == "discreta"
 
 
 # ---- filas 61, 63, 65, 66, 67: scan

@@ -1668,7 +1668,7 @@ def confirmar_question(args):
     return 0
 
 
-def notify(
+def notify(  # noqa: C901
     title,
     message,
     dry,
@@ -1681,6 +1681,7 @@ def notify(
     clear_group=False,
     no_flash=False,
     preserve_literal=False,
+    presentation="decision",
 ):
     """Lanza notify_user.ps1 sin ventana y devuelve su rc (2 si no pudo lanzarse).
 
@@ -1689,6 +1690,9 @@ def notify(
     After: rc del proceso tal cual; 2 ante SystemRoot ausente, timeout u OSError. Titulo y
         mensaje se redactan completos salvo ``preserve_literal=True``, reservado a GO;
         la salida de PowerShell se redacta completa y despues se imprime recortada a 200 caracteres.
+        ``presentation`` es ``decision``, ``integridad`` o ``discreta``; solo discreta
+        añade ``-Discreet`` al notifier y por tanto inhibe flash y sonido; decision e
+        integridad conservan la presentacion actual.
     """
     title = redact(title)
     message = redact_literal_first(message, preserve_literal=preserve_literal)
@@ -1725,6 +1729,8 @@ def notify(
         cmd.append("-ClearGroup")
     if no_flash:
         cmd.append("-NoFlash")
+    if presentation == "discreta":
+        cmd.append("-Discreet")
     flags = NO_WINDOW if os.name == "nt" else 0
     try:
         r = subprocess.run(  # noqa: S603 - ruta absoluta del sistema, argumentos propios
@@ -1900,6 +1906,75 @@ def _rec(v):
     return None
 
 
+def traspaso_estado(key, now=None):
+    """Devuelve el primer aviso, su edad y ACK del registro de una clave.
+
+    Before: ``configure`` ha fijado el estado y ``key`` identifica una alerta.
+    During: lee ``event:<key>`` mediante ``load_state``/``_rec``; ``now`` permite
+        un reloj determinista y por defecto usa ``time.time()``.
+    After: devuelve ``{"first": ..., "age": ..., "acked": ...}``; una clave
+        ausente devuelve ``first=None``, ``age=None`` y ``acked=False``.
+    """
+    if now is None:
+        now = time.time()
+    rec = _rec(load_state().get("event:" + key))
+    first = rec.get("first") if rec is not None else None
+    return {
+        "first": first,
+        "age": now - first if _is_num(first) else None,
+        "acked": bool(rec.get("acked")) if rec is not None else False,
+    }
+
+
+def presentation_category(key):
+    """Clasifica una clave como ``decision``, ``integridad`` o ``discreta``.
+
+    Before: ``key`` es una clave de alerta arbitraria.
+    During: aplica la tabla cerrada de presentación; la cola hexadecimal de ocho
+        caracteres es decisión y las demás ``cola-*`` son integridad.
+    After: devuelve exactamente una categoría; lo no listado cae en ``discreta``.
+    """
+    if (
+        key.startswith(("decision", "aprobacion", "parada", "go-", "huerfano"))
+        or re.fullmatch(r"cola-[0-9a-f]{8}", key)
+        or key == "ctx_cerrar_y_saltar"
+    ):
+        return "decision"
+    if (
+        key.startswith(
+            (
+                "im-sin-asentar",
+                "cupo-",
+                "git-",
+                "hook-",
+                "detector-",
+                "busqueda-huerfana-",
+                "gasto-",
+                "l6-",
+                "telegram-canal-",
+                "indexador-",
+                "latido-",
+                "hilo-failed-",
+            )
+        )
+        or key
+        in {
+            "co-sin-asentar",
+            "asiento-sin-drenar",
+            "cola-despachable-ociosa",
+            "ocio-con-cola",
+            "disco",
+            "telegram-poller-parado",
+            "im-ocioso",
+            "presupuesto-nan",
+            "p8-sin-tr",
+        }
+        or (key.startswith("cola-") and not re.fullmatch(r"cola-[0-9a-f]{8}", key))
+    ):
+        return "integridad"
+    return "discreta"
+
+
 def _nu(rec):
     """Calcula el contador de avisos URGENTE de un registro normalizado.
 
@@ -1975,12 +2050,19 @@ def event(  # noqa: C901
     Before: configurado; ``level`` URGENTE o AVISO.
     During: decide con _due FUERA del bloqueo, avisa y, solo si el aviso salio, registra la clave.
     After: rc 0 avisado, 10 limitado, 2 nivel desconocido o aviso fallido (no consume el limite).
-        Riesgo residual de la carrera entre dos procesos: un doble toast, nunca un aviso perdido.
+        Antes de ``_due``, ``decision``, ``aprobacion`` y ``parada`` con separador ``-``/``_``
+        o fin fuerzan el nivel efectivo URGENTE. La categoria de presentación se calcula
+        con ``presentation_category`` y se entrega a ``notify``; Telegram sigue dependiendo
+        únicamente de URGENTE. Riesgo residual: un doble toast, nunca un aviso perdido.
     """
     level = level.upper()
     if level not in LEVELS:
         print(f"nivel desconocido: {level} (URGENTE o AVISO)")
         return 2
+    # El nivel nominal del productor queda intacto; solo el nivel efectivo de
+    # esta ruta se fuerza antes de consultar el limite persistido.
+    if re.match(r"^(decision|aprobacion|parada)([-_]|$)", key):
+        level = "URGENTE"
     st = load_state()
     now = time.time()
     rec = _rec(st.get("event:" + key))
@@ -2011,6 +2093,7 @@ def event(  # noqa: C901
             urgent=level == "URGENTE",
             open_uri=open_uri if open_uri is not None else session_open_uri(),
             preserve_literal=preserve_literal,
+            presentation=presentation_category(key),
         )
     if not dry:
         if rc == 0:

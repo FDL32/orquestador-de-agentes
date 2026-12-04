@@ -1055,6 +1055,62 @@ def test_asiento_sin_drenar_alerts_when_outgoing_is_settled_without_drainage(
     assert any("asiento-sin-drenar" in reason for reason in result.reasons)
 
 
+def test_wot248k_traspaso_nace_aviso_escala_en_900_y_ack_no_escala(tmp_path):
+    module = _load_module()
+    ops = tmp_path / "ops"
+    ops.mkdir()
+    event_name = "CO-1-traspaso-pendiente"
+    (ops / "comms_alert_state.json").write_text(
+        json.dumps(
+            {
+                "event:" + event_name: {
+                    "level": "AVISO",
+                    "first": 100.0,
+                    "last": 100.0,
+                    "n": 1,
+                    "acked": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert module._traspaso_level(event_name, ops, now=999.0) == "AVISO"
+    assert module._load_sibling("comms_alert.py")
+    (ops / "comms_alert_state.json").write_text(
+        json.dumps(
+            {
+                "event:" + event_name: {
+                    "level": "AVISO",
+                    "first": 100.0,
+                    "last": 100.0,
+                    "n": 1,
+                    "acked": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    alerts = module._load_sibling("comms_alert.py")
+    alerts.configure(str(ops))
+    assert alerts.traspaso_estado(event_name, now=1000.0)["age"] == 900.0
+    assert module._traspaso_level(event_name, ops, now=1000.0) == "URGENTE"
+    (ops / "comms_alert_state.json").write_text(
+        json.dumps(
+            {
+                "event:" + event_name: {
+                    "level": "AVISO",
+                    "first": 100.0,
+                    "last": 100.0,
+                    "n": 1,
+                    "acked": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert module._traspaso_level(event_name, ops, now=5000.0) == "AVISO"
+
+
 def test_traspaso_pendiente_alerts_live_session_still_reporting_outgoing(
     tmp_path, monkeypatch, _t3_store
 ):
@@ -1084,8 +1140,28 @@ def test_traspaso_pendiente_alerts_live_session_still_reporting_outgoing(
     result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
 
     assert result.rc == 1
-    assert any("traspaso-pendiente" in args[0] for args, _ in calls)
+    pending = next(call for call in calls if "traspaso-pendiente" in call[0][0])
+    assert pending[1]["level"] == "AVISO"
     assert any("TR-OLD" in reason for reason in result.reasons)
+    observed = module._parse_ts("2026-11-16T17:20:00+00:00").timestamp()
+    (ops / "comms_alert_state.json").write_text(
+        json.dumps(
+            {
+                "event:post-relevo-CO-IN-traspaso-pendiente": {
+                    "level": "AVISO",
+                    "first": observed - 900,
+                    "last": observed - 900,
+                    "n": 1,
+                    "acked": False,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls.clear()
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+    pending = next(call for call in calls if "traspaso-pendiente" in call[0][0])
+    assert pending[1]["level"] == "URGENTE"
 
 
 def test_traspaso_sin_aviso_requires_enviado_to_exact_thread_id(
@@ -1137,7 +1213,8 @@ def test_traspaso_sin_aviso_requires_enviado_to_exact_thread_id(
     result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
 
     assert result.rc == 1
-    assert any("traspaso-sin-aviso" in args[0] for args, _ in calls)
+    pending = next(call for call in calls if "traspaso-sin-aviso" in call[0][0])
+    assert pending[1]["level"] == "AVISO"
 
 
 def test_heredados_traspasados_y_avisados_no_trigger_created_after(
