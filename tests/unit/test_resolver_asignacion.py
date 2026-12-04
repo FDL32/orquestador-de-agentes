@@ -935,6 +935,7 @@ def test_m12_real_backends_and_required_assignments():
         "codex",
         "opencode",
         "claude",
+        "antigravity",
         "nan_api",
         "nvidia_api",
         "groq_api",
@@ -991,14 +992,17 @@ def test_m12_real_backends_and_required_assignments():
         key in document["ensemble_registry"]["backend_keys"] for key in im_v1_keys
     )
     assert im_v1["candidato"]["backend_key"] in im_v1_keys
+    # WOT-2026-088q (orden 5e1a9d97): el revisor del TR pasa de codex a Claude.
     assert (
-        tr_revisor["candidato"],
-        tr_revisor["info"]["model"],
+        tr_revisor["candidato"]["familia"],
+        tr_revisor["candidato"]["instanceId"],
+        tr_revisor["candidato"]["model"],
         tr_revisor["orden"],
     ) == (
-        {"backend_key": "BA05"},
-        "gpt-5.6-luna",
-        "f130d0e9-6480-4a2c-adb0-b68fd31b9fc0",
+        "claude",
+        "claudeAgent_alvarovans",
+        "claude-sonnet-5",
+        "5e1a9d97-fe97-4aae-8bc9-4510de7ba131",
     )
 
 
@@ -1190,8 +1194,9 @@ def test_real_derived_eligible_and_pending_posts():
             resolved["candidato"]["cuenta"],
         ) == ("claudeAgent_alvarovans", "alvarovans")
     # Orden a9d29213 (2026-12-02): "co" y "supervisora" van por brabander con
-    # sonnet 5.5 high; im.revisor y tr.triador por alvarovans con sonnet 5 high
-    # y brabander de segunda opcion. Ningun puesto conserva opencode.
+    # sonnet 5.5 high; im.revisor por alvarovans con sonnet 5 high y brabander
+    # de segunda opcion. WOT-2026-088q: tr.revisor hereda esa preferencia
+    # (orden 5e1a9d97) y tr.triador pasa a BA256 (orden b5bf3d20).
     orden = "a9d29213-723a-4f5f-b82a-6c361165cb8d"
     for puesto in ("co", "supervisora"):
         resuelto = module.resolve(assignments, puesto, backends)
@@ -1208,14 +1213,22 @@ def test_real_derived_eligible_and_pending_posts():
             "brabander",
             orden,
         )
-    for puesto in ("im.revisor", "tr.triador"):
+    triador = module.resolve(assignments, "tr.triador", backends)
+    assert (triador["candidato"]["backend_key"], triador["orden"]) == (
+        "BA256",
+        "b5bf3d20-2518-4fa0-a5f0-040559571e31",
+    )
+    for puesto, orden_puesto in (
+        ("im.revisor", orden),
+        ("tr.revisor", "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"),
+    ):
         resuelto = module.resolve(assignments, puesto, backends)
         assert (
             resuelto["candidato"]["instanceId"],
             resuelto["candidato"]["model"],
             resuelto["candidato"]["effort"],
             resuelto["orden"],
-        ) == ("claudeAgent_alvarovans", "claude-sonnet-5", "high", orden)
+        ) == ("claudeAgent_alvarovans", "claude-sonnet-5", "high", orden_puesto)
         preferred = module.resolve(assignments, puesto, backends)
         exhausted = module.resolve(
             assignments, puesto, backends, cuentas_agotadas=("alvarovans",)
