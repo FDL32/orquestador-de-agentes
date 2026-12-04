@@ -102,3 +102,12 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; sin rotacion propia hasta entonces, sin alta de backlog"
+
+  - ruta_o_patron: "<cli-output>/paquete-lente.md"
+    script_linea: "scripts/flight/gen_paquete_lente.py:125"
+    script_contiene: "args.output.write_text"
+    dueno: "gen_paquete_lente.py (WOT-2026-088t)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; archivado del paquete de vuelo pendiente"
