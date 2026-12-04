@@ -534,3 +534,16 @@ def test_mutation_common_refuge_unchecked_renders_wrong_block(tmp_path):
     ]
     agents.write_text(json.dumps(document, indent=2), encoding="utf-8")
     assert mutant.main(_render_args(mutant, agents, files, "--check")) == 0
+
+
+def test_backend_key_candidate_shows_its_variant():
+    """Before: el mismo candidato con y sin variant. During: se describe. After: solo el que la declara la muestra."""
+    render = _load(RENDER_PATH, "render_for_variant_test")
+    resolver = _resolver()
+    backends = {"BA07": _backend("deepseek", "nan/deepseek-v4-flash")}
+    with_variant = render._description(
+        {"backend_key": "BA07", "variant": "high"}, backends, resolver
+    )
+    plain = render._description({"backend_key": "BA07"}, backends, resolver)
+    assert with_variant == "deepseek nan/deepseek-v4-flash variant=high"
+    assert plain == "deepseek nan/deepseek-v4-flash"

@@ -1340,7 +1340,8 @@ def test_real_derived_eligible_and_pending_posts():
     triador = module.resolve(assignments, "tr.triador", backends)
     assert (triador["candidato"]["backend_key"], triador["orden"]) == (
         "BA256",
-        "b5bf3d20-2518-4fa0-a5f0-040559571e31",
+        # Orden bd5cbee7 (2026-12-04): el triador se lanza con variant=high.
+        "bd5cbee7-ece2-46aa-b187-b1f02a8a384d",
     )
     for puesto, orden_puesto in (
         ("im.revisor", orden),

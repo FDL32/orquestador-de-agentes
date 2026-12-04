@@ -477,7 +477,7 @@ def _health_line(root: Path) -> str:
 _LAYER_ROLES = ("orchestrator", "manager", "revisor", "builder")
 
 
-# ASIGNACIONES:BEGIN sha=c8564544ac02453b
+# ASIGNACIONES:BEGIN sha=d1d5500ef3ace5fb
 # **Asignaciones del vuelo**:
 # refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 # - co [alto]: claude:claudeAgent/claude-sonnet-5-5
@@ -487,7 +487,7 @@ _LAYER_ROLES = ("orchestrator", "manager", "revisor", "builder")
 # - im.revisor [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
 # - im.v1 [medio]: qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 # - im.subagentes [medio]: codex gpt-5.6-luna PENDIENTE > claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
-# - tr.triador [medio]: deepseek nan/deepseek-v4-flash
+# - tr.triador [medio]: deepseek nan/deepseek-v4-flash variant=high
 # - tr.escritor [alto]: codex gpt-5.6-luna > codex gpt-5.6-luna
 # - tr.revisor [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5 > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 # - tr.subagentes [base]: gemma nan/gemma4 PENDIENTE > qwen nan/qwen3.6 PENDIENTE

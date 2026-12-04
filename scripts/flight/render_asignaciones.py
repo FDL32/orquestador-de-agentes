@@ -33,7 +33,11 @@ def _description(candidate, backend_keys, resolver):
     info = resolver.candidate_info(candidate, backend_keys)
     if info["tipo"] == "t3_session":
         return f"{info['familia']}:{info['instanceId']}/{info['model']}"
-    return f"{info['familia']} {info['model']}"
+    label = f"{info['familia']} {info['model']}"
+    if candidate.get("variant"):
+        # Opcion de lanzamiento de OpenCode en T3; sin ella queda en t3:default.
+        label += f" variant={candidate['variant']}"
+    return label
 
 
 def _common_refuge(asignaciones, resolver):

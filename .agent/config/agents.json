@@ -3476,8 +3476,9 @@
       "candidatos": [
         {
           "backend_key": "BA256",
+          "variant": "high",
           "orden": {
-            "messageId": "b5bf3d20-2518-4fa0-a5f0-040559571e31"
+            "messageId": "bd5cbee7-ece2-46aa-b187-b1f02a8a384d"
           }
         }
       ],

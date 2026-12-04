@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=c8564544ac02453b -->
+<!-- ASIGNACIONES:BEGIN sha=d1d5500ef3ace5fb -->
 **Asignaciones del vuelo**:
 refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 - co [alto]: claude:claudeAgent/claude-sonnet-5-5
@@ -51,7 +51,7 @@ refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 - im.revisor [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
 - im.v1 [medio]: qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 - im.subagentes [medio]: codex gpt-5.6-luna PENDIENTE > claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
-- tr.triador [medio]: deepseek nan/deepseek-v4-flash
+- tr.triador [medio]: deepseek nan/deepseek-v4-flash variant=high
 - tr.escritor [alto]: codex gpt-5.6-luna > codex gpt-5.6-luna
 - tr.revisor [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5 > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 - tr.subagentes [base]: gemma nan/gemma4 PENDIENTE > qwen nan/qwen3.6 PENDIENTE
@@ -61,6 +61,12 @@ refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 cambio: edita candidatos y ejecuta render_asignaciones.py --apply.
 no derivados: role_models y role_assignments reservados.
 <!-- ASIGNACIONES:END -->
+
+**Lanzar un TR (orden del usuario bd5cbee7-ece2-46aa-b187-b1f02a8a384d, 2026-12-04):** el triador DeepSeek se lanza con
+`t3_thread_launch`, `modelSelection` = `instanceId` `opencode`, `model` `nan/deepseek-v4-flash`, `options`
+`[{"id": "variant", "value": "high"}]`. En OpenCode la opcion es `variant`; `effort` es de Claude. Sin opciones queda
+en `t3:default`: T3 no envia nivel y lo decide el servidor de NaN (medido en TR-284 a TR-286: razona igualmente, pero
+no se puede saber a que nivel). Despues del lanzamiento, comprueba las opciones con `t3_thread_configure`.
 
 ## 2. Diseno (3 declaraciones + 1 resolvedor; sin tocar el despachador)
 D1 CELDAS (im_cells en la config): cada celda = lista de SLOTS con selector, no con modelos. Ejemplo: celda IM_BILENTE = slot reviewer (backend opencode, family no claude, cuenta X) + slot builder_child (backend codex, cuenta Y, via delegate_task). Cambiar de modelo = editar el selector o su lista de preferencia con fallback; ARRANQUE, latido y briefs citan solo el NOMBRE de la celda.
