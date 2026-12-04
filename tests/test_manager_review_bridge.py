@@ -987,6 +987,127 @@ def test_render_loader_rules_dedupes_identical_blocks(tmp_path, monkeypatch):
     assert rendered.count(repeated_block) == 1
 
 
+def test_260c_01_every_domain_with_rules_gets_at_least_one_line(tmp_path, monkeypatch):
+    from bus import review_observations
+    from bus.event_bus import EventBus
+    from bus.review_bridge import ReviewBridge
+
+    bridge = ReviewBridge(
+        event_bus=EventBus(runtime_dir=tmp_path / "events"), project_root=tmp_path
+    )
+    domains = {f"domain-{index}" for index in range(11)}
+    monkeypatch.setattr(bridge, "_relevant_domains_for_dtype", lambda dtype: domains)
+    monkeypatch.setattr(
+        review_observations,
+        "get_review_context",
+        lambda domain=None: f"## Domain: {domain}\n- rule for {domain}",
+    )
+    monkeypatch.setattr(review_observations, "_REVIEW_TOTAL_BUDGET", 500)
+
+    rendered = bridge._render_loader_rules(dtype="code")
+
+    assert all(f"Domain: {domain}" in rendered for domain in domains)
+
+
+def test_260c_02_truncation_is_within_domain_with_marker(tmp_path, monkeypatch):
+    from bus import review_observations
+    from bus.event_bus import EventBus
+    from bus.review_bridge import ReviewBridge
+
+    bridge = ReviewBridge(
+        event_bus=EventBus(runtime_dir=tmp_path / "events"), project_root=tmp_path
+    )
+    domain = "huge-domain"
+    monkeypatch.setattr(bridge, "_relevant_domains_for_dtype", lambda dtype: {domain})
+    monkeypatch.setattr(
+        review_observations,
+        "get_review_context",
+        lambda domain=None: (
+            "## Domain: huge-domain\n" + "\n".join(f"rule-{i}" for i in range(200))
+        ),
+    )
+    monkeypatch.setattr(review_observations, "_REVIEW_TOTAL_BUDGET", 500)
+
+    rendered = bridge._render_loader_rules(dtype="code")
+
+    assert "Domain: huge-domain" in rendered
+    assert "rule-0" in rendered
+    assert "linea(s) omitida(s) del dominio huge-domain" in rendered
+
+
+def test_260c_03_boundary_case_stays_within_60000(tmp_path, monkeypatch):
+    from bus import review_observations
+    from bus.event_bus import EventBus
+    from bus.review_bridge import ReviewBridge
+
+    bridge = ReviewBridge(
+        event_bus=EventBus(runtime_dir=tmp_path / "events"), project_root=tmp_path
+    )
+    domains = {"alpha", "beta", "gamma"}
+    payloads = {domain: f"## Domain: {domain}\n" + ("x" * 20150) for domain in domains}
+    monkeypatch.setattr(bridge, "_relevant_domains_for_dtype", lambda dtype: domains)
+    monkeypatch.setattr(
+        review_observations, "get_review_context", lambda domain=None: payloads[domain]
+    )
+
+    rendered = bridge._render_loader_rules(dtype="code")
+
+    assert len(rendered) <= review_observations._REVIEW_TOTAL_BUDGET
+
+
+def test_260c_03b_small_domain_next_to_huge_domain_is_not_truncated(
+    tmp_path, monkeypatch
+):
+    from bus import review_observations
+    from bus.event_bus import EventBus
+    from bus.review_bridge import ReviewBridge
+
+    bridge = ReviewBridge(
+        event_bus=EventBus(runtime_dir=tmp_path / "events"), project_root=tmp_path
+    )
+    small = "## Domain: small\n" + ("small-rule\n" * 25)
+    huge = "## Domain: huge\n" + ("huge-rule\n" * 10000)
+    payloads = {"huge": huge, "small": small}
+    monkeypatch.setattr(
+        bridge, "_relevant_domains_for_dtype", lambda dtype: set(payloads)
+    )
+    monkeypatch.setattr(
+        review_observations, "get_review_context", lambda domain=None: payloads[domain]
+    )
+
+    rendered = bridge._render_loader_rules(dtype="code")
+
+    assert small in rendered
+    assert "omitida(s) del dominio small" not in rendered
+    assert "omitida(s) del dominio huge" in rendered
+    assert len(rendered) <= review_observations._REVIEW_TOTAL_BUDGET
+
+
+def test_260c_04_no_domain_with_rules_is_dropped_silently(tmp_path, monkeypatch):
+    from bus import review_observations
+    from bus.event_bus import EventBus
+    from bus.review_bridge import ReviewBridge
+
+    bridge = ReviewBridge(
+        event_bus=EventBus(runtime_dir=tmp_path / "events"), project_root=tmp_path
+    )
+    payloads = {
+        f"domain-{index}": f"## Domain: domain-{index}\nrule" for index in range(11)
+    }
+    monkeypatch.setattr(
+        bridge, "_relevant_domains_for_dtype", lambda dtype: set(payloads)
+    )
+    monkeypatch.setattr(
+        review_observations, "get_review_context", lambda domain=None: payloads[domain]
+    )
+    monkeypatch.setattr(review_observations, "_REVIEW_TOTAL_BUDGET", 500)
+
+    rendered = bridge._render_loader_rules(dtype="code")
+
+    represented = {domain for domain in payloads if f"Domain: {domain}" in rendered}
+    assert represented == set(payloads)
+
+
 def test_build_review_prompt_includes_allowed_skills_for_role(tmp_path, monkeypatch):
     """Test that review prompt includes only skills allowed for the current role (WP-2026-128)."""
     from bus.event_bus import EventBus

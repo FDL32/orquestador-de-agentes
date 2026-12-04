@@ -91,6 +91,23 @@ def test_prompt_truncates_diff_when_canonical_exceeds_60kb(tmp_path, monkeypatch
     assert "diff_stat" in prompt
 
 
+def test_260c_final_prompt_length_is_measured_without_cap(
+    tmp_path, monkeypatch, capsys
+):
+    large = "x" * 65000
+    for name in ("work_plan.md", "STATE.md", "TURN.md", "execution_log.md"):
+        _write_canonical(tmp_path, name, large)
+    bridge, _ = _make_bridge(tmp_path)
+    monkeypatch.setattr(bridge, "_git_diff_stat", lambda: "diff_stat")
+
+    prompt = bridge._build_review_prompt("WP-X", "code")
+
+    captured = capsys.readouterr()
+    assert len(prompt) > 60000
+    assert "prompt final (memoria+diff) para WP-X:" in captured.err
+    assert f"{len(prompt)} chars" in captured.err
+
+
 def test_extract_ticket_section_isolates_active(tmp_path):
     _write_canonical(
         tmp_path,

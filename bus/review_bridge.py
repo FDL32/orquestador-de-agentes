@@ -1406,7 +1406,15 @@ class ReviewBridge:
             "If you cannot decide and need human intervention, end with EXACTLY:\n"
             "DECISION: INSPECT\n"
         )
-        return "\n".join(parts)
+        prompt = "\n".join(parts)
+        # Medición pura de evidencia (WOT-2026-260c, DoD 260c-03): este
+        # prompt contiene memoria+diff y no está sujeto a _REVIEW_TOTAL_BUDGET.
+        print(
+            f"[manager-review-bridge] prompt final (memoria+diff) para {ticket_id}: "
+            f"{len(prompt)} chars",
+            file=sys.stderr,
+        )
+        return prompt
 
     def _run_legacy_manager_review(
         self,

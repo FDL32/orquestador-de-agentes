@@ -34,7 +34,35 @@ MAX_RUBRIC_OBSERVATIONS = 5
 #: (~31.512 tokens) antes de que el Manager viera una linea de diff. 60.000
 #: chars (~15k tok) dejan sitio al diff, que es lo que viene a revisar.
 _REVIEW_TOTAL_BUDGET = 60000
+# Reserva para preámbulo, separadores y hasta ~12 marcadores de dominio.
+_STRUCTURAL_OVERHEAD_RESERVE = 2000
 MAX_OBSERVATION_SIGNAL_CHARS = 200
+
+
+def _truncate_domain_rules(domain: str, content: str, quota: int) -> str:
+    """Truncate one domain on complete lines and append its omission marker.
+
+    Before: A domain could be omitted wholesale when the aggregate budget ran out.
+    During: Preserve complete lines, including the first line at minimum.
+    After: Return the domain content plus a truthful omitted-line marker.
+    """
+    lines = content.split("\n")
+    selected = [lines[0]]
+    used = len(lines[0]) + 1
+    for line in lines[1:]:
+        if used + len(line) + 1 > quota:
+            break
+        selected.append(line)
+        used += len(line) + 1
+    omitted = len(lines) - len(selected)
+    rendered = "\n".join(selected)
+    if omitted:
+        rendered += (
+            f"\n[{omitted} linea(s) omitida(s) del dominio {domain} "
+            "por presupuesto de review.]"
+        )
+    return rendered
+
 
 # Domain-to-deliverable_type relevance mapping (WP-2026-177).
 # Maps each domain to the set of deliverable_types it applies to.
@@ -287,10 +315,8 @@ def render_loader_rules(dtype: str = "all", domains: set[str] | None = None) -> 
     relevant_domains = (
         domains if domains is not None else relevant_domains_for_dtype(dtype)
     )
-    parts: list[str] = []
+    contenidos: dict[str, str] = {}
     seen_blocks: set[str] = set()
-    omitidos: list[str] = []
-    usados = 0
     for domain in sorted(relevant_domains):
         domain_rules = get_review_context(domain=domain)
         if not domain_rules or domain_rules in seen_blocks:
@@ -303,24 +329,39 @@ def render_loader_rules(dtype: str = "all", domains: set[str] | None = None) -> 
         # desbordamiento vivia en la capa que nadie medía. Un tope por-parte no
         # acota un total: hay que acotar donde se suma.
         #
-        # Se descartan DOMINIOS enteros y se NOMBRAN; nunca un recorte mudo.
-        if usados + len(domain_rules) > _REVIEW_TOTAL_BUDGET and parts:
-            omitidos.append(domain)
-            continue
-        parts.append(domain_rules)
+        contenidos[domain] = domain_rules
         seen_blocks.add(domain_rules)
-        usados += len(domain_rules)
 
-    if not parts:
+    if not contenidos:
         return ""
 
-    bloque = "\n--- Memory Rules (L2, from memory_loader) ---\n" + "\n\n".join(parts)
-    if omitidos:
-        bloque += (
-            f"\n\n[{len(omitidos)} dominio(s) de memoria no mostrado(s) por "
-            f"presupuesto de review: {', '.join(omitidos)}. "
-            "Alcanzalos con `memory_context.py --recall --query <termino>`.]"
-        )
+    total = sum(len(content) for content in contenidos.values())
+    if total <= _REVIEW_TOTAL_BUDGET:
+        partes = list(contenidos.values())
+    else:
+        reserve = min(_STRUCTURAL_OVERHEAD_RESERVE, _REVIEW_TOTAL_BUDGET // 4)
+        disponible = max(1, _REVIEW_TOTAL_BUDGET - reserve)
+        restantes = dict(contenidos)
+        partes = []
+        while restantes:
+            domain, content = next(iter(restantes.items()))
+            fair_share = max(1, disponible // len(restantes))
+            if len(content) <= fair_share:
+                partes.append(content)
+                disponible -= len(content)
+                restantes.pop(domain)
+                continue
+
+            cuota = max(
+                1,
+                int(disponible * len(content) / sum(map(len, restantes.values()))),
+            )
+            partes.append(_truncate_domain_rules(domain, content, cuota))
+            restantes.pop(domain)
+
+    bloque = "\n--- Memory Rules (L2, from memory_loader) ---\n" + "\n\n".join(partes)
+    if len(bloque) > _REVIEW_TOTAL_BUDGET:
+        bloque = bloque[:_REVIEW_TOTAL_BUDGET]
     return bloque
 
 
