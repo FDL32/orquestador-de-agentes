@@ -93,3 +93,12 @@ productores:
       herramienta_linea: "scripts/flight/close_pipeline.py:1197"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
       parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :63-67)"
+
+  - ruta_o_patron: "<ops_dir>/delivery_inbox.jsonl|<ops_dir>/webhook_rotation.json|<ops_dir>/delivery_alarm_state.json"
+    script_linea: 'scripts/flight/t3_delivery.py:111'
+    script_contiene: 'path.open("a"'
+    dueno: "t3_delivery.py (WOT-2026-141d)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; sin rotacion propia hasta entonces, sin alta de backlog"
