@@ -53,6 +53,8 @@ REGISTRY_UNCLASSIFIED_PAIRS = {("openrouter_api", "stealth/space-bunny-alpha")}
 REGISTRY_V2_ONLY_PAIRS = {
     ("claude", "claude-sonnet-5"),
     ("antigravity", "gemini-3.8-flash-high"),
+    # WOT-2026-088q: mismo patron que 143e para Hydrogen (BA271).
+    ("antigravity", "gemini-4-hydrogen-medium"),
 }
 
 
