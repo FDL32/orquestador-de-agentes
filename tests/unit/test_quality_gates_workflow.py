@@ -233,7 +233,7 @@ class TestQualityGatesLevelAllFilter(TestQualityGatesXdistPilot):
             text=True,
             check=False,
         )
-        return result.stdout.count("test_control_eval")
+        return result.stdout.count("::test_control_eval")
 
     def test_canonical_step_level_all_deselects_eval_control(self, workflow, tmp_path):
         run = str(TestQualityGatesXdistPilot._canonical_step(workflow).get("run", ""))
