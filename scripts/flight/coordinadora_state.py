@@ -11,8 +11,9 @@ After: imprime un digest acotado (rc 0) o un diagnostico NO MEDIDO (rc 3). No
 Reglas de clasificacion (todo lo que no es accionable es informativo):
 
 * ``peticion-pendiente``: peticion sin resolver, en cualquier hilo no borrado.
-* ``resultado-sin-leer``: hijo creado por T3, ya terminado, cuyo resultado no
-  consta entregado al hilo padre activo (estado de entrega vacio o ``claimed``).
+* ``resultado-sin-leer``: hijo creado por T3, ya terminado (``completed``,
+  ``failed``, ``interrupted`` o ``cancelled``), cuyo resultado no consta
+  entregado al hilo padre activo (estado de entrega vacio o ``claimed``).
 * ``ronda-fallida``: la ultima ronda de un hilo activo es ``failed`` o
   ``interrupted``.
 
@@ -146,7 +147,7 @@ def collect(connection: sqlite3.Connection, project_id: str | None = None) -> di
     for parent, child, status in connection.execute(
         f"SELECT thread_id, child_thread_id, status FROM {PREFIX}subagents "  # noqa: S608 - tabla interna fija
         "WHERE origin = 'app_owned' "
-        "AND status IN ('completed', 'failed', 'interrupted') "
+        "AND status IN ('completed', 'failed', 'interrupted', 'cancelled') "
         "AND (completion_delivery_state IS NULL "
         "OR completion_delivery_state = 'claimed')"
     ):

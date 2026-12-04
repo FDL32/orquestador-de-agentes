@@ -170,6 +170,7 @@ def test_d05_pending_requests_and_unread_results(tmp_path, capsys):
         subagents=[
             ("t-parent", "c-unread", "app_owned", "completed", None),
             ("t-parent", "c-claimed", "app_owned", "failed", "claimed"),
+            ("t-parent", "c-cancelled", "app_owned", "cancelled", None),
             ("t-parent", "c-read", "app_owned", "completed", "delivered"),
             ("t-parent", "c-native", "provider_native", "completed", None),
             ("t-parent", "c-live", "app_owned", "running", None),
@@ -178,7 +179,7 @@ def test_d05_pending_requests_and_unread_results(tmp_path, capsys):
     rc, out, _ = run_cli(capsys, store)
     assert rc == 0
     assert "peticion-pendiente" in out and "t-ask" in out
-    assert "c-unread" in out and "c-claimed" in out
+    assert "c-unread" in out and "c-claimed" in out and "c-cancelled" in out
     for absent in ("c-read", "c-native", "c-live"):
         assert absent not in out
 
