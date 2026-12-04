@@ -351,26 +351,20 @@ def test_q15_tr_escritor_alterna_cuenta_agotada():
     assert result["candidato"] == candidates[1]
 
 
-def test_q16_ba272_opencode_go_va_detras_de_ba268():
-    """q-16: BA272 es la reserva manual de GLM completo despues de BA268."""
+def test_q16_glm_completo_solo_por_nan():
+    """q-16 enmendado (usuario 2026-12-04): GLM 5.3 completo solo por Nan."""
     config = _config()
     registry = config["ensemble_registry"]["backend_keys"]
     candidate_by_key = {
         candidate["backend_key"]: candidate
         for candidate in config["asignaciones"]["lentes_p34"]["candidatos"]
     }
-    assert registry["BA272"]["model"] == "opencode-go/glm-5.3"
-    assert registry["BA272"]["family"] == "glm"
-    assert candidate_by_key["BA272"]["auto_select"] is False
-    assert (
-        candidate_by_key["BA272"]["orden"]["messageId"]
-        == "ed3c6e44-653c-4e02-ae94-803455c25545"
-    )
-    ordered = [
-        candidate["backend_key"]
-        for candidate in config["asignaciones"]["lentes_p34"]["candidatos"]
-    ]
-    assert ordered.index("BA268") < ordered.index("BA272")
+    assert "BA272" not in registry
+    assert "BA272" not in candidate_by_key
+    assert registry["BA268"]["model"] == "nan/glm5.3"
+    assert candidate_by_key["BA268"]["auto_select"] is False
+    assert resolver.RESERVE_CHAINS["riesgo"] == ("BA271", "BA268")
+    assert resolver.RESERVE_CHAINS["tr"] == ("BA257", "BA271", "BA267", "BA268")
     assert (
         resolver.next_reserve(config["asignaciones"], registry, "riesgo", ["BA271"])[
             "candidato"
@@ -416,8 +410,6 @@ def test_q17_reserva_asistida_escribe_una_linea_y_no_repite_fallidos(tmp_path):
             "BA271",
             "--fallido",
             "BA268",
-            "--fallido",
-            "BA272",
         ],
         cwd=ROOT,
         capture_output=True,

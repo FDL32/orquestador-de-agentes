@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=243dbd38b0f8e9f2 -->
+<!-- ASIGNACIONES:BEGIN sha=c8564544ac02453b -->
 **Asignaciones del vuelo**:
 refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 - co [alto]: claude:claudeAgent/claude-sonnet-5-5
@@ -55,7 +55,7 @@ refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
 - tr.escritor [alto]: codex gpt-5.6-luna > codex gpt-5.6-luna
 - tr.revisor [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5 > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 - tr.subagentes [base]: gemma nan/gemma4 PENDIENTE > qwen nan/qwen3.6 PENDIENTE
-- lentes_p34 [medio]: deepseek nan/deepseek-v4-flash > mimo nan/mimo-v2.6-flash > gemini gemini-4-hydrogen-medium > glm nan/glm5.3-flash > qwen nan/qwen3.6 > gemma nan/gemma4 > mistral mistral-large-2512 PENDIENTE > codestral codestral-2508 PENDIENTE > deepseek opencode/deepseek-v4.1-flash-free > glm nan/glm5.3 > glm opencode-go/glm-5.3
+- lentes_p34 [medio]: deepseek nan/deepseek-v4-flash > mimo nan/mimo-v2.6-flash > gemini gemini-4-hydrogen-medium > glm nan/glm5.3-flash > qwen nan/qwen3.6 > gemma nan/gemma4 > mistral mistral-large-2512 PENDIENTE > codestral codestral-2508 PENDIENTE > deepseek opencode/deepseek-v4.1-flash-free > glm nan/glm5.3
 - lente_de_cierre [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5 > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 - bucle_retro [medio]: codex gpt-5.6-luna > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
 cambio: edita candidatos y ejecuta render_asignaciones.py --apply.
@@ -181,8 +181,9 @@ DeepSeek dirigiendo el TR no necesita prueba previa: se valora con el trabajo (`
 
 El ticket de composicion mide: alta de Gemini 4 Hydrogen en el registro de backends; si ejecuta comandos (P38 exige
 shell en las dos revisiones); su consumo (no medido); y que el resolvedor hoy solo tiene reserva para el lector.
-GLM 5.3 completo queda registrado como reserva manual: BA268 (Nan) y BA272
-(opencode-go), siempre despues de BA268 y sin consumidor automatico.
+GLM 5.3 completo queda como reserva manual solo por Nan (BA268), sin consumidor
+automatico. La reserva por OpenCode-Go se retiro: ese proveedor solo ofrece la
+version Flash (usuario, 2026-12-04, por Telegram).
 
 ### 8.5 Registro de consumo por proveedor
 
@@ -201,9 +202,8 @@ python scripts/flight/resolver_asignacion.py --siguiente-reserva tr|im|riesgo \
 ```
 
 `tr` e `im` recorren sus candidatos P34; `riesgo` recorre
-`BA271` (Gemini 4 Hydrogen), `BA268` (nan/glm5.3) y `BA272`
-(`opencode-go/glm-5.3`). La familia excluida se pasa con
+`BA271` (Gemini 4 Hydrogen) y `BA268` (nan/glm5.3). La familia excluida se pasa con
 `--excluir-familia`; el nivel y su `excepcion_nivel` se respetan. Cada
 sugerencia anade exactamente una linea JSON al fichero indicado, y un rc
-distinto de cero significa que no queda reserva elegible. BA272 es manual,
-con `auto_select: false`, y siempre permanece detras de BA268.
+distinto de cero significa que no queda reserva elegible. BA268 es manual,
+con `auto_select: false`.

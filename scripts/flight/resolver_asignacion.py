@@ -46,9 +46,9 @@ DEFAULT_AGENTS_JSON = (
 )
 ROTACION_DUENA = "coordinadora del vuelo"
 RESERVE_CHAINS = {
-    "tr": ("BA257", "BA271", "BA267", "BA268", "BA272"),
+    "tr": ("BA257", "BA271", "BA267", "BA268"),
     "im": ("BA256", "BA257"),
-    "riesgo": ("BA271", "BA268", "BA272"),
+    "riesgo": ("BA271", "BA268"),
 }
 
 
