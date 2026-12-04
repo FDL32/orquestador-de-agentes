@@ -128,6 +128,81 @@ def test_check_tr_lenses_cli_is_wired(tmp_path, capsys):
     assert exc.value.code == 2
 
 
+def test_check_ficha_cli_admits_c14_only_for_tr_and_remaps_missing_verdicts(
+    tmp_path, capsys
+):
+    """ALTA valida c-14 para TR, pero mantiene CO/IM y el CLI de lentes."""
+    tr_base = FICHA_CARRIL_CONFORME.replace("redactada_por: co", "redactada_por: tr")
+    missing = tmp_path / "missing.md"
+    missing.write_text(tr_base + "triador_modelo: kilo|nan/gemma4\n", encoding="utf-8")
+    assert cba.main(["--check-ficha", str(missing)]) == 1
+    assert "MEDICION_FALLIDA: ficha sin veredictos" in capsys.readouterr().out
+
+    unknown = tmp_path / "unknown.md"
+    unknown.write_text(
+        tr_base
+        + "triador_modelo: inventado_xyz|no-existe\n"
+        + "lente_1: inventado_xyz|no-existe-1|APPROVE\n"
+        + "lente_2: inventado_xyz|no-existe-2|APPROVE\n",
+        encoding="utf-8",
+    )
+    assert cba.main(["--check-ficha", str(unknown)]) == 2
+    capsys.readouterr()
+
+    malformed = tmp_path / "malformed.md"
+    malformed.write_text(
+        tr_base + "triador_modelo: kilo|nan/gemma4\n" + "lente_1: backend|modelo\n",
+        encoding="utf-8",
+    )
+    assert cba.main(["--check-ficha", str(malformed)]) == 1
+    assert "LENTES_TR_NO_CONFORME" in capsys.readouterr().out
+
+    conforming = tmp_path / "conforming.md"
+    conforming.write_text(
+        tr_base
+        + "triador_modelo: kilo|nan/gemma4\n"
+        + "lente_1: nan_api|deepseek-v4-flash|APPROVE\n"
+        + "lente_2: kilo|nan/glm5.3-flash|APPROVE\n",
+        encoding="utf-8",
+    )
+    assert cba.main(["--check-ficha", str(conforming)]) == 0
+    assert "LENTES_TR_CONFORME" in capsys.readouterr().out
+
+    for author in ("co", "im"):
+        path = tmp_path / f"{author}.md"
+        path.write_text(
+            FICHA_CARRIL_CONFORME.replace(
+                "redactada_por: co", f"redactada_por: {author}"
+            ),
+            encoding="utf-8",
+        )
+        assert cba.main(["--check-ficha", str(path)]) == 0
+        capsys.readouterr()
+
+
+def test_check_ficha_c14_remap_does_not_change_lens_cli_or_push(tmp_path, monkeypatch):
+    """El remapeo solo vive en alta; CLI de lentes y push conservan rc/veredicto."""
+    ficha = (
+        "redactada_por: tr\n"
+        "carril: E\n"
+        "triador_modelo: kilo|nan/gemma4\n"
+        + "| Clausula | Estado | Evidencia |\n|---|---|---|\n"
+        + "".join(f"| L{i} | cumple | medida |\n" for i in range(1, 11))
+    )
+    path = tmp_path / "tr.md"
+    path.write_text(ficha, encoding="utf-8")
+    assert cba.main(["--check-tr-lenses", "--ficha", str(path)]) == 2
+
+    repo = init_repo(tmp_path / "repo")
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-262b"
+    commit_alta_with_ficha(repo, row(ticket), "alta TR sin lentes", ticket, ficha)
+    monkeypatch.setattr(cba, "LENSES_CUTOFF_SHA", cutoff)
+    code, _lines, _skipped, findings = cba._audit_closeout(repo, cutoff_sha=cutoff)
+    assert code == 1
+    assert any(f.get("veredicto") == cba.LENTES_TR_NO_CONFORME for f in findings)
+
+
 def test_d03_positive_accepts_declared_admission_families():
     ficha = (
         "triador_modelo: kilo|nan/gemma4\n"

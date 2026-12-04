@@ -41,6 +41,12 @@ ausente o no conforme sale con rc 1, sin recibo en `stdout` y con la causa en
 `stderr`. Por eso la ficha se escribe primero y el recibo se emite despues.
 `--sin-ficha-contrato` es una salida de emergencia con nombre explicito que
 permite emitir con constancia en `stderr`, sin contaminar el JSON de `stdout`.
+Para `redactada_por: tr`, `--check-ficha` y `--emit-recibo` también ejecutan
+c-14 (`check_tr_lenses`) antes de aceptar o emitir; una ficha TR sin `lente_N`
+o con lentes no conformes da rc 1 (sin JSON en `--emit-recibo`), mientras una
+familia no resoluble da rc 2 (fail-closed, distinto de un rechazo ordinario).
+Las fichas `co`/`im` no se ven afectadas y `--sin-ficha-contrato` sigue
+cubriendo este caso con AVISO explícito en `stderr`.
 La CLI `--check-ficha` sigue disponible para comprobar a mano, y la barrera
 automatica del commit ya integrado sigue siendo closeout/pre-push
 (`prepush_check.run_backlog_admission_check` y el hook del destino).
@@ -69,6 +75,8 @@ Antes de commitear el alta, ejecutar la comprobacion completa:
 El alta con recibo ejecuta la misma barrera de carril despues de
 `check_ficha_contract`; si falla, no emite JSON. `--sin-ficha-contrato` sigue
 siendo la unica salida de emergencia y deja un `AVISO` explicito en `stderr`.
+La barrera de carril y la de c-14 son comprobaciones ortogonales, igual que en
+el push, y no se mezclan.
 
 ## 6. Residuo de hook de push (m-06)
 

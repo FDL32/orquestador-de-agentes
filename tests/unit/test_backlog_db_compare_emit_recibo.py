@@ -358,6 +358,62 @@ def test_m08_ficha_sin_carril_rechaza_y_bypass_avisa(tmp_path: Path) -> None:
     assert stderr_bypass.count("AVISO: --sin-ficha-contrato activo") == 1
 
 
+def test_m01_to_m05_emit_recibo_applies_c14_and_keeps_bypass_reason(
+    tmp_path: Path,
+) -> None:
+    """emit-recibo aplica c-14 a TR y mantiene el bypass ortogonal."""
+    tr_base = FICHA_CARRIL_CONFORME.replace("redactada_por: co", "redactada_por: tr")
+    missing = tr_base + "triador_modelo: kilo|nan/gemma4\n"
+    repo = init_repo(tmp_path / "missing")
+    cid = "WOT-2026-262b"
+    rc, stdout, stderr = run_emit_recibo_capture(
+        repo, *_ficha_args(cid), ficha_text=missing
+    )
+    assert rc == 1 and stdout == "" and cba.LENTES_TR_SIN_VEREDICTOS_MSG in stderr
+
+    rc_bypass, stdout_bypass, stderr_bypass = run_emit_recibo_capture(
+        repo, *_ficha_args(cid), "--sin-ficha-contrato", ficha_text=missing
+    )
+    assert rc_bypass == 0
+    assert json.loads(stdout_bypass)["candidato_id"] == cid
+    assert "AVISO: --sin-ficha-contrato activo" in stderr_bypass
+    assert "c-14" in stderr_bypass
+
+    conforming = (
+        tr_base
+        + "triador_modelo: kilo|nan/gemma4\n"
+        + "lente_1: nan_api|deepseek-v4-flash|APPROVE\n"
+        + "lente_2: kilo|nan/glm5.3-flash|APPROVE\n"
+    )
+    rc_ok, stdout_ok, stderr_ok = run_emit_recibo_capture(
+        repo, *_ficha_args("WOT-2026-262c"), ficha_text=conforming
+    )
+    assert rc_ok == 0 and stderr_ok == ""
+    assert json.loads(stdout_ok)["candidato_id"] == "WOT-2026-262c"
+
+    unknown = (
+        tr_base
+        + "triador_modelo: inventado_xyz|no-existe\n"
+        + "lente_1: inventado_xyz|no-existe-1|APPROVE\n"
+        + "lente_2: inventado_xyz|no-existe-2|APPROVE\n"
+    )
+    rc_unknown, stdout_unknown, _stderr_unknown = run_emit_recibo_capture(
+        repo, *_ficha_args("WOT-2026-262d"), ficha_text=unknown
+    )
+    assert rc_unknown == 2 and stdout_unknown == ""
+
+    for author in ("co", "im"):
+        rc_other, stdout_other, stderr_other = run_emit_recibo_capture(
+            repo,
+            *_ficha_args(f"WOT-2026-262{author}"),
+            ficha_text=FICHA_CARRIL_CONFORME.replace(
+                "redactada_por: co", f"redactada_por: {author}"
+            ),
+        )
+        assert rc_other == 0 and stderr_other == ""
+        assert json.loads(stdout_other)["candidato_id"]
+
+
 def test_mutation_m02_causas_distintas_en_stderr(tmp_path: Path) -> None:
     """m-02: ausente, duplicada y fuera de vocabulario conservan causas distintas."""
     cases = (

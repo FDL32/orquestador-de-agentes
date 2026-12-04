@@ -1297,6 +1297,35 @@ def _build_corpus(
     return corpus, sum(s["entradas"] for s in corpus)
 
 
+def _admission_lens_result(
+    ficha_text: str,
+    marker: str | None,
+    *,
+    check_lenses,
+    measurement_error,
+    no_verdict_message: str,
+) -> tuple[int, list[str]]:
+    """Adapta c-14 al contrato de alta sin importar el guard en módulo.
+
+    Before: ``ficha_text`` contiene una ficha y ``marker`` su redactor.
+    During: ejecuta c-14 solo para TR y degrada únicamente el caso de ficha
+        sin veredictos; los fallos de medición restantes quedan en rc 2.
+    After: devuelve el rc y las líneas de c-14 para el recibo o el CLI.
+    """
+    if marker != "tr":
+        return 0, []
+    try:
+        lens_code, lens_lines = check_lenses(ficha_text)
+    except measurement_error as exc:
+        return 1, [
+            "VEREDICTO: LENTES_TR_NO_CONFORME",
+            f"MEDICION_FALLIDA: {exc}",
+        ]
+    if lens_code == 2 and lens_lines[:1] == [no_verdict_message]:
+        lens_code = 1
+    return lens_code, lens_lines
+
+
 def _check_recibo_ficha(
     ficha_path: Path, candidato_id: str, sin_ficha_contrato: bool
 ) -> int:
@@ -1306,8 +1335,8 @@ def _check_recibo_ficha(
         validador y las constantes se importan aquí de ``check_backlog_admission``
         (import diferido: evita el import circular y no copia nada).
     During: lee UTF-8 y valida las declaraciones estructurales ``redactada_por``
-        y ``carril``; todo mensaje va a stderr para que stdout siga siendo solo
-        el JSON del recibo.
+        y ``carril``; para TR valida también c-14; todo mensaje va a stderr
+        para que stdout siga siendo solo el JSON del recibo.
         ``sin_ficha_contrato`` convierte el rechazo en un aviso en stderr.
     After: devuelve 0 para continuar, 1 si la ficha falta o no es conforme y 2
         si no se puede leer.
@@ -1315,17 +1344,22 @@ def _check_recibo_ficha(
     from scripts.check_backlog_admission import (
         CAUSA_FICHA_NO_PRESENTE,
         FICHA_CONTRACT_REL,
+        LENTES_TR_SIN_VEREDICTOS_MSG,
+        MeasurementError,
         check_ficha_carril,
         check_ficha_contract,
+        check_tr_lenses,
     )
 
-    def _bypass_or(rc: int, rechazo: str) -> int:
+    def _bypass_or(
+        rc: int, rechazo: str, *, motivo: str = "contrato de la ficha"
+    ) -> int:
         if not sin_ficha_contrato:
             print(rechazo, file=sys.stderr)
             return rc
         print(
             f"[db-compare] AVISO: --sin-ficha-contrato activo para {candidato_id}; "
-            "recibo emitido sin contrastar contrato de la ficha",
+            f"recibo emitido sin contrastar {motivo}",
             file=sys.stderr,
         )
         return 0
@@ -1341,12 +1375,25 @@ def _check_recibo_ficha(
     except (OSError, UnicodeDecodeError) as exc:
         return _bypass_or(2, f"[db-compare] ERROR al leer ficha {ficha_path}: {exc}")
 
-    ficha_rc, lines_f, _valor, _causa = check_ficha_contract(ficha_text)
+    ficha_rc, lines_f, marker, _causa = check_ficha_contract(ficha_text)
     if ficha_rc != 0:
         return _bypass_or(1, "\n".join(lines_f))
     carril_rc, carril_lines, _carril, _carril_cause = check_ficha_carril(ficha_text)
     if carril_rc != 0:
         return _bypass_or(1, "\n".join(carril_lines))
+    lens_code, lens_lines = _admission_lens_result(
+        ficha_text,
+        marker,
+        check_lenses=check_tr_lenses,
+        measurement_error=MeasurementError,
+        no_verdict_message=LENTES_TR_SIN_VEREDICTOS_MSG,
+    )
+    if lens_code != 0:
+        return _bypass_or(
+            lens_code,
+            "\n".join(lens_lines),
+            motivo="c-14 (lentes) de la ficha",
+        )
     return 0
 
 

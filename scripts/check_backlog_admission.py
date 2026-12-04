@@ -149,6 +149,7 @@ LENSES_VERDICTS = frozenset({"APPROVE"})
 LENTES_TR_CONFORME = "LENTES_TR_CONFORME"
 LENTES_TR_NO_CONFORME = "LENTES_TR_NO_CONFORME"
 LENTES_TR_GRANDFATHERED = "LENTES_TR_GRANDFATHERED"
+LENTES_TR_SIN_VEREDICTOS_MSG = "MEDICION_FALLIDA: ficha sin veredictos"
 REDACTADA_POR_KEY = "redactada_por"
 REDACTADA_POR_VALUES = ("tr", "co", "im")
 FICHA_CONTRACT_REL = ".agent/rules/common/backlog_ficha_contract.md"
@@ -311,7 +312,7 @@ def check_tr_lenses(ficha_text: str) -> tuple[int, list[str]]:
     parsed = parse_ficha_lenses(ficha_text)
     lenses = parsed["lentes"]
     if not lenses:
-        return 2, ["MEDICION_FALLIDA: ficha sin veredictos"]
+        return 2, [LENTES_TR_SIN_VEREDICTOS_MSG]
     unique_lenses = {
         (backend.casefold(), model.casefold()) for backend, model, _verdict in lenses
     }
@@ -786,20 +787,36 @@ def _run_ficha_contract_cli(parser: argparse.ArgumentParser, ficha: Path | None)
 
     Before: ``ficha`` es la ruta pasada con ``--check-ficha``.
     During: lee UTF-8 y delega en los contratos de ``redactada_por`` y
-        ``carril`` sin validar lentes.
+        ``carril``; si el contrato es conforme y el marcador es ``tr``,
+        valida también c-14 mediante ``check_tr_lenses``.
     After: imprime ambos bloques y devuelve el mayor rc 0/1/2.
     """
     if ficha is None:
         parser.error("--check-ficha exige una ruta")
     try:
         text = ficha.read_text(encoding="utf-8")
-        code, contract_lines, _value, _cause = check_ficha_contract(text)
+        code, contract_lines, marker, _cause = check_ficha_contract(text)
         carril_code, carril_lines, _carril, _carril_cause = check_ficha_carril(text)
+        lens_code = 0
+        lens_lines: list[str] = []
+        if code == 0 and marker == "tr":
+            try:
+                lens_code, lens_lines = check_tr_lenses(text)
+            except MeasurementError as exc:
+                lens_code, lens_lines = (
+                    1,
+                    [
+                        "VEREDICTO: LENTES_TR_NO_CONFORME",
+                        f"MEDICION_FALLIDA: {exc}",
+                    ],
+                )
+            if lens_code == 2 and lens_lines[:1] == [LENTES_TR_SIN_VEREDICTOS_MSG]:
+                lens_code = 1
     except (OSError, UnicodeDecodeError) as exc:
         print(f"MEDICION_FALLIDA: {exc}")
         return 2
-    print("\n".join([*contract_lines, *carril_lines]))
-    return max(code, carril_code)
+    print("\n".join([*contract_lines, *carril_lines, *lens_lines]))
+    return max(code, carril_code, lens_code)
 
 
 def git(repo: Path, *args: str) -> str:
