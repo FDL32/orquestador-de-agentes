@@ -1344,7 +1344,7 @@ def _collect_environment() -> dict:
                 / "sandbox"
                 / "test_runtime"
                 / f"session_{os.getpid()}"
-                / "f"
+                / "factory"
             )
         ),
     }

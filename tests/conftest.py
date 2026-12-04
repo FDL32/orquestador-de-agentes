@@ -601,7 +601,7 @@ def _restore_cwd() -> None:
 @pytest.fixture(scope="session")
 def tmp_path_factory() -> ProjectTmpPathFactory:
     """Project-local tmp_path factory."""
-    return ProjectTmpPathFactory(SESSION_RUNTIME_ROOT / "f")
+    return ProjectTmpPathFactory(SESSION_RUNTIME_ROOT / "factory")
 
 
 @pytest.fixture
