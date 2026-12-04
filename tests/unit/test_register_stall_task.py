@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -223,6 +224,41 @@ def test_generated_xml_is_guarded_and_whatif_is_default(
     assert not (task_box["ops"] / "task_registered.json").exists()
 
 
+def test_listen_mode_generates_arguments_accepted_by_real_telegram_parser(
+    task_box: dict[str, Path],
+    monkeypatch,
+) -> None:
+    listen = task_box["motor"] / "scripts" / "flight" / "telegram_inbox.py"
+    listen.write_bytes((ROOT / "scripts" / "flight" / "telegram_inbox.py").read_bytes())
+    _git(task_box["motor"], "add", "scripts/flight/telegram_inbox.py")
+    _git(task_box["motor"], "commit", "-qm", "listen fixture")
+    result = _run_ps([*_base_args(task_box), "-Mode", "Listen", "-WhatIf"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "--listen-task" in result.stdout
+    assert "--flight-dir" not in result.stdout
+
+    module = importlib.util.spec_from_file_location("telegram_listen_parser", listen)
+    loaded = importlib.util.module_from_spec(module)
+    module.loader.exec_module(loaded)
+    monkeypatch.setattr(loaded, "run_once", lambda _ops: 2)
+    assert loaded.main(["--listen-task", "--ops-dir", str(task_box["ops"])]) == 2
+
+
+def test_new_modes_reject_register_on_heartbeat_and_extra_flags(
+    task_box: dict[str, Path],
+) -> None:
+    heartbeat = _run_ps([*_base_args(task_box), "-Mode", "Heartbeat", "-Register"])
+    assert heartbeat.returncode == 2
+    hostile = _check_hostile(
+        task_box,
+        arguments=(
+            f'"{task_box["task"]}" --listen-task --ops-dir "{task_box["ops"]}" '
+            f'--flight-dir "{task_box["flight"]}" --unexpected'
+        ),
+    )
+    assert "REGISTER_STALL_REJECTED" in hostile
+
+
 @pytest.mark.parametrize(
     ("label", "changes"),
     [
@@ -360,3 +396,121 @@ def test_task_script_different_from_head_is_rejected(task_box: dict[str, Path]) 
     output = _run_ps(_base_args(task_box))
     assert output.returncode == 2
     assert "differs from HEAD" in output.stdout + output.stderr
+
+
+def test_integrated_head_mismatch_is_rejected_even_with_whatif(
+    task_box: dict[str, Path],
+) -> None:
+    """d-13: -IntegratedHead distinto de HEAD se rechaza, también en -WhatIf
+    (sin -Register efectivo; ninguna tarea de Windows se registra de verdad)."""
+    result = _run_ps(
+        [
+            *_base_args(task_box),
+            "-Mode",
+            "Vigilance",
+            "-IntegratedHead",
+            "0" * 40,
+            "-WhatIf",
+        ]
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "HEAD differs from -IntegratedHead" in result.stdout + result.stderr
+    assert not (task_box["ops"] / "task_registered.json").exists()
+
+
+def _listen_script(box: dict[str, Path]) -> Path:
+    """Añade y versiona telegram_inbox.py en el motor aislado del fixture."""
+    listen = box["motor"] / "scripts" / "flight" / "telegram_inbox.py"
+    listen.write_bytes((ROOT / "scripts" / "flight" / "telegram_inbox.py").read_bytes())
+    _git(box["motor"], "add", "scripts/flight/telegram_inbox.py")
+    _git(box["motor"], "commit", "-qm", "listen fixture")
+    return listen
+
+
+def _check_hostile_mode(box: dict[str, Path], mode: str, **changes: str) -> str:
+    xml = _write_xml(box, _expected_xml(box, **changes), "hostile.xml")
+    result = _run_ps([*_base_args(box), "-Mode", mode, "-XmlPath", str(xml), "-WhatIf"])
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert not (box["ops"] / "task_registered.json").exists()
+    return result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("label", "changes", "expected"),
+    [
+        (
+            "vigilance-wrong-flag",
+            lambda box: {
+                "arguments": (
+                    f'"{box["task"]}" --heartbeat-check --ops-dir "{box["ops"]}" '
+                    f'--flight-dir "{box["flight"]}"'
+                )
+            },
+            "Arguments must include --vigilance-check",
+        ),
+        (
+            "vigilance-extra-flag",
+            lambda box: {
+                "arguments": (
+                    f'"{box["task"]}" --vigilance-check --ops-dir "{box["ops"]}" '
+                    f'--flight-dir "{box["flight"]}" --extra'
+                )
+            },
+            "extra flag in Arguments",
+        ),
+        (
+            "vigilance-redirect",
+            lambda box: {
+                "arguments": (
+                    f'"{box["task"]}" --vigilance-check --ops-dir "{box["ops"]}" '
+                    f'--flight-dir "{box["flight"]}" > out.txt'
+                )
+            },
+            "forbidden command or redirection",
+        ),
+    ],
+)
+def test_vigilance_hostile_xml_is_rejected(
+    task_box: dict[str, Path], label: str, changes, expected: str
+) -> None:
+    """d-13: al menos 6 XML hostiles rechazados en Vigilance/Listen (mitad Vigilance)."""
+    output = _check_hostile_mode(task_box, "Vigilance", **changes(task_box))
+    assert expected in output, (label, output)
+
+
+@pytest.mark.parametrize(
+    ("label", "changes_suffix", "expected"),
+    [
+        (
+            "listen-wrong-flag",
+            lambda listen, box: (
+                f'"{listen}" --heartbeat-check --ops-dir "{box["ops"]}"'
+            ),
+            "Arguments must include --listen-task",
+        ),
+        (
+            "listen-flight-dir-not-allowed",
+            lambda listen, box: (
+                f'"{listen}" --listen-task --ops-dir "{box["ops"]}" '
+                f'--flight-dir "{box["flight"]}"'
+            ),
+            "Arguments are not exact",
+        ),
+        (
+            "listen-command-injection",
+            lambda listen, box: (
+                f'"{listen}" --listen-task --ops-dir "{box["ops"]}" -Command whoami'
+            ),
+            "forbidden command or redirection",
+        ),
+    ],
+)
+def test_listen_hostile_xml_is_rejected(
+    task_box: dict[str, Path], label: str, changes_suffix, expected: str
+) -> None:
+    """d-13: al menos 6 XML hostiles rechazados en Vigilance/Listen (mitad Listen)."""
+    listen = _listen_script(task_box)
+    output = _check_hostile_mode(
+        task_box, "Listen", arguments=changes_suffix(listen, task_box)
+    )
+    assert expected in output, (label, output)

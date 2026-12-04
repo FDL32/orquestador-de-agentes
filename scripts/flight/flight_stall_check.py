@@ -104,6 +104,8 @@ QUOTA_READ_MAX = 4096
 DIAG_TICKS = 2
 URGENTE_TICKS = 4
 TICK_GAP_MAX_MIN = 30
+VIGILANCE_PERIOD_S = 10 * 60
+WATCHDOG_STATE_NAME = "watchdog_state.json"
 OCIO_TICKS_MIN = 2
 OCIO_IM_MIN = 2
 GRACIA_IM_MIN = 5
@@ -3758,6 +3760,113 @@ def _reconcile(ca, out, found, a):
             ca.resolve(key, a.dry_run)
 
 
+def _watchdog_state(ops):
+    """Before: ``ops`` es el directorio de operación ya validado.
+    During: lee el estado exclusivo de vigilancia, tolerando ausencia o JSON inválido.
+    After: devuelve un diccionario nuevo sin tocar ``stall_state.json``.
+    """
+    path = Path(ops) / WATCHDOG_STATE_NAME
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        value = {}
+    return value if isinstance(value, dict) else {}
+
+
+def _save_watchdog_state(ops, state):
+    """Before: ``state`` contiene solo contadores y timestamps de vigilancia.
+    During: escribe el estado propio de forma atómica y sin copiar el estado del latido.
+    After: ``watchdog_state.json`` contiene una instantánea completa del watchdog.
+    """
+    path = Path(ops) / WATCHDOG_STATE_NAME
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps(state, sort_keys=True), encoding="utf-8", newline="\n"
+        )
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _load_t3_delivery():
+    """Before: ``t3_delivery.py`` está junto al detector.
+    During: carga el módulo por ruta absoluta, también en ejecución fría.
+    After: devuelve el módulo de entrega sin importar el cwd.
+    """
+    import importlib.util
+
+    delivery_path = Path(__file__).with_name("t3_delivery.py")
+    spec = importlib.util.spec_from_file_location("flight_t3_delivery", delivery_path)
+    if spec is None or spec.loader is None:
+        raise ImportError("t3_delivery.py no disponible")
+    delivery = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(delivery)
+    return delivery
+
+
+def _vigilance_run(a, ca, ops, causes, fatal):
+    """Before: ``ca`` está configurado y la rama vigilancia es exclusiva.
+    During: persiste contadores, ejecuta detectores, despierta una vez si es accionable
+        y renueva ``ts_vigilancia`` únicamente después de ENTREGADO.
+    After: devuelve rc 0/2 y solo modifica ``watchdog_state.json`` salvo el buzón de wake.
+    """
+    state = _watchdog_state(ops)
+    state["detector_ticks"] = int(state.get("detector_ticks", 0) or 0) + 1
+    if a.dry_run:
+        return 0
+    _save_watchdog_state(ops, state)
+    out = {}
+    detector = None if a.test_detector == "todos" else a.test_detector
+    found, broke = _detect(out, state, detector)
+    poller_stale = _telegram_poller_stale(Path(ops) / "telegram_poller_heartbeat.json")
+    if poller_stale:
+        found.append(("telegram-poller-parado", "URGENTE", "poller Telegram vencido"))
+    actionable = bool(broke or found or causes or fatal)
+    state["last_found"] = [key for key, _level, _what in found]
+    state["last_broke"] = bool(broke)
+    state["last_causes"] = list(causes)
+    state["last_fatal"] = bool(fatal)
+    if actionable:
+        fingerprint_parts = [(key, level) for key, level, _what in found]
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                [
+                    fingerprint_parts,
+                    sorted(causes),
+                    bool(fatal),
+                    state.get("episode", 0),
+                ],
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()[:24]
+        if state.get("active_fingerprint") != fingerprint:
+            delivery = _load_t3_delivery()
+            result = delivery.wake(
+                fingerprint,
+                "detectors",
+                json.dumps(
+                    {"found": found, "causes": causes, "fatal": bool(fatal)},
+                    ensure_ascii=False,
+                ),
+                ops_dir=ops,
+            )
+            if result.get("status") != "ENTREGADO":
+                _save_watchdog_state(ops, state)
+                return 2
+            state["active_fingerprint"] = fingerprint
+    else:
+        state.pop("active_fingerprint", None)
+        state["episode"] = int(state.get("episode", 0) or 0) + 1
+    _reconcile(ca, out, found, a)
+    state["ts_vigilancia"] = time.time()
+    _save_watchdog_state(ops, state)
+    return 2 if fatal else 0
+
+
 def _check_telegram_channel(ca, a):
     """Mide el estado del canal activado y avisa solo en estados no limpios.
 
@@ -4254,6 +4363,32 @@ def _check_parada_pipeline(ca, a):  # noqa: C901
     return rc
 
 
+def _telegram_poller_stale(path, now=None):
+    """Before: path apunta al heartbeat opcional del poller.
+    During: aplica exactamente el umbral de tres ciclos y el intervalo configurado.
+    After: devuelve None si nunca se desplegó, o un booleano de vencimiento.
+    """
+    if not path.is_file():
+        return None
+    try:
+        heartbeat = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        heartbeat = {}
+    if not isinstance(heartbeat, dict):
+        heartbeat = {}
+    try:
+        age_cycles = heartbeat.get("age_cycles", heartbeat.get("cycles_since"))
+        if age_cycles is None:
+            interval = float(os.environ.get("TELEGRAM_POLLER_INTERVAL_S", "60"))
+            stamp = float(heartbeat.get("updated_at", heartbeat.get("ts", 0)))
+            age_cycles = ((time.time() if now is None else now) - stamp) / max(
+                interval, 1.0
+            )
+        return float(age_cycles) > 3
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
 def _check_telegram_poller_liveness(ca, a):
     """Comprueba el heartbeat del poller sin convertirlo en detector seleccionable.
 
@@ -4268,24 +4403,10 @@ def _check_telegram_poller_liveness(ca, a):
     if ca.telegram_channel_status() != "ACTIVO":
         return 0
     path = ca.STATE.parent / "telegram_poller_heartbeat.json"
-    if not path.is_file():
+    stale = _telegram_poller_stale(path)
+    if stale is None:
         print("poller: NO_DESPLEGADO")
         return 0
-    try:
-        heartbeat = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        heartbeat = {}
-    if not isinstance(heartbeat, dict):
-        heartbeat = {}
-    age_cycles = heartbeat.get("age_cycles", heartbeat.get("cycles_since"))
-    try:
-        if age_cycles is None:
-            interval = float(os.environ.get("TELEGRAM_POLLER_INTERVAL_S", "60"))
-            stamp = float(heartbeat.get("updated_at", heartbeat.get("ts", 0)))
-            age_cycles = (time.time() - stamp) / max(interval, 1.0)
-        stale = float(age_cycles) > 3
-    except (TypeError, ValueError, OverflowError):
-        stale = True
     if not stale:
         return 0
     rc = ca.event(
@@ -4324,6 +4445,12 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
         print(f"STALL_CHECK_BROKEN: ops-dir: {str(exc)[:160]}")
         return 2
     CFG, causes, fatal = _resolve_paths(a, ops)
+    if getattr(a, "vigilance_check", False):
+        try:
+            return _vigilance_run(a, ca, ops, causes, fatal)
+        except Exception as exc:
+            print(f"STALL_CHECK_BROKEN: vigilance: {type(exc).__name__}")
+            return 2
     if fatal:
         print(f"STALL_CHECK_BROKEN: {fatal}")
         return 2
@@ -4446,6 +4573,11 @@ def main(argv=None):
         help="sondea ts_latido y escribe solo ts_tarea",
     )
     ap.add_argument(
+        "--vigilance-check",
+        action="store_true",
+        help="ejecuta la vigilancia sin tocar el estado del latido",
+    )
+    ap.add_argument(
         "--ops-dir", help=f"directorio de operacion; por defecto ${OPS_DIR_ENV}"
     )
     ap.add_argument(
@@ -4493,13 +4625,21 @@ def main(argv=None):
             "--test-detector exige 'todos' o uno de: "
             + ", ".join((*DETECTOR_NAMES, P8_DETECTOR_NAME))
         )
-    if a.heartbeat_check and (a.baseline or a.self_check or a.test_detector):
+    if a.heartbeat_check and (
+        a.baseline or a.self_check or a.test_detector or a.vigilance_check
+    ):
         ap.error(
             "--heartbeat-check no se combina con --baseline, --self-check ni "
             "--test-detector"
         )
     if a.heartbeat_check and (not a.ops_dir or not a.flight_dir):
         ap.error("--heartbeat-check exige --ops-dir y --flight-dir")
+    if a.vigilance_check and (
+        a.baseline or a.self_check or a.heartbeat_check or a.test_detector or a.p8_gaps
+    ):
+        ap.error("--vigilance-check no se combina con otros modos de tick")
+    if a.vigilance_check and not a.ops_dir:
+        ap.error("--vigilance-check exige --ops-dir")
     if a.p8_gaps and (
         a.baseline or a.self_check or a.heartbeat_check or a.test_detector
     ):

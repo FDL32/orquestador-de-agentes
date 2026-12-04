@@ -103,17 +103,22 @@ def _update(
     return {"update_id": update_id, "message": message}
 
 
-def _callback(update_id=1, data="q1:q-1:1", *, user=111, chat=111, date=2_000_000_000):
+def _callback(
+    update_id=1, data="q1:q-1:1", *, user=111, chat=111, date=2_000_000_000, text=None
+):
+    message = {
+        "message_id": update_id + 1000,
+        "date": date,
+        "chat": {"id": chat, "type": "private"},
+    }
+    if text is not None:
+        message["text"] = text
     return {
         "update_id": update_id,
         "callback_query": {
             "id": f"cb-{update_id}",
             "from": {"id": user},
-            "message": {
-                "message_id": update_id + 1000,
-                "date": date,
-                "chat": {"id": chat, "type": "private"},
-            },
+            "message": message,
             "data": data,
         },
     }
@@ -171,6 +176,71 @@ def test_d01_lease_viva_impide_get_updates_y_escribe_heartbeat(
     inbox.m.GET_UPDATES = []
     assert inbox.m.run_once(inbox.ops) == 0
     assert (inbox.ops / inbox.m.HEARTBEAT_NAME).exists()
+
+
+def test_141d_d09_listen_task_keeps_polling_when_t3_wake_fails(inbox, monkeypatch):
+    inbox.m.LISTEN_TASK_MODE = True
+    inbox.m.GET_UPDATES = [_update(101, "mensaje durable")]
+    monkeypatch.setattr(inbox.m, "_watchdog_alarm_if_stale", lambda _ops: True)
+    assert inbox.m.run_once(inbox.ops) == 0
+    rows = _jsonl(inbox, inbox.m.MAILBOX_NAME)
+    assert rows[-1]["delivery_id"] == "telegram:101"
+    assert (inbox.ops / "delivery_inbox.jsonl").exists()
+
+
+def test_141d_d12_watchdog_has_startup_grace_and_episode_dedupe(inbox, monkeypatch):
+    inbox.m.LISTEN_TASK_MODE = True
+    calls = []
+    monkeypatch.setattr(
+        inbox.m.ca,
+        "notify_telegram",
+        lambda *_args, **_kwargs: calls.append(1) or {"ok": False},
+    )
+    assert inbox.m._watchdog_alarm_if_stale(inbox.ops) is True
+    assert calls == []
+    (inbox.ops / "watchdog_state.json").write_text(
+        json.dumps({"ts_vigilancia": inbox.m._now() - 1300}), encoding="utf-8"
+    )
+    assert inbox.m._watchdog_alarm_if_stale(inbox.ops) is True
+    assert inbox.m._watchdog_alarm_if_stale(inbox.ops) is True
+    assert calls == [1]
+
+
+def test_listen_pending_wake_retries_then_delivers_without_duplicate_rows(
+    inbox, monkeypatch
+):
+    row = {"ref": "telegram:retry", "source": "telegram", "summary": "mensaje"}
+    (inbox.ops / "delivery_inbox.jsonl").write_text(
+        json.dumps(row) + "\n", encoding="utf-8"
+    )
+    attempts = []
+    monkeypatch.setattr(
+        inbox.m,
+        "_wake_delivery_row",
+        lambda *_args: (attempts.append(1), len(attempts) >= 2)[1],
+    )
+    clock = [100.0]
+    monkeypatch.setattr(inbox.m, "_now", lambda: clock[0])
+    inbox.m._retry_listen_wakes(inbox.ops)
+    clock[0] = 102.0
+    inbox.m._retry_listen_wakes(inbox.ops)
+    assert len(attempts) == 2
+    assert len(_jsonl(inbox, "delivery_inbox.jsonl")) == 1
+
+
+def test_watchdog_missing_file_alarms_after_two_startup_periods(inbox, monkeypatch):
+    now = [100.0]
+    calls = []
+    monkeypatch.setattr(inbox.m, "_now", lambda: now[0])
+    monkeypatch.setattr(
+        inbox.m.ca,
+        "notify_telegram",
+        lambda *_args, **_kwargs: calls.append(1) or {"ok": True},
+    )
+    assert inbox.m._watchdog_alarm_if_stale(inbox.ops) is True
+    now[0] += 20 * 60 + 1
+    assert inbox.m._watchdog_alarm_if_stale(inbox.ops) is True
+    assert calls == [1]
 
 
 def test_d02_filtro_allowlist_chat_y_antiguedad(inbox):
@@ -1206,3 +1276,118 @@ def test_d20_legacy_question_is_readable(inbox):
     assert (
         inbox.m.load_questions(inbox.ops)["legacy"]["botones_cerrados"] == "no_aplica"
     )
+
+
+def test_141d_d09_d17_orden_autoridad_aceptada_despierta_por_buzon(inbox, monkeypatch):
+    """T3-284 (141d): un callback ACEPTADO (option 1) de orden_autoridad debe dejar
+    fila en MAILBOX_NAME -- donde ``_wake_listen_update`` busca -- y disparar el
+    wake (fila en ``delivery_inbox.jsonl`` con ref telegram:<update_id>), ademas de
+    la fila en ORDERS_NAME ya cubierta por d13."""
+    inbox.m.LISTEN_TASK_MODE = True
+    monkeypatch.setattr(inbox.m, "_watchdog_alarm_if_stale", lambda _ops: True)
+    _question(inbox, "q-si")
+    inbox.m.GET_UPDATES = [_callback(1, "q1:q-si:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    mailbox_rows = _jsonl(inbox, inbox.m.MAILBOX_NAME)
+    assert any(row.get("update_id") == 1 for row in mailbox_rows)
+    assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 1
+    delivery_rows = _jsonl(inbox, "delivery_inbox.jsonl")
+    assert any(row.get("ref") == "telegram:1" for row in delivery_rows)
+
+
+def test_141d_wake_summary_dice_si_para_orden_autoridad_aceptada(inbox, monkeypatch):
+    """CO-260: el summary del wake debe decir sin ambiguedad que fue "si", con
+    question_id, y conservar el texto original de la pregunta."""
+    inbox.m.LISTEN_TASK_MODE = True
+    monkeypatch.setattr(inbox.m, "_watchdog_alarm_if_stale", lambda _ops: True)
+    _question(inbox, "q-resumen-si")
+    inbox.m.GET_UPDATES = [
+        _callback(41, "q1:q-resumen-si:1", text="autorizas hazlo ya? si/no")
+    ]
+    assert inbox.m.run_once(inbox.ops) == 0
+    row = next(
+        r
+        for r in _jsonl(inbox, "delivery_inbox.jsonl")
+        if r.get("ref") == "telegram:41"
+    )
+    assert "orden_autoridad=si" in row["summary"]
+    assert "orden_autoridad=no" not in row["summary"]
+    assert "q-resumen-si" in row["summary"]
+    assert "autorizas hazlo ya? si/no" in row["summary"]
+
+
+def test_141d_wake_summary_dice_no_para_orden_autoridad_rechazada(inbox, monkeypatch):
+    """CO-260: el "no" debe leerse de forma distinta del "si" en el mismo buzon."""
+    inbox.m.LISTEN_TASK_MODE = True
+    monkeypatch.setattr(inbox.m, "_watchdog_alarm_if_stale", lambda _ops: True)
+    _question(inbox, "q-resumen-no")
+    inbox.m.GET_UPDATES = [
+        _callback(42, "q1:q-resumen-no:0", text="autorizas hazlo ya? si/no")
+    ]
+    assert inbox.m.run_once(inbox.ops) == 0
+    row = next(
+        r
+        for r in _jsonl(inbox, "delivery_inbox.jsonl")
+        if r.get("ref") == "telegram:42"
+    )
+    assert "orden_autoridad=no" in row["summary"]
+    assert "orden_autoridad=si" not in row["summary"]
+    assert "q-resumen-no" in row["summary"]
+
+
+def test_141d_wake_summary_dice_opcion_para_accepted_c8(inbox, monkeypatch):
+    """CO-260: una pregunta C-8 (no orden_autoridad) tambien debe decir que es una
+    respuesta y que opcion se eligio, no solo repetir la pregunta."""
+    inbox.m.LISTEN_TASK_MODE = True
+    monkeypatch.setattr(inbox.m, "_watchdog_alarm_if_stale", lambda _ops: True)
+    _question(inbox, "q-resumen-c8", tipo="decision_proceso")
+    inbox.m.GET_UPDATES = [
+        _callback(43, "q1:q-resumen-c8:1", text="elige una opcion del proceso")
+    ]
+    assert inbox.m.run_once(inbox.ops) == 0
+    row = next(
+        r
+        for r in _jsonl(inbox, "delivery_inbox.jsonl")
+        if r.get("ref") == "telegram:43"
+    )
+    assert "opcion=1" in row["summary"]
+    assert "q-resumen-c8" in row["summary"]
+    assert "elige una opcion del proceso" in row["summary"]
+
+
+def test_141d_orden_autoridad_aceptada_no_aparece_en_pendientes(inbox, monkeypatch):
+    """CO-260: --pendientes es para notas libres por rutear; una fila ya resuelta
+    por botones no debe aparecer ahi como si fuera un mensaje del usuario."""
+    inbox.m.LISTEN_TASK_MODE = True
+    monkeypatch.setattr(inbox.m, "_watchdog_alarm_if_stale", lambda _ops: True)
+    _question(inbox, "q-no-pendiente")
+    inbox.m.GET_UPDATES = [_callback(44, "q1:q-no-pendiente:1")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    import io
+    from contextlib import redirect_stdout
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert inbox.m.main(["--ops-dir", str(inbox.ops), "--pendientes"]) == 0
+    printed_update_ids = {
+        json.loads(line)["update_id"]
+        for line in buf.getvalue().splitlines()
+        if line.strip()
+    }
+    assert 44 not in printed_update_ids
+
+
+def test_141d_d09_d17_orden_autoridad_rechazada_tambien_despierta(inbox, monkeypatch):
+    """La opcion "no" (option 0) de orden_autoridad tambien es una respuesta valida
+    del usuario: debe dejar fila en MAILBOX_NAME y disparar el wake, sin crear
+    fila en ORDERS_NAME."""
+    inbox.m.LISTEN_TASK_MODE = True
+    monkeypatch.setattr(inbox.m, "_watchdog_alarm_if_stale", lambda _ops: True)
+    _question(inbox, "q-no")
+    inbox.m.GET_UPDATES = [_callback(2, "q1:q-no:0")]
+    assert inbox.m.run_once(inbox.ops) == 0
+    mailbox_rows = _jsonl(inbox, inbox.m.MAILBOX_NAME)
+    assert any(row.get("update_id") == 2 for row in mailbox_rows)
+    assert len(_jsonl(inbox, inbox.m.ORDERS_NAME)) == 0
+    delivery_rows = _jsonl(inbox, "delivery_inbox.jsonl")
+    assert any(row.get("ref") == "telegram:2" for row in delivery_rows)

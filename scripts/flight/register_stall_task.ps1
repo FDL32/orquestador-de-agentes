@@ -7,7 +7,10 @@ param(
     [string]$TaskName = "orquestador-flight-stall",
     [string]$XmlPath,
     [switch]$Register,
-    [switch]$WhatIf
+    [switch]$WhatIf,
+    [ValidateSet("Heartbeat", "Vigilance", "Listen")]
+    [string]$Mode = "Heartbeat",
+    [string]$IntegratedHead
 )
 
 Set-StrictMode -Version Latest
@@ -74,8 +77,14 @@ function Get-CurrentSid {
     }
 }
 
-function New-ExpectedArguments([string]$ScriptPath, [string]$Ops, [string]$Flight) {
-    return '"' + $ScriptPath + '" --heartbeat-check --ops-dir "' + $Ops + '" --flight-dir "' + $Flight + '"'
+function New-ExpectedArguments([string]$ScriptPath, [string]$Ops, [string]$Flight, [string]$TaskMode) {
+    $flag = switch ($TaskMode) {
+        "Vigilance" { "--vigilance-check" }
+        "Listen" { "--listen-task" }
+        default { "--heartbeat-check" }
+    }
+    $flightArg = if ($TaskMode -eq "Listen") { "" } else { ' --flight-dir "' + $Flight + '"' }
+    return '"' + $ScriptPath + '" ' + $flag + ' --ops-dir "' + $Ops + '"' + $flightArg
 }
 
 function Read-Node([System.Xml.XmlNode]$Node, [string]$Name) {
@@ -94,7 +103,8 @@ function Assert-TaskXml(
     [string]$Python,
     [string]$Ops,
     [string]$Flight,
-    [string]$Script
+    [string]$Script,
+    [string]$TaskMode
 ) {
     $currentSid = Get-CurrentSid
     $rootChildren = Get-ElementChildren $Document.DocumentElement
@@ -206,16 +216,21 @@ function Assert-TaskXml(
     if ($arguments -match '(?i)(cmd\.exe|[<>|]|-Command|-EncodedCommand|-c\b|ExecutionPolicy|Bypass)') {
         Fail "forbidden command or redirection in Arguments"
     }
-    if ($arguments -notmatch '--heartbeat-check') { Fail "Arguments must include --heartbeat-check" }
-    if ($arguments -match '(?i)--(?!heartbeat-check\b|ops-dir\b|flight-dir\b)') {
+    $expectedFlag = switch ($TaskMode) {
+        "Vigilance" { "--vigilance-check" }
+        "Listen" { "--listen-task" }
+        default { "--heartbeat-check" }
+    }
+    if ($arguments -notmatch [regex]::Escape($expectedFlag)) { Fail "Arguments must include $expectedFlag" }
+    if ($arguments -match '(?i)--(?!heartbeat-check\b|vigilance-check\b|listen-task\b|ops-dir\b|flight-dir\b)') {
         Fail "extra flag in Arguments"
     }
-    $expected = New-ExpectedArguments $Script $Ops $Flight
+    $expected = New-ExpectedArguments $Script $Ops $Flight $TaskMode
     if ($arguments -cne $expected) { Fail "Arguments are not exact" }
     return $true
 }
 
-function New-TaskXml([string]$Sid, [string]$Motor, [string]$Python, [string]$Ops, [string]$Flight, [string]$Script) {
+function New-TaskXml([string]$Sid, [string]$Motor, [string]$Python, [string]$Ops, [string]$Flight, [string]$Script, [string]$TaskMode) {
     $doc = [Xml.XmlDocument]::new()
     $decl = $doc.CreateXmlDeclaration("1.0", "UTF-8", $null)
     [void]$doc.AppendChild($decl)
@@ -258,7 +273,7 @@ function New-TaskXml([string]$Sid, [string]$Motor, [string]$Python, [string]$Ops
     $actions = $doc.CreateElement("Actions", $task.NamespaceURI)
     $actions.SetAttribute("Context", "Author")
     $exec = $doc.CreateElement("Exec", $task.NamespaceURI)
-    foreach ($item in @(@("Command", $Python), @("Arguments", (New-ExpectedArguments $Script $Ops $Flight)), @("WorkingDirectory", $Motor))) {
+    foreach ($item in @(@("Command", $Python), @("Arguments", (New-ExpectedArguments $Script $Ops $Flight $TaskMode)), @("WorkingDirectory", $Motor))) {
         $node = $doc.CreateElement($item[0], $task.NamespaceURI)
         $node.InnerText = $item[1]
         [void]$exec.AppendChild($node)
@@ -271,11 +286,14 @@ function New-TaskXml([string]$Sid, [string]$Motor, [string]$Python, [string]$Ops
 try {
     if ($Register -and $WhatIf) { Fail "-Register and -WhatIf cannot be combined" }
     if (-not $Register) { $WhatIf = $true }
+    if ($Register -and $Mode -eq "Heartbeat") { Fail "-Register is forbidden for Heartbeat mode" }
+    if ($Register -and [string]::IsNullOrWhiteSpace($IntegratedHead)) { Fail "-IntegratedHead is required for -Register" }
     if ([string]::IsNullOrWhiteSpace($MotorRoot)) { $MotorRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path }
     $motor = Resolve-AbsoluteDirectory $MotorRoot "MotorRoot"
-    $script = Resolve-Existing (Join-Path $motor "scripts\flight\flight_stall_check.py") "flight_stall_check.py"
+    $scriptLeaf = if ($Mode -eq "Listen") { "telegram_inbox.py" } else { "flight_stall_check.py" }
+    $script = Resolve-Existing (Join-Path $motor ("scripts\flight\" + $scriptLeaf)) $scriptLeaf
     if (-not (Is-Under $script $motor)) { Fail "task script is outside motor-root" }
-    $relative = "scripts/flight/flight_stall_check.py"
+    $relative = "scripts/flight/$scriptLeaf"
     [void](Invoke-Git @("-C", $motor, "ls-files", "-z", "--error-unmatch", "--", $relative))
     $workHash = Invoke-Git @("-C", $motor, "hash-object", "--", $script)
     $headHash = Invoke-Git @("-C", $motor, "rev-parse", ("HEAD:" + $relative))
@@ -291,14 +309,32 @@ try {
     $sid = Get-CurrentSid
     if ($sid -eq "S-1-5-18") { Fail "current user is SYSTEM/S-1-5-18" }
     if ([string]::IsNullOrWhiteSpace($XmlPath)) {
-        $document = New-TaskXml $sid $motor $python $ops $flight $script
+        $document = New-TaskXml $sid $motor $python $ops $flight $script $Mode
         $source = "generated"
     } else {
         $xmlFile = Resolve-Existing $XmlPath "XmlPath"
         try { $document = [Xml.XmlDocument]::new(); $document.Load($xmlFile) } catch { Fail "invalid XML: $xmlFile" }
         $source = "input"
     }
-    [void](Assert-TaskXml $document $motor $python $ops $flight $script)
+    [void](Assert-TaskXml $document $motor $python $ops $flight $script $Mode)
+    if (-not [string]::IsNullOrWhiteSpace($IntegratedHead)) {
+        $head = Invoke-Git @("-C", $motor, "rev-parse", "HEAD")
+        if ($head -cne $IntegratedHead) { Fail "HEAD differs from -IntegratedHead" }
+        [void](Invoke-Git @("-C", $motor, "merge-base", "--is-ancestor", $IntegratedHead, "flight/vuelo-20261026b"))
+        foreach ($required in @(
+            "scripts/flight/flight_stall_check.py",
+            "scripts/flight/telegram_inbox.py",
+            "scripts/flight/t3_delivery.py",
+            "scripts/flight/comms_alert.py",
+            "scripts/flight/register_stall_task.ps1"
+        )) {
+            [void](Invoke-Git @("-C", $motor, "ls-files", "-z", "--error-unmatch", "--", $required))
+            $requiredPath = Join-Path $motor ($required -replace '/', '\\')
+            $workRequiredHash = Invoke-Git @("-C", $motor, "hash-object", "--", $requiredPath)
+            $headRequiredHash = Invoke-Git @("-C", $motor, "rev-parse", ("HEAD:" + $required))
+            if ($workRequiredHash -cne $headRequiredHash) { Fail "$required differs from HEAD" }
+        }
+    }
     $xmlText = $document.OuterXml
     if ($WhatIf) {
         Write-Output "REGISTER_STALL_WHATIF: XML $source validated; no task registered"

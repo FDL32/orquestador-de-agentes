@@ -8203,6 +8203,195 @@ def test_wot248d_d09_tick_normal_llama_una_vez(box, monkeypatch):
     assert calls == [1]
 
 
+def test_141d_d01_vigilance_no_action_renews_only_watchdog(box, monkeypatch):
+    stall_state = box.ops / "stall_state.json"
+    before = stall_state.read_bytes() if stall_state.exists() else None
+    monkeypatch.setattr(box.m, "_detect", lambda *_args: ([], False))
+    monkeypatch.setattr(box.m, "_reconcile", lambda *_args: None)
+    args = types.SimpleNamespace(dry_run=False, test_detector=None)
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], None) == 0
+    assert (stall_state.read_bytes() if stall_state.exists() else None) == before
+    assert "ts_vigilancia" in json.loads(
+        (box.ops / "watchdog_state.json").read_text(encoding="utf-8")
+    )
+
+
+def test_141d_d06_vigilance_preserves_stall_task_and_heartbeat_bytes(box, monkeypatch):
+    protected = [box.ops / name for name in ("stall_state.json", "task_state.json")]
+    for path in protected:
+        path.write_bytes(b'{"sentinel":true}\n')
+    heartbeat = box.ops / "telegram_poller_heartbeat.json"
+    heartbeat.write_bytes(b'{"ts_latido":123,"age_cycles":0}\n')
+    before = [path.read_bytes() for path in (*protected, heartbeat)]
+    monkeypatch.setattr(box.m, "_detect", lambda *_args: ([], False))
+    monkeypatch.setattr(box.m, "_reconcile", lambda *_args: None)
+    args = types.SimpleNamespace(dry_run=False, test_detector=None)
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], None) == 0
+    assert [path.read_bytes() for path in (*protected, heartbeat)] == before
+
+
+def test_141d_d03_vigilance_actionable_wakes_once_and_fatal_is_rc2(box, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        box.m, "_detect", lambda *_args: ([("detector-roto", "AVISO", "x")], True)
+    )
+    monkeypatch.setattr(box.m, "_reconcile", lambda *_args: None)
+    monkeypatch.setattr(
+        box.m,
+        "_load_t3_delivery",
+        lambda: types.SimpleNamespace(
+            wake=lambda *args, **kwargs: (
+                calls.append((args, kwargs)) or {"status": "ENTREGADO"}
+            )
+        ),
+    )
+    args = types.SimpleNamespace(dry_run=False, test_detector=None)
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], "config-fatal") == 2
+    assert len(calls) == 1
+    assert calls[0][0][0] != ""
+
+
+def test_141d_d07_fingerprint_ignores_what_and_reopens_after_clear(box, monkeypatch):
+    calls = []
+    found = [("detector-roto", "AVISO", "minute 1")]
+    monkeypatch.setattr(box.m, "_detect", lambda *_args: (found, True))
+    monkeypatch.setattr(box.m, "_reconcile", lambda *_args: None)
+    monkeypatch.setattr(
+        box.m,
+        "_load_t3_delivery",
+        lambda: types.SimpleNamespace(
+            wake=lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO"}
+        ),
+    )
+    args = types.SimpleNamespace(dry_run=False, test_detector=None)
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], None) == 0
+    found[0] = ("detector-roto", "AVISO", "minute 2")
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], None) == 0
+    assert len(calls) == 1
+    monkeypatch.setattr(box.m, "_detect", lambda *_args: ([], False))
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], None) == 0
+    monkeypatch.setattr(box.m, "_detect", lambda *_args: (found, True))
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], None) == 0
+    assert len(calls) == 2
+
+
+def test_141d_d08_watchdog_counter_survives_two_ticks(box, monkeypatch):
+    monkeypatch.setattr(box.m, "_detect", lambda *_args: ([], False))
+    monkeypatch.setattr(box.m, "_reconcile", lambda *_args: None)
+    args = types.SimpleNamespace(dry_run=False, test_detector=None)
+    box.m._vigilance_run(args, box.ca, box.ops, [], None)
+    box.m._vigilance_run(args, box.ca, box.ops, [], None)
+    state = json.loads((box.ops / "watchdog_state.json").read_text(encoding="utf-8"))
+    assert state["detector_ticks"] == 2
+
+
+def test_141d_d08_real_detector_second_tick_uses_durable_state(box, monkeypatch):
+    calls = []
+
+    def detector(out, state, detector):
+        calls.append(state.get("detector_ticks"))
+        if state.get("detector_ticks") == 2:
+            return ([("detector-roto", "AVISO", "second")], False)
+        return ([], False)
+
+    monkeypatch.setattr(box.m, "_detect", detector)
+    monkeypatch.setattr(box.m, "_reconcile", lambda *_args: None)
+    monkeypatch.setattr(
+        box.m,
+        "_load_t3_delivery",
+        lambda: types.SimpleNamespace(
+            wake=lambda *args, **kwargs: {"status": "ENTREGADO"}
+        ),
+    )
+    args = types.SimpleNamespace(dry_run=False, test_detector=None)
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], None) == 0
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], None) == 0
+    assert calls == [1, 2]
+    assert (
+        json.loads((box.ops / "watchdog_state.json").read_text())["detector_ticks"] == 2
+    )
+
+
+def test_141d_d12_poller_formula_is_shared_and_boundary_is_three_cycles(
+    box, monkeypatch
+):
+    heartbeat = box.ops / "telegram_poller_heartbeat.json"
+    heartbeat.write_text(json.dumps({"age_cycles": 3}), encoding="utf-8")
+    assert box.m._telegram_poller_stale(heartbeat) is False
+    heartbeat.write_text(json.dumps({"age_cycles": 3.01}), encoding="utf-8")
+    assert box.m._telegram_poller_stale(heartbeat) is True
+
+
+def test_141d_d12_vigilance_wakes_when_poller_heartbeat_expires(box, monkeypatch):
+    (box.ops / "telegram_poller_heartbeat.json").write_text(
+        json.dumps({"age_cycles": 4}), encoding="utf-8"
+    )
+    calls = []
+    monkeypatch.setattr(box.m, "_detect", lambda *_args: ([], False))
+    monkeypatch.setattr(box.m, "_reconcile", lambda *_args: None)
+    monkeypatch.setattr(
+        box.m,
+        "_load_t3_delivery",
+        lambda: types.SimpleNamespace(
+            wake=lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO"}
+        ),
+    )
+    args = types.SimpleNamespace(dry_run=False, test_detector=None)
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], None) == 0
+    assert calls and calls[0][1] == "detectors"
+
+
+def test_141d_d14_ast_census_has_no_model_or_delegate_calls():
+    import ast
+
+    paths = [
+        Path(__file__).parents[2] / "scripts" / "flight" / name
+        for name in ("flight_stall_check.py", "telegram_inbox.py", "t3_delivery.py")
+    ]
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        imported = {
+            alias.name.lower()
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+        }
+        assert not any(
+            token in name
+            for name in imported
+            for token in ("opencode", "ensemble_dispatch", "t3_thread_send")
+        )
+        assert not any(
+            isinstance(node, ast.Call)
+            and (
+                (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in {"delegate_task", "t3_thread_send"}
+                )
+                or (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"delegate_task", "t3_thread_send"}
+                )
+            )
+            for node in ast.walk(tree)
+        )
+
+
+def test_141d_d13_vigilance_is_exclusive_with_heartbeat(box):
+    with pytest.raises(SystemExit) as exc:
+        box.m.main(
+            [
+                "--ops-dir",
+                str(box.ops),
+                "--flight-dir",
+                str(box.flight),
+                "--vigilance-check",
+                "--heartbeat-check",
+            ]
+        )
+    assert exc.value.code == 2
+
+
 def test_wot248d_d05_superada_con_parentesis_libre_cierra(box, capsys):
     """D5: una clausura SUPERADA con parentesis libre elimina el hallazgo.
 

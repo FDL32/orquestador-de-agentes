@@ -72,6 +72,188 @@ ROLE_ALIASES = {
 AFFIRMATIVE = {"si", "sí", "vale", "ok", "confirmo", "de acuerdo"}
 API_TRANSPORT = None
 GET_UPDATES = None
+LISTEN_TASK_MODE = False
+LISTEN_RETRY_NAME = "listen_t3_retry.json"
+LISTEN_RETRY_LIMIT = 3
+LISTEN_RETRY_DELAY_S = 1.0
+
+
+def _wake_delivery_row(ops_dir, row):
+    """Despierta T3 para una fila durable, sin releer el texto del POST.
+
+    Before: ``row`` procede del buzón Telegram o del buzón de entrega.
+    During: carga el texto local y ejecuta el camino único de ``t3_delivery``.
+    After: devuelve ``True`` solo si la confirmación del hilo fue positiva.
+    """
+    path = Path(__file__).with_name("t3_delivery.py")
+    spec = importlib.util.spec_from_file_location("telegram_t3_delivery", path)
+    if spec is None or spec.loader is None:
+        return False
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        result = module.wake(
+            str(row.get("ref") or row.get("delivery_id")),
+            "telegram",
+            str(row.get("texto") or row.get("summary") or "update Telegram"),
+            ops_dir=ops_dir,
+        )
+    except Exception:
+        return False
+    return result.get("status") == "ENTREGADO"
+
+
+def _listen_retry_state(ops_dir):
+    state = _read_json(_ops_path(ops_dir, LISTEN_RETRY_NAME), {})
+    return state if isinstance(state, dict) else {}
+
+
+def _record_listen_retry(ops_dir, ref, delivered):
+    """Persiste reintentos acotados sin duplicar filas del buzón.
+
+    Before: ``ref`` identifica una fila de ``delivery_inbox.jsonl``.
+    During: incrementa el intento fallido o elimina el pendiente confirmado.
+    After: el siguiente ciclo puede reintentar hasta el límite configurado.
+    """
+    path = _ops_path(ops_dir, LISTEN_RETRY_NAME)
+    state = _listen_retry_state(ops_dir)
+    refs = state.get("refs") if isinstance(state.get("refs"), dict) else {}
+    if delivered:
+        refs.pop(ref, None)
+    else:
+        current = refs.get(ref) if isinstance(refs.get(ref), dict) else {}
+        attempts = int(current.get("attempts", 0) or 0) + 1
+        refs[ref] = {
+            "attempts": attempts,
+            "next_retry_at": _now() + LISTEN_RETRY_DELAY_S,
+        }
+    _atomic_write(path, {"refs": refs})
+
+
+def _retry_listen_wakes(ops_dir):
+    """Reintenta pendientes Telegram ya persistidos antes de consumir updates.
+
+    Before: ``delivery_inbox.jsonl`` puede contener entregas no confirmadas.
+    During: reintenta cada referencia elegible y respeta el tope por episodio.
+    After: no crea una segunda fila para la misma referencia.
+    """
+    rows = _read_lines(_ops_path(ops_dir, "delivery_inbox.jsonl"))
+    state = _listen_retry_state(ops_dir)
+    refs = state.get("refs") if isinstance(state.get("refs"), dict) else {}
+    for row in rows:
+        ref = str(row.get("ref", ""))
+        if row.get("source") != "telegram" or not ref or row.get("confirmed"):
+            continue
+        current = refs.get(ref) if isinstance(refs.get(ref), dict) else {}
+        if int(current.get("attempts", 0) or 0) >= LISTEN_RETRY_LIMIT:
+            continue
+        if float(current.get("next_retry_at", 0) or 0) > _now():
+            continue
+        delivered = _wake_delivery_row(ops_dir, row)
+        _record_listen_retry(ops_dir, ref, delivered)
+
+
+def _wake_summary(row):
+    """Resumen inequívoco de una fila del buzón para el wake de T3.
+
+    Before: ``row`` puede ser una nota C-9 libre o una respuesta a botones C-8/C-10;
+        el texto crudo (``texto``/``motivo``) es, para un callback, la pregunta del
+        bot, no lo que el usuario eligió.
+    During: si la fila trae ``resuelta_opcion`` antepone qué opción eligió el
+        usuario (``si``/``no`` con su ``question_id`` en orden_autoridad; el número
+        de opción con su ``question_id`` en cualquier otra pregunta C-8) al texto
+        original, sin tocar lo que ya se escribió en ``ORDERS_NAME``.
+    After: devuelve el texto que ``t3_delivery.wake`` persistirá como motivo.
+    """
+    base = str(row.get("texto") or row.get("motivo") or "")
+    opcion = row.get("resuelta_opcion")
+    if opcion is None:
+        return base
+    question_id = row.get("question_id")
+    if row.get("tipo") == "orden_autoridad":
+        elegido = "si" if opcion == 1 else "no"
+        return f"respuesta orden_autoridad={elegido} question_id={question_id}: {base}"
+    return f"respuesta pregunta opcion={opcion} question_id={question_id}: {base}"
+
+
+def _wake_listen_update(ops_dir, update_id):
+    """Before: el update ya fue persistido en el buzón Telegram.
+    During: relee la fila durable, carga ``t3_delivery`` y despierta por su ref.
+    After: devuelve ``True`` si la entrega confirmada fue aceptada.
+    """
+    if not LISTEN_TASK_MODE:
+        return True
+    rows = _read_lines(_ops_path(ops_dir, MAILBOX_NAME))
+    row = next(
+        (item for item in reversed(rows) if item.get("update_id") == update_id), None
+    )
+    if row is None:
+        return False
+    delivered = _wake_delivery_row(
+        ops_dir,
+        {
+            "ref": str(row.get("delivery_id") or f"telegram:{update_id}"),
+            "texto": _wake_summary(row),
+        },
+    )
+    _record_listen_retry(
+        ops_dir, str(row.get("delivery_id") or f"telegram:{update_id}"), delivered
+    )
+    return delivered
+
+
+def _watchdog_alarm_if_stale(ops_dir):  # noqa: C901
+    """Before: ops_dir puede contener ``watchdog_state.json`` del detector.
+    During: comprueba la fórmula de dos periodos y pide una alarma confirmada.
+    After: devuelve true si no hay alarma pendiente o el envío fue confirmado.
+    """
+    watchdog_path = _ops_path(ops_dir, "watchdog_state.json")
+    alert_path = _ops_path(ops_dir, "listen_watchdog_alert.json")
+    alert_state = _read_json(alert_path, {})
+    if not isinstance(alert_state, dict):
+        alert_state = {}
+    started_at = float(alert_state.get("started_at", 0) or 0)
+    if not started_at:
+        started_at = _now()
+        alert_state["started_at"] = started_at
+        _atomic_write(alert_path, alert_state)
+    if not watchdog_path.exists():
+        stale = _now() - started_at > 2 * 10 * 60
+    else:
+        state = _read_json(watchdog_path, {})
+        if not state.get("ts_vigilancia"):
+            stale = _now() - started_at > 2 * 10 * 60
+        else:
+            try:
+                stale = _now() - float(state.get("ts_vigilancia", 0)) > 2 * 10 * 60
+            except (TypeError, ValueError):
+                stale = True
+    refs = alert_state.get("refs") if isinstance(alert_state.get("refs"), dict) else {}
+    episode = refs.get("watchdog") if isinstance(refs.get("watchdog"), dict) else {}
+    if not stale:
+        refs.pop("watchdog", None)
+        alert_state["refs"] = refs
+        _atomic_write(alert_path, alert_state)
+        return True
+    if episode.get("alerted") is True:
+        return True
+    if float(episode.get("next_retry_at", 0) or 0) > _now():
+        return True
+    attempts = int(episode.get("attempts", 0) or 0)
+    if attempts < LISTEN_RETRY_LIMIT:
+        try:
+            result = ca.notify_telegram("vigilancia del vuelo no responde")
+            ok = isinstance(result, dict) and result.get("ok") is True
+        except Exception:
+            ok = False
+        refs["watchdog"] = {
+            "attempts": attempts + 1,
+            "alerted": ok,
+            "next_retry_at": 0 if ok else _now() + LISTEN_RETRY_DELAY_S,
+        }
+        alert_state["refs"] = refs
+        _atomic_write(alert_path, alert_state)
+    return True
 
 
 def _now():
@@ -827,6 +1009,15 @@ def _process_callback(ops_dir, update_id, callback, config):  # noqa: C901
         return False
     if result == "accepted":
         _answer_callback(ops_dir, callback.get("id", ""), "Recibido")
+        destination = resolve_destination(
+            "", None, _sent_rows(ops_dir), *_load_sources()
+        )
+        row = build_mailbox_row(update_id, callback.get("message", {}), destination)
+        row["resuelta_opcion"] = option
+        row["tipo"] = "orden_autoridad"
+        row["question_id"] = question_id
+        row["estado"] = "entregada"
+        _append_row(_ops_path(ops_dir, MAILBOX_NAME), row)
     elif result == "accepted-c8":
         _answer_callback(ops_dir, callback.get("id", ""), "Recibido")
         message, _data, _ = ({"message": callback.get("message", {})}, "", None)
@@ -835,6 +1026,7 @@ def _process_callback(ops_dir, update_id, callback, config):  # noqa: C901
         )
         row = build_mailbox_row(update_id, message["message"], destination)
         row["resuelta_opcion"] = option
+        row["question_id"] = question_id
         _append_row(_ops_path(ops_dir, MAILBOX_NAME), row)
     elif result == "late-different":
         destination = resolve_destination(
@@ -968,7 +1160,7 @@ def _updates(config, ops_dir):
     return result.get("result") if isinstance(result.get("result"), list) else []
 
 
-def run_once(ops_dir):
+def run_once(ops_dir):  # noqa: C901
     """Ejecuta un ciclo productivo con lease, buzón, offset y heartbeat.
 
     Before: ``ops_dir`` existe y el canal está activado; los transportes pueden ser inyectados.
@@ -983,6 +1175,8 @@ def run_once(ops_dir):
         return 2
     if ca.telegram_channel_status() != "ACTIVO":
         return 0
+    if LISTEN_TASK_MODE and not _watchdog_alarm_if_stale(ops_dir):
+        return 2
     lease = _acquire_lease(ops_dir)
     if lease is None:
         print("telegram-poller: lease viva", file=sys.stderr)
@@ -990,6 +1184,8 @@ def run_once(ops_dir):
     try:
         _heartbeat(ops_dir)
         _retry_t3_effects(ops_dir, config)
+        if LISTEN_TASK_MODE:
+            _retry_listen_wakes(ops_dir)
         updates = _updates(config, ops_dir)
         current = _offset(ops_dir)
         known = {
@@ -1012,6 +1208,7 @@ def run_once(ops_dir):
             )
             if not accepted:
                 return 75
+            _wake_listen_update(ops_dir, update_id)
             current = max(current, update_id + 1)
         _save_offset(ops_dir, current)
         return 0
@@ -1277,6 +1474,7 @@ def main(argv=None):  # noqa: C901 - CLI con modos mutuamente excluyentes
     parser.add_argument("--ops-dir")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--loop", action="store_true")
+    parser.add_argument("--listen-task", action="store_true")
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--whoami", action="store_true")
     parser.add_argument("--pendientes", action="store_true")
@@ -1291,6 +1489,7 @@ def main(argv=None):  # noqa: C901 - CLI con modos mutuamente excluyentes
         (
             args.once,
             args.loop,
+            args.listen_task,
             args.whoami,
             args.pendientes,
             args.marcar_entregada,
@@ -1344,7 +1543,9 @@ def main(argv=None):  # noqa: C901 - CLI con modos mutuamente excluyentes
             response_id=args.respuesta_t3,
             option=args.opcion,
         )
-    if args.loop:
+    if args.loop or args.listen_task:
+        global LISTEN_TASK_MODE
+        LISTEN_TASK_MODE = bool(args.listen_task)
         while True:
             result = run_once(args.ops_dir)
             if result not in {0, 75}:
