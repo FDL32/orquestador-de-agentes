@@ -213,3 +213,17 @@ python scripts/flight/resolver_asignacion.py --siguiente-reserva tr|im|riesgo \
 sugerencia anade exactamente una linea JSON al fichero indicado, y un rc
 distinto de cero significa que no queda reserva elegible. BA268 es manual,
 con `auto_select: false`.
+
+### 8.7 Paquete mecanico de exploracion (WOT-2026-088t)
+
+El IM puede construir el paquete de una pasada exploratoria con
+`scripts/flight/gen_paquete_lente.py`. El resultado es determinista y contiene
+exactamente cuatro secciones, en este orden: `cambio`, `ficha`, `matriz` y
+`extractos`. Cada seccion de hasta 15000 bytes UTF-8 se conserva inline; una
+seccion mayor debe apuntar al fichero que contiene exactamente su contenido y
+se rechaza si no existe esa ruta o si el contenido difiere.
+
+La orden de ejecucion de esa pasada usa `--task-type exploracion`. No incluye
+`--challenge-nonce` ni `--phase`: las rondas exploratorias quedan fuera del
+denominador de gobierno, mientras que las fases de gobierno mantienen su
+requisito de nonce.
