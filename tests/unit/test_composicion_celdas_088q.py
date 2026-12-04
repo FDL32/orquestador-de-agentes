@@ -14,6 +14,7 @@ from scripts import ensemble_dispatch as ed
 from scripts.flight import (
     check_cell_conformance as checker,
     record_t3_lens as rtl,
+    registry_ops,
     resolver_asignacion as resolver,
 )
 
@@ -474,3 +475,43 @@ def test_orden_exacto_del_panel_por_papel_y_celda(celda, caidas, esperado):
         panel["revision_1"]["info"]["backend_key"],
         panel["revision_2"]["info"]["backend_key"],
     ) == esperado
+
+
+@pytest.mark.parametrize(
+    ("started", "puestos"),
+    [
+        ("2026-12-04T23:59:59+01:00", ("tr.triador", "tr.revisor")),
+        (TR_CUTOFF, ("tr.triador", "tr.escritor", "tr.revisor")),
+    ],
+)
+def test_alta_tr_declara_escritor_solo_desde_el_corte(
+    tmp_path, monkeypatch, capsys, started, puestos
+):
+    """El alta real (en simulacion) anade el escritor a la celda TR desde el corte."""
+    monkeypatch.setenv(checker.STORE_ENV, str(tmp_path / "sin-almacen.sqlite"))
+    registry = tmp_path / "session_registry.json"
+    registry.write_text(json.dumps({"sessions": []}), encoding="utf-8")
+    argv = [
+        "alta",
+        *("--registry", str(registry), "--by", "CO-prueba", "--reason", "prueba"),
+        *("--code", "TR-900", "--role", "triaje", "--slot", "triaje-900"),
+        *("--thread-id", "mcp:launch:tr900", "--started", started),
+        *("--status", "PENDIENTE_ACK", "--celda-de", "tr"),
+        *("--orden-message-id", UUID_D2, "--motivo", "prueba"),
+        *("--lentes-previstas", '["lente-a", "lente-b"]'),
+    ]
+    assert registry_ops.main(argv) == 0
+    item = json.loads(capsys.readouterr().out)
+    stored = item["celda_asignacion"]["resolucion"]["puestos"]
+    assert set(stored) == set(puestos)
+    etiquetas = {
+        post: f"{stored[post]['familia']} {stored[post]['model']}" for post in puestos
+    }
+    cell = item["celda"]
+    assert cell["triador"] == etiquetas["tr.triador"]
+    assert cell["revisor"] == etiquetas["tr.revisor"]
+    assert cell["revisor"].startswith("claude ")
+    assert cell.get("escritor") == etiquetas.get("tr.escritor")
+    if "tr.escritor" in puestos:
+        assert cell["escritor"].startswith("codex ")
+    assert json.loads(registry.read_text(encoding="utf-8")) == {"sessions": []}
