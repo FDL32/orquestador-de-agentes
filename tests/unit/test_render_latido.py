@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -270,6 +271,7 @@ def test_from_template_d02_rejects_predecessor_without_writing_out(
     assert not out.exists()
 
 
+@pytest.mark.skipif(os.name != "nt", reason="wiring-powershell-solo-windows")
 def test_from_template_d03_wiring_gate_and_tr194_negative_control(
     tmp_path: Path,
 ) -> None:

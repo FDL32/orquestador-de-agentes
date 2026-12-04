@@ -1258,6 +1258,7 @@ def test_busqueda_huerfana_m08_enumeracion_real_incluye_pid_propio():
     assert sum(row["pid"] == os.getpid() for row in rows) == 1
 
 
+@pytest.mark.skipif(os.name != "nt", reason="enumeracion-solo-Windows")
 @pytest.mark.parametrize("locale_encoding", ["utf-8", "cp1252"])
 def test_enumerate_processes_inyectable_tolera_salida_powershell_cp1252(
     monkeypatch, locale_encoding
