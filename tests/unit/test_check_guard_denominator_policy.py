@@ -247,9 +247,13 @@ def test_probe_sanitizes_linked_worktree_and_preserves_partial_index(
         ``GIT_INDEX_FILE`` to a probe that initializes another temporary repo.
     During: compares complete config output, runs a partial commit, audits the
         probe through the production entry point, then runs the no-``env`` mutant.
-    After: the production probe sees its own non-bare repo, the partial commit
-        contains only the staged file, config is unchanged, and the mutant's
-        Git view reports ``core.bare=true``.
+    After: the production probe sees ``bare=="false"`` and its own
+        ``--absolute-git-dir``, the partial commit contains only the staged
+        file, config is unchanged, and the unsanitized mutant's
+        ``--absolute-git-dir`` resolves to the primary repo (no ``mutant/.git``
+        is ever created); on Windows the mutant additionally reports
+        ``core.bare=true`` as a platform-specific side effect, never accepted
+        as the universal criterion.
     """
     primary = tmp_path / "primary"
     primary.mkdir()
@@ -266,10 +270,11 @@ def test_probe_sanitizes_linked_worktree_and_preserves_partial_index(
         "from pathlib import Path\n"
         "bare = subprocess.run(['git', 'config', '--get', 'core.bare'], "
         "capture_output=True, text=True, check=True).stdout.strip()\n"
-        "top = subprocess.run(['git', 'rev-parse', '--show-toplevel'], "
+        "abs_git_dir = subprocess.run(['git', 'rev-parse', '--absolute-git-dir'], "
         "capture_output=True, text=True, check=True).stdout.strip()\n"
-        "assert Path(top).resolve() == Path.cwd().resolve()\n"
-        "print(f'[probe-own-repo] bare={bare} top={top}')\n",
+        "assert bare == 'false'\n"
+        "assert Path(abs_git_dir).resolve() == (Path.cwd() / '.git').resolve()\n"
+        "print(f'[probe-own-repo] bare={bare} abs_git_dir={abs_git_dir}')\n",
         encoding="utf-8",
     )
     policy = scripts / "guard_denominator_policy.yaml"
@@ -397,10 +402,19 @@ def test_probe_sanitizes_linked_worktree_and_preserves_partial_index(
     mutant = tmp_path / "mutant"
     mutant.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=mutant, check=True)
-    mutant_bare = subprocess.run(
-        ["git", "-C", str(mutant), "config", "--get", "core.bare"],
+    mutant_absolute_git_dir = subprocess.run(
+        ["git", "-C", str(mutant), "rev-parse", "--absolute-git-dir"],
         capture_output=True,
         text=True,
         check=True,
     ).stdout.strip()
-    assert mutant_bare == "true"
+    assert Path(mutant_absolute_git_dir).resolve() == (primary / ".git").resolve()
+    assert not (mutant / ".git").exists()
+    if sys.platform.startswith("win"):
+        mutant_bare = subprocess.run(
+            ["git", "-C", str(mutant), "config", "--get", "core.bare"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert mutant_bare == "true"
