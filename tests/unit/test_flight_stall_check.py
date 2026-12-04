@@ -7518,6 +7518,40 @@ def test_wot248d_d04_d05_base_rojo_para_rama_b1(box, capsys):
     assert "decisiones_usuario:" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    ("marker", "channel_status", "expected"),
+    [
+        (True, "ACTIVO", "URGENTE"),
+        (True, "ROTO", "URGENTE"),
+        (False, "ACTIVO", "AVISO"),
+    ],
+)
+def test_wot2026_141a_decision_level_depende_del_marcador(
+    box, marker, channel_status, expected
+):
+    """C1: Telegram activado escala sin depender del estado del canal medido."""
+    assert box.m._decision_level(marker, channel_status) == expected
+
+
+def test_wot2026_141a_decision_usuario_activo_es_urgente(box, monkeypatch):
+    """C1: una decisión pendiente activa produce un evento urgente de extremo a extremo."""
+    _wot248d_prepare(
+        box,
+        "DECISION_USUARIO_PENDIENTE: clave-a | proceso | consulta=message:synthetic",
+    )
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ACTIVO")
+
+    result = box.m._check_decisiones_usuario(
+        box.ca, types.SimpleNamespace(dry_run=True)
+    )
+
+    assert result == 0
+    assert [
+        event for event in box.events if event[0] == "decision-usuario-pendiente"
+    ] == [("decision-usuario-pendiente", "URGENTE", "stall")]
+
+
 def test_wot248d_d06_d07_canal_y_evento_agregado_base_rojo(box, monkeypatch, capsys):
     """D6-D7: una decisión T3 sin Telegram debe producir el aviso agregado."""
     line = "DECISION_USUARIO_PENDIENTE: clave-a | proceso | consulta=message:synthetic"
@@ -8342,7 +8376,7 @@ def test_wot248d_d07_tipo_no_cambia_sin_telegram(box, monkeypatch, capsys, kind)
 
     Before: la misma decisión T3-only por mensaje usa cada tipo permitido por separado.
     During: ejecuta B1 con canal ACTIVO y marcador explícito.
-    After: ambos casos producen sin-telegram con nivel AVISO.
+    After: ambos casos producen sin-telegram con nivel URGENTE.
     """
     clave_decision = f"clave-d07-{kind}"
     _wot248d_prepare(
@@ -8360,7 +8394,7 @@ def test_wot248d_d07_tipo_no_cambia_sin_telegram(box, monkeypatch, capsys, kind)
 
     assert result == 0
     assert f"{clave_decision}=sin-telegram" in output
-    assert box.events[-1][1] == "AVISO"
+    assert box.events[-1][1] == "URGENTE"
 
 
 def test_wot248d_d08_primeras_diez_sin_marcador_dan_cinco_hallazgos(

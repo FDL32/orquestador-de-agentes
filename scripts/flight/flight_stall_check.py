@@ -3964,8 +3964,12 @@ def _decision_documents(paths):
 
 
 def _decision_level(marker, channel_status):
-    """Choose the B1 severity from marker presence and measured channel state."""
-    return "URGENTE" if marker and channel_status != "ACTIVO" else "AVISO"
+    """Choose the B1 severity from Telegram marker presence.
+
+    The channel status remains a compatibility argument for existing callers,
+    but does not lower an activated Telegram alert to a desktop-only notice.
+    """
+    return "URGENTE" if marker else "AVISO"
 
 
 def _decision_cause(ca, parsed, questions, marker, channel_status):  # noqa: C901
