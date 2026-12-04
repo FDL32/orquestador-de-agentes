@@ -248,7 +248,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", type=Path)
     args = parser.parse_args(argv)
 
-    assert_safe_source(args.source, [*args.repo_root, _MOTOR_ROOT])
+    # El canon tambien protege: una fuente privada no puede SER el propio
+    # canon contra el que se compara (hallazgo de revision, ronda 2).
+    assert_safe_source(args.source, [*args.repo_root, _MOTOR_ROOT, args.canonical_root])
     candidates = read_candidates(args.source)
     canonical_index = build_canonical_index(args.canonical_root)
     for item in classify(candidates, canonical_index):

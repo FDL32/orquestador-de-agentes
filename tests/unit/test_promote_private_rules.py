@@ -68,6 +68,30 @@ def test_source_inside_repo_is_rejected(tmp_path: Path) -> None:
         ppr.assert_safe_source(source_inside, repo_roots=[repo_root])
 
 
+def test_cli_also_protects_canonical_root(tmp_path: Path) -> None:
+    # Hallazgo de revision, ronda 2: la fuente privada tampoco puede SER el
+    # canon contra el que se compara, aunque este fuera de --repo-root y del
+    # motor. main() debe sumar --canonical-root a las raices protegidas.
+    canonical_root = tmp_path / "repo_destino_canon"
+    canonical_root.mkdir()
+    (canonical_root / "AGENTS.md").write_text("Canon.\n", encoding="utf-8")
+    source_inside_canon = canonical_root / "copia_fuente"
+    source_inside_canon.mkdir()
+    (source_inside_canon / "regla_sintetica.md").write_text(
+        "Regla sintetica.\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError):
+        ppr.main(
+            [
+                "--source",
+                str(source_inside_canon),
+                "--canonical-root",
+                str(canonical_root),
+            ]
+        )
+
+
 # --------------------------------------------------------------------- 260d-02
 def test_classifies_three_states_by_normalized_content(tmp_path: Path) -> None:
     canonical_root = tmp_path / "canonical"
@@ -139,8 +163,11 @@ def test_redacts_sample_before_persisting(
 
     ppr.redact_and_persist(candidates, out_path)
 
-    assert len(redact_calls) == len(candidates), (
-        "redact() debe invocarse una vez por muestra"
+    # Correspondencia EXACTA (hallazgo de revision, ronda 2): el conteo solo
+    # no distingue "cada texto se redacto una vez" de "un texto se redacto dos
+    # veces y el otro ninguna" -- la lista completa, en orden, si lo hace.
+    assert redact_calls == [c.text for c in candidates], (
+        "redact() debe invocarse exactamente una vez por cada texto de candidata"
     )
     assert not written_before_redact, (
         "se escribio en disco antes de redactar TODAS las muestras"
