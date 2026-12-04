@@ -195,7 +195,7 @@ class TestQualityGatesXdistPilot:
                 assert_ruff_steps_are_readonly(mutated)
 
 
-class TestQualityGatesLevelAllFilter:
+class TestQualityGatesLevelAllFilter(TestQualityGatesXdistPilot):
     """DoD-B (WOT-2026-235c): --level all en el paso canonico excluye eval."""
 
     @staticmethod
