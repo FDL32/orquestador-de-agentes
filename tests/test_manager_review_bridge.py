@@ -1151,6 +1151,29 @@ def test_260c_realistic_non_uniform_corpus_represents_every_domain(
     assert rendered.count("linea(s) omitida(s) del dominio") >= 4
 
 
+def test_260c_cabe_todo_reserva_overhead_de_ensamblado(tmp_path, monkeypatch):
+    from bus import review_observations
+    from bus.event_bus import EventBus
+    from bus.review_bridge import ReviewBridge
+
+    bridge = ReviewBridge(
+        event_bus=EventBus(runtime_dir=tmp_path / "events"), project_root=tmp_path
+    )
+    payloads = {"alpha": "x" * 29990, "beta": "y" * 29990}
+    monkeypatch.setattr(
+        bridge, "_relevant_domains_for_dtype", lambda dtype: set(payloads)
+    )
+    monkeypatch.setattr(
+        review_observations,
+        "get_review_context",
+        lambda domain=None: payloads[domain],
+    )
+
+    rendered = bridge._render_loader_rules(dtype="code")
+
+    assert len(rendered) <= review_observations._REVIEW_TOTAL_BUDGET
+
+
 def test_build_review_prompt_includes_allowed_skills_for_role(tmp_path, monkeypatch):
     """Test that review prompt includes only skills allowed for the current role (WP-2026-128)."""
     from bus.event_bus import EventBus

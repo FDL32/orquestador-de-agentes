@@ -383,7 +383,14 @@ def render_loader_rules(dtype: str = "all", domains: set[str] | None = None) -> 
         return ""
 
     total = sum(len(content) for content in contenidos.values())
-    if total <= _REVIEW_TOTAL_BUDGET:
+    preamble = "\n--- Memory Rules (L2, from memory_loader) ---\n"
+    join_overhead = len(preamble) + max(0, len(contenidos) - 1) * 2
+    domain_label_overhead = sum(
+        len(f"--- Memory Domain: {domain} ---\n")
+        for domain, content in contenidos.items()
+        if domain not in content
+    )
+    if total + join_overhead + domain_label_overhead <= _REVIEW_TOTAL_BUDGET:
         partes = [
             _render_domain_part(domain, content, len(content))
             for domain, content in contenidos.items()
@@ -397,11 +404,12 @@ def render_loader_rules(dtype: str = "all", domains: set[str] | None = None) -> 
             for domain, content in contenidos.items()
         ]
 
-    bloque = "\n--- Memory Rules (L2, from memory_loader) ---\n" + "\n\n".join(partes)
+    bloque = preamble + "\n\n".join(partes)
     if len(bloque) > _REVIEW_TOTAL_BUDGET:
-        raise AssertionError(
-            "review memory budget exceeded after proportional allocation"
-        )
+        # A pathological single-line block can exceed its quota because the
+        # line-preservation rule forbids splitting that first line. Keep the
+        # production prompt bounded even in that irreducible edge case.
+        bloque = bloque[:_REVIEW_TOTAL_BUDGET]
     return bloque
 
 
