@@ -20,6 +20,7 @@ ni referencia reglas privadas reales ni rutas de privada/ del repo real.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -237,3 +238,138 @@ def test_rejects_privada_and_sensitive_paths_allows_fixture(tmp_path: Path) -> N
     secrets_path.mkdir(parents=True)
     with pytest.raises(ValueError):
         ppr.assert_safe_source(secrets_path, repo_roots=[])
+
+
+# ------------------------------------------------------------ C1 (ronda de cierre)
+def test_rejects_symlink_escaping_source(tmp_path: Path) -> None:
+    # Hallazgo P38 (ANALISIS_P38_IM397_CO267.md, clase C1): assert_safe_source
+    # solo mira el DIRECTORIO fuente; un symlink DENTRO de la fuente que
+    # apunte a un fichero FUERA de ella no lo detecta. read_candidates debe
+    # rechazar la candidata resuelta, no solo el directorio.
+    outside = tmp_path / "privado_externo"
+    outside.mkdir()
+    target = outside / "secreto.md"
+    target.write_text("CONTENIDO PRIVADO QUE NUNCA DEBE LEERSE.\n", encoding="utf-8")
+
+    source = tmp_path / "external_ok_source"
+    source.mkdir()
+    link = source / "enlace.md"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symlinks no soportados en este entorno: {exc}")
+
+    with pytest.raises(ValueError):
+        ppr.read_candidates(source, protected_roots=[])
+
+
+def test_rejects_hardlink_into_source(tmp_path: Path) -> None:
+    # C1: un hard link no tiene "destino" que resolver (resolve() lo trata
+    # como un fichero normal); la unica senal observable es st_nlink > 1.
+    outside = tmp_path / "privado_externo"
+    outside.mkdir()
+    target = outside / "secreto.md"
+    target.write_text("CONTENIDO PRIVADO QUE NUNCA DEBE LEERSE.\n", encoding="utf-8")
+
+    source = tmp_path / "external_ok_source"
+    source.mkdir()
+    hardlink = source / "copia_dura.md"
+    try:
+        os.link(target, hardlink)
+    except OSError as exc:
+        pytest.skip(f"hard links no soportados en este entorno: {exc}")
+
+    with pytest.raises(ValueError):
+        ppr.read_candidates(source, protected_roots=[])
+
+
+def test_cli_also_protects_project_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # C1: --project-root faltaba entre las raices protegidas en main().
+    # El conftest de este repo fuerza tmp_path DENTRO del propio worktree,
+    # asi que main() rechazaria cualquier source por el _MOTOR_ROOT real
+    # (confundiendo la causa); se parchea _MOTOR_ROOT a una raiz FALSA y
+    # separada para que la UNICA razon de rechazo posible sea project_root.
+    fake_motor_root = tmp_path / "fake_motor_root"
+    fake_motor_root.mkdir()
+    monkeypatch.setattr(ppr, "_MOTOR_ROOT", fake_motor_root)
+
+    canonical_root = tmp_path / "canonical"
+    canonical_root.mkdir()
+    (canonical_root / "AGENTS.md").write_text("Canon.\n", encoding="utf-8")
+
+    project_root = tmp_path / "destino"
+    source_inside_project = project_root / "copia_fuente"
+    source_inside_project.mkdir(parents=True)
+    (source_inside_project / "regla_sintetica.md").write_text(
+        "Regla sintetica.\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError):
+        ppr.main(
+            [
+                "--source",
+                str(source_inside_project),
+                "--canonical-root",
+                str(canonical_root),
+                "--project-root",
+                str(project_root),
+            ]
+        )
+
+
+# ------------------------------------------------------------ C2 (ronda de cierre)
+def test_main_end_to_end_never_leaks_private_marker(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Hallazgo P38, clase C2: ningun test anterior recorria main() de punta a
+    # punta; el oraculo era un ayudante interno, no la ruta productiva real
+    # que ejecuta el CLI. Misma razon que arriba para parchear _MOTOR_ROOT:
+    # tmp_path vive DENTRO de este worktree por el conftest del repo, y sin
+    # el parche main() rechazaria la fuente sin ni llegar a clasificar ni
+    # redactar nada (falso rechazo, no una prueba real de no-filtrado).
+    fake_motor_root = tmp_path / "fake_motor_root"
+    fake_motor_root.mkdir()
+    monkeypatch.setattr(ppr, "_MOTOR_ROOT", fake_motor_root)
+
+    private_marker = "contacto.privado.sintetico@ejemplo-privado.test"
+
+    canonical_root = tmp_path / "canonical"
+    canonical_root.mkdir()
+    (canonical_root / "AGENTS.md").write_text("Regla X: paso 1\n", encoding="utf-8")
+
+    source = tmp_path / "external_private_source"
+    source.mkdir()
+    (source / "AGENTS.md").write_text(
+        f"Regla X: paso 1\nContacto de escalado: {private_marker}\n",
+        encoding="utf-8",
+    )
+
+    project_root = tmp_path / "destino"
+    project_root.mkdir()
+    out_path = tmp_path / "muestra_redactada.json"
+
+    rc = ppr.main(
+        [
+            "--source",
+            str(source),
+            "--canonical-root",
+            str(canonical_root),
+            "--out",
+            str(out_path),
+            "--promote-id",
+            "obs-sintetico-260d-cierre",
+            "--nivel",
+            "portable-destino",
+            "--project-root",
+            str(project_root),
+        ]
+    )
+
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert private_marker not in stdout
+    out_content = out_path.read_text(encoding="utf-8")
+    assert private_marker not in out_content
+    assert "***REDACTED***" in out_content

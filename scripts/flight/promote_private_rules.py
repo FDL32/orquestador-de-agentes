@@ -96,19 +96,78 @@ def _normalize(text: str) -> str:
     return "\n".join(line.strip() for line in text.strip().splitlines() if line.strip())
 
 
-def read_candidates(source: Path) -> list[Candidate]:
+def assert_safe_candidate_path(
+    path: Path, source: Path, protected_roots: Sequence[Path]
+) -> None:
+    """Rechaza una candidata cuyo destino REAL escapa de la fuente (C1, P38).
+
+    Before: `path` es un `*.md` enumerado dentro de `source` (puede ser un
+    symlink o un hard link); `source` ya paso `assert_safe_source`;
+    `protected_roots` es el conjunto COMPLETO de raices protegidas (motor,
+    `--project-root`, `--canonical-root`, `--repo-root`).
+    During: resuelve `path` (sigue symlinks) y exige que el resultado siga
+    DENTRO de `source` resuelto -- `assert_safe_source` solo mira el
+    DIRECTORIO `source`, nunca el destino de cada fichero, asi que un
+    symlink interno que apunte fuera de la fuente pasaba desapercibido
+    (reproducido en ronda 3 de revision, WOT-2026-260d). Tambien rechaza un
+    hard link (`st_nlink > 1`, via `lstat` sobre el propio enlace): un hard
+    link no tiene "destino" que resolver, la unica senal observable es el
+    contador de enlaces. Ademas comprueba la ruta resuelta contra
+    `protected_roots` y `FORBIDDEN_SOURCE_PATTERNS`, por si el symlink
+    resuelve dentro de una raiz protegida sin matchear ya el chequeo de
+    escape. No toca `guard_paths`.
+    After: devuelve None si es segura; lanza `ValueError` con el motivo
+    exacto en caso contrario.
+    """
+    resolved_path = path.resolve()
+    resolved_source = source.resolve()
+    if (
+        resolved_path != resolved_source
+        and resolved_source not in resolved_path.parents
+    ):
+        raise ValueError(
+            f"candidata escapa de la fuente privada (symlink externo): "
+            f"{path} -> {resolved_path}"
+        )
+    if path.lstat().st_nlink > 1:
+        raise ValueError(f"candidata es un hard link, rechazada: {path}")
+    for root in protected_roots:
+        root_resolved = root.resolve()
+        if resolved_path == root_resolved or root_resolved in resolved_path.parents:
+            raise ValueError(
+                f"candidata resuelve dentro de una raiz protegida: {resolved_path}"
+            )
+    lowered = str(resolved_path).lower()
+    for pattern in FORBIDDEN_SOURCE_PATTERNS:
+        if re.search(pattern, lowered):
+            raise ValueError(
+                f"ruta de candidata prohibida (patron '{pattern}'): {resolved_path}"
+            )
+
+
+def read_candidates(
+    source: Path, protected_roots: Sequence[Path] = ()
+) -> list[Candidate]:
     """Lee las reglas candidatas de la fuente privada, solo lectura (260d-01).
 
-    Before: `source` ya paso `assert_safe_source`.
-    During: enumera `*.md` de `source` (sin recursion) y lee su contenido.
-    Nunca abre `source` en modo escritura ni la modifica.
+    Before: `source` ya paso `assert_safe_source`; `protected_roots` (default
+    vacio, retrocompatible) es el conjunto de raices que ninguna candidata
+    puede resolver hacia dentro.
+    During: enumera `*.md` de `source` (sin recursion), valida cada una con
+    `assert_safe_candidate_path` (escape por symlink, hard link, raices
+    protegidas, patrones prohibidos) y SOLO ENTONCES lee su contenido. Nunca
+    abre `source` en modo escritura ni la modifica.
     After: devuelve la lista de `Candidate` (rule_id = nombre de fichero sin
-    extension, text = contenido crudo tal cual esta en disco).
+    extension, text = contenido crudo tal cual esta en disco). Una candidata
+    insegura propaga `ValueError` sin leer nada mas.
     """
-    return [
-        Candidate(rule_id=path.stem, text=path.read_text(encoding="utf-8"))
-        for path in sorted(source.glob("*.md"))
-    ]
+    candidates: list[Candidate] = []
+    for path in sorted(source.glob("*.md")):
+        assert_safe_candidate_path(path, source, protected_roots)
+        candidates.append(
+            Candidate(rule_id=path.stem, text=path.read_text(encoding="utf-8"))
+        )
+    return candidates
 
 
 def build_canonical_index(canonical_root: Path) -> dict[str, str]:
@@ -248,10 +307,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", type=Path)
     args = parser.parse_args(argv)
 
-    # El canon tambien protege: una fuente privada no puede SER el propio
-    # canon contra el que se compara (hallazgo de revision, ronda 2).
-    assert_safe_source(args.source, [*args.repo_root, _MOTOR_ROOT, args.canonical_root])
-    candidates = read_candidates(args.source)
+    # El canon y el project-root tambien protegen: una fuente privada no
+    # puede SER el propio canon ni el workspace destino contra el que se
+    # compara o promociona (hallazgo de revision, rondas 2 y 4/cierre).
+    protected_roots = [*args.repo_root, _MOTOR_ROOT, args.canonical_root]
+    if args.project_root is not None:
+        protected_roots.append(args.project_root)
+    assert_safe_source(args.source, protected_roots)
+    candidates = read_candidates(args.source, protected_roots)
     canonical_index = build_canonical_index(args.canonical_root)
     for item in classify(candidates, canonical_index):
         print(f"{item.rule_id}: {item.estado}")
