@@ -4402,24 +4402,56 @@ def run_unblock_trace_check(project_root: Path) -> CheckResult:
     During: import the verifier statically for guard-wiring discovery and run
     its standalone CLI against the motor's closeout range.
     After: return the verifier's real exit code as a blocking CheckResult.
+
+    WOT-2026-231q: before, a ``project_root`` that was neither the motor
+    itself nor a destino with a resolvable motor link fell through to
+    ``_MOTOR_ROOT`` silently, auditing the running process's own motor
+    instead of failing explicitly. Now that case returns a named,
+    non-blocking SKIP without ever touching ``_MOTOR_ROOT`` or invoking the
+    verifier's subprocess. A broken link (``resolve_motor_root`` raising) is
+    treated the same as an unresolved link (``None``).
     """
+    name = "Unblock Trace (WOT-2026-231d)"
     try:
         from scripts import check_unblock_trace
     except ImportError:
         import check_unblock_trace  # type: ignore[no-redef]
 
-    motor_root = _MOTOR_ROOT
-    try:
-        from runtime.motor_link import resolve_motor_root
+    is_motor = project_root.resolve() == _MOTOR_ROOT.resolve()
+    motor_root: Path | None = _MOTOR_ROOT if is_motor else None
+    skip_reason: str | None = None
+    if motor_root is None:
+        try:
+            from runtime.motor_link import resolve_motor_root
+        except ImportError:
+            resolve_motor_root = None  # type: ignore[assignment]
+        if resolve_motor_root is not None:
+            try:
+                resolved = resolve_motor_root(project_root)
+            except Exception as exc:
+                resolved = None
+                skip_reason = f"link a motor roto ({exc})"
+            if (
+                resolved is not None
+                and (resolved / "scripts" / "check_unblock_trace.py").exists()
+            ):
+                motor_root = resolved
 
-        resolved = resolve_motor_root(project_root)
-        if (
-            resolved is not None
-            and (resolved / "scripts" / "check_unblock_trace.py").exists()
-        ):
-            motor_root = resolved
-    except ImportError:
-        pass
+    if motor_root is None:
+        if skip_reason is None:
+            skip_reason = (
+                "no es checkout del motor ni destino con link resoluble al motor"
+            )
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=(
+                f"SKIP: {project_root} {skip_reason}; no aplica Unblock Trace "
+                "(WOT-2026-231q)"
+            ),
+            is_blocking=False,
+            skipped=True,
+        )
 
     return run_subprocess_check(
         cmd=[
@@ -4430,7 +4462,7 @@ def run_unblock_trace_check(project_root: Path) -> CheckResult:
             "--range",
             "origin/main..HEAD",
         ],
-        name="Unblock Trace (WOT-2026-231d)",
+        name=name,
         project_root=project_root,
     )
 
@@ -5006,8 +5038,18 @@ def run_sibling_commit_parity_check(
     )
 
 
-def run_pilares_views_fresh_check(project_root: Path) -> CheckResult:
-    """WOT-2026-219b: comprueba frescura de vistas derivadas de vuelo_pilares.md."""
+def run_pilares_views_fresh_check(project_root: Path) -> CheckResult:  # noqa: C901
+    """WOT-2026-219b: comprueba frescura de vistas derivadas de vuelo_pilares.md.
+
+    WOT-2026-231q: antes, un project_root sin vuelo_pilares.md propio caia
+    silenciosamente a auditar _MOTOR_ROOT aunque no fuera ni el motor ni un
+    destino con link resoluble al motor. Ahora, sin vuelo_pilares.md local,
+    sin ser el motor y sin link resoluble (None o excepcion = link roto,
+    mismo trato), el gate devuelve un SKIP nombrado (is_blocking=False) sin
+    tocar _MOTOR_ROOT. Si el link SI resuelve un motor, se audita ESE motor
+    y se deja que verify_views_fresh falle o pase con su propio criterio,
+    aunque a ese motor resuelto le falte vuelo_pilares.md.
+    """
     name = "Pilares Views Freshness Check"
     try:
         from scripts.flight.check_pilares_views_fresh import verify_views_fresh
@@ -5025,13 +5067,45 @@ def run_pilares_views_fresh_check(project_root: Path) -> CheckResult:
             )
 
     try:
-        target_root = (
-            project_root
-            if (
-                project_root / ".agent" / "rules" / "common" / "vuelo_pilares.md"
-            ).exists()
-            else _MOTOR_ROOT
-        )
+        is_motor = project_root.resolve() == _MOTOR_ROOT.resolve()
+        has_local_pilares = (
+            project_root / ".agent" / "rules" / "common" / "vuelo_pilares.md"
+        ).exists()
+        target_root: Path | None = None
+        skip_reason: str | None = None
+        if is_motor or has_local_pilares:
+            target_root = project_root
+        else:
+            try:
+                from runtime.motor_link import resolve_motor_root
+            except ImportError:
+                resolve_motor_root = None  # type: ignore[assignment]
+            if resolve_motor_root is not None:
+                try:
+                    resolved_motor = resolve_motor_root(project_root)
+                except Exception as exc:
+                    resolved_motor = None
+                    skip_reason = f"link a motor roto ({exc})"
+                if resolved_motor is not None:
+                    target_root = resolved_motor
+
+        if target_root is None:
+            if skip_reason is None:
+                skip_reason = (
+                    "sin vuelo_pilares.md propio, no es el motor y no "
+                    "resuelve link a motor"
+                )
+            return CheckResult(
+                name=name,
+                passed=True,
+                output=(
+                    f"SKIP: {project_root} {skip_reason}; no aplica "
+                    f"{name} (WOT-2026-231q)"
+                ),
+                is_blocking=False,
+                skipped=True,
+            )
+
         is_fresh = verify_views_fresh(project_root=target_root)
         if not is_fresh:
             return CheckResult(

@@ -26,11 +26,13 @@ from scripts.prepush_check import (
     run_dec_receipt_check,
     run_delivery_hygiene_check,
     run_git_status_check,
+    run_pilares_views_fresh_check,
     run_portable_memory_archive_check,
     run_preflight_check,
     run_ruff_check,
     run_ruff_format_check,
     run_subprocess_check,
+    run_unblock_trace_check,
     run_validate_all,
 )
 
@@ -721,6 +723,157 @@ class TestGitStatusCheck:
         assert result.passed is True  # Tolerated as non-blocking WARN
         assert "no encontrado" in result.output
         assert result.is_blocking is False  # Workspace no-repo is tolerated
+
+
+class TestTopologyAwareCloseoutChecks:
+    """WOT-2026-231q: closeout gates must not audit an unrelated motor."""
+
+    def test_unblock_trace_skips_without_resolvable_motor_link(
+        self, tmp_path: Path
+    ) -> None:
+        """An unrelated project root must not invoke the motor verifier."""
+        with (
+            patch("runtime.motor_link.resolve_motor_root", return_value=None),
+            patch("subprocess.run") as mock_run,
+        ):
+            result = run_unblock_trace_check(tmp_path)
+
+        assert result.passed is True
+        assert result.is_blocking is False
+        assert result.skipped is True
+        assert "SKIP" in result.output
+        mock_run.assert_not_called()
+
+    def test_unblock_trace_skips_when_motor_link_is_broken(
+        self, tmp_path: Path
+    ) -> None:
+        """A broken motor link has the same named SKIP as an absent link."""
+        with (
+            patch(
+                "runtime.motor_link.resolve_motor_root",
+                side_effect=RuntimeError("link roto"),
+            ),
+            patch("subprocess.run") as mock_run,
+        ):
+            result = run_unblock_trace_check(tmp_path)
+
+        assert result.passed is True
+        assert result.is_blocking is False
+        assert result.skipped is True
+        assert "SKIP" in result.output
+        assert "roto" in result.output
+        mock_run.assert_not_called()
+
+    def test_unblock_trace_uses_resolved_motor_root(self, tmp_path: Path) -> None:
+        """A resolvable link directs the verifier to that motor checkout."""
+        motor_root = tmp_path / "motor_falso"
+        (motor_root / "scripts").mkdir(parents=True)
+        (motor_root / "scripts" / "check_unblock_trace.py").touch()
+        mock_result = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="", stderr=""
+        )
+
+        with (
+            patch("runtime.motor_link.resolve_motor_root", return_value=motor_root),
+            patch("subprocess.run", return_value=mock_result) as mock_run,
+        ):
+            result = run_unblock_trace_check(tmp_path)
+
+        assert result.passed is True
+        command = mock_run.call_args.args[0]
+        assert command[command.index("--motor-root") + 1] == str(motor_root)
+
+    def test_unblock_trace_uses_real_motor_root_without_link_resolution(
+        self,
+    ) -> None:
+        """The motor checkout itself keeps its existing verification path."""
+        from scripts.prepush_check import _MOTOR_ROOT
+
+        mock_result = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="", stderr=""
+        )
+
+        with patch("subprocess.run", return_value=mock_result) as mock_run:
+            result = run_unblock_trace_check(_MOTOR_ROOT)
+
+        assert result.passed is True
+        command = mock_run.call_args.args[0]
+        assert command[command.index("--motor-root") + 1] == str(_MOTOR_ROOT)
+
+    def test_pilares_views_skips_without_resolvable_motor_link(
+        self, tmp_path: Path
+    ) -> None:
+        """An unrelated project root must not invoke the freshness verifier."""
+        with (
+            patch("runtime.motor_link.resolve_motor_root", return_value=None),
+            patch(
+                "scripts.flight.check_pilares_views_fresh.verify_views_fresh"
+            ) as mock_verify,
+        ):
+            result = run_pilares_views_fresh_check(tmp_path)
+
+        assert result.passed is True
+        assert result.is_blocking is False
+        assert result.skipped is True
+        assert "SKIP" in result.output
+        mock_verify.assert_not_called()
+
+    def test_pilares_views_skips_when_motor_link_is_broken(
+        self, tmp_path: Path
+    ) -> None:
+        """A broken motor link produces a named non-blocking SKIP."""
+        with (
+            patch(
+                "runtime.motor_link.resolve_motor_root",
+                side_effect=RuntimeError("link roto"),
+            ),
+            patch(
+                "scripts.flight.check_pilares_views_fresh.verify_views_fresh"
+            ) as mock_verify,
+        ):
+            result = run_pilares_views_fresh_check(tmp_path)
+
+        assert result.passed is True
+        assert result.is_blocking is False
+        assert result.skipped is True
+        assert "SKIP" in result.output
+        assert "roto" in result.output
+        mock_verify.assert_not_called()
+
+    def test_pilares_views_uses_resolved_motor_without_local_pilares(
+        self, tmp_path: Path
+    ) -> None:
+        """A resolved motor is audited even without its local pilares file."""
+        motor_root = tmp_path / "motor_resuelto"
+        with (
+            patch("runtime.motor_link.resolve_motor_root", return_value=motor_root),
+            patch(
+                "scripts.flight.check_pilares_views_fresh.verify_views_fresh",
+                return_value=True,
+            ) as mock_verify,
+        ):
+            result = run_pilares_views_fresh_check(tmp_path)
+
+        assert result.passed is True
+        assert result.is_blocking is True
+        mock_verify.assert_called_once_with(project_root=motor_root)
+
+    def test_pilares_views_uses_local_project_root_when_pilares_exists(
+        self, tmp_path: Path
+    ) -> None:
+        """A local pilares canon keeps verification rooted in the project."""
+        pilares = tmp_path / ".agent" / "rules" / "common" / "vuelo_pilares.md"
+        pilares.parent.mkdir(parents=True)
+        pilares.touch()
+
+        with patch(
+            "scripts.flight.check_pilares_views_fresh.verify_views_fresh",
+            return_value=True,
+        ) as mock_verify:
+            result = run_pilares_views_fresh_check(tmp_path)
+
+        assert result.passed is True
+        mock_verify.assert_called_once_with(project_root=tmp_path)
 
     def test_git_status_command_error(self, tmp_path: Path) -> None:
         """Test when git status returns non-zero exit code."""
