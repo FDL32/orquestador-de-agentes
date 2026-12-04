@@ -111,3 +111,12 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; archivado del paquete de vuelo pendiente"
+
+  - ruta_o_patron: "<--out del llamador>/*.json (sin ruta por defecto; el llamador la decide, write_text solo si se pasa --out)"
+    script_linea: "scripts/flight/promote_private_rules.py:230"
+    script_contiene: "out_path.write_text("
+    dueno: "promote_private_rules.py (WOT-2026-260d)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; reporte manual de comparacion (una muestra redactada por invocacion, sin rotacion propia), sin alta de backlog"

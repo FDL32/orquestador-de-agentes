@@ -1,0 +1,183 @@
+"""Tests for scripts/flight/promote_private_rules.py (WOT-2026-260d).
+
+CONTRATO (ficha FICHA_WOT-2026-260d.md S.4, un test por clausula del DoD):
+  260d-01: la fuente privada se lee fuera del repo y solo en modo lectura.
+           MUTANTE: aceptar ruta dentro de repo o escribir la fuente.
+  260d-02: la comparacion usa contenido normalizado y clasifica tres estados
+           (identica/divergente/faltante). MUTANTE: comparar solo basename.
+  260d-03: toda muestra pasa por redaccion antes de persistirse.
+           MUTANTE: escribir antes de redactar.
+  260d-04: la propuesta usa la puerta existente (reconcile_portable_memory.py)
+           y no copia reglas privadas. MUTANTE: copiar texto privado en vez de
+           proponer el comando.
+  260d-05: se rechazan rutas absolutas sensibles y 'privada'.
+           MUTANTE: desactivar el guard de ruta.
+
+Todas las fuentes son fixtures SINTETICOS creados en tmp_path: ningun test lee
+ni referencia reglas privadas reales ni rutas de privada/ del repo real.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+
+_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPT = _ROOT / "scripts" / "flight" / "promote_private_rules.py"
+_SPEC = importlib.util.spec_from_file_location("promote_private_rules", _SCRIPT)
+ppr = importlib.util.module_from_spec(_SPEC)
+sys.modules["promote_private_rules"] = ppr
+_SPEC.loader.exec_module(ppr)
+
+
+# --------------------------------------------------------------------- 260d-01
+def test_source_outside_repo_is_accepted_and_never_written(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo_motor"
+    repo_root.mkdir()
+    source = tmp_path / "external_private_source"
+    source.mkdir()
+    (source / "regla_sintetica.md").write_text(
+        "Regla sintetica: paso unico.\n", encoding="utf-8"
+    )
+
+    ppr.assert_safe_source(source, repo_roots=[repo_root])
+
+    before = (source / "regla_sintetica.md").read_text(encoding="utf-8")
+    candidates = ppr.read_candidates(source)
+    after = (source / "regla_sintetica.md").read_text(encoding="utf-8")
+
+    assert before == after, "la fuente no debe modificarse nunca"
+    assert len(candidates) == 1
+    assert candidates[0].text == before
+
+
+def test_source_inside_repo_is_rejected(tmp_path: Path) -> None:
+    repo_root = tmp_path / "repo_motor"
+    repo_root.mkdir()
+    source_inside = repo_root / "copia_fuente"
+    source_inside.mkdir()
+    (source_inside / "regla_sintetica.md").write_text(
+        "Regla sintetica.\n", encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError):
+        ppr.assert_safe_source(source_inside, repo_roots=[repo_root])
+
+
+# --------------------------------------------------------------------- 260d-02
+def test_classifies_three_states_by_normalized_content(tmp_path: Path) -> None:
+    canonical_root = tmp_path / "canonical"
+    canonical_root.mkdir()
+    (canonical_root / "AGENTS.md").write_text(
+        "Regla X: paso 1\npaso 2\n", encoding="utf-8"
+    )
+    (canonical_root / "PROJECT.md").write_text(
+        "Regla Y: estado actual\n", encoding="utf-8"
+    )
+
+    source = tmp_path / "external_private_source"
+    source.mkdir()
+    # identica salvo espacios/blancos: la normalizacion no debe cambiar el estado.
+    (source / "AGENTS.md").write_text(
+        "  Regla X: paso 1  \n\n  paso 2\n", encoding="utf-8"
+    )
+    # divergente: mismo id, contenido distinto.
+    (source / "PROJECT.md").write_text("Regla Y: estado DISTINTO\n", encoding="utf-8")
+    # faltante: id sin canonico.
+    (source / "ghost_rule.md").write_text(
+        "Regla Z: no existe en el canon.\n", encoding="utf-8"
+    )
+
+    candidates = ppr.read_candidates(source)
+    canonical_index = ppr.build_canonical_index(canonical_root)
+    results = {c.rule_id: c.estado for c in ppr.classify(candidates, canonical_index)}
+
+    assert results == {
+        "AGENTS": "identica",
+        "PROJECT": "divergente",
+        "ghost_rule": "faltante",
+    }
+
+
+# --------------------------------------------------------------------- 260d-03
+def test_redacts_sample_before_persisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pii_marker = "contacto.sintetico@ejemplo-privado.test"
+    candidates = [ppr.Candidate(rule_id="r1", text=f"Avisar a {pii_marker} si falla.")]
+    out_path = tmp_path / "muestra_redactada.json"
+
+    redact_calls: list[str] = []
+    real_redact = ppr.redact
+
+    def spy_redact(text: str) -> str:
+        redact_calls.append(text)
+        return real_redact(text)
+
+    written_before_redact: list[bool] = []
+    original_write_text = Path.write_text
+
+    def spy_write_text(self: Path, data: str, encoding: str | None = None) -> int:
+        if not redact_calls:
+            written_before_redact.append(True)
+        return original_write_text(self, data, encoding=encoding)
+
+    monkeypatch.setattr(ppr, "redact", spy_redact)
+    monkeypatch.setattr(Path, "write_text", spy_write_text)
+
+    ppr.redact_and_persist(candidates, out_path)
+
+    assert redact_calls, "redact() debe invocarse antes de escribir"
+    assert not written_before_redact, "se escribio en disco antes de redactar"
+    content = out_path.read_text(encoding="utf-8")
+    assert pii_marker not in content
+    assert "***REDACTED***" in content
+
+
+# --------------------------------------------------------------------- 260d-04
+def test_builds_full_promotion_command_without_copying_private_text(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "external_private_source"
+    source.mkdir()
+    private_marker = "TEXTO PRIVADO SINTETICO QUE NUNCA DEBE VIAJAR"
+    (source / "r1.md").write_text(private_marker, encoding="utf-8")
+    project_root = tmp_path / "destino"
+    project_root.mkdir()
+
+    command = ppr.build_promotion_command(
+        source=source,
+        obs_id="obs-sintetico-260d",
+        nivel="portable-destino",
+        project_root=project_root,
+    )
+
+    assert "--source" in command and str(source) in command
+    assert "--promote-id" in command and "obs-sintetico-260d" in command
+    assert "--apply" in command
+    assert "--nivel" in command and "portable-destino" in command
+    assert "--project-root" in command and str(project_root) in command
+    assert not any(private_marker in part for part in command)
+    # construir el comando no es ejecutarlo: no debe tener efectos de disco.
+    assert list(project_root.iterdir()) == []
+
+
+# --------------------------------------------------------------------- 260d-05
+def test_rejects_privada_and_sensitive_paths_allows_fixture(tmp_path: Path) -> None:
+    allowed = tmp_path / "external_ok_source"
+    allowed.mkdir()
+    ppr.assert_safe_source(allowed, repo_roots=[])
+
+    privada_path = tmp_path / "privada" / "reglas"
+    privada_path.mkdir(parents=True)
+    with pytest.raises(ValueError):
+        ppr.assert_safe_source(privada_path, repo_roots=[])
+
+    secrets_path = tmp_path / "secrets" / "vault"
+    secrets_path.mkdir(parents=True)
+    with pytest.raises(ValueError):
+        ppr.assert_safe_source(secrets_path, repo_roots=[])
