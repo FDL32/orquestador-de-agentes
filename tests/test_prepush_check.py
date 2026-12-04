@@ -724,6 +724,27 @@ class TestGitStatusCheck:
         assert "no encontrado" in result.output
         assert result.is_blocking is False  # Workspace no-repo is tolerated
 
+    def test_git_status_command_error(self, tmp_path: Path) -> None:
+        """Test when git status returns non-zero exit code."""
+        mock_result = subprocess.CompletedProcess(
+            args=["git", "status", "--short"],
+            returncode=128,
+            stdout="",
+            stderr="fatal: not a git repository",
+        )
+
+        with (
+            patch("runtime.motor_link.resolve_motor_root", return_value=tmp_path),
+            patch("subprocess.run", return_value=mock_result),
+        ):
+            result = run_git_status_check(tmp_path)
+
+        assert result.name == "Git Status Check"
+        assert result.passed is True  # Tolerated as non-blocking WARN
+        assert "Workspace no-repo" in result.output
+        assert "exit 128" in result.output
+        assert result.is_blocking is False  # Workspace no-repo is tolerated
+
 
 class TestTopologyAwareCloseoutChecks:
     """WOT-2026-231q: closeout gates must not audit an unrelated motor."""
@@ -874,27 +895,6 @@ class TestTopologyAwareCloseoutChecks:
 
         assert result.passed is True
         mock_verify.assert_called_once_with(project_root=tmp_path)
-
-    def test_git_status_command_error(self, tmp_path: Path) -> None:
-        """Test when git status returns non-zero exit code."""
-        mock_result = subprocess.CompletedProcess(
-            args=["git", "status", "--short"],
-            returncode=128,
-            stdout="",
-            stderr="fatal: not a git repository",
-        )
-
-        with (
-            patch("runtime.motor_link.resolve_motor_root", return_value=tmp_path),
-            patch("subprocess.run", return_value=mock_result),
-        ):
-            result = run_git_status_check(tmp_path)
-
-        assert result.name == "Git Status Check"
-        assert result.passed is True  # Tolerated as non-blocking WARN
-        assert "Workspace no-repo" in result.output
-        assert "exit 128" in result.output
-        assert result.is_blocking is False  # Workspace no-repo is tolerated
 
 
 class TestValidateAll:
