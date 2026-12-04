@@ -3788,6 +3788,10 @@ def _check_telegram_channel(ca, a):
 
 
 _DECISION_PREFIX = "DECISION_USUARIO_PENDIENTE:"
+_PARADA_PREFIX = "PARADA_PIPELINE:"
+_PARADA_CLASES = frozenset(
+    {"ronda_agotada", "bloqueo_espera_decision", "relevo_sin_go"}
+)
 _DECISION_Q_RE = re.compile(r"(?<![A-Za-z0-9])#q(?P<id>[0-9a-fA-F]{32})(?![0-9a-fA-F])")
 _DECISION_UUID_RE = re.compile(
     r"(?<![0-9A-Za-z])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"
@@ -3831,6 +3835,52 @@ def _parse_decision_line(line):
         key = key if key and not any(char.isspace() for char in key) else "MALFORMADA"
     return {
         "key": key or "MALFORMADA",
+        "rest": rest,
+        "malformed": malformed,
+        "closed": bool(re.search(r"\b(?:RESUELTA|SUPERADA)\b", rest)),
+    }
+
+
+def _parse_parada_pipeline_line(line):
+    """Parse one PARADA_PIPELINE marker only when it starts the physical line.
+
+    Before: ``line`` is one decoded line from an operation or handoff document.
+    During: remove one optional ``- `` prefix and split the three fields
+        (clave, clase, detalle=...) with the same separator as
+        ``_parse_decision_line`` (" | "); ``clase`` must be one of
+        ``_PARADA_CLASES`` or the line is malformed.
+    After: return a normalized record, or ``None`` for ordinary prose.
+    """
+    candidate = line.rstrip("\r\n")
+    if candidate.startswith("- "):
+        candidate = candidate[2:]
+    if not candidate.startswith(_PARADA_PREFIX):
+        return None
+    payload = candidate[len(_PARADA_PREFIX) :]
+    fields = payload.split(" | ", 2)
+    key = fields[0].strip() if fields else "MALFORMADA"
+    malformed = len(fields) < 3
+    clase = ""
+    if len(fields) >= 3:
+        key = fields[0].strip()
+        clase = fields[1].strip()
+        rest_field = fields[2].lstrip()
+        malformed = (
+            not key
+            or any(char.isspace() for char in key)
+            or clase not in _PARADA_CLASES
+            or not rest_field.startswith("detalle=")
+        )
+        rest = (
+            rest_field[len("detalle=") :] if rest_field.startswith("detalle=") else ""
+        )
+    else:
+        rest = ""
+    if malformed:
+        key = key if key and not any(char.isspace() for char in key) else "MALFORMADA"
+    return {
+        "key": key or "MALFORMADA",
+        "clase": clase,
         "rest": rest,
         "malformed": malformed,
         "closed": bool(re.search(r"\b(?:RESUELTA|SUPERADA)\b", rest)),
@@ -3955,6 +4005,30 @@ def _decision_documents(paths):
             snapshot = {}
             for line in path.read_text(encoding="utf-8").splitlines():
                 parsed = _parse_decision_line(line)
+                if parsed is not None:
+                    snapshot[parsed["key"]] = parsed
+            documents.append(snapshot)
+        except (OSError, UnicodeError) as exc:  # noqa: PERF203
+            blind.append(f"fuente ilegible {path.name}: {type(exc).__name__}")
+    return documents, blind
+
+
+def _parada_pipeline_documents(paths):
+    """Read selected PARADA_PIPELINE markers from the same documents as B1.
+
+    Before: ``paths`` contains only files selected by
+        ``_decision_source_paths``.
+    During: parse every line with ``_parse_parada_pipeline_line``; let the last
+        occurrence of a key win in each file.
+    After: return document snapshots plus read failures as ceguera causes.
+    """
+    documents = []
+    blind = []
+    for path in paths:
+        try:
+            snapshot = {}
+            for line in path.read_text(encoding="utf-8").splitlines():
+                parsed = _parse_parada_pipeline_line(line)
                 if parsed is not None:
                     snapshot[parsed["key"]] = parsed
             documents.append(snapshot)
@@ -4091,6 +4165,95 @@ def _check_decisiones_usuario(ca, a):  # noqa: C901
     return 0
 
 
+def _check_parada_pipeline(ca, a):  # noqa: C901
+    """Check PARADA_PIPELINE markers through the coordinator's selected documents.
+
+    Before: ``ca`` is the configured comms_alert module and ``a`` contains
+        dry-run.
+    During: reuse ``_decision_source_paths``; parse PARADA_PIPELINE markers
+        from the same documents. Each valid (non-malformed, non-closed) marker
+        escalates on its own via ``ca.event`` with level from
+        ``_decision_level(marker, channel_status)`` -- URGENTE whenever
+        Telegram is activated, regardless of channel health (mirrors Tanda 1's
+        fix). A malformed marker never reaches ``_decision_level``: it is
+        reported as its own AVISO finding ("parada-pipeline-malformada")
+        instead. Reconciliation mirrors ``_check_decisiones_usuario`` (resolve
+        only while not blind) but per-key, because several PARADA_PIPELINE
+        markers can coexist.
+    After: return 2 only when any ``event``/``resolve`` call fails; blindness
+        never changes the tick rc.
+    """
+    paths, blind = _decision_source_paths()
+    documents, read_blind = _parada_pipeline_documents(paths)
+    blind.extend(read_blind)
+    for cause in blind:
+        print(f"b1-ciega-parada: {cause}", file=sys.stderr)
+
+    closed = set()
+    effective = {}
+    malformed = []
+    for document in documents:
+        for key, parsed in document.items():
+            if parsed["malformed"]:
+                malformed.append((key, parsed))
+                continue
+            if parsed["closed"]:
+                closed.add(key)
+            else:
+                effective[key] = parsed
+    for key in closed:
+        effective.pop(key, None)
+
+    marker = ca.telegram_activation_present()
+    channel_status = ca.telegram_channel_status() if marker else None
+    level = _decision_level(marker, channel_status)
+    rc = 0
+
+    for key, parsed in effective.items():
+        event_rc = ca.event(
+            f"parada-pipeline-{key}",
+            level,
+            None,
+            parsed["rest"][: getattr(ca, "TEXT_LIMIT", 160)],
+            False,
+            a.dry_run,
+            owner="stall",
+            session_code=getattr(CFG, "session_code", None),
+        )
+        if event_rc == 2:
+            rc = 2
+
+    for key, _parsed in malformed:
+        event_rc = ca.event(
+            "parada-pipeline-malformada",
+            "AVISO",
+            None,
+            f"linea PARADA_PIPELINE malformada para clave {key}"[
+                : getattr(ca, "TEXT_LIMIT", 160)
+            ],
+            False,
+            a.dry_run,
+            owner="stall",
+            session_code=getattr(CFG, "session_code", None),
+        )
+        if event_rc == 2:
+            rc = 2
+
+    if not blind:
+        live = {f"parada-pipeline-{key}" for key in effective}
+        for state_key in list(ca.load_state()):
+            if not state_key.startswith("event:parada-pipeline-"):
+                continue
+            tracked = state_key[len("event:") :]
+            if tracked == "parada-pipeline-malformada":
+                continue
+            if tracked not in live:
+                resolve_rc = ca.resolve(tracked, a.dry_run)
+                if resolve_rc == 2:
+                    rc = 2
+    return rc
+
+
 def _check_telegram_poller_liveness(ca, a):
     """Comprueba el heartbeat del poller sin convertirlo en detector seleccionable.
 
@@ -4171,6 +4334,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
         return _heartbeat_check(a, ca)
     canal_rc = _check_telegram_channel(ca, a)
     decisiones_rc = _check_decisiones_usuario(ca, a)
+    parada_rc = _check_parada_pipeline(ca, a)
     poller_rc = _check_telegram_poller_liveness(ca, a)
     st, out = _state(), {}
     detector = None if a.test_detector == "todos" else a.test_detector
@@ -4208,7 +4372,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
     if not found and not active_events and not ca.clear_group(a.dry_run):
         print("STALL_CHECK_WARNING: no se pudo limpiar nuestro Group de avisos")
     rc = _notify_all(ca, found, a, out)
-    rc = max(rc, canal_rc, decisiones_rc, poller_rc)
+    rc = max(rc, canal_rc, decisiones_rc, parada_rc, poller_rc)
     if out.get("huerfano_ciego"):
         rc = 2
     if not a.dry_run and not a.baseline and not broke:

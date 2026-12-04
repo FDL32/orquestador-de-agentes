@@ -7552,6 +7552,86 @@ def test_wot2026_141a_decision_usuario_activo_es_urgente(box, monkeypatch):
     ] == [("decision-usuario-pendiente", "URGENTE", "stall")]
 
 
+def test_wot2026_141a_parse_parada_pipeline_clases(box):
+    """m-04: reconoce las clases de parada y rechaza vocabulario desconocido."""
+    valid = box.m._parse_parada_pipeline_line(
+        "PARADA_PIPELINE: clave1 | ronda_agotada | detalle=texto"
+    )
+    malformed = box.m._parse_parada_pipeline_line(
+        "PARADA_PIPELINE: clave2 | clase_inventada | detalle=texto"
+    )
+
+    assert valid["key"] == "clave1"
+    assert valid["clase"] == "ronda_agotada"
+    assert valid["malformed"] is False
+    assert malformed["malformed"] is True
+
+
+@pytest.mark.parametrize(
+    "clase",
+    ["ronda_agotada", "bloqueo_espera_decision", "relevo_sin_go"],
+)
+def test_wot2026_141a_parada_pipeline_escalada_por_clave(box, monkeypatch, clase):
+    """m-05: cada clase válida emite su propio evento urgente."""
+    key = f"clave-{clase}"
+    _wot248d_prepare(
+        box,
+        f"PARADA_PIPELINE: {key} | {clase} | detalle=texto",
+    )
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ACTIVO")
+
+    result = box.m._check_parada_pipeline(box.ca, types.SimpleNamespace(dry_run=True))
+
+    assert result == 0
+    assert [event for event in box.events if event[0] == f"parada-pipeline-{key}"] == [
+        (f"parada-pipeline-{key}", "URGENTE", "stall")
+    ]
+
+
+def test_wot2026_141a_parada_pipeline_resuelve_por_clave(box, monkeypatch):
+    """m-06: un marcador desaparecido se resuelve en el segundo tick legible."""
+    key = "clave-relevo"
+    _wot248d_prepare(
+        box,
+        f"PARADA_PIPELINE: {key} | relevo_sin_go | detalle=texto",
+    )
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ACTIVO")
+    args = types.SimpleNamespace(dry_run=False)
+
+    assert box.m._check_parada_pipeline(box.ca, args) == 0
+    assert [event for event in box.events if event[0] == f"parada-pipeline-{key}"] == [
+        (f"parada-pipeline-{key}", "URGENTE", "stall")
+    ]
+
+    _wot248d_prepare(box, "# documento sin parada")
+    assert box.m._check_parada_pipeline(box.ca, args) == 0
+    assert box.resolved == [f"parada-pipeline-{key}"]
+
+
+def test_wot2026_141a_parada_pipeline_malformada_es_aviso(box, monkeypatch):
+    """m-07: una clase desconocida solo emite el aviso malformado."""
+    _wot248d_prepare(
+        box,
+        "PARADA_PIPELINE: clave-mala | clase_inventada | detalle=texto",
+    )
+    (box.flight / "diseno" / "HANDOFF_CO-0_a_siguiente_20261201.md").write_text(
+        "ESTADO: VIGENTE (recibido)\n# sin parada\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
+    monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ACTIVO")
+
+    assert (
+        box.m._check_parada_pipeline(box.ca, types.SimpleNamespace(dry_run=True)) == 0
+    )
+    parada_events = [
+        event for event in box.events if event[0].startswith("parada-pipeline")
+    ]
+    assert [event for event in parada_events if event[1] == "URGENTE"] == []
+    assert parada_events == [("parada-pipeline-malformada", "AVISO", "stall")]
+
+
 def test_wot248d_d06_d07_canal_y_evento_agregado_base_rojo(box, monkeypatch, capsys):
     """D6-D7: una decisión T3 sin Telegram debe producir el aviso agregado."""
     line = "DECISION_USUARIO_PENDIENTE: clave-a | proceso | consulta=message:synthetic"
