@@ -441,7 +441,7 @@ def _source_index(rows: list[dict[str, str]], project_root: Path) -> dict[str, s
         # A semicolon separates a primary relative path from an explanation.
         primary = source.split(";", 1)[0].strip()
         found = _find_source_file(primary, project_root)
-        if found is None:
+        if found is None and ("/" in primary or "\\" in primary):
             raise FileNotFoundError(f"source file not found: {primary}")
         result[row["pillar"]] = primary
     return result
@@ -590,57 +590,130 @@ def generate_views_and_indices(
     return generated
 
 
-def verify_views_fresh(  # noqa: C901
-    canon_path: Path | None = None,
-    output_dir: Path | None = None,
-    project_root: Path | None = None,
-) -> bool:
-    """Return whether every generated view, index and activity map is fresh."""
-    try:
-        root, canon, output = _defaults(canon_path, output_dir, project_root)
-        rows = _load_rows(canon)
-        digest = hashlib.sha256(canon.read_bytes()).hexdigest()
-        expected = {*_VIEW_FILES.values(), *_INDEX_FILES, "ACTIVITY_MAP.md"}
-        if {path.name for path in output.glob("*.md")} != expected:
-            return False
-        for role, filename in _VIEW_FILES.items():
-            path = output / filename
-            if not path.is_file():
-                return False
-            expected_content = _render_view(rows, role, digest)
-            if path.read_text(encoding="utf-8") != expected_content:
-                return False
-        expected_messages: dict[str, list[str]] = {}
-        for row in rows:
-            if row["state"] == "RATIFICADA":
-                expected_messages.setdefault(row["message_id"], []).append(
-                    row["pillar"]
-                )
-        if not (output / "indice_messageid.md").is_file():
-            return False
-        if _read_index(output / "indice_messageid.md") != expected_messages:
-            return False
-        if not (output / "indice_fuente_larga.md").is_file():
-            return False
+def _named_freshness_checks(  # noqa: C901
+    root: Path, canon: Path, output: Path
+) -> list[tuple[str, Any]]:
+    """Build the named freshness checks shared by boolean and diagnostic callers.
+
+    Before: ``canon`` and ``output`` identify the canonical source and its
+    generated projection directory.
+    During: prepare deterministic expectations and return one callable per
+    independently diagnosable projection class.
+    After: each callable raises a useful exception when its named class is
+    stale or invalid; successful callables return ``None``.
+    """
+    rows = _load_rows(canon)
+    digest = hashlib.sha256(canon.read_bytes()).hexdigest()
+    expected = {*_VIEW_FILES.values(), *_INDEX_FILES, "ACTIVITY_MAP.md"}
+
+    def output_set() -> None:
+        actual = {path.name for path in output.glob("*.md")}
+        if actual != expected:
+            raise ValueError(f"expected {sorted(expected)}, found {sorted(actual)}")
+
+    def view_check(role: str, filename: str) -> None:
+        path = output / filename
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        expected_content = _render_view(rows, role, digest)
+        if path.read_text(encoding="utf-8") != expected_content:
+            raise ValueError("content mismatch")
+
+    expected_messages: dict[str, list[str]] = {}
+    for row in rows:
+        if row["state"] == "RATIFICADA":
+            expected_messages.setdefault(row["message_id"], []).append(row["pillar"])
+
+    def message_index() -> None:
+        path = output / "indice_messageid.md"
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        if _read_index(path) != expected_messages:
+            raise ValueError("mapping mismatch")
+
+    def source_index() -> None:
+        path = output / "indice_fuente_larga.md"
+        if not path.is_file():
+            raise FileNotFoundError(path)
         expected_sources = _source_index(rows, root)
-        if _read_index(output / "indice_fuente_larga.md") != expected_sources:
-            return False
-        if not (output / "alias_ids.md").is_file():
-            return False
-        _read_index(output / "alias_ids.md")
+        if _read_index(path) != expected_sources:
+            raise ValueError("mapping mismatch")
+
+    def alias_ids() -> None:
+        path = output / "alias_ids.md"
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        _read_index(path)
+
+    def activity_map() -> None:
         activity_mode, activity_universe, activity_records, source_hashes = (
             _activity_records_and_sources(root)
         )
         expected_activity = _render_activity_map(
             activity_mode, activity_universe, activity_records, source_hashes
         )
-        if (output / "ACTIVITY_MAP.md").read_text(
-            encoding="utf-8"
-        ) != expected_activity:
-            return False
-    except (OSError, ValueError, KeyError, json.JSONDecodeError):
-        return False
-    return True
+        path = output / "ACTIVITY_MAP.md"
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        if path.read_text(encoding="utf-8") != expected_activity:
+            raise ValueError("content mismatch")
+
+    return [
+        ("output set", output_set),
+        *[
+            (
+                f"view {filename}",
+                lambda role=role, filename=filename: view_check(role, filename),
+            )
+            for role, filename in _VIEW_FILES.items()
+        ],
+        ("message index", message_index),
+        ("source index", source_index),
+        ("alias ids", alias_ids),
+        ("activity map", activity_map),
+    ]
+
+
+def _freshness_diagnostics(
+    canon_path: Path | None = None,
+    output_dir: Path | None = None,
+    project_root: Path | None = None,
+) -> list[str]:
+    """Return named diagnostics for every failed freshness check.
+
+    Before: optional paths follow the same defaults as the public checker.
+    During: execute all named checks and retain each class-specific failure.
+    After: return an empty list only when every check succeeds.
+    """
+    root, canon, output = _defaults(canon_path, output_dir, project_root)
+    try:
+        checks = _named_freshness_checks(root, canon, output)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        return [f"output set: {exc}"]
+    failures: list[str] = []
+    for label, check in checks:
+        failure = _run_named_check(label, check)
+        if failure is not None:
+            failures.append(failure)
+    return failures
+
+
+def _run_named_check(label: str, check: Any) -> str | None:
+    """Run one freshness check and format its named failure, if any."""
+    try:
+        check()
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        return f"{label}: {exc}"
+    return None
+
+
+def verify_views_fresh(
+    canon_path: Path | None = None,
+    output_dir: Path | None = None,
+    project_root: Path | None = None,
+) -> bool:
+    """Return whether every generated view, index and activity map is fresh."""
+    return not _freshness_diagnostics(canon_path, output_dir, project_root)
 
 
 def rollback_views(output_dir: Path, originals_dir: Path, manifest_path: Path) -> None:
@@ -670,11 +743,12 @@ def run_pilares_views_fresh_check(
     output_dir: Path | None = None,
 ) -> tuple[int, list[str]]:
     """Run the check and return ``(exit_code, diagnostic_messages)``."""
-    if verify_views_fresh(
+    diagnostics = _freshness_diagnostics(
         canon_path, output_dir, Path(project_root) if project_root else None
-    ):
+    )
+    if not diagnostics:
         return 0, ["pilares views are fresh"]
-    return 1, ["pilares views are stale or invalid"]
+    return 1, diagnostics
 
 
 def main() -> int:

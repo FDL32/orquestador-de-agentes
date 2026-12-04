@@ -35,6 +35,7 @@ VIEW_FILES = {"CO": "vista_CO.md", "IM": "vista_IM.md", "TR": "vista_TR.md"}
 MESSAGE_INDEX_FILE = "indice_messageid.md"
 SOURCE_INDEX_FILE = "indice_fuente_larga.md"
 ALIAS_INDEX_FILE = "alias_ids.md"
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def _activity_line(
@@ -306,6 +307,94 @@ def test_m02_generates_only_co_im_tr_views(tmp_path: Path) -> None:
     assert not (output / "sup.md").exists()
 
 
+def test_simple_external_sources_are_optional_and_flight_independent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v-01/v-04: absent simple sources are stable with or without FLIGHT_DIR."""
+    monkeypatch.delenv("FLIGHT_DIR", raising=False)
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: empty_home))
+    canon = ROOT / ".agent" / "rules" / "common" / "vuelo_pilares.md"
+    rows = _load_rows(canon)
+    simple = [
+        row["source"].split(";", 1)[0].strip()
+        for row in rows
+        if "/" not in row["source"].split(";", 1)[0]
+        and "\\" not in row["source"].split(";", 1)[0]
+        and not row["source"].lower().startswith("sin_fichero:")
+    ]
+    assert len(rows) == 42
+    assert len(simple) == 32
+    first = tmp_path / "without-flight"
+    generate_views_and_indices(canon, first, ROOT)
+
+    flight = tmp_path / "flight"
+    flight.mkdir()
+    for primary in simple:
+        (flight / primary).write_text("external\n", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("FLIGHT_DIR", str(flight))
+    second = tmp_path / "with-flight"
+    generate_views_and_indices(canon, second, ROOT)
+
+    assert {path.name: path.read_bytes() for path in first.iterdir()} == {
+        path.name: path.read_bytes() for path in second.iterdir()
+    }
+
+
+@pytest.mark.parametrize(
+    ("mutate", "label"),
+    [
+        (lambda output: (output / "unexpected.md").write_text("x\n"), "output set"),
+        (
+            lambda output: (output / VIEW_FILES["CO"]).write_text(
+                (output / VIEW_FILES["CO"]).read_text(encoding="utf-8") + "x\n",
+                encoding="utf-8",
+                newline="\n",
+            ),
+            "view vista_CO.md",
+        ),
+        (
+            lambda output: (output / MESSAGE_INDEX_FILE).write_text(
+                "broken\n", encoding="utf-8", newline="\n"
+            ),
+            "message index",
+        ),
+        (
+            lambda output: (output / SOURCE_INDEX_FILE).write_text(
+                "| Pilar | fuente larga |\n|---|---|\n| P1 | sources/missing.md |\n",
+                encoding="utf-8",
+                newline="\n",
+            ),
+            "source index",
+        ),
+        (
+            lambda output: (output / ALIAS_INDEX_FILE).write_text(
+                "broken\n", encoding="utf-8", newline="\n"
+            ),
+            "alias ids",
+        ),
+        (
+            lambda output: (output / "ACTIVITY_MAP.md").write_text(
+                (output / "ACTIVITY_MAP.md").read_text(encoding="utf-8") + "x\n",
+                encoding="utf-8",
+                newline="\n",
+            ),
+            "activity map",
+        ),
+    ],
+)
+def test_named_freshness_diagnostic_identifies_failed_check(
+    tmp_path: Path, mutate, label: str
+) -> None:
+    """v-02: each named freshness class is exposed by the CLI diagnostic."""
+    _, output, _ = _generate(tmp_path)
+    mutate(output)
+    code, messages = run_pilares_views_fresh_check(output_dir=output)
+    assert code == 1
+    assert any(label in message for message in messages)
+
+
 def test_m03_views_have_role_plus_global_rows_and_canon_sha(tmp_path: Path) -> None:
     """m-03: each view contains its scope plus G and no HISTORICO row."""
     canon, output, _ = _generate(tmp_path)
@@ -374,6 +463,18 @@ def test_m09_source_index_requires_existing_long_sources(tmp_path: Path) -> None
     (canon.parent / "sources" / "im.md").unlink()
     with pytest.raises((FileNotFoundError, ValueError)):
         generate_views_and_indices(canon_path=canon, output_dir=tmp_path / "broken")
+
+
+def test_m09_missing_long_source_diagnostic_names_source_index(tmp_path: Path) -> None:
+    """v-03: a missing repository source stays fatal and is named by --check."""
+    canon, output, _ = _generate(tmp_path)
+    (canon.parent / "sources" / "im.md").unlink()
+    code, messages = run_pilares_views_fresh_check(canon_path=canon, output_dir=output)
+    assert code == 1
+    assert any(
+        "source index: source file not found: sources/im.md" in message
+        for message in messages
+    )
 
 
 @pytest.mark.parametrize(
