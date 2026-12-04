@@ -407,6 +407,18 @@
       "backend_key": "BA258",
       "repo_scope": "destino"
     },
+    "challenger_opencode_qwen_moe": {
+      "backend": "opencode",
+      "lens_class": "verificadora",
+      "readonly_agent": "verificador",
+      "channel": "agent",
+      "model": "nan/qwen4-35b-a3b",
+      "context": "diff-o-artefacto-publico",
+      "write": false,
+      "data_sensitivity": "public",
+      "backend_key": "BA273",
+      "repo_scope": "destino"
+    },
     "challenger_opencode_gemma": {
       "backend": "opencode",
       "lens_class": "verificadora",
@@ -2488,6 +2500,28 @@
         "canal": "t3_session",
         "variant": "medium"
       },
+      "BA273": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "nan/qwen4-35b-a3b",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Alibaba",
+        "family": "qwen",
+        "tier": "full",
+        "generation": 3,
+        "nivel": "base",
+        "esfuerzo": "maximo",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "base",
+        "nivel_decidido_por": "orden 4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7; paridad con BA258",
+        "niveles": [
+          "base"
+        ],
+        "nivel_max": "base"
+      },
       "BA210": {
         "backend": "subq_api",
         "lens_class": "texto",
@@ -2695,6 +2729,7 @@
         "backend_keys": [
           "BA256",
           "BA257",
+          "BA273",
           "BA258",
           "BA259",
           "BA150",
@@ -3131,7 +3166,8 @@
       },
       "modelos_gratuitos_declarados": [
         "nan/qwen3.6",
-        "nan/gemma4"
+        "nan/gemma4",
+        "nan/qwen4-35b-a3b"
       ],
       "proveedores_fuera_del_pool": [
         "opencode",
@@ -3400,6 +3436,12 @@
     "im.v1": {
       "candidatos": [
         {
+          "backend_key": "BA273",
+          "orden": {
+            "messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
+          }
+        },
+        {
           "backend_key": "BA258"
         },
         {
@@ -3556,6 +3598,12 @@
           }
         },
         {
+          "backend_key": "BA273",
+          "orden": {
+            "messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
+          }
+        },
+        {
           "backend_key": "BA258",
           "orden": {
             "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
@@ -3593,6 +3641,12 @@
       "candidatos": [
         {
           "backend_key": "BA09"
+        },
+        {
+          "backend_key": "BA273",
+          "orden": {
+            "messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
+          }
         },
         {
           "backend_key": "BA258"
@@ -3645,6 +3699,12 @@
           },
           "orden": {
             "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
+          }
+        },
+        {
+          "backend_key": "BA273",
+          "orden": {
+            "messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
           }
         },
         {
@@ -3721,6 +3781,12 @@
           }
         },
         {
+          "backend_key": "BA273",
+          "orden": {
+            "messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
+          }
+        },
+        {
           "backend_key": "BA258",
           "orden": {
             "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
@@ -3758,6 +3824,12 @@
       "candidatos": [
         {
           "backend_key": "BA05"
+        },
+        {
+          "backend_key": "BA273",
+          "orden": {
+            "messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
+          }
         },
         {
           "backend_key": "BA258",

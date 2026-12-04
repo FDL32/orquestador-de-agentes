@@ -1101,9 +1101,12 @@ def test_m12_real_backends_and_required_assignments():
         assignments, "tr.revisor", document["ensemble_registry"]["backend_keys"]
     )
     assert (im_v1["candidato"], im_v1["info"]["model"], im_v1["orden"]) == (
-        {"backend_key": "BA258"},
-        "nan/qwen3.6",
-        "894583da-d3c1-4dcb-828b-26d677fb7e07",
+        {
+            "backend_key": "BA273",
+            "orden": {"messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"},
+        },
+        "nan/qwen4-35b-a3b",
+        "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7",
     )
     im_v1_candidates = assignments["im.v1"]["candidatos"]
     im_v1_keys = [candidate.get("backend_key") for candidate in im_v1_candidates]
@@ -1301,12 +1304,8 @@ def test_real_derived_eligible_and_pending_posts():
     )
     assert not excluded.intersection(eligible)
     backends = document["ensemble_registry"]["backend_keys"]
-    for post in ("tr.subagentes",):
-        with pytest.raises(module.SinCandidatoError) as error:
-            module.resolve(assignments, post, backends)
-        assert error.value.saltados and all(
-            item["motivo"] == "pendiente_confirmacion" for item in error.value.saltados
-        )
+    tr_subagentes = module.resolve(assignments, "tr.subagentes", backends)
+    assert tr_subagentes["candidato"]["backend_key"] == "BA273"
     for post in ("co_subagentes", "im.subagentes"):
         resolved = module.resolve(assignments, post, backends)
         assert (
@@ -1373,7 +1372,7 @@ def test_real_derived_eligible_and_pending_posts():
         "2d4c5729-cef1-488e-a5b2-727cac2d3690",
     )
     # Orden c777967d (2026-11-27): bucle_retro confirmado, con reservas
-    # qwen3.6 > gemma4 > deepseek-free detras de la primera opcion.
+    # qwen4 > qwen3.6 > gemma4 > deepseek-free detras de la primera opcion.
     orden_reservas = "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
     for post, primera, familia in (("bucle_retro", "BA05", "codex"),):
         resolved = module.resolve(assignments, post, backends)
@@ -1384,7 +1383,7 @@ def test_real_derived_eligible_and_pending_posts():
         reserva = module.resolve(
             assignments, post, backends, excluir_familias=(familia,)
         )
-        assert reserva["candidato"]["backend_key"] == "BA258"
+        assert reserva["candidato"]["backend_key"] == "BA273"
         ultima = module.resolve(
             assignments, post, backends, excluir_familias=(familia, "qwen", "gemma")
         )

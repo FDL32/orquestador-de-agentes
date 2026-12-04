@@ -101,6 +101,7 @@ Y como cualquier `status` distinto de `active` puede sacar al backend de los buc
 | BA27 | nan_api | deepseek-v4-pro | deprecated |
 | BA270 | antigravity | gemini-3.8-flash-high | deprecated |
 | BA271 | antigravity | gemini-4-hydrogen-medium | active |
+| BA273 | opencode | nan/qwen4-35b-a3b | active |
 | BA28 | nan_api | hy4 | deprecated |
 | BA29 | nan_api | qwen3.8-max | deprecated |
 | BA30 | groq_api | qwen/qwen3.8-27b | active |

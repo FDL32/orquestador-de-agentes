@@ -9085,6 +9085,7 @@ def test_058y_ratio_is_the_adjudicated_option_b():
         "challenger_opencode_nemotron_super_vl_free",
         "challenger_opencode_qwen",
         "challenger_opencode_qwen_flash",
+        "challenger_opencode_qwen_moe",
         "proposer_claude",
     ], f"lentes con arbol; hoy: {con_arbol}"
     claves = sorted(profiles[name]["backend_key"] for name in con_arbol)
@@ -9107,6 +9108,7 @@ def test_058y_ratio_is_the_adjudicated_option_b():
         "BA265",
         "BA266",
         "BA267",
+        "BA273",
     ], "lentes con arbol = backend_key DISTINTAS, no perfiles cualesquiera"
 
 

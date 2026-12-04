@@ -756,6 +756,7 @@ MODEL_FAMILY_MAP: dict[tuple[str, str | None], str] = {
     ("opencode", "nan/deepseek-v4-flash"): "deepseek",
     ("opencode", "nan/mimo-v2.6-flash"): "mimo",
     ("opencode", "nan/qwen3.6"): "qwen",
+    ("opencode", "nan/qwen4-35b-a3b"): "qwen",
     ("opencode", "nan/gemma4"): "gemma",
     ("opencode", "nan/qwen3.8-flash"): "qwen",
     ("opencode", "opencode/deepseek-v4.1-flash-free"): "deepseek",
@@ -4849,6 +4850,7 @@ _NAN_QUOTA_LIMITS: dict[str, int | None] = {
     "mimo-v2.6-flash": 1_000_000_000,
     "qwen3.8-flash": 500_000_000,
     "qwen3.6": None,
+    "qwen4-35b-a3b": None,
     "gemma4": None,
 }
 
