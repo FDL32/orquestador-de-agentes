@@ -1317,8 +1317,12 @@ def test_real_derived_eligible_and_pending_posts():
     # sonnet 5.5 high; im.revisor por alvarovans con sonnet 5 high y brabander
     # de segunda opcion. WOT-2026-088q: tr.revisor hereda esa preferencia
     # (orden 5e1a9d97) y tr.triador pasa a BA256 (orden b5bf3d20).
+    # Orden 4805057d (2026-12-04): "co" baja el razonamiento a medium.
     orden = "a9d29213-723a-4f5f-b82a-6c361165cb8d"
-    for puesto in ("co", "supervisora"):
+    for puesto, effort, orden_puesto in (
+        ("co", "medium", "4805057d-4704-4a20-b611-93ffc67ee942"),
+        ("supervisora", "high", orden),
+    ):
         resuelto = module.resolve(assignments, puesto, backends)
         assert (
             resuelto["candidato"]["instanceId"],
@@ -1329,9 +1333,9 @@ def test_real_derived_eligible_and_pending_posts():
         ) == (
             "claudeAgent",
             "claude-sonnet-5-5",
-            "high",
+            effort,
             "brabander",
-            orden,
+            orden_puesto,
         )
     triador = module.resolve(assignments, "tr.triador", backends)
     assert (triador["candidato"]["backend_key"], triador["orden"]) == (

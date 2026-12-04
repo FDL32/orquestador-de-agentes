@@ -3240,10 +3240,10 @@
           "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-5",
-          "effort": "high",
+          "effort": "medium",
           "cuenta": "brabander",
           "orden": {
-            "messageId": "a9d29213-723a-4f5f-b82a-6c361165cb8d"
+            "messageId": "4805057d-4704-4a20-b611-93ffc67ee942"
           }
         }
       ],
