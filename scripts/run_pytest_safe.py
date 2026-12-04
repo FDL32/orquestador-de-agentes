@@ -2777,6 +2777,40 @@ def emit_suite_regression_report() -> None:
         pass
 
 
+def emit_failure_footer(summary: dict) -> None:
+    """Emit the final red-run footer without affecting execution.
+
+    Before: ``summary`` contains the persisted metrics and result enumeration
+        for the just-completed run.
+    During: read the failure counts and, when complete, the first ten real
+        failure/error node-ids; print nothing for non-red runs.
+    After: returns ``None`` in every circumstance, including malformed summary
+        data or output failures.
+    """
+    try:
+        failed_count = summary.get("failed_count") or 0
+        errors = summary.get("errors") or 0
+        if failed_count <= 0 and errors <= 0:
+            return
+        if summary.get("enumeration_status") == "complete":
+            ids = [
+                *list(summary.get("failed_test_ids") or []),
+                *list(summary.get("error_test_ids") or []),
+            ][:10]
+            if ids:
+                print(
+                    f"[pytest-safe] FALLO: {failed_count} fallidos, {errors} errores: "
+                    f"{', '.join(ids)} (lista completa en {LAST_RUN_JSON})"
+                )
+                return
+        print(
+            f"[pytest-safe] FALLO: {failed_count} fallidos, {errors} errores "
+            f"(enumeracion incompleta) -> lista completa en {LAST_RUN_JSON}"
+        )
+    except Exception:  # noqa: S110 - fail-open footer, never abort the run
+        pass
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Runner seguro para pytest en agent_system."
@@ -3755,6 +3789,7 @@ def main() -> int:  # noqa: C901
         # fail-open, never affects exit_code). Placed AFTER append_run_history so
         # it reads a history that already includes this run. NOT a blocking gate.
         emit_suite_regression_report()
+        emit_failure_footer(summary)
         release_lock()
         release_cross_worktree_lock()
 

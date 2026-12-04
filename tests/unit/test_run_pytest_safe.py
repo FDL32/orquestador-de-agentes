@@ -3098,6 +3098,95 @@ class TestSuiteRegressionReportWiring:
         assert "[suite-regression]" in out
 
 
+class TestEmitFailureFooter:
+    """WOT-2026-017d: print a final, fail-open summary only for red runs."""
+
+    def _prepare_main(self, mod, tmp_path: Path, monkeypatch) -> None:
+        """Isolate main() while keeping its real pytest subprocess path."""
+        monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)
+        monkeypatch.setattr(mod, "_PROJECT_ROOT", tmp_path)
+        monkeypatch.setattr(mod, "_PROJECT_ROOT_BOOTSTRAP", tmp_path)
+        base = tmp_path / ".agent" / "runtime" / "pytest-safe"
+        base.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(mod, "LAST_RUN_JSON", base / "last-run.json")
+        monkeypatch.setattr(mod, "LAST_RUN_LOG", base / "last-run.log")
+        monkeypatch.setattr(mod, "RUN_HISTORY_JSONL", base / "run_history.jsonl")
+        monkeypatch.setattr(mod, "_delivery_head_sha", lambda: "abc123")
+        monkeypatch.setattr(mod, "acquire_lock", lambda force_unlock=False: {"pid": 0})
+        monkeypatch.setattr(mod, "release_lock", lambda: None)
+        monkeypatch.setattr(mod, "release_cross_worktree_lock", lambda: None)
+        monkeypatch.setattr(
+            mod, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+        )
+        monkeypatch.setattr(mod, "check_canonical_state_leak", lambda snap: [])
+        monkeypatch.setattr(mod, "snapshot_canonical_state", lambda: {})
+        monkeypatch.setattr(mod, "emit_suite_regression_report", lambda: None)
+        monkeypatch.setattr(
+            sys, "argv", ["run_pytest_safe.py", "--level", "unit", "--", "tests"]
+        )
+
+    def _run_real_main(self, mod, tmp_path: Path, monkeypatch) -> tuple[int, str]:
+        """Run main() with stream_pytest and test discovery left real."""
+        self._prepare_main(mod, tmp_path, monkeypatch)
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = mod.main()
+        return code, buf.getvalue()
+
+    def test_real_red_run_emits_ids_as_last_line(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """m-01/m-06: two real failures produce the final footer with both ids."""
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests" / "test_red.py").write_text(
+            "def test_first():\n    assert False\n\ndef test_second():\n    assert False\n",
+            encoding="utf-8",
+        )
+        mod = load_runner_module()
+        code, out = self._run_real_main(mod, tmp_path, monkeypatch)
+        lines = out.strip().splitlines()
+        assert code != 0
+        assert lines[-1].startswith("[pytest-safe] FALLO:")
+        assert "tests/test_red.py::test_first" in lines[-1]
+        assert "tests/test_red.py::test_second" in lines[-1]
+
+    def test_real_green_run_has_no_failure_footer(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """m-02: a real passing test does not emit a failure footer."""
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests" / "test_green.py").write_text(
+            "def test_green():\n    assert True\n", encoding="utf-8"
+        )
+        mod = load_runner_module()
+        code, out = self._run_real_main(mod, tmp_path, monkeypatch)
+        assert code == 0
+        assert "[pytest-safe] FALLO:" not in out
+
+    def test_incomplete_enumeration_is_fail_open(self, capsys) -> None:
+        """m-07: incomplete enumeration still reports counts and JSON path."""
+        mod = load_runner_module()
+        mod.emit_failure_footer(
+            {"failed_count": 1, "errors": 0, "enumeration_status": "incomplete"}
+        )
+        line = capsys.readouterr().out.strip()
+        assert "1 fallidos, 0 errores" in line
+        assert "enumeracion incompleta" in line
+        assert str(mod.LAST_RUN_JSON) in line
+
+    def test_footer_exception_does_not_escape(self) -> None:
+        """m-05: even a summary accessor failure is swallowed by the emitter."""
+        mod = load_runner_module()
+
+        class BrokenSummary(dict):
+            def get(self, key, default=None):
+                raise RuntimeError(key)
+
+        mod.emit_failure_footer(BrokenSummary())
+
+
 class TestStampSurvivesMutatingHooks:
     """WOT-2026-040n: the stamp is re-resolved when the measurement window
     CLOSES, and that re-stamp is strictly conditioned on the 040t invariant.
