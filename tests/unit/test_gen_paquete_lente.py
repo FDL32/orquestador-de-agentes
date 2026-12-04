@@ -54,6 +54,12 @@ def test_inline_boundary_is_measured_in_utf8_bytes(tmp_path):
     assert f"file: {source}" in rendered
     assert over_limit["cambio"] not in rendered
 
+    utf8_at_limit = dict(SECTIONS, cambio="ñ" * (MAX_INLINE_BYTES // 2))
+    assert "file:" not in generate_package(utf8_at_limit)
+    utf8_over_limit = dict(SECTIONS, cambio="ñ" * (MAX_INLINE_BYTES // 2 + 1))
+    with pytest.raises(ValueError, match="fichero"):
+        generate_package(utf8_over_limit)
+
 
 def test_exploracion_command_has_no_government_nonce_or_phase():
     """WOT-2026-088t t-03: IM command is exploratory and non-governmental."""
@@ -62,6 +68,14 @@ def test_exploracion_command_has_no_government_nonce_or_phase():
     assert "--task-type exploracion" in command
     assert "--challenge-nonce" not in command
     assert "--phase" not in command
+
+
+def test_exploracion_command_rejects_argument_injection_in_ticket():
+    """WOT-2026-088t t-03: ticket text cannot add command-line options."""
+    with pytest.raises(
+        ValueError, match=r"ticket invalido: 'WOT-2026-088t --phase MANAGER_REVIEW'"
+    ):
+        build_exploration_command("payload.md", "WOT-2026-088t --phase MANAGER_REVIEW")
 
 
 def test_large_section_without_route_is_rejected_even_if_other_sections_fit():

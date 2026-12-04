@@ -77,8 +77,14 @@ def build_exploration_command(content_file: str | Path, ticket: str) -> str:
     During: compose only the common loop-round arguments and exploratory type.
     After: return a command containing neither government nonce nor phase flags.
     """
-    if not ticket or not str(ticket).strip():
-        raise ValueError("ticket no puede estar vacio")
+    for field, value in (("content_file", content_file), ("ticket", ticket)):
+        raw = str(value)
+        if (
+            not raw
+            or any(character.isspace() for character in raw)
+            or raw.startswith("-")
+        ):
+            raise ValueError(f"{field} invalido: {raw!r}")
     return (
         "python scripts/ensemble_dispatch.py loop-round"
         f" --content-file {Path(content_file)}"
