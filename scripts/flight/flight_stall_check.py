@@ -108,6 +108,12 @@ VIGILANCE_PERIOD_S = 10 * 60
 WATCHDOG_STATE_NAME = "watchdog_state.json"
 OCIO_TICKS_MIN = 2
 OCIO_IM_MIN = 2
+HUECO_MOTIVO_NAME = "HUECO_MOTIVO.json"
+HUECO_FIRST_TICK_KEY = "hueco_puestos_first_tick"
+HUECO_TYPES = ("IM", "TR")
+HUECO_MOTIVES = {"CONGELACION", "COLA_VACIA", "BLOQUEO_USUARIO", "SATURADO"}
+HUECO_MOTIVE_MAX_MIN = 60
+HUECO_FREEZE_MAX_H = 24
 GRACIA_IM_MIN = 5
 GRACIA_MIN = 15
 EXPOSICION_H = 24
@@ -151,6 +157,7 @@ OWNED_PREFIXES = (
     "gasto-",
     "co-sin-asentar",
     "im-sin-asentar",
+    "hueco-puestos",
     "l6-",
 )
 GIT_MARKERS = ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD")
@@ -164,7 +171,7 @@ DETECTOR_NAMES = (
     "ocio-con-cola",
     "disco",
     "hook",
-    "im-ocioso",
+    "hueco-puestos",
     "cola-despachable",
     "huerfano",
     "busqueda-huerfana",
@@ -175,7 +182,7 @@ DETECTOR_NAMES += ("im-sin-asentar",)
 DETECTOR_NAMES += ("l6",)
 DETECTOR_NAMES += ("indexador",)
 P8_DETECTOR_NAME = "p8-sin-tr"
-RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme")
+RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
 
 
 def _search_threshold(raw):
@@ -1210,6 +1217,267 @@ def _is_im_ready(row):
     )
 
 
+def _hueco_flight_dir():
+    """Resolve the flight directory from the already configured queue path.
+
+    Before: ``CFG.cola`` was resolved by ``_resolve_paths`` or is absent in a
+        direct detector call.
+    During: derive the parent without consulting the process environment or cwd.
+    After: return the flight directory or ``None`` when the queue route is not
+        measurable.
+    """
+    cola = getattr(CFG, "cola", None)
+    if cola is None:
+        return None
+    try:
+        return Path(cola).resolve().parent.parent
+    except (OSError, ValueError):
+        return None
+
+
+def _hueco_queue_detail(sessions):
+    """Read IM-ready candidates without turning queue blindness into silence.
+
+    Before: ``CFG.cola`` and the registry are the routes selected for this tick.
+    During: ask the sibling queue checker for eligible rows and retain at most
+        three ticket identifiers; malformed or missing queue data is named.
+    After: return ``(candidate_text, cause)`` with exactly one non-empty member.
+    """
+    flight_dir = _hueco_flight_dir()
+    if flight_dir is None:
+        return None, "flight-dir no medido"
+    backlog = flight_dir.parents[2] / "collaboration" / "backlog.md"
+    try:
+        queue_checker = _load_queue_checker()
+        rows = queue_checker.cola_apta(backlog, CFG.registry, backlog.parent)
+    except (OSError, ImportError, TypeError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    candidates = [
+        str(row.get("ticket"))
+        for row in rows
+        if isinstance(row, dict) and _is_im_ready(row) and row.get("ticket")
+    ]
+    if candidates:
+        return ", ".join(candidates[:3]), None
+    missing = [
+        str(session.get("code"))
+        for session in sessions
+        if session.get("role") == "implantacion" and not _im_tr_ticket(session)
+    ]
+    suffix = (
+        f"; sesiones sin ticket derivable: {', '.join(missing[:3])}" if missing else ""
+    )
+    return None, "sin candidato IM-ready" + suffix
+
+
+def _hueco_motive_path():
+    """Return the flight-owned declared-motive path, or ``None`` if unavailable.
+
+    Before: the detector configuration may or may not contain a queue path.
+    During: derive a fixed filename under the flight directory.
+    After: return a ``Path`` without opening or creating any file.
+    """
+    flight_dir = _hueco_flight_dir()
+    return None if flight_dir is None else flight_dir / HUECO_MOTIVO_NAME
+
+
+def _parse_utc_timestamp(raw):
+    """Parse an aware UTC timestamp used by the declared-motive contract.
+
+    Before: ``raw`` is untrusted JSON data.
+    During: accept ISO-8601 text with ``Z`` or an explicit zero offset only.
+    After: return an aware UTC ``datetime`` or ``None`` without raising.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        value = dt.datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if value.tzinfo is None or value.utcoffset() != dt.timedelta(0):
+        return None
+    return value.astimezone(dt.timezone.utc)
+
+
+def _hueco_motive_timing(payload, path, now):
+    """Validate expiry and maximum duration for a parsed motive payload.
+
+    Before: ``payload`` has valid type, motive, text, author, and ``hasta``.
+    During: compare the expiry with ``now`` and use the explicit declaration
+        timestamp or the file mtime as the conservative fallback.
+    After: return ``None`` for a current bounded motive or a rejection cause.
+    """
+    until = _parse_utc_timestamp(payload.get("hasta"))
+    if until is None:
+        return "hasta invalido"
+    if until <= now:
+        return "caducado"
+    max_delta = (
+        dt.timedelta(hours=HUECO_FREEZE_MAX_H)
+        if payload["motivo"] == "CONGELACION"
+        else dt.timedelta(minutes=HUECO_MOTIVE_MAX_MIN)
+    )
+    declared = _parse_utc_timestamp(payload.get("declarado_en"))
+    if declared is None:
+        try:
+            declared = dt.datetime.fromtimestamp(
+                path.stat().st_mtime, tz=dt.timezone.utc
+            )
+        except OSError:
+            return "fecha de declaracion no medible"
+    if until - declared > max_delta:
+        return "plazo mayor que el maximo"
+    return None
+
+
+def _read_hueco_motive(kind):
+    """Validate the optional declared reason for one IM/TR gap.
+
+    Before: ``kind`` is ``IM`` or ``TR`` and the flight path is configured.
+    During: validate the fixed JSON schema, UTC expiry, type, and maximum
+        duration; no invalid or stale declaration can silence a finding.
+    After: return ``(motive, None)`` only for a current matching declaration,
+        otherwise ``(None, cause)``.
+    """
+    path = _hueco_motive_path()
+    if path is None or not path.is_file():
+        return None, "ausente"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError, json.JSONDecodeError, RecursionError):
+        return None, "JSON corrupto"
+    if not isinstance(payload, dict):
+        return None, "JSON no es objeto"
+    if payload.get("tipo") != kind:
+        return None, "tipo distinto"
+    if payload.get("motivo") not in HUECO_MOTIVES:
+        return None, "motivo invalido"
+    if not isinstance(payload.get("texto"), str) or not payload["texto"].strip():
+        return None, "texto vacio"
+    if (
+        not isinstance(payload.get("declarado_por"), str)
+        or not payload["declarado_por"].strip()
+    ):
+        return None, "declarado_por vacio"
+    now = dt.datetime.fromtimestamp(time.time(), tz=dt.timezone.utc)
+    timing_error = _hueco_motive_timing(payload, path, now)
+    if timing_error is not None:
+        return None, timing_error
+    return payload, None
+
+
+def _hueco_transition(st, kind, has_gap, now):
+    """Advance the independent first-seen timestamp for one gap type.
+
+    Before: ``st`` is the mutable heartbeat state and ``kind`` is IM or TR.
+    During: clear resolved gaps, start new gaps at AVISO, and escalate only
+        when the previous tick is within ``TICK_GAP_MAX_MIN``.
+    After: return ``None``, ``AVISO`` or ``URGENTE`` and leave the state ready
+        for the caller's normal atomic heartbeat save.
+    """
+    firsts = st.get(HUECO_FIRST_TICK_KEY)
+    if not isinstance(firsts, dict):
+        firsts = {}
+        st[HUECO_FIRST_TICK_KEY] = firsts
+    if not has_gap:
+        firsts.pop(kind, None)
+        return None
+    previous = firsts.get(kind)
+    if (
+        isinstance(previous, (int, float))
+        and not isinstance(previous, bool)
+        and 0 <= now - previous <= TICK_GAP_MAX_MIN * 60
+    ):
+        return "URGENTE"
+    firsts[kind] = now
+    return "AVISO"
+
+
+def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed paths are one contract
+    """Detect uncovered IM/TR posts in the normal heartbeat tick.
+
+    Before: ``CFG.registry`` and ``CFG.store`` identify the flight registry and
+        T3 projection; ``st`` is the heartbeat state.
+    During: apply canonical live predicates, require a latest confirmed T3 run,
+        measure IM/TR independently, report candidates or queue blindness, and
+        validate a declared motive without contacting Telegram directly.
+    After: return one AVISO/URGENTE per uncovered type, or a ciegas AVISO; the
+        first-seen timestamps are persisted by the caller's normal state save.
+    """
+    if CFG.registry is None or not CFG.registry.is_file():
+        out["hueco_puestos_ciego"] = "registry no medido"
+        return [
+            (
+                "detector-ciego-hueco-puestos",
+                "AVISO",
+                "hueco-puestos: registry no medido",
+            )
+        ]
+    if CFG.store is None or not CFG.store.is_file():
+        out["hueco_puestos_ciego"] = "store no medido"
+        return [
+            ("detector-ciego-hueco-puestos", "AVISO", "hueco-puestos: store no medido")
+        ]
+    checker = _load_cell_checker()
+    connection = None
+    try:
+        sessions = checker._registry(CFG.registry)
+        connection, _, settled = checker._store_lookup(CFG.store)
+        live_ims, live_trs = _live_im_tr(sessions, settled, checker)
+        confirmed = _confirmed_run_ids(connection)
+    except Exception as exc:
+        out["hueco_puestos_ciego"] = f"{type(exc).__name__}: {str(exc)[:100]}"
+        return [
+            (
+                "detector-ciego-hueco-puestos",
+                "AVISO",
+                f"hueco-puestos: registry/store NO_MEDIDO ({type(exc).__name__})",
+            )
+        ]
+    finally:
+        if connection is not None:
+            connection.close()
+    if not sessions:
+        # An empty registry is a bootstrap/retired-flight state, not evidence
+        # that every IM/TR slot is currently uncovered.
+        return []
+    live_ims = [session for session in live_ims if session.get("threadId") in confirmed]
+    live_trs = [session for session in live_trs if session.get("threadId") in confirmed]
+    counts = {"IM": len(live_ims), "TR": len(live_trs)}
+    gaps = {
+        kind: max((IM_TOPE if kind == "IM" else TR_TOPE) - count, 0)
+        for kind, count in counts.items()
+    }
+    out["hueco_puestos"] = {kind: gaps[kind] for kind in HUECO_TYPES}
+    now = time.time()
+    candidates, queue_cause = _hueco_queue_detail(sessions)
+    found = []
+    for kind in HUECO_TYPES:
+        level = _hueco_transition(st, kind, gaps[kind] > 0, now)
+        if level is None:
+            continue
+        motive, motive_cause = _read_hueco_motive(kind)
+        if motive is not None:
+            print(
+                f"HUECO_MOTIVO {kind} {motive['motivo']} hasta={motive['hasta']} "
+                f"por={motive['declarado_por']}: {motive['texto']}"
+            )
+            continue
+        if kind == "IM" and candidates:
+            detail = f"hueco IM={gaps[kind]}; candidatos IM-ready: {candidates}"
+        elif kind == "IM":
+            detail = f"hueco IM={gaps[kind]}; cola NO_MEDIDA: {queue_cause}"
+        else:
+            detail = f"hueco TR={gaps[kind]}"
+        if motive_cause not in (None, "ausente"):
+            detail += f"; motivo no vigente: {motive_cause}"
+        found.append((f"hueco-puestos-{kind.casefold()}", level, detail))
+    return found
+
+
 def _started_within_grace(session):
     """Return whether a registry session started within the grace window.
 
@@ -1448,6 +1716,8 @@ def self_check(a):
                 compile(f.read_text(encoding="utf-8-sig"), str(f), "exec")
             except (SyntaxError, ValueError, OSError) as exc:
                 bad.append(f"sintaxis {name}: {type(exc).__name__}")
+    if "hueco-puestos" not in DETECTOR_NAMES:
+        bad.append("falta detector normal hueco-puestos")
     cfg, causes, fatal = _resolve_paths(a, None)
     bad += causes
     if fatal:
@@ -1630,45 +1900,6 @@ def _resolve_paths(a, ops):  # noqa: C901
     if t3_error:
         fatal = f"{fatal}; {t3_error}" if fatal else t3_error
     return cfg, causes, fatal
-
-
-def check_im_ocioso(out, st):
-    """Avisa cuando hay menos de dos IM vivos y existe cola apta.
-
-    Before: ``CFG`` tiene registry/store resueltos y ``out`` fue poblado por
-        ``check_cola``.
-    During: carga el comprobador compartido, consulta solo los hilos de las
-        sesiones y usa su predicado ``live_ims``; no notifica ni escribe estado.
-    After: devuelve un hallazgo ``im-ocioso`` o una causa ciega; los fallos de
-        lectura se propagan para que ``_detect`` produzca ``detector-roto``.
-    """
-    del st
-    if out.get("cola_abiertas", 0) <= 0:
-        return []
-    if CFG.registry is None or not CFG.registry.is_file():
-        out["im_ocioso_ciego"] = "registry"
-        return [
-            ("detector-ciego-im-ocioso", "AVISO", "Detector IM ocioso sin registry")
-        ]
-    if CFG.store is None or not CFG.store.is_file():
-        out["im_ocioso_ciego"] = "store"
-        return [
-            (
-                "detector-ciego-im-ocioso",
-                "AVISO",
-                "Detector IM ocioso sin almacen T3",
-            )
-        ]
-    checker = _load_cell_checker()
-    sessions = checker._registry(CFG.registry)
-    connection, _, settled = checker._store_lookup(CFG.store)
-    try:
-        vivos = checker.live_ims(sessions, settled)
-    finally:
-        connection.close()
-    if len(vivos) < 2:
-        return [("im-ocioso", "AVISO", f"Hay {len(vivos)} IM vivos con cola apta")]
-    return []
 
 
 def _free_gb_min(cfg, raw):
@@ -3647,7 +3878,7 @@ def _detect(out, st, only=None):
     """Ejecuta todos los detectores aislando el fallo de cada uno.
 
     Before: ``out`` es el acumulador y ``st`` el estado del tick.
-    During: invoca quota, cola, git, disco, hook e im-ocioso; captura
+    During: invoca quota, cola, git, disco, hook y hueco-puestos; captura
         excepciones y anade ``detector-roto``.
     After: devuelve ``(hallazgos, roto)`` y conserva los resultados de detectores sanos.
     """
@@ -3660,7 +3891,7 @@ def _detect(out, st, only=None):
         "disco": lambda: check_disk(out),
         "indexador": lambda: check_indexer(out),
         "hook": lambda: check_hook(out),
-        "im-ocioso": lambda: check_im_ocioso(out, st),
+        "hueco-puestos": lambda: check_hueco_puestos(out, st),
         "cola-despachable": lambda: check_cola_despachable(out, st),
         "huerfano": lambda: check_huerfano(out, st),
         "busqueda-huerfana": lambda: check_busqueda_huerfana(out, st),
@@ -3743,6 +3974,7 @@ def _reconcile(ca, out, found, a):
         or bool(out.get("nan_sources_unconfigured")),
         "co-sin-asentar": out.get("co_sin_asentar_ciego"),
         "im-sin-asentar": out.get("im_sin_asentar_ciego"),
+        "hueco-puestos": out.get("hueco_puestos_ciego"),
     }
     if out.get("ocio_con_cola_ciego"):
         blind["ocio-con-cola"] = True

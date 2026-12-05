@@ -1314,12 +1314,21 @@ def _write_cell_fixtures(box, count, statuses=None, settled_threads=None):
         "thread_id TEXT PRIMARY KEY, deleted_at TEXT, payload_json TEXT, "
         "provider_instance_id TEXT)"
     )
+    connection.execute(
+        "CREATE TABLE orchestration_v2_projection_runs ("
+        "thread_id TEXT, status TEXT, ordinal INTEGER)"
+    )
     for thread_id, payload in settled_threads or []:
         connection.execute(
             "INSERT INTO orchestration_v2_projection_threads "
             "(thread_id, deleted_at, payload_json, provider_instance_id) "
             "VALUES (?, NULL, ?, NULL)",
             (thread_id, json.dumps(payload)),
+        )
+    for index in range(count):
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?, 'running', 1)",
+            (f"mcp:IM-{index}",),
         )
     connection.commit()
     connection.close()
@@ -1332,22 +1341,25 @@ def _write_cell_fixtures(box, count, statuses=None, settled_threads=None):
     )
 
 
-def test_im_ocioso_1_im_y_cola_apta_avisa(box):
+def test_hueco_puestos_1_im_y_cola_apta_avisa(box):
     _write_cell_fixtures(box, 1)
-    assert box.m.check_im_ocioso({"cola_abiertas": 1}, {})[0][0] == "im-ocioso"
+    assert box.m.check_hueco_puestos({"cola_abiertas": 1}, {})[0][0].startswith(
+        "hueco-puestos-"
+    )
 
 
-def test_im_ocioso_2_ims_no_avisa(box):
+def test_hueco_puestos_2_ims_no_avisa(box):
     _write_cell_fixtures(box, 2)
-    assert box.m.check_im_ocioso({"cola_abiertas": 1}, {}) == []
+    found = box.m.check_hueco_puestos({"cola_abiertas": 1}, {})
+    assert len(found) == 1 and found[0][0] == "hueco-puestos-tr"
 
 
-def test_im_ocioso_cola_no_apta_no_avisa(box):
+def test_hueco_puestos_no_depende_de_cola_abiertas(box):
     _write_cell_fixtures(box, 1)
-    assert box.m.check_im_ocioso({"cola_abiertas": 0}, {}) == []
+    assert box.m.check_hueco_puestos({"cola_abiertas": 0}, {})
 
 
-def test_im_ocioso_unico_vivo_entre_estados_reales_avisa(box):
+def test_hueco_puestos_unico_vivo_entre_estados_reales_avisa(box):
     dead = [
         "SETTLED (hilo completed y asentado ...)",
         "settled",
@@ -1360,10 +1372,12 @@ def test_im_ocioso_unico_vivo_entre_estados_reales_avisa(box):
         "FALLIDA (contexto agotado)",
     ]
     _write_cell_fixtures(box, len(dead) + 1, [*dead, "ACTIVA"])
-    assert box.m.check_im_ocioso({"cola_abiertas": 1}, {})[0][0] == "im-ocioso"
+    assert box.m.check_hueco_puestos({"cola_abiertas": 1}, {})[0][0].startswith(
+        "hueco-puestos-"
+    )
 
 
-def test_im_ocioso_tres_ims_dos_hilos_settled_deja_un_vivo(box):
+def test_hueco_puestos_tres_ims_dos_hilos_settled_deja_un_vivo(box):
     _write_cell_fixtures(
         box,
         3,
@@ -1372,7 +1386,9 @@ def test_im_ocioso_tres_ims_dos_hilos_settled_deja_un_vivo(box):
             ("mcp:IM-1", {"settledAt": "2026-11-10T11:23:00Z"}),
         ],
     )
-    assert box.m.check_im_ocioso({"cola_abiertas": 1}, {})[0][0] == "im-ocioso"
+    assert box.m.check_hueco_puestos({"cola_abiertas": 1}, {})[0][0].startswith(
+        "hueco-puestos-"
+    )
 
 
 # ------------------------------------------------------------------ filas 106-113: run
@@ -2580,7 +2596,7 @@ BASE_DETECTOR_NAMES = {
     "disco",
     "hook",
     "tarea",
-    "im-ocioso",
+    "hueco-puestos",
     "cola-despachable",
     "celda",
     "huerfano",
@@ -2771,7 +2787,7 @@ def test_go_tick_fallo_y_exito_no_duplica_aviso(box):
         )
         == 2
     )
-    box.monkeypatch.setattr(box.m, "check_im_ocioso", lambda out, st: [])
+    box.monkeypatch.setattr(box.m, "check_hueco_puestos", lambda out, st: [])
     failed_tick = box.tick()
     assert failed_tick.sent[0][0] == "IM-56"
     box.notify_rc = 0
@@ -2797,13 +2813,13 @@ def test_go_tick_fallo_y_exito_no_duplica_aviso(box):
     assert len(box.sent) == sent
 
 
-def test_detector_ciego_im_ocioso_no_duplica_aviso(box):
+def test_detector_ciego_hueco_puestos_no_duplica_aviso(box):
     box.cola.write_text("# cola\n" + ABIERTA + "\n", encoding="utf-8")
     (box.flight / "session_registry.json").unlink()
     first = box.tick()
     sent = len(box.sent)
     second = box.tick()
-    assert any(event[0] == "detector-ciego-im-ocioso" for event in first.events)
+    assert any(event[0] == "detector-ciego-hueco-puestos" for event in first.events)
     assert second.sent == []
     assert len(box.sent) == sent
 
@@ -8852,3 +8868,237 @@ def test_wot248d_d10_sin_evento_previo_no_llama_resolve(box, capsys):
     assert result == 0
     assert box.resolved == []
     assert capsys.readouterr().out == ""
+
+
+def _wot146n_hueco_fixture(box, im_count, tr_count, confirmed=None):
+    """Prepare the registry/store boundary used by the WOT-2026-146n tests."""
+    import sqlite3
+
+    confirmed = set(confirmed or ())
+    sessions = []
+    for role, count, prefix in (
+        ("implantacion", im_count, "IM"),
+        ("triaje", tr_count, "TR"),
+    ):
+        for index in range(count):
+            code = f"{prefix}-{index}"
+            sessions.append(
+                {
+                    "code": code,
+                    "role": role,
+                    "status": "ACTIVA",
+                    "started": "2026-12-05T10:00:00+00:00",
+                    "threadId": f"mcp:{code}",
+                    "ticket": f"WOT-2026-{index + 1:03d}a" if prefix == "IM" else None,
+                }
+            )
+    (box.flight / "session_registry.json").write_text(
+        json.dumps({"sessions": sessions}), encoding="utf-8"
+    )
+    store = box.root / "wot146n-state.sqlite"
+    if store.exists():
+        store.unlink()
+    connection = sqlite3.connect(store)
+    connection.execute(
+        "CREATE TABLE orchestration_v2_projection_threads ("
+        "thread_id TEXT PRIMARY KEY, deleted_at TEXT, payload_json TEXT, "
+        "provider_instance_id TEXT)"
+    )
+    connection.execute(
+        "CREATE TABLE orchestration_v2_projection_runs ("
+        "thread_id TEXT, status TEXT, ordinal INTEGER)"
+    )
+    for session in sessions:
+        thread_id = session["threadId"]
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?, NULL)",
+            (thread_id, "{}"),
+        )
+        if session["code"] in confirmed:
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES (?, 'running', 1)",
+                (thread_id,),
+            )
+    connection.commit()
+    connection.close()
+    box.m.CFG = types.SimpleNamespace(
+        registry=box.flight / "session_registry.json",
+        store=store,
+        cola=box.cola,
+        tick_trace=None,
+    )
+    return sessions
+
+
+def test_wot146n_b1_hueco_tr_no_depende_de_cola_y_escala(box):
+    """B1/R2: un hueco TR avisa, persiste en el siguiente tick y desaparece al cubrirse."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    state = {}
+    first = box.m.check_hueco_puestos({}, state)
+    assert first and first[0][0].startswith("hueco-puestos-")
+    assert first[0][1] == "AVISO"
+    assert state["hueco_puestos_first_tick"]["TR"] == box.clock.now
+
+    box.clock.now += 60
+    second = box.m.check_hueco_puestos({}, state)
+    assert second[0][1] == "URGENTE"
+
+    _wot146n_hueco_fixture(box, 2, 2, {"IM-0", "IM-1", "TR-0", "TR-1"})
+    assert box.m.check_hueco_puestos({}, state) == []
+    assert "TR" not in state["hueco_puestos_first_tick"]
+
+
+def test_wot146n_b2_candidato_y_cola_no_medida(box, monkeypatch):
+    """B2: el mensaje nombra una fila IM-ready o declara NO_MEDIDA y avisa igual."""
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+
+    class Queue:
+        def cola_apta(self, *_args):
+            return [
+                {
+                    "ticket": "WOT-2026-146n",
+                    "apta": True,
+                    "tiene_brief": True,
+                    "flt_conocido": True,
+                    "flt_conflicto": False,
+                }
+            ]
+
+    monkeypatch.setattr(box.m, "_load_queue_checker", lambda: Queue())
+    found = box.m.check_hueco_puestos({}, {})
+    assert "WOT-2026-146n" in found[0][2]
+
+    monkeypatch.setattr(
+        box.m,
+        "_load_queue_checker",
+        lambda: (_ for _ in ()).throw(ValueError("cola rota")),
+    )
+    found = box.m.check_hueco_puestos({}, {})
+    assert "NO_MEDIDA" in found[0][2] and "cola rota" in found[0][2]
+
+
+@pytest.mark.parametrize(
+    "payload, silences",
+    [
+        (
+            {
+                "tipo": "TR",
+                "motivo": "COLA_VACIA",
+                "texto": "sin triaje",
+                "declarado_por": "CO-1",
+                "hasta": "2020-01-01T00:00:00Z",
+            },
+            False,
+        ),
+        (
+            {
+                "tipo": "IM",
+                "motivo": "COLA_VACIA",
+                "texto": "sin im",
+                "declarado_por": "CO-1",
+                "hasta": "2099-01-01T00:00:00Z",
+            },
+            False,
+        ),
+        (
+            {
+                "tipo": "TR",
+                "motivo": "COLA_VACIA",
+                "texto": "sin triaje",
+                "declarado_por": "CO-1",
+                "hasta": "2099-01-01T00:00:00Z",
+                "declarado_en": "2020-01-01T00:00:00Z",
+            },
+            False,
+        ),
+        (
+            {
+                "tipo": "TR",
+                "motivo": "NOPE",
+                "texto": "sin triaje",
+                "declarado_por": "CO-1",
+                "hasta": "2099-01-01T00:00:00Z",
+            },
+            False,
+        ),
+    ],
+)
+def test_wot146n_b3_motivo_declared_vigente_y_rechazos(box, payload, silences):
+    """B3: solo un motivo vigente del mismo tipo silencia el hueco."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    (box.flight / "HUECO_MOTIVO.json").write_text(json.dumps(payload), encoding="utf-8")
+    result = box.m.check_hueco_puestos({}, {})
+    assert (result == []) is silences
+
+
+def test_wot146n_b3_motivo_vigente_silencia_y_se_imprime(box, capsys):
+    """B3: un motivo vigente del mismo tipo suprime el evento pero deja rastro visible."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    hasta = dt.datetime.fromtimestamp(box.clock.now + 30 * 60, tz=dt.timezone.utc)
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps(
+            {
+                "tipo": "TR",
+                "motivo": "COLA_VACIA",
+                "texto": "sin triaje",
+                "declarado_por": "CO-1",
+                "hasta": hasta.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert box.m.check_hueco_puestos({}, {}) == []
+    assert "COLA_VACIA" in capsys.readouterr().out
+
+
+def test_wot146n_b4_detector_normal_y_self_check(box):
+    """B4/R5: la tabla normal y self-check contienen hueco-puestos."""
+    assert "hueco-puestos" in box.m.DETECTOR_NAMES
+    assert box.tick("--self-check", ops=False).rc == 0
+
+
+def test_wot146n_b6_reconciliation_recaida_con_y_sin_ack(box):
+    """B7/R1: resolver el hueco permite que una recaída vuelva a avisar, también tras ACK."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    box.ca.event("hueco-puestos", "AVISO", None, "hueco", False, False, owner="stall")
+    box.m._reconcile(
+        box.ca,
+        {},
+        [("hueco-puestos", "AVISO", "hueco")],
+        types.SimpleNamespace(dry_run=False),
+    )
+    _wot146n_hueco_fixture(box, 2, 2, {"IM-0", "IM-1", "TR-0", "TR-1"})
+    box.m._reconcile(box.ca, {}, [], types.SimpleNamespace(dry_run=False))
+    assert "event:hueco-puestos" not in box.ca_state()
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    assert box.m.check_hueco_puestos({}, {})[0][1] == "AVISO"
+    box.ca.event("hueco-puestos", "AVISO", None, "hueco", False, False, owner="stall")
+    box.m._reconcile(
+        box.ca,
+        {},
+        [("hueco-puestos", "AVISO", "hueco")],
+        types.SimpleNamespace(dry_run=False),
+    )
+    box.ca.ack("hueco-puestos")
+    _wot146n_hueco_fixture(box, 2, 2, {"IM-0", "IM-1", "TR-0", "TR-1"})
+    box.m._reconcile(box.ca, {}, [], types.SimpleNamespace(dry_run=False))
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    assert box.m.check_hueco_puestos({}, {})[0][1] == "AVISO"
+
+
+def test_wot146n_r3_fila_sin_run_sigue_siendohueco(box):
+    """R3: una fila de registry sin run T3 confirmado no cubre el puesto."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1"})
+    found = box.m.check_hueco_puestos({}, {})
+    assert found and found[0][1] == "AVISO"
+
+
+def test_wot146n_r4_urgente_fallido_deja_linea_visible(box):
+    """R4: un fallo del canal de avisos no se traga el URGENTE."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    box.notify_rc = 2
+    box.tick()
+    box.clock.now += 60
+    result = box.tick()
+    assert result.rc == 2
+    assert "URGENTE hueco-puestos" in result.out

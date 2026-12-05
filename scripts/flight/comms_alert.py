@@ -1965,7 +1965,7 @@ def presentation_category(key):
             "ocio-con-cola",
             "disco",
             "telegram-poller-parado",
-            "im-ocioso",
+            "hueco-puestos",
             "presupuesto-nan",
             "p8-sin-tr",
         }

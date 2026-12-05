@@ -101,6 +101,7 @@ RC_LOCK = 5
 RC_LOCK_RELEASE = 6
 CUTOFF_DATE = "2026-11-10"  # espejo de check_cell_conformance.CUTOFF_DATE
 CANONICAL_ROLES = ("implantacion", "triaje", "orquestadora", "supervisora")
+TICKET_RE = re.compile(r"(?:WOT|WT)-\d{4}-\d+[a-z]", re.IGNORECASE)
 NON_CANONICAL_CLOSURE_PREFIXES = ("settled", "completed", "completada")
 _CELL_CHECKER = None
 _ASSIGNMENT_RESOLVER = None
@@ -128,12 +129,26 @@ def _non_empty_motive(value):
     return value
 
 
+def _validate_ticket(value):
+    """Validate the canonical ticket identifier carried by an IM registry row.
+
+    Before: ``value`` is an optional CLI string from ``alta``.
+    During: accept the canonical WOT/legacy-compatible ticket grammar without
+        normalizing or consulting the backlog.
+    After: return the stripped ticket or raise ``RegistryError`` before I/O.
+    """
+    if not isinstance(value, str) or not TICKET_RE.fullmatch(value.strip()):
+        raise RegistryError("--ticket invalido: se espera WOT-YYYY-NNNx", RC_INVALID)
+    return value.strip()
+
+
 OPTIONAL_FIELDS = (
     "nota",
     "started_nota",
     "supersedes",
     "reporta_a",
     "brief",
+    "ticket",
     "generation",
     "launched_by",
     "worktree",
@@ -762,6 +777,21 @@ def _session_for_alta(args, data):  # noqa: C901
             if field == "celda":
                 value = _parse_json_field(value, field, dict)
             item[field] = value
+    ticket = item.get("ticket")
+    if args.role == "implantacion" and ticket is None:
+        raise RegistryError("alta de implantacion exige --ticket", RC_INVALID)
+    if ticket is not None:
+        item["ticket"] = _validate_ticket(ticket)
+        brief = item.get("brief")
+        brief_tickets = (
+            {ticket.casefold() for ticket in TICKET_RE.findall(brief)}
+            if isinstance(brief, str)
+            else set()
+        )
+        if brief_tickets and item["ticket"].casefold() not in brief_tickets:
+            raise RegistryError(
+                "--ticket no coincide con el ticket declarado en --brief", RC_INVALID
+            )
     celda_de = getattr(args, "celda_de", None)
     if celda_de is not None and args.celda is not None:
         raise RegistryError(

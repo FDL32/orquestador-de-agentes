@@ -44,7 +44,8 @@
 
 10b. Retro Kaizen: aplica P13 (RATIFICADA, vinculante).
 
-11. Tiempos muertos: aplica P9 (RATIFICADA, vinculante). Cola sin trabajo:
+11. Tiempos muertos: aplica P9 (RATIFICADA, vinculante) y mide el detector
+    `hueco-puestos` en cada tick para localizar huecos IM/TR. Cola sin trabajo:
     aplica P8 (RATIFICADA, vinculante).
 
 12. Ante avisos de parada, emite órdenes con rc literal y rutas mediante los

@@ -3492,6 +3492,8 @@ def test_alta_implantacion_con_celda_rc0(tmp_path):
         "2026-11-10T10:00:00+01:00",
         "--status",
         "ACTIVA",
+        "--ticket",
+        "WOT-2026-111a",
         "--celda",
         '{"revisor":"nan","builder":"codex luna"}',
         "--lentes-previstas",
@@ -4636,6 +4638,8 @@ def test_alta_asiento_status_activa_rechaza(tmp_path, command, apply):
             "2026-11-12T10:00:00+01:00",
             "--status",
             "ACTIVA: lanzado a las 10 (IM-129)",
+            "--ticket",
+            "WOT-2026-129a",
             "--by",
             "test",
             "--reason",
@@ -4886,6 +4890,8 @@ def _wot_183c_alta_args(
         "--reason",
         "lentes previstas",
     ]
+    if role == "implantacion":
+        args.extend(["--ticket", "WOT-2026-183c"])
     if with_cell and role == "implantacion":
         args.extend(["--celda", json.dumps({"builder": "codex"})])
     elif with_cell and role == "triaje":
@@ -5487,3 +5493,77 @@ def test_asiento_reporta_a_rejects_live_im_or_triaje(apply, tmp_path):
         json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]["reporta_a"]
         == "CO-A"
     )
+
+
+def test_wot146n_b5_alta_im_exige_ticket_sin_escribir_y_tr_no(tmp_path):
+    """B5/D4: IM exige ticket antes de cualquier escritura; TR conserva compatibilidad."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    write_registry(registry)
+    common = [
+        "alta",
+        "--code",
+        "IM-146N",
+        "--role",
+        "implantacion",
+        "--slot",
+        "im-146n",
+        "--thread-id",
+        "thread-im-146n",
+        "--started",
+        "2026-11-09T10:00:00+00:00",
+        "--status",
+        "ACTIVA",
+        "--celda",
+        '{"builder":"codex"}',
+        "--by",
+        "test",
+        "--reason",
+        "wot146n",
+    ]
+    before = registry.read_bytes()
+    rejected = run_cli(
+        registry, *common, ledger=ledger, roster=tmp_path / "roster.json"
+    )
+    assert rejected.returncode != 0
+    assert registry.read_bytes() == before and not ledger.exists()
+
+    accepted = run_cli(
+        registry,
+        *common,
+        "--ticket",
+        "WOT-2026-146n",
+        "--apply",
+        ledger=ledger,
+    )
+    assert accepted.returncode == 0
+    assert (
+        json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]["ticket"]
+        == "WOT-2026-146n"
+    )
+
+    tr_registry = tmp_path / "tr-registry.json"
+    write_registry(tr_registry)
+    tr = run_cli(
+        tr_registry,
+        "alta",
+        "--code",
+        "TR-146N",
+        "--role",
+        "triaje",
+        "--slot",
+        "tr-146n",
+        "--thread-id",
+        "thread-tr-146n",
+        "--started",
+        "2026-11-09T10:00:00+00:00",
+        "--status",
+        "ACTIVA",
+        "--celda",
+        '{"triador":"opencode nan/gemma4","revisor":"opencode nan/mimo-v2.6-flash"}',
+        "--by",
+        "test",
+        "--reason",
+        "wot146n",
+    )
+    assert tr.returncode == 0

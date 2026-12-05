@@ -795,8 +795,14 @@ q("P1G", 'limits = data["rateLimits"]', 'limits = payload["rateLimits"]')
 m(
     "P4A",
     "2A",
-    'DETECTOR_NAMES = (\n    "quota",\n    "cola",\n    "git",\n    "ocio-con-cola",\n    "disco",\n    "hook",\n    "im-ocioso",\n    "cola-despachable",\n    "huerfano",\n    "busqueda-huerfana",\n)',
-    'DETECTOR_NAMES = (\n    "quota",\n    "cola",\n    "git",\n    "ocio-con-cola",\n    "disco",\n    "hook",\n    "im-ocioso",\n    "huerfano",\n    "busqueda-huerfana",\n)',
+    'DETECTOR_NAMES = (\n    "quota",\n    "cola",\n    "git",\n    "ocio-con-cola",\n    "disco",\n    "hook",\n    "hueco-puestos",\n    "cola-despachable",\n    "huerfano",\n    "busqueda-huerfana",\n)',
+    'DETECTOR_NAMES = (\n    "quota",\n    "cola",\n    "git",\n    "ocio-con-cola",\n    "disco",\n    "hook",\n    "hueco-puestos",\n    "huerfano",\n    "busqueda-huerfana",\n)',
+)
+m(
+    "HUECO1",
+    "2A",
+    "        if level is None:\n            continue",
+    '        if level is None or out.get("cola_abiertas", 0) <= 0:\n            continue',
 )
 m("P4B", "2A", "if len(streak) < DIAG_TICKS:", "if len(streak) < 1:")
 m(

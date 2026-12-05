@@ -1129,7 +1129,7 @@ def test_wot248k_presentacion_categorias_fail_closed():
         "cola-despachable-ociosa",
         "telegram-poller-parado",
         "indexador-abc",
-        "im-ocioso",
+        "hueco-puestos",
         "latido-desviado",
     ):
         assert mod.presentation_category(key) == "integridad"
@@ -5198,3 +5198,8 @@ def test_wot248d_d03_cli_ask_y_confirmar_resuelven_por_identidad_viva(
 
     assert success_rcs == [0, 0, 0, 0]
     assert rejected_rcs == [2, 2]
+
+
+def test_wot146n_hueco_puestos_es_alerta_de_integridad(ca):
+    """R6: el detector sustituido conserva la presentación de integridad."""
+    assert ca.m.presentation_category("hueco-puestos") == "integridad"
