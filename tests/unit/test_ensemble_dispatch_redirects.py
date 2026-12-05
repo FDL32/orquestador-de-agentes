@@ -46,7 +46,7 @@ class _RedirectProbe:
             self.code,
             "redirect",
             headers,
-            io.BytesIO(b""),
+            io.BytesIO((_EVIL_URL + " and plain " + _FAKE_KEY).encode()),
         )
 
 
