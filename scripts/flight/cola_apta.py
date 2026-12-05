@@ -22,7 +22,7 @@ FLT_HEADER_RE = re.compile(
 ACTIVE_CHECKER_NAME = "check_cell_conformance"
 SLOT_TICKET_RE = re.compile(r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])")
 BRIEF_TICKET_RE = re.compile(
-    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d{3}[a-z])_", re.IGNORECASE
+    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d{3}[a-z]?)_", re.IGNORECASE
 )
 
 

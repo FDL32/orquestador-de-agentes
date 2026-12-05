@@ -800,3 +800,10 @@ def test_session_ticket_uses_real_brief_name_after_slot(tmp_path, slot, brief):
     module = _load_cola()
     session = {"slot": slot, "brief": brief}
     assert module._session_ticket(session) == "200a"
+
+
+def test_session_ticket_without_letter_is_derived_from_brief():
+    """D5: un ticket sin letra final tambien se deriva del nombre real del brief."""
+    module = _load_cola()
+    session = {"slot": "im-vuelo", "brief": "diseno/im/BRIEF_IM417_256_v1.md"}
+    assert module._session_ticket(session) == "256"

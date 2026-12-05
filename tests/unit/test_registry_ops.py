@@ -5575,6 +5575,7 @@ def test_wot146n_alta_rechaza_ticket_distinto_del_brief_real(tmp_path):
     write_registry(registry)
     before = registry.read_bytes()
     args = _wot_183c_alta_args(role="implantacion", with_cell=True)
+    args += ["--lentes-previstas", json.dumps(["lente-a", "lente-b"])]
     args += ["--brief", "diseno/im1/BRIEF_IM1_200a_revision_v1.md", "--apply"]
     result = run_cli(
         registry, *args, ledger=tmp_path / "l.jsonl", roster=tmp_path / "r.json"
@@ -5582,3 +5583,20 @@ def test_wot146n_alta_rechaza_ticket_distinto_del_brief_real(tmp_path):
     assert result.returncode != 0
     assert "no coincide" in result.stdout + result.stderr
     assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize("brief_ticket, rc_ok", [("256", True), ("257", False)])
+def test_wot146n_alta_acepta_ticket_sin_letra(tmp_path, brief_ticket, rc_ok):
+    """D4: WOT-2026-256 es un id real; el brief debe seguir siendo coherente."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    args = _wot_183c_alta_args(role="implantacion", with_cell=True)
+    args[args.index("--ticket") + 1] = "WOT-2026-256"
+    args += ["--lentes-previstas", json.dumps(["lente-a", "lente-b"])]
+    args += ["--brief", f"diseno/im/BRIEF_IM417_{brief_ticket}_v1.md"]  # dry-run
+    result = run_cli(
+        registry, *args, ledger=tmp_path / "l.jsonl", roster=tmp_path / "r.json"
+    )
+    assert (result.returncode == 0) is rc_ok, result.stdout + result.stderr
+    if not rc_ok:
+        assert "no coincide" in result.stdout + result.stderr
