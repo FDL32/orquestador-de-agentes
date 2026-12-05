@@ -16,6 +16,13 @@ builder-run-quality-gates, manager-create-work-plan, manager-review-implementati
 refactor-manager, session-close-full-audit, setup-agent-system -- candidatas a re-declaracion (una parte solo
 menciona el marcador). La matriz de ownership de artefactos asociada vive en `prompts/_shared/artifact_ownership.md`.
 
+Decision 263b (2026-12-05): `manager-review-implementation` queda corregida,
+con el Paso 3 reducido a remision; los marcadores que persisten en la skill,
+por ejemplo la plantilla de veredicto `REV-` con `APPROVE/CHANGES`, son formato
+de salida declarado por el prompt, no redeclaracion. `suite-optimization` queda
+reducida a puntero y nunca fue candidata por marcadores; su deuda era de
+condiciones y gates redeclarados.
+
 ### Gobierno prompt-hijo<->prompt-nucleo: extension de X-09 un nivel arriba (2026-10-08)
 
 El mismo principio de X-09 ("skill apunta, prompt gobierna") se aplica un nivel arriba: cuando un

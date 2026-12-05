@@ -81,25 +81,10 @@ Para cada archivo, verifica:
 
 ### Paso 3: Ejecutar Quality Gates
 
-```bash
-# 1. Linting (src/ + tests/)
-ruff check . --exclude .agent
-
-# 2. Tests
-python scripts/run_pytest_safe.py
-
-# Fallback
-python scripts/run_pytest_safe.py -- tests/ -v
-
-# 3. Verificar imports circulares
-python -c "import src"
-```
-
-**Si falla algun gate:**
-
-- Documentar blockers con veredicto `CHANGES`
-- Notificar al Builder via la superficie de review vigente
-- **NO aprobar hasta que pase todos los gates**
+Aplica el Paso 2 de `prompts/manager_review.md` (fuente normativa,
+`contract_id: cid-man-review-v2`): verificacion mecanica con gates focales y
+evidencia real. Distingue el loop rapido del cierre canonico; la suite
+canonica vive en el Cierre final, no en esta review.
 
 ### Paso 4: Verificar Seguridad
 
