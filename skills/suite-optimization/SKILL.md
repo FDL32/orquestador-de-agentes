@@ -42,7 +42,7 @@ NO reimplementa el metodo: el flujo completo vive en
 ## Trampas verificadas
 
 Consulta la seccion correspondiente de `prompts/suite_optimization.md`; sus
-trampas verificadas, guard y condiciones son normativos allí.
+trampas verificadas, guard y condiciones son normativos alli.
 
 ## Prompt canonico
 
@@ -50,5 +50,5 @@ Leer y aplicar `prompts/suite_optimization.md`. Hereda filosofia CEM de
 `prompts/audit_agent_output.md` y consigna adversarial de
 `prompts/manager_review.md`.
 
-Las condiciones de aplicación y la restricción de un único piloto se gobiernan
+Las condiciones de aplicacion y la restriccion de un unico piloto se gobiernan
 exclusivamente en `prompts/suite_optimization.md`.
