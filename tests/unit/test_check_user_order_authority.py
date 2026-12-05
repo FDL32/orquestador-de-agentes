@@ -429,6 +429,78 @@ def test_m04_roster_directo_gana_a_copia_profunda_mas_reciente(tmp_path):
     assert rc == 0
 
 
+@pytest.mark.parametrize(
+    "broken_newer_roster", ["ilegible", "roto", "sin_latido", "valido"]
+)
+def test_m01_continua_tras_fallo_local_y_preserva_orden(tmp_path, broken_newer_roster):
+    """Before: two direct flight rosters are ordered by mtime. During: vary the newer roster's local state. After: resolve the first usable heartbeat in descending mtime order."""
+    workspace = tmp_path / "workspace"
+    flight_root = workspace / ".agent/runtime/flight"
+    older_flight = flight_root / "A"
+    newer_flight = flight_root / "B"
+    older_roster = older_flight / "flight_roster.json"
+    newer_roster = newer_flight / "flight_roster.json"
+    roster_data = {
+        "active_roles": {
+            "supervisor": {"session_code": "CO-111"},
+            "orquestador": {"session_code": "CO-112"},
+        }
+    }
+    older_roster.parent.mkdir(parents=True)
+    older_roster.write_text(json.dumps(roster_data), encoding="utf-8")
+    older_heartbeat = older_flight / "diseno/LATIDO_CO-111_supervisora_v7.6_20261127.md"
+    older_heartbeat.parent.mkdir()
+    older_heartbeat.write_text(MARK, encoding="utf-8")
+    newer_roster.parent.mkdir()
+    if broken_newer_roster == "ilegible":
+        newer_roster.write_bytes(b"\xff\xfe\x00")
+    elif broken_newer_roster == "roto":
+        newer_roster.write_text(json.dumps({"active_roles": {}}), encoding="utf-8")
+    else:
+        newer_roster.write_text(json.dumps(roster_data), encoding="utf-8")
+    if broken_newer_roster == "valido":
+        newer_heartbeat = (
+            newer_flight / "diseno/LATIDO_CO-111_supervisora_v7.6_20261127.md"
+        )
+        newer_heartbeat.parent.mkdir()
+        newer_heartbeat.write_text(MARK, encoding="utf-8")
+
+    os.utime(older_roster, (2_000_000_100, 2_000_000_100))
+    os.utime(newer_roster, (2_000_000_200, 2_000_000_200))
+
+    heartbeat, error = guard._workspace_heartbeat(workspace)
+
+    expected = older_heartbeat if broken_newer_roster != "valido" else newer_heartbeat
+    assert heartbeat == expected
+    assert error is None
+
+
+def test_m01b_todos_fallan_sigue_no_medido(tmp_path):
+    """Before: two direct rosters exist without heartbeats. During: attempt live resolution. After: the guard reports NO MEDIDO."""
+    workspace = tmp_path / "workspace"
+    for flight_name in ("A", "B"):
+        flight = workspace / ".agent/runtime/flight" / flight_name
+        roster = flight / "flight_roster.json"
+        roster.parent.mkdir(parents=True, exist_ok=True)
+        roster.write_text(
+            json.dumps(
+                {
+                    "active_roles": {
+                        "supervisor": {"session_code": "CO-111"},
+                        "orquestador": {"session_code": "CO-112"},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    heartbeat, error = guard._workspace_heartbeat(workspace)
+
+    assert heartbeat is None
+    assert error is not None
+    assert error.startswith("NO MEDIDO")
+
+
 @pytest.mark.parametrize("heartbeat_present", [True, False])
 def test_m06_subprocess_sigue_la_ruta_productiva(tmp_path, heartbeat_present):
     """Before: static surfaces live in the motor and live state lives in a separate workspace. During: invoke the real script subprocess. After: present state is rc 0 and absent state is rc 2."""
