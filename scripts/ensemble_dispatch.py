@@ -2679,7 +2679,7 @@ def create_lens_snapshot(repo_root: Path) -> Path:
         evidence source.
     During: archive HEAD without a shell, extract into a fresh temporary
         directory, remove forbidden paths, and compare remaining files to
-        ``git ls-files`` under the same exclusion predicate.
+        ``git ls-tree -r --name-only -z HEAD`` under the same exclusion predicate.
     After: return the snapshot path, or raise ``DispatchBlockedError`` without
         returning a partial snapshot when the invariant cannot be proven.
     """
@@ -2724,19 +2724,20 @@ def create_lens_snapshot(repo_root: Path) -> Path:
             if path.is_file()
         )
         listed = subprocess.run(
-            ["git", "ls-files"],  # noqa: S607
+            ["git", "ls-tree", "-r", "--name-only", "-z", "HEAD"],  # noqa: S607
             cwd=root,
             capture_output=True,
-            text=True,
             shell=False,
             check=False,
         )
         if listed.returncode != 0:
             raise DispatchBlockedError(
-                f"git ls-files fallo al validar snapshot: rc={listed.returncode}"
+                f"git ls-tree fallo al validar snapshot: rc={listed.returncode}"
             )
         expected = sorted(
-            name for name in listed.stdout.splitlines() if not excluded(Path(name))
+            name
+            for name in listed.stdout.decode("utf-8").split("\0")
+            if name and not excluded(Path(name))
         )
         if actual != expected:
             raise DispatchBlockedError(
@@ -6623,6 +6624,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
     peticion_usuario: str | None = None,
     peticion_store_path: Path | None = None,
     peticion_anchor: str | None = None,
+    no_substitute: bool = False,
     _tried_profiles: frozenset[str] = frozenset(),
 ) -> str:
     """UNA ronda de un bucle de GOBIERNO (`launched_from: chat`), registrada.
@@ -6892,6 +6894,8 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
                     author_model=author_model,
                     reviewer_model=reviewer_model,
                 )
+            raise
+        if no_substitute:
             raise
         return _retry_with_similar_fallback(
             profile_name,
@@ -8583,6 +8587,15 @@ def _watchdog_child_argv(args) -> list[str]:
     ):
         if value is not None:
             cmd += [flag, str(value)]
+    for flag, value in (
+        ("--peticion-usuario", getattr(args, "peticion_usuario", None)),
+        ("--peticion-store-path", getattr(args, "peticion_store_path", None)),
+        ("--peticion-anchor", getattr(args, "peticion_anchor", None)),
+    ):
+        if value is not None:
+            cmd += [flag, str(value)]
+    if getattr(args, "no_substitute", False):
+        cmd.append("--no-substitute")
     return cmd
 
 
@@ -8956,6 +8969,7 @@ def _cmd_loop_round(args, config) -> int:  # noqa: C901 - WOT-2026-152s-2 anade 
             peticion_usuario=getattr(args, "peticion_usuario", None),
             peticion_store_path=getattr(args, "peticion_store_path", None),
             peticion_anchor=getattr(args, "peticion_anchor", None),
+            no_substitute=getattr(args, "no_substitute", False),
         )
     except BackendTimeoutError as exc:
         print(
@@ -9716,6 +9730,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_loop.add_argument("--peticion-store-path", type=Path, default=None)
     p_loop.add_argument("--peticion-anchor", default=None)
+    p_loop.add_argument(
+        "--no-substitute",
+        action="store_true",
+        help="no sustituir la lente fallida; el lanzador pasa el flag cuando el usuario nombra lentes",
+    )
 
     p_adj = sub.add_parser("adjudicate", help="adjudicar outcome de una ronda")
     p_adj.add_argument("--ticket", required=True)
