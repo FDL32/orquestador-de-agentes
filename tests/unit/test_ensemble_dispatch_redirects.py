@@ -183,8 +183,14 @@ def test_redirect_error_does_not_leak_key_or_location(monkeypatch, route):
 
     # Positive control: a mutant returning the raw HTTPError leaks the Location URL.
     with pytest.raises(ed.TransportError) as caught:
-        _invoke(route)
-    rendered = str(caught.value) + repr(caught.value.args) + traceback.format_exc()
+        try:
+            _invoke(route)
+        except ed.TransportError as exc:
+            rendered = "".join(
+                traceback.format_exception(type(exc), exc, exc.__traceback__)
+            )
+            raise
+    rendered += str(caught.value) + repr(caught.value.args)
     assert _FAKE_KEY not in rendered
     assert _EVIL_URL not in rendered
 
