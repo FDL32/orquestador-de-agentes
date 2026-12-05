@@ -30,6 +30,24 @@ y `_range_commit_count` rechaza `not-ancestor` en `:1216-1245`.
 - **Alcance:** todo vuelo con uno o mas tickets. Un ticket suelto que NO forma parte de un
   vuelo puede pushearse al cerrarlo; si forma parte de un vuelo, espera al final del vuelo.
 
+#### Excepcion: rama de prueba de CI sin frase (permiso permanente, 2026-12-05)
+
+Permiso del usuario, vigente hasta que lo revoque (messageId
+`61fc5897-7b54-40f7-bbbd-c6ed2899339c`): publicar la rama de prueba de CI del motor y abrir
+su PR sin frase. Condiciones, todas:
+
+- Solo la rama `ci/prueba-vuelo-20261026b` del motor: nunca `main` ni el destino.
+- Solo con la suite completa verde sobre ese mismo commit y gitleaks verde
+  (`verify_user_authorization.py --check-gates`).
+- Sin `--no-verify` ni push forzado.
+- La PR se titula siempre con `[prueba CI, no fusionar]`.
+- Si algo no sale verde no se publica y se avisa al usuario por Telegram.
+
+El push a `main` y al destino SIGUE exigiendo frase. Horario de referencia (messageId
+`623b792e-e2f9-4ced-a14e-425dc4c14a36`): congelar a las 04:00 locales, rama de prueba hacia
+las 06:00 y frases de `main` y destino a las 09:30. La premisa viva es `push_rama_prueba` en
+`PREMISAS_VUELO.json` del vuelo. NORMA SIN CABLEAR.
+
 #### Memoria del cierre de pipeline: se presenta con el push (WOT-2026-239q)
 
 La seccion de memoria del cierre de pipeline (la parte de anadir a la memoria; lo que se
