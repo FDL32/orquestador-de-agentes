@@ -97,6 +97,58 @@ def _declaration():
     }
 
 
+def test_cli_pool_lists_all_candidates_in_order_and_marks_selected(capsys, monkeypatch):
+    """Before: el panel tiene tres candidatos. During: pide el pool al CLI. After: conserva orden y marca un elegido."""
+    module, assignments, backends = _three_candidate_fixture()
+    monkeypatch.setattr(
+        module,
+        "load_declaration",
+        lambda _path: ({"ensemble_registry": {"backend_keys": backends}}, assignments),
+    )
+
+    assert module.main(["co", "--pool"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 4
+    assert [line.split(":", 1)[0] for line in lines[1:]] == ["C1", "C2", "C3"]
+    assert sum("elegido" in line for line in lines[1:]) == 1
+    assert module.main(["co"]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 1
+
+
+def test_cli_pool_reports_excluded_family_reason(capsys, monkeypatch):
+    """Before: C1 pertenece a una familia excluida. During: imprime el pool. After: conserva el motivo familia."""
+    module, assignments, backends = _three_candidate_fixture()
+    monkeypatch.setattr(
+        module,
+        "load_declaration",
+        lambda _path: ({"ensemble_registry": {"backend_keys": backends}}, assignments),
+    )
+
+    assert module.main(["co", "--pool", "--excluir-familia", "f1"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert any("C1" in line and "familia" in line for line in lines)
+
+
+def test_cli_pool_json_is_additive_and_default_is_unchanged(capsys, monkeypatch):
+    """Before: la resolución normal selecciona C1. During: compara JSON con y sin pool. After: solo el flag añade pool."""
+    module, assignments, backends = _three_candidate_fixture()
+    monkeypatch.setattr(
+        module,
+        "load_declaration",
+        lambda _path: ({"ensemble_registry": {"backend_keys": backends}}, assignments),
+    )
+
+    assert module.main(["co", "--json"]) == 0
+    default_payload = json.loads(capsys.readouterr().out)
+    assert module.main(["co", "--json", "--pool"]) == 0
+    pool_payload = json.loads(capsys.readouterr().out)
+    assert pool_payload["candidato"] == default_payload["candidato"]
+    assert set(pool_payload) == set(default_payload) | {"pool"}
+    assert [item["candidato"] for item in pool_payload["pool"]] == [
+        candidate["backend_key"] for candidate in assignments["co"]["candidatos"]
+    ]
+
+
 def test_load_declaration_requires_all_posts(tmp_path):
     """Before: falta un puesto. During: carga la declaracion. After: falla de forma cerrada."""
     module = _load_module()

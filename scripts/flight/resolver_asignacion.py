@@ -362,35 +362,12 @@ def resolve(
     }
     skipped = []
     for candidate in data["candidatos"]:
-        if candidate.get("auto_select") is False:
-            skipped.append({"candidato": candidate, "motivo": "auto_select"})
-            continue
         info = candidate_info(candidate, backend_keys)
-        if info["backend_key"] is not None and info.get("status") != "active":
-            skipped.append({"candidato": candidate, "motivo": "status_no_activo"})
-            continue
-        if info["familia"].casefold() in excluded:
-            skipped.append({"candidato": candidate, "motivo": "familia"})
-            continue
-        if not _level_allowed(candidate, info, allowed):
-            skipped.append({"candidato": candidate, "motivo": "nivel"})
-            continue
-        if is_pendiente(data, candidate):
-            skipped.append({"candidato": candidate, "motivo": "pendiente_confirmacion"})
-            continue
-        candidate_account = candidate.get("cuenta")
-        if (
-            isinstance(candidate_account, str)
-            and candidate_account.casefold() in exhausted
-        ):
-            skipped.append({"candidato": candidate, "motivo": "cuenta_agotada"})
-            continue
-        if (
-            cuenta is not None
-            and candidate.get("cuenta") is not None
-            and candidate.get("cuenta") != cuenta
-        ):
-            skipped.append({"candidato": candidate, "motivo": "cuenta"})
+        motivo = _candidate_skip_reason(
+            data, candidate, info, excluded, allowed, cuenta, exhausted
+        )
+        if motivo is not None:
+            skipped.append({"candidato": candidate, "motivo": motivo})
             continue
         return {
             "puesto": puesto,
@@ -404,6 +381,100 @@ def resolve(
         }
     motivos = ", ".join(item["motivo"] for item in skipped)
     raise SinCandidatoError(f"sin candidato valido para {puesto}: {motivos}", skipped)
+
+
+def _candidate_skip_reason(data, candidate, info, excluded, allowed, cuenta, exhausted):
+    """Before: candidato e info estan normalizados y los filtros preparados.
+    During: aplica los filtros de ``resolve`` en su orden canonico.
+    After: devuelve el primer motivo de descarte o ``None`` si es elegible.
+    """
+    if candidate.get("auto_select") is False:
+        return "auto_select"
+    if info["backend_key"] is not None and info.get("status") != "active":
+        return "status_no_activo"
+    if info["familia"].casefold() in excluded:
+        return "familia"
+    if not _level_allowed(candidate, info, allowed):
+        return "nivel"
+    if is_pendiente(data, candidate):
+        return "pendiente_confirmacion"
+    candidate_account = candidate.get("cuenta")
+    if isinstance(candidate_account, str) and candidate_account.casefold() in exhausted:
+        return "cuenta_agotada"
+    if (
+        cuenta is not None
+        and candidate.get("cuenta") is not None
+        and candidate.get("cuenta") != cuenta
+    ):
+        return "cuenta"
+    return None
+
+
+def _build_pool(data, backend_keys, selected, excluded, allowed, cuenta, exhausted):
+    """Before: ``data`` y filtros son los usados por ``resolve``.
+    During: clasifica cada candidato sin cambiar la resolución.
+    After: devuelve el pool declarado, con elegido, reserva o descarte.
+    """
+    pool = []
+    for candidate in data["candidatos"]:
+        info = candidate_info(candidate, backend_keys)
+        motivo = _candidate_skip_reason(
+            data, candidate, info, excluded, allowed, cuenta, exhausted
+        )
+        elegido = candidate is selected
+        pool.append(
+            {
+                "candidato": candidate.get("backend_key", candidate.get("instanceId")),
+                "estado": "elegido" if elegido else "saltado" if motivo else "reserva",
+                "motivo": motivo,
+            }
+        )
+    return pool
+
+
+def _pool_for_result(assignments, backend_keys, args, result):
+    """Before: CLI args y una resolución válida están disponibles.
+    During: prepara los mismos filtros y clasifica el puesto resuelto.
+    After: devuelve el pool ordenado sin modificar la resolución.
+    """
+    data = assignments[args.puesto]
+    allowed = (
+        min((data["nivel"], args.nivel), key=NIVELES.index)
+        if args.nivel is not None
+        else data["nivel"]
+    )
+    excluded = {family.casefold() for family in args.excluir_familia}
+    exhausted = {
+        item.casefold()
+        for item in args.cuentas_agotadas.split(",")
+        if isinstance(item, str) and item.strip()
+    }
+    return _build_pool(
+        data,
+        backend_keys,
+        result["candidato"],
+        excluded,
+        allowed,
+        args.cuenta,
+        exhausted,
+    )
+
+
+def _emit_resolution(output, args):
+    """Before: ``output`` es una resolución CLI y args ya están parseados.
+    During: serializa JSON o texto, incluyendo pool solo si se pidió.
+    After: imprime exactamente una representación de la resolución.
+    """
+    if args.json:
+        print(json.dumps(output, ensure_ascii=True, sort_keys=True))
+        return
+    print(
+        f"{output['puesto']}: {output['familia']} {output['nivel']} ({output['orden']})"
+    )
+    if args.pool:
+        for item in output["pool"]:
+            detail = item["motivo"] or item["estado"]
+            print(f"{item['candidato']}: {item['estado']} ({detail})")
 
 
 def derive_eligible(asignaciones, config):
@@ -642,6 +713,7 @@ def _parser():
     parser.add_argument("--constancia", type=Path)
     parser.add_argument("--agents-json", type=Path, default=DEFAULT_AGENTS_JSON)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--pool", action="store_true")
     return parser
 
 
@@ -710,12 +782,12 @@ def main(argv=None):
         "saltados": result["saltados"],
         "rotacion_duena": result["rotacion_duena"],
     }
-    if args.json:
-        print(json.dumps(output, ensure_ascii=True, sort_keys=True))
-    else:
-        print(
-            f"{output['puesto']}: {output['familia']} {output['nivel']} ({output['orden']})"
-        )
+    output = (
+        {**output, "pool": _pool_for_result(assignments, backend_keys, args, result)}
+        if args.pool
+        else output
+    )
+    _emit_resolution(output, args)
     return 0
 
 
