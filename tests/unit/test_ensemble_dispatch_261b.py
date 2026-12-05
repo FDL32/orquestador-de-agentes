@@ -186,6 +186,8 @@ def test_b01_one_row_per_candidate_and_exact_level_detail(tmp_path: Path):
     assert len(rows) == 2
     assert rows[0]["veredicto"] == "listo"
     assert rows[1]["veredicto"] == "nivel-no-autorizado: premium>medio"
+    assert rows[1]["nivel_clave"] == "premium"
+    assert rows[1]["nivel_max_uso"] == "medio"
     cfg["ensemble_registry"]["roles"]["U4"]["nivel"] = "premium"
     assert (
         ed.build_plan_rows(
@@ -204,6 +206,35 @@ def test_b01_one_row_per_candidate_and_exact_level_detail(tmp_path: Path):
         )[0]["veredicto"]
         == "listo"
     )
+
+
+def test_r01_loop_round_consumes_authorization_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = _config("medio")
+    store = _authorized_level_environment(tmp_path, monkeypatch)
+    call = dict(
+        config=cfg,
+        project_root=tmp_path,
+        ticket="ticket",
+        task_type="prose",
+        rol="challenger",
+        phase="DESIGN_REVIEW",
+        loop_id="L261B",
+        backend_key="BA-P",
+        sensitivity="public",
+        ronda=1,
+        transport=lambda *args: "ok",
+        peticion_usuario=MESSAGE,
+        peticion_store_path=store,
+        peticion_anchor=ANCHOR,
+    )
+    ed.run_loop_round("premium", "contenido publico", **call)
+    ledger = tmp_path / "flight" / "autorizacion_cadena.ledger.jsonl"
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 1
+    with pytest.raises(ed.LevelGateError):
+        ed.run_loop_round("premium", "contenido publico", **call)
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 1
 
 
 def test_b02_plan_does_not_consume_but_default_does(
@@ -265,6 +296,7 @@ def test_b03_plan_never_dispatches_or_writes_scorecard(
 
 def test_b04_free_candidates_use_declared_models_and_families(tmp_path: Path):
     cfg = _config()
+    cfg["ensemble_registry"]["backend_keys"]["BA-M"]["family"] = "qwen"
     del cfg["ensemble_profiles"]["medio"]
     cfg["ensemble_profiles"].update(
         {
@@ -273,12 +305,39 @@ def test_b04_free_candidates_use_declared_models_and_families(tmp_path: Path):
                 "model": "nan/m",
                 "backend_key": "BA-M",
                 "channel": "api",
-            }
+            },
+            "g": {
+                "backend": "fake",
+                "model": "nan/g",
+                "backend_key": "BA-G",
+                "channel": "api",
+            },
         }
     )
+    cfg["ensemble_registry"]["backend_keys"]["BA-G"] = {
+        "status": "active",
+        "nivel": "medio",
+        "niveles": ["medio"],
+        "acceso": "cuenta_propia",
+        "presupuesto": "cuenta-g",
+        "family": "gemma",
+    }
     cfg["ensemble_registry"]["presupuesto_nan"]["modelos_gratuitos_declarados"] = [
         "nan/m",
-        "nan/unknown",
+        "nan/g",
+    ]
+    selected, reason = ed._plan_free_candidates(
+        cfg, n=2, project_root=tmp_path, ignore_quarantine=False
+    )
+    assert set(selected) == {"q", "g"}
+    assert {
+        cfg["ensemble_registry"]["backend_keys"][
+            cfg["ensemble_profiles"][name]["backend_key"]
+        ]["family"]
+        for name in selected
+    } == {"qwen", "gemma"}
+    cfg["ensemble_registry"]["presupuesto_nan"]["modelos_gratuitos_declarados"] = [
+        "nan/m"
     ]
     selected, reason = ed._plan_free_candidates(
         cfg, n=2, project_root=tmp_path, ignore_quarantine=False
@@ -324,6 +383,56 @@ def test_b05_plan_exposes_level_access_status_and_quarantine(tmp_path: Path):
             ignore_quarantine=False,
         )[0]["veredicto"]
     )
+    cfg["ensemble_registry"]["backend_keys"]["BA-M"]["acceso"] = "cuenta_propia"
+    quarantine_path = (
+        tmp_path / ".agent" / "runtime" / "ensemble" / "backend_quarantine.json"
+    )
+    quarantine_path.parent.mkdir(parents=True)
+    quarantine_path.write_text(
+        json.dumps(
+            {
+                "by_backend": {},
+                "by_profile": {
+                    "medio": {
+                        "reason_class": "network_timeout",
+                        "expires_at": "2099-01-01T00:00:00+00:00",
+                        "source": "test",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    quarantined = ed.build_plan_rows(
+        config=cfg,
+        profiles=["medio"],
+        gratuitas=None,
+        project_root=tmp_path,
+        phase="MANAGER_REVIEW",
+        task_type=None,
+        ticket=None,
+        ronda=1,
+        peticion_usuario=None,
+        peticion_store_path=None,
+        peticion_anchor=None,
+        ignore_quarantine=False,
+    )[0]
+    assert quarantined["veredicto"].startswith("cuarentena:")
+    forced = ed.build_plan_rows(
+        config=cfg,
+        profiles=["medio"],
+        gratuitas=None,
+        project_root=tmp_path,
+        phase="MANAGER_REVIEW",
+        task_type=None,
+        ticket=None,
+        ronda=1,
+        peticion_usuario=None,
+        peticion_store_path=None,
+        peticion_anchor=None,
+        ignore_quarantine=True,
+    )[0]
+    assert forced["veredicto"] == "listo"
 
 
 def test_cond2_consumed_authorization_is_not_ready(
@@ -355,6 +464,8 @@ def test_cond2_consumed_authorization_is_not_ready(
         ignore_quarantine=False,
     )[0]
     assert "autorizacion-ya-consumida" in row["veredicto"]
+    ledger = tmp_path / "flight" / "autorizacion_cadena.ledger.jsonl"
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 1
 
 
 def test_cond3_corrupt_ledger_is_not_ready(
