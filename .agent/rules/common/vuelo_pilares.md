@@ -79,3 +79,52 @@ Ejemplos inválidos:
 - `ESTADO VIGENTE` (sin dos puntos)
 
 Esta gramatica no aplica al propio `vuelo_pilares.md`, que es un fichero versionado del motor, no un fichero de diseno del vuelo. El validador para estos ficheros sera el de la fase F1b, aun sin fichero, fuera de esta ficha (no se crea aqui).
+
+## Protocolo por rol (bloques B a H, v2 2026-12-04, WOT-2026-088s)
+
+Fuente literal: PROTOCOLO_ROL_OPTIMIZADO_v2_20261204.md (diseno del vuelo vuelo-20261026b, fichero no versionado en este motor), sha256[:12] c40109136ae6.
+
+## B. Comunes
+R1. Los resultados van a fichero y se pasa ruta y sha12, nunca el contenido (excepcion: la lente de solo texto).
+R2. Salidas de comandos recortadas. Excepcion: un contrato citado se lee ENTERO.
+R3. Sin sondeos: enumera el trabajo avanzable o anota la espera, y despierta el aviso.
+R4. Encargo cerrado. A lentes y V1: prompts/_shared/encargo_corto_template.md (respuesta SI/NO/NO VERIFICABLE).
+    A quien escribe: ficheros, requisitos y comandos focales; respuesta de 300 palabras como maximo. NO se usa
+    la plantilla corta para encargar codigo o fichas.
+
+## C. Quien DIRIGE (TR: DeepSeek; IM: segun asignacion vigente)
+1. Lee la ficha y solo extractos de los ficheros declarados.
+2. UN encargo completo a quien escribe: ficheros, requisitos y comandos focales.
+3. Comprobaciones sin modelos (prompts/ensemble_loop.md s.3.6) antes de gastar lentes.
+4. Revisiones y pasada de paquete A LA VEZ, mismo commit y mismo nonce; corregir una vez; si hay cambios, ronda nueva
+   completa. Tope P38: 3 rondas con CHANGES por ticket.
+5. Turnos: en el IM (quien dirige, segun asignacion vigente), base 110 por entrega (medida dirigiendo Claude Sonnet) y bajar un 20 % por pasos con datos. En el TR (dirige
+   DeepSeek) NO hay base: se mide y no se fija objetivo hasta tener datos del piloto D6.
+
+## D. Quien ESCRIBE (Codex)
+Encargo unico. Devuelve el cambio y un resumen de 300 palabras como maximo. Las correcciones, en su misma sesion. Pruebas
+focales por fichero entero; nunca --level all. Si Codex se agota, el refugio ya configurado (Claude Sonnet).
+
+## E. REVISOR - dueno unico de la matriz (P28)
+Matriz requisito por requisito sobre la version final. En el TR: hilo Claude CORTO, objetivo 20 a 30 turnos, leyendo solo
+las lineas citadas; si pasa de 30 lo declara con motivo. En el IM es quien dirige.
+
+## F. LENTES
+Veredicto en la primera linea; hallazgos con fichero y linea; NO VERIFICABLE cuando no pueda comprobar; no afirmar
+ejecuciones que no hizo. Una base gratuita sin veredicto verificable no cuenta y se lanza su reserva.
+
+## G. Pasada de paquete MiMo en el IM
+Una lectura de un fichero-paquete montado por comando, sin modelos (diff base...HEAD mas la matriz de la ficha, por
+redireccion a fichero), y una respuesta. El paquete se construye con el mecanismo ya implantado (WOT-2026-088t,
+commit b6aa1457): `scripts/flight/gen_paquete_lente.py`, documentado en docs/protocol/sistema_agnostico_celdas_y_lentes.md
+seccion 8.7; cuatro secciones deterministas en orden (cambio, ficha, matriz, extractos), cada una de hasta 15000 bytes
+UTF-8 inline o referencia a fichero si es mayor. SE LANZA CON loop-round --task-type exploracion Y SIN
+--challenge-nonce: asi el control de familias y de P34 no la cuenta (check_loop_execution.py excluye esas filas).
+NUNCA con el nonce de la ronda. No se hace si MiMo ya es el verificador. Respuesta vacia: se anota, no bloquea y no se
+reintenta. Un hallazgo solo cuenta si se verifica.
+
+## H. Medicion (piloto D6, 20 entregas por celda)
+Cada LISTO declara: turnos de quien dirige y del revisor, rondas, pasada de paquete (si/no, hallazgos verificados) y
+creditos NaN si se conocen.
+
+Nota: la tabla de celdas por puesto (bloque I de la fuente de diseno) no se sube aqui: vive unicamente en docs/protocol/sistema_agnostico_celdas_y_lentes.md seccion 8.1, fuente unica vigente de asignaciones de modelo/lente.

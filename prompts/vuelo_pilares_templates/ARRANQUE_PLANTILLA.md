@@ -56,6 +56,21 @@
    vuelo; las lecciones completas viven en el ARRANQUE real derivado, no en
    esta plantilla.
 
+7. Tabla por puesto vigente para TR e IM:
+
+| Puesto | TR | IM |
+|---|---|---|
+| Dirige | - | - |
+| Escribe | - | - |
+| Revisor de la celda | - | - |
+| P34 revision 1 | - | - |
+| P34 revision 2 | - | - |
+| Pasada de paquete | - | - |
+| Solo riesgo | - | - |
+
+Valores vigentes de cada celda: docs/protocol/sistema_agnostico_celdas_y_lentes.md seccion 8.1 (fuente unica; no se
+duplican nombres de modelo aqui para evitar divergencia cuando cambie la composicion).
+
 Estilo de cita: en toda respuesta al usuario, cita los documentos con un enlace markdown de ruta absoluta (texto del enlace entre corchetes y la ruta completa entre parentesis).
 
 Reporte final breve: identidad, HEAD heredado y primer resultado medido.
