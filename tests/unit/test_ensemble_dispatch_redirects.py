@@ -50,6 +50,40 @@ class _RedirectProbe:
         )
 
 
+class _OkResponse:
+    """Minimal 200 response double consumed by urllib and the transports."""
+
+    def __init__(self, body: bytes) -> None:
+        self.code = 200
+        self.status = 200
+        self.msg = "OK"
+        self._body = body
+        self._headers = Message()
+        self._headers["Content-Type"] = "application/json"
+        self.headers = self._headers
+
+    def info(self):
+        return self._headers
+
+    def read(self):
+        body, self._body = self._body, b""
+        return body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+def _install_success_probe(monkeypatch, body: bytes) -> None:
+    def do_open(_self, _http_class, _req, **_kwargs):
+        return _OkResponse(body)
+
+    monkeypatch.setattr(urllib.request.HTTPHandler, "do_open", do_open)
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "do_open", do_open)
+
+
 def _install_redirect_probe(monkeypatch, code: int) -> _RedirectProbe:
     probe = _RedirectProbe(code)
     monkeypatch.setattr(
@@ -67,7 +101,7 @@ def _install_redirect_probe(monkeypatch, code: int) -> _RedirectProbe:
 
 def _invoke(route: str) -> None:
     if route == "_transport_api":
-        ed._transport_api(
+        return ed._transport_api(
             {
                 "api_key_env": "WOT_258A_KEY",
                 "api_base_url": "http://origin.example/v1/chat/completions",
@@ -78,7 +112,7 @@ def _invoke(route: str) -> None:
             timeout=1,
         )
     elif route == "fetch_usage_report":
-        ed.fetch_usage_report(
+        return ed.fetch_usage_report(
             start_date="2026-12-01",
             end_date="2026-12-02",
             config={
@@ -92,13 +126,13 @@ def _invoke(route: str) -> None:
             timeout=1,
         )
     elif route == "fetch_provider_models":
-        ed.fetch_provider_models(
+        return ed.fetch_provider_models(
             "WOT_258A_KEY",
             "http://origin.example/v1/chat/completions",
             timeout=1,
         )
     else:
-        ed._transport_anthropic(
+        return ed._transport_anthropic(
             {
                 "api_key_env": "WOT_258A_KEY",
                 "api_base_url": "https://api.anthropic.com/v1/messages",
@@ -168,3 +202,30 @@ def test_no_direct_urlopen_calls_remain_in_dispatch_module():
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "urlopen"
     ] == []
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    (
+        ("_transport_api", "ok"),
+        ("fetch_usage_report", {"by_model": {}, "all_time": None, "pages_read": 1}),
+        ("fetch_provider_models", {"m"}),
+        ("_transport_anthropic", "ok"),
+    ),
+)
+def test_http_200_still_works_through_real_opener(monkeypatch, route, expected):
+    """m-04: a valid 200 traverses the real no-redirect opener."""
+    monkeypatch.setenv("WOT_258A_KEY", _FAKE_KEY)
+    monkeypatch.setenv("NAN_API_KEY", _FAKE_KEY)
+    bodies = {
+        "_transport_api": {"choices": [{"message": {"content": "ok"}}]},
+        "fetch_usage_report": {"totals": {"by_model": []}, "has_more": False},
+        "fetch_provider_models": {"data": [{"id": "m"}]},
+        "_transport_anthropic": {
+            "content": [{"type": "text", "text": "ok"}],
+        },
+    }
+    _install_success_probe(monkeypatch, ed.json.dumps(bodies[route]).encode())
+
+    # Positive control: an opener that rejects 200 makes this focal test red.
+    assert _invoke(route) == expected
