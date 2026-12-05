@@ -2734,7 +2734,8 @@
           "BA259",
           "BA150",
           "BA151",
-          "BA261"
+          "BA261",
+          "BA268"
         ],
         "min_distinct": 2,
         "policy": "declared",
@@ -3746,6 +3747,9 @@
         {
           "backend_key": "BA268",
           "auto_select": false,
+          "cuenta_como_lente": {
+            "messageId": "0574d35f-e884-4f69-9ced-ee44bc0a9e35"
+          },
           "orden": {
             "messageId": "dfb52e0e-a467-438e-a5ce-800a07e358ed"
           }

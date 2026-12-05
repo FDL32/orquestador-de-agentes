@@ -319,6 +319,24 @@ def test_real_entry_matches_derived_view():
     assert assignments is document["asignaciones"]
 
 
+def test_real_ba268_round_is_counted_by_check_loop_execution(monkeypatch):
+    """Before: BA268 es la lente manual declarada en el panel real.
+
+    During: deriva la cobertura real y audita una ronda sustantiva BA268 por la
+        ruta productiva de ``check_loop_execution``.
+    After: BA268 aparece como elegible y cuenta en ``distinct_backends``.
+    """
+    config = _config()
+    derived = _derived_view(config)
+    assert "BA268" in derived
+    assert "BA271" not in derived
+    assert "BA267" not in derived
+    verdict = audit_real(monkeypatch, [_rs_row("BA268")], config)
+
+    assert "BA268" in verdict["eligible_effective"]
+    assert verdict["distinct_backends"] == ["BA268"]
+
+
 def test_real_entry_is_valid_and_declares_no_reserve():
     """c-02: load_eligible_coverage da la entrada sin reason y sin reserva."""
     config = _config()

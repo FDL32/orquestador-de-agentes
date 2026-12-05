@@ -166,6 +166,27 @@ def _nonempty_string(value, field):
     return value
 
 
+def _has_explicit_lens_coverage(candidate):
+    """Before: candidate es una entrada de ``lentes_p34``.
+
+    During: valida, si esta presente, la orden explicita que permite contar una
+        lente manual en la cobertura sin habilitar su seleccion automatica.
+    After: devuelve True solo para un marcador valido; un marcador corrupto
+        lanza ``AsignacionError``.
+    """
+    _require(isinstance(candidate, dict), "candidato invalido")
+    if "cuenta_como_lente" not in candidate:
+        return False
+    marker = candidate["cuenta_como_lente"]
+    _require(
+        isinstance(marker, dict)
+        and isinstance(marker.get("messageId"), str)
+        and bool(marker["messageId"]),
+        "campo invalido: cuenta_como_lente",
+    )
+    return True
+
+
 def candidate_info(candidate, backend_keys):
     """Before: candidate es backend_key o t3_session. During: normaliza familia, nivel y lanzamiento. After: devuelve metadatos publicos."""
     _require(isinstance(candidate, dict), "candidato invalido")
@@ -401,7 +422,8 @@ def derive_eligible(asignaciones, config):
     allowed = asignaciones["lentes_p34"]["nivel"]
     result = []
     for candidate in asignaciones["lentes_p34"]["candidatos"]:
-        if candidate.get("auto_select") is False:
+        explicit_coverage = _has_explicit_lens_coverage(candidate)
+        if candidate.get("auto_select") is False and not explicit_coverage:
             continue
         key = candidate.get("backend_key")
         if not key and candidate.get("tipo") == "t3_session":
@@ -421,7 +443,7 @@ def derive_eligible(asignaciones, config):
         ):
             continue
         info = candidate_info(candidate, backend_keys)
-        if any(
+        if explicit_coverage or any(
             NIVELES.index(level) <= NIVELES.index(allowed) for level in info["niveles"]
         ):
             result.append(key)

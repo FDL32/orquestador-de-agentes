@@ -307,6 +307,129 @@ def test_resolve_and_derive_skip_explicit_only_candidates():
     assert module.derive_eligible(assignments, config) == ["FALLBACK"]
 
 
+def test_derive_eligible_counts_explicit_manual_lens_without_auto_select():
+    """Before: una lente premium manual lleva una orden de cobertura explicita.
+
+    During: deriva la vista con el marcador ``cuenta_como_lente`` y resuelve el
+        mismo puesto por la ruta automatica.
+    After: la lente entra en cobertura, pero ``resolve`` conserva el salto por
+        ``auto_select``.
+    """
+    module = _load_module()
+    assignments = _declaration()
+    assignments["lentes_p34"]["candidatos"] = [
+        {
+            "backend_key": "PREMIUM",
+            "auto_select": False,
+            "cuenta_como_lente": {"messageId": "0574d35f-e884-4f69-9ced-ee44bc0a9e35"},
+            "orden": _valid_uuid(),
+        },
+        {
+            "backend_key": "FALLBACK",
+            "orden": _valid_uuid("a130d0e9-6480-4a2c-adb0-b68fd31b9fc0"),
+        },
+    ]
+    backends = {
+        "PREMIUM": _backend(
+            "PREMIUM",
+            "glm",
+            "premium",
+            "alto",
+            model="nan/glm5.3",
+            backend="opencode",
+        ),
+        "FALLBACK": _backend(
+            "FALLBACK",
+            "codex",
+            "medio",
+            "alto",
+            model="gpt-5.6-luna",
+            backend="codex",
+        ),
+    }
+    config = {
+        "ensemble_registry": {
+            "backend_keys": backends,
+            "eligible_coverage": {"MANAGER_REVIEW:repo_motor": {}},
+        },
+        "ensemble_profiles": {
+            "premium": {"backend_key": "PREMIUM"},
+            "fallback": {"backend_key": "FALLBACK"},
+        },
+    }
+
+    assert module.derive_eligible(assignments, config) == ["PREMIUM", "FALLBACK"]
+    resolved = module.resolve(assignments, "lentes_p34", backends)
+    assert resolved["candidato"]["backend_key"] == "FALLBACK"
+    assert resolved["saltados"][0]["motivo"] == "auto_select"
+
+
+def test_derive_eligible_manual_lens_still_respects_excluded_keys():
+    """Before: una lente manual valida esta excluida por la cobertura.
+
+    During: deriva la vista con ``excluded_backend_keys`` incluyendo la lente
+        marcada.
+    After: la exclusion prevalece y solo queda la alternativa elegible.
+    """
+    module = _load_module()
+    assignments = _declaration()
+    assignments["lentes_p34"]["candidatos"] = [
+        {
+            "backend_key": "PREMIUM",
+            "auto_select": False,
+            "cuenta_como_lente": {"messageId": "orden-manual"},
+        },
+        {"backend_key": "FALLBACK"},
+    ]
+    backends = {
+        "PREMIUM": _backend("PREMIUM", "glm", "premium"),
+        "FALLBACK": _backend("FALLBACK", "codex", "medio"),
+    }
+    config = {
+        "ensemble_registry": {
+            "backend_keys": backends,
+            "eligible_coverage": {
+                "MANAGER_REVIEW:repo_motor": {"excluded_backend_keys": ["PREMIUM"]}
+            },
+        },
+        "ensemble_profiles": {
+            "premium": {"backend_key": "PREMIUM"},
+            "fallback": {"backend_key": "FALLBACK"},
+        },
+    }
+
+    assert module.derive_eligible(assignments, config) == ["FALLBACK"]
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [None, {}, {"messageId": ""}, {"messageId": 123}],
+)
+def test_derive_eligible_rejects_malformed_manual_lens_marker(marker):
+    """Before: el campo de cobertura manual esta presente pero mal formado.
+
+    During: intenta derivar la vista sobre una lente registrada con el marcador
+        corrupto.
+    After: falla cerrado con ``AsignacionError`` antes de publicar cobertura.
+    """
+    module = _load_module()
+    assignments = _declaration()
+    assignments["lentes_p34"]["candidatos"] = [
+        {"backend_key": "PREMIUM", "cuenta_como_lente": marker}
+    ]
+    backends = {"PREMIUM": _backend("PREMIUM", "glm", "premium")}
+    config = {
+        "ensemble_registry": {
+            "backend_keys": backends,
+            "eligible_coverage": {"MANAGER_REVIEW:repo_motor": {}},
+        },
+        "ensemble_profiles": {"premium": {"backend_key": "PREMIUM"}},
+    }
+
+    with pytest.raises(module.AsignacionError, match="cuenta_como_lente"):
+        module.derive_eligible(assignments, config)
+
+
 def test_subtree_hash_is_canonical_and_short_hash_is_prefix():
     """Before: hay una declaracion estable. During: calcula ambos hashes. After: el corto es prefijo exacto."""
     module = _load_module()

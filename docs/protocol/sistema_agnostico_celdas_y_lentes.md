@@ -160,6 +160,8 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 - Las revisiones y la pasada de paquete se lanzan a la vez sobre el MISMO commit y nonce; se corrige una vez; si hay
   cambios, ronda nueva completa. El tope de 3 rondas con CHANGES (P38) es por ticket.
 - No se repite familia en una entrega (P33).
+- BA268 (GLM 5.3 completo) cuenta en la cobertura declarada del IM por orden expresa
+  (messageId `0574d35f-e884-4f69-9ced-ee44bc0a9e35`), pero sigue siendo manual y no se selecciona automaticamente.
 - Celda IM vigente desde 2026-12-05 (usuario `48b44271`, `ef0b212e`, `b908cc8a`, `4fe2816c`): sustituye en el IM a la
   composicion de D1. Donde GLM 5.3 completo ya es verificador, la pasada manual por riesgo no lo repite.
 - Qwen 3.8 Flash deja de ser reserva (D3).
