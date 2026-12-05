@@ -597,14 +597,14 @@ m(
 m(
     "N56b",
     "1C",
-    "if (-not $XmlOnly -and -not $NoFlash) { try {",
+    "if (-not $XmlOnly -and -not $NoFlash -and -not $Discreet) { try {",
     "if ($true) { try {",
     PS,
 )
 m(
     "N56c",
     "1C",
-    "if (-not $XmlOnly -and -not $NoFlash) { [console]::beep",
+    "if (-not $XmlOnly -and -not $NoFlash -and -not $Discreet) { [console]::beep",
     "if ($true) { [console]::beep",
     PS,
 )
