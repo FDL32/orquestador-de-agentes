@@ -493,9 +493,12 @@ def apply_eligibility(
         INSTANCIA (C' intacto) y la union diagnosticable. WOT-2026-152t:
         ``extra_by_nonce`` (opcional, de ``reserve_activation``) AMPLIA el
         conjunto elegible de ESA instancia con las reservas activadas; None o
-        sin entrada para el nonce = comportamiento anterior byte a byte.
+        sin entrada para el nonce = comportamiento anterior byte a byte. El
+        veto de ``level_failures`` del commit auditado se conserva al recalcular
+        ``verdict["ok"]``.
     After: mismo dict mutado con ``distinct_backends`` filtrado,
         ``not_eligible_backends``, ``declared_removed`` y ``ok`` recalculado.
+        ``ok`` permanece False si el veredicto tiene ``level_failures``.
     """
     seen: dict[str, str] = {}
     extra = extra_by_nonce or {}
@@ -520,7 +523,9 @@ def apply_eligibility(
     verdict["not_eligible_backends"] = [
         {"backend_key": k, "reason": r} for k, r in sorted(seen.items())
     ]
-    verdict["ok"] = any(entry.get("ok") for entry in verdict.get("per_nonce", []))
+    verdict["ok"] = any(
+        entry.get("ok") for entry in verdict.get("per_nonce", [])
+    ) and not verdict.get("level_failures")
     return verdict
 
 
@@ -1749,6 +1754,13 @@ def audit_commit(
 ) -> dict:
     """Veredicto para UN commit: {commit_sha, distinct_backends, min_distinct, ok}.
 
+    Before: ``scorecard_rows`` y ``emitted`` contienen las rondas y nonces
+        disponibles; ``commit_sha`` es el SHA exacto del commit auditado.
+    During: acredita instancias por nonce y evalua los recibos de nivel solo
+        para filas cuyo ``commit_sha`` coincide exactamente con el auditado.
+    After: devuelve un veredicto por commit; ``level_failures`` solo puede
+        contener filas del commit solicitado y bloquea ``ok`` cuando existe.
+
     C' (DEC-bucle-doc-001): `ok` es True sii ALGUNA INSTANCIA (challenge_nonce)
     alcanza `min_distinct` con lentes sustantivas; las instancias que no llegan
     quedan nombradas en `per_nonce`. `distinct_backends` (la union) se sigue
@@ -1800,7 +1812,9 @@ def audit_commit(
     level_failures = [
         row
         for row in scorecard_rows
-        if is_level_candidate(row) and not validate_level_receipt(row)["ok"]
+        if row.get("commit_sha") == commit_sha
+        and is_level_candidate(row)
+        and not validate_level_receipt(row)["ok"]
     ]
     result = {
         "commit_sha": commit_sha,
