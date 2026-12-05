@@ -104,7 +104,13 @@ def _run(
 
 
 def test_positive_fixtures_are_hermetic_and_emit_receipt(tmp_path: Path) -> None:
-    before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (MODULE_PATH,)}
+    reserved = (
+        MODULE_PATH,
+        ROOT / "scripts" / "flight" / "flight_stall_check.py",
+        ROOT / "scripts" / "flight" / "telegram_inbox.py",
+        ROOT / "scripts" / "flight" / "register_stall_task.ps1",
+    )
+    before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in reserved}
     with (
         patch.object(subprocess, "run", side_effect=AssertionError),
         patch.object(os, "system", side_effect=AssertionError),
@@ -116,7 +122,8 @@ def test_positive_fixtures_are_hermetic_and_emit_receipt(tmp_path: Path) -> None
     assert receipt["actor"] == "verificador_read_only"
     assert receipt["resultado_instalacion"]["verificado"] is True
     assert receipt["resultado_rotacion"]["verificado"] is True
-    assert hashlib.sha256(MODULE_PATH.read_bytes()).hexdigest() == before[MODULE_PATH]
+    after = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in reserved}
+    assert after == before
 
 
 @pytest.mark.parametrize("mode", ["Vigilance", "Listen"])
@@ -264,4 +271,5 @@ def test_documentation_has_separated_sections() -> None:
     )
     assert "## Procedimiento gated (accion humana)" in doc
     assert "## Verificacion read-only" in doc
+    assert "no automatiza" in doc
     assert doc.index("## Procedimiento gated") < doc.index("## Verificacion read-only")
