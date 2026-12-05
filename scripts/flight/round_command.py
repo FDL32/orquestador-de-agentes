@@ -22,6 +22,10 @@ from scripts.ensemble_dispatch import (  # noqa: E402
     load_motor_config,
     read_emitted_nonces,
 )
+from scripts.flight.resolver_asignacion import (  # noqa: E402
+    load_declaration,
+    resolve_panel_lentes_p34,
+)
 
 
 MAX_CHANGES_ROUNDS = 3
@@ -50,6 +54,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--material-file", action="append", type=Path, default=[])
     parser.add_argument("--round", type=int, default=1)
     parser.add_argument("--session-id", default="default")
+    parser.add_argument("--autor-familia", required=True)
+    parser.add_argument("--revisor-familia", required=True)
+    parser.add_argument("--exploration-profile")
+    parser.add_argument("--data-sensitivity", default="public")
+    parser.add_argument("--delivery-authority", default="repo_motor")
     return parser
 
 
@@ -75,17 +84,59 @@ def _validate(args: argparse.Namespace, config: dict[str, Any]) -> None:
         raise RoundInputError("P38: maximo 3 rondas CHANGES")
 
 
-def _profiles(config: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+def _profiles(
+    config: dict[str, Any], args: argparse.Namespace
+) -> list[tuple[str, dict[str, Any]]]:
     """Before: config contiene perfiles declarativos.
     During: selecciona dos perfiles sin fijar backend ni modelo.
     After: devuelve exactamente dos identidades configuradas o falla cerrado.
     """
-    entries = list((config.get("ensemble_profiles") or {}).items())
-    challengers = [(name, item) for name, item in entries if "challenger" in name]
-    selected = challengers if len(challengers) >= 2 else entries
-    if len(selected) < 2:
-        raise RoundInputError("configuracion sin dos perfiles de lentes")
-    return selected[:2]
+    if args.task_type == "exploracion":
+        if not args.exploration_profile:
+            raise RoundInputError("exploracion requiere --exploration-profile")
+        profile = (config.get("ensemble_profiles") or {}).get(args.exploration_profile)
+        if not isinstance(profile, dict):
+            raise RoundInputError(
+                f"perfil de exploracion ausente: {args.exploration_profile}"
+            )
+        return [(args.exploration_profile, profile)]
+    declaration, assignments = load_declaration()
+    registry = declaration.get("ensemble_registry") or {}
+    resolved = resolve_panel_lentes_p34(
+        assignments,
+        registry.get("backend_keys", {}),
+        args.autor_familia,
+        args.revisor_familia,
+        celda="im",
+    )
+    profiles = config.get("ensemble_profiles") or {}
+    result: list[tuple[str, dict[str, Any]]] = []
+    for role in ("revision_1", "revision_2"):
+        info = resolved[role]["info"]
+        matches = [
+            (name, profile)
+            for name, profile in profiles.items()
+            if isinstance(profile, dict)
+            and profile.get("backend_key") == info["backend_key"]
+        ]
+        if len(matches) != 1:
+            raise RoundInputError(
+                f"sin perfil ensemble para backend_key {info['backend_key']}"
+            )
+        name, profile = matches[0]
+        result.append(
+            (
+                name,
+                {
+                    **profile,
+                    "backend": info["backend"],
+                    "model": info["model"],
+                    "familia": info["familia"],
+                    "status": info["status"],
+                },
+            )
+        )
+    return result
 
 
 def _bundle(args: argparse.Namespace, nonce: str) -> Path:
@@ -163,12 +214,12 @@ def _launch_lens(**kwargs: Any) -> subprocess.CompletedProcess[str]:
         kwargs["loop_id"],
         "--backend-key",
         kwargs["backend_key"],
-        "--data-sensitivity",
-        "private",
         "--project-root",
         str(kwargs["project_root"]),
         "--commit-sha",
         kwargs["commit_sha"],
+        "--data-sensitivity",
+        kwargs["data_sensitivity"],
     ]
     if kwargs.get("challenge_nonce"):
         command.extend(("--challenge-nonce", kwargs["challenge_nonce"]))
@@ -177,7 +228,9 @@ def _launch_lens(**kwargs: Any) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _run_check(project_root: Path, commit_sha: str) -> int:
+def _run_check(
+    project_root: Path, commit_sha: str, phase: str, delivery_authority: str
+) -> int:
     """Before: los recibos de ronda ya estan registrados.
     During: ejecuta el auditor canonico en proceso separado.
     After: propaga exactamente su codigo de salida.
@@ -189,6 +242,10 @@ def _run_check(project_root: Path, commit_sha: str) -> int:
         commit_sha,
         "--project-root",
         str(project_root),
+        "--phase",
+        phase,
+        "--delivery-authority",
+        delivery_authority,
     ]
     return subprocess.run(command, check=False).returncode  # noqa: S603
 
@@ -200,7 +257,7 @@ def run(args: argparse.Namespace) -> int:
     """
     config = load_motor_config()
     _validate(args, config)
-    profiles = _profiles(config)
+    profiles = _profiles(config, args)
     _capability_snapshot(args.project_root, args.session_id, profiles)
     if args.task_type == "exploracion":
         challenge_nonce = None
@@ -218,8 +275,8 @@ def run(args: argparse.Namespace) -> int:
             raise RoundInputError("nonce emitido no aparece en el ledger canonico")
         bundle_nonce = challenge_nonce
     bundle = _bundle(args, bundle_nonce)
-    for profile, profile_cfg in profiles:
-        _launch_lens(
+    for index, (profile, profile_cfg) in enumerate(profiles, start=1):
+        result = _launch_lens(
             profile=profile,
             profile_cfg=profile_cfg,
             backend_key=profile_cfg.get("backend_key", ""),
@@ -232,8 +289,32 @@ def run(args: argparse.Namespace) -> int:
             commit_sha=args.commit_sha,
             nonce=challenge_nonce,
             challenge_nonce=challenge_nonce,
+            data_sensitivity=args.data_sensitivity,
         )
-    return _run_check(args.project_root, args.commit_sha)
+        returncode = result if isinstance(result, int) else result.returncode
+        if returncode != 0:
+            output_path = (
+                args.project_root
+                / ".agent"
+                / "runtime"
+                / "ensemble"
+                / "round-bundles"
+                / f"{args.ticket}-{bundle_nonce}-lente-{index}.out"
+            )
+            stdout = getattr(result, "stdout", "") or ""
+            stderr = getattr(result, "stderr", "") or ""
+            output_path.write_text(stdout + stderr, encoding="utf-8")
+            print(
+                f"lente fallo: perfil={profile} backend_key={profile_cfg.get('backend_key')} rc={returncode}",
+                file=sys.stderr,
+            )
+            return returncode
+    return _run_check(
+        args.project_root,
+        args.commit_sha,
+        args.phase,
+        args.delivery_authority,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

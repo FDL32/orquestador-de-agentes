@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +18,11 @@ def _args(tmp_path: Path, **overrides: str) -> list[str]:
         "--loop-id": "L700",
         "--phase": "MANAGER_REVIEW",
         "--ticket": "WOT-2026-259a",
+        "--autor-familia": "codex",
+        "--revisor-familia": "glm",
+        "--exploration-profile": "p1",
+        "--data-sensitivity": "public",
+        "--delivery-authority": "repo_motor",
     }
     values.update(overrides)
     result: list[str] = []
@@ -78,7 +86,40 @@ def test_emite_nonce_antes_de_lanzar_y_comparte_sha_nonce(tmp_path, monkeypatch)
         "_launch_lens",
         lambda **kwargs: order.append((kwargs["commit_sha"], kwargs["nonce"])) or 0,
     )
-    monkeypatch.setattr(round_command, "_run_check", lambda root, sha: 0)
+    monkeypatch.setattr(
+        round_command,
+        "_run_check",
+        lambda root, sha, phase, delivery_authority: 0,
+    )
+    monkeypatch.setattr(
+        round_command,
+        "load_declaration",
+        lambda: ({"ensemble_registry": {"backend_keys": {}}}, {}),
+    )
+    monkeypatch.setattr(
+        round_command,
+        "resolve_panel_lentes_p34",
+        lambda *args, **kwargs: {
+            "revision_1": {
+                "info": {
+                    "backend_key": "BA01",
+                    "backend": "b1",
+                    "model": "m1",
+                    "familia": "qwen",
+                    "status": "active",
+                }
+            },
+            "revision_2": {
+                "info": {
+                    "backend_key": "BA02",
+                    "backend": "b2",
+                    "model": "m2",
+                    "familia": "deepseek",
+                    "status": "active",
+                }
+            },
+        },
+    )
 
     assert round_command.main(_args(tmp_path)) == 0
     assert order[0] == "nonce"
@@ -110,12 +151,137 @@ def _patch_execution(monkeypatch, round_command, check_rc=0, launched=None):
         "read_emitted_nonces",
         lambda root: [{"challenge_nonce": "nonce-1"}],
     )
-    monkeypatch.setattr(round_command, "_run_check", lambda root, sha: check_rc)
+    monkeypatch.setattr(
+        round_command,
+        "_run_check",
+        lambda root, sha, phase, delivery_authority: check_rc,
+    )
+    monkeypatch.setattr(
+        round_command,
+        "load_declaration",
+        lambda: ({"ensemble_registry": {"backend_keys": {}}}, {}),
+    )
+    monkeypatch.setattr(
+        round_command,
+        "resolve_panel_lentes_p34",
+        lambda *args, **kwargs: {
+            "revision_1": {
+                "info": {
+                    "backend_key": "BA01",
+                    "backend": "b1",
+                    "model": "m1",
+                    "familia": "qwen",
+                    "status": "active",
+                }
+            },
+            "revision_2": {
+                "info": {
+                    "backend_key": "BA02",
+                    "backend": "b2",
+                    "model": "m2",
+                    "familia": "deepseek",
+                    "status": "active",
+                }
+            },
+        },
+    )
     monkeypatch.setattr(
         round_command,
         "_launch_lens",
-        lambda **kwargs: launched.append(kwargs) if launched is not None else 0,
+        lambda **kwargs: (
+            (launched.append(kwargs) if launched is not None else None) or 0
+        ),
     )
+
+
+def test_t1_resolvedor_real_excluye_familias_y_usa_lentes_activas(tmp_path):
+    from scripts.flight import round_command
+
+    args = round_command._parser().parse_args(_args(tmp_path))
+    config = round_command.load_motor_config()
+    resolved = round_command._profiles(config, args)
+    assert len(resolved) == 2
+    assert len({profile["backend_key"] for _, profile in resolved}) == 2
+    assert all(profile.get("status") == "active" for _, profile in resolved)
+    assert all(
+        profile.get("familia") not in {"codex", "glm"} for _, profile in resolved
+    )
+
+
+def test_t2_fallo_de_lente_es_fail_closed_y_no_lanza_la_segunda(
+    tmp_path, monkeypatch, capsys
+):
+    from scripts.flight import round_command
+
+    launched = []
+    _patch_execution(monkeypatch, round_command, launched=launched)
+    monkeypatch.setattr(
+        round_command,
+        "_launch_lens",
+        lambda **kwargs: (
+            launched.append(kwargs)
+            or SimpleNamespace(
+                returncode=3, stdout="salida lente", stderr="error lente"
+            )
+        ),
+    )
+    assert round_command.main(_args(tmp_path)) == 3
+    assert len(launched) == 1
+    assert "p1" in capsys.readouterr().err
+    output = (
+        tmp_path
+        / ".agent"
+        / "runtime"
+        / "ensemble"
+        / "round-bundles"
+        / "WOT-2026-259a-nonce-1-lente-1.out"
+    )
+    assert output.read_text(encoding="utf-8") == "salida lenteerror lente"
+
+
+def test_t3_argv_loop_round_usa_parser_real_y_t4_propaga_sensibilidad(
+    tmp_path, monkeypatch
+):
+    from scripts.flight import round_command
+
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(round_command.subprocess, "run", fake_run)
+    round_command._launch_lens(
+        profile="p1",
+        bundle=tmp_path / "bundle.txt",
+        ticket="WOT-2026-259a",
+        task_type="code-review",
+        phase="MANAGER_REVIEW",
+        loop_id="L700",
+        backend_key="BA01",
+        project_root=tmp_path,
+        commit_sha="a" * 40,
+        challenge_nonce="nonce-1",
+        data_sensitivity="secret",
+    )
+    command = captured["command"]
+    assert command[2:4] == ["loop-round", "--profile"]
+    assert "--challenge-nonce" in command
+    assert command[command.index("--data-sensitivity") + 1] == "secret"
+    monkeypatch.undo()
+    parser_help = subprocess.run(
+        [
+            sys.executable,
+            str(round_command.MOTOR_ROOT / "scripts" / "ensemble_dispatch.py"),
+            "loop-round",
+            "--help",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert parser_help.returncode == 0
+    assert "--data-sensitivity" in parser_help.stdout
 
 
 def test_wrapper_no_escribe_scorecard(tmp_path, monkeypatch):
@@ -157,7 +323,7 @@ def test_exploracion_no_emite_ni_pasa_nonce(tmp_path, monkeypatch):
     )
     args = _args(tmp_path, **{"--task-type": "exploracion"})
     assert round_command.main(args) == 0
-    assert len(launched) == 2
+    assert len(launched) == 1
     assert all(item["challenge_nonce"] is None for item in launched)
 
 
