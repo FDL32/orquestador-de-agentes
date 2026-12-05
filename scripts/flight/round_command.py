@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
-"""Ejecuta una ronda de dos lentes usando el dispatcher canonico.
-
-Before: recibe identidad, forma y material de una ronda.
-During: emite un nonce, persiste el bundle y lanza las dos lentes declaradas.
-After: registra cada recibo y ejecuta el gate de cierre de la ronda.
-"""
+"""Envoltorio fino para ejecutar dos lentes en una ronda."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -25,14 +18,12 @@ if str(MOTOR_ROOT) not in sys.path:
 from scripts.ensemble_dispatch import (  # noqa: E402
     CANONICAL_PHASES,
     TASK_TYPES,
-    append_scorecard,
     emit_nonce,
     load_motor_config,
     read_emitted_nonces,
 )
 
 
-MAX_INLINE_BYTES = 15 * 1024
 MAX_CHANGES_ROUNDS = 3
 
 
@@ -45,7 +36,7 @@ class RoundInputError(ValueError):
 
 def _parser() -> argparse.ArgumentParser:
     """Before: el proceso recibe argv externo.
-    During: declara el contrato mínimo y material opcional.
+    During: declara el contrato minimo y material opcional.
     After: devuelve un parser determinista.
     """
     parser = argparse.ArgumentParser(description="Ejecuta una ronda de ensemble")
@@ -73,8 +64,6 @@ def _validate(args: argparse.Namespace, config: dict[str, Any]) -> None:
         raise RoundInputError(f"task-type invalido: {args.task_type}")
     if args.phase not in CANONICAL_PHASES:
         raise RoundInputError(f"phase invalida: {args.phase}")
-    if not isinstance(args.loop_id, str) or not args.loop_id.startswith("L"):
-        raise RoundInputError(f"loop-id invalido: {args.loop_id}")
     shapes = config.get("ensemble_registry", {}).get("loop_shapes", {})
     shape = shapes.get(args.loop_id)
     if not isinstance(shape, dict) or shape.get("status", "active") not in {
@@ -108,11 +97,11 @@ def _bundle(args: argparse.Namespace, nonce: str) -> Path:
     runtime.mkdir(parents=True, exist_ok=True)
     parts = [f"commit_sha: {args.commit_sha}\n", f"loop_id: {args.loop_id}\n"]
     if args.diff_file:
-        parts.append("\n--- DIFF ---\n")
-        parts.append(args.diff_file.read_text(encoding="utf-8"))
+        parts.extend(("\n--- DIFF ---\n", args.diff_file.read_text(encoding="utf-8")))
     for path in args.material_file:
-        parts.append(f"\n--- MATERIAL {path.name} ---\n")
-        parts.append(path.read_text(encoding="utf-8"))
+        parts.extend(
+            (f"\n--- MATERIAL {path.name} ---\n", path.read_text(encoding="utf-8"))
+        )
     target = runtime / f"{args.ticket}-{nonce}.txt"
     target.write_text("".join(parts), encoding="utf-8")
     return target
@@ -150,17 +139,16 @@ def _capability_snapshot(
 
 
 def _launch_lens(**kwargs: Any) -> subprocess.CompletedProcess[str]:
-    """Before: kwargs identifica una lente y un bundle ya persistido.
+    """Before: kwargs identifica una lente y un bundle persistido.
     During: invoca la unica puerta productiva `loop-round`.
-    After: devuelve el resultado del proceso sin registrar por segunda vez.
+    After: devuelve el resultado; esa puerta registra el recibo.
     """
-    profile = kwargs["profile"]
     command = [
         sys.executable,
         str(MOTOR_ROOT / "scripts" / "ensemble_dispatch.py"),
         "loop-round",
         "--profile",
-        profile,
+        kwargs["profile"],
         "--content-file",
         str(kwargs["bundle"]),
         "--ticket",
@@ -184,7 +172,7 @@ def _launch_lens(**kwargs: Any) -> subprocess.CompletedProcess[str]:
     ]
     if kwargs.get("challenge_nonce"):
         command.extend(("--challenge-nonce", kwargs["challenge_nonce"]))
-    return subprocess.run(  # noqa: S603 - command is assembled from validated config
+    return subprocess.run(  # noqa: S603 - command comes from validated config
         command, capture_output=True, text=True, check=False
     )
 
@@ -202,69 +190,36 @@ def _run_check(project_root: Path, commit_sha: str) -> int:
         "--project-root",
         str(project_root),
     ]
-    return subprocess.run(command, check=False).returncode  # noqa: S603 - fixed script path
-
-
-def _record(
-    project_root: Path,
-    args: argparse.Namespace,
-    profile: str,
-    profile_cfg: dict[str, Any],
-    result: Any,
-    nonce: str | None,
-    bundle: Path,
-) -> None:
-    """Before: una lente terminó y su bundle es estable.
-    During: anexa un unico recibo por lente mediante append_scorecard.
-    After: deja un evento auditable sin crear JSON paralelo.
-    """
-    stdout = getattr(result, "stdout", "") or ""
-    row = {
-        "ts": datetime.now(timezone.utc).isoformat(),
-        "event": "ronda",
-        "ticket": args.ticket,
-        "rol": "challenger",
-        "task_type": args.task_type,
-        "phase": args.phase,
-        "loop_id": args.loop_id,
-        "backend_key": profile_cfg.get("backend_key"),
-        "backend": profile_cfg.get("backend"),
-        "model": profile_cfg.get("model"),
-        "commit_sha": args.commit_sha,
-        "challenge_nonce": nonce,
-        "ronda": args.round,
-        "outcome": "CHANGES" if getattr(result, "returncode", 1) else "APPROVE",
-        "profile": profile,
-        "evidencia": {"bundle": str(bundle)},
-        "bundle_sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
-        "output_chars": len(stdout),
-    }
-    append_scorecard(project_root, row)
+    return subprocess.run(command, check=False).returncode  # noqa: S603
 
 
 def run(args: argparse.Namespace) -> int:
     """Before: args representa una ronda solicitada.
-    During: ejecuta nonce, bundle, fan-out, registro y gate en orden.
-    After: devuelve cero o el rc del gate; los fallos son fail-closed.
+    During: ejecuta nonce, bundle, fan-out y gate en orden.
+    After: devuelve cero o el rc del gate; loop-round registra cada lente.
     """
     config = load_motor_config()
     _validate(args, config)
     profiles = _profiles(config)
     _capability_snapshot(args.project_root, args.session_id, profiles)
-    nonce, _ = emit_nonce(
-        args.project_root,
-        commit_sha=args.commit_sha,
-        loop_id=args.loop_id,
-        issuer_role="orchestrator",
-        issuer_backend_key="orchestrator",
-    )
-    bundle = _bundle(args, nonce)
-    challenge_nonce = None if args.task_type == "exploracion" else nonce
-    emitted = read_emitted_nonces(args.project_root)
-    if not any(row.get("challenge_nonce") == nonce for row in emitted):
-        raise RoundInputError("nonce emitido no aparece en el ledger canonico")
+    if args.task_type == "exploracion":
+        challenge_nonce = None
+        bundle_nonce = "exploracion"
+    else:
+        challenge_nonce, _ = emit_nonce(
+            args.project_root,
+            commit_sha=args.commit_sha,
+            loop_id=args.loop_id,
+            issuer_role="orchestrator",
+            issuer_backend_key="orchestrator",
+        )
+        emitted = read_emitted_nonces(args.project_root)
+        if not any(row.get("challenge_nonce") == challenge_nonce for row in emitted):
+            raise RoundInputError("nonce emitido no aparece en el ledger canonico")
+        bundle_nonce = challenge_nonce
+    bundle = _bundle(args, bundle_nonce)
     for profile, profile_cfg in profiles:
-        result = _launch_lens(
+        _launch_lens(
             profile=profile,
             profile_cfg=profile_cfg,
             backend_key=profile_cfg.get("backend_key", ""),
@@ -277,15 +232,6 @@ def run(args: argparse.Namespace) -> int:
             commit_sha=args.commit_sha,
             nonce=challenge_nonce,
             challenge_nonce=challenge_nonce,
-        )
-        _record(
-            args.project_root,
-            args,
-            profile,
-            profile_cfg,
-            result,
-            challenge_nonce,
-            bundle,
         )
     return _run_check(args.project_root, args.commit_sha)
 
