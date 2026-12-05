@@ -1,5 +1,6 @@
 """Pruebas herméticas del camino de entrega WOT-2026-141d."""
 
+import ast
 import importlib.util
 import json
 import os
@@ -16,6 +17,14 @@ import pytest
 def _load():
     path = Path(__file__).parents[2] / "scripts" / "flight" / "t3_delivery.py"
     spec = importlib.util.spec_from_file_location("t3_delivery_ut", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_sibling(name):
+    path = Path(__file__).parents[2] / "scripts" / "flight" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"{name}_ut", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -124,7 +133,6 @@ def test_wot141f_f02_digest_groups_by_thread_and_source(tmp_path, monkeypatch):
     (tmp_path / module.INBOX_NAME).write_text(
         "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
     )
-    monkeypatch.setattr(module, "wake", lambda *args, **kwargs: {"status": "ENTREGADO"})
     monkeypatch.setattr(
         module,
         "_config",
@@ -204,16 +212,183 @@ def test_wot141f_f05_actionable_markers_are_immediate(tmp_path, monkeypatch):
     )
     for ref, source, summary in (
         ("LISTO_PARA_INTEGRAR", "stall", "done"),
-        ("LISTO_PARA_INTEGRAR merge", "stall", "done"),
-        ("blocked", "stall", "done"),
+        ("LISTO_PARA_INTEGRAR sin merge", "stall", "done"),
+        ("LISTO_PARA_INTEGRAR MERGED", "stall", "done"),
+        ("BLOQUEO", "stall", "done"),
         ("stop", "stall", "CONSULTA_SEGUIR_PARAR"),
         ("ordinary", "telegram", "message"),
     ):
         module.wake(ref, source, summary, ops_dir=tmp_path)
-    assert len(calls) == 4
+    assert len(calls) == 5
     assert (
-        module.read_inbox(tmp_path, "LISTO_PARA_INTEGRAR merge")["accumulated"] is True
+        module.read_inbox(tmp_path, "LISTO_PARA_INTEGRAR MERGED")["accumulated"] is True
     )
+
+
+def _digest_config(path, enabled=True):
+    (path / "t3_webhook.json").write_text(
+        json.dumps(
+            {
+                "enabled": enabled,
+                "url": "https://placeholder.invalid/hook",
+                "secret": "secret-placeholder",
+                "thread_id": "thread-a",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _write_accumulated(path, rows):
+    (path / "delivery_inbox.jsonl").write_text(
+        "".join(json.dumps({**row, "accumulated": True}) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+
+
+def test_wot141f_f04_real_drain_marks_components_and_preserves_rows(tmp_path):
+    module = _load()
+    _digest_config(tmp_path)
+    _write_accumulated(
+        tmp_path,
+        [
+            {"ref": "r-1", "source": "stall", "summary": "one", "created_at": 1},
+            {"ref": "r-2", "source": "stall", "summary": "two", "created_at": 2},
+        ],
+    )
+    posts = []
+    module.HTTP_POST = lambda *args: posts.append(args) or (202, {"deliveryId": "d1"})
+    module.confirm_delivery = lambda *_args: True
+    result = module.drain_digest(tmp_path, budget_s=3.0)
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / module.INBOX_NAME).read_text().splitlines()
+    ]
+    assert result == 1
+    assert len(posts) == 1
+    assert len(rows) == 3
+    assert {row["ref"] for row in rows[:2]} == {"r-1", "r-2"}
+    assert rows[2]["source"] == "digest"
+    assert all(row.get("digested") is True for row in rows[:2])
+    assert all(row.get("digest_ref") for row in rows[:2])
+
+
+def test_wot141f_f06_unconfirmed_digest_does_not_mark_components(tmp_path):
+    module = _load()
+    _digest_config(tmp_path)
+    _write_accumulated(tmp_path, [{"ref": "r-1", "source": "stall", "summary": "one"}])
+    module.HTTP_POST = lambda *_args: (202, {"deliveryId": "d1"})
+    module.CONFIRM_SLEEP = lambda _seconds: None
+    assert module.drain_digest(tmp_path, budget_s=0.1) == 0
+    row = module.read_inbox(tmp_path, "r-1")
+    assert "digested" not in row
+
+
+def test_wot141f_f07_repeated_drain_posts_once(tmp_path):
+    module = _load()
+    _digest_config(tmp_path)
+    _write_accumulated(tmp_path, [{"ref": "r-1", "source": "stall", "summary": "one"}])
+    posts = []
+    module.HTTP_POST = lambda *args: posts.append(args) or (202, {"deliveryId": "d1"})
+    module.confirm_delivery = lambda *_args: True
+    assert module.drain_digest(tmp_path) == 1
+    assert module.drain_digest(tmp_path) == 0
+    assert len(posts) == 1
+
+
+def test_wot141f_f07_unconfirmed_retry_reuses_delivery_id(tmp_path):
+    module = _load()
+    _digest_config(tmp_path)
+    _write_accumulated(tmp_path, [{"ref": "r-1", "source": "stall", "summary": "one"}])
+    posts = []
+    module.HTTP_POST = lambda *args: posts.append(args) or (202, {"deliveryId": "d1"})
+    module.confirm_delivery = lambda *_args: False
+    module.CONFIRM_SLEEP = lambda _seconds: None
+    assert module.drain_digest(tmp_path, budget_s=0.1) == 0
+    assert module.drain_digest(tmp_path, budget_s=0.1) == 0
+    assert len(posts) == 1
+    digest_rows = [
+        json.loads(line)
+        for line in (tmp_path / module.INBOX_NAME).read_text().splitlines()
+        if json.loads(line).get("source") == "digest"
+    ]
+    assert digest_rows[0]["delivery_id"] == "d1"
+
+
+def test_wot141f_cond1_legacy_rows_are_untouched(tmp_path, monkeypatch):
+    module = _load()
+    rows = [
+        {"ref": "confirmed", "source": "stall", "confirmed": True},
+        {"ref": "pending", "source": "stall", "delivery_id": "d1"},
+        {"ref": "digest", "source": "digest", "confirmed": True},
+    ]
+    content = "".join(json.dumps(row) + "\n" for row in rows)
+    (tmp_path / module.INBOX_NAME).write_text(content, encoding="utf-8")
+    monkeypatch.setattr(
+        module, "wake", lambda *_args, **_kwargs: pytest.fail("wake inesperado")
+    )
+    assert module.drain_digest(tmp_path) == 0
+    assert (tmp_path / module.INBOX_NAME).read_text(encoding="utf-8") == content
+
+
+def test_wot141f_f08_ast_census_has_no_model_or_subprocess_calls():
+    paths = [
+        Path(__file__).parents[2] / "scripts" / "flight" / "t3_delivery.py",
+        Path(__file__).parents[2] / "scripts" / "flight" / "flight_stall_check.py",
+    ]
+    forbidden = {"delegate_task", "t3_thread_send"}
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        imports = {
+            alias.name.lower()
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+        }
+        assert not any(token in name for name in imports for token in forbidden)
+        assert (
+            sum(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess"
+                for node in ast.walk(tree)
+            )
+            <= 2
+        )
+        assert not any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in forbidden
+            for node in ast.walk(tree)
+        )
+
+
+def test_wot141f_cond2_telegram_legacy_retry_stays_durable(tmp_path, monkeypatch):
+    telegram = _load_sibling("telegram_inbox")
+    module = _load()
+    _digest_config(tmp_path, enabled=False)
+    row = {"ref": "telegram-legacy", "source": "telegram", "summary": "hello"}
+    (tmp_path / module.INBOX_NAME).write_text(json.dumps(row) + "\n", encoding="utf-8")
+    assert telegram._wake_delivery_row(tmp_path, row) is False
+    assert "accumulated" not in module.read_inbox(tmp_path, row["ref"])
+    telegram._retry_listen_wakes(tmp_path)
+    retry = json.loads((tmp_path / telegram.LISTEN_RETRY_NAME).read_text())
+    assert retry["refs"][row["ref"]]["attempts"] == 1
+
+
+@pytest.mark.parametrize("enabled", [False, "false"])
+def test_wot141f_cond3_invalid_or_disabled_config_does_not_post_or_mark(
+    tmp_path, enabled
+):
+    module = _load()
+    _digest_config(tmp_path, enabled=enabled)
+    _write_accumulated(tmp_path, [{"ref": "r-1", "source": "stall", "summary": "one"}])
+    posts = []
+    module.HTTP_POST = lambda *args: posts.append(args)
+    assert module.drain_digest(tmp_path) == 0
+    assert posts == []
+    assert "digested" not in module.read_inbox(tmp_path, "r-1")
 
 
 def test_confirm_delivery_is_read_only_and_requires_projected_message(tmp_path):

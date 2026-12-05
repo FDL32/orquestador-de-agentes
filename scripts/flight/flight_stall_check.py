@@ -4522,7 +4522,8 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
         st.pop("cola_vistas", None)
         _save_state(st)
         if not a.baseline and not a.test_detector:
-            _drain_digest_tick(ops)
+            with contextlib.suppress(Exception):
+                _drain_digest_tick(ops)
     print("resumen:", json.dumps(out, ensure_ascii=False), f"hallazgos={len(found)}")
     if broke:
         print(

@@ -8569,6 +8569,64 @@ def test_wot141f_cond3_normal_tick_drains_without_changing_tick_result(
     assert calls == [box.ops]
 
 
+def test_wot141f_cond2_vigilance_uses_real_delivery_module(box, monkeypatch):
+    delivery_path = Path(__file__).parents[2] / "scripts" / "flight" / "t3_delivery.py"
+    spec = importlib.util.spec_from_file_location(
+        "wot141f_real_delivery", delivery_path
+    )
+    delivery = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(delivery)
+    (box.ops / "t3_webhook.json").write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "url": "https://placeholder.invalid/hook",
+                "secret": "secret-placeholder",
+                "thread_id": "thread-a",
+            }
+        ),
+        encoding="utf-8",
+    )
+    delivery.HTTP_POST = lambda *_args: (202, {"deliveryId": "vigilance-1"})
+    delivery.confirm_delivery = lambda *_args: True
+    monkeypatch.setattr(box.m, "_load_t3_delivery", lambda: delivery)
+    monkeypatch.setattr(
+        box.m, "_detect", lambda *_args: ([("bad", "URGENTE", "bad")], False)
+    )
+    monkeypatch.setattr(box.m, "_reconcile", lambda *_args: None)
+    args = types.SimpleNamespace(dry_run=False, test_detector=None)
+    assert box.m._vigilance_run(args, box.ca, box.ops, [], None) == 0
+    rows = [
+        json.loads(line)
+        for line in (box.ops / "delivery_inbox.jsonl").read_text().splitlines()
+    ]
+    assert rows[-1]["source"] == "detectors"
+    assert "accumulated" not in rows[-1]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["--self-check", "--heartbeat-check", "--vigilance-check", "--p8-gaps"],
+)
+def test_wot141f_cond3_special_modes_do_not_drain(box, monkeypatch, mode):
+    calls = []
+    monkeypatch.setattr(box.m, "_drain_digest_tick", lambda ops: calls.append(ops))
+    box.tick(mode)
+    assert calls == []
+
+
+def test_wot141f_cond3_drain_exception_preserves_tick_output(box, monkeypatch):
+    monkeypatch.setattr(
+        box.m,
+        "_drain_digest_tick",
+        lambda _ops: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    failed_drain = box.tick()
+    monkeypatch.setattr(box.m, "_drain_digest_tick", lambda _ops: None)
+    no_op = box.tick()
+    assert (failed_drain.rc, failed_drain.out) == (no_op.rc, no_op.out)
+
+
 @pytest.mark.parametrize("state", ["answered", "respondida"])
 def test_wot248d_d06_pregunta_cerrada_no_hallazgo(box, capsys, state):
     """D6/B9: los estados answered y respondida no mantienen abierta la decisión.

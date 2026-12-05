@@ -587,6 +587,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 DIGEST_BUDGET_S = 3.0
+DIGEST_POST_TIMEOUT_S = 1.0
 
 
 def _is_immediate_wake(ref: str, source: str, summary: str) -> bool:
@@ -599,7 +600,9 @@ def _is_immediate_wake(ref: str, source: str, summary: str) -> bool:
     text = f"{ref} {summary}".upper()
     if "BLOQUEO" in text or "BLOCKED" in text or "CONSULTA_SEGUIR_PARAR" in text:
         return True
-    return "LISTO_PARA_INTEGRAR" in text and "MERGE" not in text
+    if "LISTO_PARA_INTEGRAR" in text:
+        return not any(marker in text for marker in ("MERGED", "MERGEADO", "MERGEADA"))
+    return False
 
 
 def _digest_rows(root: Path) -> list[dict[str, Any]]:
@@ -684,6 +687,7 @@ def drain_digest(
                 digest_ref,
                 "digest",
                 json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                timeout=min(remaining, DIGEST_POST_TIMEOUT_S),
                 ops_dir=root,
                 db=db,
                 confirm_timeout=min(remaining, budget_s),
