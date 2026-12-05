@@ -120,3 +120,12 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; reporte manual de comparacion (una muestra redactada por invocacion, sin rotacion propia), sin alta de backlog"
+
+  - ruta_o_patron: ".agent/runtime/ensemble/round-bundles/*.txt"
+    script_linea: "scripts/flight/round_command.py:117"
+    script_contiene: "target.write_text"
+    dueno: "round_command.py (WOT-2026-259a)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "archivado por la rotacion de artefactos ensemble del vuelo; sin alta de backlog"

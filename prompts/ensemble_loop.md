@@ -39,6 +39,11 @@ En este contrato no se usa "backend" suelto: se dice proveedor, modelo/lente o c
 
 ## 2. Una sola puerta: `loop-round`
 
+El envoltorio fino `scripts/flight/round_command.py` prepara el bundle de una
+ronda, emite el nonce y coordina dos invocaciones de `loop-round`. No sustituye
+ni duplica la puerta: `loop-round` sigue siendo la unica via canonica para
+ejecutar una lente y registrar su resultado.
+
 Toda ronda de gobierno o de revision se lanza con `ensemble_dispatch.py loop-round`. Es la unica via que
 registra la fila en `scorecard.jsonl`, avisa si el bundle no cumple el protocolo y sustituye la lente si
 falla (familia -> rendimiento -> ultimo recurso).
