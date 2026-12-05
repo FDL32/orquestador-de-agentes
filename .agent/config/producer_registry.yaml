@@ -121,6 +121,15 @@ productores:
       ticket: "T-e"
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; reporte manual de comparacion (una muestra redactada por invocacion, sin rotacion propia), sin alta de backlog"
 
+  - ruta_o_patron: "<--out del llamador>/receipt.json (sin ruta por defecto; --out obligatorio, el llamador decide la ruta)"
+    script_linea: "scripts/flight/verify_watchdog_install.py:212"
+    script_contiene: "path.write_text("
+    dueno: "verify_watchdog_install.py (WOT-2026-141e)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; recibo puntual por invocacion (write_text sin append; 1 fichero por ejecucion), sin alta de backlog"
+
   - ruta_o_patron: ".agent/runtime/ensemble/round-bundles/*.txt"
     script_linea: "scripts/flight/round_command.py:157"
     script_contiene: "target.write_text"
