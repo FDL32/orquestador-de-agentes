@@ -1790,6 +1790,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _open_no_redirect(req, *, timeout):
+    """Abre una peticion HTTP sin seguir redirecciones.
+
+    Before: ``req`` es una peticion preparada con credenciales y ``timeout``
+        es el limite de transporte seleccionado por el caller.
+    During: construye un opener local con ``_NoRedirect`` y delega la apertura
+        sin permitir que urllib envie la peticion a una URL de Location.
+    After: devuelve la respuesta del proveedor o propaga el fallo para que el
+        caller aplique su saneamiento de transporte existente.
+    """
+    opener = urllib.request.build_opener(_NoRedirect)
+    return opener.open(req, timeout=timeout)
+
+
 def _read_hkcu_api_key(
     key_env: str, *, winreg_module: object | None = None
 ) -> str | None:
@@ -2000,7 +2014,7 @@ def _transport_api(
     # exactamente como hoy.
     deadline = time.monotonic() + timeout
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        with _open_no_redirect(req, timeout=timeout) as resp:
             if _response_is_sse(resp):
                 profile[_SSE_ROUTE_KEY] = "sse"
                 streamed = _collect_sse_content(
@@ -4913,7 +4927,7 @@ def fetch_usage_report(
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            with _open_no_redirect(req, timeout=timeout) as resp:
                 raw_body = resp.read()
         except (TransportError, json.JSONDecodeError):
             raise
@@ -5645,7 +5659,7 @@ def fetch_provider_models(
     sanitized: TransportError | None = None
     raw: bytes = b""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        with _open_no_redirect(req, timeout=timeout) as resp:
             raw = resp.read()
     except Exception as exc:
         sanitized = _sanitized_transport_error(exc, api_key)

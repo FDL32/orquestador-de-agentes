@@ -1802,7 +1802,7 @@ def test_047y_api_channel_still_passes_model_in_body_not_argv(monkeypatch):
         return _FakeResp()
 
     monkeypatch.setenv("FAKE_KEY_047Y", "sk-test")
-    monkeypatch.setattr(ed.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(ed, "_open_no_redirect", _fake_urlopen)
 
     out = ed._transport_api(
         {
@@ -2094,7 +2094,7 @@ def test_transport_api_sends_explicit_user_agent(monkeypatch):
         captured["req"] = req
         return _Resp()
 
-    monkeypatch.setattr(ed.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ed, "_open_no_redirect", fake_urlopen)
     monkeypatch.setenv("FAKE_NAN_KEY_029F", "not-a-real-key")
     profile = {
         "api_key_env": "FAKE_NAN_KEY_029F",
@@ -2141,7 +2141,7 @@ def test_transport_api_error_no_filtra_la_api_key(monkeypatch):
     def boom_urlopen(req, timeout=None):
         raise _http_error_carrying_the_key(req.full_url, _LEAK_KEY_041A)
 
-    monkeypatch.setattr(ed.urllib.request, "urlopen", boom_urlopen)
+    monkeypatch.setattr(ed, "_open_no_redirect", boom_urlopen)
     monkeypatch.setenv("FAKE_NAN_KEY_041A", _LEAK_KEY_041A)
     profile = {
         "api_key_env": "FAKE_NAN_KEY_041A",
@@ -2216,7 +2216,7 @@ def test_transport_api_redacta_la_key_si_viene_en_el_cuerpo(monkeypatch):
             req.full_url, 401, "Unauthorized", hdrs, io.BytesIO(body)
         )
 
-    monkeypatch.setattr(ed.urllib.request, "urlopen", boom_urlopen)
+    monkeypatch.setattr(ed, "_open_no_redirect", boom_urlopen)
     monkeypatch.setenv("FAKE_NAN_KEY_041A", _LEAK_KEY_041A)
     profile = {
         "api_key_env": "FAKE_NAN_KEY_041A",
@@ -2254,7 +2254,7 @@ def test_transport_api_no_convierte_error_de_parseo_en_error_de_transporte(monke
         def __exit__(self, *args):
             return False
 
-    monkeypatch.setattr(ed.urllib.request, "urlopen", lambda req, timeout=None: _Resp())
+    monkeypatch.setattr(ed, "_open_no_redirect", lambda req, timeout=None: _Resp())
     monkeypatch.setenv("FAKE_NAN_KEY_041A", _LEAK_KEY_041A)
     profile = {
         "api_key_env": "FAKE_NAN_KEY_041A",
@@ -2281,7 +2281,7 @@ def test_transport_api_error_no_encadena_el_objeto_crudo(monkeypatch):
     def boom_urlopen(req, timeout=None):
         raise _http_error_carrying_the_key(req.full_url, _LEAK_KEY_041A)
 
-    monkeypatch.setattr(ed.urllib.request, "urlopen", boom_urlopen)
+    monkeypatch.setattr(ed, "_open_no_redirect", boom_urlopen)
     monkeypatch.setenv("FAKE_NAN_KEY_041A", _LEAK_KEY_041A)
     profile = {
         "api_key_env": "FAKE_NAN_KEY_041A",
@@ -2491,7 +2491,7 @@ def _install_063c_transport(monkeypatch, resp, capture: dict | None = None) -> N
             capture["timeout"] = timeout
         return resp
 
-    monkeypatch.setattr(ed.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ed, "_open_no_redirect", fake_urlopen)
     monkeypatch.setenv("FAKE_NAN_KEY_063C", _KEY_063C)
 
 
@@ -2867,7 +2867,7 @@ def test_088i_d01_subq_config_and_exact_endpoint(monkeypatch):
             json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
         )
 
-    monkeypatch.setattr(ed.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ed, "_open_no_redirect", fake_urlopen)
     assert (
         ed._transport_api(profile, backend, [{"role": "user", "content": "x"}], 5)
         == "ok"
@@ -2937,7 +2937,7 @@ def test_088i_d04_subq_auth_url_and_error_no_filtran_clave(monkeypatch):
             io.BytesIO(json.dumps({"error": {"message": key}}).encode()),
         )
 
-    monkeypatch.setattr(ed.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ed, "_open_no_redirect", fake_urlopen)
     config = _subq_config()
     profile = config["ensemble_profiles"]["challenger_subq_savant"]
     backend = config["backends"]["subq_api"]
@@ -2979,8 +2979,8 @@ def test_088i_d07_respuesta_subq_valida_produce_contenido(monkeypatch):
     """d-07 (valida): un 200 con `choices[0].message.content` se devuelve tal cual."""
     monkeypatch.setenv("SUBQ_API_KEY", "fake-test-key")
     monkeypatch.setattr(
-        ed.urllib.request,
-        "urlopen",
+        ed,
+        "_open_no_redirect",
         lambda req, timeout=None: _FakePlainResp(
             json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
         ),
@@ -3015,8 +3015,8 @@ def test_088i_d07_respuesta_subq_vacia_no_se_cuenta_como_aprobacion(
     """
     monkeypatch.setenv("SUBQ_API_KEY", "fake-test-key")
     monkeypatch.setattr(
-        ed.urllib.request,
-        "urlopen",
+        ed,
+        "_open_no_redirect",
         lambda req, timeout=None: _FakePlainResp(json.dumps({}).encode()),
     )
     config = _subq_config()
@@ -3057,7 +3057,7 @@ def test_088i_d07_fallos_subq_quedan_saneados(monkeypatch, exc):
     def fake_urlopen(req, timeout=None):
         raise exc
 
-    monkeypatch.setattr(ed.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ed, "_open_no_redirect", fake_urlopen)
     config = _subq_config()
     profile = config["ensemble_profiles"]["challenger_subq_savant"]
     backend = config["backends"]["subq_api"]
@@ -3326,7 +3326,7 @@ def test_086h_ok_razonador_sse_sin_content_cuenta_como_disponible(monkeypatch):
         + _SSE_DONE
     )
     monkeypatch.setattr(
-        ed.urllib.request, "urlopen", lambda req, timeout=None: _FakeSSEStream(lines)
+        ed, "_open_no_redirect", lambda req, timeout=None: _FakeSSEStream(lines)
     )
     monkeypatch.setenv("FAKE_API_KEY", "sk-test")
     result = ed.smoke_profile(
@@ -3394,7 +3394,7 @@ def test_086h_fetch_provider_models_usa_el_campo_id(monkeypatch):
         }
     ).encode()
     monkeypatch.setattr(
-        ed.urllib.request, "urlopen", lambda req, timeout=None: _FakePlainResp(body)
+        ed, "_open_no_redirect", lambda req, timeout=None: _FakePlainResp(body)
     )
     monkeypatch.setenv("FAKE_MODELS_KEY_086H", "sk-test")
     ids = ed.fetch_provider_models(
@@ -3407,7 +3407,7 @@ def test_086h_fetch_provider_models_sin_data_es_transporte(monkeypatch):
     """D3: respuesta sin lista `data` -> TransportError (no adivina)."""
     body = json.dumps({"object": "list"}).encode()
     monkeypatch.setattr(
-        ed.urllib.request, "urlopen", lambda req, timeout=None: _FakePlainResp(body)
+        ed, "_open_no_redirect", lambda req, timeout=None: _FakePlainResp(body)
     )
     monkeypatch.setenv("FAKE_MODELS_KEY_086H", "sk-test")
     with pytest.raises(ed.TransportError):
@@ -6418,7 +6418,7 @@ def test_fetch_usage_report_follows_pagination(monkeypatch):
         calls.append(req.full_url)
         return _FakeResp(pages[len(calls) - 1])
 
-    monkeypatch.setattr(ed.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(ed, "_open_no_redirect", _fake_urlopen)
     report = ed.fetch_usage_report(
         start_date="2026-10-01", end_date="2026-10-08", config=_nan_config()
     )
