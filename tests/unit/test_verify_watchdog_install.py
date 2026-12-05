@@ -125,12 +125,33 @@ def test_vigilance_and_listen_flags_pass(tmp_path: Path, mode: str) -> None:
     assert rc == 0
 
 
+def test_heartbeat_without_register_is_valid(tmp_path: Path) -> None:
+    rc, _ = _run(
+        tmp_path,
+        _install(
+            tmp_path,
+            "Heartbeat",
+            register=False,
+            integrated_head="",
+            head="",
+        ),
+        _rotation(tmp_path),
+    )
+    assert rc == 0
+
+
 def test_heartbeat_register_is_rejected_and_extra_flag_is_rejected(
     tmp_path: Path,
 ) -> None:
     rc, receipt = _run(tmp_path, _install(tmp_path, "Heartbeat"), _rotation(tmp_path))
     assert rc == 2 and receipt["permiso"] is False
     xml = _xml(tmp_path, extra=" --bad-flag")
+    rc, _ = _run(tmp_path, _install(tmp_path, task_xml=str(xml)), _rotation(tmp_path))
+    assert rc == 2
+    xml = _xml(tmp_path, extra=" --listen-task")
+    rc, _ = _run(tmp_path, _install(tmp_path, task_xml=str(xml)), _rotation(tmp_path))
+    assert rc == 2
+    xml = _xml(tmp_path, extra=" --ops-dir_x")
     rc, _ = _run(tmp_path, _install(tmp_path, task_xml=str(xml)), _rotation(tmp_path))
     assert rc == 2
 
@@ -183,6 +204,41 @@ def test_rotation_json_must_match_real_state(tmp_path: Path) -> None:
     rotation = _rotation(tmp_path, rotation_json=str(marker))
     rc, _ = _run(tmp_path, _install(tmp_path), rotation)
     assert rc == 2
+
+
+def test_rotation_json_positive_and_invalid_inputs(tmp_path: Path) -> None:
+    marker = tmp_path / "marker-positive.json"
+    marker.write_text(
+        json.dumps(
+            {
+                "incoming_task": "in",
+                "outgoing_task": "out",
+                "thread_id": "thread-1",
+                "verified": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc, _ = _run(
+        tmp_path,
+        _install(tmp_path),
+        _rotation(tmp_path, rotation_json=str(marker)),
+    )
+    assert rc == 0
+    rc, _ = _run(tmp_path, _install(tmp_path), _rotation(tmp_path, rotation_json=123))
+    assert rc == 2
+
+
+def test_rotation_json_corrupt_is_unverifiable(tmp_path: Path) -> None:
+    marker = tmp_path / "marker-corrupt.json"
+    marker.write_text("not json", encoding="utf-8")
+    rc, receipt = _run(
+        tmp_path,
+        _install(tmp_path),
+        _rotation(tmp_path, rotation_json=str(marker)),
+    )
+    assert rc == 3
+    assert receipt["resultado_rotacion"]["estado"] == "NO_VERIFICABLE"
 
 
 def test_receipt_has_schema_and_no_secret_values(tmp_path: Path) -> None:

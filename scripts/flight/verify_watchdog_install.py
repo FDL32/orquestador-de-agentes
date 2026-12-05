@@ -124,9 +124,14 @@ def _verify_install(spec: dict[str, Any]) -> tuple[dict[str, Any], str | None, s
             str(integrated),
             "RECHAZADO",
         )
-    flags = set(re.findall(r"--[A-Za-z0-9-]+", args))
+    flags = set(re.findall(r"--[A-Za-z0-9_-]+", args))
     expected_flag = MODE_FLAG[mode]
-    if expected_flag not in flags or not flags <= ALLOWED_FLAGS:
+    other_mode_flags = set(MODE_FLAG.values()) - {expected_flag}
+    if (
+        expected_flag not in flags
+        or not flags <= ALLOWED_FLAGS
+        or flags & other_mode_flags
+    ):
         return (
             _result("RECHAZADO", "flags de Arguments invalidos"),
             str(integrated),
@@ -187,6 +192,8 @@ def _verify_rotation(spec: dict[str, Any]) -> dict[str, Any]:
         "VERIFICADO" if good else "RECHAZADO",
         "" if good else "estado de rotacion no coincide",
     )
+    if "rotation_json" in spec and not isinstance(spec["rotation_json"], str):
+        return _result("RECHAZADO", "rotation_json invalido")
     marker = spec.get("rotation_json")
     if marker:
         try:
