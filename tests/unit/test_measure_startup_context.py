@@ -612,6 +612,182 @@ def test_opencode_empty_tokens_triggers_warn_and_excludes_from_table(
     assert "| TRclaude |" not in captured.out
 
 
+def _component_claude_fixture(path: Path, attachments: list[dict]) -> Path:
+    records = [{"type": "attachment", "attachment": item} for item in attachments]
+    records.append(
+        {
+            "type": "assistant",
+            "cwd": "/work/implantador-componentes",
+            "message": {
+                "usage": {
+                    "input_tokens": 100,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                }
+            },
+        }
+    )
+    return _make_claude_fixture(path, records)
+
+
+def test_componente_claude_mide_categorias_y_origen(tmp_path: Path):
+    """Cada categoria Claude se convierte con ceil(chars/4) y conserva su origen."""
+    fixture = _component_claude_fixture(
+        tmp_path / "claude-componentes.jsonl",
+        [
+            {"type": "prompt_snapshot", "systemPrompt": "12345"},
+            {"type": "instructions", "files": [{"content": "123456"}]},
+            {"type": "hook_additional_context", "content": "1234567"},
+            {"type": "skill_listing", "content": "12345678"},
+            {"type": "deferred_tools_delta", "addedLines": "123456789"},
+            {"type": "agent_listing_delta", "addedLines": "1234"},
+            {"type": "mcp_instructions_delta", "addedBlocks": "123456"},
+        ],
+    )
+    sessions = msc.parse_claude_jsonl(fixture)
+    profile = sessions[0].component_profile
+    assert profile["sistema"].estimated_tokens == 2
+    assert profile["instrucciones"].estimated_tokens == 2
+    assert profile["memoria"].estimated_tokens == 2
+    assert profile["skills"].estimated_tokens == 2
+    assert profile["herramientas"].estimated_tokens == 5
+    assert all(profile[name].origin for name in profile)
+
+
+def test_componente_claude_ausente_es_no_medido(tmp_path: Path):
+    """Una categoria ausente no se presenta como cero."""
+    fixture = _component_claude_fixture(
+        tmp_path / "claude-sin-memoria.jsonl",
+        [{"type": "prompt_snapshot", "systemPrompt": "1234"}],
+    )
+    profile = msc.parse_claude_jsonl(fixture)[0].component_profile
+    assert profile["sistema"].estimated_tokens == 1
+    assert profile["memoria"].estimated_tokens is None
+    assert profile["memoria"].measured is False
+
+
+def test_componente_claude_adjuntos_se_suman(tmp_path: Path):
+    """Varios adjuntos de una categoria suman caracteres antes de convertir."""
+    fixture = _component_claude_fixture(
+        tmp_path / "claude-dos-memorias.jsonl",
+        [
+            {"type": "hook_additional_context", "content": "12345"},
+            {"type": "hook_additional_context", "content": "123456"},
+        ],
+    )
+    component = msc.parse_claude_jsonl(fixture)[0].component_profile["memoria"]
+    assert component.chars == 11
+    assert component.estimated_tokens == 3
+
+
+def test_componente_codex_y_no_medido(tmp_path: Path):
+    """Codex mide sistema, instrucciones y herramientas con su frontera real."""
+    fixture = _make_codex_fixture(
+        tmp_path / "codex-componentes.jsonl",
+        [
+            {
+                "type": "session_meta",
+                "payload": {
+                    "id": "cx-componentes",
+                    "cwd": "/work/orquestadora-1",
+                    "base_instructions": "12345",
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "developer",
+                    "content": "123456",
+                },
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "additional_tools", "content": "1234567"},
+            },
+            {
+                "type": "response_item",
+                "payload": {"type": "message", "role": "assistant", "content": "ok"},
+            },
+            {
+                "type": "token_usage_record",
+                "payload": {"info": {"total_token_usage": {"input_tokens": 20}}},
+            },
+        ],
+    )
+    profile = msc.parse_codex_jsonl(fixture)[0].component_profile
+    assert profile["sistema"].estimated_tokens == 2
+    assert profile["instrucciones"].estimated_tokens == 2
+    assert profile["herramientas"].estimated_tokens == 2
+    assert profile["memoria"].estimated_tokens is None
+    assert profile["skills"].estimated_tokens is None
+
+
+def test_componente_opencode_no_medido_y_total_exacto(tmp_path: Path):
+    """OpenCode conserva el total y declara todas las categorias no medidas."""
+    db = _make_opencode_db(
+        tmp_path / "opencode-componentes.db",
+        [{"id": "oc-componentes", "directory": "/work/implantador-1"}],
+        [{"session_id": "oc-componentes", "data": {"tokens": {"input": 37}}}],
+    )
+    session = msc.parse_opencode_db(str(db))[0]
+    assert session.total_tokens == 37
+    assert all(
+        item.estimated_tokens is None for item in session.component_profile.values()
+    )
+
+
+def test_componente_informe_exige_origen_y_unidad(tmp_path: Path):
+    """El perfil publicado debe declarar origen y unidad de estimacion."""
+    fixture = _component_claude_fixture(
+        tmp_path / "claude-informe.jsonl",
+        [{"type": "prompt_snapshot", "systemPrompt": "1234"}],
+    )
+    out = msc.measure_startup([str(fixture)])[1]
+    assert "Perfil de lanzamiento por rol" in out
+    assert "Origen" in out
+    assert "ceil(chars/4)" in out
+
+
+def test_total_tokens_conserva_total_y_cota(tmp_path: Path):
+    """La suma atribuida mas resto conserva el total exacto."""
+    fixture = _component_claude_fixture(
+        tmp_path / "claude-total.jsonl",
+        [{"type": "prompt_snapshot", "systemPrompt": "12345"}],
+    )
+    session = msc.parse_claude_jsonl(fixture)[0]
+    assert session.attributed_tokens + session.remainder == session.total_tokens
+    assert session.remainder <= session.total_tokens
+
+
+def test_total_tokens_atribucion_vacia_deja_todo_en_resto(tmp_path: Path):
+    """Sin componentes medidos, el resto es el total y no cero artificial."""
+    fixture = _component_claude_fixture(tmp_path / "claude-vacio.jsonl", [])
+    session = msc.parse_claude_jsonl(fixture)[0]
+    assert session.attributed_tokens == 0
+    assert session.remainder == session.total_tokens
+
+
+def test_total_tokens_resto_negativo_visible():
+    """Una atribucion sobredimensionada conserva el resto negativo visible."""
+    session = msc.SessionStartup(
+        session_id="negative",
+        role="IM",
+        directory="/work/implantador-1",
+        timestamp=msc.parse_timestamp("2026-10-30T10:00:00Z"),
+        input_tokens=1,
+        cache_creation=0,
+        cache_read=0,
+        component_profile={
+            "sistema": msc.ComponentMeasurement(
+                chars=8, origin="synthetic", measured=True
+            )
+        },
+    )
+    assert session.remainder < 0
+    assert "NEGATIVO" in msc.format_component_profile([session])
+
+
 # Aliases according to S6 matrix
 test_m1_solo_lectura = test_d1_solo_lectura
 test_m2_tres_formatos = test_d2_fixtures_3_formatos

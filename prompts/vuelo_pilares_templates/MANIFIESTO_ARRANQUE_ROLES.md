@@ -150,3 +150,8 @@ Valores vigentes de cada celda: docs/protocol/sistema_agnostico_celdas_y_lentes.
 duplican nombres de modelo aqui para evitar divergencia cuando cambie la composicion).
 
 Nota: la tabla de celdas por puesto (bloque I de la fuente de diseno) no se sube aqui: vive unicamente en docs/protocol/sistema_agnostico_celdas_y_lentes.md seccion 8.1, fuente unica vigente de asignaciones de modelo/lente.
+
+## Medicion por componente del arranque (WOT-2026-088u)
+Ejecutar `python scripts/flight/measure_startup_context.py` con las fuentes disponibles.
+El informe agregado se conserva en `docs/audit/wot-2026-088u-arranque-ligero.md`.
+La medicion describe el arranque por componente y no promete ahorro.

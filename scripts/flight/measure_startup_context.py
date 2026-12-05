@@ -21,12 +21,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
@@ -34,6 +35,46 @@ from statistics import median
 
 class StartupContextError(Exception):
     """Error fatal por entrada ilegible o invalida (rc=2)."""
+
+
+COMPONENTS = ("sistema", "instrucciones", "memoria", "skills", "herramientas")
+
+
+@dataclass(frozen=True)
+class ComponentMeasurement:
+    """Representa una atribucion de caracteres y su campo de origen."""
+
+    chars: int = 0
+    origin: str = ""
+    measured: bool = False
+
+    @property
+    def estimated_tokens(self) -> int | None:
+        """Convierte caracteres a tokens o conserva NO MEDIDO."""
+        if not self.measured:
+            return None
+        return math.ceil(self.chars / 4)
+
+
+def _empty_component_profile(origin: str) -> dict[str, ComponentMeasurement]:
+    """Crea un perfil con las cinco categorias explicitamente no medidas."""
+    return {name: ComponentMeasurement(origin=origin) for name in COMPONENTS}
+
+
+def _value_chars(value: object) -> int:
+    """Cuenta caracteres de strings anidados sin serializar el envoltorio JSON."""
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, dict):
+        return sum(_value_chars(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_value_chars(item) for item in value)
+    return 0
+
+
+def _measured(chars: int, origin: str) -> ComponentMeasurement:
+    """Construye una medida incluso cuando el campo real tiene longitud cero."""
+    return ComponentMeasurement(chars=chars, origin=origin, measured=True)
 
 
 @dataclass(frozen=True)
@@ -45,10 +86,25 @@ class SessionStartup:
     input_tokens: int
     cache_creation: int
     cache_read: int
+    component_profile: dict[str, ComponentMeasurement] = field(
+        default_factory=lambda: _empty_component_profile("no medido")
+    )
 
     @property
     def total_tokens(self) -> int:
         return self.input_tokens + self.cache_creation + self.cache_read
+
+    @property
+    def attributed_tokens(self) -> int:
+        """Suma solo categorias medidas, sin convertir NO MEDIDO en cero."""
+        return sum(
+            item.estimated_tokens or 0 for item in self.component_profile.values()
+        )
+
+    @property
+    def remainder(self) -> int:
+        """Devuelve el resto exacto, incluido un posible valor negativo."""
+        return self.total_tokens - self.attributed_tokens
 
 
 def classify_role(directory: str) -> str:
@@ -143,13 +199,62 @@ def _parse_json_line(raw_line: str, line_no: int, path: Path) -> dict | None:
         return None
 
 
-def parse_claude_jsonl(path: Path) -> list[SessionStartup]:
+def _claude_component_update(
+    data: dict, component_chars: dict[str, int], component_origins: dict[str, str]
+) -> None:
+    """Atribuye un attachment Claude a su categoria canonica."""
+    if data.get("type") != "attachment" or not isinstance(data.get("attachment"), dict):
+        return
+    attachment = data["attachment"]
+    att_type = str(attachment.get("type", ""))
+    mapping = {
+        "prompt_snapshot": ("sistema", "systemPrompt", "prompt_snapshot.systemPrompt"),
+        "instructions": ("instrucciones", "files", "instructions.files"),
+        "hook_additional_context": (
+            "memoria",
+            "content",
+            "hook_additional_context.content",
+        ),
+        "skill_listing": ("skills", "content", "skill_listing.content"),
+        "deferred_tools_delta": (
+            "herramientas",
+            "addedLines",
+            "deferred_tools_delta.addedLines",
+        ),
+        "agent_listing_delta": (
+            "herramientas",
+            "addedLines",
+            "agent_listing_delta.addedLines",
+        ),
+        "mcp_instructions_delta": (
+            "herramientas",
+            "addedBlocks",
+            "mcp_instructions_delta.addedBlocks",
+        ),
+    }
+    spec = mapping.get(att_type)
+    if spec is None:
+        return
+    key, field_name, origin = spec
+    field_container = attachment.get(att_type)
+    if not isinstance(field_container, dict):
+        field_container = attachment
+    component_chars[key] = component_chars.get(key, 0) + _value_chars(
+        field_container.get(field_name)
+    )
+    component_origins[key] = origin
+
+
+def parse_claude_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
     """Parsea una transcripcion Claude JSONL extrayendo el arranque del primer assistant."""
     if not path.is_file():
         raise StartupContextError(f"Fichero Claude JSONL no existe o ilegible: {path}")
 
     sessions: list[SessionStartup] = []
     found_startup = False
+    saw_assistant = False
+    component_chars: dict[str, int] = {}
+    component_origins: dict[str, str] = {}
     valid_lines = 0
 
     try:
@@ -160,11 +265,27 @@ def parse_claude_jsonl(path: Path) -> list[SessionStartup]:
                     continue
                 valid_lines += 1
 
-                if not found_startup:
-                    startup = _extract_claude_usage(data, path)
-                    if startup:
-                        sessions.append(startup)
-                        found_startup = True
+                if not saw_assistant:
+                    _claude_component_update(data, component_chars, component_origins)
+
+                if data.get("type") == "assistant":
+                    saw_assistant = True
+                    if not found_startup:
+                        startup = _extract_claude_usage(data, path)
+                        if startup:
+                            profile = _empty_component_profile(
+                                "Claude attachment no medido"
+                            )
+                            for key, chars in component_chars.items():
+                                profile[key] = _measured(chars, component_origins[key])
+                            startup = SessionStartup(
+                                **{
+                                    **startup.__dict__,
+                                    "component_profile": profile,
+                                }
+                            )
+                            sessions.append(startup)
+                            found_startup = True
 
         if valid_lines == 0:
             raise StartupContextError(
@@ -255,13 +376,67 @@ def _update_codex_state(
     return cwd, session_id, session_ts
 
 
-def parse_codex_jsonl(path: Path) -> list[SessionStartup]:
+def _codex_component_update(
+    data: dict,
+    profile: dict[str, ComponentMeasurement],
+) -> bool:
+    """Añade una unidad de arranque Codex y devuelve si es el primer assistant."""
+    rec_type = data.get("type")
+    payload = data.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    if rec_type == "session_meta" and "base_instructions" in payload:
+        profile["sistema"] = _measured(
+            _value_chars(payload.get("base_instructions")),
+            "session_meta.payload.base_instructions",
+        )
+    if rec_type != "response_item":
+        return False
+    item_type = payload.get("type")
+    if item_type == "additional_tools":
+        profile["herramientas"] = _measured(
+            _value_chars(payload.get("content", payload)),
+            "response_item.payload.type=additional_tools",
+        )
+    if item_type == "message":
+        role = payload.get("role")
+        if role == "developer":
+            previous = profile["instrucciones"]
+            chars = (previous.chars if previous.measured else 0) + _value_chars(
+                payload.get("content")
+            )
+            profile["instrucciones"] = _measured(
+                chars, "response_item.payload.message.role=developer"
+            )
+        return role == "assistant"
+    return False
+
+
+def _extract_codex_record_usage(data: dict) -> dict | None:
+    """Obtiene total_token_usage del registro Codex de uso exacto."""
+    payload = data.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    if data.get("type") == "token_usage_record":
+        info = payload.get("info")
+        if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
+            return info["total_token_usage"]
+    if data.get("type") == "event_msg" and payload.get("type") == "token_count":
+        info = payload.get("info")
+        if isinstance(info, dict):
+            return info.get("last_token_usage") or info.get("total_token_usage")
+    return None
+
+
+def parse_codex_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
     """Parsea una sesion Codex JSONL extrayendo el primer token_count."""
     if not path.is_file():
         raise StartupContextError(f"Fichero Codex JSONL no existe o ilegible: {path}")
 
     sessions: list[SessionStartup] = []
     found_startup = False
+    saw_assistant = False
+    component_profile = _empty_component_profile("Codex registro no medido")
     valid_lines = 0
     cwd = str(path.parent)
     session_id = path.stem
@@ -279,16 +454,23 @@ def parse_codex_jsonl(path: Path) -> list[SessionStartup]:
                     data, cwd, session_id, session_ts, str(path.parent)
                 )
 
-                if data.get("type") == "event_msg" and not found_startup:
-                    payload = data.get("payload")
-                    if (
-                        isinstance(payload, dict)
-                        and payload.get("type") == "token_count"
-                    ):
+                if not saw_assistant:
+                    saw_assistant = _codex_component_update(data, component_profile)
+
+                if not found_startup:
+                    usage = _extract_codex_record_usage(data)
+                    if usage:
+                        payload = {"info": {"total_token_usage": usage}}
                         st = _extract_codex_token_count(
                             payload, cwd, session_ts, data.get("timestamp"), session_id
                         )
                         if st:
+                            st = SessionStartup(
+                                **{
+                                    **st.__dict__,
+                                    "component_profile": component_profile,
+                                }
+                            )
                             sessions.append(st)
                             found_startup = True
 
@@ -347,6 +529,9 @@ def _extract_opencode_tokens(
         input_tokens=input_tokens,
         cache_creation=cache_creation,
         cache_read=cache_read,
+        component_profile=_empty_component_profile(
+            "OpenCode DB: tablas instruction_* vacias"
+        ),
     )
 
 
@@ -473,6 +658,52 @@ def format_table(sessions: list[SessionStartup], head: str | None = None) -> str
     return "\n".join(lines)
 
 
+def format_component_profile(sessions: list[SessionStartup]) -> str:
+    """Emite el perfil por rol con medicion, ausencia y resto exacto."""
+    lines = [
+        "## Perfil de lanzamiento por rol",
+        "Unidad: total_tokens; estimacion de categorias: ceil(chars/4).",
+        'Las categorias "instrucciones" y "memoria" siguen la frontera del registro (puede haber memoria dentro de instrucciones o de mensajes developer).',
+        "",
+        "| Rol | Categoria | Tokens estimados | Sesiones medidas | Sesiones NO MEDIDO | Origen |",
+        "|---|---|---:|---:|---:|---|",
+    ]
+    by_role: dict[str, list[SessionStartup]] = {}
+    for session in sessions:
+        by_role.setdefault(session.role, []).append(session)
+    for role in sorted(by_role):
+        role_sessions = by_role[role]
+        for component in COMPONENTS:
+            measurements = [
+                s.component_profile.get(
+                    component, ComponentMeasurement(origin="no medido")
+                )
+                for s in role_sessions
+            ]
+            measured = [item for item in measurements if item.measured]
+            no_measured = len(measurements) - len(measured)
+            value = sum(item.estimated_tokens or 0 for item in measured)
+            origins = sorted({item.origin for item in measurements if item.origin})
+            lines.append(
+                f"| {role} | {component} | {value if measured else 'NO MEDIDO'} | {len(measured)} | {no_measured} | {'; '.join(origins) or 'NO MEDIDO'} |"
+            )
+        total = sum(s.total_tokens for s in role_sessions)
+        attributed = sum(s.attributed_tokens for s in role_sessions)
+        remainder = total - attributed
+        marker = " NEGATIVO" if remainder < 0 else ""
+        lines.append(
+            f"| {role} | resto | {remainder}{marker} | - | - | total exacto - suma estimada |"
+        )
+    lines.extend(
+        [
+            "",
+            "Cota declarada del resto: por sesion es total_tokens - suma de categorias medidas; puede ser negativo y se conserva visible.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def measure_startup(
     claude_paths: list[str] | None = None,
     codex_paths: list[str] | None = None,
@@ -504,7 +735,7 @@ def measure_startup(
         all_sessions.extend(sessions)
 
     table_md = format_table(all_sessions)
-    return 0, table_md
+    return 0, table_md + format_component_profile(all_sessions)
 
 
 def main(argv: list[str] | None = None) -> int:
