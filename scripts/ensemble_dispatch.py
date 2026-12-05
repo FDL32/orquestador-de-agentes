@@ -137,6 +137,7 @@ from scripts.flight.verify_user_authorization import (  # noqa: E402
     ChainAuthorizationRecord,
     InfraError,
     open_store_ro,
+    revalidate_chain_authorization,
 )
 
 
@@ -314,7 +315,7 @@ def derive_usage(phase: object, task_type: str | None = None) -> str:
     return "U8" if canonical_phase(phase) == "CLOSE" else "U4"
 
 
-def _level_rejection(reason: str, detail: str = "") -> LevelGateError:
+def _level_rejection(reason: str, detail: str = "", **context) -> LevelGateError:
     instruction = (
         "Revalida con una peticion de usuario UUID36 verificable y repite la ronda; "
         "si aplica, anade --peticion-store-path <almacen de mensajes> y "
@@ -323,7 +324,11 @@ def _level_rejection(reason: str, detail: str = "") -> LevelGateError:
         "scripts/flight/verify_user_authorization.py; un plan, brief o decision "
         "de agente no sustituye la peticion."
     )
-    return LevelGateError(f"{reason}: {detail}. {instruction}")
+    error = LevelGateError(f"{reason}: {detail}. {instruction}")
+    error.reason = reason
+    error.detail = detail
+    error.context = dict(context)
+    return error
 
 
 def validate_message_id(message_id: str | None) -> bool:
@@ -339,6 +344,7 @@ def _authorize_level_request(
     in_code: str,
     store_path: Path | None,
     anchor_message_id: str | None,
+    consume: bool = True,
 ) -> bool:
     """Revalida y consume una peticion real desde el vuelo aislado.
 
@@ -369,6 +375,17 @@ def _authorize_level_request(
             ledger = ChainAuthorityLedger(
                 flight_dir / "autorizacion_cadena.ledger.jsonl"
             )
+            now = datetime.now(timezone.utc)
+            if not consume:
+                decision = revalidate_chain_authorization(
+                    connection,
+                    record=record,
+                    anchor_message_id=anchor_message_id,
+                    now=now,
+                )
+                if not decision.allowed:
+                    return False
+                return not ledger.is_consumed(message_id, step)
             from scripts.flight.verify_user_authorization import (
                 consume_chain_authorization,
             )
@@ -382,7 +399,7 @@ def _authorize_level_request(
                 connection=connection,
                 record=record,
                 anchor_message_id=anchor_message_id,
-                now=datetime.now(timezone.utc),
+                now=now,
             )
         finally:
             connection.close()
@@ -429,6 +446,7 @@ def evaluate_level_gate(  # noqa: C901
     peticion_usuario: str | None = None,
     peticion_store_path: Path | None = None,
     peticion_anchor: str | None = None,
+    consume_authorization: bool = True,
 ) -> dict:
     """Evalua nivel, acceso, techo y recibo T1 antes de gastar una llamada.
 
@@ -470,13 +488,32 @@ def evaluate_level_gate(  # noqa: C901
         or ceiling < 0
     ):
         raise _level_rejection(
-            "nivel-no-autorizado", "uso_maximo_por_tipo ausente o invalido"
+            "nivel-no-autorizado",
+            "uso_maximo_por_tipo ausente o invalido",
+            nivel_clave=None,
+            nivel_max_uso=max_level,
+            techo=ceiling,
+            uso=usage,
         )
     key = (registry.get("backend_keys") or {}).get(profile.get("backend_key"))
     if not isinstance(key, dict):
-        raise _level_rejection("nivel-no-autorizado", "clave-ausente")
+        raise _level_rejection(
+            "nivel-no-autorizado",
+            "clave-ausente",
+            nivel_clave=None,
+            nivel_max_uso=max_level,
+            techo=ceiling,
+            uso=usage,
+        )
     if key.get("status") != "active":
-        raise _level_rejection("nivel-no-autorizado", "clave-inactiva")
+        raise _level_rejection(
+            "nivel-no-autorizado",
+            "clave-inactiva",
+            nivel_clave=None,
+            nivel_max_uso=max_level,
+            techo=ceiling,
+            uso=usage,
+        )
     levels = key.get("niveles") if isinstance(key, dict) else None
     declared = (
         levels
@@ -496,7 +533,14 @@ def evaluate_level_gate(  # noqa: C901
     )
     access = key.get("acceso") if isinstance(key, dict) else None
     if access == "externo_pago":
-        raise _level_rejection("acceso-externo-pago", profile.get("backend_key", ""))
+        raise _level_rejection(
+            "acceso-externo-pago",
+            profile.get("backend_key", ""),
+            nivel_clave=effective,
+            nivel_max_uso=max_level,
+            techo=ceiling,
+            uso=usage,
+        )
     if _LEVEL_ORDER.get(effective, 3) > _LEVEL_ORDER[max_level] and (
         not validate_message_id(peticion_usuario)
         or not _authorize_level_request(
@@ -506,12 +550,27 @@ def evaluate_level_gate(  # noqa: C901
             in_code=profile_name,
             store_path=peticion_store_path,
             anchor_message_id=peticion_anchor,
+            consume=consume_authorization,
         )
     ):
-        raise _level_rejection("nivel-no-autorizado", f"{effective}>{max_level}")
+        raise _level_rejection(
+            "nivel-no-autorizado",
+            f"{effective}>{max_level}",
+            nivel_clave=effective,
+            nivel_max_uso=max_level,
+            techo=ceiling,
+            uso=usage,
+        )
     stall, sanctioned = _stall_receipt(project_root)
     if sanctioned:
-        raise _level_rejection("gasto-sancionado", "recibo T1 sancionado")
+        raise _level_rejection(
+            "gasto-sancionado",
+            "recibo T1 sancionado",
+            nivel_clave=effective,
+            nivel_max_uso=max_level,
+            techo=ceiling,
+            uso=usage,
+        )
     result = {
         "nivel_gate_version": LEVEL_GATE_VERSION,
         "uso": usage,
@@ -7821,6 +7880,250 @@ def _emit_smoke_report(
     return 0 if vivos else 1
 
 
+def _plan_ledger_state(
+    *, peticion_usuario: str | None, ronda: int, flight_dir: Path | None
+) -> str:
+    """Consulta el estado del ledger para explicar un plan sin mutarlo.
+
+    Before: ``flight_dir`` apunta al vuelo y la petición ya tiene formato UUID.
+    During: solo lee el ledger mediante ``is_consumed``.
+    After: devuelve ``consumed``, ``free``, ``unreadable`` o ``no-context``.
+    """
+    if not peticion_usuario or flight_dir is None:
+        return "no-context"
+    try:
+        ledger = ChainAuthorityLedger(flight_dir / "autorizacion_cadena.ledger.jsonl")
+        return "consumed" if ledger.is_consumed(peticion_usuario, ronda) else "free"
+    except (OSError, UnicodeError, ValueError, TypeError, InfraError):
+        return "unreadable"
+
+
+def _plan_family(profile: dict, backend_key: dict) -> str:
+    return str(
+        backend_key.get("family")
+        or MODEL_FAMILY_MAP.get((profile.get("backend"), profile.get("model")))
+        or "sin_familia"
+    )
+
+
+def _plan_free_candidates(  # noqa: C901
+    config: dict, *, n: int, project_root: Path, ignore_quarantine: bool
+) -> tuple[list[str], str | None]:
+    """Selecciona perfiles gratuitos declarados, sin inventar modelos."""
+    declared = (
+        config.get("ensemble_registry", {})
+        .get("presupuesto_nan", {})
+        .get("modelos_gratuitos_declarados", [])
+    )
+    selectable = selectable_profiles(config)
+    registry_keys = config.get("ensemble_registry", {}).get("backend_keys", {})
+    quarantine = read_quarantine(project_root)
+    eligible: list[tuple[str, str]] = []
+    for model in declared:
+        bare = str(model).removeprefix("nan/")
+        for name, profile in selectable.items():
+            if str(profile.get("model", "")).removeprefix("nan/") != bare:
+                continue
+            key = registry_keys.get(profile.get("backend_key"), {})
+            if key.get("status") != "active":
+                continue
+            if not ignore_quarantine and quarantine_reason(
+                name, config=config, quarantine=quarantine
+            ):
+                continue
+            eligible.append((name, _plan_family(profile, key)))
+    unique: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    for item in eligible:
+        if item[0] not in seen_names and item[1] not in {
+            family for _, family in unique
+        }:
+            unique.append(item)
+            seen_names.add(item[0])
+            if len(unique) >= n:
+                break
+    if len(unique) < n:
+        for item in eligible:
+            if item[0] not in seen_names:
+                unique.append(item)
+                seen_names.add(item[0])
+                if len(unique) >= n:
+                    break
+    result = [name for name, _ in unique[:n]]
+    reason = (
+        None
+        if len(result) >= n
+        else f"insuficiencia: pedidas {n}, elegibles {len(result)}"
+    )
+    return result, reason
+
+
+def build_plan_rows(
+    *,
+    config: dict,
+    profiles: list[str],
+    gratuitas: int | None,
+    project_root: Path,
+    phase: object,
+    task_type: str | None,
+    ticket: str | None,
+    ronda: int,
+    peticion_usuario: str | None,
+    peticion_store_path: Path | None,
+    peticion_anchor: str | None,
+    ignore_quarantine: bool,
+) -> list[dict]:
+    """Construye un informe de elegibilidad sin transporte, consumo ni escritura."""
+    selected = list(profiles)
+    if gratuitas is not None:
+        free, _ = _plan_free_candidates(
+            config,
+            n=gratuitas,
+            project_root=project_root,
+            ignore_quarantine=ignore_quarantine,
+        )
+        selected.extend(name for name in free if name not in selected)
+    registry = config.get("ensemble_registry", {})
+    keys = registry.get("backend_keys", {})
+    quarantine = read_quarantine(project_root)
+    raw_flight_dir = os.environ.get("FLIGHT_DIR", "").strip()
+    flight_dir = Path(raw_flight_dir) if raw_flight_dir else None
+    rows: list[dict] = []
+    for name in selected:
+        profile = config.get("ensemble_profiles", {}).get(name, {})
+        backend = profile.get("backend")
+        backend_cfg = config.get("backends", {}).get(backend, {})
+        key = keys.get(profile.get("backend_key"), {})
+        quarantine_text = quarantine_reason(name, config=config, quarantine=quarantine)
+        _, scope = resolve_lens_repo_root(profile, backend_cfg, project_root)
+        row = {
+            "perfil": name,
+            "modelo": profile.get("model"),
+            "transporte": profile.get("channel"),
+            "cuenta": key.get("presupuesto"),
+            "nivel_clave": None,
+            "nivel_max_uso": None,
+            "techo": None,
+            "acceso": key.get("acceso"),
+            "familia": _plan_family(profile, key),
+            "estado": key.get("status"),
+            "cuarentena": quarantine_text,
+            "capacidad_lectura": scope != "sin-fs",
+            "veredicto": "",
+            "autorizacion": "no requerida",
+        }
+        try:
+            receipt = evaluate_level_gate(
+                name,
+                config=config,
+                phase=phase,
+                task_type=task_type,
+                project_root=project_root,
+                ticket=ticket,
+                ronda=ronda,
+                peticion_usuario=peticion_usuario,
+                peticion_store_path=peticion_store_path,
+                peticion_anchor=peticion_anchor,
+                consume_authorization=False,
+            )
+            row.update(
+                {
+                    field: receipt.get(field)
+                    for field in ("nivel_clave", "nivel_max_uso", "techo")
+                }
+            )
+            needs_auth = _LEVEL_ORDER.get(
+                receipt.get("nivel_clave"), 3
+            ) > _LEVEL_ORDER.get(receipt.get("nivel_max_uso"), 3)
+            row["autorizacion"] = (
+                "valida-no-consumida"
+                if peticion_usuario and needs_auth
+                else "no requerida"
+            )
+            row["veredicto"] = (
+                f"cuarentena: {quarantine_text}"
+                if quarantine_text and not ignore_quarantine
+                else "listo"
+            )
+        except LevelGateError as exc:
+            context = getattr(exc, "context", {})
+            row.update(
+                {
+                    field: context.get(field)
+                    for field in ("nivel_clave", "nivel_max_uso", "techo")
+                }
+            )
+            if peticion_usuario and exc.reason == "nivel-no-autorizado":
+                state = _plan_ledger_state(
+                    peticion_usuario=peticion_usuario,
+                    ronda=ronda,
+                    flight_dir=flight_dir,
+                )
+                detail = {
+                    "consumed": "autorizacion-ya-consumida",
+                    "unreadable": "ledger-ilegible",
+                }.get(state, exc.detail)
+                row["autorizacion"] = (
+                    "valida-no-consumida"
+                    if state == "free"
+                    else "faltante (usa --peticion-usuario UUID --peticion-store-path P --peticion-anchor A con FLIGHT_DIR)"
+                )
+                row["veredicto"] = f"{exc.reason}: {detail}"
+            else:
+                row["autorizacion"] = (
+                    "faltante (usa --peticion-usuario UUID --peticion-store-path P --peticion-anchor A con FLIGHT_DIR)"
+                    if exc.reason == "nivel-no-autorizado"
+                    else "no requerida"
+                )
+                row["veredicto"] = f"{exc.reason}: {exc.detail}"
+        rows.append(row)
+    return rows
+
+
+def _cmd_plan(args, config) -> int:
+    """Emite el informe seco de elegibilidad por lente."""
+    profiles = list(args.profile or [])
+    known = config.get("ensemble_profiles", {})
+    unknown = [name for name in profiles if name not in known]
+    if unknown:
+        raise ValueError(f"perfil desconocido: {unknown[0]}")
+    if not profiles and args.gratuitas is None:
+        raise ValueError("indica --profile o --gratuitas")
+    project_root = Path(args.project_root).resolve()
+    free, shortage = (
+        _plan_free_candidates(
+            config,
+            n=args.gratuitas,
+            project_root=project_root,
+            ignore_quarantine=args.ignore_quarantine,
+        )
+        if args.gratuitas is not None
+        else ([], None)
+    )
+    rows = build_plan_rows(
+        config=config,
+        profiles=profiles + [p for p in free if p not in profiles],
+        gratuitas=None,
+        project_root=project_root,
+        phase=args.phase,
+        task_type=args.task_type,
+        ticket=args.ticket,
+        ronda=args.ronda,
+        peticion_usuario=args.peticion_usuario,
+        peticion_store_path=args.peticion_store_path,
+        peticion_anchor=args.peticion_anchor,
+        ignore_quarantine=args.ignore_quarantine,
+    )
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        for row in rows:
+            print(" ".join(f"{key}={value}" for key, value in row.items()))
+    if shortage:
+        print(f"# {shortage}", file=sys.stderr)
+    return 0
+
+
 def _cmd_smoke(args, config, *, models_fetcher=None, transport=None) -> int:
     """Smoke rapido (WOT-2026-086h): paralelo por proveedor, con /v1/models.
 
@@ -9522,6 +9825,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_plan = sub.add_parser("plan", help="evaluar en seco la puerta por lente")
+    p_plan.add_argument("--profile", action="append", default=[])
+    p_plan.add_argument("--gratuitas", type=int, default=None)
+    p_plan.add_argument("--project-root", required=True)
+    p_plan.add_argument("--phase", choices=list(CANONICAL_PHASES), default=None)
+    p_plan.add_argument("--task-type", choices=sorted(TASK_TYPES), default=None)
+    p_plan.add_argument("--ticket", default=None)
+    p_plan.add_argument("--ronda", type=int, default=1)
+    p_plan.add_argument("--peticion-usuario", default=None)
+    p_plan.add_argument("--peticion-store-path", type=Path, default=None)
+    p_plan.add_argument("--peticion-anchor", default=None)
+    p_plan.add_argument("--ignore-quarantine", action="store_true")
+    p_plan.add_argument("--json", action="store_true")
+
     p_smoke = sub.add_parser("smoke", help="round-trip por contenido")
     p_smoke.add_argument("--profile", help="perfil concreto (default: todos)")
     # WOT-2026-055o: opcional a proposito -- el uso documentado
@@ -9836,6 +10153,7 @@ def main(argv: list[str] | None = None) -> int:
     config = load_motor_config()
 
     handlers = {
+        "plan": _cmd_plan,
         "smoke": _cmd_smoke,
         "preflight": _cmd_preflight,
         "run": _cmd_run,
