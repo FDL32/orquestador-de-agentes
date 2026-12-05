@@ -89,8 +89,12 @@ acumuladas>` o equivalente).
    a. Escribe primero en disco, junto al backlog, la ficha
       `.agent/collaboration/FICHA_<ID>.md` con su contrato conforme; la ficha
       debe existir antes de emitir el recibo.
-   b. Genera despues el recibo con `backlog_db_compare.py --emit-recibo` (el recibo
-      mecanico lo emite ESTE generador, no `find_similar_signals`).
+   b. Genera despues el recibo con `backlog_db_compare.py --emit-recibo --out <ruta>`
+      (el recibo mecanico lo emite ESTE generador, no `find_similar_signals`).
+      Comprueba el rc real del comando (por ejemplo, con
+      `scripts/tools/run_and_exit.py`) y lee el JSON desde `<ruta>`. El stdout de
+      `--emit-recibo` no se captura por `run_and_exit`: su ultima linea es el
+      recibo de `exit_code`, no el JSON.
    c. Incluye el recibo en el mensaje del commit del alta, como linea
       `BACKLOG-ADMISSION-RECIBO: <json>`.
    d. Antes de commitear, comprueba la ficha con `python scripts/check_backlog_admission.py --check-ficha <ruta>`; el contrato vive en `.agent/rules/common/backlog_ficha_contract.md`.
@@ -160,13 +164,17 @@ sin reabrir ni exigir la matriz a fichas admitidas antes.
 ## Generacion del recibo
 
 ```bash
-python scripts/backlog_db_compare.py --emit-recibo \
+RECIBO_FILE=<ruta-del-recibo>.json
+python scripts/tools/run_and_exit.py --tail 20 -- python scripts/backlog_db_compare.py --emit-recibo \
     --candidato-id WOT-2026-XXXXx \
     --veredicto NUEVA \
     --row-text "| Media | WOT-2026-XXXXx | titulo | ..." \
     --backlog .agent/collaboration/backlog.md \
     --archive .agent/collaboration/_archive/backlog_done.md \
-    --git-root <repo_del_alta>
+    --git-root <repo_del_alta> \
+    --out "$RECIBO_FILE"
+test "$?" -eq 0
+RECIBO=$(tr -d '\r\n' < "$RECIBO_FILE")
 ```
 
 `--ficha <ruta>` permite indicar otra ficha; una ruta relativa se resuelve
@@ -196,16 +204,20 @@ python scripts/find_similar_signals.py --text-file candidato.txt \
     --backlog .agent/collaboration/_archive/backlog_done.md
 
 # 2. Generar recibo
-RECIBO=$(python scripts/backlog_db_compare.py --emit-recibo \
+RECIBO_FILE=.agent/collaboration/recibos/WOT-2026-XXXXx.json
+python scripts/tools/run_and_exit.py --tail 20 -- python scripts/backlog_db_compare.py --emit-recibo \
     --candidato-id WOT-2026-XXXXx \
     --veredicto NUEVA \
     --row-text "| Media | WOT-2026-XXXXx | titulo | ... |" \
     --ficha .agent/collaboration/FICHA_WOT-2026-XXXXx.md \
     --backlog .agent/collaboration/backlog.md \
-    --git-root .)
+    --git-root . \
+    --out "$RECIBO_FILE"
+test "$?" -eq 0
+RECIBO=$(tr -d '\r\n' < "$RECIBO_FILE")
 
 # 3. Commit con recibo
-git add .agent/collaboration/backlog.md
+git add .agent/collaboration/backlog.md .agent/collaboration/FICHA_WOT-2026-XXXXx.md
 git commit -m "WOT-2026-XXXXx: alta de ficha
 
 BACKLOG-ADMISSION-RECIBO: $RECIBO"

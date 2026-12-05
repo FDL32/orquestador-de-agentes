@@ -17,11 +17,13 @@ tests/test_pre_handoff_guard.py); subprocess de git NUNCA mockeado.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from scripts import backlog_db_compare as bdc, check_backlog_admission as cba
 
 from tests.unit.test_check_backlog_admission import FICHA_CARRIL_CONFORME
@@ -842,3 +844,286 @@ def test_contador_del_generador_coincide_con_el_del_guard(tmp_path: Path) -> Non
     code, gout = run_guard(repo, "--base", sha_init, "--head", sha_alta)
     assert code == 0, f"guard rechazo un recibo del generador canonico: {gout}"
     assert "RECIBO_COHERENTE" in gout
+
+
+# ---------- WOT-2026-104t: --out para recibo ----------
+
+
+def test_m01_out_escribe_exactamente_el_recibo_stdout(tmp_path: Path) -> None:
+    """m-01: --out conserva byte a byte la salida previa del generador."""
+    repo = init_repo(tmp_path)
+    cid = "WOT-2026-104ta"
+    args = (*_ficha_args(cid),)
+
+    rc_stdout, stdout, stderr_stdout = run_emit_recibo_capture(repo, *args)
+    assert rc_stdout == 0
+    assert stderr_stdout == ""
+
+    out = tmp_path / "recibo.json"
+    rc_file, stdout_file, stderr_file = run_emit_recibo_capture(
+        repo, *args, "--out", str(out)
+    )
+    written = out.read_bytes()
+    assert rc_file == 0
+    assert stdout_file == ""
+    assert stdout.encode("utf-8") == written
+    assert written.endswith(b"\n")
+    assert b"\r" not in written
+    assert not written.startswith(b"\xef\xbb\xbf")
+    assert stderr_file.count("recibo escrito:") == 1
+
+
+def test_m02_out_separa_stdout_y_publica_sha256(tmp_path: Path) -> None:
+    """m-02: --out deja stdout vacio y el stderr contiene un unico recibo."""
+    repo = init_repo(tmp_path)
+    cid = "WOT-2026-104tb"
+    out = tmp_path / "recibo-m02.json"
+    rc, stdout, stderr = run_emit_recibo_capture(
+        repo, *_ficha_args(cid), "--out", str(out)
+    )
+    written = out.read_bytes()
+    expected = (
+        f"[db-compare] recibo escrito: {out.resolve()} "
+        f"sha256={hashlib.sha256(written).hexdigest()}\n"
+    )
+    assert rc == 0
+    assert stdout == ""
+    assert stderr == expected
+    assert len(stderr.rstrip("\n").rsplit("sha256=", 1)[-1]) == 64
+
+    rc_base, stdout_base, stderr_base = run_emit_recibo_capture(
+        repo, *_ficha_args("WOT-2026-104tc")
+    )
+    assert rc_base == 0
+    assert stderr_base == ""
+    assert len(stdout_base.splitlines()) == 1
+    json.loads(stdout_base)
+
+
+def test_m03_run_and_exit_consumes_file_and_not_stdout_json(tmp_path: Path) -> None:
+    """m-03: run_and_exit reports rc real; only --out leaves JSON consumible."""
+    repo = init_repo(tmp_path)
+    cid = "WOT-2026-104td"
+    out = tmp_path / "recibo-m03.json"
+    _emit_ficha(repo, cid)
+    rc_base, stdout_base, stderr_base = run_emit_recibo_capture(repo, *_ficha_args(cid))
+    assert rc_base == 0 and stderr_base == ""
+    wrapper = (
+        Path(__file__).resolve().parents[2] / "scripts" / "tools" / "run_and_exit.py"
+    )
+    command = [
+        sys.executable,
+        str(wrapper),
+        "--tail",
+        "20",
+        "--",
+        sys.executable,
+        str(bdc.__file__),
+        "--emit-recibo",
+        "--git-root",
+        str(repo),
+        *_ficha_args(cid),
+        "--out",
+        str(out),
+    ]
+    proc = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0
+    lines = proc.stdout.splitlines()
+    assert lines[-1] == "[run-and-exit] exit_code: 0"
+    assert json.loads(out.read_text(encoding="utf-8")) == json.loads(stdout_base)
+
+    cid_stdout = "WOT-2026-104te"
+    _emit_ficha(repo, cid_stdout)
+    control = subprocess.run(
+        [
+            sys.executable,
+            str(wrapper),
+            "--tail",
+            "20",
+            "--",
+            sys.executable,
+            str(bdc.__file__),
+            "--emit-recibo",
+            "--git-root",
+            str(repo),
+            *_ficha_args(cid_stdout),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert control.returncode == 0
+    assert control.stdout.splitlines()[-1] == "[run-and-exit] exit_code: 0"
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(control.stdout.splitlines()[-1])
+
+
+def test_m04_out_falla_cerrado_sin_tocar_corpus_ni_ficha(tmp_path: Path) -> None:
+    """m-04: colisiones, ficha invalida y --out-json no escriben."""
+    repo = init_repo(tmp_path)
+    cid = "WOT-2026-104tf"
+
+    cases = [
+        ("ficha-no-conforme", {"ficha_text": "redactada_por: codex\n"}),
+        ("corpus-backlog", {"out": BACKLOG_REL}),
+        ("corpus-archive", {"out": ARCHIVE_REL}),
+        ("ficha-candidato", {"out": "ficha"}),
+        (
+            "out-json",
+            {"out": tmp_path / "recibo-e.json", "out_json": tmp_path / "otro.json"},
+        ),
+    ]
+
+    def snapshot(paths: list[Path]) -> dict[Path, str]:
+        return {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+
+    for label, options in cases:
+        ficha = repo / ".agent" / "collaboration" / f"FICHA_{cid}.md"
+        ficha.write_text(
+            options.get("ficha_text", FICHA_CARRIL_CONFORME), encoding="utf-8"
+        )
+        tracked = [repo / BACKLOG_REL, repo / ARCHIVE_REL, ficha]
+        before = snapshot(tracked)
+        out_option = options.get("out")
+        if out_option == BACKLOG_REL:
+            out = repo / BACKLOG_REL
+        elif out_option == ARCHIVE_REL:
+            out = repo / ARCHIVE_REL
+        elif out_option == "ficha":
+            out = ficha
+        else:
+            out = out_option or tmp_path / f"{label}.json"
+        if not isinstance(out, Path):
+            out = Path(out)
+        args = [*_ficha_args(cid), "--out", str(out)]
+        if "out_json" in options:
+            args.extend(["--out-json", str(options["out_json"])])
+        rc, stdout, stderr = run_emit_recibo_capture(
+            repo,
+            *args,
+            create_ficha=False,
+        )
+        assert rc in (1, 2), label
+        assert stdout == "", label
+        assert "--out" in stderr or "ficha" in stderr.lower(), label
+        assert snapshot(tracked) == before, label
+        if out.resolve() not in {path.resolve() for path in tracked}:
+            assert not out.exists(), label
+
+    free_repo = init_repo(tmp_path / "positivo")
+    free = tmp_path / "recibo-m04-ok.json"
+    rc_ok, stdout_ok, stderr_ok = run_emit_recibo_capture(
+        free_repo, *_ficha_args("WOT-2026-104tg"), "--out", str(free)
+    )
+    assert rc_ok == 0
+    assert stdout_ok == ""
+    assert free.is_file()
+    assert stderr_ok.startswith("[db-compare] recibo escrito:")
+
+
+def test_m05_out_escritura_atomica_preserva_preexistente_en_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m-05: os.replace fallido conserva el fichero anterior; el control reemplaza."""
+    repo = init_repo(tmp_path)
+    cid = "WOT-2026-104th"
+    out = tmp_path / "recibo-m05.json"
+    previous = b"contenido anterior\n"
+    out.write_bytes(previous)
+    _emit_ficha(repo, cid)
+    argv = [
+        "--emit-recibo",
+        "--git-root",
+        str(repo),
+        *_ficha_args(cid),
+        "--out",
+        str(out),
+    ]
+    real_replace = bdc.os.replace
+
+    def fail_replace(source: str, destination: str) -> None:
+        raise OSError("replace simulado")
+
+    monkeypatch.setattr(bdc.os, "replace", fail_replace)
+    assert bdc.main(argv) == 2
+    assert out.read_bytes() == previous
+
+    monkeypatch.setattr(bdc.os, "replace", real_replace)
+    assert bdc.main(argv) == 0
+    assert out.read_bytes() != previous
+    json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_m06_recibo_out_es_consumible_por_guard_en_rango_y_archivo(
+    tmp_path: Path,
+) -> None:
+    """m-06: el fichero emitido sirve en mensaje de commit y --recibo-file."""
+    repo = init_repo(tmp_path / "coherente")
+    cid = "WOT-2026-104t"
+    out = tmp_path / "coherente" / "recibo.json"
+    rc, stdout, _stderr = run_emit_recibo_capture(
+        repo, *_ficha_args(cid), "--out", str(out)
+    )
+    assert rc == 0 and stdout == ""
+    payload = out.read_text(encoding="utf-8").rstrip("\n")
+    parent = git(repo, "rev-parse", "HEAD").strip()
+    row_text = row(cid)
+    sha = commit_alta(
+        repo,
+        row_text,
+        f"alta {cid}\n\nBACKLOG-ADMISSION-RECIBO: {payload}",
+    )
+    code_msg, output_msg = run_guard(repo, "--base", parent, "--head", sha)
+    code_file, output_file = run_guard(
+        repo,
+        "--base",
+        parent,
+        "--head",
+        sha,
+        "--recibo-file",
+        str(out),
+    )
+    assert code_msg == 0 and "RECIBO_COHERENTE" in output_msg, output_msg
+    assert code_file == 0 and "RECIBO_COHERENTE" in output_file
+
+    mutated = json.loads(out.read_text(encoding="utf-8"))
+    mutated["umbral"] = 0.13
+    out.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
+    code_file_bad, output_file_bad = run_guard(
+        repo,
+        "--base",
+        parent,
+        "--head",
+        sha,
+        "--recibo-file",
+        str(out),
+    )
+    assert code_file_bad == 1 and "RECIBO_INCOHERENTE" in output_file_bad
+
+    repo_msg = init_repo(tmp_path / "mensaje")
+    cid_msg = "WOT-2026-104j"
+    out_msg = tmp_path / "mensaje" / "recibo.json"
+    rc_msg, _, _ = run_emit_recibo_capture(
+        repo_msg, *_ficha_args(cid_msg), "--out", str(out_msg)
+    )
+    assert rc_msg == 0
+    bad_payload = json.loads(out_msg.read_text(encoding="utf-8"))
+    bad_payload["umbral"] = 0.13
+    parent_msg = git(repo_msg, "rev-parse", "HEAD").strip()
+    sha_msg = commit_alta(
+        repo_msg,
+        row(cid_msg),
+        "alta alterada\n\nBACKLOG-ADMISSION-RECIBO: "
+        + json.dumps(bad_payload, ensure_ascii=False, separators=(",", ":")),
+    )
+    code_msg_bad, output_msg_bad = run_guard(
+        repo_msg, "--base", parent_msg, "--head", sha_msg
+    )
+    assert code_msg_bad == 1 and "RECIBO_INCOHERENTE" in output_msg_bad

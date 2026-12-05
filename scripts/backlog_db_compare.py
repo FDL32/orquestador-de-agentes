@@ -70,11 +70,14 @@ LIMITE SEMANTICO (se declara, no se esconde): el score mide SOLAPE DE VOCABULARI
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from contextlib import suppress
 from pathlib import Path
@@ -967,7 +970,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--git-root", default=None, help="Repo del que derivar head-sha (default: cwd)."
     )
-    p.add_argument("--out", type=Path, default=None, help="Informe markdown.")
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Informe markdown; con --emit-recibo, ruta del recibo JSON.",
+    )
     p.add_argument("--out-json", type=Path, default=None, help="Informe JSON.")
     p.add_argument(
         "--json", action="store_true", help="Imprime el JSON a stdout (maquina)."
@@ -1130,6 +1138,91 @@ def _emit_reports(args: argparse.Namespace, md_text: str, json_text: str) -> int
         print(f"[db-compare] ERROR al escribir salida: {exc}", file=sys.stderr)
         return 2
     return None
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Escribe ``data`` mediante un temporal vecino y reemplazo atomico.
+
+    Before: ``path`` es la salida final y ``data`` contiene el payload completo.
+    During: crea el temporal en el mismo directorio, fuerza sus bytes a disco y
+        lo instala con ``os.replace``; cualquier error limpia solo el temporal.
+    After: ``path`` contiene exactamente ``data`` o conserva su contenido
+        anterior si la instalacion falla.
+    """
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, path)
+    except OSError:
+        if temporary_path is not None:
+            with suppress(OSError):
+                temporary_path.unlink()
+        raise
+
+
+def _write_recibo_output(json_text: str, out_path: Path | None) -> int:
+    """Publica el recibo por stdout o por ``--out``.
+
+    Before: ``json_text`` es el JSON canonico sin salto final y ``out_path`` es
+        la ruta validada, o ``None`` para conservar el modo historico.
+    During: imprime el JSON historico o escribe ``json_text + "\n"`` de forma
+        atomica y publica el hash de los bytes instalados.
+    After: devuelve 0 si la salida termino bien y 2 ante un fallo de escritura,
+        sin dejar que un temporal sustituya una salida previa.
+    """
+    if out_path is None:
+        print(json_text)
+        return 0
+
+    written = (json_text + "\n").encode("utf-8")
+    try:
+        _atomic_write_bytes(out_path, written)
+    except OSError as exc:
+        print(f"[db-compare] ERROR al escribir recibo: {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"[db-compare] recibo escrito: {out_path} "
+        f"sha256={hashlib.sha256(written).hexdigest()}",
+        file=sys.stderr,
+    )
+    return 0
+
+
+def _finish_recibo_emission(
+    json_text: str,
+    out_path: Path | None,
+    git_root: Path,
+    candidato_id: str,
+    corpus_sha: str,
+    corpus: list[dict],
+    obligatorias: list[str],
+    row_text: str | None,
+) -> int:
+    """Completa salida y shadow log solo tras una salida valida.
+
+    Before: el recibo ya esta construido y todas las comprobaciones previas
+        terminaron correctamente.
+    During: escribe la salida solicitada y, solo si esa escritura pasa, intenta
+        actualizar el shadow log no bloqueante.
+    After: devuelve el rc de escritura o 0 tras el intento de shadow log.
+    """
+    output_rc = _write_recibo_output(json_text, out_path)
+    if output_rc:
+        return output_rc
+    with suppress(Exception):
+        _write_shadow_log_after_recibo(
+            git_root, candidato_id, corpus_sha, corpus, obligatorias, row_text
+        )
+    return 0
 
 
 def _resolve_relative(path_str: str, root: Path) -> str:
@@ -1397,6 +1490,101 @@ def _check_recibo_ficha(
     return 0
 
 
+def _validate_recibo_output(
+    args: argparse.Namespace,
+    git_root: Path,
+    default_backlog: str,
+    default_archives: tuple[str, ...],
+    ficha_path: Path,
+) -> tuple[Path | None, int | None]:
+    """Valida la salida exclusiva del modo ``--emit-recibo``.
+
+    Before: ``args`` ya contiene la CLI parseada y ``ficha_path`` la ficha
+        resuelta contra ``git_root``.
+    During: rechaza ``--out-json`` y cualquier colision de ``--out`` con el
+        corpus obligatorio o la ficha del candidato, sin tocar el filesystem.
+    After: devuelve la ruta absoluta de salida y ``None`` como error, o
+        ``(None, 2)`` tras publicar una causa fail-closed en stderr.
+    """
+    if args.out_json is not None:
+        print(
+            "[db-compare] ERROR: CAUSA_OUT_JSON_INCOMPATIBLE: "
+            "--out-json no es compatible con --emit-recibo; usa --out <ruta>.",
+            file=sys.stderr,
+        )
+        return None, 2
+    if args.out is None:
+        return None, None
+
+    out_path = args.out.resolve()
+    forbidden = {
+        (git_root / Path(default_backlog)).resolve(): default_backlog,
+        **{
+            (git_root / Path(archive)).resolve(): archive
+            for archive in default_archives
+        },
+        ficha_path.resolve(): str(ficha_path),
+    }
+    collision_surface = forbidden.get(out_path)
+    if collision_surface is not None:
+        print(
+            "[db-compare] ERROR: CAUSA_SALIDA_RECIBO_COLISION: "
+            f"--out {out_path} coincide con {collision_surface}; "
+            "no se sobrescribe una superficie de entrada.",
+            file=sys.stderr,
+        )
+        return None, 2
+    return out_path, None
+
+
+def _validate_recibo_arguments(
+    args: argparse.Namespace,
+) -> tuple[str | None, str | None, list[str], int | None]:
+    """Valida candidato y veredicto del modo recibo.
+
+    Before: ``args`` procede de ``build_parser`` y puede omitir campos
+        obligatorios del modo ``--emit-recibo``.
+    During: valida el candidato, separa tipo e ids del veredicto y publica
+        cualquier causa de uso en stderr.
+    After: devuelve ``candidato_id``, tipo, ids y ``None`` si puede continuar;
+        ante error devuelve la causa ya publicada y rc 2.
+    """
+    candidato_id = args.candidato_id
+    if not candidato_id:
+        print(
+            "[db-compare] ERROR: --emit-recibo requiere --candidato-id.",
+            file=sys.stderr,
+        )
+        return None, None, [], 2
+
+    veredicto_raw = args.veredicto
+    if not veredicto_raw:
+        print(
+            "[db-compare] ERROR: --emit-recibo requiere --veredicto "
+            "(el juicio es del autor, nunca del generador). "
+            "Formato: 'NUEVA' o 'DUPLICADO_DE:WOT-2026-001a'.",
+            file=sys.stderr,
+        )
+        return None, None, [], 2
+
+    v_parts = veredicto_raw.split(":", 1)
+    v_tipo = v_parts[0].upper()
+    v_ids = (
+        [i.strip() for i in v_parts[1].split(",") if i.strip()]
+        if len(v_parts) > 1
+        else []
+    )
+    valid_tipos = {"NUEVA", "DUPLICADO_DE", "VINCULADA_A", "ABSORBE_A"}
+    if v_tipo not in valid_tipos:
+        print(
+            f"[db-compare] ERROR: veredicto tipo invalido: {v_tipo!r}. "
+            f"Valores validos: {', '.join(sorted(valid_tipos))}.",
+            file=sys.stderr,
+        )
+        return None, None, [], 2
+    return candidato_id, v_tipo, v_ids, None
+
+
 def _emit_recibo(args: argparse.Namespace) -> int:
     """Modo generador de recibo para el alta de backlog.
 
@@ -1453,39 +1641,9 @@ def _emit_recibo(args: argparse.Namespace) -> int:
         derive_corpus_sha,
     )
 
-    candidato_id = args.candidato_id
-    if not candidato_id:
-        print(
-            "[db-compare] ERROR: --emit-recibo requiere --candidato-id.",
-            file=sys.stderr,
-        )
-        return 2
-
-    veredicto_raw = args.veredicto
-    if not veredicto_raw:
-        print(
-            "[db-compare] ERROR: --emit-recibo requiere --veredicto "
-            "(el juicio es del autor, nunca del generador). "
-            "Formato: 'NUEVA' o 'DUPLICADO_DE:WOT-2026-001a'.",
-            file=sys.stderr,
-        )
-        return 2
-
-    v_parts = veredicto_raw.split(":", 1)
-    v_tipo = v_parts[0].upper()
-    v_ids = (
-        [i.strip() for i in v_parts[1].split(",") if i.strip()]
-        if len(v_parts) > 1
-        else []
-    )
-    valid_tipos = {"NUEVA", "DUPLICADO_DE", "VINCULADA_A", "ABSORBE_A"}
-    if v_tipo not in valid_tipos:
-        print(
-            f"[db-compare] ERROR: veredicto tipo invalido: {v_tipo!r}. "
-            f"Valores validos: {', '.join(sorted(valid_tipos))}.",
-            file=sys.stderr,
-        )
-        return 2
+    candidato_id, v_tipo, v_ids, argument_error = _validate_recibo_arguments(args)
+    if argument_error is not None:
+        return argument_error
 
     git_root = Path(args.git_root or ".").resolve()
     obligatorias = [DEFAULT_BACKLOG, *DEFAULT_ARCHIVES]
@@ -1514,6 +1672,12 @@ def _emit_recibo(args: argparse.Namespace) -> int:
             git_root / Path(DEFAULT_BACKLOG).parent / f"FICHA_{candidato_id}.md"
         )
 
+    out_path, output_error = _validate_recibo_output(
+        args, git_root, DEFAULT_BACKLOG, DEFAULT_ARCHIVES, ficha_path
+    )
+    if output_error is not None:
+        return output_error
+
     ficha_check_rc = _check_recibo_ficha(
         ficha_path, candidato_id, args.sin_ficha_contrato
     )
@@ -1522,8 +1686,6 @@ def _emit_recibo(args: argparse.Namespace) -> int:
 
     candidato_contenido_sha = ""
     if args.row_text:
-        import hashlib
-
         candidato_contenido_sha = hashlib.sha256(
             args.row_text.rstrip("\n").encode("utf-8")
         ).hexdigest()
@@ -1555,15 +1717,17 @@ def _emit_recibo(args: argparse.Namespace) -> int:
         "vecinos_barrido": vecinos_fallback,
     }
 
-    print(json.dumps(recibo, ensure_ascii=False, separators=(",", ":")))
-
-    # Pieza B: shadow log TDS (no bloqueante)
-    with suppress(Exception):
-        _write_shadow_log_after_recibo(
-            git_root, candidato_id, corpus_sha, corpus, obligatorias, args.row_text
-        )
-
-    return 0
+    json_text = json.dumps(recibo, ensure_ascii=False, separators=(",", ":"))
+    return _finish_recibo_emission(
+        json_text,
+        out_path,
+        git_root,
+        candidato_id,
+        corpus_sha,
+        corpus,
+        obligatorias,
+        args.row_text,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
