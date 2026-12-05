@@ -262,8 +262,8 @@ def test_loader_degrades_instead_of_breaking_on_corrupt_archive(wired: Path):
 
     La barrera fail-CLOSED de un archive corrupto es
     `validate_observations --strict` (cableada en prepush), no el loader: si el
-    loader lanzara, un archive roto romperia bootstrap, review bridge y
-    pre-compact hook a la vez.
+    loader lanzara, un archive roto romperia bootstrap, review bridge y el modo
+    compact de `scripts/memory_context.py` a la vez.
     """
     _archive(wired).write_text("{ROTO\n", encoding="utf-8")
     assert memory_loader.get_bootstrap_context() == ""
@@ -545,8 +545,8 @@ def test_recall_pool_is_newest_first_across_both_sources(wired: Path):
 #
 # `get_bootstrap_context` (A1) y el recall (047d) ya leian el archive. Faltaban
 # `get_review_context` -- el contexto del MANAGER, el que decide si un trabajo
-# se aprueba -- y `get_compact_context`, que alimenta el pre-compact hook, o
-# sea el momento exacto en que una sesion esta a punto de PERDER su contexto.
+# se aprueba -- y `get_compact_context`, que alimenta el modo `compact` de
+# `scripts/memory_context.py`.
 # Las dos leian solo superficies gitignoradas.
 #
 # El filtro de `get_review_context` va por `domain` y no por `topic`: medido
@@ -629,7 +629,7 @@ def test_a2_review_context_without_domain_gets_the_whole_archive(wired: Path):
 
 
 def test_a2_compact_context_reaches_a_lesson_only_in_the_archive(wired: Path):
-    """La puerta del pre-compact hook ve el archive, sin filtrar por dominio."""
+    """La puerta de `get_compact_context` ve el archive sin filtrar por dominio."""
     canary = f"CANARY-A2-COMPACT-{uuid.uuid4()}"
     _write_jsonl(_archive(wired), [_domain_observation(canary, "testing")])
 
