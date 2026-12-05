@@ -269,6 +269,23 @@ def test_t3_argv_loop_round_usa_parser_real_y_t4_propaga_sensibilidad(
     assert "--challenge-nonce" in command
     assert command[command.index("--data-sensitivity") + 1] == "secret"
     monkeypatch.undo()
+    probe_args = command[2:].copy()
+    nonce_index = probe_args.index("--challenge-nonce") + 1
+    probe_args[nonce_index] = "FABRICADO-PROBE"
+    # El nonce fabricado se rechaza antes del envio: esta prueba no hace red
+    # ni escribe filas, porque la puerta fail-closed detiene loop-round primero.
+    nonce_probe = subprocess.run(
+        [
+            sys.executable,
+            str(round_command.MOTOR_ROOT / "scripts" / "ensemble_dispatch.py"),
+            *probe_args,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert nonce_probe.returncode == 4
+    assert "usage:" not in nonce_probe.stderr
     parser_help = subprocess.run(
         [
             sys.executable,
