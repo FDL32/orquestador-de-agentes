@@ -355,7 +355,7 @@ def test_mutation_bootstrap_without_block_fails(tmp_path):
 
 
 def test_render_block_is_deterministic_and_bounded():
-    """Before: hay una declaracion real. During: renderiza dos veces. After: bytes deterministas y <= 1900 caracteres."""
+    """Before: hay una declaracion real. During: renderiza dos veces. After: bytes deterministas y <= 2000 caracteres."""
     render = _load(RENDER_PATH, "render_size")
     document = json.loads(
         (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
@@ -370,7 +370,9 @@ def test_render_block_is_deterministic_and_bounded():
     # (co, supervisora, im.revisor, tr.triador) ganan un candidato real
     # adicional (opencode/anthropic-claude-sonnet-5, API directa); tamano real
     # tras el cambio ~1813, margen deliberado para no fijar un umbral en meseta.
-    assert len(block) <= 1900
+    # Subida a 2000 por orden 22d7c4b9 (2026-12-05): im.revisor gana
+    # opencode/nan/glm5.3 como primer candidato; tamano real 1920.
+    assert len(block) <= 2000
 
 
 def test_run_asignaciones_check_wiring_with_fixture(tmp_path, monkeypatch):
