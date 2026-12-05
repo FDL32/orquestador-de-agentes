@@ -72,6 +72,9 @@
     ```
     <!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->
 
+    En la ventana entre el congelado del motor y el push: aplica P43
+    (RATIFICADA, vinculante).
+
     Si eres supervisora: aplica P25 (RATIFICADA, vinculante). El
     REGISTRY (`session_registry.json`) sigue siendo una petición ESCRITA a
     quien lo mantiene: no lo escribes directamente. Aplica también P24

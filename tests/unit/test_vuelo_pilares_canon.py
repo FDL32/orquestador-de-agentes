@@ -590,20 +590,20 @@ def test_real_canon_rows_are_well_formed_and_portable() -> None:
     assert not any(token in portable_text for token in ("C:\\", "C:/Users", "/home/"))
 
 
-def test_m01_real_canon_has_38_rows_with_eight_columns() -> None:
-    """m-01: the canonical table has 42 data rows, each with eight columns."""
+def test_m01_real_canon_has_43_rows_with_eight_columns() -> None:
+    """m-01: the canonical table has 43 data rows, each with eight columns."""
     text = _real_canon_text()
     raw_rows = [
         line
         for line in text.splitlines()
         if line.startswith("| P") and not line.startswith("| Pilar")
     ]
-    assert len(raw_rows) == 42
+    assert len(raw_rows) == 43
     assert all(len(_row_cells(line)) == 8 for line in raw_rows)
 
 
 def test_m10_ratified_rows_have_nonempty_operational_ambito() -> None:
-    """m-10: all 39 RATIFICADA rows use only operational ambito tokens."""
+    """m-10: all 40 RATIFICADA rows use only operational ambito tokens."""
     _assert_operational_ambito(load_canon(_real_canon_text()))
 
 
@@ -1004,7 +1004,7 @@ def _assert_operational_ambito(rows: list[dict[str, str]]) -> None:
     After: return only when all ratified rows satisfy the DoD invariant.
     """
     ratified = [row for row in rows if row["state"] == "RATIFICADA"]
-    assert len(ratified) == 39
+    assert len(ratified) == 40
     for row in ratified:
         assert row["ambito"]
         assert {

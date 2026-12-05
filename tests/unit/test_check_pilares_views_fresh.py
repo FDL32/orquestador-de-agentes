@@ -324,8 +324,8 @@ def test_simple_external_sources_are_optional_and_flight_independent(
         and "\\" not in row["source"].split(";", 1)[0]
         and not row["source"].lower().startswith("sin_fichero:")
     ]
-    assert len(rows) == 42
-    assert len(simple) == 32
+    assert len(rows) == 43
+    assert len(simple) == 33
     first = tmp_path / "without-flight"
     generate_views_and_indices(canon, first, ROOT)
 
