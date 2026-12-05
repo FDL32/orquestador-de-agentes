@@ -13,7 +13,7 @@ Estadistico: suma sobre la poblacion medida. La fila `resto` usa solo sesiones c
 | TRclaude | 4437 | 14558 | NO MEDIDO | NO MEDIDO | 9699 | 3309 | cumple | 662 |
 | DESCONOCIDO | 8874 | 25862 | NO MEDIDO | NO MEDIDO | 18883 | 17092 | cumple | 3353 |
 
-La cota por sesion medida es `atribuido_sesion >= FRAC_ATRIB_MIN * total_sesion`, con `FRAC_ATRIB_MIN = 0.5`, derivada del fixture sintetico completo: sus cinco categorias convertidas cubren exactamente la mitad del total conocido. Fracciones observadas: CO 0.4183, IM 0.4160, TRclaude 0.8966 y DESCONOCIDO 0.7583. El resto es `total_tokens - suma(convertida)` y puede ser negativo; no se recorta.
+La cota por sesion medida es `atribuido_sesion >= FRAC_ATRIB_MIN * total_sesion`, con `FRAC_ATRIB_MIN = 0.5`, derivada del fixture sintetico completo: sus cinco categorias convertidas cubren exactamente la mitad del total conocido. Fracciones observadas: CO 0.3966, IM 0.4160, TRclaude 0.8966 y DESCONOCIDO 0.7583. El resto es `total_tokens - suma(convertida)` y puede ser negativo; no se recorta.
 
 COTA NO DETERMINADA en datos reales (estimacion chars/4 no calibrada contra total_tokens real; umbral verificable solo en fixture): CO e IM quedan por debajo de `FRAC_ATRIB_MIN` en esta corrida. La advertencia no maquilla la cifra ni aborta la salida.
 
