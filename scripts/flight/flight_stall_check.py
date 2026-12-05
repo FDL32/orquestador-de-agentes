@@ -3807,6 +3807,18 @@ def _load_t3_delivery():
     return delivery
 
 
+def _drain_digest_tick(ops):
+    """Before: ``ops`` es el directorio operativo de este tick.
+    During: carga el entregador y drena digestes sin emitir salida.
+    After: cualquier fallo queda aislado del resultado del tick.
+    """
+    try:
+        _load_t3_delivery().drain_digest(ops)
+    except Exception:
+        return None
+    return None
+
+
 def _vigilance_run(a, ca, ops, causes, fatal):
     """Before: ``ca`` está configurado y la rama vigilancia es exclusiva.
     During: persiste contadores, ejecuta detectores, despierta una vez si es accionable
@@ -4509,6 +4521,8 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
         st.pop("ts", None)
         st.pop("cola_vistas", None)
         _save_state(st)
+        if not a.baseline and not a.test_detector:
+            _drain_digest_tick(ops)
     print("resumen:", json.dumps(out, ensure_ascii=False), f"hallazgos={len(found)}")
     if broke:
         print(

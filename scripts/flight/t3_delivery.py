@@ -455,6 +455,12 @@ def wake(
     existing = read_inbox(root, ref)
     deadline_span = confirm_timeout if confirm_timeout is not None else timeout
 
+    if not _is_immediate_wake(ref, source, summary):
+        if existing is None:
+            row = _append_inbox(root, ref, source, summary)
+            _update_inbox_row(root, ref, {"accumulated": True})
+        return {"status": "ACUMULADO", "rc": 0}
+
     if existing is not None and existing.get("confirmed") is True:
         if (
             _elapsed_since(existing, "confirmed_at", "posted_at", "created_at")
@@ -578,6 +584,122 @@ def main(argv: list[str] | None = None) -> int:
         )
         else 2
     )
+
+
+DIGEST_BUDGET_S = 3.0
+
+
+def _is_immediate_wake(ref: str, source: str, summary: str) -> bool:
+    """Before: ref/source/summary describen un aviso de vuelo.
+    During: clasifica fuentes operativas y marcadores de excepcion.
+    After: devuelve si el aviso debe publicarse inmediatamente.
+    """
+    if source in {"detectors", "telegram", "digest"}:
+        return True
+    text = f"{ref} {summary}".upper()
+    if "BLOQUEO" in text or "BLOCKED" in text or "CONSULTA_SEGUIR_PARAR" in text:
+        return True
+    return "LISTO_PARA_INTEGRAR" in text and "MERGE" not in text
+
+
+def _digest_rows(root: Path) -> list[dict[str, Any]]:
+    """Before: root contiene un buzon JSONL local.
+    During: lee solo filas acumuladas aun no digeridas y excluye digestes.
+    After: devuelve las filas elegibles sin modificar el buzon.
+    """
+    try:
+        lines = (root / INBOX_NAME).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if (
+            isinstance(row, dict)
+            and row.get("accumulated") is True
+            and "digested" not in row
+            and row.get("source") != "digest"
+        ):
+            rows.append(row)
+    return rows
+
+
+def drain_digest(
+    ops_dir: str | Path,
+    *,
+    db: str | Path | None = None,
+    budget_s: float = DIGEST_BUDGET_S,
+) -> int:
+    """Before: root contiene avisos acumulados y una configuracion T3.
+    During: agrupa por hilo y tipo, publica cada digest dentro del presupuesto y marca
+        solo sus componentes confirmados.
+    After: devuelve el numero de grupos entregados y nunca propaga excepciones.
+    """
+    try:
+        root = Path(ops_dir).resolve()
+        cfg = _config(root)
+        if (
+            cfg["enabled"] not in {"true", "1", "yes"}
+            or not cfg["url"]
+            or not cfg["secret"]
+            or not cfg["thread_id"]
+        ):
+            return 0
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in _digest_rows(root):
+            key = (str(row.get("thread_id") or cfg["thread_id"]), str(row["source"]))
+            grouped.setdefault(key, []).append(row)
+        delivered = 0
+        started = NOW()
+        for (thread_id, kind), group in grouped.items():
+            remaining = budget_s - (NOW() - started)
+            if remaining <= 0:
+                break
+            refs = sorted(str(row["ref"]) for row in group)
+            digest_ref = (
+                "digest-"
+                + hashlib.sha256(
+                    (thread_id + "|" + kind + "|" + "|".join(refs)).encode()
+                ).hexdigest()[:16]
+            )
+            payload = {
+                "thread_id": thread_id,
+                "type": kind,
+                "count": len(group),
+                "notices": [
+                    {
+                        "ref": row.get("ref"),
+                        "source": row.get("source"),
+                        "created_at": row.get("created_at"),
+                        "summary": row.get("summary", ""),
+                        "confirmed": row.get("confirmed", False),
+                    }
+                    for row in group
+                ],
+            }
+            result = wake(
+                digest_ref,
+                "digest",
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                ops_dir=root,
+                db=db,
+                confirm_timeout=min(remaining, budget_s),
+            )
+            if result.get("status") != "ENTREGADO":
+                continue
+            for row in group:
+                _update_inbox_row(
+                    root,
+                    str(row["ref"]),
+                    {"digested": True, "digest_ref": digest_ref},
+                )
+            delivered += 1
+        return delivered
+    except Exception:
+        return 0
 
 
 if __name__ == "__main__":

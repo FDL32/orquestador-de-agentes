@@ -90,6 +90,132 @@ def test_wake_append_before_post_and_requires_thread_confirmation(
     assert row["ref"] == "ref-1"
 
 
+def test_wot141f_f01_ordinary_notices_are_durable_accumulated_rows(tmp_path):
+    module = _load()
+    for index in range(3):
+        result = module.wake(
+            f"ordinary-{index}", "stall", f"notice {index}", ops_dir=tmp_path
+        )
+        assert result == {"status": "ACUMULADO", "rc": 0}
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / module.INBOX_NAME)
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert [row["ref"] for row in rows] == ["ordinary-0", "ordinary-1", "ordinary-2"]
+    assert all(row["accumulated"] is True for row in rows)
+
+
+def test_wot141f_f02_digest_groups_by_thread_and_source(tmp_path, monkeypatch):
+    module = _load()
+    rows = [
+        {
+            "ref": f"r-{thread}-{source}",
+            "source": source,
+            "thread_id": thread,
+            "summary": "summary",
+            "created_at": 1.0,
+            "accumulated": True,
+        }
+        for thread in ("thread-a", "thread-b")
+        for source in ("stall", "quota")
+    ]
+    (tmp_path / module.INBOX_NAME).write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    monkeypatch.setattr(module, "wake", lambda *args, **kwargs: {"status": "ENTREGADO"})
+    monkeypatch.setattr(
+        module,
+        "_config",
+        lambda _root: {
+            "enabled": "true",
+            "url": "https://placeholder.invalid",
+            "secret": "s",
+            "thread_id": "fallback",
+        },
+    )
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "wake",
+        lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO"},
+    )
+    assert module.drain_digest(tmp_path) == 4
+    payloads = [json.loads(call[2]) for call in calls]
+    assert {(payload["thread_id"], payload["type"]) for payload in payloads} == {
+        ("thread-a", "stall"),
+        ("thread-a", "quota"),
+        ("thread-b", "stall"),
+        ("thread-b", "quota"),
+    }
+
+
+def test_wot141f_f03_digest_keeps_all_refs_and_summaries(tmp_path, monkeypatch):
+    module = _load()
+    rows = [
+        {
+            "ref": "r-1",
+            "source": "stall",
+            "summary": "first",
+            "created_at": 1.0,
+            "accumulated": True,
+        },
+        {
+            "ref": "r-2",
+            "source": "stall",
+            "summary": "second",
+            "created_at": 2.0,
+            "accumulated": True,
+        },
+    ]
+    (tmp_path / module.INBOX_NAME).write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        module,
+        "_config",
+        lambda _root: {
+            "enabled": "true",
+            "url": "https://placeholder.invalid",
+            "secret": "s",
+            "thread_id": "thread-a",
+        },
+    )
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "wake",
+        lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO"},
+    )
+    assert module.drain_digest(tmp_path) == 1
+    payload = json.loads(calls[0][2])
+    assert {item["ref"] for item in payload["notices"]} == {"r-1", "r-2"}
+    assert {item["summary"] for item in payload["notices"]} == {"first", "second"}
+
+
+def test_wot141f_f05_actionable_markers_are_immediate(tmp_path, monkeypatch):
+    module = _load()
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "_post_and_confirm",
+        lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO", "rc": 0},
+    )
+    for ref, source, summary in (
+        ("LISTO_PARA_INTEGRAR", "stall", "done"),
+        ("LISTO_PARA_INTEGRAR merge", "stall", "done"),
+        ("blocked", "stall", "done"),
+        ("stop", "stall", "CONSULTA_SEGUIR_PARAR"),
+        ("ordinary", "telegram", "message"),
+    ):
+        module.wake(ref, source, summary, ops_dir=tmp_path)
+    assert len(calls) == 4
+    assert (
+        module.read_inbox(tmp_path, "LISTO_PARA_INTEGRAR merge")["accumulated"] is True
+    )
+
+
 def test_confirm_delivery_is_read_only_and_requires_projected_message(tmp_path):
     module = _load()
     db = tmp_path / "statev2.sqlite"

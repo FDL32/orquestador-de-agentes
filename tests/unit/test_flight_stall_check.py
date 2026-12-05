@@ -8557,6 +8557,18 @@ def test_wot248d_d06_t3_only_marcador_sin_evento_es_aviso_no_emitido(
     assert f"{clave_decision}=aviso-t3-no-emitido" in output
 
 
+def test_wot141f_cond3_normal_tick_drains_without_changing_tick_result(
+    box, monkeypatch
+):
+    calls = []
+    monkeypatch.setattr(
+        box.m, "_drain_digest_tick", lambda ops: calls.append(Path(ops))
+    )
+    result = box.tick()
+    assert result.rc in {0, 1, 2}
+    assert calls == [box.ops]
+
+
 @pytest.mark.parametrize("state", ["answered", "respondida"])
 def test_wot248d_d06_pregunta_cerrada_no_hallazgo(box, capsys, state):
     """D6/B9: los estados answered y respondida no mantienen abierta la decisión.
