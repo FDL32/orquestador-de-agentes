@@ -1271,10 +1271,9 @@ def get_compact_context() -> str:
     helper is not part of PreCompact output.
 
     Unlike `get_review_context` there is no domain to narrow to, so the archive
-    is capped by RECENCY instead: `SessionStart` can deliver this string through
-    its bounded `additionalContext` channel, while the full archive is 49526 of
-    51236 chars (~12400 tokens, measured 2026-08-03) -- a 30x increase delivered
-    at startup or resume.
+    is capped by RECENCY for the ``compact`` mode of ``memory_context.py``,
+    while the full archive is 49526 of 51236 chars (~12400 tokens, measured
+    2026-08-03) -- a 30x increase delivered to that CLI without the cap.
     Reading the archive is the ticket; flooding the hook is not. Two review
     lenses flagged this independently and both were right: capping a regression
     introduced by this same change is mitigation, not new design.
