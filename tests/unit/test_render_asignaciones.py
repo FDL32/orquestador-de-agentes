@@ -286,7 +286,7 @@ def test_print_renders_block_without_writing(tmp_path, capsys):
     assert after == before
 
 
-def test_print_mutant_that_writes_is_caught(tmp_path):
+def test_print_mutant_that_writes_is_caught(tmp_path, monkeypatch, capsys):
     """Before: el contrato exige lectura estricta. During: se prueba un mutante escritor. After: la asercion de no escritura lo rechaza."""
     source = RENDER_PATH.read_text(encoding="utf-8")
     needle = "if args.print_mode:\n            print(block)\n            return 0"
@@ -299,14 +299,10 @@ def test_print_mutant_that_writes_is_caught(tmp_path):
         encoding="utf-8",
     )
     shutil.copy2(RESOLVER_PATH, tmp_path / "resolver_asignacion.py")
-    mutant = _load(mutant_path, "render_print_mutant")
-    agents = _agents(tmp_path)
-    files = _marked_files(tmp_path)
-    before = {path: path.read_bytes() for path in (agents, *files.values())}
+    monkeypatch.setattr(sys.modules[__name__], "RENDER_PATH", mutant_path)
 
     with pytest.raises(AssertionError):
-        assert mutant.main(_render_args(mutant, agents, files, "--print")) == 0
-        assert {path: path.read_bytes() for path in (agents, *files.values())} == before
+        test_print_renders_block_without_writing(tmp_path, capsys)
 
 
 def _hook_fixture(tmp_path, with_assignments=True):

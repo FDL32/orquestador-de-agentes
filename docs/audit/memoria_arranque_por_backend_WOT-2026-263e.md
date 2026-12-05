@@ -28,7 +28,7 @@ criterio permanente.
 |---|---|---|---|
 | Fuentes disponibles | Union portable motor+destino; tier local L3/L2/L1 si existe. | Igual. | Igual. |
 | Composicion del paquete | Indice acotado, secciones de sesion y `Family Summaries` con subcap local. | Igual, mediante `--bootstrap`. | Igual, mediante `--bootstrap`. |
-| Entrega efectiva | NO MEDIDO: requiere observar el disparo real de `.agent/hooks/session_start_hook.py` en una sesion viva. | MEDIDO: la ejecucion literal anterior desde este worktree devolvio el indice. | MEDIDO: la ejecucion literal anterior desde este worktree devolvio el indice. |
+| Entrega efectiva | NO MEDIDO: requiere observar el disparo real de `.agent/hooks/session_start_hook.py` en una sesion viva. | MEDIDO: la sesion IM-407, ejecutada sobre OpenCode, corrio el comando literal anterior y tuvo el indice en la salida; cubre la ejecucion manual del paso, no un arranque de sesion dedicado. | NO MEDIDO: no se observo un arranque de sesion Codex dedicado; la medida disponible cubre la salida del script, no su inyeccion en una sesion Codex. |
 
 ## Entrega por backend
 
@@ -36,9 +36,12 @@ criterio permanente.
   contrato compartido `prompts/_shared/memory_bootstrap.md:29-34`. La entrega
   dentro de una sesion viva queda `NO MEDIDO` por no haberse disparado aqui ese
   hook en una sesion real.
-- OpenCode y Codex: no dependen de `SessionStart`; ejecutan manualmente
-  `scripts/memory_context.py --bootstrap`. La salida medida contiene el indice
-  y sus secciones de contexto.
+- OpenCode: no depende de `SessionStart`; la sesion IM-407 ejecuto manualmente
+  `scripts/memory_context.py --bootstrap` y observo el indice en la salida. Esta
+  medida cubre la ejecucion manual del paso, no un arranque OpenCode dedicado.
+- Codex: NO MEDIDO. No se observo un arranque de sesion Codex dedicado; el
+  comando re-ejecutado desde este worktree por la IM solo mide la salida del
+  script, no la inyeccion en una sesion Codex.
 
 ## Limites declarados
 
