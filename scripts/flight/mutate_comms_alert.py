@@ -329,8 +329,8 @@ m("E3", "1B", "    last = _num(st.get(key), 0)", "    last = st.get(key, 0)")
 m(
     "E4",
     "1B",
-    "    return None\n\n\ndef _nu(rec):",
-    '    return {"level": None, "first": v, "last": v, "n": 1, "acked": False}\n\n\ndef _nu(rec):',
+    '    if _is_num(v):\n        return {"level": None, "first": v, "last": v, "n": 1, "acked": False}\n    return None\n\n\ndef traspaso_estado(key, now=None):',
+    '    return {"level": None, "first": v, "last": v, "n": 1, "acked": False}\n\n\ndef traspaso_estado(key, now=None):',
 )
 m(
     "E6",
