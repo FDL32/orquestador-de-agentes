@@ -49,6 +49,13 @@ def _block_real_network(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _remove_real_webhook_environment(monkeypatch):
+    """Elimina variables de webhook heredadas sin revelar sus valores."""
+    monkeypatch.delenv("FLIGHT_T3_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("FLIGHT_T3_WEBHOOK_SECRET", raising=False)
+
+
 def _subprocess_safe_env():
     """d-16: entorno mínimo para el subproceso de ``_alarm``, sin credenciales.
 
@@ -332,6 +339,7 @@ def test_wot141f_cond1_legacy_rows_are_untouched(tmp_path, monkeypatch):
 
 
 def test_wot141f_f08_ast_census_has_no_model_or_subprocess_calls():
+    """F08: t3 no ejecuta CLI; stall conserva exactamente sus 2 llamadas históricas."""
     paths = [
         Path(__file__).parents[2] / "scripts" / "flight" / "t3_delivery.py",
         Path(__file__).parents[2] / "scripts" / "flight" / "flight_stall_check.py",
@@ -346,16 +354,21 @@ def test_wot141f_f08_ast_census_has_no_model_or_subprocess_calls():
             for alias in node.names
         }
         assert not any(token in name for name in imports for token in forbidden)
-        assert (
-            sum(
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "subprocess"
-                for node in ast.walk(tree)
-            )
-            <= 2
+        subprocess_calls = sum(
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "subprocess"
+            for node in ast.walk(tree)
         )
+        if path.name == "t3_delivery.py":
+            assert subprocess_calls == 0
+            assert not any(
+                token in name
+                for name in imports
+                for token in ("opencode", "openai", "anthropic", "ensemble_dispatch")
+            )
+        else:
+            assert subprocess_calls == 2
         assert not any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -377,12 +390,47 @@ def test_wot141f_cond2_telegram_legacy_retry_stays_durable(tmp_path, monkeypatch
     assert retry["refs"][row["ref"]]["attempts"] == 1
 
 
-@pytest.mark.parametrize("enabled", [False, "false"])
+def test_wot141f_cond2_telegram_source_is_literal_and_immediate(tmp_path):
+    module = _load()
+    _digest_config(tmp_path)
+    module.HTTP_POST = lambda *_args: (202, {"deliveryId": "telegram-1"})
+    module.confirm_delivery = lambda *_args: True
+    result = module.wake("telegram-live", "telegram", "hello", ops_dir=tmp_path)
+    assert result["status"] == "ENTREGADO"
+    assert "accumulated" not in module.read_inbox(tmp_path, "telegram-live")
+
+    telegram_path = (
+        Path(__file__).parents[2] / "scripts" / "flight" / "telegram_inbox.py"
+    )
+    tree = ast.parse(telegram_path.read_text(encoding="utf-8"))
+    function = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_wake_delivery_row"
+    )
+    assert any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "wake"
+        and any(
+            isinstance(arg, ast.Constant) and arg.value == "telegram"
+            for arg in node.args
+        )
+        for node in ast.walk(function)
+    )
+
+
+@pytest.mark.parametrize("enabled", [False, "false", True])
 def test_wot141f_cond3_invalid_or_disabled_config_does_not_post_or_mark(
     tmp_path, enabled
 ):
     module = _load()
     _digest_config(tmp_path, enabled=enabled)
+    if enabled is True:
+        (tmp_path / "t3_webhook.json").write_text(
+            json.dumps({"enabled": True, "secret": "s", "thread_id": "t"}),
+            encoding="utf-8",
+        )
     _write_accumulated(tmp_path, [{"ref": "r-1", "source": "stall", "summary": "one"}])
     posts = []
     module.HTTP_POST = lambda *args: posts.append(args)

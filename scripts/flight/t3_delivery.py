@@ -622,6 +622,7 @@ def _digest_rows(root: Path) -> list[dict[str, Any]]:
             continue
         if (
             isinstance(row, dict)
+            and bool(row.get("ref"))
             and row.get("accumulated") is True
             and "digested" not in row
             and row.get("source") != "digest"
