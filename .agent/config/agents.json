@@ -3398,18 +3398,14 @@
       "candidatos": [
         {
           "tipo": "t3_session",
-          "familia": "glm",
-          "nivel": "premium",
+          "familia": "deepseek",
+          "nivel": "medio",
           "instanceId": "opencode",
-          "model": "nan/glm5.3",
+          "model": "nan/deepseek-v4-flash",
           "effort": "high",
-          "registro_backend_key": "BA268",
-          "excepcion_nivel": {
-            "messageId": "22d7c4b9-4372-4d60-8c03-61cf68f517df",
-            "hasta": "premium"
-          },
+          "registro_backend_key": "BA256",
           "orden": {
-            "messageId": "22d7c4b9-4372-4d60-8c03-61cf68f517df"
+            "messageId": "48b44271-088f-4dda-8559-1b020468de6d"
           }
         },
         {

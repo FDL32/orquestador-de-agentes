@@ -531,14 +531,14 @@ def _health_line(root: Path) -> str:
 _LAYER_ROLES = ("orchestrator", "manager", "revisor", "builder")
 
 
-# ASIGNACIONES:BEGIN sha=65d7b22f6a1c88af
+# ASIGNACIONES:BEGIN sha=d1efd2ef5b9e75db
 # **Asignaciones del vuelo**:
 # refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 # - co[alto]:claude:claudeAgent/claude-sonnet-5-5
 # - co_subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 # - supervisora[alto]:claude:claudeAgent/claude-sonnet-5-5
 # - im.builder[alto]:codex gpt-5.6-luna
-# - im.revisor[medio]:glm:opencode/nan/glm5.3>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
+# - im.revisor[medio]:deepseek:opencode/nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 # - im.v1[medio]:qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 # - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 # - tr.triador[medio]:deepseek nan/deepseek-v4-flash variant=high

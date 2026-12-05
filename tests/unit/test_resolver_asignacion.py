@@ -1342,17 +1342,22 @@ def test_real_derived_eligible_and_pending_posts():
         # Orden bd5cbee7 (2026-12-04): el triador se lanza con variant=high.
         "bd5cbee7-ece2-46aa-b187-b1f02a8a384d",
     )
-    # Ordenes 07723fe0 y 22d7c4b9 (2026-12-05): im.revisor pasa a nan/glm5.3
-    # completo (BA268, premium por excepcion_nivel) con Claude de reserva.
+    # Orden 48b44271 (2026-12-05): im.revisor pasa de nan/glm5.3 a
+    # nan/deepseek-v4-flash (BA256, nivel medio) con Claude de reserva.
     im_revisor = module.resolve(assignments, "im.revisor", backends)
     assert (
         im_revisor["candidato"]["instanceId"],
         im_revisor["candidato"]["model"],
         im_revisor["info"]["backend_key"],
         im_revisor["orden"],
-    ) == ("opencode", "nan/glm5.3", "BA268", "22d7c4b9-4372-4d60-8c03-61cf68f517df")
+    ) == (
+        "opencode",
+        "nan/deepseek-v4-flash",
+        "BA256",
+        "48b44271-088f-4dda-8559-1b020468de6d",
+    )
     reserva = module.resolve(
-        assignments, "im.revisor", backends, excluir_familias=("glm",)
+        assignments, "im.revisor", backends, excluir_familias=("deepseek",)
     )
     assert (reserva["candidato"]["instanceId"], reserva["orden"]) == (
         "claudeAgent_alvarovans",
