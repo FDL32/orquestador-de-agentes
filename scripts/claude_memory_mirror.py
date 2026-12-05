@@ -59,7 +59,7 @@ def derive_project_slug(project_root: Path | None = None) -> str:
       1. s = str(project_root)
       2. if s[1] == ':' -> s = s[0].lower() + s[1:]
       3. s.replace(":\\\\", "--")
-      4. Replace all '\\\\', '/', '_' with '-'
+      4. Replace all '\\\\', '/', '_', '.' with '-'
 
     Args:
         project_root: Project root path.  Auto-detected when None.
@@ -74,7 +74,7 @@ def derive_project_slug(project_root: Path | None = None) -> str:
     if len(s) >= 2 and s[1] == ":":
         s = s[0].lower() + s[1:]
     s = s.replace(":\\", "--")
-    s = s.replace("\\", "-").replace("/", "-").replace("_", "-")
+    s = s.replace("\\", "-").replace("/", "-").replace("_", "-").replace(".", "-")
     return s
 
 

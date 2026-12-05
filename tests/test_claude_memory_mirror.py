@@ -1,4 +1,4 @@
-"""Tests for claude_memory_mirror.py — local opt-in Claude memory sync.
+"""Tests for claude_memory_mirror.py - local opt-in Claude memory sync.
 
 Test inventory (from work plan WT-2026-192):
   - test_claude_memory_mirror_missing_path_warns_without_crashing
@@ -106,6 +106,50 @@ def sample_observations() -> list[dict]:
 
 class TestDeriveProjectSlug:
     """Deterministic slug derivation per WT-2026-192 algorithm."""
+
+    @staticmethod
+    def _assert_char_by_char(slug, expected):
+        assert len(slug) == len(expected), (slug, expected)
+        for index, (actual_char, expected_char) in enumerate(
+            zip(slug, expected, strict=True)
+        ):
+            assert actual_char == expected_char, (index, slug, expected)
+
+    @pytest.mark.skipif(
+        sys.platform != "win32",
+        reason="drive-letter paths only resolve natively on Windows",
+    )
+    def test_t3_worktree_slug(self):
+        """T3 worktree dots match Claude Code's project directory slug."""
+        slug = derive_project_slug(Path(r"C:\Users\x\.t3\worktrees\r"))
+        self._assert_char_by_char(
+            slug,
+            "c--Users-x--t3-worktrees-r",
+        )
+
+    @pytest.mark.skipif(
+        sys.platform != "win32",
+        reason="drive-letter paths only resolve natively on Windows",
+    )
+    def test_claude_worktree_slug(self):
+        """Claude worktree dots match Claude Code's project directory slug."""
+        slug = derive_project_slug(Path(r"C:\Users\x\.claude\worktrees\r"))
+        self._assert_char_by_char(
+            slug,
+            "c--Users-x--claude-worktrees-r",
+        )
+
+    def test_real_claude_dir_slug(self):
+        """A real T3 checkout path maps to Claude Code's exact slug."""
+        slug = derive_project_slug(
+            Path(
+                "C:/Users/fdl/.t3/worktrees/orquestador_de_agentes/"
+                "triaje-tr263-20261202"
+            )
+        )
+        assert slug == (
+            "c--Users-fdl--t3-worktrees-orquestador-de-agentes-triaje-tr263-20261202"
+        )
 
     @pytest.mark.skipif(
         sys.platform != "win32",
