@@ -29,7 +29,7 @@ El alta de un IM o un TR exige `--lentes-previstas` con una lista JSON de al
 menos dos lentes distintas en forma `backend|modelo`; una tarea sin lentes se
 lanza como subagente por `delegate_task` y no se da de alta en el registry.
 
-    registry_ops.py alta --code <CODE> --role implantacion --slot <SLOT> --thread-id <THREAD> --started <ISO> --status ACTIVA --celda-de im --orden-message-id <UUID> --motivo <TEXTO> --lentes-previstas '["antigravity|gemini-3.8-flash-high","opencode|nan/gemma4"]' --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
+    registry_ops.py alta --code <CODE> --role implantacion --slot <SLOT> --thread-id <THREAD> --started <ISO> --status ACTIVA --ticket <WOT-YYYY-NNNx> --celda-de im --orden-message-id <UUID> --motivo <TEXTO> --lentes-previstas '["antigravity|gemini-3.8-flash-high","opencode|nan/gemma4"]' --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
 
 El asiento a `ASENTADA` exige `--lentes` con cada veredicto en forma canonica
 (`lente`, `veredicto` y `fuente`), nunca otra clave de identidad:

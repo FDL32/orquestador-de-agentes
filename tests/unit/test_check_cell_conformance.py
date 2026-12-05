@@ -1574,6 +1574,7 @@ def _r3_hashed_session(tmp_path, kind, agents):
         "9c01c011-e0c0-414e-87a7-df5b5c02f32c",
         "--motivo",
         "alta r3",
+        *(["--ticket", "WOT-2026-111a"] if kind == "im" else []),
         "--celda-de",
         kind,
         "--lentes-previstas",

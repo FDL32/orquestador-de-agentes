@@ -9234,9 +9234,11 @@ def test_wot146n_c5_real_tick_linea_entrega_fallida_desactivada_y_ok(box, monkey
 
 def test_wot146n_r3_fila_sin_run_sigue_siendohueco(box):
     """R3: una fila de registry sin run T3 confirmado no cubre el puesto."""
-    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1"})
-    found = box.m.check_hueco_puestos({}, {})
-    assert found and found[0][1] == "AVISO"
+    _wot146n_hueco_fixture(box, 2, 2, {"IM-0", "IM-1", "TR-0"})
+    out = {}
+    found = box.m.check_hueco_puestos(out, {})
+    assert out["hueco_puestos"] == {"IM": 0, "TR": 1}
+    assert [(key, level) for key, level, _ in found] == [("hueco-puestos-tr", "AVISO")]
 
 
 def test_wot146n_r4_urgente_fallido_deja_linea_visible(box):
@@ -9262,3 +9264,82 @@ def test_wot146n_r4_telegram_activo_que_falla_deja_linea(box, monkeypatch):
     box.clock.now += 60
     failed = box.tick()
     assert "ENTREGA_HUECO_NO_MEDIDA hueco-puestos-tr motivo=telegram" in failed.out
+
+
+def test_wot146n_r2_urgente_se_mantiene_con_ticks_consecutivos(box):
+    """R2: manda el tick anterior, no el primero: 3 ticks de 20 min siguen URGENTE."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    state = {}
+    levels = []
+    for _ in range(3):
+        levels.append(box.m.check_hueco_puestos({}, state)[0][1])
+        box.clock.now += 20 * 60
+    assert levels == ["AVISO", "URGENTE", "URGENTE"]
+
+
+def test_wot146n_fila_historica_sin_ticket_no_declara_no_medida(box, monkeypatch):
+    """h-02: una sesion asentada sin ticket no convierte la cola medida en NO_MEDIDA."""
+    sessions = _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+    sessions.append(
+        {
+            "code": "IM-VIEJA",
+            "role": "implantacion",
+            "status": "ASENTADA",
+            "threadId": "mcp:IM-VIEJA",
+        }
+    )
+    (box.flight / "session_registry.json").write_text(
+        json.dumps({"sessions": sessions}), encoding="utf-8"
+    )
+
+    class Queue:
+        def cola_apta(self, *_args):
+            return []
+
+    monkeypatch.setattr(box.m, "_load_queue_checker", lambda: Queue())
+    detail = box.m.check_hueco_puestos({}, {})[0][2]
+    assert "cola medida: sin candidato IM-ready" in detail
+    assert "IM-VIEJA" not in detail
+
+
+def test_wot146n_b3_json_corrupto_no_silencia(box):
+    """B3: un HUECO_MOTIVO.json ilegible no silencia el hueco."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    (box.flight / "HUECO_MOTIVO.json").write_text("{no es json", encoding="utf-8")
+    found = box.m.check_hueco_puestos({}, {})
+    assert found and "JSON corrupto" in found[0][2]
+
+
+def test_wot146n_r2_im_y_tr_son_independientes(box):
+    """R2: cubrir TR borra su estado y no reinicia la transicion de IM."""
+    state = {}
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0", "TR-0"})
+    box.m.check_hueco_puestos({}, state)
+    box.clock.now += 60
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+    found = box.m.check_hueco_puestos({}, state)
+    assert [(key, level) for key, level, _ in found] == [
+        ("hueco-puestos-im", "URGENTE")
+    ]
+    assert set(state["hueco_puestos_first_tick"]) == {"IM"}
+    assert set(state["hueco_puestos_last_tick"]) == {"IM"}
+
+
+def test_wot146n_r1_evento_historico_im_ocioso_se_retira(box):
+    """R1: la reconciliacion resuelve el evento historico im-ocioso."""
+    box.ca.event("im-ocioso", "AVISO", None, "historico", False, False, owner="stall")
+    assert "event:im-ocioso" in box.ca_state()
+    box.m._reconcile(box.ca, {}, [], types.SimpleNamespace(dry_run=False))
+    assert "event:im-ocioso" not in box.ca_state()
+
+
+def test_wot146n_cola_con_error_inesperado_es_no_medida(box, monkeypatch):
+    """D1: un fallo no previsto de la cola no rompe el detector."""
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+
+    def boom():
+        raise RuntimeError("cargador roto")
+
+    monkeypatch.setattr(box.m, "_load_queue_checker", boom)
+    found = box.m.check_hueco_puestos({}, {})
+    assert "NO_MEDIDA" in found[0][2] and "cargador roto" in found[0][2]

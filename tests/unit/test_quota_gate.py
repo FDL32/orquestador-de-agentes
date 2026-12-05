@@ -851,6 +851,7 @@ def _alta_args(rc, *, role="implantacion", code="IM-1"):
         supersedes=None,
         reporta_a=None,
         brief=None,
+        ticket="WOT-2026-111a" if role == "implantacion" else None,
         generation=None,
         launched_by=None,
         worktree=None,

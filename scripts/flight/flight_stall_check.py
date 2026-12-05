@@ -110,6 +110,7 @@ OCIO_TICKS_MIN = 2
 OCIO_IM_MIN = 2
 HUECO_MOTIVO_NAME = "HUECO_MOTIVO.json"
 HUECO_FIRST_TICK_KEY = "hueco_puestos_first_tick"
+HUECO_LAST_TICK_KEY = "hueco_puestos_last_tick"
 HUECO_TYPES = ("IM", "TR")
 HUECO_MOTIVES = {"CONGELACION", "COLA_VACIA", "BLOQUEO_USUARIO", "SATURADO"}
 HUECO_MOTIVE_MAX_MIN = 60
@@ -1250,7 +1251,7 @@ def _hueco_queue_detail(sessions):
     try:
         queue_checker = _load_queue_checker()
         rows = queue_checker.cola_apta(backlog, CFG.registry, backlog.parent)
-    except (OSError, ImportError, TypeError, ValueError) as exc:
+    except Exception as exc:  # la cola es informativa: su fallo no ciega el hueco
         return None, f"cola NO_MEDIDA: {type(exc).__name__}: {exc}"
     candidates = [
         str(row.get("ticket"))
@@ -1385,10 +1386,16 @@ def _hueco_transition(st, kind, has_gap, now):
     if not isinstance(firsts, dict):
         firsts = {}
         st[HUECO_FIRST_TICK_KEY] = firsts
+    lasts = st.get(HUECO_LAST_TICK_KEY)
+    if not isinstance(lasts, dict):
+        lasts = {}
+        st[HUECO_LAST_TICK_KEY] = lasts
     if not has_gap:
         firsts.pop(kind, None)
+        lasts.pop(kind, None)
         return None
-    previous = firsts.get(kind)
+    previous = lasts.get(kind)
+    lasts[kind] = now
     if (
         isinstance(previous, (int, float))
         and not isinstance(previous, bool)
@@ -1443,6 +1450,7 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
     finally:
         if connection is not None:
             connection.close()
+    unconfirmed_ims = list(live_ims)
     live_ims = [session for session in live_ims if session.get("threadId") in confirmed]
     live_trs = [session for session in live_trs if session.get("threadId") in confirmed]
     counts = {"IM": len(live_ims), "TR": len(live_trs)}
@@ -1452,7 +1460,8 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
     }
     out["hueco_puestos"] = {kind: gaps[kind] for kind in HUECO_TYPES}
     now = time.time()
-    candidates, queue_cause = _hueco_queue_detail(sessions)
+    # Solo las sesiones vivas pueden cegar la cola: las filas historicas no.
+    candidates, queue_cause = _hueco_queue_detail(unconfirmed_ims)
     found = []
     for kind in HUECO_TYPES:
         level = _hueco_transition(st, kind, gaps[kind] > 0, now)

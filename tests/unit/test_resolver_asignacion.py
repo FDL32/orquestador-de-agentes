@@ -820,6 +820,8 @@ def _alta_args(
         "--lentes-previstas",
         json.dumps(["lente-a", "lente-b"]),
     ]
+    if kind == "im":
+        args.extend(["--ticket", "WOT-2026-111a"])
     if include_agents:
         args[3:3] = ["--agents-json", str(agents)]
     if builder_thread is not None:
