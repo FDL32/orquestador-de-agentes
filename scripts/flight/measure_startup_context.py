@@ -38,6 +38,8 @@ class StartupContextError(Exception):
 
 
 COMPONENTS = ("sistema", "instrucciones", "memoria", "skills", "herramientas")
+FRAC_ATRIB_MIN = 0.5
+"""Umbral derivado del fixture sintetico completo: cubre al menos la mitad del total."""
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,16 @@ class SessionStartup:
     def remainder(self) -> int:
         """Devuelve el resto exacto, incluido un posible valor negativo."""
         return self.total_tokens - self.attributed_tokens
+
+    @property
+    def has_measured_components(self) -> bool:
+        """Indica si al menos una categoria tiene medicion real."""
+        return any(item.measured for item in self.component_profile.values())
+
+    @property
+    def meets_fraction_cota(self) -> bool:
+        """Comprueba la fraccion minima atribuida sobre el total exacto."""
+        return self.attributed_tokens >= FRAC_ATRIB_MIN * self.total_tokens
 
 
 def classify_role(directory: str) -> str:
@@ -663,6 +675,7 @@ def format_component_profile(sessions: list[SessionStartup]) -> str:
     lines = [
         "## Perfil de lanzamiento por rol",
         "Unidad: total_tokens; estimacion de categorias: ceil(chars/4).",
+        "Estadistico: suma sobre la poblacion medida.",
         'Las categorias "instrucciones" y "memoria" siguen la frontera del registro (puede haber memoria dentro de instrucciones o de mensajes developer).',
         "",
         "| Rol | Categoria | Tokens estimados | Sesiones medidas | Sesiones NO MEDIDO | Origen |",
@@ -673,6 +686,8 @@ def format_component_profile(sessions: list[SessionStartup]) -> str:
         by_role.setdefault(session.role, []).append(session)
     for role in sorted(by_role):
         role_sessions = by_role[role]
+        measured_population = [s for s in role_sessions if s.has_measured_components]
+        unprofiled = [s for s in role_sessions if not s.has_measured_components]
         for component in COMPONENTS:
             measurements = [
                 s.component_profile.get(
@@ -687,13 +702,22 @@ def format_component_profile(sessions: list[SessionStartup]) -> str:
             lines.append(
                 f"| {role} | {component} | {value if measured else 'NO MEDIDO'} | {len(measured)} | {no_measured} | {'; '.join(origins) or 'NO MEDIDO'} |"
             )
-        total = sum(s.total_tokens for s in role_sessions)
-        attributed = sum(s.attributed_tokens for s in role_sessions)
+        total = sum(s.total_tokens for s in measured_population)
+        attributed = sum(s.attributed_tokens for s in measured_population)
         remainder = total - attributed
-        marker = " NEGATIVO" if remainder < 0 else ""
+        markers = []
+        if remainder < 0:
+            markers.append("NEGATIVO")
+        if any(not s.meets_fraction_cota for s in measured_population):
+            markers.append("COTA_VIOLADA")
+        marker = f" ({'; '.join(markers)})" if markers else ""
         lines.append(
-            f"| {role} | resto | {remainder}{marker} | - | - | total exacto - suma estimada |"
+            f"| {role} | resto | {remainder}{marker} | {len(measured_population)} | - | total exacto - suma estimada |"
         )
+        if unprofiled:
+            lines.append(
+                f"| {role} | sin perfil | {len(unprofiled)} | - | - | total exacto excluido del resto |"
+            )
     lines.extend(
         [
             "",

@@ -788,6 +788,89 @@ def test_total_tokens_resto_negativo_visible():
     assert "NEGATIVO" in msc.format_component_profile([session])
 
 
+def test_total_tokens_cota_perfil_positiva_visible_sin_violacion(tmp_path: Path):
+    """Una sesion medida atribuye una fraccion positiva y no viola la cota."""
+    fixture = _component_claude_fixture(
+        tmp_path / "claude-cota-positiva.jsonl",
+        [
+            {"type": "prompt_snapshot", "systemPrompt": "1" * 40},
+            {"type": "instructions", "files": ["1" * 40]},
+            {"type": "hook_additional_context", "content": "1" * 40},
+            {"type": "skill_listing", "content": "1" * 40},
+            {"type": "deferred_tools_delta", "addedLines": "1" * 40},
+        ],
+    )
+    session = msc.parse_claude_jsonl(fixture)[0]
+    report = msc.format_component_profile([session])
+    assert session.remainder < session.total_tokens
+    assert "COTA_VIOLADA" not in report
+
+
+def test_total_tokens_cota_perfil_pierde_cuatro_de_cinco(tmp_path: Path):
+    """Perder cuatro categorias cae aunque quede una atribucion positiva."""
+    fixture = _component_claude_fixture(
+        tmp_path / "claude-cota-mutante.jsonl",
+        [{"type": "prompt_snapshot", "systemPrompt": "1" * 40}],
+    )
+    session = msc.parse_claude_jsonl(fixture)[0]
+    report = msc.format_component_profile([session])
+    assert session.attributed_tokens > 0
+    assert "COTA_VIOLADA" in report
+
+
+def test_total_tokens_cota_perfil_todo_en_resto_marca_violacion():
+    """Una categoria medida con cero caracteres deja visible la violacion."""
+    session = msc.SessionStartup(
+        session_id="zero-measured",
+        role="IM",
+        directory="/work/implantador-1",
+        timestamp=msc.parse_timestamp("2026-10-30T10:00:00Z"),
+        input_tokens=100,
+        cache_creation=0,
+        cache_read=0,
+        component_profile={
+            "sistema": msc.ComponentMeasurement(
+                chars=0, origin="synthetic", measured=True
+            )
+        },
+    )
+    report = msc.format_component_profile([session])
+    assert session.attributed_tokens == 0
+    assert "COTA_VIOLADA" in report
+
+
+def test_total_tokens_resto_usa_poblacion_medida_y_separa_sin_perfil():
+    """El resto excluye sesiones sin categorias y las cuenta en sin perfil."""
+    measured = msc.SessionStartup(
+        session_id="measured",
+        role="IM",
+        directory="/work/implantador-1",
+        timestamp=msc.parse_timestamp("2026-10-30T10:00:00Z"),
+        input_tokens=100,
+        cache_creation=0,
+        cache_read=0,
+        component_profile={
+            "sistema": msc.ComponentMeasurement(
+                chars=4, origin="synthetic", measured=True
+            )
+        },
+    )
+    unmeasured = msc.SessionStartup(
+        session_id="unmeasured",
+        role="IM",
+        directory="/work/implantador-1",
+        timestamp=msc.parse_timestamp("2026-10-30T10:00:00Z"),
+        input_tokens=1800,
+        cache_creation=0,
+        cache_read=0,
+        component_profile=msc._empty_component_profile("synthetic"),
+    )
+    report = msc.format_component_profile([measured, unmeasured])
+    assert "Estadistico: suma sobre la poblacion medida" in report
+    assert "| IM | resto | 99 (" in report
+    assert "| IM | sin perfil | 1 |" in report
+
+
 # Aliases according to S6 matrix
 test_m1_solo_lectura = test_d1_solo_lectura
 test_m2_tres_formatos = test_d2_fixtures_3_formatos

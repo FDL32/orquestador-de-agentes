@@ -1,23 +1,27 @@
 # WOT-2026-088u - Arranque ligero medido por componente
 
-Snapshot fechado: 2026-12-05 UTC. El medidor conserva la tabla por rol y añade categorias medidas en caracteres, convertidas con el factor unico `ceil(chars/4)` como estimacion. `total_tokens` procede del primer usage de Claude, del registro Codex y de `message.tokens` de OpenCode; el resto es `total_tokens - suma(convertida)` y puede ser negativo.
+Snapshot fechado: 2026-12-05 UTC. El medidor conserva la tabla por rol y anade categorias medidas en caracteres, convertidas con el factor unico `ceil(chars/4)` como estimacion. `total_tokens` procede del primer usage de Claude, del registro Codex y de `message.tokens` de OpenCode.
 
 ## Perfil de lanzamiento por rol
 
-La ejecucion sobre las fuentes reales seleccionadas produjo estas cifras agregadas (tokens estimados; sesiones medidas / NO MEDIDO):
+Estadistico: suma sobre la poblacion medida. La fila `resto` usa solo sesiones con al menos una categoria medida; `sin perfil` queda fuera de esa suma.
 
-| Rol | Sistema | Instrucciones | Memoria | Skills | Herramientas | Sesiones totales |
-|---|---:|---:|---:|---:|---:|---:|
-| CO | 15004 (4/895) | 43444 (4/895) | 8912 (4/895) | 29976 (4/895) | 9908 (4/895) | 899 |
-| IM | 18004 (3/772) | 39889 (3/772) | 2233 (1/774) | 7494 (1/774) | 18767 (3/772) | 775 |
-| TRclaude | 4437 (1/662) | 14558 (1/662) | NO MEDIDO (0/663) | NO MEDIDO (0/663) | 9699 (1/662) | 663 |
-| DESCONOCIDO | 8874 (2/3350) | 25862 (2/3350) | NO MEDIDO (0/3352) | NO MEDIDO (0/3352) | 18883 (2/3350) | 3352 |
+| Rol | Sistema | Instrucciones | Memoria | Skills | Herramientas | Resto | Cota | Sin perfil |
+|---|---:|---:|---:|---:|---:|---:|---|---:|
+| CO | 15690 | 43880 | 6682 | 22482 | 16615 | 160257 | COTA_VIOLADA | 895 |
+| IM | 13567 | 25379 | 2233 | 7494 | 10648 | 83273 | COTA_VIOLADA | 778 |
+| TRclaude | 4437 | 14558 | NO MEDIDO | NO MEDIDO | 9699 | 3309 | cumple | 662 |
+| DESCONOCIDO | 8874 | 25862 | NO MEDIDO | NO MEDIDO | 18883 | 17092 | cumple | 3353 |
 
-La cota del resto se declara por sesion: diferencia exacta entre el total y la suma de categorias disponibles; no se recorta a cero. Las categorias "instrucciones" y "memoria" siguen la frontera del registro (puede haber memoria dentro de instrucciones o de mensajes developer).
+La cota por sesion medida es `atribuido_sesion >= FRAC_ATRIB_MIN * total_sesion`, con `FRAC_ATRIB_MIN = 0.5`, derivada del fixture sintetico completo: sus cinco categorias convertidas cubren exactamente la mitad del total conocido. Fracciones observadas: CO 0.4183, IM 0.4160, TRclaude 0.8966 y DESCONOCIDO 0.7583. El resto es `total_tokens - suma(convertida)` y puede ser negativo; no se recorta.
+
+COTA NO DETERMINADA en datos reales (estimacion chars/4 no calibrada contra total_tokens real; umbral verificable solo en fixture): CO e IM quedan por debajo de `FRAC_ATRIB_MIN` en esta corrida. La advertencia no maquilla la cifra ni aborta la salida.
+
+Advertencia de muestreo: el perfil procede de 1-4 sesiones por rol (<1 % del total de sesiones); las sesiones sin perfil se informan aparte.
 
 ## Evidencia medida
 
-Comando: `scripts/flight/measure_startup_context.py` sobre JSONL Claude reciente asociado al proyecto, JSONL Codex de las dos fuentes locales y la base OpenCode disponible. Solo se conservaron numeros agregados. La tabla por rol mantuvo sus columnas y semantica existentes.
+Corrida real en solo lectura con el comando `python scripts/flight/measure_startup_context.py` sobre las cuatro transcripciones Claude mas recientes de proyectos cuyo nombre contiene `orquestador`, las cinco sesiones Codex mas recientes combinando `.codex` y `.codex-gamsgo`, y `opencode.db`. Salida de esta corrida: sha12 `a3b8aee64423`. Solo se conservaron numeros agregados.
 
 ## DECISION_HERRAMIENTA_NUEVA
 
