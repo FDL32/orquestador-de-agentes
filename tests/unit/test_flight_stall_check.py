@@ -5715,7 +5715,7 @@ def test_nan_pool_techo_14000_cubre_todas_las_declaraciones_y_frontera(box):
             and isinstance(item.get("limite"), (int, float))
         )
     ]
-    assert len(limites) == 15
+    assert len(limites) == 16
     assert limites == [14000] * len(limites)
     assert config["ensemble_registry"]["uso_maximo_por_tipo"] == {
         "base": 14000,

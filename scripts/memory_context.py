@@ -1041,25 +1041,25 @@ def _run_family(family: str, page: int) -> list[dict] | None:
     return rendered["entries"]
 
 
-# ASIGNACIONES:BEGIN sha=20dbb200f189de32
+# ASIGNACIONES:BEGIN sha=ca2aa85296594071
 # **Asignaciones del vuelo**:
-# refugio comun: codex gpt-5.6-luna,claude claude-sonnet-5
-# - co [alto]: claude:claudeAgent/claude-sonnet-5-5
-# - co_subagentes [medio]: codex gpt-5.6-luna PENDIENTE > claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
-# - supervisora [alto]: claude:claudeAgent/claude-sonnet-5-5
-# - im.builder [alto]: codex gpt-5.6-luna
-# - im.revisor [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
-# - im.v1 [medio]: qwen nan/qwen4-35b-a3b > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
-# - im.subagentes [medio]: codex gpt-5.6-luna PENDIENTE > claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5
-# - tr.triador [medio]: deepseek nan/deepseek-v4-flash variant=high
-# - tr.escritor [alto]: codex gpt-5.6-luna > codex gpt-5.6-luna
-# - tr.revisor [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5 > qwen nan/qwen4-35b-a3b > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
-# - tr.subagentes [base]: gemma nan/gemma4 PENDIENTE > qwen nan/qwen4-35b-a3b > qwen nan/qwen3.6 PENDIENTE
-# - lentes_p34 [medio]: deepseek nan/deepseek-v4-flash > mimo nan/mimo-v2.6-flash > gemini gemini-4-hydrogen-medium > glm nan/glm5.3-flash > qwen nan/qwen4-35b-a3b > qwen nan/qwen3.6 > gemma nan/gemma4 > mistral mistral-large-2512 PENDIENTE > codestral codestral-2508 PENDIENTE > deepseek opencode/deepseek-v4.1-flash-free > glm nan/glm5.3
-# - lente_de_cierre [medio]: claude:claudeAgent_alvarovans/claude-sonnet-5 > claude:claudeAgent/claude-sonnet-5 > qwen nan/qwen4-35b-a3b > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
-# - bucle_retro [medio]: codex gpt-5.6-luna > qwen nan/qwen4-35b-a3b > qwen nan/qwen3.6 > gemma nan/gemma4 > deepseek opencode/deepseek-v4.1-flash-free
-# cambio: edita candidatos y ejecuta render_asignaciones.py --apply.
-# no derivados: role_models y role_assignments reservados.
+# refugio comun:codex gpt-5.6-luna,claude claude-sonnet-5
+# -co[alto]:claude:claudeAgent/claude-sonnet-5-5
+# -co_subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
+# -supervisora[alto]:claude:claudeAgent/claude-sonnet-5-5
+# -im.builder[alto]:codex gpt-5.6-luna
+# -im.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
+# -im.v1[medio]:qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+# -im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
+# -tr.triador[medio]:deepseek nan/deepseek-v4-flash variant=high
+# -tr.escritor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna
+# -tr.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+# -tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6 PENDIENTE
+# -lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>glm nan/glm5.3-flash>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3
+# -lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+# -bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+# cambio:edita candidatos y ejecuta render_asignaciones.py --apply.
+# no derivados:role_models y role_assignments reservados.
 # ASIGNACIONES:END
 
 
