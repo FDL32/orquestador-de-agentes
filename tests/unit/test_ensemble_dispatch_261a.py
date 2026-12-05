@@ -328,7 +328,7 @@ def _premium_config() -> dict:
 
 
 def test_watchdog_child_authorization_is_forwarded_and_consumed_once(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ):
     config = _premium_config()
     payload = tmp_path / "payload.md"
@@ -378,10 +378,21 @@ def test_watchdog_child_authorization_is_forwarded_and_consumed_once(
     anchor_index = mutant_argv.index("--peticion-anchor")
     del mutant_argv[anchor_index : anchor_index + 2]
     assert ed.main(mutant_argv[2:]) != 0
+    assert "[BLOCKED]" in capsys.readouterr().err
     mutant_ledger = mutant_flight / "autorizacion_cadena.ledger.jsonl"
     assert (
         not mutant_ledger.exists()
         or not mutant_ledger.read_text(encoding="utf-8").strip()
+    )
+
+
+def test_no_substitute_help_documents_launcher_clause(capsys):
+    with pytest.raises(SystemExit):
+        ed.main(["loop-round", "--help"])
+    out = capsys.readouterr().out
+    assert "--no-substitute" in out
+    assert "el lanzador pasa el flag cuando el usuario nombra lentes" in " ".join(
+        out.split()
     )
 
 
