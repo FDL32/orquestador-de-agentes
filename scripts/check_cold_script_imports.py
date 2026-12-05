@@ -66,6 +66,7 @@ class ImportRecord:
     line: int
     kind: str
     function: ast.FunctionDef | ast.AsyncFunctionDef | None
+    module_dir: Path | None
 
 
 @dataclass(frozen=True)
@@ -178,8 +179,9 @@ def _is_dual_script_import(module: str, sibling_names: set[str]) -> bool:
 class _ImportCollector(ast.NodeVisitor):
     """Collect reachable scripts imports while preserving function context."""
 
-    def __init__(self, script_dir: Path) -> None:
+    def __init__(self, script_dir: Path, root: Path) -> None:
         self.script_dir = script_dir
+        self.root = root.resolve()
         self.records: list[ImportRecord] = []
         self.module_helpers: set[str] = set()
         self._functions: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
@@ -249,14 +251,20 @@ class _ImportCollector(ast.NodeVisitor):
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
-            if alias.name.startswith("scripts") and not self._excluded(alias.name):
+            module_dir = self._module_dir(alias.name)
+            if (
+                alias.name.startswith("scripts") or module_dir is not None
+            ) and not self._excluded(alias.name):
                 self._record(alias.name, node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         if (
             node.level == 0
             and node.module
-            and node.module.startswith("scripts")
+            and (
+                node.module.startswith("scripts")
+                or self._module_dir(node.module) is not None
+            )
             and not self._excluded(node.module)
         ):
             self._record(node.module, node)
@@ -265,14 +273,45 @@ class _ImportCollector(ast.NodeVisitor):
         return self._suppressed or _is_dual_script_import(module, self._dual_siblings)
 
     def _record(self, module: str, node: ast.AST) -> None:
+        module_dir = self._module_dir(module)
         self.records.append(
             ImportRecord(
                 module=module,
                 line=getattr(node, "lineno", 0),
                 kind="FUNCION" if self._functions else "MODULO",
                 function=self._functions[-1] if self._functions else None,
+                module_dir=module_dir,
             )
         )
+
+    def _module_dir(self, module: str) -> Path | None:
+        """Before: receive an absolute import spelling.
+        During: retain the existing ``scripts`` class and detect only motor
+            modules outside the script directory.
+        After: return the module directory or ``None`` for out-of-scope names.
+        """
+        if module.startswith("scripts"):
+            return None
+        top = module.split(".", 1)[0]
+        if top in sys.stdlib_module_names or top in {"scripts", "__future__"}:
+            return None
+        if (self.script_dir / f"{top}.py").is_file() or (
+            self.script_dir / top
+        ).is_dir():
+            return None
+        root_module = self.root / top
+        agent_module = self.root / ".agent" / top
+        if (
+            root_module.with_suffix(".py").is_file()
+            or (root_module / "__init__.py").is_file()
+        ):
+            return self.root
+        if (
+            agent_module.with_suffix(".py").is_file()
+            or (agent_module / "__init__.py").is_file()
+        ):
+            return self.root / ".agent"
+        return None
 
 
 def _path_mutation_call(node: ast.AST) -> str | None:
@@ -316,6 +355,8 @@ def _static_path(  # noqa: C901
     node: ast.AST,
     script: Path,
     aliases: dict[str, Path],
+    *,
+    allow_division: bool = False,
 ) -> Path | None:
     """Before: evaluate only the closed R3f Path expression grammar.
     During: resolve ``__file__``, Path, resolve, parent, parents[n], str, and
@@ -331,19 +372,25 @@ def _static_path(  # noqa: C901
         return path.resolve() if path.is_absolute() else None
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         if node.func.id in {"str", "Path"} and len(node.args) == 1:
-            return _static_path(node.args[0], script, aliases)
+            return _static_path(
+                node.args[0], script, aliases, allow_division=allow_division
+            )
         return None
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
         if node.func.attr == "resolve" and len(node.args) == 0:
-            return _static_path(node.func.value, script, aliases)
+            return _static_path(
+                node.func.value, script, aliases, allow_division=allow_division
+            )
         return None
     if isinstance(node, ast.Attribute) and node.attr == "parent":
-        base = _static_path(node.value, script, aliases)
+        base = _static_path(node.value, script, aliases, allow_division=allow_division)
         return base.parent if base is not None else None
     if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute):
         if node.value.attr != "parents":
             return None
-        base = _static_path(node.value.value, script, aliases)
+        base = _static_path(
+            node.value.value, script, aliases, allow_division=allow_division
+        )
         index = node.slice
         if (
             base is None
@@ -355,6 +402,15 @@ def _static_path(  # noqa: C901
             return base.parents[index.value]
         except IndexError:
             return None
+    if (
+        allow_division
+        and isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Div)
+        and isinstance(node.right, ast.Constant)
+        and isinstance(node.right.value, str)
+    ):
+        base = _static_path(node.left, script, aliases, allow_division=True)
+        return base / node.right.value if base is not None else None
     return None
 
 
@@ -402,11 +458,18 @@ def _function_bootstraps(  # noqa: C901
                     if operation == "insert" and len(node.args) > 1
                     else (node.args[0] if operation == "append" and node.args else None)
                 )
-                if (
-                    argument is not None
-                    and _static_path(argument, script, aliases) == root.resolve()
-                ):
-                    return True
+                if argument is not None:
+                    expected = record.module_dir or root.resolve()
+                    evaluated = _static_path(
+                        argument,
+                        script,
+                        aliases,
+                        allow_division=record.module_dir is not None,
+                    )
+                    if evaluated == expected or (
+                        record.module_dir is not None and evaluated is None
+                    ):
+                        return True
             if isinstance(node.func, ast.Name) and node.func.id in module_helpers:
                 return True
     return False
@@ -565,7 +628,7 @@ def _collect_scripts(root: Path, staged: list[str] | None) -> list[Path]:
     return sorted(set(paths))
 
 
-def _analyze_script(root: Path, script: Path) -> list[Finding]:
+def _analyze_script(root: Path, script: Path) -> tuple[list[Finding], int, int]:
     """Before: receive one candidate Python script.
     During: parse imports, run the cold module probe, and apply D2's short circuit.
     After: return every raw finding for this script.
@@ -573,11 +636,17 @@ def _analyze_script(root: Path, script: Path) -> list[Finding]:
     try:
         tree = ast.parse(script.read_text(encoding="utf-8"), filename=str(script))
     except (OSError, SyntaxError) as exc:
-        return [Finding("AST_ERROR", _relative_script(root, script), "", 0, str(exc))]
+        return (
+            [Finding("AST_ERROR", _relative_script(root, script), "", 0, str(exc))],
+            0,
+            0,
+        )
     if not _has_main_block(tree):
-        return []
-    collector = _ImportCollector(script.parent)
+        return [], 0, 0
+    collector = _ImportCollector(script.parent, root)
     records, helpers = collector.collect(tree)
+    scripts_sites = sum(record.module.startswith("scripts") for record in records)
+    motor_sites = sum(record.module_dir is not None for record in records)
     records = [
         record
         for record in records
@@ -592,21 +661,31 @@ def _analyze_script(root: Path, script: Path) -> list[Finding]:
     )
     relative = _relative_script(root, script)
     if module_error is not None:
-        return [
-            Finding("MODULO_ROTO", relative, record.module, record.line, module_error)
-            for record in module_records
-        ]
-    return [
-        Finding(
-            "NO_RESUELVE",
-            relative,
-            record.module,
-            record.line,
-            unresolved[record.module],
+        return (
+            [
+                Finding(
+                    "MODULO_ROTO", relative, record.module, record.line, module_error
+                )
+                for record in module_records
+            ],
+            scripts_sites,
+            motor_sites,
         )
-        for record in function_records
-        if record.module in unresolved
-    ]
+    return (
+        [
+            Finding(
+                "NO_RESUELVE",
+                relative,
+                record.module,
+                record.line,
+                unresolved[record.module],
+            )
+            for record in function_records
+            if record.module in unresolved
+        ],
+        scripts_sites,
+        motor_sites,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -627,9 +706,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         scripts = _collect_scripts(root, args.staged)
         debt = _load_debt(args.debt_file)
-        findings = [
-            finding for script in scripts for finding in _analyze_script(root, script)
-        ]
+        analyzed = [_analyze_script(root, script) for script in scripts]
+        findings = [finding for rows, _, _ in analyzed for finding in rows]
+        scripts_sites = sum(scripts_count for _, scripts_count, _ in analyzed)
+        motor_sites = sum(motor_count for _, _, motor_count in analyzed)
         findings, stale = _apply_debt(findings, debt)
     except ValueError as exc:
         print(f"[check-cold] ERROR: {exc}", file=sys.stderr)
@@ -644,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
             f"[check-cold] {finding.kind} {finding.script}:{finding.line} "
             f"{finding.module} {finding.detail}"
         )
+    print(f"[check-cold] sitios scripts={scripts_sites} motor={motor_sites}")
     print(f"[check-cold] N={len(scripts)} hallazgos={len(findings) + len(stale)}")
     return int(bool(findings or stale))
 

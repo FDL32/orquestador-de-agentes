@@ -489,3 +489,290 @@ if __name__ == "__main__":
     assert result.returncode == 1
     assert result.stdout.count("MODULO_ROTO") == 1
     assert "NO_RESUELVE" not in result.stdout
+
+
+def test_143i_m01_bare_agent_module_import_and_bootstrap_control(
+    tmp_path: Path,
+) -> None:
+    """Before: a module-level bare import targets ``.agent`` in cold mode.
+    During: compare the guard and an explicit ``.agent`` bootstrap.
+    After: the unbootstrapped script is broken and the control is clean.
+    """
+    source = (
+        'from agent_mod import VALUE\n\nif __name__ == "__main__":\n    print(VALUE)\n'
+    )
+    broken = _fixture_repo(
+        tmp_path / "broken",
+        {"scripts/solo_bare.py": source, ".agent/agent_mod.py": "VALUE = 1\n"},
+    )
+    result = _run_guard(broken, "--staged", "scripts/solo_bare.py")
+    assert result.returncode == 1
+    assert result.stdout.count("MODULO_ROTO") == 1
+    actual = subprocess.run(
+        [sys.executable, str(broken / "scripts/solo_bare.py"), "--help"],
+        cwd=tmp_path,
+        env=_cold_environment(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert actual.returncode == 1
+
+    control_source = (
+        "import sys\nfrom pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.agent'))\n"
+        "from agent_mod import VALUE\n"
+        'if __name__ == "__main__":\n    print(VALUE)\n'
+    )
+    control = _fixture_repo(
+        tmp_path / "control",
+        {
+            "scripts/solo_bare.py": control_source,
+            ".agent/agent_mod.py": "VALUE = 1\n",
+        },
+    )
+    result = _run_guard(control, "--staged", "scripts/solo_bare.py")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_143i_m02_deferred_agent_import_uses_same_function_bootstrap(
+    tmp_path: Path,
+) -> None:
+    """Before: a deferred ``.agent`` import lacks a bootstrap.
+    During: verify cold execution and the ``/`` path control.
+    After: only the unbootstrapped case reports ``NO_RESUELVE``.
+    """
+    source = """import argparse
+
+def load():
+    argparse.ArgumentParser().parse_args()
+    from agent_mod import VALUE
+    return VALUE
+
+if __name__ == "__main__":
+    load()
+"""
+    files = {"scripts/a.py": source, ".agent/agent_mod.py": "VALUE = 1\n"}
+    broken = _fixture_repo(tmp_path / "broken", files)
+    result = _run_guard(broken, "--staged", "scripts/a.py")
+    assert result.returncode == 1
+    assert result.stdout.count("NO_RESUELVE") == 1
+    actual = subprocess.run(
+        [sys.executable, str(broken / "scripts/a.py"), "--help"],
+        cwd=tmp_path,
+        env=_cold_environment(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert actual.returncode == 0
+
+    control_source = source.replace(
+        "    from agent_mod import VALUE\n",
+        "    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / '.agent'))\n"
+        "    from agent_mod import VALUE\n",
+    ).replace(
+        "import argparse\n", "import argparse\nimport sys\nfrom pathlib import Path\n"
+    )
+    control = _fixture_repo(
+        tmp_path / "control",
+        {"scripts/a.py": control_source, ".agent/agent_mod.py": "VALUE = 1\n"},
+    )
+    result = _run_guard(control, "--staged", "scripts/a.py")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_143i_m03_root_bootstrap_does_not_resolve_agent_module(
+    tmp_path: Path,
+) -> None:
+    """Before: an evaluable root insertion is not the module directory.
+    During: compare root and ``.agent`` insertion controls.
+    After: root reports ``NO_RESUELVE`` and ``.agent`` is accepted.
+    """
+    template = """import sys
+from pathlib import Path
+
+def load():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / INSERTION))
+    from agent_mod import VALUE
+    return VALUE
+
+if __name__ == "__main__":
+    load()
+"""
+    files = {
+        "scripts/a.py": template.replace("INSERTION", '""'),
+        ".agent/agent_mod.py": "VALUE = 1\n",
+    }
+    broken = _fixture_repo(tmp_path / "broken", files)
+    result = _run_guard(broken, "--staged", "scripts/a.py")
+    assert result.returncode == 1
+    assert result.stdout.count("NO_RESUELVE") == 1
+    control = _fixture_repo(
+        tmp_path / "control",
+        {**files, "scripts/a.py": template.replace("INSERTION", '".agent"')},
+    )
+    result = _run_guard(control, "--staged", "scripts/a.py")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_143i_m04_non_evaluable_agent_bootstrap_is_accepted(tmp_path: Path) -> None:
+    """Before: a function derives the bootstrap path from its parameter.
+    During: inspect the deferred import without evaluating that parameter.
+    After: the local non-evaluable insertion excludes the finding.
+    """
+    source = """import sys
+
+def load(root):
+    sys.path.insert(0, str(root / ".agent"))
+    from agent_mod import VALUE
+    return VALUE
+
+if __name__ == "__main__":
+    load(None)
+"""
+    repo = _fixture_repo(
+        tmp_path,
+        {"scripts/a.py": source, ".agent/agent_mod.py": "VALUE = 1\n"},
+    )
+    result = _run_guard(repo, "--staged", "scripts/a.py")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_143i_m05_sibling_bare_import_is_excluded_but_agent_is_not(
+    tmp_path: Path,
+) -> None:
+    """Before: sibling imports are resolved by the script directory.
+    During: move the same module to ``.agent`` without adding a bootstrap.
+    After: only the moved module is reported.
+    """
+    source = 'from sibling_mod import VALUE\n\nif __name__ == "__main__":\n    print(VALUE)\n'
+    sibling = _fixture_repo(
+        tmp_path / "sibling",
+        {"scripts/a.py": source, "scripts/sibling_mod.py": "VALUE = 1\n"},
+    )
+    result = _run_guard(sibling, "--staged", "scripts/a.py")
+    assert result.returncode == 0, result.stdout + result.stderr
+    moved = _fixture_repo(
+        tmp_path / "agent",
+        {"scripts/a.py": source, ".agent/sibling_mod.py": "VALUE = 1\n"},
+    )
+    result = _run_guard(moved, "--staged", "scripts/a.py")
+    assert result.returncode == 1
+    assert result.stdout.count("MODULO_ROTO") == 1
+
+
+def test_143i_m06_stdlib_and_absent_third_party_are_ignored(tmp_path: Path) -> None:
+    """Before: stdlib and absent third-party names are not motor modules.
+    During: create the absent name only in the control fixture.
+    After: the baseline is clean and the motor module is reported.
+    """
+    source = """import json
+
+def load():
+    import modulo_inexistente_tr170
+    return modulo_inexistente_tr170.VALUE
+
+if __name__ == "__main__":
+    print(json.dumps({}))
+"""
+    baseline = _fixture_repo(tmp_path / "baseline", {"scripts/a.py": source})
+    result = _run_guard(baseline, "--staged", "scripts/a.py")
+    assert result.returncode == 0, result.stdout + result.stderr
+    control = _fixture_repo(
+        tmp_path / "control",
+        {
+            "scripts/a.py": source,
+            ".agent/modulo_inexistente_tr170.py": "VALUE = 1\n",
+        },
+    )
+    result = _run_guard(control, "--staged", "scripts/a.py")
+    assert result.returncode == 1
+    assert result.stdout.count("NO_RESUELVE") == 1
+
+
+def test_143i_m07_real_tree_publishes_motor_site_count() -> None:
+    """Before: the real motor tree is the production denominator.
+    During: run the guard in full-tree mode and parse both site classes.
+    After: the tree is clean and the D1 site count is positive.
+    """
+    result = _run_guard(ROOT)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "hallazgos=0" in result.stdout
+    line = next(
+        line for line in result.stdout.splitlines() if "sitios scripts=" in line
+    )
+    parts = dict(item.split("=") for item in line.split()[-2:])
+    assert int(parts["motor"]) > 0
+
+
+def test_143i_m12_root_package_precedes_agent_package(tmp_path: Path) -> None:
+    """Before: a package exists in both root locations.
+    During: compare ``.agent`` and root insertion before the import.
+    After: root precedence makes only the root insertion a valid bootstrap.
+    """
+    template = """import sys
+from pathlib import Path
+
+def load():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / LOCATION))
+    import pkgx
+    return pkgx.VALUE
+
+if __name__ == "__main__":
+    load()
+"""
+    files = {
+        "scripts/a.py": template.replace("LOCATION", '".agent"'),
+        "pkgx/__init__.py": "VALUE = 1\n",
+        ".agent/pkgx/__init__.py": "VALUE = 2\n",
+    }
+    agent = _fixture_repo(tmp_path / "agent", files)
+    result = _run_guard(agent, "--staged", "scripts/a.py")
+    assert result.returncode == 1
+    assert result.stdout.count("NO_RESUELVE") == 1
+    root = _fixture_repo(
+        tmp_path / "root",
+        {**files, "scripts/a.py": template.replace("LOCATION", '""')},
+    )
+    result = _run_guard(root, "--staged", "scripts/a.py")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_143i_m13_division_path_is_fail_closed_for_foreign_directory(
+    tmp_path: Path,
+) -> None:
+    """Before: static ``/`` paths distinguish foreign and ``.agent`` targets.
+    During: run both fixtures with the same deferred motor import.
+    After: the foreign path reports and the module directory path excludes it.
+    """
+    template = """import sys
+from pathlib import Path
+
+def load():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / LOCATION))
+    from agent_mod import VALUE
+    return VALUE
+
+if __name__ == "__main__":
+    load()
+"""
+    foreign = _fixture_repo(
+        tmp_path / "foreign",
+        {
+            "scripts/a.py": template.replace("LOCATION", '"otro"'),
+            ".agent/agent_mod.py": "VALUE = 1\n",
+        },
+    )
+    result = _run_guard(foreign, "--staged", "scripts/a.py")
+    assert result.returncode == 1
+    assert result.stdout.count("NO_RESUELVE") == 1
+    agent = _fixture_repo(
+        tmp_path / "agent",
+        {
+            "scripts/a.py": template.replace("LOCATION", '".agent"'),
+            ".agent/agent_mod.py": "VALUE = 1\n",
+        },
+    )
+    result = _run_guard(agent, "--staged", "scripts/a.py")
+    assert result.returncode == 0, result.stdout + result.stderr
