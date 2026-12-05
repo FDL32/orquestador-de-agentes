@@ -971,12 +971,13 @@ def test_m04_out_falla_cerrado_sin_tocar_corpus_ni_ficha(tmp_path: Path) -> None
     cid = "WOT-2026-104tf"
 
     cases = [
-        ("ficha-no-conforme", {"ficha_text": "redactada_por: codex\n"}),
-        ("corpus-backlog", {"out": BACKLOG_REL}),
-        ("corpus-archive", {"out": ARCHIVE_REL}),
-        ("ficha-candidato", {"out": "ficha"}),
+        ("ficha-no-conforme", 1, {"ficha_text": "redactada_por: codex\n"}),
+        ("corpus-backlog", 2, {"out": BACKLOG_REL}),
+        ("corpus-archive", 2, {"out": ARCHIVE_REL}),
+        ("ficha-candidato", 2, {"out": "ficha"}),
         (
             "out-json",
+            2,
             {"out": tmp_path / "recibo-e.json", "out_json": tmp_path / "otro.json"},
         ),
     ]
@@ -984,7 +985,7 @@ def test_m04_out_falla_cerrado_sin_tocar_corpus_ni_ficha(tmp_path: Path) -> None
     def snapshot(paths: list[Path]) -> dict[Path, str]:
         return {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
 
-    for label, options in cases:
+    for label, expected_rc, options in cases:
         ficha = repo / ".agent" / "collaboration" / f"FICHA_{cid}.md"
         ficha.write_text(
             options.get("ficha_text", FICHA_CARRIL_CONFORME), encoding="utf-8"
@@ -1010,7 +1011,7 @@ def test_m04_out_falla_cerrado_sin_tocar_corpus_ni_ficha(tmp_path: Path) -> None
             *args,
             create_ficha=False,
         )
-        assert rc in (1, 2), label
+        assert rc == expected_rc, label
         assert stdout == "", label
         assert "--out" in stderr or "ficha" in stderr.lower(), label
         assert snapshot(tracked) == before, label
