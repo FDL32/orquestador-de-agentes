@@ -1135,3 +1135,127 @@ def test_format_prints_motor_proyecto_label_instead_of_motor(tmp_path) -> None:
     assert text.startswith("[memory-health] motor-proyecto:"), (
         f"_format must start with 'motor-proyecto:', got: {text}"
     )
+
+
+def _motor_empty_127r(root: Path) -> Path:
+    root.mkdir(parents=True)
+    (root / "bus").mkdir()
+    (root / "bus" / "memory_loader.py").write_text("# motor", encoding="utf-8")
+    return root
+
+
+def _valid_obs_127r() -> dict:
+    return {
+        "timestamp": "2026-10-01T00:00:00Z",
+        "topic": "algo-valido",
+        "signal": "Una observacion valida con longitud suficiente para el contrato",
+        "source": "session-2026-10-01",
+        "domain": "testing",
+        "applies_to": "code",
+        "confidence": 0.9,
+        "source_ticket": "WOT-2026-001a",
+        "id": "obs-1",
+    }
+
+
+def _root_one_127r(tmp: Path) -> Path:
+    (tmp / "bus").mkdir(parents=True)
+    (tmp / "bus" / "memory_loader.py").write_text("# motor", encoding="utf-8")
+    mem = tmp / ".agent" / "runtime" / "memory"
+    mem.mkdir(parents=True)
+    (mem / "observations.jsonl").write_text(
+        json.dumps(_valid_obs_127r()) + "\n", encoding="utf-8"
+    )
+    (mem / "MEMORY.md").write_text("# MEMORY\n", encoding="utf-8")
+    return tmp
+
+
+def test_127r_m01_motor_empty_reports_no_verificable(tmp_path, capsys) -> None:
+    motor = _motor_empty_127r(tmp_path / "motor_empty")
+    assert main(["--project-root", str(motor)]) == 0
+    out = capsys.readouterr().out
+    assert "-> NO VERIFICABLE: denominador 0 (L1 vacio, L2/L3 ausentes)" in out
+    assert measure_root(motor)["verdict"] == "no_verificable"
+
+    destino = _root_one_127r(tmp_path / "destino")
+    assert main(["--project-root", str(destino)]) == 0
+    out = capsys.readouterr().out
+    assert "-> no dispara" in out
+    assert "-> NO VERIFICABLE" not in out
+    assert measure_root(destino)["verdict"] == "no_dispara"
+
+
+def test_127r_m02_validate_status_and_c_line(tmp_path) -> None:
+    motor = _motor_empty_127r(tmp_path / "a")
+    measure = measure_root(motor, run_validate=True)
+    assert measure["validate_status"] == "absent"
+    assert measure["validate_rc"] is None
+    assert "(c) NO VERIFICABLE" in health._format(measure, "motor")
+
+    destino = _root_one_127r(tmp_path / "b")
+    measure = measure_root(destino, run_validate=False)
+    assert measure["validate_status"] == "skipped_flag"
+    assert "(c) omitido (--skip-validate)" in health._format(measure, "motor")
+
+    measure = measure_root(destino, run_validate=True)
+    assert measure["validate_status"] == "ran"
+    assert "(c) ok" in health._format(measure, "motor")
+
+    absent = measure_root(tmp_path / "no-existe", run_validate=True)
+    assert absent["validate_status"] == "absent"
+    assert absent["validate_rc"] is None
+    assert _fired(absent) == {"b"}
+
+
+def test_127r_m02_ran_rc_nonzero_is_dispara(tmp_path) -> None:
+    obs = _valid_obs_127r()
+    obs["applies_to"] = "documentation"
+    motor = _motor_empty_127r(tmp_path / "drifted")
+    mem = motor / ".agent" / "runtime" / "memory"
+    mem.mkdir(parents=True)
+    (mem / "observations.jsonl").write_text(json.dumps(obs) + "\n", encoding="utf-8")
+    (mem / "MEMORY.md").write_text("# MEMORY\n", encoding="utf-8")
+    measure = measure_root(motor, run_validate=True)
+    assert measure["validate_status"] == "ran"
+    assert measure["validate_rc"] != 0
+    text = health._format(measure, "motor")
+    assert "(c) DISPARA" in text
+    assert "(c) FALLA" not in text
+
+
+def test_127r_m03_json_verdict_per_measure(tmp_path, capsys) -> None:
+    motor = _motor_empty_127r(tmp_path / "jm")
+    assert main(["--project-root", str(motor), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["motor"]["verdict"] == "no_verificable"
+
+    destino = _root_one_127r(tmp_path / "jm2")
+    assert main(["--project-root", str(destino), "--json", "--skip-validate"]) == 0
+    assert json.loads(capsys.readouterr().out)["motor"]["verdict"] in (
+        "dispara",
+        "no_dispara",
+    )
+
+
+def test_127r_m04_cold_run_rc_zero_and_branch(tmp_path) -> None:
+    script = Path(__file__).resolve().parents[2] / "scripts" / "check_memory_health.py"
+    motor = _motor_empty_127r(tmp_path / "cm")
+    result = subprocess.run(
+        [sys.executable, str(script), "--project-root", str(motor)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "-> NO VERIFICABLE" in result.stdout
+
+    destino = tmp_path / "cd"
+    destino.mkdir()
+    result = subprocess.run(
+        [sys.executable, str(script), "--project-root", str(destino)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "-> dispara" in result.stdout
+    assert "-> NO VERIFICABLE" not in result.stdout

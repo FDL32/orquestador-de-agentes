@@ -463,6 +463,21 @@ def _validate_l1(path: Path) -> int | None:
     return result.returncode
 
 
+def _compute_verdict(measure: dict[str, Any]) -> str:
+    if any(t["fired"] for t in measure["triggers"]):
+        return "dispara"
+    l1 = measure["l1"]
+    layers = measure["layers"]
+    if (
+        measure.get("is_motor", False)
+        and l1["parsed"] == 0
+        and not layers["l2"]
+        and not layers["l3"]
+    ):
+        return "no_verificable"
+    return "no_dispara"
+
+
 def measure_root(root: Path, *, run_validate: bool = True) -> dict[str, Any]:
     """Mide UNA raiz y evalua los disparadores (a)-(d) del Bloque 4.0.
 
@@ -475,6 +490,12 @@ def measure_root(root: Path, *, run_validate: bool = True) -> dict[str, Any]:
     l1 = _measure_l1(l1_path)
     l2 = _count_l2_rules(mem / "memory_rules.md")
     stale = _memory_md_staleness(mem)
+    if not run_validate:
+        validate_status = "skipped_flag"
+    elif not l1["present"]:
+        validate_status = "absent"
+    else:
+        validate_status = "ran"
     validate_rc = _validate_l1(l1_path) if run_validate else None
 
     ratio = (l1["noise"] / l1["parsed"]) if l1["parsed"] else 0.0
@@ -541,22 +562,24 @@ def measure_root(root: Path, *, run_validate: bool = True) -> dict[str, Any]:
             "recall_log_lines": _count_recall_log_lines(root),
         }
     is_motor = _is_motor(root)
-    return {
+    result = {
         "root": str(root),
         "l1": {**l1, "noise_ratio": round(ratio, 4)},
         "l2": {**l2, "max_rules": MAX_L2_RULES},
         "memory_md": stale,
         "validate_rc": validate_rc,
+        "validate_status": validate_status,
         "triggers": triggers,
         "layers": layers,
         "warnings": _layer_warnings(layers),
         "growth": growth,
         "is_motor": _is_motor(root),
     }
+    result["verdict"] = _compute_verdict(result)
+    return result
 
 
 def _format(measure: dict[str, Any], label: str) -> str:
-    fired = [t for t in measure["triggers"] if t["fired"]]
     is_motor = measure.get("is_motor", False)
     root_label = "motor" if is_motor and label == "motor" else label
     lines = [f"[memory-health] {root_label}: {measure['root']}"]
@@ -565,7 +588,18 @@ def _format(measure: dict[str, Any], label: str) -> str:
         f"  denominador: L1 parseadas={l1['parsed']} malformadas={l1['malformed']} "
         f"ruido={l1['noise']} con_id={l1['with_id']}"
     )
+    validate_status = measure.get("validate_status", "ran")
     for trig in measure["triggers"]:
+        if trig["id"] == "c":
+            if validate_status == "absent":
+                lines.append(
+                    "  (c) NO VERIFICABLE: validate_observations --strict "
+                    "rc=None (L1 ausente)"
+                )
+                continue
+            if validate_status == "skipped_flag":
+                lines.append("  (c) omitido (--skip-validate)")
+                continue
         mark = "DISPARA" if trig["fired"] else "ok"
         lines.append(f"  ({trig['id']}) {mark}: {trig['detail']}")
     growth = measure.get("growth", {})
@@ -577,11 +611,13 @@ def _format(measure: dict[str, Any], label: str) -> str:
             f" recall_log_lines={growth.get('recall_log_lines', 0)}"
         )
     lines.extend(f"  AVISO: {w}" for w in measure.get("warnings", []))
-    lines.append(
-        "  -> dispara: aplicar prompts/memory_optimization.md"
-        if fired
-        else "  -> no dispara"
-    )
+    verdict = measure.get("verdict") or _compute_verdict(measure)
+    if verdict == "dispara":
+        lines.append("  -> dispara: aplicar prompts/memory_optimization.md")
+    elif verdict == "no_verificable":
+        lines.append("  -> NO VERIFICABLE: denominador 0 (L1 vacio, L2/L3 ausentes)")
+    else:
+        lines.append("  -> no dispara")
     return "\n".join(lines)
 
 
