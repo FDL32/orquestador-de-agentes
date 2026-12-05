@@ -1969,6 +1969,7 @@ def presentation_category(key):
             "presupuesto-nan",
             "p8-sin-tr",
         }
+        or key.startswith("hueco-puestos-")
         or (key.startswith("cola-") and not re.fullmatch(r"cola-[0-9a-f]{8}", key))
     ):
         return "integridad"

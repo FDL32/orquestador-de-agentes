@@ -432,6 +432,26 @@ def test_session_without_ticket_or_slot_token_fails_closed(tmp_path):
     assert item["motivos_no_apta"] == ["ficha_im_no_encontrada"]
 
 
+def test_session_ticket_is_derived_from_brief_marker(tmp_path):
+    """C4: BRIEF_IM<n>_<ticket>_ es una fuente válida de ticket."""
+    module = _load_cola()
+    session = {
+        "code": "IM-314",
+        "role": "implantacion",
+        "slot": "implantacion-sin-ticket",
+        "threadId": "thread-314",
+        "started": "2026-11-28T10:00:00+00:00",
+        "status": "ACTIVA",
+        "brief": "BRIEF_IM1_WOT-2026-200a_revision.md",
+    }
+    paths = {"100a": ["candidate.py"], "200a": ["other.py"]}
+    backlog, registry, fichas = _fixture(
+        tmp_path, sessions=[session], ficha_paths=paths
+    )
+    item = module.cola_apta(backlog, registry, fichas)[0]
+    assert item["apta"] and item["motivos_no_apta"] == []
+
+
 def test_session_with_multiple_slot_tokens_fails_closed(tmp_path):
     """Before: an active IM slot contains two distinct ticket tokens.
 

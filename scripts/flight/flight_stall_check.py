@@ -1245,13 +1245,13 @@ def _hueco_queue_detail(sessions):
     """
     flight_dir = _hueco_flight_dir()
     if flight_dir is None:
-        return None, "flight-dir no medido"
+        return None, "cola NO_MEDIDA: flight-dir no medido"
     backlog = flight_dir.parents[2] / "collaboration" / "backlog.md"
     try:
         queue_checker = _load_queue_checker()
         rows = queue_checker.cola_apta(backlog, CFG.registry, backlog.parent)
     except (OSError, ImportError, TypeError, ValueError) as exc:
-        return None, f"{type(exc).__name__}: {exc}"
+        return None, f"cola NO_MEDIDA: {type(exc).__name__}: {exc}"
     candidates = [
         str(row.get("ticket"))
         for row in rows
@@ -1264,10 +1264,11 @@ def _hueco_queue_detail(sessions):
         for session in sessions
         if session.get("role") == "implantacion" and not _im_tr_ticket(session)
     ]
-    suffix = (
-        f"; sesiones sin ticket derivable: {', '.join(missing[:3])}" if missing else ""
-    )
-    return None, "sin candidato IM-ready" + suffix
+    if missing:
+        return None, "cola NO_MEDIDA: sesiones sin ticket derivable: " + ", ".join(
+            missing[:3]
+        )
+    return None, "cola medida: sin candidato IM-ready"
 
 
 def _hueco_motive_path():
@@ -1330,6 +1331,8 @@ def _hueco_motive_timing(payload, path, now):
             return "fecha de declaracion no medible"
     if until - declared > max_delta:
         return "plazo mayor que el maximo"
+    if until - now > max_delta:
+        return "plazo restante mayor que el maximo"
     return None
 
 
@@ -1440,10 +1443,6 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
     finally:
         if connection is not None:
             connection.close()
-    if not sessions:
-        # An empty registry is a bootstrap/retired-flight state, not evidence
-        # that every IM/TR slot is currently uncovered.
-        return []
     live_ims = [session for session in live_ims if session.get("threadId") in confirmed]
     live_trs = [session for session in live_trs if session.get("threadId") in confirmed]
     counts = {"IM": len(live_ims), "TR": len(live_trs)}
@@ -1469,7 +1468,7 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
         if kind == "IM" and candidates:
             detail = f"hueco IM={gaps[kind]}; candidatos IM-ready: {candidates}"
         elif kind == "IM":
-            detail = f"hueco IM={gaps[kind]}; cola NO_MEDIDA: {queue_cause}"
+            detail = f"hueco IM={gaps[kind]}; {queue_cause}"
         else:
             detail = f"hueco TR={gaps[kind]}"
         if motive_cause not in (None, "ausente"):
@@ -3950,6 +3949,17 @@ def _notify_all(ca, found, a, out, owner="stall"):
             rc = 2
         suffix = " aviso fallido" if r == 2 else ""
         print(f"{level} {key} rc_aviso={r}{suffix} {what}")
+        if level == "URGENTE" and key.startswith("hueco-puestos-"):
+            delivery_reason = "toast-fallido" if r == 2 else None
+            if delivery_reason is None:
+                try:
+                    telegram_active = bool(ca.telegram_activation_present())
+                except Exception:
+                    telegram_active = False
+                if not telegram_active:
+                    delivery_reason = "canal-telegram-desactivado"
+            if delivery_reason is not None:
+                print(f"ENTREGA_HUECO_NO_MEDIDA {key} motivo={delivery_reason}")
     return rc
 
 

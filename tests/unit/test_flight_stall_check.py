@@ -244,6 +244,7 @@ class Box:
         self.monkeypatch = monkeypatch
         self.clock = Clock()
         self.m = _load()
+        self.run_hueco = False
         # All legacy heartbeat tests stay hermetic: indexer-specific tests use
         # the real probe module with an injected registry double below.
         self.m.read_indexer_registry = lambda **_kwargs: {
@@ -327,12 +328,23 @@ class Box:
         n_ev, n_sent = len(self.events), len(self.sent)
         buf = []
         m = mod or self.m
+        original_detect = m._detect
+        if not self.run_hueco:
+
+            def detect_without_hueco(out, state, only=None):
+                found, broken = original_detect(out, state, only)
+                return [
+                    item for item in found if not item[0].startswith("hueco-puestos")
+                ], broken
+
+            m._detect = detect_without_hueco
         old = sys.stdout
         sys.stdout = io_buf = _Buf(buf)
         try:
             rc = m.main([*args, *argv])
         finally:
             sys.stdout = old
+            m._detect = original_detect
         return types.SimpleNamespace(
             rc=rc,
             out=io_buf.text(),
@@ -8964,9 +8976,17 @@ def test_wot146n_b2_candidato_y_cola_no_medida(box, monkeypatch):
                 }
             ]
 
+    class QueueEmpty:
+        def cola_apta(self, *_args):
+            return []
+
     monkeypatch.setattr(box.m, "_load_queue_checker", lambda: Queue())
     found = box.m.check_hueco_puestos({}, {})
     assert "WOT-2026-146n" in found[0][2]
+
+    monkeypatch.setattr(box.m, "_load_queue_checker", lambda: QueueEmpty())
+    found = box.m.check_hueco_puestos({}, {})
+    assert "cola medida: sin candidato IM-ready" in found[0][2]
 
     monkeypatch.setattr(
         box.m,
@@ -8975,6 +8995,26 @@ def test_wot146n_b2_candidato_y_cola_no_medida(box, monkeypatch):
     )
     found = box.m.check_hueco_puestos({}, {})
     assert "NO_MEDIDA" in found[0][2] and "cola rota" in found[0][2]
+
+
+def test_wot146n_c6_cola_no_medida_nombra_im_sin_ticket(box, monkeypatch):
+    """C6: una IM sin ticket derivable queda nombrada como causa NO_MEDIDA."""
+    _wot146n_hueco_fixture(box, 1, 2, {"TR-0", "TR-1"})
+    registry = json.loads(
+        (box.flight / "session_registry.json").read_text(encoding="utf-8")
+    )
+    registry["sessions"][0].pop("ticket")
+    (box.flight / "session_registry.json").write_text(
+        json.dumps(registry), encoding="utf-8"
+    )
+
+    class QueueEmpty:
+        def cola_apta(self, *_args):
+            return []
+
+    monkeypatch.setattr(box.m, "_load_queue_checker", lambda: QueueEmpty())
+    found = box.m.check_hueco_puestos({}, {})
+    assert "NO_MEDIDA" in found[0][2] and "IM-0" in found[0][2]
 
 
 @pytest.mark.parametrize(
@@ -9008,6 +9048,17 @@ def test_wot146n_b2_candidato_y_cola_no_medida(box, monkeypatch):
                 "declarado_por": "CO-1",
                 "hasta": "2099-01-01T00:00:00Z",
                 "declarado_en": "2020-01-01T00:00:00Z",
+            },
+            False,
+        ),
+        (
+            {
+                "tipo": "TR",
+                "motivo": "COLA_VACIA",
+                "texto": "sin triaje",
+                "declarado_por": "CO-1",
+                "hasta": "2099-01-01T00:00:00Z",
+                "declarado_en": "2098-12-31T23:30:00Z",
             },
             False,
         ),
@@ -9057,21 +9108,116 @@ def test_wot146n_b4_detector_normal_y_self_check(box):
     assert box.tick("--self-check", ops=False).rc == 0
 
 
+def test_wot146n_b4_detect_dispatch_really_contains_hueco(box, monkeypatch):
+    """C7: quitar la lambda de _detect deja la prueba sin invocación."""
+    calls = []
+
+    def fake_detector(out, state):
+        calls.append(True)
+        return [("hueco-puestos-tr", "AVISO", "hueco")]
+
+    monkeypatch.setattr(box.m, "check_hueco_puestos", fake_detector)
+    found, broken = box.m._detect({}, {}, only="hueco-puestos")
+    assert found == [("hueco-puestos-tr", "AVISO", "hueco")]
+    assert not broken and calls == [True]
+
+
+def test_wot146n_c3_registry_vacio_es_hueco_total(box):
+    """C3: registry legible y vacío mide los dos huecos, no silencio."""
+    _wot146n_hueco_fixture(box, 0, 0)
+    found = box.m.check_hueco_puestos({}, {})
+    assert {item[0] for item in found} == {"hueco-puestos-im", "hueco-puestos-tr"}
+
+
 def test_wot146n_b6_reconciliation_recaida_con_y_sin_ack(box):
     """B7/R1: resolver el hueco permite que una recaída vuelva a avisar, también tras ACK."""
     _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
-    box.ca.event("hueco-puestos", "AVISO", None, "hueco", False, False, owner="stall")
-    box.m._reconcile(
-        box.ca,
-        {},
-        [("hueco-puestos", "AVISO", "hueco")],
-        types.SimpleNamespace(dry_run=False),
-    )
+    _wot146n_prepare_real_hueco_tick(box, box.monkeypatch)
+    first = box.tick()
+    assert "hueco-puestos-tr" in first.keys
     _wot146n_hueco_fixture(box, 2, 2, {"IM-0", "IM-1", "TR-0", "TR-1"})
-    box.m._reconcile(box.ca, {}, [], types.SimpleNamespace(dry_run=False))
-    assert "event:hueco-puestos" not in box.ca_state()
+    resolved_without_ack = box.tick()
+    assert "resueltas" in resolved_without_ack.out
     _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
-    assert box.m.check_hueco_puestos({}, {})[0][1] == "AVISO"
+    reappeared_without_ack = box.tick()
+    assert "hueco-puestos-tr" in reappeared_without_ack.keys
+    box.m._load_alert().ack("hueco-puestos-tr")
+    _wot146n_hueco_fixture(box, 2, 2, {"IM-0", "IM-1", "TR-0", "TR-1"})
+    box.tick()
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    reappeared_with_ack = box.tick()
+    assert "hueco-puestos-tr" in reappeared_with_ack.keys
+
+
+def _wot146n_prepare_real_hueco_tick(box, monkeypatch):
+    """Route the production tick through the WOT-146n fixture and detector."""
+    cfg = box.m.CFG
+    cfg.ops = box.ops
+    cfg.state = box.ops / "stall_state.json"
+    cfg.motor = box.wt
+    cfg.quota = box.quota
+    cfg.wt_globs = []
+    cfg.free_gb_min = 0
+    cfg.disk_anchor = box.root
+    cfg.t3_n = 0
+    cfg.encargos_tr = None
+    box.run_hueco = True
+    monkeypatch.setattr(box.m, "_resolve_paths", lambda _a, _ops: (cfg, [], False))
+    monkeypatch.setattr(
+        box.m,
+        "_detect",
+        lambda out, state, only=None: (box.m.check_hueco_puestos(out, state), False),
+    )
+    monkeypatch.setattr(box.m, "_check_telegram_channel", lambda *_args: 0)
+    monkeypatch.setattr(box.m, "_check_decisiones_usuario", lambda *_args: 0)
+    monkeypatch.setattr(box.m, "_check_parada_pipeline", lambda *_args: 0)
+    monkeypatch.setattr(box.m, "_check_telegram_poller_liveness", lambda *_args: 0)
+
+
+def test_wot146n_c1_b1_real_tick_usa_claves_emitidas(box, monkeypatch):
+    """C1: el tick real publica la clave concreta y la clasifica como integridad."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    _wot146n_prepare_real_hueco_tick(box, monkeypatch)
+    seen = []
+    box.ca.notify = lambda _title, _what, _dry, **kwargs: seen.append(kwargs) or 0
+    box.ca.telegram_activation_present = lambda: False
+    first = box.tick()
+    box.clock.now += 60
+    second = box.tick()
+    assert first.rc == 1 and second.rc == 1
+    assert "URGENTE hueco-puestos-tr" in second.out
+    assert seen[-1]["presentation"] == "integridad"
+
+
+def test_wot146n_c5_real_tick_linea_entrega_fallida_desactivada_y_ok(box, monkeypatch):
+    """C5: el tick distingue entrega fallida, canal apagado y entrega correcta."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    _wot146n_prepare_real_hueco_tick(box, monkeypatch)
+    box.ca.telegram_activation_present = lambda: True
+    box.ca.notify = lambda *_args, **_kwargs: 2
+    box.tick()
+    box.clock.now += 60
+    failed = box.tick()
+    assert "ENTREGA_HUECO_NO_MEDIDA hueco-puestos-tr" in failed.out
+
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    box.ca.notify = lambda *_args, **_kwargs: 0
+    box.ca.telegram_activation_present = lambda: False
+    box.tick()
+    box.clock.now += 60
+    disabled = box.tick()
+    assert "ENTREGA_HUECO_NO_MEDIDA hueco-puestos-tr" in disabled.out
+
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    box.ca.telegram_activation_present = lambda: True
+    box.ca.notify_telegram = lambda *_args, **_kwargs: {
+        "ok": True,
+        "inactive": False,
+    }
+    box.tick()
+    box.clock.now += 60
+    delivered = box.tick()
+    assert "ENTREGA_HUECO_NO_MEDIDA" not in delivered.out
     box.ca.event("hueco-puestos", "AVISO", None, "hueco", False, False, owner="stall")
     box.m._reconcile(
         box.ca,
@@ -9096,6 +9242,7 @@ def test_wot146n_r3_fila_sin_run_sigue_siendohueco(box):
 def test_wot146n_r4_urgente_fallido_deja_linea_visible(box):
     """R4: un fallo del canal de avisos no se traga el URGENTE."""
     _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    _wot146n_prepare_real_hueco_tick(box, box.monkeypatch)
     box.notify_rc = 2
     box.tick()
     box.clock.now += 60

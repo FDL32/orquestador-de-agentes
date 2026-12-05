@@ -5203,3 +5203,9 @@ def test_wot248d_d03_cli_ask_y_confirmar_resuelven_por_identidad_viva(
 def test_wot146n_hueco_puestos_es_alerta_de_integridad(ca):
     """R6: el detector sustituido conserva la presentación de integridad."""
     assert ca.m.presentation_category("hueco-puestos") == "integridad"
+
+
+@pytest.mark.parametrize("key", ["hueco-puestos-im", "hueco-puestos-tr"])
+def test_wot146n_claves_reales_hueco_puestos_son_integridad(ca, key):
+    """C1: las claves concretas emitidas por el detector llegan como integridad."""
+    assert ca.m.presentation_category(key) == "integridad"
