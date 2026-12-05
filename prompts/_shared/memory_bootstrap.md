@@ -41,6 +41,10 @@ contador por domain, una seccion `## Family Summaries` con un resumen corto
 eje de "de que TEMA quiero profundizar" (ortogonal al eje de profundidad
 L0/L1/L2). Esa seccion es un INDICE, no el desglose completo.
 
+En el indice de arranque, el bloque local de `Family Summaries` se recorta a
+800 caracteres (`_LOCAL_SUBCAP_CHARS`, `bus/memory_loader.py:811`) para mantener
+acotado el paquete. Usa `--family` para profundizar en una familia sin ese recorte.
+
 Para profundizar verticalmente en un domain concreto, usa el comando real
 `python <MOTOR_ROOT>/scripts/memory_context.py --family <dominio> --page N`.
 `--families` muestra todas las familias, sus conteos y el comando para entrar

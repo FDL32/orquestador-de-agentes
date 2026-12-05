@@ -265,6 +265,50 @@ def test_m07_check_is_passive_and_detects_each_surface_and_key(tmp_path):
     assert render.main(_render_args(render, agents, files, "--check")) == 0
 
 
+def test_print_renders_block_without_writing(tmp_path, capsys):
+    """Before: fixture valida. During: --print calcula y muestra. After: superficies y config no cambian."""
+    render = _load(RENDER_PATH, "render_print")
+    agents = _agents(tmp_path)
+    files = _marked_files(tmp_path)
+    paths = (agents, *files.values())
+    before = {
+        path: (hashlib.sha256(path.read_bytes()).digest(), path.stat().st_mtime_ns)
+        for path in paths
+    }
+
+    assert render.main(_render_args(render, agents, files, "--print")) == 0
+
+    assert "**Asignaciones del vuelo**:" in capsys.readouterr().out
+    after = {
+        path: (hashlib.sha256(path.read_bytes()).digest(), path.stat().st_mtime_ns)
+        for path in paths
+    }
+    assert after == before
+
+
+def test_print_mutant_that_writes_is_caught(tmp_path):
+    """Before: el contrato exige lectura estricta. During: se prueba un mutante escritor. After: la asercion de no escritura lo rechaza."""
+    source = RENDER_PATH.read_text(encoding="utf-8")
+    needle = "if args.print_mode:\n            print(block)\n            return 0"
+    mutant_path = tmp_path / "render_print_mutant.py"
+    mutant_path.write_text(
+        source.replace(
+            needle,
+            "if args.print_mode:\n            for path in paths:\n                path.write_bytes(path.read_bytes() + b'X')\n            print(block)\n            return 0",
+        ),
+        encoding="utf-8",
+    )
+    shutil.copy2(RESOLVER_PATH, tmp_path / "resolver_asignacion.py")
+    mutant = _load(mutant_path, "render_print_mutant")
+    agents = _agents(tmp_path)
+    files = _marked_files(tmp_path)
+    before = {path: path.read_bytes() for path in (agents, *files.values())}
+
+    with pytest.raises(AssertionError):
+        assert mutant.main(_render_args(mutant, agents, files, "--print")) == 0
+        assert {path: path.read_bytes() for path in (agents, *files.values())} == before
+
+
 def _hook_fixture(tmp_path, with_assignments=True):
     """Before: se necesita un destino para el hook. During: copia una configuracion valida y la personaliza. After: devuelve root y config."""
     source = json.loads(

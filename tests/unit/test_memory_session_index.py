@@ -231,6 +231,30 @@ NO_HOOK_DISPATCH_SURFACES = [
 ]
 
 
+def test_trio_templates_share_backend_neutral_memory_step():
+    """Las tres plantillas ordenan bootstrap y nombran los backends sin hook; Claude queda cubierto por hook."""
+    trio = [
+        "prompts/kilo_trio_dispatch/dispatch_manager.template.md",
+        "prompts/kilo_trio_dispatch/dispatch_builder.template.md",
+        "prompts/kilo_trio_dispatch/dispatch_revisor.template.md",
+    ]
+    for rel in trio:
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "memory_context.py --bootstrap" in text
+        assert "OpenCode" in text and "Codex" in text
+    assert "SessionStart" in (
+        ROOT / "prompts/kilo_trio_dispatch/dispatch_manager.template.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_memory_bootstrap_declares_family_summary_subcap():
+    """El contrato del indice declara el recorte local y la puerta --family."""
+    text = (ROOT / "prompts/_shared/memory_bootstrap.md").read_text(encoding="utf-8")
+    assert "800 caracteres" in text
+    assert "_LOCAL_SUBCAP_CHARS" in text
+    assert "--family" in text
+
+
 @pytest.mark.parametrize("rel", NO_HOOK_DISPATCH_SURFACES)
 def test_no_hook_dispatch_surfaces_order_the_memory_bootstrap(rel):
     """Ronda 4 #50: Kilo/Codex/subagentes no tienen hook SessionStart; la unica

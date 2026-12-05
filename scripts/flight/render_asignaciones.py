@@ -187,6 +187,7 @@ def _parser():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--check", action="store_true")
+    mode.add_argument("--print", dest="print_mode", action="store_true")
     parser.add_argument(
         "--agents-json", type=Path, default=ROOT / ".agent" / "config" / "agents.json"
     )
@@ -205,6 +206,9 @@ def main(argv=None):
             document, assignments
         )
         paths = (args.doc, args.hook, args.memory_context)
+        if args.print_mode:
+            print(block)
+            return 0
         if args.check:
             errors = _check_agents(document, eligible, builder_model, builder_backend)
             errors.extend(_check_surfaces(paths, block))

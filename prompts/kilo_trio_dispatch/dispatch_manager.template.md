@@ -56,7 +56,7 @@ Antes de arrancar, verificar:
 - [ ] El predecesor (Orquestador/PLAN) dejó su despacho en `.agent/planning/vuelo_{{VUELO_ID}}/{{TICKET}}/dispatch_orc_r{{R}}.md` (regla 28)
 - [ ] `check_backlog_contract.py` devolvió exit 0 sobre el backlog (Fase 0.pre del contrato de triaje)
 - [ ] Si scope está en vuelo por otra sesión → `REQUIERE_HUMANO`, NUNCA `APTO_AUTONOMO` (regla PREVIA)
-- [ ] `memory_context.py --recall` corrió (Fase 0.ante) y `find_similar_signals.py` dedupéo (3 superficies)
+- [ ] Memoria cargada: `python scripts/memory_context.py --bootstrap` para OpenCode, Codex y Kilo; Claude Code recibe el indice mediante el hook `SessionStart`. Despues, `--recall` corrio (Fase 0.ante) y `find_similar_signals.py` dedupeo (3 superficies)
 
 ## B5 — Capacidades del modelo
 
