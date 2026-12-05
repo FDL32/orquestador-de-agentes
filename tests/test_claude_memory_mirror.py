@@ -139,6 +139,10 @@ class TestDeriveProjectSlug:
             "c--Users-x--claude-worktrees-r",
         )
 
+    @pytest.mark.skipif(
+        sys.platform != "win32",
+        reason="drive-letter paths only resolve natively on Windows",
+    )
     def test_real_claude_dir_slug(self):
         """A real T3 checkout path maps to Claude Code's exact slug."""
         slug = derive_project_slug(
