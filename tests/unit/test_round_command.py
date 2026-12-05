@@ -32,9 +32,12 @@ def _args(tmp_path: Path, **overrides: str) -> list[str]:
         ("--phase", "NO_PHASE", "phase"),
     ],
 )
-def test_rechaza_argumentos_de_identidad(tmp_path, flag, value, message, capsys):
+def test_rechaza_argumentos_de_identidad(
+    tmp_path, monkeypatch, flag, value, message, capsys
+):
     from scripts.flight import round_command
 
+    _patch_execution(monkeypatch, round_command)
     args = _args(tmp_path)
     args[args.index(flag) + 1] = value
     assert round_command.main(args) != 0
@@ -113,6 +116,15 @@ def _patch_execution(monkeypatch, round_command, check_rc=0, launched=None):
         "_launch_lens",
         lambda **kwargs: launched.append(kwargs) if launched is not None else 0,
     )
+
+
+def test_wrapper_no_escribe_scorecard(tmp_path, monkeypatch):
+    from scripts.flight import round_command
+
+    _patch_execution(monkeypatch, round_command)
+    assert round_command.main(_args(tmp_path)) == 0
+    scorecard = tmp_path / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    assert not scorecard.exists()
 
 
 def test_bundle_grande_se_pasa_como_fichero(tmp_path, monkeypatch):
