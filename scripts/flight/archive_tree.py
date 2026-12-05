@@ -38,7 +38,7 @@ RETIRE_STEP = 1
 CHAIN_LEDGER_NAME = "chain_authority_ledger.jsonl"
 
 
-class ArchiveTreeError(RuntimeError):
+class ArchiveTreeError(p7_common.ArchiveError):
     """A fail-closed precondition or evidence check failed."""
 
 

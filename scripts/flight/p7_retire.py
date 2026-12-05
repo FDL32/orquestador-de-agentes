@@ -25,7 +25,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from scripts.flight import p7_common  # noqa: E402
+from scripts.flight import archive_tree, p7_common  # noqa: E402
 
 
 def _mounted(root: Path) -> bool:
@@ -267,6 +267,17 @@ def _apply_retire(
     index: Path,
     md: Path,
 ) -> int:
+    """Before: ``origin`` has archived evidence ready for retirement.
+    During: fail closed when a process references ``origin``; this probe does
+        not enumerate open handles (L-1), and an unreadable cwd (L-3) leaves
+        only command-line matching available.  It then validates and unlinks.
+    After: return 0 only after the retirement row records the verified removals.
+    """
+    live = archive_tree.active_processes(origin)
+    if live:
+        raise p7_common.ArchiveError(
+            f"proceso vivo referencia el origin ({len(live)}); retirada P7 abortada"
+        )
     _check_index(args.archive_root, args.family, index)
     rows = p7_common.load_jsonl_index(index)
     archived = next(

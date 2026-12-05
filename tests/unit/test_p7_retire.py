@@ -10,7 +10,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from scripts.flight import p7_common, p7_retire
+from scripts.flight import archive_tree, p7_common, p7_retire
 
 from tests.conftest import _rmtree_robust
 
@@ -1079,6 +1079,124 @@ def test_apply_retire_solo_despues_de_archivado(tmp_path: Path) -> None:
         p7_retire.main(_args(origin, archive, digest, approved, "--apply-retire")) == 0
     )
     assert not (origin / "old.md").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Requires the Windows process probe."
+)
+def test_apply_retire_aborta_con_proceso_vivo_en_origin(tmp_path: Path) -> None:
+    """Before: an archived origin has a live child whose cwd is inside it.
+    During: wait for the production probe, then attempt retirement.
+    After: retirement fails and the source plus ledger remain unchanged.
+    """
+    origin, archive, _, digest, approved = _fixture(tmp_path)
+    archive.mkdir()
+    assert (
+        p7_retire.main(_args(origin, archive, digest, approved, "--apply-archive")) == 0
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], cwd=origin
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if child.pid in {pid for pid, _ in archive_tree.active_processes(origin)}:
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail(
+                "live child was not visible to active_processes within 10 seconds"
+            )
+        assert (
+            p7_retire.main(_args(origin, archive, digest, approved, "--apply-retire"))
+            != 0
+        )
+        assert (origin / "old.md").exists()
+        rows = p7_common.load_jsonl_index(archive / "index.jsonl")
+        assert all(row.get("status") != "RETIRADO" for row in rows)
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+
+
+def test_apply_retire_falla_cerrado_si_la_sonda_de_procesos_falla(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: an archive is ready and the process probe is unavailable.
+    During: make the production process-row probe raise its archive error.
+    After: retirement fails closed without deleting the source or ledger row.
+    """
+    origin, archive, _, digest, approved = _fixture(tmp_path)
+    archive.mkdir()
+    assert (
+        p7_retire.main(_args(origin, archive, digest, approved, "--apply-archive")) == 0
+    )
+
+    def fail_probe() -> list[tuple[int, str, str | None, int | None]]:
+        raise archive_tree.ArchiveTreeError("cannot list processes")
+
+    monkeypatch.setattr(archive_tree, "_process_rows", fail_probe)
+    assert (
+        p7_retire.main(_args(origin, archive, digest, approved, "--apply-retire")) != 0
+    )
+    assert (origin / "old.md").exists()
+    rows = p7_common.load_jsonl_index(archive / "index.jsonl")
+    assert all(row.get("status") != "RETIRADO" for row in rows)
+
+
+def test_apply_retire_sin_proceso_vivo_retira_rc0(tmp_path: Path) -> None:
+    """Before: an archived origin has no live process reference.
+    During: run the normal apply-retire transition.
+    After: the source is removed and the final ledger row is RETIRADO.
+    """
+    origin, archive, _, digest, approved = _fixture(tmp_path)
+    archive.mkdir()
+    assert (
+        p7_retire.main(_args(origin, archive, digest, approved, "--apply-archive")) == 0
+    )
+    assert (
+        p7_retire.main(_args(origin, archive, digest, approved, "--apply-retire")) == 0
+    )
+    assert not (origin / "old.md").exists()
+    rows = p7_common.load_jsonl_index(archive / "index.jsonl")
+    assert rows[-1]["status"] == "RETIRADO"
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Requires the Windows process probe."
+)
+def test_caracterizacion_limite_l1_sin_handles(tmp_path: Path) -> None:
+    """Before: a child outside origin holds an open write handle into origin.
+    During: synchronize on stdout and inspect the production process probe.
+    After: the child is absent, documenting that L-1 does not enumerate handles.
+    """
+    origin, _archive, _entry, _digest, _approved = _fixture(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = origin / "old.md"
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys,time; p=sys.stdin.readline().strip(); f=open(p, 'a'); print('ready', flush=True); time.sleep(30)",
+        ],
+        cwd=outside,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert child.stdin is not None
+        assert child.stdout is not None
+        child.stdin.write(str(target) + "\n")
+        child.stdin.flush()
+        assert child.stdout.readline().strip() == "ready"
+        assert child.pid not in {
+            pid for pid, _ in archive_tree.active_processes(origin)
+        }
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
 
 
 def test_reconciliacion_compartida_por_familia_y_precondicion(tmp_path: Path) -> None:
