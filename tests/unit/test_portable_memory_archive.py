@@ -713,8 +713,8 @@ def test_a2_gates_still_work_with_no_archive_at_all(tmp_path: Path, monkeypatch)
 # --- A2, correccion del MANAGER_REVIEW: el cap por recencia ----------------
 #
 # Dos lentes independientes devolvieron CAMBIOS por el mismo motivo: el archive
-# entero (~12400 tokens) llegaba SIN TRUNCAR al pre_compact_hook, justo cuando
-# la sesion compacta por falta de contexto. El cap es la mitigacion.
+# entero (~12400 tokens) llegaba SIN TRUNCAR al canal de contexto, justo cuando
+# la sesion necesitaba memoria por falta de contexto. El cap es la mitigacion.
 
 
 def test_a2_compact_context_caps_the_archive_by_recency(wired: Path):

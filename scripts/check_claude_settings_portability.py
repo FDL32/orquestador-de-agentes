@@ -111,13 +111,13 @@ def check_write_guard_present(settings: dict) -> list[str]:
     return []
 
 
-#: Hooks que INYECTAN contexto. Son los unicos dos del sistema que emiten
-#: `additionalContext`, asi que su ausencia deja al repo sin memoria automatica.
+#: Hooks requeridos para conservar la entrega automatica de contexto. Ambos
+#: deben permanecer declarados aunque cada evento tenga un canal distinto.
 _CONTEXT_HOOKS = ("SessionStart", "PreCompact")
 
 
 def check_context_hooks_present(settings: dict) -> list[str]:
-    """Require the hooks that INJECT memory, not just canonical ones.
+    """Require the hooks that preserve automatic context delivery.
 
     WOT-2026-057b, "barrera del alcance": this gate already bit hard and was
     already wired -- it just never looked where the failure lived. It audited
@@ -126,9 +126,9 @@ def check_context_hooks_present(settings: dict) -> list[str]:
 
     Measured 2026-08-17 on the real destination: it declared only `PreToolUse`
     and this gate returned `rc=0, "OK (portable, fail-closed)"`. Missing were
-    the only TWO hooks in the system that emit `additionalContext` --
-    `SessionStart` and `PreCompact` -- so no agent operating there received
-    memory through ANY channel, neither at session start nor at compaction. And
+    the two required context hooks -- `SessionStart` and `PreCompact` -- were
+    absent, so no agent operating there received memory through ANY channel,
+    neither at session start nor at compaction. And
     the destination is precisely where the 135 TOPOLOGY lessons live, the ones
     that explain where each thing belongs to whoever operates it.
 
@@ -146,8 +146,8 @@ def check_context_hooks_present(settings: dict) -> list[str]:
         return []
     return [
         f"missing context hook(s): {', '.join(missing)}. Sin ellos este repo no "
-        "recibe memoria por NINGUN canal (son los dos unicos que emiten "
-        "additionalContext); declara cada uno con su bootstrap canonico"
+        "recibe memoria por NINGUN canal; declara cada hook requerido con su "
+        "bootstrap canonico"
     ]
 
 

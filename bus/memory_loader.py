@@ -96,9 +96,8 @@ from bus.portable_memory_archive import (  # noqa: E402
 _L1_FALLBACK_LIMIT = 15
 
 # WOT-2026-024r (A2): cap on archive entries handed to `get_compact_context`.
-# `pre_compact_hook.py` injects that string WHOLE and UNTRUNCATED, so an
-# uncapped archive would land 30x the previous payload at the exact moment the
-# session compacts for lack of context.
+# `SessionStart` can inject that string through its bounded context channel, so
+# an uncapped archive would land 30x the previous payload at startup or resume.
 #
 # SWEEP (snapshot 2026-08-03, archive of 175 entries; the numbers are EVIDENCE,
 # the invariant is "bounded", not any particular figure):
@@ -1271,10 +1270,10 @@ def get_compact_context() -> str:
     memory surface that survives a clone.
 
     Unlike `get_review_context` there is no domain to narrow to, so the archive
-    is capped by RECENCY instead: `pre_compact_hook.py` injects this string
-    WHOLE and UNTRUNCATED into `additionalContext`, and the full archive is
-    49526 of 51236 chars (~12400 tokens, measured 2026-08-03) -- a 30x increase
-    delivered at the exact moment the session is compacting for lack of room.
+    is capped by RECENCY instead: `SessionStart` can deliver this string through
+    its bounded `additionalContext` channel, while the full archive is 49526 of
+    51236 chars (~12400 tokens, measured 2026-08-03) -- a 30x increase delivered
+    at startup or resume.
     Reading the archive is the ticket; flooding the hook is not. Two review
     lenses flagged this independently and both were right: capping a regression
     introduced by this same change is mitigation, not new design.
