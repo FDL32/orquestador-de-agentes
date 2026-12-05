@@ -58,7 +58,7 @@ def render_block(asignaciones, backend_keys):
     common_refuge = ",".join(
         _description(item, backend_keys, resolver) for item in common_refuge_data
     )
-    lines.append("refugio comun:" + common_refuge)
+    lines.append("refugio:" + common_refuge)
     for post in resolver.PUESTOS:
         data = asignaciones[post]
         candidates = []
@@ -68,9 +68,9 @@ def render_block(asignaciones, backend_keys):
                 label += " PENDIENTE"
             candidates.append(label)
         candidate_text = ">".join(candidates)
-        lines.append(f"-{post}[{data['nivel']}]:{candidate_text}")
-    lines.append("cambio:edita candidatos y ejecuta render_asignaciones.py --apply.")
-    lines.append("no derivados:role_models y role_assignments reservados.")
+        lines.append(f"- {post}[{data['nivel']}]:{candidate_text}")
+    lines.append("cambio:edita candidatos;render_asignaciones.py --apply.")
+    lines.append("no derivados:role_models/role_assignments reservados.")
     return "\n".join(lines)
 
 
