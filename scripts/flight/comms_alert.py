@@ -2121,6 +2121,8 @@ def event(  # noqa: C901
                     telegram_error,
                 )
                 ledger_append(telegram_row)
+            if key.startswith("hueco-puestos-") and not telegram.get("ok"):
+                print(f"ENTREGA_HUECO_NO_MEDIDA {key} motivo=telegram-no-entregado")
     if silenced and rc == 0:
         print(f"toast silenciado (niveles_escritorio={niveles_efectivos})")
     return 0 if rc == 0 else 2

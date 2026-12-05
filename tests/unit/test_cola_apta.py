@@ -12,6 +12,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 
 MODULE_PATH = (
     Path(__file__).resolve().parents[2] / "scripts" / "flight" / "cola_apta.py"
@@ -784,3 +786,17 @@ def test_separator_row_is_not_a_backlog_entry(tmp_path):
         "WOT-2026-100b",
         "WOT-2026-100a",
     ]
+
+
+@pytest.mark.parametrize(
+    "slot, brief",
+    [
+        ("implantacion-sin-ticket", "F/diseno/im1/BRIEF_IM1_200a_revision_v1.md"),
+        ("im-200a", "F/diseno/im1/BRIEF_IM1_100a_antiguo_v1.md"),
+    ],
+)
+def test_session_ticket_uses_real_brief_name_after_slot(tmp_path, slot, brief):
+    """D5: nombre real del brief (ticket corto) y precedencia slot antes que brief."""
+    module = _load_cola()
+    session = {"slot": slot, "brief": brief}
+    assert module._session_ticket(session) == "200a"

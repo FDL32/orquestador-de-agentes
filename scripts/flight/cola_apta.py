@@ -22,7 +22,7 @@ FLT_HEADER_RE = re.compile(
 ACTIVE_CHECKER_NAME = "check_cell_conformance"
 SLOT_TICKET_RE = re.compile(r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])")
 BRIEF_TICKET_RE = re.compile(
-    r"BRIEF_IM\d+_(?:WOT|WT)-\d{4}-(\d{3}[a-z])_", re.IGNORECASE
+    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d{3}[a-z])_", re.IGNORECASE
 )
 
 
@@ -159,8 +159,8 @@ def _session_ticket(session):
         return _short_ticket(ticket)
     slot = str(session.get("slot") or "")
     tokens = set(SLOT_TICKET_RE.findall(slot))
-    brief = str(session.get("brief") or "")
-    tokens.update(BRIEF_TICKET_RE.findall(brief))
+    if not tokens:
+        tokens = set(BRIEF_TICKET_RE.findall(str(session.get("brief") or "")))
     return next(iter(tokens)) if len(tokens) == 1 else None
 
 

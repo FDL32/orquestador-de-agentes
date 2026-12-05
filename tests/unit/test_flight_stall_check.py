@@ -9249,3 +9249,16 @@ def test_wot146n_r4_urgente_fallido_deja_linea_visible(box):
     result = box.tick()
     assert result.rc == 2
     assert "URGENTE hueco-puestos" in result.out
+
+
+def test_wot146n_r4_telegram_activo_que_falla_deja_linea(box, monkeypatch):
+    """R4: el fallo de Telegram no cambia el rc de event, pero se imprime."""
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
+    _wot146n_prepare_real_hueco_tick(box, monkeypatch)
+    box.ca.notify = lambda *_args, **_kwargs: 0
+    box.ca.telegram_activation_present = lambda: True
+    box.ca.notify_telegram = lambda *_args, **_kwargs: {"ok": False, "error": "x"}
+    box.tick()
+    box.clock.now += 60
+    failed = box.tick()
+    assert "ENTREGA_HUECO_NO_MEDIDA hueco-puestos-tr motivo=telegram" in failed.out

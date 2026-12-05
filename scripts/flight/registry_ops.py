@@ -102,6 +102,9 @@ RC_LOCK_RELEASE = 6
 CUTOFF_DATE = "2026-11-10"  # espejo de check_cell_conformance.CUTOFF_DATE
 CANONICAL_ROLES = ("implantacion", "triaje", "orquestadora", "supervisora")
 TICKET_RE = re.compile(r"(?:WOT|WT)-\d{4}-\d+[a-z]", re.IGNORECASE)
+BRIEF_TICKET_RE = re.compile(
+    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z])_", re.IGNORECASE
+)
 NON_CANONICAL_CLOSURE_PREFIXES = ("settled", "completed", "completada")
 _CELL_CHECKER = None
 _ASSIGNMENT_RESOLVER = None
@@ -784,11 +787,12 @@ def _session_for_alta(args, data):  # noqa: C901
         item["ticket"] = _validate_ticket(ticket)
         brief = item.get("brief")
         brief_tickets = (
-            {ticket.casefold() for ticket in TICKET_RE.findall(brief)}
+            {found.casefold() for found in BRIEF_TICKET_RE.findall(brief)}
             if isinstance(brief, str)
             else set()
         )
-        if brief_tickets and item["ticket"].casefold() not in brief_tickets:
+        short = item["ticket"].rsplit("-", 1)[-1].casefold()
+        if brief_tickets and short not in brief_tickets:
             raise RegistryError(
                 "--ticket no coincide con el ticket declarado en --brief", RC_INVALID
             )

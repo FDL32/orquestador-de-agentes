@@ -5567,3 +5567,18 @@ def test_wot146n_b5_alta_im_exige_ticket_sin_escribir_y_tr_no(tmp_path):
         "wot146n",
     )
     assert tr.returncode == 0
+
+
+def test_wot146n_alta_rechaza_ticket_distinto_del_brief_real(tmp_path):
+    """D4: el nombre real BRIEF_IM<n>_<NNNx>_ contradice a --ticket y no se escribe."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    before = registry.read_bytes()
+    args = _wot_183c_alta_args(role="implantacion", with_cell=True)
+    args += ["--brief", "diseno/im1/BRIEF_IM1_200a_revision_v1.md", "--apply"]
+    result = run_cli(
+        registry, *args, ledger=tmp_path / "l.jsonl", roster=tmp_path / "r.json"
+    )
+    assert result.returncode != 0
+    assert "no coincide" in result.stdout + result.stderr
+    assert registry.read_bytes() == before
