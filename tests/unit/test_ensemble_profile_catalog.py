@@ -29,7 +29,7 @@ import refresh_ensemble_model_catalog as remc  # noqa: E402
 _FIXTURE = _MOTOR_ROOT / "tests" / "fixtures" / "ensemble_model_catalog_snapshot.json"
 
 
-def test_fixture_declares_all_14_active_pairs_and_8_tolerated_legacy_pairs():
+def test_fixture_declares_all_15_active_pairs_and_8_tolerated_legacy_pairs():
     """f1-d06 (v4): el fixture COMMITTED tiene de verdad los conteos que
     declara, medidos contra el agents.json real."""
     import json
@@ -53,7 +53,7 @@ def test_fixture_declares_all_14_active_pairs_and_8_tolerated_legacy_pairs():
         for p in profiles.values()
         if p.get("backend") in ("opencode", "kilo") and p.get("status") == "legacy"
     }
-    assert len(active_pairs) == 14, sorted(active_pairs)
+    assert len(active_pairs) == 15, sorted(active_pairs)
     assert len(legacy_pairs) == 8, sorted(legacy_pairs)
     assert active_pairs <= entries, sorted(active_pairs - entries)
     # codex H-04: los 8 legacy COMPLETOS (7 kilo + 1 opencode historico), no
