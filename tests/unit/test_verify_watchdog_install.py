@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -105,7 +106,7 @@ def _run(
 def test_positive_fixtures_are_hermetic_and_emit_receipt(tmp_path: Path) -> None:
     before = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (MODULE_PATH,)}
     with (
-        patch.object(verify.subprocess, "run", side_effect=AssertionError),
+        patch.object(subprocess, "run", side_effect=AssertionError),
         patch.object(os, "system", side_effect=AssertionError),
         patch.object(socket.socket, "connect", side_effect=AssertionError),
     ):
@@ -138,6 +139,8 @@ def test_integrated_head_rules(tmp_path: Path) -> None:
     rc, _ = _run(tmp_path, _install(tmp_path, head="different"), _rotation(tmp_path))
     assert rc == 2
     rc, _ = _run(tmp_path, _install(tmp_path, integrated_head=""), _rotation(tmp_path))
+    assert rc == 2
+    rc, _ = _run(tmp_path, _install(tmp_path, head=""), _rotation(tmp_path))
     assert rc == 2
 
 

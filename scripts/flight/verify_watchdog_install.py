@@ -10,11 +10,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os  # noqa: F401
 import re
-import socket  # noqa: F401
 import sqlite3
-import subprocess  # noqa: F401
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -96,6 +93,8 @@ def _verify_install(spec: dict[str, Any]) -> tuple[dict[str, Any], str | None, s
         return _reject_install("Heartbeat no admite register", integrated)
     if register and (not isinstance(integrated, str) or not integrated.strip()):
         return _reject_install("register exige integrated_head", integrated)
+    if register and (not isinstance(head, str) or not head.strip()):
+        return _reject_install("register exige head", integrated)
     if integrated and head and integrated != head:
         return _reject_install("head e integrated_head divergen", integrated)
     xml_value = spec.get("task_xml")

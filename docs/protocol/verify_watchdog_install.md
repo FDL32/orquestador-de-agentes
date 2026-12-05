@@ -33,8 +33,9 @@ python scripts/flight/verify_watchdog_install.py \
 `task_xml`. `rotation-spec.json` contiene `db`, `incoming_task`,
 `outgoing_task`, `incoming_thread` y opcionalmente `rotation_json`.
 
-El XML debe declarar `Command`, `Arguments` y `WorkingDirectory`; el comando
-debe terminar en `python.exe`, y los flags deben corresponder al modo.
+El formato del XML debe incluir `Command`, `Arguments` y `WorkingDirectory`.
+El verificador comprueba que `Command` termine en `python.exe` y que los flags
+de `Arguments` correspondan al modo.
 La base SQLite se abre con `mode=ro`. El recibo es la unica escritura y
 devuelve permiso, actor, timestamp, modo, head integrado, resultados y motivos.
 
