@@ -278,7 +278,6 @@ def run(args: argparse.Namespace) -> int:
     for index, (profile, profile_cfg) in enumerate(profiles, start=1):
         result = _launch_lens(
             profile=profile,
-            profile_cfg=profile_cfg,
             backend_key=profile_cfg.get("backend_key", ""),
             bundle=bundle,
             ticket=args.ticket,
@@ -287,7 +286,6 @@ def run(args: argparse.Namespace) -> int:
             loop_id=args.loop_id,
             project_root=args.project_root,
             commit_sha=args.commit_sha,
-            nonce=challenge_nonce,
             challenge_nonce=challenge_nonce,
             data_sensitivity=args.data_sensitivity,
         )

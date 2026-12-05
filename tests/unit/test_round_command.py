@@ -84,7 +84,9 @@ def test_emite_nonce_antes_de_lanzar_y_comparte_sha_nonce(tmp_path, monkeypatch)
     monkeypatch.setattr(
         round_command,
         "_launch_lens",
-        lambda **kwargs: order.append((kwargs["commit_sha"], kwargs["nonce"])) or 0,
+        lambda **kwargs: (
+            order.append((kwargs["commit_sha"], kwargs["challenge_nonce"])) or 0
+        ),
     )
     monkeypatch.setattr(
         round_command,
@@ -299,6 +301,39 @@ def test_t3_argv_loop_round_usa_parser_real_y_t4_propaga_sensibilidad(
     )
     assert parser_help.returncode == 0
     assert "--data-sensitivity" in parser_help.stdout
+
+
+def test_c15_guard_real_declara_phase_y_delivery_authority(tmp_path, monkeypatch):
+    from scripts.flight import round_command
+
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(round_command.subprocess, "run", fake_run)
+    assert (
+        round_command._run_check(tmp_path, "a" * 40, "MANAGER_REVIEW", "repo_motor")
+        == 0
+    )
+    command = captured["command"]
+    assert command[command.index("--phase") + 1] == "MANAGER_REVIEW"
+    assert command[command.index("--delivery-authority") + 1] == "repo_motor"
+    monkeypatch.undo()
+    help_result = subprocess.run(
+        [
+            sys.executable,
+            str(round_command.MOTOR_ROOT / "scripts" / "check_loop_execution.py"),
+            "--help",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_result.returncode == 0
+    assert "--phase" in help_result.stdout
+    assert "--delivery-authority" in help_result.stdout
 
 
 def test_wrapper_no_escribe_scorecard(tmp_path, monkeypatch):
