@@ -41,8 +41,9 @@ def _assert_exact_hook_result(stdout):
         StringIO("not valid json"),
         StringIO("not-json-but-readable"),
         BytesIO(b"\xff\xfe"),
+        _RaisingStdin(UnicodeDecodeError("utf-8", b"", 0, 1, "boom")),
     ],
-    ids=["empty", "invalid-json", "non-json", "invalid-bytes"],
+    ids=["empty", "invalid-json", "non-json", "invalid-bytes", "read-error"],
 )
 def test_main_always_continues_without_using_stdin(stdin):
     stdout = StringIO()
