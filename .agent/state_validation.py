@@ -78,12 +78,34 @@ def is_invalid_plan_id(plan_id: str | None) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def get_status(content: str, marker: str) -> str:
-    """Extrae el estado de un archivo buscando un marcador."""
+def _get_line_marker_value(content: str, marker: str) -> str | None:
+    """Return a marker value only when the marker starts a content line.
+
+    Before: content contains markdown lines and marker is the exact field marker
+            to extract, possibly preceded by indentation or a list hyphen.
+    During: matches each line with optional whitespace and an optional hyphen
+            before the escaped marker, then returns the remaining text.
+    After:  returns the stripped marker value for the first anchored match, or
+            None when the marker appears only in prose or is absent.
+    """
+    pattern = re.compile(r"^\s*(?:-\s*)?" + re.escape(marker) + r"(.*)$")
     for line in content.split("\n"):
-        if marker in line:
-            return line.split(marker)[1].strip()
-    return "UNKNOWN"
+        match = pattern.match(line)
+        if match:
+            return match.group(1).strip()
+    return None
+
+
+def get_status(content: str, marker: str) -> str:
+    """Extrae el estado de un archivo buscando un marcador anclado.
+
+    Before: content contiene el markdown del archivo y marker identifica el
+            campo de estado esperado.
+    During: obtiene el valor solo de una línea que comienza con el marcador.
+    After:  devuelve el estado limpio o ``UNKNOWN`` si no hay coincidencia.
+    """
+    value = _get_line_marker_value(content, marker)
+    return value if value is not None else "UNKNOWN"
 
 
 def get_plan_id(content: str) -> str:
@@ -97,11 +119,15 @@ def get_plan_id(content: str) -> str:
 
 
 def get_plan_type(content: str) -> str:
-    """Extrae el tipo de plan. Valores: IMPLEMENTATION (default) | FINALIZATION."""
-    for line in content.split("\n"):
-        if "**Tipo:**" in line:
-            return line.split(":**")[1].strip().upper()
-    return "IMPLEMENTATION"
+    """Extrae el tipo de plan desde un marcador anclado.
+
+    Before: content contiene el markdown del plan, posiblemente con menciones
+            del marcador dentro de prosa.
+    During: busca ``**Tipo:**`` solo al inicio lógico de una línea.
+    After:  devuelve el valor normalizado a mayúsculas o ``IMPLEMENTATION``.
+    """
+    value = _get_line_marker_value(content, "**Tipo:**")
+    return value.upper() if value is not None else "IMPLEMENTATION"
 
 
 def extract_status_emoji(status_str: str) -> tuple[str, str]:
