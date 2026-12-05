@@ -2,7 +2,7 @@
 """Central memory loader: portable archive (UNION) + best local tier.
 
 Single entry point for project memory across the system (bootstrap, review
-bridge, pre-compact hook, recall gate).
+bridge, compact-context CLI, recall gate).
 
 WHAT IT LOADS, in this order:
 
@@ -25,7 +25,7 @@ Usage:
     from bus.memory_loader import (
         get_bootstrap_context,   # index: archive union + local tier, CAPPED
         get_review_context,      # by domain, UNCAPPED (a review must not lose)
-        get_compact_context,     # pre-compact hook, capped by recency
+        get_compact_context,     # memory_context.py compact mode, capped by recency
         recall_observations,     # expansion gate: full signals, no truncation
     )
 
@@ -371,7 +371,7 @@ def _read_portable_archive() -> list[dict[str, Any]]:
 
     Fail-safe by contract of this module ("never raises"): a corrupt archive
     degrades the context instead of breaking every caller of the loader
-    (bootstrap, review bridge, pre-compact hook). The fail-CLOSED barrier for a
+    (bootstrap, review bridge, compact-context CLI). The fail-CLOSED barrier for a
     corrupt archive is ``validate_observations --strict``, wired in prepush.
     """
 
@@ -432,8 +432,9 @@ def _cap_by_recency(
     """The ``cap`` newest entries, or all of them when under the cap.
 
     WOT-2026-024r (A2). Bounds what `get_compact_context` hands to the
-    pre-compact hook, which injects it untruncated. Sorting is explicit rather
-    than assumed: the archive arrives in file-and-line order (oldest first), so
+    compact mode of `memory_context.py`; SessionStart uses the separately
+    bounded `get_session_index` channel. Sorting is explicit rather than
+    assumed: the archive arrives in file-and-line order (oldest first), so
     slicing without sorting would keep the OLDEST entries -- the exact opposite
     of what a compaction needs.
 
@@ -1262,12 +1263,12 @@ def _filter_rules_by_domain(rules_text: str, domain: str) -> str:
 
 
 def get_compact_context() -> str:
-    """Load combined context for pre-compact: portable archive + L3 + L2.
+    """Load combined context for the compact CLI: portable archive + L3 + L2.
 
     WOT-2026-024r (A2): the tracked archive is now read here too. This gate
-    feeds the pre-compact hook -- the moment a session is about to LOSE its
-    context -- so it was the worst possible place to stay blind to the only
-    memory surface that survives a clone.
+    feeds the ``compact`` mode of ``scripts/memory_context.py``. SessionStart
+    delivers the bounded session index through its own context channel, so this
+    helper is not part of PreCompact output.
 
     Unlike `get_review_context` there is no domain to narrow to, so the archive
     is capped by RECENCY instead: `SessionStart` can deliver this string through
