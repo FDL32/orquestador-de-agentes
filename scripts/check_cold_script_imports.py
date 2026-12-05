@@ -443,11 +443,25 @@ def _function_bootstraps(  # noqa: C901
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target = node.targets[0]
             if isinstance(target, ast.Name):
-                value = _static_path(node.value, script, aliases)
+                value = _static_path(
+                    node.value,
+                    script,
+                    aliases,
+                    allow_division=record.module_dir is not None,
+                )
                 if value is not None:
                     aliases[target.id] = value
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            value = _static_path(node.value, script, aliases) if node.value else None
+            value = (
+                _static_path(
+                    node.value,
+                    script,
+                    aliases,
+                    allow_division=record.module_dir is not None,
+                )
+                if node.value
+                else None
+            )
             if value is not None:
                 aliases[node.target.id] = value
         elif isinstance(node, ast.Call):

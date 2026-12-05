@@ -776,3 +776,41 @@ if __name__ == "__main__":
     )
     result = _run_guard(agent, "--staged", "scripts/a.py")
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_143i_m13b_alias_division_path_is_fail_closed(tmp_path: Path) -> None:
+    """Before: a local alias can carry a statically evaluable division path.
+    During: compare a foreign alias target with the module directory target.
+    After: only the foreign alias reports ``NO_RESUELVE``.
+    """
+    template = """import sys
+from pathlib import Path
+
+def load():
+    p = Path(__file__).resolve().parents[1] / LOCATION
+    sys.path.insert(0, str(p))
+    from agent_mod import VALUE
+    return VALUE
+
+if __name__ == "__main__":
+    load()
+"""
+    foreign = _fixture_repo(
+        tmp_path / "foreign",
+        {
+            "scripts/a.py": template.replace("LOCATION", '"otro"'),
+            ".agent/agent_mod.py": "VALUE = 1\n",
+        },
+    )
+    result = _run_guard(foreign, "--staged", "scripts/a.py")
+    assert result.returncode == 1
+    assert result.stdout.count("NO_RESUELVE") == 1
+    agent = _fixture_repo(
+        tmp_path / "agent",
+        {
+            "scripts/a.py": template.replace("LOCATION", '".agent"'),
+            ".agent/agent_mod.py": "VALUE = 1\n",
+        },
+    )
+    result = _run_guard(agent, "--staged", "scripts/a.py")
+    assert result.returncode == 0, result.stdout + result.stderr
