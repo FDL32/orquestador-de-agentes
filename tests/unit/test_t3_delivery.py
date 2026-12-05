@@ -324,18 +324,44 @@ def test_wot141f_f07_unconfirmed_retry_reuses_delivery_id(tmp_path):
 
 def test_wot141f_cond1_legacy_rows_are_untouched(tmp_path, monkeypatch):
     module = _load()
+    _digest_config(tmp_path)
     rows = [
         {"ref": "confirmed", "source": "stall", "confirmed": True},
         {"ref": "pending", "source": "stall", "delivery_id": "d1"},
         {"ref": "digest", "source": "digest", "confirmed": True},
+        {
+            "ref": "new-accumulated",
+            "source": "stall",
+            "summary": "new",
+            "accumulated": True,
+        },
     ]
     content = "".join(json.dumps(row) + "\n" for row in rows)
     (tmp_path / module.INBOX_NAME).write_text(content, encoding="utf-8")
+    legacy_lines = content.splitlines()[:3]
+    calls = []
     monkeypatch.setattr(
-        module, "wake", lambda *_args, **_kwargs: pytest.fail("wake inesperado")
+        module,
+        "wake",
+        lambda *args, **_kwargs: calls.append(args) or {"status": "ENTREGADO"},
     )
-    assert module.drain_digest(tmp_path) == 0
-    assert (tmp_path / module.INBOX_NAME).read_text(encoding="utf-8") == content
+    assert module.drain_digest(tmp_path) == 1
+    payload = json.loads(calls[0][2])
+    assert payload["notices"] == [
+        {
+            "ref": "new-accumulated",
+            "source": "stall",
+            "created_at": None,
+            "summary": "new",
+            "confirmed": False,
+        }
+    ]
+    final_lines = (
+        (tmp_path / module.INBOX_NAME).read_text(encoding="utf-8").splitlines()
+    )
+    assert final_lines[:3] == legacy_lines
+    final_rows = [json.loads(line) for line in final_lines]
+    assert all("digested" not in row for row in final_rows[:3])
 
 
 def test_wot141f_f08_ast_census_has_no_model_or_subprocess_calls():
@@ -362,6 +388,14 @@ def test_wot141f_f08_ast_census_has_no_model_or_subprocess_calls():
         )
         if path.name == "t3_delivery.py":
             assert subprocess_calls == 0
+            assert not any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "os"
+                and node.func.attr in {"system", "popen"}
+                for node in ast.walk(tree)
+            )
             assert not any(
                 token in name
                 for name in imports
