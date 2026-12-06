@@ -2690,6 +2690,23 @@ def test_obligaciones_citadas_con_fuentes_ciegas_no_emite_aviso(box, monkeypatch
     assert out["obligaciones_ciego"] is True
 
 
+def test_obligaciones_citadas_fuentes_ciegas_conserva_aviso_de_esquema(
+    box, monkeypatch
+):
+    registro = box.flight / "OBLIGACIONES_DIFERIDAS_test.jsonl"
+    registro.write_text(
+        json.dumps({"id": "OD-92", "esquema": 2}) + "\n", encoding="utf-8"
+    )
+    box.m.CFG = types.SimpleNamespace(cola=box.cola)
+    monkeypatch.setattr(
+        box.m, "_decision_source_paths", lambda: ([], ["roster ilegible"])
+    )
+    out = {}
+    found = box.m.check_obligaciones_citadas(out, {})
+    assert found[0][0] == "obligaciones-esquema-OD-92"
+    assert out["obligaciones_ciego"] is True
+
+
 BASE_DETECTOR_NAMES = {
     "quota",
     "cola",

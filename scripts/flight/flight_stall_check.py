@@ -4391,7 +4391,7 @@ def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
     paths, blind = _decision_source_paths()
     if blind or not paths:
         out["obligaciones_ciego"] = True
-        return []
+        return schema_notices
 
     def _read_source(path):
         try:  # noqa: PERF203

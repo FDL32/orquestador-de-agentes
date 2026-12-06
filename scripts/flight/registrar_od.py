@@ -107,7 +107,8 @@ def add(path: Path, values: dict[str, Any]) -> int:
             {
                 "id": f"OD-{number:02d}",
                 "esquema": 2,
-                "fecha": values.get("fecha") or dt.date.today().isoformat(),
+                "fecha": str(values.get("fecha") or "").strip()
+                or dt.date.today().isoformat(),
             }
         )
         _atomic(path, [*rows, row])

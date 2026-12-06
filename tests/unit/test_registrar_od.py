@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import time
@@ -36,6 +37,15 @@ def test_add_rechaza_incompleta_sin_escribir(tmp_path: Path):
     record = _record(tmp_path)
     assert registrar_od.add(record, _args(que="")) != 0
     assert record.read_text(encoding="utf-8") == ""
+
+
+def test_add_fecha_blanca_usa_hoy(tmp_path: Path):
+    record = _record(tmp_path)
+    assert registrar_od.add(record, _args(fecha="   ")) == 0
+    assert (
+        json.loads(record.read_text(encoding="utf-8"))["fecha"]
+        == dt.date.today().isoformat()
+    )
 
 
 def test_add_asigna_id_y_set_state_es_atomico(tmp_path: Path):
