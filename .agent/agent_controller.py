@@ -172,6 +172,10 @@ REVIEW_QUEUE = _LazyPath(lambda: get_collab_dir() / "review_queue.md")
 NOTIFICATIONS = _LazyPath(lambda: get_collab_dir() / "notifications.md")
 TURN_FILE = _LazyPath(lambda: get_collab_dir() / "TURN.md")
 STATE_FILE = _LazyPath(lambda: get_collab_dir() / "STATE.md")
+TICKET_CONTRACTS_FILE = _LazyPath(
+    lambda: get_agent_dir() / "planning" / "ticket_contracts.md"
+)
+BACKLOG_FILE = _LazyPath(lambda: get_collab_dir() / "backlog.md")
 ARCHIVE_DIR = _LazyPath(lambda: get_collab_dir() / "archive")
 AGENTS_CONFIG_PATH = _LazyPath(lambda: get_agent_dir() / "config" / "agents.json")
 
@@ -5568,6 +5572,55 @@ def _enforce_canonical_suite_before_approval(
     return diagnostic
 
 
+def _open_terminal_surfaces(ticket_id: str) -> list[str]:
+    """Find terminal surfaces that remain open after closeout.
+
+    Before: inspect only contract blocks belonging to ``ticket_id`` and its
+    exact backlog row.
+    During: classify non-terminal or missing contract status as open and
+    collect open surfaces in canonical order.
+    After: return the two surface names; an empty list preserves ``closed
+    canonically`` and ``{"status":"closed"}`` with rc=0, while open surfaces
+    use the JSON value ``cascade_emitted_open_surfaces``.
+    """
+    from bus.state_machine import is_terminal_state
+    from scripts.check_backlog_contract import _ticket_has_row
+    from scripts.check_contract_backlog_reconcile import _extract_ticket_id
+
+    ticket_id_re = re.compile(
+        rf"ticket_id:\s*\**\s*({re.escape(ticket_id)})(?![\w-])",
+        re.IGNORECASE,
+    )
+    ticket_re = re.compile(rf"(?<![\w-]){re.escape(ticket_id)}(?![\w-])")
+    contract_path = Path(TICKET_CONTRACTS_FILE)
+    contract_paths = [contract_path] if contract_path.exists() else []
+    if contract_path.parent.exists():
+        contract_paths.extend(sorted(contract_path.parent.glob("TICKET_CONTRACT_*.md")))
+
+    contract_open = False
+    for path in contract_paths:
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeError):
+            continue
+        for block in re.split(r"(?m)^## ", text):
+            if _extract_ticket_id(block, ticket_id_re, ticket_re) != ticket_id:
+                continue
+            match = re.search(r"\*\*status:\*\*\s*(\S+)", block, re.IGNORECASE)
+            if not match or not is_terminal_state(match.group(1).strip(",;")):
+                contract_open = True
+                break
+        if contract_open:
+            break
+
+    open_surfaces = []
+    if contract_open:
+        open_surfaces.append("ticket_contract_not_terminal")
+    if _ticket_has_row(ticket_id, BACKLOG_FILE):
+        open_surfaces.append("backlog_row_alive")
+    return open_surfaces
+
+
 def _handle_manager_approve(  # noqa: C901 - flag handler intentionally branches across validation and closeout
     ticket_id: str, json_output: bool, force_mode: bool, dry_run: bool = False
 ) -> int:
@@ -5848,10 +5901,30 @@ def _handle_manager_approve(  # noqa: C901 - flag handler intentionally branches
     # Release builder lock
     _release_builder_lock(ticket_id)
 
+    open_surfaces = _open_terminal_surfaces(ticket_id)
     if json_output:
-        print(json.dumps({"status": "closed", "ticket_id": ticket_id}, indent=2))
+        if open_surfaces:
+            print(
+                json.dumps(
+                    {
+                        "status": "cascade_emitted_open_surfaces",
+                        "ticket_id": ticket_id,
+                        "open_surfaces": open_surfaces,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(json.dumps({"status": "closed", "ticket_id": ticket_id}, indent=2))
     else:
-        print(f"[OK] Ticket {ticket_id} closed canonically.")
+        if open_surfaces:
+            print(
+                f"[WARN] Ticket {ticket_id}: closeout cascade emitted to bus, "
+                f"but terminal surfaces are still open: {', '.join(open_surfaces)}. "
+                "Not reported as canonically closed."
+            )
+        else:
+            print(f"[OK] Ticket {ticket_id} closed canonically.")
 
     return 0
 

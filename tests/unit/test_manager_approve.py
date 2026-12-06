@@ -717,6 +717,170 @@ def _ma_run_controller(*args: str) -> subprocess.CompletedProcess:
         )
 
 
+class TestManagerApproveOpenSurfaces:
+    """WOT-2026-069c: closeout must expose still-open terminal surfaces."""
+
+    @staticmethod
+    def _write_contract(tmp_path: Path, status: str) -> None:
+        planning_dir = tmp_path / ".agent" / "planning"
+        planning_dir.mkdir(parents=True, exist_ok=True)
+        (planning_dir / "ticket_contracts.md").write_text(
+            "## T-TEST-001 -- Contrato de prueba\n"
+            "- **ticket_id:** WP-TEST-001\n"
+            f"- **status:** {status}\n",
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _write_backlog(tmp_path: Path, *ticket_ids: str) -> None:
+        backlog = tmp_path / ".agent" / "collaboration" / "backlog.md"
+        backlog.write_text(
+            "## Vista rapida\n"
+            + "".join(
+                f"| Media | {ticket_id} | fila de prueba |\n"
+                for ticket_id in ticket_ids
+            ),
+            encoding="utf-8",
+        )
+
+    def _approve(
+        self,
+        temp_bus: EventBus,
+        mock_files: dict,
+        tmp_path: Path,
+        *,
+        json_output: bool,
+        contract_status: str,
+        backlog_ids: tuple[str, ...],
+    ) -> tuple[int, str]:
+        from agent_controller import _handle_manager_approve
+
+        self._write_contract(tmp_path, contract_status)
+        self._write_backlog(tmp_path, *backlog_ids)
+        captured = io.StringIO()
+        with (
+            patch("agent_controller.event_bus", temp_bus),
+            patch("agent_controller.BUS_AVAILABLE", True),
+            patch("agent_controller.WORK_PLAN", mock_files["work_plan"]),
+            patch("agent_controller.EXEC_LOG", mock_files["exec_log"]),
+            patch("agent_controller.TURN_FILE", mock_files["turn"]),
+            patch("agent_controller.STATE_FILE", mock_files["state"]),
+            patch("agent_controller.AGENT_DIR", tmp_path / ".agent"),
+            patch(
+                "agent_controller.TICKET_CONTRACTS_FILE",
+                tmp_path / ".agent" / "planning" / "ticket_contracts.md",
+            ),
+            patch(
+                "agent_controller.BACKLOG_FILE",
+                tmp_path / ".agent" / "collaboration" / "backlog.md",
+            ),
+            patch("agent_controller._check_last_commit", return_value=(True, "")),
+            patch("sys.stdout", captured),
+        ):
+            result = _handle_manager_approve(
+                "WP-TEST-001", json_output=json_output, force_mode=False
+            )
+        return result, captured.getvalue()
+
+    def test_open_surfaces_text_replaces_closed_claim(
+        self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
+    ) -> None:
+        result, output = self._approve(
+            temp_bus,
+            mock_files,
+            tmp_path,
+            json_output=False,
+            contract_status="frozen",
+            backlog_ids=("WP-TEST-001",),
+        )
+        assert result == 0
+        assert "[WARN]" in output
+        assert "closed canonically" not in output
+        assert "ticket_contract_not_terminal" in output
+        assert "backlog_row_alive" in output
+
+    def test_open_surfaces_json_never_closed(
+        self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
+    ) -> None:
+        result, output = self._approve(
+            temp_bus,
+            mock_files,
+            tmp_path,
+            json_output=True,
+            contract_status="frozen",
+            backlog_ids=("WP-TEST-001",),
+        )
+        payload = json.loads(output)
+        assert result == 0
+        assert payload["status"] == "cascade_emitted_open_surfaces"
+        assert payload["open_surfaces"] == [
+            "ticket_contract_not_terminal",
+            "backlog_row_alive",
+        ]
+        assert payload["ticket_id"] == "WP-TEST-001"
+        assert payload["status"] != "closed"
+
+    def test_contract_only_open_named(
+        self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
+    ) -> None:
+        result, output = self._approve(
+            temp_bus,
+            mock_files,
+            tmp_path,
+            json_output=False,
+            contract_status="frozen",
+            backlog_ids=("WP-OTHER-001",),
+        )
+        assert result == 0
+        assert "ticket_contract_not_terminal" in output
+        assert "backlog_row_alive" not in output
+        assert "closed canonically" not in output
+
+    def test_backlog_only_open_named(
+        self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
+    ) -> None:
+        result, output = self._approve(
+            temp_bus,
+            mock_files,
+            tmp_path,
+            json_output=False,
+            contract_status="completed",
+            backlog_ids=("WP-TEST-001",),
+        )
+        assert result == 0
+        assert "backlog_row_alive" in output
+        assert "ticket_contract_not_terminal" not in output
+        assert "closed canonically" not in output
+
+    def test_control_text_keeps_closed_canonical(
+        self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
+    ) -> None:
+        result, output = self._approve(
+            temp_bus,
+            mock_files,
+            tmp_path,
+            json_output=False,
+            contract_status="completed",
+            backlog_ids=("WP-OTHER-001",),
+        )
+        assert result == 0
+        assert "[OK] Ticket WP-TEST-001 closed canonically." in output
+
+    def test_control_json_keeps_closed_status(
+        self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
+    ) -> None:
+        result, output = self._approve(
+            temp_bus,
+            mock_files,
+            tmp_path,
+            json_output=True,
+            contract_status="completed",
+            backlog_ids=("WP-OTHER-001",),
+        )
+        assert result == 0
+        assert json.loads(output)["status"] == "closed"
+
+
 class TestManagerApproveCLIContract:
     """WOT-2026-013u: --manager-approve must honor BOTH --ticket and positional."""
 
