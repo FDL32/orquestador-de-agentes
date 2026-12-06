@@ -1386,7 +1386,7 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
     se puede resolver o todas las rondas estan adjudicadas; en caso contrario
     lista cada ronda de gobierno sin adjudicar.
     """
-    from scripts.ensemble_dispatch import ADJUDICATED_OUTCOMES
+    from scripts.ensemble_dispatch import _adjudicated_cells
     from scripts.init_session_scratch import resolve_current_session_id
 
     name = "Government Rounds Adjudication Check (WOT-2026-048v, closeout)"
@@ -1442,12 +1442,11 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
             is_blocking=True,
         )
 
-    adjudicated = {
-        (row.get("ticket"), row.get("ronda"), row.get("rol"))
-        for row in rows
-        if row.get("event") in ("adjudicacion", "supersede")
-        and row.get("outcome") in ADJUDICATED_OUTCOMES
-    }
+    # WOT-2026-048v: _adjudicated_cells considera auto-resueltas las filas ronda
+    # con outcome=="no-aportacion" (la lente no aporto hallazgo): no requieren
+    # adjudicacion. Declarado; el pairing es por celda (ticket,ronda,rol),
+    # session-agnostic (deuda conocida).
+    adjudicated = set(_adjudicated_cells(rows).keys())
 
     universe = [
         row

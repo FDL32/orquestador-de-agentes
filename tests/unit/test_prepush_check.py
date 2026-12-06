@@ -2157,7 +2157,8 @@ def test_gov_rounds_partial_corruption_skips(tmp_path, monkeypatch):
     assert "no hubo" not in res.output
 
 
-def test_gov_rounds_no_aportacion_does_not_auto_adjudicate(tmp_path, monkeypatch):
+def test_gov_rounds_no_aportacion_is_self_resolved(tmp_path, monkeypatch):
+    """Declara la leniencia canonica: una ronda no-aportacion no requiere adjudicacion."""
     from scripts import init_session_scratch
 
     row = _gov_round_row()
@@ -2169,7 +2170,7 @@ def test_gov_rounds_no_aportacion_does_not_auto_adjudicate(tmp_path, monkeypatch
 
     res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
 
-    assert res.passed is False
+    assert res.passed is True
 
 
 def test_gov_rounds_non_numeric_output_chars_no_crash(tmp_path, monkeypatch):
