@@ -46,6 +46,11 @@ def _assert_no_leak(text: str) -> None:
 def test_c_01_blocked_dumps_and_positive_control():
     blocked = [
         "printenv",
+        "printenv>f",
+        "printenv>>f",
+        "printenv> f",
+        "declare -p>f",
+        "export -p>f",
         "set",
         "Get-ChildItem Env:",
         "env",
@@ -64,6 +69,8 @@ def test_c_01_blocked_dumps_and_positive_control():
             value.encode() not in result.stderr for value in ("X=SECRET", "PATH=SECRET")
         )
     assert _run("env | cut -d= -f1").returncode == 0
+    assert _run("printenv | cut -d= -f1").returncode == 0
+    assert _run("printenv FOO").returncode != 0
 
 
 def test_c_02_name_only_filters_and_controls():
@@ -144,6 +151,9 @@ def test_shell_dump_forms_and_safe_controls():
         'powershell -Command "printenv"',
         'cmd /c "printenv"',
         "cmd /c set",
+        "bash -c printenv",
+        "sh -c printenv",
+        "bash -c printenv > f",
         'bash -c "printenv" > out',
         'bash -c "printenv" extra',
         'bash -lc "printenv"',
@@ -168,6 +178,8 @@ def test_shell_dump_forms_and_safe_controls():
         'powershell -Command "echo hi"',
         'cmd /c "echo hi"',
         "cmd /c echo hi",
+        "bash -c echo hi",
+        "sh -c echo hi",
         'bash -c "echo hi" > out',
         'eval "echo hi"',
         "sudo echo hi",

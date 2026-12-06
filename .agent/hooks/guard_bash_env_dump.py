@@ -7,10 +7,12 @@ After: return zero for an allowed call, or exit two with one fixed diagnostic
 that never contains the command or any environment value.
 
 Residual boundary: Python aliases such as ``e = os.environ; print(e)``,
-exotic interpreters (Perl/Ruby/Node), ``python script.py`` and heredocs, and
-unlisted wrappers such as ``sudo -u X``/``xargs`` are outside this regex-only,
-``python -c`` inspection surface; CO-276 is the follow-up for those forms.
-The non-serializable ``json.dumps(os.environ)`` form is not treated as a leak.
+non-enumerated Python formats (f-strings, ``%`` and ``.format``), files and
+heredocs, exotic interpreters (Perl/Ruby/Node), and unlisted wrappers such as
+``sudo -u X printenv``, ``xargs printenv`` and ``/usr/bin/printenv`` remain
+outside this regex-only, ``python -c`` inspection surface; CO-276 is the
+follow-up. The non-serializable ``json.dumps(os.environ)`` form is not treated
+as a leak.
 """
 
 from __future__ import annotations
@@ -270,25 +272,22 @@ def _wrapper_payload(command: str) -> str | None:
     During: recognize Bash/sh/zsh, PowerShell and cmd payload switches.
     After: return the quoted payload or ``None`` without interpreting it.
     """
-    match = re.search(
-        r"(?:^|\s)(?:bash|sh|zsh)\s+-[A-Za-z]*c\s+(['\"])(.*?)\1|"
-        r"(?:^|\s)(?:pwsh|powershell)\s+-(?:command|c)\s+(['\"])(.*?)\3|"
-        r"(?:^|\s)cmd\s+/c\s+(['\"])(.*?)\5",
-        command,
-        re.IGNORECASE,
-    )
-    if match:
-        return next(
-            (
-                value
-                for value in (match.group(2), match.group(4), match.group(6))
-                if value is not None
-            ),
-            None,
-        )
-    command_match = re.search(r"(?:^|\s)cmd\s+/c\s+([^\s|;&]+)", command, re.IGNORECASE)
-    if command_match:
-        return command_match.group(1)
+    for pattern in (
+        r"(?:^|\s)(?:bash|sh|zsh)\s+-[A-Za-z]*c\s+(['\"])(.*?)\1",
+        r"(?:^|\s)(?:pwsh|powershell)\s+-(?:command|c)\s+(['\"])(.*?)\1",
+        r"(?:^|\s)cmd\s+/c\s+(['\"])(.*?)\1",
+    ):
+        match = re.search(pattern, command, re.IGNORECASE)
+        if match:
+            return match.group(2)
+    for pattern in (
+        r"(?:^|\s)(?:bash|sh|zsh)\s+-[A-Za-z]*c\s+(.+)$",
+        r"(?:^|\s)(?:pwsh|powershell)\s+-(?:command|c)\s+(.+)$",
+        r"(?:^|\s)cmd\s+/c\s+(.+)$",
+    ):
+        match = re.search(pattern, command, re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
     prefix = re.match(r"^(?:eval|sudo)\s+(.+)$", command, re.IGNORECASE)
     if prefix:
         payload = prefix.group(1).strip()
@@ -398,10 +397,10 @@ def _detect(command: str, depth: int = 0) -> str | None:  # noqa: C901
             payload = _wrapper_payload(text)
             if payload and _detect(payload, depth + 1):
                 return "shell wrapper"
-            if re.match(r"^(?:declare\s+-p|export\s+-p)(?:\s|$)", text):
+            if re.match(r"^(?:declare\s+-p|export\s+-p)(?:\s|$|[12]?>)", text):
                 return "shell environment options"
             if re.match(
-                r"^(?:command\s+)?printenv(?:\s|$)", text
+                r"^(?:command\s+)?printenv(?:\s|$|[12]?>)", text
             ) and not _allows_name_filter(stages, index):
                 return "printenv"
             if re.match(r"^(?:command\s+)?set\s*(?:>>|[12]?>)", text):
