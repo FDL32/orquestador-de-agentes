@@ -268,6 +268,19 @@ def _roots_present_in(root: Path, universo: object, revision: str | None) -> boo
     )
 
 
+def _has_motor_link(base_dir: Path) -> bool:
+    """True si ``base_dir`` declara un link de destino (tiene el fichero de link).
+
+    Before: ``base_dir`` es la raiz de contexto del recibo.
+    During: comprueba la existencia de
+        ``.agent/config/motor_destination_link.json`` (el motor nunca lo lleva;
+        un destino siempre si esta instalado).
+    After: un root que DECLARA link es un destino: nunca se mide como fallback
+        aunque sus raices coincidan con las del motor (WOT-2026-231t, revision 2).
+    """
+    return (base_dir / ".agent" / "config" / "motor_destination_link.json").exists()
+
+
 def _resolve_measurement_scope(
     text: str,
     receipt: dict,
@@ -284,10 +297,13 @@ def _resolve_measurement_scope(
         lo autoriza (``allow_base_dir_fallback``), el fallback de ``base_dir``.
     After: devuelve ``(raiz, revision, error)``. En la rama ``repo_motor`` sin
         motor resoluble se falla cerrado con causa nombrada; ``base_dir`` solo se
-        mide si el llamador lo permitio explicitamente (el CLI con ``--base-dir``
-        explicito, que es lo que hace ``rc 0`` con ``--base-dir M`` en m-01); la
-        ADMISION no lo permite, asi que nunca mide el destino "por si acaso"
-        (Objetivo de la ficha y m-02, hueco cazado por las dos lentes P34).
+        mide si el llamador lo autorizo explicitamente (el CLI con ``--base-dir``
+        explicito, que es lo que hace ``rc 0`` con ``--base-dir M`` en m-01) Y ese
+        root no declara link de destino (``_has_motor_link``): un destino -- incluso
+        con ``--base-dir`` explicito -- nunca se mide "por si acaso" aunque sus
+        raices coincidan con las del motor (Objetivo de la ficha y m-02; hueco
+        cazado por las dos lentes P34). La ADMISION no activa el fallback, asi que
+        jamas mide el destino.
 
     Limite declarado: con ``--motor-dir`` (o con el motor resuelto por link) se
     mide el HEAD del motor, no la ``revision`` del recibo -- esa revision apunta
@@ -308,8 +324,10 @@ def _resolve_measurement_scope(
     resolved = _resolve_motor_root(base_dir)
     if resolved is not None:
         return resolved, None, None
-    if allow_base_dir_fallback and _roots_present_in(
-        base_dir, receipt.get("universo"), revision
+    if (
+        allow_base_dir_fallback
+        and not _has_motor_link(base_dir)
+        and _roots_present_in(base_dir, receipt.get("universo"), revision)
     ):
         return base_dir, revision, None
     return (

@@ -614,10 +614,16 @@ def test_motor_scope_resolves_link_and_explicit_motor_dir(tmp_path):
     wrong = _run_scoped(
         tmp_path, text, "--base-dir", str(destination), "--motor-dir", str(destination)
     )
+    forced_ok = _run_scoped(
+        tmp_path, text, "--base-dir", str(destination), "--motor-dir", str(motor)
+    )
 
     assert linked.returncode == 0
     assert direct.returncode == 0
     assert wrong.returncode == 1
+    # Direccion positiva de la rama motor_dir (revision 2): rc 0 midiendo el motor.
+    assert forced_ok.returncode == 0
+    assert "declara recibo valido" in forced_ok.stdout
     assert (
         "esta vacia (0 ficheros encontrados)" in wrong.stderr
         or "no existe" in wrong.stderr
@@ -634,6 +640,91 @@ def test_motor_scope_without_link_fails_closed(tmp_path):
     assert result.returncode == 1
     assert "no se pudo resolver el motor" in result.stderr
     assert "delivery_authority=repo_motor" in result.stderr
+
+
+def _init_destino_agents(tmp_path: Path, name: str) -> Path:
+    """Destino git cuyo AGENTS.md contiene la linea que citan los recibos."""
+    destino = tmp_path / name
+    destino.mkdir()
+    (destino / "AGENTS.md").write_text(
+        "# AGENTS.md - Instrucciones transversales\n", encoding="utf-8"
+    )
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=destino, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=destino, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=destino, check=True)
+    subprocess.run(["git", "add", "AGENTS.md"], cwd=destino, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "base"],
+        cwd=destino,
+        check=True,
+        capture_output=True,
+    )
+    return destino
+
+
+def test_motor_scope_cli_destination_with_link_and_roots_fails_closed(tmp_path):
+    """m-02 (superficie CLI): --base-dir explicito sobre un destino que DECLARA
+    link (aunque roto) con las raices presentes NO mide el destino.
+
+    Hueco de "invariante condicional" cazado por la revision 2: el fallback
+    antiguo media el destino y devolvia rc 0 con un recibo repo_motor cuyas
+    raices (AGENTS.md) existian en ambos repos.
+    """
+    destination = _init_destino_agents(tmp_path, "destination")
+    # Destino DECLARA link pero esta roto (sin motor_root): resolve -> None.
+    (destination / ".agent" / "config").mkdir(parents=True)
+    (destination / ".agent" / "config" / "motor_destination_link.json").write_text(
+        '{"ticket_prefix": "WOT"}\n', encoding="utf-8"
+    )
+    text = (
+        _motor_receipt("WOT-2026-231t")
+        .replace("motor_src: 1", "AGENTS.md: 1")
+        .replace("motor_src/evidencia.md", "AGENTS.md")
+        .replace(
+            'texto: "linea uno"',
+            'texto: "# AGENTS.md - Instrucciones transversales"',
+        )
+    )
+
+    result = _run_scoped(tmp_path, text, "--base-dir", str(destination))
+
+    assert result.returncode == 1
+    assert "no se pudo resolver el motor" in result.stderr
+
+
+def test_legacy_receipt_works_if_scope_gate_missing(tmp_path, monkeypatch):
+    """m-03: sin scope_gate y sin delivery_authority el recibo legacy sigue
+    midiendose en base_dir (default repo_destino); no se degrada a fail-closed.
+
+    Cubre la otra rama de _read_delivery_authority cuando el resolvedor no
+    importa (la rama con mencion de la clave ya la cubre el test de fail-closed).
+    """
+    destination = _init_destino_agents(tmp_path, "destination")
+    legacy = (
+        "PRIMARY_SOURCE_CHECK:\n"
+        "  estado: TIPIFICADA-FORMA\n"
+        "  semantica_certificada: false\n"
+        "  comando: git ls-tree\n"
+        "  cwd: .\n"
+        "  root: .\n"
+        "  fecha: 2026-12-06\n"
+        "  rc: 0\n"
+        "  universo:\n"
+        "    AGENTS.md: 1\n"
+        "  conteo_total: 1\n"
+        "  citas:\n"
+        "    - ruta: AGENTS.md\n"
+        "      linea: 1\n"
+        '      texto: "# AGENTS.md - Instrucciones transversales"\n'
+    )
+    assert guard.check_artifact(legacy, base_dir=destination) is None
+
+    monkeypatch.setitem(sys.modules, "scope_gate", None)
+    assert guard.check_artifact(legacy, base_dir=destination) is None
 
 
 def test_repo_destino_ignores_motor_link(tmp_path):
