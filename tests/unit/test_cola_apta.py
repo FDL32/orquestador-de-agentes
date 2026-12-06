@@ -813,7 +813,7 @@ def test_146p_p01_medida_im_y_no_medido(tmp_path):
     """Before: backlog, registry and ficha are readable.
 
     During: measure the eligible IM queue and then remove its source.
-    After: a readable queue is an integer and a missing backlog is NO_MEDIDO.
+    After: admission without the canonical historical guard is NO_MEDIDO.
     """
     module = _load_cola()
     backlog, registry, fichas = _fixture(
@@ -822,7 +822,7 @@ def test_146p_p01_medida_im_y_no_medido(tmp_path):
     )
     module._IM_MEASURE_CACHE.clear()
     measured = module.medir_im(backlog, registry, fichas)
-    assert isinstance(measured, int) and measured >= 0
+    assert measured is None
     backlog.unlink()
     assert module.medir_im(backlog, registry, fichas) is None
 
@@ -843,9 +843,19 @@ def test_146p_p05_cache_por_sha(tmp_path, monkeypatch):
     monkeypatch.setattr(
         module, "_backlog_rows", lambda path: (calls.append(path), original(path))[1]
     )
-    assert module.medir_im(backlog, registry, fichas) == 1
-    assert module.medir_im(backlog, registry, fichas) == 1
-    assert len(calls) == 1
-    backlog.write_text(backlog.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    assert module.medir_im(backlog, registry, fichas) == 1
-    assert len(calls) == 2
+    assert module.medir_im(backlog, registry, fichas) is None
+    assert module.medir_im(backlog, registry, fichas) is None
+    assert calls == []
+    key = (str(backlog.resolve()), str(registry.resolve()))
+    first = module._IM_MEASURE_CACHE[key]
+    registry.write_text(registry.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    assert module.medir_im(backlog, registry, fichas) is None
+    second = module._IM_MEASURE_CACHE[key]
+    assert calls == []
+    assert first[1] != second[1]
+    ficha = fichas / "FICHA_WOT-2026-100a.md"
+    ficha.write_text(ficha.read_text(encoding="ascii") + "\n", encoding="ascii")
+    assert module.medir_im(backlog, registry, fichas) is None
+    third = module._IM_MEASURE_CACHE[key]
+    assert calls == []
+    assert second[2] != third[2]

@@ -2907,25 +2907,105 @@ def test_cortes_cupo_fallback_visible_con_roster_ilegible(box):
     assert "alvarovans" in found[0][2] and "corte de respaldo" in found[0][2]
 
 
-def test_cola_despachable_ociosa_2_ticks(box):
-    """Before: RS1 reports work for one live IM on consecutive ticks."""
+def test_cola_despachable_ociosa_2_ticks(box, monkeypatch):
+    """Before: RS1 reports work and trace supplies the declared CUPO motive."""
     _write_cell_fixtures(box, 1)
-    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    now = [0.0]
+    monkeypatch.setattr(box.m.time, "time", lambda: now[0])
+    box.m.CFG.ops = box.ops
+    box.m.CFG.quota_soft = 90
+    records = [
+        {"cola_motivo": "SIN_GO"},
+        {
+            "cola_motivo": "CUPO",
+            "destino": "brabander",
+            "quota_accounts": [
+                {"cuenta": "brabander", "block_pct": 98, "estado_operativo": "CAMBIO"}
+            ],
+        },
+    ]
+    (box.ops / "tick_trace.jsonl").write_text(
+        "\n".join(json.dumps(item) for item in records) + "\n", encoding="utf-8"
+    )
+    box.monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 1)
     state = {}
     assert "cola-despachable" in box.m.DETECTOR_NAMES
     assert box.m.check_cola_despachable({}, state) == []
-    found = box.m.check_cola_despachable({}, state)
-    assert found[0][1] == "AVISO" and "1 despachables medidos" in found[0][2]
+    for _ in range(2):
+        now[0] += 600
+        box.m.check_cola_despachable({}, state)
+    now[0] += 600
+    box.m.check_cola_despachable({}, state)
+    now[0] += 600
+    urgent = box.m.check_cola_despachable({}, state)
+    assert urgent[0][1] == "URGENTE" and "brabander" in urgent[0][2]
+    assert "98%" in urgent[0][2]
+    (box.ops / "tick_trace.jsonl").unlink()
+    state = {}
+    assert box.m.check_cola_despachable({}, state) == []
+    now[0] += 600
+    box.m.check_cola_despachable({}, state)
+    now[0] += 600
+    box.m.check_cola_despachable({}, state)
+    now[0] += 600
+    missing_reason = box.m.check_cola_despachable({}, state)
+    assert "motivo NO_DECLARADO" in missing_reason[0][2]
 
 
-def test_cola_despachable_cupo_contraste_cuenta(box):
-    """Before: RS1 supplies a measured queue independent of quota trace data."""
+def test_cola_despachable_cupo_contraste_cuenta(box, monkeypatch):
+    """Before: RS1 counts while trace only supplies the textual motive."""
     _write_cell_fixtures(box, 1)
-    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (3, 0))
+    box.m.CFG.ops = box.ops
+    now = [0.0]
+    monkeypatch.setattr(box.m.time, "time", lambda: now[0])
+    box.m.CFG.ops = box.ops
+    box.m.CFG.quota_soft = 90
+    summary = [{"cuenta": "brabander", "block_pct": 98, "estado_operativo": "CAMBIO"}]
+    (box.ops / "tick_trace.jsonl").write_text(
+        json.dumps(
+            {"cola_motivo": "CUPO", "destino": "brabander", "quota_accounts": summary}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    box.monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 3)
     state = {}
     box.m.check_cola_despachable({}, state)
+    now[0] += 600
     found = box.m.check_cola_despachable({}, state)
-    assert found and "3 despachables medidos" in found[0][2]
+    assert found and "brabander" in found[0][2] and "98%" in found[0][2]
+    (box.ops / "tick_trace.jsonl").write_text(
+        json.dumps(
+            {"cola_motivo": "CUPO", "destino": "brabander", "quota_accounts": None}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    state = {"cola_despachable_ticks": 1, "cola_despachable_last_ts": 0}
+    now[0] = 1200
+    found = box.m.check_cola_despachable({}, state)
+    assert "OTRO" in found[0][2] and "NO_MEDIDO" in found[0][2]
+    (box.ops / "tick_trace.jsonl").write_text(
+        json.dumps(
+            {
+                "cola_motivo": "CUPO",
+                "destino": "brabander",
+                "quota_accounts": [
+                    {
+                        "cuenta": "brabander",
+                        "block_pct": 40,
+                        "estado_operativo": "NORMAL",
+                    }
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    state = {"cola_despachable_ticks": 1, "cola_despachable_last_ts": 1200}
+    now[0] = 1800
+    found = box.m.check_cola_despachable({}, state)
+    assert "OTRO" in found[0][2] and "NO_MEDIDO" in found[0][2]
 
 
 def _ocio_fixture(
@@ -3005,36 +3085,85 @@ def _ocio_fixture(
 def test_cola_despachable_streak_increment(box):
     """Before: two positive RS1 ticks exist. After: the detector emits."""
     _write_cell_fixtures(box, 1)
-    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    box.m.CFG.ops = box.ops
+    box.monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 1)
+    now = [0.0]
+    box.monkeypatch.setattr(box.m.time, "time", lambda: now[0])
     state = {}
     box.m.check_cola_despachable({}, state)
+    now[0] = 600.0
     assert box.m.check_cola_despachable({}, state)[0][0] == "cola-despachable-ociosa"
 
 
 def test_cola_despachable_streak_break(box):
     """Before: a zero measured tick breaks the persisted streak."""
     _write_cell_fixtures(box, 1)
-    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    box.m.CFG.ops = box.ops
+    box.monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 1)
+    now = [0.0]
+    box.monkeypatch.setattr(box.m.time, "time", lambda: now[0])
     state = {}
     box.m.check_cola_despachable({}, state)
-    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (0, 0))
+    now[0] = 600.0
+    box.monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 0)
     assert box.m.check_cola_despachable({}, state) == []
-    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    box.monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 1)
+    now[0] = 1200.0
     box.m.check_cola_despachable({}, state)
+    now[0] = 1800.0
     assert box.m.check_cola_despachable({}, state)
 
 
 def test_cola_despachable_streak_reinicio_gap(box):
     """Before: NO_MEDIDO resets observation. After: two fresh RS1 ticks emit."""
     _write_cell_fixtures(box, 1)
-    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    box.m.CFG.ops = box.ops
+    box.monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 1)
+    now = [0.0]
+    box.monkeypatch.setattr(box.m.time, "time", lambda: now[0])
     state = {}
     box.m.check_cola_despachable({}, state)
-    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (None, 0))
+    box.monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: None)
     assert box.m.check_cola_despachable({}, state) == []
-    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    box.monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 1)
+    now[0] = 2400.0
     box.m.check_cola_despachable({}, state)
+    now[0] = 3000.0
     assert box.m.check_cola_despachable({}, state)
+
+
+def test_146p_h1_h4_cola_temporal_y_por_carril(box, monkeypatch):
+    """Before: RS1 IM and a controllable clock provide positive work.
+
+    During: invoke the detector across short, normal, and long time gaps.
+    After: duplicate calls do not count, long gaps reset, and TR alone is silent.
+    """
+    _write_cell_fixtures(box, 1)
+    box.m.CFG.ops = box.ops
+    now = [1000.0]
+    monkeypatch.setattr(box.m.time, "time", lambda: now[0])
+    monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 5)
+    state = {}
+    assert box.m.check_cola_despachable({}, state) == []
+    now[0] += 30
+    assert box.m.check_cola_despachable({}, state) == []
+    assert state["cola_despachable_ticks"] == 1
+    now[0] += 600
+    aviso = box.m.check_cola_despachable({}, state)
+    assert aviso[0][1] == "AVISO"
+    now[0] += 1900
+    assert box.m.check_cola_despachable({}, state) == []
+    assert state["cola_despachable_ticks"] == 1
+    now[0] += 600
+    box.m.check_cola_despachable({}, state)
+    now[0] += 600
+    box.m.check_cola_despachable({}, state)
+    now[0] += 600
+    urgent = box.m.check_cola_despachable({}, state)
+    assert urgent[0][1] == "URGENTE" and "TR" not in urgent[0][2]
+    monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 0)
+    monkeypatch.setattr(box.m, "_rs1_tr_dispatchables", lambda: 5)
+    assert box.m.check_cola_despachable({}, state) == []
 
 
 def test_cola_abierta_no_go_aviso(box):
@@ -9280,21 +9409,27 @@ def test_146p_p04_cola_consume_rs1_no_trace(box, monkeypatch):
     After: the persisted streak emits from RS1; NO_MEDIDO is blind, not zero.
     """
     _write_cell_fixtures(box, 1)
+    box.m.CFG.ops = box.ops
+    now = [0.0]
+    box.monkeypatch.setattr(box.m.time, "time", lambda: now[0])
     (box.ops / "tick_trace.jsonl").write_text(
         '{"cola_despachable": null}\n', encoding="utf-8"
     )
-    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (2, 0))
+    monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 2)
     state = {}
     assert box.m.check_cola_despachable({}, state) == []
     found = box.m.check_cola_despachable({}, state)
+    now[0] = 600.0
+    found = box.m.check_cola_despachable({}, state)
     assert found and "2 despachables medidos" in found[0][2]
     mixed_state = {}
-    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (2, None))
+    monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 2)
     assert box.m.check_cola_despachable({}, mixed_state) == []
+    now[0] = 1200.0
     mixed = box.m.check_cola_despachable({}, mixed_state)
     assert mixed and "2 despachables medidos" in mixed[0][2]
-    assert "TR NO_MEDIDO" in mixed[0][2]
-    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (None, 0))
+    assert "TR NO_MEDIDO" not in mixed[0][2]
+    monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: None)
     out = {}
     assert box.m.check_cola_despachable(out, state) == []
     assert out["cola_despachable_ciego"] == "NO_MEDIDO"

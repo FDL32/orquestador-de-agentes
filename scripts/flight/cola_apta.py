@@ -293,34 +293,36 @@ def cola_apta(backlog_path, registry_path, fichas_dir=None):
 
 
 def medir_im(backlog_path, registry_path, fichas_dir=None):
-    """Medir los IM despachables con admision completa de ficha.
+    """Intentar medir IM con la admision historica completa.
 
     Before: ``backlog_path`` y ``registry_path`` identifican fuentes de cola
         legibles y ``fichas_dir`` contiene las fichas opcionales.
-    During: leer el backlog, reutilizar la medida cacheada por SHA y contar
-        solo filas elegibles con admision completa de ficha: ``flt_conocido is
-        True`` y ``not flt_conflicto`` (ficha existente, FLT conocido y sin
-        conflicto con sesiones vivas); ``tiene_brief`` no descarta.
-    After: devolver el entero medido o ``None`` cuando falta o falla una fuente;
-        los fallos no se guardan en la cache.
+    During: leer las fuentes baratas y preparar sus huellas, pero no inventar
+        la admision: falta ejecutar ``scripts/check_backlog_admission.py``
+        sobre el commit de alta, con recibo, re-conteo, PRIMARY_SOURCE_CHECK,
+        c-14, concurrencia y barrido de referencias.
+    After: devolver ``None`` (NO_MEDIDO) hasta que exista esa fuente completa;
+        el coste medido es 2621 ms por alta y hasta 206 s para 79 candidatos.
+        ``--check-ficha`` no basta y ``tiene_brief`` no es admision.
     """
     try:
         backlog = Path(backlog_path)
         digest = hashlib.sha256(backlog.read_bytes()).hexdigest()
-        key = (str(backlog.resolve()), str(Path(registry_path).resolve()))
-        cached = _IM_MEASURE_CACHE.get(key)
-        if cached is not None and cached[0] == digest:
-            return cached[1]
-        rows = cola_apta(backlog, registry_path, fichas_dir)
-        count = sum(
-            1
-            for row in rows
-            if isinstance(row, dict)
-            and row.get("apta") is True
-            and row.get("flt_conocido") is True
-            and not row.get("flt_conflicto")
+        registry = Path(registry_path)
+        registry_stat = registry.stat()
+        registry_fp = (registry_stat.st_mtime_ns, registry_stat.st_size)
+        fichas = Path(fichas_dir) if fichas_dir is not None else backlog.parent
+        fichas_fp = tuple(
+            sorted(
+                (path.name, path.stat().st_mtime_ns, path.stat().st_size)
+                for path in fichas.glob("FICHA_*.md")
+            )
         )
+        key = (str(backlog.resolve()), str(registry.resolve()))
+        cached = _IM_MEASURE_CACHE.get(key)
+        if cached is not None and cached[:3] == (digest, registry_fp, fichas_fp):
+            return cached[3]
+        _IM_MEASURE_CACHE[key] = (digest, registry_fp, fichas_fp, None)
     except (OSError, ValueError, TypeError, KeyError):
         return None
-    _IM_MEASURE_CACHE[key] = (digest, count)
-    return count
+    return None

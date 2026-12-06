@@ -104,6 +104,7 @@ QUOTA_READ_MAX = 4096
 DIAG_TICKS = 2
 URGENTE_TICKS = 4
 TICK_GAP_MAX_MIN = 30
+COLA_TICK_MIN_SEPARATION_S = 60
 VIGILANCE_PERIOD_S = 10 * 60
 WATCHDOG_STATE_NAME = "watchdog_state.json"
 OCIO_TICKS_MIN = 2
@@ -2175,14 +2176,15 @@ def _queue_reason(record):
 
 
 def check_cola_despachable(out, st):
-    """Report measured dispatchable work left idle across heartbeat ticks.
+    """Report IM dispatchable work left idle across contiguous heartbeat ticks.
 
-    Before: registry/store configuration and RS1 lane sources are available.
-    During: require fewer than two live IMs and persist a consecutive positive
-        measurement count, without consulting tick trace timestamps.
-    After: return AVISO or URGENTE with the measured total, or remain silent
-        when the queue is empty; a NO_MEDIDO lane never erases another lane's
-        measured work, and only both absent lanes are blind.
+    Before: registry/store configuration and the IM queue source are available.
+    During: measure only ``_rs1_im_dispatchables``; IM NO_MEDIDO is ciego and
+        TR does not participate. Enforce contiguity with
+        ``COLA_TICK_MIN_SEPARATION_S`` and ``TICK_GAP_MAX_MIN``; tick_trace
+        contributes only textual motive through ``_queue_reason``.
+    After: return AVISO or URGENTE with the measured IM total, or remain silent
+        when the IM queue is empty or unmeasured.
     """
     if (
         CFG.registry is None
@@ -2191,8 +2193,8 @@ def check_cola_despachable(out, st):
         or not CFG.store.is_file()
     ):
         return []
-    dispatchable_im, dispatchable_tr = _rs1_measure()
-    if dispatchable_im is None and dispatchable_tr is None:
+    dispatchable_im = _rs1_im_dispatchables()
+    if dispatchable_im is None:
         out["cola_despachable_ciego"] = "NO_MEDIDO"
         return []
     checker = _load_cell_checker()
@@ -2204,27 +2206,39 @@ def check_cola_despachable(out, st):
         connection.close()
     if len(live) >= 2:
         st["cola_despachable_ticks"] = 0
+        st.pop("cola_despachable_last_ts", None)
         return []
-    measured = [
-        value for value in (dispatchable_im, dispatchable_tr) if value is not None
-    ]
-    total = sum(measured)
-    if total <= 0:
-        if dispatchable_im is None or dispatchable_tr is None:
-            out["cola_despachable_ciego"] = "NO_MEDIDO"
+    if dispatchable_im == 0:
         st["cola_despachable_ticks"] = 0
+        st.pop("cola_despachable_last_ts", None)
         return []
-    ticks = st.get("cola_despachable_ticks", 0) + 1
+    now = time.time()
+    previous = st.get("cola_despachable_last_ts")
+    if isinstance(previous, (int, float)) and not isinstance(previous, bool):
+        elapsed = now - previous
+        if elapsed < COLA_TICK_MIN_SEPARATION_S:
+            return []
+        ticks = (
+            1
+            if elapsed > TICK_GAP_MAX_MIN * 60
+            else st.get("cola_despachable_ticks", 0) + 1
+        )
+    else:
+        ticks = 1
     st["cola_despachable_ticks"] = ticks
+    st["cola_despachable_last_ts"] = now
     if ticks < DIAG_TICKS:
         return []
     level = "URGENTE" if ticks >= URGENTE_TICKS else "AVISO"
-    unknown = " (TR NO_MEDIDO)" if dispatchable_tr is None else ""
+    records = _trace_records()
+    detail = "motivo NO_DECLARADO"
+    if records:
+        _motive, detail = _queue_reason(records[-1])
     return [
         (
             "cola-despachable-ociosa",
             level,
-            f"Cola despachable ociosa ({total} despachables medidos en {ticks} ticks){unknown}",
+            f"Cola despachable ociosa ({dispatchable_im} despachables medidos en {ticks} ticks), {detail}",
         )
     ]
 
