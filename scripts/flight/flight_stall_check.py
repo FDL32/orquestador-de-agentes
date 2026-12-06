@@ -127,6 +127,9 @@ IM_TOPE = 2
 TR_TOPE = 2
 CO_GRACIA_MIN = 15
 CO_TITLE_RE = re.compile(r"^CO-\d{1,4}(?:\s|$)")
+_SUPERVISORA_ORDER_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 CO_TERMINAL_RUNS = frozenset(
     {"completed", "failed", "interrupted", "cancelled", "canceled"}
 )
@@ -513,6 +516,86 @@ def _is_role_vivo(session, role, settled_lookup, checker):
     )
 
 
+def _supervisora_identity(sessions):
+    """Index registry sessions by their stable code and thread identity.
+
+    Before: ``sessions`` is the decoded registry session list.
+    During: retain dictionary rows addressable by either ``code`` or ``threadId``.
+    After: return an identity map used only for supervisor ownership resolution.
+    """
+    identity = {}
+    for session in sessions:
+        if not isinstance(session, dict):
+            continue
+        for key in ("code", "threadId"):
+            value = session.get(key)
+            if isinstance(value, str) and value:
+                identity[value] = session
+    return identity
+
+
+def _has_supervisora_order(session):
+    """Return whether a row carries its own valid supervisor order UUID.
+
+    Before: ``session`` is a registry row that may contain cell assignment data.
+    During: read exactly ``celda_asignacion.orden.messageId`` and validate its UUID shape.
+    After: return a boolean without accepting inherited or alternate order fields.
+    """
+    try:
+        message_id = session["celda_asignacion"]["orden"]["messageId"]
+    except (KeyError, TypeError):
+        return False
+    return isinstance(message_id, str) and bool(
+        _SUPERVISORA_ORDER_UUID_RE.fullmatch(message_id)
+    )
+
+
+def _is_supervisora_puesto(session, identity):
+    """Return whether an IM/TR row belongs to the ordered supervisor post.
+
+    Before: ``session`` is an IM/TR registry row and ``identity`` resolves registry ids.
+    During: require a supervisor parent and the row's own valid order marker.
+    After: return true only for an explicitly ordered supervisor-owned row.
+    """
+    if session.get("role") not in ("implantacion", "triaje"):
+        return False
+    parent = identity.get(session.get("reporta_a"))
+    return (
+        isinstance(parent, dict)
+        and parent.get("role") == "supervisora"
+        and _has_supervisora_order(session)
+    )
+
+
+def _live_im_tr_split(sessions, settled_lookup, checker):
+    """Split live IM/TR rows between coordinator and supervisor posts.
+
+    Before: ``sessions`` and liveness dependencies come from the production readers.
+    During: apply canonical liveness, then classify by supervisor ownership.
+    After: return coordinator and supervisor lists in IM/TR order.
+    """
+    identity = _supervisora_identity(sessions)
+    live_ims = checker.live_ims(sessions, settled_lookup)
+    live_trs = [
+        session
+        for session in sessions
+        if _is_role_vivo(session, "triaje", settled_lookup, checker)
+    ]
+    coord_ims = [
+        session for session in live_ims if not _is_supervisora_puesto(session, identity)
+    ]
+    sup_ims = [
+        session for session in live_ims if _is_supervisora_puesto(session, identity)
+    ]
+    coord_trs = [
+        session for session in live_trs if not _is_supervisora_puesto(session, identity)
+    ]
+    sup_trs = [
+        session for session in live_trs if _is_supervisora_puesto(session, identity)
+    ]
+    return coord_ims, coord_trs, sup_ims, sup_trs
+
+
 def _live_im_tr(sessions, settled_lookup, checker):
     """Return live IM and TR rows using the shared liveness semantics.
 
@@ -521,13 +604,10 @@ def _live_im_tr(sessions, settled_lookup, checker):
     During: call the canonical IM filter and the role-substituted TR predicate.
     After: return ``(live_ims, live_trs)`` as new lists.
     """
-    live_ims = checker.live_ims(sessions, settled_lookup)
-    live_trs = [
-        session
-        for session in sessions
-        if _is_role_vivo(session, "triaje", settled_lookup, checker)
-    ]
-    return live_ims, live_trs
+    coord_ims, coord_trs, _sup_ims, _sup_trs = _live_im_tr_split(
+        sessions, settled_lookup, checker
+    )
+    return coord_ims, coord_trs
 
 
 def p8_sin_tr(im_live, tr_live, dispatchable_im=0, dispatchable_tr=0):
@@ -1523,7 +1603,9 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
     try:
         sessions = checker._registry(CFG.registry)
         connection, _, settled = checker._store_lookup(CFG.store)
-        live_ims, live_trs = _live_im_tr(sessions, settled, checker)
+        coord_ims, coord_trs, sup_ims, sup_trs = _live_im_tr_split(
+            sessions, settled, checker
+        )
         confirmed = _confirmed_run_ids(connection)
     except Exception as exc:
         out["hueco_puestos_ciego"] = f"{type(exc).__name__}: {str(exc)[:100]}"
@@ -1537,19 +1619,34 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
     finally:
         if connection is not None:
             connection.close()
-    unconfirmed_ims = list(live_ims)
-    live_ims = [session for session in live_ims if session.get("threadId") in confirmed]
-    live_trs = [session for session in live_trs if session.get("threadId") in confirmed]
-    counts = {"IM": len(live_ims), "TR": len(live_trs)}
+    unconfirmed_ims = list(coord_ims) + list(sup_ims)
+    coord_ims = [
+        session for session in coord_ims if session.get("threadId") in confirmed
+    ]
+    coord_trs = [
+        session for session in coord_trs if session.get("threadId") in confirmed
+    ]
+    sup_ims = [session for session in sup_ims if session.get("threadId") in confirmed]
+    sup_trs = [session for session in sup_trs if session.get("threadId") in confirmed]
+    counts = {"IM": len(coord_ims), "TR": len(coord_trs)}
     gaps = {
         kind: max((IM_TOPE if kind == "IM" else TR_TOPE) - count, 0)
         for kind, count in counts.items()
     }
     out["hueco_puestos"] = {kind: gaps[kind] for kind in HUECO_TYPES}
+    out["puesto_supervisora"] = {"IM": len(sup_ims), "TR": len(sup_trs)}
     now = time.time()
     # Solo las sesiones vivas pueden cegar la cola: las filas historicas no.
     candidates, queue_cause = _hueco_queue_detail(unconfirmed_ims)
     found = []
+    if len(sup_ims) > 1 or len(sup_trs) > 1:
+        found.append(
+            (
+                "supervisora-puesto-excedido",
+                "AVISO",
+                f"Puesto de supervisora excedido: IM={len(sup_ims)}, TR={len(sup_trs)}",
+            )
+        )
     for kind in HUECO_TYPES:
         level = _hueco_transition(st, kind, gaps[kind] > 0, now)
         if level is None:

@@ -6144,6 +6144,131 @@ def test_wot184h_m02_gaps_reports_both_roles_with_shared_liveness(box, monkeypat
     assert '"cola_motivo": "COLA_VACIA"' not in result.out
 
 
+def _supervisora_post(code, role, supervisor_code="SUP-1", order=True):
+    """Build a synthetic live IM/TR row for the supervisor-owned post."""
+    row = _im_tr_session(code, code.casefold(), ticket=f"T-{code}")
+    row["role"] = role
+    row["reporta_a"] = supervisor_code
+    if order:
+        row["celda_asignacion"] = {
+            "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
+        }
+    return row
+
+
+def _supervisora_session():
+    """Build the registry identity resolved by supervisor-owned rows."""
+    return {
+        "code": "SUP-1",
+        "threadId": "sup-1",
+        "role": "supervisora",
+        "status": "ACTIVA",
+    }
+
+
+def _write_posts_fixture(box, sessions):
+    """Write registry/store rows with confirmed runs for all threaded rows."""
+    threaded = [session for session in sessions if session.get("threadId") != "sup-1"]
+    for session in threaded:
+        session.setdefault(
+            "role",
+            "triaje" if session.get("code", "").startswith("TR-") else "implantacion",
+        )
+    _im_tr_registry(box, sessions)
+    _im_tr_store(
+        box,
+        [_im_tr_row(session["threadId"]) for session in threaded],
+        [(session["threadId"], "completed", 1) for session in threaded],
+    )
+    _im_tr_cfg(box)
+
+
+def test_wot146r_r01_split_supervisora_excludes_coordinator_gap(box):
+    """R1: an ordered supervisor IM is separate from the coordinator count."""
+    sessions = [
+        _supervisora_session(),
+        _im_tr_session("IM-CO", "im-co"),
+        _supervisora_post("IM-SUP", "implantacion"),
+    ]
+    _write_posts_fixture(box, sessions)
+    checker = box.m._load_cell_checker()
+    connection, _, settled = checker._store_lookup(box.m.CFG.store)
+    try:
+        coord_ims, coord_trs, sup_ims, sup_trs = box.m._live_im_tr_split(
+            sessions, settled, checker
+        )
+    finally:
+        connection.close()
+    assert len(coord_ims) == 1 and len(coord_trs) == 0
+    assert len(sup_ims) == 1 and len(sup_trs) == 0
+    out = {}
+    box.m.check_hueco_puestos(out, {})
+    assert out["hueco_puestos"]["IM"] == box.m.IM_TOPE - 1
+
+
+def test_wot146r_r02_supervisora_post_cap_and_empty_are_safe(box):
+    """R2: empty or one-per-kind supervisor posts do not warn; two TR do."""
+    coordinators = [
+        _im_tr_session("IM-CO-1", "im-co-1"),
+        _im_tr_session("IM-CO-2", "im-co-2"),
+        _im_tr_session("TR-CO-1", "tr-co-1"),
+        _im_tr_session("TR-CO-2", "tr-co-2"),
+    ]
+    base = [_supervisora_session(), *coordinators]
+    _write_posts_fixture(box, base)
+    out = {}
+    assert box.m.check_hueco_puestos(out, {}) == []
+    assert out["puesto_supervisora"] == {"IM": 0, "TR": 0}
+
+    one_each = [
+        *base,
+        _supervisora_post("IM-SUP", "implantacion"),
+        _supervisora_post("TR-SUP", "triaje"),
+    ]
+    _write_posts_fixture(box, one_each)
+    out = {}
+    assert box.m.check_hueco_puestos(out, {}) == []
+    assert out["puesto_supervisora"] == {"IM": 1, "TR": 1}
+
+    two_tr = [
+        *base,
+        _supervisora_post("TR-SUP-1", "triaje"),
+        _supervisora_post("TR-SUP-2", "triaje"),
+    ]
+    _write_posts_fixture(box, two_tr)
+    out = {}
+    found = box.m.check_hueco_puestos(out, {})
+    assert out["puesto_supervisora"] == {"IM": 0, "TR": 2}
+    assert any(
+        item[0] == "supervisora-puesto-excedido" and item[1] == "AVISO"
+        for item in found
+    )
+
+
+def test_wot146r_r03_supervisora_row_counts_as_unsettled(box):
+    """R3: ordered supervisor IM rows remain in the unsettled total."""
+    session = _supervisora_post("IM-SUP", "implantacion")
+    _write_posts_fixture(box, [_supervisora_session(), session])
+    out = {}
+    found = box.m.check_im_sin_asentar(out, {})
+    assert [item["code"] for item in out["im_sin_asentar"]] == ["IM-SUP"]
+    assert found[0][0] == "im-sin-asentar-IM-SUP"
+
+
+def test_wot146r_r04_requires_supervisora_and_uuid_order(box):
+    """R4: both the supervisor relation and own UUID order are required."""
+    identity = {
+        "SUP-1": {"role": "supervisora"},
+        "CO-1": {"role": "coordinadora"},
+    }
+    valid = _supervisora_post("IM-SUP", "implantacion")
+    without_order = _supervisora_post("IM-NO-ORDER", "implantacion", order=False)
+    coordinator = _supervisora_post("IM-CO", "implantacion", "CO-1")
+    assert box.m._is_supervisora_puesto(valid, identity)
+    assert not box.m._is_supervisora_puesto(without_order, identity)
+    assert not box.m._is_supervisora_puesto(coordinator, identity)
+
+
 @pytest.mark.parametrize(
     ("setup", "expected"),
     [
