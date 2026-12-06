@@ -62,9 +62,21 @@ def test_duplicado_esquema_2_es_error_y_cli_rc_uno(tmp_path: Path):
     assert od.main(["--registro", str(record), "--json"]) == 1
 
 
-def test_descartada_sin_motivo_y_duplicado_son_errores():
-    findings = od.validate_rows([_new(estado="DESCARTADA"), _new()])
-    assert sum(item["level"] == "error" for item in findings) >= 2
+def test_descartada_legacy_sin_motivo_es_aviso_y_cli_rc_cero(tmp_path: Path):
+    record = tmp_path / "legacy.jsonl"
+    record.write_text(json.dumps({"id": "OD-01", "estado": "DESCARTADA"}) + "\n")
+    findings = od.validate_rows([{"id": "OD-01", "estado": "DESCARTADA"}])
+    assert findings and all(item["level"] == "aviso" for item in findings)
+    assert od.main(["--registro", str(record), "--json"]) == 0
+
+
+def test_descartada_esquema_2_sin_motivo_es_error_y_cli_rc_uno(tmp_path: Path):
+    record = tmp_path / "new.jsonl"
+    row = _new(estado="DESCARTADA")
+    record.write_text(json.dumps(row) + "\n")
+    findings = od.validate_rows([row])
+    assert any(item["level"] == "error" for item in findings)
+    assert od.main(["--registro", str(record), "--json"]) == 1
 
 
 def test_read_rows_falla_cerrado_y_resolve_registro(tmp_path: Path):
@@ -85,3 +97,13 @@ def test_measure_conditions_ticket_and_usuario(tmp_path: Path):
     done, unmeasured = od.measure_conditions(rows, tmp_path, tmp_path, {})
     assert done == {"OD-01"}
     assert unmeasured == {"OD-02"}
+
+
+def test_measure_conditions_ignora_en_curso(tmp_path: Path):
+    archive = tmp_path / ".agent" / "collaboration" / "_archive"
+    archive.mkdir(parents=True)
+    (archive / "backlog_done.md").write_text("WOT-1 cerrado\n", encoding="utf-8")
+    done, unmeasured = od.measure_conditions(
+        [_new(estado="EN_CURSO")], tmp_path, tmp_path, {}
+    )
+    assert done == set() and unmeasured == set()

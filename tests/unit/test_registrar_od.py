@@ -84,6 +84,12 @@ def test_add_concurrent_conserva_ids_distintos(tmp_path: Path):
     assert {row["id"] for row in rows} == {"OD-01", "OD-02"}
 
 
+def test_add_rechaza_descartada_sin_motivo(tmp_path: Path):
+    record = _record(tmp_path)
+    assert registrar_od.add(record, _args(estado="DESCARTADA")) != 0
+    assert record.read_text(encoding="utf-8") == ""
+
+
 def test_migrate_hace_backup_promueve_completas_y_es_idempotente(tmp_path: Path):
     record = _record(tmp_path)
     legacy = {"id": "OD-01", "fecha": "2026-12-06", **_args()}
@@ -122,5 +128,75 @@ def test_migrate_niega_ticket_cumplido_sin_id(tmp_path: Path):
     (archive / "backlog_done.md").write_text("WOT-1 cerrado\n", encoding="utf-8")
     before = record.read_bytes()
     assert registrar_od.migrate(record, tmp_path, tmp_path, {}) != 0
+    assert record.read_bytes() == before
+    assert not list(tmp_path.glob(record.name + ".bak.*"))
+
+
+def test_cli_migrate_push_con_repo_root_se_niega(tmp_path: Path, monkeypatch):
+    record = _record(tmp_path)
+    record.write_text(
+        json.dumps(
+            {
+                "id": "OD-01",
+                "fecha": "2026-12-06",
+                **_args(condicion_medible="push:motor"),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    repo = tmp_path / "motor"
+    repo.mkdir()
+    monkeypatch.setattr(registrar_od.od, "_push_done", lambda path: path == repo)
+    before = record.read_bytes()
+    assert (
+        registrar_od.main(
+            [
+                "migrate",
+                "--registro",
+                str(record),
+                "--project-root",
+                str(tmp_path),
+                "--motor-root",
+                str(tmp_path),
+                "--repo-root",
+                f"motor={repo}",
+            ]
+        )
+        != 0
+    )
+    assert record.read_bytes() == before
+    assert not list(tmp_path.glob(record.name + ".bak.*"))
+
+
+def test_cli_migrate_push_sin_repo_root_se_niega(tmp_path: Path, monkeypatch):
+    record = _record(tmp_path)
+    record.write_text(
+        json.dumps(
+            {
+                "id": "OD-01",
+                "fecha": "2026-12-06",
+                **_args(condicion_medible="push:motor"),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(registrar_od.od, "_push_done", lambda path: True)
+    before = record.read_bytes()
+    assert (
+        registrar_od.main(
+            [
+                "migrate",
+                "--registro",
+                str(record),
+                "--project-root",
+                str(tmp_path),
+                "--motor-root",
+                str(tmp_path),
+            ]
+        )
+        != 0
+    )
     assert record.read_bytes() == before
     assert not list(tmp_path.glob(record.name + ".bak.*"))

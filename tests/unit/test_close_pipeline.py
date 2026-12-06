@@ -866,6 +866,21 @@ def test_ob_fase_falla_por_ticket_cumplido_sin_id(tmp_path):
     assert cp._run_obligations_barrier(context)["verdict"] == "FAIL"
 
 
+def test_ob_fase_ignora_en_curso_con_ticket_cumplido(tmp_path):
+    _motor, destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps(
+            {"id": "OD-19", "estado": "EN_CURSO", "condicion_medible": "ticket:CO-1"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    archive = destino / ".agent" / "collaboration" / "_archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "backlog_done.md").write_text("CO-1 cerrado\n", encoding="utf-8")
+    assert cp._run_obligations_barrier(context)["verdict"] == "GREEN"
+
+
 def test_ob_fase_invoca_validador_de_esquema(tmp_path, monkeypatch):
     _motor, _destino, record, context = _ob_context(tmp_path)
     record.write_text(

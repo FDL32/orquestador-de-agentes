@@ -78,6 +78,10 @@ def add(path: Path, values: dict[str, Any]) -> int:
             for field in NEW_FIELDS
         )
         or str(values.get("estado", "")).upper() not in STATES
+        or (
+            str(values.get("estado", "")).upper() == "DESCARTADA"
+            and not str(values.get("motivo", "")).strip()
+        )
     ):
         return 1
     lock = None
@@ -154,6 +158,15 @@ def migrate(
     """
     try:
         rows = od.read_rows(path)
+        for row in rows:
+            condition = row.get("condicion_medible")
+            if (
+                od.normalized_state(row) == "PENDIENTE"
+                and isinstance(condition, str)
+                and condition.startswith("push:")
+                and condition.split(":", 1)[1].strip() not in repo_roots
+            ):
+                return 1
         done, _ = od.measure_conditions(rows, project_root, motor_root, repo_roots)
         if any(
             od.normalized_state(row) == "PENDIENTE"
@@ -201,6 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     migrate_parser.add_argument("--registro", type=Path, required=True)
     migrate_parser.add_argument("--project-root", type=Path, required=True)
     migrate_parser.add_argument("--motor-root", type=Path, required=True)
+    migrate_parser.add_argument("--repo-root", action="append", default=[])
     args = parser.parse_args(argv)
     if args.command == "add":
         values = {field: getattr(args, field) for field in NEW_FIELDS}
@@ -208,7 +222,13 @@ def main(argv: list[str] | None = None) -> int:
         return add(args.registro, values)
     if args.command == "set-state":
         return set_state(args.registro, args.id, args.estado, args.motivo)
-    return migrate(args.registro, args.project_root, args.motor_root, {})
+    repo_roots = {}
+    for spec in args.repo_root:
+        name, separator, value = spec.partition("=")
+        if not separator or not name or not value:
+            return 2
+        repo_roots[name] = Path(value)
+    return migrate(args.registro, args.project_root, args.motor_root, repo_roots)
 
 
 if __name__ == "__main__":

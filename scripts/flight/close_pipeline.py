@@ -847,7 +847,7 @@ def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:
         identifier = str(row.get("id", "<sin-id>"))
         if (
             identifier not in unmeasured
-            or od.normalized_state(row) not in {"PENDIENTE", "EN_CURSO"}
+            or od.normalized_state(row) != "PENDIENTE"
             or row.get("aplazada_a")
         ):
             continue

@@ -87,7 +87,7 @@ def validate_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 f"estado no reconocido: {state or '<vacio>'}",
             )
         if state == "DESCARTADA" and not str(row.get("motivo", "")).strip():
-            add("error", "DESCARTADA requiere motivo")
+            add("error" if new else "aviso", "DESCARTADA requiere motivo")
     return findings
 
 
@@ -195,9 +195,7 @@ def measure_conditions(
     done: set[str] = set()
     unmeasured: set[str] = set()
     for row in rows:
-        if normalized_state(row) not in {"PENDIENTE", "EN_CURSO"} or row.get(
-            "aplazada_a"
-        ):
+        if normalized_state(row) != "PENDIENTE" or row.get("aplazada_a"):
             continue
         condition = row.get("condicion_medible")
         if (
