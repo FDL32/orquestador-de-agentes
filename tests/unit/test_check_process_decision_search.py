@@ -41,6 +41,62 @@ def _run(tmp_path: Path, text: str) -> subprocess.CompletedProcess:
     )
 
 
+def _init_motor(tmp_path: Path) -> tuple[Path, str]:
+    motor = tmp_path / "motor"
+    motor.mkdir()
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=motor, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=motor, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=motor, check=True)
+    source = motor / "motor_src" / "evidencia.md"
+    source.parent.mkdir()
+    source.write_text("linea uno\n", encoding="utf-8")
+    subprocess.run(["git", "add", "motor_src/evidencia.md"], cwd=motor, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "evidencia"], cwd=motor, check=True, capture_output=True
+    )
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=motor, text=True
+    ).strip()
+    return motor, revision
+
+
+def _motor_receipt(ticket: str) -> str:
+    return (
+        f"delivery_authority: repo_motor\n"
+        "PRIMARY_SOURCE_CHECK:\n"
+        "  estado: TIPIFICADA-FORMA\n"
+        "  semantica_certificada: false\n"
+        "  comando: git ls-tree\n"
+        "  cwd: .\n"
+        "  root: .\n"
+        "  fecha: 2026-12-06\n"
+        "  rc: 0\n"
+        f"  candidato_id: {ticket}\n"
+        "  universo:\n"
+        "    motor_src: 1\n"
+        "  conteo_total: 1\n"
+        "  citas:\n"
+        "    - ruta: motor_src/evidencia.md\n"
+        "      linea: 1\n"
+        '      texto: "linea uno"\n'
+    )
+
+
+def _run_scoped(tmp_path: Path, text: str, *args: str) -> subprocess.CompletedProcess:
+    artefacto = tmp_path / "artefacto.md"
+    artefacto.write_text(text, encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, str(GUARD), "--mandatory", *args, str(artefacto)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def test_sin_marcador_no_aplica(tmp_path):
     r = _run(tmp_path, "Texto normal sin ningun marcador de proceso.\n")
     assert r.returncode == 0
@@ -541,3 +597,115 @@ def test_hook_entry_mutation_test_removes_mandatory(tmp_path):
     # Esto confirma que el test que asume r.returncode == 1 quedaria en ROJO
     assert r_mutated.returncode == 0
     assert "no declara DECISION DE PROCESO: (no aplica)" in r_mutated.stdout
+
+
+def test_motor_scope_resolves_link_and_explicit_motor_dir(tmp_path):
+    motor, _revision = _init_motor(tmp_path)
+    destination = tmp_path / "destination"
+    (destination / ".agent" / "config").mkdir(parents=True)
+    (destination / ".agent" / "config" / "motor_destination_link.json").write_text(
+        '{"motor_root": "' + str(motor).replace("\\", "\\\\") + '"}\n',
+        encoding="utf-8",
+    )
+    text = _motor_receipt("WOT-2026-231t")
+
+    linked = _run_scoped(tmp_path, text, "--base-dir", str(destination))
+    direct = _run_scoped(tmp_path, text, "--base-dir", str(motor))
+    wrong = _run_scoped(
+        tmp_path, text, "--base-dir", str(destination), "--motor-dir", str(destination)
+    )
+
+    assert linked.returncode == 0
+    assert direct.returncode == 0
+    assert wrong.returncode == 1
+    assert (
+        "esta vacia (0 ficheros encontrados)" in wrong.stderr
+        or "no existe" in wrong.stderr
+    )
+
+
+def test_motor_scope_without_link_fails_closed(tmp_path):
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    result = _run_scoped(
+        tmp_path, _motor_receipt("WOT-2026-231t"), "--base-dir", str(destination)
+    )
+
+    assert result.returncode == 1
+    assert "no se pudo resolver el motor" in result.stderr
+    assert "delivery_authority=repo_motor" in result.stderr
+
+
+def test_repo_destino_ignores_motor_link(tmp_path):
+    destination = tmp_path / "destination"
+    (destination / ".agent" / "config").mkdir(parents=True)
+    source = destination / "src" / "a.md"
+    source.parent.mkdir()
+    source.write_text("hola\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "init", "-b", "main"], cwd=destination, check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"], cwd=destination, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=destination, check=True)
+    subprocess.run(["git", "add", "src/a.md"], cwd=destination, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "source"],
+        cwd=destination,
+        check=True,
+        capture_output=True,
+    )
+    motor = tmp_path / "empty-motor"
+    motor.mkdir()
+    (destination / ".agent" / "config" / "motor_destination_link.json").write_text(
+        '{"motor_root": "' + str(motor).replace("\\", "\\\\") + '"}\n',
+        encoding="utf-8",
+    )
+    text = (
+        _motor_receipt("WOT-2026-231t")
+        .replace("delivery_authority: repo_motor", "delivery_authority: repo_destino")
+        .replace("motor_src: 1", "src: 1")
+        .replace("motor_src/evidencia.md", "src/a.md")
+        .replace('texto: "linea uno"', 'texto: "hola"')
+    )
+
+    result = _run_scoped(tmp_path, text, "--base-dir", str(destination))
+
+    assert result.returncode == 0
+
+
+def test_motor_scope_mutation_detects_both_revision_directions(tmp_path, monkeypatch):
+    motor, _revision = _init_motor(tmp_path)
+    destination = tmp_path / "destination"
+    (destination / ".agent" / "config").mkdir(parents=True)
+    (destination / ".agent" / "config" / "motor_destination_link.json").write_text(
+        '{"motor_root": "' + str(motor).replace("\\", "\\\\") + '"}\n',
+        encoding="utf-8",
+    )
+    text = _motor_receipt("WOT-2026-231t")
+
+    assert guard.check_artifact(text, base_dir=destination) is None
+    assert (
+        guard.check_artifact(
+            text, base_dir=destination, revision="destination-revision"
+        )
+        is None
+    )
+    monkeypatch.setattr(guard, "_read_delivery_authority", lambda _text: "repo_destino")
+    assert guard.check_artifact(text, base_dir=destination) is not None
+    assert (
+        guard.check_artifact(
+            text, base_dir=destination, revision="destination-revision"
+        )
+        is not None
+    )
+    # Verde tras restaurar: deshacer el mutante devuelve el control positivo.
+    monkeypatch.undo()
+    assert guard.check_artifact(text, base_dir=destination) is None
+    assert (
+        guard.check_artifact(
+            text, base_dir=destination, revision="destination-revision"
+        )
+        is None
+    )

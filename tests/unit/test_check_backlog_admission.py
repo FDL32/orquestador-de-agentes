@@ -961,6 +961,69 @@ def test_decision_marker_admission_with_primary_source_receipt_passes(
     assert "PRIMARY_SOURCE_CHECK_CONFORME" in "\n".join(lines)
 
 
+def test_primary_source_receipt_repo_motor_resolution_is_fail_closed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """m-04: una alta repo_motor usa el motor enlazado y falla sin enlace."""
+    repo = init_repo(tmp_path / "repo")
+    motor = tmp_path / "motor"
+    motor.mkdir()
+    git(motor, "init", "-b", "main")
+    git(motor, "config", "user.email", "test@example.com")
+    git(motor, "config", "user.name", "Test")
+    source = motor / "motor_src" / "evidencia.md"
+    source.parent.mkdir()
+    source.write_text("linea uno\n", encoding="utf-8")
+    git(motor, "add", "motor_src/evidencia.md")
+    git(motor, "commit", "-m", "evidencia")
+
+    link = repo / ".agent" / "config" / "motor_destination_link.json"
+    link.write_text(json.dumps({"motor_root": str(motor)}) + "\n", encoding="utf-8")
+    git(repo, "add", str(link.relative_to(repo)))
+    git(repo, "commit", "-m", "enlazar motor")
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    monkeypatch.setattr(cba, "LENSES_CUTOFF_SHA", cutoff)
+
+    ticket = "WOT-2026-231t"
+    receipt = (
+        "delivery_authority: repo_motor\n"
+        "PRIMARY_SOURCE_CHECK:\n"
+        "  estado: TIPIFICADA-FORMA\n"
+        "  semantica_certificada: false\n"
+        "  comando: git ls-tree\n"
+        "  cwd: .\n"
+        "  root: .\n"
+        "  fecha: 2026-12-06\n"
+        "  rc: 0\n"
+        f"  candidato_id: {ticket}\n"
+        "  universo:\n"
+        "    motor_src: 1\n"
+        "  conteo_total: 1\n"
+        "  citas:\n"
+        "    - ruta: motor_src/evidencia.md\n"
+        "      linea: 1\n"
+        '      texto: "linea uno"\n'
+    )
+    candidate = row(ticket)
+    commit = commit_alta_with_ficha(
+        repo,
+        candidate,
+        "alta repo_motor",
+        ticket,
+        _primary_trigger_ficha(receipt),
+    )
+
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, [])
+    assert finding is not None
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_CONFORME
+
+    link.write_text("{}\n", encoding="utf-8")
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, [])
+    assert finding is not None
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+
+
 def test_primary_source_receipt_from_other_admission_is_rejected(
     tmp_path: Path, monkeypatch
 ) -> None:

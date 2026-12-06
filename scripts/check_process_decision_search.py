@@ -55,6 +55,14 @@ from pathlib import Path
 import yaml
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+_AGENT_DIR = _REPO_ROOT / ".agent"
+if str(_AGENT_DIR) not in sys.path:
+    sys.path.insert(1, str(_AGENT_DIR))
+
+
 _FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 
 _DECISION_MARKER_RE = re.compile(
@@ -201,6 +209,87 @@ def _measure_root_count(
 ) -> int:
     """Mide el conteo de ficheros versionados en una raiz declarada."""
     return len(_git_files_for_root(root_name, base_dir, revision))
+
+
+def _read_delivery_authority(text: str) -> str:
+    """Lee la autoridad de entrega con el default legacy de este guard.
+
+    Before: ``text`` puede no declarar ``delivery_authority``.
+    During: importa ``scope_gate`` de forma perezosa y delega el parsing con
+        default destino; si no es importable, conserva el comportamiento legacy.
+    After: devuelve ``repo_destino`` para recibos legacy o la autoridad declarada.
+    """
+    try:
+        import scope_gate
+    except Exception:
+        return "repo_destino"
+    return scope_gate.read_delivery_authority(text, default="repo_destino")
+
+
+def _resolve_motor_root(base_dir: Path) -> Path | None:
+    """Resuelve el motor enlazado y convierte cualquier fallo en ``None``.
+
+    Before: ``base_dir`` identifica el repositorio destino que puede tener un link.
+    During: importa ``runtime.motor_link`` de forma perezosa -- evita arrastrar
+        ``runtime.__init__`` (``bus``/``resolve_project_root``) al importar el
+        guard -- y consulta el resolver unico.
+    After: devuelve la raiz del motor o ``None`` si no puede resolverse; un fallo
+        de importacion degrada a ``None`` para que ``repo_motor`` falle cerrado.
+    """
+    try:
+        from runtime.motor_link import resolve_motor_root
+    except Exception:
+        return None
+    try:
+        return resolve_motor_root(base_dir)
+    except Exception:
+        return None
+
+
+def _roots_present_in(root: Path, universo: object, revision: str | None) -> bool:
+    """Comprueba que todas las raices declaradas tienen ficheros versionados.
+
+    Before: ``universo`` puede tener una forma no valida.
+    During: mide cada clave mediante ``git ls-tree`` en ``root``.
+    After: devuelve ``True`` solo si cada raiz mide más de cero ficheros.
+    """
+    if not isinstance(universo, dict) or not universo:
+        return False
+    return all(
+        _measure_root_count(str(root_name), root, revision) > 0
+        for root_name in universo
+    )
+
+
+def _resolve_measurement_scope(
+    text: str,
+    receipt: dict,
+    base_dir: Path,
+    motor_dir: Path | None,
+    revision: str | None,
+) -> tuple[Path | None, str | None, str | None]:
+    """Resuelve raiz y revision efectivos para validar un recibo.
+
+    Before: ``receipt`` contiene el universo y ``base_dir`` es el destino de la alta.
+    During: aplica autoridad, ``--motor-dir``, link de motor y fallback legacy.
+    After: devuelve ``(raiz, revision, error)`` y evita medir el destino ambiguo.
+    """
+    authority = _read_delivery_authority(text)
+    if authority != "repo_motor":
+        return base_dir, revision, None
+    if motor_dir is not None:
+        return motor_dir, None, None
+    resolved = _resolve_motor_root(base_dir)
+    if resolved is not None:
+        return resolved, None, None
+    if _roots_present_in(base_dir, receipt.get("universo"), revision):
+        return base_dir, revision, None
+    return (
+        None,
+        None,
+        "delivery_authority=repo_motor pero no se pudo resolver el motor "
+        f"(sin --motor-dir y sin link en '{base_dir}'); no se mide el destino",
+    )
 
 
 def _is_path_in_universe(ruta_str: str, universe_roots: list[str]) -> bool:
@@ -464,6 +553,7 @@ def check_artifact(
     mandatory: bool = False,
     revision: str | None = None,
     expected_candidate_id: str | None = None,
+    motor_dir: Path | None = None,
 ) -> str | None:
     """None si OK/no-aplica; str con el defecto exacto si bloquea."""
     if base_dir is None:
@@ -478,7 +568,16 @@ def check_artifact(
                     "el recibo PRIMARY_SOURCE_CHECK no esta ligado a la alta "
                     f"{expected_candidate_id}"
                 )
-        defecto, _ = validate_primary_source_receipt(receipt, base_dir, revision)
+        measurement_root, effective_revision, scope_error = _resolve_measurement_scope(
+            text, receipt, base_dir, motor_dir, revision
+        )
+        if scope_error:
+            return scope_error
+        if measurement_root is None:
+            return "no se pudo resolver el alcance de medicion del recibo"
+        defecto, _ = validate_primary_source_receipt(
+            receipt, measurement_root, effective_revision
+        )
         return defecto
 
     if mandatory:
@@ -529,6 +628,12 @@ def main() -> int:
         help="Directorio raiz del repositorio (por defecto autodetectado buscando .git o AGENTS.md).",
     )
     ap.add_argument(
+        "--motor-dir",
+        type=Path,
+        default=None,
+        help="Directorio raiz del motor para recibos con delivery_authority=repo_motor.",
+    )
+    ap.add_argument(
         "artefactos", nargs="+", help="ruta(s) del fichero a verificar (una o varias)"
     )
     args = ap.parse_args()
@@ -554,6 +659,7 @@ def main() -> int:
             text,
             base_dir=base_dir,
             mandatory=args.mandatory,
+            motor_dir=args.motor_dir.resolve() if args.motor_dir is not None else None,
         )
 
         if defect is None:
