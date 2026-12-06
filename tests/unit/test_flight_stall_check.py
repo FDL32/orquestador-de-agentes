@@ -9339,6 +9339,18 @@ def test_wot146n_r1_evento_historico_im_ocioso_se_retira(box):
     assert "event:im-ocioso" not in box.ca_state()
 
 
+def test_146p_p05_loader_memoiza_modulo(box):
+    """Before: the queue checker is absent from the import cache.
+
+    During: load it twice through the production loader.
+    After: both calls return the same module object and preserve its cache.
+    """
+    box.m.sys.modules.pop("cola_apta", None)
+    first = box.m._load_queue_checker()
+    second = box.m._load_queue_checker()
+    assert first is second
+
+
 def test_146p_p02_medida_tr_sin_brief(tmp_path):
     """Before: ENCARGOS_TR has two open rows and optional extra lists.
 

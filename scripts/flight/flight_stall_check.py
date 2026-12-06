@@ -1177,6 +1177,9 @@ def _load_queue_checker():
     During: import the sibling without relying on the current working directory.
     After: return the loaded module or propagate its import failure.
     """
+    cached = sys.modules.get("cola_apta")
+    if cached is not None:
+        return cached
     path = Path(__file__).resolve().with_name("cola_apta.py")
     spec = importlib.util.spec_from_file_location("cola_apta", path)
     if spec is None or spec.loader is None:
