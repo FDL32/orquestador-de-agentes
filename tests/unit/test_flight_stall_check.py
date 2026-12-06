@@ -386,7 +386,7 @@ def _copy_script_dir(dst, with_alert=True):
     """Copia flight_stall_check.py (y, si se pide, sus vecinos) a otro directorio."""
     dst.mkdir(parents=True, exist_ok=True)
     src = FSC_PATH.parent
-    names = ["flight_stall_check.py"]
+    names = ["flight_stall_check.py", "check_obligaciones_diferidas.py"]
     if with_alert:
         names += [
             "comms_alert.py",
@@ -6607,6 +6607,10 @@ spec.loader.exec_module(module)
         copy_path = box.root / f"mutant_{index}" / "flight_stall_check.py"
         copy_path.parent.mkdir()
         copy_path.write_text(mutated, encoding="utf-8")
+        shutil.copy(
+            FSC_PATH.parent / "check_obligaciones_diferidas.py",
+            copy_path.parent / "check_obligaciones_diferidas.py",
+        )
         if index == 1:
             (copy_path.parent / "ENCARGOS_TR.json").write_text(
                 json.dumps({"encargos": []}), encoding="utf-8"
@@ -6668,6 +6672,10 @@ spec.loader.exec_module(module)
         restored = box.root / f"restored_{index}" / "flight_stall_check.py"
         restored.parent.mkdir()
         restored.write_text(source, encoding="utf-8")
+        shutil.copy(
+            FSC_PATH.parent / "check_obligaciones_diferidas.py",
+            restored.parent / "check_obligaciones_diferidas.py",
+        )
         if index in (1, 2):
             shutil.copy(
                 copy_path.parent / "ENCARGOS_TR.json",

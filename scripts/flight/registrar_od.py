@@ -73,7 +73,10 @@ def add(path: Path, values: dict[str, Any]) -> int:
     After: añade una entrada esquema 2 o devuelve rc no cero sin escribir.
     """
     if (
-        any(not str(values.get(field, "")).strip() for field in NEW_FIELDS)
+        any(
+            values.get(field) is None or not str(values.get(field)).strip()
+            for field in NEW_FIELDS
+        )
         or str(values.get("estado", "")).upper() not in STATES
     ):
         return 1
@@ -186,9 +189,7 @@ def main(argv: list[str] | None = None) -> int:
     add_parser = sub.add_parser("add")
     add_parser.add_argument("--registro", type=Path, required=True)
     for field in NEW_FIELDS:
-        add_parser.add_argument(
-            "--" + field.replace("_", "-"), dest=field, required=True
-        )
+        add_parser.add_argument("--" + field.replace("_", "-"), dest=field)
     add_parser.add_argument("--fecha")
     state_parser = sub.add_parser("set-state")
     state_parser.add_argument("--registro", type=Path, required=True)
@@ -201,7 +202,9 @@ def main(argv: list[str] | None = None) -> int:
     migrate_parser.add_argument("--motor-root", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "add":
-        return add(args.registro, vars(args))
+        values = {field: getattr(args, field) for field in NEW_FIELDS}
+        values["fecha"] = args.fecha
+        return add(args.registro, values)
     if args.command == "set-state":
         return set_state(args.registro, args.id, args.estado, args.motivo)
     return migrate(args.registro, args.project_root, args.motor_root, {})

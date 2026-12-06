@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from scripts.flight import registrar_od
@@ -50,6 +51,39 @@ def test_add_asigna_id_y_set_state_es_atomico(tmp_path: Path):
     )
 
 
+def test_cli_add_escribe_solo_campos_de_usuario(tmp_path: Path):
+    record = _record(tmp_path)
+    argv = ["add", "--registro", str(record)]
+    for key, value in _args().items():
+        argv.extend(["--" + key.replace("_", "-"), value])
+    assert registrar_od.main(argv) == 0
+    row = json.loads(record.read_text(encoding="utf-8"))
+    assert row["id"] == "OD-01" and row["esquema"] == 2
+    assert "command" not in row and "registro" not in row
+
+
+def test_cli_add_incompleto_no_cambia_registro(tmp_path: Path):
+    record = _record(tmp_path)
+    argv = ["add", "--registro", str(record)]
+    values = _args()
+    values.pop("que")
+    for key, value in values.items():
+        argv.extend(["--" + key.replace("_", "-"), value])
+    assert registrar_od.main(argv) != 0
+    assert record.read_text(encoding="utf-8") == ""
+
+
+def test_add_concurrent_conserva_ids_distintos(tmp_path: Path):
+    record = _record(tmp_path)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: registrar_od.add(record, _args()), range(2)))
+    rows = [
+        json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()
+    ]
+    assert results == [0, 0]
+    assert {row["id"] for row in rows} == {"OD-01", "OD-02"}
+
+
 def test_migrate_hace_backup_promueve_completas_y_es_idempotente(tmp_path: Path):
     record = _record(tmp_path)
     legacy = {"id": "OD-01", "fecha": "2026-12-06", **_args()}
@@ -60,3 +94,20 @@ def test_migrate_hace_backup_promueve_completas_y_es_idempotente(tmp_path: Path)
     assert list(tmp_path.glob(record.name + ".bak.*"))
     assert registrar_od.migrate(record, tmp_path, tmp_path, {}) == 0
     assert record.read_text(encoding="utf-8") == first
+
+
+def test_migrate_niega_ticket_cumplido_sin_backup_ni_escritura(tmp_path: Path):
+    record = _record(tmp_path)
+    legacy = {
+        "id": "OD-01",
+        "fecha": "2026-12-06",
+        **_args(condicion_medible="ticket:WOT-1"),
+    }
+    record.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    archive = tmp_path / ".agent" / "collaboration" / "_archive"
+    archive.mkdir(parents=True)
+    (archive / "backlog_done.md").write_text("WOT-1 cerrado\n", encoding="utf-8")
+    before = record.read_bytes()
+    assert registrar_od.migrate(record, tmp_path, tmp_path, {}) != 0
+    assert record.read_bytes() == before
+    assert not list(tmp_path.glob(record.name + ".bak.*"))

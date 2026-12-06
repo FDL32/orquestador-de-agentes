@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# ruff: noqa: I001
 # ruff: noqa: RUF100
 """Detectores deterministas de causas de parada de un vuelo (se ejecuta en CADA tick del latido).
 
@@ -20,7 +19,7 @@ After: imprime una linea por hallazgo y un resumen. rc 0 = sin hallazgos, rc 1 =
     En ``stall_state.json`` el latido escribe ``ts_latido`` (D25) y el contador ``motor_sucio``.
 """
 
-import argparse
+import argparse  # noqa: I001 - dynamic sibling import follows
 import calendar
 import contextlib
 import datetime as dt
@@ -51,27 +50,7 @@ except ImportError:
         od = importlib.util.module_from_spec(_od_spec)
         _od_spec.loader.exec_module(od)
     else:
-
-        class _ODFallback:
-            class ODReadError(ValueError):
-                pass
-
-            @staticmethod
-            def read_rows(path):
-                rows = []
-                for line in path.read_text(encoding="utf-8").splitlines():
-                    if line.strip():
-                        row = json.loads(line)
-                        if not isinstance(row, dict):
-                            raise ValueError("registro no es objeto")
-                        rows.append(row)
-                return rows
-
-            @staticmethod
-            def validate_rows(_rows):
-                return []
-
-        od = _ODFallback()
+        raise ImportError("no se pudo cargar check_obligaciones_diferidas.py") from None
 
 
 _role_key_load_error: Exception | None = None

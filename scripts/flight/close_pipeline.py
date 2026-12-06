@@ -35,9 +35,7 @@ error and non-zero status for an unknown pipeline.  Rotation only proposes
 old/oversized pipelines to L2 and never deletes them.
 """
 
-# ruff: noqa: I001
-
-from __future__ import annotations
+from __future__ import annotations  # noqa: I001 - dynamic sibling import follows
 
 import argparse
 import hashlib
@@ -823,7 +821,7 @@ def _default_phase(  # noqa: C901 - dispatcher explicito
     return {"verdict": "NO_VERIFICABLE", "rc": 1, "output": "unknown phase"}
 
 
-def _run_obligations_barrier_v2(context: PhaseContext) -> dict[str, Any]:
+def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:
     """Before: context contiene las raices del cierre.
     During: valida el esquema y reutiliza la medición compartida.
     After: conserva los veredictos legacy y falla entradas nuevas inválidas.
@@ -877,20 +875,11 @@ def _run_obligations_barrier_v2(context: PhaseContext) -> dict[str, Any]:
     }
 
 
-def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:  # noqa: C901
-    """Evalua obligaciones diferidas sin convertir un esquema parcial en FAIL.
-
-    Before: ``context`` contiene los roots motor y destino de un cierre.
-    During: carga un unico JSONL, mide solo condiciones auto-verificables y
-        conserva NO_MEDIDO como NO_VERIFICABLE.
-    After: devuelve GREEN, FAIL o NO_VERIFICABLE con rc coherente.
+def _legacy_obligations_barrier(context: PhaseContext) -> dict[str, Any]:
+    """Legacy implementation retained temporarily during compatibility review."""
+    return _run_obligations_barrier(context)
+    # legacy body intentionally unreachable
     """
-    return _run_obligations_barrier_v2(context)
-    flight_root = context.project_root / ".agent" / "runtime" / "flight"
-    try:
-        files = list(flight_root.glob("*/OBLIGACIONES_DIFERIDAS_*.jsonl"))
-    except (OSError, TypeError):
-        files = []
     if len(files) != 1:
         return {
             "verdict": "NO_VERIFICABLE",
@@ -1014,6 +1003,9 @@ def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:  # noqa: 
         "rc": 0,
         "output": "OB GREEN: sin obligaciones incumplidas",
     }
+
+
+    """
 
 
 def _is_green(result: dict[str, Any]) -> bool:
