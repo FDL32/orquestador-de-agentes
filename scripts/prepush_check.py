@@ -1445,10 +1445,11 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
             is_blocking=True,
         )
 
-    # WOT-2026-048v: _adjudicated_cells considera auto-resueltas las filas ronda
-    # con outcome=="no-aportacion" (la lente no aporto hallazgo): no requieren
-    # adjudicacion. Declarado; el pairing es por celda (ticket,ronda,rol),
-    # session-agnostic (deuda conocida).
+    # _adjudicated_cells auto-resuelve las filas ronda con outcome=="no-aportacion"
+    # (la lente no aporto hallazgo), SALVO las non-sample
+    # (transport_failed/quota/missing-nonce) que _is_non_sample_round descarta
+    # de la auto-resolucion y por tanto SI cuentan como sin adjudicar. Declarado
+    # en WOT-2026-048v.
     adjudicated = set(_adjudicated_cells(rows).keys())
 
     universe = [

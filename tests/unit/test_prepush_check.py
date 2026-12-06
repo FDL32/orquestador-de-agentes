@@ -2008,7 +2008,6 @@ def _gov_round_row() -> dict:
         "ronda": "1",
         "rol": "challenger",
         "output_chars": 120,
-        "outcome": "CHANGES",
     }
 
 
