@@ -1702,8 +1702,13 @@ def _hueco_reloj_findings(st, gaps, now, receipt):
         if gaps[kind] <= 0:
             reloj.pop(kind, None)
             continue
-        if kind not in reloj or kind in covered:
+        if kind not in reloj:
             reloj[kind] = now
+        receipt_ts = None
+        if isinstance(receipt, dict) and isinstance(receipt.get("hora"), dt.datetime):
+            receipt_ts = receipt["hora"].timestamp()
+        if receipt_ts is not None and kind in covered and receipt_ts > reloj[kind]:
+            reloj[kind] = receipt_ts
         elapsed_min = max(now - reloj[kind], 0) / 60
         if elapsed_min >= HUECO_RELOJ_URGENTE_MIN:
             found.append(

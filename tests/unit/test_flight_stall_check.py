@@ -9513,6 +9513,28 @@ def test_wot146q_q02_reloj_usa_tiempo_y_no_tick(box, monkeypatch):
     assert any(item[:2] == ("hueco-reloj-im", "URGENTE") for item in found)
 
 
+def test_wot146q_q02_recibo_no_reancla_cada_tick(box, monkeypatch):
+    """q-02: el mismo recibo conserva su ancla entre ticks del reloj."""
+    _wot146n_hueco_fixture(box, 1, 0, {"IM-0"})
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    receipt_time = dt.datetime.fromtimestamp(box.clock.now, dt.timezone.utc)
+    _wot146q_receipt_fixture(
+        box,
+        hora=receipt_time.isoformat(),
+        carril="IM",
+    )
+    state = {}
+    box.m.check_hueco_puestos({}, state)
+
+    box.clock.now += 31 * 60
+    found = box.m.check_hueco_puestos({}, state)
+    assert any(item[:2] == ("hueco-reloj-im", "AVISO") for item in found)
+
+    box.clock.now += 15 * 60
+    found = box.m.check_hueco_puestos({}, state)
+    assert any(item[:2] == ("hueco-reloj-im", "URGENTE") for item in found)
+
+
 def test_wot146q_q03_recibo_valido_reinicia_y_rechaza_invalidos(box, monkeypatch):
     """q-03: RS3 accepts a current matching receipt and rejects stale/tampered causes."""
     _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
@@ -9525,7 +9547,7 @@ def test_wot146q_q03_recibo_valido_reinicia_y_rechaza_invalidos(box, monkeypatch
     receipt, cause = box.m._read_rs3_receipt(box.clock.now)
     assert cause is None and receipt["carriles"] == {"IM"}
     box.m.check_hueco_puestos({}, state)
-    assert state[box.m.HUECO_RELOJ_KEY]["IM"] == box.clock.now
+    assert state[box.m.HUECO_RELOJ_KEY]["IM"] == receipt["hora"].timestamp()
 
     _wot146q_receipt_fixture(
         box,
