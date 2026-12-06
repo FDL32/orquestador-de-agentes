@@ -480,6 +480,75 @@ def test_standalone_rejects_same_family_pair():
     assert "comparten familia" in "\n".join(lines)
 
 
+def _family_ficha(family: str, origin: str) -> str:
+    return FICHA_CARRIL_CONFORME + f"- Familia: {family}\n" + f"- Origen: {origin}\n"
+
+
+def test_family_numbering_cli_rejects_divergent_nnn_and_names_both_fichas(
+    tmp_path, capsys
+):
+    ficha_900 = tmp_path / "FICHA_WOT-2026-900.md"
+    ficha_901 = tmp_path / "FICHA_WOT-2026-901.md"
+    ficha_900.write_text(_family_ficha("Admission", "Vuelo 1"), encoding="utf-8")
+    ficha_901.write_text(_family_ficha("admission", "  vuelo   1 "), encoding="utf-8")
+
+    assert cba.main(["--check-ficha", str(ficha_900)]) == 1
+    output = capsys.readouterr().out
+    assert "FICHA_WOT-2026-900.md" in output
+    assert "FICHA_WOT-2026-901.md" in output
+    assert "900" in output
+    assert "901" in output
+    assert "admission" in output
+    assert "vuelo 1" in output
+
+
+def test_family_numbering_accepts_letter_suffixes_and_ignores_nonmatching_groups(
+    tmp_path,
+):
+    for name, text in {
+        "FICHA_WOT-2026-900.md": _family_ficha("Admission", "Vuelo 1"),
+        "FICHA_WOT-2026-900a.md": _family_ficha("admission", "vuelo 1"),
+        "FICHA_WOT-2026-900b.md": _family_ficha("ADMISSION", " VUELO  1 "),
+        "FICHA_WOT-2026-267.md": _family_ficha("", "vuelo 2"),
+        "FICHA_WOT-2026-268.md": _family_ficha("", "vuelo 2"),
+        "FICHA_WOT-2026-269.md": _family_ficha("other", "vuelo 2"),
+    }.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+
+    fichas = {
+        path.name: path.read_text(encoding="utf-8")
+        for path in tmp_path.glob("FICHA_*.md")
+    }
+    assert cba.check_family_numbering(fichas) == (0, [])
+
+
+def test_family_numbering_is_wired_into_cli_and_closeout(monkeypatch, tmp_path):
+    calls = []
+
+    def spy(fichas):
+        calls.append(tuple(sorted(fichas)))
+        return 0, []
+
+    monkeypatch.setattr(cba, "check_family_numbering", spy)
+    ficha = tmp_path / "FICHA_WOT-2026-900.md"
+    ficha.write_text(_family_ficha("Admission", "Vuelo 1"), encoding="utf-8")
+    assert cba.main(["--check-ficha", str(ficha)]) == 0
+
+    monkeypatch.setattr(cba, "_is_ancestor", lambda *args: False)
+    monkeypatch.setattr(
+        cba,
+        "_dir_children_at_rev",
+        lambda *args: [
+            (".agent/collaboration/FICHA_WOT-2026-900.md", ficha.read_bytes())
+        ],
+    )
+    cba._apply_lens_and_primary_checks(
+        tmp_path, "head", [{"id": "WOT-2026-900", "commit": "commit"}], [], [], 0
+    )
+    assert len(calls) == 2
+    assert all("FICHA_WOT-2026-900.md" in call for call in calls)
+
+
 GUARD = Path(__file__).resolve().parents[2] / "scripts" / "check_backlog_admission.py"
 
 BACKLOG_REL = ".agent/collaboration/backlog.md"

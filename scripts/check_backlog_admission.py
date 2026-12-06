@@ -175,6 +175,7 @@ VER_COHERENTE = "RECIBO_COHERENTE"
 VER_OTRA_RAMA = "ID_EN_OTRA_RAMA"
 VER_PRIMARY_SOURCE_CONFORME = "PRIMARY_SOURCE_CHECK_CONFORME"
 VER_PRIMARY_SOURCE_NO_CONFORME = "PRIMARY_SOURCE_CHECK_NO_CONFORME"
+VER_FAMILIA_DIVERGENTE = "NUMERACION_FAMILIA_DIVERGENTE"
 PRIMARY_SOURCE_RETROACTIVE_EXEMPT = frozenset(
     {
         "WOT-2026-231e",
@@ -231,6 +232,7 @@ FAIL_VERDICTS = (
     VER_OTRA_RAMA,
     LENTES_TR_NO_CONFORME,
     VER_PRIMARY_SOURCE_NO_CONFORME,
+    VER_FAMILIA_DIVERGENTE,
 )
 SEMI_FAIL_VERDICTS = (VER_WARN_GRANDFATHERED,)
 SEMANTIC_TIPOS = {"DUPLICADO_DE", "ABSORBE_A", "VINCULADA_A"}
@@ -555,6 +557,79 @@ def check_ficha_carril(  # noqa: C901
     )
 
 
+def _ficha_family_and_origin(text: str) -> tuple[str, str]:
+    """Extrae las claves normalizadas de familia y origen de una ficha.
+
+    Before: ``text`` es el contenido UTF-8 de una ficha.
+    During: acepta claves case-insensitive con o sin viñeta ``-``, ``*`` o
+        ``+`` y normaliza sus valores según el contrato de admisión.
+    After: devuelve ``(familia, origen)``; una clave ausente o vacía es ``""``.
+    """
+    values: dict[str, str] = {}
+    pattern = re.compile(r"^\s*(?:[-*+]\s*)?([^:]+)\s*:\s*(.*?)\s*$")
+    for line in text.splitlines():
+        match = pattern.fullmatch(line)
+        if match is None:
+            continue
+        key = match.group(1).strip().casefold()
+        if key not in {"familia", "origen"} or key in values:
+            continue
+        raw_value = match.group(2)
+        if key == "familia":
+            values[key] = (
+                raw_value.split(maxsplit=1)[0].casefold() if raw_value.split() else ""
+            )
+        else:
+            values[key] = " ".join(raw_value.split()).casefold()
+    return values.get("familia", ""), values.get("origen", "")
+
+
+def _ficha_nnn(name: str) -> str | None:
+    """Devuelve el NNN de un nombre ``FICHA_<ID>.md`` canónico."""
+    match = re.fullmatch(r"FICHA_(.+)\.md", name)
+    if match is None or ID_RE.fullmatch(match.group(1)) is None:
+        return None
+    return match.group(1).rsplit("-", 1)[-1].rstrip("abcdefghijklmnopqrstuvwxyz")
+
+
+def check_family_numbering(fichas: dict[str, str]) -> tuple[int, list[str]]:
+    """Comprueba la numeración NNN dentro de cada familia y lote.
+
+    Before: ``fichas`` mapea nombres de ficha a su texto completo.
+    During: agrupa solo declaraciones no vacías y compara el NNN del ID
+        canónico, permitiendo sufijos alfabéticos.
+    After: devuelve ``(1, motivos)`` para cada conflicto o ``(0, [])``.
+    """
+    groups: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for name, text in fichas.items():
+        nnn = _ficha_nnn(Path(name).name)
+        if nnn is None:
+            continue
+        family, origin = _ficha_family_and_origin(text)
+        if family and origin:
+            groups.setdefault((family, origin), []).append((name, nnn))
+
+    lines: list[str] = []
+    for (family, origin), members in sorted(groups.items()):
+        expected = members[0][1]
+        if all(nnn == expected for _name, nnn in members):
+            continue
+        expected_names = [name for name, nnn in members if nnn == expected]
+        for name, nnn in members:
+            if nnn == expected:
+                continue
+            lines.extend(
+                [
+                    "VEREDICTO: NUMERACION_FAMILIA_DIVERGENTE: "
+                    f"{name} (NNN {nnn}) y {expected_name} (NNN {expected}) "
+                    f"comparten Familia '{family}' y Origen '{origin}'; "
+                    f"NNN esperado: {expected}"
+                    for expected_name in expected_names
+                ]
+            )
+    return (1, lines) if lines else (0, [])
+
+
 def _carril_failure(
     cause: str, detail: str, value: str | None
 ) -> tuple[int, list[str], str | None, str]:
@@ -812,11 +887,16 @@ def _run_ficha_contract_cli(parser: argparse.ArgumentParser, ficha: Path | None)
                 )
             if lens_code == 2 and lens_lines[:1] == [LENTES_TR_SIN_VEREDICTOS_MSG]:
                 lens_code = 1
+        family_fichas = {
+            path.name: path.read_text(encoding="utf-8")
+            for path in sorted(ficha.parent.glob("FICHA_*.md"))
+        }
+        family_code, family_lines = check_family_numbering(family_fichas)
     except (OSError, UnicodeDecodeError) as exc:
         print(f"MEDICION_FALLIDA: {exc}")
         return 2
-    print("\n".join([*contract_lines, *carril_lines, *lens_lines]))
-    return max(code, carril_code, lens_code)
+    print("\n".join([*contract_lines, *carril_lines, *lens_lines, *family_lines]))
+    return max(code, carril_code, lens_code, family_code)
 
 
 def git(repo: Path, *args: str) -> str:
@@ -2390,6 +2470,32 @@ def _apply_lens_and_primary_checks(
         veredicto global solo para fallos bloqueantes.
     After: devuelve la misma terna de auditoría con ambos controles aplicados.
     """
+    family_findings: list[dict] = []
+    for alta in altas:
+        commit = alta["commit"]
+        ficha_name = f"FICHA_{alta['id']}.md"
+        ficha_pairs = _dir_children_at_rev(repo, commit, ".agent/collaboration")
+        ficha_texts = {
+            Path(path).name: content.decode("utf-8", errors="replace")
+            for path, content in ficha_pairs
+        }
+        family_code, family_lines = check_family_numbering(ficha_texts)
+        if family_code:
+            motivos = [line for line in family_lines if ficha_name in line]
+            if motivos:
+                family_findings.append(
+                    {
+                        "veredicto": VER_FAMILIA_DIVERGENTE,
+                        "candidato_id": alta["id"],
+                        "commit": commit[:12],
+                        "motivos": motivos,
+                    }
+                )
+                lines.extend(
+                    f"ALTA {alta['id']} en {commit[:12]} -> {motivo}"
+                    for motivo in motivos
+                )
+    findings.extend(family_findings)
     lens_findings: list[dict] = []
     if not _is_ancestor(repo, LENSES_CUTOFF_SHA, head):
         lines.append("SKIP: corte no resoluble o no ancestro; c-14 no aplicado")
@@ -2420,9 +2526,17 @@ def _apply_lens_and_primary_checks(
         for finding in primary_findings
         if finding["veredicto"] == VER_PRIMARY_SOURCE_NO_CONFORME
     ]
-    if lens_failures or primary_failures:
+    family_failures = [
+        finding
+        for finding in family_findings
+        if finding["veredicto"] == VER_FAMILIA_DIVERGENTE
+    ]
+    if lens_failures or primary_failures or family_failures:
         failure_count = len(
-            {finding["candidato_id"] for finding in lens_failures + primary_failures}
+            {
+                finding["candidato_id"]
+                for finding in lens_failures + primary_failures + family_failures
+            }
         )
         failure_line = (
             f"VEREDICTO GLOBAL: FALLO ({failure_count} alta(s) "
