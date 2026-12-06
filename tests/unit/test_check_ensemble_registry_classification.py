@@ -489,6 +489,54 @@ def test_c_independent_oracle_recomputes_real_map_against_production_map():
     )
 
 
+def test_c_unclassified_endpoint_not_declared_is_red():
+    cfg = _real()
+    cfg["ensemble_registry"]["backend_keys"]["BA998"] = {
+        "backend": "zz_api",
+        "model": "zz/x",
+        "status": "archived",
+    }
+    findings = family_map_findings(cfg, ed.MODEL_FAMILY_MAP)
+    assert any(
+        "BA998" in finding and "REGISTRY_UNCLASSIFIED_PAIRS" in finding
+        for finding in findings
+    ), findings
+    assert not any(
+        "BA998" in finding
+        for finding in family_map_findings(_real(), ed.MODEL_FAMILY_MAP)
+    )
+
+
+def test_d_ba52_is_the_exact_declared_unclassified_pair():
+    cfg = _real()
+    ba52 = cfg["ensemble_registry"]["backend_keys"]["BA52"]
+    assert {
+        (
+            ba52["backend"],
+            ba52["model"],
+        )
+    } == REGISTRY_UNCLASSIFIED_PAIRS
+    assert len(REGISTRY_UNCLASSIFIED_PAIRS) == 1
+
+
+def test_equivalence_fails_closed_when_model_family_map_is_not_importable(monkeypatch):
+    monkeypatch.setattr(cec, "_model_family_map", lambda: None)
+    errors = cec.lint_config_file(REAL_PATH)
+    assert any(
+        error
+        == "no verificable: MODEL_FAMILY_MAP no importable desde ensemble_dispatch"
+        for error in errors
+    ), errors
+
+
+def test_lint_config_file_does_not_mutate_import_state():
+    before = list(sys.path)
+    module = sys.modules.get("ensemble_dispatch")
+    assert cec.lint_config_file(REAL_PATH) == []
+    assert sys.path == before
+    assert sys.modules.get("ensemble_dispatch") is module
+
+
 # --- (d)/(e) esquema congelado y versionado ---------------------------------
 
 

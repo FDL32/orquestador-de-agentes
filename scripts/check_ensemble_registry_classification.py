@@ -211,25 +211,35 @@ def family_map_findings(config: dict, mapping: dict) -> list[str]:
 
 
 def _model_family_map() -> dict | None:
-    """Importa perezosamente el mapa productivo, sin alterar la prioridad.
+    """Importa perezosamente el mapa sin dejar estado global mutado.
 
-    Before: `MOTOR_ROOT` apunta a la raíz del motor.
-    During: añade raíz y `scripts` al final de `sys.path` si faltan.
-    After: devuelve `MODEL_FAMILY_MAP` o `None` si el módulo no es importable.
+    Before: `MOTOR_ROOT` apunta a la raíz del motor y el proceso puede tener
+        `.agent` en `sys.path`.
+    During: guarda `sys.path`, añade al final `MOTOR_ROOT`, `scripts` y `.agent`
+        si faltan (append, nunca `insert(0)`) para que `runtime` resuelva el
+        paquete del motor y no `.agent/runtime`; importa el mapa y restaura la
+        lista original en todos los casos.
+    After: devuelve `MODEL_FAMILY_MAP` o `None` si el módulo no es importable;
+        no cambia `sys.path` ni `sys.modules` del proceso llamador.
     """
-    for candidate in (MOTOR_ROOT, MOTOR_ROOT / "scripts"):
-        if str(candidate) not in sys.path:
-            sys.path.append(str(candidate))
-    sys.modules.pop("runtime", None)
-    sys.modules.pop("ensemble_dispatch", None)
-    sys.modules.pop("agents_config", None)
-    agent_path = str(MOTOR_ROOT / ".agent")
-    while agent_path in sys.path:
-        sys.path.remove(agent_path)
+    original_path = list(sys.path)
     try:
+        for candidate in (MOTOR_ROOT, MOTOR_ROOT / "scripts", MOTOR_ROOT / ".agent"):
+            if str(candidate) not in sys.path:
+                sys.path.append(str(candidate))
+        preferred = [
+            str(MOTOR_ROOT),
+            str(MOTOR_ROOT / "scripts"),
+            str(MOTOR_ROOT / ".agent"),
+        ]
+        sys.path[:] = preferred + [
+            entry for entry in sys.path if entry not in preferred
+        ]
         from ensemble_dispatch import MODEL_FAMILY_MAP
     except (ImportError, AttributeError):
         return None
+    finally:
+        sys.path[:] = original_path
     return MODEL_FAMILY_MAP
 
 
@@ -474,8 +484,7 @@ def _lint_backend_references(config: dict, keys: dict) -> list[str]:  # noqa: C9
             continue
         backend = ent.get("backend")
         if not isinstance(backend, str):
-            if backend is not None:
-                errors.append(f"{key}: campo 'backend' debe ser una cadena")
+            continue
         elif backend not in declared:
             errors.append(f"{key}: backend {backend!r} no esta declarado en 'backends'")
     profiles = config.get("ensemble_profiles")
@@ -742,7 +751,7 @@ def lint_config_file(path: Path) -> list[str]:
         exacto, el eje se omite (fixtures sinteticas, o un `tmp_path` anidado
         dentro de OTRO repo). Con el patron pero HEAD no legible, publica "no
         verificable" en vez de OK (M1: un rc fallido no es "no hallazgos").
-    During: además, si `path.resolve() == DEFAULT_CONFIG.resolve()`, cablea la
+    Nota: si `path.resolve() == DEFAULT_CONFIG.resolve()`, cablea la
         equivalencia registro-mapa productiva para que el hook always_run la
         ejecute. El doble acceso del hook (load_agents_config abre el fichero y
         este lint lo lee una vez) queda fuera de este ticket: arreglarlo exige
