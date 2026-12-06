@@ -51,9 +51,9 @@ productores:
     dueno: "start_ticket.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:1337"
+      herramienta_linea: "scripts/flight/close_pipeline.py:1268"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
-      parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:63)"
+      parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:75)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
     script_linea: "scripts/run_pytest_safe.py:2735"
@@ -85,14 +85,23 @@ productores:
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e, sin alta de backlog"
 
   - ruta_o_patron: ".agent/runtime/pipeline_close/**"
-    script_linea: "scripts/flight/close_pipeline.py:296"
+    script_linea: "scripts/flight/close_pipeline.py:308"
     script_contiene: "_atomic_write_json"
     dueno: "close_pipeline.py / PIPE-B"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:1337"
+      herramienta_linea: "scripts/flight/close_pipeline.py:1268"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
-      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :63-67)"
+      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :75-79)"
+
+  - ruta_o_patron: ".agent/runtime/flight/**/OBLIGACIONES_DIFERIDAS_*.jsonl"
+    script_linea: "scripts/flight/registrar_od.py:114"
+    script_contiene: "_atomic(path, [*rows, row])"
+    dueno: "registrar_od.py (WOT-2026-276b)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "WOT-2026-276b"
+      criterio_salida: "registro de obligaciones diferidas cubierto por el ciclo de vuelo"
 
   - ruta_o_patron: "<ops_dir>/delivery_inbox.jsonl|<ops_dir>/webhook_rotation.json|<ops_dir>/delivery_alarm_state.json"
     script_linea: 'scripts/flight/t3_delivery.py:111'
