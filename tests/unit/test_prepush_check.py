@@ -2075,6 +2075,59 @@ def test_gov_rounds_unresolved_session_skips(tmp_path, monkeypatch):
     assert "SKIP" in res.output
 
 
+def test_gov_rounds_scorecard_unreadable_skips(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    scorecard = tmp_path / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    scorecard.mkdir(parents=True)
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is True
+    assert "SKIP" in res.output
+    assert "no hubo" not in res.output
+
+
+def test_gov_rounds_scorecard_missing_passes_no_ensembles(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is True
+    assert "no hubo" in res.output
+
+
+def test_gov_rounds_pairing_is_cell_based_known_debt(tmp_path, monkeypatch):
+    """KNOWN LIMITATION (deuda): el pairing por (ticket,ronda,rol) cruza
+    sesiones; un futuro fix debe invertir esta asercion.
+    """
+    from scripts import init_session_scratch
+
+    adjudication = {
+        "event": "adjudicacion",
+        "session_id": "S2",
+        "ticket": "WOT-X",
+        "ronda": "1",
+        "rol": "challenger",
+        "outcome": "adoptada",
+    }
+    _write_gov_scorecard(tmp_path, [_gov_round_row(), adjudication])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is True
+
+
 def test_gov_rounds_adjudication_is_wired_into_closeout_only(tmp_path, monkeypatch):
     _stub_all_checks_except(
         monkeypatch, {"run_preflight_check", "run_gov_rounds_adjudication_check"}

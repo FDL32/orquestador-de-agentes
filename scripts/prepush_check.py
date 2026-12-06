@@ -1314,6 +1314,35 @@ def run_batch_run_accounting_check(project_root: Path) -> CheckResult:
     )
 
 
+def _read_gov_scorecard(scorecard: Path) -> tuple[str, list[dict]]:
+    """Lee el scorecard y clasifica su estado de legibilidad.
+
+    Before: `scorecard` identifica el JSONL de rondas de gobierno.
+    During: distingue ausencia, fichero vacio, lectura ilegible y contenido
+    corrupto; omite lineas no JSON y conserva solo objetos dict.
+    After: retorna `(estado, filas)`, donde `estado` es `missing`, `empty`,
+    `unreadable`, `corrupt` o `ok`; nunca propaga errores de I/O o JSON.
+    """
+    if not scorecard.exists():
+        return "missing", []
+    try:
+        scorecard_text = scorecard.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return "unreadable", []
+    if not scorecard_text:
+        return "empty", []
+
+    rows: list[dict] = []
+    for line in scorecard_text.splitlines():
+        try:
+            row = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return ("ok", rows) if rows else ("corrupt", [])
+
+
 def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
     """WOT-2026-048v: bloquea rondas de gobierno con texto sin adjudicar.
 
@@ -1326,7 +1355,7 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
     se puede resolver o todas las rondas estan adjudicadas; en caso contrario
     lista cada ronda de gobierno sin adjudicar.
     """
-    from scripts.ensemble_dispatch import ADJUDICATED_OUTCOMES, _adjudicated_cells
+    from scripts.ensemble_dispatch import _adjudicated_cells
     from scripts.init_session_scratch import resolve_current_session_id
 
     name = "Government Rounds Adjudication Check (WOT-2026-048v, closeout)"
@@ -1343,25 +1372,46 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
         )
 
     scorecard = project_root / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
-    rows: list[dict] = []
-    try:
-        with scorecard.open(encoding="utf-8-sig") as handle:
-            for line in handle:
-                try:
-                    row = json.loads(line)
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if isinstance(row, dict):
-                    rows.append(row)
-    except (OSError, UnicodeError):
-        pass
+    scorecard_state, rows = _read_gov_scorecard(scorecard)
+    if scorecard_state == "missing":
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=(
+                f"no hay scorecard en la sesion {sid}: no hubo rondas de gobierno "
+                "(no ensembles)"
+            ),
+            is_blocking=True,
+        )
+    if scorecard_state == "unreadable":
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=(
+                "SKIP: scorecard ilegible; no se puede evaluar adjudicacion "
+                "(NO se afirma ausencia de rondas)"
+            ),
+            is_blocking=True,
+        )
+    if scorecard_state == "empty":
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=f"no hubo rondas de gobierno en la sesion {sid} (no ensembles)",
+            is_blocking=True,
+        )
+    if scorecard_state == "corrupt":
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=(
+                "SKIP: scorecard corrupto/ilegible; no se puede evaluar "
+                "adjudicacion (NO se afirma ausencia de rondas)"
+            ),
+            is_blocking=True,
+        )
 
-    # Keep the canonical outcome vocabulary in the static import contract while
-    # leaving the cell resolution to `_adjudicated_cells`.
-    if not ADJUDICATED_OUTCOMES:
-        adjudicated: set[tuple[object, object, object]] = set()
-    else:
-        adjudicated = set(_adjudicated_cells(rows).keys())
+    adjudicated = set(_adjudicated_cells(rows).keys())
 
     universe = [
         row
