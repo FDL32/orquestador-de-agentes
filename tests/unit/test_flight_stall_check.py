@@ -2908,142 +2908,24 @@ def test_cortes_cupo_fallback_visible_con_roster_ilegible(box):
 
 
 def test_cola_despachable_ociosa_2_ticks(box):
-    """Before: two close trace records declare a non-empty dispatch queue.
-
-    During: run the queue detector with one live IM.
-    After: the detector emits the two-tick warning and does not dispatch anything.
-    """
+    """Before: RS1 reports work for one live IM on consecutive ticks."""
     _write_cell_fixtures(box, 1)
-    trace = box.ops / "tick_trace.jsonl"
-    records = [
-        {
-            "v": 2,
-            "ts": "2026-11-06T12:30:01+01:00",
-            "cola_despachable": 1,
-            "cola_motivo": "SIN_GO",
-        },
-        {
-            "v": 2,
-            "ts": "2026-11-06T12:40:01+01:00",
-            "cola_despachable": 2,
-            "cola_motivo": "CUPO",
-        },
-    ]
-    trace.write_text(json.dumps(records[0]) + "\n", encoding="utf-8")
-    box.m.CFG.ops = box.ops
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    state = {}
     assert "cola-despachable" in box.m.DETECTOR_NAMES
-    assert box.m.check_cola_despachable({}, {}) == []
-    urgent = [
-        dict(records[0], ts=f"2026-11-06T12:{minute:02d}:01+01:00")
-        for minute in (10, 20, 30, 40)
-    ]
-    trace.write_text(
-        "\n".join(json.dumps(item) for item in urgent) + "\n", encoding="utf-8"
-    )
-    urgent_found = box.m.check_cola_despachable({}, {})
-    assert urgent_found[0][1] == "URGENTE" and "4 ticks" in urgent_found[0][2]
-    legacy = dict(urgent[-1])
-    legacy.pop("cola_despachable")
-    trace.write_text(
-        "\n".join(json.dumps(item) for item in [*urgent[:3], legacy]) + "\n",
-        encoding="utf-8",
-    )
-    assert box.m.check_cola_despachable({}, {}) == []
-    trace.write_text(
-        "\n".join(json.dumps(item) for item in records) + "\n", encoding="utf-8"
-    )
-    found = box.m.check_cola_despachable({}, {})
-    assert found and found[0][0] == "cola-despachable-ociosa" and "2" in found[0][2]
-    assert found[0][1] == "AVISO"
-    gap = dict(records[1], ts="2026-11-06T13:20:01+01:00")
-    trace.write_text(
-        "\n".join(json.dumps(item) for item in (records[0], gap)) + "\n",
-        encoding="utf-8",
-    )
-    assert box.m.check_cola_despachable({}, {}) == []
+    assert box.m.check_cola_despachable({}, state) == []
+    found = box.m.check_cola_despachable({}, state)
+    assert found[0][1] == "AVISO" and "1 despachables medidos" in found[0][2]
 
 
 def test_cola_despachable_cupo_contraste_cuenta(box):
-    """Before: the same tick carries CUPO, destination identity and account summary.
-
-    During: evaluate two consecutive records against the roster soft cut.
-    After: the warning cites the destination account and its blocking percentage.
-    """
+    """Before: RS1 supplies a measured queue independent of quota trace data."""
     _write_cell_fixtures(box, 1)
-    (box.flight / "flight_roster.json").write_text(
-        json.dumps({"quota": {"soft_freeze_block_pct": 90, "hard_stop_block_pct": 95}}),
-        encoding="utf-8",
-    )
-    cfg, _, _ = box.m._resolve_paths(
-        types.SimpleNamespace(
-            flight_dir=str(box.flight), motor_wt=str(box.wt), quota_file=None
-        ),
-        box.ops,
-    )
-    box.m.CFG = cfg
-    summary = [
-        {
-            "cuenta": "brabander",
-            "calidad_medida": "OK",
-            "block_pct": 98,
-            "estado_operativo": "CAMBIO",
-        }
-    ]
-    records = [
-        {
-            "v": 2,
-            "ts": "2026-11-06T12:30:01+01:00",
-            "cola_despachable": 1,
-            "cola_motivo": "CUPO",
-            "quota_accounts": summary,
-            "destino": "brabander",
-            "quota_rc": 0,
-        },
-        {
-            "v": 2,
-            "ts": "2026-11-06T12:40:01+01:00",
-            "cola_despachable": 1,
-            "cola_motivo": "CUPO",
-            "quota_accounts": summary,
-            "destino": "brabander",
-            "quota_rc": 0,
-        },
-    ]
-    (box.ops / "tick_trace.jsonl").write_text(
-        "\n".join(json.dumps(item) for item in records) + "\n", encoding="utf-8"
-    )
-    found = box.m.check_cola_despachable({}, {})
-    assert "brabander" in found[0][2] and "98%" in found[0][2]
-    invalid = [
-        dict(records[0], quota_accounts=None, destino="brabander"),
-        dict(records[1], quota_accounts=None, destino="brabander"),
-    ]
-    (box.ops / "tick_trace.jsonl").write_text(
-        "\n".join(json.dumps(item) for item in invalid) + "\n", encoding="utf-8"
-    )
-    invalid_found = box.m.check_cola_despachable({}, {})
-    assert "OTRO" in invalid_found[0][2] and "NO_MEDIDO" in invalid_found[0][2]
-    healthy = [
-        dict(
-            records[0],
-            quota_accounts=[
-                {**summary[0], "block_pct": 40, "estado_operativo": "NORMAL"}
-            ],
-            quota_rc=9,
-        ),
-        dict(
-            records[1],
-            quota_accounts=[
-                {**summary[0], "block_pct": 40, "estado_operativo": "NORMAL"}
-            ],
-            quota_rc=9,
-        ),
-    ]
-    (box.ops / "tick_trace.jsonl").write_text(
-        "\n".join(json.dumps(item) for item in healthy) + "\n", encoding="utf-8"
-    )
-    healthy_found = box.m.check_cola_despachable({}, {})
-    assert "OTRO" in healthy_found[0][2] and "NO_MEDIDO" in healthy_found[0][2]
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (3, 0))
+    state = {}
+    box.m.check_cola_despachable({}, state)
+    found = box.m.check_cola_despachable({}, state)
+    assert found and "3 despachables medidos" in found[0][2]
 
 
 def _ocio_fixture(
@@ -3121,52 +3003,38 @@ def _ocio_fixture(
 
 
 def test_cola_despachable_streak_increment(box):
-    """Before: two positive queue records exist. During: run the detector. After: it emits."""
+    """Before: two positive RS1 ticks exist. After: the detector emits."""
     _write_cell_fixtures(box, 1)
-    box.monkeypatch.setattr(
-        box.m,
-        "_trace_records",
-        lambda: [
-            {"ts": "2026-11-10T10:00:00+00:00", "cola_despachable": 1},
-            {"ts": "2026-11-10T10:01:00+00:00", "cola_despachable": 1},
-        ],
-    )
-    assert box.m.check_cola_despachable({}, {})[0][0] == "cola-despachable-ociosa"
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    state = {}
+    box.m.check_cola_despachable({}, state)
+    assert box.m.check_cola_despachable({}, state)[0][0] == "cola-despachable-ociosa"
 
 
 def test_cola_despachable_streak_break(box):
-    """Before: a zero breaks a streak. During: compare it with two positives. After: only positives emit."""
+    """Before: a zero measured tick breaks the persisted streak."""
     _write_cell_fixtures(box, 1)
-    records = [
-        {"ts": "2026-11-10T10:00:00+00:00", "cola_despachable": 1},
-        {"ts": "2026-11-10T10:01:00+00:00", "cola_despachable": 0},
-    ]
-    box.monkeypatch.setattr(box.m, "_trace_records", lambda: records)
-    assert box.m.check_cola_despachable({}, {}) == []
-    box.monkeypatch.setattr(
-        box.m,
-        "_trace_records",
-        lambda: [
-            {"ts": "2026-11-10T10:00:00+00:00", "cola_despachable": 1},
-            {"ts": "2026-11-10T10:01:00+00:00", "cola_despachable": 1},
-        ],
-    )
-    assert box.m.check_cola_despachable({}, {})
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    state = {}
+    box.m.check_cola_despachable({}, state)
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (0, 0))
+    assert box.m.check_cola_despachable({}, state) == []
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    box.m.check_cola_despachable({}, state)
+    assert box.m.check_cola_despachable({}, state)
 
 
 def test_cola_despachable_streak_reinicio_gap(box):
-    """Before: a 31-minute gap separates records. During: reconstruct the suffix. After: it needs two records."""
+    """Before: NO_MEDIDO resets observation. After: two fresh RS1 ticks emit."""
     _write_cell_fixtures(box, 1)
-    records = [
-        {"ts": "2026-11-10T10:00:00+00:00", "cola_despachable": 1},
-        {"ts": "2026-11-10T10:01:00+00:00", "cola_despachable": 1},
-        {"ts": "2026-11-10T10:32:00+00:00", "cola_despachable": 1},
-        {"ts": "2026-11-10T10:33:00+00:00", "cola_despachable": 1},
-    ]
-    box.monkeypatch.setattr(box.m, "_trace_records", lambda: records[:-1])
-    assert box.m.check_cola_despachable({}, {}) == []
-    box.monkeypatch.setattr(box.m, "_trace_records", lambda: records)
-    assert box.m.check_cola_despachable({}, {})
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    state = {}
+    box.m.check_cola_despachable({}, state)
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (None, 0))
+    assert box.m.check_cola_despachable({}, state) == []
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    box.m.check_cola_despachable({}, state)
+    assert box.m.check_cola_despachable({}, state)
 
 
 def test_cola_abierta_no_go_aviso(box):
@@ -3787,8 +3655,9 @@ def test_huerfano_pending_approvals_esquema_cambiado_no_escala_urgente(box):
     assert summary["huerfano_pending_no_medido_causa"] == "tabla-ausente"
 
 
-def test_huerfano_sin_estado_en_stall_state(box):
+def test_huerfano_sin_estado_en_stall_state(box, monkeypatch):
     """Before: compare two clean boxes. During: run with and without an orphan. After: detector adds no state key."""
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (0, None))
     baseline = box.tick()
     before = {
         key: value
@@ -6072,6 +5941,7 @@ def test_wot184h_m01_p8_sin_tr_avisa_en_un_tick_y_tr_vivo_silencia(box):
             _im_tr_session("IM-184", "im-184"),
         ],
     )
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (0, 0))
     encargos = box.flight / "ENCARGOS_TR.json"
     _encargo_tr(encargos)
     first = box.tick(
@@ -6112,6 +5982,7 @@ def test_wot184h_m02_gaps_reports_both_roles_with_shared_liveness(box, monkeypat
         _im_tr_session("TR-184", "tr-184"),
     ]
     _p8_registry_and_store(box, sessions)
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (0, 0))
     _im_tr_cfg(box)
     checker = box.m._load_cell_checker()
     connection, _, settled = checker._store_lookup(box.m.CFG.store)
@@ -6137,6 +6008,7 @@ def test_wot184h_m02_gaps_reports_both_roles_with_shared_liveness(box, monkeypat
     )
 
     assert result.rc == 1
+    assert '"despachables_im": 0' in result.out
     assert '"hueco_im": 1' in result.out
     assert '"hueco_tr": 1' in result.out
     assert '"t3_n": 4' in result.out
@@ -6206,6 +6078,7 @@ def test_wot184h_fix3_pending_queue_has_no_action_without_declared_launch(box):
     """Fix 3: pending work is measured separately from an absent action."""
     sessions = [_im_tr_session("IM-184", "im-184")]
     _p8_registry_and_store(box, sessions)
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (0, 0))
     encargos = box.flight / "ENCARGOS_TR.json"
     _encargo_tr(encargos)
 
@@ -6219,6 +6092,7 @@ def test_wot184h_fix3_pending_queue_has_no_action_without_declared_launch(box):
     )
 
     assert result.rc == 1
+    assert '"despachables_im": 0' in result.out
     assert '"cola_motivo": "PENDIENTE"' in result.out
     assert '"accion": null' in result.out
 
@@ -6227,6 +6101,7 @@ def test_wot184h_fix5_invalid_launches_type_is_no_medido_not_broken(box):
     """Fix 5: a non-list ``lanzamientos`` value cannot crash the report."""
     sessions = [_im_tr_session("IM-184", "im-184")]
     _p8_registry_and_store(box, sessions)
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (0, 0))
     encargos = box.flight / "ENCARGOS_TR.json"
     encargos.write_text(
         json.dumps(
@@ -6257,6 +6132,7 @@ def test_wot184h_fix5_invalid_launches_type_is_no_medido_not_broken(box):
     )
 
     assert result.rc == 1
+    assert '"despachables_im": 0' in result.out
     assert "STALL_CHECK_BROKEN" not in result.out
     assert '"cola_motivo": "NO_MEDIDO"' in result.out
 
@@ -8644,6 +8520,7 @@ def test_wot141f_cond3_special_modes_do_not_drain(box, monkeypatch, mode):
 
 
 def test_wot141f_cond3_drain_exception_preserves_tick_output(box, monkeypatch):
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (0, None))
     monkeypatch.setattr(
         box.m,
         "_drain_digest_tick",
@@ -9331,6 +9208,96 @@ def test_wot146n_r1_evento_historico_im_ocioso_se_retira(box):
     assert "event:im-ocioso" in box.ca_state()
     box.m._reconcile(box.ca, {}, [], types.SimpleNamespace(dry_run=False))
     assert "event:im-ocioso" not in box.ca_state()
+
+
+def test_146p_p02_medida_tr_sin_brief(tmp_path):
+    """Before: ENCARGOS_TR has two open rows and optional extra lists.
+
+    During: read the same source used by the detector, without filtering brief.
+    After: open rows plus escalados and fichas_rojo are all counted.
+    """
+    mod = _load()
+    path = tmp_path / "ENCARGOS_TR.json"
+    rows = [
+        {
+            "id": "1",
+            "bloque": "B1",
+            "prioridad": 1,
+            "zona": "z1",
+            "estado": "abierto",
+            "dueno": "a",
+        },
+        {
+            "id": "2",
+            "bloque": "B1",
+            "prioridad": 1,
+            "zona": "z2",
+            "estado": "abierto",
+            "dueno": "b",
+            "brief": None,
+        },
+    ]
+    path.write_text(
+        json.dumps({"encargos": rows, "escalados": [1, 2], "fichas_rojo": [3]}),
+        encoding="utf-8",
+    )
+    mod.CFG = types.SimpleNamespace(encargos_tr=path, t3_n=1)
+    assert mod._rs1_tr_dispatchables() == 5
+    assert sum(1 for row in rows if row.get("brief")) < 2
+
+
+def test_146p_p03_p8_medido_y_no_medido(box, monkeypatch):
+    """Before: one live IM and a valid registry/store fixture exist.
+
+    During: provide measured positive work and then a NO_MEDIDO source.
+    After: positive work suppresses P8 and absent work is reported, never zero.
+    """
+    _write_cell_fixtures(box, 1)
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (1, 0))
+    assert box.m.check_p8_sin_tr({}, {}) == []
+    out = {}
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (None, 0))
+    assert box.m.check_p8_sin_tr(out, {}) == []
+    assert out["p8_despachables_im"] == "NO_MEDIDO"
+    assert out["p8_despachables_tr"] == 0
+    assert "p8_sin_tr_ciego" in out
+    _im_tr_cfg(box)
+    encargos = box.flight / "ENCARGOS_TR.json"
+    _encargo_tr(encargos)
+    box.m.CFG.encargos_tr = encargos
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (3, None))
+    report, found = box.m._p8_gap_report()
+    assert report["despachables_im"] == 3
+    assert report["despachables_tr"] == "NO_MEDIDO"
+    assert report["p8_sin_tr"] is False
+    assert found == []
+
+
+def test_146p_p04_cola_consume_rs1_no_trace(box, monkeypatch):
+    """Before: tick_trace contradicts the measured RS1 queue.
+
+    During: run two detector ticks with RS1 positive and no timestamp parsing.
+    After: the persisted streak emits from RS1; NO_MEDIDO is blind, not zero.
+    """
+    _write_cell_fixtures(box, 1)
+    (box.ops / "tick_trace.jsonl").write_text(
+        '{"cola_despachable": null}\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (2, 0))
+    state = {}
+    assert box.m.check_cola_despachable({}, state) == []
+    found = box.m.check_cola_despachable({}, state)
+    assert found and "2 despachables medidos" in found[0][2]
+    mixed_state = {}
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (2, None))
+    assert box.m.check_cola_despachable({}, mixed_state) == []
+    mixed = box.m.check_cola_despachable({}, mixed_state)
+    assert mixed and "2 despachables medidos" in mixed[0][2]
+    assert "TR NO_MEDIDO" in mixed[0][2]
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (None, 0))
+    out = {}
+    assert box.m.check_cola_despachable(out, state) == []
+    assert out["cola_despachable_ciego"] == "NO_MEDIDO"
 
 
 def test_wot146n_cola_con_error_inesperado_es_no_medida(box, monkeypatch):

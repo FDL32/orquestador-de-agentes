@@ -685,7 +685,7 @@ def _p8_gap_report():
         return report, []
     try:
         live_ims, live_trs = _live_im_tr(sessions, settled, checker)
-        dispatchable_im, dispatchable_tr = _trace_dispatchables()
+        dispatchable_im, dispatchable_tr = _rs1_measure()
         queue = _read_encargos_tr(CFG.encargos_tr, n)
         claimed = set()
         actions = []
@@ -720,12 +720,16 @@ def _p8_gap_report():
         }:
             action = None
         tr_target = TR_TOPE if CFG.c1_approved else 1
-        p8 = p8_sin_tr(
-            len(live_ims),
-            len(live_trs),
-            dispatchable_im,
-            dispatchable_tr,
-        )
+        if (dispatchable_im is not None and dispatchable_im > 0) or (
+            dispatchable_tr is not None and dispatchable_tr > 0
+        ):
+            p8 = False
+        elif dispatchable_im is not None and dispatchable_tr is not None:
+            p8 = p8_sin_tr(
+                len(live_ims), len(live_trs), dispatchable_im, dispatchable_tr
+            )
+        else:
+            p8 = "NO_MEDIDO"
         report.update(
             {
                 "estado_medicion": "MEDIDO",
@@ -733,8 +737,12 @@ def _p8_gap_report():
                 "tr_vivos": len(live_trs),
                 "hueco_im": max(IM_TOPE - len(live_ims), 0),
                 "hueco_tr": max(tr_target - len(live_trs), 0),
-                "despachables_im": dispatchable_im,
-                "despachables_tr": dispatchable_tr,
+                "despachables_im": (
+                    dispatchable_im if dispatchable_im is not None else "NO_MEDIDO"
+                ),
+                "despachables_tr": (
+                    dispatchable_tr if dispatchable_tr is not None else "NO_MEDIDO"
+                ),
                 "cola_motivo": queue["estado"],
                 "t1_count": queue["t1_count"],
                 "t1_zonas_disjuntas": queue["t1_zonas_disjuntas"],
@@ -746,7 +754,7 @@ def _p8_gap_report():
             }
         )
         found = []
-        if p8:
+        if p8 is True:
             found.append(
                 (
                     "p8-sin-tr",
@@ -764,8 +772,9 @@ def check_p8_sin_tr(out, st):
 
     Before: normal detector configuration contains a readable registry and T3
         store; ``st`` is the current heartbeat state.
-    During: reuse the canonical live-session measurement and current trace
-        dispatchable counts, with no streak or persistent counter.
+    During: reuse the canonical live-session measurement and RS1 lane
+        measurements; absent datum is ``NO_MEDIDO``, never zero (H4), with no
+        streak or persistent counter.
     After: return one ``AVISO`` when P8 holds, otherwise an empty list; no
         session is launched and no state is written.
     """
@@ -785,15 +794,26 @@ def check_p8_sin_tr(out, st):
         live_ims, live_trs = _live_im_tr(sessions, settled, checker)
     finally:
         connection.close()
-    dispatchable_im, dispatchable_tr = _trace_dispatchables()
+    dispatchable_im, dispatchable_tr = _rs1_measure()
     out.update(
         {
             "p8_im_vivos": len(live_ims),
             "p8_tr_vivos": len(live_trs),
-            "p8_despachables_im": dispatchable_im,
-            "p8_despachables_tr": dispatchable_tr,
+            "p8_despachables_im": (
+                dispatchable_im if dispatchable_im is not None else "NO_MEDIDO"
+            ),
+            "p8_despachables_tr": (
+                dispatchable_tr if dispatchable_tr is not None else "NO_MEDIDO"
+            ),
         }
     )
+    if (dispatchable_im is not None and dispatchable_im > 0) or (
+        dispatchable_tr is not None and dispatchable_tr > 0
+    ):
+        return []
+    if dispatchable_im is None or dispatchable_tr is None:
+        out["p8_sin_tr_ciego"] = "NO_MEDIDO"
+        return []
     if p8_sin_tr(len(live_ims), len(live_trs), dispatchable_im, dispatchable_tr):
         return [
             (
@@ -1164,6 +1184,69 @@ def _load_queue_checker():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _rs1_im_dispatchables():
+    """Measure IM dispatchables from the RS1 per-lane queue source.
+
+    Before: ``CFG`` contains the resolved queue and registry paths.
+    During: derive the collaboration backlog and ask ``cola_apta`` for its
+        SHA-cached complete-admission measurement.
+    After: return a non-negative integer, or ``None`` for NO_MEDIDO.
+    """
+    try:
+        flight_dir = _hueco_flight_dir()
+        if flight_dir is None or CFG.registry is None or not CFG.registry.is_file():
+            return None
+        backlog = Path(flight_dir).parents[2] / "collaboration" / "backlog.md"
+        return _load_queue_checker().medir_im(backlog, CFG.registry, backlog.parent)
+    except Exception:
+        return None
+
+
+def _rs1_tr_dispatchables():
+    """Measure TR dispatchables from ENCARGOS_TR and optional lane lists.
+
+    Before: ``CFG.encargos_tr`` points to the flight-owned JSON source.
+    During: count open validated rows and optional ``escalados`` and
+        ``fichas_rojo`` lists without requiring a brief on any row.
+    After: return the complete non-negative count, or ``None`` for NO_MEDIDO.
+    """
+    path = getattr(CFG, "encargos_tr", None)
+    enc = _read_encargos_tr(path, getattr(CFG, "t3_n", None))
+    if enc.get("estado") == "NO_MEDIDO" or path is None:
+        return None
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        extras = sum(
+            len(payload.get(key) or [])
+            for key in ("escalados", "fichas_rojo")
+            if isinstance(payload.get(key) or [], list)
+        )
+        return len(enc.get("abiertos") or []) + extras
+    except (OSError, TypeError, ValueError, KeyError):
+        return None
+
+
+def _rs1_measure():
+    """Return the independent RS1 IM and TR dispatchable measurements.
+
+    Before: the two lane-specific source readers are available.
+    During: isolate each reader so one malformed lane becomes NO_MEDIDO only.
+    After: return ``(im, tr)`` with integers or ``None`` per lane.
+    """
+    values = []
+    for reader in (_rs1_im_dispatchables, _rs1_tr_dispatchables):
+        try:
+            value = reader()
+        except Exception:
+            value = None
+        values.append(
+            value
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            else None
+        )
+    return tuple(values)
 
 
 def _load_l6():
@@ -2092,21 +2175,25 @@ def _queue_reason(record):
 
 
 def check_cola_despachable(out, st):
-    """Report a dispatchable queue left idle across consecutive heartbeat ticks.
+    """Report measured dispatchable work left idle across heartbeat ticks.
 
-    Before: tick trace records and registry/store configuration are available.
-    During: require two close positive queue declarations and fewer than two live IMs.
-    After: return an AVISO or URGENTE finding without launching or mutating any IM.
+    Before: registry/store configuration and RS1 lane sources are available.
+    During: require fewer than two live IMs and persist a consecutive positive
+        measurement count, without consulting tick trace timestamps.
+    After: return AVISO or URGENTE with the measured total, or remain silent
+        when the queue is empty; a NO_MEDIDO lane never erases another lane's
+        measured work, and only both absent lanes are blind.
     """
-    del st
-    records = _trace_records()
     if (
-        not records
-        or CFG.registry is None
+        CFG.registry is None
         or not CFG.registry.is_file()
         or CFG.store is None
         or not CFG.store.is_file()
     ):
+        return []
+    dispatchable_im, dispatchable_tr = _rs1_measure()
+    if dispatchable_im is None and dispatchable_tr is None:
+        out["cola_despachable_ciego"] = "NO_MEDIDO"
         return []
     checker = _load_cell_checker()
     sessions = checker._registry(CFG.registry)
@@ -2116,34 +2203,28 @@ def check_cola_despachable(out, st):
     finally:
         connection.close()
     if len(live) >= 2:
+        st["cola_despachable_ticks"] = 0
         return []
-    streak = []
-    for record in reversed(records):
-        queue = record.get("cola_despachable")
-        if not isinstance(queue, int) or isinstance(queue, bool) or queue <= 0:
-            break
-        if streak:
-            current_ts = _trace_ts(streak[-1])
-            prior_ts = _trace_ts(record)
-            if (
-                current_ts is None
-                or prior_ts is None
-                or (current_ts - prior_ts).total_seconds() > TICK_GAP_MAX_MIN * 60
-            ):
-                break
-        streak.append(record)
-        if len(streak) >= URGENTE_TICKS:
-            break
-    if len(streak) < DIAG_TICKS:
+    measured = [
+        value for value in (dispatchable_im, dispatchable_tr) if value is not None
+    ]
+    total = sum(measured)
+    if total <= 0:
+        if dispatchable_im is None or dispatchable_tr is None:
+            out["cola_despachable_ciego"] = "NO_MEDIDO"
+        st["cola_despachable_ticks"] = 0
         return []
-    latest = streak[0]
-    _motive, detail = _queue_reason(latest)
-    level = "URGENTE" if len(streak) >= URGENTE_TICKS else "AVISO"
+    ticks = st.get("cola_despachable_ticks", 0) + 1
+    st["cola_despachable_ticks"] = ticks
+    if ticks < DIAG_TICKS:
+        return []
+    level = "URGENTE" if ticks >= URGENTE_TICKS else "AVISO"
+    unknown = " (TR NO_MEDIDO)" if dispatchable_tr is None else ""
     return [
         (
             "cola-despachable-ociosa",
             level,
-            f"Cola despachable ociosa ({len(streak)} ticks), {detail}",
+            f"Cola despachable ociosa ({total} despachables medidos en {ticks} ticks){unknown}",
         )
     ]
 

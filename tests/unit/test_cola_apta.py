@@ -807,3 +807,45 @@ def test_session_ticket_without_letter_is_derived_from_brief():
     module = _load_cola()
     session = {"slot": "im-vuelo", "brief": "diseno/im/BRIEF_IM417_256_v1.md"}
     assert module._session_ticket(session) == "256"
+
+
+def test_146p_p01_medida_im_y_no_medido(tmp_path):
+    """Before: backlog, registry and ficha are readable.
+
+    During: measure the eligible IM queue and then remove its source.
+    After: a readable queue is an integer and a missing backlog is NO_MEDIDO.
+    """
+    module = _load_cola()
+    backlog, registry, fichas = _fixture(
+        tmp_path,
+        ficha_text=_files_section(["scripts/flight/cola_apta.py"]),
+    )
+    module._IM_MEASURE_CACHE.clear()
+    measured = module.medir_im(backlog, registry, fichas)
+    assert isinstance(measured, int) and measured >= 0
+    backlog.unlink()
+    assert module.medir_im(backlog, registry, fichas) is None
+
+
+def test_146p_p05_cache_por_sha(tmp_path, monkeypatch):
+    """Before: one readable backlog is measured twice and then changed.
+
+    During: observe calls to the real row parser across cache hits and SHA changes.
+    After: the same SHA avoids recalculation and a new SHA invalidates the cache.
+    """
+    module = _load_cola()
+    backlog, registry, fichas = _fixture(
+        tmp_path, ficha_text=_files_section(["scripts/flight/cola_apta.py"])
+    )
+    module._IM_MEASURE_CACHE.clear()
+    calls = []
+    original = module._backlog_rows
+    monkeypatch.setattr(
+        module, "_backlog_rows", lambda path: (calls.append(path), original(path))[1]
+    )
+    assert module.medir_im(backlog, registry, fichas) == 1
+    assert module.medir_im(backlog, registry, fichas) == 1
+    assert len(calls) == 1
+    backlog.write_text(backlog.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    assert module.medir_im(backlog, registry, fichas) == 1
+    assert len(calls) == 2

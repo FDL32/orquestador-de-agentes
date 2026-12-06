@@ -8,6 +8,7 @@ After: return one exact-field decision dictionary per backlog row, or raise a
 standard I/O or JSON exception when an input cannot be read.
 """
 
+import hashlib
 import importlib.util
 import json
 import re
@@ -24,6 +25,7 @@ SLOT_TICKET_RE = re.compile(r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])")
 BRIEF_TICKET_RE = re.compile(
     r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d{3}[a-z]?)_", re.IGNORECASE
 )
+_IM_MEASURE_CACHE = {}
 
 
 def _load_cell_checker():
@@ -288,3 +290,37 @@ def cola_apta(backlog_path, registry_path, fichas_dir=None):
             live_info["flts"].append(current_flt)
     open_tickets = {row["ticket"] for row in rows}
     return [_decision(row, sessions, open_tickets, fichas, live_info) for row in rows]
+
+
+def medir_im(backlog_path, registry_path, fichas_dir=None):
+    """Medir los IM despachables con admision completa de ficha.
+
+    Before: ``backlog_path`` y ``registry_path`` identifican fuentes de cola
+        legibles y ``fichas_dir`` contiene las fichas opcionales.
+    During: leer el backlog, reutilizar la medida cacheada por SHA y contar
+        solo filas elegibles con admision completa de ficha: ``flt_conocido is
+        True`` y ``not flt_conflicto`` (ficha existente, FLT conocido y sin
+        conflicto con sesiones vivas); ``tiene_brief`` no descarta.
+    After: devolver el entero medido o ``None`` cuando falta o falla una fuente;
+        los fallos no se guardan en la cache.
+    """
+    try:
+        backlog = Path(backlog_path)
+        digest = hashlib.sha256(backlog.read_bytes()).hexdigest()
+        key = (str(backlog.resolve()), str(Path(registry_path).resolve()))
+        cached = _IM_MEASURE_CACHE.get(key)
+        if cached is not None and cached[0] == digest:
+            return cached[1]
+        rows = cola_apta(backlog, registry_path, fichas_dir)
+        count = sum(
+            1
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("apta") is True
+            and row.get("flt_conocido") is True
+            and not row.get("flt_conflicto")
+        )
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    _IM_MEASURE_CACHE[key] = (digest, count)
+    return count
