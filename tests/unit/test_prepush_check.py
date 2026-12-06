@@ -44,6 +44,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import prepush_check as pc_module  # noqa: E402
 from prepush_check import (  # noqa: E402
+    CheckResult,
     run_agent_controller_validate,
     run_arranque_budget_check,
     run_ruff_check,
@@ -1988,3 +1989,110 @@ def test_batch_run_accounting_check_surfaces_predicate_evidence(tmp_path):
     result = pc_module.run_batch_run_accounting_check(tmp_path)
 
     assert result.passed is True
+
+
+def _write_gov_scorecard(root: Path, rows: list[dict]) -> None:
+    scorecard = root / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    scorecard.parent.mkdir(parents=True, exist_ok=True)
+    scorecard.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+
+
+def _gov_round_row() -> dict:
+    return {
+        "event": "ronda",
+        "session_id": "S1",
+        "phase": "MANAGER_REVIEW",
+        "ticket": "WOT-X",
+        "ronda": "1",
+        "rol": "challenger",
+        "output_chars": 120,
+        "outcome": "CHANGES",
+    }
+
+
+def test_gov_rounds_unadjudicated_fails(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    _write_gov_scorecard(tmp_path, [_gov_round_row()])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is False
+    assert "WOT-X" in res.output
+    assert "sin adjudicar" in res.output
+
+
+def test_gov_rounds_adjudicated_passes(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    adjudication = {
+        "event": "adjudicacion",
+        "ticket": "WOT-X",
+        "ronda": "1",
+        "rol": "challenger",
+        "outcome": "adoptada",
+    }
+    _write_gov_scorecard(tmp_path, [_gov_round_row(), adjudication])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is True
+
+
+def test_gov_rounds_no_ensembles_passes(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    _write_gov_scorecard(tmp_path, [])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is True
+    assert "no hubo rondas" in res.output
+
+
+def test_gov_rounds_unresolved_session_skips(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    _write_gov_scorecard(tmp_path, [_gov_round_row()])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: None
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is True
+    assert "SKIP" in res.output
+
+
+def test_gov_rounds_adjudication_is_wired_into_closeout_only(tmp_path, monkeypatch):
+    _stub_all_checks_except(
+        monkeypatch, {"run_preflight_check", "run_gov_rounds_adjudication_check"}
+    )
+    calls = {"closeout": 0, "base": 0}
+
+    def _spy_closeout(*args, **kwargs):
+        calls["closeout"] += 1
+        return CheckResult(name="spy", passed=True, output="", is_blocking=True)
+
+    monkeypatch.setattr(pc_module, "run_gov_rounds_adjudication_check", _spy_closeout)
+    pc_module.run_preflight_check(tmp_path, closeout_mode=True)
+    assert calls["closeout"] == 1
+
+    def _spy_base(*args, **kwargs):
+        calls["base"] += 1
+        return CheckResult(name="spy", passed=True, output="", is_blocking=True)
+
+    monkeypatch.setattr(pc_module, "run_gov_rounds_adjudication_check", _spy_base)
+    pc_module.run_preflight_check(tmp_path, closeout_mode=False)
+    assert calls["base"] == 0

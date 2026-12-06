@@ -1314,6 +1314,108 @@ def run_batch_run_accounting_check(project_root: Path) -> CheckResult:
     )
 
 
+def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
+    """WOT-2026-048v: bloquea rondas de gobierno con texto sin adjudicar.
+
+    Before: `project_root` puede no contener un scorecard legible y la sesion
+    viva puede no estar resuelta desde scratch.
+    During: lee el scorecard JSONL de la sesion viva, cruza rondas de
+    `CONTRACT_AUDIT`/`MANAGER_REVIEW` con sus adjudicaciones y solo considera
+    rondas que contienen texto.
+    After: retorna un check bloqueante verde cuando no hay rondas, la sesion no
+    se puede resolver o todas las rondas estan adjudicadas; en caso contrario
+    lista cada ronda de gobierno sin adjudicar.
+    """
+    from scripts.ensemble_dispatch import ADJUDICATED_OUTCOMES, _adjudicated_cells
+    from scripts.init_session_scratch import resolve_current_session_id
+
+    name = "Government Rounds Adjudication Check (WOT-2026-048v, closeout)"
+    sid = resolve_current_session_id(project_root)
+    if sid is None:
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=(
+                "SKIP: sesion viva no resuelta (scratch); no se evalua "
+                "adjudicacion de rondas de gobierno"
+            ),
+            is_blocking=True,
+        )
+
+    scorecard = project_root / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    rows: list[dict] = []
+    try:
+        with scorecard.open(encoding="utf-8-sig") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except (OSError, UnicodeError):
+        pass
+
+    # Keep the canonical outcome vocabulary in the static import contract while
+    # leaving the cell resolution to `_adjudicated_cells`.
+    if not ADJUDICATED_OUTCOMES:
+        adjudicated: set[tuple[object, object, object]] = set()
+    else:
+        adjudicated = set(_adjudicated_cells(rows).keys())
+
+    universe = [
+        row
+        for row in rows
+        if row.get("event") == "ronda"
+        and row.get("session_id") == sid
+        and str(row.get("phase")).upper().replace("-", "_")
+        in {"CONTRACT_AUDIT", "MANAGER_REVIEW"}
+    ]
+    if not universe:
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=f"no hubo rondas de gobierno en la sesion {sid} (no ensembles)",
+            is_blocking=True,
+        )
+
+    unadj = [
+        row
+        for row in universe
+        if (
+            row.get("ticket"),
+            row.get("ronda"),
+            row.get("rol"),
+        )
+        not in adjudicated
+        and (row.get("output_chars") or 0) > 0
+    ]
+    if unadj:
+        lines = [
+            "FAIL: rondas de gobierno con texto sin adjudicar en la sesion "
+            f"{sid} (WOT-2026-048v):"
+        ]
+        lines.extend(
+            f"{row.get('ticket')}/ronda {row.get('ronda')}/{row.get('rol')}"
+            for row in unadj
+        )
+        return CheckResult(
+            name=name,
+            passed=False,
+            output="\n".join(lines),
+            is_blocking=True,
+        )
+    return CheckResult(
+        name=name,
+        passed=True,
+        output=(
+            f"todas las rondas de gobierno de la sesion {sid} estan adjudicadas "
+            f"({len(universe)} revisadas)"
+        ),
+        is_blocking=True,
+    )
+
+
 def _batch_run_for_receipt(reports_dir: Path, receipt: Path) -> Path | None:
     """El `batch_run` contra el que anclar el recibo, o None si no hay ancla.
 
@@ -5331,6 +5433,8 @@ def run_preflight_check(
         results.append(run_workspace_contract_formation_check(project_root))
         # 6i. Batch Run Accounting Check (WOT-2026-025k; GSR-subset, WARN)
         results.append(run_batch_run_accounting_check(project_root))
+        # 6i-bis0. Government Rounds Adjudication (WOT-2026-048v; BLOQUEANTE solo en closeout)
+        results.append(run_gov_rounds_adjudication_check(project_root))
         # 6i-bis. Seal-Staleness Check (WOT-2026-055c; WARN -- reconcilia
         # recibos start_context_isolation ya en disco, nunca bloquea por si
         # solo; cableado aqui porque este es el unico punto que corre solo Y
