@@ -5,7 +5,7 @@ Before: ``--project-root`` names the destination repository and
 ``<project-root>/.agent/runtime/pipeline_close/<pipeline>/state.json``.
 
 During: ``run`` and ``resume`` execute the fixed order K -> L1 -> PS -> S ->
-PP -> P -> L2.  K, L1 and L2 are subprocess guards rooted at ``motor-root``.
+PP -> P -> OB -> L2.  K, L1 and L2 are subprocess guards rooted at ``motor-root``.
 PS and PP invoke the single ``check_presuite.py`` call site below with the interface
 ``python <guard> --phase {ps|pp} --repo {motor|destino} --repo-root PATH
 --sha SHA40 --state-json STATE``.  The guard prints one explicit
@@ -903,9 +903,25 @@ def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:  # noqa: 
         if condition == "usuario" or condition.startswith("fecha:"):
             continue
         if condition.startswith("ticket:"):
-            measured = ticket_done(condition.split(":", 1)[1])
+            token = condition.split(":", 1)[1].strip()
+            if not token:
+                return {
+                    "verdict": "NO_VERIFICABLE",
+                    "rc": 1,
+                    "output": f"OB NO_MEDIDO: {obligation_id} ({condition})",
+                    "reason": "NO_MEDIDO",
+                }
+            measured = ticket_done(token)
         elif condition.startswith("push:"):
-            measured = push_done(condition.split(":", 1)[1])
+            token = condition.split(":", 1)[1].strip()
+            if not token:
+                return {
+                    "verdict": "NO_VERIFICABLE",
+                    "rc": 1,
+                    "output": f"OB NO_MEDIDO: {obligation_id} ({condition})",
+                    "reason": "NO_MEDIDO",
+                }
+            measured = push_done(token)
         else:
             return {
                 "verdict": "NO_VERIFICABLE",
@@ -1129,7 +1145,7 @@ def run_pipeline(
     | None = None,
 ) -> PipelineResult:
     """Before: no state exists or the caller intentionally starts a pipeline.
-    During: initialize state and execute the fixed K/L1/PS/S/PP/P/L2 plan.
+    During: initialize state and execute the fixed K/L1/PS/S/PP/P/OB/L2 plan.
     After: return a durable closed or blocked result.
     """
 

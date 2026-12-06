@@ -4343,7 +4343,6 @@ def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
     """
     if CFG is None or getattr(CFG, "cola", None) is None:
         out["obligaciones_ciego"] = True
-        out["obligaciones_no_medido"] = True
         return []
     flight_dir = CFG.cola.parent.parent
     try:
@@ -4352,7 +4351,6 @@ def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
         records = []
     if not records:
         out["obligaciones_ciego"] = True
-        out["obligaciones_no_medido"] = True
         return []
     rows = []
     try:
@@ -4365,7 +4363,6 @@ def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
                     rows.append(row)
     except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
         out["obligaciones_ciego"] = True
-        out["obligaciones_no_medido"] = True
         return [
             (
                 "obligaciones-citadas-no-medido",
@@ -4376,7 +4373,6 @@ def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
     paths, blind = _decision_source_paths()
     if blind or not paths:
         out["obligaciones_ciego"] = True
-        out["obligaciones_no_medido"] = True
         return []
 
     def _read_source(path):
@@ -4388,7 +4384,6 @@ def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
     cited_text = [_read_source(path) for path in paths]
     if any(text is None for text in cited_text):
         out["obligaciones_ciego"] = True
-        out["obligaciones_no_medido"] = True
         return [
             (
                 "obligaciones-citadas-no-medido",

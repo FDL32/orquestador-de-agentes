@@ -2627,6 +2627,23 @@ def test_obligaciones_citadas_exige_id_exacto_y_acepta_cita(box, monkeypatch):
     assert box.m.check_obligaciones_citadas({}, {}) == []
 
 
+def test_obligaciones_citadas_direccion_inversa_tambien_es_exacta(box, monkeypatch):
+    """OD-1 no debe darse por citado dentro de OD-17."""
+    registro = box.flight / "OBLIGACIONES_DIFERIDAS_test.jsonl"
+    registro.write_text(
+        json.dumps({"id": "OD-1", "estado": "PENDIENTE"}) + "\n", encoding="utf-8"
+    )
+    box.m.CFG = types.SimpleNamespace(cola=box.cola)
+    fuente = box.flight / "OPERACION_EN_CURSO_CO-1.md"
+    fuente.write_text("OD-17\n", encoding="utf-8")
+    monkeypatch.setattr(box.m, "_decision_source_paths", lambda: ([fuente], []))
+    assert box.m.check_obligaciones_citadas({}, {})[0][0] == "obligaciones-citadas-OD-1"
+    registro.write_text(
+        json.dumps({"id": "OD-17", "estado": "PENDIENTE"}) + "\n", encoding="utf-8"
+    )
+    assert box.m.check_obligaciones_citadas({}, {}) == []
+
+
 def test_obligaciones_citadas_registro_corrupto_es_no_medido(box):
     """Un JSONL corrupto avisa no-medido y deja marcada la ceguera."""
     (box.flight / "OBLIGACIONES_DIFERIDAS_test.jsonl").write_text(

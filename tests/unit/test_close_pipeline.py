@@ -867,6 +867,89 @@ def test_ob_fase_ticket_sin_backlog_legible_es_no_verificable(tmp_path):
     assert cp._run_obligations_barrier(context)["verdict"] == "NO_VERIFICABLE"
 
 
+def test_ob_fase_ticket_vacio_es_no_verificable(tmp_path):
+    """Una condicion ticket sin identificador no se considera medida."""
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps(
+            {"id": "OD-21", "estado": "PENDIENTE", "condicion_medible": "ticket:  "}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert cp._run_obligations_barrier(context)["verdict"] == "NO_VERIFICABLE"
+
+
+def test_ob_fase_dos_registros_son_no_verificables(tmp_path):
+    """Dos registros concurrentes no se mezclan silenciosamente."""
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.with_name("OBLIGACIONES_DIFERIDAS_second.jsonl").write_text(
+        "", encoding="utf-8"
+    )
+    assert cp._run_obligations_barrier(context)["verdict"] == "NO_VERIFICABLE"
+
+
+def test_ob_fase_registro_invalido_es_no_verificable(tmp_path):
+    """JSONL invalido mantiene OB en NO_VERIFICABLE."""
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text("{ invalido\n", encoding="utf-8")
+    assert cp._run_obligations_barrier(context)["verdict"] == "NO_VERIFICABLE"
+
+
+def test_ob_fase_push_igual_upstream_falla(tmp_path):
+    """Un push aun no realizado deja la obligacion pendiente y falla OB."""
+    motor, _destino, _remotes = _remote_repositories(tmp_path)
+    destino = tmp_path / "destino"
+    record = next(
+        (destino / ".agent" / "runtime" / "flight").glob(
+            "*/OBLIGACIONES_DIFERIDAS_*.jsonl"
+        )
+    )
+    record.write_text(
+        json.dumps(
+            {"id": "OD-22", "estado": "PENDIENTE", "condicion_medible": "push:motor"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    context = cp.PhaseContext(
+        destino,
+        motor,
+        "ob",
+        destino / "state.json",
+        {"motor": motor, "destino": destino},
+    )
+    result = cp._run_obligations_barrier(context)
+    assert result["verdict"] == "FAIL" and result["rc"] != 0
+
+
+def test_ob_fase_push_con_commit_local_es_green(tmp_path):
+    """Un commit local por delante del upstream satisface la condicion push."""
+    motor, _destino, _remotes = _remote_repositories(tmp_path)
+    destino = tmp_path / "destino"
+    _commit(motor, "local ahead")
+    record = next(
+        (destino / ".agent" / "runtime" / "flight").glob(
+            "*/OBLIGACIONES_DIFERIDAS_*.jsonl"
+        )
+    )
+    record.write_text(
+        json.dumps(
+            {"id": "OD-23", "estado": "PENDIENTE", "condicion_medible": "push:motor"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    context = cp.PhaseContext(
+        destino,
+        motor,
+        "ob",
+        destino / "state.json",
+        {"motor": motor, "destino": destino},
+    )
+    assert cp._run_obligations_barrier(context)["verdict"] == "GREEN"
+
+
 @pytest.mark.parametrize(
     "row, verdict",
     [
