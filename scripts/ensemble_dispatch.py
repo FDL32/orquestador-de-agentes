@@ -6544,10 +6544,7 @@ def run_lens_sequence(
     During: toma el reloj al inicio y comprueba el deadline antes de cada
         callable; los pasos no ejecutados se convierten en pendientes.
     After: retorna ``(completadas, pendientes, exhausto)`` sin ejecutar ningun
-        paso pendiente; ``None`` conserva la ejecucion sin limite total. Un
-        ``batch_total_budget_s`` negativo se rechaza con ``ValueError`` (ver el
-        guard de argumentos), para que un presupuesto invalido no se interprete
-        como "sin limite" en silencio.
+        paso pendiente; ``None`` conserva la ejecucion sin limite total.
     """
     if not steps:
         raise ValueError("run_lens_sequence requiere al menos un paso")

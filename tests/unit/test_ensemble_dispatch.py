@@ -13355,3 +13355,13 @@ def test_210a_check_loop_lenses_enforces_verifier_and_family(
             check_loop_lenses(lens_names, config=config, author_family=author_family)
     else:
         check_loop_lenses(lens_names, config=config, author_family=author_family)
+
+
+def test_092a_batch_budget_negativo_raises():
+    """Borde: un presupuesto total negativo se rechaza con ValueError."""
+    with pytest.raises(ValueError):
+        ed.run_lens_sequence(
+            [({"ronda": 0, "rol": "proposer"}, lambda: {"reply": "ok"})],
+            batch_total_budget_s=-1.0,
+            clock=lambda: 0.0,
+        )
