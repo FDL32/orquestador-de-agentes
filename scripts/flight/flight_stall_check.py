@@ -4373,7 +4373,11 @@ def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
                 "Obligaciones diferidas no medibles: registro ilegible",
             )
         ]
-    paths, _blind = _decision_source_paths()
+    paths, blind = _decision_source_paths()
+    if blind or not paths:
+        out["obligaciones_ciego"] = True
+        out["obligaciones_no_medido"] = True
+        return []
 
     def _read_source(path):
         try:  # noqa: PERF203

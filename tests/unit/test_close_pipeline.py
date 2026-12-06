@@ -854,6 +854,19 @@ def test_ob_fase_falla_por_ticket_cumplido_sin_aplazamiento(tmp_path):
     assert result["verdict"] == "FAIL" and result["rc"] != 0
 
 
+def test_ob_fase_ticket_sin_backlog_legible_es_no_verificable(tmp_path):
+    """Una fuente backlog ausente no puede producir un verde ni un FAIL."""
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps(
+            {"id": "OD-18", "estado": "PENDIENTE", "condicion_medible": "ticket:CO-2"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert cp._run_obligations_barrier(context)["verdict"] == "NO_VERIFICABLE"
+
+
 @pytest.mark.parametrize(
     "row, verdict",
     [
@@ -878,6 +891,21 @@ def test_ob_fase_es_tolerante_con_aplazada_estado_y_esquema(tmp_path, row, verdi
     _motor, _destino, record, context = _ob_context(tmp_path)
     record.write_text(json.dumps(row) + "\n", encoding="utf-8")
     assert cp._run_obligations_barrier(context)["verdict"] == verdict
+
+
+@pytest.mark.parametrize("condition", ["usuario", "fecha:2030-01-01"])
+def test_ob_fase_usuario_y_fecha_son_green_no_auto_cumplidas(tmp_path, condition):
+    """Usuario y fecha no se auto-cumplen y no bloquean la fase OB."""
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps(
+            {"id": "OD-19", "estado": "PENDIENTE", "condicion_medible": condition}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    result = cp._run_obligations_barrier(context)
+    assert result["verdict"] == "GREEN" and result["rc"] == 0
 
 
 def test_ob_fase_sin_registro_o_push_sin_upstream_no_es_verificable(tmp_path):

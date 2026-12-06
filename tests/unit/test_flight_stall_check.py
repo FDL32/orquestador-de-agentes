@@ -2639,6 +2639,20 @@ def test_obligaciones_citadas_registro_corrupto_es_no_medido(box):
     assert out["obligaciones_ciego"] is True
 
 
+def test_obligaciones_citadas_con_fuentes_ciegas_no_emite_aviso(box, monkeypatch):
+    """Roster o registry ciego no inventa avisos de obligacion no citada."""
+    (box.flight / "OBLIGACIONES_DIFERIDAS_test.jsonl").write_text(
+        json.dumps({"id": "OD-20", "estado": "PENDIENTE"}) + "\n", encoding="utf-8"
+    )
+    box.m.CFG = types.SimpleNamespace(cola=box.cola)
+    monkeypatch.setattr(
+        box.m, "_decision_source_paths", lambda: ([], ["roster ilegible"])
+    )
+    out = {}
+    assert box.m.check_obligaciones_citadas(out, {}) == []
+    assert out["obligaciones_ciego"] is True
+
+
 BASE_DETECTOR_NAMES = {
     "quota",
     "cola",

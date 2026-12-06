@@ -42,7 +42,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -742,10 +741,8 @@ def _mark_reexecuted_repo(state: dict[str, Any], phase: str, repo: str) -> None:
         phase_reexecuted.append(repo)
 
 
-def _default_phase(  # noqa: C901
-    phase: str,
-    context: PhaseContext,
-    state: dict[str, Any],
+def _default_phase(  # noqa: C901 - dispatcher explicito
+    phase: str, context: PhaseContext, state: dict[str, Any]
 ) -> dict[str, Any]:
     """Before: a production phase is selected.
     During: dispatch to its fixed guard/helper implementation.
@@ -848,16 +845,30 @@ def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:  # noqa: 
             "reason": "NO_MEDIDO",
         }
 
-    def ticket_done(ticket_id: str) -> bool:
-        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(ticket_id)}(?![A-Za-z0-9])")
+    def ticket_done(ticket_id: str) -> bool | None:
+        def _contains_token(text: str, token: str) -> bool:
+            start = 0
+            while True:
+                i = text.find(token, start)
+                if i < 0:
+                    return False
+                before = text[i - 1] if i else ""
+                after_i = i + len(token)
+                after = text[after_i] if after_i < len(text) else ""
+                if not before.isalnum() and not after.isalnum():
+                    return True
+                start = i + 1
+
+        unreadable = False
         for root in (context.project_root, context.motor_root):
             path = root / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
             try:
-                if pattern.search(path.read_text(encoding="utf-8")):
+                content = path.read_text(encoding="utf-8")
+                if _contains_token(content, ticket_id):
                     return True
             except (OSError, UnicodeError):
-                continue
-        return False
+                unreadable = True
+        return None if unreadable else False
 
     def push_done(repo_name: str) -> bool | None:
         root = context.repo_roots.get(repo_name)
@@ -890,12 +901,7 @@ def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:  # noqa: 
         if row.get("aplazada_a"):
             continue
         if condition == "usuario" or condition.startswith("fecha:"):
-            return {
-                "verdict": "NO_VERIFICABLE",
-                "rc": 1,
-                "output": f"OB NO_MEDIDO: {obligation_id} ({condition})",
-                "reason": "NO_MEDIDO",
-            }
+            continue
         if condition.startswith("ticket:"):
             measured = ticket_done(condition.split(":", 1)[1])
         elif condition.startswith("push:"):
