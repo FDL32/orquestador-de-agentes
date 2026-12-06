@@ -6,10 +6,11 @@ environment-dump forms, while allowing explicit name-only filters.
 After: return zero for an allowed call, or exit two with one fixed diagnostic
 that never contains the command or any environment value.
 
-Residual boundary: Python aliases such as ``e = os.environ; print(e)`` and
-environment access in files or heredocs are outside this regex-only, ``python
--c`` inspection surface; CO-276 is the follow-up for those forms. The
-non-serializable ``json.dumps(os.environ)`` form is not treated as a leak.
+Residual boundary: Python aliases such as ``e = os.environ; print(e)``,
+exotic interpreters (Perl/Ruby/Node), ``python script.py`` and heredocs, and
+unlisted wrappers such as ``sudo -u X``/``xargs`` are outside this regex-only,
+``python -c`` inspection surface; CO-276 is the follow-up for those forms.
+The non-serializable ``json.dumps(os.environ)`` form is not treated as a leak.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from typing import Any
 
 _PYTHON_DENY_PATTERNS = (
     re.compile(r"\bprint\s*\(\s*os\.environ\s*\)"),
+    re.compile(r"\b(?:str|repr)\s*\(\s*os\.environ\s*\)"),
     re.compile(r"\bdict\s*\(\s*os\.environ\s*\)"),
     re.compile(r"\bos\.environ\s*\.\s*(?:items|values|copy)\s*\("),
     re.compile(r"\{\s*\*\*\s*os\.environ\s*\}"),
@@ -268,23 +270,34 @@ def _wrapper_payload(command: str) -> str | None:
     During: recognize Bash/sh/zsh, PowerShell and cmd payload switches.
     After: return the quoted payload or ``None`` without interpreting it.
     """
-    match = re.match(
-        r"^(?:bash|sh|zsh)\s+-c\s+(['\"])(.*?)\1\s*$|"
-        r"^(?:pwsh|powershell)\s+-(?:command|c)\s+(['\"])(.*?)\3\s*$|"
-        r"^cmd\s+/c\s+(['\"])(.*?)\5\s*$",
+    match = re.search(
+        r"(?:^|\s)(?:bash|sh|zsh)\s+-[A-Za-z]*c\s+(['\"])(.*?)\1|"
+        r"(?:^|\s)(?:pwsh|powershell)\s+-(?:command|c)\s+(['\"])(.*?)\3|"
+        r"(?:^|\s)cmd\s+/c\s+(['\"])(.*?)\5",
         command,
         re.IGNORECASE,
     )
-    if not match:
-        return None
-    return next(
-        (
-            value
-            for value in (match.group(2), match.group(4), match.group(6))
-            if value is not None
-        ),
-        None,
-    )
+    if match:
+        return next(
+            (
+                value
+                for value in (match.group(2), match.group(4), match.group(6))
+                if value is not None
+            ),
+            None,
+        )
+    command_match = re.search(r"(?:^|\s)cmd\s+/c\s+([^\s|;&]+)", command, re.IGNORECASE)
+    if command_match:
+        return command_match.group(1)
+    prefix = re.match(r"^(?:eval|sudo)\s+(.+)$", command, re.IGNORECASE)
+    if prefix:
+        payload = prefix.group(1).strip()
+        if command.lower().startswith("sudo ") and payload.startswith("-"):
+            return None
+        if len(payload) >= 2 and payload[0] == payload[-1] and payload[0] in "'\"":
+            return payload[1:-1]
+        return payload
+    return None
 
 
 def _substitution_payloads(command: str) -> list[str]:

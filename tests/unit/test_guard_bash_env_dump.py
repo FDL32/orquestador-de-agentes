@@ -92,6 +92,8 @@ def test_os_environ_directed_access_and_complete_materialization():
         _run("python -c \"import os; print(os.environ.get('PATH'))\"").returncode == 0
     )
     assert _run('python -c "import os; print({**os.environ})"').returncode != 0
+    assert _run('python -c "import os; print(str(os.environ))"').returncode != 0
+    assert _run('python -c "import os; print(repr(os.environ))"').returncode != 0
     assert _run("env -0").returncode != 0
     assert _run("env --null").returncode != 0
 
@@ -141,6 +143,13 @@ def test_shell_dump_forms_and_safe_controls():
         'pwsh -Command "printenv"',
         'powershell -Command "printenv"',
         'cmd /c "printenv"',
+        "cmd /c set",
+        'bash -c "printenv" > out',
+        'bash -c "printenv" extra',
+        'bash -lc "printenv"',
+        'eval "printenv"',
+        "eval printenv",
+        "sudo printenv",
         "echo $(printenv)",
         "echo `printenv`",
     ]
@@ -158,6 +167,10 @@ def test_shell_dump_forms_and_safe_controls():
         'pwsh -Command "echo hi"',
         'powershell -Command "echo hi"',
         'cmd /c "echo hi"',
+        "cmd /c echo hi",
+        'bash -c "echo hi" > out',
+        'eval "echo hi"',
+        "sudo echo hi",
         "echo $(date)",
         "echo `date`",
     ]
