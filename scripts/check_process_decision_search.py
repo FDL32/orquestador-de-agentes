@@ -211,17 +211,24 @@ def _measure_root_count(
     return len(_git_files_for_root(root_name, base_dir, revision))
 
 
-def _read_delivery_authority(text: str) -> str:
+def _read_delivery_authority(text: str) -> str | None:
     """Lee la autoridad de entrega con el default legacy de este guard.
 
     Before: ``text`` puede no declarar ``delivery_authority``.
     During: importa ``scope_gate`` de forma perezosa y delega el parsing con
-        default destino; si no es importable, conserva el comportamiento legacy.
-    After: devuelve ``repo_destino`` para recibos legacy o la autoridad declarada.
+        default destino. Si ``scope_gate`` no es importable y el texto menciona
+        la clave, no se puede saber la autoridad: se devuelve ``None`` para que
+        ``_resolve_measurement_scope`` falle cerrado en vez de medir el destino
+        (fail-open medido por la revision 2 de WOT-2026-231t).
+    After: ``repo_destino`` para recibos legacy, la autoridad declarada, o
+        ``None`` cuando el resolvedor canonico no esta disponible y el texto
+        menciona ``delivery_authority``.
     """
     try:
         import scope_gate
     except Exception:
+        if "delivery_authority" in text:
+            return None
         return "repo_destino"
     return scope_gate.read_delivery_authority(text, default="repo_destino")
 
@@ -267,14 +274,33 @@ def _resolve_measurement_scope(
     base_dir: Path,
     motor_dir: Path | None,
     revision: str | None,
+    *,
+    allow_base_dir_fallback: bool = False,
 ) -> tuple[Path | None, str | None, str | None]:
     """Resuelve raiz y revision efectivos para validar un recibo.
 
-    Before: ``receipt`` contiene el universo y ``base_dir`` es el destino de la alta.
-    During: aplica autoridad, ``--motor-dir``, link de motor y fallback legacy.
-    After: devuelve ``(raiz, revision, error)`` y evita medir el destino ambiguo.
+    Before: ``receipt`` contiene el universo y ``base_dir`` es el repo de contexto.
+    During: aplica autoridad, ``--motor-dir``, link de motor y, SOLO si el llamador
+        lo autoriza (``allow_base_dir_fallback``), el fallback de ``base_dir``.
+    After: devuelve ``(raiz, revision, error)``. En la rama ``repo_motor`` sin
+        motor resoluble se falla cerrado con causa nombrada; ``base_dir`` solo se
+        mide si el llamador lo permitio explicitamente (el CLI con ``--base-dir``
+        explicito, que es lo que hace ``rc 0`` con ``--base-dir M`` en m-01); la
+        ADMISION no lo permite, asi que nunca mide el destino "por si acaso"
+        (Objetivo de la ficha y m-02, hueco cazado por las dos lentes P34).
+
+    Limite declarado: con ``--motor-dir`` (o con el motor resuelto por link) se
+    mide el HEAD del motor, no la ``revision`` del recibo -- esa revision apunta
+    al repo del destino y no existe en el motor (WOT-2026-231t).
     """
     authority = _read_delivery_authority(text)
+    if authority is None:
+        return (
+            None,
+            None,
+            "no se pudo determinar delivery_authority (scope_gate no importable); "
+            "no se mide el destino",
+        )
     if authority != "repo_motor":
         return base_dir, revision, None
     if motor_dir is not None:
@@ -282,7 +308,9 @@ def _resolve_measurement_scope(
     resolved = _resolve_motor_root(base_dir)
     if resolved is not None:
         return resolved, None, None
-    if _roots_present_in(base_dir, receipt.get("universo"), revision):
+    if allow_base_dir_fallback and _roots_present_in(
+        base_dir, receipt.get("universo"), revision
+    ):
         return base_dir, revision, None
     return (
         None,
@@ -554,8 +582,15 @@ def check_artifact(
     revision: str | None = None,
     expected_candidate_id: str | None = None,
     motor_dir: Path | None = None,
+    allow_base_dir_fallback: bool = False,
 ) -> str | None:
-    """None si OK/no-aplica; str con el defecto exacto si bloquea."""
+    """None si OK/no-aplica; str con el defecto exacto si bloquea.
+
+    ``allow_base_dir_fallback`` solo lo activa el CLI cuando ``--base-dir`` se
+    pasa explicitamente (via que hace ``rc 0`` con ``--base-dir M`` en m-01);
+    por defecto (admision y auto-deteccion) un ``repo_motor`` sin motor
+    resoluble falla cerrado y jamas mide ``base_dir``.
+    """
     if base_dir is None:
         base_dir = Path(".")
 
@@ -569,7 +604,12 @@ def check_artifact(
                     f"{expected_candidate_id}"
                 )
         measurement_root, effective_revision, scope_error = _resolve_measurement_scope(
-            text, receipt, base_dir, motor_dir, revision
+            text,
+            receipt,
+            base_dir,
+            motor_dir,
+            revision,
+            allow_base_dir_fallback=allow_base_dir_fallback,
         )
         if scope_error:
             return scope_error
@@ -660,6 +700,10 @@ def main() -> int:
             base_dir=base_dir,
             mandatory=args.mandatory,
             motor_dir=args.motor_dir.resolve() if args.motor_dir is not None else None,
+            # Solo un --base-dir explicito autoriza medir el propio base_dir si
+            # el motor no resuelve (m-01: `--base-dir M`); la admision y la
+            # auto-deteccion fallan cerrado (m-02 / Objetivo de la ficha).
+            allow_base_dir_fallback=args.base_dir is not None,
         )
 
         if defect is None:

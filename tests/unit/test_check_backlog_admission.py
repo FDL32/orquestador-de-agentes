@@ -1023,6 +1023,92 @@ def test_primary_source_receipt_repo_motor_resolution_is_fail_closed(
     assert finding is not None
     assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
 
+    # m-05 en la RUTA DE ADMISION: forzar measurement_root=base_dir en la rama
+    # repo_motor invierte el control positivo de m-04 (CONFORME -> NO_CONFORME)
+    # y al restaurar vuelve a CONFORME (mutante literal, no desvio de autoridad).
+    from scripts import check_process_decision_search as guard
+
+    link.write_text(json.dumps({"motor_root": str(motor)}) + "\n", encoding="utf-8")
+    real_scope = guard._resolve_measurement_scope
+    monkeypatch.setattr(
+        guard,
+        "_resolve_measurement_scope",
+        lambda text_, receipt_, base_dir_, motor_dir_, revision_, **kw: (
+            base_dir_,
+            revision_,
+            None,
+        ),
+    )
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, [])
+    assert finding is not None
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+
+    # Restaura SOLO el resolvedor: un monkeypatch.undo() reventaria tambien los
+    # setattr de cutoff de este test y el finding devolveria None por ancestro
+    # no resoluble en vez de probar la inversion del veredicto.
+    monkeypatch.setattr(guard, "_resolve_measurement_scope", real_scope)
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, [])
+    assert finding is not None
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_CONFORME
+
+
+def test_primary_source_repo_motor_without_link_never_measures_destination(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """m-02/m-04: sin motor resoluble y con las raices PRESENTES en el destino,
+    un recibo repo_motor falla cerrado con causa nombrada.
+
+    Hueco cazado por las dos lentes P34: el fallback antiguo media el destino
+    cuando las raices existian ahi y daba un falso CONFORME (AGENTS.md existe en
+    ambos repos, asi que el borde es alcanzable en la admision real).
+    """
+    repo = init_repo(tmp_path / "repo")
+    # El destino CONTIENE la raiz citada (presente tambien en el motor).
+    (repo / "AGENTS.md").write_text(
+        "# AGENTS.md - Instrucciones transversales\n", encoding="utf-8"
+    )
+    git(repo, "add", "AGENTS.md")
+    git(repo, "commit", "-m", "agents")
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    monkeypatch.setattr(cba, "LENSES_CUTOFF_SHA", cutoff)
+
+    ticket = "WOT-2026-231t"
+    # init_repo deja un link SIN motor_root: resolve_motor_root -> None.
+    receipt = (
+        "delivery_authority: repo_motor\n"
+        "PRIMARY_SOURCE_CHECK:\n"
+        "  estado: TIPIFICADA-FORMA\n"
+        "  semantica_certificada: false\n"
+        "  comando: git ls-tree\n"
+        "  cwd: .\n"
+        "  root: .\n"
+        "  fecha: 2026-12-06\n"
+        "  rc: 0\n"
+        f"  candidato_id: {ticket}\n"
+        "  universo:\n"
+        "    AGENTS.md: 1\n"
+        "  conteo_total: 1\n"
+        "  citas:\n"
+        "    - ruta: AGENTS.md\n"
+        "      linea: 1\n"
+        '      texto: "# AGENTS.md - Instrucciones transversales"\n'
+    )
+    commit = commit_alta_with_ficha(
+        repo,
+        row(ticket),
+        "alta repo_motor sin link",
+        ticket,
+        _primary_trigger_ficha(receipt),
+    )
+
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, [])
+    assert finding is not None
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+    assert any(
+        "no se pudo resolver el motor" in motivo for motivo in finding["motivos"]
+    ), finding["motivos"]
+
 
 def test_primary_source_receipt_from_other_admission_is_rejected(
     tmp_path: Path, monkeypatch

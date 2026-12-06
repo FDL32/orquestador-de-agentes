@@ -709,3 +709,57 @@ def test_motor_scope_mutation_detects_both_revision_directions(tmp_path, monkeyp
         )
         is None
     )
+
+
+def test_motor_scope_mutation_forces_measurement_root_literal(tmp_path, monkeypatch):
+    """m-05 (literal): forzar measurement_root=base_dir DENTRO de la rama
+    repo_motor invierte el control positivo de m-01; restaurar vuelve a verde.
+
+    A diferencia del mutante de autoridad (que desvia a la rama legacy), este
+    parchea el resolvedor de alcance, que es el punto exacto donde
+    measurement_root se decide en la rama repo_motor.
+    """
+    motor, _revision = _init_motor(tmp_path)
+    destination = tmp_path / "destination"
+    (destination / ".agent" / "config").mkdir(parents=True)
+    (destination / ".agent" / "config" / "motor_destination_link.json").write_text(
+        '{"motor_root": "' + str(motor).replace("\\", "\\\\") + '"}\n',
+        encoding="utf-8",
+    )
+    text = _motor_receipt("WOT-2026-231t")
+
+    assert guard.check_artifact(text, base_dir=destination) is None
+
+    monkeypatch.setattr(
+        guard,
+        "_resolve_measurement_scope",
+        lambda text_, receipt_, base_dir_, motor_dir_, revision_, **kw: (
+            base_dir_,
+            revision_,
+            None,
+        ),
+    )
+    assert guard.check_artifact(text, base_dir=destination) is not None
+
+    monkeypatch.undo()
+    assert guard.check_artifact(text, base_dir=destination) is None
+
+
+def test_authority_unknown_fails_closed_if_scope_gate_missing(tmp_path, monkeypatch):
+    """Fail-closed: si scope_gate no es importable y el texto menciona
+    delivery_authority, no se determina la autoridad y NO se mide el destino."""
+    motor, _revision = _init_motor(tmp_path)
+    destination = tmp_path / "destination"
+    (destination / ".agent" / "config").mkdir(parents=True)
+    (destination / ".agent" / "config" / "motor_destination_link.json").write_text(
+        '{"motor_root": "' + str(motor).replace("\\", "\\\\") + '"}\n',
+        encoding="utf-8",
+    )
+    text = _motor_receipt("WOT-2026-231t")
+
+    assert guard.check_artifact(text, base_dir=destination) is None
+
+    monkeypatch.setitem(sys.modules, "scope_gate", None)
+    defect = guard.check_artifact(text, base_dir=destination)
+    assert defect is not None
+    assert "scope_gate no importable" in defect
