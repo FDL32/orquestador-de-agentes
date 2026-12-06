@@ -182,9 +182,13 @@ def family_map_findings(config: dict, mapping: dict) -> list[str]:
     derived = derived_family_map(config)
     registry = config.get("ensemble_registry", {})
     keys = registry.get("backend_keys") if isinstance(registry, dict) else None
+    if not isinstance(keys, dict) or not keys:
+        # Si el registro no es utilizable, el eje estructural lo reporta y el
+        # eje del mapa se abstiene: no fabrica 81 hallazgos solo-mapa.
+        return []
     key_by_pair = {
         (ent.get("backend"), ent.get("model")): key
-        for key, ent in (keys.items() if isinstance(keys, dict) else ())
+        for key, ent in keys.items()
         if isinstance(ent, dict)
         and all(field in ent for field in ("lab", "family", "tier", "generation"))
         and all(
@@ -197,7 +201,7 @@ def family_map_findings(config: dict, mapping: dict) -> list[str]:
         for pair, fam in sorted(derived.items(), key=str)
         if mapping.get(pair) != fam and pair not in REGISTRY_V2_ONLY_PAIRS
     ]
-    for key, ent in keys.items() if isinstance(keys, dict) else ():
+    for key, ent in keys.items():
         if not isinstance(ent, dict):
             continue
         pair = (ent.get("backend"), ent.get("model"))
@@ -396,11 +400,7 @@ def _lint_endpoint(key: str, ent: dict, block: dict) -> list[str]:  # noqa: C901
             errors.append(f"{key}: campo 'nivel' fuera de {list(LEVELS)}")
         levels = ent.get("niveles", [ent.get("nivel")])
         levels = levels if isinstance(levels, list) else []
-        if (
-            not isinstance(levels, list)
-            or not levels
-            or any(level not in LEVELS for level in levels)
-        ):
+        if not levels or any(level not in LEVELS for level in levels):
             errors.append(
                 f"{key}: campo 'niveles' debe ser una lista de niveles validos"
             )
