@@ -1323,24 +1323,55 @@ def _read_gov_scorecard(scorecard: Path) -> tuple[str, list[dict]]:
     After: retorna `(estado, filas)`, donde `estado` es `missing`, `empty`,
     `unreadable`, `corrupt` o `ok`; nunca propaga errores de I/O o JSON.
     """
-    if not scorecard.exists():
-        return "missing", []
     try:
         scorecard_text = scorecard.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return "missing", []
     except (OSError, UnicodeError):
         return "unreadable", []
-    if not scorecard_text:
-        return "empty", []
 
     rows: list[dict] = []
+    saw_bad = False
     for line in scorecard_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
         try:
             row = json.loads(line)
         except (json.JSONDecodeError, TypeError):
+            saw_bad = True
             continue
         if isinstance(row, dict):
             rows.append(row)
-    return ("ok", rows) if rows else ("corrupt", [])
+        else:
+            saw_bad = True
+    if saw_bad:
+        return "corrupt", rows
+    if not scorecard_text.strip():
+        return "empty", []
+    return "ok", rows
+
+
+def _gov_text_chars(value: object) -> int:
+    """Normaliza `output_chars` para el filtro de texto de una ronda.
+
+    Before: `value` procede de una fila JSONL y puede tener tipos mixtos.
+    During: convierte enteros, floats y strings numericos; ignora booleanos y
+    valores no numericos sin propagar excepciones.
+    After: retorna un entero apto para comparar con cero.
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(float(value.strip()))
+        except (TypeError, ValueError):
+            return 0
+    return 0
 
 
 def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
@@ -1355,7 +1386,7 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
     se puede resolver o todas las rondas estan adjudicadas; en caso contrario
     lista cada ronda de gobierno sin adjudicar.
     """
-    from scripts.ensemble_dispatch import _adjudicated_cells
+    from scripts.ensemble_dispatch import ADJUDICATED_OUTCOMES
     from scripts.init_session_scratch import resolve_current_session_id
 
     name = "Government Rounds Adjudication Check (WOT-2026-048v, closeout)"
@@ -1411,7 +1442,12 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
             is_blocking=True,
         )
 
-    adjudicated = set(_adjudicated_cells(rows).keys())
+    adjudicated = {
+        (row.get("ticket"), row.get("ronda"), row.get("rol"))
+        for row in rows
+        if row.get("event") in ("adjudicacion", "supersede")
+        and row.get("outcome") in ADJUDICATED_OUTCOMES
+    }
 
     universe = [
         row
@@ -1438,7 +1474,7 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
             row.get("rol"),
         )
         not in adjudicated
-        and (row.get("output_chars") or 0) > 0
+        and _gov_text_chars(row.get("output_chars")) > 0
     ]
     if unadj:
         lines = [

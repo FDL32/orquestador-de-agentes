@@ -2128,6 +2128,80 @@ def test_gov_rounds_pairing_is_cell_based_known_debt(tmp_path, monkeypatch):
     assert res.passed is True
 
 
+def test_gov_rounds_partial_corruption_skips(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    scorecard = tmp_path / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    scorecard.parent.mkdir(parents=True, exist_ok=True)
+    scorecard.write_text(
+        json.dumps(
+            {
+                "event": "adjudicacion",
+                "ticket": "WOT-OTHER",
+                "ronda": "1",
+                "rol": "challenger",
+                "outcome": "adoptada",
+            }
+        )
+        + "\n{no json\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is True
+    assert "SKIP" in res.output
+    assert "no hubo" not in res.output
+
+
+def test_gov_rounds_no_aportacion_does_not_auto_adjudicate(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    row = _gov_round_row()
+    row["outcome"] = "no-aportacion"
+    _write_gov_scorecard(tmp_path, [row])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is False
+
+
+def test_gov_rounds_non_numeric_output_chars_no_crash(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    row = _gov_round_row()
+    row["output_chars"] = "abc"
+    _write_gov_scorecard(tmp_path, [row])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is True
+
+
+def test_gov_rounds_numeric_string_output_chars_counts(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    row = _gov_round_row()
+    row["output_chars"] = "120"
+    _write_gov_scorecard(tmp_path, [row])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is False
+
+
 def test_gov_rounds_adjudication_is_wired_into_closeout_only(tmp_path, monkeypatch):
     _stub_all_checks_except(
         monkeypatch, {"run_preflight_check", "run_gov_rounds_adjudication_check"}
