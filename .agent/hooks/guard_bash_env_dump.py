@@ -5,12 +5,18 @@ During: validate the payload and inspect only its command string for complete
 environment-dump forms, while allowing explicit name-only filters.
 After: return zero for an allowed call, or exit two with one fixed diagnostic
 that never contains the command or any environment value.
+
+Residual boundary: Python aliases such as ``e = os.environ; print(e)`` and
+environment access in files or heredocs are outside this regex-only, ``python
+-c`` inspection surface; CO-276 is the follow-up for those forms. The
+non-serializable ``json.dumps(os.environ)`` form is not treated as a leak.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import shlex
 import sys
 from typing import Any
 
@@ -159,6 +165,20 @@ def _is_name_filter(stage: str) -> bool:
         normalized,
     ):
         return True
+    if re.search(
+        r"\bawk\s+[^|]*-F\s*=?\s*['\"]?=\s*['\"]?[^|]*"
+        r"\{\s*print\s+\$1\s*\}",
+        normalized,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.search(r"\bsed\s+['\"]?s/=\.\*//['\"]?(?:\s|$)", normalized):
+        return True
+    if re.search(
+        r"\bgrep\s+[^|]*-o\s+['\"]?\^\[\^=\]\*['\"]?(?:\s|$)",
+        normalized,
+    ):
+        return True
     return bool(
         re.search(
             r"\b(?:Select-Object|select)\s+(?:-ExpandProperty\s+)?Name(?:\s|$)",
@@ -178,6 +198,18 @@ def _has_redirect(text: str) -> bool:
     return bool(re.search(r"(?<![<])(?:>>|(?<!\d)>|[12]>)", text))
 
 
+def _is_value_sink(stage: str) -> bool:
+    """Detect pipeline consumers that preserve complete environment values.
+
+    Before: ``stage`` is a pipeline stage before the first names-only filter.
+    During: match known file/tee sinks without executing their arguments.
+    After: return true only for a value-preserving sink.
+    """
+    return bool(
+        re.search(r"\b(?:tee|Out-File|Set-Content|Add-Content)\b", stage, re.IGNORECASE)
+    )
+
+
 def _allows_name_filter(stages: list[str], index: int) -> bool:
     """Allow a dump only when every downstream stage projects names only.
 
@@ -189,7 +221,138 @@ def _allows_name_filter(stages: list[str], index: int) -> bool:
     if _has_redirect(stages[index]):
         return False
     downstream = stages[index + 1 :]
-    return bool(downstream) and all(_is_name_filter(stage) for stage in downstream)
+    for offset, stage in enumerate(downstream):
+        if _is_name_filter(stage):
+            return not any(
+                _has_redirect(previous) or _is_value_sink(previous)
+                for previous in downstream[:offset]
+            )
+    return False
+
+
+def _normalize_stage(stage: str) -> str:
+    """Remove harmless shell prefixes and one complete grouping wrapper.
+
+    Before: ``stage`` is a shell stage that may have ``time``, ``exec``,
+    ``command``, assignments, or a parenthesized command prefix.
+    During: repeatedly remove only syntactic wrappers and assignments.
+    After: return the command form used by the detector; no shell runs.
+    """
+    normalized = stage.strip()
+    changed = True
+    while changed:
+        changed = False
+        if normalized.startswith("(") and normalized.endswith(")"):
+            normalized = normalized[1:-1].strip()
+            changed = True
+            continue
+        prefix = re.match(r"^(?:time|exec|command)\s+", normalized, re.IGNORECASE)
+        if prefix:
+            normalized = normalized[prefix.end() :].lstrip()
+            changed = True
+            continue
+        assignment = re.match(
+            r"^[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^\s]+)\s+",
+            normalized,
+        )
+        if assignment:
+            normalized = normalized[assignment.end() :].lstrip()
+            changed = True
+    return normalized
+
+
+def _wrapper_payload(command: str) -> str | None:
+    """Extract a quoted payload from a shell-command wrapper.
+
+    Before: ``command`` is one normalized stage.
+    During: recognize Bash/sh/zsh, PowerShell and cmd payload switches.
+    After: return the quoted payload or ``None`` without interpreting it.
+    """
+    match = re.match(
+        r"^(?:bash|sh|zsh)\s+-c\s+(['\"])(.*?)\1\s*$|"
+        r"^(?:pwsh|powershell)\s+-(?:command|c)\s+(['\"])(.*?)\3\s*$|"
+        r"^cmd\s+/c\s+(['\"])(.*?)\5\s*$",
+        command,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    return next(
+        (
+            value
+            for value in (match.group(2), match.group(4), match.group(6))
+            if value is not None
+        ),
+        None,
+    )
+
+
+def _substitution_payloads(command: str) -> list[str]:
+    """Extract simple ``$(...)`` and backtick command substitutions.
+
+    Before: ``command`` is shell text that is never executed by this guard.
+    During: scan balanced dollar-parentheses and backtick pairs.
+    After: return nested command payloads for recursive inspection.
+    """
+    payloads: list[str] = []
+    index = 0
+    while index < len(command):
+        if command.startswith("$(", index):
+            depth = 1
+            cursor = index + 2
+            while cursor < len(command) and depth:
+                if command.startswith("$(", cursor):
+                    depth += 1
+                    cursor += 2
+                    continue
+                if command[cursor] == ")":
+                    depth -= 1
+                cursor += 1
+            if depth == 0:
+                payloads.append(command[index + 2 : cursor - 1])
+                index = cursor
+                continue
+        if command[index] == "`":
+            end = command.find("`", index + 1)
+            if end >= 0:
+                payloads.append(command[index + 1 : end])
+                index = end + 1
+                continue
+        index += 1
+    return payloads
+
+
+def _env_option_dump(text: str) -> bool:
+    """Detect env option forms that dump after changing the child environment.
+
+    Before: ``text`` starts with ``env`` and may contain unset/chdir options.
+    During: tokenize only the option prefix and require no command afterward.
+    After: return true for dump-only forms; command-bearing forms are allowed.
+    """
+    try:
+        tokens = shlex.split(text, posix=True)
+    except ValueError:
+        tokens = text.split()
+    if not tokens or tokens[0].lower() not in {"env", "command"}:
+        return False
+    if tokens[0].lower() == "command":
+        tokens = tokens[1:]
+    if not tokens or tokens[0].lower() != "env":
+        return False
+    index = 1
+    saw_option = False
+    while index < len(tokens):
+        token = tokens[index]
+        if token in {"-u", "--unset", "-C", "--chdir"}:
+            saw_option = True
+            index += 2
+            continue
+        if re.match(r"^(?:-u|--unset=|-C|--chdir=)", token):
+            saw_option = True
+            index += 1
+            continue
+        break
+    return saw_option and index == len(tokens)
 
 
 def _python_dump(code: str) -> bool:
@@ -202,7 +365,7 @@ def _python_dump(code: str) -> bool:
     return any(pattern.search(code) for pattern in _PYTHON_DENY_PATTERNS)
 
 
-def _detect(command: str) -> str | None:  # noqa: C901
+def _detect(command: str, depth: int = 0) -> str | None:  # noqa: C901
     """Find one blocked environment-dump pattern in a shell command.
 
     Before: ``command`` is a validated non-empty string.
@@ -210,10 +373,20 @@ def _detect(command: str) -> str | None:  # noqa: C901
     exceptions locally to the stage that produces environment data.
     After: return a fixed diagnostic label or ``None`` when the call is safe.
     """
+    if depth > 3:
+        return None
+    for nested in _substitution_payloads(command):
+        if _detect(nested, depth + 1):
+            return "nested command"
     for fragment in _split_commands(command):
         stages = _split_pipeline(fragment)
         for index, stage in enumerate(stages):
-            text = stage.strip()
+            text = _normalize_stage(stage)
+            payload = _wrapper_payload(text)
+            if payload and _detect(payload, depth + 1):
+                return "shell wrapper"
+            if re.match(r"^(?:declare\s+-p|export\s+-p)(?:\s|$)", text):
+                return "shell environment options"
             if re.match(
                 r"^(?:command\s+)?printenv(?:\s|$)", text
             ) and not _allows_name_filter(stages, index):
@@ -225,6 +398,8 @@ def _detect(command: str) -> str | None:  # noqa: C901
             ):
                 return "set"
             if re.match(r"^(?:command\s+)?env\s*(?:>>|[12]?>)", text):
+                return "env"
+            if _env_option_dump(text):
                 return "env"
             if re.match(r"^(?:command\s+)?env\s+(?:-0|--null)\s*$", text):
                 return "env"

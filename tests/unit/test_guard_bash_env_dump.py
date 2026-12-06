@@ -39,7 +39,7 @@ def _run(command: str, hook: Path = _HOOK) -> subprocess.CompletedProcess[bytes]
 
 
 def _assert_no_leak(text: str) -> None:
-    if "X=SECRET" in text:
+    if "X=SECRET" in text or "SNTL_XYZ_9" in text:
         raise AssertionError("environment value leaked")
 
 
@@ -71,12 +71,18 @@ def test_c_02_name_only_filters_and_controls():
         "env | cut -d= -f1",
         "env | cut -d'=' -f1",
         "env | cut -d '=' -f1",
+        "env | awk -F= '{print $1}'",
+        "env | sed 's/=.*//'",
+        "env | grep -o '^[^=]*'",
+        "env | cut -d= -f1 | sort",
         "Get-ChildItem Env: | Select-Object Name",
         'python -c "import os; print(list(os.environ))"',
     ]
     assert all(_run(command).returncode == 0 for command in allowed)
     assert _run("env | cut -d= -f1 && printenv").returncode != 0
     assert _run("env | cut -d'=' -f2").returncode != 0
+    assert _run("env | awk -F= '{print $2}'").returncode != 0
+    assert _run("env | tee f | cut -d= -f1").returncode != 0
     assert _run("Get-ChildItem Env: | Select-Object Name,Value").returncode != 0
 
 
@@ -88,6 +94,75 @@ def test_os_environ_directed_access_and_complete_materialization():
     assert _run('python -c "import os; print({**os.environ})"').returncode != 0
     assert _run("env -0").returncode != 0
     assert _run("env --null").returncode != 0
+
+
+def test_c_05_diagnostic_does_not_echo_command_and_mutant_proves_it(tmp_path):
+    command = "env | grep SNTL_XYZ_9"
+    result = _run(command)
+    assert result.returncode == 2
+    _assert_no_leak(result.stderr.decode())
+
+    source = _HOOK.read_text(encoding="utf-8")
+    mutant_path = tmp_path / "guard_env_diag_mutant.py"
+    mutant_source = source.replace(
+        'print(f"guard_bash_env_dump: blocked env dump ({pattern})", file=sys.stderr)',
+        'print(f"guard_bash_env_dump: blocked env dump ({pattern}) {_LAST_COMMAND}", file=sys.stderr)',
+    )
+    mutant_source = mutant_source.replace(
+        "def _fail(pattern: str) -> int:",
+        '_LAST_COMMAND = ""\n\ndef _fail(pattern: str) -> int:',
+    )
+    mutant_source = mutant_source.replace(
+        'pattern = _detect(data["tool_input"]["command"])',
+        'global _LAST_COMMAND\n    _LAST_COMMAND = data["tool_input"]["command"]\n    pattern = _detect(data["tool_input"]["command"])',
+    )
+    mutant_path.write_text(mutant_source, encoding="utf-8")
+    mutant_result = _run(command, mutant_path)
+    with pytest.raises(AssertionError):
+        _assert_no_leak(mutant_result.stderr.decode())
+
+
+def test_shell_dump_forms_and_safe_controls():
+    blocked = [
+        "declare -p",
+        "export -p",
+        "env -u NAME",
+        "env --unset NAME",
+        "env -C DIR",
+        "env --chdir DIR",
+        "time env",
+        "exec printenv",
+        "command set",
+        "FOO=bar printenv",
+        "(env)",
+        'bash -c "printenv"',
+        'sh -c "printenv"',
+        'zsh -c "printenv"',
+        'pwsh -Command "printenv"',
+        'powershell -Command "printenv"',
+        'cmd /c "printenv"',
+        "echo $(printenv)",
+        "echo `printenv`",
+    ]
+    for command in blocked:
+        assert _run(command).returncode == 2, command
+
+    allowed = [
+        "env -u NAME cmd",
+        "env --unset NAME cmd",
+        "env -C DIR cmd",
+        "env --chdir DIR cmd",
+        "FOO=bar echo hi",
+        'bash -c "echo hi"',
+        'sh -c "echo hi"',
+        'pwsh -Command "echo hi"',
+        'powershell -Command "echo hi"',
+        'cmd /c "echo hi"',
+        "echo $(date)",
+        "echo `date`",
+    ]
+    for command in allowed:
+        assert _run(command).returncode == 0, command
 
 
 def test_c_03_mutation_proves_matching_table_has_teeth(tmp_path):
