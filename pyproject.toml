@@ -171,6 +171,40 @@ ignore-vuln = [
     # diferencia de GHSA-j8f7 de arriba).
     "GHSA-8mx5-7m5m-r77g", # filelock <4.2.1 -- WindowsFileLock ACL hereda del directorio (DACL laxa). Windows-only; este runner SI es win32 real, mitigado por la ruta por-usuario de arriba. Requiere 4.2.1 (Python>=3.11), ver nota del bloque de arriba.
     "GHSA-69hj-f68j-2879", # filelock <4.2.1 -- UnixFileLock trunca/chmodea un fichero ajeno renombrado sobre la ruta del lock. Unix-only; esta workstation es win32, superficie real solo en CI/otros devs Mac/Linux. Requiere 4.2.1 (Python>=3.11), ver nota del bloque de arriba.
+    # 2026-12-06 (CO-275, orden del usuario "A": excepciones temporales revisadas): 27 GHSA nuevos de filelock
+    # 3.29.0 publicados despues de la ultima publicacion (uv.lock/pyproject sin cambios) y que bloqueaban el pre-push.
+    # Revisados uno a uno por su resumen: todos exigen una cuenta LOCAL ajena con acceso al directorio del lock,
+    # o clases que este repo no usa (ReadWriteLock, SoftReadWriteLock, StrictSoftFileLock, SoftFileLock). filelock
+    # llega solo como dependencia indirecta de herramientas de desarrollo (virtualenv, cachecontrol,
+    # python-discovery); ningun script del motor lo importa. Los 3 PYSEC de urllib3 2.7.0 que aparecen sin alias
+    # ya estan cubiertos por las GHSA de urllib3 de arriba. Revalidar y retirar al poder bloquear filelock>=4.3.0.
+    "GHSA-v72p-9mx4-gh3c", # filelock <4.3.0 -- Impact  Two `ReadWriteLock` callers can both acquire a wr, inalcanzable, ver nota 2026-12-06
+    "GHSA-qg3h-xpfc-449f", # filelock <4.3.0 -- Impact  If another local account can create or modify a S, inalcanzable, ver nota 2026-12-06
+    "GHSA-qhq2-c99f-cqjv", # filelock <4.3.0 -- Impact  On Windows, a process with read access to strict-, inalcanzable, ver nota 2026-12-06
+    "GHSA-q5j8-xrw5-8mhf", # filelock <4.3.0 -- Impact  On POSIX, a new `StrictSoftFileLock` sentinel can, inalcanzable, ver nota 2026-12-06
+    "GHSA-jw9g-h6rh-jp8v", # filelock <4.3.0 -- Impact  On POSIX, `SoftReadWriteLock` can accept a protoc, inalcanzable, ver nota 2026-12-06
+    "GHSA-x3f4-g3q6-f985", # filelock <4.3.0 -- Impact  A `SoftReadWriteLock` heartbeat can overwrite the, inalcanzable, ver nota 2026-12-06
+    "GHSA-vggp-mrgc-7g8j", # filelock <4.3.0 -- Impact  Two `ReadWriteLock` callers can both enter write, inalcanzable, ver nota 2026-12-06
+    "GHSA-f65c-c2qh-wf3m", # filelock <4.3.0 -- Impact  If another local account can write to a `StrictSo, inalcanzable, ver nota 2026-12-06
+    "GHSA-7mx6-8qvh-pvc4", # filelock <4.3.0 -- Impact  A Linux user namespace can report the same overfl, inalcanzable, ver nota 2026-12-06
+    "GHSA-cx2x-xp53-fq3w", # filelock <4.3.0 -- Impact  On POSIX, an `AsyncReadWriteLock` constructor fai, inalcanzable, ver nota 2026-12-06
+    "GHSA-jcqr-c9r9-vgjh", # filelock <4.3.0 -- Impact  On Windows, a local account with read access to a, inalcanzable, ver nota 2026-12-06
+    "GHSA-22wc-j8c9-7gxg", # filelock <4.3.0 -- Impact  On POSIX, another account with rename access in a, inalcanzable, ver nota 2026-12-06
+    "GHSA-6w8w-m5rc-xhvp", # filelock <4.3.0 -- Impact  On POSIX, a `StrictSoftFileLock` holder and a sof, inalcanzable, ver nota 2026-12-06
+    "GHSA-j77v-qg7h-37qr", # filelock <4.3.0 -- Impact  An account with write access to a `SoftReadWriteL, inalcanzable, ver nota 2026-12-06
+    "GHSA-hjx8-83j4-9x3q", # filelock <4.3.0 -- Impact  A `ReadWriteLock` database can retain an untruste, inalcanzable, ver nota 2026-12-06
+    "GHSA-fff3-xpx8-wvvv", # filelock <4.3.0 -- Impact  On Linux, two processes can both hold a `SoftRead, inalcanzable, ver nota 2026-12-06
+    "GHSA-c7vg-7rqj-fjhq", # filelock <4.3.0 -- Impact  Concurrent `AsyncSoftReadWriteLock` waits could o, inalcanzable, ver nota 2026-12-06
+    "GHSA-386w-3w6q-9c53", # filelock <4.2.12 -- Summary  On Unix, `FileLock` locks a regular file that al, inalcanzable, ver nota 2026-12-06
+    "GHSA-8gxc-gmm5-cjc4", # filelock <4.3.0 -- Impact  An async lock can lose mutual exclusion after exe, inalcanzable, ver nota 2026-12-06
+    "GHSA-h4mc-mqxc-5vrm", # filelock <4.3.0 -- Impact  On Linux, a soft lock can mistake a live holder f, inalcanzable, ver nota 2026-12-06
+    "GHSA-6hxh-7x44-pwfg", # filelock <4.3.0 -- Impact  On Windows, a local account with read access to a, inalcanzable, ver nota 2026-12-06
+    "GHSA-f37p-fqrx-f498", # filelock <4.3.0 -- Impact  On Windows, a local account with read access to a, inalcanzable, ver nota 2026-12-06
+    "GHSA-57mc-wxv7-332q", # filelock <4.3.0 -- Impact  On Windows, a local account with read access to a, inalcanzable, ver nota 2026-12-06
+    "GHSA-fmp2-7mgr-gp5h", # filelock <4.3.0 -- Impact  On Windows, a local account allowed to create dri, inalcanzable, ver nota 2026-12-06
+    "GHSA-5qxg-3g64-7g62", # filelock <4.3.0 -- Impact  On POSIX, another account with write access to th, inalcanzable, ver nota 2026-12-06
+    "GHSA-gqj6-5294-r46r", # filelock <4.3.0 -- Impact  In a group-writable directory without the sticky, inalcanzable, ver nota 2026-12-06
+    "GHSA-8f2v-28m2-26xx", # filelock <4.3.0 -- Impact  On Unix, temporary-directory exhaustion during fi, inalcanzable, ver nota 2026-12-06
 ]
 
 [tool.uv]
