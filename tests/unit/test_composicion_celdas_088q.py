@@ -108,13 +108,13 @@ def _record_candidate(
     return rc, rows
 
 
-def test_q01_tr_triador_resuelve_ba257_mimo():
-    """q-01: el triador real deja de resolver a Claude (MiMo desde la orden 6e1e137e)."""
+def test_q01_tr_triador_resuelve_ba273_qwen4():
+    """q-01: el triador real deja de resolver a Claude (qwen4 desde la orden f080aa42)."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
     result = resolver.resolve(
         assignments, "tr.triador", document["ensemble_registry"]["backend_keys"]
     )
-    assert result["info"]["backend_key"] == "BA257"
+    assert result["info"]["backend_key"] == "BA273"
 
 
 def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():

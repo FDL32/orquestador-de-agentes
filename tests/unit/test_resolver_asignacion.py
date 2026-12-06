@@ -1515,10 +1515,10 @@ def test_real_derived_eligible_and_pending_posts():
         )
     triador = module.resolve(assignments, "tr.triador", backends)
     assert (triador["candidato"]["backend_key"], triador["orden"]) == (
-        "BA257",
-        # Orden 6e1e137e-be3d-404a-af72-c789b0862c85 (2026-12-06): por gasto de creditos NaN, MiMo pasa a
-        # dirigir el triaje y DeepSeek pasa a ser la lente de revision 2.
-        "6e1e137e-be3d-404a-af72-c789b0862c85",
+        "BA273",
+        # Orden f080aa42-7a54-487a-a170-af88b440d0b5 (2026-12-06): para alargar los creditos NaN, qwen4
+        # dirige el triaje y MiMo pasa a ser la lente de revision 1 del TR.
+        "f080aa42-7a54-487a-a170-af88b440d0b5",
     )
     # Orden 48b44271 (2026-12-05): im.revisor pasa de nan/glm5.3 a
     # nan/deepseek-v4-flash (BA256, nivel medio) con Claude de reserva.
