@@ -837,6 +837,177 @@ def _ob_context(tmp_path: Path):
     )
 
 
+def test_cierre_vuelo_m01_falta_backlog_ref_falla_nombrado(tmp_path):
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps({"id": "OD-276C-01", "estado": "PENDIENTE"}) + "\n",
+        encoding="utf-8",
+    )
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": True})
+    assert result["verdict"] == "FAIL"
+    assert "OD-276C-01" in result["output"]
+
+
+def test_cierre_vuelo_m01_en_curso_sin_backlog_ref_falla_nombrado(tmp_path):
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps({"id": "OD-276C-01B", "estado": "EN_CURSO"}) + "\n",
+        encoding="utf-8",
+    )
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": True})
+    assert result["verdict"] == "FAIL"
+    assert "OD-276C-01B" in result["output"]
+
+
+def test_cierre_vuelo_m01_resuelta_legacy_sin_backlog_ref_pasa(tmp_path):
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps({"id": "OD-276C-01R", "estado": "RESUELTA"}) + "\n",
+        encoding="utf-8",
+    )
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": True})
+    assert result["verdict"] == "GREEN"
+
+
+def test_cierre_vuelo_m01_backlog_ref_valido_pasa(tmp_path):
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps(
+            {
+                "id": "OD-276C-02",
+                "estado": "PENDIENTE",
+                "backlog_ref": "WOT-2026-999a",
+                "condicion_medible": "usuario",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": True})
+    assert result["verdict"] == "GREEN"
+
+
+@pytest.mark.parametrize(
+    ("motivo", "verdict"), [("descartada por alcance", "GREEN"), ("", "FAIL")]
+)
+def test_cierre_vuelo_m01_descartada(tmp_path, motivo, verdict):
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps({"id": "OD-276C-03", "estado": "DESCARTADA", "motivo": motivo})
+        + "\n",
+        encoding="utf-8",
+    )
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": True})
+    assert result["verdict"] == verdict
+    if verdict == "FAIL":
+        assert "OD-276C-03" in result["output"]
+
+
+def test_cierre_vuelo_m02_filas_ocho_columnas_stdout(tmp_path, capsys):
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps(
+            {
+                "id": "OD-276C-04",
+                "estado": "PENDIENTE",
+                "backlog_ref": "WOT-2026-999a",
+                "que": "preparar cierre",
+                "condicion_disparo": "aprobacion",
+                "origen": "ticket",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cp._run_obligations_barrier(context, {"cierre_vuelo": True})
+    lines = capsys.readouterr().out.splitlines()
+    assert (
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |"
+        in lines
+    )
+    assert any(
+        line.startswith("|") and len(line.strip().split("|")) - 2 == 8 for line in lines
+    )
+
+
+def test_cierre_vuelo_m02_no_escribe_backlog(tmp_path):
+    _motor, destino, record, context = _ob_context(tmp_path)
+    backlog = destino / "backlog.md"
+    original = "contenido previo\n"
+    backlog.write_text(original, encoding="utf-8")
+    record.write_text(
+        json.dumps(
+            {
+                "id": "OD-276C-05",
+                "estado": "PENDIENTE",
+                "backlog_ref": "WOT-2026-999a",
+                "condicion_medible": "usuario",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cp._run_obligations_barrier(context, {"cierre_vuelo": True})
+    assert backlog.read_text(encoding="utf-8") == original
+
+    missing = destino / "missing-backlog.md"
+    assert not missing.exists()
+
+
+def test_cierre_vuelo_m03_opt_in_identico(tmp_path, capsys):
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps({"id": "OD-276C-06", "estado": "PENDIENTE"}) + "\n",
+        encoding="utf-8",
+    )
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": False})
+    assert result["verdict"] == "GREEN"
+    assert "Prioridad" not in capsys.readouterr().out
+
+
+def test_cierre_vuelo_m04_registro_ausente_no_medido(tmp_path):
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.unlink()
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": True})
+    assert result["verdict"] == "NO_VERIFICABLE"
+    assert result["reason"] == "NO_MEDIDO"
+
+
+def test_cierre_vuelo_m04_malformado_fail_nombrado(tmp_path):
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps({"id": "OD-276C-07", "esquema": 2}) + "\n", encoding="utf-8"
+    )
+    result = cp._run_obligations_barrier(context, {"cierre_vuelo": True})
+    assert result["verdict"] == "FAIL"
+    assert "OD-276C-07" in result["output"]
+
+
+def test_cierre_vuelo_cli_flag(tmp_path):
+    args = cp._parser().parse_args(
+        [
+            "--project-root",
+            str(tmp_path),
+            "--motor-root",
+            str(tmp_path),
+            "--pipeline",
+            "cli",
+            "--cierre-vuelo",
+            "run",
+        ]
+    )
+    assert args.cierre_vuelo is True
+    result = cp.run_pipeline(
+        project_root=tmp_path / "destino",
+        motor_root=tmp_path / "motor",
+        pipeline_id="cli",
+        phase_runner=_green_runner,
+        cierre_vuelo=True,
+    )
+    state = json.loads(result.state_path.read_text(encoding="utf-8"))
+    assert state["cierre_vuelo"] is True
+
+
 def test_ob_fase_falla_por_ticket_cumplido_sin_aplazamiento(tmp_path):
     """Una condicion ticket cumplida convierte la obligacion pendiente en FAIL."""
     _motor, destino, record, context = _ob_context(tmp_path)

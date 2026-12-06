@@ -774,7 +774,7 @@ def _default_phase(  # noqa: C901 - dispatcher explicito
             name="check_pipeline_residues.py", phase=phase, context=context, state=state
         )
     if phase == "OB":
-        return _run_obligations_barrier(context)
+        return _run_obligations_barrier(context, state)
     if phase in {"PS", "PP"}:
         entries = {}
         invalidated = state.get("invalidated_repos")
@@ -821,12 +821,16 @@ def _default_phase(  # noqa: C901 - dispatcher explicito
     return {"verdict": "NO_VERIFICABLE", "rc": 1, "output": "unknown phase"}
 
 
-def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:
+def _run_obligations_barrier(  # noqa: C901 - gate legacy + opt-in explicito
+    context: PhaseContext, state: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Before: context contiene las raices del cierre.
     During: resuelve el registro unico, valida esquema y mide condiciones compartidas.
     After: devuelve GREEN, FAIL o NO_VERIFICABLE con rc coherente; solo una entrada
         esquema:2 invalida produce FAIL.
     """
+    import re
+
     try:
         record = od.resolve_registro(context.project_root)
         rows = od.read_rows(record)
@@ -837,9 +841,64 @@ def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:
             "output": "OB NO MEDIDO: registro ausente, duplicado o ilegible",
             "reason": "NO_MEDIDO",
         }
+    cierre_vuelo = state is not None and state.get("cierre_vuelo")
+    if cierre_vuelo:
+        proposed_states = {"PENDIENTE", "EN_CURSO"}
+        print(
+            "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |"
+        )
+        print("|---|---|---|---|---|---|---|---|")
+        for row in rows:
+            if od.normalized_state(row) not in proposed_states:
+                continue
+            print(
+                "| "
+                + " | ".join(
+                    (
+                        "Media",
+                        str(row.get("backlog_ref") or row.get("id", "<sin-id>")),
+                        str(row.get("que", "-")),
+                        "obligaciones-diferidas",
+                        "pending",
+                        str(row.get("condicion_disparo") or "-"),
+                        str(row.get("origen") or "-"),
+                        "-",
+                    )
+                )
+                + " |"
+            )
     findings = od.validate_rows(rows)
     if any(item["new"] and item["level"] == "error" for item in findings):
-        return {"verdict": "FAIL", "rc": 1, "output": "OB FAIL: esquema invalido"}
+        identifiers = ", ".join(
+            str(item["id"]) for item in findings if item["level"] == "error"
+        )
+        return {
+            "verdict": "FAIL",
+            "rc": 1,
+            "output": f"OB FAIL: esquema invalido ({identifiers})",
+        }
+    if cierre_vuelo:
+        # RESUELTA es el estado legacy cerrado; exigir backlog_ref allí produciría
+        # falsos FAIL sobre obligaciones ya resueltas.
+        for row in rows:
+            identifier = str(row.get("id", "<sin-id>"))
+            normalized = od.normalized_state(row)
+            if normalized == "DESCARTADA" and not str(row.get("motivo", "")).strip():
+                return {
+                    "verdict": "FAIL",
+                    "rc": 1,
+                    "output": f"OB CIERRE FAIL: {identifier} DESCARTADA sin motivo",
+                }
+            if normalized in {"PENDIENTE", "EN_CURSO"}:
+                reference = str(row.get("backlog_ref", "")).strip()
+                if not re.fullmatch(
+                    r"[A-Z][A-Za-z0-9]*(?:-[0-9]{4})?-[0-9]+[a-z]?", reference
+                ):
+                    return {
+                        "verdict": "FAIL",
+                        "rc": 1,
+                        "output": f"OB CIERRE FAIL: {identifier} backlog_ref ausente o invalido",
+                    }
     done, unmeasured = od.measure_conditions(
         rows, context.project_root, context.motor_root, context.repo_roots
     )
@@ -1074,6 +1133,7 @@ def run_pipeline(
     pipeline_id: str,
     phase_runner: Callable[[str, PhaseContext, dict[str, Any]], dict[str, Any]]
     | None = None,
+    cierre_vuelo: bool = False,
 ) -> PipelineResult:
     """Before: no state exists or the caller intentionally starts a pipeline.
     During: initialize state and execute the fixed K/L1/PS/S/PP/P/OB/L2 plan.
@@ -1085,6 +1145,7 @@ def run_pipeline(
     directory = _state_dir(project, pipeline_id)
     state_path = directory / "state.json"
     state = _new_state(project, motor, pipeline_id, state_path)
+    state["cierre_vuelo"] = bool(cierre_vuelo)
     directory.mkdir(parents=True, exist_ok=True)
     _write_state(state_path, state)
     context = _make_context(project, motor, pipeline_id, state_path)
@@ -1181,6 +1242,7 @@ def resume_pipeline(
     pipeline_id: str,
     phase_runner: Callable[[str, PhaseContext, dict[str, Any]], dict[str, Any]]
     | None = None,
+    cierre_vuelo: bool = False,
 ) -> PipelineResult:
     """Before: a prior state.json exists and may contain valid phase results.
     During: revalidate HEAD invariants, derive the v3 rollback plan, and resume.
@@ -1193,6 +1255,7 @@ def resume_pipeline(
     if not state_path.exists():
         raise ClosePipelineError(f"RESUME_NOT_FOUND: {pipeline_id}")
     state = _read_json(state_path)
+    state["cierre_vuelo"] = bool(cierre_vuelo)
     context = _make_context(project, motor, pipeline_id, state_path)
     changed_repos = _changed_repos(state, context)
     changed_remotes = _changed_remotes(state, context)
@@ -1290,6 +1353,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--project-root", type=Path, required=True)
     parser.add_argument("--motor-root", type=Path, default=Path.cwd())
     parser.add_argument("--pipeline", dest="pipeline_id", required=True)
+    parser.add_argument("--cierre-vuelo", action="store_true")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("run")
     commands.add_parser("resume")
@@ -1310,12 +1374,14 @@ def main(argv: list[str] | None = None) -> int:
                 project_root=args.project_root,
                 motor_root=args.motor_root,
                 pipeline_id=args.pipeline_id,
+                cierre_vuelo=args.cierre_vuelo,
             )
         elif args.command == "resume":
             result = resume_pipeline(
                 project_root=args.project_root,
                 motor_root=args.motor_root,
                 pipeline_id=args.pipeline_id,
+                cierre_vuelo=args.cierre_vuelo,
             )
         else:
             result = status_pipeline(args.project_root, args.pipeline_id)
