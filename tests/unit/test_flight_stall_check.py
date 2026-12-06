@@ -9484,7 +9484,9 @@ def test_wot146q_q01_reloj_por_carril_y_recibo_im_no_reinicia_tr(box, monkeypatc
     box.clock.now += 31 * 60
     _wot146q_receipt_fixture(
         box,
-        hora=dt.datetime.fromtimestamp(box.clock.now, dt.timezone.utc).isoformat(),
+        hora=dt.datetime.fromtimestamp(
+            math.floor(box.clock.now), dt.timezone.utc
+        ).isoformat(),
         carril="IM",
     )
     box.m.check_hueco_puestos({}, state)
@@ -9517,7 +9519,7 @@ def test_wot146q_q02_recibo_no_reancla_cada_tick(box, monkeypatch):
     """q-02: el mismo recibo conserva su ancla entre ticks del reloj."""
     _wot146n_hueco_fixture(box, 1, 0, {"IM-0"})
     monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
-    receipt_time = dt.datetime.fromtimestamp(box.clock.now, dt.timezone.utc)
+    receipt_time = dt.datetime.fromtimestamp(math.floor(box.clock.now), dt.timezone.utc)
     _wot146q_receipt_fixture(
         box,
         hora=receipt_time.isoformat(),
@@ -9542,7 +9544,9 @@ def test_wot146q_q03_recibo_valido_reinicia_y_rechaza_invalidos(box, monkeypatch
     state = {}
     box.m.check_hueco_puestos({}, state)
     box.clock.now += 31 * 60
-    now_iso = dt.datetime.fromtimestamp(box.clock.now, dt.timezone.utc).isoformat()
+    now_iso = dt.datetime.fromtimestamp(
+        math.floor(box.clock.now), dt.timezone.utc
+    ).isoformat()
     backlog = _wot146q_receipt_fixture(box, hora=now_iso, carril="IM")
     receipt, cause = box.m._read_rs3_receipt(box.clock.now)
     assert cause is None and receipt["carriles"] == {"IM"}
@@ -9567,7 +9571,9 @@ def test_wot146q_q03_causas_vacias_rechazadas(box, monkeypatch):
     """q-03: RS3 rejects an otherwise valid receipt with no causes."""
     _wot146n_hueco_fixture(box, 1, 1, {"IM-0"})
     monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
-    now_iso = dt.datetime.fromtimestamp(box.clock.now, dt.timezone.utc).isoformat()
+    now_iso = dt.datetime.fromtimestamp(
+        math.floor(box.clock.now), dt.timezone.utc
+    ).isoformat()
     _wot146q_receipt_fixture(box, hora=now_iso)
     receipt_path = box.flight / "OPERACION_EN_CURSO_CO-1.md"
     payload = json.loads(
