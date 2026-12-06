@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -104,6 +106,17 @@ def test_add_concurrent_conserva_ids_distintos(tmp_path: Path):
     ]
     assert results == [0, 0]
     assert {row["id"] for row in rows} == {"OD-01", "OD-02"}
+
+
+def test_add_reclama_lock_obsoleto(tmp_path: Path):
+    record = _record(tmp_path)
+    lock = record.with_name(record.name + ".lock")
+    lock.write_text("stale", encoding="utf-8")
+    stale = time.time() - 120
+    os.utime(lock, (stale, stale))
+    assert registrar_od.add(record, _args()) == 0
+    assert json.loads(record.read_text(encoding="utf-8"))["id"] == "OD-01"
+    assert not lock.exists()
 
 
 def test_add_rechaza_descartada_sin_motivo(tmp_path: Path):

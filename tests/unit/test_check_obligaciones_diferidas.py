@@ -36,6 +36,11 @@ def test_esquema_2_exige_todos_los_campos():
     )
 
 
+def test_cli_rechaza_posicional_inesperado():
+    with pytest.raises(SystemExit):
+        od.main(["registro-inesperado.jsonl"])
+
+
 def test_condicion_medible_blanca_es_faltante_en_nuevo_y_legacy():
     new_findings = od.validate_rows([_new(condicion_medible="   ")])
     legacy_findings = od.validate_rows([{"id": "OD-01", "condicion_medible": "   "}])

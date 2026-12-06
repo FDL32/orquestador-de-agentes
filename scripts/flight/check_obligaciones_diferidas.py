@@ -236,7 +236,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", type=Path, default=Path.cwd())
     parser.add_argument("--registro", type=Path)
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("extra", nargs="*")
     args = parser.parse_args(argv)
     try:
         path = args.registro or resolve_registro(args.project_root)

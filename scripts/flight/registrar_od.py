@@ -33,6 +33,7 @@ NEW_FIELDS = tuple(
     field for field in od.REQUIRED_NEW_FIELDS if field not in {"id", "fecha"}
 )
 STATES = od.CANONICAL_ESTADOS
+STALE_LOCK_SECONDS = 60
 
 
 def _atomic(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -63,6 +64,14 @@ def _locked(path: Path):
         try:
             return lock, os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > STALE_LOCK_SECONDS:
+                    lock.unlink()
+                    continue
+            except FileNotFoundError:
+                continue
+            except OSError:
+                pass
             time.sleep(0.025)
     raise TimeoutError("lock ocupado")
 
