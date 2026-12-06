@@ -11,35 +11,27 @@ when: Cuando un vuelo necesita, ADEMAS del DAG de /backlog-triage, dispatch padr
 not: NO sustituye ni redeclara el PREDICATE de 9 condiciones, las 8 barreras no negociables, el GROUP_STOP_REPORT ni la maquina de estados de orchestrator_autonomous_ticket_batch.md -- gobierna solo la capa ADICIONAL de dispatch padre/hijo multi-ticket multi-backend. Un vuelo que solo usa UN backend y UN Manager no necesita este prompt.
 -->
 
-**[EXPERIMENTAL -- status: experimental, ver frontmatter]** -- diseno congelado
-en `.agent/planning/PROPUESTA_orquestador_hijos_multibackend_vuelo_sin_limite_20261020.md`
-(v7 al momento de escribir este prompt; secciones 2, 2.1-2.6, 3, 4 y 7 son
-load-bearing para este prompt -- la Seccion 5 de la PROPUESTA [suite por
-ticket] y la Seccion 8 [handoff/compactacion] siguen vigentes sin cambio,
-pero este prompt no las reproduce: se ejecutan exactamente como
-`orchestrator_autonomous_ticket_batch.md` y la PROPUESTA ya las definen).
-Auditado por 4 rondas de bucle adversarial
-previas sobre el diseno (registro de dispatches en el historial de cambios de
-la PROPUESTA citada) y por un dispatch de diseno dedicado (`challenger_kilo_gemma`,
-BA09, informe sin ruta citable desde este prompt -- ver nota de evidencia
-abajo) que confirmo el hueco frente al ecosistema existente y recomendo ESTE
+**Estado: EXPERIMENTAL.** Este prompt es **autosuficiente**: su contenido
+normativo es el que se registra en este fichero (secciones 1 a 6 y la seccion
+"Reglas de ejecucion traidas al motor"). El diseno que lo origino --un
+documento de PROPUESTA fechado 2026-10-20 sobre orquestador + hijos
+multi-backend-- **no se distribuye con el motor y hoy no esta disponible**
+(medido 2026-12-06: ausente del arbol del motor y del HEAD del destino; solo
+sobrevive una version anterior en el historial de git del destino, que este
+prompt NO requiere para operar). Toda mencion a "PROPUESTA Seccion N" en el
+resto del texto es **procedencia no normativa** (rationale de diseno): si la
+lectura de ese documento contradijera lo escrito aqui, prevalece lo escrito
+aqui. Auditado por rondas de bucle adversarial sobre el diseno origen y por un
+dispatch de diseno dedicado (`challenger_kilo_gemma`, BA09) que recomendo este
 prompt + su skill como artefactos nuevos, en modo experimental, nunca
-integrados en el ejecutor existente.
-
-**Nota de evidencia (Ronda 1 de bucle sobre ESTE prompt, 2026-10-20):** las
-cifras de auditorias previas citadas arriba describen el diseno ORIGEN
-(la PROPUESTA), no son verificables desde el texto de ESTE prompt por un
-lector sin acceso al historial de esa PROPUESTA. Tratalas como procedencia
-declarada, no como hecho demostrado por este documento.
+integrados en el ejecutor existente. Las cifras de esas auditorias son
+procedencia declarada, no hecho demostrable desde este documento.
 
 contract_id: cid-orchestrator-child-dispatch-multiticket-multibackend-unlimited-v1
 Skill canonica: skills/orchestrate-child-dispatch-multiticket-multibackend-unlimited/SKILL.md
-source_of_truth: this prompt operationalizes
-`PROPUESTA_orquestador_hijos_multibackend_vuelo_sin_limite_20261020.md`; if
-they diverge, the dated sections of the PROPUESTA cited above prevail for
-DESIGN rationale, but the EXECUTABLE gates below (registered here first) are
-load-bearing the moment this prompt is used in a real flight. The skill is an
-operational pointer only.
+source_of_truth: este prompt (sus gates ejecutables son la fuente normativa del
+gobierno que describe). El documento de PROPUESTA que lo origino es procedencia
+de diseno, NO normativa, y no se distribuye. La skill es un puntero operativo.
 
 **No reemplaza ningun prompt existente.** Es un gobierno ADICIONAL que se
 APILA sobre el ejecutor ya canonico cuando el vuelo necesita multi-backend
@@ -331,7 +323,10 @@ que asume independencia sin poder probarla.**
 
 ---
 
-## 4. Workspace por ticket (PROPUESTA Seccion 4, sin reescribirla)
+## 4. Workspace por ticket
+
+La referencia a la PROPUESTA es procedencia no normativa; las reglas vigentes
+de esta seccion estan escritas aqui.
 
 La Capa 0 PROPONE el workspace (motor-solo / destino-solo / el par con
 nomenclatura `AGENTS.md` WOT-2026-104f/104g) en el prompt de despacho, y lo
@@ -382,6 +377,101 @@ Fuera de estas condiciones (y de las ya existentes del ejecutor base), la Capa
 no requiere decision humana (converso explicito, PROPUESTA Seccion 2.6).
 
 ---
+
+## Reglas de ejecucion traidas al motor
+
+> Estas reglas estaban declaradas vigentes por el encabezado y solo existian en
+> el documento de diseno origen (ausente). Se transcriben aqui --sin ampliar el
+> contrato: solo lo que el encabezado ya declaraba vigente-- para que el prompt
+> sea autosuficiente en el motor.
+
+### R1. Concurrencia entre tickets: SERIAL por defecto
+
+La Capa 0 despacha UN ticket a la vez. Puede despachar dos o mas EN PARALELO
+solo si aplica el mismo CROSS-TICKET SURFACE SCAN que `backlog_triage.md` Fase 2
+exige para agrupar pipelines: si los `Files Likely Touched` de dos tickets se
+solapan, van serializados, nunca en paralelo. Si el FLT no es resoluble, la Capa
+0 declara `surface_scan: {"executed": false, ...}` y los trata como serializados
+(fail-closed).
+
+### R2. La verificacion en disco prevalece sobre la ficha
+
+Si la verificacion en disco contradice lo que declara la ficha de contrato, gana
+la verificacion; la ficha se corrige despues del cierre, nunca se sigue a ciegas
+antes.
+
+### R3. La Capa 0 es el UNICO escritor del estado canonico
+
+`backlog.md`, `work_plan.md`, `execution_log.md`, `.agent/runtime/memory/*.jsonl`
+y `motor_destination_link.json` los escribe SOLO la Capa 0. Los Manager-hijos
+nunca los tocan: entregan su informe de cierre y es la Capa 0 quien aplica el
+alta/cierre en `backlog.md` y actualiza memoria. Por construccion, no hay solape
+posible en esos singletons y no hace falta escanearlos en R1.
+
+### R4. Condiciones de parada: lista EXHAUSTIVA y umbrales
+
+La Capa 0 detiene el vuelo (pausa que espera decision humana, nunca cierre como
+fallo) ante CUALQUIERA de estas, declarando cual se cumplio:
+
+- Backlog vacio de tickets ejecutables (ninguna fila `pending`/`ready` sin
+  bloqueo declarado).
+- `N=3` rondas consecutivas de Manager-hijo escalando `BLOQUEADO_ROJO` sin
+  cerrar ningun ticket entre medias.
+- `M=2` handoffs consecutivos de terminacion real (R6) sin que ninguno cierre un
+  ticket.
+- `K=2` rechazos de cierre por falta de independencia Builder/Revisor sobre el
+  MISMO ticket, o `BLOQUEADO_ROJO` inmediato si dos rechazos consecutivos citan
+  la misma causa raiz ESTRUCTURAL (catalogo de backends corto,
+  `parent_not_active` persistente).
+
+La lista es EXHAUSTIVA, no ilustrativa: fuera de estas condiciones (en
+particular tras certificar un ticket limpio) la Capa 0 continua despachando el
+siguiente ticket sin pausar a narrar el cierre y esperar instruccion humana.
+"Ambiguedad genuina" NO es una quinta condicion. Umbrales configurables por
+vuelo (declarados en el arranque), nunca por debajo de 2.
+
+### R5. Suite canonica: SIEMPRE el Manager en su propia 2a pasada
+
+Tras el ultimo `APPROVE` del Revisor, el **Manager-hijo** (no la Capa 0, no el
+Builder) corre `scripts/run_pytest_safe.py --level all` sobre el HEAD final de SU
+worktree y verifica `tested_commit_sha == HEAD` antes de certificar. Roja ->
+vuelve a Builder; el Manager nunca aterriza con rojo ni delega la corrida a la
+Capa 0.
+
+- Aislamiento: si el Manager-hijo lanza ademas una revision externa sobre el
+  MISMO worktree, la secuencia es SIEMPRE serie (un escritor concurrente dispara
+  `[pytest-safe] MEDICION INVALIDADA` y obliga a repetir la corrida).
+- "2a pasada" por backend: Kilo reanuda la MISMA sesion por `task_id`; Claude
+  via `delegate_task` por `task_status`/mismo `taskId`, o `SendMessage` al mismo
+  `agentId`; para OpenCode la reanudacion no esta verificada (ver 2.1).
+- `approved_commit_sha` es el UNICO sha certificable y se fija solo con
+  `APPROVE` literal del Revisor Y suite verde sobre ESE sha. Maquina por ticket:
+  `BUILDER_FIX` -> `REVIEW_PENDING` -> `APPROVED` -> `SUITE_PENDING` ->
+  `CERTIFIED`; cualquier commit nuevo tras `APPROVED` lo regresa a `BUILDER_FIX`.
+- Tope de rondas Builder-fix sin `APPROVE`: por defecto 3 (proporcional a
+  systematic-debugging). El Manager-hijo deja de reintentar y escala
+  `BLOQUEADO_ROJO`. El Revisor conserva veto: un `CHANGES` sobre el sha
+  propuesto lo anula aunque la suite local este verde.
+
+### R6. Compactacion con continuidad vs terminacion real
+
+- **Caso comun (compactacion con continuidad):** la MISMA sesion sigue viva y
+  recibe un resumen. En el PRIMER turno tras esa señal, la Capa 0 re-verifica el
+  ESTADO con la disciplina METODO vs ESTADO de `session_hop.md` (git log,
+  `backlog.md`, hijos vivos), verifica el estado de cualquier Manager-hijo en
+  vuelo (notificacion pendiente, `ListAgents`/`task_status`; si esta colgado lo
+  declara `PARCIAL_SIN_CIERRE`, nunca fabrica un cierre), refresca el heartbeat
+  de su propio lock sostenido (Seccion 1) y continua ella misma. NO se abre
+  sesion hermana para este caso.
+- **Caso raro (terminacion real):** solo con evidencia de que el proceso no
+  continua. (a0) inventariar ANTES todos los Manager-hijos vivos
+  (`agent_id`/`task_id`, ticket, ultimo sha conocido, ruta del worktree; quedan
+  `PARCIAL_SIN_CIERRE`), (a) cerrar en firme lo aterrizado (bookkeeping de
+  `backlog.md` + memoria), (b) preparar el prompt de arranque de la sucesora
+  (este documento como METODO, con el ESTADO remedido), (c) liberar el lock
+  sostenido (nunca dejarlo apuntando a una sesión que ya no lo refrescara), (d)
+  entregar el prompt; abrirla es accion externa.
+- Limite declarado: el protocolo es reactivo, no preventivo.
 
 ## Que NO hacer
 

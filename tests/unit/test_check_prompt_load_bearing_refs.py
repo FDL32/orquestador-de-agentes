@@ -60,6 +60,23 @@ def test_negative_control_provenance_marker_no_hit(tmp_path):
     assert chk.find_violations([p]) == []
 
 
+def test_real_prompt_and_skill_have_no_planning_hit():
+    paths = [
+        ROOT
+        / "prompts"
+        / "orchestrator_child_dispatch_multiticket_multibackend_unlimited.md",
+        ROOT
+        / "skills"
+        / "orchestrate-child-dispatch-multiticket-multibackend-unlimited"
+        / "SKILL.md",
+    ]
+    assert chk.find_violations(paths) == []
+
+
+def test_known_debt_has_no_124a_entries():
+    assert not any(value == "WOT-2026-124a" for value in chk.KNOWN_DEBT.values())
+
+
 def test_doc_optimization_literal_paragraph_no_hit(tmp_path):
     para = (
         "Expediente de evidencia (mediciones, bucle de 3 rondas, contraejemplos "
@@ -135,8 +152,7 @@ def test_non_debt_hit_blocks(tmp_path, monkeypatch):
 
 
 def test_known_debt_is_closed_declared_list():
-    assert set(chk.KNOWN_DEBT.values()) == {"WOT-2026-124a"}
-    assert len(chk.KNOWN_DEBT) == 2
+    assert chk.KNOWN_DEBT == {}
 
 
 def test_extra_scope_in_real_denominator():

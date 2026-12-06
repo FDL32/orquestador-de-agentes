@@ -31,12 +31,11 @@ nucleo para saber que evidencia falta.
 
 - **Nucleo:** `prompts/orchestrator_child_dispatch_multiticket_multibackend_unlimited.md`
   - `contract_id: cid-orchestrator-child-dispatch-multiticket-multibackend-unlimited-v1`
-- **Diseno congelado que lo origina:**
-  `.agent/planning/PROPUESTA_orquestador_hijos_multibackend_vuelo_sin_limite_20261020.md`.
-  La lista exacta de secciones load-bearing vive SOLO en el encabezado del
-  nucleo -- no se repite aqui (hallazgo Ronda 2, nan_deepseek-fallback: una
-  segunda copia de esa lista en la skill es el mismo vector de
-  desincronizacion que X-09 existe para evitar).
+- **Diseno origen (procedencia no normativa, no distribuida):** el documento de
+  PROPUESTA fechado 2026-10-20 sobre orquestador + hijos multi-backend. No viaja
+  con el motor y no se requiere para operar; la fuente normativa es el nucleo.
+  La lista de secciones que el nucleo considera vigentes vive en el encabezado
+  del nucleo y no se repite aqui (X-09).
 
 ## Que gobierna el nucleo (no redeclarado aqui)
 

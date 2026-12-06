@@ -58,13 +58,8 @@ MOTOR_ROOT = Path(__file__).resolve().parent.parent
 # Prompts cuyo SKILL viaja pero que MANIFEST.distribute no lista.
 EXTRA_SCOPE: tuple[str, ...] = ("prompts/orchestrator_autonomous_ticket_batch.md",)
 
-# Deuda declarada y CERRADA: fichero -> ticket dueno. Un hit aqui es WARN (no cuenta
-# para el exit code); si el fichero ya no tiene hits, el check FALLA para que la
-# exencion no se fosilice.
-KNOWN_DEBT: dict[str, str] = {
-    "prompts/orchestrator_child_dispatch_multiticket_multibackend_unlimited.md": "WOT-2026-124a",
-    "skills/orchestrate-child-dispatch-multiticket-multibackend-unlimited/SKILL.md": "WOT-2026-124a",
-}
+# Deuda de WOT-2026-124a saldada (2026-12-06); el mecanismo se conserva para futuras deudas.
+KNOWN_DEBT: dict[str, str] = {}
 
 _DEST_TOKEN_RX = re.compile(
     r"(?:<DESTINO_ROOT>|<DESTINO>|DESTINO_ROOT|<repo_destino>)[^\s`]*"
