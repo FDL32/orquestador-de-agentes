@@ -42,6 +42,26 @@ def test_legacy_es_tolerante_y_abierta_se_lee_como_pendiente():
     assert od.normalized_state({"estado": "ABIERTA"}) == "PENDIENTE"
 
 
+def test_duplicado_legacy_es_aviso_y_cli_rc_cero(tmp_path: Path):
+    record = tmp_path / "REAL_COPY.jsonl"
+    rows = [{"id": "OD-63", "estado": "ABIERTA"}, {"id": "OD-63", "estado": "HECHA"}]
+    record.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    findings = od.validate_rows(rows)
+    assert findings and all(item["level"] == "aviso" for item in findings)
+    assert od.main(["--registro", str(record), "--json"]) == 0
+
+
+def test_duplicado_esquema_2_es_error_y_cli_rc_uno(tmp_path: Path):
+    record = tmp_path / "new.jsonl"
+    rows = [_new(), _new(que="distinto")]
+    record.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    findings = od.validate_rows(rows)
+    assert any(
+        item["level"] == "error" and item["msg"] == "id duplicado" for item in findings
+    )
+    assert od.main(["--registro", str(record), "--json"]) == 1
+
+
 def test_descartada_sin_motivo_y_duplicado_son_errores():
     findings = od.validate_rows([_new(estado="DESCARTADA"), _new()])
     assert sum(item["level"] == "error" for item in findings) >= 2

@@ -823,6 +823,11 @@ def _default_phase(  # noqa: C901 - dispatcher explicito
 
 def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:
     """Before: context contiene las raices del cierre.
+    During: resuelve el registro unico, valida esquema y mide condiciones compartidas.
+    After: devuelve GREEN, FAIL o NO_VERIFICABLE con rc coherente; solo una entrada
+        esquema:2 invalida produce FAIL.
+    """
+    """Before: context contiene las raices del cierre.
     During: valida el esquema y reutiliza la medición compartida.
     After: conserva los veredictos legacy y falla entradas nuevas inválidas.
     """
@@ -875,12 +880,12 @@ def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:
     }
 
 
-def _legacy_obligations_barrier(context: PhaseContext) -> dict[str, Any]:
+def _obsolete_obligations_barrier(context: PhaseContext) -> dict[str, Any]:
     """Legacy implementation retained temporarily during compatibility review."""
     return _run_obligations_barrier(context)
     # legacy body intentionally unreachable
     """
-    if len(files) != 1:
+    if False:
         return {
             "verdict": "NO_VERIFICABLE",
             "rc": 1,
