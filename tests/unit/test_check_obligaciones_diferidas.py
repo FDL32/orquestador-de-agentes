@@ -1,0 +1,67 @@
+"""Pruebas del validador y medidor de obligaciones diferidas."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from scripts.flight import check_obligaciones_diferidas as od
+
+
+def _new(**overrides):
+    row = {
+        "id": "OD-01",
+        "que": "hacer algo",
+        "dueno": "CO",
+        "condicion_disparo": "ahora",
+        "artefacto_esperado": "informe",
+        "origen": "ticket",
+        "estado": "PENDIENTE",
+        "registrada_por": "test",
+        "fecha": "2026-12-06",
+        "condicion_medible": "ticket:WOT-1",
+        "esquema": 2,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_esquema_2_exige_todos_los_campos():
+    row = _new(condicion_medible="")
+    findings = od.validate_rows([row])
+    assert any(
+        item["level"] == "error" and "condicion_medible" in item["msg"]
+        for item in findings
+    )
+
+
+def test_legacy_es_tolerante_y_abierta_se_lee_como_pendiente():
+    findings = od.validate_rows([{"id": "OD-1", "estado": "ABIERTA"}])
+    assert findings and all(item["level"] == "aviso" for item in findings)
+    assert od.normalized_state({"estado": "ABIERTA"}) == "PENDIENTE"
+
+
+def test_descartada_sin_motivo_y_duplicado_son_errores():
+    findings = od.validate_rows([_new(estado="DESCARTADA"), _new()])
+    assert sum(item["level"] == "error" for item in findings) >= 2
+
+
+def test_read_rows_falla_cerrado_y_resolve_registro(tmp_path: Path):
+    with pytest.raises(od.ODReadError):
+        od.read_rows(tmp_path / "missing.jsonl")
+    record = tmp_path / "OBLIGACIONES_DIFERIDAS_x.jsonl"
+    record.write_text(json.dumps(_new()) + "\n", encoding="utf-8")
+    assert od.read_rows(record)[0]["id"] == "OD-01"
+    with pytest.raises(od.ODResolveError):
+        od.resolve_registro(tmp_path)
+
+
+def test_measure_conditions_ticket_and_usuario(tmp_path: Path):
+    archive = tmp_path / ".agent" / "collaboration" / "_archive"
+    archive.mkdir(parents=True)
+    (archive / "backlog_done.md").write_text("WOT-1 cerrado\n", encoding="utf-8")
+    rows = [_new(), _new(id="OD-02", condicion_medible="usuario")]
+    done, unmeasured = od.measure_conditions(rows, tmp_path, tmp_path, {})
+    assert done == {"OD-01"}
+    assert unmeasured == {"OD-02"}

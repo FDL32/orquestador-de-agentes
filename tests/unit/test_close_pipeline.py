@@ -854,6 +854,20 @@ def test_ob_fase_falla_por_ticket_cumplido_sin_aplazamiento(tmp_path):
     assert result["verdict"] == "FAIL" and result["rc"] != 0
 
 
+def test_ob_fase_invoca_validador_de_esquema(tmp_path, monkeypatch):
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps({"id": "OD-90", "esquema": 2}) + "\n", encoding="utf-8"
+    )
+    calls = []
+    original = cp.od.validate_rows
+    monkeypatch.setattr(
+        cp.od, "validate_rows", lambda rows: calls.append(rows) or original(rows)
+    )
+    assert cp._run_obligations_barrier(context)["verdict"] == "FAIL"
+    assert calls
+
+
 def test_ob_fase_ticket_sin_backlog_legible_es_no_verificable(tmp_path):
     """Una fuente backlog ausente no puede producir un verde ni un FAIL."""
     _motor, _destino, record, context = _ob_context(tmp_path)

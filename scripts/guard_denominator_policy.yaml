@@ -9,6 +9,11 @@
 
 version: 1
 guards:
+  scripts/flight/check_obligaciones_diferidas.py:
+    clase: external_targets
+    skip_explicito: 'no'
+    nota: registro JSONL del proyecto pasado por --project-root o --registro;
+      ausencia o ambigüedad falla cerrado
   scripts/check_agent_write_enforced.py:
     clase: external_targets
     skip_explicito: 'no'

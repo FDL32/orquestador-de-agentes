@@ -2656,6 +2656,26 @@ def test_obligaciones_citadas_registro_corrupto_es_no_medido(box):
     assert out["obligaciones_ciego"] is True
 
 
+def test_obligaciones_citadas_invoca_validador_para_esquema_2(box, monkeypatch):
+    registro = box.flight / "OBLIGACIONES_DIFERIDAS_test.jsonl"
+    registro.write_text(
+        json.dumps({"id": "OD-91", "esquema": 2}) + "\n", encoding="utf-8"
+    )
+    box.m.CFG = types.SimpleNamespace(cola=box.cola)
+    fuente = box.flight / "OPERACION_EN_CURSO_CO-1.md"
+    fuente.write_text("OD-91\n", encoding="utf-8")
+    monkeypatch.setattr(box.m, "_decision_source_paths", lambda: ([fuente], []))
+    calls = []
+    original = box.m.od.validate_rows
+    monkeypatch.setattr(
+        box.m.od, "validate_rows", lambda rows: calls.append(rows) or original(rows)
+    )
+    assert (
+        box.m.check_obligaciones_citadas({}, {})[0][0] == "obligaciones-esquema-OD-91"
+    )
+    assert calls
+
+
 def test_obligaciones_citadas_con_fuentes_ciegas_no_emite_aviso(box, monkeypatch):
     """Roster o registry ciego no inventa avisos de obligacion no citada."""
     (box.flight / "OBLIGACIONES_DIFERIDAS_test.jsonl").write_text(

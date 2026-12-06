@@ -35,6 +35,8 @@ error and non-zero status for an unknown pipeline.  Rotation only proposes
 old/oversized pipelines to L2 and never deletes them.
 """
 
+# ruff: noqa: I001
+
 from __future__ import annotations
 
 import argparse
@@ -52,6 +54,18 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    from . import check_obligaciones_diferidas as od
+except ImportError:
+    _od_path = Path(__file__).resolve().with_name("check_obligaciones_diferidas.py")
+    _od_spec = importlib.util.spec_from_file_location(
+        "_close_obligaciones_validator", _od_path
+    )
+    if _od_spec is None or _od_spec.loader is None:
+        raise ImportError("no se pudo cargar check_obligaciones_diferidas.py") from None
+    od = importlib.util.module_from_spec(_od_spec)
+    _od_spec.loader.exec_module(od)
 
 
 # Measurement d-10 (2026-11-28 snapshot): two complete suite logs measured
@@ -809,6 +823,60 @@ def _default_phase(  # noqa: C901 - dispatcher explicito
     return {"verdict": "NO_VERIFICABLE", "rc": 1, "output": "unknown phase"}
 
 
+def _run_obligations_barrier_v2(context: PhaseContext) -> dict[str, Any]:
+    """Before: context contiene las raices del cierre.
+    During: valida el esquema y reutiliza la medición compartida.
+    After: conserva los veredictos legacy y falla entradas nuevas inválidas.
+    """
+    try:
+        record = od.resolve_registro(context.project_root)
+        rows = od.read_rows(record)
+    except (od.ODResolveError, od.ODReadError):
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 1,
+            "output": "OB NO MEDIDO: registro ausente, duplicado o ilegible",
+            "reason": "NO_MEDIDO",
+        }
+    findings = od.validate_rows(rows)
+    if any(item["new"] and item["level"] == "error" for item in findings):
+        return {"verdict": "FAIL", "rc": 1, "output": "OB FAIL: esquema invalido"}
+    done, unmeasured = od.measure_conditions(
+        rows, context.project_root, context.motor_root, context.repo_roots
+    )
+    for row in rows:
+        identifier = str(row.get("id", "<sin-id>"))
+        if (
+            identifier not in unmeasured
+            or od.normalized_state(row) not in {"PENDIENTE", "EN_CURSO"}
+            or row.get("aplazada_a")
+        ):
+            continue
+        condition = row.get("condicion_medible")
+        if not isinstance(condition, str):
+            continue
+        if condition == "usuario" or (
+            isinstance(condition, str) and condition.startswith("fecha:")
+        ):
+            continue
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 1,
+            "output": f"OB NO MEDIDO: {identifier} ({condition})",
+            "reason": "NO_MEDIDO",
+        }
+    failures = [
+        str(row.get("id", "<sin-id>")) for row in rows if str(row.get("id")) in done
+    ]
+    if failures:
+        return {"verdict": "FAIL", "rc": 1, "output": "OB FAIL: " + ", ".join(failures)}
+    return {
+        "verdict": "GREEN",
+        "rc": 0,
+        "output": "OB GREEN: sin obligaciones incumplidas",
+    }
+
+
 def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:  # noqa: C901
     """Evalua obligaciones diferidas sin convertir un esquema parcial en FAIL.
 
@@ -817,6 +885,7 @@ def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:  # noqa: 
         conserva NO_MEDIDO como NO_VERIFICABLE.
     After: devuelve GREEN, FAIL o NO_VERIFICABLE con rc coherente.
     """
+    return _run_obligations_barrier_v2(context)
     flight_root = context.project_root / ".agent" / "runtime" / "flight"
     try:
         files = list(flight_root.glob("*/OBLIGACIONES_DIFERIDAS_*.jsonl"))

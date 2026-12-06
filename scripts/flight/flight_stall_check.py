@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: I001
 # ruff: noqa: RUF100
 """Detectores deterministas de causas de parada de un vuelo (se ejecuta en CADA tick del latido).
 
@@ -38,6 +39,39 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+
+try:
+    from . import check_obligaciones_diferidas as od
+except ImportError:
+    _od_path = Path(__file__).resolve().with_name("check_obligaciones_diferidas.py")
+    _od_spec = importlib.util.spec_from_file_location(
+        "_flight_obligaciones_validator", _od_path
+    )
+    if _od_path.is_file() and _od_spec is not None and _od_spec.loader is not None:
+        od = importlib.util.module_from_spec(_od_spec)
+        _od_spec.loader.exec_module(od)
+    else:
+
+        class _ODFallback:
+            class ODReadError(ValueError):
+                pass
+
+            @staticmethod
+            def read_rows(path):
+                rows = []
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        row = json.loads(line)
+                        if not isinstance(row, dict):
+                            raise ValueError("registro no es objeto")
+                        rows.append(row)
+                return rows
+
+            @staticmethod
+            def validate_rows(_rows):
+                return []
+
+        od = _ODFallback()
 
 
 _role_key_load_error: Exception | None = None
@@ -4355,13 +4389,8 @@ def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
     rows = []
     try:
         for path in records:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    row = json.loads(line)
-                    if not isinstance(row, dict):
-                        raise ValueError("registro no es objeto")
-                    rows.append(row)
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+            rows.extend(od.read_rows(path))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError, od.ODReadError):
         out["obligaciones_ciego"] = True
         return [
             (
@@ -4370,6 +4399,16 @@ def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
                 "Obligaciones diferidas no medibles: registro ilegible",
             )
         ]
+    schema_findings = od.validate_rows(rows)
+    schema_notices = [
+        (
+            f"obligaciones-esquema-{item['id']}",
+            "AVISO",
+            f"Obligacion diferida {item['id']} tiene esquema invalido: {item['msg']}",
+        )
+        for item in schema_findings
+        if item["new"] and item["level"] == "error"
+    ]
     paths, blind = _decision_source_paths()
     if blind or not paths:
         out["obligaciones_ciego"] = True
@@ -4409,7 +4448,7 @@ def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
                     f"Obligacion diferida {obligation_id} no esta citada",
                 )
             )
-    return found
+    return schema_notices + found
 
 
 def _detect(out, st, only=None):

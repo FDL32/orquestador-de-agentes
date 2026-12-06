@@ -422,6 +422,11 @@ wired_via:
     scripts/flight/flight_stall_check.py:648-665 (_load_l6 y check_l6,
     despacho del detector l6). Probe: rg -n "def _load_l6|def check_l6|\"l6\""
     scripts/flight/flight_stall_check.py
+  check_obligaciones_diferidas: >-
+    scripts/flight/flight_stall_check.py (check_obligaciones_citadas) y
+    scripts/flight/close_pipeline.py (_run_obligations_barrier_v2).
+    Probe: rg -n "validate_rows|measure_conditions" scripts/flight/flight_stall_check.py
+    scripts/flight/close_pipeline.py
   # WOT-2026-161l: el detector de latido invoca el comprobador por ruta
   # importlib y el AST de frontera no alcanza este cableado dinamico.
   check_cell_conformance: >-
