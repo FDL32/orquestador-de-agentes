@@ -1658,6 +1658,8 @@ def _read_rs3_receipt(now):  # noqa: C901 - fail-closed receipt validation branc
     causes = receipt.get("causas")
     if not isinstance(causes, list):
         return None, "causas-invalidas"
+    if not causes:
+        return None, "causas-vacias"
     for cause in causes:
         if (
             not isinstance(cause, dict)

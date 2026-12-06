@@ -9563,6 +9563,30 @@ def test_wot146q_q03_recibo_valido_reinicia_y_rechaza_invalidos(box, monkeypatch
     assert box.m._read_rs3_receipt(box.clock.now)[0] is None
 
 
+def test_wot146q_q03_causas_vacias_rechazadas(box, monkeypatch):
+    """q-03: RS3 rejects an otherwise valid receipt with no causes."""
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0"})
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    now_iso = dt.datetime.fromtimestamp(box.clock.now, dt.timezone.utc).isoformat()
+    _wot146q_receipt_fixture(box, hora=now_iso)
+    receipt_path = box.flight / "OPERACION_EN_CURSO_CO-1.md"
+    payload = json.loads(
+        receipt_path.read_text(encoding="utf-8").split("RS3-RECIBO: ", 1)[1]
+    )
+    payload["causas"] = []
+    receipt_path.write_text(
+        "RS3-RECIBO: " + json.dumps(payload) + "\n", encoding="utf-8"
+    )
+    assert box.m._read_rs3_receipt(box.clock.now) == (None, "causas-vacias")
+
+    payload["causas"] = [{"ticket": "WOT-2026-146q", "causa": "dependencia_abierta"}]
+    receipt_path.write_text(
+        "RS3-RECIBO: " + json.dumps(payload) + "\n", encoding="utf-8"
+    )
+    receipt, cause = box.m._read_rs3_receipt(box.clock.now)
+    assert receipt is not None and cause is None
+
+
 def test_wot146r_r04_rejects_invalid_uuid_shape(box):
     """r-04: a UUID-shaped but non-hex order marker is not a supervisor post."""
     identity = {"SUP-1": {"role": "supervisora"}}
