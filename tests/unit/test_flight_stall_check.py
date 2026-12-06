@@ -568,6 +568,15 @@ def test_d2_motor_por_entorno_y_defecto_derivado_del_script(box, monkeypatch):
     assert cfg.motor == FSC_PATH.resolve().parents[2] and fatal is None and causes == []
 
 
+def test_handoff_vigente_casa_sucesor_y_ignora_borrador(box):
+    """El glob acepta handoffs reales a sucesor y mantiene el filtro de estado."""
+    vigente = box.flight / "diseno" / "HANDOFF_CO-275_a_CO-276_20261206.md"
+    vigente.write_text("ESTADO: VIGENTE\n", encoding="utf-8")
+    borrador = box.flight / "diseno" / "HANDOFF_CO-275_a_CO-276_BORRADOR_20261206.md"
+    borrador.write_text("ESTADO: BORRADOR\n", encoding="utf-8")
+    assert box.m._latest_vigente_handoff(box.flight, "CO-275") == vigente
+
+
 @pytest.mark.parametrize(
     "roster_body",
     [
@@ -2600,6 +2609,36 @@ def test_n80b_dry_run_no_concilia_ni_imprime_borrados(box):
     assert "event:cupo-92" in box.ca_state()
 
 
+def test_obligaciones_citadas_exige_id_exacto_y_acepta_cita(box, monkeypatch):
+    """Una obligacion abierta avisa sin cita y queda limpia con cita exacta."""
+    registro = box.flight / "OBLIGACIONES_DIFERIDAS_test.jsonl"
+    registro.write_text(
+        json.dumps({"id": "OD-17", "estado": "PENDIENTE"}) + "\n", encoding="utf-8"
+    )
+    box.m.CFG = types.SimpleNamespace(cola=box.cola)
+    fuente = box.flight / "OPERACION_EN_CURSO_CO-1.md"
+    monkeypatch.setattr(box.m, "_decision_source_paths", lambda: ([fuente], []))
+    fuente.write_text("OD-1\n", encoding="utf-8")
+    out = {}
+    assert (
+        box.m.check_obligaciones_citadas(out, {})[0][0] == "obligaciones-citadas-OD-17"
+    )
+    fuente.write_text("OD-17\n", encoding="utf-8")
+    assert box.m.check_obligaciones_citadas({}, {}) == []
+
+
+def test_obligaciones_citadas_registro_corrupto_es_no_medido(box):
+    """Un JSONL corrupto avisa no-medido y deja marcada la ceguera."""
+    (box.flight / "OBLIGACIONES_DIFERIDAS_test.jsonl").write_text(
+        "{ roto\n", encoding="utf-8"
+    )
+    box.m.CFG = types.SimpleNamespace(cola=box.cola)
+    out = {}
+    found = box.m.check_obligaciones_citadas(out, {})
+    assert found[0][0] == "obligaciones-citadas-no-medido"
+    assert out["obligaciones_ciego"] is True
+
+
 BASE_DETECTOR_NAMES = {
     "quota",
     "cola",
@@ -2614,6 +2653,7 @@ BASE_DETECTOR_NAMES = {
     "huerfano",
     "presupuesto-nan",
     "co-sin-asentar",
+    "obligaciones-citadas",
 }
 
 
@@ -2657,7 +2697,7 @@ def test_m03_resto_de_detectores_sigue_registrado_igual(box):
         "indexador",
     }
     assert set(box.m.DETECTOR_NAMES) == expected
-    assert len(box.m.DETECTOR_NAMES) == len(expected) == 15
+    assert len(box.m.DETECTOR_NAMES) == len(expected) == 16
 
 
 def test_m04_estado_con_eventos_abiertos_retirados_se_resuelven_y_otros_siguen_abiertos(
@@ -3938,7 +3978,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
             == 0
         )
         assert [call[0][0] for call in calls] == expected_keys
-        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 15
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 16
 
 
 def test_wot248a_tick_sin_marcador_es_identico_a_base_real(

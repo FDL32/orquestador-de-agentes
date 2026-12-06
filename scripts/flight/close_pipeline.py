@@ -42,6 +42,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -66,7 +67,7 @@ ROTATION_MAX_BYTES = ROTATION_KEEP_COUNT * PIPELINE_WRITE_BUDGET_BYTES
 # retaining two such windows derives 2*4*86400 = 691200 seconds.
 ROTATION_TTL_SECONDS = 691_200
 
-PHASE_ORDER = ("K", "L1", "PS", "S", "PP", "P", "L2")
+PHASE_ORDER = ("K", "L1", "PS", "S", "PP", "P", "OB", "L2")
 REPOS = ("motor", "destino")
 _ATOMIC_TEST_HOOK: Callable[[], None] | None = None
 _INDEXER_PROBE = None
@@ -741,8 +742,10 @@ def _mark_reexecuted_repo(state: dict[str, Any], phase: str, repo: str) -> None:
         phase_reexecuted.append(repo)
 
 
-def _default_phase(
-    phase: str, context: PhaseContext, state: dict[str, Any]
+def _default_phase(  # noqa: C901
+    phase: str,
+    context: PhaseContext,
+    state: dict[str, Any],
 ) -> dict[str, Any]:
     """Before: a production phase is selected.
     During: dispatch to its fixed guard/helper implementation.
@@ -761,6 +764,8 @@ def _default_phase(
         return _run_guard(
             name="check_pipeline_residues.py", phase=phase, context=context, state=state
         )
+    if phase == "OB":
+        return _run_obligations_barrier(context)
     if phase in {"PS", "PP"}:
         entries = {}
         invalidated = state.get("invalidated_repos")
@@ -805,6 +810,119 @@ def _default_phase(
             "reason": "authorization-required",
         }
     return {"verdict": "NO_VERIFICABLE", "rc": 1, "output": "unknown phase"}
+
+
+def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:  # noqa: C901
+    """Evalua obligaciones diferidas sin convertir un esquema parcial en FAIL.
+
+    Before: ``context`` contiene los roots motor y destino de un cierre.
+    During: carga un unico JSONL, mide solo condiciones auto-verificables y
+        conserva NO_MEDIDO como NO_VERIFICABLE.
+    After: devuelve GREEN, FAIL o NO_VERIFICABLE con rc coherente.
+    """
+    flight_root = context.project_root / ".agent" / "runtime" / "flight"
+    try:
+        files = list(flight_root.glob("*/OBLIGACIONES_DIFERIDAS_*.jsonl"))
+    except (OSError, TypeError):
+        files = []
+    if len(files) != 1:
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 1,
+            "output": "OB NO_MEDIDO: registro ausente, duplicado o ilegible",
+            "reason": "NO_MEDIDO",
+        }
+    rows = []
+    try:
+        for line in files[0].read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError("fila no objeto")
+                rows.append(row)
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 1,
+            "output": "OB NO_MEDIDO: registro ilegible",
+            "reason": "NO_MEDIDO",
+        }
+
+    def ticket_done(ticket_id: str) -> bool:
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(ticket_id)}(?![A-Za-z0-9])")
+        for root in (context.project_root, context.motor_root):
+            path = root / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
+            try:
+                if pattern.search(path.read_text(encoding="utf-8")):
+                    return True
+            except (OSError, UnicodeError):
+                continue
+        return False
+
+    def push_done(repo_name: str) -> bool | None:
+        root = context.repo_roots.get(repo_name)
+        if root is None:
+            return None
+        rc, upstream, _ = _git(
+            root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"
+        )
+        if rc != 0 or not upstream.strip():
+            return None
+        rc, counts, _ = _git(
+            root, "rev-list", "--left-right", "--count", f"{upstream.strip()}...HEAD"
+        )
+        if rc != 0:
+            return None
+        fields = counts.split()
+        return len(fields) == 2 and fields[1] == "0"
+
+    failures = []
+    for row in rows:
+        obligation_id = row.get("id", "<sin-id>")
+        status = str(row.get("estado", "")).upper()
+        if status in {"HECHA", "DESCARTADA", "RESUELTA"}:
+            continue
+        condition = row.get("condicion_medible")
+        if status == "ABIERTA" and not isinstance(condition, str):
+            continue
+        if status not in {"PENDIENTE", "ABIERTA"} or not isinstance(condition, str):
+            continue
+        if row.get("aplazada_a"):
+            continue
+        if condition == "usuario" or condition.startswith("fecha:"):
+            return {
+                "verdict": "NO_VERIFICABLE",
+                "rc": 1,
+                "output": f"OB NO_MEDIDO: {obligation_id} ({condition})",
+                "reason": "NO_MEDIDO",
+            }
+        if condition.startswith("ticket:"):
+            measured = ticket_done(condition.split(":", 1)[1])
+        elif condition.startswith("push:"):
+            measured = push_done(condition.split(":", 1)[1])
+        else:
+            return {
+                "verdict": "NO_VERIFICABLE",
+                "rc": 1,
+                "output": f"OB NO_MEDIDO: {obligation_id} ({condition})",
+                "reason": "NO_MEDIDO",
+            }
+        if measured is None:
+            return {
+                "verdict": "NO_VERIFICABLE",
+                "rc": 1,
+                "output": f"OB NO_MEDIDO: {obligation_id} ({condition})",
+                "reason": "NO_MEDIDO",
+            }
+        if measured:
+            failures.append(str(obligation_id))
+    if failures:
+        return {"verdict": "FAIL", "rc": 1, "output": "OB FAIL: " + ", ".join(failures)}
+    return {
+        "verdict": "GREEN",
+        "rc": 0,
+        "output": "OB GREEN: sin obligaciones incumplidas",
+    }
 
 
 def _is_green(result: dict[str, Any]) -> bool:

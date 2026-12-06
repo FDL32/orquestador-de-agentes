@@ -169,6 +169,7 @@ OWNED_PREFIXES = (
     "co-sin-asentar",
     "im-sin-asentar",
     "hueco-puestos",
+    "obligaciones-",
     "l6-",
 )
 GIT_MARKERS = ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD")
@@ -192,6 +193,7 @@ DETECTOR_NAMES += ("co-sin-asentar",)
 DETECTOR_NAMES += ("im-sin-asentar",)
 DETECTOR_NAMES += ("l6",)
 DETECTOR_NAMES += ("indexador",)
+DETECTOR_NAMES += ("obligaciones-citadas",)
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
 
@@ -4329,6 +4331,88 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
     return found
 
 
+def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
+    """Comprueba que las obligaciones diferidas abiertas aparecen citadas.
+
+    Before: ``CFG`` puede aportar la cola del vuelo y el registro JSONL puede
+        estar ausente, ser ilegible o contener obligaciones diferidas.
+    During: lee el registro y los documentos de decision seleccionados, sin
+        modificar estados ni documentos.
+    After: devuelve avisos por cada obligacion abierta sin cita exacta y marca
+        la ceguera interna cuando la medicion no es posible.
+    """
+    if CFG is None or getattr(CFG, "cola", None) is None:
+        out["obligaciones_ciego"] = True
+        out["obligaciones_no_medido"] = True
+        return []
+    flight_dir = CFG.cola.parent.parent
+    try:
+        records = list(flight_dir.glob("OBLIGACIONES_DIFERIDAS_*.jsonl"))
+    except OSError:
+        records = []
+    if not records:
+        out["obligaciones_ciego"] = True
+        out["obligaciones_no_medido"] = True
+        return []
+    rows = []
+    try:
+        for path in records:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        raise ValueError("registro no es objeto")
+                    rows.append(row)
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        out["obligaciones_ciego"] = True
+        out["obligaciones_no_medido"] = True
+        return [
+            (
+                "obligaciones-citadas-no-medido",
+                "AVISO",
+                "Obligaciones diferidas no medibles: registro ilegible",
+            )
+        ]
+    paths, _blind = _decision_source_paths()
+
+    def _read_source(path):
+        try:  # noqa: PERF203
+            return path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return None
+
+    cited_text = [_read_source(path) for path in paths]
+    if any(text is None for text in cited_text):
+        out["obligaciones_ciego"] = True
+        out["obligaciones_no_medido"] = True
+        return [
+            (
+                "obligaciones-citadas-no-medido",
+                "AVISO",
+                "Obligaciones diferidas no medibles: documento ilegible",
+            )
+        ]
+    corpus = "\n".join(cited_text)
+    found = []
+    closed = {"HECHA", "DESCARTADA", "RESUELTA"}
+    for row in rows:
+        obligation_id = row.get("id")
+        if not isinstance(obligation_id, str) or not obligation_id:
+            continue
+        if str(row.get("estado", "")).upper() in closed:
+            continue
+        pattern = rf"(?<![A-Za-z0-9]){re.escape(obligation_id)}(?![A-Za-z0-9])"
+        if re.search(pattern, corpus) is None:
+            found.append(
+                (
+                    f"obligaciones-citadas-{obligation_id}",
+                    "AVISO",
+                    f"Obligacion diferida {obligation_id} no esta citada",
+                )
+            )
+    return found
+
+
 def _detect(out, st, only=None):
     """Ejecuta todos los detectores aislando el fallo de cada uno.
 
@@ -4355,6 +4439,7 @@ def _detect(out, st, only=None):
         "im-sin-asentar": lambda: check_im_sin_asentar(out, st),
         "l6": lambda: check_l6(out),
         "p8-sin-tr": lambda: check_p8_sin_tr(out, st),
+        "obligaciones-citadas": lambda: check_obligaciones_citadas(out, st),
     }
     selected = [only] if only else list(DETECTOR_NAMES)
     for name in selected:
@@ -4441,6 +4526,7 @@ def _reconcile(ca, out, found, a):
         "co-sin-asentar": out.get("co_sin_asentar_ciego"),
         "im-sin-asentar": out.get("im_sin_asentar_ciego"),
         "hueco-puestos": out.get("hueco_puestos_ciego"),
+        "obligaciones-": out.get("obligaciones_ciego"),
     }
     if out.get("ocio_con_cola_ciego"):
         blind["ocio-con-cola"] = True
@@ -4722,14 +4808,14 @@ def _latest_vigente_handoff(flight_dir, code):
 
     Before: ``flight_dir`` is the already resolved flight directory and ``code``
         comes from the roster or its predecessor registry row.
-    During: inspect only ``HANDOFF_<code>_a_siguiente_*.md`` and accept a first
+    During: inspect only ``HANDOFF_<code>_a_*.md`` and accept a first
         line beginning with ``ESTADO: VIGENTE``.
     After: return the selected path, or ``None`` when no matching document exists.
     """
     design_dir = flight_dir / "diseno"
     candidates = []
     try:
-        paths = design_dir.glob(f"HANDOFF_{code}_a_siguiente_*.md")
+        paths = design_dir.glob(f"HANDOFF_{code}_a_*.md")
         for path in paths:
             if not path.is_file():
                 continue

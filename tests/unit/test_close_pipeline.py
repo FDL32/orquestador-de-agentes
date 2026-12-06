@@ -74,6 +74,9 @@ def _context(tmp_path: Path):
     destino = _repo(tmp_path, "destino")
     _commit(motor, "motor")
     _commit(destino, "destino")
+    flight = destino / ".agent" / "runtime" / "flight" / "vuelo-test"
+    flight.mkdir(parents=True, exist_ok=True)
+    (flight / "OBLIGACIONES_DIFERIDAS_test.jsonl").write_text("", encoding="utf-8")
     return motor, destino
 
 
@@ -92,7 +95,7 @@ def test_m01_fixed_order_and_state_is_written_between_phases(tmp_path):
         phase_runner=runner,
     )
     assert result.rc == 0
-    assert [item[0] for item in seen] == ["K", "L1", "PS", "S", "PP", "P", "L2"]
+    assert [item[0] for item in seen] == ["K", "L1", "PS", "S", "PP", "P", "OB", "L2"]
     assert all(item[1]["phases"] or item[0] == "K" for item in seen)
 
 
@@ -813,6 +816,86 @@ def test_m55_s_calls_deferred_seal_helper_and_p_calls_deferred_reconciler(
     assert [item[0] for item in calls] == ["seal", "reconcile"]
 
 
+def _ob_context(tmp_path: Path):
+    motor, destino = _context(tmp_path)
+    record = next(
+        (destino / ".agent" / "runtime" / "flight").glob(
+            "*/OBLIGACIONES_DIFERIDAS_*.jsonl"
+        )
+    )
+    return (
+        motor,
+        destino,
+        record,
+        cp.PhaseContext(
+            project_root=destino,
+            motor_root=motor,
+            pipeline_id="ob",
+            state_path=destino / "state.json",
+            repo_roots={"motor": motor, "destino": destino},
+        ),
+    )
+
+
+def test_ob_fase_falla_por_ticket_cumplido_sin_aplazamiento(tmp_path):
+    """Una condicion ticket cumplida convierte la obligacion pendiente en FAIL."""
+    _motor, destino, record, context = _ob_context(tmp_path)
+    record.write_text(
+        json.dumps(
+            {"id": "OD-17", "estado": "PENDIENTE", "condicion_medible": "ticket:CO-1"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    done = destino / ".agent" / "collaboration" / "_archive"
+    done.mkdir(parents=True, exist_ok=True)
+    (done / "backlog_done.md").write_text("CO-1 cerrado\n", encoding="utf-8")
+    result = cp._run_obligations_barrier(context)
+    assert result["verdict"] == "FAIL" and result["rc"] != 0
+
+
+@pytest.mark.parametrize(
+    "row, verdict",
+    [
+        (
+            {
+                "id": "OD-1",
+                "estado": "PENDIENTE",
+                "condicion_medible": "ticket:CO-1",
+                "aplazada_a": "CO-2",
+            },
+            "GREEN",
+        ),
+        (
+            {"id": "OD-2", "estado": "HECHA", "condicion_medible": "ticket:CO-1"},
+            "GREEN",
+        ),
+        ({"id": "OD-3", "estado": "ABIERTA"}, "GREEN"),
+    ],
+)
+def test_ob_fase_es_tolerante_con_aplazada_estado_y_esquema(tmp_path, row, verdict):
+    """El esquema parcial no bloquea cuando no hay condicion auto-medible."""
+    _motor, _destino, record, context = _ob_context(tmp_path)
+    record.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    assert cp._run_obligations_barrier(context)["verdict"] == verdict
+
+
+def test_ob_fase_sin_registro_o_push_sin_upstream_no_es_verificable(tmp_path):
+    """La ausencia de registro y de upstream nunca se interpreta como verde."""
+    _motor, _destino, record, context = _ob_context(tmp_path / "missing")
+    record.unlink()
+    assert cp._run_obligations_barrier(context)["verdict"] == "NO_VERIFICABLE"
+    _motor, _destino, record, context = _ob_context(tmp_path / "push")
+    record.write_text(
+        json.dumps(
+            {"id": "OD-4", "estado": "PENDIENTE", "condicion_medible": "push:motor"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert cp._run_obligations_barrier(context)["verdict"] == "NO_VERIFICABLE"
+
+
 def test_m56_only_two_new_paths_are_in_scope():
     close_path = Path(cp.__file__).resolve()
     test_path = Path(__file__).resolve()
@@ -1083,7 +1166,7 @@ def test_m66_timestamps_have_timezone_and_docstring_declares_contract(
                 data["phases"]["PS"][repo]["finished_at"],
             ]
         )
-    assert len(values) == 18
+    assert len(values) == 20
     assert all(_parse_timestamp(value).tzinfo is not None for value in values)
     assert "started_at" in cp.__doc__
     assert "finished_at" in cp.__doc__
@@ -1151,7 +1234,7 @@ def test_d60_real_state_has_all_phase_and_repo_windows(tmp_path, monkeypatch):
             and "finished_at" in data["phases"][phase]
             for phase in cp.PHASE_ORDER
         )
-        == 7
+        == 8
     )
     assert (
         sum(
