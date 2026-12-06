@@ -519,6 +519,12 @@ def test_family_map_findings_does_not_crash_on_unhashable_pair():
     assert any("BA997" in finding for finding in findings), findings
 
 
+@pytest.mark.parametrize("backend_keys", [[], "x", None])
+def test_family_map_findings_tolerates_non_dict_backend_keys(backend_keys):
+    cfg = {"ensemble_registry": {"backend_keys": backend_keys}}
+    assert family_map_findings(cfg, ed.MODEL_FAMILY_MAP) == []
+
+
 def test_evaluate_reports_non_dict_registry_without_crashing(tmp_path):
     for value in ([], "x"):
         path = tmp_path / f"agents-{len(str(value))}.json"
@@ -527,6 +533,15 @@ def test_evaluate_reports_non_dict_registry_without_crashing(tmp_path):
             "no verificable: ensemble_registry.backend_keys vacio o ausente"
         ]
         assert cec.main(["--config", str(path)]) == 2
+
+
+@pytest.mark.parametrize("niveles", [None, 7])
+def test_lint_registry_tolerates_non_list_niveles(niveles):
+    cfg = _real()
+    key = next(key for key in _active_keys(cfg))
+    cfg["ensemble_registry"]["backend_keys"][key]["niveles"] = niveles
+    errors = cec.lint_registry(cfg)
+    assert any(key in error and "campo 'niveles'" in error for error in errors), errors
 
 
 def test_d_ba52_is_the_exact_declared_unclassified_pair():
@@ -739,6 +754,14 @@ def test_lint_and_main_read_config_once(monkeypatch, capsys):
     assert cec.main(["--config", str(REAL_PATH)]) == 0
     capsys.readouterr()
     assert len(calls) == 1
+
+
+def test_main_prints_single_no_verificable_prefix(tmp_path, capsys):
+    cfg_path = _git_repo_with_config(tmp_path, _good(), commit=False)
+    assert cec.main(["--config", str(cfg_path)]) == 2
+    output = capsys.readouterr().out
+    assert output.count("NO VERIFICABLE:") == 1
+    assert "no verificable: no verificable" not in output
 
 
 @pytest.mark.eval

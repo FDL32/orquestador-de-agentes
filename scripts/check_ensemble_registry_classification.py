@@ -175,13 +175,16 @@ def family_map_findings(config: dict, mapping: dict) -> list[str]:
         endpoint incompleto tenga un par explícitamente permitido.
     After: devuelve hallazgos deterministas; una lista vacía significa
         equivalencia exacta según esos deltas.
+
+    Límite motivado: `REGISTRY_V2_ONLY_PAIRS` es una excepción declarada sin
+        comprobación inversa porque esos pares no tienen entrada exacta en el mapa.
     """
     derived = derived_family_map(config)
     registry = config.get("ensemble_registry", {})
-    keys = registry.get("backend_keys", {}) if isinstance(registry, dict) else {}
+    keys = registry.get("backend_keys") if isinstance(registry, dict) else None
     key_by_pair = {
         (ent.get("backend"), ent.get("model")): key
-        for key, ent in keys.items()
+        for key, ent in (keys.items() if isinstance(keys, dict) else ())
         if isinstance(ent, dict)
         and all(field in ent for field in ("lab", "family", "tier", "generation"))
         and all(
@@ -392,6 +395,7 @@ def _lint_endpoint(key: str, ent: dict, block: dict) -> list[str]:  # noqa: C901
         if ent.get("nivel") not in LEVELS:
             errors.append(f"{key}: campo 'nivel' fuera de {list(LEVELS)}")
         levels = ent.get("niveles", [ent.get("nivel")])
+        levels = levels if isinstance(levels, list) else []
         if (
             not isinstance(levels, list)
             or not levels
@@ -787,7 +791,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if any(error.startswith("no verificable:") for error in errors):
         for error in errors:
-            print(f"[classification] NO VERIFICABLE: {error}")
+            reason = error.removeprefix("no verificable: ")
+            print(f"[classification] NO VERIFICABLE: {reason}")
         return 2
     if errors:
         print("[classification] FAIL:")
