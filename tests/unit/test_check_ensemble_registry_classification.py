@@ -474,6 +474,7 @@ def test_c_delta_entry_removed_from_map_is_red():
 
 
 def test_c_independent_oracle_recomputes_real_map_against_production_map():
+    """Los deltas son declaraciones; lo independiente es el mapa derivado."""
     cfg = _real()
     independent = {
         (ent["backend"], ent["model"]): ent["family"]
@@ -505,6 +506,27 @@ def test_c_unclassified_endpoint_not_declared_is_red():
         "BA998" in finding
         for finding in family_map_findings(_real(), ed.MODEL_FAMILY_MAP)
     )
+
+
+def test_family_map_findings_does_not_crash_on_unhashable_pair():
+    cfg = _real()
+    cfg["ensemble_registry"]["backend_keys"]["BA997"] = {
+        "backend": [],
+        "model": [],
+        "status": "archived",
+    }
+    findings = family_map_findings(cfg, ed.MODEL_FAMILY_MAP)
+    assert any("BA997" in finding for finding in findings), findings
+
+
+def test_evaluate_reports_non_dict_registry_without_crashing(tmp_path):
+    for value in ([], "x"):
+        path = tmp_path / f"agents-{len(str(value))}.json"
+        path.write_text(json.dumps({"ensemble_registry": value}), encoding="utf-8")
+        assert cec.lint_config_file(path) == [
+            "no verificable: ensemble_registry.backend_keys vacio o ausente"
+        ]
+        assert cec.main(["--config", str(path)]) == 2
 
 
 def test_d_ba52_is_the_exact_declared_unclassified_pair():
@@ -686,10 +708,19 @@ def test_wiring_default_config_runs_map_equivalence_and_control_passes(
     monkeypatch.setattr(vac, "MOTOR_ROOT", tmp_path)
     _isolate_main(monkeypatch, vac)
     assert cec.lint_config_file(cfg_path) == []
-    cfg["ensemble_registry"]["backend_keys"][_active_keys(cfg)[0]]["family"] = "mutada"
+    key = next(
+        key
+        for key in _active_keys(cfg)
+        if (
+            cfg["ensemble_registry"]["backend_keys"][key]["backend"],
+            cfg["ensemble_registry"]["backend_keys"][key]["model"],
+        )
+        not in REGISTRY_V2_ONLY_PAIRS
+    )
+    cfg["ensemble_registry"]["backend_keys"][key]["family"] = "mutada"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     errors = cec.lint_config_file(cfg_path)
-    assert any("registro=" in error for error in errors), errors
+    assert any(key in error and "registro=" in error for error in errors), errors
     assert vac.main() == 1
 
 

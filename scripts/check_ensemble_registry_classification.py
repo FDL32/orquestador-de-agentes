@@ -177,23 +177,34 @@ def family_map_findings(config: dict, mapping: dict) -> list[str]:
         equivalencia exacta según esos deltas.
     """
     derived = derived_family_map(config)
+    registry = config.get("ensemble_registry", {})
+    keys = registry.get("backend_keys", {}) if isinstance(registry, dict) else {}
+    key_by_pair = {
+        (ent.get("backend"), ent.get("model")): key
+        for key, ent in keys.items()
+        if isinstance(ent, dict)
+        and all(field in ent for field in ("lab", "family", "tier", "generation"))
+        and all(
+            value is None or isinstance(value, str)
+            for value in (ent.get("backend"), ent.get("model"))
+        )
+    }
     findings = [
-        f"{pair}: registro={fam!r} mapa={mapping.get(pair)!r}"
+        f"{key_by_pair.get(pair, pair)}: {pair}: registro={fam!r} mapa={mapping.get(pair)!r}"
         for pair, fam in sorted(derived.items(), key=str)
         if mapping.get(pair) != fam and pair not in REGISTRY_V2_ONLY_PAIRS
     ]
-    registry = config.get("ensemble_registry", {})
-    keys = registry.get("backend_keys", {}) if isinstance(registry, dict) else {}
     for key, ent in keys.items() if isinstance(keys, dict) else ():
         if not isinstance(ent, dict):
             continue
         pair = (ent.get("backend"), ent.get("model"))
+        pair_hashable = all(value is None or isinstance(value, str) for value in pair)
         missing = [
             field
             for field in ("lab", "family", "tier", "generation")
             if field not in ent
         ]
-        if missing and pair not in REGISTRY_UNCLASSIFIED_PAIRS:
+        if missing and not (pair_hashable and pair in REGISTRY_UNCLASSIFIED_PAIRS):
             findings.append(
                 f"{key}: clasificación incompleta ({missing}) para par {pair}; "
                 "no está declarado en REGISTRY_UNCLASSIFIED_PAIRS"
@@ -227,6 +238,7 @@ def _model_family_map() -> dict | None:
         for candidate in (MOTOR_ROOT, MOTOR_ROOT / "scripts", MOTOR_ROOT / ".agent"):
             if str(candidate) not in sys.path:
                 sys.path.append(str(candidate))
+        # The host may already expose `.agent` before these appended paths.
         preferred = [
             str(MOTOR_ROOT),
             str(MOTOR_ROOT / "scripts"),
@@ -718,7 +730,8 @@ def _evaluate(path: Path) -> tuple[dict | None, list[str]]:
     config, reason = _load_config(path)
     if config is None:
         return None, [f"no verificable: {reason}"]
-    keys = (config.get("ensemble_registry") or {}).get("backend_keys")
+    registry = config.get("ensemble_registry")
+    keys = registry.get("backend_keys") if isinstance(registry, dict) else None
     if not isinstance(keys, dict) or not keys:
         return None, ["no verificable: ensemble_registry.backend_keys vacio o ausente"]
     errors = lint_registry(config)
@@ -768,7 +781,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config, errors = _evaluate(args.config)
     if config is None:
-        print(f"[classification] NO VERIFICABLE: {errors[0]}")
+        reason = errors[0].removeprefix("no verificable: ")
+        print(f"[classification] NO VERIFICABLE: {reason}")
         return 2
     if any(error.startswith("no verificable:") for error in errors):
         for error in errors:
