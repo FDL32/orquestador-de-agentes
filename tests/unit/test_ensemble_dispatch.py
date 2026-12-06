@@ -336,6 +336,119 @@ def test_empty_reply_recorded_as_no_aportacion(tmp_path):
     assert sum(1 for r in rows if r["outcome"] == "no-aportacion") == 3
 
 
+def test_092a_batch_total_budget_termina_en_plazo(monkeypatch, tmp_path):
+    """El presupuesto total corta la secuencia; ``None`` conserva las N."""
+    now = [0.0]
+
+    def fake_monotonic():
+        value = now[0]
+        now[0] += 0.6
+        return value
+
+    monkeypatch.setattr(ed.time, "monotonic", fake_monotonic)
+    transport = _FakeTransport(replies=["r"] * 8)
+    limited = ed.run_pipeline(
+        "pipe",
+        config=_config(),
+        project_root=tmp_path / "limited",
+        ticket="WOT-TEST-092A",
+        task_type="code-review",
+        payload="material",
+        sensitivity="public",
+        transport=transport,
+        max_rounds=1,
+        batch_total_budget_s=1.5,
+    )
+    assert len(transport.calls) < 4
+    assert len(limited) == 4
+
+    unlimited_transport = _FakeTransport(replies=["r"] * 8)
+    unlimited = ed.run_pipeline(
+        "pipe",
+        config=_config(),
+        project_root=tmp_path / "unlimited",
+        ticket="WOT-TEST-092A-NONE",
+        task_type="code-review",
+        payload="material",
+        sensitivity="public",
+        transport=unlimited_transport,
+        max_rounds=1,
+        batch_total_budget_s=None,
+    )
+    assert len(unlimited_transport.calls) == 4
+    assert len(unlimited) == 4
+
+
+def test_092a_batch_exhausto_devuelve_parcial(monkeypatch, tmp_path):
+    now = [0.0]
+
+    def fake_monotonic():
+        value = now[0]
+        now[0] += 0.6
+        return value
+
+    monkeypatch.setattr(ed.time, "monotonic", fake_monotonic)
+    transcript = ed.run_pipeline(
+        "pipe",
+        config=_config(),
+        project_root=tmp_path,
+        ticket="WOT-TEST-092A-PARTIAL",
+        task_type="code-review",
+        payload="material",
+        sensitivity="public",
+        transport=_FakeTransport(replies=["r"] * 8),
+        max_rounds=1,
+        batch_total_budget_s=1.5,
+    )
+    assert any(entry.get("reply") for entry in transcript)
+    pending = [entry for entry in transcript if entry.get("pending")]
+    assert pending
+    assert all("reply" not in entry for entry in pending)
+    assert {(entry["ronda"], entry["rol"]) for entry in transcript} == {
+        (0, "proposer"),
+        (0, "challenger"),
+        (1, "proposer"),
+        (1, "challenger"),
+    }
+
+
+def test_092a_una_lente_sin_cambio():
+    completed, pending, exhausted = ed.run_lens_sequence(
+        [({"ronda": 0, "rol": "proposer"}, lambda: {"reply": "ok"})],
+        batch_total_budget_s=10.0,
+        clock=lambda: 0.0,
+    )
+    assert len(completed) == 1
+    assert pending == []
+    assert exhausted is False
+
+
+def test_092a_mutante_sin_presupuesto_rojo(monkeypatch, tmp_path):
+    now = [0.0]
+
+    def fake_monotonic():
+        value = now[0]
+        now[0] += 0.6
+        return value
+
+    monkeypatch.setattr(ed.time, "monotonic", fake_monotonic)
+    transport = _FakeTransport(replies=["r"] * 8)
+    transcript = ed.run_pipeline(
+        "pipe",
+        config=_config(),
+        project_root=tmp_path,
+        ticket="WOT-TEST-092A-MUTANT",
+        task_type="code-review",
+        payload="material",
+        sensitivity="public",
+        transport=transport,
+        max_rounds=1,
+        batch_total_budget_s=1.5,
+    )
+    assert len(transport.calls) < 4
+    assert any(entry.get("pending") for entry in transcript)
+
+
 def test_loop_round_records_exactly_one_row_per_dispatch(tmp_path):
     """WOT-2026-026q: la ruta de GOBIERNO (bucles `launched_from: chat`) deja
     telemetria. Antes de este ticket el scorecard quedaba MUDO en esa ruta:

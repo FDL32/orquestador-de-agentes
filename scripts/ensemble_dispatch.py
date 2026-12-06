@@ -85,7 +85,7 @@ import time
 import urllib.parse
 import urllib.request
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -6530,6 +6530,42 @@ def bundle_sha256(content: str) -> str:
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
+def run_lens_sequence(
+    steps: Sequence[tuple[dict, Callable[[], dict]]],
+    *,
+    batch_total_budget_s: float | None = None,
+    clock: Callable[[], float] | None = None,
+) -> tuple[list[dict], list[dict], bool]:
+    """Ejecuta pasos de lente respetando un presupuesto total opcional.
+
+    Before: ``steps`` contiene al menos un paso; cada paso declara los campos
+        de su futura entrada de transcript y una callable que ejecuta una
+        unica lente.
+    During: toma el reloj al inicio y comprueba el deadline antes de cada
+        callable; los pasos no ejecutados se convierten en pendientes.
+    After: retorna ``(completadas, pendientes, exhausto)`` sin ejecutar ningun
+        paso pendiente; ``None`` conserva la ejecucion sin limite total.
+    """
+    if not steps:
+        raise ValueError("run_lens_sequence requiere al menos un paso")
+    if batch_total_budget_s is not None and batch_total_budget_s < 0:
+        raise ValueError("batch_total_budget_s no puede ser negativo")
+    clock = time.monotonic if clock is None else clock
+    deadline = None
+    if batch_total_budget_s is not None:
+        deadline = clock() + batch_total_budget_s
+    completed: list[dict] = []
+    pending: list[dict] = []
+    exhausted = False
+    for index, (_metadata, execute) in enumerate(steps):
+        if deadline is not None and clock() >= deadline:
+            exhausted = True
+            pending.extend({**item, "pending": True} for item, _ in steps[index:])
+            break
+        completed.append(execute())
+    return completed, pending, exhausted
+
+
 def _record_round(
     project_root: Path,
     *,
@@ -7299,6 +7335,7 @@ def run_pipeline(  # noqa: C901
     transport=None,
     max_rounds: int | None = None,
     session_id: str | None = None,
+    batch_total_budget_s: float | None = None,
 ) -> list[dict]:
     """Ejecuta un bucle proposer/challenger. ROUND 0 = premise_check SIEMPRE.
 
@@ -7377,37 +7414,6 @@ def run_pipeline(  # noqa: C901
         session_id=session_id,
     )
 
-    # ROUND 0: premise_check -- INVARIANTE del dispatcher, no configurable.
-    for rol, prof_name in participants:
-        profile = config["ensemble_profiles"][prof_name]
-        content = f"{PREMISE_CHECK_PREAMBLE}\n\n{payload}"
-        _t0 = time.perf_counter()
-        reply = send_to_profile(
-            prof_name,
-            [{"role": "user", "content": content}],
-            config=config,
-            sensitivity=sensitivity,
-            transport=transport,
-            project_root=project_root,
-        )
-        latency_ms = round((time.perf_counter() - _t0) * 1000)
-        _record_round(
-            project_root,
-            ticket=ticket,
-            task_type=task_type,
-            rol=rol,
-            profile=profile,
-            backend_version=versions[rol],
-            ronda=0,
-            reply=reply,
-            input_bytes=input_bytes,
-            context_kind=context_kind,
-            session_id=session_id,
-            latency_ms=latency_ms,
-            bundle_sha256_value=bundle_sha256(content),
-        )
-        transcript.append({"ronda": 0, "rol": rol, "reply": reply})
-
     # WOT-2026-039c: filtro de salida de lente. Clave AUSENTE = OFF = conducta
     # heredada (aditividad real: los pipelines que no la declaran no cambian).
     # Solo aplica al CHALLENGER y solo en rondas >=1: la ronda 0 es el
@@ -7417,27 +7423,21 @@ def run_pipeline(  # noqa: C901
     filter_lens_output = _load_lens_filter() if lens_filter_on else None
 
     rubric = pipe.get("rubric", "")
-    for ronda in range(1, total_rounds + 1):
-        for rol, prof_name in participants:
+    steps: list[tuple[dict, Callable[[], dict]]] = []
+
+    def make_step(
+        rol: str,
+        prof_name: str,
+        ronda: int,
+        content_factory: Callable[[], str],
+    ) -> tuple[dict, Callable[[], dict]]:
+        """Construye una invocacion diferida y su marcador de pendiente."""
+
+        metadata = {"ronda": ronda, "rol": rol}
+
+        def execute() -> dict:
             profile = config["ensemble_profiles"][prof_name]
-            if rol == "proposer":
-                instruction = (
-                    f"Ronda {ronda} (proposer). Rubrica canonica: {rubric}. "
-                    "PROPON tu analisis/patch como texto (B2: el orquestador "
-                    "aplica tras diff-review; tu NO escribes ficheros)."
-                )
-            else:
-                instruction = (
-                    f"Ronda {ronda} (challenger). Rubrica canonica: {rubric}. "
-                    "REFUTA la propuesta anterior con evidencia concreta; si "
-                    "no hay objecion CONFIRMADA con evidencia, dilo."
-                )
-            prior = "\n\n".join(
-                f"[{t['rol']} r{t['ronda']}]\n{t['reply']}"
-                for t in transcript
-                if t["reply"] and not t.get("discarded_reason")
-            )
-            content = f"{instruction}\n\n=== MATERIAL ===\n{payload}\n\n=== RONDAS PREVIAS ===\n{prior}"
+            content = content_factory()
             _t0 = time.perf_counter()
             reply = send_to_profile(
                 prof_name,
@@ -7448,18 +7448,8 @@ def run_pipeline(  # noqa: C901
                 project_root=project_root,
             )
             latency_ms = round((time.perf_counter() - _t0) * 1000)
-
             discarded_reason = None
             if filter_lens_output is not None and rol == "challenger" and reply:
-                # WOT-2026-041c: las lentes auditan artefactos del MOTOR
-                # (`scripts/`, `bus/`, `prompts/`, `tests/`) mientras el runtime
-                # vive en el DESTINO. Con `project_root` como UNICO root, toda
-                # cita legitima al motor se descartaba como
-                # `fabricated_citation` -- justo la contribucion mas valiosa (la
-                # que cita codigo real), dejando pasar las respuestas vagas.
-                # Los dos roots son estructuralmente distintos: como
-                # `_resolve_project_root` PROHIBE `project_root == MOTOR_ROOT`,
-                # la lista es cerrada, no un registro de N roots arbitrarios.
                 accepted, reason, problems = filter_lens_output(
                     reply, project_root, cite_only=True, extra_roots=[MOTOR_ROOT]
                 )
@@ -7467,7 +7457,6 @@ def run_pipeline(  # noqa: C901
                     discarded_reason = reason
                     if problems:
                         discarded_reason = f"{reason}: {problems[0]}"
-
             _record_round(
                 project_root,
                 ticket=ticket,
@@ -7487,11 +7476,56 @@ def run_pipeline(  # noqa: C901
             )
             entry = {"ronda": ronda, "rol": rol, "reply": reply}
             if discarded_reason:
-                # Se APPENDEA con marca (no se omite ni se vacia): el consumidor
-                # conserva la salida descartada -- sin ceros hay sesgo de
-                # supervivencia -- y el prior de la ronda siguiente la excluye.
                 entry["discarded_reason"] = discarded_reason
             transcript.append(entry)
+            return entry
+
+        return metadata, execute
+
+    # ROUND 0: premise_check -- INVARIANTE del dispatcher, no configurable.
+    for rol, prof_name in participants:
+        steps.append(
+            make_step(
+                rol,
+                prof_name,
+                0,
+                lambda: f"{PREMISE_CHECK_PREAMBLE}\n\n{payload}",
+            )
+        )
+
+    for ronda in range(1, total_rounds + 1):
+        for rol, prof_name in participants:
+            if rol == "proposer":
+                instruction = (
+                    f"Ronda {ronda} (proposer). Rubrica canonica: {rubric}. "
+                    "PROPON tu analisis/patch como texto (B2: el orquestador "
+                    "aplica tras diff-review; tu NO escribes ficheros)."
+                )
+            else:
+                instruction = (
+                    f"Ronda {ronda} (challenger). Rubrica canonica: {rubric}. "
+                    "REFUTA la propuesta anterior con evidencia concreta; si "
+                    "no hay objecion CONFIRMADA con evidencia, dilo."
+                )
+
+            def content_factory(instruction=instruction):
+                prior = "\n\n".join(
+                    f"[{t['rol']} r{t['ronda']}]\n{t['reply']}"
+                    for t in transcript
+                    if t["reply"] and not t.get("discarded_reason")
+                )
+                return (
+                    f"{instruction}\n\n=== MATERIAL ===\n{payload}"
+                    f"\n\n=== RONDAS PREVIAS ===\n{prior}"
+                )
+
+            steps.append(make_step(rol, prof_name, ronda, content_factory))
+    _completed, pending, _exhausted = run_lens_sequence(
+        steps,
+        batch_total_budget_s=batch_total_budget_s,
+        clock=time.monotonic,
+    )
+    transcript.extend(pending)
     return transcript
 
 
