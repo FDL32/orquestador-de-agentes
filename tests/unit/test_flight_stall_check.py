@@ -9672,6 +9672,42 @@ def test_wot146q_b1_segunda_mirada_cap_y_alta_resetea(box, monkeypatch):
     assert state[box.m.SEGUNDA_MIRADA_KEY]["recibos"] < 2
 
 
+def test_wot146q_b1_cap_mismo_recibo_no_reinicia(box, monkeypatch):
+    """B1: repeated ticks for one receipt do not reach the two-receipt cap."""
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0"})
+    monkeypatch.setattr(box.m.time, "time", lambda: math.floor(box.clock.now))
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (3, 0))
+    tick = math.floor(box.clock.now)
+    receipt_time = dt.datetime.fromtimestamp(tick, dt.timezone.utc)
+    _wot146q_receipt_fixture(box, hora=receipt_time.isoformat(), carril="IM")
+    state = {}
+
+    box.clock.now = tick + 1
+    found = box.m.check_hueco_puestos({}, state)
+    box.clock.now = tick + 2
+    found = box.m.check_hueco_puestos({}, state)
+    assert state[box.m.SEGUNDA_MIRADA_KEY]["recibos"] == 1
+    assert not any(
+        item[:2] == ("segunda-mirada-supervisora", "URGENTE")
+        and "dos recibos seguidos sin lanzar" in item[2]
+        for item in found
+    )
+
+    control = {}
+    _wot146q_receipt_fixture(box, hora=receipt_time.isoformat(), carril="IM")
+    box.m.check_hueco_puestos({}, control)
+    box.clock.now = tick + 60
+    second_time = dt.datetime.fromtimestamp(tick + 60, dt.timezone.utc)
+    _wot146q_receipt_fixture(box, hora=second_time.isoformat(), carril="IM")
+    found = box.m.check_hueco_puestos({}, control)
+    assert control[box.m.SEGUNDA_MIRADA_KEY]["recibos"] == 2
+    assert any(
+        item[:2] == ("segunda-mirada-supervisora", "URGENTE")
+        and "dos recibos seguidos sin lanzar" in item[2]
+        for item in found
+    )
+
+
 def test_wot146r_r04_rejects_invalid_uuid_shape(box):
     """r-04: a UUID-shaped but non-hex order marker is not a supervisor post."""
     identity = {"SUP-1": {"role": "supervisora"}}

@@ -312,10 +312,16 @@ m(
 )
 m("Q6c", "2A", '        "hook-": out.get("ciego_hook"),', '        "hook-": None,')
 m(
-    "Q6b",
+    "Q6b_prev",
     "2A",
     '        out["ciego_hook"] = True\n        return []',
     "        return []",
+)
+m(
+    "Q6b",
+    "2A",
+    "        if ultimo_recibo is None or receipt_ts > ultimo_recibo:",
+    "        if True:",
 )
 m(
     "Q6a",
