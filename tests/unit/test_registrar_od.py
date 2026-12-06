@@ -51,6 +51,28 @@ def test_add_asigna_id_y_set_state_es_atomico(tmp_path: Path):
     )
 
 
+def test_set_state_rechaza_id_duplicado_sin_escribir(tmp_path: Path):
+    record = _record(tmp_path)
+    rows = [
+        {"id": "OD-63", "estado": "PENDIENTE"},
+        {"id": "OD-63", "estado": "EN_CURSO"},
+    ]
+    record.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    before = record.read_bytes()
+    assert registrar_od.set_state(record, "OD-63", "HECHA") != 0
+    assert record.read_bytes() == before
+
+
+def test_migrate_no_promueve_condicion_medible_blanca(tmp_path: Path):
+    record = _record(tmp_path)
+    legacy = {"id": "OD-01", "fecha": "2026-12-06", **_args(condicion_medible="   ")}
+    record.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    before = record.read_bytes()
+    assert registrar_od.migrate(record, tmp_path, tmp_path, {}) == 0
+    assert record.read_bytes() == before
+    assert not list(tmp_path.glob(record.name + ".bak.*"))
+
+
 def test_cli_add_escribe_solo_campos_de_usuario(tmp_path: Path):
     record = _record(tmp_path)
     argv = ["add", "--registro", str(record)]

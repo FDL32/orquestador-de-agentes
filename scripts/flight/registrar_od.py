@@ -128,15 +128,12 @@ def set_state(
         lock, fd = _locked(path)
         os.close(fd)
         rows = od.read_rows(path)
-        found = False
-        for row in rows:
-            if row.get("id") == identifier:
-                row["estado"] = state
-                if motivo is not None:
-                    row["motivo"] = motivo
-                found = True
-        if not found:
+        matches = [row for row in rows if row.get("id") == identifier]
+        if len(matches) != 1:
             return 1
+        matches[0]["estado"] = state
+        if motivo is not None:
+            matches[0]["motivo"] = motivo
         _atomic(path, rows)
         return 0
     except (OSError, od.ODReadError):

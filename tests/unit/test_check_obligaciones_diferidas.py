@@ -36,6 +36,19 @@ def test_esquema_2_exige_todos_los_campos():
     )
 
 
+def test_condicion_medible_blanca_es_faltante_en_nuevo_y_legacy():
+    new_findings = od.validate_rows([_new(condicion_medible="   ")])
+    legacy_findings = od.validate_rows([{"id": "OD-01", "condicion_medible": "   "}])
+    assert any(
+        item["level"] == "error" and "condicion_medible" in item["msg"]
+        for item in new_findings
+    )
+    assert any(
+        item["level"] == "aviso" and "condicion_medible" in item["msg"]
+        for item in legacy_findings
+    )
+
+
 def test_legacy_es_tolerante_y_abierta_se_lee_como_pendiente():
     findings = od.validate_rows([{"id": "OD-1", "estado": "ABIERTA"}])
     assert findings and all(item["level"] == "aviso" for item in findings)

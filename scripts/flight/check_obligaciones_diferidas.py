@@ -77,7 +77,11 @@ def validate_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if identifier in seen:
             add("error" if new else "aviso", "id duplicado")
         seen.add(identifier)
-        missing = [field for field in REQUIRED_NEW_FIELDS if not row.get(field)]
+        missing = [
+            field
+            for field in REQUIRED_NEW_FIELDS
+            if not str(row.get(field, "")).strip()
+        ]
         if missing:
             add("error" if new else "aviso", "faltan campos: " + ", ".join(missing))
         state = str(row.get("estado", "")).upper()
