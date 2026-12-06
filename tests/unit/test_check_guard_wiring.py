@@ -81,6 +81,7 @@ EXPECTED_WIRED_REAL = {
     # WOT-2026-044m: cableado via hook local en .pre-commit-config.yaml
     "check_prompt_gitignored_paths",
     "pretooluse_bash_wait_guard",
+    "guard_bash_env_dump",  # WOT-2026-265b: cableado via hook Bash en .claude/settings.json.
     # WOT-2026-040z: cableado via hook propio pre-push en .pre-commit-config.yaml
     "check_push_authority",
     "check_agent_write_enforced",  # WOT-2026-048h: cableado via import estatico en prepush_check.py::run_agent_write_enforced_check (closeout, BLOQUEANTE)

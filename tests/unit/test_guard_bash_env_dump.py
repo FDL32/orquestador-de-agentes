@@ -1,0 +1,227 @@
+"""Production-path tests for the Bash environment-dump guard."""
+
+from __future__ import annotations
+
+import builtins
+import importlib.util
+import io
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+_ROOT = Path(__file__).resolve().parents[2]
+_HOOK = _ROOT / ".agent" / "hooks" / "guard_bash_env_dump.py"
+_ENTRY = _ROOT / ".agent" / "hooks" / "claude_guard_entry.py"
+_GUARD_PATTERNS = ("printenv", "set", "Get-ChildItem Env:", "env", "python os.environ")
+
+
+def _load(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run(command: str, hook: Path = _HOOK) -> subprocess.CompletedProcess[bytes]:
+    payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+    return subprocess.run(
+        [sys.executable, str(hook)],
+        input=json.dumps(payload).encode(),
+        capture_output=True,
+        cwd=_ROOT,
+    )
+
+
+def _assert_no_leak(text: str) -> None:
+    if "X=SECRET" in text:
+        raise AssertionError("environment value leaked")
+
+
+def test_c_01_blocked_dumps_and_positive_control():
+    blocked = [
+        "printenv",
+        "set",
+        "Get-ChildItem Env:",
+        "env",
+        'python -c "import os; print(os.environ)"',
+    ]
+    for command in blocked:
+        result = _run(command)
+        assert result.returncode != 0
+        assert result.stderr
+        assert all(
+            value.encode() not in result.stderr for value in ("X=SECRET", "PATH=SECRET")
+        )
+    assert _run("env | cut -d= -f1").returncode == 0
+
+
+def test_c_02_name_only_filters_and_controls():
+    allowed = [
+        "env | cut -d= -f1",
+        "Get-ChildItem Env: | Select-Object Name",
+        'python -c "import os; print(list(os.environ))"',
+    ]
+    assert all(_run(command).returncode == 0 for command in allowed)
+    assert _run("env | cut -d= -f1 && printenv").returncode != 0
+    assert _run("Get-ChildItem Env: | Select-Object Name,Value").returncode != 0
+
+
+def test_c_03_mutation_proves_matching_table_has_teeth(tmp_path):
+    mutant = tmp_path / "guard_bash_env_dump.py"
+    source = _HOOK.read_text(encoding="utf-8")
+    start = source.index("_PYTHON_DENY_PATTERNS = (")
+    end = source.index("\n)\n", start) + 2
+    mutant.write_text(
+        source[:start] + "_PYTHON_DENY_PATTERNS = ()" + source[end:],
+        encoding="utf-8",
+    )
+    payloads = [
+        "printenv",
+        "set",
+        "Get-ChildItem Env:",
+        "env",
+        'python -c "import os; print(os.environ)"',
+    ]
+    assert any(_run(command, mutant).returncode == 0 for command in payloads)
+    assert all(_run(command).returncode != 0 for command in payloads)
+
+
+def test_c_04_wiring_and_real_settings(monkeypatch, tmp_path):
+    import scripts.check_guard_wiring as cgw
+
+    hook = tmp_path / ".agent" / "hooks" / "guard_bash_env_dump.py"
+    hook.parent.mkdir(parents=True)
+    shutil.copy2(_HOOK, hook)
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    entry = _load(_ENTRY, "guard_env_entry")
+    command = entry.canonical_command_for("guard_bash_env_dump.py")
+    settings.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [{"type": "command", "command": command}],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    policy = tmp_path / "policy.yaml"
+    baseline = tmp_path / "baseline.yaml"
+    policy.write_text(
+        "known_unwired: {}\nextra_guards: {}\nwired_via: {}\n", encoding="utf-8"
+    )
+    baseline.write_text("wired_baseline: {}\n", encoding="utf-8")
+    monkeypatch.setattr(cgw, "POLICY_PATH", policy)
+    monkeypatch.setattr(cgw, "BASELINE_PATH", baseline)
+    assert cgw.main(["--motor-root", str(tmp_path)]) == 0
+    settings.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                {"type": "command", "command": "missing-command"}
+                            ],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cgw.main(["--motor-root", str(tmp_path)]) == 1
+    real = json.loads((_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    bash_groups = [
+        group for group in real["hooks"]["PreToolUse"] if group["matcher"] == "Bash"
+    ]
+    commands = {hook["command"] for group in bash_groups for hook in group["hooks"]}
+    assert entry.canonical_command_for("guard_bash_env_dump.py") in commands
+    assert entry.canonical_command_for("pretooluse_bash_wait_guard.py") in commands
+
+
+def test_c_05_never_reads_or_leaks_values(monkeypatch, tmp_path, capsys):
+    (tmp_path / ".env").write_text("X=SECRET", encoding="utf-8")
+    (tmp_path / "privada").mkdir()
+    (tmp_path / "privada" / "x.txt").write_text("X=SECRET", encoding="utf-8")
+    real_open = builtins.open
+    real_path_open = Path.open
+    real_read_text = Path.read_text
+    real_read_bytes = Path.read_bytes
+
+    def guarded_open(file, *args, **kwargs):
+        if ".env" in str(file) or "privada" in str(file):
+            raise AssertionError("forbidden file read")
+        return real_open(file, *args, **kwargs)
+
+    def reject_path_access(path, *args, **kwargs):
+        if ".env" in str(path) or "privada" in str(path):
+            raise AssertionError("forbidden file read")
+        return real_path_open(path, *args, **kwargs)
+
+    def reject_read_text(path, *args, **kwargs):
+        if ".env" in str(path) or "privada" in str(path):
+            raise AssertionError("forbidden file read")
+        return real_read_text(path, *args, **kwargs)
+
+    def reject_read_bytes(path, *args, **kwargs):
+        if ".env" in str(path) or "privada" in str(path):
+            raise AssertionError("forbidden file read")
+        return real_read_bytes(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(Path, "open", reject_path_access)
+    monkeypatch.setattr(Path, "read_text", reject_read_text)
+    monkeypatch.setattr(Path, "read_bytes", reject_read_bytes)
+    hook = _load(_HOOK, "guard_env_no_reads")
+    payloads = [
+        "printenv",
+        "set",
+        "Get-ChildItem Env:",
+        "env",
+        'python -c "import os; print(os.environ)"',
+    ]
+    for command in payloads:
+        monkeypatch.setattr(
+            sys,
+            "stdin",
+            io.StringIO(
+                json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+            ),
+        )
+        with pytest.raises(SystemExit) as raised:
+            hook.main()
+        assert raised.value.code == 2
+        _assert_no_leak(capsys.readouterr().err)
+    with pytest.raises(AssertionError):
+        _assert_no_leak("X=SECRET")
+
+
+def test_malformed_payload_and_non_bash():
+    malformed = subprocess.run(
+        [sys.executable, str(_HOOK)], input=b"{", capture_output=True, cwd=_ROOT
+    )
+    assert malformed.returncode == 2
+    assert _run("printenv", _HOOK).returncode == 2
+    non_bash = subprocess.run(
+        [sys.executable, str(_HOOK)],
+        input=json.dumps(
+            {"tool_name": "Read", "tool_input": {"command": "printenv"}}
+        ).encode(),
+        capture_output=True,
+        cwd=_ROOT,
+    )
+    assert non_bash.returncode == 0
