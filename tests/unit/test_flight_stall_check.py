@@ -4669,12 +4669,20 @@ def test_nan_sqlite_suma_ventana_real_y_no_trunca_en_256(
 ):
     """221a R2 B3/M11: message/session reales se agregan solo dentro de 24 horas.
 
-    El test es ahora hermetico respecto de la hora real (146u).
+    Hermetico respecto de la hora real (146u): ``machine_now`` simula la hora de
+    la maquina en dos instantes (antes y despues del reset) y la segunda
+    asignacion la neutraliza con un instante conocido, asi que el resultado no
+    depende de cuando corra la suite. Ese pin es una sola linea a proposito: es
+    el sustrato del control positivo p-03 (sin el, el caso antes-reset vuelve a
+    dar un solo hallazgo).
     """
     import sqlite3
 
+    # 146u: la hora real de la maquina se simula; el pin siguiente la neutraliza.
     box.clock.now = machine_now.timestamp()
-    # 146u: fija el reloj antes del reset para el detector.
+    # 146u: pin a un instante conocido anterior al reset (sustrato del control
+    # positivo p-03). No borrar como redundante: sin esta linea el caso
+    # antes-reset cae a un solo hallazgo.
     box.clock.now = dt.datetime(2026, 12, 6, 10, 0, tzinfo=dt.timezone.utc).timestamp()
     source = tmp_path / "opencode.db"
     now_ms = int(box.clock.now * 1000)
