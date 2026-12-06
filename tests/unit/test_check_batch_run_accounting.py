@@ -776,12 +776,42 @@ def test_v9_condition6_true_fails(tmp_path: Path) -> None:
     assert any("falso_verde" in finding for finding in findings)
 
 
+def test_v9_condition6_dict_true_fails(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["auditor_emitido"] = {"verdict": "PASS"}
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any("falso_verde" in finding for finding in findings)
+
+
 def test_v9_condition6_pending_passes(tmp_path: Path) -> None:
     payload = _v9_predicate_payload()
 
     findings = _predicate_findings(tmp_path, payload)
 
     assert not any("auditor_emitido" in finding for finding in findings)
+
+
+def test_v9_condition6_dict_pending_passes(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["auditor_emitido"] = {"cumple": "pending"}
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert not any("auditor_emitido" in finding for finding in findings)
+
+
+def test_v9_declarative_na_is_not_an_observed_value(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["contabilidad_completa"] = {
+        "command": "account.py",
+        "exit_code": "N/A",
+    }
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any("sin valor observado" in finding for finding in findings)
 
 
 def test_v9_audited_after_lt_before_fails(tmp_path: Path) -> None:

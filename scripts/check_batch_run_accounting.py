@@ -115,12 +115,35 @@ def _predicate_is_strict(payload: dict[str, Any]) -> bool:
 
 def _has_observed_value(entry: Any) -> bool:
     """Before: recibe una entrada de condición posiblemente malformada.
-    During: busca una clave observada con valor distinto de `None`. After:
-    devuelve True solo si la entrada es dict y aporta una observación.
+    During: busca una clave observada con un escalar válido. After: devuelve
+    True solo si la entrada es dict y aporta una observación no declarativa.
     """
     return isinstance(entry, dict) and any(
-        key in entry and entry[key] is not None for key in _OBSERVED_VALUE_KEYS
+        key in entry and _is_observed_scalar(entry[key]) for key in _OBSERVED_VALUE_KEYS
     )
+
+
+def _is_observed_scalar(value: Any) -> bool:
+    """Before: recibe el valor de una posible clave observada. During:
+    rechaza booleanos, nulos, tipos no escalares y strings declarativos como
+    `N/A`, aceptando números y strings observables. After: devuelve True solo
+    cuando el valor acredita una observación real.
+    """
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in {
+            "n/a",
+            "n-a",
+            "na",
+            "none",
+            "null",
+            "-",
+            "",
+        }
+    return False
 
 
 def _nonempty_str(value: Any) -> bool:
@@ -291,7 +314,9 @@ def check_batch_run_accounting(batch_run_path: Path) -> list[str]:
     During: builds the `tickets{}` index (dict|list|absent-tolerant) and scans
     `group_stop_reports` for any `ticket` value missing from that index, then
     checks strict PREDICATE evidence. After: returns orphan GSR ticket ids plus
-    `[PREDICATE] ...` evidence findings (empty list = clean).
+    `[PREDICATE] ...` evidence findings (empty list = clean). Consumers MUST
+    not assume every returned item is a ticket id: evidence findings are
+    strings with the `[PREDICATE] ` prefix.
     Raises OSError/json.JSONDecodeError if the file is unreadable or malformed
     JSON; the caller (CLI) is responsible for surfacing that as a hard failure.
     """
