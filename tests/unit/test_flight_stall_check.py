@@ -4656,10 +4656,26 @@ def test_nan_premium_autorizacion_se_valida_por_registro(box, monkeypatch, tmp_p
     assert result.rc == 1 and "hallazgos= 1" in result.out
 
 
-def test_nan_sqlite_suma_ventana_real_y_no_trunca_en_256(box, monkeypatch, tmp_path):
-    """221a R2 B3/M11: message/session reales se agregan solo dentro de 24 horas."""
+@pytest.mark.parametrize(
+    "machine_now",
+    [
+        dt.datetime(2026, 12, 6, 23, 59, tzinfo=dt.timezone.utc),
+        dt.datetime(2026, 12, 7, 0, 33, tzinfo=dt.timezone.utc),
+    ],
+    ids=("maquina-antes-reset", "maquina-despues-reset"),
+)
+def test_nan_sqlite_suma_ventana_real_y_no_trunca_en_256(
+    box, monkeypatch, tmp_path, machine_now
+):
+    """221a R2 B3/M11: message/session reales se agregan solo dentro de 24 horas.
+
+    El test es ahora hermetico respecto de la hora real (146u).
+    """
     import sqlite3
 
+    box.clock.now = machine_now.timestamp()
+    # 146u: fija el reloj antes del reset para el detector.
+    box.clock.now = dt.datetime(2026, 12, 6, 10, 0, tzinfo=dt.timezone.utc).timestamp()
     source = tmp_path / "opencode.db"
     now_ms = int(box.clock.now * 1000)
     connection = sqlite3.connect(source)
