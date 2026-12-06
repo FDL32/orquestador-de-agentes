@@ -120,6 +120,118 @@ BUDGETS = (
     "externo_pago",
 )
 
+# DoD (c): pares (backend, model) que MODEL_FAMILY_MAP conoce y el registro no
+# clasifica. Delta EXPLICITO y exacto (snapshot 2026-11-01): un par nuevo en el
+# mapa sin endpoint clasificado FALLA hasta que se declare aqui o se clasifique.
+HISTORIC_MAP_ONLY = {
+    ("opencode", "opencode-go/glm-5.2"),  # 384 filas de scorecard (decision 2026-09-29)
+    ("codex", None),
+    ("codex", "gpt-5.4"),
+    ("codex", "gpt-5.4-mini"),
+    ("codex", "gpt-5.5"),
+    ("codex", "gpt-6-astra"),
+    # Celda opencode por API directa (commit 8647f553, orden 7922c951).
+    ("opencode", "anthropic/claude-sonnet-5"),
+    # WOT-2026-143e: el índice normalizado conserva la pareja gemini/model
+    # como map-only; la pareja de registro antigravity/model está declarada en
+    # REGISTRY_V2_ONLY_PAIRS porque no tiene entrada exacta en el mapa.
+    ("gemini", "gemini-3.8-flash-high"),
+}
+# Par con endpoint en el registro pero SIN clasificar: lab desconocido (stealth).
+REGISTRY_UNCLASSIFIED_PAIRS = {("openrouter_api", "stealth/space-bunny-alpha")}
+REGISTRY_V2_ONLY_PAIRS = {
+    ("claude", "claude-sonnet-5"),
+    ("antigravity", "gemini-3.8-flash-high"),
+}
+
+
+def derived_family_map(config: dict) -> dict[tuple, str]:
+    """Deriva el mapa `(backend, model) -> family` desde el registro.
+
+    Before: `config` es un `agents.json` parseado.
+    During: recoge solo endpoints con los cuatro campos de identidad y pares
+        hashables; los datos mal formados se dejan al lint estructural.
+    After: devuelve el mapa derivado sin modificar `config`.
+    """
+    out: dict[tuple, str] = {}
+    registry = config.get("ensemble_registry", {})
+    keys = registry.get("backend_keys", {}) if isinstance(registry, dict) else {}
+    for ent in keys.values() if isinstance(keys, dict) else ():
+        if not isinstance(ent, dict) or not all(
+            field in ent for field in ("lab", "family", "tier", "generation")
+        ):
+            continue
+        backend, model, family = ent.get("backend"), ent.get("model"), ent.get("family")
+        if all(value is None or isinstance(value, str) for value in (backend, model)):
+            out[(backend, model)] = family
+    return out
+
+
+def family_map_findings(config: dict, mapping: dict) -> list[str]:
+    """Compara el mapa derivado del registro con `MODEL_FAMILY_MAP`.
+
+    Before: `config` es el registro y `mapping` el mapa productivo importado.
+    During: aplica solo los tres deltas cerrados del contrato y exige que un
+        endpoint incompleto tenga un par explícitamente permitido.
+    After: devuelve hallazgos deterministas; una lista vacía significa
+        equivalencia exacta según esos deltas.
+    """
+    derived = derived_family_map(config)
+    findings = [
+        f"{pair}: registro={fam!r} mapa={mapping.get(pair)!r}"
+        for pair, fam in sorted(derived.items(), key=str)
+        if mapping.get(pair) != fam and pair not in REGISTRY_V2_ONLY_PAIRS
+    ]
+    registry = config.get("ensemble_registry", {})
+    keys = registry.get("backend_keys", {}) if isinstance(registry, dict) else {}
+    for key, ent in keys.items() if isinstance(keys, dict) else ():
+        if not isinstance(ent, dict):
+            continue
+        pair = (ent.get("backend"), ent.get("model"))
+        missing = [
+            field
+            for field in ("lab", "family", "tier", "generation")
+            if field not in ent
+        ]
+        if missing and pair not in REGISTRY_UNCLASSIFIED_PAIRS:
+            findings.append(
+                f"{key}: clasificación incompleta ({missing}) para par {pair}; "
+                "no está declarado en REGISTRY_UNCLASSIFIED_PAIRS"
+            )
+    map_only = set(mapping) - set(derived)
+    expected = HISTORIC_MAP_ONLY | REGISTRY_UNCLASSIFIED_PAIRS
+    findings += [
+        f"solo-mapa no declarado: {p}" for p in sorted(map_only - expected, key=str)
+    ]
+    findings += [
+        f"delta declarado ya no existe en el mapa: {p}"
+        for p in sorted(expected - map_only, key=str)
+    ]
+    return findings
+
+
+def _model_family_map() -> dict | None:
+    """Importa perezosamente el mapa productivo, sin alterar la prioridad.
+
+    Before: `MOTOR_ROOT` apunta a la raíz del motor.
+    During: añade raíz y `scripts` al final de `sys.path` si faltan.
+    After: devuelve `MODEL_FAMILY_MAP` o `None` si el módulo no es importable.
+    """
+    for candidate in (MOTOR_ROOT, MOTOR_ROOT / "scripts"):
+        if str(candidate) not in sys.path:
+            sys.path.append(str(candidate))
+    sys.modules.pop("runtime", None)
+    sys.modules.pop("ensemble_dispatch", None)
+    sys.modules.pop("agents_config", None)
+    agent_path = str(MOTOR_ROOT / ".agent")
+    while agent_path in sys.path:
+        sys.path.remove(agent_path)
+    try:
+        from ensemble_dispatch import MODEL_FAMILY_MAP
+    except (ImportError, AttributeError):
+        return None
+    return MODEL_FAMILY_MAP
+
 
 def tier_by_rule(model: object) -> str:
     """Tier que dicta la regla mecanica para un id de modelo (v1).
@@ -221,6 +333,10 @@ def _lint_endpoint(key: str, ent: dict, block: dict) -> list[str]:  # noqa: C901
     legacy_partial = block.get("schema_version") == "1" and not must and bool(present)
     required = block["required_fields"] if must or legacy_partial else ()
     errors: list[str] = []
+    for field in ("backend", "model"):
+        value = ent.get(field)
+        if value is not None and not isinstance(value, str):
+            errors.append(f"{key}: campo '{field}' debe ser una cadena")
     for field in required:
         if field not in ent:
             why = f"status={status}" if must else "clasificacion parcial"
@@ -335,7 +451,7 @@ def lint_registry(config: dict) -> list[str]:
     return errors
 
 
-def _lint_backend_references(config: dict, keys: dict) -> list[str]:
+def _lint_backend_references(config: dict, keys: dict) -> list[str]:  # noqa: C901
     """l-02: toda clave activa y todo perfil que la usa declaran un backend conocido.
 
     Before: `keys` es `ensemble_registry.backend_keys` ya validado como objeto.
@@ -357,7 +473,10 @@ def _lint_backend_references(config: dict, keys: dict) -> list[str]:
         if not isinstance(ent, dict) or ent.get("status") != "active":
             continue
         backend = ent.get("backend")
-        if backend not in declared:
+        if not isinstance(backend, str):
+            if backend is not None:
+                errors.append(f"{key}: campo 'backend' debe ser una cadena")
+        elif backend not in declared:
             errors.append(f"{key}: backend {backend!r} no esta declarado en 'backends'")
     profiles = config.get("ensemble_profiles")
     profiles = profiles if isinstance(profiles, dict) else {}
@@ -369,7 +488,10 @@ def _lint_backend_references(config: dict, keys: dict) -> list[str]:
         if not isinstance(ent, dict) or ent.get("status") != "active":
             continue
         backend = profile.get("backend")
-        if backend not in declared:
+        if not isinstance(backend, str):
+            if backend is not None:
+                errors.append(f"{name}: campo 'backend' debe ser una cadena")
+        elif backend not in declared:
             errors.append(
                 f"{name}: perfil usa clave activa {profile_key!r} pero su backend "
                 f"{backend!r} no esta declarado en 'backends'"
@@ -377,7 +499,7 @@ def _lint_backend_references(config: dict, keys: dict) -> list[str]:
     return errors
 
 
-def _lint_panel_candidates(config: dict, keys: dict) -> list[str]:
+def _lint_panel_candidates(config: dict, keys: dict) -> list[str]:  # noqa: C901
     """l-04: ningun candidato de `asignaciones` referencia una clave no activa.
 
     Before: `keys` es `ensemble_registry.backend_keys` ya validado como objeto.
@@ -407,6 +529,12 @@ def _lint_panel_candidates(config: dict, keys: dict) -> list[str]:
                 key = candidate.get("registro_backend_key")
             if key is None:
                 continue
+            if not isinstance(key, str):
+                errors.append(
+                    f"asignaciones.{puesto}: campo 'backend_key' = {key!r} "
+                    "debe ser una cadena"
+                )
+                continue
             ent = keys.get(key)
             status = ent.get("status") if isinstance(ent, dict) else None
             if status != "active":
@@ -434,24 +562,27 @@ def _lint_endpoints(registry: dict, block: dict) -> list[str]:
             field for field in (*block["required_fields"], "variant") if field in ent
         }
         sig = {field: ent.get(field) for field in signature_fields}
-        pair = (ent.get("backend"), ent.get("model"))
-        previous = by_pair.get(pair)
-        if previous is not None:
-            previous_sig = previous[1]
-            common = set(previous_sig) & set(sig)
-            if any(previous_sig[field] != sig[field] for field in common):
-                errors.append(
-                    f"{key}: clasificacion distinta de {previous[0]} para el "
-                    f"mismo par (backend, model) = {pair}"
-                )
-        by_pair.setdefault(pair, (key, sig))
+        backend, model = ent.get("backend"), ent.get("model")
+        pair = (backend, model)
+        if all(value is None or isinstance(value, str) for value in pair):
+            previous = by_pair.get(pair)
+            if previous is not None:
+                previous_sig = previous[1]
+                common = set(previous_sig) & set(sig)
+                if any(previous_sig[field] != sig[field] for field in common):
+                    errors.append(
+                        f"{key}: clasificacion distinta de {previous[0]} para el "
+                        f"mismo par (backend, model) = {pair}"
+                    )
+            by_pair.setdefault(pair, (key, sig))
         fam, lab = ent.get("family"), ent.get("lab")
-        if fam in lab_of_family and lab_of_family[fam][0] != lab:
-            errors.append(
-                f"{key}: la family {fam!r} ya pertenece a lab "
-                f"{lab_of_family[fam][0]!r} ({lab_of_family[fam][1]}), no a {lab!r}"
-            )
-        lab_of_family.setdefault(fam, (lab, key))
+        if isinstance(fam, str) and isinstance(lab, str):
+            if fam in lab_of_family and lab_of_family[fam][0] != lab:
+                errors.append(
+                    f"{key}: la family {fam!r} ya pertenece a lab "
+                    f"{lab_of_family[fam][0]!r} ({lab_of_family[fam][1]}), no a {lab!r}"
+                )
+            lab_of_family.setdefault(fam, (lab, key))
     return errors
 
 
@@ -551,26 +682,36 @@ def _lint_append_only(current_keys: dict, head_keys: dict) -> list[str]:
     return errors
 
 
-def lint_config_file(path: Path) -> list[str]:
-    """Lee un agents.json y devuelve los hallazgos de `lint_registry` + l-03.
+def _load_config(path: Path) -> tuple[dict | None, str | None]:
+    """Lee y parsea una configuración exactamente una vez.
 
-    Before: `path` apunta al agents.json a revisar (normalmente el del motor).
-    During: lee y parsea el JSON (solo lectura); si `path` es literalmente un
-        `.agent/config/agents.json` con `.git` propio tres niveles arriba,
-        compara `backend_keys` contra HEAD (l-03, append-only). Sin ese patron
-        exacto, el eje se omite (fixtures sinteticas, o un `tmp_path` anidado
-        dentro de OTRO repo). Con el patron pero HEAD no legible, publica "no
-        verificable" en vez de OK (M1: un rc fallido no es "no hallazgos").
-    After: lista de hallazgos; un fichero ilegible o un registro sin endpoints se
-        devuelve como hallazgo (nunca como lista vacia: no hay OK vacuo).
+    Before: `path` apunta a un JSON.
+    During: ejecuta una única llamada a `read_text` y parsea su contenido.
+    After: devuelve `(config, None)` o `(None, motivo)` sin lanzar.
     """
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return [f"no verificable: {path}: {exc}"]
+        return None, f"{path}: {exc}"
+    if not isinstance(config, dict):
+        return None, f"{path}: la raiz JSON no es un objeto"
+    return config, None
+
+
+def _evaluate(path: Path) -> tuple[dict | None, list[str]]:
+    """Evalúa una configuración cargada y sus ejes de producción.
+
+    Before: `path` es el fichero a evaluar.
+    During: comparte carga, lint estructural, append-only y equivalencia del
+        mapa; esta última solo se cablea para `DEFAULT_CONFIG` resuelto.
+    After: devuelve la configuración y todos los hallazgos, sin releerla.
+    """
+    config, reason = _load_config(path)
+    if config is None:
+        return None, [f"no verificable: {reason}"]
     keys = (config.get("ensemble_registry") or {}).get("backend_keys")
     if not isinstance(keys, dict) or not keys:
-        return ["no verificable: ensemble_registry.backend_keys vacio o ausente"]
+        return None, ["no verificable: ensemble_registry.backend_keys vacio o ausente"]
     errors = lint_registry(config)
     root = _git_root_for_agents_json(path)
     if root is not None:
@@ -580,38 +721,59 @@ def lint_config_file(path: Path) -> list[str]:
             errors.append(f"no verificable: {reason}")
         else:
             errors.extend(_lint_append_only(keys, head_keys))
-    return errors
+    if path.resolve() == DEFAULT_CONFIG.resolve():
+        mapping = _model_family_map()
+        if mapping is None:
+            errors.append(
+                "no verificable: MODEL_FAMILY_MAP no importable desde ensemble_dispatch"
+            )
+        else:
+            errors.extend(family_map_findings(config, mapping))
+    return config, errors
+
+
+def lint_config_file(path: Path) -> list[str]:
+    """Lee un agents.json y devuelve los hallazgos de todos los ejes.
+
+    Before: `path` apunta al agents.json a revisar (normalmente el del motor).
+    During: lee y parsea el JSON (solo lectura); si `path` es literalmente un
+        `.agent/config/agents.json` con `.git` propio tres niveles arriba,
+        compara `backend_keys` contra HEAD (l-03, append-only). Sin ese patron
+        exacto, el eje se omite (fixtures sinteticas, o un `tmp_path` anidado
+        dentro de OTRO repo). Con el patron pero HEAD no legible, publica "no
+        verificable" en vez de OK (M1: un rc fallido no es "no hallazgos").
+    During: además, si `path.resolve() == DEFAULT_CONFIG.resolve()`, cablea la
+        equivalencia registro-mapa productiva para que el hook always_run la
+        ejecute. El doble acceso del hook (load_agents_config abre el fichero y
+        este lint lo lee una vez) queda fuera de este ticket: arreglarlo exige
+        `scripts/validate_agent_config.py` y `.agent/agents_config.py`.
+    After: lista de hallazgos; un fichero ilegible o un registro sin endpoints se
+        devuelve como hallazgo (nunca como lista vacia: no hay OK vacuo).
+    """
+    return _evaluate(path)[1]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     args = parser.parse_args(argv)
-    try:
-        config = json.loads(args.config.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        print(f"[classification] NO VERIFICABLE: {args.config}: {exc}")
+    config, errors = _evaluate(args.config)
+    if config is None:
+        print(f"[classification] NO VERIFICABLE: {errors[0]}")
         return 2
-    keys = (config.get("ensemble_registry") or {}).get("backend_keys")
-    if not isinstance(keys, dict) or not keys:
-        print("[classification] NO VERIFICABLE: ensemble_registry.backend_keys vacio")
+    if any(error.startswith("no verificable:") for error in errors):
+        for error in errors:
+            print(f"[classification] NO VERIFICABLE: {error}")
         return 2
-    root = _git_root_for_agents_json(args.config)
-    append_only_errors: list[str] = []
-    if root is not None:
-        rel = args.config.resolve().relative_to(root.resolve()).as_posix()
-        head_keys, reason = _read_head_backend_keys(root, rel)
-        if head_keys is None:
-            print(f"[classification] NO VERIFICABLE: {reason}")
-            return 2
-        append_only_errors = _lint_append_only(keys, head_keys)
-    errors = lint_registry(config) + append_only_errors
     if errors:
         print("[classification] FAIL:")
         for err in errors:
             print(f"  - {err}")
         return 1
-    active = sum(1 for e in keys.values() if e.get("status") == "active")
+    keys = config["ensemble_registry"]["backend_keys"]
+    active = sum(
+        1 for e in keys.values() if isinstance(e, dict) and e.get("status") == "active"
+    )
     print(f"[classification] OK: {len(keys)} endpoints revisados ({active} active)")
     return 0
 

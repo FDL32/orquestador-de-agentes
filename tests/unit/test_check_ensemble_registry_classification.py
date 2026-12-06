@@ -27,36 +27,22 @@ for _p in (MOTOR_ROOT / "scripts", MOTOR_ROOT):
 import check_ensemble_registry_classification as cec  # noqa: E402
 import ensemble_dispatch as ed  # noqa: E402
 import validate_agent_config as vac  # noqa: E402
+from check_ensemble_registry_classification import (  # noqa: E402
+    HISTORIC_MAP_ONLY,
+    REGISTRY_UNCLASSIFIED_PAIRS,
+    REGISTRY_V2_ONLY_PAIRS,
+    derived_family_map,
+    family_map_findings,
+)
 
 
 REAL_PATH = MOTOR_ROOT / ".agent" / "config" / "agents.json"
 FIELDS = ("lab", "family", "tier", "generation")
 
+
 # DoD (c): pares (backend, model) que MODEL_FAMILY_MAP conoce y el registro no
 # clasifica. Delta EXPLICITO y exacto (snapshot 2026-11-01): un par nuevo en el
 # mapa sin endpoint clasificado FALLA hasta que se declare aqui o se clasifique.
-HISTORIC_MAP_ONLY = {
-    ("opencode", "opencode-go/glm-5.2"),  # 384 filas de scorecard (decision 2026-09-29)
-    ("codex", None),
-    ("codex", "gpt-5.4"),
-    ("codex", "gpt-5.4-mini"),
-    ("codex", "gpt-5.5"),
-    ("codex", "gpt-6-astra"),
-    # Celda opencode por API directa (commit 8647f553, orden 7922c951).
-    ("opencode", "anthropic/claude-sonnet-5"),
-    # WOT-2026-143e: el índice normalizado conserva la pareja gemini/model
-    # como map-only; la pareja de registro antigravity/model está declarada en
-    # REGISTRY_V2_ONLY_PAIRS porque no tiene entrada exacta en el mapa.
-    ("gemini", "gemini-3.8-flash-high"),
-}
-# Par con endpoint en el registro pero SIN clasificar: lab desconocido (stealth).
-REGISTRY_UNCLASSIFIED_PAIRS = {("openrouter_api", "stealth/space-bunny-alpha")}
-REGISTRY_V2_ONLY_PAIRS = {
-    ("claude", "claude-sonnet-5"),
-    ("antigravity", "gemini-3.8-flash-high"),
-}
-
-
 def _real() -> dict:
     return json.loads(REAL_PATH.read_text(encoding="utf-8"))
 
@@ -102,36 +88,25 @@ def _active_keys(cfg: dict) -> list[str]:
     ]
 
 
-def derived_family_map(cfg: dict) -> dict[tuple, str]:
-    """Mapa (backend, model) -> family derivado de los endpoints clasificados."""
-    out: dict[tuple, str] = {}
-    for ent in cfg["ensemble_registry"]["backend_keys"].values():
-        if all(f in ent for f in FIELDS):
-            out[(ent["backend"], ent["model"])] = ent["family"]
-    return out
-
-
-def family_map_findings(cfg: dict, mapping: dict) -> list[str]:
-    """Discrepancias entre el mapa derivado del registro y `mapping` (DoD c)."""
-    derived = derived_family_map(cfg)
-    findings = [
-        f"{pair}: registro={fam!r} mapa={mapping.get(pair)!r}"
-        for pair, fam in sorted(derived.items(), key=str)
-        if mapping.get(pair) != fam and pair not in REGISTRY_V2_ONLY_PAIRS
-    ]
-    map_only = set(mapping) - set(derived)
-    expected = HISTORIC_MAP_ONLY | REGISTRY_UNCLASSIFIED_PAIRS
-    findings += [
-        f"solo-mapa no declarado: {p}" for p in sorted(map_only - expected, key=str)
-    ]
-    findings += [
-        f"delta declarado ya no existe en el mapa: {p}"
-        for p in sorted(expected - map_only, key=str)
-    ]
-    return findings
-
-
 # --- (a) todo endpoint active clasificado, sobre el registro REAL ----------
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("family", []), ("family", {}), ("backend", []), ("model", {}), ("lab", [])],
+)
+def test_malformed_hash_fields_are_reported_without_crashing(field, value):
+    cfg = _good()
+    cfg["ensemble_registry"]["backend_keys"]["BA01"][field] = value
+    errors = cec.lint_registry(cfg)
+    assert any("BA01" in error and field in error for error in errors), errors
+
+
+def test_malformed_panel_backend_key_is_reported_without_crashing():
+    cfg = _real()
+    cfg["asignaciones"]["lentes_p34"]["candidatos"].append({"backend_key": []})
+    errors = cec.lint_registry(cfg)
+    assert any("backend_key" in error and "[]" in error for error in errors), errors
 
 
 def test_real_registry_is_clean_and_every_active_endpoint_is_classified():
@@ -498,6 +473,22 @@ def test_c_delta_entry_removed_from_map_is_red():
     assert findings == ["delta declarado ya no existe en el mapa: ('codex', 'gpt-5.5')"]
 
 
+def test_c_independent_oracle_recomputes_real_map_against_production_map():
+    cfg = _real()
+    independent = {
+        (ent["backend"], ent["model"]): ent["family"]
+        for ent in cfg["ensemble_registry"]["backend_keys"].values()
+        if isinstance(ent, dict) and all(field in ent for field in FIELDS)
+    }
+    assert all(
+        ed.MODEL_FAMILY_MAP.get(pair) == family or pair in REGISTRY_V2_ONLY_PAIRS
+        for pair, family in independent.items()
+    )
+    assert set(ed.MODEL_FAMILY_MAP) - set(independent) == (
+        HISTORIC_MAP_ONLY | REGISTRY_UNCLASSIFIED_PAIRS
+    )
+
+
 # --- (d)/(e) esquema congelado y versionado ---------------------------------
 
 
@@ -634,6 +625,41 @@ def test_wiring_main_calls_the_classification_gate(monkeypatch):
 
 def test_real_motor_passes_validate_agent_config_gate():
     assert vac.validate_ensemble_registry_classification() == []
+
+
+def test_wiring_default_config_runs_map_equivalence_and_control_passes(
+    tmp_path, monkeypatch
+):
+    cfg = _real()
+    cfg_path = tmp_path / ".agent" / "config" / "agents.json"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setattr(cec, "DEFAULT_CONFIG", cfg_path)
+    monkeypatch.setattr(vac, "MOTOR_ROOT", tmp_path)
+    _isolate_main(monkeypatch, vac)
+    assert cec.lint_config_file(cfg_path) == []
+    cfg["ensemble_registry"]["backend_keys"][_active_keys(cfg)[0]]["family"] = "mutada"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    errors = cec.lint_config_file(cfg_path)
+    assert any("registro=" in error for error in errors), errors
+    assert vac.main() == 1
+
+
+def test_lint_and_main_read_config_once(monkeypatch, capsys):
+    original = Path.read_text
+    calls = []
+
+    def counted(path, *args, **kwargs):
+        calls.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    assert cec.lint_config_file(REAL_PATH) == []
+    assert len(calls) == 1
+    calls.clear()
+    assert cec.main(["--config", str(REAL_PATH)]) == 0
+    capsys.readouterr()
+    assert len(calls) == 1
 
 
 @pytest.mark.eval
