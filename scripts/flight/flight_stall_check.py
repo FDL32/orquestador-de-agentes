@@ -112,6 +112,9 @@ OCIO_IM_MIN = 2
 HUECO_MOTIVO_NAME = "HUECO_MOTIVO.json"
 HUECO_FIRST_TICK_KEY = "hueco_puestos_first_tick"
 HUECO_LAST_TICK_KEY = "hueco_puestos_last_tick"
+HUECO_RELOJ_KEY = "hueco_reloj"
+HUECO_RELOJ_AVISO_MIN = 30
+HUECO_RELOJ_URGENTE_MIN = 45
 HUECO_TYPES = ("IM", "TR")
 HUECO_MOTIVES = {"CONGELACION", "COLA_VACIA", "BLOQUEO_USUARIO", "SATURADO"}
 HUECO_MOTIVE_MAX_MIN = 60
@@ -1573,6 +1576,155 @@ def _hueco_transition(st, kind, has_gap, now):
     return "AVISO"
 
 
+RS3_RECEIPT_RE = re.compile(r"RS3-RECIBO:\s*(\{.*\})")
+RS3_CAUSES = frozenset(
+    {
+        "dependencia_abierta",
+        "sin_encolar",
+        "decision_usuario",
+        "solape_flt",
+        "admision_rc_no_cero",
+        "cupo_capacidad",
+    }
+)
+RS3_LANES = frozenset({"IM", "TR", "AMBOS"})
+
+
+def _active_operacion_path():
+    """Resolve the active coordinator's operation document.
+
+    Before: the configured flight directory may contain a roster selecting one
+        active coordinator.
+    During: resolve the compatibility roster key and accept only its operation file.
+    After: return that file when it exists, otherwise ``None``.
+    """
+    flight_dir = _hueco_flight_dir()
+    if flight_dir is None:
+        return None
+    roster = _load_json_dict(flight_dir / FLIGHT_ROSTER_NAME)
+    if not roster:
+        return None
+    try:
+        active_entry = orchestrator_entry(roster.get("active_roles"))
+    except (RosterRoleKeyError, TypeError):
+        return None
+    if not isinstance(active_entry, dict):
+        return None
+    active_code = active_entry.get("session_code") or active_entry.get("code")
+    if not isinstance(active_code, str) or not active_code:
+        return None
+    path = flight_dir / f"OPERACION_EN_CURSO_{active_code}.md"
+    return path if path.is_file() else None
+
+
+def _read_rs3_receipt(now):  # noqa: C901 - fail-closed receipt validation branches
+    """Read and validate the newest current RS3 receipt.
+
+    Before: ``now`` is the detector epoch and the active operation document is
+        selected by the flight roster.
+    During: validate timestamp, backlog digest, lane and closed causes.
+    After: return ``(receipt, None)`` with parsed time and lanes, or a cause.
+    """
+    path = _active_operacion_path()
+    if path is None:
+        return None, "operacion-ausente"
+    candidates = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return None, "operacion-ilegible"
+    for line in lines:
+        match = RS3_RECEIPT_RE.search(line)
+        if match is None:
+            continue
+        try:
+            payload = json.loads(match.group(1))
+            hora = dt.datetime.fromisoformat(payload["hora"])
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict) or hora.tzinfo is None:
+            continue
+        candidates.append((hora, payload))
+    if not candidates:
+        return None, "recibo-ausente-o-invalido"
+    hora, receipt = max(candidates, key=lambda item: item[0])
+    hora = hora.astimezone(dt.timezone.utc)
+    elapsed = now - hora.timestamp()
+    if not 0 <= elapsed <= 3600:
+        return None, "recibo-caducado-o-futuro"
+    lane = receipt.get("carril", "AMBOS")
+    if lane not in RS3_LANES:
+        return None, "carril-invalido"
+    causes = receipt.get("causas")
+    if not isinstance(causes, list):
+        return None, "causas-invalidas"
+    for cause in causes:
+        if (
+            not isinstance(cause, dict)
+            or not isinstance(cause.get("ticket"), str)
+            or cause.get("causa") not in RS3_CAUSES
+        ):
+            return None, "causa-invalida"
+    flight_dir = _hueco_flight_dir()
+    backlog = (
+        None
+        if flight_dir is None
+        else flight_dir.parents[2] / "collaboration" / "backlog.md"
+    )
+    if backlog is None or not backlog.is_file():
+        return None, "backlog-ausente"
+    try:
+        digest = hashlib.sha256(backlog.read_bytes()).hexdigest()
+    except OSError:
+        return None, "backlog-ilegible"
+    if receipt.get("backlog_sha") != digest:
+        return None, "backlog-sha-distinto"
+    receipt = dict(receipt)
+    receipt["hora"] = hora
+    receipt["carriles"] = {"IM", "TR"} if lane == "AMBOS" else {lane}
+    return receipt, None
+
+
+def _hueco_reloj_findings(st, gaps, now, receipt):
+    """Advance independent wall-clock gap timers and return their findings.
+
+    Before: ``gaps`` contains current IM/TR uncovered counts and ``receipt`` is
+        a validated RS3 receipt or ``None``.
+    During: start, reset, escalate, or clear each lane without reading queue state.
+    After: persist the lane timers in ``st`` and return clock findings.
+    """
+    reloj = st.get(HUECO_RELOJ_KEY)
+    if not isinstance(reloj, dict):
+        reloj = {}
+    covered = receipt.get("carriles", set()) if isinstance(receipt, dict) else set()
+    found = []
+    for kind in HUECO_TYPES:
+        if gaps[kind] <= 0:
+            reloj.pop(kind, None)
+            continue
+        if kind not in reloj or kind in covered:
+            reloj[kind] = now
+        elapsed_min = max(now - reloj[kind], 0) / 60
+        if elapsed_min >= HUECO_RELOJ_URGENTE_MIN:
+            found.append(
+                (
+                    f"hueco-reloj-{kind.casefold()}",
+                    "URGENTE",
+                    f"reloj {kind} {int(elapsed_min)} min; revision obligatoria",
+                )
+            )
+        elif elapsed_min >= HUECO_RELOJ_AVISO_MIN:
+            found.append(
+                (
+                    f"hueco-reloj-{kind.casefold()}",
+                    "AVISO",
+                    f"reloj {kind} {int(elapsed_min)} min; toca revisar",
+                )
+            )
+    st[HUECO_RELOJ_KEY] = reloj
+    return found
+
+
 def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed paths are one contract
     """Detect uncovered IM/TR posts in the normal heartbeat tick.
 
@@ -1636,9 +1788,10 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
     out["hueco_puestos"] = {kind: gaps[kind] for kind in HUECO_TYPES}
     out["puesto_supervisora"] = {"IM": len(sup_ims), "TR": len(sup_trs)}
     now = time.time()
+    receipt, _ = _read_rs3_receipt(now)
+    found = []
     # Solo las sesiones vivas pueden cegar la cola: las filas historicas no.
     candidates, queue_cause = _hueco_queue_detail(unconfirmed_ims)
-    found = []
     if len(sup_ims) > 1 or len(sup_trs) > 1:
         found.append(
             (
@@ -1667,6 +1820,7 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
         if motive_cause not in (None, "ausente"):
             detail += f"; motivo no vigente: {motive_cause}"
         found.append((f"hueco-puestos-{kind.casefold()}", level, detail))
+    found.extend(_hueco_reloj_findings(st, gaps, now, receipt))
     return found
 
 

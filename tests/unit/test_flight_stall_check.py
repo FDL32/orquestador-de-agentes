@@ -9456,6 +9456,103 @@ def test_wot146n_r2_im_y_tr_son_independientes(box):
     assert set(state["hueco_puestos_last_tick"]) == {"IM"}
 
 
+def _wot146q_receipt_fixture(box, *, hora, carril="AMBOS", causa="dependencia_abierta"):
+    """Prepare the active operation and current backlog for an RS3 receipt."""
+    backlog = box.flight.parents[2] / "collaboration" / "backlog.md"
+    backlog.parent.mkdir(parents=True, exist_ok=True)
+    backlog.write_text("# backlog\n", encoding="utf-8")
+    roster = {"active_roles": {"orquestador": {"session_code": "CO-1"}}}
+    (box.flight / "flight_roster.json").write_text(json.dumps(roster), encoding="utf-8")
+    payload = {
+        "hora": hora,
+        "backlog_sha": box.m.hashlib.sha256(backlog.read_bytes()).hexdigest(),
+        "carril": carril,
+        "causas": [{"ticket": "WOT-2026-146q", "causa": causa}],
+    }
+    (box.flight / "OPERACION_EN_CURSO_CO-1.md").write_text(
+        "RS3-RECIBO: " + json.dumps(payload) + "\n", encoding="utf-8"
+    )
+    return backlog
+
+
+def test_wot146q_q01_reloj_por_carril_y_recibo_im_no_reinicia_tr(box, monkeypatch):
+    """q-01: an IM receipt resets only IM's independent RS2 clock."""
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0", "TR-0"})
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    state = {}
+    box.m.check_hueco_puestos({}, state)
+    box.clock.now += 31 * 60
+    _wot146q_receipt_fixture(
+        box,
+        hora=dt.datetime.fromtimestamp(box.clock.now, dt.timezone.utc).isoformat(),
+        carril="IM",
+    )
+    box.m.check_hueco_puestos({}, state)
+    box.clock.now += 15 * 60
+    found = box.m.check_hueco_puestos({}, state)
+    clock_findings = {
+        item[0]: item[1] for item in found if item[0].startswith("hueco-reloj-")
+    }
+    assert clock_findings == {"hueco-reloj-tr": "URGENTE"}
+
+
+def test_wot146q_q02_reloj_usa_tiempo_y_no_tick(box, monkeypatch):
+    """q-02: unchanged gaps retain their start time across repeated ticks."""
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    state = {}
+    box.m.check_hueco_puestos({}, state)
+    box.m.check_hueco_puestos({}, state)
+    box.clock.now += 30 * 60
+    found = box.m.check_hueco_puestos({}, state)
+    assert [(item[0], item[1]) for item in found if item[0] == "hueco-reloj-im"] == [
+        ("hueco-reloj-im", "AVISO")
+    ]
+    box.clock.now += 15 * 60
+    found = box.m.check_hueco_puestos({}, state)
+    assert any(item[:2] == ("hueco-reloj-im", "URGENTE") for item in found)
+
+
+def test_wot146q_q03_recibo_valido_reinicia_y_rechaza_invalidos(box, monkeypatch):
+    """q-03: RS3 accepts a current matching receipt and rejects stale/tampered causes."""
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    state = {}
+    box.m.check_hueco_puestos({}, state)
+    box.clock.now += 31 * 60
+    now_iso = dt.datetime.fromtimestamp(box.clock.now, dt.timezone.utc).isoformat()
+    backlog = _wot146q_receipt_fixture(box, hora=now_iso, carril="IM")
+    receipt, cause = box.m._read_rs3_receipt(box.clock.now)
+    assert cause is None and receipt["carriles"] == {"IM"}
+    box.m.check_hueco_puestos({}, state)
+    assert state[box.m.HUECO_RELOJ_KEY]["IM"] == box.clock.now
+
+    _wot146q_receipt_fixture(
+        box,
+        hora=dt.datetime.fromtimestamp(
+            box.clock.now - 3601, dt.timezone.utc
+        ).isoformat(),
+    )
+    assert box.m._read_rs3_receipt(box.clock.now)[0] is None
+    _wot146q_receipt_fixture(box, hora=now_iso)
+    backlog.write_text("# changed\n", encoding="utf-8")
+    assert box.m._read_rs3_receipt(box.clock.now)[0] is None
+    _wot146q_receipt_fixture(box, hora=now_iso, causa="no_instalable")
+    assert box.m._read_rs3_receipt(box.clock.now)[0] is None
+
+
+def test_wot146r_r04_rejects_invalid_uuid_shape(box):
+    """r-04: a UUID-shaped but non-hex order marker is not a supervisor post."""
+    identity = {"SUP-1": {"role": "supervisora"}}
+    invalid = _supervisora_post("IM-BAD", "implantacion")
+    invalid["celda_asignacion"]["orden"]["messageId"] = (
+        "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"
+    )
+    valid = _supervisora_post("IM-GOOD", "implantacion")
+    assert not box.m._is_supervisora_puesto(invalid, identity)
+    assert box.m._is_supervisora_puesto(valid, identity)
+
+
 def test_wot146n_r1_evento_historico_im_ocioso_se_retira(box):
     """R1: la reconciliacion resuelve el evento historico im-ocioso."""
     box.ca.event("im-ocioso", "AVISO", None, "historico", False, False, owner="stall")
