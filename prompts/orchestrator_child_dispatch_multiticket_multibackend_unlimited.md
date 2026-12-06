@@ -214,9 +214,13 @@ sistema operativo, nunca un patron de fichero+rename+relectura:**
 el cambio de mecanismo -- ya NO requiere verificar ownership por separado,
 porque sostener el lock del SO abierto YA ES la prueba de ownership).** La
 Capa 0 cierra el descriptor del lock (liberando la primitiva del SO) en los
-dos unicos puntos de salida de un vuelo: (a) al declarar el vuelo `DONE` tras
+puntos de salida declarados del vuelo: (a) al declarar el vuelo `DONE` tras
 el push agrupado (Seccion 7 de la PROPUESTA), y (b) al emitir cualquier
-HARD-STOP de la lista de la Seccion 6. Cerrar el descriptor es, por
+HARD-STOP de la lista de la Seccion 6. (c) al ceder deliberadamente el rol en
+una terminacion real (R6): si el proceso MUERE, la primitiva del SO libera el
+lock sola y no hay accion (Seccion 1); si la Capa 0 sigue VIVA y cede el rol,
+cierra el descriptor con la MISMA primitiva. La sucesora adquiere con la
+MISMA primitiva. Cerrar el descriptor es, por
 construccion del SO, instantaneo y sin ventana de carrera: nadie puede
 "robar" un lock que todavia esta siendo sostenido, y en cuanto se cierra
 cualquier otra sesion puede adquirirlo limpio -- no hace falta un paso
@@ -463,8 +467,9 @@ Capa 0.
   recibe un resumen. En el PRIMER turno tras esa señal, la Capa 0 re-verifica el
   ESTADO con la disciplina METODO vs ESTADO de `session_hop.md` (git log,
   `backlog.md`, hijos vivos), verifica el estado de cualquier Manager-hijo en
-  vuelo (notificacion pendiente, `ListAgents`/`task_status`; si esta colgado lo
-  declara `PARCIAL_SIN_CIERRE`, nunca fabrica un cierre), refresca el heartbeat
+  vuelo (notificacion pendiente, `ListAgents`/`task_status`; si esta cerca de
+  terminar, lo espera; si esta genuinamente colgado, lo declara
+  `PARCIAL_SIN_CIERRE`, nunca fabrica un cierre), refresca el heartbeat
   de su propio lock sostenido (Seccion 1) y continua ella misma. NO se abre
   sesion hermana para este caso.
 - **Caso raro (terminacion real):** solo con evidencia de que el proceso no
@@ -472,8 +477,10 @@ Capa 0.
   (`agent_id`/`task_id`, ticket, ultimo sha conocido, ruta del worktree; quedan
   `PARCIAL_SIN_CIERRE`), (a) cerrar en firme lo aterrizado (bookkeeping de
   `backlog.md` + memoria), (b) preparar el prompt de arranque de la sucesora
-  (este documento como METODO, con el ESTADO remedido), (c) liberar el lock
-  sostenido (nunca dejarlo apuntando a una sesión que ya no lo refrescara), (d)
+  (este documento como METODO, con el ESTADO remedido), (c) liberar el lock del
+  vuelo: si el proceso muere, lo libera el SO (Seccion 1); si cede el rol en
+  vivo, cierra el descriptor (punto (c) de la Seccion 1); nunca se deja el lock
+  con heartbeat fresco apuntando a una sesion que ya no lo refrescara, (d)
   entregar el prompt; abrirla es accion externa.
 - Limite declarado: el protocolo es reactivo, no preventivo.
 
