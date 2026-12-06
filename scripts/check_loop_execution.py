@@ -218,6 +218,104 @@ def _normalized_family_matches(
     }
 
 
+FORBIDDEN_WRITER_VARIANTS = frozenset({"sol"})  # cubre gpt-6.1-sol y gpt-6.2-sol
+
+
+def _writer_model_variant(model: str) -> str:
+    """Extrae la variante final del modelo del escritor.
+
+    Before: ``model`` es una cadena de modelo, posiblemente con prefijo de
+        proveedor o transporte separado por ``:`` o ``/``.
+    During: conserva el ultimo segmento y devuelve el ultimo token separado por
+        ``-``, normalizado con ``strip`` y ``casefold``.
+    After: devuelve la variante comparable, sin realizar I/O.
+    """
+    segment = model.rsplit(":", 1)[-1].rsplit("/", 1)[-1]
+    return segment.rsplit("-", 1)[-1].strip().casefold()
+
+
+def _normalized_writer_model(model: str) -> str:
+    """Normaliza un modelo completo para certificar paridad de despacho.
+
+    Before: ``model`` es una cadena no vacia declarada o ejecutada.
+    During: elimina prefijos de proveedor/transporte ``:`` y ``/`` y aplica
+        ``strip``/``casefold`` para comparar la identidad declarada.
+    After: devuelve una forma canonica estable, sin I/O.
+    """
+    return model.rsplit(":", 1)[-1].rsplit("/", 1)[-1].strip().casefold()
+
+
+def validate_writer_model(model: str | None) -> dict[str, object]:
+    """Valida que el modelo del escritor codex sea explicito y admisible.
+
+    Before: ``model`` es el valor de ``target.model`` o ``None`` si no se
+        declaro.
+    During: rechaza valores ausentes y cualquier variante incluida en la lista
+        de prohibiciones del escritor.
+    After: devuelve ``ok`` y una razon determinista para admision o bloqueo.
+    """
+    if not isinstance(model, str) or not model.strip():
+        return {
+            "ok": False,
+            "reason": "WOT-2026-266a: falta target.model explicito (el defecto del CLI es sol)",
+        }
+    if _writer_model_variant(model) in FORBIDDEN_WRITER_VARIANTS:
+        return {
+            "ok": False,
+            "reason": (
+                f"WOT-2026-266a: variante sol prohibida para escritor codex ({model})"
+            ),
+        }
+    return {"ok": True, "reason": "modelo declarado valido"}
+
+
+def check_writer_model_parity(
+    declared: str | None, executed: str | None
+) -> dict[str, object]:
+    """Certifica que el modelo ejecutado coincide con el modelo declarado.
+
+    Before: ``declared`` y ``executed`` son los valores registrados en LISTO,
+        o ``None`` cuando falta una de las dos señales.
+    During: normaliza ambas identidades y bloquea cualquier ausencia o
+        divergencia.
+    After: devuelve ``ok`` y una razon determinista para admision o bloqueo.
+    """
+    if (
+        not isinstance(declared, str)
+        or not declared.strip()
+        or not isinstance(executed, str)
+        or not executed.strip()
+    ):
+        return {
+            "ok": False,
+            "reason": (
+                "WOT-2026-266a: declaredModel/executedModel ausente; "
+                "divergencia no certificable"
+            ),
+        }
+    if (
+        _writer_model_variant(declared) in FORBIDDEN_WRITER_VARIANTS
+        or _writer_model_variant(executed) in FORBIDDEN_WRITER_VARIANTS
+    ):
+        return {
+            "ok": False,
+            "reason": (
+                "WOT-2026-266a: variante sol prohibida en declaredModel/executedModel"
+            ),
+        }
+    declared_normalized = _normalized_writer_model(declared)
+    executed_normalized = _normalized_writer_model(executed)
+    if declared_normalized != executed_normalized:
+        return {
+            "ok": False,
+            "reason": (
+                "WOT-2026-266a: divergencia declaredModel="
+                f"{declared} != executedModel={executed}; admision bloqueada"
+            ),
+        }
+    return {"ok": True, "reason": "declaredModel == executedModel"}
+
+
 def min_distinct_for(deliverable_type: str | None) -> int:
     """N minimo de backend_key distintos para un deliverable_type.
 
@@ -2314,6 +2412,50 @@ def _print_verdict(v: dict) -> None:
         )
 
 
+def _run_writer_model_mode(args: argparse.Namespace) -> int | None:
+    """Ejecuta el modo CLI temprano de validacion del modelo del escritor.
+
+    Before: ``args`` contiene las opciones parseadas por ``main``.
+    During: valida el modelo o la paridad cuando se solicito uno de esos modos
+        y emite un resultado determinista.
+    After: devuelve el exit code del modo solicitado o ``None`` para continuar
+        con la auditoria normal.
+    """
+    if args.writer_model is not None:
+        res = validate_writer_model(args.writer_model)
+    elif args.declared_model is not None or args.executed_model is not None:
+        res = check_writer_model_parity(args.declared_model, args.executed_model)
+    else:
+        return None
+    print(
+        f"[loop-exec] {'OK' if res['ok'] else 'BLOQUEADO'} writer-model: "
+        f"{res['reason']}"
+    )
+    return 0 if res["ok"] else 1
+
+
+def _run_early_mode(args: argparse.Namespace) -> int | None:
+    """Despacha los modos CLI que resuelven y salen antes de auditar.
+
+    Before: ``args`` parseado por ``main``.
+    During: si hay flags de modelo del escritor delega en
+        ``_run_writer_model_mode``; si no, en ``_run_lens_reliability`` cuando se
+        pidio; si no, no hay modo temprano.
+    After: exit code del modo solicitado o ``None`` para seguir con ``audit``.
+    """
+    if (
+        args.writer_model is not None
+        or args.declared_model is not None
+        or args.executed_model is not None
+    ):
+        return _run_writer_model_mode(args)
+    if args.lens_reliability:
+        return _run_lens_reliability(
+            Path(args.project_root).resolve(), args.lens_window
+        )
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument(
@@ -2373,12 +2515,14 @@ def main(argv: list[str] | None = None) -> int:
         default=5,
         help="rondas por lente que mira --lens-reliability (default: 5)",
     )
+    ap.add_argument("--writer-model", default=None)
+    ap.add_argument("--declared-model", default=None)
+    ap.add_argument("--executed-model", default=None)
     args = ap.parse_args(argv)
 
-    if args.lens_reliability:
-        return _run_lens_reliability(
-            Path(args.project_root).resolve(), args.lens_window
-        )
+    early_rc = _run_early_mode(args)
+    if early_rc is not None:
+        return early_rc
     if not args.commit_sha:
         print("[loop-exec] SKIP: no --commit-sha dado (nada que verificar).")
         return 0

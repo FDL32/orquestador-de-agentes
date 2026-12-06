@@ -29,6 +29,70 @@ import ensemble_dispatch as ed  # noqa: E402
 import remap_evidence_shas as remap  # noqa: E402
 
 
+def test_266a_writer_model_absent_is_blocked():
+    assert cle.validate_writer_model(None)["ok"] is False
+    assert cle.validate_writer_model("")["ok"] is False
+    assert cle.validate_writer_model("   ")["ok"] is False
+
+
+def test_266a_writer_model_sol_variants_are_blocked():
+    assert cle.validate_writer_model("gpt-6.1-sol")["ok"] is False
+    assert cle.validate_writer_model("gpt-6.2-sol")["ok"] is False
+
+
+def test_266a_writer_model_luna_is_allowed():
+    assert cle.validate_writer_model("gpt-5.6-luna")["ok"] is True
+
+
+def test_266a_writer_model_astra_is_allowed():
+    assert cle.validate_writer_model("gpt-6.2-astra")["ok"] is True
+
+
+def test_266a_writer_model_parity_equal_passes():
+    assert cle.check_writer_model_parity("gpt-5.6-luna", "gpt-5.6-luna")["ok"] is True
+
+
+def test_266a_writer_model_parity_divergent_is_blocked():
+    assert cle.check_writer_model_parity("gpt-5.6-luna", "gpt-6.2-sol")["ok"] is False
+
+
+def test_266a_cli_writer_model_and_parity(tmp_path):
+    assert (
+        cle.main(["--project-root", str(tmp_path), "--writer-model", "gpt-6.2-sol"])
+        == 1
+    )
+    assert (
+        cle.main(["--project-root", str(tmp_path), "--writer-model", "gpt-5.6-luna"])
+        == 0
+    )
+    assert (
+        cle.main(
+            [
+                "--project-root",
+                str(tmp_path),
+                "--declared-model",
+                "gpt-5.6-luna",
+                "--executed-model",
+                "gpt-6.2-sol",
+            ]
+        )
+        == 1
+    )
+    assert (
+        cle.main(
+            [
+                "--project-root",
+                str(tmp_path),
+                "--declared-model",
+                "gpt-5.6-luna",
+                "--executed-model",
+                "gpt-5.6-luna",
+            ]
+        )
+        == 0
+    )
+
+
 def test_model_family_prefers_exact_pair_and_normalizes_transport_prefix():
     assert cle.model_family("codex", "gpt-5.6-luna") == "codex"
     assert cle.model_family("opencode", "nan/deepseek-v4-flash") == "deepseek"
@@ -3760,3 +3824,7 @@ def test_new_internal_timeout_form_counts_once_and_the_old_form_still_counts(
         0,
     )
     assert cle.diagnose_silence(solo[0]).startswith("la lente NO respondio")
+
+
+def test_266a_writer_model_parity_rejects_sol_even_when_equal():
+    assert cle.check_writer_model_parity("gpt-6.2-sol", "gpt-6.2-sol")["ok"] is False

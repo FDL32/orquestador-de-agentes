@@ -333,6 +333,29 @@ hook automatico, mismo limite estructural (despacho de shell no interceptable). 
 del guard en `scripts/check_builder_cli_privacy_preflight.py`, politica en
 `scripts/guard_wiring_policy.yaml`.
 
+## 1.9. Modelo del escritor codex: explicito y sin `sol` (WOT-2026-266a)
+
+Todo lanzamiento de un escritor codex exige declarar `target.model` de forma
+explicita. La variante `sol` esta prohibida para el escritor, incluidos sus
+identificadores de modelo actuales y futuros (por ejemplo, `gpt-6.1-sol` y
+`gpt-6.2-sol`). El informe LISTO debe declarar ambos campos, `declaredModel` y
+`executedModel`; cualquier divergencia entre ellos bloquea la admision.
+
+El control determinista se invoca antes de lanzar o admisionar al escritor:
+
+    python scripts/check_loop_execution.py --project-root <destino> --writer-model <modelo>
+    python scripts/check_loop_execution.py --project-root <destino> --declared-model <m> --executed-model <m>
+
+**Limite declarado (mismo patron de las Secciones 1.5, 1.7 y 1.8):** el
+despacho codex va por el harness, no por un script del motor. Por tanto, este
+es un control determinista invocable, NO una barrera cableada a un camino que
+corre solo. La coordinadora (CO-276) ejecuta este control al admitir cada LISTO
+de escritor. La admision ejecuta AMBOS comandos: rechazo de `sol` con
+`--writer-model` y paridad con `--declared-model/--executed-model`. El cableado
+automatico (por ejemplo en `integrate_ticket` o `record_t3_lens`, verificando
+`declaredModel==executedModel` y rechazando `sol`) queda como follow-up FUERA
+del alcance de WOT-2026-266a.
+
 ## 2. Cuando el prompt de arranque de un Builder debe citar ESTE contrato
 
 Cualquier prompt que vaya a lanzarse a un Builder real via Kilo/CLI-de-agente (no un bucle de ensemble)
