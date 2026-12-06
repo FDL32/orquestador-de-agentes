@@ -156,7 +156,8 @@ def migrate(
         rows = od.read_rows(path)
         done, _ = od.measure_conditions(rows, project_root, motor_root, repo_roots)
         if any(
-            od.normalized_state(row) == "PENDIENTE" and str(row.get("id")) in done
+            od.normalized_state(row) == "PENDIENTE"
+            and str(row.get("id", "<sin-id>")) in done
             for row in rows
         ):
             return 1

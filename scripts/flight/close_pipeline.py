@@ -865,7 +865,9 @@ def _run_obligations_barrier(context: PhaseContext) -> dict[str, Any]:
             "reason": "NO_MEDIDO",
         }
     failures = [
-        str(row.get("id", "<sin-id>")) for row in rows if str(row.get("id")) in done
+        str(row.get("id", "<sin-id>"))
+        for row in rows
+        if str(row.get("id", "<sin-id>")) in done
     ]
     if failures:
         return {"verdict": "FAIL", "rc": 1, "output": "OB FAIL: " + ", ".join(failures)}

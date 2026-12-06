@@ -111,3 +111,16 @@ def test_migrate_niega_ticket_cumplido_sin_backup_ni_escritura(tmp_path: Path):
     assert registrar_od.migrate(record, tmp_path, tmp_path, {}) != 0
     assert record.read_bytes() == before
     assert not list(tmp_path.glob(record.name + ".bak.*"))
+
+
+def test_migrate_niega_ticket_cumplido_sin_id(tmp_path: Path):
+    record = _record(tmp_path)
+    legacy = _args(condicion_medible="ticket:WOT-1")
+    record.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    archive = tmp_path / ".agent" / "collaboration" / "_archive"
+    archive.mkdir(parents=True)
+    (archive / "backlog_done.md").write_text("WOT-1 cerrado\n", encoding="utf-8")
+    before = record.read_bytes()
+    assert registrar_od.migrate(record, tmp_path, tmp_path, {}) != 0
+    assert record.read_bytes() == before
+    assert not list(tmp_path.glob(record.name + ".bak.*"))
