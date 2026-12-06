@@ -33,11 +33,13 @@ def test_266a_writer_model_absent_is_blocked():
     assert cle.validate_writer_model(None)["ok"] is False
     assert cle.validate_writer_model("")["ok"] is False
     assert cle.validate_writer_model("   ")["ok"] is False
+    assert "model" in cle.validate_writer_model(None)["reason"]
 
 
 def test_266a_writer_model_sol_variants_are_blocked():
     assert cle.validate_writer_model("gpt-6.1-sol")["ok"] is False
     assert cle.validate_writer_model("gpt-6.2-sol")["ok"] is False
+    assert "sol" in cle.validate_writer_model("gpt-6.1-sol")["reason"]
 
 
 def test_266a_writer_model_luna_is_allowed():
@@ -54,6 +56,14 @@ def test_266a_writer_model_parity_equal_passes():
 
 def test_266a_writer_model_parity_divergent_is_blocked():
     assert cle.check_writer_model_parity("gpt-5.6-luna", "gpt-6.2-sol")["ok"] is False
+
+
+def test_266a_writer_model_parity_divergent_non_sol_is_blocked():
+    # Dos modelos NO-sol distintos: ejercita la rama de DIVERGENCIA (no la de sol).
+    # Si se borra la comparacion declared != executed, este test se pone ROJO.
+    res = cle.check_writer_model_parity("gpt-5.6-luna", "gpt-6.2-astra")
+    assert res["ok"] is False
+    assert "divergencia" in res["reason"]
 
 
 def test_266a_cli_writer_model_and_parity(tmp_path):
