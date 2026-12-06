@@ -814,6 +814,43 @@ def test_v9_declarative_na_is_not_an_observed_value(tmp_path: Path) -> None:
     assert any("sin valor observado" in finding for finding in findings)
 
 
+def test_v9_declarative_text_is_not_observed(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["contabilidad_completa"] = {
+        "command": "account.py",
+        "exit_code": "todo verde",
+    }
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any("sin valor observado" in finding for finding in findings)
+
+
+def test_v9_string_counters_are_coerced(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["cierres_auditables"] = {
+        "command": "audit.py",
+        "audited_before": "10",
+        "audited_after": "9",
+    }
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any("audited_after < audited_before" in finding for finding in findings)
+
+
+def test_v9_missing_counters_fails(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["cierres_auditables"] = {
+        "command": "audit.py",
+        "exit_code": 0,
+    }
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any("sin audited_before/audited_after" in finding for finding in findings)
+
+
 def test_v9_audited_after_lt_before_fails(tmp_path: Path) -> None:
     payload = _v9_predicate_payload()
     payload["PREDICATE"]["cierres_auditables"]["audited_after"] = 9

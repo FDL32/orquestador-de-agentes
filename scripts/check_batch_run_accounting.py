@@ -119,30 +119,29 @@ def _has_observed_value(entry: Any) -> bool:
     True solo si la entrada es dict y aporta una observación no declarativa.
     """
     return isinstance(entry, dict) and any(
-        key in entry and _is_observed_scalar(entry[key]) for key in _OBSERVED_VALUE_KEYS
+        key in entry and _is_observed_scalar(key, entry[key])
+        for key in _OBSERVED_VALUE_KEYS
     )
 
 
-def _is_observed_scalar(value: Any) -> bool:
-    """Before: recibe el valor de una posible clave observada. During:
-    rechaza booleanos, nulos, tipos no escalares y strings declarativos como
-    `N/A`, aceptando números y strings observables. After: devuelve True solo
-    cuando el valor acredita una observación real.
+def _is_observed_scalar(key: str, value: Any) -> bool:
+    """Before: recibe la clave y el valor de una posible observación. During:
+    valida booleanos, commits SHA, números y strings numéricos según la clave.
+    After: devuelve True solo cuando el par clave/valor acredita una
+    observación real.
     """
     if isinstance(value, bool):
         return False
+    if key == "tested_commit_sha":
+        return isinstance(value, str) and bool(_SHA_RE.match(value.strip()))
     if isinstance(value, (int, float)):
         return True
     if isinstance(value, str):
-        return value.strip().lower() not in {
-            "n/a",
-            "n-a",
-            "na",
-            "none",
-            "null",
-            "-",
-            "",
-        }
+        try:
+            float(value.strip())
+            return True
+        except (TypeError, ValueError):
+            return False
     return False
 
 
@@ -230,6 +229,23 @@ def _dual_condition_findings(predicate: dict[str, Any]) -> list[str]:
     return []
 
 
+def _as_number(value: Any) -> float | None:
+    """Before: recibe un valor de contador potencialmente textual. During:
+    rechaza booleanos y convierte números o strings numéricos a `float`. After:
+    devuelve el número convertido o `None` si el valor no es numérico.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def _predicate_coherence_findings(predicate: dict[str, Any]) -> list[str]:
     """Before: recibe el mapa PREDICATE normalizado de un informe estricto.
     During: contrasta los contadores de cierres y la forma del commit probado.
@@ -237,13 +253,21 @@ def _predicate_coherence_findings(predicate: dict[str, Any]) -> list[str]:
     """
     findings: list[str] = []
     closures = predicate.get("cierres_auditables")
-    if (
-        isinstance(closures, dict)
-        and isinstance(closures.get("audited_before"), (int, float))
-        and isinstance(closures.get("audited_after"), (int, float))
-        and closures["audited_after"] < closures["audited_before"]
-    ):
-        findings.append("[PREDICATE] audited_after < audited_before")
+    if isinstance(closures, dict):
+        if "audited_before" not in closures or "audited_after" not in closures:
+            findings.append(
+                "[PREDICATE] cierres_auditables sin audited_before/audited_after"
+            )
+        else:
+            audited_before = _as_number(closures["audited_before"])
+            audited_after = _as_number(closures["audited_after"])
+            if audited_before is None or audited_after is None:
+                findings.append(
+                    "[PREDICATE] cierres_auditables con "
+                    "audited_before/after no numerico"
+                )
+            elif audited_after < audited_before:
+                findings.append("[PREDICATE] audited_after < audited_before")
 
     suite = predicate.get("suite_final_verde")
     if isinstance(suite, dict):
