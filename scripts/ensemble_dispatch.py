@@ -7449,7 +7449,12 @@ def run_pipeline(  # noqa: C901
             )
             latency_ms = round((time.perf_counter() - _t0) * 1000)
             discarded_reason = None
-            if filter_lens_output is not None and rol == "challenger" and reply:
+            if (
+                filter_lens_output is not None
+                and rol == "challenger"
+                and ronda >= 1
+                and reply
+            ):
                 accepted, reason, problems = filter_lens_output(
                     reply, project_root, cite_only=True, extra_roots=[MOTOR_ROOT]
                 )

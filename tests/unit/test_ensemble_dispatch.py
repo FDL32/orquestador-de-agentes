@@ -13365,3 +13365,26 @@ def test_092a_batch_budget_negativo_raises():
             batch_total_budget_s=-1.0,
             clock=lambda: 0.0,
         )
+
+
+def test_092a_filter_no_aplica_a_ronda_0(tmp_path):
+    """Regresion: con lens_output_filter activo, la ronda 0 (premise_check) del
+    challenger NO se filtra; solo rondas >=1 se descartan si no citan."""
+    config = _config()
+    config["ensemble_pipelines"]["pipe"]["lens_output_filter"] = True
+    transport = _FakeTransport(replies=["premise sin cite"] * 4)
+    transcript = ed.run_pipeline(
+        "pipe",
+        config=config,
+        project_root=tmp_path,
+        ticket="WOT-TEST-092A-FILTER",
+        task_type="code-review",
+        payload="material",
+        sensitivity="public",
+        transport=transport,
+        max_rounds=1,
+    )
+    r0_chal = [e for e in transcript if e["ronda"] == 0 and e["rol"] == "challenger"]
+    assert r0_chal and "discarded_reason" not in r0_chal[0], (
+        "regresion: la ronda 0 challenger NO debe pasar por filter_lens_output"
+    )
