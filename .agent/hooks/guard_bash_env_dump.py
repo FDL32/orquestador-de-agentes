@@ -15,12 +15,11 @@ import sys
 from typing import Any
 
 
-_COMMAND_SPLIT_RE = re.compile(r"(?:&&|\|\||[;\n])")
 _PYTHON_DENY_PATTERNS = (
     re.compile(r"\bprint\s*\(\s*os\.environ\s*\)"),
     re.compile(r"\bdict\s*\(\s*os\.environ\s*\)"),
     re.compile(r"\bos\.environ\s*\.\s*(?:items|values|copy)\s*\("),
-    re.compile(r"\bos\.environ\s*\["),
+    re.compile(r"\{\s*\*\*\s*os\.environ\s*\}"),
     re.compile(r"\bjson\.dumps\s*\(\s*dict\s*\(\s*os\.environ\s*\)"),
 )
 
@@ -155,7 +154,8 @@ def _is_name_filter(stage: str) -> bool:
     """
     normalized = stage.strip()
     if re.search(
-        r"\bcut\s+[^|]*-d\s*=\s+[^|]*-f\s*(?:=\s*)?1(?:\s|$)",
+        r"\bcut\s+[^|]*-d\s*['\"]?\s*=\s*['\"]?\s+"
+        r"[^|]*-f\s*(?:=\s*)?1(?:\s|$)",
         normalized,
     ):
         return True
@@ -168,6 +168,30 @@ def _is_name_filter(stage: str) -> bool:
     )
 
 
+def _has_redirect(text: str) -> bool:
+    """Detect shell redirection in a producer stage.
+
+    Before: ``text`` is one unquoted pipeline stage containing a dump source.
+    During: match output redirects without interpreting or opening their target.
+    After: return true for ``>``, ``>>``, ``1>`` or ``2>`` sinks.
+    """
+    return bool(re.search(r"(?<![<])(?:>>|(?<!\d)>|[12]>)", text))
+
+
+def _allows_name_filter(stages: list[str], index: int) -> bool:
+    """Allow a dump only when every downstream stage projects names only.
+
+    Before: ``stages`` is one shell pipeline and ``index`` is its dump source.
+    During: reject redirects and every downstream consumer except known name
+    filters, so ``tee`` and ``Out-File`` cannot preserve values.
+    After: return true only for an explicit names-only pipeline.
+    """
+    if _has_redirect(stages[index]):
+        return False
+    downstream = stages[index + 1 :]
+    return bool(downstream) and all(_is_name_filter(stage) for stage in downstream)
+
+
 def _python_dump(code: str) -> bool:
     """Detect complete ``os.environ`` materialization in Python ``-c`` code.
 
@@ -178,7 +202,7 @@ def _python_dump(code: str) -> bool:
     return any(pattern.search(code) for pattern in _PYTHON_DENY_PATTERNS)
 
 
-def _detect(command: str) -> str | None:
+def _detect(command: str) -> str | None:  # noqa: C901
     """Find one blocked environment-dump pattern in a shell command.
 
     Before: ``command`` is a validated non-empty string.
@@ -190,21 +214,29 @@ def _detect(command: str) -> str | None:
         stages = _split_pipeline(fragment)
         for index, stage in enumerate(stages):
             text = stage.strip()
-            if re.match(r"^(?:command\s+)?printenv(?:\s|$)", text) and not any(
-                _is_name_filter(candidate) for candidate in stages[index + 1 :]
-            ):
+            if re.match(
+                r"^(?:command\s+)?printenv(?:\s|$)", text
+            ) and not _allows_name_filter(stages, index):
                 return "printenv"
-            if re.match(r"^(?:command\s+)?set\s*$", text) and not any(
-                _is_name_filter(candidate) for candidate in stages[index + 1 :]
+            if re.match(r"^(?:command\s+)?set\s*(?:>>|[12]?>)", text):
+                return "set"
+            if re.match(r"^(?:command\s+)?set\s*$", text) and not _allows_name_filter(
+                stages, index
             ):
                 return "set"
-            if re.match(r"^(?:command\s+)?env\s*$", text) and not any(
-                _is_name_filter(candidate) for candidate in stages[index + 1 :]
+            if re.match(r"^(?:command\s+)?env\s*(?:>>|[12]?>)", text):
+                return "env"
+            if re.match(r"^(?:command\s+)?env\s+(?:-0|--null)\s*$", text):
+                return "env"
+            if re.match(r"^(?:command\s+)?env\s*$", text) and not _allows_name_filter(
+                stages, index
             ):
                 return "env"
-            if re.match(r"^Get-ChildItem\s+Env:\s*$", text, re.IGNORECASE) and not any(
-                _is_name_filter(candidate) for candidate in stages[index + 1 :]
-            ):
+            if re.match(
+                r"^Get-ChildItem\s+Env:\s*$", text, re.IGNORECASE
+            ) and not _allows_name_filter(stages, index):
+                return "Get-ChildItem Env:"
+            if re.match(r"^Get-ChildItem\s+Env:\s*(?:>>|[12]?>)", text, re.IGNORECASE):
                 return "Get-ChildItem Env:"
             python_match = re.search(
                 r"\b(?:python(?:\d+(?:\.\d+)?)?(?:\.exe)?|py)\b[^|;&]*?\s-c\s+([\"'])(.*?)\1",

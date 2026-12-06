@@ -49,6 +49,11 @@ def test_c_01_blocked_dumps_and_positive_control():
         "set",
         "Get-ChildItem Env:",
         "env",
+        "env > f",
+        "env >> f",
+        "set > f",
+        "Get-ChildItem Env: > f",
+        "printenv > f",
         'python -c "import os; print(os.environ)"',
     ]
     for command in blocked:
@@ -64,12 +69,25 @@ def test_c_01_blocked_dumps_and_positive_control():
 def test_c_02_name_only_filters_and_controls():
     allowed = [
         "env | cut -d= -f1",
+        "env | cut -d'=' -f1",
+        "env | cut -d '=' -f1",
         "Get-ChildItem Env: | Select-Object Name",
         'python -c "import os; print(list(os.environ))"',
     ]
     assert all(_run(command).returncode == 0 for command in allowed)
     assert _run("env | cut -d= -f1 && printenv").returncode != 0
+    assert _run("env | cut -d'=' -f2").returncode != 0
     assert _run("Get-ChildItem Env: | Select-Object Name,Value").returncode != 0
+
+
+def test_os_environ_directed_access_and_complete_materialization():
+    assert _run("python -c \"import os; print(os.environ['PATH'])\"").returncode == 0
+    assert (
+        _run("python -c \"import os; print(os.environ.get('PATH'))\"").returncode == 0
+    )
+    assert _run('python -c "import os; print({**os.environ})"').returncode != 0
+    assert _run("env -0").returncode != 0
+    assert _run("env --null").returncode != 0
 
 
 def test_c_03_mutation_proves_matching_table_has_teeth(tmp_path):
