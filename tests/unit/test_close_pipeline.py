@@ -925,9 +925,15 @@ def test_cierre_vuelo_m02_filas_ocho_columnas_stdout(tmp_path, capsys):
         "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |"
         in lines
     )
-    assert any(
-        line.startswith("|") and len(line.strip().split("|")) - 2 == 8 for line in lines
-    )
+    header = "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |"
+    separator = "|---|---|---|---|---|---|---|---|"
+    data_lines = [
+        line.strip()
+        for line in lines
+        if line.strip().startswith("|") and line.strip() not in {header, separator}
+    ]
+    assert data_lines
+    assert all(len(line.split("|")) - 2 == 8 for line in data_lines)
 
 
 def test_cierre_vuelo_m02_no_escribe_backlog(tmp_path):
