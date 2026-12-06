@@ -9593,6 +9593,85 @@ def test_wot146q_q03_causas_vacias_rechazadas(box, monkeypatch):
     assert receipt is not None and cause is None
 
 
+def test_wot146q_b1_carril_obligatorio(box, monkeypatch):
+    """B1: RS3 rejects receipts without an explicit lane."""
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0"})
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    now_iso = dt.datetime.fromtimestamp(
+        math.floor(box.clock.now), dt.timezone.utc
+    ).isoformat()
+    _wot146q_receipt_fixture(box, hora=now_iso)
+    receipt_path = box.flight / "OPERACION_EN_CURSO_CO-1.md"
+    payload = json.loads(
+        receipt_path.read_text(encoding="utf-8").split("RS3-RECIBO: ", 1)[1]
+    )
+    payload.pop("carril")
+    receipt_path.write_text(
+        "RS3-RECIBO: " + json.dumps(payload) + "\n", encoding="utf-8"
+    )
+    assert box.m._read_rs3_receipt(box.clock.now) == (None, "carril-invalido")
+    payload["carril"] = "IM"
+    receipt_path.write_text(
+        "RS3-RECIBO: " + json.dumps(payload) + "\n", encoding="utf-8"
+    )
+    receipt, cause = box.m._read_rs3_receipt(box.clock.now)
+    assert receipt is not None and cause is None
+
+
+def test_wot146q_b1_causa_rechazo_visible(box, monkeypatch):
+    """B1: an invalid current receipt exposes its validation cause."""
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0"})
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    stale = dt.datetime.fromtimestamp(
+        math.floor(box.clock.now - 3601), dt.timezone.utc
+    ).isoformat()
+    _wot146q_receipt_fixture(box, hora=stale)
+    out = {}
+    box.m.check_hueco_puestos(out, {})
+    assert out["rs3_recibo_causa"] == "recibo-caducado-o-futuro"
+
+
+def test_wot146q_b1_segunda_mirada_niveles_no_medido_y_sin_despachables(
+    box, monkeypatch
+):
+    """B1: RS6 distinguishes admitted work, measured zero, and NO_MEDIDO."""
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0"})
+    monkeypatch.setattr(box.m.time, "time", lambda: math.floor(box.clock.now))
+    for measurement, level, detail in (
+        ((3, 0), "URGENTE", "despachables admitidos"),
+        ((0, 0), "AVISO", "sin despachables"),
+        ((None, 0), "URGENTE", "NO_MEDIDO"),
+    ):
+        state = {}
+        monkeypatch.setattr(box.m, "_rs1_measure", lambda value=measurement: value)
+        box.m.check_hueco_puestos({}, state)
+        box.clock.now += 90 * 60
+        found = box.m.check_hueco_puestos({}, state)
+        match = next(item for item in found if item[0] == "segunda-mirada-supervisora")
+        assert match[1] == level and detail in match[2]
+
+
+def test_wot146q_b1_segunda_mirada_cap_y_alta_resetea(box, monkeypatch):
+    """B1: two receipts trigger review, while a new live code resets it."""
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0"})
+    monkeypatch.setattr(box.m.time, "time", lambda: math.floor(box.clock.now))
+    monkeypatch.setattr(box.m, "_rs1_measure", lambda: (3, 0))
+    state = {}
+    first = dt.datetime.fromtimestamp(math.floor(box.clock.now), dt.timezone.utc)
+    _wot146q_receipt_fixture(box, hora=first.isoformat(), carril="IM")
+    box.m.check_hueco_puestos({}, state)
+    box.clock.now += 60
+    second = dt.datetime.fromtimestamp(math.floor(box.clock.now), dt.timezone.utc)
+    _wot146q_receipt_fixture(box, hora=second.isoformat(), carril="IM")
+    found = box.m.check_hueco_puestos({}, state)
+    assert any(item[:2] == ("segunda-mirada-supervisora", "URGENTE") for item in found)
+    box.clock.now += 60
+    _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1"})
+    found = box.m.check_hueco_puestos({}, state)
+    assert not any(item[0] == "segunda-mirada-supervisora" for item in found)
+    assert state[box.m.SEGUNDA_MIRADA_KEY]["recibos"] < 2
+
+
 def test_wot146r_r04_rejects_invalid_uuid_shape(box):
     """r-04: a UUID-shaped but non-hex order marker is not a supervisor post."""
     identity = {"SUP-1": {"role": "supervisora"}}

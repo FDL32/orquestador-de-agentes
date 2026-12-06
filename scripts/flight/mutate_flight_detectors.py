@@ -310,12 +310,18 @@ m(
     "    if not guard.exists():\n        return [",
     "    if guard.exists():\n        return [",
 )
-m("Q6a", "2A", '        "hook-": out.get("ciego_hook"),', '        "hook-": None,')
+m("Q6c", "2A", '        "hook-": out.get("ciego_hook"),', '        "hook-": None,')
 m(
     "Q6b",
     "2A",
     '        out["ciego_hook"] = True\n        return []',
     "        return []",
+)
+m(
+    "Q6a",
+    "2A",
+    "    if now - desde < SEGUNDA_MIRADA_MIN * 60:",
+    "    if now - desde < 1:",
 )
 m("D1f", "2A", '        "cupo-": out.get("ciego_cupo"),', '        "cupo-": None,')
 m("D1g", "2A", '        "cola-": out.get("ciego_cola"),', '        "cola-": None,')

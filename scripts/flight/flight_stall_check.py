@@ -116,6 +116,9 @@ HUECO_RELOJ_KEY = "hueco_reloj"
 HUECO_RELOJ_AVISO_MIN = 30
 HUECO_RELOJ_URGENTE_MIN = 45
 HUECO_TYPES = ("IM", "TR")
+SEGUNDA_MIRADA_MIN = 90
+RECIBOS_SIN_LANZAR_MAX = 2
+SEGUNDA_MIRADA_KEY = "segunda_mirada"
 HUECO_MOTIVES = {"CONGELACION", "COLA_VACIA", "BLOQUEO_USUARIO", "SATURADO"}
 HUECO_MOTIVE_MAX_MIN = 60
 HUECO_FREEZE_MAX_H = 24
@@ -1652,7 +1655,7 @@ def _read_rs3_receipt(now):  # noqa: C901 - fail-closed receipt validation branc
     elapsed = now - hora.timestamp()
     if not 0 <= elapsed <= 3600:
         return None, "recibo-caducado-o-futuro"
-    lane = receipt.get("carril", "AMBOS")
+    lane = receipt.get("carril")
     if lane not in RS3_LANES:
         return None, "carril-invalido"
     causes = receipt.get("causas")
@@ -1732,6 +1735,91 @@ def _hueco_reloj_findings(st, gaps, now, receipt):
     return found
 
 
+def _segunda_mirada_findings(st, now, receipt):  # noqa: C901 - RS6 contract branches
+    """Detect an RS6 supervisory second look without launching work.
+
+    Before: ``st`` is heartbeat state, ``now`` is the detector epoch, and ``receipt``
+        is either a validated RS3 receipt or ``None``.
+    During: compare live IM/TR codes, RS1 admitted measurements, and receipt epochs
+        against the persistent two-receipt and ninety-minute supervision window.
+    After: persist the second-look state and return at most one supervisory finding.
+    """
+    state = st.get(SEGUNDA_MIRADA_KEY)
+    if not isinstance(state, dict):
+        state = {}
+    desde = state.get("desde")
+    if not isinstance(desde, (int, float)) or isinstance(desde, bool):
+        desde = now
+    recibos = state.get("recibos", 0)
+    if not isinstance(recibos, int) or isinstance(recibos, bool) or recibos < 0:
+        recibos = 0
+    ultimo_recibo = state.get("ultimo_recibo")
+    if not isinstance(ultimo_recibo, (int, float)) or isinstance(ultimo_recibo, bool):
+        ultimo_recibo = None
+    previous_codes = state.get("codigos", [])
+    if not isinstance(previous_codes, list):
+        previous_codes = []
+    try:
+        checker = _load_cell_checker()
+        sessions = checker._registry(CFG.registry)
+        connection, _, settled = checker._store_lookup(CFG.store)
+        coord_ims, coord_trs, sup_ims, sup_trs = _live_im_tr_split(
+            sessions, settled, checker
+        )
+    except Exception:
+        live_codes = set()
+    else:
+        live_codes = {
+            code
+            for session in [*coord_ims, *coord_trs, *sup_ims, *sup_trs]
+            for code in (session.get("code") or session.get("threadId"),)
+            if isinstance(code, str) and code
+        }
+        connection.close()
+    codes = sorted(live_codes)
+    if live_codes - set(previous_codes):
+        desde, recibos, ultimo_recibo = now, 0, None
+    if isinstance(receipt, dict) and isinstance(receipt.get("hora"), dt.datetime):
+        receipt_ts = receipt["hora"].timestamp()
+        if ultimo_recibo is None or receipt_ts > ultimo_recibo:
+            recibos += 1
+            ultimo_recibo = receipt_ts
+            desde = now
+    state.update(
+        desde=desde,
+        recibos=recibos,
+        ultimo_recibo=ultimo_recibo,
+        codigos=codes,
+    )
+    st[SEGUNDA_MIRADA_KEY] = state
+    im_adm, tr_adm = _rs1_measure()
+    admitted = (im_adm or 0) > 0 or (tr_adm or 0) > 0
+    if recibos >= RECIBOS_SIN_LANZAR_MAX:
+        level = "URGENTE" if admitted else "AVISO"
+        return [
+            ("segunda-mirada-supervisora", level, "dos recibos seguidos sin lanzar")
+        ]
+    if now - desde < SEGUNDA_MIRADA_MIN * 60:
+        return []
+    if admitted:
+        return [
+            (
+                "segunda-mirada-supervisora",
+                "URGENTE",
+                "90 min con despachables admitidos y sin alta ni recibo",
+            )
+        ]
+    if im_adm is None or tr_adm is None:
+        return [("segunda-mirada-supervisora", "URGENTE", "90 min en NO_MEDIDO")]
+    return [
+        (
+            "segunda-mirada-supervisora",
+            "AVISO",
+            "90 min sin despachables; revision de la supervisora",
+        )
+    ]
+
+
 def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed paths are one contract
     """Detect uncovered IM/TR posts in the normal heartbeat tick.
 
@@ -1795,7 +1883,9 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
     out["hueco_puestos"] = {kind: gaps[kind] for kind in HUECO_TYPES}
     out["puesto_supervisora"] = {"IM": len(sup_ims), "TR": len(sup_trs)}
     now = time.time()
-    receipt, _ = _read_rs3_receipt(now)
+    receipt, receipt_cause = _read_rs3_receipt(now)
+    if receipt is None and receipt_cause is not None:
+        out["rs3_recibo_causa"] = receipt_cause
     found = []
     # Solo las sesiones vivas pueden cegar la cola: las filas historicas no.
     candidates, queue_cause = _hueco_queue_detail(unconfirmed_ims)
@@ -1828,6 +1918,7 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
             detail += f"; motivo no vigente: {motive_cause}"
         found.append((f"hueco-puestos-{kind.casefold()}", level, detail))
     found.extend(_hueco_reloj_findings(st, gaps, now, receipt))
+    found.extend(_segunda_mirada_findings(st, now, receipt))
     return found
 
 
