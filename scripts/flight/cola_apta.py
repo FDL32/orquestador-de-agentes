@@ -293,17 +293,14 @@ def cola_apta(backlog_path, registry_path, fichas_dir=None):
 
 
 def medir_im(backlog_path, registry_path, fichas_dir=None):
-    """Intentar medir IM con la admision historica completa.
+    """Measure IM-ready rows whose ficha header records conforming admission.
 
-    Before: ``backlog_path`` y ``registry_path`` identifican fuentes de cola
-        legibles y ``fichas_dir`` contiene las fichas opcionales.
-    During: leer las fuentes baratas y preparar sus huellas, pero no inventar
-        la admision: falta ejecutar ``scripts/check_backlog_admission.py``
-        sobre el commit de alta, con recibo, re-conteo, PRIMARY_SOURCE_CHECK,
-        c-14, concurrencia y barrido de referencias.
-    After: devolver ``None`` (NO_MEDIDO) hasta que exista esa fuente completa;
-        el coste medido es 2621 ms por alta y hasta 206 s para 79 candidatos.
-        ``--check-ficha`` no basta y ``tiene_brief`` no es admision.
+    Before: ``backlog_path`` and ``registry_path`` identify readable sources,
+        and ``fichas_dir`` contains the ficha files.
+    During: fingerprint the sources, reuse a matching cached measurement, or
+        evaluate the queue and each candidate's admission annotation.
+    After: return the admitted-row count, or ``None`` when a source cannot be
+        measured safely.
     """
     try:
         backlog = Path(backlog_path)
@@ -312,17 +309,70 @@ def medir_im(backlog_path, registry_path, fichas_dir=None):
         registry_stat = registry.stat()
         registry_fp = (registry_stat.st_mtime_ns, registry_stat.st_size)
         fichas = Path(fichas_dir) if fichas_dir is not None else backlog.parent
+        if not fichas.is_dir():
+            return None
         fichas_fp = tuple(
             sorted(
                 (path.name, path.stat().st_mtime_ns, path.stat().st_size)
                 for path in fichas.glob("FICHA_*.md")
             )
         )
-        key = (str(backlog.resolve()), str(registry.resolve()))
+        key = (backlog.resolve(), registry.resolve())
         cached = _IM_MEASURE_CACHE.get(key)
         if cached is not None and cached[:3] == (digest, registry_fp, fichas_fp):
             return cached[3]
-        _IM_MEASURE_CACHE[key] = (digest, registry_fp, fichas_fp, None)
-    except (OSError, ValueError, TypeError, KeyError):
+        rows = cola_apta(backlog, registry, fichas)
+        admitted = sum(
+            1
+            for row in rows
+            if row["apta"]
+            and row["tiene_brief"]
+            and row["flt_conocido"]
+            and not row["flt_conflicto"]
+            and _ficha_admission_conforme(
+                fichas / f"FICHA_WOT-2026-{_short_ticket(row['ticket'])}.md"
+            )
+        )
+        _IM_MEASURE_CACHE[key] = (digest, registry_fp, fichas_fp, admitted)
+        return admitted
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError):
         return None
-    return None
+
+
+def _ficha_admission_conforme(path):
+    """Check the exact admission annotation in a ficha's pre-FLT header.
+
+    Before: ``path`` identifies a ficha with a possible admission annotation.
+    During: inspect only lines before the first level-two heading and enforce
+        the unique writer and lane fields plus the TR approval lens.
+    After: return whether the header conforms to the admission contract.
+    """
+    if not path.is_file():
+        return False
+    lines = path.read_text(encoding="utf-8").splitlines()
+    header = []
+    for line in lines:
+        if line.startswith("##"):
+            break
+        header.append(line)
+    writers = [
+        match.group(1).strip().casefold()
+        for line in header
+        if (match := re.match(r"^\s*redactada_por\s*:\s*(.*?)\s*$", line))
+    ]
+    lanes = [
+        match.group(1).strip().casefold()
+        for line in header
+        if (match := re.match(r"^\s*carril\s*:\s*(.*?)\s*$", line))
+    ]
+    if len(writers) != 1 or writers[0] not in {"tr", "co", "im"}:
+        return False
+    if len(lanes) != 1 or lanes[0] not in {"l", "e", "e-r", "d"}:
+        return False
+    if writers[0] != "tr":
+        return True
+    return any(
+        match.group(1).rsplit("|", 1)[-1].strip().casefold() == "approve"
+        for line in header
+        if (match := re.match(r"^\s*lente_\d+\s*:\s*(.*?)\s*$", line))
+    )

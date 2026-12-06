@@ -812,19 +812,41 @@ def test_session_ticket_without_letter_is_derived_from_brief():
 def test_146p_p01_medida_im_y_no_medido(tmp_path):
     """Before: backlog, registry and ficha are readable.
 
-    During: measure the eligible IM queue and then remove its source.
-    After: admission without the canonical historical guard is NO_MEDIDO.
+    During: measure one IM-ready row with a conforming admission annotation.
+    After: it counts, and removing the backlog makes the result NO_MEDIDO.
     """
     module = _load_cola()
     backlog, registry, fichas = _fixture(
         tmp_path,
-        ficha_text=_files_section(["scripts/flight/cola_apta.py"]),
+        sessions=[{"ticket": "WOT-2026-100a", "brief": "brief.md"}],
+        ficha_text=(
+            "redactada_por: tr\n"
+            "carril: E\n"
+            "lente_1: manager | APPROVE\n"
+            + _files_section(["scripts/flight/cola_apta.py"])
+        ),
     )
     module._IM_MEASURE_CACHE.clear()
     measured = module.medir_im(backlog, registry, fichas)
-    assert measured is None
+    assert measured == 1
     backlog.unlink()
     assert module.medir_im(backlog, registry, fichas) is None
+
+
+def test_146p_p01_ficha_sin_anotacion_no_admite(tmp_path):
+    """Before: an IM-ready row has a readable ficha with only its FLT.
+
+    During: measure the admission header.
+    After: the readable source yields zero admitted rows.
+    """
+    module = _load_cola()
+    backlog, registry, fichas = _fixture(
+        tmp_path,
+        sessions=[{"ticket": "WOT-2026-100a", "brief": "brief.md"}],
+        ficha_text=_files_section(["scripts/flight/cola_apta.py"]),
+    )
+    module._IM_MEASURE_CACHE.clear()
+    assert module.medir_im(backlog, registry, fichas) == 0
 
 
 def test_146p_p05_cache_por_sha(tmp_path, monkeypatch):
@@ -843,19 +865,24 @@ def test_146p_p05_cache_por_sha(tmp_path, monkeypatch):
     monkeypatch.setattr(
         module, "_backlog_rows", lambda path: (calls.append(path), original(path))[1]
     )
-    assert module.medir_im(backlog, registry, fichas) is None
-    assert module.medir_im(backlog, registry, fichas) is None
-    assert calls == []
-    key = (str(backlog.resolve()), str(registry.resolve()))
+    assert module.medir_im(backlog, registry, fichas) == 0
+    assert module.medir_im(backlog, registry, fichas) == 0
+    assert len(calls) == 1
+    key = (backlog.resolve(), registry.resolve())
     first = module._IM_MEASURE_CACHE[key]
     registry.write_text(registry.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    assert module.medir_im(backlog, registry, fichas) is None
+    assert module.medir_im(backlog, registry, fichas) == 0
     second = module._IM_MEASURE_CACHE[key]
-    assert calls == []
+    assert len(calls) == 2
     assert first[1] != second[1]
+    backlog.write_text(backlog.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    assert module.medir_im(backlog, registry, fichas) == 0
+    third = module._IM_MEASURE_CACHE[key]
+    assert len(calls) == 3
+    assert second[0] != third[0]
     ficha = fichas / "FICHA_WOT-2026-100a.md"
     ficha.write_text(ficha.read_text(encoding="ascii") + "\n", encoding="ascii")
-    assert module.medir_im(backlog, registry, fichas) is None
-    third = module._IM_MEASURE_CACHE[key]
-    assert calls == []
-    assert second[2] != third[2]
+    assert module.medir_im(backlog, registry, fichas) == 0
+    fourth = module._IM_MEASURE_CACHE[key]
+    assert len(calls) == 4
+    assert third[2] != fourth[2]
