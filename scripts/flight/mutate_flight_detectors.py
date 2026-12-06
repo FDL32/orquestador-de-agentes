@@ -804,7 +804,7 @@ m(
     "        if level is None:\n            continue",
     '        if level is None or out.get("cola_abiertas", 0) <= 0:\n            continue',
 )
-m("P4B", "2A", "if len(streak) < DIAG_TICKS:", "if len(streak) < 1:")
+m("P4B", "2A", "if ticks < DIAG_TICKS:", "if ticks < 1:")
 m(
     "P4C",
     "2A",
