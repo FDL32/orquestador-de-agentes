@@ -226,10 +226,11 @@ def _model_family_map() -> dict | None:
 
     Before: `MOTOR_ROOT` apunta a la raíz del motor y el proceso puede tener
         `.agent` en `sys.path`.
-    During: guarda `sys.path`, añade al final `MOTOR_ROOT`, `scripts` y `.agent`
-        si faltan (append, nunca `insert(0)`) para que `runtime` resuelva el
-        paquete del motor y no `.agent/runtime`; importa el mapa y restaura la
-        lista original en todos los casos.
+    During: guarda `sys.path`; mientras dura el import coloca temporalmente
+        `MOTOR_ROOT`, `MOTOR_ROOT/"scripts"` y `MOTOR_ROOT/".agent"` al frente,
+        en ese orden, para que `ensemble_dispatch` y `runtime` resuelvan el
+        árbol del MOTOR y nunca `.agent/runtime`; importa el mapa y restaura
+        la lista original en `finally`, sin mutar `sys.modules`.
     After: devuelve `MODEL_FAMILY_MAP` o `None` si el módulo no es importable;
         no cambia `sys.path` ni `sys.modules` del proceso llamador.
     """
