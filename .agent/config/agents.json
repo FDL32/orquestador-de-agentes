@@ -3399,14 +3399,14 @@
       "candidatos": [
         {
           "tipo": "t3_session",
-          "familia": "deepseek",
+          "familia": "mimo",
           "nivel": "medio",
           "instanceId": "opencode",
-          "model": "nan/deepseek-v4-flash",
+          "model": "nan/mimo-v2.6-flash",
           "effort": "high",
-          "registro_backend_key": "BA256",
+          "registro_backend_key": "BA257",
           "orden": {
-            "messageId": "48b44271-088f-4dda-8559-1b020468de6d"
+            "messageId": "6e1e137e-be3d-404a-af72-c789b0862c85"
           }
         },
         {
@@ -3530,10 +3530,9 @@
     "tr.triador": {
       "candidatos": [
         {
-          "backend_key": "BA256",
-          "variant": "high",
+          "backend_key": "BA257",
           "orden": {
-            "messageId": "bd5cbee7-ece2-46aa-b187-b1f02a8a384d"
+            "messageId": "6e1e137e-be3d-404a-af72-c789b0862c85"
           }
         }
       ],
