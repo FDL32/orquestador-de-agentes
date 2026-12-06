@@ -1365,11 +1365,14 @@ def _gov_text_chars(value: object) -> int:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return int(value)
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            return 0
     if isinstance(value, str):
         try:
             return int(float(value.strip()))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
     return 0
 
@@ -1490,12 +1493,14 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
             output="\n".join(lines),
             is_blocking=True,
         )
+    exigidas = [row for row in universe if _gov_text_chars(row.get("output_chars")) > 0]
     return CheckResult(
         name=name,
         passed=True,
         output=(
-            f"todas las rondas de gobierno de la sesion {sid} estan adjudicadas "
-            f"({len(universe)} revisadas)"
+            f"todas las rondas de gobierno con texto de la sesion {sid} estan "
+            f"adjudicadas ({len(exigidas)} con texto; "
+            f"{len(universe) - len(exigidas)} mudas sin adjudicacion requerida)"
         ),
         is_blocking=True,
     )

@@ -2203,6 +2203,61 @@ def test_gov_rounds_numeric_string_output_chars_counts(tmp_path, monkeypatch):
     assert res.passed is False
 
 
+@pytest.mark.parametrize("nonfinite", [float("inf"), float("nan")], ids=["inf", "nan"])
+def test_gov_rounds_nonfinite_output_chars_no_crash(tmp_path, monkeypatch, nonfinite):
+    from scripts import init_session_scratch
+
+    row = _gov_round_row()
+    row["output_chars"] = nonfinite
+    _write_gov_scorecard(tmp_path, [row])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is True
+
+
+def test_gov_rounds_pass_receipt_distinguishes_mudas(tmp_path, monkeypatch):
+    from scripts import init_session_scratch
+
+    row = _gov_round_row()
+    row["output_chars"] = 0
+    _write_gov_scorecard(tmp_path, [row])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is True
+    assert "mudas" in res.output
+
+
+def test_gov_rounds_closeout_end_to_end_red(tmp_path, monkeypatch, capsys):
+    from scripts import init_session_scratch
+
+    _write_gov_scorecard(tmp_path, [_gov_round_row()])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+    _stub_all_checks_except(
+        monkeypatch, {"run_preflight_check", "run_gov_rounds_adjudication_check"}
+    )
+
+    rc = pc_module.run_preflight_check(tmp_path, closeout_mode=True)
+    closeout_output = capsys.readouterr().out
+
+    assert rc == 1
+    assert "WOT-X" in closeout_output
+    assert "sin adjudicar" in closeout_output
+
+    pc_module.run_preflight_check(tmp_path, closeout_mode=False)
+    base_output = capsys.readouterr().out
+    assert "WOT-X" not in base_output
+
+
 def test_gov_rounds_adjudication_is_wired_into_closeout_only(tmp_path, monkeypatch):
     _stub_all_checks_except(
         monkeypatch, {"run_preflight_check", "run_gov_rounds_adjudication_check"}
