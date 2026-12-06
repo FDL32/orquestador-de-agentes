@@ -413,6 +413,10 @@ posible en esos singletons y no hace falta escanearlos en R1.
 La Capa 0 detiene el vuelo (pausa que espera decision humana, nunca cierre como
 fallo) ante CUALQUIERA de estas, declarando cual se cumplio:
 
+Estas cuatro condiciones son las del origen (v6 2.6); la Seccion 6 enumera las
+condiciones de parada propias de este prompt. **Se leen juntas: la union de
+ambas listas es la lista de parada.**
+
 - Backlog vacio de tickets ejecutables (ninguna fila `pending`/`ready` sin
   bloqueo declarado).
 - `N=3` rondas consecutivas de Manager-hijo escalando `BLOQUEADO_ROJO` sin
@@ -424,11 +428,11 @@ fallo) ante CUALQUIERA de estas, declarando cual se cumplio:
   la misma causa raiz ESTRUCTURAL (catalogo de backends corto,
   `parent_not_active` persistente).
 
-La lista es EXHAUSTIVA, no ilustrativa: fuera de estas condiciones (en
-particular tras certificar un ticket limpio) la Capa 0 continua despachando el
-siguiente ticket sin pausar a narrar el cierre y esperar instruccion humana.
-"Ambiguedad genuina" NO es una quinta condicion. Umbrales configurables por
-vuelo (declarados en el arranque), nunca por debajo de 2.
+Fuera de esa UNION (en particular tras certificar un ticket limpio) la Capa 0
+continua despachando el siguiente ticket sin pausar a narrar el cierre y esperar
+instruccion humana. "Ambiguedad genuina" NO es una condicion de parada nueva.
+Umbrales configurables por vuelo (declarados en el arranque), nunca por debajo
+de 2.
 
 ### R5. Suite canonica: SIEMPRE el Manager en su propia 2a pasada
 
