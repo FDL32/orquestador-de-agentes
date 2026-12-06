@@ -25,6 +25,40 @@ def _write_batch_run(tmp_path: Path, payload: dict) -> Path:
     return path
 
 
+def _v9_predicate_payload() -> dict:
+    """Construye un informe v9 estricto con evidencia completa y coherente."""
+    conditions = {
+        "schema_valido": {"command": "validate_schema.py", "exit_code": 0},
+        "dag_aciclico": {"command": "validate_dag.py", "exit_code": 0},
+        "contabilidad_completa": {"command": "account.py", "exit_code": 0},
+        "cierres_auditables": {
+            "command": "audit_closures.py",
+            "exit_code": 0,
+            "audited_before": 10,
+            "audited_after": 10,
+        },
+        "suite_final_verde": {
+            "command": "pytest",
+            "exit_code": 0,
+            "tested_commit_sha": "a" * 40,
+        },
+        "auditor_emitido": "PENDING",
+        "repos_codigo_limpios": {"command": "git_status.py", "exit_code": 0},
+        "estado_operativo_destino_atribuible": {
+            "command": "check_destination.py",
+            "exit_code": 0,
+        },
+        "estado_operativo_valido": {"command": "validate_state.py", "exit_code": 0},
+    }
+    return {"tickets": {}, "group_stop_reports": [], "PREDICATE": conditions}
+
+
+def _predicate_findings(tmp_path: Path, payload: dict) -> list[str]:
+    from scripts.check_batch_run_accounting import check_predicate_evidence
+
+    return check_predicate_evidence(_write_batch_run(tmp_path, payload))
+
+
 def test_orphan_gsr_ticket_fails(tmp_path: Path) -> None:
     """GSR references a ticket absent from tickets{} (dict form) -> orphan detected."""
     from scripts.check_batch_run_accounting import check_batch_run_accounting
@@ -699,3 +733,127 @@ def test_per_flight_non_dict_payload_is_skipped(tmp_path: Path) -> None:
     (dir_path / "receipt.json").write_text("[1, 2, 3]", encoding="utf-8")
 
     assert check_batch_run_emitted(reports) == []
+
+
+def test_v9_all_evidence_passes(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    from scripts.check_batch_run_accounting import check_predicate_evidence, main
+
+    batch_run = _write_batch_run(tmp_path, _v9_predicate_payload())
+
+    assert check_predicate_evidence(batch_run) == []
+    assert main([str(batch_run)]) == 0
+    assert "PREDICATE evidence" not in capsys.readouterr().out
+
+
+def test_v9_empty_command_fails(tmp_path: Path) -> None:
+    from scripts.check_batch_run_accounting import main
+
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["contabilidad_completa"]["command"] = ""
+    batch_run = _write_batch_run(tmp_path, payload)
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any("contabilidad_completa" in finding for finding in findings)
+    assert main([str(batch_run)]) == 1
+
+
+def test_v9_missing_observed_value_fails(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["contabilidad_completa"].pop("exit_code")
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any("sin valor observado" in finding for finding in findings)
+
+
+def test_v9_condition6_true_fails(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["auditor_emitido"] = "true"
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any("falso_verde" in finding for finding in findings)
+
+
+def test_v9_condition6_pending_passes(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert not any("auditor_emitido" in finding for finding in findings)
+
+
+def test_v9_audited_after_lt_before_fails(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["cierres_auditables"]["audited_after"] = 9
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any("audited_after < audited_before" in finding for finding in findings)
+
+
+def test_v9_tested_commit_sha_malformed_fails(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["suite_final_verde"]["tested_commit_sha"] = "zzz"
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any(
+        "tested_commit_sha no tiene forma de sha" in finding for finding in findings
+    )
+
+
+def test_historical_old8_not_enforced(tmp_path: Path) -> None:
+    from scripts.check_batch_run_accounting import main
+
+    payload = {
+        "tickets": {},
+        "PREDICATE": {
+            "7_arboles_limpios": {"command": ""},
+            "8_estado_operativo_valido": {"command": ""},
+        },
+    }
+    batch_run = _write_batch_run(tmp_path, payload)
+
+    assert _predicate_findings(tmp_path, payload) == []
+    assert main([str(batch_run)]) == 0
+
+
+def test_v9_missing_condition_fails(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    del payload["PREDICATE"]["repos_codigo_limpios"]
+
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any(
+        "repos_codigo_limpios" in finding and "ausente" in finding
+        for finding in findings
+    )
+
+
+def test_v9_n_a_condition_requires_motivo(tmp_path: Path) -> None:
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["schema_valido"] = {
+        "cumple": "n/a",
+        "motivo": "vuelo sin DAG",
+    }
+    assert _predicate_findings(tmp_path, payload) == []
+
+    payload["PREDICATE"]["schema_valido"].pop("motivo")
+    findings = _predicate_findings(tmp_path, payload)
+
+    assert any(
+        "schema_valido" in finding and "motivo" in finding for finding in findings
+    )
+
+
+def test_accounting_includes_predicate_evidence(tmp_path: Path) -> None:
+    from scripts.check_batch_run_accounting import check_batch_run_accounting
+
+    payload = _v9_predicate_payload()
+    payload["PREDICATE"]["contabilidad_completa"]["command"] = ""
+
+    findings = check_batch_run_accounting(_write_batch_run(tmp_path, payload))
+
+    assert any(item.startswith("[PREDICATE] ") for item in findings)

@@ -38,9 +38,233 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
+
+
+CANONICAL_PREDICATE_CONDITIONS: tuple[str, ...] = (
+    "schema_valido",
+    "dag_aciclico",
+    "contabilidad_completa",
+    "cierres_auditables",
+    "suite_final_verde",
+    "auditor_emitido",
+    "repos_codigo_limpios",
+    "estado_operativo_destino_atribuible",
+    "estado_operativo_valido",
+)
+DUAL_CONTRACT_CONDITION = "auditor_emitido"
+EVIDENCE_BEARING_CONDITIONS: tuple[str, ...] = tuple(
+    condition
+    for condition in CANONICAL_PREDICATE_CONDITIONS
+    if condition != DUAL_CONTRACT_CONDITION
+)
+_V9_OPT_IN_MARKERS = frozenset(
+    {"repos_codigo_limpios", "estado_operativo_destino_atribuible"}
+)
+_NUMBER_PREFIX_RE = re.compile(r"^\d+_")
+_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_OBSERVED_VALUE_KEYS = (
+    "exit_code",
+    "exit",
+    "value",
+    "metric",
+    "result",
+    "total_errors",
+    "audited_after",
+    "tested_commit_sha",
+)
+
+
+def _normalize_condition_key(key: str) -> str:
+    """Before: recibe una clave de condición del bloque `PREDICATE`.
+    During: elimina cualquier prefijo numérico seguido de `_`. After: devuelve
+    la clave canónica sin prefijo, manteniendo intacto el resto del texto.
+    """
+    return _NUMBER_PREFIX_RE.sub("", key)
+
+
+def _predicate_map(payload: dict[str, Any]) -> dict[str, Any]:
+    """Before: recibe el payload JSON ya parseado. During: comprueba que
+    `PREDICATE` sea un diccionario y normaliza sus claves. After: devuelve el
+    mapa normalizado o `{}` si el bloque no tiene forma de diccionario.
+    """
+    predicate = payload.get("PREDICATE")
+    if not isinstance(predicate, dict):
+        return {}
+    return {_normalize_condition_key(key): value for key, value in predicate.items()}
+
+
+def _predicate_is_strict(payload: dict[str, Any]) -> bool:
+    """Before: recibe un payload potencialmente histórico o v9. During:
+    comprueba que `PREDICATE` sea dict, que opte por un marcador v9 y que
+    contenga al menos una entrada estructurada. After: devuelve True solo para
+    informes estrictos/actuales; históricos, ausentes o prosa devuelven False.
+    """
+    predicate = payload.get("PREDICATE")
+    if not isinstance(predicate, dict):
+        return False
+    normalized = _predicate_map(payload)
+    return bool(
+        set(normalized).intersection(_V9_OPT_IN_MARKERS)
+        and any(isinstance(value, dict) for value in predicate.values())
+    )
+
+
+def _has_observed_value(entry: Any) -> bool:
+    """Before: recibe una entrada de condición posiblemente malformada.
+    During: busca una clave observada con valor distinto de `None`. After:
+    devuelve True solo si la entrada es dict y aporta una observación.
+    """
+    return isinstance(entry, dict) and any(
+        key in entry and entry[key] is not None for key in _OBSERVED_VALUE_KEYS
+    )
+
+
+def _nonempty_str(value: Any) -> bool:
+    """Before: recibe cualquier valor de un campo textual. During: comprueba
+    tipo string y contenido no vacío tras `strip()`. After: devuelve el
+    resultado booleano de esa validación.
+    """
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _condition_evidence_findings(
+    condition: str, predicate: dict[str, Any]
+) -> list[str]:
+    """Before: recibe una condición canónica y el mapa PREDICATE normalizado.
+    During: valida presencia, estructura, comando y valor observado, con la
+    excepción N/A documentada para schema y DAG. After: devuelve los findings
+    de evidencia de esa condición en orden estable.
+    """
+    if condition not in predicate:
+        return [f"[PREDICATE] condicion '{condition}' ausente del bloque PREDICATE"]
+
+    entry = predicate[condition]
+    if (
+        condition in {"schema_valido", "dag_aciclico"}
+        and isinstance(entry, dict)
+        and isinstance(entry.get("cumple"), str)
+        and entry["cumple"].lower() in {"n/a", "n-a", "na"}
+    ):
+        if _nonempty_str(entry.get("motivo")):
+            return []
+        return [
+            f"[PREDICATE] condicion '{condition}' con cumple N/A sin 'motivo' no vacio"
+        ]
+
+    if not isinstance(entry, dict):
+        return [f"[PREDICATE] condicion '{condition}' no es un objeto estructurado"]
+
+    findings: list[str] = []
+    if not _nonempty_str(entry.get("command")):
+        findings.append(f"[PREDICATE] condicion '{condition}' sin 'command' no vacio")
+    if not _has_observed_value(entry):
+        findings.append(
+            f"[PREDICATE] condicion '{condition}' sin valor observado "
+            "(exit_code/metrica)"
+        )
+    return findings
+
+
+def _dual_condition_findings(predicate: dict[str, Any]) -> list[str]:
+    """Before: recibe el mapa PREDICATE normalizado de un informe estricto.
+    During: aplica el contrato dual de `auditor_emitido`, rechazando solo una
+    autocertificación PASS/true. After: devuelve cero o un finding dual.
+    """
+    if DUAL_CONTRACT_CONDITION not in predicate:
+        return ["[PREDICATE] condicion 6 'auditor_emitido' ausente"]
+
+    condition6 = predicate[DUAL_CONTRACT_CONDITION]
+    if isinstance(condition6, dict):
+        marker = next(
+            (
+                condition6[key]
+                for key in ("cumple", "verdict", "status")
+                if key in condition6
+            ),
+            None,
+        )
+    else:
+        marker = condition6
+    accepted_pass_markers = {
+        "true",
+        "pass",
+        "passed",
+        "cumple",
+        "ok",
+        "approved",
+        "aceptado",
+    }
+    marker_text = marker.strip().lower() if isinstance(marker, str) else None
+    if marker is True or marker_text in accepted_pass_markers:
+        return [
+            "[PREDICATE] condicion 6 'auditor_emitido' autocertificada como "
+            "PASS/true: falso_verde (contrato dual, debe ser PENDING)"
+        ]
+    return []
+
+
+def _predicate_coherence_findings(predicate: dict[str, Any]) -> list[str]:
+    """Before: recibe el mapa PREDICATE normalizado de un informe estricto.
+    During: contrasta los contadores de cierres y la forma del commit probado.
+    After: devuelve findings de coherencia en el orden c4 y c5.
+    """
+    findings: list[str] = []
+    closures = predicate.get("cierres_auditables")
+    if (
+        isinstance(closures, dict)
+        and isinstance(closures.get("audited_before"), (int, float))
+        and isinstance(closures.get("audited_after"), (int, float))
+        and closures["audited_after"] < closures["audited_before"]
+    ):
+        findings.append("[PREDICATE] audited_after < audited_before")
+
+    suite = predicate.get("suite_final_verde")
+    if isinstance(suite, dict):
+        sha = suite.get("tested_commit_sha")
+        if sha is None or not str(sha).strip():
+            findings.append("[PREDICATE] suite_final_verde sin 'tested_commit_sha'")
+        elif not _SHA_RE.match(str(sha).strip()):
+            findings.append(
+                "[PREDICATE] suite_final_verde tested_commit_sha no tiene forma de sha"
+            )
+    return findings
+
+
+def _predicate_evidence_findings(payload: dict[str, Any]) -> list[str]:
+    """Before: recibe un payload JSON ya parseado. During: valida, solo para
+    informes v9 estrictos, las ocho condiciones con evidencia, el contrato dual
+    del auditor y las coherencias de cierres y commit probado. After: devuelve
+    findings `[PREDICATE] ...` en orden estable, o `[]` para históricos y
+    payloads válidos.
+    """
+    if not _predicate_is_strict(payload):
+        return []
+
+    predicate = _predicate_map(payload)
+    findings = [
+        finding
+        for condition in EVIDENCE_BEARING_CONDITIONS
+        for finding in _condition_evidence_findings(condition, predicate)
+    ]
+    findings.extend(_dual_condition_findings(predicate))
+    findings.extend(_predicate_coherence_findings(predicate))
+    return findings
+
+
+def check_predicate_evidence(batch_run_path: Path) -> list[str]:
+    """Before: `batch_run_path` apunta a un informe JSON legible. During: lee
+    el payload con tolerancia BOM y valida su evidencia PREDICATE. After:
+    devuelve los findings puros de evidencia, o lanza ValueError si el JSON no
+    contiene un objeto raíz.
+    """
+    payload = json.loads(Path(batch_run_path).read_text(encoding="utf-8-sig"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"Expected a JSON object in {batch_run_path}")
+    return _predicate_evidence_findings(payload)
 
 
 def _ticket_index(payload: dict[str, Any]) -> set[str]:
@@ -65,8 +289,9 @@ def _ticket_index(payload: dict[str, Any]) -> set[str]:
 def check_batch_run_accounting(batch_run_path: Path) -> list[str]:
     """Before: `batch_run_path` points to an existing batch_run JSON report.
     During: builds the `tickets{}` index (dict|list|absent-tolerant) and scans
-    `group_stop_reports` for any `ticket` value missing from that index.
-    After: returns the sorted list of orphan ticket ids (empty list = clean).
+    `group_stop_reports` for any `ticket` value missing from that index, then
+    checks strict PREDICATE evidence. After: returns orphan GSR ticket ids plus
+    `[PREDICATE] ...` evidence findings (empty list = clean).
     Raises OSError/json.JSONDecodeError if the file is unreadable or malformed
     JSON; the caller (CLI) is responsible for surfacing that as a hard failure.
     """
@@ -89,7 +314,8 @@ def check_batch_run_accounting(batch_run_path: Path) -> list[str]:
         ticket_str = str(ticket)
         if ticket_str not in index and ticket_str not in orphans:
             orphans.append(ticket_str)
-    return orphans
+    evidence = _predicate_evidence_findings(payload)
+    return orphans + evidence
 
 
 def _flight_name(payload: dict[str, Any]) -> str | None:
@@ -410,7 +636,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        orphans = check_batch_run_accounting(path)
+        items = check_batch_run_accounting(path)
+        gsr = [item for item in items if not item.startswith("[PREDICATE] ")]
+        pred = [item for item in items if item.startswith("[PREDICATE] ")]
         flight_plans_root = (
             Path(args.flight_plans_root) if args.flight_plans_root else None
         )
@@ -420,12 +648,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     failures: list[str] = []
-    if orphans:
+    if gsr:
         failures.append(
             "[check-batch-run-accounting] ERROR: orphan GSR ticket(s) "
             "absent from tickets{}:"
         )
-        failures.extend(f"    {ticket}" for ticket in orphans)
+        failures.extend(f"    {ticket}" for ticket in gsr)
+    if pred:
+        failures.append(
+            "[check-batch-run-accounting] ERROR: PREDICATE evidence (WOT-2026-051d):"
+        )
+        failures.extend(f"    {finding}" for finding in pred)
     if plan_findings:
         failures.append(
             "[check-batch-run-accounting] ERROR: PREDICATE condiciones 1/2 citan "

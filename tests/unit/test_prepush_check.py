@@ -1889,3 +1889,52 @@ def test_231d_unblock_trace_is_wired_into_closeout_not_base(tmp_path, monkeypatc
     monkeypatch.setattr(pc_module, "run_unblock_trace_check", _base_spy)
     pc_module.run_preflight_check(tmp_path, closeout_mode=False)
     assert calls["base"] == 0
+
+
+def _v9_batch_accounting_payload() -> dict:
+    return {
+        "tickets": {},
+        "group_stop_reports": [],
+        "PREDICATE": {
+            "schema_valido": {"command": "validate_schema.py", "exit_code": 0},
+            "dag_aciclico": {"command": "validate_dag.py", "exit_code": 0},
+            "contabilidad_completa": {"command": "account.py", "exit_code": 0},
+            "cierres_auditables": {
+                "command": "audit_closures.py",
+                "exit_code": 0,
+                "audited_before": 10,
+                "audited_after": 10,
+            },
+            "suite_final_verde": {
+                "command": "pytest",
+                "exit_code": 0,
+                "tested_commit_sha": "a" * 40,
+            },
+            "auditor_emitido": "PENDING",
+            "repos_codigo_limpios": {"command": "git_status.py", "exit_code": 0},
+            "estado_operativo_destino_atribuible": {
+                "command": "check_destination.py",
+                "exit_code": 0,
+            },
+            "estado_operativo_valido": {"command": "validate_state.py", "exit_code": 0},
+        },
+    }
+
+
+def test_batch_run_accounting_check_surfaces_predicate_evidence(tmp_path):
+    reports = tmp_path / "orchestrator_pipeline" / "reports"
+    report = reports / "batch_run_20261207-0000.json"
+    payload = _v9_batch_accounting_payload()
+    payload["PREDICATE"]["contabilidad_completa"]["command"] = ""
+    _write_json(report, payload)
+
+    result = pc_module.run_batch_run_accounting_check(tmp_path)
+
+    assert result.passed is False
+    assert "[PREDICATE]" in result.output
+    payload["PREDICATE"]["contabilidad_completa"]["command"] = "account.py"
+    _write_json(report, payload)
+
+    result = pc_module.run_batch_run_accounting_check(tmp_path)
+
+    assert result.passed is True
