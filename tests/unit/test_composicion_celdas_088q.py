@@ -109,12 +109,13 @@ def _record_candidate(
 
 
 def test_q01_tr_triador_resuelve_ba273_qwen4():
-    """q-01: el triador real deja de resolver a Claude (qwen4 desde la orden f080aa42)."""
+    """q-01: el triador real no resuelve a Claude (hoy BA256 deepseek flash, orden 2d4333b1)."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
     result = resolver.resolve(
         assignments, "tr.triador", document["ensemble_registry"]["backend_keys"]
     )
-    assert result["info"]["backend_key"] == "BA273"
+    assert result["info"]["backend_key"] == "BA256"
+    assert result["info"]["familia"] != "claude"
 
 
 def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
@@ -148,13 +149,16 @@ def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
 
 
 def test_q03_tr_revisor_es_claude_y_no_ba05():
-    """q-03: el revisor TR es Claude y BA05 deja de ser su primer candidato."""
+    """q-03: el revisor TR es deepseek flash (BA256, orden 501c816d), Claude queda de respaldo y BA05 no es su primer candidato."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
     result = resolver.resolve(
         assignments, "tr.revisor", document["ensemble_registry"]["backend_keys"]
     )
-    assert result["info"]["familia"] == "claude"
+    assert result["info"]["backend_key"] == "BA256"
     assert assignments["tr.revisor"]["candidatos"][0].get("backend_key") != "BA05"
+    assert any(
+        c.get("familia") == "claude" for c in assignments["tr.revisor"]["candidatos"]
+    )
 
 
 def test_q04_excepcion_de_nivel_y_panel_por_celda():
@@ -513,7 +517,7 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
     cell = item["celda"]
     assert cell["triador"] == etiquetas["tr.triador"]
     assert cell["revisor"] == etiquetas["tr.revisor"]
-    assert cell["revisor"].startswith("claude ")
+    assert cell["revisor"].startswith("deepseek ")
     assert cell.get("escritor") == etiquetas.get("tr.escritor")
     if "tr.escritor" in puestos:
         assert cell["escritor"].startswith("codex ")

@@ -3399,18 +3399,6 @@
       "candidatos": [
         {
           "tipo": "t3_session",
-          "familia": "mimo",
-          "nivel": "medio",
-          "instanceId": "opencode",
-          "model": "nan/mimo-v2.6-flash",
-          "effort": "high",
-          "registro_backend_key": "BA257",
-          "orden": {
-            "messageId": "6e1e137e-be3d-404a-af72-c789b0862c85"
-          }
-        },
-        {
-          "tipo": "t3_session",
           "familia": "claude",
           "nivel": "medio",
           "instanceId": "claudeAgent_alvarovans",
@@ -3429,6 +3417,12 @@
           "model": "claude-sonnet-5",
           "effort": "high",
           "cuenta": "brabander"
+        },
+        {
+          "backend_key": "BA256",
+          "orden": {
+            "messageId": "501c816d-0d87-453a-aa44-c533d017bf8a"
+          }
         }
       ],
       "nivel": "medio",
@@ -3585,6 +3579,12 @@
     },
     "tr.revisor": {
       "candidatos": [
+        {
+          "backend_key": "BA256",
+          "orden": {
+            "messageId": "501c816d-0d87-453a-aa44-c533d017bf8a"
+          }
+        },
         {
           "tipo": "t3_session",
           "familia": "claude",
