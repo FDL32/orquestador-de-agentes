@@ -13,27 +13,48 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 
-def _json_records(path: Path) -> list[dict[str, Any]]:
+class TranscriptUnreadableError(ValueError):
+    """Indica JSON invalido no atribuible a una ultima linea truncada."""
+
+
+def _read_json_records(path: Path) -> tuple[list[dict[str, Any]], bool]:
     """Before: `path` es un transcript JSONL legible.
 
-    During: lee cada linea, omitiendo JSON invalido y valores que no sean objetos.
-    After: devuelve los eventos interpretables sin modificar el transcript.
+    During: lee cada linea y distingue corrupcion intermedia de truncado final.
+    After: devuelve eventos interpretables y si existe una linea invalida no final.
     """
     records: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8", errors="ignore") as handle:
-        for line in handle:
+    with path.open(encoding="utf-8") as handle:
+        lines = handle.readlines()
+        for index, line in enumerate(lines):
+            if not line.strip():
+                continue
             try:
                 value = json.loads(line)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as exc:
+                if index != len(lines) - 1 or line.endswith(("\n", "\r")):
+                    raise TranscriptUnreadableError(
+                        f"linea JSON invalida en {path.name}:{index + 1}"
+                    ) from exc
                 continue
             if isinstance(value, dict):
                 records.append(value)
-    return records
+    return records, False
+
+
+def _json_records(path: Path) -> list[dict[str, Any]]:
+    """Before: `path` es un transcript JSONL legible.
+
+    During: delega la lectura al lector que aplica la regla de truncado final.
+    After: devuelve los eventos interpretables; propaga la corrupcion intermedia.
+    """
+    return _read_json_records(path)[0]
 
 
 def _content_text(value: object) -> str:
@@ -231,34 +252,55 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--project-dir", type=Path, action="append", required=True)
     parser.add_argument("--marker", action="append", required=True)
     parser.add_argument("--default-pre", type=int, default=550_000)
-    parser.add_argument("--prepare-at", type=int, default=380_000)
+    parser.add_argument("--hito", type=int, default=550_000)
+    parser.add_argument("--prepare-at", type=int, default=None)
+    parser.add_argument("--require-single", action="store_true", default=False)
+    parser.add_argument("--marker-exact", action="store_true", default=False)
     parser.add_argument("--alert-ops-dir", type=Path, default=None)
     parser.add_argument("--alert-dry-run", action="store_true")
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:  # noqa: C901
     """Before: argv contiene los directorios, marcadores y umbrales del vuelo.
 
     During: selecciona transcripts, imprime la tabla y opcionalmente avisa en rc 4.
-    After: devuelve el codigo de salida funcional del contrato.
+    After: devuelve 0/2/3/4/5/6/7 segun la lectura y la entrega del aviso.
     """
     args = _parser().parse_args(argv)
-    if args.default_pre <= 0 or args.prepare_at < 0:
-        print("ERROR: los umbrales deben ser positivos", file=sys.stderr)
+    if args.default_pre <= 0:
+        print("ERROR: default-pre debe ser positivo", file=sys.stderr)
+        return 2
+    if args.hito != 550_000:
+        print("ERROR: hito debe ser exactamente 550000", file=sys.stderr)
+        return 2
+    if args.prepare_at is not None and not 0 < args.prepare_at < args.hito:
+        print("ERROR: prepare-at debe estar entre 1 y 549999", file=sys.stderr)
         return 2
     measurements: list[dict[str, Any]] = []
-    try:
-        for path in _transcript_paths(args.project_dir):
+    unreadable: str | None = None
+    for path in _transcript_paths(args.project_dir):
+        try:
             records = _json_records(path)
-            if any(marker in _first_user_text(records) for marker in args.marker):
+            text = _first_user_text(records)
+            if any(
+                (re.search(re.escape(marker) + r"(?![\w])", text) is not None)
+                if args.marker_exact
+                else marker in text
+                for marker in args.marker
+            ):
                 measurements.append(_measure(path, args.default_pre))
-    except (OSError, ValueError) as exc:
-        print(f"ERROR: no se pudo leer un transcript: {exc}", file=sys.stderr)
-        return 2
+        except (OSError, UnicodeDecodeError, ValueError) as exc:  # noqa: PERF203
+            unreadable = str(exc)
+    if unreadable is not None and not measurements:
+        print(f"ERROR: transcript ilegible o corrupto: {unreadable}", file=sys.stderr)
+        return 6
     if not measurements:
         print("ERROR: ningun transcript casa con los marcadores", file=sys.stderr)
         return 2
+    if args.require_single and len(measurements) > 1:
+        print("ERROR: lectura ambigua: mas de un transcript coincide", file=sys.stderr)
+        return 7
 
     total_pre = sum(sum(item["pre"]) for item in measurements)
     accumulated_now = sum(item["now"] for item in measurements)
@@ -279,16 +321,23 @@ def main(argv: list[str] | None = None) -> int:
         f"{accumulated_now} = {accumulated} tokens (actual del tramo vivo={live_now}); "
         f"compactaciones={compactations} (estimadas a {args.default_pre}: {estimated})"
     )
-    if compactations >= 1 or accumulated >= args.default_pre:
+    if compactations >= 1 or accumulated >= args.hito:
+        alert_rc = 0
         if args.alert_ops_dir is not None:
-            _emit_alert(
+            alert_rc = _emit_alert(
                 args.alert_ops_dir, args.alert_dry_run, accumulated, compactations
             )
+        if alert_rc == 2:
+            print("ERROR: aviso urgente fallido", file=sys.stderr)
+            return 2
         print("ESTADO: CERRAR_Y_SALTAR")
         return 4
-    if live_now >= args.prepare_at:
+    if args.prepare_at is not None and live_now >= args.prepare_at:
         print("ESTADO: PREPARA")
         return 3
+    if not any(item["msgs"] for item in measurements):
+        print("ERROR: lectura vacia: cero eventos de uso", file=sys.stderr)
+        return 5
     print("ESTADO: OK")
     return 0
 

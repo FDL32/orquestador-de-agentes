@@ -100,7 +100,7 @@ def test_rc3_when_current_context_reaches_prepare_threshold(
     """
     _write_transcript(tmp_path / "a.jsonl", "Eres CO-9, x", [380_000])
 
-    rc, stdout, _stderr = _run(tmp_path, capsys)
+    rc, stdout, _stderr = _run(tmp_path, capsys, "--prepare-at", "380000")
 
     assert rc == 3
     assert "ESTADO: PREPARA" in stdout
@@ -174,3 +174,84 @@ def test_rc4_alert_uses_dynamic_module_only_in_dry_run(tmp_path: Path, capsys) -
     assert "DRY-RUN notify" in stdout
     assert "URGENTE" in stdout
     assert not (ops_dir / "comms_ledger.jsonl").exists()
+
+
+def test_prepare_is_disabled_without_explicit_flag(tmp_path: Path, capsys) -> None:
+    _write_transcript(tmp_path / "a.jsonl", "Eres CO-9, x", [380_000])
+
+    rc, stdout, _stderr = _run(tmp_path, capsys)
+
+    assert rc == 0
+    assert "ESTADO: OK" in stdout
+
+
+def test_invalid_hito_and_prepare_at_are_named_errors(tmp_path: Path, capsys) -> None:
+    _write_transcript(tmp_path / "a.jsonl", "Eres CO-9, x", [1_000])
+
+    rc, _stdout, stderr = _run(tmp_path, capsys, "--hito", "1")
+    assert rc == 2
+    assert "hito" in stderr.lower()
+
+    rc, _stdout, stderr = _run(tmp_path, capsys, "--prepare-at", "550000")
+    assert rc == 2
+    assert "prepare-at" in stderr.lower()
+
+
+def test_empty_matching_transcript_is_rc5(tmp_path: Path, capsys) -> None:
+    _write_transcript(tmp_path / "a.jsonl", "Eres CO-9, x", [])
+
+    rc, _stdout, stderr = _run(tmp_path, capsys)
+
+    assert rc == 5
+    assert "vac" in stderr.lower()
+
+
+def test_require_single_rejects_ambiguous_match(tmp_path: Path, capsys) -> None:
+    _write_transcript(tmp_path / "a.jsonl", "Eres CO-9, x", [1_000])
+    _write_transcript(tmp_path / "b.jsonl", "Eres CO-9, y", [1_000])
+
+    rc, _stdout, stderr = _run(tmp_path, capsys, "--require-single")
+
+    assert rc == 7
+    assert "ambigu" in stderr.lower()
+
+
+def test_marker_exact_does_not_match_longer_marker(tmp_path: Path, capsys) -> None:
+    _write_transcript(tmp_path / "a.jsonl", "Eres CO-277, x", [1_000])
+
+    rc, _stdout, stderr = _run(tmp_path, capsys, "--marker-exact")
+
+    assert rc == 2
+    assert "ningun transcript" in stderr
+
+
+def test_invalid_non_final_line_is_rc6_but_truncated_final_line_is_ignored(
+    tmp_path: Path, capsys
+) -> None:
+    path = tmp_path / "a.jsonl"
+    path.write_text(
+        json.dumps({"type": "user", "message": {"content": "Eres CO-9"}})
+        + "\nnot-json\n",
+        encoding="utf-8",
+    )
+    rc, _stdout, stderr = _run(tmp_path, capsys)
+    assert rc == 6
+    assert "ilegible" in stderr.lower()
+
+    path.write_text(
+        json.dumps({"type": "user", "message": {"content": "Eres CO-9"}})
+        + '\n{"type":"assistant"',
+        encoding="utf-8",
+    )
+    rc, _stdout, _stderr = _run(tmp_path, capsys)
+    assert rc == 5
+
+
+def test_failed_alert_overrides_hito_rc(tmp_path: Path, capsys, monkeypatch) -> None:
+    _write_transcript(tmp_path / "a.jsonl", "Eres CO-9, x", [1_000], compact_at=0)
+    monkeypatch.setattr(ctx_acumulado, "_emit_alert", lambda *args: 2)
+
+    rc, _stdout, stderr = _run(tmp_path, capsys, "--alert-ops-dir", str(tmp_path))
+
+    assert rc == 2
+    assert "aviso" in stderr.lower()
