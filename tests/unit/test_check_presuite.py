@@ -776,16 +776,44 @@ def test_ps3_runs_real_backlog_contract_on_broken_and_valid_backlogs(
     results = {}
     for broken in (True, False):
         root = _init_repo(tmp_path / ("destino-roto" if broken else "destino-sano"))
-        shutil.copytree(ROOT / "scripts", root / "scripts", dirs_exist_ok=True)
         _write_destination_backlog(root, broken=broken)
-        monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
         _patch_unrelated_presuite_steps(monkeypatch, "check_backlog_contract.py")
         results[broken] = check_presuite._step_commands(
-            "destino", root, root, "a" * 40
+            "destino", root, ROOT, "a" * 40
         )["PS3"]
 
     assert results[True][0] != 0
     assert results[False][0] == 0, results
+
+
+def test_ps3_explicit_project_root_wins_over_environment(tmp_path, monkeypatch):
+    """Before: AGENT_PROJECT_ROOT may point at an unrelated root.
+    During: run real PS3 with an explicit destination project root.
+    After: PS3 reports the backlog from the explicit destination root.
+    """
+    root = _init_repo(tmp_path / "destino-sano")
+    unrelated = _init_repo(tmp_path / "raiz-no-relacionada")
+    _write_destination_backlog(root, broken=False)
+    _write_destination_backlog(unrelated, broken=True)
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(unrelated))
+    _patch_unrelated_presuite_steps(monkeypatch, "check_backlog_contract.py")
+
+    ps3 = check_presuite._step_commands("destino", root, ROOT, "a" * 40)["PS3"]
+
+    assert ps3[0] == 0, ps3
+
+
+def test_ps3_is_not_applicable_for_motor(tmp_path, monkeypatch):
+    """Before: PS3 is destination-only.
+    During: invoke motor presuite steps under arbitrary conditions.
+    After: PS3 remains exactly not-applicable.
+    """
+    root = _init_repo(tmp_path / "motor")
+    _patch_unrelated_presuite_steps(monkeypatch, "check_backlog_contract.py")
+
+    ps3 = check_presuite._step_commands("motor", root, ROOT, "a" * 40)["PS3"]
+
+    assert ps3 == (0, "not-applicable", 0.0)
 
 
 def test_ps9_runs_real_guard_wiring_against_new_unwired_guard(tmp_path, monkeypatch):

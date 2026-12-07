@@ -594,6 +594,20 @@ def _ps11_observation(root: Path, motor_root: Path) -> tuple[int, str, float]:
     return 0, "GREEN: PS11 riesgo rojo de suite sin violaciones", duration
 
 
+def _ps3_observation(root: Path, motor_root: Path) -> tuple[int, str, float]:
+    """Before: PS3 must validate the destination backlog from a linked motor.
+    During: invoke the motor-owned checker as a real subprocess with the
+        destination root explicit, so neither cwd nor AGENT_PROJECT_ROOT can
+        redirect the observation.
+    After: return the checker's subprocess observation for the destination.
+    """
+    script = motor_root / _script_path("scripts", "check_backlog_contract.py")
+    return _run(
+        [sys.executable, str(script), "--project-root", str(root)],
+        root,
+    )
+
+
 def _step_commands(
     repo: str,
     root: Path,
@@ -640,7 +654,7 @@ def _step_commands(
         result[name] = (rc2, out2, d2)
 
     if repo == "destino":
-        command_step("PS3", _script_path("scripts", "check_backlog_contract.py"))
+        result["PS3"] = _ps3_observation(root, motor_root)
     else:
         result["PS3"] = (0, "not-applicable", 0.0)
     if repo == "destino":
