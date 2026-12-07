@@ -283,6 +283,8 @@ def test_latido_tick_blocks_are_versioned_and_addendum_is_empty_by_default() -> 
     assert supervisor_block.count("ctx_tick.py") == 2
     assert coord_block.count("--role coordinadora") == 2
     assert supervisor_block.count("--role supervisora") == 2
+    assert "--session-code {{ID_SUPERVISORA}}" in coord_block
+    assert "--session-code {{ID_COORDINADORA}}" in supervisor_block
     assert "## Addendum del vuelo" in text
     assert "- fuente:" in text
     assert "- dueno:" in text

@@ -348,11 +348,14 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             state, reason = "FALLO", "entrega_aviso_fallida"
             _notify_user(args, "No se pudo entregar el aviso de contexto")
     if relevo:
-        state_data = (
-            json.loads(state_path.read_text(encoding="utf-8"))
-            if state_path.exists()
-            else {"sessions": {}}
-        )
+        try:
+            state_data = (
+                json.loads(state_path.read_text(encoding="utf-8"))
+                if state_path.exists()
+                else {"sessions": {}}
+            )
+        except (OSError, ValueError):
+            state_data = {"sessions": {}}
         state_data.setdefault("sessions", {}).pop(
             f"{args.role}:{args.session_code}", None
         )
