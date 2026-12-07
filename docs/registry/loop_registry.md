@@ -81,7 +81,7 @@ Y como cualquier `status` distinto de `active` puede sacar al backend de los buc
 | BA251 | anthropic_api | claude-sonnet-5-5 | active |
 | BA252 | claude | sonnet | active |
 | BA253 | claude | opus | active |
-| BA254 | codex | gpt-6.1-sol | active |
+| BA254 | codex | gpt-6.1-sol | deprecated |
 | BA255 | kilo | nan/glm5.3 | active |
 | BA256 | opencode | nan/deepseek-v4-flash | active |
 | BA257 | opencode | nan/mimo-v2.6-flash | active |
@@ -102,6 +102,7 @@ Y como cualquier `status` distinto de `active` puede sacar al backend de los buc
 | BA270 | antigravity | gemini-3.8-flash-high | deprecated |
 | BA271 | antigravity | gemini-4-hydrogen-medium | active |
 | BA273 | opencode | nan/qwen4-35b-a3b | active |
+| BA274 | codex | gpt-6.2-sol | active |
 | BA28 | nan_api | hy4 | deprecated |
 | BA29 | nan_api | qwen3.8-max | deprecated |
 | BA30 | groq_api | qwen/qwen3.8-27b | active |

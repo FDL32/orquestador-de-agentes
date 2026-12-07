@@ -993,11 +993,11 @@
       "backend": "codex",
       "lens_class": "texto",
       "channel": "agent",
-      "model": "gpt-6.1-sol",
+      "model": "gpt-6.2-sol",
       "context": "diff-o-artefacto-publico",
       "write": false,
       "data_sensitivity": "public",
-      "backend_key": "BA254",
+      "backend_key": "BA274",
       "repo_scope": "destino"
     },
     "challenger_subq_savant": {
@@ -2094,7 +2094,7 @@
         "lens_class": "texto",
         "model": "gpt-6.1-sol",
         "backend_version": null,
-        "status": "active",
+        "status": "deprecated",
         "lab": "OpenAI",
         "family": "codex",
         "tier": "full",
@@ -2521,6 +2521,31 @@
           "base"
         ],
         "nivel_max": "base"
+      },
+      "BA274": {
+        "backend": "codex",
+        "lens_class": "texto",
+        "model": "gpt-6.2-sol",
+        "backend_version": null,
+        "status": "active",
+        "lab": "OpenAI",
+        "family": "codex",
+        "tier": "full",
+        "generation": 3,
+        "variant": "sol",
+        "uso_restringido": true,
+        "uso_restringido_nota": "WOT-2026-161s: uso restringido (gpt-6.2-sol consume mucho); no veto",
+        "nivel": "premium",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "suscripcion_codex",
+        "limite": null,
+        "uso_maximo": "premium",
+        "nivel_decidido_por": "WOT-2026-284a (ronda 2): alta por refresco de modelo gpt-6.1-sol -> gpt-6.2-sol; orden del usuario 2026-12-07; BA254 pasa a deprecated (append-only)",
+        "niveles": [
+          "premium"
+        ],
+        "nivel_max": "premium"
       },
       "BA210": {
         "backend": "subq_api",

@@ -147,10 +147,12 @@ def test_c05_existing_backend_entries_are_unchanged():
         "BA15": "deprecated",
         "BA16": "deprecated",
         "BA25": "deprecated",
+        # WOT-2026-284a (ronda 2): refresco de modelo gpt-6.1-sol -> gpt-6.2-sol
+        # (BA274, clave nueva). BA254 pasa a deprecated (append-only: solo status
+        # cambia, backend/model se conservan tal cual en el baseline).
+        "BA254": "deprecated",
     }
     for key, entry in baseline.items():
-        if key == "BA254":
-            continue
         if key in migrated_status:
             assert {
                 field: current[key].get(field) for field in entry if field != "status"
@@ -160,8 +162,6 @@ def test_c05_existing_backend_entries_are_unchanged():
         else:
             assert {field: current[key].get(field) for field in entry} == entry, key
     assert {key: current[key]["status"] for key in migrated_status} == migrated_status
-    ba254_expected = baseline["BA254"]
-    assert {key: current["BA254"].get(key) for key in ba254_expected} == ba254_expected
 
 
 def test_c09_new_pairs_have_family_map_entry():
