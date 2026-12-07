@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -127,18 +128,21 @@ def _atomic_state(path: Path, data: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
-def _alert(args: argparse.Namespace, key: str, message: str) -> int:
+def _alert(
+    args: argparse.Namespace,
+    key: str,
+    message: str,
+    level: str = "URGENTE",
+) -> int:
     """Before: `args.ops_dir` es el directorio de operaciones.
 
-    During: emite un evento mediante comms_alert.event.
+    During: emite un evento mediante comms_alert.event con el nivel solicitado.
     After: devuelve literalmente el rc del aviso o 2 si no pudo cargarse.
     """
     try:
         module = _load_sibling("comms_alert.py")
         module.configure(str(args.ops_dir))
-        return int(
-            module.event(key, "URGENTE", args.session_code, message, False, False)
-        )
+        return int(module.event(key, level, args.session_code, message, False, False))
     except (AttributeError, ImportError, OSError, TypeError, ValueError) as exc:
         print(f"ERROR: aviso no entregado: {exc}", file=sys.stderr)
         return 2
@@ -180,6 +184,35 @@ def _parse_measurement(output: str) -> tuple[int, int]:
 
     match = re.search(r"= (\d+) tokens .*?compactaciones=(\d+)", output)
     return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
+
+def _has_live_transcript(
+    ctx: Any,
+    project_dirs: list[Path],
+    markers: list[str],
+    now: datetime,
+    window_minutes: int,
+) -> bool:
+    """Before: `project_dirs` y `markers` son la identidad ya resuelta.
+
+    During: vuelve a descubrir transcripts, aplica marcador exacto y compara mtime con
+        la ventana temporal del mismo reloj del tick.
+    After: devuelve si al menos un transcript coincidente sigue vivo.
+    """
+    cutoff = now.timestamp() - window_minutes * 60
+    for path in ctx._transcript_paths(project_dirs):
+        try:
+            records = ctx._json_records(path)
+            first_user = ctx._first_user_text(records)
+            matches = any(
+                re.search(re.escape(marker) + r"(?![\w])", first_user) is not None
+                for marker in markers
+            )
+            if matches and path.stat().st_mtime >= cutoff:
+                return True
+        except (OSError, UnicodeDecodeError, ValueError):  # noqa: PERF203
+            continue
+    return False
 
 
 def _line(
@@ -280,24 +313,52 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         _registry_after, registry_after = _read_json(args.session_registry)
     except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
         roster_after, registry_after = "", ""
-    if roster_after != roster_snapshot or registry_after != registry_snapshot:
+    relevo = roster_after != roster_snapshot or registry_after != registry_snapshot
+    if relevo:
         state, reason, accumulated, compactations = (
             "NO_MEDIDO",
             "transcript_no_vivo_no_coincide_sesion_activa",
             0,
             0,
         )
-        rc = 5
+    try:
+        now = datetime.fromisoformat(args.now) if args.now else datetime.now()
+    except ValueError:
+        print(_line(args.session_code, "FALLO", 0, 0, "reloj_invalido", "no_aplica"))
+        return 1
+    if state in {"OK", "PREPARA", "HITO"} and not _has_live_transcript(
+        ctx, project_dirs, args.marker, now, args.window_minutes
+    ):
+        state, reason, accumulated, compactations = (
+            "NO_MEDIDO",
+            "transcript_no_vivo_no_coincide_sesion_activa",
+            0,
+            0,
+        )
     alert_status = "no_aplica"
     if state in {"OK", "PREPARA", "HITO"}:
+        args.level = "URGENTE" if state == "HITO" else "AVISO"
         alert_rc = _alert(
-            args, f"ctx_tick:{args.session_code}", f"CTX {state} {args.session_code}"
+            args,
+            f"ctx_tick:{args.session_code}",
+            f"CTX {state} {args.session_code}",
+            "URGENTE" if state == "HITO" else "AVISO",
         )
         alert_status = {0: "ok", 10: "limitado", 2: "fallido"}.get(alert_rc, "fallido")
         if alert_rc == 2:
             state, reason = "FALLO", "entrega_aviso_fallida"
             _notify_user(args, "No se pudo entregar el aviso de contexto")
-    if state == "NO_MEDIDO":
+    if relevo:
+        state_data = (
+            json.loads(state_path.read_text(encoding="utf-8"))
+            if state_path.exists()
+            else {"sessions": {}}
+        )
+        state_data.setdefault("sessions", {}).pop(
+            f"{args.role}:{args.session_code}", None
+        )
+        _atomic_state(state_path, state_data)
+    elif state == "NO_MEDIDO":
         try:
             state_data = (
                 json.loads(state_path.read_text(encoding="utf-8"))

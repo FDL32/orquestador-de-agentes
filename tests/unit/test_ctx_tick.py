@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 
@@ -122,3 +123,217 @@ def test_atomic_state_escalates_on_three_distinct_buckets(
     assert state.exists()
     assert "ctx_tick_consulta:s1" in alerts
     assert len(json.loads(state.read_text(encoding="utf-8"))["sessions"]) == 1
+
+
+def _state(tmp_path: Path) -> Path:
+    return tmp_path / "ops" / "state.json"
+
+
+def test_relevo_reinicia_escalada(tmp_path: Path, capsys, monkeypatch) -> None:
+    roster, registry = _setup(tmp_path)
+    transcript = tmp_path / "a.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "user", "message": {"content": "CO-28"}}) + "\n",
+        encoding="utf-8",
+    )
+    alerts: list[str] = []
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: alerts.append(args[1]) or 0)
+    for now in ("2026-12-07T10:00:00", "2026-12-07T10:10:00"):
+        ctx_tick.main(
+            _args(
+                tmp_path,
+                roster,
+                registry,
+                "--state-file",
+                str(_state(tmp_path)),
+                "--now",
+                now,
+            )
+        )
+    original_read_json = ctx_tick._read_json
+    changed = False
+
+    def read_json_with_relevo(path: Path):
+        nonlocal changed
+        result = original_read_json(path)
+        if path == roster and not changed:
+            changed = True
+            path.write_text(json.dumps({"version": 2}), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(ctx_tick, "_read_json", read_json_with_relevo)
+    alerts.clear()
+    ctx_tick.main(
+        _args(
+            tmp_path,
+            roster,
+            registry,
+            "--state-file",
+            str(_state(tmp_path)),
+            "--now",
+            "2026-12-07T10:20:00",
+        )
+    )
+    capsys.readouterr()
+    data = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    assert data["sessions"].get("coordinadora:s1", {}).get("count", 0) == 0
+    assert "ctx_tick_consulta:s1" not in alerts
+
+
+def test_same_bucket_counts_once(tmp_path: Path, capsys, monkeypatch) -> None:
+    roster, registry = _setup(tmp_path)
+    (tmp_path / "a.jsonl").write_text(
+        json.dumps({"type": "user", "message": {"content": "CO-27"}}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+    for _ in range(3):
+        ctx_tick.main(
+            _args(
+                tmp_path,
+                roster,
+                registry,
+                "--state-file",
+                str(_state(tmp_path)),
+                "--now",
+                "2026-12-07T10:01:00",
+            )
+        )
+    capsys.readouterr()
+    entry = json.loads(_state(tmp_path).read_text(encoding="utf-8"))["sessions"][
+        "coordinadora:s1"
+    ]
+    assert entry["count"] == 1
+
+
+def test_valid_reading_resets_escalation(tmp_path: Path, capsys, monkeypatch) -> None:
+    roster, registry = _setup(tmp_path)
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+    for now in ("2026-12-07T10:00:00", "2026-12-07T10:10:00"):
+        ctx_tick.main(
+            _args(
+                tmp_path,
+                roster,
+                registry,
+                "--state-file",
+                str(_state(tmp_path)),
+                "--now",
+                now,
+            )
+        )
+    _write_transcript(tmp_path / "a.jsonl", "sesion CO-27 lista", 1_000)
+    ctx_tick.main(
+        _args(
+            tmp_path,
+            roster,
+            registry,
+            "--state-file",
+            str(_state(tmp_path)),
+            "--now",
+            "2026-12-07T10:20:00",
+        )
+    )
+    capsys.readouterr()
+    assert (
+        "coordinadora:s1"
+        not in json.loads(_state(tmp_path).read_text(encoding="utf-8"))["sessions"]
+    )
+
+
+def test_alert_rc10_is_limited(tmp_path: Path, capsys, monkeypatch) -> None:
+    roster, registry = _setup(tmp_path)
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 10)
+    ctx_tick.main(_args(tmp_path, roster, registry))
+    output = capsys.readouterr().out
+    assert "estado=OK" in output
+    assert "aviso=limitado" in output
+
+
+def test_alert_rc2_fails_and_notifies(tmp_path: Path, capsys, monkeypatch) -> None:
+    roster, registry = _setup(tmp_path)
+    notified: list[str] = []
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 2)
+    monkeypatch.setattr(
+        ctx_tick, "_notify_user", lambda args, message: notified.append(message)
+    )
+    ctx_tick.main(_args(tmp_path, roster, registry))
+    output = capsys.readouterr().out
+    assert "estado=FALLO" in output
+    assert "motivo=entrega_aviso_fallida" in output
+    assert "aviso=fallido" in output
+    assert notified
+
+
+def test_rc6_translates_to_named_failure(tmp_path: Path, capsys, monkeypatch) -> None:
+    roster, registry = _setup(tmp_path)
+    path = tmp_path / "a.jsonl"
+    path.write_text(
+        json.dumps({"type": "user", "message": {"content": "CO-27"}}) + "\nnot-json\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+    ctx_tick.main(_args(tmp_path, roster, registry))
+    output = capsys.readouterr().out
+    assert "estado=FALLO" in output
+    assert "motivo=transcript_ilegible" in output
+
+
+def test_rc5_and_rc7_are_named_no_measurement(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    roster, registry = _setup(tmp_path)
+    path = tmp_path / "a.jsonl"
+    path.write_text(
+        json.dumps({"type": "user", "message": {"content": "CO-27"}}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+    ctx_tick.main(_args(tmp_path, roster, registry))
+    assert "motivo=lectura_vacia" in capsys.readouterr().out
+    _write_transcript(tmp_path / "b.jsonl", "CO-27", 1_000)
+    ctx_tick.main(_args(tmp_path, roster, registry))
+    assert "motivo=lectura_ambigua" in capsys.readouterr().out
+
+
+def test_dead_transcript_counts_for_escalation(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    roster, registry = _setup(tmp_path)
+    os.utime(tmp_path / "a.jsonl", (0, 0))
+    alerts: list[str] = []
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: alerts.append(args[1]) or 0)
+    ctx_tick.main(
+        _args(
+            tmp_path,
+            roster,
+            registry,
+            "--now",
+            "2026-12-07T10:00:00",
+            "--window-minutes",
+            "30",
+        )
+    )
+    output = capsys.readouterr().out
+    assert "motivo=transcript_no_vivo_no_coincide_sesion_activa" in output
+    assert not alerts
+
+
+def test_state_file_outside_ops_is_named_failure(tmp_path: Path, capsys) -> None:
+    roster, registry = _setup(tmp_path)
+    rc = ctx_tick.main(
+        _args(
+            tmp_path, roster, registry, "--state-file", str(tmp_path / "outside.json")
+        )
+    )
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "state_file_fuera_de_ops_dir" in captured.err
+
+
+def test_marker_is_required_by_argparse(tmp_path: Path) -> None:
+    try:
+        ctx_tick.main(["--project-dir", str(tmp_path)])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("argparse debia rechazar marker ausente")
