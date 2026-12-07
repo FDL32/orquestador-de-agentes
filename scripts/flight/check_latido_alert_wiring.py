@@ -1700,6 +1700,31 @@ def _same(a: Path, b: Path) -> bool:
         return False
 
 
+def _role_block_coverage(
+    role: str, text: str, checker: _Checker, fallback: list[_Order]
+) -> list[_Order]:
+    """Ordenes que cubren el inventario del rol (por bloque versionado si existe).
+
+    Before: ``text`` es un latido ya leido y ``fallback`` las ordenes evaluadas de todo el
+    texto. During: si el latido contiene exactamente un bloque versionado del rol, evalua
+    SOLO las ordenes de ese bloque para que un rol no cubra su inventario con las ordenes
+    del otro bloque. After: devuelve las ordenes de cobertura; sin bloque unico, ``fallback``.
+    """
+    opening, closing = _TICK_BLOCK_MARKERS[role]
+    if text.count(opening) != 1 or text.count(closing) != 1:
+        return fallback
+    block_start = text.index(opening) + len(opening)
+    block_end = text.index(closing)
+    if block_end <= block_start:
+        return fallback
+    block_orders, _block_problems = extract_orders(text[block_start:block_end])
+    return [
+        checker.evaluate(line, order_text)
+        for line, order_text in block_orders
+        if _is_candidate(order_text)
+    ]
+
+
 # ----------------------------------------------------------------------------- informe
 def evaluate_latido(
     role: str,
@@ -1774,10 +1799,11 @@ def evaluate_latido(
                 "falta una orden GO valida con --go-id --what --flight-dir --owner",
             )
         )
+    coverage: list[_Order] = _role_block_coverage(role, text, checker, evaluated)
     used: set[int] = set()
     for script, required, forbidden in inventory[role]:
         forbidden_orders = [
-            o for o in evaluated if o.script == script and forbidden & o.flags
+            o for o in coverage if o.script == script and forbidden & o.flags
         ]
         if script == "tick_trace.py" and forbidden_orders:
             findings.append(
@@ -1795,7 +1821,7 @@ def evaluate_latido(
             and o.script == script
             and required <= o.flags
             and not (forbidden & o.flags)
-            for i, o in enumerate(evaluated)
+            for i, o in enumerate(coverage)
         ):
             need = " ".join(sorted(required)) or "(orden normal)"
             nope = f" sin {' '.join(sorted(forbidden))}" if forbidden else ""
@@ -1808,7 +1834,7 @@ def evaluate_latido(
             used.add(
                 next(
                     i
-                    for i, o in enumerate(evaluated)
+                    for i, o in enumerate(coverage)
                     if i not in used
                     and o.valid
                     and o.script == script
