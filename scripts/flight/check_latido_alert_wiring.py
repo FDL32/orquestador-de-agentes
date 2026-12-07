@@ -115,6 +115,7 @@ _SCRIPTS = (
     "check_roster_matches_acting_thread.py",
     "post_relevo_check.py",
     "stop_consult_mode.py",
+    "ctx_tick.py",
 )
 _CANONICAL_SCRIPT_PATHS = {
     "check_roster_matches_acting_thread.py": Path("scripts")
@@ -224,9 +225,7 @@ def _load_tick_trace_contract() -> tuple[tuple[str, ...], object, object]:
 def _unsupported_spec_details(spec: _OptionSpec) -> tuple[str, ...]:
     """Enumera metadatos del productor que el checker aun no puede ejecutar."""
     details = set(spec.unsupported)
-    if spec.choices is not None:
-        details.add("choices")
-    if spec.type_name is not None:
+    if spec.type_name is not None and spec.type_name not in {"int", "str", "Path"}:
         details.add("type")
     if spec.mutex is not None:
         details.add("mutex")
@@ -1526,6 +1525,7 @@ class _Checker:
                 order.bad(f"{name}: valor ausente o con apariencia de flag")
             else:
                 self._check_tick_trace_value(order, script, name, inline)
+                self._check_modeled_value(order, spec, name, inline)
             return index + 1
         if spec.nargs == "?" and (
             index + 1 >= len(args) or args[index + 1].startswith("-")
@@ -1537,7 +1537,23 @@ class _Checker:
         if args[index + 1] == "" and spec.empty_allowed is False:
             order.bad(f"{name}: valor vacio no permitido para un string obligatorio")
         self._check_tick_trace_value(order, script, name, args[index + 1])
+        self._check_modeled_value(order, spec, name, args[index + 1])
         return index + 2
+
+    @staticmethod
+    def _check_modeled_value(
+        order: _Order, spec: _OptionSpec, name: str, value: str
+    ) -> None:
+        """Validate argparse choices and supported scalar types."""
+        if _PLACEHOLDER_RE.fullmatch(value):
+            return
+        if spec.choices is not None and value not in spec.choices:
+            order.bad(f"{name}: valor fuera de choices: {value}")
+        if spec.type_name == "int":
+            try:
+                int(value)
+            except ValueError:
+                order.bad(f"{name}: valor no es int: {value}")
 
     def _check_tick_trace_value(
         self, order: _Order, script: str, name: str, value: str
@@ -2120,8 +2136,12 @@ def _actions_from_parser(
                     tuple(
                         detail
                         for detail, present in (
-                            ("choices", action.choices is not None),
-                            ("type", action.type is not None),
+                            (
+                                "type",
+                                action.type is not None
+                                and getattr(action.type, "__name__", None)
+                                not in {"int", "str", "Path"},
+                            ),
                             (
                                 "mutex",
                                 mutex_by_action.get(action) is not None,
@@ -2303,6 +2323,7 @@ def _derive_script_options() -> dict[str, dict[str, tuple[bool, bool, bool]]]:
         "flight_stall_check.py",
         "quota_tick.py",
         "tick_trace.py",
+        "ctx_tick.py",
     ):
         path = flight / name
         if path.exists():

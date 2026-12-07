@@ -2687,6 +2687,36 @@ def test_marked_predecessor_gets_tick_block_from_real_template(tmp_path: Path) -
         assert signature in output
 
 
+def test_marked_v2_blocks_are_replaced_in_place_with_ctx_tick(tmp_path: Path) -> None:
+    """D1: ambos bloques versionados se reparan sin duplicar sus marcas."""
+    predecessor = tmp_path / "marked-v2.md"
+    source = PREDECESSOR.read_text(encoding="utf-8")
+    source = source.replace(
+        "]\n",
+        "]\n"
+        + "<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->\n"
+        + "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->\n"
+        + "<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->\n"
+        + "<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->\n",
+        1,
+    )
+    predecessor.write_text(source, encoding="utf-8")
+
+    rc, output = render_latido(
+        predecessor,
+        json.loads(ROSTER.read_text(encoding="utf-8")),
+        2,
+        _juicios_sucesor(),
+    )
+
+    assert rc == 0
+    assert output.count(render_latido_module._TICK_VERSION_MARKER) == 1
+    assert output.count(render_latido_module._TICK_BLOCK_END) == 1
+    assert output.count(render_latido_module._TICK_SUPERVISORA_MARKER) == 1
+    assert output.count(render_latido_module._TICK_SUPERVISORA_END) == 1
+    assert output.count("ctx_tick.py") >= 2
+
+
 def test_template_tick_mutant_fails_marked_migration(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -2735,6 +2765,22 @@ def test_reduce_roster_tolera_ancestro_directo() -> None:
     assert set(reduced["active_roles"]) == {"orquestador", "supervisor"}
 
 
+def test_reduce_roster_acepta_ctx_umbrales() -> None:
+    """WOT-2026-226e: el renderer no rechaza la configuracion viva de contexto."""
+    real = _real_roster()
+    real["ctx_umbrales"] = {"prepare_at": 400000}
+
+    reduced, errors = reduce_roster(real)
+
+    assert errors == []
+    assert reduced is not None
+
+
+def test_tick_required_signatures_include_ctx_tick() -> None:
+    """D1: toda migracion versionada exige la medicion de contexto."""
+    assert "ctx_tick.py" in render_latido_module._TICK_REQUIRED_SIGNATURES
+
+
 def test_m01_cascada_derivada_respeta_constante_nominal(tmp_path: Path) -> None:
     """Require R2 to retain at most the named cascade bound."""
 
@@ -2769,7 +2815,7 @@ def test_m02_citas_go_del_paso9_respetan_constante_nominal(tmp_path: Path) -> No
         rc, output = render_latido(predecessor, roster, go_index, judgements)
         citations = len(
             re.findall(
-                r"El salto CO-\d+ -> CO-\d+ usa?o? la linea", _step9_line(output)
+                r"El salto CO-\d+ -> CO-\d+ usando la linea", _step9_line(output)
             )
         )
         measurements.append((label, rc, output, citations))
@@ -2853,7 +2899,7 @@ def test_m04_doble_derivacion_no_hace_crecer_cascada_ni_citas(
         second_entries = len(re.findall(r"CO-\d+ \(mcp:", _cascade_text(second_output)))
         second_citations = len(
             re.findall(
-                r"El salto CO-\d+ -> CO-\d+ usa?o? la linea",
+                r"El salto CO-\d+ -> CO-\d+ usando la linea",
                 _step9_line(second_output),
             )
         )

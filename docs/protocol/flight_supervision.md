@@ -175,11 +175,13 @@ congelado de 136c bajo `tests/fixtures/`, que no se edita.
 ### Umbrales de relevo por contexto (fuente de cifras: flight_roster.json)
 
 Este bloque distingue un aviso de preparacion de una alarma fuerte.
-PRECEDENCIA: las cifras operativas viven en `flight_roster.json` del vuelo vivo
-y el roster manda sobre toda prosa; este bloque fija semantica, no cifras.
-Hoy el roster no tiene claves de umbral de contexto (medido): este bloque y su
-remision en relief quedan condicionados a la deuda M-7 aceptada en s.1, con
-destino ticket E.
+`flight_roster.json` puede declarar `ctx_umbrales` con la unica clave
+`prepare_at`, que debe ser un entero mayor que 0 y menor que 550000; cualquier
+otra forma es un fallo nombrado. `prepare_at` produce PREPARA solo cuando es
+menor que 550000. El hito P39 es fijo en 550000 tokens o la primera
+compactacion, lo que ocurra antes. Sin `ctx_umbrales` no hay PREPARA por
+defecto. El roster manda sobre toda prosa: este bloque fija semantica, no
+cifras. La deuda M-7 queda cubierta por WOT-2026-226e.
 
 ### Clauses de la regla
 

@@ -2145,14 +2145,12 @@ def test_r5_rechazos_de_politica_estan_declarados():
 @pytest.mark.parametrize(
     "spec",
     [
-        chk._OptionSpec(True, False, False, None, ("x", "y"), None, None),
-        chk._OptionSpec(True, False, False, None, None, "int", None),
         chk._OptionSpec(True, False, False, None, None, None, 0),
         chk._OptionSpec(True, False, False, "+", None, None, None),
     ],
 )
 def test_r5_metadata_argparse_no_modelada_falla_cerrado(spec):
-    """R5 BA03: choices/type/mutex/nargs no modelados nunca pueden dar PASS."""
+    """R5 BA03: mutex/nargs no modelados nunca pueden dar PASS."""
     checker = chk._Checker(Path.cwd(), None, None, {})
     # Inyectamos el contrato del productor en vez de simular una constante manual.
     original = chk._SCRIPT_OPTION_META["comms_alert.py"]
@@ -2161,6 +2159,26 @@ def test_r5_metadata_argparse_no_modelada_falla_cerrado(spec):
         order = chk._Order(1, "orden")
         checker._check_script_arguments(order, ["--x", "valor"], "comms_alert.py")
         assert any("metadata no modelada" in text for _, text in order.problems)
+    finally:
+        chk._SCRIPT_OPTION_META["comms_alert.py"] = original
+
+
+@pytest.mark.parametrize(
+    ("spec", "value", "needle"),
+    [
+        (chk._OptionSpec(True, False, False, None, ("x", "y")), "z", "choices"),
+        (chk._OptionSpec(True, False, False, None, None, "int"), "z", "int"),
+    ],
+)
+def test_r5_metadata_argparse_modelada_valida_valor(spec, value, needle):
+    """R5 BA03: choices e int modelados rechazan valores inválidos."""
+    checker = chk._Checker(Path.cwd(), None, None, {})
+    original = chk._SCRIPT_OPTION_META["comms_alert.py"]
+    try:
+        chk._SCRIPT_OPTION_META["comms_alert.py"] = {"--x": spec}
+        order = chk._Order(1, "orden")
+        checker._check_script_arguments(order, ["--x", value], "comms_alert.py")
+        assert any(needle in text for _, text in order.problems)
     finally:
         chk._SCRIPT_OPTION_META["comms_alert.py"] = original
 
@@ -2433,7 +2451,7 @@ def test_r9_metadata_ruta_alternativa_interna_es_rechazo_explicito(box, capsys):
 
 
 def test_r8_metadata_argparse_se_deriva_de_parser_real(tmp_path):
-    """R8 BA07: choices/type/mutex/nargs se detectan desde un parser productor real."""
+    """R8 BA07: choices/type modelados; mutex/nargs siguen fail-closed."""
     script = tmp_path / "producer.py"
     script.write_text(
         "import argparse\n"
@@ -2447,8 +2465,11 @@ def test_r8_metadata_argparse_se_deriva_de_parser_real(tmp_path):
         encoding="utf-8",
     )
     meta = chk._python_parser_actions(script)
-    assert {"choices", "mutex"}.issubset(meta["--choice"].unsupported)
-    assert "type" in meta["--typed"].unsupported
+    assert meta["--choice"].choices == ("x",)
+    assert "choices" not in meta["--choice"].unsupported
+    assert meta["--typed"].type_name == "int"
+    assert "type" not in meta["--typed"].unsupported
+    assert "mutex" in meta["--choice"].unsupported
     assert "nargs" in meta["--many"].unsupported
 
 

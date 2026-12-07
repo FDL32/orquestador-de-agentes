@@ -149,7 +149,10 @@ _TICK_REQUIRED_SIGNATURES = (
     "check_roster_matches_acting_thread.py",
     "flight_stall_check.py",
     "tick_trace.py",
+    "ctx_tick.py",
 )
+_TICK_SUPERVISORA_MARKER = "<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->"
+_TICK_SUPERVISORA_END = "<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->"
 _TICK_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[2]
     / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
@@ -205,7 +208,7 @@ def _tick_block_present(text: str) -> bool:
     return all(signature in text for signature in _TICK_REQUIRED_SIGNATURES)
 
 
-def _template_tick_block() -> str:
+def _template_tick_block(role: str = "coordinadora") -> str:
     """Read and extract the versioned tick block from the canonical template.
 
     Before: the repository template exists and contains paired version markers.
@@ -221,14 +224,18 @@ def _template_tick_block() -> str:
         raise ValueError(
             f"no se pudo leer la plantilla del bloque de tick: {exc}"
         ) from exc
-    start = template.find(_TICK_VERSION_MARKER)
-    end = template.find(_TICK_BLOCK_END, start + len(_TICK_VERSION_MARKER))
+    if role == "supervisora":
+        marker, block_end = _TICK_SUPERVISORA_MARKER, _TICK_SUPERVISORA_END
+    else:
+        marker, block_end = _TICK_VERSION_MARKER, _TICK_BLOCK_END
+    start = template.find(marker)
+    end = template.find(block_end, start + len(marker))
     if start < 0 or end < 0:
         raise ValueError(
             "la plantilla no contiene el bloque de tick versionado completo"
         )
-    block = template[start : end + len(_TICK_BLOCK_END)]
-    if not _tick_block_present(block):
+    block = template[start : end + len(block_end)]
+    if "ctx_tick.py" not in block:
         raise ValueError(
             "la plantilla del bloque de tick no contiene sus tres comandos"
         )
@@ -246,6 +253,34 @@ def _ensure_tick_block(text: str) -> str:
     After: return text with a present block, preserving CRLF predecessors.
     """
 
+    legacy_signatures = (
+        "check_roster_matches_acting_thread.py",
+        "flight_stall_check.py",
+        "tick_trace.py",
+    )
+    if not any(
+        marker in text for marker in (_TICK_VERSION_MARKER, _TICK_SUPERVISORA_MARKER)
+    ) and all(signature in text for signature in legacy_signatures):
+        return text
+    coord_pair = (text.count(_TICK_VERSION_MARKER), text.count(_TICK_BLOCK_END))
+    sup_pair = (text.count(_TICK_SUPERVISORA_MARKER), text.count(_TICK_SUPERVISORA_END))
+    if coord_pair == (1, 1) and sup_pair == (1, 1):
+        line_ending = "\r\n" if "\r\n" in text else "\n"
+        for marker, block_end, role in (
+            (_TICK_VERSION_MARKER, _TICK_BLOCK_END, "coordinadora"),
+            (_TICK_SUPERVISORA_MARKER, _TICK_SUPERVISORA_END, "supervisora"),
+        ):
+            start = text.index(marker)
+            end = text.index(block_end, start) + len(block_end)
+            block = text[start:end]
+            if "ctx_tick.py" not in block:
+                canonical = (
+                    _template_tick_block(role)
+                    .replace("\r\n", "\n")
+                    .replace("\n", line_ending)
+                )
+                text = text[:start] + canonical + text[end:]
+        return text
     if _tick_block_present(text):
         return text
     if text.count(_TICK_VERSION_MARKER) != 1:
@@ -452,6 +487,7 @@ def reduce_roster(real: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str
         "roster_fixes",
         "cadena_contexto",
         "active_roles",
+        "ctx_umbrales",
     }
     errors.extend(
         f"campo de roster no consumido: {key} en raiz"

@@ -251,7 +251,7 @@ def test_arranque_missing_head_sha_marker_fails_explicitly() -> None:
 def test_latido_missing_motor_root_marker_fails_explicitly() -> None:
     text = TEMPLATE_PATHS[0].read_text(encoding="utf-8")
     # D2: cada orden del bloque de tick usa ahora la ruta absoluta del motor.
-    assert text.count("{{MOTOR_ROOT}}") == 14
+    assert text.count("{{MOTOR_ROOT}}") == 18
     candidate = text.replace("{{MOTOR_ROOT}}", "")
     declared, _used = parse_template(candidate)
     with pytest.raises(ValueError, match="missing required marker: MOTOR_ROOT"):
@@ -274,11 +274,21 @@ def test_latido_tick_blocks_are_versioned_and_addendum_is_empty_by_default() -> 
     assert "{{PYTHON}} {{MOTOR_ROOT}}/scripts/" in text
     assert "{{POWERSHELL}} {{MOTOR_ROOT}}/scripts/flight/notify_user.ps1" in text
     assert text.count("--role {{ROL_ROSTER}}") == 2
+    assert text.count("ctx_tick.py") == 4
+    assert text.count("--role coordinadora") == 2
+    assert text.count("--role supervisora") == 2
     assert "## Addendum del vuelo" in text
     assert "- fuente:" in text
     assert "- dueno:" in text
     assert "- fecha de alta:" in text
     assert "- caducidad o ticket de promocion:" in text
+
+
+def test_latido_step_9_mide_contexto_sin_umbral_fijo() -> None:
+    """WOT-2026-226e: la prosa remite a ctx_tick y no conserva la deuda retirada."""
+    text = TEMPLATE_PATHS[0].read_text(encoding="utf-8")
+    assert "No existe condición de contexto mínimo" not in text
+    assert "el contexto se mide con la orden ctx_tick" in text
 
 
 def test_real_template_role_roster_key_vs_visible_name(tmp_path: Path) -> None:
