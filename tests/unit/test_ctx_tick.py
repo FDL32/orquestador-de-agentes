@@ -338,3 +338,67 @@ def test_marker_is_required_by_argparse(tmp_path: Path) -> None:
         assert exc.code == 2
     else:
         raise AssertionError("argparse debia rechazar marker ausente")
+
+
+def test_fallo_no_reinicia_el_contador_de_escalada(tmp_path: Path, capsys) -> None:
+    """m-08/H2: un tick FALLO no borra el contador NO_MEDIDO acumulado."""
+    roster, registry = _setup(tmp_path)
+    state = tmp_path / "ops" / "ctx_tick_state.json"
+    state.write_text(
+        json.dumps(
+            {
+                "sessions": {
+                    "coordinadora:s1": {
+                        "count": 2,
+                        "bucket": "2026-12-07T10:00:00",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "a.jsonl").write_text(
+        json.dumps({"type": "user", "message": {"content": "CO-27"}})
+        + "\n{invalida no final}\n"
+        + json.dumps(
+            {
+                "type": "assistant",
+                "message": {"role": "assistant", "usage": {"input_tokens": 5}},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rc = ctx_tick.main(
+        _args(tmp_path, roster, registry, "--now", "2026-12-07T10:10:00")
+    )
+
+    assert rc == 0
+    assert "estado=FALLO" in capsys.readouterr().out
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert data["sessions"]["coordinadora:s1"]["count"] == 2
+
+
+def test_estado_atomico_unico_bajo_ops_dir(tmp_path: Path, capsys, monkeypatch) -> None:
+    """m-06: la unica escritura del tick es el estado atomico bajo ops-dir."""
+    roster, registry = _setup(tmp_path)
+    monkeypatch.setattr(
+        ctx_tick, "_alert", lambda args, key, message, level="URGENTE": 0
+    )
+    before = {
+        p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()
+    }
+    transcript_before = (tmp_path / "a.jsonl").read_bytes()
+
+    rc = ctx_tick.main(_args(tmp_path, roster, registry))
+
+    assert rc == 0
+    capsys.readouterr()
+    after = {
+        p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()
+    }
+    created = after - before
+    assert created == {"ops/ctx_tick_state.json"}
+    assert not any(name.endswith(".tmp") for name in after)
+    assert (tmp_path / "a.jsonl").read_bytes() == transcript_before

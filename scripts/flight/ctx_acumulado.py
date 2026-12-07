@@ -23,11 +23,11 @@ class TranscriptUnreadableError(ValueError):
     """Indica JSON invalido no atribuible a una ultima linea truncada."""
 
 
-def _read_json_records(path: Path) -> tuple[list[dict[str, Any]], bool]:
+def _read_json_records(path: Path) -> list[dict[str, Any]]:
     """Before: `path` es un transcript JSONL legible.
 
     During: lee cada linea y distingue corrupcion intermedia de truncado final.
-    After: devuelve eventos interpretables y si existe una linea invalida no final.
+    After: devuelve eventos interpretables o propaga la corrupcion intermedia.
     """
     records: list[dict[str, Any]] = []
     with path.open(encoding="utf-8") as handle:
@@ -45,7 +45,7 @@ def _read_json_records(path: Path) -> tuple[list[dict[str, Any]], bool]:
                 continue
             if isinstance(value, dict):
                 records.append(value)
-    return records, False
+    return records
 
 
 def _json_records(path: Path) -> list[dict[str, Any]]:
@@ -54,7 +54,7 @@ def _json_records(path: Path) -> list[dict[str, Any]]:
     During: delega la lectura al lector que aplica la regla de truncado final.
     After: devuelve los eventos interpretables; propaga la corrupcion intermedia.
     """
-    return _read_json_records(path)[0]
+    return _read_json_records(path)
 
 
 def _content_text(value: object) -> str:
@@ -292,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 measurements.append(_measure(path, args.default_pre))
         except (OSError, UnicodeDecodeError, ValueError) as exc:  # noqa: PERF203
             unreadable = str(exc)
-    if unreadable is not None and not measurements:
+    if unreadable is not None:
         print(f"ERROR: transcript ilegible o corrupto: {unreadable}", file=sys.stderr)
         return 6
     if not measurements:

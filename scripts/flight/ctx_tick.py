@@ -337,7 +337,6 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         )
     alert_status = "no_aplica"
     if state in {"OK", "PREPARA", "HITO"}:
-        args.level = "URGENTE" if state == "HITO" else "AVISO"
         alert_rc = _alert(
             args,
             f"ctx_tick:{args.session_code}",
@@ -384,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 entry["count"] = 0
         sessions[key] = entry
         _atomic_state(state_path, state_data)
-    else:
+    elif state in {"OK", "PREPARA", "HITO"}:
         try:
             state_data = (
                 json.loads(state_path.read_text(encoding="utf-8"))

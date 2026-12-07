@@ -257,3 +257,25 @@ def test_failed_alert_overrides_hito_rc(tmp_path: Path, capsys, monkeypatch) -> 
 
     assert rc == 2
     assert "aviso" in stderr.lower()
+
+
+def test_rc6_fail_closed_aunque_otro_transcript_case(tmp_path: Path, capsys) -> None:
+    """m-03: un transcript corrupto presente da rc 6 aunque otro case el marcador."""
+    _write_transcript(tmp_path / "a.jsonl", "Eres CO-9, x", [1_000])
+    (tmp_path / "b.jsonl").write_text(
+        json.dumps({"type": "user", "message": {"content": "Eres CO-9, y"}})
+        + "\n{invalida no final}\n"
+        + json.dumps(
+            {
+                "type": "assistant",
+                "message": {"role": "assistant", "usage": {"input_tokens": 5}},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rc, _stdout, stderr = _run(tmp_path, capsys)
+
+    assert rc == 6
+    assert "ilegible o corrupto" in stderr
