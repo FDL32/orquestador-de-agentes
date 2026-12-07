@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 
 
@@ -139,6 +140,8 @@ def test_relevo_reinicia_escalada(tmp_path: Path, capsys, monkeypatch) -> None:
     )
     alerts: list[str] = []
     monkeypatch.setattr(ctx_tick, "_alert", lambda *args: alerts.append(args[1]) or 0)
+    pinned = datetime.fromisoformat("2026-12-07T10:30:00").timestamp()
+    os.utime(tmp_path / "a.jsonl", (pinned, pinned))
     for now in ("2026-12-07T10:00:00", "2026-12-07T10:10:00"):
         ctx_tick.main(
             _args(
@@ -210,6 +213,8 @@ def test_same_bucket_counts_once(tmp_path: Path, capsys, monkeypatch) -> None:
 def test_valid_reading_resets_escalation(tmp_path: Path, capsys, monkeypatch) -> None:
     roster, registry = _setup(tmp_path)
     monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+    pinned = datetime.fromisoformat("2026-12-07T10:30:00").timestamp()
+    os.utime(tmp_path / "a.jsonl", (pinned, pinned))
     for now in ("2026-12-07T10:00:00", "2026-12-07T10:10:00"):
         ctx_tick.main(
             _args(
@@ -222,7 +227,10 @@ def test_valid_reading_resets_escalation(tmp_path: Path, capsys, monkeypatch) ->
                 now,
             )
         )
-    _write_transcript(tmp_path / "a.jsonl", "sesion CO-27 lista", 1_000)
+    transcript = tmp_path / "a.jsonl"
+    _write_transcript(transcript, "sesion CO-27 lista", 1_000)
+    pinned = datetime.fromisoformat("2026-12-07T10:30:00").timestamp()
+    os.utime(transcript, (pinned, pinned))
     ctx_tick.main(
         _args(
             tmp_path,

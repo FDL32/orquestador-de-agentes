@@ -5403,3 +5403,31 @@ def test_latido_supervisora_sin_ctx_tick_en_su_bloque_es_violacion_rc1(
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "falta una orden VALIDA de ctx_tick.py" in result.stdout
+
+
+def test_latido_coordinadora_sin_ctx_tick_en_su_bloque_es_violacion_rc1(
+    tmp_path,
+) -> None:
+    """D4a/m-01 (simetria): retirar ctx_tick del bloque de coordinadora da rc 1.
+
+    Before: ambos latidos se renderizan desde la plantilla real. During: quita las
+    dos ordenes ctx_tick SOLO del bloque coordinadora. After: rc 1 nombrando
+    ctx_tick.py, igual que el gemelo del bloque supervisora.
+    """
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    text = coordinator.read_text(encoding="utf-8")
+    opening = "<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->"
+    closing = "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->"
+    start = text.index(opening)
+    end = text.index(closing, start)
+    block = text[start:end]
+    kept = "".join(
+        line for line in block.splitlines(keepends=True) if "ctx_tick.py" not in line
+    )
+    assert block.count("ctx_tick.py") == 2
+    coordinator.write_text(text[:start] + kept + text[end:], encoding="utf-8")
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "falta una orden VALIDA de ctx_tick.py" in result.stdout
