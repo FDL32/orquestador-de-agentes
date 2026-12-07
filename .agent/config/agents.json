@@ -3524,73 +3524,9 @@
     "tr.triador": {
       "candidatos": [
         {
-          "backend_key": "BA05",
-          "cuenta": "codex",
-          "orden": {
-            "messageId": "cf6b90f4-a75d-4487-bf1a-2013f1a9ef5c"
-          }
-        },
-        {
-          "backend_key": "BA05",
-          "cuenta": "gamsgo",
-          "orden": {
-            "messageId": "cf6b90f4-a75d-4487-bf1a-2013f1a9ef5c"
-          }
-        }
-      ],
-      "nivel": "alto",
-      "refugio": [
-        {
-          "backend_key": "BA05",
-          "cuenta": "codex"
-        },
-        {
-          "backend_key": "BA269",
-          "cuenta": "brabander"
-        }
-      ],
-      "orden": {
-        "messageId": "cf6b90f4-a75d-4487-bf1a-2013f1a9ef5c"
-      }
-    },
-    "tr.escritor": {
-      "candidatos": [
-        {
-          "backend_key": "BA05",
-          "cuenta": "codex",
-          "orden": {
-            "messageId": "cf6b90f4-a75d-4487-bf1a-2013f1a9ef5c"
-          }
-        },
-        {
-          "backend_key": "BA05",
-          "cuenta": "gamsgo",
-          "orden": {
-            "messageId": "cf6b90f4-a75d-4487-bf1a-2013f1a9ef5c"
-          }
-        }
-      ],
-      "nivel": "alto",
-      "refugio": [
-        {
-          "backend_key": "BA05",
-          "cuenta": "codex"
-        },
-        {
-          "backend_key": "BA269",
-          "cuenta": "brabander"
-        }
-      ],
-      "orden": {
-        "messageId": "cf6b90f4-a75d-4487-bf1a-2013f1a9ef5c"
-      }
-    },
-    "tr.revisor": {
-      "candidatos": [
-        {
           "backend_key": "BA256",
           "orden": {
-            "messageId": "501c816d-0d87-453a-aa44-c533d017bf8a"
+            "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
           }
         },
         {
@@ -3615,6 +3551,86 @@
           "cuenta": "brabander",
           "orden": {
             "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
+          }
+        }
+      ],
+      "nivel": "medio",
+      "refugio": [
+        {
+          "backend_key": "BA05",
+          "cuenta": "codex"
+        },
+        {
+          "backend_key": "BA269",
+          "cuenta": "brabander"
+        }
+      ],
+      "orden": {
+        "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
+      }
+    },
+    "tr.escritor": {
+      "candidatos": [
+        {
+          "backend_key": "BA256",
+          "orden": {
+            "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
+          }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent_alvarovans",
+          "model": "claude-sonnet-5",
+          "effort": "high",
+          "cuenta": "alvarovans",
+          "orden": {
+            "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
+          }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
+          "model": "claude-sonnet-5",
+          "effort": "high",
+          "cuenta": "brabander",
+          "orden": {
+            "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
+          }
+        }
+      ],
+      "nivel": "medio",
+      "refugio": [
+        {
+          "backend_key": "BA05",
+          "cuenta": "codex"
+        },
+        {
+          "backend_key": "BA269",
+          "cuenta": "brabander"
+        }
+      ],
+      "orden": {
+        "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
+      }
+    },
+    "tr.revisor": {
+      "candidatos": [
+        {
+          "backend_key": "BA05",
+          "cuenta": "codex",
+          "orden": {
+            "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
+          }
+        },
+        {
+          "backend_key": "BA05",
+          "cuenta": "gamsgo",
+          "orden": {
+            "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
           }
         },
         {
@@ -3642,7 +3658,7 @@
           }
         }
       ],
-      "nivel": "medio",
+      "nivel": "alto",
       "refugio": [
         {
           "backend_key": "BA05",
@@ -3654,7 +3670,7 @@
         }
       ],
       "orden": {
-        "messageId": "f130d0e9-6480-4a2c-adb0-b68fd31b9fc0"
+        "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
       }
     },
     "tr.subagentes": {

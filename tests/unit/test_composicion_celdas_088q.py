@@ -41,8 +41,8 @@ def _tr_declaration() -> dict:
     return {
         "tr": {
             "triador": re.compile(r"(?<![a-z0-9])deepseek-v4-flash(?![a-z0-9])"),
-            "escritor": re.compile(r"(?<![a-z0-9])gpt[-. ]5[.]6[-. ]luna(?![a-z0-9])"),
-            "revisor": re.compile(r"(?<![a-z0-9])claude-sonnet-5(?![a-z0-9])"),
+            "escritor": re.compile(r"(?<![a-z0-9])deepseek-v4-flash(?![a-z0-9])"),
+            "revisor": re.compile(r"(?<![a-z0-9])gpt[-. ]5[.]6[-. ]luna(?![a-z0-9])"),
             "cuenta": {"preferente": "alvarovans", "refugio": "brabander"},
         }
     }
@@ -108,13 +108,13 @@ def _record_candidate(
     return rc, rows
 
 
-def test_q01_tr_triador_resuelve_ba273_qwen4():
-    """q-01: el triador es el escritor (mismo puesto, codex; orden cf6b90f4) y no resuelve a Claude."""
+def test_q01_tr_triador_resuelve_deepseek_flash():
+    """q-01: el triador es el escritor (mismo puesto, DeepSeek flash BA256; orden 295188af del 2026-12-08, inversion escritor/revisor) y no resuelve a Claude."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
     keys = document["ensemble_registry"]["backend_keys"]
     result = resolver.resolve(assignments, "tr.triador", keys)
     escritor = resolver.resolve(assignments, "tr.escritor", keys)
-    assert result["info"]["backend_key"] == escritor["info"]["backend_key"] == "BA05"
+    assert result["info"]["backend_key"] == escritor["info"]["backend_key"] == "BA256"
     assert result["info"]["familia"] != "claude"
 
 
@@ -124,14 +124,14 @@ def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
     result = resolver.resolve(
         assignments, "tr.escritor", document["ensemble_registry"]["backend_keys"]
     )
-    assert result["info"]["backend_key"] == "BA05"
+    assert result["info"]["backend_key"] == "BA256"
     assert resolver.PUESTOS.index("tr.escritor") > resolver.PUESTOS.index("tr.triador")
 
     declaration = _tr_declaration()
     complete = {
         "triador": "deepseek-v4-flash",
-        "escritor": "codex gpt-5.6-luna",
-        "revisor": "claude-sonnet-5",
+        "escritor": "deepseek-v4-flash",
+        "revisor": "codex gpt-5.6-luna",
     }
     assert checker.check_tr([_tr_session(complete)], "2026-12-05", declaration) == 0
     legacy_two_posts = {"triador": complete["triador"], "revisor": complete["revisor"]}
@@ -148,17 +148,17 @@ def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
     assert checker.check_tr([_tr_session(incomplete)], "2026-12-05", declaration) == 2
 
 
-def test_q03_tr_revisor_es_claude_y_no_ba05():
-    """q-03: el revisor TR es deepseek flash (BA256, orden 501c816d), Claude queda de respaldo y BA05 no es su primer candidato."""
+def test_q03_tr_revisor_es_codex_con_dos_cuentas():
+    """q-03: tras la inversion (orden 295188af, 2026-12-08) el revisor TR es codex BA05 con las dos cuentas (codex y gamsgo) y DeepSeek ya no es su primer candidato."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
     result = resolver.resolve(
         assignments, "tr.revisor", document["ensemble_registry"]["backend_keys"]
     )
-    assert result["info"]["backend_key"] == "BA256"
-    assert assignments["tr.revisor"]["candidatos"][0].get("backend_key") != "BA05"
-    assert any(
-        c.get("familia") == "claude" for c in assignments["tr.revisor"]["candidatos"]
-    )
+    assert result["info"]["backend_key"] == "BA05"
+    candidates = assignments["tr.revisor"]["candidatos"]
+    assert [c.get("backend_key") for c in candidates[:2]] == ["BA05", "BA05"]
+    assert {c.get("cuenta") for c in candidates[:2]} == {"codex", "gamsgo"}
+    assert all(c.get("backend_key") != "BA256" for c in candidates)
 
 
 def test_q04_excepcion_de_nivel_y_panel_por_celda():
@@ -341,15 +341,15 @@ def test_q14_canon_s8_esta_vigente():
     assert "NO VIGENTE" not in section.split("Ordenes del usuario", 1)[0]
 
 
-def test_q15_tr_escritor_alterna_cuenta_agotada():
-    """q-15: dos cuentas Codex permiten saltar la primera agotada."""
+def test_q15_tr_revisor_alterna_cuenta_codex_agotada():
+    """q-15: Codex (ahora revisor del TR) mantiene la norma de dos cuentas: salta la primera agotada (orden del usuario 2026-12-08)."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
-    candidates = assignments["tr.escritor"]["candidatos"]
+    candidates = assignments["tr.revisor"]["candidatos"][:2]
     assert len(candidates) == 2
     assert {candidate["cuenta"] for candidate in candidates} == {"codex", "gamsgo"}
     result = resolver.resolve(
         assignments,
-        "tr.escritor",
+        "tr.revisor",
         document["ensemble_registry"]["backend_keys"],
         cuentas_agotadas=candidates[0]["cuenta"],
     )
@@ -519,8 +519,8 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
     cell = item["celda"]
     assert cell["triador"] == etiquetas["tr.triador"]
     assert cell["revisor"] == etiquetas["tr.revisor"]
-    assert cell["revisor"].startswith("deepseek ")
+    assert cell["revisor"].startswith("codex ")
     assert cell.get("escritor") == etiquetas.get("tr.escritor")
     if "tr.escritor" in puestos:
-        assert cell["escritor"].startswith("codex ")
+        assert cell["escritor"].startswith("deepseek ")
     assert json.loads(registry.read_text(encoding="utf-8")) == {"sessions": []}

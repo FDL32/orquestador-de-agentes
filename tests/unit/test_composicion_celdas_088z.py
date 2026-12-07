@@ -157,6 +157,10 @@ def test_z09_alta_mide_desde_tr_revisor(monkeypatch, tmp_path):
         "coincide",
         "refugio",
         "no-coincide",
+        # Tras la inversion (orden 295188af) el revisor TR es codex (backend_key,
+        # sin t3_session): hasta que IM-446 derive los esperados de toda la lista
+        # (hallazgo H1) la medicion queda "no-medida"; IM-446 reemplaza esta asercion.
+        "no-medida",
     }
     assert not any("sin instanceId para tr.triador" in message for message in messages)
     store.close()

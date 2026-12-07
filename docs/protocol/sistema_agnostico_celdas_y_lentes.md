@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=7d3455b88dc8a8b2 -->
+<!-- ASIGNACIONES:BEGIN sha=3dca3929c7716b31 -->
 **Asignaciones del vuelo**:
 refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - co[alto]:claude:claudeAgent/claude-sonnet-5-5
@@ -51,9 +51,9 @@ refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>deepseek nan/deepseek-v4-flash
 - im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
 - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
-- tr.triador[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna
-- tr.escritor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna
-- tr.revisor[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
+- tr.triador[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
+- tr.escritor[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
+- tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
 - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6 PENDIENTE
 - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>glm nan/glm5.3-flash>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>qwen nan/qwen3.6
 - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
@@ -62,11 +62,14 @@ cambio:edita candidatos;render_asignaciones.py --apply.
 no derivados:role_models/role_assignments reservados.
 <!-- ASIGNACIONES:END -->
 
-**Lanzar un TR (orden del usuario bd5cbee7-ece2-46aa-b187-b1f02a8a384d, 2026-12-04):** el triador DeepSeek se lanza con
-`t3_thread_launch`, `modelSelection` = `instanceId` `opencode`, `model` `nan/deepseek-v4-flash`, `options`
-`[{"id": "variant", "value": "medium"}]` (orden del usuario 2026-12-07: DeepSeek flash a medium en todas sus
-intervenciones, por consumo de NaN; el esfuerzo del registro es `medio` en BA256 y BA07). En OpenCode la opcion es
-`variant`; `effort` es de Claude. Sin opciones queda
+**Lanzar un TR (INVERTIDO por orden del usuario 295188af-7a79-4f50-bfaf-642e82e90468, 2026-12-08; antes
+bd5cbee7-ece2-46aa-b187-b1f02a8a384d, 2026-12-04):** la MADRE del TR es el REVISOR, ahora Codex (`gpt-5.6-luna`, BA05,
+alternando las dos cuentas `codex` y `gamsgo` segun consumo semanal), y se lanza con `t3_thread_launch`. El
+triador/escritor es el hijo DeepSeek flash (`delegate_task`, `providerInstanceId` `opencode`, `model`
+`nan/deepseek-v4-flash`, `options` `[{"id": "variant", "value": "medium"}]`; orden del usuario 2026-12-07: DeepSeek
+flash a medium en todas sus intervenciones, por consumo de NaN; el esfuerzo del registro es `medio` en BA256 y BA07).
+Las lentes P34 las lanza la madre (mimo y qwen4; nunca codex ni deepseek: familias distintas de autor y revisor).
+En OpenCode la opcion es `variant`; `effort` es de Claude. Sin opciones queda
 en `t3:default`: T3 no envia nivel y lo decide el servidor de NaN (medido en TR-284 a TR-286: razona igualmente, pero
 no se puede saber a que nivel). Despues del lanzamiento, comprueba las opciones con `t3_thread_configure`.
 
