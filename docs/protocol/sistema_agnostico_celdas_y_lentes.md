@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=32f215cc5f15c0ce -->
+<!-- ASIGNACIONES:BEGIN sha=c9409604f6f99a52 -->
 **Asignaciones del vuelo**:
 refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - co[alto]:claude:claudeAgent/claude-sonnet-5-5
@@ -51,7 +51,7 @@ refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - im.revisor[medio]:mimo:opencode/nan/mimo-v2.6-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 - im.v1[medio]:qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
-- tr.triador[medio]:qwen nan/qwen4-35b-a3b
+- tr.triador[medio]:deepseek nan/deepseek-v4-flash
 - tr.escritor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna
 - tr.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6 PENDIENTE
