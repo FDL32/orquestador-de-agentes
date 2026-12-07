@@ -1,4 +1,8 @@
-"""Carga y resuelve la declaracion de asignaciones del vuelo."""
+"""Carga y resuelve la declaracion de asignaciones del vuelo.
+
+``PUESTOS`` conserva ``tr.escritor`` como alias de ``tr.triador`` para
+compatibilidad historica; ambos nombres se resuelven desde la entrada canonica.
+"""
 
 import argparse
 import hashlib
@@ -19,6 +23,9 @@ EFFORT_NORMALIZADO = {
 UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE
 )
+# ``tr.triador`` es la identidad canonica; ``tr.escritor`` conserva el nombre
+# historico como alias de compatibilidad para recibos y celdas ya emitidos.
+PUESTO_ALIASES = {"tr.escritor": "tr.triador"}
 PUESTOS = (
     "co",
     "co_subagentes",
@@ -78,6 +85,32 @@ def _require(condition, message):
         raise AsignacionError(message)
 
 
+def _validate_alias_consistency(asignaciones):
+    """Comprueba que cada alias declarado conserva la identidad canonica.
+
+    Before: ``asignaciones`` contiene las entradas del panel, posiblemente
+        mutadas por un consumidor antes de resolverlas.
+    During: compara candidatos y orden entre cada alias y su puesto canonico.
+    After: retorna ``None`` cuando la simetria es exacta o falla cerrado.
+    """
+    for alias, canonical in PUESTO_ALIASES.items():
+        alias_data = asignaciones.get(alias)
+        canonical_data = asignaciones.get(canonical)
+        if alias_data is None or canonical_data is None:
+            continue
+        if alias_data.get("candidatos") != canonical_data.get(
+            "candidatos"
+        ) or alias_data.get("orden") != canonical_data.get("orden"):
+            raise AsignacionError(
+                f"alias divergente: {alias} debe coincidir con {canonical}"
+            )
+
+
+def _canonical_post(puesto):
+    """Devuelve la fuente canonica de un puesto, conservando el nombre pedido."""
+    return PUESTO_ALIASES.get(puesto, puesto)
+
+
 def load_declaration(path=DEFAULT_AGENTS_JSON):
     """Before: path apunta a un agents.json. During: lee y valida su declaracion. After: devuelve documento y asignaciones."""
     try:
@@ -87,6 +120,7 @@ def load_declaration(path=DEFAULT_AGENTS_JSON):
     _require(isinstance(document, dict), "agents.json no es un objeto")
     assignments = document.get("asignaciones")
     _require(isinstance(assignments, dict), "falta asignaciones")
+    _validate_alias_consistency(assignments)
     claude_accounts = document.get("cuentas_claude")
     _require(
         set(assignments) == set(PUESTOS),
@@ -344,7 +378,8 @@ def resolve(
     _require(
         puesto in PUESTOS and puesto in asignaciones, f"puesto desconocido: {puesto}"
     )
-    data = asignaciones[puesto]
+    _validate_alias_consistency(asignaciones)
+    data = asignaciones[_canonical_post(puesto)]
     allowed = (
         min((data["nivel"], nivel), key=NIVELES.index)
         if nivel is not None

@@ -38,7 +38,7 @@ ALTA_ACCOUNT_POSTS = {
     "orquestadora": "co",
     "supervisora": "supervisora",
     "implantacion": "im.revisor",
-    "triaje": "tr.triador",
+    "triaje": "tr.revisor",
 }
 
 
