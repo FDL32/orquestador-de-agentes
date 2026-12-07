@@ -5579,7 +5579,7 @@ def _open_terminal_surfaces(ticket_id: str) -> list[str]:
     exact backlog row.
     During: classify non-terminal or missing contract status as open and
     collect open surfaces in canonical order.
-    After: return the two surface names; an empty list preserves ``closed
+    After: return the open surface names (subset of the two); an empty list preserves ``closed
     canonically`` and ``{"status":"closed"}`` with rc=0, while open surfaces
     use the JSON value ``cascade_emitted_open_surfaces``.
     """
@@ -5607,7 +5607,10 @@ def _open_terminal_surfaces(ticket_id: str) -> list[str]:
             if _extract_ticket_id(block, ticket_id_re, ticket_re) != ticket_id:
                 continue
             match = re.search(r"\*\*status:\*\*\s*(\S+)", block, re.IGNORECASE)
-            if not match or not is_terminal_state(match.group(1).strip(",;")):
+            # Contract vocabulary uses blocked-final; TicketState uses BLOCKED_FINAL.
+            if not match or not is_terminal_state(
+                match.group(1).strip(",;").replace("-", "_")
+            ):
                 contract_open = True
                 break
         if contract_open:

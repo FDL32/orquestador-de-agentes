@@ -866,6 +866,20 @@ class TestManagerApproveOpenSurfaces:
         assert result == 0
         assert "[OK] Ticket WP-TEST-001 closed canonically." in output
 
+    def test_blocked_final_contract_keeps_closed_canonical(
+        self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
+    ) -> None:
+        result, output = self._approve(
+            temp_bus,
+            mock_files,
+            tmp_path,
+            json_output=False,
+            contract_status="blocked-final",
+            backlog_ids=("WP-OTHER-001",),
+        )
+        assert result == 0
+        assert "[OK] Ticket WP-TEST-001 closed canonically." in output
+
     def test_control_json_keeps_closed_status(
         self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
     ) -> None:
