@@ -1209,6 +1209,19 @@ def test_supervisora_puesto_marker_excludes_traspaso_pendiente(
             },
         }
     )
+    registry["sessions"].append(
+        {
+            "code": "IM-SUPERVISORA",
+            "role": "implantacion",
+            "threadId": "thread-im-supervisora",
+            "started": "2026-11-16T16:30:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-OUT",
+            "celda_asignacion": {
+                "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
+            },
+        }
+    )
     _write_json(flight / "session_registry.json", registry)
     _store_thread(_t3_store, "thread-co-out", settled=False)
     _write_jsonl(flight / "registry_changes.jsonl", [])
@@ -1217,7 +1230,12 @@ def test_supervisora_puesto_marker_excludes_traspaso_pendiente(
 
     result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
 
-    assert not any("traspaso-pendiente" in reason for reason in result.reasons)
+    assert not any(
+        code in reason
+        for reason in result.reasons
+        if "traspaso-pendiente" in reason
+        for code in ("TR-SUPERVISORA", "IM-SUPERVISORA")
+    )
 
 
 def test_supervisora_puesto_marker_excludes_created_after(
@@ -1233,6 +1251,19 @@ def test_supervisora_puesto_marker_excludes_created_after(
             "role": "triaje",
             "threadId": "thread-tr-supervisora",
             "started": "2026-11-16T17:08:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-IN",
+            "celda_asignacion": {
+                "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
+            },
+        }
+    )
+    registry["sessions"].append(
+        {
+            "code": "IM-SUPERVISORA",
+            "role": "implantacion",
+            "threadId": "thread-im-supervisora",
+            "started": "2026-11-16T17:08:30+00:00",
             "status": "ACTIVA",
             "reporta_a": "CO-IN",
             "celda_asignacion": {
