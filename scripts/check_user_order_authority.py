@@ -140,10 +140,12 @@ def _scan_literals(root: Path) -> list[str]:
     literals = (R1, R2, A, B)
     expected = root / "docs/protocol/flight_supervision.md"
     for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root)
         dirnames[:] = [
             dirname
             for dirname in dirnames
             if dirname not in {".git", ".venv", "sandbox", "__pycache__"}
+            and (rel_dir / dirname) != Path(".agent/runtime/tmp")
         ]
         for filename in filenames:
             path = Path(dirpath) / filename

@@ -331,6 +331,68 @@ def test_scan_ignora_literal_en_pycache(tmp_path):
     assert not any("barrido D-6" in message for message in messages)
 
 
+def test_scan_ignora_literal_en_runtime_tmp(tmp_path):
+    """Before: runtime/tmp is temporary. During: scan a duplicate there. After: D-6 ignores it.
+
+    Mutant: quitar la exclusion de este prompt hace rojo este test.
+    """
+    root = _fixture(tmp_path)
+    temporary = root / ".agent/runtime/tmp/copy.md"
+    temporary.parent.mkdir(parents=True)
+    temporary.write_text(guard.R1, encoding="utf-8")
+
+    rc, messages = guard.check_repository(root)
+
+    assert rc == 0
+    assert not any("barrido D-6" in message for message in messages)
+
+
+def test_scan_conserva_duplicado_fuera_de_runtime_tmp(tmp_path):
+    """Before: runtime/otro is not temporary. During: scan a duplicate there. After: D-6 reports it.
+
+    Mutant: excluir todo .agent/runtime hace rojo este test.
+    """
+    root = _fixture(tmp_path)
+    duplicate = root / ".agent/runtime/otro/archivo.md"
+    duplicate.parent.mkdir(parents=True)
+    duplicate.write_text(guard.R1, encoding="utf-8")
+
+    rc, messages = guard.check_repository(root)
+
+    assert rc == 1
+    assert any(str(duplicate) in message for message in messages)
+
+
+def test_scan_poda_runtime_tmp_antes_de_descender(tmp_path, monkeypatch):
+    """Before: runtime/tmp contains a duplicate. During: spy on os.walk. After: it is pruned before descent.
+
+    Mutant: quitar la exclusion de este prompt hace rojo este test.
+    """
+    root = _fixture(tmp_path)
+    temporary = root / ".agent/runtime/tmp/copy.md"
+    temporary.parent.mkdir(parents=True)
+    temporary.write_text(guard.R1, encoding="utf-8")
+
+    visited = []
+    original_walk = guard.os.walk
+
+    def spy_walk(top):
+        for dirpath, dirnames, filenames in original_walk(top):
+            visited.append(Path(dirpath))
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(guard.os, "walk", spy_walk)
+    rc, messages = guard.check_repository(root)
+
+    assert rc == 0
+    assert not any("barrido D-6" in message for message in messages)
+    assert not any(
+        path.relative_to(root) == Path(".agent/runtime/tmp")
+        or Path(".agent/runtime/tmp") in path.relative_to(root).parents
+        for path in visited
+    )
+
+
 def test_scan_conserva_duplicado_real_y_protocolo(tmp_path):
     """Before: a fixture has the canonical protocol. During: test duplicate and control cases. After: only duplicate fails.
 
