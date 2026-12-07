@@ -76,6 +76,23 @@ def test_z02_z06_barrera_de_divergencia_y_forma_actual():
         resolver.resolve(mutant, "tr.escritor", keys)
 
 
+def test_z02_z06_barrera_detecta_divergencia_de_orden_sola():
+    """Una divergencia aislada de orden entre alias y canonico falla cerrado."""
+    document, assignments = resolver.load_declaration(CONFIG_PATH)
+    keys = document["ensemble_registry"]["backend_keys"]
+    resolver.resolve(assignments, "tr.escritor", keys)
+
+    mutant = copy.deepcopy(assignments)
+    assert mutant["tr.escritor"]["candidatos"] == mutant["tr.triador"]["candidatos"]
+    assert mutant["tr.escritor"]["orden"] == mutant["tr.triador"]["orden"]
+    mutant["tr.escritor"]["orden"] = {
+        "messageId": "00000000-0000-0000-0000-000000000000"
+    }
+
+    with pytest.raises(resolver.AsignacionError, match="alias divergente"):
+        resolver.resolve(mutant, "tr.escritor", keys)
+
+
 @pytest.mark.parametrize("started", ["2026-12-04T23:59:59+01:00", TR_CUTOFF])
 def test_z03_z05_celdas_tr_historica_y_vigente_conformes(started):
     """Los recibos congelados de dos y tres puestos siguen siendo aceptados."""
