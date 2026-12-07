@@ -96,29 +96,30 @@ def test_qwen4_family_quota_and_free_pool_are_declared():
     )
 
 
-def test_ba273_precedes_ba258_in_all_six_posts_with_order():
-    """Before: cada puesto contiene BA258 sin el nuevo lector.
-    During: comprueba la adyacencia y la orden de cada alta.
-    After: BA273 queda inmediatamente delante de BA258 en los seis puestos.
+def test_ba273_precedes_ba258_and_ba258_is_last_in_all_six_posts():
+    """Before: cada puesto contiene BA258 y el lector BA273 con su orden.
+    During: comprueba la posicion relativa y la orden de cada alta.
+    After: BA273 va delante de BA258 y BA258 es el ULTIMO candidato del puesto
+    (orden del usuario 2026-12-07: qwen3.6 inventa citas, al final de la cola).
     """
     assignments = _config()["asignaciones"]
     for post in TARGET_POSTS:
         candidates = assignments[post]["candidatos"]
         keys = [candidate.get("backend_key") for candidate in candidates]
         ba273_index = keys.index("BA273")
-        assert keys[ba273_index + 1] == "BA258"
         assert candidates[ba273_index]["orden"]["messageId"] == ORDER_ID
-        assert candidates[ba273_index + 1]["backend_key"] == "BA258"
+        assert keys.index("BA258") > ba273_index
+        assert keys[-1] == "BA258"
 
 
 @pytest.mark.parametrize(
     ("without", "expected"),
-    [((), "BA273"), (("BA273",), "BA258"), (("BA273", "BA258"), "BA259")],
+    [((), "BA273"), (("BA273",), "BA259"), (("BA273", "BA259"), "BA258")],
 )
-def test_reader_fallback_chain_is_ba273_ba258_ba259(without, expected):
-    """Before: el panel tiene la cadena qwen4/qwen3.6/gemma4.
+def test_reader_fallback_chain_is_ba273_ba259_ba258(without, expected):
+    """Before: el panel tiene la cadena qwen4/gemma4/qwen3.6.
     During: fuerza caidas de nivel en una copia del registro.
-    After: el lector sigue exactamente BA273, BA258 y BA259.
+    After: el lector sigue exactamente BA273, BA259 y, la ultima, BA258.
     """
     config = _config()
     backend_keys = copy.deepcopy(config["ensemble_registry"]["backend_keys"])

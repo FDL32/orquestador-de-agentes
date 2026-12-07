@@ -1041,7 +1041,7 @@ def _run_family(family: str, page: int) -> list[dict] | None:
     return rendered["entries"]
 
 
-# ASIGNACIONES:BEGIN sha=77bb8184eab3ac03
+# ASIGNACIONES:BEGIN sha=7d3455b88dc8a8b2
 # **Asignaciones del vuelo**:
 # refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 # - co[alto]:claude:claudeAgent/claude-sonnet-5-5
@@ -1049,15 +1049,15 @@ def _run_family(family: str, page: int) -> list[dict] | None:
 # - supervisora[alto]:claude:claudeAgent/claude-sonnet-5-5
 # - im.builder[alto]:codex gpt-5.6-luna
 # - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>deepseek nan/deepseek-v4-flash
-# - im.v1[medio]:qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+# - im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
 # - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 # - tr.triador[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna
 # - tr.escritor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna
-# - tr.revisor[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+# - tr.revisor[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
 # - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6 PENDIENTE
-# - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>glm nan/glm5.3-flash>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3
-# - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
-# - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+# - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>glm nan/glm5.3-flash>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>qwen nan/qwen3.6
+# - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
+# - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
 # cambio:edita candidatos;render_asignaciones.py --apply.
 # no derivados:role_models/role_assignments reservados.
 # ASIGNACIONES:END

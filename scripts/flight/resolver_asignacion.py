@@ -563,7 +563,8 @@ def resolve_panel_lentes_p34(
 
     Before: ``asignaciones`` declara ``lentes_p34`` y ``backend_keys`` contiene
         el registro de identidad; las familias de autor y revisor son texto.
-    During: intenta BA273, BA258 y luego BA259 para el lector, y BA256/BA257 para el
+    During: intenta BA273, BA259 y, la ultima, BA258 (qwen3.6, al final por orden del
+        usuario 2026-12-07: inventa citas) para el lector, y BA256/BA257 para el
         verificador, reutilizando los filtros y la forma de ``resolve``.
     After: devuelve dos resoluciones con las claves ``revision_1`` y
         ``revision_2`` o lanza ``SinCandidatoError`` sin cruzar papeles.
@@ -601,7 +602,7 @@ def resolve_panel_lentes_p34(
                 skipped.append({"candidato": backend_key, "motivo": str(exc)})
         raise SinCandidatoError(f"sin candidato valido para papel {role}", skipped)
 
-    revision_1 = resolve_role("lector", ("BA273", "BA258", "BA259"))
+    revision_1 = resolve_role("lector", ("BA273", "BA259", "BA258"))
     verifier_candidates = (
         ("BA257", "BA271", "BA267") if celda == "tr" else ("BA256", "BA257")
     )
