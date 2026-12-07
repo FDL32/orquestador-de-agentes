@@ -6164,22 +6164,16 @@ def test_126a1_sync_fails_cleanly_on_a_deeply_nested_link(
     assert _tree_140a(dest) == before
 
 
-def test_126a1_explicit_prefix_repairs_an_unreadable_link(tmp_path, capsys):
-    """With an explicit `--prefix` the unreadable link is REPAIRED, not refused: the
-    caller states the one field that cannot be recovered, nothing readable is lost
-    (every other field is regenerated from the motor on each sync anyway), and the
-    alternative -- refusing -- would leave no way to fix a broken link from the CLI.
-
-    Mutation-to-prove: make P7 ignore `ticket_prefix` and this is rc 1.
-    """
+def test_126a1_explicit_prefix_rejects_an_unreadable_link(tmp_path, capsys):
+    """I5: an explicit prefix does not bypass an unreadable workspace link."""
     motor = _motor_140a(tmp_path)
     dest = _dest_140a(tmp_path, "U")
     link = _link_126a(dest, b"{ not json")
 
-    rc, out = _sync_140a(motor, dest, capsys, ticket_prefix="XXX")
+    with pytest.raises(ias.MotorLinkUnreadableError, match="motor_workspace_root"):
+        _sync_140a(motor, dest, capsys, ticket_prefix="XXX")
 
-    assert rc == 0, out
-    assert _prefix_on_disk_126a(link) == "XXX"
+    assert link.read_bytes() == b"{ not json"
 
 
 def test_126a1_missing_link_in_a_new_destination_is_still_created(tmp_path, capsys):

@@ -1612,25 +1612,6 @@ def _link_prefix_problem(link_file: Path, ticket_prefix: str | None) -> str | No
     )
 
 
-def _repair_unreadable_link_for_explicit_prefix(
-    link_file: Path, ticket_prefix: str | None
-) -> None:
-    """Remove a corrupt link only for the CLI's explicit-prefix repair path.
-
-    Before: ``link_file`` may be unreadable and ``ticket_prefix`` may explicitly
-        authorize rebuilding the link's unrecoverable prefix field.
-    During: reads the link without changing readable data and removes it only
-        when the reader reports an unreadable link.
-    After: the writer can create a fresh link for the explicit-prefix CLI flow;
-        direct writer calls still receive the unreadable file and raise I5.
-    """
-    if ticket_prefix is None:
-        return
-    result = _read_motor_link(link_file)
-    if result.state == "UNREADABLE":
-        link_file.unlink(missing_ok=True)
-
-
 def _read_existing_ticket_prefix(link_file: Path) -> str | None:
     """Return the ticket_prefix already declared in link_file, or None.
 
@@ -3600,9 +3581,6 @@ def install_agent_system(  # noqa: C901
     motor_version = get_manifest_version(template_agent)
     destination_root = project_agent.parent
     motor_sha = get_motor_head_sha(motor_root)
-    _repair_unreadable_link_for_explicit_prefix(
-        project_agent / "config" / "motor_destination_link.json", ticket_prefix
-    )
     write_motor_destination_link(
         project_agent=project_agent,
         motor_root=motor_root,
@@ -3799,9 +3777,6 @@ def sync_agent_system(  # noqa: C901
     motor_version = get_manifest_version(template_agent)
     destination_root = project_agent.parent
     motor_sha = get_motor_head_sha(motor_root)
-    _repair_unreadable_link_for_explicit_prefix(
-        project_agent / "config" / "motor_destination_link.json", ticket_prefix
-    )
     write_motor_destination_link(
         project_agent=project_agent,
         motor_root=motor_root,
