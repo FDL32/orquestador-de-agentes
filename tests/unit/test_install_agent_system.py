@@ -3698,6 +3698,15 @@ def test_sync_rejects_unreadable_existing_motor_workspace_link(tmp_path, monkeyp
         _write_link(tmp_path, prefix=None)
 
 
+def test_sync_with_explicit_prefix_rejects_unreadable_motor_workspace_link(tmp_path):
+    """I5a: un prefijo explícito no silencia un link previo ilegible."""
+    link = _write_link(tmp_path, prefix="WOT")
+    link.write_text("{ not json", encoding="utf-8")
+
+    with pytest.raises(ias.MotorLinkUnreadableError, match="ilegible"):
+        _write_link(tmp_path, prefix="WOT")
+
+
 def test_sync_rejects_non_string_existing_motor_workspace_root(tmp_path, monkeypatch):
     """I5b: el tipo inválido del previo es un error de lectura."""
     link = _write_link(tmp_path, prefix="WOT")
@@ -6202,5 +6211,7 @@ def test_126a1_writer_refuses_null_on_unreadable_but_honours_clear(tmp_path):
         _write_link(tmp_path, prefix=None)
     assert link.read_bytes() == b'["not", "a", "dict"]'
 
+    link.unlink()
+    link = _write_link(tmp_path, prefix="WOT")
     link = _write_link(tmp_path, prefix=None, clear_ticket_prefix=True)
     assert _prefix_on_disk_126a(link) is None
