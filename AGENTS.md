@@ -85,7 +85,7 @@ worktrees pareados, glosario de nomenclatura de ticket y la tabla motor-vs-desti
 
 ## MANIFEST.distribute y MANIFEST.workspace (WP-2026-111)
 
-Los archivos `MANIFEST.distribute` y `MANIFEST.workspace` en la raiz del repositorio definen el contrato estricto del motor central y el workspace destino. Detalle (referencia bajo demanda, consulta al tocar la frontera de distribucion o el workspace destino): `.agent/rules/common/manifest_contracts.md`.
+Detalle del contrato estricto (ya resumido arriba en "Contrato de version y portabilidad"): `.agent/rules/common/manifest_contracts.md`.
 
 ## Comandos principales
 
@@ -124,6 +124,7 @@ append `--project-root <destino>` to commands that operate on project state.
 - Calidad: `ruff check . && ruff format .`
 - Auditoria de dependencias: `python scripts/pip_audit_project.py`
 - Archivar colaboracion: `python scripts/archive_collaboration_artifacts.py [--dry-run] [--project-root <workspace>]`
+- Cierre de pipeline: `python scripts/flight/close_pipeline.py --project-root <destino> --motor-root <motor> --pipeline <id> --cierre-vuelo run/resume` (K/L2 aun no existen: declara a mano, 239p/239g).
 
 ## Convenciones
 
@@ -235,16 +236,12 @@ sobrevivieron. Sintoma, causa medida y las dos creencias falsas que NO conviene 
   "challenger_opencode_glm_5_2" tests/`. Excepcion legacy (por que, estado exacto, consecuencia
   para rutas de seleccion nuevas): `docs/protocol/ensemble_profile_naming_legacy_case.md`.
 
-## Archivado de colaboracion (WP-2026-100)
+## Archivado y superficies vivas de `.agent/collaboration/` (WP-2026-100 / WP-2026-107)
 
-- `scripts/archive_collaboration_artifacts.py` mueve `PLAN_WP-*.md` y `AUDIT_WP-*.md` cerrados a `.agent/collaboration/_archive/plan_audit/`.
-- El ticket activo conserva solo sus documentos vivos en `collaboration/`.
-- El archivador es idempotente: segunda ejecucion = no-op.
-- Usa `--dry-run` para previsualizar sin modificar, `--list-active` para ver archivos activos.
-
-## Superficies vivas vs historicas en `.agent/collaboration/` (WP-2026-107)
-
-Ver las superficies vivas NO archivables y la regla de limpieza en .agent/rules/common/collaboration_live_surfaces.md.
+`scripts/archive_collaboration_artifacts.py` mueve `PLAN_WP-*.md`/`AUDIT_WP-*.md` cerrados a
+`_archive/plan_audit/` (idempotente; `--dry-run`/`--list-active`); contrato del traspaso y
+superficies vivas NO archivables: `.agent/rules/common/session_artifacts.md`,
+`.agent/rules/common/collaboration_live_surfaces.md`.
 
 ## Convenciones de docstrings y testing
 

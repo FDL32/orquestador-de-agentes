@@ -1,5 +1,9 @@
 """Deterministic markdown unit measurer for AGENTS.md / CLAUDE.md.
 
+Informativo: su rc es siempre 0 aunque el deficit sea > 0. El gate REAL que
+bloquea el crecimiento de la cuspide es
+`scripts/check_cuspide_growth_and_drift.py` (fase commit-msg).
+
 Splits a markdown file into non-overlapping ATX-header units, computes
 own/subtree byte and character metrics across the full @-import closure,
 checks the partition invariant, cross-references AGENTS_SECTIONS_REGISTRY,

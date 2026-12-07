@@ -46,6 +46,12 @@ invariante de `prompts/doc_optimization.md:82-98`):
 Drift (WARN-only): si el diff toca la cuspide sin tocar `.agent/rules/common/`
 o al reves, se avisa. No bloquea.
 
+Esta gramatica es SOLO TELEMETRIA: no exceptua crecimiento en ningun escalon.
+El mecanismo de excepcion REAL para otros guards vive en
+`.agent/overrides/README.md` (registro YAML, WOT-2026-119a); no confundir ambos
+mecanismos. Ese README sustituye el mecanismo de override por commit-message de
+este script (WOT-2026-108d, hoy impotente a proposito).
+
 Gramatica del override (unica reconocida), modelada sobre el patron de
 `prompts/orchestrator_pipeline.md:994-1019`:
 

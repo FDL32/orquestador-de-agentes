@@ -402,7 +402,7 @@ extra_guards:
 
 wired_via:
   check_retro_p13: >-
-    scripts/flight/close_pipeline.py:754 (call-site del guard del cierre).
+    scripts/flight/close_pipeline.py:766 (call-site del guard del cierre).
     Probe: borrar el veredicto K del recibo y ejecutar
     scripts/flight/check_pipeline_close_receipt.py --sha <sha>.
   check_producer_registry: >-
@@ -410,8 +410,8 @@ wired_via:
     Probe: borrar el veredicto L1 del recibo y ejecutar
     scripts/flight/check_pipeline_close_receipt.py --sha <sha>.
   check_pipeline_residues: >-
-    scripts/flight/close_pipeline.py:762 (call-site del guard del cierre).
-    Probe: borrar el veredicto PP del recibo y ejecutar
+    scripts/flight/close_pipeline.py:774 (call-site del guard del cierre).
+    Probe: borrar el veredicto L2 del recibo y ejecutar
     scripts/flight/check_pipeline_close_receipt.py --sha <sha>.
   check_presuite: >-
     scripts/flight/close_pipeline.py:522 (call-site de _invoke_presuite).
