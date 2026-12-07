@@ -377,13 +377,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             entry["count"] = int(entry.get("count", 0)) + 1
             entry["bucket"] = bucket
         if entry["count"] >= 3:
-            urgent_rc = _alert(
+            _alert(
                 args,
                 f"ctx_tick_consulta:{args.session_code}",
                 f"CONSULTA URGENTE {args.session_code}",
             )
-            if urgent_rc in (0, 10):
-                entry["count"] = 0
+            entry["count"] = 0
         sessions[key] = entry
         _atomic_state(state_path, state_data)
     elif state in {"OK", "PREPARA", "HITO"}:

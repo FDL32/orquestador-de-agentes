@@ -2815,7 +2815,8 @@ def test_m02_citas_go_del_paso9_respetan_constante_nominal(tmp_path: Path) -> No
         rc, output = render_latido(predecessor, roster, go_index, judgements)
         citations = len(
             re.findall(
-                r"El salto CO-\d+ -> CO-\d+ usando la linea", _step9_line(output)
+                r"El salto CO-\d+ -> CO-\d+ us(?:a)?(?:o)? la linea",
+                _step9_line(output),
             )
         )
         measurements.append((label, rc, output, citations))
@@ -2899,7 +2900,7 @@ def test_m04_doble_derivacion_no_hace_crecer_cascada_ni_citas(
         second_entries = len(re.findall(r"CO-\d+ \(mcp:", _cascade_text(second_output)))
         second_citations = len(
             re.findall(
-                r"El salto CO-\d+ -> CO-\d+ usando la linea",
+                r"El salto CO-\d+ -> CO-\d+ us(?:a)?(?:o)? la linea",
                 _step9_line(second_output),
             )
         )

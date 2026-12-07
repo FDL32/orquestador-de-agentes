@@ -1803,7 +1803,7 @@ def evaluate_latido(
     used: set[int] = set()
     for script, required, forbidden in inventory[role]:
         forbidden_orders = [
-            o for o in coverage if o.script == script and forbidden & o.flags
+            o for o in evaluated if o.script == script and forbidden & o.flags
         ]
         if script == "tick_trace.py" and forbidden_orders:
             findings.append(
