@@ -28,7 +28,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from scripts import check_backlog_admission as cba
+from scripts import backlog_db_compare as bdc, check_backlog_admission as cba
 from scripts.prepush_check import run_backlog_admission_check
 
 
@@ -80,6 +80,101 @@ def test_146s_p01_malformed_or_duplicate_receipt_fails_closed():
     assert not cba.admision_recibo_conforme(body)
     annotated = body + "admision_recibo: veredicto=conforme rc=0 huella=000000000000\n"
     assert not cba.admision_recibo_conforme(annotated + annotated.splitlines(True)[-1])
+
+
+def test_146s_p01_check_ficha_acepta_clave_nueva():
+    """The ficha validators ignore the new admission receipt header key."""
+    texto = (
+        "admision_recibo: veredicto=conforme rc=0 huella=000000000000\n"
+        + FICHA_CARRIL_CONFORME
+    )
+    assert cba.check_ficha_contract(texto)[0] == 0
+    assert cba.check_ficha_carril(texto)[0] == 0
+
+
+def test_146s_emit_recibo_persiste_en_la_ficha(tmp_path):
+    """The receipt emitter persists verdicts and keeps bypasses receipt-free."""
+    root = tmp_path / "repo"
+    ficha_dir = root / ".agent" / "collaboration"
+    archive_dir = ficha_dir / "_archive"
+    archive_dir.mkdir(parents=True)
+    (ficha_dir / "backlog.md").write_text(
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "|---|---|---|---|---|---|---|---|\n",
+        encoding="utf-8",
+    )
+    (archive_dir / "backlog_done.md").write_text("# Archivo\n", encoding="utf-8")
+
+    def emit(candidate_id):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(bdc.__file__),
+                "--emit-recibo",
+                "--git-root",
+                str(root),
+                "--candidato-id",
+                candidate_id,
+                "--row-text",
+                f"| Media | {candidate_id} | ficha | scope | pending | - | test | - |",
+                "--veredicto",
+                "NUEVA",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    ficha = ficha_dir / "FICHA_WOT-2026-900a.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    proc = emit("WOT-2026-900a")
+    assert proc.returncode == 0
+    json.loads(proc.stdout)
+    texto = ficha.read_text(encoding="utf-8")
+    assert texto.count("admision_recibo:") == 1
+    assert re.search(
+        r"^admision_recibo: veredicto=conforme rc=0 huella=[0-9a-f]{12}$",
+        texto,
+        re.MULTILINE,
+    )
+    assert cba.admision_recibo_conforme(texto)
+
+    ficha = ficha_dir / "FICHA_WOT-2026-900b.md"
+    ficha.write_text("redactada_por: codex\n", encoding="utf-8")
+    proc = emit("WOT-2026-900b")
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    recibo = cba.leer_admision_recibo(ficha.read_text(encoding="utf-8"))
+    assert recibo is not None and recibo[0] == "no_conforme" and recibo[1] == 1
+    assert len(recibo[2]) == 12
+    assert not cba.admision_recibo_conforme(ficha.read_text(encoding="utf-8"))
+
+    ficha = ficha_dir / "FICHA_WOT-2026-900c.md"
+    ficha.write_text("redactada_por: codex\n", encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(bdc.__file__),
+            "--emit-recibo",
+            "--sin-ficha-contrato",
+            "--git-root",
+            str(root),
+            "--candidato-id",
+            "WOT-2026-900c",
+            "--row-text",
+            "| Media | WOT-2026-900c | ficha | scope | pending | - | test | - |",
+            "--veredicto",
+            "NUEVA",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0
+    json.loads(proc.stdout)
+    assert "admision_recibo:" not in ficha.read_text(encoding="utf-8")
 
 
 def test_check_tr_lenses_requires_two_families_distinct_from_triador():

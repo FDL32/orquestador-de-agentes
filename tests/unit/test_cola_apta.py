@@ -846,6 +846,57 @@ def test_146p_p01_ficha_sin_anotacion_no_admite(tmp_path):
     assert module.medir_im(backlog, registry, fichas) == 0
 
 
+def test_146s_p02_cabecera_conforme_recibo_no_conforme(tmp_path):
+    """A persisted non-conforming receipt overrides legacy header inference."""
+    module = _load_cola()
+    ficha_text = (
+        "redactada_por: tr\n"
+        "carril: E\n"
+        "lente_1: x | APPROVE\n" + _files_section(["scripts/flight/cola_apta.py"])
+    )
+    backlog, registry, fichas = _fixture(tmp_path, ficha_text=ficha_text)
+    ficha = fichas / "FICHA_WOT-2026-100a.md"
+    cba.persistir_admision_recibo(ficha, "no_conforme", 1)
+    module._IM_MEASURE_CACHE.clear()
+    assert module.medir_im(backlog, registry, fichas) == 0
+    cba.persistir_admision_recibo(ficha, "conforme", 0)
+    module._IM_MEASURE_CACHE.clear()
+    assert module.medir_im(backlog, registry, fichas) == 1
+
+
+def test_146s_p03_huella_obsoleta_no_admite(tmp_path):
+    """Changing the ficha body after emission invalidates its receipt."""
+    module = _load_cola()
+    backlog, registry, fichas = _fixture(
+        tmp_path, ficha_text=_files_section(["scripts/flight/cola_apta.py"])
+    )
+    ficha = fichas / "FICHA_WOT-2026-100a.md"
+    cba.persistir_admision_recibo(ficha, "conforme", 0)
+    module._IM_MEASURE_CACHE.clear()
+    assert module.medir_im(backlog, registry, fichas) == 1
+    ficha.write_text(
+        ficha.read_text(encoding="ascii") + "body changed\n", encoding="ascii"
+    )
+    module._IM_MEASURE_CACHE.clear()
+    assert module.medir_im(backlog, registry, fichas) == 0
+
+
+def test_146s_p04_anotacion_manual_no_pasa(tmp_path):
+    """An invented header hash is rejected until the canonical helper emits it."""
+    module = _load_cola()
+    ficha_text = (
+        "admision_recibo: veredicto=conforme rc=0 huella=000000000000\n"
+        + _files_section(["scripts/flight/cola_apta.py"])
+    )
+    backlog, registry, fichas = _fixture(tmp_path, ficha_text=ficha_text)
+    ficha = fichas / "FICHA_WOT-2026-100a.md"
+    module._IM_MEASURE_CACHE.clear()
+    assert module.medir_im(backlog, registry, fichas) == 0
+    cba.persistir_admision_recibo(ficha, "conforme", 0)
+    module._IM_MEASURE_CACHE.clear()
+    assert module.medir_im(backlog, registry, fichas) == 1
+
+
 def test_146p_p05_cache_por_sha(tmp_path, monkeypatch):
     """Before: one readable backlog is measured twice and then changed.
 
