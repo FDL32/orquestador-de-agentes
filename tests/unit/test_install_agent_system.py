@@ -3575,6 +3575,22 @@ def test_sync_preserves_existing_motor_workspace_root(tmp_path):
     )
 
 
+def test_sync_with_explicit_prefix_preserves_existing_motor_workspace_root(tmp_path):
+    """I1: un prefijo explícito no debe saltarse la cadena del workspace."""
+    link = _write_link(tmp_path, prefix="WOT")
+    workspace = tmp_path / "existing-workspace"
+    workspace.mkdir()
+    payload = json.loads(link.read_text(encoding="utf-8"))
+    payload["motor_workspace_root"] = str(workspace)
+    link.write_text(json.dumps(payload), encoding="utf-8")
+
+    _write_link(tmp_path, prefix="WOT")
+
+    assert json.loads(link.read_text(encoding="utf-8"))["motor_workspace_root"] == str(
+        workspace
+    )
+
+
 def test_sync_discards_non_directory_existing_motor_workspace_root(tmp_path, capsys):
     """I2a: un previo que ya no es directorio no se reutiliza."""
     link = _write_link(tmp_path, prefix="WOT")

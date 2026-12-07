@@ -1826,10 +1826,15 @@ def write_motor_destination_link(
     declared_workspace = read_motor_workspace_root(motor_root)
     if declared_workspace is not None:
         motor_workspace_root = str(declared_workspace)
-    elif preserve_existing_workspace:
-        motor_workspace_root = _read_existing_motor_workspace_root(
-            link_file, motor_root
-        )
+    else:
+        try:
+            motor_workspace_root = _read_existing_motor_workspace_root(
+                link_file, motor_root
+            )
+        except MotorLinkUnreadableError:
+            if preserve_existing_workspace:
+                raise
+            motor_workspace_root = None
         if motor_workspace_root is None:
             motor_workspace_root = _resolve_motor_own_backup_workspace(motor_root)
             if motor_workspace_root is not None:
@@ -1844,8 +1849,6 @@ def write_motor_destination_link(
                 ".agent/config/motor_workspace.txt con el NOMBRE del workspace "
                 "o usa el link propio del motor"
             )
-    else:
-        motor_workspace_root = None
 
     payload = {
         "motor_root": str(motor_root.resolve()),
