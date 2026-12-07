@@ -936,6 +936,23 @@ def assert_canonical_suite_green(
         _inh_degraded = _degraded_runner_block(data, base_diag)
         if _inh_degraded is not None:
             return False, _inh_degraded
+        _bc = data.get("baseline_commit")
+        _declared = bool(data.get("baseline_declared"))
+        _baseline_coherent = (
+            isinstance(_bc, str)
+            and bool(_bc.strip())
+            and (_bc.lower() == _inh_head_sha.lower() or _declared)
+        )
+        if not _baseline_coherent:
+            return False, {
+                **base_diag,
+                "reason": "baseline_commit_incoherent",
+                "canonical_suite_error": (
+                    "baseline_commit incoherente: valor="
+                    f"{_bc!r}, HEAD entregado={_inh_head_sha!r}, "
+                    f"baseline_declared={_declared!r}."
+                ),
+            }
         return True, {
             "canonical_suite_required": True,
             "reason": "inherited_failures_subset",

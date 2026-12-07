@@ -2911,6 +2911,12 @@ def parse_args() -> argparse.Namespace:
         help="Explica una reduccion de tests pasados en el sello y el historial.",
     )
     parser.add_argument(
+        "--baseline-base",
+        default=None,
+        metavar="SHA",
+        help="Declara explicitamente el commit base del ticket para el baseline.",
+    )
+    parser.add_argument(
         "pytest_args",
         nargs=argparse.REMAINDER,
         help="Argumentos extra para pytest. Usa -- para separarlos.",
@@ -3427,13 +3433,68 @@ def main() -> int:  # noqa: C901
             "resultado es 'no verificado', no 'verificado estable'."
         )
 
+    _current_commit = _delivery_head_sha()
     _baseline_failed: list[str] = []
+    _baseline_commit: str | None = None
+    _baseline_declared = False
+    _prev: dict = {}
     if LAST_RUN_JSON.exists():
         try:
             _prev = json.loads(LAST_RUN_JSON.read_text(encoding="utf-8"))
-            _baseline_failed = list(_prev.get("failed_test_ids") or [])
+            if not isinstance(_prev, dict):
+                _prev = {}
         except Exception:
-            _baseline_failed = []
+            _prev = {}
+
+    _explicit_base = args.baseline_base
+    if _explicit_base:
+        _explicit_base = _explicit_base.strip().lower()
+        _prev_baseline = _prev.get("baseline_commit")
+        _prev_baseline_norm = (
+            _prev_baseline.strip().lower() if isinstance(_prev_baseline, str) else None
+        )
+        _prev_tested = _prev.get("tested_commit_sha")
+        _prev_tested_norm = (
+            _prev_tested.strip().lower() if isinstance(_prev_tested, str) else None
+        )
+        if _prev_baseline_norm == _explicit_base:
+            _baseline_failed = list(_prev.get("baseline_failed_test_ids") or [])
+        elif _prev_tested_norm == _explicit_base:
+            _baseline_failed = list(_prev.get("failed_test_ids") or [])
+        else:
+            print(
+                "[pytest-safe] baseline declared sin fuente heredable -> "
+                "baseline vacio (fail-closed)"
+            )
+        _baseline_commit = _explicit_base
+        _baseline_declared = True
+    elif (
+        isinstance(_prev.get("baseline_commit"), str)
+        and _current_commit is not None
+        and _prev["baseline_commit"].strip().lower() == _current_commit.strip().lower()
+    ):
+        _baseline_failed = list(_prev.get("baseline_failed_test_ids") or [])
+        _baseline_commit = _current_commit
+        _baseline_declared = bool(_prev.get("baseline_declared"))
+    elif _current_commit is not None:
+        _baseline_commit = _current_commit
+        _baseline_declared = False
+        _prev_baseline = _prev.get("baseline_commit")
+        if not isinstance(_prev_baseline, str) or not _prev_baseline.strip():
+            print(
+                "[pytest-safe] baseline reset: prev baseline_commit ausente o "
+                "desconocido -> baseline vacio (fail-closed)"
+            )
+        else:
+            print(
+                "[pytest-safe] baseline reset: prev baseline_commit != commit "
+                "actual -> baseline vacio (fail-closed)"
+            )
+    else:
+        print(
+            "[pytest-safe] baseline reset: commit actual no resoluble -> "
+            "baseline vacio (fail-closed)"
+        )
 
     _da_value, _da_reason = resolve_delivery_authority()
     if _da_reason != "metadata_field":
@@ -3515,7 +3576,7 @@ def main() -> int:  # noqa: C901
         # window closes (see "re-stamp" below), so a content-preserving rewrite
         # by the mutating pre-commit hooks -- which happens AFTER the window --
         # does not make a legitimately-green suite look stale.
-        "tested_commit_sha": _delivery_head_sha(),
+        "tested_commit_sha": _current_commit,
         # WOT-2026-040n (review A-1): declare the stamp PROVISIONAL from the
         # start. The re-stamp below lives inside the `try`, so a crash or a
         # Ctrl-C jumps straight to the `finally`, which persists this summary
@@ -3672,6 +3733,8 @@ def main() -> int:  # noqa: C901
         # WOT-2026-017a: persist the failed_test_ids that were on disk before
         # this run so the guard can use them as baseline B for subset comparison.
         summary["baseline_failed_test_ids"] = _baseline_failed
+        summary["baseline_commit"] = _baseline_commit
+        summary["baseline_declared"] = _baseline_declared
 
         # Barrier: fail the run if the suite mutated canonical collaboration
         # state of the motor (state-leak tests writing outside tmp_path).

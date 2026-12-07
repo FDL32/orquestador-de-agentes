@@ -1148,8 +1148,14 @@ class TestFailedTestIdsInSummary:
     """
 
     def _stub_main(
-        self, mod, tmp_path: Path, monkeypatch, stream_return: tuple
-    ) -> None:
+        self,
+        mod,
+        tmp_path: Path,
+        monkeypatch,
+        stream_return: tuple,
+        previous_payload: dict | None = None,
+        argv: list[str] | None = None,
+    ) -> dict:
         """Wire a tmp_path-isolated environment into the module and call main()."""
         import json as _json
 
@@ -1161,6 +1167,8 @@ class TestFailedTestIdsInSummary:
         )
         last_run_log = tmp_path / ".agent" / "runtime" / "pytest-safe" / "last-run.log"
         last_run_json.parent.mkdir(parents=True, exist_ok=True)
+        if previous_payload is not None:
+            last_run_json.write_text(_json.dumps(previous_payload), encoding="utf-8")
         monkeypatch.setattr(mod, "LAST_RUN_JSON", last_run_json)
         monkeypatch.setattr(mod, "LAST_RUN_LOG", last_run_log)
         # WOT-2026-021w: main() ahora hace append_run_history; sin aislar
@@ -1192,7 +1200,11 @@ class TestFailedTestIdsInSummary:
             lambda interp, args, xdist, run_dir, test_dir: (["echo"], "unittest"),
         )
         monkeypatch.setattr(mod, "resolve_test_interpreter", lambda: sys.executable)
-        monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--level", "all"])
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            argv or ["run_pytest_safe.py", "--level", "all"],
+        )
 
         mod.main()
         return _json.loads(last_run_json.read_text(encoding="utf-8"))
@@ -1266,7 +1278,13 @@ class TestFailedTestIdsInSummary:
         ]
         last_run_json.write_text(
             _json.dumps(
-                {"status": "finished", "exit_code": 1, "failed_test_ids": prev_failed}
+                {
+                    "status": "finished",
+                    "exit_code": 1,
+                    "failed_test_ids": prev_failed,
+                    "baseline_commit": "abc123",
+                    "baseline_failed_test_ids": prev_failed,
+                }
             ),
             encoding="utf-8",
         )
@@ -1305,6 +1323,86 @@ class TestFailedTestIdsInSummary:
             "baseline_failed_test_ids must carry-forward the failed_test_ids "
             "from the previous last-run.json"
         )
+        assert data.get("baseline_commit") == "abc123"
+
+    def test_baseline_resets_when_previous_anchor_differs(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """A different previous baseline commit resets inherited failures."""
+        mod = load_runner_module()
+        data = self._stub_main(
+            mod,
+            tmp_path,
+            monkeypatch,
+            (0, [], [], False),
+            previous_payload={
+                "status": "finished",
+                "baseline_commit": "fff0000000000000000000000000000000000000",
+                "baseline_failed_test_ids": ["A", "B"],
+                "failed_test_ids": ["A", "B"],
+            },
+        )
+        assert data["baseline_failed_test_ids"] == []
+        assert data["baseline_commit"] == "abc123"
+        assert data["baseline_declared"] is False
+
+    def test_baseline_declared_from_explicit_base(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """An explicit base inherits measured failures and declares the anchor."""
+        mod = load_runner_module()
+        base = "bbb2222222222222222222222222222222222222"
+        data = self._stub_main(
+            mod,
+            tmp_path,
+            monkeypatch,
+            (0, [], [], False),
+            previous_payload={
+                "status": "finished",
+                "tested_commit_sha": base,
+                "failed_test_ids": ["F"],
+            },
+            argv=["run_pytest_safe.py", "--baseline-base", base, "--level", "all"],
+        )
+        assert data["baseline_failed_test_ids"] == ["F"]
+        assert data["baseline_commit"] == base
+        assert data["baseline_declared"] is True
+
+    def test_baseline_resets_without_previous_anchor(
+        self, tmp_path: Path, monkeypatch, capsys
+    ) -> None:
+        """A legacy previous payload without an anchor fails closed."""
+        mod = load_runner_module()
+        data = self._stub_main(
+            mod,
+            tmp_path,
+            monkeypatch,
+            (0, [], [], False),
+            previous_payload={"status": "finished", "failed_test_ids": ["A"]},
+        )
+        assert data["baseline_failed_test_ids"] == []
+        assert data["baseline_commit"] == "abc123"
+        output = capsys.readouterr().out
+        assert "baseline reset" in output
+        assert "ausente" in output
+
+    def test_baseline_resets_for_invalid_previous_anchor(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """A non-empty but invalid previous anchor fails closed."""
+        mod = load_runner_module()
+        data = self._stub_main(
+            mod,
+            tmp_path,
+            monkeypatch,
+            (0, [], [], False),
+            previous_payload={
+                "status": "finished",
+                "baseline_commit": "no-es-un-sha",
+                "baseline_failed_test_ids": ["A"],
+            },
+        )
+        assert data["baseline_failed_test_ids"] == []
 
 
 # =============================================================================

@@ -1905,6 +1905,7 @@ class TestPreExistingSuiteRed:
             "status": "finished",
             "exit_code": exit_code,
             "tested_commit_sha": self._head_sha(repo),
+            "baseline_commit": self._head_sha(repo),
             "level": "all",
             "args_mode": "default_discovery",
         }
@@ -1995,6 +1996,64 @@ class TestPreExistingSuiteRed:
         assert ok is False, f"new failure must block handoff: {diag}"
         assert diag.get("reason") == "regression_new_failures", diag
         assert new_id in diag.get("new_failures", []), diag
+
+    def test_t9_incoherent_baseline_commit_blocks_handoff(self, tmp_path: Path) -> None:
+        """An inherited payload with a different baseline anchor is blocked."""
+        guard = self._import_guard()
+        motor = tmp_path / "motor"
+        init_git_repo(motor)
+        head = self._head_sha(motor)
+        node_id = "tests/foo/test_bar.py::test_inherited"
+        payload = self._base_payload(motor, exit_code=1)
+        payload.update(
+            {
+                "failed_test_ids": [node_id],
+                "baseline_failed_test_ids": [node_id],
+                "baseline_commit": "0" * 40,
+            }
+        )
+        self._write_last_run(motor, payload)
+        ok, diag = guard.assert_canonical_suite_green(motor, "code")
+        assert ok is False
+        assert diag["reason"] == "baseline_commit_incoherent"
+        assert head in diag["canonical_suite_error"]
+
+    def test_t10_missing_baseline_commit_blocks_handoff(self, tmp_path: Path) -> None:
+        """An inherited payload without a baseline anchor is blocked."""
+        guard = self._import_guard()
+        motor = tmp_path / "motor"
+        init_git_repo(motor)
+        node_id = "tests/foo/test_bar.py::test_inherited"
+        payload = self._base_payload(motor, exit_code=1)
+        payload.pop("baseline_commit")
+        payload.update(
+            {"failed_test_ids": [node_id], "baseline_failed_test_ids": [node_id]}
+        )
+        self._write_last_run(motor, payload)
+        ok, diag = guard.assert_canonical_suite_green(motor, "code")
+        assert ok is False
+        assert diag["reason"] == "baseline_commit_incoherent"
+
+    def test_t11_declared_baseline_allows_inherited_handoff(
+        self, tmp_path: Path
+    ) -> None:
+        """An explicitly declared baseline remains an accepted inherited run."""
+        guard = self._import_guard()
+        motor = tmp_path / "motor"
+        init_git_repo(motor)
+        node_id = "tests/foo/test_bar.py::test_inherited"
+        payload = self._base_payload(motor, exit_code=1)
+        payload.update(
+            {
+                "failed_test_ids": [node_id],
+                "baseline_failed_test_ids": [node_id],
+                "baseline_declared": True,
+            }
+        )
+        self._write_last_run(motor, payload)
+        ok, diag = guard.assert_canonical_suite_green(motor, "code")
+        assert ok is True
+        assert diag["reason"] == "inherited_failures_subset"
 
     # ------------------------------------------------------------------
     # T3: fail-closed sub-cases
@@ -2142,6 +2201,7 @@ class TestPreExistingSuiteRed:
                 "status": "finished",
                 "exit_code": exit_code,
                 "tested_commit_sha": head,
+                "baseline_commit": head,
                 "level": "all",
                 "args_mode": "default_discovery",
                 "failed_test_ids": failed,
@@ -2380,6 +2440,7 @@ class TestDegradedRunnerRejected:
             "status": "finished",
             "exit_code": exit_code,
             "tested_commit_sha": self._head_sha(repo),
+            "baseline_commit": self._head_sha(repo),
             "level": "all",
             "args_mode": "default_discovery",
         }
