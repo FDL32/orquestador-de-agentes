@@ -1641,6 +1641,122 @@ def _read_existing_ticket_prefix(link_file: Path) -> str | None:
     return existing if isinstance(existing, str) and existing else None
 
 
+def _read_existing_motor_workspace_root(
+    link_file: Path, motor_root: Path
+) -> str | None:
+    """Return a usable prior motor workspace root from a destination link.
+
+    Before: ``link_file`` may be absent, malformed, or contain a stale path;
+        ``motor_root`` identifies the motor currently writing the link.
+    During: reads the prior link, validates its workspace directory and motor
+        ownership, then performs a fail-open secondary ownership check on the
+        workspace's own link when one exists.
+    After: returns the original string only when all required ownership and
+        directory checks pass; returns None for stale or foreign values and
+        raises ``MotorLinkUnreadableError`` for unreadable link data.
+    """
+    if link_file.is_symlink() and not link_file.exists():
+        raise MotorLinkUnreadableError(
+            f"{link_file} ilegible (io: symlink roto): "
+            "motor_workspace_root no recuperable"
+        )
+    result = _read_motor_link(link_file)
+    if result.state == "UNREADABLE":
+        raise MotorLinkUnreadableError(
+            f"{link_file} ilegible ({result.reason}): "
+            "motor_workspace_root no recuperable"
+        )
+    if result.state != "OK":
+        return None
+
+    existing = result.data.get("motor_workspace_root")
+    if existing is not None and not isinstance(existing, str):
+        raise MotorLinkUnreadableError(
+            f"{link_file} ilegible (motor_workspace_root no es string: "
+            f"{type(existing).__name__}): motor_workspace_root no recuperable"
+        )
+    if not isinstance(existing, str) or not existing:
+        return None
+
+    workspace = Path(existing)
+    if not workspace.is_dir():
+        return None
+    stored_motor_root = result.data.get("motor_root")
+    if not _same_motor_root(stored_motor_root, motor_root):
+        return None
+
+    if _workspace_link_conflicts_with_motor(workspace, motor_root):
+        return None
+    return existing
+
+
+def _same_motor_root(stored_motor_root: object, motor_root: Path) -> bool:
+    """Return whether a stored motor root identifies the current motor.
+
+    Before: ``stored_motor_root`` may have any JSON type and either path may be
+        missing or inaccessible.
+    During: compares filesystem identity with ``os.path.samefile``.
+    After: returns False for invalid or unverifiable values, never raising.
+    """
+    if not isinstance(stored_motor_root, str):
+        return False
+    try:
+        return os.path.samefile(stored_motor_root, motor_root)
+    except (OSError, TypeError):
+        return False
+
+
+def _workspace_link_conflicts_with_motor(workspace: Path, motor_root: Path) -> bool:
+    """Check whether a readable secondary workspace link names another motor.
+
+    Before: ``workspace`` is an existing prior workspace and its optional own
+        motor link may be absent or malformed.
+    During: reads the secondary link when present and compares its motor root.
+    After: returns True only for an explicit, verifiable foreign motor; all
+        missing or unreadable secondary evidence returns False.
+    """
+    workspace_link = workspace / ".agent" / "config" / "motor_destination_link.json"
+    if not workspace_link.exists():
+        return False
+    try:
+        workspace_payload = json.loads(workspace_link.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(workspace_payload, dict):
+        return False
+    workspace_motor_root = workspace_payload.get("motor_root")
+    if not isinstance(workspace_motor_root, str):
+        return False
+    return not _same_motor_root(workspace_motor_root, motor_root)
+
+
+def _resolve_motor_own_backup_workspace(motor_root: Path) -> str | None:
+    """Resolve a motor's own link as a backup workspace source.
+
+    Before: ``motor_root`` is the current motor checkout and its own link may
+        be absent, malformed, stale, or incomplete.
+    During: validates the link's motor identity and existing destination root.
+    After: returns a valid ``destination_root`` string, or None without
+        raising for any invalid or unreadable backup link.
+    """
+    own_link = motor_root / ".agent" / "config" / "motor_destination_link.json"
+    try:
+        if not own_link.is_file():
+            return None
+        payload = json.loads(own_link.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        stored_motor_root = payload.get("motor_root")
+        if not _same_motor_root(stored_motor_root, motor_root):
+            return None
+        destination_root = payload.get("destination_root")
+        if not isinstance(destination_root, str) or not Path(destination_root).is_dir():
+            return None
+        return destination_root
+    except (OSError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
 def write_motor_destination_link(
     project_agent: Path,
     motor_root: Path,
@@ -1703,8 +1819,33 @@ def write_motor_destination_link(
     if destination_id is None:
         destination_id = destination_root.name
 
+    preserve_existing_workspace = ticket_prefix is None and not clear_ticket_prefix
     if ticket_prefix is None and not clear_ticket_prefix:
         ticket_prefix = _read_existing_ticket_prefix(link_file)
+
+    declared_workspace = read_motor_workspace_root(motor_root)
+    if declared_workspace is not None:
+        motor_workspace_root = str(declared_workspace)
+    elif preserve_existing_workspace:
+        motor_workspace_root = _read_existing_motor_workspace_root(
+            link_file, motor_root
+        )
+        if motor_workspace_root is None:
+            motor_workspace_root = _resolve_motor_own_backup_workspace(motor_root)
+            if motor_workspace_root is not None:
+                print(
+                    "[WARN] motor_workspace_root usa el respaldo del link propio del motor; "
+                    "declara el workspace en .agent/config/motor_workspace.txt "
+                    "para hacerlo explícito"
+                )
+        if motor_workspace_root is None:
+            print(
+                "[WARN] no se pudo resolver motor_workspace_root: crea "
+                ".agent/config/motor_workspace.txt con el NOMBRE del workspace "
+                "o usa el link propio del motor"
+            )
+    else:
+        motor_workspace_root = None
 
     payload = {
         "motor_root": str(motor_root.resolve()),
@@ -1721,9 +1862,7 @@ def write_motor_destination_link(
         # su sobre sin adivinar. ADITIVO y puede ser None: un motor que no lo
         # declara deja el campo a null y el emisor cae a su fallback declarado --
         # nunca fabrica la ruta. Ver `read_motor_workspace_root`.
-        "motor_workspace_root": (
-            str(mw) if (mw := read_motor_workspace_root(motor_root)) else None
-        ),
+        "motor_workspace_root": motor_workspace_root,
     }
 
     if dry_run:

@@ -3559,6 +3559,174 @@ def test_link_populates_workspace_root_when_declaration_exists(tmp_path):
     )
 
 
+def test_sync_preserves_existing_motor_workspace_root(tmp_path):
+    """I1: sync conserva un workspace previo del mismo motor."""
+    link = _write_link(tmp_path, prefix="WOT")
+    workspace = tmp_path / "existing-workspace"
+    workspace.mkdir()
+    payload = json.loads(link.read_text(encoding="utf-8"))
+    payload["motor_workspace_root"] = str(workspace)
+    link.write_text(json.dumps(payload), encoding="utf-8")
+
+    _write_link(tmp_path, prefix=None)
+
+    assert json.loads(link.read_text(encoding="utf-8"))["motor_workspace_root"] == str(
+        workspace
+    )
+
+
+def test_sync_discards_non_directory_existing_motor_workspace_root(tmp_path, capsys):
+    """I2a: un previo que ya no es directorio no se reutiliza."""
+    link = _write_link(tmp_path, prefix="WOT")
+    payload = json.loads(link.read_text(encoding="utf-8"))
+    payload["motor_workspace_root"] = str(tmp_path / "deleted-workspace")
+    link.write_text(json.dumps(payload), encoding="utf-8")
+
+    _write_link(tmp_path, prefix=None)
+
+    assert json.loads(link.read_text(encoding="utf-8"))["motor_workspace_root"] is None
+    assert "motor_workspace_root" in capsys.readouterr().out
+
+
+def test_sync_discards_existing_motor_workspace_root_from_other_motor(tmp_path):
+    """I2b: un previo perteneciente a otro motor no se reutiliza."""
+    link = _write_link(tmp_path, prefix="WOT")
+    workspace = tmp_path / "existing-workspace"
+    workspace.mkdir()
+    other_motor = _init_git_repo(tmp_path / "other-motor")
+    payload = json.loads(link.read_text(encoding="utf-8"))
+    payload["motor_workspace_root"] = str(workspace)
+    payload["motor_root"] = str(other_motor)
+    link.write_text(json.dumps(payload), encoding="utf-8")
+
+    _write_link(tmp_path, prefix=None)
+
+    assert json.loads(link.read_text(encoding="utf-8"))["motor_workspace_root"] is None
+
+
+def test_sync_uses_motor_own_backup_workspace_root_with_warning(tmp_path, capsys):
+    """I3: el link propio del motor sirve como respaldo explícito."""
+    motor = tmp_path / "motor"
+    _init_git_repo(motor)
+    workspace = tmp_path / "motor-own-workspace"
+    workspace.mkdir()
+    own_link = motor / ".agent" / "config" / "motor_destination_link.json"
+    own_link.parent.mkdir(parents=True)
+    own_link.write_text(
+        json.dumps({"motor_root": str(motor), "destination_root": str(workspace)}),
+        encoding="utf-8",
+    )
+    destination = tmp_path / "dest"
+    project_agent = destination / ".agent"
+    project_agent.mkdir(parents=True)
+
+    write_motor_destination_link(
+        project_agent=project_agent,
+        motor_root=motor,
+        destination_root=destination,
+        motor_version="v9.17.1",
+    )
+
+    data = json.loads(
+        (project_agent / "config" / "motor_destination_link.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert data["motor_workspace_root"] == str(workspace)
+    assert "respaldo" in capsys.readouterr().out
+
+
+def test_sync_rejects_existing_motor_workspace_root_owned_by_other_workspace_motor(
+    tmp_path,
+):
+    """I4: el link propio del workspace previo puede invalidar su valor."""
+    link = _write_link(tmp_path, prefix="WOT")
+    workspace = tmp_path / "foreign-workspace"
+    workspace.mkdir()
+    other_motor = _init_git_repo(tmp_path / "other-motor")
+    own_link = workspace / ".agent" / "config" / "motor_destination_link.json"
+    own_link.parent.mkdir(parents=True)
+    own_link.write_text(json.dumps({"motor_root": str(other_motor)}), encoding="utf-8")
+    payload = json.loads(link.read_text(encoding="utf-8"))
+    payload["motor_workspace_root"] = str(workspace)
+    link.write_text(json.dumps(payload), encoding="utf-8")
+
+    _write_link(tmp_path, prefix=None)
+
+    assert json.loads(link.read_text(encoding="utf-8"))["motor_workspace_root"] is None
+
+
+def test_sync_accepts_existing_workspace_without_own_link(tmp_path):
+    """I4 fail-open: la ausencia del link secundario no invalida el previo."""
+    link = _write_link(tmp_path, prefix="WOT")
+    workspace = tmp_path / "workspace-without-link"
+    workspace.mkdir()
+    payload = json.loads(link.read_text(encoding="utf-8"))
+    payload["motor_workspace_root"] = str(workspace)
+    link.write_text(json.dumps(payload), encoding="utf-8")
+
+    _write_link(tmp_path, prefix=None)
+
+    assert json.loads(link.read_text(encoding="utf-8"))["motor_workspace_root"] == str(
+        workspace
+    )
+
+
+def test_sync_rejects_unreadable_existing_motor_workspace_link(tmp_path, monkeypatch):
+    """I5a: un link previo corrupto no se degrada silenciosamente."""
+    link = _write_link(tmp_path, prefix="WOT")
+    link.write_text("{ not json", encoding="utf-8")
+    monkeypatch.setattr(ias, "_read_existing_ticket_prefix", lambda _link: "WOT")
+
+    with pytest.raises(ias.MotorLinkUnreadableError, match="ilegible"):
+        _write_link(tmp_path, prefix=None)
+
+
+def test_sync_rejects_non_string_existing_motor_workspace_root(tmp_path, monkeypatch):
+    """I5b: el tipo inválido del previo es un error de lectura."""
+    link = _write_link(tmp_path, prefix="WOT")
+    payload = json.loads(link.read_text(encoding="utf-8"))
+    payload["motor_workspace_root"] = ["not", "a", "path"]
+    link.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(ias, "_read_existing_ticket_prefix", lambda _link: "WOT")
+
+    with pytest.raises(ias.MotorLinkUnreadableError, match="no es string"):
+        _write_link(tmp_path, prefix=None)
+
+
+def test_declared_motor_workspace_root_wins_over_existing_link(tmp_path):
+    """I6: la declaración del motor tiene precedencia sobre el previo."""
+    link = _write_link(tmp_path, prefix="WOT")
+    previous = tmp_path / "previous-workspace"
+    declared = tmp_path / "declared-workspace"
+    previous.mkdir()
+    declared.mkdir()
+    payload = json.loads(link.read_text(encoding="utf-8"))
+    payload["motor_workspace_root"] = str(previous)
+    link.write_text(json.dumps(payload), encoding="utf-8")
+    decl = tmp_path / "motor" / ".agent" / "config" / "motor_workspace.txt"
+    decl.parent.mkdir(parents=True, exist_ok=True)
+    decl.write_text("declared-workspace\n", encoding="utf-8")
+
+    _write_link(tmp_path, prefix=None)
+
+    assert json.loads(link.read_text(encoding="utf-8"))["motor_workspace_root"] == str(
+        declared.resolve()
+    )
+
+
+def test_sync_warns_when_no_motor_workspace_source_exists(tmp_path, capsys):
+    """I7: ausencia total deja None y explica cómo remediarla."""
+    link = _write_link(tmp_path, prefix="WOT")
+    _write_link(tmp_path, prefix=None)
+
+    data = json.loads(link.read_text(encoding="utf-8"))
+    output = capsys.readouterr().out
+    assert data["motor_workspace_root"] is None
+    assert "motor_workspace.txt" in output
+    assert "link propio del motor" in output
+
+
 # ---------------------------------------------------------------------------
 # WOT-2026-140a: `--sync` no pisa ni poda la configuracion del destino.
 #
