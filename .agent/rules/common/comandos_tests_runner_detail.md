@@ -21,3 +21,22 @@ Al insertar `.agent/` en `sys.path`, `runtime` puede resolver a `.agent/runtime/
 `scripts/run_pytest_safe.py` configura el entorno correcto y ademas incluye la barrera de
 state-leak (falla si la suite muta `.agent/collaboration/`). Usar siempre ese runner en vez de
 invocar `pytest`/`python -m pytest` directo sobre tests que importan el controller.
+
+## Suite canonica (`--level all`): como lanzarla (medido 2026-12-07)
+
+Duracion medida: 55-62 min (27-nov) -> 83 (6-dic) -> 111-115 (7-dic); ~18.400 tests. El 7-dic el
+salto fue de lentitud POR TEST con las mismas filas, no de tests nuevos. El estimador del runner
+es la mediana de TODO el historico finalizado (sin recencia) y subestima una serie creciente.
+- **Lanzar DESACOPLADA** (proceso independiente de Windows, salida a fichero), nunca como tarea en
+  segundo plano de una herramienta con tope: el tope maximo de esas tareas es de 2 h y la suite lo
+  roza (la 3a corrida del 7-dic murio a las 2 h exactas, sin resultado). El runner tiene su propio
+  tope, `MAX_RUNTIME_SECONDS` (14400 por defecto).
+- **Presupuesto:** usa max(ultimas 3 corridas) x 1,25 como aviso, no la ETA impresa.
+- **Tras matar o abortar una suite**, antes de la siguiente borra `tests/sandbox/test_runtime/session_*`:
+  los directorios huerfanos los purga el setup de la sesion siguiente y lo paga ella (medido: un
+  test aislado paso de 334 s a 64 s al desaparecer la pila; ver el docstring de WOT-2026-013i en
+  `tests/conftest.py`).
+- **Sin carga paralela pesada** durante la corrida (escaneos de historial, otros pytest, lentes
+  locales) y con variables de entorno fijas: `PYTHONUTF8` cambio entre el 6 y el 7-dic y el runner
+  documenta que altera resultados en Windows. El entorno del arranque queda en `run_history.jsonl`.
+- Un `-k` o una corrida parcial NO sustituye a la suite completa (ver `AGENTS.md`).
