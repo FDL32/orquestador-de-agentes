@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from scripts import check_backlog_admission as cba
 
 
 MODULE_PATH = (
@@ -819,13 +820,9 @@ def test_146p_p01_medida_im_y_no_medido(tmp_path):
     backlog, registry, fichas = _fixture(
         tmp_path,
         sessions=[{"ticket": "WOT-2026-100a", "brief": "brief.md"}],
-        ficha_text=(
-            "redactada_por: tr\n"
-            "carril: E\n"
-            "lente_1: manager | APPROVE\n"
-            + _files_section(["scripts/flight/cola_apta.py"])
-        ),
+        ficha_text=_files_section(["scripts/flight/cola_apta.py"]),
     )
+    cba.persistir_admision_recibo(fichas / "FICHA_WOT-2026-100a.md", "conforme", 0)
     module._IM_MEASURE_CACHE.clear()
     measured = module.medir_im(backlog, registry, fichas)
     assert measured == 1

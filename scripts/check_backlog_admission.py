@@ -121,6 +121,90 @@ except ImportError:  # pragma: no cover - ejecucion directa fuera del motor
     )
 
 RECIBO_MARKER = "BACKLOG-ADMISSION-RECIBO:"
+ADMISION_RECIBO_KEY = "admision_recibo"
+ADMISION_VEREDICTOS = frozenset({"conforme", "no_conforme"})
+_ADMISION_RECIBO_RE = re.compile(
+    r"^admision_recibo: veredicto=(conforme|no_conforme) rc=(-?\d+) huella=([0-9a-f]{12})$"
+)
+
+
+def calcular_huella_admision(texto: str) -> str:
+    """Calcula SHA-256[:12] del texto sin líneas de recibo.
+
+    Before: ``texto`` contiene una ficha UTF-8, con cero o más recibos.
+    During: elimina todas las líneas cuyo prefijo sea ``admision_recibo:``.
+    After: devuelve la huella hexadecimal truncada.
+    """
+    limpio = "".join(
+        linea
+        for linea in texto.splitlines(keepends=True)
+        if not linea.startswith(f"{ADMISION_RECIBO_KEY}:")
+    )
+    return hashlib.sha256(limpio.encode("utf-8")).hexdigest()[:12]
+
+
+def persistir_admision_recibo(ficha_path: Path, veredicto: str, rc: int) -> str:
+    """Reemite exactamente un recibo en la cabecera de una ficha.
+
+    Before: ``ficha_path`` apunta a una ficha legible y el veredicto es válido.
+    During: elimina recibos previos, calcula la huella e inserta la línea antes
+        del primer encabezado ``##``.
+    After: devuelve la huella persistida; propaga los errores de I/O.
+    """
+    if veredicto not in ADMISION_VEREDICTOS:
+        raise ValueError(f"veredicto de admisión inválido: {veredicto}")
+    texto = ficha_path.read_text(encoding="utf-8")
+    lineas = [
+        linea
+        for linea in texto.splitlines(keepends=True)
+        if not linea.startswith(f"{ADMISION_RECIBO_KEY}:")
+    ]
+    huella = calcular_huella_admision("".join(lineas))
+    recibo = f"{ADMISION_RECIBO_KEY}: veredicto={veredicto} rc={rc} huella={huella}\n"
+    indice = next(
+        (i for i, linea in enumerate(lineas) if linea.startswith("##")), len(lineas)
+    )
+    lineas.insert(indice, recibo)
+    ficha_path.write_text("".join(lineas), encoding="utf-8")
+    return huella
+
+
+def leer_admision_recibo(texto: str) -> tuple[str, int, str] | None:
+    """Parsea el único recibo de admisión de una ficha.
+
+    Before: ``texto`` es el contenido textual de una ficha.
+    During: cuenta líneas de recibo y valida su formato exacto.
+    After: devuelve veredicto, rc y huella, o ``None`` si falla.
+    """
+    lineas = [
+        linea
+        for linea in texto.splitlines()
+        if linea.startswith(f"{ADMISION_RECIBO_KEY}:")
+    ]
+    if len(lineas) != 1:
+        return None
+    match = _ADMISION_RECIBO_RE.fullmatch(lineas[0])
+    return (
+        None if match is None else (match.group(1), int(match.group(2)), match.group(3))
+    )
+
+
+def admision_recibo_conforme(texto: str) -> bool:
+    """Comprueba que el recibo es conforme y su huella sigue vigente.
+
+    Before: ``texto`` puede contener una anotación de admisión.
+    During: valida unicidad, veredicto, rc y huella contra el cuerpo sin recibo.
+    After: devuelve ``True`` solo para un recibo conforme vigente.
+    """
+    recibo = leer_admision_recibo(texto)
+    return bool(
+        recibo is not None
+        and recibo[0] == "conforme"
+        and recibo[1] == 0
+        and recibo[2] == calcular_huella_admision(texto)
+    )
+
+
 CORPUS_VERSION = "backlog-admission-corpus-v1"
 # Literales del contrato T-054M-001 (requisito F2.3): los pinea un test.
 ALGORITMO_REQUERIDO = "backlog_db_compare"

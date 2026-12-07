@@ -340,39 +340,26 @@ def medir_im(backlog_path, registry_path, fichas_dir=None):
 
 
 def _ficha_admission_conforme(path):
-    """Check the exact admission annotation in a ficha's pre-FLT header.
+    """Check the persisted admission receipt in a ficha.
 
     Before: ``path`` identifies a ficha with a possible admission annotation.
-    During: inspect only lines before the first level-two heading and enforce
-        the unique writer and lane fields plus the TR approval lens.
-    After: return whether the header conforms to the admission contract.
+    During: load ``check_backlog_admission.py`` through the measured loader and
+        delegate receipt validation to its canonical helper.
+    After: return whether the receipt is present, unique, conforming and fresh.
     """
     if not path.is_file():
         return False
-    lines = path.read_text(encoding="utf-8").splitlines()
-    header = []
-    for line in lines:
-        if line.startswith("##"):
-            break
-        header.append(line)
-    writers = [
-        match.group(1).strip().casefold()
-        for line in header
-        if (match := re.match(r"^\s*redactada_por\s*:\s*(.*?)\s*$", line))
-    ]
-    lanes = [
-        match.group(1).strip().casefold()
-        for line in header
-        if (match := re.match(r"^\s*carril\s*:\s*(.*?)\s*$", line))
-    ]
-    if len(writers) != 1 or writers[0] not in {"tr", "co", "im"}:
+    try:
+        checker_path = (
+            Path(__file__).resolve().parents[1] / "check_backlog_admission.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "check_backlog_admission", checker_path
+        )
+        if spec is None or spec.loader is None:
+            return False
+        checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        return checker.admision_recibo_conforme(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ImportError, AttributeError, ValueError):
         return False
-    if len(lanes) != 1 or lanes[0] not in {"l", "e", "e-r", "d"}:
-        return False
-    if writers[0] != "tr":
-        return True
-    return any(
-        match.group(1).rsplit("|", 1)[-1].strip().casefold() == "approve"
-        for line in header
-        if (match := re.match(r"^\s*lente_\d+\s*:\s*(.*?)\s*$", line))
-    )

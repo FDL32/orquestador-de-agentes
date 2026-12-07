@@ -78,7 +78,23 @@ siendo la unica salida de emergencia y deja un `AVISO` explicito en `stderr`.
 La barrera de carril y la de c-14 son comprobaciones ortogonales, igual que en
 el push, y no se mezclan.
 
-## 6. Residuo de hook de push (m-06)
+## 6. Recibo de admisión (`admision_recibo`)
+
+La admisión persistida usa exactamente una línea en columna 0, antes del primer
+`##`:
+
+`admision_recibo: veredicto=conforme rc=0 huella=<sha256[:12]>`
+
+El único escritor es `backlog_db_compare.py --emit-recibo`; la línea no se
+edita manualmente. La huella SHA-256 se calcula sobre el contenido UTF-8 de la
+ficha excluyendo todas las líneas que empiezan por `admision_recibo:`. Una
+reemisión elimina las líneas anteriores e inserta una sola, por lo que es
+idempotente. `cola_apta` lee el recibo fail-closed: ausencia, duplicación,
+veredicto no conforme o huella distinta implican ficha no admitida. En
+consecuencia, toda ficha admitida sin recibo vigente deja de contar en la
+medición IM.
+
+## 7. Residuo de hook de push (m-06)
 
 NORMA: un rc distinto de cero conocido de un hook de push no se difiere como residual sin ticket y dueno.
 El informe del push debe nombrar ticket y dueno; si no existen, se abren antes de diferir.

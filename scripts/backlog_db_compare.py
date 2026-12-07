@@ -1442,7 +1442,25 @@ def _check_recibo_ficha(
         check_ficha_carril,
         check_ficha_contract,
         check_tr_lenses,
+        persistir_admision_recibo,
     )
+
+    def _persist(veredicto: str, rc: int) -> int:
+        """Persist the admission receipt while preserving fail-closed rc.
+
+        Before: the ficha has passed the readability check.
+        During: write the canonical receipt and report write failures.
+        After: return rc 2 for a failed conforming write, otherwise ``rc``.
+        """
+        try:
+            persistir_admision_recibo(ficha_path, veredicto, rc)
+        except OSError as exc:
+            print(
+                f"[db-compare] ERROR al persistir recibo de admisión: {exc}",
+                file=sys.stderr,
+            )
+            return 2 if rc == 0 else rc
+        return rc
 
     def _bypass_or(
         rc: int, rechazo: str, *, motivo: str = "contrato de la ficha"
@@ -1470,10 +1488,12 @@ def _check_recibo_ficha(
 
     ficha_rc, lines_f, marker, _causa = check_ficha_contract(ficha_text)
     if ficha_rc != 0:
-        return _bypass_or(1, "\n".join(lines_f))
+        result = _bypass_or(1, "\n".join(lines_f))
+        return result if sin_ficha_contrato else _persist("no_conforme", result)
     carril_rc, carril_lines, _carril, _carril_cause = check_ficha_carril(ficha_text)
     if carril_rc != 0:
-        return _bypass_or(1, "\n".join(carril_lines))
+        result = _bypass_or(1, "\n".join(carril_lines))
+        return result if sin_ficha_contrato else _persist("no_conforme", result)
     lens_code, lens_lines = _admission_lens_result(
         ficha_text,
         marker,
@@ -1482,12 +1502,17 @@ def _check_recibo_ficha(
         no_verdict_message=LENTES_TR_SIN_VEREDICTOS_MSG,
     )
     if lens_code != 0:
-        return _bypass_or(
+        result = _bypass_or(
             lens_code,
             "\n".join(lens_lines),
             motivo="c-14 (lentes) de la ficha",
         )
-    return 0
+        return (
+            result
+            if sin_ficha_contrato or lens_code == 2
+            else _persist("no_conforme", result)
+        )
+    return _persist("conforme", 0)
 
 
 def _validate_recibo_output(

@@ -40,6 +40,48 @@ FICHA_CARRIL_CONFORME = (
 )
 
 
+def test_146s_p01_persiste_veredicto_rc_huella(tmp_path):
+    """The canonical helper writes a conforming, self-hashed receipt."""
+    ficha = tmp_path / "FICHA.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    huella = cba.persistir_admision_recibo(ficha, "conforme", 0)
+    texto = ficha.read_text(encoding="utf-8")
+    assert texto.count("admision_recibo:") == 1
+    assert cba.leer_admision_recibo(texto) == ("conforme", 0, huella)
+    assert huella == cba.calcular_huella_admision(texto)
+    assert cba.admision_recibo_conforme(texto)
+
+
+def test_146s_p01_huella_excluye_la_propia_linea(tmp_path):
+    """Editing the ficha body invalidates the persisted receipt."""
+    ficha = tmp_path / "FICHA.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    cba.persistir_admision_recibo(ficha, "conforme", 0)
+    ficha.write_text(
+        ficha.read_text(encoding="utf-8") + "\nchanged\n", encoding="utf-8"
+    )
+    assert not cba.admision_recibo_conforme(ficha.read_text(encoding="utf-8"))
+
+
+def test_146s_p04_dos_reemisiones_una_linea_y_huella_vigente(tmp_path):
+    """Re-emission is idempotent and replaces the previous verdict."""
+    ficha = tmp_path / "FICHA.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    cba.persistir_admision_recibo(ficha, "no_conforme", 1)
+    cba.persistir_admision_recibo(ficha, "conforme", 0)
+    texto = ficha.read_text(encoding="utf-8")
+    assert texto.count("admision_recibo:") == 1
+    assert cba.admision_recibo_conforme(texto)
+
+
+def test_146s_p01_malformed_or_duplicate_receipt_fails_closed():
+    """Malformed and duplicate annotations never pass admission."""
+    body = FICHA_CARRIL_CONFORME
+    assert not cba.admision_recibo_conforme(body)
+    annotated = body + "admision_recibo: veredicto=conforme rc=0 huella=000000000000\n"
+    assert not cba.admision_recibo_conforme(annotated + annotated.splitlines(True)[-1])
+
+
 def test_check_tr_lenses_requires_two_families_distinct_from_triador():
     ficha = (
         "triador_modelo: kilo|nan/gemma4\n"
