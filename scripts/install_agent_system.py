@@ -1641,32 +1641,53 @@ def _read_existing_ticket_prefix(link_file: Path) -> str | None:
     return existing if isinstance(existing, str) and existing else None
 
 
-def _read_existing_motor_workspace_root(
-    link_file: Path, motor_root: Path
-) -> str | None:
-    """Return a usable prior motor workspace root from a destination link.
+def _read_motor_workspace_link(link_file: Path, *, tolerate_unreadable_link: bool):
+    """Read a workspace link while applying only block-level tolerance.
 
-    Before: ``link_file`` may be absent, malformed, or contain a stale path;
-        ``motor_root`` identifies the motor currently writing the link.
-    During: reads the prior link, validates its workspace directory and motor
-        ownership, then performs a fail-open secondary ownership check on the
-        workspace's own link when one exists.
-    After: returns the original string only when all required ownership and
-        directory checks pass; returns None for stale or foreign values and
-        raises ``MotorLinkUnreadableError`` for unreadable link data.
+    Before: ``link_file`` may be a missing, broken, readable, or unreadable
+        motor-destination link.
+    During: returns the parsed reader result and optionally treats only a
+        block-unreadable link as absent.
+    After: returns None for tolerated unreadability; field-level type errors
+        remain visible to the caller that validates the payload.
     """
     if link_file.is_symlink() and not link_file.exists():
+        if tolerate_unreadable_link:
+            return None
         raise MotorLinkUnreadableError(
             f"{link_file} ilegible (io: symlink roto): "
             "motor_workspace_root no recuperable"
         )
     result = _read_motor_link(link_file)
     if result.state == "UNREADABLE":
+        if tolerate_unreadable_link:
+            return None
         raise MotorLinkUnreadableError(
             f"{link_file} ilegible ({result.reason}): "
             "motor_workspace_root no recuperable"
         )
-    if result.state != "OK":
+    return result
+
+
+def _read_existing_motor_workspace_root(
+    link_file: Path, motor_root: Path, *, tolerate_unreadable_link: bool
+) -> str | None:
+    """Return a usable prior motor workspace root from a destination link.
+
+    Before: ``link_file`` may be absent, malformed, or contain a stale path;
+        ``motor_root`` identifies the motor currently writing the link.
+    During: reads the prior link, optionally tolerates a block-unreadable link
+        for an explicit prefix, validates its workspace directory and motor
+        ownership, then performs a fail-open secondary ownership check on the
+        workspace's own link when one exists. A non-string field always raises.
+    After: returns the original string only when all required ownership and
+        directory checks pass; returns None for stale or foreign values and
+        raises ``MotorLinkUnreadableError`` for unreadable link data.
+    """
+    result = _read_motor_workspace_link(
+        link_file, tolerate_unreadable_link=tolerate_unreadable_link
+    )
+    if result is None or result.state != "OK":
         return None
 
     existing = result.data.get("motor_workspace_root")
@@ -1828,7 +1849,9 @@ def write_motor_destination_link(
         motor_workspace_root = str(declared_workspace)
     else:
         motor_workspace_root = _read_existing_motor_workspace_root(
-            link_file, motor_root
+            link_file,
+            motor_root,
+            tolerate_unreadable_link=not preserve_existing_workspace,
         )
         if motor_workspace_root is None:
             motor_workspace_root = _resolve_motor_own_backup_workspace(motor_root)

@@ -3698,13 +3698,27 @@ def test_sync_rejects_unreadable_existing_motor_workspace_link(tmp_path, monkeyp
         _write_link(tmp_path, prefix=None)
 
 
-def test_sync_with_explicit_prefix_rejects_unreadable_motor_workspace_link(tmp_path):
-    """I5a: un prefijo explícito no silencia un link previo ilegible."""
+def test_sync_with_explicit_prefix_tolerates_corrupt_link_and_uses_backup(
+    tmp_path,
+):
+    """I5b: un prefijo explícito tolera el link ilegible y usa el respaldo."""
     link = _write_link(tmp_path, prefix="WOT")
+    motor = tmp_path / "motor"
+    workspace = tmp_path / "declared-workspace"
+    workspace.mkdir()
+    own_link = motor / ".agent" / "config" / "motor_destination_link.json"
+    own_link.parent.mkdir(parents=True, exist_ok=True)
+    own_link.write_text(
+        json.dumps({"motor_root": str(motor), "destination_root": str(workspace)}),
+        encoding="utf-8",
+    )
     link.write_text("{ not json", encoding="utf-8")
 
-    with pytest.raises(ias.MotorLinkUnreadableError, match="ilegible"):
-        _write_link(tmp_path, prefix="WOT")
+    _write_link(tmp_path, prefix="WOT")
+
+    assert json.loads(link.read_text(encoding="utf-8"))["motor_workspace_root"] == str(
+        workspace.resolve()
+    )
 
 
 def test_sync_rejects_non_string_existing_motor_workspace_root(tmp_path, monkeypatch):
@@ -3717,6 +3731,17 @@ def test_sync_rejects_non_string_existing_motor_workspace_root(tmp_path, monkeyp
 
     with pytest.raises(ias.MotorLinkUnreadableError, match="no es string"):
         _write_link(tmp_path, prefix=None)
+
+
+def test_sync_with_explicit_prefix_rejects_non_string_motor_workspace_root(tmp_path):
+    """I5c: un campo no-string falla incluso con prefijo explícito."""
+    link = _write_link(tmp_path, prefix="WOT")
+    payload = json.loads(link.read_text(encoding="utf-8"))
+    payload["motor_workspace_root"] = ["not", "a", "path"]
+    link.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ias.MotorLinkUnreadableError, match="no es string"):
+        _write_link(tmp_path, prefix="WOT")
 
 
 def test_declared_motor_workspace_root_wins_over_existing_link(tmp_path):
@@ -6164,16 +6189,47 @@ def test_126a1_sync_fails_cleanly_on_a_deeply_nested_link(
     assert _tree_140a(dest) == before
 
 
-def test_126a1_explicit_prefix_rejects_an_unreadable_link(tmp_path, capsys):
-    """I5: an explicit prefix does not bypass an unreadable workspace link."""
+def test_126a1_explicit_prefix_repairs_an_unreadable_link(tmp_path, capsys):
+    """With an explicit `--prefix` the unreadable link is REPAIRED, not refused: the
+    caller states the one field that cannot be recovered, nothing readable is lost
+    (every other field is regenerated from the motor on each sync anyway), and the
+    alternative -- refusing -- would leave no way to fix a broken link from the CLI.
+
+    Mutation-to-prove: make P7 ignore `ticket_prefix` and this is rc 1.
+    """
     motor = _motor_140a(tmp_path)
     dest = _dest_140a(tmp_path, "U")
     link = _link_126a(dest, b"{ not json")
 
-    with pytest.raises(ias.MotorLinkUnreadableError, match="motor_workspace_root"):
-        _sync_140a(motor, dest, capsys, ticket_prefix="XXX")
+    rc, out = _sync_140a(motor, dest, capsys, ticket_prefix="XXX")
 
-    assert link.read_bytes() == b"{ not json"
+    assert rc == 0, out
+    assert _prefix_on_disk_126a(link) == "XXX"
+
+
+def test_126a1_sync_explicit_prefix_non_string_workspace_raises_after_copy(
+    tmp_path, capsys
+):
+    """I5c: --sync lanza tras copy_tree, dejando ficheros ya copiados."""
+    motor_agent = _motor_140a(tmp_path)
+    dest = _dest_140a(tmp_path, "U")
+    motor_root = motor_agent.parent
+    write_motor_destination_link(
+        project_agent=dest / ".agent",
+        motor_root=motor_root,
+        destination_root=dest,
+        motor_version="9.9",
+        ticket_prefix="XXX",
+    )
+    link = dest / _LINK_REL_126A
+    payload = json.loads(link.read_text(encoding="utf-8"))
+    payload["motor_workspace_root"] = 123
+    link.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ias.MotorLinkUnreadableError, match="no es string"):
+        _sync_140a(motor_agent, dest, capsys, ticket_prefix="XXX")
+
+    assert (dest / ".agent" / "context" / "destination_map.md").is_file()
 
 
 def test_126a1_missing_link_in_a_new_destination_is_still_created(tmp_path, capsys):
