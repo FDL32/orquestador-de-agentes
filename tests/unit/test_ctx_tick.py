@@ -410,3 +410,35 @@ def test_estado_atomico_unico_bajo_ops_dir(tmp_path: Path, capsys, monkeypatch) 
     assert created == {"ops/ctx_tick_state.json"}
     assert not any(name.endswith(".tmp") for name in after)
     assert (tmp_path / "a.jsonl").read_bytes() == transcript_before
+
+
+def test_nivel_de_aviso_urgente_solo_en_hito(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Mutante m-B (CO-282): HITO emite URGENTE; OK y PREPARA emiten AVISO."""
+    levels: dict[str, str] = {}
+    monkeypatch.setattr(
+        ctx_tick,
+        "_alert",
+        lambda args, key, message, level="URGENTE": (
+            levels.__setitem__(message, level) or 0
+        ),
+    )
+    cases = (
+        (1_000, None, "OK"),
+        (200_000, {"prepare_at": 100_000}, "PREPARA"),
+        (600_000, {"prepare_at": 100_000}, "HITO"),
+    )
+    for usage, thresholds, expected in cases:
+        case = tmp_path / expected
+        case.mkdir()
+        roster, registry = _setup(case, thresholds=thresholds)
+        _write_transcript(case / "a.jsonl", "sesion CO-27 lista", usage=usage)
+        ctx_tick.main(_args(case, roster, registry))
+        assert f"estado={expected}" in capsys.readouterr().out
+
+    assert levels == {
+        "CTX OK s1": "AVISO",
+        "CTX PREPARA s1": "AVISO",
+        "CTX HITO s1": "URGENTE",
+    }
