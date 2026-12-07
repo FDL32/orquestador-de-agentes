@@ -201,6 +201,7 @@ append `--project-root <destino>` to commands that operate on project state.
 - Para arrancar una sesion nueva con cualquier agente, usa el bootstrap canonico en `prompts/orchestrator_session_bootstrap.md` (apunta a archivos clave en lugar de embeber).
 - Usa `pathlib` y `try/except` explicito para I/O.
 - Mantiene la raiz limpia: no metas basura temporal en el arbol portable.
+- Debug: `.agent/rules/common/debug_errors.md`
 - Usa `.agent/collaboration/work_plan.md` y `.agent/collaboration/execution_log.md` para el estado canonico.
 - En `Files Likely Touched`, escribe una unica ruta parseable por bullet. Las
   aclaraciones van en una linea separada; texto como `o modulo equivalente` en
@@ -307,21 +308,21 @@ Ver las superficies vivas NO archivables y la regla de limpieza en .agent/rules/
 
 ## Convenciones de docstrings y testing
 
-### 1. Docstrings como especificación de ejecución (Docstrings-as-Spec)
+### 1. Docstrings como especificacion de ejecucion (Docstrings-as-Spec)
 
-Cada función, clase o módulo operativo debe llevar un docstring en 3 fases (**Before**, **During**, **After**). Detalle: `.agent/rules/common/docstrings_and_test_rubric.md`.
+Cada funcion, clase o modulo operativo debe llevar un docstring en 3 fases (**Before**, **During**, **After**). Detalle: `.agent/rules/common/docstrings_and_test_rubric.md`.
 
-### 2. Rúbrica de testing de alta fidelidad (Test Útil vs Basura)
+### 2. Rubrica de testing de alta fidelidad (Test Util vs Basura)
 
-Para evitar la inflación artificial de cobertura sin validación lógica real, el Builder y los quality gates rechazarán cualquier test cosmético. Se define la siguiente rúbrica de aceptación:
-- **Test Inútil (descartable):** Aquel que solo hace aserciones pasivas como `assert obj is not None` o verifica constantes mocked estáticas sin desencadenar lógica real.
-- **Test Útil (aceptado):** Aquel que fuerza casos límite (boundary limits), valida transiciones reales de estado (en el Event Bus, archivos de configuración o memoria persistente) y verifica explícitamente el lanzamiento de excepciones esperadas (`pytest.raises`).
+Para evitar la inflacion artificial de cobertura sin validacion logica real, el Builder y los quality gates rechazaran cualquier test cosmetico. Se define la siguiente rubrica de aceptacion:
+- **Test Inutil (descartable):** Aquel que solo hace aserciones pasivas como `assert obj is not None` o verifica constantes mocked estaticas sin desencadenar logica real.
+- **Test Util (aceptado):** Aquel que fuerza casos limite (boundary limits), valida transiciones reales de estado (en el Event Bus, archivos de configuracion o memoria persistente) y verifica explicitamente el lanzamiento de excepciones esperadas (`pytest.raises`).
 
 **Anti-patrones de test que el Builder debe evitar y el Manager debe rechazar:**
-- **Mock drift:** el patch apunta a `X` pero el código llama a `Y` (distinta API). El test pasa sin probar nada real. Ejemplo: parchear `pathlib.Path.open` cuando el código usa el built-in `open()`.
-- **Floor assertion:** el umbral de una aserción numérica es satisfecho por el valor base sin la feature probada. Ejemplo: `assert score >= 150` cuando el score de recencia solo ya es `~20_000_000`.
+- **Mock drift:** el patch apunta a `X` pero el codigo llama a `Y` (distinta API). El test pasa sin probar nada real. Ejemplo: parchear `pathlib.Path.open` cuando el codigo usa el built-in `open()`.
+- **Floor assertion:** el umbral de una asercion numerica es satisfecho por el valor base sin la feature probada. Ejemplo: `assert score >= 150` cuando el score de recencia solo ya es `~20_000_000`.
 
-### 3. Anti-patrones de implementación
+### 3. Anti-patrones de implementacion
 
 Ver `.agent/rules/common/docstrings_and_test_rubric.md` (incluye Zero-logic wrapper, AP-03 de `skills/_shared/anti-patterns.md`).
 
@@ -361,12 +362,12 @@ El coste de APLAZAR **no es cero**. **Cada gate se responde con un ARTEFACTO, no
 ## Skills Formales de Proceso
 
 El repositorio define skills operativas formales para estructurar el trabajo del agente.
-Úsalas invocando sus triggers (ej. `/tdd`, `/debug`):
+Usalas invocando sus triggers (ej. `/tdd`, `/debug`):
 
-- **Test-Driven Development (TDD)** (`skills/test-driven-development/SKILL.md`): Usar para asegurar cobertura y evitar regresiones en código nuevo o fixes. Obliga a escribir el test primero (Red), el código mínimo (Green) y refactorizar con calidad (`ruff` + `pytest`).
-- **Systematic Debugging** (`skills/systematic-debugging/SKILL.md`): Usar ante errores no triviales. Exige investigación de causa raíz antes de parchear y establece un límite estricto de 3 intentos antes de detener la iteración y cuestionar el entendimiento del problema.
+- **Test-Driven Development (TDD)** (`skills/test-driven-development/SKILL.md`): Usar para asegurar cobertura y evitar regresiones en codigo nuevo o fixes. Obliga a escribir el test primero (Red), el codigo minimo (Green) y refactorizar con calidad (`ruff` + `pytest`).
+- **Systematic Debugging** (`skills/systematic-debugging/SKILL.md`): Usar ante errores no triviales. Exige investigacion de causa raiz antes de parchear y establece un limite estricto de 3 intentos antes de detener la iteracion y cuestionar el entendimiento del problema.
 
-No uses estos skills si contradicen el flujo general (ej. usar TDD para escribir un README o depuración para un typo reportado por el linter).
+No uses estos skills si contradicen el flujo general (ej. usar TDD para escribir un README o depuracion para un typo reportado por el linter).
 
 ### Gobierno skill<->prompt: skill apunta, prompt gobierna (WOT-2026-014r / X-09)
 
@@ -378,7 +379,7 @@ El prompt-hijo REMITE a las secciones del nucleo que coinciden en OBJETO, no las
 
 ## Atribuciones externas (CREDITS.md)
 
-**Limitación conocida:** CREDITS.md vive en raíz. Ver protocolo completo y formato de tabla en .agent/rules/common/credits_external_attributions.md.
+**Limitacion conocida:** CREDITS.md vive en raiz. Ver protocolo completo y formato de tabla en .agent/rules/common/credits_external_attributions.md.
 
 ## Memoria por proyecto
 
@@ -408,14 +409,14 @@ bajo demanda, consulta al disenar o depurar el propio mecanismo de memoria:
 
 ## deliverable_type (work_plan schema, V2)
 
-Cada `work_plan.md` declara `deliverable_type` en su sección Metadata. Valores:
-- `code` — el deliverable principal es código fuente (Python u otro).
-- `documentation` — markdown, AGENTS.md, READMEs.
-- `research` — análisis comparativos, reportes (gap analysis, repo-compare).
-- `analysis` — estudios técnicos, audits.
-- `mixed` — combinación legítima (ej. WP que toca código y docs).
+Cada `work_plan.md` declara `deliverable_type` en su seccion Metadata. Valores:
+- `code` - el deliverable principal es codigo fuente (Python u otro).
+- `documentation` - markdown, AGENTS.md, READMEs.
+- `research` - analisis comparativos, reportes (gap analysis, repo-compare).
+- `analysis` - estudios tecnicos, audits.
+- `mixed` - combinacion legitima (ej. WP que toca codigo y docs).
 
-`agent_controller --validate` valida que exista el campo y no tenga valores inválidos.
+`agent_controller --validate` valida que exista el campo y no tenga valores invalidos.
 
 ### Contrato operativo por tipo de ticket
 
@@ -426,10 +427,8 @@ auditar el Manager. Detalle (referencia bajo demanda, consulta al redactar o rev
 ## Quality gates dispatch by deliverable_type (WP-2026-089)
 
 `builder-run-quality-gates` despacha los gates segun el `deliverable_type` del work_plan activo
-via `scripts/run_gates_dispatch.py`: `code`/`mixed` -> ruff + pytest-safe + pip-audit
-(condicional); `documentation`/`research`/`analysis` -> solo deliverable existence check.
-Politica de pip-audit condicional, guard de alcance de ruff y detalle completo:
-`.agent/rules/common/deliverable_type_dispatch.md`.
+via `scripts/run_gates_dispatch.py`. Mapa, politica de pip-audit condicional y guard de alcance
+de ruff: `.agent/rules/common/deliverable_type_dispatch.md`.
 
 ## Referencias de instalacion, review y relanzamiento
 
@@ -464,7 +463,7 @@ Detalle de cada item (referencia bajo demanda) en el modulo citado:
 
 ## Criterio de cierre
 
-> Detalle operativo de los quality gates y comandos diarios (incluye flags exactos y secuencia recomendada): ver [QUICKSTART.md sección "6. Comandos diarios"](QUICKSTART.md#6-comandos-diarios).
+> Detalle operativo de los quality gates y comandos diarios (incluye flags exactos y secuencia recomendada): ver [QUICKSTART.md seccion "6. Comandos diarios"](QUICKSTART.md#6-comandos-diarios).
 
 Considera una tarea cerrada solo cuando:
 1. `ruff`, `pytest` y `pip-audit` pasan.

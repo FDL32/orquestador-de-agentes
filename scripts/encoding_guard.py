@@ -161,7 +161,6 @@ ALLOWLIST = {
     ".agent/state_validation.py",
     ".claude/README.md",
     ".claude/commands/sync-core.md",
-    "AGENTS.md",
     "CHANGELOG.md",
     "CLOSURE_MODEL.md",
     "CONSTITUTION.md",
