@@ -67,6 +67,60 @@ _CO_SETTLED_STATUS_MARKERS = (
     "SETTLED",
     "CASCADA ASENTADA",
 )
+_SUPERVISORA_ORDER_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _supervisora_identity(sessions):
+    """Index sessions by code and thread identity.
+
+    Before: ``sessions`` is the decoded registry session list.
+    During: retain dictionary rows addressable by ``code`` or ``threadId``.
+    After: return the identity map used for supervisor ownership resolution.
+    """
+    identity = {}
+    for session in sessions:
+        if not isinstance(session, dict):
+            continue
+        for key in ("code", "threadId"):
+            value = session.get(key)
+            if isinstance(value, str) and value:
+                identity[value] = session
+    return identity
+
+
+def _has_supervisora_order(session):
+    """Return whether a session carries its own valid supervisor order UUID.
+
+    Before: ``session`` may contain cell assignment data.
+    During: read exactly ``celda_asignacion.orden.messageId`` and validate its shape.
+    After: return a boolean without accepting inherited or alternate order fields.
+    """
+    try:
+        message_id = session["celda_asignacion"]["orden"]["messageId"]
+    except (KeyError, TypeError):
+        return False
+    return isinstance(message_id, str) and bool(
+        _SUPERVISORA_ORDER_UUID_RE.fullmatch(message_id)
+    )
+
+
+def _is_supervisora_puesto(session, identity):
+    """Return whether an IM/TR row belongs to the ordered supervisor post.
+
+    Before: ``session`` is an IM/TR registry row and ``identity`` resolves ids.
+    During: require a supervisor parent and the row's own valid order marker.
+    After: return true only for an explicitly ordered supervisor-owned row.
+    """
+    if session.get("role") not in ("implantacion", "triaje"):
+        return False
+    parent = identity.get(session.get("reporta_a"))
+    return (
+        isinstance(parent, dict)
+        and parent.get("role") == "supervisora"
+        and _has_supervisora_order(session)
+    )
 
 
 @dataclass(frozen=True)
@@ -274,9 +328,12 @@ def _created_after(
     transferred = _transferred_codes_from_registry_changes(
         changes_path or Path(__file__).with_name("registry_changes.jsonl")
     )
+    identity = _supervisora_identity(sessions)
     count = 0
     for item in sessions:
         if item.get("role") not in ("implantacion", "triaje"):
+            continue
+        if _is_supervisora_puesto(item, identity):
             continue
         if item.get("reporta_a") != incoming:
             continue
@@ -511,6 +568,7 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             isinstance(item, dict) for item in sessions
         ):
             raise ValueError("registry sessions ilegible")
+        identity = _supervisora_identity(sessions)
         incoming_entry = orchestrator_entry(roster["active_roles"])
         if (
             not isinstance(incoming_entry, dict)
@@ -593,6 +651,7 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
                 if item.get("role") in ("implantacion", "triaje")
                 and checker.is_activa(item.get("status"))
                 and item.get("reporta_a") == outgoing
+                and not _is_supervisora_puesto(item, identity)
             ]
             if pending:
                 urgent_items.append(

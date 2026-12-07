@@ -1164,6 +1164,186 @@ def test_traspaso_pendiente_alerts_live_session_still_reporting_outgoing(
     assert pending[1]["level"] == "URGENTE"
 
 
+def test_supervisora_regex_matches_flight_stall_check_reference():
+    """The post-relevo UUID marker stays aligned with the flight reference."""
+    module = _load_module()
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "flight"
+        / "flight_stall_check.py"
+    )
+    spec = importlib.util.spec_from_file_location("flight_stall_check_reference", path)
+    assert spec is not None and spec.loader is not None
+    reference = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reference)
+
+    assert module._SUPERVISORA_ORDER_UUID_RE.pattern == (
+        reference._SUPERVISORA_ORDER_UUID_RE.pattern
+    )
+    assert module._SUPERVISORA_ORDER_UUID_RE.flags == (
+        reference._SUPERVISORA_ORDER_UUID_RE.flags
+    )
+
+
+def test_supervisora_puesto_marker_excludes_traspaso_pendiente(
+    tmp_path, monkeypatch, _t3_store
+):
+    """A marked TR reporting to a supervisora is excluded from pending."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    next(item for item in registry["sessions"] if item["code"] == "CO-OUT")["role"] = (
+        "supervisora"
+    )
+    registry["sessions"].append(
+        {
+            "code": "TR-SUPERVISORA",
+            "role": "triaje",
+            "threadId": "thread-tr-supervisora",
+            "started": "2026-11-16T16:30:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-OUT",
+            "celda_asignacion": {
+                "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
+            },
+        }
+    )
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(_t3_store, "thread-co-out", settled=False)
+    _write_jsonl(flight / "registry_changes.jsonl", [])
+    (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert not any("traspaso-pendiente" in reason for reason in result.reasons)
+
+
+def test_supervisora_puesto_marker_excludes_created_after(
+    tmp_path, monkeypatch, _t3_store
+):
+    """A marked TR reporting to a supervisora is excluded from created-after."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    registry["sessions"][0]["role"] = "supervisora"
+    registry["sessions"].append(
+        {
+            "code": "TR-SUPERVISORA",
+            "role": "triaje",
+            "threadId": "thread-tr-supervisora",
+            "started": "2026-11-16T17:08:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-IN",
+            "celda_asignacion": {
+                "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
+            },
+        }
+    )
+    _write_json(flight / "session_registry.json", registry)
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert "sin IM/TR creados tras el ACTIVO con reporta_a" in result.reasons
+
+
+def test_missing_marker_still_counts_as_coordinator_capacity(
+    tmp_path, monkeypatch, _t3_store
+):
+    """A supervisora parent without its marker does not exclude the TR."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    next(item for item in registry["sessions"] if item["code"] == "CO-OUT")["role"] = (
+        "supervisora"
+    )
+    registry["sessions"].append(
+        {
+            "code": "TR-UNMARKED",
+            "role": "triaje",
+            "threadId": "thread-tr-unmarked",
+            "started": "2026-11-16T16:30:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-OUT",
+        }
+    )
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(_t3_store, "thread-co-out", settled=False)
+    _write_jsonl(flight / "registry_changes.jsonl", [])
+    (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert any("TR-UNMARKED" in reason for reason in result.reasons)
+
+
+def test_invalid_uuid_marker_still_counts_as_coordinator_capacity(
+    tmp_path, monkeypatch, _t3_store
+):
+    """A supervisora parent with an invalid marker does not exclude the TR."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    next(item for item in registry["sessions"] if item["code"] == "CO-OUT")["role"] = (
+        "supervisora"
+    )
+    registry["sessions"].append(
+        {
+            "code": "TR-INVALID",
+            "role": "triaje",
+            "threadId": "thread-tr-invalid",
+            "started": "2026-11-16T16:30:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-OUT",
+            "celda_asignacion": {
+                "orden": {"messageId": "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"}
+            },
+        }
+    )
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(_t3_store, "thread-co-out", settled=False)
+    _write_jsonl(flight / "registry_changes.jsonl", [])
+    (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert any("TR-INVALID" in reason for reason in result.reasons)
+
+
+def test_non_supervisora_parent_still_counts_as_coordinator_capacity(
+    tmp_path, monkeypatch, _t3_store
+):
+    """A valid marker under a non-supervisora parent does not exclude the TR."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    registry["sessions"].append(
+        {
+            "code": "TR-NORMAL-PARENT",
+            "role": "triaje",
+            "threadId": "thread-tr-normal-parent",
+            "started": "2026-11-16T16:30:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-OUT",
+            "celda_asignacion": {
+                "orden": {"messageId": "bbab7047-daf1-4639-8171-c5484e869ed2"}
+            },
+        }
+    )
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(_t3_store, "thread-co-out", settled=False)
+    _write_jsonl(flight / "registry_changes.jsonl", [])
+    (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert any("TR-NORMAL-PARENT" in reason for reason in result.reasons)
+
+
 def test_traspaso_sin_aviso_requires_enviado_to_exact_thread_id(
     tmp_path, monkeypatch, _t3_store
 ):
