@@ -64,7 +64,9 @@ no derivados:role_models/role_assignments reservados.
 
 **Lanzar un TR (orden del usuario bd5cbee7-ece2-46aa-b187-b1f02a8a384d, 2026-12-04):** el triador DeepSeek se lanza con
 `t3_thread_launch`, `modelSelection` = `instanceId` `opencode`, `model` `nan/deepseek-v4-flash`, `options`
-`[{"id": "variant", "value": "high"}]`. En OpenCode la opcion es `variant`; `effort` es de Claude. Sin opciones queda
+`[{"id": "variant", "value": "medium"}]` (orden del usuario 2026-12-07: DeepSeek flash a medium en todas sus
+intervenciones, por consumo de NaN; el esfuerzo del registro es `medio` en BA256 y BA07). En OpenCode la opcion es
+`variant`; `effort` es de Claude. Sin opciones queda
 en `t3:default`: T3 no envia nivel y lo decide el servidor de NaN (medido en TR-284 a TR-286: razona igualmente, pero
 no se puede saber a que nivel). Despues del lanzamiento, comprueba las opciones con `t3_thread_configure`.
 

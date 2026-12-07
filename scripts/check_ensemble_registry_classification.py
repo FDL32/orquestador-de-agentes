@@ -110,7 +110,8 @@ OPTIONAL_FIELDS = ("variant",)
 _FAMILY_RE = re.compile(r"^[a-z][a-z0-9]*$")
 TIER_FLASH_MARKERS = frozenset({"flash", "mini", "haiku", "lite", "nano"})
 LEVELS = ("base", "medio", "alto", "premium")
-EFFORTS = ("alto", "maximo")
+# "medio" admitido por orden del usuario (2026-12-07): DeepSeek flash a medium por consumo de NaN.
+EFFORTS = ("medio", "alto", "maximo")
 ACCESS = ("cuenta_propia", "gratuito", "externo_pago")
 BUDGETS = (
     "nan_creditos",
