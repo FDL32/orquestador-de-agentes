@@ -51,7 +51,7 @@ productores:
     dueno: "start_ticket.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:1268"
+      herramienta_linea: "scripts/flight/close_pipeline.py:1331"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
       parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:75)"
 
@@ -90,7 +90,7 @@ productores:
     dueno: "close_pipeline.py / PIPE-B"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:1268"
+      herramienta_linea: "scripts/flight/close_pipeline.py:1331"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
       parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :75-79)"
 

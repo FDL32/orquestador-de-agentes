@@ -414,7 +414,7 @@ wired_via:
     Probe: borrar el veredicto PP del recibo y ejecutar
     scripts/flight/check_pipeline_close_receipt.py --sha <sha>.
   check_presuite: >-
-    scripts/flight/close_pipeline.py:510 (call-site de _invoke_presuite).
+    scripts/flight/close_pipeline.py:522 (call-site de _invoke_presuite).
     Probe: rg -n "script_name = \"check_presuite.py\"" scripts/flight/close_pipeline.py
   # WOT-2026-175e: el detector de latido carga check_l6 por ruta dinamica;
   # el AST de frontera no alcanza la resolucion del hermano.
