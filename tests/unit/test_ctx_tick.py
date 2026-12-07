@@ -97,6 +97,7 @@ def test_missing_threshold_never_prepares_and_exact_marker_is_used(
 
     assert rc == 0
     assert "estado=NO_MEDIDO" in output
+    assert "motivo=sin_transcript" in output
 
 
 def test_atomic_state_escalates_on_three_distinct_buckets(

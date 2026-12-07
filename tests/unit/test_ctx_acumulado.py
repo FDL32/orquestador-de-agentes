@@ -219,7 +219,9 @@ def test_require_single_rejects_ambiguous_match(tmp_path: Path, capsys) -> None:
 def test_marker_exact_does_not_match_longer_marker(tmp_path: Path, capsys) -> None:
     _write_transcript(tmp_path / "a.jsonl", "Eres CO-277, x", [1_000])
 
-    rc, _stdout, stderr = _run(tmp_path, capsys, "--marker-exact")
+    rc, _stdout, stderr = _run(
+        tmp_path, capsys, "--marker-exact", "--marker", "Eres CO-27"
+    )
 
     assert rc == 2
     assert "ningun transcript" in stderr
