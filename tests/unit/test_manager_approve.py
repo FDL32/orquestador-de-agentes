@@ -721,13 +721,18 @@ class TestManagerApproveOpenSurfaces:
     """WOT-2026-069c: closeout must expose still-open terminal surfaces."""
 
     @staticmethod
-    def _write_contract(tmp_path: Path, status: str) -> None:
+    def _write_contract(
+        tmp_path: Path, status: str, contract_text: str | None = None
+    ) -> None:
         planning_dir = tmp_path / ".agent" / "planning"
         planning_dir.mkdir(parents=True, exist_ok=True)
         (planning_dir / "ticket_contracts.md").write_text(
-            "## T-TEST-001 -- Contrato de prueba\n"
-            "- **ticket_id:** WP-TEST-001\n"
-            f"- **status:** {status}\n",
+            contract_text
+            or (
+                "## T-TEST-001 -- Contrato de prueba\n"
+                "- **ticket_id:** WP-TEST-001\n"
+                f"- **status:** {status}\n"
+            ),
             encoding="utf-8",
         )
 
@@ -752,10 +757,11 @@ class TestManagerApproveOpenSurfaces:
         json_output: bool,
         contract_status: str,
         backlog_ids: tuple[str, ...],
+        contract_text: str | None = None,
     ) -> tuple[int, str]:
         from agent_controller import _handle_manager_approve
 
-        self._write_contract(tmp_path, contract_status)
+        self._write_contract(tmp_path, contract_status, contract_text)
         self._write_backlog(tmp_path, *backlog_ids)
         captured = io.StringIO()
         with (
@@ -798,6 +804,29 @@ class TestManagerApproveOpenSurfaces:
         assert "closed canonically" not in output
         assert "ticket_contract_not_terminal" in output
         assert "backlog_row_alive" in output
+
+    def test_status_prose_mention_does_not_mask_live_contract(
+        self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
+    ) -> None:
+        contract_text = (
+            "## T-TEST-001 -- Contrato de prueba\n"
+            "- **ticket_id:** WP-TEST-001\n"
+            "Nota interna: el estado previo **status:** completed quedo archivado.\n"
+            "- **status:** frozen\n"
+        )
+        result, output = self._approve(
+            temp_bus,
+            mock_files,
+            tmp_path,
+            json_output=False,
+            contract_status="completed",
+            backlog_ids=("WP-OTHER-001",),
+            contract_text=contract_text,
+        )
+        assert result == 0
+        assert "[WARN]" in output
+        assert "ticket_contract_not_terminal" in output
+        assert "closed canonically" not in output
 
     def test_open_surfaces_json_never_closed(
         self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
