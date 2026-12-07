@@ -5606,11 +5606,11 @@ def _open_terminal_surfaces(ticket_id: str) -> list[str]:
         for block in re.split(r"(?m)^## ", text):
             if _extract_ticket_id(block, ticket_id_re, ticket_re) != ticket_id:
                 continue
-            # Anclado como check_dec_receipt para no casar menciones de prosa.
+            # Anclado idéntico al de check_dec_receipt.py:215 (exige el bullet).
             match = re.search(
-                r"^(?:-\s+)?\*\*status:\*\*\s+([A-Za-z][A-Za-z0-9_-]*)",
+                r"^-\s+\*\*status:\*\*\s+([A-Za-z][A-Za-z0-9_-]*)",
                 block,
-                re.IGNORECASE | re.MULTILINE,
+                re.MULTILINE,
             )
             # Contract vocabulary uses blocked-final; TicketState uses BLOCKED_FINAL.
             if not match or not is_terminal_state(match.group(1).replace("-", "_")):

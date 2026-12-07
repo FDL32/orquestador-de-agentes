@@ -828,6 +828,29 @@ class TestManagerApproveOpenSurfaces:
         assert "ticket_contract_not_terminal" in output
         assert "closed canonically" not in output
 
+    def test_bare_status_mention_at_column_zero_does_not_mask_live_contract(
+        self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
+    ) -> None:
+        contract_text = (
+            "## T-TEST-001 -- Contrato de prueba\n"
+            "- **ticket_id:** WP-TEST-001\n"
+            "**status:** completed\n"
+            "- **status:** frozen\n"
+        )
+        result, output = self._approve(
+            temp_bus,
+            mock_files,
+            tmp_path,
+            json_output=False,
+            contract_status="completed",
+            backlog_ids=("WP-OTHER-001",),
+            contract_text=contract_text,
+        )
+        assert result == 0
+        assert "[WARN]" in output
+        assert "ticket_contract_not_terminal" in output
+        assert "closed canonically" not in output
+
     def test_open_surfaces_json_never_closed(
         self, temp_bus: EventBus, mock_files: dict, tmp_path: Path
     ) -> None:
