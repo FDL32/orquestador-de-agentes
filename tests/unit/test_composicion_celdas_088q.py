@@ -109,12 +109,12 @@ def _record_candidate(
 
 
 def test_q01_tr_triador_resuelve_ba273_qwen4():
-    """q-01: el triador real no resuelve a Claude (hoy BA256 deepseek flash, orden 2d4333b1)."""
+    """q-01: el triador es el escritor (mismo puesto, codex; orden cf6b90f4) y no resuelve a Claude."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
-    result = resolver.resolve(
-        assignments, "tr.triador", document["ensemble_registry"]["backend_keys"]
-    )
-    assert result["info"]["backend_key"] == "BA256"
+    keys = document["ensemble_registry"]["backend_keys"]
+    result = resolver.resolve(assignments, "tr.triador", keys)
+    escritor = resolver.resolve(assignments, "tr.escritor", keys)
+    assert result["info"]["backend_key"] == escritor["info"]["backend_key"] == "BA05"
     assert result["info"]["familia"] != "claude"
 
 

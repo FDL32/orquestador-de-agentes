@@ -3524,13 +3524,21 @@
     "tr.triador": {
       "candidatos": [
         {
-          "backend_key": "BA256",
+          "backend_key": "BA05",
+          "cuenta": "codex",
           "orden": {
-            "messageId": "2d4333b1-edee-4dd1-a463-f7249da8da19"
+            "messageId": "cf6b90f4-a75d-4487-bf1a-2013f1a9ef5c"
+          }
+        },
+        {
+          "backend_key": "BA05",
+          "cuenta": "gamsgo",
+          "orden": {
+            "messageId": "cf6b90f4-a75d-4487-bf1a-2013f1a9ef5c"
           }
         }
       ],
-      "nivel": "medio",
+      "nivel": "alto",
       "refugio": [
         {
           "backend_key": "BA05",
@@ -3542,7 +3550,7 @@
         }
       ],
       "orden": {
-        "messageId": "d1cee4b5-c2a5-408c-a728-2c70aac19807"
+        "messageId": "cf6b90f4-a75d-4487-bf1a-2013f1a9ef5c"
       }
     },
     "tr.escritor": {
