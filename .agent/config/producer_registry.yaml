@@ -28,7 +28,7 @@ productores:
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; herramienta de archivado 158c PENDIENTE, sin alta de backlog"
 
   - ruta_o_patron: ".agent/runtime/flight/**/LATIDO*|.agent/runtime/flight/**/ARRANQUE*"
-    script_linea: "scripts/flight/render_latido.py:1339"
+    script_linea: "scripts/flight/render_latido.py:1375"
     script_contiene: "args.out.write_text"
     dueno: "render_latido.py"
     clase: efimero
@@ -147,3 +147,13 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "archivado por la rotacion de artefactos ensemble del vuelo; sin alta de backlog"
+
+  - ruta_o_patron: "<ops_dir>/ctx_tick_state.json"
+    script_linea: "scripts/flight/ctx_tick.py:125"
+    script_contiene: "temporary.write_text("
+    dueno: "ctx_tick.py (WOT-2026-226e)"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/flight/ctx_tick.py:128"
+      herramienta_contiene: "os.replace(temporary, path)"
+      parametro: "sobrescritura atomica completa por ejecucion (temporal + os.replace; 1 fichero vigente, sin acumulacion)"
