@@ -26,6 +26,11 @@ UUID_RE = re.compile(
 # ``tr.triador`` es la identidad canonica; ``tr.escritor`` conserva el nombre
 # historico como alias de compatibilidad para recibos y celdas ya emitidos.
 PUESTO_ALIASES = {"tr.escritor": "tr.triador"}
+# Orden fijo del papel lector de ``resolve_panel_lentes_p34``. DUPLICA el orden
+# relativo que el panel ya declara en ``im.v1``, ``lentes_p34`` y ``tr.revisor``
+# (BA258/qwen3.6 al final, orden del usuario 2026-12-07: inventa citas); un
+# test de regresion ata ambas fuentes para que no diverjan en silencio.
+LECTOR_ORDEN_FIJO = ("BA273", "BA259", "BA258")
 PUESTOS = (
     "co",
     "co_subagentes",
@@ -469,10 +474,12 @@ def _build_pool(data, backend_keys, selected, excluded, allowed, cuenta, exhaust
 
 def _pool_for_result(assignments, backend_keys, args, result):
     """Before: CLI args y una resolución válida están disponibles.
-    During: prepara los mismos filtros y clasifica el puesto resuelto.
+    During: prepara los mismos filtros y clasifica el puesto resuelto, sobre
+        la entrada CANONICA (igual que ``resolve``): un alias (``tr.escritor``)
+        nunca debe producir un pool distinto del de su canonico.
     After: devuelve el pool ordenado sin modificar la resolución.
     """
-    data = assignments[args.puesto]
+    data = assignments[_canonical_post(args.puesto)]
     allowed = (
         min((data["nivel"], args.nivel), key=NIVELES.index)
         if args.nivel is not None
@@ -602,7 +609,7 @@ def resolve_panel_lentes_p34(
                 skipped.append({"candidato": backend_key, "motivo": str(exc)})
         raise SinCandidatoError(f"sin candidato valido para papel {role}", skipped)
 
-    revision_1 = resolve_role("lector", ("BA273", "BA259", "BA258"))
+    revision_1 = resolve_role("lector", LECTOR_ORDEN_FIJO)
     verifier_candidates = (
         ("BA257", "BA271", "BA267") if celda == "tr" else ("BA256", "BA257")
     )

@@ -361,16 +361,84 @@ def _payload(row):
     return value
 
 
+def _expected_accounts_for_post(candidates, backend_keys):
+    """Deriva los identificadores esperados de TODA la lista de candidatos.
+
+    Before: ``candidates`` es la lista de candidatos de un puesto y
+        ``backend_keys`` el registro de identidad.
+    During: separa dos cotejos -- ``t3_session`` aporta su ``instanceId``
+        (EXACTO, con orden para titular/refugio); ``backend_key`` aporta el
+        ``backend`` declarado en el registro (PREFIJO, por las variantes de
+        cuenta con sufijo de proveedores como ``codex``).
+    After: devuelve ``(t3_expected, backend_expected)``, ambas listas en el
+        orden de ``candidates``.
+    """
+    t3_expected = [
+        item["instanceId"]
+        for item in candidates
+        if isinstance(item, dict)
+        and item.get("tipo") == "t3_session"
+        and isinstance(item.get("instanceId"), str)
+    ]
+    backend_expected = [
+        backend_keys[item["backend_key"]]["backend"]
+        for item in candidates
+        if isinstance(item, dict)
+        and item.get("tipo") != "t3_session"
+        and isinstance(item.get("backend_key"), str)
+        and isinstance(backend_keys.get(item["backend_key"]), dict)
+        and isinstance(backend_keys[item["backend_key"]].get("backend"), str)
+    ]
+    return t3_expected, backend_expected
+
+
+def _classify_account_match(real, t3_expected, backend_expected, code, output):
+    """Clasifica ``real`` contra los esperados y emite el aviso que corresponda.
+
+    Before: ``real`` es el ``provider_instance_id`` medido; ambas listas de
+        esperados ya estan derivadas.
+    During: EXACTO contra ``t3_expected`` (ultimo = refugio si hay mas de
+        uno); PREFIJO contra ``backend_expected`` (sin distincion de
+        titular/refugio, esa granularidad no esta expuesta hoy).
+    After: devuelve ``coincide``, ``refugio`` o ``no-coincide``.
+    """
+    expected_text = ",".join(t3_expected + backend_expected)
+    if real in t3_expected:
+        if len(t3_expected) > 1 and real == t3_expected[-1]:
+            output(
+                f"INFO cuenta-refugio code={code} real={real} esperados={expected_text}"
+            )
+            return "refugio"
+        return "coincide"
+    if any(
+        real == backend or real.startswith(f"{backend}_")
+        for backend in backend_expected
+    ):
+        return "coincide"
+    output(
+        f"AVISO cuenta-no-coincide code={code} real={real} esperados={expected_text}"
+    )
+    return "no-coincide"
+
+
 def check_alta_cuenta(session, agents_json=None, store=None, output=None):
     """Compara la cuenta real de un hilo con el puesto declarado.
 
     Before: ``session`` contiene un rol canonico y ``store`` apunta al mismo
         almacen T3 de solo lectura que usan los comprobadores del vuelo.
-    During: carga los ``instanceId`` del puesto, lee ``provider_instance_id``
-        del hilo y emite un aviso o informacion sin lanzar una violacion.
+    During: deriva los esperados de TODA la lista de candidatos del puesto:
+        un candidato ``t3_session`` aporta su ``instanceId`` (cotejo EXACTO,
+        con titular/refugio segun su posicion); un candidato ``backend_key``
+        aporta el ``backend`` que declara su entrada en el registro (cotejo
+        por PREFIJO, porque proveedores como ``codex`` exponen variantes de
+        cuenta con sufijo, p.ej. ``codex_e402540e...``). Lee
+        ``provider_instance_id`` del hilo real y emite un aviso o informacion
+        sin lanzar una violacion.
     After: devuelve ``coincide``, ``refugio``, ``no-coincide`` o ``no-medida``;
         cualquier dato ilegible produce ``AVISO cuenta-no-medida`` y nunca
-        altera el codigo de salida del alta.
+        altera el codigo de salida del alta. Un puesto cuyos candidatos son
+        TODOS ``backend_key`` ya no queda perpetuamente en ``no-medida``: solo
+        cae ahi si el hilo real es ilegible, no por carecer de ``instanceId``.
     """
     if output is None:
         output = print
@@ -390,16 +458,13 @@ def check_alta_cuenta(session, agents_json=None, store=None, output=None):
     code = session.get("code", "?")
     try:
         document = json.loads(agents_path.read_text(encoding="utf-8"))
+        backend_keys = document.get("ensemble_registry", {}).get("backend_keys", {})
         candidates = document["asignaciones"][post]["candidatos"]
-        expected = [
-            item["instanceId"]
-            for item in candidates
-            if isinstance(item, dict)
-            and item.get("tipo") == "t3_session"
-            and isinstance(item.get("instanceId"), str)
-        ]
-        if not expected:
-            raise MeasurementError(f"sin instanceId para {post}")
+        t3_expected, backend_expected = _expected_accounts_for_post(
+            candidates, backend_keys
+        )
+        if not t3_expected and not backend_expected:
+            raise MeasurementError(f"sin candidatos medibles para {post}")
         connection, row, _ = _store_lookup(store_path)
         try:
             thread = row(session.get("threadId"))
@@ -423,17 +488,7 @@ def check_alta_cuenta(session, agents_json=None, store=None, output=None):
         output(f"AVISO cuenta-no-medida code={code} motivo={exc}")
         return "no-medida"
 
-    expected_text = ",".join(expected)
-    if real not in expected:
-        output(
-            f"AVISO cuenta-no-coincide code={code} real={real} "
-            f"esperados={expected_text}"
-        )
-        return "no-coincide"
-    if len(expected) > 1 and real == expected[-1]:
-        output(f"INFO cuenta-refugio code={code} real={real} esperados={expected_text}")
-        return "refugio"
-    return "coincide"
+    return _classify_account_match(real, t3_expected, backend_expected, code, output)
 
 
 def is_im_vivo(session, settled_lookup):
