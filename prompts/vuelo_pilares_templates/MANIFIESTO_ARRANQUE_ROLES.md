@@ -8,8 +8,8 @@ obligatorios y la expansión de memoria de cada paquete.
 
 ## B) Contrato de expansión de placeholders
 
-- `<motor>` = `C:/Users/fdl/.t3/worktrees/orquestador_de_agentes/orquestadora-3-vuelo-20261026b`
-- `<flight>` = `C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/.agent/runtime/flight/vuelo-20261026b`
+- `<motor>` = ruta de la worktree activa del motor (p.ej. `<raiz_worktrees>/orquestador_de_agentes/<worktree-del-rol>`)
+- `<flight>` = ruta del vuelo activo dentro del workspace destino (p.ej. `<workspace_destino>/.agent/runtime/flight/<vuelo-id>`)
 - `<fecha>` = `YYYYMMDD` del día de generación, obtenido con `Get-Date -Format yyyyMMdd` en el momento de generar; no es el nombre del vuelo ni del ticket.
 - Ejemplo de instancia: `<flight>/diseno/MANIFIESTO_ARRANQUE_ROLES_<fecha>.md`
 

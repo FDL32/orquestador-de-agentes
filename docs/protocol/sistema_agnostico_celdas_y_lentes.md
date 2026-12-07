@@ -104,7 +104,7 @@ o por --cherry-pick del wrapper; nunca se ejecuta git cherry-pick manual.
 
 El esquema aprobado de P34 resuelve dos revisiones con papel, no solo por
 familia. La revision 1 es el lector/triador: se intenta BA273 (qwen4) y sus
-reservas son BA258 (qwen3.6) y BA259 (gemma4). La revision 2 es el verificador: se intenta
+reservas son BA259 (gemma4) y BA258 (qwen3.6). La revision 2 es el verificador: se intenta
 BA256 (deepseek) y despues BA257 (mimo), excluyendo las familias ya usadas y
 las del autor y del revisor. Si BA256 y BA257 no son elegibles, el resolvedor
 falla; nunca recicla BA259 ni otro candidato del panel para cubrir ese papel.
@@ -157,7 +157,7 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 | Dirige la celda | `tr.triador` = DeepSeek V4-Flash (nan) | `im.revisor` = DeepSeek V4-Flash (nan), high (no cuenta como lente) |
 | Escribe | hijo Codex del triador (puesto nuevo) | `im.builder` = Codex |
 | Revisor de la celda, dueno unico de la matriz (P28) | `tr.revisor` = Claude Sonnet en hilo propio | el propio `im.revisor` |
-| P34 revision 1, lector, con shell | qwen4-35b-a3b, reservas qwen3.6 y gemma4 | qwen4-35b-a3b, reservas qwen3.6 y gemma4 (es `im.v1`) |
+| P34 revision 1, lector, con shell | qwen4-35b-a3b, reservas gemma4 y qwen3.6 | qwen4-35b-a3b, reservas gemma4 y qwen3.6 (es `im.v1`) |
 | P34 revision 2, verificador, con shell | MiMo V2.6 Flash; reservas Antigravity Gemini 4 Hydrogen y despues GLM 5.3 Flash | GLM 5.3 completo (premium por orden expresa); reserva MiMo V2.6 Flash |
 | Pasada de paquete, no cuenta para P34 | no hay | MiMo, si no actua ya de verificador |
 | Solo si el cambio es arriesgado, manual, una pasada | Antigravity Gemini 4 Hydrogen y detras GLM 5.3 completo | Antigravity Gemini 4 Hydrogen y detras GLM 5.3 completo |

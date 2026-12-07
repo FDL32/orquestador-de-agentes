@@ -40,8 +40,26 @@ scripts/classify_publication.py
 # PROTOCOLO DE VUELO (scripts/flight/, WOT-2026-160d)
 # =============================================================================
 scripts/flight/
+# Registro operativo referenciado por arranques de vuelo.
+docs/registry/ROUTER.md
+prompts/audit_bus.md
+prompts/audit_cf_plan_graph.md
+prompts/audit_cf_repo_charter.md
+prompts/audit_complete_motor_destination.md
+prompts/memory_curation.md
+prompts/memory_optimization.md
+prompts/orchestrator_session_close_full_audit_design.md
+scripts/check_triage_outputs.py
+scripts/prune_session_scratch.py
+scripts/curate_memory.py
 # WOT-2026-178a: plantilla versionada consumida por scripts/flight/render_latido.py.
 prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md
+prompts/vuelo_pilares_templates/MANIFIESTO_ARRANQUE_ROLES.md
+prompts/_shared/encargo_corto_template.md
+prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md
+prompts/vuelo_pilares_views/vista_CO.md
+prompts/vuelo_pilares_views/vista_IM.md
+prompts/vuelo_pilares_views/vista_TR.md
 
 # =============================================================================
 # PROMPTS OPERATIVOS REFERENCIADOS POR SKILLS / BOOTSTRAP (o por otros prompts
