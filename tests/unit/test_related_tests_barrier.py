@@ -177,6 +177,61 @@ def test_c03_red_related_focal_stops_before_canonical_suite(
     assert not any("run_pytest_safe.py" in part for call in calls for part in call)
 
 
+def test_c03b_worktree_diff_is_unioned_with_commit_diff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """c-03b: uncommitted script changes still trigger the focal barrier.
+
+    Before: ``base..HEAD`` is empty but ``git diff HEAD`` reports a changed
+        script in the working tree.
+    During: invoke the related barrier with both Git diff sources mocked.
+    After: the working-tree script is selected and its red focal rc is returned.
+    """
+    calls: list[list[str]] = []
+
+    def fake_run(command, *args, **kwargs):
+        del args, kwargs
+        command = [str(part) for part in command]
+        calls.append(command)
+        if command[:2] == [sys.executable, "-m"] and "pytest" in command:
+            return SimpleNamespace(returncode=7, stdout="", stderr="")
+        if command[:3] == ["git", "diff", "--name-only"]:
+            if command[-2:] == ["base-sha", "HEAD"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if command[-1] == "HEAD":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="scripts/backlog_db_compare.py\n",
+                    stderr="",
+                )
+        if command[:3] == ["git", "rev-parse", "HEAD"]:
+            return SimpleNamespace(returncode=0, stdout="head-sha\n", stderr="")
+        raise AssertionError(f"unexpected subprocess: {command}")
+
+    monkeypatch.setattr(dispatch.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        dispatch,
+        "find_related_tests_for_barrier",
+        lambda _root, _changed: ["tests/unit/test_red.py"],
+    )
+    monkeypatch.setattr(
+        dispatch,
+        "_nodeids_for_file",
+        lambda _root, _path: ["tests/unit/test_red.py::test_red"],
+    )
+
+    rc = dispatch._run_related_tests_barrier(tmp_path, "base-sha")
+
+    output = capsys.readouterr().out
+    assert rc == 7
+    assert "RELATED_TESTS rc=7" in output
+    assert "tests/unit/test_red.py::test_red" in output
+    assert any(
+        command[:3] == ["git", "diff", "--name-only"] and command[-1] == "HEAD"
+        for command in calls
+    )
+
+
 def test_c04_empty_script_diff_is_explicit_noop(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

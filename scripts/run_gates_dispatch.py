@@ -231,12 +231,20 @@ def _run_related_tests_barrier(authority_root: Path, base: str) -> int:
 
     Before: ``base`` is a resolved Git revision and ``authority_root`` is the
         repository whose code gates are running.
-    During: diff ``base..HEAD``, select related test files, expand them to
-        node-ids, and run one direct pytest subprocess before the full suite.
+    During: union ``base..HEAD`` with ``git diff HEAD`` so committed and
+        uncommitted changes are selected, then expand related files to
+        node-ids and run one direct pytest subprocess before the full suite.
     After: return the focal rc, or zero when no script source changed or no
         related tests exist; report the real head and selection explicitly.
     """
-    changed_files = _diff_files(authority_root, base, "HEAD")
+    committed_files = _diff_files(authority_root, base, "HEAD")
+    working_tree_output = _run_git(
+        authority_root, "diff", "--name-only", "--diff-filter=ACMR", "HEAD"
+    )
+    working_tree_files = sorted(
+        {path.replace("\\", "/") for path in working_tree_output.splitlines() if path}
+    )
+    changed_files = sorted(set(committed_files) | set(working_tree_files))
     changed_scripts = sorted(
         path
         for path in changed_files
