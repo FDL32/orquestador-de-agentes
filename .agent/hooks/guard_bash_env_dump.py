@@ -6,13 +6,11 @@ environment-dump forms, while allowing explicit name-only filters.
 After: return zero for an allowed call, or exit two with one fixed diagnostic
 that never contains the command or any environment value.
 
-Residual boundary: Python aliases such as ``e = os.environ; print(e)``,
-non-enumerated Python formats (f-strings, ``%`` and ``.format``), files and
-heredocs, exotic interpreters (Perl/Ruby/Node), and unlisted wrappers such as
-``sudo -u X printenv``, ``xargs printenv`` and ``/usr/bin/printenv`` remain
-outside this regex-only, ``python -c`` inspection surface; CO-276 is the
-follow-up. The non-serializable ``json.dumps(os.environ)`` form is not treated
-as a leak.
+The guard also expands literal Python aliases, checks f-string/percent/format
+materialization, recognizes Perl/Ruby/Node dump forms, unwraps common sudo and
+xargs options, and normalizes absolute paths for known dump commands. Files and
+heredocs remain outside this regex-only inspection surface. The
+non-serializable ``json.dumps(os.environ)`` form is not treated as a leak.
 """
 
 from __future__ import annotations
@@ -31,6 +29,9 @@ _PYTHON_DENY_PATTERNS = (
     re.compile(r"\bos\.environ\s*\.\s*(?:items|values|copy)\s*\("),
     re.compile(r"\{\s*\*\*\s*os\.environ\s*\}"),
     re.compile(r"\bjson\.dumps\s*\(\s*dict\s*\(\s*os\.environ\s*\)"),
+    re.compile(r"\{\s*os\.environ\s*\}"),
+    re.compile(r"%\s*os\.environ\b"),
+    re.compile(r"\.format\s*\(\s*os\.environ\s*\)"),
 )
 
 
@@ -288,11 +289,14 @@ def _wrapper_payload(command: str) -> str | None:
         match = re.search(pattern, command, re.IGNORECASE)
         if match:
             return match.group(1).strip()
-    prefix = re.match(r"^(?:eval|sudo)\s+(.+)$", command, re.IGNORECASE)
+    prefix = re.match(r"^(?:eval|sudo|xargs)\s+(.+)$", command, re.IGNORECASE)
     if prefix:
         payload = prefix.group(1).strip()
-        if command.lower().startswith("sudo ") and payload.startswith("-"):
-            return None
+        wrapper = command.split(None, 1)[0].lower()
+        if wrapper in {"sudo", "xargs"}:
+            payload = _unwrap_wrapper_command(payload, wrapper)
+            if payload is None:
+                return None
         if len(payload) >= 2 and payload[0] == payload[-1] and payload[0] in "'\"":
             return payload[1:-1]
         return payload
@@ -374,7 +378,116 @@ def _python_dump(code: str) -> bool:
     During: inspect deny-listed complete-materialization expressions only.
     After: return true for a dump form and never execute or import the code.
     """
-    return any(pattern.search(code) for pattern in _PYTHON_DENY_PATTERNS)
+    expanded = _expand_python_aliases(code)
+    return any(pattern.search(expanded) for pattern in _PYTHON_DENY_PATTERNS)
+
+
+def _expand_python_aliases(code: str) -> str:
+    """Expand literal ``IDENT = os.environ`` aliases for Python matching.
+
+    Before: ``code`` is a Python ``-c`` body that may assign an environment
+    mapping to a simple identifier.
+    During: replace only whole-word uses after each literal assignment.
+    After: return matching-oriented text without executing or reading it.
+    """
+    expanded = code
+    assignment = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*os\.environ\b")
+    offset = 0
+    while True:
+        match = assignment.search(expanded, offset)
+        if not match:
+            break
+        alias = match.group(1)
+        suffix_start = match.end()
+        suffix = re.sub(
+            rf"\b{re.escape(alias)}\b", "os.environ", expanded[suffix_start:]
+        )
+        expanded = expanded[:suffix_start] + suffix
+        offset = suffix_start + len("os.environ")
+    return expanded
+
+
+def _interpreter_code(text: str, interpreter: str) -> str | None:
+    """Extract one quoted ``-e`` body for a supported interpreter."""
+    match = re.search(
+        rf"\b{interpreter}(?:\.exe)?\b[^|;&]*?\s-e\s+(['\"])(.*?)\1",
+        text,
+        re.IGNORECASE,
+    )
+    return match.group(2) if match else None
+
+
+def _perl_dump(code: str) -> bool:
+    """Detect Perl environment dumps while allowing ``keys %ENV``."""
+    return bool(re.search(r"%ENV\b", code) and not re.search(r"\bkeys\s+%ENV\b", code))
+
+
+def _ruby_dump(code: str) -> bool:
+    """Detect Ruby environment materialization while allowing ``ENV.keys``."""
+    if re.search(r"\bENV\.keys\b", code):
+        return False
+    return bool(
+        re.search(r"\b(?:puts|p|pp)\s+ENV\b", code) or re.search(r"\bENV\.to_h\b", code)
+    )
+
+
+def _node_dump(code: str) -> bool:
+    """Detect Node environment serialization while allowing object keys."""
+    if re.search(r"\bObject\.keys\s*\(\s*process\.env\s*\)", code):
+        return False
+    return bool(
+        re.search(r"\bconsole\.\w+\s*\(\s*process\.env\s*\)", code)
+        or re.search(r"\bJSON\.stringify\s*\(\s*process\.env\s*\)", code)
+    )
+
+
+def _unwrap_wrapper_command(payload: str, wrapper: str) -> str | None:
+    """Skip known wrapper options and return the wrapped command text."""
+    try:
+        tokens = shlex.split(payload, posix=True)
+    except ValueError:
+        tokens = payload.split()
+    if not tokens:
+        return None
+    with_argument = {
+        "sudo": {"-u", "--user", "-g", "--group", "-C", "--chdir", "-R", "--chroot"},
+        "xargs": {
+            "-E",
+            "--eof",
+            "-I",
+            "--replace",
+            "-L",
+            "--max-lines",
+            "-n",
+            "--max-args",
+        },
+    }[wrapper]
+    index = 0
+    while index < len(tokens):
+        item = tokens[index]
+        if item == "--":
+            index += 1
+            break
+        if not item.startswith("-") or item == "-":
+            break
+        if item in with_argument:
+            index += 2
+            continue
+        if any(item.startswith(option + "=") for option in with_argument):
+            index += 1
+            continue
+        index += 1
+    return shlex.join(tokens[index:]) if index < len(tokens) else None
+
+
+def _normalize_command_path(text: str) -> str:
+    """Reduce absolute paths of recognized commands to their basenames."""
+    return re.sub(
+        r"^(?P<prefix>(?:command\s+)*)/(?:[^/\s]+/)*(?P<name>printenv|env|perl|ruby|node)\b",
+        r"\g<prefix>\g<name>",
+        text,
+        flags=re.IGNORECASE,
+    )
 
 
 def _detect(command: str, depth: int = 0) -> str | None:  # noqa: C901
@@ -394,8 +507,13 @@ def _detect(command: str, depth: int = 0) -> str | None:  # noqa: C901
         stages = _split_pipeline(fragment)
         for index, stage in enumerate(stages):
             text = _normalize_stage(stage)
+            text = _normalize_command_path(text)
             payload = _wrapper_payload(text)
-            if payload and _detect(payload, depth + 1):
+            if (
+                payload
+                and _detect(payload, depth + 1)
+                and not _allows_name_filter(stages, index)
+            ):
                 return "shell wrapper"
             if re.match(r"^(?:declare\s+-p|export\s+-p)(?:\s|$|[12]?>)", text):
                 return "shell environment options"
@@ -432,6 +550,15 @@ def _detect(command: str, depth: int = 0) -> str | None:  # noqa: C901
             )
             if python_match and _python_dump(python_match.group(2)):
                 return "python os.environ"
+            perl_code = _interpreter_code(text, "perl")
+            if perl_code is not None and _perl_dump(perl_code):
+                return "perl %ENV"
+            ruby_code = _interpreter_code(text, "ruby")
+            if ruby_code is not None and _ruby_dump(ruby_code):
+                return "ruby ENV"
+            node_code = _interpreter_code(text, "node")
+            if node_code is not None and _node_dump(node_code):
+                return "node process.env"
     return None
 
 
