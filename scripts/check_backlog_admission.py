@@ -271,8 +271,26 @@ PRIMARY_SOURCE_RETROACTIVE_EXEMPT = frozenset(
         # 088p y 141b sin recibo de fuente primaria en el commit de alta. WOT-2026-231r.
         "WOT-2026-088p",
         "WOT-2026-141b",
+        # DEC 2026-12-08, messageId e0f1a909-9669-4765-ab1e-1a6bbf39cde8 (usuario, 'a'):
+        # altas cuyas citas de fuente primaria eran validas al admitirse pero el guard
+        # las re-mide contra el HEAD del motor, que cambio con la poda de WOT-2026-284a
+        # (AGENTS.md y .claude/rules). Lista cerrada: nunca por fecha ni corte.
+        "WOT-2026-146s",
+        "WOT-2026-226e",
+        "WOT-2026-266d",
+        "WOT-2026-281a",
+        "WOT-2026-283a",
     }
 )  # DEC 2026-11-27, messageId ee81f56e-9921-46df-af71-e2e01b6030fd (usuario, '1', opcion 1): exencion retroactiva nombrada, nunca por fecha/corte. WOT-2026-231f.
+PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909 = frozenset(
+    {
+        "WOT-2026-146s",
+        "WOT-2026-226e",
+        "WOT-2026-266d",
+        "WOT-2026-281a",
+        "WOT-2026-283a",
+    }
+)  # subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por DEC e0f1a909.
 VER_PRIMARY_SOURCE_WARN_RETROACTIVE = "PRIMARY_SOURCE_CHECK_WARN_RETROACTIVE"
 # DEC 2026-11-27, messageId 5ed73b6a-0792-4ec3-82db-614355d13ac5 (usuario): exencion
 # retroactiva del gate 6p (admision) para los 11 hallazgos medidos. Arreglo de fondo:
@@ -824,7 +842,11 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
             reason = f"trigger={trigger}; {defect}; exencion retroactiva " + (
                 "DEC 5be64f90 (WOT-2026-231r)"
                 if alta["id"] in {"WOT-2026-088p", "WOT-2026-141b"}
-                else "DEC ee81f56e (WOT-2026-231f)"
+                else (
+                    "DEC e0f1a909 (CO-284 2026-12-08)"
+                    if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909
+                    else "DEC ee81f56e (WOT-2026-231f)"
+                )
             )
         else:
             verdict = VER_PRIMARY_SOURCE_NO_CONFORME

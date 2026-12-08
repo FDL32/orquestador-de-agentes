@@ -542,6 +542,45 @@ def test_wot_2026_231f_retroactive_primary_warning_is_non_blocking(
     assert findings == [finding]
 
 
+@pytest.mark.parametrize(
+    "ticket",
+    [
+        "WOT-2026-146s",
+        "WOT-2026-226e",
+        "WOT-2026-266d",
+        "WOT-2026-281a",
+        "WOT-2026-283a",
+    ],
+)
+def test_dec_e0f1a909_exempts_five_altas_with_their_own_label(
+    monkeypatch, tmp_path, ticket
+):
+    """Las 5 altas de DEC e0f1a909 degradan a WARN con su DEC; un id ajeno sigue FALLO."""
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    commit = commit_alta_with_ficha(
+        repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
+    )
+    lines: list[str] = []
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, lines)
+    assert finding is not None
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
+    assert "DEC e0f1a909" in lines[-1]
+    assert "DEC ee81f56e" not in lines[-1]
+
+    other = "WOT-2026-999z"
+    commit2 = commit_alta_with_ficha(
+        repo, row(other), "alta no exenta", other, _primary_trigger_ficha()
+    )
+    lines2: list[str] = []
+    finding2 = cba._primary_source_finding(
+        repo, {"id": other, "commit": commit2}, lines2
+    )
+    assert finding2 is not None
+    assert finding2["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+
+
 def test_wot_2026_231f_exemption_does_not_skip_c14(monkeypatch, tmp_path):
     """La exención de PRIMARY_SOURCE no altera el control c-14."""
     repo = init_repo(tmp_path)
@@ -572,6 +611,11 @@ def test_wot_2026_231f_exempt_conforming_primary_stays_conforme(monkeypatch, tmp
             "WOT-2026-215c",
             "WOT-2026-088p",
             "WOT-2026-141b",
+            "WOT-2026-146s",
+            "WOT-2026-226e",
+            "WOT-2026-266d",
+            "WOT-2026-281a",
+            "WOT-2026-283a",
         }
     )
     assert isinstance(cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT, frozenset)
