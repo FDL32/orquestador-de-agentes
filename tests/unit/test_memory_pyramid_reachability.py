@@ -335,5 +335,5 @@ def test_d10_docs_name_both_family_commands_without_always_loaded_growth() -> No
         assert "--families" in text
         assert "--family" in text
     assert (ROOT / "AGENTS.md").read_bytes() == subprocess.run(
-        ["git", "show", "390a1d8c:AGENTS.md"], cwd=ROOT, capture_output=True, check=True
+        ["git", "show", "48cc4660:AGENTS.md"], cwd=ROOT, capture_output=True, check=True
     ).stdout
