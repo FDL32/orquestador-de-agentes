@@ -108,6 +108,7 @@ def test_os_environ_directed_access_and_complete_materialization():
 def test_a5_01_python_aliases_and_formats():
     blocked = [
         'python -c "import os; e = os.environ; print(e)"',
+        'python -c "import os; a = os.environ; b = os.environ; print(b)"',
         "python -c \"import os; print(f'{os.environ}')\"",
         "python -c \"import os; print('%s' % os.environ)\"",
         "python -c \"import os; print('{}'.format(os.environ))\"",

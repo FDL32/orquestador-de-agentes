@@ -403,7 +403,7 @@ def _expand_python_aliases(code: str) -> str:
             rf"\b{re.escape(alias)}\b", "os.environ", expanded[suffix_start:]
         )
         expanded = expanded[:suffix_start] + suffix
-        offset = suffix_start + len("os.environ")
+        offset = suffix_start
     return expanded
 
 
