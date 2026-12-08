@@ -113,7 +113,16 @@ def test_a5_01_python_aliases_and_formats():
         "python -c \"import os; print('{}'.format(os.environ))\"",
     ]
     assert all(_run(command).returncode == 2 for command in blocked)
-    assert _run("env | cut -d= -f1").returncode == 0
+    allowed = [
+        "env | cut -d= -f1",
+        "python -c \"import os; e = os.environ.get('HOME'); print(e)\"",
+        "python -c \"import os; e = os.environ['HOME']; print(e)\"",
+        "python -c \"import os; print('%s' % os.environ.get('HOME'))\"",
+        "python -c \"import os; print('%s' % os.environ['HOME'])\"",
+        "python -c \"import os; print(f'{os.environ['HOME']}')\"",
+        "python -c \"import os; print(f'{os.environ.get('HOME')}')\"",
+    ]
+    assert all(_run(command).returncode == 0 for command in allowed)
 
 
 def test_a5_02_interpreters_and_wrappers():
@@ -158,7 +167,9 @@ def test_a5_03_mutations_prove_each_new_mechanism_has_teeth(tmp_path):
             "expanded = _expand_python_aliases(code)", "expanded = code"
         ),
         "fstring": source.replace('re.compile(r"\\{\\s*os\\.environ\\s*\\}"),', ""),
-        "percent": source.replace('re.compile(r"%\\s*os\\.environ\\b"),', ""),
+        "percent": source.replace(
+            're.compile(r"%\\s*os\\.environ(?!\\s*[.\\[])\\b"),', ""
+        ),
         "format": source.replace(
             're.compile(r"\\.format\\s*\\(\\s*os\\.environ\\s*\\)"),', ""
         ),

@@ -30,7 +30,7 @@ _PYTHON_DENY_PATTERNS = (
     re.compile(r"\{\s*\*\*\s*os\.environ\s*\}"),
     re.compile(r"\bjson\.dumps\s*\(\s*dict\s*\(\s*os\.environ\s*\)"),
     re.compile(r"\{\s*os\.environ\s*\}"),
-    re.compile(r"%\s*os\.environ\b"),
+    re.compile(r"%\s*os\.environ(?!\s*[.\[])\b"),
     re.compile(r"\.format\s*\(\s*os\.environ\s*\)"),
 )
 
@@ -391,7 +391,7 @@ def _expand_python_aliases(code: str) -> str:
     After: return matching-oriented text without executing or reading it.
     """
     expanded = code
-    assignment = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*os\.environ\b")
+    assignment = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*os\.environ(?!\s*[.\[])\b")
     offset = 0
     while True:
         match = assignment.search(expanded, offset)
