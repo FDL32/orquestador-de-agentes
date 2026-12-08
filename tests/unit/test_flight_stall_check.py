@@ -5957,7 +5957,16 @@ def test_nan_mutation_modelo_desconocido_no_cero(box, monkeypatch, tmp_path):
 
 def test_nan_m08_ritmo_24h_separado_del_periodo(box, monkeypatch, tmp_path):
     """230b m-08: ritmo 24h usa solo tokens de las ultimas 24h, no el acumulado del periodo."""
+    # Keep the monthly reset (2026-12-07) and fixture rows on one deterministic
+    # timeline; the default Box clock may be beyond that fixed anchor.
+    box.clock.now = dt.datetime(2026, 12, 11, 12, 0, tzinfo=dt.timezone.utc).timestamp()
     now_ms = int(box.clock.now * 1000)
+    # Pin the production clock too: _nan_period_start() and the session query
+    # otherwise resolve the real wall clock, making this boundary fixture flaky.
+    monkeypatch.setenv(
+        "NAN_NOW",
+        dt.datetime.fromtimestamp(box.clock.now, tz=dt.timezone.utc).isoformat(),
+    )
     day_ms = 24 * 60 * 60 * 1000
     source = tmp_path / "opencode.db"
     _nan_sqlite_session_db(
