@@ -1,20 +1,145 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import sys
 import tempfile
+import threading
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from filelock import FileLock
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - only available on Windows
+    msvcrt = None
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - unavailable on Windows
+    fcntl = None
 
 from bus.redact import redact_payload
 from bus.state_machine import TicketState
 from bus.ticket_id import is_valid_ticket_id
+
+
+_EVENT_LOCK_TIMEOUT_S = 10.0
+_EVENT_LOCK_RETRY_S = 0.05
+
+
+def _try_event_file_lock(handle) -> None:
+    """Try to acquire the event lock without waiting.
+
+    Before: handle is an open binary lock file positioned at byte zero.
+    During: the platform-specific non-blocking file-lock primitive is invoked.
+    After: the lock is held, or the platform raises OSError on contention/failure.
+    """
+    handle.seek(0)
+    if msvcrt is not None:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    elif fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        raise OSError(errno.ENOSYS, "no hay backend de lock disponible")
+
+
+def _release_event_file_lock(handle) -> None:
+    """Release the event lock held by _try_event_file_lock.
+
+    Before: handle remains open and owns the byte-zero OS lock.
+    During: the platform-specific unlock primitive is invoked.
+    After: the OS lock is released, or the platform propagates OSError.
+    """
+    handle.seek(0)
+    if msvcrt is not None:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    elif fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+class _EventBusLock:
+    """Combine per-instance thread exclusion with a fail-closed process lock.
+
+    Before: multiple EventBus threads or processes may target one runtime directory.
+    During: an RLock is acquired first, then a separate lock file is retried.
+    After: both locks are released in reverse order; timeout never degrades silently.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        timeout: float = _EVENT_LOCK_TIMEOUT_S,
+        retry_interval: float = _EVENT_LOCK_RETRY_S,
+    ) -> None:
+        """Initialize the two-layer event lock.
+
+        Before: path identifies a lock file under an existing runtime directory.
+        During: stores timing configuration and creates the per-instance RLock.
+        After: the lock is ready to be acquired by a with statement.
+        """
+        self.path = path
+        self.timeout = timeout
+        self.retry_interval = retry_interval
+        self._thread_lock = threading.RLock()
+        self._handle = None
+
+    def __enter__(self) -> _EventBusLock:
+        """Acquire the thread and process locks, failing explicitly on timeout.
+
+        Before: this instance is not holding the event lock.
+        During: the RLock is acquired, then the OS lock is retried until timeout.
+        After: both layers are held by the current execution context.
+        """
+        self._thread_lock.acquire()
+        try:
+            self._handle = self.path.open("a+b")
+            self._handle.seek(0, os.SEEK_END)
+            if self._handle.tell() == 0:
+                self._handle.write(b"0")
+                self._handle.flush()
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    _try_event_file_lock(self._handle)
+                    return self
+                except OSError as exc:  # noqa: PERF203 - retry loop is the lock contract
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"no se pudo adquirir el lock del bus en {self.path} "
+                            f"dentro de {self.timeout:g} s"
+                        ) from exc
+                    time.sleep(self.retry_interval)
+        except Exception:
+            if self._handle is not None:
+                with contextlib.suppress(OSError):
+                    self._handle.close()
+                self._handle = None
+            self._thread_lock.release()
+            raise
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        """Release the process lock, file handle, and per-instance RLock.
+
+        Before: both lock layers are held and the lock file is open.
+        During: the OS lock is released, then the handle and RLock are released.
+        After: no lock state or descriptor remains held by this context.
+        """
+        try:
+            if self._handle is not None:
+                _release_event_file_lock(self._handle)
+        finally:
+            if self._handle is not None:
+                with contextlib.suppress(OSError):
+                    self._handle.close()
+                self._handle = None
+            self._thread_lock.release()
 
 
 @dataclass(slots=True)
@@ -80,7 +205,7 @@ class EventBus:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.events_path = self.runtime_dir / "events.jsonl"
         self.schema_path = self.runtime_dir / "events.schema.json"
-        self._event_lock = FileLock(str(self.runtime_dir / "events.lock"))
+        self._event_lock = _EventBusLock(self.runtime_dir / "events.lock")
         # max_duplicates and max_consecutive_duplicates are aliases for the same
         # threshold (count of identical events in the recent window). max_duplicates
         # wins if both are passed; legacy parameter kept for backward compatibility.

@@ -2,7 +2,10 @@
 
 import json
 import os
+import subprocess
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -353,6 +356,66 @@ class TestArchiveTicketEvents:
         assert len(accepted) == emit_count
         assert len({record.sequence_number for record in accepted}) == emit_count
         assert sequence_numbers == list(range(1, emit_count + 1))
+
+    def test_event_lock_excludes_a_real_second_process(self, tmp_path: Path) -> None:
+        """Before: one process owns the event lock for a shared runtime directory.
+
+        During: a real Python child reaches emit and must wait for that lock.
+        After: releasing the parent lock lets the child emit sequence two safely.
+        """
+        bus = EventBus(tmp_path)
+        first = bus.emit(
+            event_type="PROCESS_EVENT_A",
+            ticket_id="WP-PROCESS",
+            actor="BUILDER",
+            payload={"source": "parent"},
+        )
+        assert first is not None
+
+        ready_path = tmp_path / "child-ready"
+        child_code = (
+            "from pathlib import Path; import sys; "
+            "from bus.event_bus import EventBus; "
+            "Path(sys.argv[2]).write_text('ready', encoding='ascii'); "
+            "record = EventBus(Path(sys.argv[1])).emit("
+            "'PROCESS_EVENT_B', ticket_id='WP-PROCESS', actor='CHILD', payload={}); "
+            "print(record.sequence_number if record else 'NONE', flush=True)"
+        )
+        child = None
+        blocked_while_parent_held = False
+        try:
+            with bus._event_lock:
+                child = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        child_code,
+                        str(tmp_path),
+                        str(ready_path),
+                    ],
+                    cwd=str(Path(__file__).resolve().parents[2]),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + 5
+                while (
+                    not ready_path.exists()
+                    and child.poll() is None
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.05)
+                blocked_while_parent_held = ready_path.exists() and child.poll() is None
+
+            stdout, stderr = child.communicate(timeout=5)
+        finally:
+            if child is not None and child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5)
+
+        assert blocked_while_parent_held
+        assert child.returncode == 0, stderr
+        assert stdout.strip() == "2"
 
     def test_archive_lock_preserves_emit_during_replace_window(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
