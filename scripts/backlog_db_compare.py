@@ -1488,12 +1488,10 @@ def _check_recibo_ficha(
 
     ficha_rc, lines_f, marker, _causa = check_ficha_contract(ficha_text)
     if ficha_rc != 0:
-        result = _bypass_or(1, "\n".join(lines_f))
-        return result if sin_ficha_contrato else _persist("no_conforme", result)
+        return _bypass_or(1, "\n".join(lines_f))
     carril_rc, carril_lines, _carril, _carril_cause = check_ficha_carril(ficha_text)
     if carril_rc != 0:
-        result = _bypass_or(1, "\n".join(carril_lines))
-        return result if sin_ficha_contrato else _persist("no_conforme", result)
+        return _bypass_or(1, "\n".join(carril_lines))
     lens_code, lens_lines = _admission_lens_result(
         ficha_text,
         marker,
@@ -1507,11 +1505,7 @@ def _check_recibo_ficha(
             "\n".join(lens_lines),
             motivo="c-14 (lentes) de la ficha",
         )
-        return (
-            result
-            if sin_ficha_contrato or lens_code == 2
-            else _persist("no_conforme", result)
-        )
+        return result
     return _persist("conforme", 0)
 
 
