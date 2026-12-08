@@ -371,7 +371,7 @@ def canonical_session_start_command() -> str:
         "e=e if e.exists() else ((Path(json.loads(l.read_text(encoding='utf-8-sig'))['motor_root'])"
         "/'.agent'/'hooks'/'session_start_hook.py') if l.exists() else e); "
         "m=Path(json.loads(l.read_text(encoding='utf-8-sig'))['motor_root']).resolve()"
-        " if l.exists() else None; "
+        " if (not e.exists() and l.exists()) else None; "
         "b=(m/'scripts'/'memory_context.py') if m is not None and "
         "(m/'scripts'/'memory_context.py').exists() else None; "
         "c=('Carga manual: python '+str(b)+' --bootstrap si el script existe.' if b "

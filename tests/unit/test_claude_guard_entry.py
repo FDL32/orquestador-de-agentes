@@ -344,6 +344,26 @@ class TestCanonicalSessionStartCommand:
         # The REAL hook ran (stub prints nothing), not the fallback warning.
         assert result.stdout == b""
 
+    def test_present_target_ignores_corrupt_motor_link(self, tmp_path: Path):
+        """A local hook must run even when the optional motor link is corrupt."""
+        (tmp_path / ".claude").mkdir()
+        hooks = tmp_path / ".agent" / "hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "session_start_hook.py").write_text(
+            "import sys; sys.stdin.buffer.read(); sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        config = tmp_path / ".agent" / "config"
+        config.mkdir(parents=True)
+        (config / "motor_destination_link.json").write_text(
+            "{not json", encoding="utf-8"
+        )
+
+        cmd = entry.canonical_session_start_command()
+        result = self._run(cmd, tmp_path)
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        assert result.stdout == b""
+
     def test_resolves_via_motor_link_when_no_local_copy(self, tmp_path: Path):
         """Same resolution cascade as every other hook: a destino without
         its own copy still finds the motor's session_start_hook.py through
