@@ -2561,14 +2561,16 @@ def _durations_hidden_count(log_text: str) -> int | None:
 
 
 def aggregate_durations_by_file(
-    rows: list[dict], top_n: int = DURATIONS_TOP_N
+    rows: list[dict], top_n: int | None = None
 ) -> list[dict]:
-    """WOT-2026-109a: sum durations per test FILE and keep the top ``top_n``.
+    """WOT-2026-109a: sum durations per test FILE.
 
     Pure. The key is the nodeid up to the first ``::`` (the whole nodeid when it
     has none). Every phase row counts (setup + call + teardown), so a file's
     figure is the time pytest attributed to it, fixtures included. Ties keep
-    path order so the output is deterministic.
+    path order so the output is deterministic. ``top_n`` is an explicit,
+    optional presentation limit; the default keeps every file from the
+    durations table for complete run-history telemetry.
     """
     totals: dict[str, list] = {}
     for row in rows:
@@ -2577,10 +2579,11 @@ def aggregate_durations_by_file(
         acc[0] += float(row.get("seconds", 0.0))
         acc[1] += 1
     ranked = sorted(totals.items(), key=lambda kv: (-kv[1][0], kv[0]))
-    return [
+    result = [
         {"file": file, "seconds": round(acc[0], 2), "rows": acc[1]}
-        for file, acc in ranked[:top_n]
+        for file, acc in ranked
     ]
+    return result if top_n is None else result[:top_n]
 
 
 def parse_run_metrics(log_text: str) -> dict:
@@ -2594,8 +2597,8 @@ def parse_run_metrics(log_text: str) -> dict:
     malformed/partial log never raises.
 
     WOT-2026-109a: ``top_slowest`` keeps the DURATIONS_TOP_N slowest rows even
-    though the log now carries the whole table; ``top_files`` aggregates EVERY
-    row per file, and ``durations_rows`` / ``durations_covered_s`` /
+    though the log now carries the whole table; ``top_files`` aggregates every
+    row and file, and ``durations_rows`` / ``durations_covered_s`` /
     ``durations_hidden`` declare how much of the wall the table explains (rows
     under pytest's 5 ms threshold are hidden, so per-file sums are a lower
     bound, never a total).
@@ -2698,6 +2701,7 @@ def append_run_history(summary: dict) -> None:
             "errors": summary.get("errors"),
             "duration_s": summary.get("duration_s"),
             "top_slowest": summary.get("top_slowest") or [],
+            "failed_test_ids": summary.get("failed_test_ids") or [],
             # WOT-2026-109a: time per FILE (relative paths only, PII-safe), how
             # much of the wall the durations table explains, and the machine
             # load / foreign pytest sessions AROUND the run. Without these a
