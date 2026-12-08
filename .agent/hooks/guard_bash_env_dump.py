@@ -427,7 +427,8 @@ def _ruby_dump(code: str) -> bool:
     if re.search(r"\bENV\.keys\b", code):
         return False
     return bool(
-        re.search(r"\b(?:puts|p|pp)\s+ENV\b", code) or re.search(r"\bENV\.to_h\b", code)
+        re.search(r"\b(?:puts|p|pp)\s+ENV(?!\s*[.\[])\b", code)
+        or re.search(r"\bENV\.to_h\b", code)
     )
 
 

@@ -142,6 +142,9 @@ def test_a5_02_interpreters_and_wrappers():
     allowed = [
         "perl -e 'print keys %ENV'",
         "ruby -e 'puts ENV.keys'",
+        "ruby -e \"puts ENV['HOME']\"",
+        "ruby -e \"p ENV['HOME']\"",
+        "ruby -e \"puts ENV.fetch('HOME')\"",
         'node -e "console.log(Object.keys(process.env))"',
         "sudo -u runner printenv | cut -d= -f1",
     ]
