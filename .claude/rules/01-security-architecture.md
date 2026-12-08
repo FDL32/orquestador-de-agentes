@@ -13,7 +13,7 @@ paths:
 ## Política de Secretos
 
 Jerarquia completa (privada/ como fallback, keyring/DPAPI -> SOPS+age -> OAuth2, reglas de .env
-y la prohibicion de hardcodear tokens): `.agent/rules/common/secrets_hierarchy.md`. Las
+y la prohibicion de hardcodear tokens): `.agent/rules/common/security_hierarchy.md`. Las
 prohibiciones duras ya estan siempre-cargadas en AGENTS.md seccion "Secretos y seguridad".
 
 ## Controles Activos

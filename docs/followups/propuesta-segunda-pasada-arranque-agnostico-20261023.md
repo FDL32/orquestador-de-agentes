@@ -208,7 +208,7 @@ retirados (WT-2026-254a); `scripts/orquestador.py` es hoy el lanzador de skills"
 `backends_roles_detail.md`), d (dify), e (ASCII), a (recolocar bullets, 0 B).
 
 **P3 -- AGENTS.md, rescates agnosticos (cuestan bytes):** regla `tests/sandbox/debug_*.py`;
-puntero a la jerarquia de secretos movida a `.agent/rules/common/secrets_hierarchy.md`;
+puntero a la jerarquia de secretos movida a `.agent/rules/common/security_hierarchy.md`;
 "lee las entradas recientes de CHANGELOG"; mandato cerrar-ticket=traspaso +
 `check_backlog_contract.py`.
 

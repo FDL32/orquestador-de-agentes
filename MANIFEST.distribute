@@ -150,7 +150,7 @@ skills/
 .agent/rules/common/skills_discovery.md
 .agent/rules/common/manager_builder_flow.md
 .agent/rules/common/debug_errors.md
-.agent/rules/common/secrets_hierarchy.md
+.agent/rules/common/security_hierarchy.md
 
 # Collaboration - proyecciones de runtime no versionadas (WOT-2026-025b)
 # Las 6 proyecciones de .agent/collaboration/ dejaron de trackearse.
