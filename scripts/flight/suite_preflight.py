@@ -220,8 +220,6 @@ def find_related_tests_for_barrier(
     related = set(find_static_importers(project_root, sorted(source_files)))
     script_names = {Path(path).name for path in source_files}
     for test_file in _test_files(project_root):
-        if "evals" in _normalise_path(test_file).split("/"):
-            continue
         path = project_root / Path(test_file)
         try:
             text = path.read_text(encoding="utf-8")
@@ -230,7 +228,11 @@ def find_related_tests_for_barrier(
         if any(script_name in text for script_name in script_names):
             related.add(test_file)
 
-    return sorted(related)
+    return sorted(
+        test_file
+        for test_file in related
+        if "evals" not in _normalise_path(test_file).split("/")
+    )
 
 
 def _latest_failure_source(history_path: Path) -> dict:

@@ -271,6 +271,11 @@ def test_c06_sandbox_and_evals_are_filtered_after_discovery(tmp_path: Path) -> N
         {
             "tests/sandbox/test_script.py": '"""scripts/backlog_db_compare.py"""\n',
             "tests/evals/test_script.py": '"""scripts/backlog_db_compare.py"""\n',
+            "tests/evals/test_imports_script.py": (
+                "from scripts import backlog_db_compare as bdc\n\n"
+                "def test_imports_script():\n"
+                "    assert bdc\n"
+            ),
         },
     )
 
