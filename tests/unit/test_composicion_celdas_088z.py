@@ -302,14 +302,8 @@ _P35_ROW = (
     "coordinadora activa | TR |"
 )
 _KNOWN_PRE_EXISTING_LINES = {
-    "sistema_agnostico_celdas_y_lentes.md": (
-        "| Dirige la celda | `tr.triador` = DeepSeek V4-Flash (nan) | "
-        "`im.revisor` = DeepSeek V4-Flash (nan), high (no cuenta como "
-        "lente) |",
-        "| Revisor de la celda, dueno unico de la matriz (P28) | "
-        "`tr.revisor` = Claude Sonnet en hilo propio | el propio "
-        "`im.revisor` |",
-    ),
+    # El canon (sistema_agnostico_celdas_y_lentes.md) ya no tiene excepciones:
+    # su tabla 8.1 se actualizo el 2026-12-08 sin los literales de puesto TR.
     "vuelo_pilares.md": (_P35_ROW,),
     "vista_TR.md": (_P35_ROW,),
 }
