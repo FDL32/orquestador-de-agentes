@@ -373,6 +373,12 @@ def _write_hermetic_latidos(motor_root: Path, root: Path) -> dict[str, Path]:
         f"--latido-file coordinadora={coordinator} --latido-file supervisora={supervisor}",
         f"{python} {scripts / 'tick_trace.py'} --ops-dir {ops} --coordinator CO-52 "
         f"--roster-sha12 0123456789ab --guard-rc 0 --quota-rc 0 --quota-summary ok",
+        f"{python} {scripts / 'ctx_tick.py'} --project-dir {root} --session-code CO-52 "
+        f"--role coordinadora --roster-path {roster} --session-registry "
+        f"{root / 'fixture_roster' / 'session_registry.json'} --ops-dir {ops} --marker marker-1",
+        f"{python} {scripts / 'ctx_tick.py'} --project-dir {root} --session-code SU-52 "
+        f"--role coordinadora --roster-path {roster} --session-registry "
+        f"{root / 'fixture_roster' / 'session_registry.json'} --ops-dir {ops} --marker marker-2",
         f"{python} {motor_scripts / 'check_roster_matches_acting_thread.py'} "
         f"--roster-path {roster} --acting-thread test-thread-1 --role orquestador",
         f"{python} {scripts / 'post_relevo_check.py'} --flight-dir {ops} "
@@ -389,6 +395,12 @@ def _write_hermetic_latidos(motor_root: Path, root: Path) -> dict[str, Path]:
         f"{powershell} -NoProfile -NonInteractive -File {scripts / 'notify_user.ps1'} "
         "-Title t -Message m",
         f"{python} {scripts / 'quota_tick.py'} --flight-dir {ops}",
+        f"{python} {scripts / 'ctx_tick.py'} --project-dir {root} --session-code CO-52 "
+        f"--role supervisora --roster-path {roster} --session-registry "
+        f"{root / 'fixture_roster' / 'session_registry.json'} --ops-dir {ops} --marker marker-1",
+        f"{python} {scripts / 'ctx_tick.py'} --project-dir {root} --session-code SU-52 "
+        f"--role supervisora --roster-path {roster} --session-registry "
+        f"{root / 'fixture_roster' / 'session_registry.json'} --ops-dir {ops} --marker marker-2",
         f"{python} {motor_scripts / 'check_roster_matches_acting_thread.py'} "
         f"--roster-path {roster} --acting-thread test-thread-1 --role supervisor",
     ]
