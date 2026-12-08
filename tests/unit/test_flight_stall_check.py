@@ -9382,6 +9382,119 @@ def test_wot146n_b3_motivo_vigente_silencia_y_se_imprime(box, capsys):
     assert "COLA_VACIA" in capsys.readouterr().out
 
 
+def _wot146o_motive(box, kind, *, until=None, declarado_en=None, **changes):
+    """Build one new-form HUECO_MOTIVO entry anchored to the box clock."""
+    now = dt.datetime.fromtimestamp(box.clock.now, tz=dt.timezone.utc)
+    payload = {
+        "motivo": "COLA_VACIA",
+        "texto": f"sin {kind.casefold()}",
+        "declarado_por": "CO-1",
+        "hasta": (now + dt.timedelta(minutes=30)).isoformat(),
+        "declarado_en": now.isoformat(),
+    }
+    if until is not None:
+        payload["hasta"] = until
+    if declarado_en is not None:
+        payload["declarado_en"] = declarado_en
+    payload.update(changes)
+    return payload
+
+
+def test_wot146o_o01_motivos_nuevos_silencian_im_y_tr_y_se_imprimen(
+    box, capsys, monkeypatch
+):
+    """o-01/o-04: la forma nueva silencia ambos tipos y deja una linea por tipo."""
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0", "TR-0"})
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps(
+            {
+                "IM": _wot146o_motive(box, "IM"),
+                "TR": _wot146o_motive(box, "TR"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert box.m.check_hueco_puestos({}, {}) == []
+    lines = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("HUECO_MOTIVO ")
+    ]
+    assert len(lines) == 2
+    assert {line.split()[1] for line in lines} == {"IM", "TR"}
+
+
+@pytest.mark.parametrize(
+    "changes, expected_cause",
+    [
+        ({"hasta": "2020-01-01T00:00:00+00:00"}, "caducado"),
+        ({"motivo": "NOPE"}, "motivo invalido"),
+        ({"texto": "   "}, "texto vacio"),
+        (
+            {
+                "hasta": "2026-12-08T11:01:00+00:00",
+                "declarado_en": "2026-12-08T10:00:00+00:00",
+            },
+            "plazo",
+        ),
+    ],
+)
+def test_wot146o_o02_rechaza_motivo_nuevo_por_tipo(
+    box, monkeypatch, changes, expected_cause
+):
+    """o-02: una declaracion nueva invalida solo deja sin silenciar su tipo."""
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    box.clock.now = dt.datetime(2026, 12, 8, 10, 0, tzinfo=dt.timezone.utc).timestamp()
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0", "TR-0"})
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps(
+            {
+                "IM": _wot146o_motive(box, "IM", **changes),
+                "TR": _wot146o_motive(box, "TR"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = box.m.check_hueco_puestos({}, {})
+    assert [item[0] for item in result] == ["hueco-puestos-im"]
+    assert expected_cause in result[0][2]
+
+
+def test_wot146o_o03_motivo_legado_conserva_su_tipo(box, monkeypatch):
+    """o-03: la forma legada sigue silenciando exclusivamente el tipo declarado."""
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0", "TR-0"})
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps({"tipo": "TR", **_wot146o_motive(box, "TR")}),
+        encoding="utf-8",
+    )
+
+    result = box.m.check_hueco_puestos({}, {})
+    assert [item[0] for item in result] == ["hueco-puestos-im"]
+
+
+@pytest.mark.parametrize(
+    "declared_kind, expected_gap",
+    [("IM", "hueco-puestos-tr"), ("TR", "hueco-puestos-im")],
+)
+def test_wot146o_co283_clave_ausente_no_silencia_otro_tipo(
+    box, monkeypatch, declared_kind, expected_gap
+):
+    """CO-283: una clave nueva ausente se comporta como motivo ausente."""
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0", "TR-0"})
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps({declared_kind: _wot146o_motive(box, declared_kind)}),
+        encoding="utf-8",
+    )
+
+    result = box.m.check_hueco_puestos({}, {})
+    assert [item[0] for item in result] == [expected_gap]
+
+
 def test_wot146n_b4_detector_normal_y_self_check(box):
     """B4/R5: la tabla normal y self-check contienen hueco-puestos."""
     assert "hueco-puestos" in box.m.DETECTOR_NAMES

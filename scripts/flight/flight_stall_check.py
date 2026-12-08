@@ -1543,22 +1543,43 @@ def _read_hueco_motive(kind):
         return None, "JSON corrupto"
     if not isinstance(payload, dict):
         return None, "JSON no es objeto"
-    if payload.get("tipo") != kind:
-        return None, "tipo distinto"
+    if "tipo" in payload:
+        if payload.get("tipo") != kind:
+            return None, "tipo distinto"
+        motive = payload
+    else:
+        motive = payload.get(kind)
+        if motive is None:
+            return None, "ausente"
+    if not isinstance(motive, dict):
+        return None, "motivo no es objeto"
+    now = dt.datetime.fromtimestamp(time.time(), tz=dt.timezone.utc)
+    validation_error = _validate_hueco_motive(motive, path, now)
+    if validation_error is not None:
+        return None, validation_error
+    return motive, None
+
+
+def _validate_hueco_motive(payload, path, now):
+    """Validate fields and timing shared by legacy and per-type motives.
+
+    Before: ``payload`` is one motive object and ``now`` is an aware UTC datetime.
+    During: validate the allowed motive, non-empty text/author, expiry and duration.
+    After: return ``None`` for a current bounded motive or its rejection cause.
+    """
     if payload.get("motivo") not in HUECO_MOTIVES:
-        return None, "motivo invalido"
+        return "motivo invalido"
     if not isinstance(payload.get("texto"), str) or not payload["texto"].strip():
-        return None, "texto vacio"
+        return "texto vacio"
     if (
         not isinstance(payload.get("declarado_por"), str)
         or not payload["declarado_por"].strip()
     ):
-        return None, "declarado_por vacio"
-    now = dt.datetime.fromtimestamp(time.time(), tz=dt.timezone.utc)
+        return "declarado_por vacio"
     timing_error = _hueco_motive_timing(payload, path, now)
     if timing_error is not None:
-        return None, timing_error
-    return payload, None
+        return timing_error
+    return None
 
 
 def _hueco_transition(st, kind, has_gap, now):
