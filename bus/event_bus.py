@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
+
+from filelock import FileLock
 
 from bus.redact import redact_payload
 from bus.state_machine import TicketState
@@ -75,6 +80,7 @@ class EventBus:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.events_path = self.runtime_dir / "events.jsonl"
         self.schema_path = self.runtime_dir / "events.schema.json"
+        self._event_lock = FileLock(str(self.runtime_dir / "events.lock"))
         # max_duplicates and max_consecutive_duplicates are aliases for the same
         # threshold (count of identical events in the recent window). max_duplicates
         # wins if both are passed; legacy parameter kept for backward compatibility.
@@ -158,48 +164,49 @@ class EventBus:
         state (READY_TO_CLOSE, COMPLETED) to a work state, unless allow_reentry=True
         is passed explicitly by a human-controlled recovery path.
         """
-        records = self._read_raw_events()
+        with self._event_lock:
+            records = self._read_raw_events()
 
-        # Redact before dedupe so the comparison key matches what is persisted
-        # (stored payloads are redacted; raw incoming payload with a secret would
-        # otherwise never match the stored redacted history, defeating dedupe).
-        redacted_payload = redact_payload(payload or {})
+            # Redact before dedupe so the comparison key matches what is persisted
+            # (stored payloads are redacted; raw incoming payload with a secret would
+            # otherwise never match the stored redacted history, defeating dedupe).
+            redacted_payload = redact_payload(payload or {})
 
-        # WP-2026-116: Ready-to-close reentry guard.
-        # Block any event whose RESULTING state would reopen a ticket from an
-        # approved/terminal state into a work state. The guard reasons about the
-        # derived target state, not the event_type: both a direct STATE_CHANGED
-        # and an indirect REVIEW_DECISION (decision=changes -> IN_PROGRESS, etc.)
-        # can reopen a ticket, so both routes must be checked.
-        reentry_target = self._reentry_target_state(event_type, payload)
-        if (
-            not allow_reentry
-            and reentry_target
-            and self._is_reentry_blocked(ticket_id, reentry_target)
-        ):
-            self._record_blocked_reentry(ticket_id, reentry_target.value)
-            return None
+            # WP-2026-116: Ready-to-close reentry guard.
+            # Block any event whose RESULTING state would reopen a ticket from an
+            # approved/terminal state into a work state. The guard reasons about the
+            # derived target state, not the event_type: both a direct STATE_CHANGED
+            # and an indirect REVIEW_DECISION (decision=changes -> IN_PROGRESS, etc.)
+            # can reopen a ticket, so both routes must be checked.
+            reentry_target = self._reentry_target_state(event_type, payload)
+            if (
+                not allow_reentry
+                and reentry_target
+                and self._is_reentry_blocked(ticket_id, reentry_target)
+            ):
+                self._record_blocked_reentry(ticket_id, reentry_target.value)
+                return None
 
-        dup_count = self._count_recent_duplicates(
-            records, event_type, ticket_id, actor, redacted_payload
-        )
-        if dup_count >= self.max_duplicates:
-            self._record_blocked_emit(event_type, ticket_id, actor, dup_count)
-            return None
+            dup_count = self._count_recent_duplicates(
+                records, event_type, ticket_id, actor, redacted_payload
+            )
+            if dup_count >= self.max_duplicates:
+                self._record_blocked_emit(event_type, ticket_id, actor, dup_count)
+                return None
 
-        record = EventRecord(
-            event_id=event_id or str(uuid4()),
-            event_type=event_type,
-            ticket_id=ticket_id,
-            actor=actor,
-            timestamp=timestamp or datetime.now(timezone.utc).isoformat(),
-            payload=redacted_payload,
-            sequence_number=(records[-1].sequence_number if records else 0) + 1,
-        )
+            record = EventRecord(
+                event_id=event_id or str(uuid4()),
+                event_type=event_type,
+                ticket_id=ticket_id,
+                actor=actor,
+                timestamp=timestamp or datetime.now(timezone.utc).isoformat(),
+                payload=redacted_payload,
+                sequence_number=(records[-1].sequence_number if records else 0) + 1,
+            )
 
-        with self.events_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
-        return record
+            with self.events_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+            return record
 
     @property
     def _block_log_path(self) -> Path:
@@ -536,6 +543,18 @@ class EventBus:
         )
 
     def archive_ticket_events(self, ticket_id: str) -> dict:
+        """Archive ticket events while serializing the complete move.
+
+        Before: the live event file may contain events for ticket_id and the archive
+            may already contain an earlier batch.
+        During: a common file lock covers every read and both atomic replacements.
+        After: the ticket's events are present in the archive once and absent from
+            the live file; unrelated live events are preserved.
+        """
+        with self._event_lock:
+            return self._archive_ticket_events_locked(ticket_id)
+
+    def _archive_ticket_events_locked(self, ticket_id: str) -> dict:
         """
         Archive all events for a closed ticket to historical storage.
 
@@ -557,9 +576,6 @@ class EventBus:
             - archive_path: path to archive file
             - kept_count: number of events remaining in active bus
         """
-        import os
-        import tempfile
-
         # Ensure archive directory exists
         archive_dir = self.runtime_dir / "archive"
         archive_dir.mkdir(parents=True, exist_ok=True)
@@ -584,10 +600,29 @@ class EventBus:
         # the newly-moved events, never just the new batch (WOT-2026-079e).
         archive_path = archive_dir / f"events.{ticket_id}.jsonl"
         existing_archived = self.read_archived_events(ticket_id)
-        union_events = existing_archived + ticket_events
-        with archive_path.open("w", encoding="utf-8") as f:
-            for record in union_events:
-                f.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+        archived_event_ids = {
+            record.event_id for record in existing_archived if record.event_id
+        }
+        union_events = existing_archived + [
+            record
+            for record in ticket_events
+            if not record.event_id or record.event_id not in archived_event_ids
+        ]
+
+        archive_fd, archive_temp_path = tempfile.mkstemp(
+            dir=str(archive_dir),
+            prefix=f"events.{ticket_id}.",
+            suffix=".jsonl.tmp",
+        )
+        try:
+            with os.fdopen(archive_fd, "w", encoding="utf-8") as f:
+                for record in union_events:
+                    f.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+            os.replace(archive_temp_path, str(archive_path))
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(archive_temp_path)
+            raise
 
         # Write remaining events atomically via temp file
         fd, temp_path = tempfile.mkstemp(
@@ -603,8 +638,6 @@ class EventBus:
             os.replace(temp_path, str(self.events_path))
         except Exception:
             # Clean up temp file on failure
-            import contextlib
-
             with contextlib.suppress(OSError):
                 os.unlink(temp_path)
             raise
