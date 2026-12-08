@@ -372,6 +372,11 @@ def _run_candidates(project_root: Path, candidates: list[str]) -> dict:
 
 def _write_report(report: dict, output_path: Path) -> None:
     """Write only the preflight artifact in canonical JSON form."""
+    resolved_output = output_path.resolve()
+    if resolved_output.name in {"last-run.json", "last-run.log", "run_history.jsonl"}:
+        raise ValueError(
+            f"preflight output forbidden: canonical runner artifact {resolved_output.name}"
+        )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",

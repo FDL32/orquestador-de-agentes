@@ -298,3 +298,51 @@ def test_preflight_only_writes_last_preflight_and_preserves_three_seals(
     assert executed["execution"]["first_red"] is None
     assert execute_output.exists()
     assert {path: path.read_bytes() for path in before} == execute_before
+
+
+def test_preflight_default_output_preserves_three_seals(tmp_path: Path) -> None:
+    """The default report path is separate from all canonical runner seals."""
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    last_run = runtime / "last-run.json"
+    last_log = runtime / "last-run.log"
+    history = runtime / "run_history.jsonl"
+    last_run.write_text('{"status":"finished","exit_code":0}\n', encoding="utf-8")
+    last_log.write_text("known log\n", encoding="utf-8")
+    history.write_text('{"status":"finished","level":"all"}\n', encoding="utf-8")
+    seals = (last_run, last_log, history)
+    before = {path: path.read_bytes() for path in seals}
+
+    report = sp.run_preflight(
+        tmp_path,
+        history_path=history,
+        changed_files=[],
+        execute=False,
+    )
+
+    default_output = runtime / "last-preflight.json"
+    assert report["is_gate"] is False
+    assert default_output.exists()
+    assert {path: path.read_bytes() for path in seals} == before
+
+
+def test_preflight_rejects_canonical_runner_output_path(tmp_path: Path) -> None:
+    """A preflight report must never overwrite a canonical runner seal."""
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    last_run = runtime / "last-run.json"
+    history = runtime / "run_history.jsonl"
+    last_run.write_text('{"status":"finished","exit_code":0}\n', encoding="utf-8")
+    history.write_text('{"status":"finished","level":"all"}\n', encoding="utf-8")
+    before = last_run.read_bytes()
+
+    with pytest.raises(ValueError, match=r"last-run\.json"):
+        sp.run_preflight(
+            tmp_path,
+            history_path=history,
+            output_path=last_run,
+            changed_files=[],
+            execute=False,
+        )
+
+    assert last_run.read_bytes() == before
