@@ -1740,7 +1740,7 @@ def _workspace_link_conflicts_with_motor(workspace: Path, motor_root: Path) -> b
     if not workspace_link.exists():
         return False
     try:
-        workspace_payload = json.loads(workspace_link.read_text(encoding="utf-8"))
+        workspace_payload = json.loads(workspace_link.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return False
     if not isinstance(workspace_payload, dict):
@@ -1764,7 +1764,7 @@ def _resolve_motor_own_backup_workspace(motor_root: Path) -> str | None:
     try:
         if not own_link.is_file():
             return None
-        payload = json.loads(own_link.read_text(encoding="utf-8"))
+        payload = json.loads(own_link.read_text(encoding="utf-8-sig"))
         if not isinstance(payload, dict):
             return None
         stored_motor_root = payload.get("motor_root")
