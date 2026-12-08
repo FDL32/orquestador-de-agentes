@@ -46,14 +46,14 @@ def _write_history(path: Path, rows: list[dict]) -> None:
                 {
                     "status": "finished",
                     "level": "all",
-                    "finished_at": "2026-12-08T09:00:00+00:00",
-                    "failed_test_ids": ["tests/old.py::test_old"],
+                    "finished_at": "2026-12-08T10:00:00+00:00",
+                    "failed_test_ids": ["tests/new.py::test_new"],
                 },
                 {
                     "status": "finished",
                     "level": "all",
-                    "finished_at": "2026-12-08T10:00:00+00:00",
-                    "failed_test_ids": ["tests/new.py::test_new"],
+                    "finished_at": "2026-12-08T09:00:00+00:00",
+                    "failed_test_ids": ["tests/old.py::test_old"],
                 },
             ],
             "included",
@@ -279,3 +279,22 @@ def test_preflight_only_writes_last_preflight_and_preserves_three_seals(
     assert report["is_gate"] is False
     assert output.exists()
     assert {path: path.read_bytes() for path in before} == before
+
+    candidate = tmp_path / "tests" / "test_preflight_candidate.py"
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text(
+        "def test_preflight_candidate():\n    assert True\n", encoding="utf-8"
+    )
+    execute_before = {path: path.read_bytes() for path in before}
+    execute_output = runtime / "last-preflight-execute.json"
+    executed = sp.run_preflight(
+        tmp_path,
+        history_path=history,
+        output_path=execute_output,
+        changed_files=["tests/test_preflight_candidate.py"],
+        execute=True,
+    )
+    assert executed["execution"]["status"] == "green"
+    assert executed["execution"]["first_red"] is None
+    assert execute_output.exists()
+    assert {path: path.read_bytes() for path in before} == execute_before

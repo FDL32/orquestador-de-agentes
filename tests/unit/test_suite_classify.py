@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -68,6 +69,41 @@ def test_manifest_is_deterministic_and_duration_changes_are_visible(
         second,
     )
     assert first.read_bytes() == second.read_bytes()
+
+    child_code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import scripts.suite_classify as sc
+files = ["tests/unit/test_b.py", "tests/test_root.py", "tests/unit/test_a.py"]
+manifest = sc.build_manifest(
+    Path(sys.argv[2]), history_path=Path(sys.argv[3]), test_files=files
+)
+sc.write_manifest(manifest, Path(sys.argv[4]))
+"""
+    project_root = Path(__file__).resolve().parents[2]
+    seeded = []
+    for seed in ("0", "42"):
+        output = tmp_path / f"seed-{seed}.json"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                child_code,
+                str(project_root),
+                str(tmp_path),
+                str(history),
+                str(output),
+            ],
+            cwd=project_root,
+            env={"PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        seeded.append(output.read_bytes())
+    assert seeded[0] == seeded[1]
 
     _write_history(
         history,
