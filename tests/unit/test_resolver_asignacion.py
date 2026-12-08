@@ -286,6 +286,7 @@ def test_resolve_skips_exhausted_account_and_keeps_legacy_account_filter():
         "refugio": [{"backend_key": "BA05", "cuenta": "codex"}],
         "orden": confirmed,
     }
+    assignments["tr.escritor"] = assignments["tr.triador"]
     triador_normal = module.resolve(assignments, "tr.triador", {})
     assert triador_normal["candidato"]["instanceId"] == "claudeAgent_alvarovans"
 
@@ -1292,17 +1293,15 @@ def test_m12_real_backends_and_required_assignments():
         key in document["ensemble_registry"]["backend_keys"] for key in im_v1_keys
     )
     assert im_v1["candidato"]["backend_key"] in im_v1_keys
-    # WOT-2026-088q (orden 5e1a9d97): el revisor del TR pasa de codex a Claude.
+    # Orden 295188af (2026-12-08): celda TR invertida, Codex es el revisor.
     assert (
-        tr_revisor["candidato"]["familia"],
-        tr_revisor["candidato"]["instanceId"],
-        tr_revisor["candidato"]["model"],
+        tr_revisor["candidato"]["backend_key"],
+        tr_revisor["candidato"]["cuenta"],
         tr_revisor["orden"],
     ) == (
-        "claude",
-        "claudeAgent_alvarovans",
-        "claude-sonnet-5",
-        "5e1a9d97-fe97-4aae-8bc9-4510de7ba131",
+        "BA05",
+        "codex",
+        "295188af-7a79-4f50-bfaf-642e82e90468",
     )
 
 
@@ -1514,11 +1513,11 @@ def test_real_derived_eligible_and_pending_posts():
             orden_puesto,
         )
     triador = module.resolve(assignments, "tr.triador", backends)
+    # Orden 295188af (2026-12-08): celda TR invertida; DeepSeek flash (BA256)
+    # vuelve a triar y escribir, y Codex pasa a revisor.
     assert (triador["candidato"]["backend_key"], triador["orden"]) == (
-        "BA273",
-        # Orden f080aa42-7a54-487a-a170-af88b440d0b5 (2026-12-06): para alargar los creditos NaN, qwen4
-        # dirige el triaje y MiMo pasa a ser la lente de revision 1 del TR.
-        "f080aa42-7a54-487a-a170-af88b440d0b5",
+        "BA256",
+        "295188af-7a79-4f50-bfaf-642e82e90468",
     )
     # Orden 48b44271 (2026-12-05): im.revisor pasa de nan/glm5.3 a
     # nan/deepseek-v4-flash (BA256, nivel medio) con Claude de reserva.
@@ -1529,10 +1528,10 @@ def test_real_derived_eligible_and_pending_posts():
         im_revisor["info"]["backend_key"],
         im_revisor["orden"],
     ) == (
-        "opencode",
-        "nan/mimo-v2.6-flash",
-        "BA257",
-        "6e1e137e-be3d-404a-af72-c789b0862c85",
+        "claudeAgent_alvarovans",
+        "claude-sonnet-5",
+        None,
+        "a9d29213-723a-4f5f-b82a-6c361165cb8d",
     )
     reserva = module.resolve(
         assignments, "im.revisor", backends, excluir_familias=("mimo",)
@@ -1541,22 +1540,15 @@ def test_real_derived_eligible_and_pending_posts():
         "claudeAgent_alvarovans",
         orden,
     )
-    for puesto, orden_puesto in (
-        ("tr.revisor", "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"),
-    ):
-        resuelto = module.resolve(assignments, puesto, backends)
-        assert (
-            resuelto["candidato"]["instanceId"],
-            resuelto["candidato"]["model"],
-            resuelto["candidato"]["effort"],
-            resuelto["orden"],
-        ) == ("claudeAgent_alvarovans", "claude-sonnet-5", "high", orden_puesto)
-        preferred = module.resolve(assignments, puesto, backends)
-        exhausted = module.resolve(
-            assignments, puesto, backends, cuentas_agotadas=("alvarovans",)
-        )
-        assert preferred["candidato"]["cuenta"] == "alvarovans"
-        assert exhausted["candidato"]["cuenta"] == "brabander"
+    # Orden 295188af (2026-12-08): tr.revisor es Codex con sus dos cuentas
+    # (codex y gamsgo); si una se agota, resuelve la otra.
+    preferred = module.resolve(assignments, "tr.revisor", backends)
+    exhausted = module.resolve(
+        assignments, "tr.revisor", backends, cuentas_agotadas=("codex",)
+    )
+    assert preferred["candidato"]["cuenta"] == "codex"
+    assert exhausted["candidato"]["cuenta"] == "gamsgo"
+    assert exhausted["candidato"]["backend_key"] == "BA05"
     # Orden 2d4c5729 (2026-12-03): la lente de cierre Claude prefiere
     # alvarovans y conserva brabander como segunda cuenta.
     resolved = module.resolve(assignments, "lente_de_cierre", backends)

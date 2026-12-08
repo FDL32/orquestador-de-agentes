@@ -936,7 +936,7 @@ EXPECTED_CONFIRMED_PHRASES = {
     ),
     "P22": (
         "Registro del vuelo (eventos): OPERACION_EN_CURSO_CO-n de cada coordinadora, "
-        "comms_ledger.jsonl (local, en C:/Users/fdl/tmp_or8, sin versionar), "
+        "comms_ledger.jsonl (local, en <carpeta_local_del_vuelo>, sin versionar), "
         "registry_ledger.jsonl, registry_changes.jsonl y roster_changes.jsonl "
         "(carpeta del vuelo, sin versionar). journal.jsonl, incidencias.md y los "
         "BITACORA.md de los vuelos de octubre son historicos. El termino 'bitacora' "

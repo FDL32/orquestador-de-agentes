@@ -412,7 +412,10 @@ def test_render_block_is_deterministic_and_bounded():
     # tras el cambio ~1813, margen deliberado para no fijar un umbral en meseta.
     # Subida a 2000 por orden 22d7c4b9 (2026-12-05): im.revisor gana
     # opencode/nan/glm5.3 como primer candidato; tamano real 1920.
-    assert len(block) <= 2000
+    # Subida a 2100 por orden 295188af (2026-12-08): la celda TR invertida
+    # lleva a Codex en dos cuentas como revisor y DeepSeek flash escritor; el
+    # tamano real es 2026, margen deliberado para no fijar un umbral en meseta.
+    assert len(block) <= 2100
 
 
 def test_run_asignaciones_check_wiring_with_fixture(tmp_path, monkeypatch):
