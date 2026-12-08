@@ -193,6 +193,46 @@ def find_static_importers(
     return sorted(importers)
 
 
+def find_related_tests_for_barrier(
+    project_root: Path,
+    changed_files: Sequence[str],
+) -> list[str]:
+    """Find live tests that import or textually invoke changed scripts.
+
+    Before: ``changed_files`` contains repository-relative source paths and
+        ``project_root`` is the repository whose tracked tests are inspected.
+    During: union the existing AST importer selector with a plain-text scan
+        for each changed script filename, then remove ``tests/evals`` as an
+        explicit barrier-only post-filter.
+    After: return sorted, unique live test paths without changing the shared
+        ``_test_files`` or ``find_static_importers`` behaviour.
+    """
+    source_files = {
+        _normalise_path(path)
+        for path in changed_files
+        if _normalise_path(path).startswith("scripts/")
+        and _normalise_path(path).endswith(".py")
+        and not _is_test_file(path)
+    }
+    if not source_files:
+        return []
+
+    related = set(find_static_importers(project_root, sorted(source_files)))
+    script_names = {Path(path).name for path in source_files}
+    for test_file in _test_files(project_root):
+        if "evals" in _normalise_path(test_file).split("/"):
+            continue
+        path = project_root / Path(test_file)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        if any(script_name in text for script_name in script_names):
+            related.add(test_file)
+
+    return sorted(related)
+
+
 def _latest_failure_source(history_path: Path) -> dict:
     """Read the newest finished full-suite failure source by ``finished_at``.
 

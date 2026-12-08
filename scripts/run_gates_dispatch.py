@@ -13,6 +13,9 @@ without reading work_plan.md or invoking run_pytest_safe -- previously
 `last-run.json`.
 """
 
+# The project-root bootstrap must precede the local imports below.
+# ruff: noqa: I001
+
 from __future__ import annotations
 
 import argparse
@@ -22,11 +25,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-
 # Bootstrap: project root must be on sys.path before importing runtime.project_root.
 _PROJECT_ROOT_BOOTSTRAP = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT_BOOTSTRAP) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT_BOOTSTRAP))
+
+from scripts.flight.suite_preflight import (  # noqa: E402
+    _diff_files,
+    _nodeids_for_file,
+    _resolve_default_base,
+    _run_git,
+    find_related_tests_for_barrier,
+)
 
 # WOT-2026-117a: nombre de la variable de exencion, importado desde la unica
 # fuente de verdad (el propio gate) para que el nombre nunca diverja entre
@@ -216,7 +226,65 @@ def has_local_tests(project_root: Path) -> bool:
     return False
 
 
-def run_code_gates(delivery_authority: str) -> int:
+def _run_related_tests_barrier(authority_root: Path, base: str) -> int:
+    """Run the focal pytest set for changed ``scripts/*.py`` files.
+
+    Before: ``base`` is a resolved Git revision and ``authority_root`` is the
+        repository whose code gates are running.
+    During: diff ``base..HEAD``, select related test files, expand them to
+        node-ids, and run one direct pytest subprocess before the full suite.
+    After: return the focal rc, or zero when no script source changed or no
+        related tests exist; report the real head and selection explicitly.
+    """
+    changed_files = _diff_files(authority_root, base, "HEAD")
+    changed_scripts = sorted(
+        path
+        for path in changed_files
+        if path.startswith("scripts/") and path.endswith(".py")
+    )
+    head = _run_git(authority_root, "rev-parse", "HEAD") or "HEAD"
+    if not changed_scripts:
+        print(f"RELATED_TESTS no-op head={head} n=0 no scripts/*.py changed")
+        return 0
+
+    related_files = find_related_tests_for_barrier(authority_root, changed_scripts)
+    nodeids = sorted(
+        {
+            nodeid
+            for path in related_files
+            for nodeid in _nodeids_for_file(authority_root, path)
+        }
+    )
+    if not nodeids:
+        print(
+            f"RELATED_TESTS no-op head={head} n=0 no related tests for "
+            f"{' '.join(changed_scripts)}"
+        )
+        return 0
+
+    result = subprocess.run(  # noqa: S603 - fixed pytest module invocation
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--maxfail=1",
+            *nodeids,
+        ],
+        cwd=authority_root,
+        check=False,
+    )
+    selected = " ".join(nodeids)
+    print(
+        f"RELATED_TESTS rc={result.returncode} head={head} "
+        f"n={len(related_files)} {selected}"
+    )
+    return result.returncode
+
+
+def run_code_gates(delivery_authority: str, base: str | None = None) -> int:
     authority_root = resolve_authority_root(delivery_authority)
 
     # 1. ruff check (linter)
@@ -237,6 +305,21 @@ def run_code_gates(delivery_authority: str) -> int:
     if rc_fmt != 0:
         print("[dispatch] ruff format --check failed: ejecuta 'ruff format .'")
         return rc_fmt
+
+    # WOT-2026-370c: detect regressions in tests importing or invoking changed
+    # scripts before paying for the canonical full-suite run. ``main`` always
+    # resolves the default base; the direct Python API keeps its historical
+    # no-argument compatibility for existing callers.
+    if base is not None:
+        rc_related = _run_related_tests_barrier(authority_root, base)
+        if rc_related != 0:
+            return rc_related
+    else:
+        print(
+            "RELATED_TESTS no-op: base no proporcionada en invocacion directa; "
+            "main resuelve merge-base(origin/main, HEAD)",
+            file=sys.stderr,
+        )
 
     # 2. pytest-safe (skip auditably when the destino has no local tests)
     if has_local_tests(authority_root):
@@ -299,12 +382,48 @@ def run_deliverable_gates() -> int:
     return rc
 
 
+def _resolve_cli_base(
+    args: argparse.Namespace | None, authority_root: Path
+) -> str | None:
+    """Resolve the CLI base, preserving the historical parser mutation seam.
+
+    Before: ``args`` is the namespace from ``build_parser`` or ``None`` only
+        in the existing mutation-with-teeth test.
+    During: honour ``--base`` or resolve ``merge-base origin/main HEAD``.
+    After: return ``None`` only when the real CLI cannot resolve a safe base;
+        the mutation seam returns an empty marker for its mocked gate.
+    """
+    if args is None:
+        return ""
+    return getattr(args, "base", None) or _resolve_default_base(authority_root, "HEAD")
+
+
+def _run_code_dispatch(args: argparse.Namespace | None, delivery_authority: str) -> int:
+    """Resolve the safe base and run code gates for the CLI path.
+
+    Before: ``args`` has already passed parser validation and the delivery
+        authority identifies the repository to gate.
+    During: resolve an explicit/default base and fail closed when unavailable.
+    After: return the first code-gate rc without entering later barriers.
+    """
+    authority_root = resolve_authority_root(delivery_authority)
+    base = _resolve_cli_base(args, authority_root)
+    if base is None:
+        print(
+            "[dispatch] ERROR: no se pudo resolver base para related-tests "
+            "(merge-base origin/main HEAD); use --base <revision>",
+            file=sys.stderr,
+        )
+        return 2
+    return run_code_gates(delivery_authority, base)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI parser for this dispatcher.
 
     Before: none.
-    During: declares a description-only parser (no positional/optional
-        arguments beyond argparse's built-in `--help`/`-h`). Kept separate
+    During: declares the optional explicit Git base plus argparse's built-in
+        `--help`/`-h`. Kept separate
         from `main()` so it can be constructed and inspected (e.g. in
         tests) without triggering any gate side effect.
     After: returns an `argparse.ArgumentParser`. Calling `.parse_args()`
@@ -312,15 +431,21 @@ def build_parser() -> argparse.ArgumentParser:
         natively; invalid argv raises `SystemExit(2)`. Neither path
         touches `read_deliverable_type()` or runs any gate.
     """
-    return argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         description=(
-            "Dispatch quality gates (ruff, pytest-safe, pip-audit, "
+            "Dispatch quality gates (ruff, related tests, pytest-safe, pip-audit, "
             "deliverable-existence, contract/naming/backlog barriers) "
             "by the deliverable_type declared in work_plan.md. Invoked "
             "with no arguments, it reads work_plan.md and runs the "
             "corresponding gate sequence immediately."
         )
     )
+    parser.add_argument(
+        "--base",
+        type=str,
+        help="revision base for the related-tests barrier; defaults to merge-base(origin/main, HEAD)",
+    )
+    return parser
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -347,13 +472,13 @@ def main(argv: list[str] | None = None) -> int:
         the same int return code as before this fix (0 on all gates
         passing, first non-zero gate return code otherwise).
     """
-    build_parser().parse_args([] if argv is None else argv)
+    args = build_parser().parse_args([] if argv is None else argv)
 
     dtype = read_deliverable_type()
     delivery_authority = read_delivery_authority()
     print(f"[dispatch] deliverable_type='{dtype}'")
     if dtype in ("code", "mixed"):
-        rc = run_code_gates(delivery_authority)
+        rc = _run_code_dispatch(args, delivery_authority)
         if rc != 0:
             return rc
     if dtype in ("documentation", "research", "analysis", "mixed"):
