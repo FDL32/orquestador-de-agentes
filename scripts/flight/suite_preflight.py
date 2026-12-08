@@ -206,6 +206,11 @@ def find_related_tests_for_barrier(
         explicit barrier-only post-filter.
     After: return sorted, unique live test paths without changing the shared
         ``_test_files`` or ``find_static_importers`` behaviour.
+
+    Known limits: dynamic imports by module name (``importlib.import_module``
+        or ``importlib.util.spec_from_file_location``) are outside this
+        selector; it sees static ``import``/``from`` edges or a literal ``.py``
+        filename only.
     """
     source_files = {
         _normalise_path(path)

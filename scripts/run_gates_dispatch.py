@@ -236,6 +236,12 @@ def _run_related_tests_barrier(authority_root: Path, base: str) -> int:
         node-ids and run one direct pytest subprocess before the full suite.
     After: return the focal rc, or zero when no script source changed or no
         related tests exist; report the real head and selection explicitly.
+
+    Known limits: entirely untracked new ``scripts/*.py`` files are invisible
+        to both Git diffs; an unborn HEAD lets ``_run_git`` raise its uncaught
+        ``RuntimeError``; this additive barrier only inspects ``scripts/*.py``
+        and does not replace ``assert_canonical_suite_green`` as the mandatory
+        full-suite backstop.
     """
     committed_files = _diff_files(authority_root, base, "HEAD")
     working_tree_output = _run_git(
