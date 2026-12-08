@@ -181,7 +181,8 @@ otra forma es un fallo nombrado. `prepare_at` produce PREPARA solo cuando es
 menor que 550000. El hito P39 es fijo en 550000 tokens o la primera
 compactacion, lo que ocurra antes. Sin `ctx_umbrales` no hay PREPARA por
 defecto. El roster manda sobre toda prosa: este bloque fija semantica, no
-cifras. La deuda M-7 queda cubierta por WOT-2026-226e.
+cifras. PRECEDENCIA: el roster vivo manda sobre cualquier prosa de este bloque.
+La deuda M-7 queda cubierta por WOT-2026-226e.
 
 ### Clauses de la regla
 
