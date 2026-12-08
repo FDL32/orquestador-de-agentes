@@ -140,15 +140,17 @@ def test_146s_emit_recibo_persiste_en_la_ficha(tmp_path):
     )
     assert cba.admision_recibo_conforme(texto)
 
+    # m-04 de WOT-2026-104t: una ficha invalida falla cerrado SIN tocar la ficha.
+    # La ausencia de recibo ya es "no admitida" para el consumidor (fail-closed).
     ficha = ficha_dir / "FICHA_WOT-2026-900b.md"
     ficha.write_text("redactada_por: codex\n", encoding="utf-8")
     proc = emit("WOT-2026-900b")
     assert proc.returncode == 1
     assert proc.stdout == ""
-    recibo = cba.leer_admision_recibo(ficha.read_text(encoding="utf-8"))
-    assert recibo is not None and recibo[0] == "no_conforme" and recibo[1] == 1
-    assert len(recibo[2]) == 12
-    assert not cba.admision_recibo_conforme(ficha.read_text(encoding="utf-8"))
+    texto_invalido = ficha.read_text(encoding="utf-8")
+    assert texto_invalido == "redactada_por: codex\n"
+    assert cba.leer_admision_recibo(texto_invalido) is None
+    assert not cba.admision_recibo_conforme(texto_invalido)
 
     ficha = ficha_dir / "FICHA_WOT-2026-900c.md"
     ficha.write_text("redactada_por: codex\n", encoding="utf-8")
