@@ -4112,18 +4112,7 @@ def main() -> int:  # noqa: C901
             # write persists the report after it has been calculated.
             write_json(LAST_RUN_JSON, summary)
         suite_preflight = emit_suite_preflight_report()
-        # A discovery-only report with no candidates has no execution payload
-        # to add to the run seal. Keep the attempt fail-open and persist all
-        # executed outcomes (green/red/timeout) plus failures from the reporter.
-        suite_preflight_execution = (
-            suite_preflight.get("execution")
-            if isinstance(suite_preflight, dict)
-            else None
-        )
-        if not (
-            isinstance(suite_preflight_execution, dict)
-            and suite_preflight_execution.get("status") == "not_run"
-        ) and isinstance(suite_preflight, dict):
+        if isinstance(suite_preflight, dict):
             summary["suite_preflight"] = suite_preflight
             write_json(LAST_RUN_JSON, summary)
         emit_failure_footer(summary)
