@@ -1650,6 +1650,102 @@ def test_058b3_archive_corrupto_aborta_antes_de_escribir(
     assert not test_memory_md.exists()
 
 
+def test_retirement_result_filters_l2_and_marks_memory() -> None:
+    """The same retirement result filters L2 and visibly annotates MEMORY.md."""
+    import scripts.memory_consolidate as mc
+    from bus.memory_retirement import RetirementResult
+
+    lesson = {
+        "id": "lesson-old",
+        "signal": "This retired lesson must not remain in the L2 projection.",
+        "topic": "memory",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    result = RetirementResult(
+        retired={"lesson-old": "superseded"},
+        by_id={"lesson-old": "lesson-new"},
+        overloaded=set(),
+        warnings=[],
+    )
+
+    projected = mc._project_l2_input([lesson], [], [], retirement_result=result)
+    content = mc.regen_memory_md(
+        [lesson],
+        {"kept": 1, "deduped": 0, "dropped": 0, "archived": 0},
+        retirement_result=result,
+    )
+
+    assert projected == []
+    assert "Retired lessons" in content
+    assert "lesson-old" in content
+
+
+def test_apply_derives_once_and_reuses_result_for_l2_and_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Apply passes one identical RetirementResult to both writers."""
+    import scripts.memory_consolidate as mc
+    from bus.memory_retirement import RetirementResult
+
+    observation = {
+        "id": "lesson-old",
+        "signal": "This lesson is superseded and must disappear from L2.",
+        "topic": "memory",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    result = RetirementResult(
+        retired={"lesson-old": "superseded"},
+        by_id={"lesson-old": "lesson-new"},
+        overloaded=set(),
+        warnings=[],
+    )
+    calls: list[tuple[Path, str]] = []
+    seen: list[object] = []
+    monkeypatch.setattr(mc, "AGENT_DIR", tmp_path / ".agent")
+    monkeypatch.setattr(mc, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(mc, "ARCHIVE_DIR", tmp_path / "archive")
+    monkeypatch.setattr(mc, "OBS", tmp_path / "observations.jsonl")
+    monkeypatch.setattr(mc, "MEMORY_MD", tmp_path / "MEMORY.md")
+    monkeypatch.setattr(mc, "MEMORY_RULES_MD", tmp_path / "memory_rules.md")
+    monkeypatch.setattr(mc, "MEMORY_PROFILE_MD", tmp_path / "memory_profile.md")
+    (tmp_path / "observations.jsonl").write_text(
+        json.dumps(observation) + "\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        mc,
+        "load_reference_universe",
+        lambda root, *, l1: calls.append((root, l1)) or [observation],
+    )
+    monkeypatch.setattr(mc, "derive_retirements", lambda _entries: result)
+    original_project = mc._project_l2_input
+    original_regen = mc.regen_memory_md
+
+    def project_spy(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        seen.append(kwargs["retirement_result"])
+        return original_project(*args, **kwargs)
+
+    def regen_spy(*args: object, **kwargs: object) -> str:
+        seen.append(kwargs["retirement_result"])
+        return original_regen(*args, **kwargs)
+
+    monkeypatch.setattr(mc, "_project_l2_input", project_spy)
+    monkeypatch.setattr(mc, "regen_memory_md", regen_spy)
+
+    mc._apply_consolidation(
+        recent=[observation],
+        archivable=[],
+        stats={"kept": 1, "deduped": 0, "dropped": 0, "archived": 0},
+        verbose=False,
+    )
+
+    assert calls == [(tmp_path, "active")]
+    assert seen == [result, result]
+    assert "lesson-old" in (tmp_path / "MEMORY.md").read_text(encoding="utf-8")
+    assert "This lesson is superseded" not in (tmp_path / "memory_rules.md").read_text(
+        encoding="utf-8"
+    )
+
+
 def test_058b3_tope_lleno_con_recent_no_deja_pasar_archivadas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

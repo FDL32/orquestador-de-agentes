@@ -27,6 +27,11 @@ if str(_MOTOR_ROOT_BOOTSTRAP) not in sys.path:
     sys.path.insert(0, str(_MOTOR_ROOT_BOOTSTRAP))
 
 from bus.memory_loader import observation_family  # noqa: E402
+from bus.memory_retirement import (  # noqa: E402
+    RetirementResult,
+    derive_retirements,
+    load_reference_universe,
+)
 from bus.portable_memory_archive import (  # noqa: E402
     dedup_key,
     generate_stable_id,
@@ -227,7 +232,11 @@ def group_by_topic(entries: list[dict[str, Any]]) -> dict[str, list[dict[str, An
     return grouped
 
 
-def regen_memory_md(entries: list[dict[str, Any]], stats: dict[str, int]) -> str:
+def regen_memory_md(
+    entries: list[dict[str, Any]],
+    stats: dict[str, int],
+    retirement_result: RetirementResult | None = None,
+) -> str:
     """Generate MEMORY.md content from entries.
 
     Before: Requires entries list and stats dict.
@@ -236,16 +245,24 @@ def regen_memory_md(entries: list[dict[str, Any]], stats: dict[str, int]) -> str
            with visible truncation marker if exceeded.
     """
     now = datetime.now(timezone.utc).isoformat()
-    grouped = group_by_topic(entries)
+    retired_ids = retirement_result.retired if retirement_result else {}
+    visible_entries = [entry for entry in entries if entry.get("id") not in retired_ids]
+    grouped = group_by_topic(visible_entries)
 
     lines = [
         "# MEMORY",
         "",
         f"Regenerated: {now}",
         "",
-        f"Total observations: {len(entries)}",
+        f"Total observations: {len(visible_entries)}",
         "",
     ]
+    if retired_ids:
+        details = ", ".join(
+            f"{target_id} ({status})"
+            for target_id, status in sorted(retired_ids.items())
+        )
+        lines.extend([f"Retired lessons: {details}", ""])
 
     for topic in sorted(grouped.keys()):
         topic_entries = grouped[topic]
@@ -737,6 +754,7 @@ def _project_l2_input(
     recent: list[dict[str, Any]],
     archivable: list[dict[str, Any]],
     archived: list[dict[str, Any]],
+    retirement_result: RetirementResult | None = None,
 ) -> list[dict[str, Any]]:
     """Project the L2 input set: union with precedence.
 
@@ -767,6 +785,12 @@ def _project_l2_input(
             projected.append(a)
     else:
         projected = local
+    if retirement_result is not None and retirement_result.retired:
+        projected = [
+            entry
+            for entry in projected
+            if entry.get("id") not in retirement_result.retired
+        ]
     return projected
 
 
@@ -775,6 +799,7 @@ def _regenerate_l2_l3(
     verbose: bool,
     archivable: list[dict[str, Any]] | None = None,
     archived: list[dict[str, Any]] | None = None,
+    retirement_result: RetirementResult | None = None,
 ) -> None:
     """Regenerate memory_rules.md (L2) and memory_profile.md (L3).
 
@@ -841,7 +866,12 @@ def _regenerate_l2_l3(
     El limite #3 fue CORREGIDO por WOT-2026-058b, que hace llegar el archive
     de pasadas anteriores a L2/L3 via `read_archive_dir`.
     """
-    projected = _project_l2_input(recent, archivable or [], archived or [])
+    projected = _project_l2_input(
+        recent,
+        archivable or [],
+        archived or [],
+        retirement_result=retirement_result,
+    )
 
     rules_md = generate_memory_rules_md(projected)
     MEMORY_RULES_MD.write_text(rules_md, encoding="utf-8")
@@ -1099,6 +1129,9 @@ def _apply_consolidation(
     """
     # D3: read archive BEFORE any writes -- fail-closed on corruption.
     archived = read_archive_dir(ARCHIVE_DIR)
+    retirement_result = derive_retirements(
+        load_reference_universe(AGENT_DIR.parent, l1="active")
+    )
 
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
     ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1127,7 +1160,9 @@ def _apply_consolidation(
     if verbose:
         print(f"Rewrote {OBS} with {len(recent)} entries")
 
-    memory_md_content = regen_memory_md(recent, stats)
+    memory_md_content = regen_memory_md(
+        recent, stats, retirement_result=retirement_result
+    )
     MEMORY_MD.write_text(memory_md_content, encoding="utf-8")
 
     if verbose:
@@ -1136,7 +1171,13 @@ def _apply_consolidation(
     # WOT-2026-042e: se pasan TAMBIEN las archivables -- archivar cambia donde
     # vive el dato, no si el agente puede leerlo.
     # WOT-2026-058b: tambien se pasa el archive de pasadas anteriores.
-    _regenerate_l2_l3(recent, verbose, archivable=archivable, archived=archived)
+    _regenerate_l2_l3(
+        recent,
+        verbose,
+        archivable=archivable,
+        archived=archived,
+        retirement_result=retirement_result,
+    )
 
     print(
         f"\n[APPLIED] Kept {len(recent)} entries, dropped {stats['dropped']}, deduped {stats['deduped']}, archived {stats['archived']}"
@@ -1321,7 +1362,15 @@ def _compute_upcoming(
         candidates (distinct signals passing lesson filter), expelled_count,
         and expelled list.
     """
-    projected = _project_l2_input(recent, archivable, archived)
+    retirement_result = derive_retirements(
+        load_reference_universe(AGENT_DIR.parent, l1="active")
+    )
+    projected = _project_l2_input(
+        recent,
+        archivable,
+        archived,
+        retirement_result=retirement_result,
+    )
     extraction = _extract_rules_from_entries(projected)
     return {
         "total": len(projected),

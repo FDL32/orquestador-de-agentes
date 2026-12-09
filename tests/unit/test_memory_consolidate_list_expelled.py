@@ -776,6 +776,43 @@ def test_127f_r5_since_invalid_parser_error(
 # =============================================================================
 
 
+def test_list_expelled_excludes_derived_retirement_before_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The read-only probe must use the same retirement filter as apply."""
+    import scripts.memory_consolidate as mc
+    from bus.memory_retirement import RetirementResult
+
+    lesson = {
+        "id": "lesson-old",
+        "signal": "A retired lesson that should not be a future L2 candidate.",
+        "topic": "memory",
+        "timestamp": "2026-12-09T10:00:00+00:00",
+    }
+    result = RetirementResult(
+        retired={"lesson-old": "superseded"},
+        by_id={"lesson-old": "lesson-new"},
+        overloaded=set(),
+        warnings=[],
+    )
+    calls: list[list[dict[str, object]]] = []
+    monkeypatch.setattr(
+        mc, "load_reference_universe", lambda *_args, **_kwargs: [lesson], raising=False
+    )
+    monkeypatch.setattr(
+        mc,
+        "derive_retirements",
+        lambda entries: calls.append(list(entries)) or result,
+        raising=False,
+    )
+
+    upcoming = mc._compute_upcoming([lesson], [], [])
+
+    assert upcoming["candidates"] == 0
+    assert upcoming["expelled"] == []
+    assert len(calls) == 1
+
+
 def test_127f_r5_total_gt_candidates() -> None:
     """R5-3: total (len(projected)) > candidates (distinct signals passing lesson filter).
 
