@@ -82,6 +82,77 @@ def test_frozen_with_row_no_orphan(tmp_path: Path) -> None:
     assert find_orphans(tmp_path) == []
 
 
+def test_require_terminal_rejects_archived_row_with_frozen_contract(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """An archived row does not terminalize its still-frozen contract."""
+    ticket = "WOT-2026-074l"
+    _write_contracts(tmp_path, _frozen_block(ticket, ticket))
+    _write_archive(tmp_path, f"| {ticket} | completed | nota | - | x | commit:abc |\n")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path))
+
+    assert main(["--require-terminal-for", ticket]) == 1
+
+
+def test_require_terminal_accepts_terminal_contract_with_trace(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """A canonical terminal status with closure evidence satisfies the guard."""
+    ticket = "WOT-2026-074l"
+    _write_contracts(
+        tmp_path,
+        _frozen_block(
+            ticket,
+            ticket,
+            body="- **status:** completed\n- closed: commit:abc\n",
+        ).replace("- **status:** frozen", "", 1),
+    )
+    _write_archive(tmp_path, f"| {ticket} | completed | nota | - | x | commit:abc |\n")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path))
+
+    assert main(["--require-terminal-for", ticket]) == 0
+
+
+def test_require_terminal_rejects_missing_contract_block(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    """A requested id without a contract block is a named failure."""
+    ticket = "WOT-2026-074l"
+    _write_contracts(tmp_path, "")
+    _write_archive(tmp_path, f"| {ticket} | completed | nota | - | x | commit:abc |\n")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path))
+
+    assert main(["--require-terminal-for", ticket]) == 1
+    assert "sin bloque de contrato" in capsys.readouterr().err
+
+
+def test_without_require_terminal_flag_preserves_orphan_behavior(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Without opt-in, an archived row remains outside orphan semantics."""
+    ticket = "WOT-2026-074l"
+    _write_contracts(tmp_path, _frozen_block(ticket, ticket))
+    _write_archive(tmp_path, f"| {ticket} | completed | nota | - | x | commit:abc |\n")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path))
+
+    assert main([]) == 0
+
+
+def test_close_prompt_requires_terminal_contract_guard() -> None:
+    """The real close prompt must wire archival, contract closure, and the guard."""
+    prompt = (
+        PROJECT_ROOT / "prompts" / "orchestrator_session_close_full_audit.md"
+    ).read_text(encoding="utf-8")
+
+    assert "terminalizar SOLO el bloque del ticket archivado" in prompt
+    assert "--require-terminal-for <id>" in prompt
+
+
 def test_frozen_orphan_is_listed_and_exit_1(tmp_path: Path, monkeypatch) -> None:
     """A frozen contract with no row anywhere -> orphan -> exit 1.
 
