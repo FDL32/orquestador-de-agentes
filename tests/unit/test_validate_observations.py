@@ -388,6 +388,16 @@ def test_validate_observation_accepts_valid_refutes():
     assert validate_observation(record, line_num=1) == []
 
 
+def test_refutes_documentation_is_canonical_and_prompt_is_pointer():
+    """La documentacion canonica existe y memory_upload no duplica el schema."""
+    root = Path(__file__).parents[2]
+    schema = (root / "skills" / "_shared" / "ap-schema.md").read_text(encoding="utf-8")
+    prompt = (root / "prompts" / "memory_upload.md").read_text(encoding="utf-8")
+    assert "`supersedes` / `refutes` / `refines` / `related`" in schema
+    assert "canonical `refutes` relation" in prompt
+    assert prompt.count("canonical `refutes` relation") == 1
+
+
 def test_strict_dangling_relation_is_error_with_resolvable_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
