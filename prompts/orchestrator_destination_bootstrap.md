@@ -21,10 +21,25 @@ canonico para orientarse sin Repomix, Graphify ni Node.
 ```
 Estas operando sobre un `repo_destino` del motor `orquestador_de_agentes`.
 
-## Paso 0: Guard de prefijo (WOT-2026-020s) — ANTES de tocar nada
+## Paso 0: Clasificación de adopción (Fase A) — SIEMPRE, ANTES de tocar nada
 
-Si el usuario cita un ticket ID (ej. `EXF-2026-010a`) o un nombre de proyecto,
-verifica que estas en el repo correcto ANTES de cualquier otra accion:
+Ejecuta siempre la clasificación de adopción del destino, exista o no un ticket
+citado por el usuario:
+
+```powershell
+python <motor_root>/scripts/destination_context.py --bootstrap --no-heal --project-root <workspace_activo>
+```
+
+La primera sección `## DESTINO_ESTADO` del mapa debe emitir exactamente uno de
+`NO_INSTALADO`, `INDETERMINADO`, `LEGACY_SIN_ADOPTAR`, `ADOPTADO_DESFASADO` o
+`ADOPTADO_AL_DIA`, con esa precedencia. Fase A es incondicional y de solo
+lectura: no depende del guard de prefijo citado abajo.
+
+Después de Fase A, si el usuario cita un ticket ID (ej. `EXF-2026-010a`) o un
+nombre de proyecto, verifica que estás en el repo correcto:
+
+El guard condicional de prefijo de IM-453 solo se ejecuta cuando el usuario cita
+un ticket ID o nombre de proyecto; verifica que estás en el repo correcto:
 
 ```powershell
 python <motor_root>/scripts/prefix_resolver.py --guard <TICKET_O_PROYECTO> --motor-root <motor_root>
@@ -94,7 +109,16 @@ python <motor_root>/scripts/check_worktree_topology.py --ticket <TICKET_O_PROYEC
 Regla de repos: las operaciones git del tooling corren en `repo_motor`.
 El estado operativo (tickets, memoria) vive en `repo_destino`.
 
-**Regla de prefijo de tickets:** el `<PREFIX>` se lee del `AGENTS.md`/`CLAUDE.md` del repo activo (autocargado del destino). `WOT-` es prefijo SOLO del motor/dogfooding, no universal. Verificacion via `agent_controller --validate` (paso 5).
+## Fase B: continuación según `DESTINO_ESTADO`
+
+- `NO_INSTALADO` o `INDETERMINADO`: detente y reporta el estado y la evidencia;
+  no cargues `STATE.md`, `work_plan.md` ni el controlador.
+- `LEGACY_SIN_ADOPTAR`: ejecuta la adopción con su gate antes de continuar y
+  vuelve a ejecutar Fase A.
+- `ADOPTADO_DESFASADO`: sincroniza el motor y vuelve a clasificar; no continúes
+  hasta obtener `ADOPTADO_AL_DIA`.
+- `ADOPTADO_AL_DIA`: continúa con el bootstrap normal de este prompt y lee el
+  mapa antes de operar.
 
 ## Comportamiento esperado
 

@@ -31,6 +31,18 @@ SENSITIVE_PATTERNS = (
     "*.csv",
     "*.dat",
 )
+RESERVED_TICKET_PREFIXES = frozenset({"XXX", "WOT"})
+
+ADOPTION_STATES = frozenset(
+    {
+        "NO_INSTALADO",
+        "INDETERMINADO",
+        "LEGACY_SIN_ADOPTAR",
+        "ADOPTADO_DESFASADO",
+        "ADOPTADO_AL_DIA",
+    }
+)
+_CLASSIFICATION_PREFIX = re.compile(r"^[A-Z]{3}$")
 
 
 @dataclass
@@ -137,7 +149,7 @@ def _ticket_prefix(project_md: Path) -> str | None:
     if not match:
         return None
     prefix = match.group(1)
-    if prefix in {"XXX", "WOT"}:
+    if prefix in RESERVED_TICKET_PREFIXES:
         return None
     return prefix
 
@@ -168,7 +180,9 @@ def _validate_clean(stdout: str) -> tuple[bool, int, int, dict[str, Any] | None]
     return errors == 0, errors, warnings, payload
 
 
-def evaluate_adoption(project_root: Path, motor_root: Path) -> AdoptionReport:
+def evaluate_adoption(
+    project_root: Path, motor_root: Path, *, classification_only: bool = False
+) -> AdoptionReport:
     project_root = project_root.resolve()
     motor_root = motor_root.resolve()
     report = AdoptionReport(project_root=project_root, motor_root=motor_root)
@@ -198,6 +212,9 @@ def evaluate_adoption(project_root: Path, motor_root: Path) -> AdoptionReport:
                 "adopted_field": None
                 if link_data is None
                 else link_data.get("adopted"),
+                "ticket_prefix": None
+                if link_data is None
+                else link_data.get("ticket_prefix"),
             },
         )
     )
@@ -228,6 +245,9 @@ def evaluate_adoption(project_root: Path, motor_root: Path) -> AdoptionReport:
             },
         )
     )
+
+    if classification_only:
+        return report
 
     git_status = _run(["git", "status", "--porcelain=v1"], cwd=project_root)
     report.checks.append(
@@ -298,6 +318,106 @@ def evaluate_adoption(project_root: Path, motor_root: Path) -> AdoptionReport:
     )
 
     return report
+
+
+def classify_destination_adoption(
+    project_root: Path,
+    motor_root: Path,
+    *,
+    drift_warning: str | None = None,
+) -> str:
+    """Classify destination adoption with the cold-start precedence contract.
+
+    Before: ``project_root`` is the candidate destination and ``motor_root`` is
+            the already-resolved motor checkout. ``drift_warning`` is the
+            read-only result of ``destination_context.compute_motor_drift``;
+            accepting it as an argument avoids a circular import.
+    During: Reads the link and PROJECT.md, reuses ``evaluate_adoption`` for the
+            adopted/link evidence, and applies the independent ``^[A-Z]{3}$``
+            prefix rule to the two sources. No file is written and no command
+            is executed beyond the lightweight classification-only checks.
+    After: Returns exactly one adoption state. Missing or unreadable links are
+           ``NO_INSTALADO``; every unexpected error is captured as
+           ``INDETERMINADO`` so SessionStart cannot be broken by this gate.
+    """
+    try:
+        project_root = Path(project_root).resolve()
+        motor_root = Path(motor_root).resolve()
+        link_path = project_root / ".agent/config/motor_destination_link.json"
+        if not link_path.exists() or _read_json(link_path) is None:
+            return "NO_INSTALADO"
+
+        link_data = _read_json(link_path)
+        if link_data is None:
+            return "NO_INSTALADO"
+        if not motor_root.is_dir():
+            return "INDETERMINADO"
+
+        destination_root = link_data.get("destination_root")
+        if (
+            not destination_root
+            or Path(str(destination_root)).resolve() != project_root
+        ):
+            return "INDETERMINADO"
+
+        report = evaluate_adoption(project_root, motor_root, classification_only=True)
+        link_check = next(
+            (
+                check
+                for check in report.checks
+                if check.name == "motor_destination_link"
+            ),
+            None,
+        )
+        if link_check is None or not link_check.ok:
+            return "INDETERMINADO"
+        if link_data.get("adopted") is not True:
+            return "LEGACY_SIN_ADOPTAR"
+        if not _classification_prefixes_are_coherent(project_root, link_data, report):
+            return "INDETERMINADO"
+
+        if drift_warning:
+            return "ADOPTADO_DESFASADO"
+        return "ADOPTADO_AL_DIA"
+    except Exception:
+        return "INDETERMINADO"
+
+
+def _classification_prefixes_are_coherent(
+    project_root: Path, link_data: dict[str, Any], report: AdoptionReport
+) -> bool:
+    """Validate the two strict, unique prefix sources used by classification.
+
+    Before: ``link_data`` is a readable link and ``report`` is the lightweight
+            adoption report for the same project.
+    During: Reads PROJECT.md once and compares exactly one value from each
+            source against the classification-only three-letter regex.
+    After: Returns true only for a single equal, valid prefix pair.
+    """
+    link_check = next(
+        (check for check in report.checks if check.name == "motor_destination_link"),
+        None,
+    )
+    project_prefix_check = next(
+        (check for check in report.checks if check.name == "project_ticket_prefix"),
+        None,
+    )
+    if link_check is None or not link_check.ok or project_prefix_check is None:
+        return False
+    text = (project_root / "PROJECT.md").read_text(encoding="utf-8")
+    project_prefixes = re.findall(r"(?im)^\s*Ticket prefix:\s*(\S+)\s*$", text)
+    if len(project_prefixes) != 1:
+        return False
+    project_prefix = project_prefixes[0]
+    link_prefix = link_data.get("ticket_prefix")
+    return (
+        isinstance(link_prefix, str)
+        and link_prefix not in RESERVED_TICKET_PREFIXES
+        and project_prefix not in RESERVED_TICKET_PREFIXES
+        and _CLASSIFICATION_PREFIX.fullmatch(link_prefix) is not None
+        and _CLASSIFICATION_PREFIX.fullmatch(project_prefix) is not None
+        and link_prefix == project_prefix
+    )
 
 
 def mark_adopted(project_root: Path, motor_root: Path, apply: bool) -> AdoptionReport:

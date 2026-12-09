@@ -30,6 +30,15 @@ from pathlib import Path
 from types import ModuleType
 
 
+_MOTOR_ROOT_BOOTSTRAP = Path(__file__).resolve().parent.parent
+if str(_MOTOR_ROOT_BOOTSTRAP) not in sys.path:
+    sys.path.insert(0, str(_MOTOR_ROOT_BOOTSTRAP))
+
+from scripts.mark_destination_adopted import (  # noqa: E402
+    classify_destination_adoption,
+)
+
+
 DEFAULT_MAX_BYTES = 204800  # 200 KB
 CONTEXT_DIR_REL = Path(".agent") / "context"
 LINK_REL = Path(".agent") / "config" / "motor_destination_link.json"
@@ -918,17 +927,35 @@ def build_map(project_root: Path, max_bytes: int) -> str:  # noqa: C901
     """
     sections: dict[str, str] = {}
 
+    motor_link = resolve_motor_link(project_root)
+    drift_warning = compute_motor_drift(motor_link) if motor_link else None
+    try:
+        motor_root_raw = motor_link.get("motor_root") if motor_link else None
+        motor_root = (
+            Path(str(motor_root_raw))
+            if motor_root_raw
+            else project_root / "__unresolvable_motor_root__"
+        )
+        adoption_state = classify_destination_adoption(
+            project_root, motor_root, drift_warning=drift_warning
+        )
+    except Exception:
+        # SessionStart must continue even if a future classifier regression
+        # escapes its own fail-closed boundary.
+        adoption_state = "INDETERMINADO"
+
+    sections["destination_state"] = (
+        f"# Destination Context Map\n\n## DESTINO_ESTADO\n- {adoption_state}\n"
+    )
+
     # ---- Section 1: Identity & Topology (PROTECTED) ----
     identity_lines: list[str] = [
-        "# Destination Context Map",
-        "",
         "## Identity & Topology",
         # PII-safe (WOT-2026-016p): folder names only. Absolute paths in this
         # regenerable projection leaked into destination git history (N7).
         f"- **Destination root:** `{project_root.resolve().name}`",
     ]
 
-    motor_link = resolve_motor_link(project_root)
     if motor_link:
         _motor_root_raw = str(motor_link.get("motor_root", "") or "")
         _motor_root_name = Path(_motor_root_raw).name if _motor_root_raw else "unknown"
@@ -945,7 +972,6 @@ def build_map(project_root: Path, max_bytes: int) -> str:  # noqa: C901
             identity_lines.append(f"- **Ticket prefix:** {tp}")
         identity_lines.append("- **Motor link:** valid")
 
-        drift_warning = compute_motor_drift(motor_link)
         if drift_warning:
             identity_lines.append(f"- **Motor drift:** {drift_warning}")
     else:
@@ -1089,7 +1115,9 @@ def build_map(project_root: Path, max_bytes: int) -> str:  # noqa: C901
     sections["graphify"] = "\n".join(graph_lines) + "\n" if graph_lines else ""
 
     # ---- Assemble with priority-based truncation ----
-    protected = sections["identity"] + sections["operational"]
+    protected = (
+        sections["destination_state"] + sections["identity"] + sections["operational"]
+    )
     protected_bytes = len(protected.encode("utf-8"))
 
     if protected_bytes > max_bytes:
@@ -1227,6 +1255,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Generate the destination context map",
     )
     parser.add_argument(
+        "--no-heal",
+        action="store_true",
+        help=(
+            "Clasifica y valida en solo lectura; conserva las escrituras normales "
+            "del mapa y de --session-type."
+        ),
+    )
+    parser.add_argument(
         "--project-root",
         type=str,
         default=".",
@@ -1254,6 +1290,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    # Compatibility with older Namespace fixtures: classification itself is
+    # read-only, and this flag documents that no healing path is enabled yet.
+    _no_heal = getattr(args, "no_heal", False)
 
     if not args.bootstrap:
         print("Error: --bootstrap is required", file=sys.stderr)
@@ -1268,7 +1307,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: project root does not exist: {project_root}", file=sys.stderr)
         return 1
 
-    # Verify motor_destination_link.json exists and is valid
+    # Read the link before building the map, but do not abort: the map is the
+    # cold-start artifact that must expose NO_INSTALADO for a missing/invalid
+    # link. A readable but contradictory link is classified by build_map as
+    # INDETERMINADO and continues through the normal output path.
     link = resolve_motor_link(project_root)
     if link is None:
         rel = LINK_REL.as_posix()
@@ -1280,7 +1322,6 @@ def main(argv: list[str] | None = None) -> int:
             "Run install_agent_system.py --install or --sync first to create the link.",
             file=sys.stderr,
         )
-        return 1
 
     # Build the map
     content = build_map(project_root, max_bytes=args.max_bytes)
@@ -1320,8 +1361,10 @@ def main(argv: list[str] | None = None) -> int:
     context_dir = project_root / CONTEXT_DIR_REL
     map_path = _write_map(context_dir, content)
 
-    _print_summary(project_root, link, map_path, content)
-    return 0
+    _print_summary(project_root, link or {}, map_path, content)
+    # Preserve the legacy non-zero signal for an absent/unreadable link while
+    # guaranteeing that the state map has already been emitted.
+    return 1 if link is None else 0
 
 
 if __name__ == "__main__":
