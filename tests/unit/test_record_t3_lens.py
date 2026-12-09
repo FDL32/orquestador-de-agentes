@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from scripts import check_loop_execution as cle, ensemble_dispatch as ed
+from scripts.filter_lens_output import has_substantive_remainder
 from scripts.flight import record_t3_lens as rtl, resolver_asignacion
 
 
@@ -408,6 +409,23 @@ def test_record_still_rejects_bare_approve_with_only_nonce_and_cite(tmp_path):
 
     assert result.returncode == 1
     assert "no_contribution" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("padding_len", "expected"),
+    [(19, False), (21, True)],
+)
+def test_has_substantive_remainder_threshold_boundary(padding_len, expected):
+    """WOT-2026-372a ronda 3: test de LIMITE del umbral `_MIN_SUBSTANTIVE_CHARS`
+    (20). Un remanente de 19 caracteres tras quitar veredicto desnudo, nonce
+    y cite NO debe aportar; uno de 21 SI. Si el umbral estuviera mal puesto
+    (p.ej. en 0, o en un valor que el caso base ya satisface), este test lo
+    delata en cualquiera de las dos direcciones."""
+    nonce = "nonce-threshold-boundary"
+    padding = "x" * padding_len
+    content = f"APPROVE\n\n{nonce}\n\n{padding}"
+
+    assert has_substantive_remainder(content, nonce) is expected
 
 
 def test_record_warns_on_self_declared_utc_but_registers(tmp_path):
