@@ -548,6 +548,57 @@ def autoloaded_rules(repo_root: Path) -> list[Path]:
     return result
 
 
+def _measure_hook_context(repo_root: Path) -> int | str:
+    """Measure the real Claude SessionStart ``additionalContext`` payload.
+
+    Before: *repo_root* is the project root containing the SessionStart hook.
+    During: invoke the hook once with a minimal JSON payload, decode stdout
+        tolerantly, and validate the documented nested hook output schema.
+    After: return the context character count, or ``NO VERIFICABLE (reason)``
+        for any missing, failed, timed-out, undecodable, or invalid result.
+    """
+    hook_path = repo_root / ".agent" / "hooks" / "session_start_hook.py"
+    if not hook_path.is_file():
+        return "NO VERIFICABLE (hook missing)"
+
+    command = [sys.executable, str(hook_path)]
+    try:
+        result = subprocess.run(  # noqa: S603
+            command,
+            cwd=str(repo_root),
+            input=b"{}\n",
+            capture_output=True,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired:
+        return "NO VERIFICABLE (hook timeout)"
+    except OSError:
+        return "NO VERIFICABLE (hook launch failed)"
+
+    if result.returncode != 0:
+        return f"NO VERIFICABLE (hook rc={result.returncode})"
+
+    raw_stdout = result.stdout
+    if isinstance(raw_stdout, bytes):
+        stdout = raw_stdout.decode("utf-8", errors="replace")
+    else:
+        stdout = str(raw_stdout or "")
+    try:
+        payload = json.loads(stdout)
+    except (TypeError, ValueError):
+        return "NO VERIFICABLE (invalid hook JSON)"
+
+    if not isinstance(payload, dict):
+        return "NO VERIFICABLE (missing hookSpecificOutput.additionalContext)"
+    hook_output = payload.get("hookSpecificOutput")
+    if not isinstance(hook_output, dict):
+        return "NO VERIFICABLE (missing hookSpecificOutput.additionalContext)"
+    context = hook_output.get("additionalContext")
+    if not isinstance(context, str):
+        return "NO VERIFICABLE (missing hookSpecificOutput.additionalContext)"
+    return len(context)
+
+
 # ---------------------------------------------------------------------------
 # Public API: gates
 # ---------------------------------------------------------------------------
@@ -809,6 +860,13 @@ def main(argv: list[str] | None = None) -> int:
     gates_data["claude_rules_autoload_chars"] = sum(
         len(p.read_text(encoding="utf-8")) for p in rules
     )
+    hook_context = _measure_hook_context(repo_root)
+    gates_data["claude_hook_context"] = hook_context
+    gates_data["claude_plus_hook_total"] = (
+        gates_data["claude_chars"] + hook_context
+        if isinstance(hook_context, int)
+        else hook_context
+    )
 
     # Stamp
     stamp_data = stamp(repo_root)
@@ -854,6 +912,11 @@ def main(argv: list[str] | None = None) -> int:
             f"  claude incluye {gates_data['claude_rules_autoload_files']} fichero(s) "
             f"autocargado(s) de .claude/rules sin `paths:` "
             f"({gates_data['claude_rules_autoload_chars']} chars)\n"
+        )
+        output_str += f"  claude_hook_context={gates_data['claude_hook_context']}\n"
+        output_str += (
+            f"  claude+hook={gates_data['claude_plus_hook_total']}/"
+            f"{gates_data['claude_limit']}\n"
         )
 
     if args.out:

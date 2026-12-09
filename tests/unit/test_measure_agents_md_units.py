@@ -8,9 +8,11 @@ smoke test on the real AGENTS.md.
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -271,6 +273,117 @@ class TestGates:
         b.write_bytes(non_ascii_bytes)
         g = mod.gates(b"a" * 100, [b])
         assert g["claude_chars"] < len(non_ascii_bytes)
+
+
+class TestHookContextMeasurement:
+    """WOT-2026-270: mide el additionalContext del SessionStart real."""
+
+    @pytest.fixture()
+    def mod(self):
+        return _load_module()
+
+    def test_invokes_hook_and_returns_additional_context_length(
+        self, mod, tmp_path, monkeypatch
+    ):
+        """La longitud sale del JSON del hook, no de una constante local."""
+        hook = tmp_path / ".agent" / "hooks" / "session_start_hook.py"
+        hook.parent.mkdir(parents=True)
+        hook.write_text("# hook fixture\n", encoding="utf-8")
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append((command, kwargs))
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {"hookSpecificOutput": {"additionalContext": "contexto medido"}}
+                ).encode("utf-8"),
+            )
+
+        monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+        measured = mod._measure_hook_context(tmp_path)
+
+        assert measured == len("contexto medido")
+        assert len(calls) == 1
+        assert calls[0][0][1] == str(hook)
+        assert calls[0][1]["cwd"] == str(tmp_path)
+
+    @pytest.mark.parametrize(
+        ("case", "expected_fragment"),
+        [
+            ("nonzero", "rc=7"),
+            ("timeout", "timeout"),
+            ("invalid_json", "JSON"),
+            ("invalid_bytes", "JSON"),
+            ("missing_context", "missing"),
+        ],
+    )
+    def test_invalid_hook_results_are_never_reported_as_zero(
+        self, mod, tmp_path, monkeypatch, case, expected_fragment
+    ):
+        """Fallo, timeout y stdout ilegible producen NO VERIFICABLE."""
+        hook = tmp_path / ".agent" / "hooks" / "session_start_hook.py"
+        hook.parent.mkdir(parents=True)
+        hook.write_text("# hook fixture\n", encoding="utf-8")
+
+        def fake_run(command, **kwargs):
+            if case == "timeout":
+                raise subprocess.TimeoutExpired(command, timeout=10)
+            if case == "invalid_bytes":
+                stdout = b"{\xff"
+            elif case == "missing_context":
+                stdout = b'{"hookSpecificOutput": {}}'
+            else:
+                stdout = b"not json"
+            return SimpleNamespace(
+                returncode=7 if case == "nonzero" else 0, stdout=stdout
+            )
+
+        monkeypatch.setattr(mod.subprocess, "run", fake_run)
+
+        measured = mod._measure_hook_context(tmp_path)
+
+        assert isinstance(measured, str)
+        assert measured.startswith("NO VERIFICABLE (")
+        assert measured != "0"
+        assert expected_fragment.lower() in measured.lower()
+
+    def test_missing_hook_is_no_verificable(self, mod, tmp_path, monkeypatch):
+        """Un hook ausente no se confunde con contexto de longitud cero."""
+        calls = []
+        monkeypatch.setattr(
+            mod.subprocess,
+            "run",
+            lambda *args, **kwargs: calls.append((args, kwargs)),
+        )
+
+        measured = mod._measure_hook_context(tmp_path)
+
+        assert isinstance(measured, str)
+        assert measured.startswith("NO VERIFICABLE (")
+        assert "missing" in measured.lower()
+        assert calls == []
+
+    def test_main_reports_static_plus_hook_in_json_and_text(
+        self, mod, tmp_path, monkeypatch, capsys
+    ):
+        """La salida CLI conserva lo estático y añade la medición del hook."""
+        (tmp_path / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+        (tmp_path / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+        monkeypatch.setattr(mod, "_measure_hook_context", lambda root: 42)
+
+        assert mod.main(["--repo-root", str(tmp_path), "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        gates = payload["gates"]
+        static_chars = gates["claude_chars"]
+        assert gates["claude_hook_context"] == 42
+        assert gates["claude_plus_hook_total"] == static_chars + 42
+
+        assert mod.main(["--repo-root", str(tmp_path)]) == 0
+        text_output = capsys.readouterr().out
+        assert "claude_hook_context=42" in text_output
+        assert f"claude+hook={static_chars + 42}/40000" in text_output
 
 
 # ===================================================================
