@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -364,6 +365,11 @@ class TestValidateIdRefArray:
         assert validate_id_ref_array(["obs-a"], "refutes") is None
         assert validate_id_ref_array(["missing-prefix"], "refutes") is not None
 
+    def test_legacy_relation_arrays_keep_non_obs_ids_valid(self):
+        """Las relaciones legacy conservan la forma historica no vacia."""
+        assert validate_id_ref_array(["WOT-2026-123a"], "supersedes") is None
+        assert validate_id_ref_array(["WOT-2026-123a"], "related") is None
+
     @pytest.mark.parametrize("value", ["not-an-array", [123], ["obs-"]])
     def test_refutes_malformed_values_are_explicit_errors(self, value):
         """Las tres formas invalidas no pasan silenciosamente."""
@@ -469,6 +475,48 @@ def test_strict_dangling_relation_without_admission_is_warning(
         success, errors = validate_observations.validate_file(path, strict=True)
     assert success
     assert errors == []
+
+
+def test_strict_dangling_relation_outside_motor_uses_paired_admission(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Un archivo fuera del motor usa el destino pareado para admitir ERROR."""
+    import validate_observations
+
+    with tempfile.TemporaryDirectory(prefix="memory-retirement-admission-") as raw_root:
+        external_root = Path(raw_root)
+        destination = external_root / "destination"
+        (destination / ".agent").mkdir(parents=True)
+        monkeypatch.setattr(
+            validate_observations,
+            "resolve_paired_destination",
+            lambda _: destination,
+        )
+        path = external_root / "observations.jsonl"
+        path.write_text(
+            json.dumps(
+                {
+                    "id": "obs-new",
+                    "timestamp": "2026-05-27T12:00:00Z",
+                    "topic": "mi-patron",
+                    "signal": "Descripcion del problema",
+                    "source": "manual",
+                    "applies_to": "code",
+                    "confidence": 0.95,
+                    "domain": "testing",
+                    "source_ticket": "WP-2026-177",
+                    "supersedes": ["obs-missing"],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        success, errors = validate_observations.validate_file(path, strict=True)
+    assert not success
+    assert any(
+        "obs-missing" in error and "universo" in error.lower() for error in errors
+    )
 
 
 def test_strict_rejects_relation_that_closes_cycle(tmp_path: Path):

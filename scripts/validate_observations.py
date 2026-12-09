@@ -256,7 +256,7 @@ def validate_id_ref_array(value: Any, field_name: str) -> str | None:
     for item in value:
         if not isinstance(item, str) or not item.strip():
             return f"cada elemento de {field_name} debe ser un id (string no vacio)"
-        if not OBSERVATION_ID_PATTERN.fullmatch(item):
+        if field_name == "refutes" and not OBSERVATION_ID_PATTERN.fullmatch(item):
             return f"cada elemento de {field_name} debe ser un id valido (obs-...)"
     return None
 
@@ -569,7 +569,7 @@ def _has_resolvable_admission(observations_path: Path) -> bool:
         if relative.parts[:3] == (".agent", "runtime", "memory"):
             return True
     except (OSError, ValueError):
-        return False
+        pass
     return resolve_paired_destination(motor_root) is not None
 
 
