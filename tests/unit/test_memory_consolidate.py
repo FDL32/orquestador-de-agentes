@@ -1689,7 +1689,7 @@ def test_apply_derives_once_and_reuses_result_for_l2_and_memory(
 
     observation = {
         "id": "lesson-old",
-        "signal": "This lesson is superseded and must disappear from L2.",
+        "signal": "This lesson is superseded and must disappear from L2 permanently.",
         "topic": "memory",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -1722,6 +1722,7 @@ def test_apply_derives_once_and_reuses_result_for_l2_and_memory(
         "derive_retirements",
         lambda _entries: calls_derive.append(1) or result,
     )
+    assert len(observation["signal"]) >= 60
     original_project = mc._project_l2_input
     original_regen = mc.regen_memory_md
 

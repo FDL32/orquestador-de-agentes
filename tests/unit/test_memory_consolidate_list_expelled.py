@@ -785,7 +785,7 @@ def test_list_expelled_excludes_derived_retirement_before_extraction(
 
     lesson = {
         "id": "lesson-old",
-        "signal": "A retired lesson that should not be a future L2 candidate.",
+        "signal": "A retired lesson that should not be a future L2 candidate ever.",
         "topic": "memory",
         "timestamp": "2026-12-09T10:00:00+00:00",
     }
@@ -810,6 +810,8 @@ def test_list_expelled_excludes_derived_retirement_before_extraction(
         raising=False,
     )
 
+    assert len(lesson["signal"]) >= 60
+    assert mc._extract_rules_from_entries([lesson])["candidates"] == 1
     upcoming = mc._compute_upcoming([lesson], [], [])
 
     assert upcoming["candidates"] == 0
