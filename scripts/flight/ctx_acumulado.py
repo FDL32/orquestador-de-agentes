@@ -23,6 +23,9 @@ class TranscriptUnreadableError(ValueError):
     """Indica JSON invalido no atribuible a una ultima linea truncada."""
 
 
+HITO = 500_000
+
+
 def _read_json_records(path: Path) -> list[dict[str, Any]]:
     """Before: `path` es un transcript JSONL legible.
 
@@ -108,6 +111,13 @@ def _assistant_usage(record: dict[str, Any]) -> int | None:
     After: devuelve el total o None cuando el evento no aporta uso.
     """
     message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if (
+        record.get("isApiErrorMessage") is True
+        or content == "<synthetic>"
+        or record.get("type") == "synthetic"
+    ):
+        return None
     if record.get("type") != "assistant" and not (
         isinstance(message, dict) and message.get("role") == "assistant"
     ):
@@ -115,7 +125,7 @@ def _assistant_usage(record: dict[str, Any]) -> int | None:
     usage = message.get("usage") if isinstance(message, dict) else None
     if not isinstance(usage, dict):
         return None
-    return sum(
+    total = sum(
         _token_value(usage, key)
         for key in (
             "input_tokens",
@@ -123,6 +133,7 @@ def _assistant_usage(record: dict[str, Any]) -> int | None:
             "cache_creation_input_tokens",
         )
     )
+    return total if total > 0 else None
 
 
 def _compact_pre(record: dict[str, Any], default_pre: int) -> int | None:
@@ -251,8 +262,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--project-dir", type=Path, action="append", required=True)
     parser.add_argument("--marker", action="append", required=True)
-    parser.add_argument("--default-pre", type=int, default=550_000)
-    parser.add_argument("--hito", type=int, default=550_000)
+    parser.add_argument("--default-pre", type=int, default=HITO)
+    parser.add_argument("--hito", type=int, default=HITO)
     parser.add_argument("--prepare-at", type=int, default=None)
     parser.add_argument("--require-single", action="store_true", default=False)
     parser.add_argument("--marker-exact", action="store_true", default=False)
@@ -271,11 +282,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     if args.default_pre <= 0:
         print("ERROR: default-pre debe ser positivo", file=sys.stderr)
         return 2
-    if args.hito != 550_000:
-        print("ERROR: hito debe ser exactamente 550000", file=sys.stderr)
+    if args.hito <= 0:
+        print("ERROR: hito debe ser positivo", file=sys.stderr)
         return 2
     if args.prepare_at is not None and not 0 < args.prepare_at < args.hito:
-        print("ERROR: prepare-at debe estar entre 1 y 549999", file=sys.stderr)
+        print("ERROR: prepare-at debe estar entre 1 y hito-1", file=sys.stderr)
         return 2
     measurements: list[dict[str, Any]] = []
     unreadable: str | None = None
@@ -306,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     accumulated_now = sum(item["now"] for item in measurements)
     accumulated = total_pre + accumulated_now
     compactations = sum(len(item["pre"]) for item in measurements)
-    live_now = measurements[-1]["now"]
+    live_now = max(item["now"] for item in measurements)
     print(
         f"{'sesion':8} {'msgs':>5} {'actual':>8} {'compact':>7} {'suma_pre':>9} {'estimadas':>9}"
     )
@@ -317,11 +328,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         )
     estimated = sum(item["estimated"] for item in measurements)
     print(
-        f"ACUMULADO = suma(pre)={total_pre} + suma(actual de cada tramo)="
-        f"{accumulated_now} = {accumulated} tokens (actual del tramo vivo={live_now}); "
+        f"ACUMULADO = tramo={live_now} + suma(pre y otros tramos)="
+        f"{accumulated_now + total_pre - live_now} = acumulado={accumulated} tokens; "
         f"compactaciones={compactations} (estimadas a {args.default_pre}: {estimated})"
     )
-    if compactations >= 1 or accumulated >= args.hito:
+    if compactations >= 1 or live_now >= args.hito:
         alert_rc = 0
         if args.alert_ops_dir is not None:
             alert_rc = _emit_alert(

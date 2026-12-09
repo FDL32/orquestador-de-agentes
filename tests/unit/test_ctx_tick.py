@@ -180,7 +180,7 @@ def test_relevo_reinicia_escalada(tmp_path: Path, capsys, monkeypatch) -> None:
     )
     capsys.readouterr()
     data = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
-    assert data["sessions"].get("coordinadora:s1", {}).get("count", 0) == 0
+    assert data["sessions"].get("s1", {}).get("count", 0) == 0
     assert "ctx_tick_consulta:s1" not in alerts
 
 
@@ -204,9 +204,7 @@ def test_same_bucket_counts_once(tmp_path: Path, capsys, monkeypatch) -> None:
             )
         )
     capsys.readouterr()
-    entry = json.loads(_state(tmp_path).read_text(encoding="utf-8"))["sessions"][
-        "coordinadora:s1"
-    ]
+    entry = json.loads(_state(tmp_path).read_text(encoding="utf-8"))["sessions"]["s1"]
     assert entry["count"] == 1
 
 
@@ -244,8 +242,7 @@ def test_valid_reading_resets_escalation(tmp_path: Path, capsys, monkeypatch) ->
     )
     capsys.readouterr()
     assert (
-        "coordinadora:s1"
-        not in json.loads(_state(tmp_path).read_text(encoding="utf-8"))["sessions"]
+        "s1" not in json.loads(_state(tmp_path).read_text(encoding="utf-8"))["sessions"]
     )
 
 
@@ -356,7 +353,7 @@ def test_fallo_no_reinicia_el_contador_de_escalada(tmp_path: Path, capsys) -> No
         json.dumps(
             {
                 "sessions": {
-                    "coordinadora:s1": {
+                    "s1": {
                         "count": 2,
                         "bucket": "2026-12-07T10:00:00",
                     }
@@ -385,7 +382,7 @@ def test_fallo_no_reinicia_el_contador_de_escalada(tmp_path: Path, capsys) -> No
     assert rc == 0
     assert "estado=FALLO" in capsys.readouterr().out
     data = json.loads(state.read_text(encoding="utf-8"))
-    assert data["sessions"]["coordinadora:s1"]["count"] == 2
+    assert data["sessions"]["s1"]["count"] == 2
 
 
 def test_estado_atomico_unico_bajo_ops_dir(tmp_path: Path, capsys, monkeypatch) -> None:
@@ -442,3 +439,90 @@ def test_nivel_de_aviso_urgente_solo_en_hito(
         "CTX PREPARA s1": "AVISO",
         "CTX HITO s1": "URGENTE",
     }
+
+
+def test_binding_obsoleto_fallback_elige_transcript_mas_activo(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: binding points at old project A while newer project B is active.
+
+    During: validates binding identity and falls back to the freshest matching project.
+    After: measures B and reports its high live segment instead of A's false OK.
+    """
+    project_a = tmp_path / "project-a"
+    project_b = tmp_path / "project-b"
+    project_a.mkdir()
+    project_b.mkdir()
+    roster, registry = _setup(tmp_path, thresholds={"prepare_at": 400_000})
+    old = project_a / "a.jsonl"
+    new = project_b / "b.jsonl"
+    _write_transcript(old, "Eres CO-293, la SIGUIENTE coordinadora", 216_470)
+    _write_transcript(new, "Eres CO-293, la SIGUIENTE coordinadora", 430_478)
+    os.utime(old, (1, 1))
+    fresh = datetime.fromisoformat("2026-12-09T12:00:00").timestamp()
+    os.utime(new, (fresh, fresh))
+    registry.write_text(
+        json.dumps(
+            {
+                "ctx_binding": {
+                    "s1": {
+                        "project_dir": str(project_a),
+                        "transcript_path": str(old),
+                        "session_id": "wrong-session",
+                        "hilo": "wrong-thread",
+                        "ts": "2026-12-09T10:00:00",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+
+    ctx_tick.main(
+        _args(
+            tmp_path,
+            roster,
+            registry,
+            "--project-dir",
+            str(project_a),
+            "--project-dir",
+            str(project_b),
+            "--now",
+            "2026-12-09T12:00:00",
+            "--window-minutes",
+            "30",
+            "--marker",
+            "Eres CO-293",
+        )
+    )
+    output = capsys.readouterr().out
+    assert "estado=PREPARA" in output or "estado=HITO" in output
+    assert "tramo=430478" in output
+
+
+def test_non_active_co_returns_before_transcript_read(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: roster names another coordinator as active.
+
+    During: applies the pure early-exit decision before loading transcripts.
+    After: returns an explicit non-active state without invoking the reader.
+    """
+    roster, registry = _setup(tmp_path)
+    roster.write_text(
+        json.dumps({"active_roles": {"orquestador": {"session_code": "s2"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        ctx_tick,
+        "_load_sibling",
+        lambda name: (_ for _ in ()).throw(AssertionError(name)),
+    )
+
+    rc = ctx_tick.main(_args(tmp_path, roster, registry))
+
+    assert rc == 0
+    output = capsys.readouterr().out
+    assert "estado=NO_MEDIDO" in output
+    assert "coordinadora_no_activa" in output

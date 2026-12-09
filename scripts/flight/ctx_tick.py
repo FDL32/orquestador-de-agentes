@@ -16,12 +16,14 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 
-HITO = 550_000
+HITO = 500_000
+_sleep = time.sleep
 
 
 def _load_sibling(name: str) -> Any:
@@ -69,7 +71,14 @@ def _threshold(roster: Any) -> tuple[int | None, str | None]:
     return value["prepare_at"], None
 
 
-def _bound_projects(registry: Any, code: str, declared: list[Path]) -> list[Path]:
+def _bound_projects(  # noqa: C901
+    registry: Any,
+    code: str,
+    declared: list[Path],
+    now: datetime | None = None,
+    window_minutes: int = 30,
+    markers: list[str] | None = None,
+) -> list[Path]:
     """Before: `registry` contiene opcionalmente enlaces de sesion.
 
     During: aplica project-dir explicitos del binding cuando existe.
@@ -79,14 +88,74 @@ def _bound_projects(registry: Any, code: str, declared: list[Path]) -> list[Path
     if isinstance(binding, dict) and code in binding:
         selected = binding[code]
         if isinstance(selected, dict):
-            selected = selected.get("project_dir", selected.get("project_dirs"))
+            transcript = selected.get("transcript_path")
+            timestamp = selected.get("ts")
+            valid = (
+                isinstance(transcript, (str, Path))
+                and selected.get("session_id") == code
+                and isinstance(selected.get("hilo"), str)
+                and isinstance(timestamp, str)
+            )
+            try:
+                moment = datetime.fromisoformat(timestamp) if valid else None
+                valid = valid and moment is not None and Path(transcript).is_file()
+                if valid and now is not None:
+                    valid = (
+                        Path(transcript).stat().st_mtime
+                        >= now.timestamp() - window_minutes * 60
+                    )
+            except (OSError, TypeError, ValueError):
+                valid = False
+            if valid:
+                return [Path(selected.get("project_dir", Path(transcript).parent))]
+            selected = None
         if isinstance(selected, (str, Path)):
-            return [Path(selected)]
+            selected = [selected]
         if isinstance(selected, list) and all(
             isinstance(item, (str, Path)) for item in selected
         ):
-            return [Path(item) for item in selected]
-    return declared
+            declared = [Path(item) for item in selected]
+    candidates = [path for path in declared if path.is_dir()]
+    if markers:
+        for marker in reversed(markers):
+            matching = []
+            for path in candidates:
+                for transcript in path.glob("*.jsonl"):
+                    try:
+                        if marker in transcript.read_text(encoding="utf-8"):
+                            matching.append(path)
+                            break
+                    except (OSError, UnicodeDecodeError):
+                        continue
+            if matching:
+                candidates = matching
+                break
+    return (
+        sorted(
+            candidates,
+            key=lambda path: max(
+                (item.stat().st_mtime for item in path.glob("*.jsonl")), default=0
+            ),
+            reverse=True,
+        )[:1]
+        or declared
+    )
+
+
+def _co_is_active(roster: Any, session_code: str) -> bool:
+    """Before: roster is decoded and session_code identifies the caller.
+
+    During: compares the caller with the active coordinator when the roster exposes it.
+    After: returns a pure decision without touching transcripts.
+    """
+    active_roles = roster.get("active_roles") if isinstance(roster, dict) else None
+    if not isinstance(active_roles, dict) or "orquestador" not in active_roles:
+        return True
+    active = active_roles["orquestador"]
+    return (
+        isinstance(active, dict)
+        and active.get("session_code", active.get("code")) == session_code
+    )
 
 
 def _state_path(args: argparse.Namespace) -> Path:
@@ -174,7 +243,7 @@ def _notify_user(args: argparse.Namespace, message: str) -> None:
         )
 
 
-def _parse_measurement(output: str) -> tuple[int, int]:
+def _parse_measurement(output: str) -> tuple[int, int, int]:
     """Before: `output` es la salida tradicional de ctx_acumulado.
 
     During: extrae acumulado y compactaciones de la linea ACUMULADO.
@@ -182,8 +251,12 @@ def _parse_measurement(output: str) -> tuple[int, int]:
     """
     import re
 
-    match = re.search(r"= (\d+) tokens .*?compactaciones=(\d+)", output)
-    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+    match = re.search(r"tramo=(\d+).*?acumulado=(\d+).*?compactaciones=(\d+)", output)
+    return (
+        (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        if match
+        else (0, 0, 0)
+    )
 
 
 def _has_live_transcript(
@@ -216,14 +289,20 @@ def _has_live_transcript(
 
 
 def _line(
-    code: str, state: str, accumulated: int, compactations: int, reason: str, alert: str
+    code: str,
+    state: str,
+    segment: int,
+    accumulated: int,
+    compactations: int,
+    reason: str,
+    alert: str,
 ) -> str:
     """Before: todos los campos son valores ya normalizados.
 
     During: compone el formato estable de una medicion.
     After: devuelve una linea sin espacios dentro del motivo.
     """
-    return f"CTX_LECTURA code={code} estado={state} acumulado={accumulated} compactaciones={compactations} motivo={reason} aviso={alert}"
+    return f"CTX_LECTURA code={code} estado={state} tramo={segment} acumulado={accumulated} compactaciones={compactations} motivo={reason} aviso={alert}"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -245,6 +324,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", type=Path, default=None)
     parser.add_argument("--now", default=None)
     parser.add_argument("--marker", action="append", required=True)
+    parser.add_argument("--retry-delay", type=float, default=5.0)
     return parser
 
 
@@ -262,21 +342,53 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
         print(
             _line(
-                args.session_code, "FALLO", 0, 0, "configuracion_ilegible", "no_aplica"
+                args.session_code,
+                "FALLO",
+                0,
+                0,
+                0,
+                "configuracion_ilegible",
+                "no_aplica",
             )
         )
         print(f"ERROR: configuracion ilegible: {exc}", file=sys.stderr)
         return 1
     prepare_at, threshold_error = _threshold(roster)
     if threshold_error:
-        print(_line(args.session_code, "FALLO", 0, 0, threshold_error, "no_aplica"))
+        print(_line(args.session_code, "FALLO", 0, 0, 0, threshold_error, "no_aplica"))
         return 1
-    project_dirs = _bound_projects(registry, args.session_code, args.project_dir)
+    if not _co_is_active(roster, args.session_code) and args.role == "coordinadora":
+        print(
+            _line(
+                args.session_code,
+                "NO_MEDIDO",
+                0,
+                0,
+                0,
+                "coordinadora_no_activa",
+                "no_aplica",
+            )
+        )
+        return 0
+    try:
+        now = datetime.fromisoformat(args.now) if args.now else datetime.now()
+    except ValueError:
+        print(_line(args.session_code, "FALLO", 0, 0, 0, "reloj_invalido", "no_aplica"))
+        return 1
+    project_dirs = _bound_projects(
+        registry,
+        args.session_code,
+        args.project_dir,
+        now,
+        args.window_minutes,
+        args.marker,
+    )
     if not project_dirs:
         print(
             _line(
                 args.session_code,
                 "NO_MEDIDO",
+                0,
                 0,
                 0,
                 "identidad_sin_project_dir",
@@ -297,7 +409,20 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     stderr = io.StringIO()
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         rc = int(ctx.main(call))
-    accumulated, compactations = _parse_measurement(stdout.getvalue())
+    if rc in {2, 5, 7}:
+        _sleep(max(0.0, args.retry_delay))
+        retry_stdout = io.StringIO()
+        retry_stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(retry_stdout),
+            contextlib.redirect_stderr(retry_stderr),
+        ):
+            retry_rc = int(ctx.main(call))
+        if retry_rc != rc or retry_stdout.getvalue():
+            stdout = retry_stdout
+            stderr = retry_stderr
+            rc = retry_rc
+    segment, accumulated, compactations = _parse_measurement(stdout.getvalue())
     states = {
         0: ("OK", "lectura_valida"),
         3: ("PREPARA", "umbral_prepare"),
@@ -308,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         6: ("FALLO", "transcript_ilegible"),
     }
     state, reason = states.get(rc, ("FALLO", "lectura_desconocida"))
+    if "quota" in stderr.getvalue().lower() or "cuota" in stderr.getvalue().lower():
+        state, reason = "BLOQUEADA_POR_CUOTA", "cuota"
     try:
         _roster_after, roster_after = _read_json(args.roster_path)
         _registry_after, registry_after = _read_json(args.session_registry)
@@ -315,23 +442,20 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         roster_after, registry_after = "", ""
     relevo = roster_after != roster_snapshot or registry_after != registry_snapshot
     if relevo:
-        state, reason, accumulated, compactations = (
+        state, reason, segment, accumulated, compactations = (
             "NO_MEDIDO",
             "transcript_no_vivo_no_coincide_sesion_activa",
+            0,
             0,
             0,
         )
-    try:
-        now = datetime.fromisoformat(args.now) if args.now else datetime.now()
-    except ValueError:
-        print(_line(args.session_code, "FALLO", 0, 0, "reloj_invalido", "no_aplica"))
-        return 1
     if state in {"OK", "PREPARA", "HITO"} and not _has_live_transcript(
         ctx, project_dirs, args.marker, now, args.window_minutes
     ):
-        state, reason, accumulated, compactations = (
+        state, reason, segment, accumulated, compactations = (
             "NO_MEDIDO",
             "transcript_no_vivo_no_coincide_sesion_activa",
+            0,
             0,
             0,
         )
@@ -356,9 +480,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             )
         except (OSError, ValueError):
             state_data = {"sessions": {}}
-        state_data.setdefault("sessions", {}).pop(
-            f"{args.role}:{args.session_code}", None
-        )
+        state_data.setdefault("sessions", {}).pop(args.session_code, None)
         _atomic_state(state_path, state_data)
     elif state == "NO_MEDIDO":
         try:
@@ -370,8 +492,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         except (OSError, ValueError):
             state_data = {"sessions": {}}
         sessions = state_data.setdefault("sessions", {})
-        key = f"{args.role}:{args.session_code}"
+        key = args.session_code
         entry = sessions.get(key, {})
+        entry.setdefault("session_id", args.session_code)
+        entry.setdefault("pico", 0)
+        entry["pico"] = max(entry["pico"], segment)
+        entry.setdefault("compactaciones_vistas", compactations)
+        entry.setdefault("entrega_confirmada", False)
         bucket = _now_bucket(args.now)
         if entry.get("bucket") != bucket:
             entry["count"] = int(entry.get("count", 0)) + 1
@@ -383,6 +510,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 f"CONSULTA URGENTE {args.session_code}",
             )
             entry["count"] = 0
+        entry["limite_persistido"] = {
+            "generacion": entry.get("generacion", bucket),
+            "ts": now.isoformat(),
+            "motivo": reason,
+        }
         sessions[key] = entry
         _atomic_state(state_path, state_data)
     elif state in {"OK", "PREPARA", "HITO"}:
@@ -394,13 +526,35 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             )
         except (OSError, ValueError):
             state_data = {"sessions": {}}
-        state_data.setdefault("sessions", {}).pop(
-            f"{args.role}:{args.session_code}", None
-        )
+        if state != "HITO":
+            state_data.setdefault("sessions", {}).pop(args.session_code, None)
+        else:
+            sessions = state_data.setdefault("sessions", {})
+            entry = sessions.get(args.session_code, {})
+            entry.update(
+                {
+                    "session_id": args.session_code,
+                    "pico": max(int(entry.get("pico", 0)), segment),
+                    "compactaciones_vistas": compactations,
+                    "limite_persistido": {
+                        "generacion": entry.get("generacion", _now_bucket(args.now)),
+                        "ts": now.isoformat(),
+                        "motivo": reason,
+                    },
+                    "entrega_confirmada": alert_status in {"ok", "limitado"},
+                }
+            )
+            sessions[args.session_code] = entry
         _atomic_state(state_path, state_data)
     print(
         _line(
-            args.session_code, state, accumulated, compactations, reason, alert_status
+            args.session_code,
+            state,
+            segment,
+            accumulated,
+            compactations,
+            reason,
+            alert_status,
         )
     )
     return 0

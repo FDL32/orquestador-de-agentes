@@ -122,19 +122,69 @@ def test_rc4_when_a_compaction_is_present(tmp_path: Path, capsys) -> None:
     assert "ESTADO: CERRAR_Y_SALTAR" in stdout
 
 
-def test_rc4_when_accumulated_usage_reaches_default_pre(tmp_path: Path, capsys) -> None:
-    """Before: two matching transcripts total at least the default pre limit.
+def test_low_live_segment_is_not_hito_when_accumulated_usage_is_high(
+    tmp_path: Path, capsys
+) -> None:
+    """Before: a prior segment is high but the live segment is below the limit.
 
-    During: sums the current usage of every matching transcript.
-    After: returns rc 4 without requiring a compact_boundary event.
+    During: evaluates the hard limit against the live segment only.
+    After: returns OK and still exposes both segment and accumulated values.
     """
     _write_transcript(tmp_path / "a.jsonl", "Eres CO-9, x", [300_000])
     _write_transcript(tmp_path / "b.jsonl", "Eres CO-9, y", [250_000])
 
     rc, stdout, _stderr = _run(tmp_path, capsys)
 
-    assert rc == 4
-    assert "ACUMULADO" in stdout
+    assert rc == 0
+    assert "ESTADO: OK" in stdout
+    assert "tramo=" in stdout
+    assert "acumulado=" in stdout
+
+
+def test_api_error_zero_and_synthetic_usage_do_not_estimate_compaction(
+    tmp_path: Path, capsys
+) -> None:
+    """Before: a valid usage is followed by synthetic/API-error zero usage.
+
+    During: filters invalid usage before detecting an unmarked drop.
+    After: no estimated compaction is reported and the live segment remains valid.
+    """
+    path = tmp_path / "a.jsonl"
+    path.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "user", "message": {"content": "Eres CO-9"}}),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "usage": {"input_tokens": 400_000},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "isApiErrorMessage": True,
+                        "message": {
+                            "role": "assistant",
+                            "content": "<synthetic>",
+                            "usage": {"input_tokens": 0},
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rc, stdout, _stderr = _run(tmp_path, capsys)
+
+    assert rc == 0
+    assert "compactaciones=0" in stdout
+    assert "estimadas a" in stdout and " 0" in stdout
 
 
 def test_rc2_when_no_transcript_matches_marker(tmp_path: Path, capsys) -> None:
@@ -188,7 +238,7 @@ def test_prepare_is_disabled_without_explicit_flag(tmp_path: Path, capsys) -> No
 def test_invalid_hito_and_prepare_at_are_named_errors(tmp_path: Path, capsys) -> None:
     _write_transcript(tmp_path / "a.jsonl", "Eres CO-9, x", [1_000])
 
-    rc, _stdout, stderr = _run(tmp_path, capsys, "--hito", "1")
+    rc, _stdout, stderr = _run(tmp_path, capsys, "--hito", "0")
     assert rc == 2
     assert "hito" in stderr.lower()
 
