@@ -2754,7 +2754,7 @@ def append_run_history(summary: dict) -> None:
         pass
 
 
-def emit_suite_regression_report() -> None:
+def emit_suite_regression_report() -> dict[str, object]:
     """WOT-2026-031a: invoke the suite performance regression REPORT (INFORMATIVE).
 
     Before: ``append_run_history`` has just written this run to
@@ -2766,12 +2766,22 @@ def emit_suite_regression_report() -> None:
         and call ``analyze`` over the SAME ``RUN_HISTORY_JSONL`` this runner
         appends to, so a test that isolates ``RUN_HISTORY_JSONL`` also isolates
         the report. Prints an ``[suite-regression]`` info line plus any WARN lines.
-    After: returns None. This is STRICTLY INFORMATIVE and FAIL-OPEN: it NEVER
-        touches ``exit_code`` and ANY error (missing history, import failure,
-        reporter bug) is swallowed. A performance-report failure must NEVER break
-        or fail a pytest run (pattern WOT-2026-022e / append_run_history). It is
-        NOT a blocking gate.
+    After: returns the additive ``suite_regression`` payload for
+        ``last-run.json``. This is STRICTLY INFORMATIVE and FAIL-OPEN: it
+        NEVER touches ``exit_code`` and any error becomes an ``OK`` payload
+        with an explanatory ``info`` string. A performance-report failure must
+        NEVER break or fail a pytest run (pattern WOT-2026-022e /
+        append_run_history). It is NOT a blocking gate.
     """
+
+    def _payload(warnings: list[str], info: str) -> dict[str, object]:
+        return {
+            "present": bool(warnings),
+            "info": info,
+            "warnings": warnings,
+            "verdict": "WARN" if warnings else "OK",
+        }
+
     try:
         scripts_dir = str(Path(__file__).resolve().parent)
         if scripts_dir not in sys.path:
@@ -2780,18 +2790,19 @@ def emit_suite_regression_report() -> None:
 
         history = Path(RUN_HISTORY_JSONL)
         if not history.exists():
-            return
+            return _payload([], "run_history ausente -> nada que comparar")
         records = srr._iter_records(history)
         if not records:
-            return
+            return _payload([], "run_history vacio o ilegible -> nada que comparar")
         warns, info = srr.analyze(
             records, srr.DEFAULT_WINDOW, srr.DEFAULT_THRESHOLD_PCT
         )
         print(f"[suite-regression] {info}")
         for w in warns:
             print(f"[suite-regression] {w}")
-    except Exception:  # noqa: S110 - fail-open reporter, never affect the run rc
-        pass
+        return _payload(warns, info)
+    except Exception:  # fail-open reporter, never affect the run rc
+        return _payload([], "suite regression no verificable -> reporte omitido")
 
 
 def emit_failure_footer(summary: dict) -> None:
@@ -4065,7 +4076,12 @@ def main() -> int:  # noqa: C901
         # WOT-2026-031a: emit the suite performance regression REPORT (INFORMATIVE,
         # fail-open, never affects exit_code). Placed AFTER append_run_history so
         # it reads a history that already includes this run. NOT a blocking gate.
-        emit_suite_regression_report()
+        suite_regression = emit_suite_regression_report()
+        if isinstance(suite_regression, dict):
+            summary["suite_regression"] = suite_regression
+            # Keep the existing write and stdout order; this second additive
+            # write persists the report after it has been calculated.
+            write_json(LAST_RUN_JSON, summary)
         emit_failure_footer(summary)
         release_lock()
         release_cross_worktree_lock()

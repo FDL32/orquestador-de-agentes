@@ -1154,6 +1154,43 @@ def run_arranque_budget_check(project_root: Path) -> CheckResult:
     )
 
 
+def run_suite_regression_check(project_root: Path) -> CheckResult:
+    """WOT-2026-062f: surface a persisted suite-regression WARN on every push.
+
+    Before: ``project_root`` may or may not contain the runner's
+        ``last-run.json`` artifact.
+    During: read the additive ``suite_regression`` payload without checking
+        freshness; only an explicit boolean ``present=true`` is a signal.
+        Missing, malformed, or clean payloads pass silently.
+    After: returns ``passed=False`` and ``is_blocking=False`` with the stored
+        detail for a present regression, otherwise a quiet non-blocking pass.
+        This signal never changes the preflight exit code.
+    """
+    name = "Suite Regression Check (WOT-2026-062f, WARN)"
+    artifact = project_root / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    try:
+        payload = json.loads(artifact.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, TypeError, ValueError):
+        return CheckResult(name=name, passed=True, output="", is_blocking=False)
+    if not isinstance(payload, dict):
+        return CheckResult(name=name, passed=True, output="", is_blocking=False)
+    regression = payload.get("suite_regression")
+    if not isinstance(regression, dict) or regression.get("present") is not True:
+        return CheckResult(name=name, passed=True, output="", is_blocking=False)
+
+    info = regression.get("info")
+    warnings = regression.get("warnings")
+    details = [str(info)] if isinstance(info, str) and info else []
+    if isinstance(warnings, list):
+        details.extend(str(item) for item in warnings if isinstance(item, str))
+    return CheckResult(
+        name=name,
+        passed=False,
+        output="WARN: " + ("\n".join(details) or "suite regression present"),
+        is_blocking=False,
+    )
+
+
 def run_batch_run_accounting_check(project_root: Path) -> CheckResult:
     """WOT-2026-025k + WOT-2026-058t: accounting and predicate-input checks
     over autonomous batch_run reports.
@@ -5192,6 +5229,10 @@ def run_preflight_check(
     # no solo en cierre -- is_blocking=False siempre, skip sin coste en
     # destinos sin scripts/check_arranque_budget.py)
     results.append(run_arranque_budget_check(project_root))
+
+    # 5-bis-b. Suite Regression Check (WOT-2026-062f; WARN, corre en TODO push,
+    # no solo en cierre; ausente/ilegible/limpio es silencioso y nunca bloquea).
+    results.append(run_suite_regression_check(project_root))
 
     # 5-ter. Hook Delivery Check (diseno v6, 2026-10-23; WARN, Claude-only):
     # la memoria del hook SessionStart LLEGA al modelo, medido en el lado del

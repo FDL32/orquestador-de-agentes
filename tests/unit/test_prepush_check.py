@@ -1416,6 +1416,56 @@ def test_103b_rc2_is_no_verificable_not_silent_pass(tmp_path):
     assert "NO VERIFICABLE" in result.output
 
 
+def _write_suite_regression_stamp(root: Path, *, present: bool) -> None:
+    runtime = root / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "last-run.json").write_text(
+        json.dumps(
+            {
+                "status": "finished",
+                "suite_regression": {
+                    "present": present,
+                    "info": "regression detail",
+                    "warnings": ["WARN [total] detail"] if present else [],
+                    "verdict": "WARN" if present else "OK",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_062f_m03_suite_regression_check_warns_only_when_present(tmp_path):
+    """m-03: present=true is a visible non-blocking WARN; false is silent."""
+    _write_suite_regression_stamp(tmp_path, present=True)
+    result = pc_module.run_suite_regression_check(tmp_path)
+    assert result.passed is False
+    assert result.is_blocking is False
+    assert "WARN" in result.output
+
+    _write_suite_regression_stamp(tmp_path, present=False)
+    result = pc_module.run_suite_regression_check(tmp_path)
+    assert result.passed is True
+    assert result.is_blocking is False
+    assert result.output == ""
+
+
+def test_062f_m04_suite_regression_warn_never_changes_preflight_exit(
+    tmp_path, monkeypatch, capsys
+):
+    """m-04: the informational signal never changes the preflight rc."""
+    _stub_all_checks_except(
+        monkeypatch, {"run_preflight_check", "run_suite_regression_check"}
+    )
+    _write_suite_regression_stamp(tmp_path, present=True)
+    assert pc_module.run_preflight_check(tmp_path, closeout_mode=False) == 0
+    assert "[WARN] Suite Regression Check" in capsys.readouterr().out
+
+    _write_suite_regression_stamp(tmp_path, present=False)
+    assert pc_module.run_preflight_check(tmp_path, closeout_mode=False) == 0
+    assert "[WARN] Suite Regression Check" not in capsys.readouterr().out
+
+
 # ----------------------------------- WOT-2026-059r: DOD Metric Freshness (WARN)
 # El autouse de tests/conftest.py enlaza el prefijo de ids antes de CADA test, y
 # eso enmascaro que en cierre (proceso fresco, nadie enlazo) el helper lanzaba

@@ -2591,7 +2591,12 @@ class TestRunHistoryInSummary:
     run_history line, using the _stub_main harness."""
 
     def _stub_main_with_log(
-        self, mod, tmp_path: Path, monkeypatch, log_text: str
+        self,
+        mod,
+        tmp_path: Path,
+        monkeypatch,
+        log_text: str,
+        history_records: list[dict] | None = None,
     ) -> tuple:
         """Wire a tmp_path env; stub stream_pytest to WRITE the log then return
         (0, [], []) so main()'s parse-enrich path reads real metrics."""
@@ -2608,6 +2613,11 @@ class TestRunHistoryInSummary:
         monkeypatch.setattr(mod, "LAST_RUN_JSON", last_run_json)
         monkeypatch.setattr(mod, "LAST_RUN_LOG", last_run_log)
         monkeypatch.setattr(mod, "RUN_HISTORY_JSONL", history)
+        if history_records is not None:
+            history.write_text(
+                "".join(json.dumps(record) + "\n" for record in history_records),
+                encoding="utf-8",
+            )
 
         def _fake_stream(cmd):
             last_run_log.write_text(log_text, encoding="utf-8")
@@ -2647,6 +2657,118 @@ class TestRunHistoryInSummary:
         assert summary["skipped"] == 47
         assert summary["duration_s"] == 219.73
         assert len(summary["top_slowest"]) == 3
+
+    @staticmethod
+    def _regression_history(durations: list[float]) -> list[dict]:
+        return [
+            {
+                "level": "all",
+                "args_mode": "default_discovery",
+                "status": "finished",
+                "failed_count": 0,
+                "errors": 0,
+                "duration_s": duration,
+                "top_slowest": [],
+                "tested_commit_sha": f"baseline-{index}",
+            }
+            for index, duration in enumerate(durations)
+        ]
+
+    def test_suite_regression_warn_is_persisted_by_real_run_path(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """m-01: a real history fixture leaves the WARN in last-run.json."""
+        mod = load_runner_module()
+        summary, _ = self._stub_main_with_log(
+            mod,
+            tmp_path,
+            monkeypatch,
+            "===== 5 passed in 30.00s =====\n",
+            history_records=self._regression_history([10.0, 10.0, 10.0]),
+        )
+
+        regression = summary["suite_regression"]
+        assert regression["present"] is True
+        assert regression["verdict"] == "WARN"
+        assert regression["warnings"]
+        assert "regresion" in regression["info"]
+
+    def test_suite_regression_clean_run_is_persisted_as_ok(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """m-01: a current run without regression persists an OK verdict."""
+        mod = load_runner_module()
+        summary, _ = self._stub_main_with_log(
+            mod,
+            tmp_path,
+            monkeypatch,
+            "===== 5 passed in 11.00s =====\n",
+            history_records=self._regression_history([10.0, 10.0, 10.0]),
+        )
+
+        regression = summary["suite_regression"]
+        assert regression["present"] is False
+        assert regression["warnings"] == []
+        assert regression["verdict"] == "OK"
+        assert "sin regresion" in regression["info"]
+
+    def test_suite_regression_field_is_additive_to_existing_summary_keys(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """m-02: the new field does not rename or remove legacy keys."""
+        mod = load_runner_module()
+        summary, _ = self._stub_main_with_log(
+            mod, tmp_path, monkeypatch, _REAL_SUMMARY_LOG
+        )
+
+        existing_keys = set(summary) - {"suite_regression"}
+        assert existing_keys == {
+            "started_at",
+            "interpreter_kind",
+            "delivery_authority",
+            "delivery_authority_reason",
+            "lock",
+            "cross_worktree",
+            "relevo_lock",
+            "level",
+            "args_mode",
+            "default_discovery_target",
+            "pytest_args",
+            "focal_selection",
+            "xdist",
+            "command",
+            "cleanup_before",
+            "run_dir",
+            "tested_commit_sha",
+            "stamp_scope",
+            "audit_state_pre",
+            "runner",
+            "status",
+            "environment_at_start",
+            "finished_at",
+            "exit_code",
+            "cpu_load_run_avg_pct",
+            "foreign_pytest_at_end",
+            "passed",
+            "skipped",
+            "failed_count",
+            "errors",
+            "duration_s",
+            "top_slowest",
+            "top_files",
+            "durations_rows",
+            "durations_covered_s",
+            "durations_hidden",
+            "failed_test_ids",
+            "error_test_ids",
+            "failure_details",
+            "enumeration_status",
+            "baseline_failed_test_ids",
+            "baseline_commit",
+            "baseline_declared",
+            "cleanup_after",
+            "clock_gap",
+        }
 
     def test_history_line_written_on_run(self, tmp_path: Path, monkeypatch) -> None:
         import json as _json
