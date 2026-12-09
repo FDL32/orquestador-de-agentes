@@ -2967,6 +2967,35 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+SUITE_PREFLIGHT_BUDGET_SECONDS = 5.0
+
+
+def emit_suite_preflight_report() -> dict[str, object]:
+    """Invoke the informative suite preflight with a bounded fail-open budget.
+
+    Before: the pytest run has completed and the intra-checkout lock is still
+        held by ``main``.
+    During: lazily import the existing preflight module and execute it against
+        the real project root with the runner's bounded candidate budget.
+    After: return the additive report payload; import, I/O, timeout and any
+        other failure become ``present=False`` telemetry and never propagate.
+    """
+    try:
+        from scripts.flight import suite_preflight
+
+        report = suite_preflight.run_preflight(
+            Path(PROJECT_ROOT),
+            execute=True,
+            budget_seconds=SUITE_PREFLIGHT_BUDGET_SECONDS,
+        )
+        payload = dict(report)
+        payload["present"] = True
+        payload["info"] = "suite preflight ejecutado"
+        return payload
+    except Exception as exc:
+        return {"present": False, "info": f"suite preflight no verificable: {exc}"}
+
+
 def resolve_focal_args(raw_args: list[str]) -> tuple[list[str], str | None]:
     """Resolve focal pytest args from the working-tree diff (WOT-2026-010l).
 
@@ -4081,6 +4110,21 @@ def main() -> int:  # noqa: C901
             summary["suite_regression"] = suite_regression
             # Keep the existing write and stdout order; this second additive
             # write persists the report after it has been calculated.
+            write_json(LAST_RUN_JSON, summary)
+        suite_preflight = emit_suite_preflight_report()
+        # A discovery-only report with no candidates has no execution payload
+        # to add to the run seal. Keep the attempt fail-open and persist all
+        # executed outcomes (green/red/timeout) plus failures from the reporter.
+        suite_preflight_execution = (
+            suite_preflight.get("execution")
+            if isinstance(suite_preflight, dict)
+            else None
+        )
+        if not (
+            isinstance(suite_preflight_execution, dict)
+            and suite_preflight_execution.get("status") == "not_run"
+        ) and isinstance(suite_preflight, dict):
+            summary["suite_preflight"] = suite_preflight
             write_json(LAST_RUN_JSON, summary)
         emit_failure_footer(summary)
         release_lock()

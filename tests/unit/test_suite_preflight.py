@@ -447,6 +447,34 @@ def test_d03_grouped_red_stops_before_the_next_file(tmp_path: Path) -> None:
     assert not sentinel.exists()
 
 
+def test_d07_run_candidates_timeout_is_fail_open_and_reports_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An expired candidate process returns a distinct non-raising timeout."""
+    calls: list[dict] = []
+
+    def _timeout_run(
+        command: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess:
+        calls.append(kwargs)
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(sp.subprocess, "run", _timeout_run)
+
+    execution = sp._run_candidates(
+        tmp_path,
+        ["tests/test_timeout.py::test_candidate"],
+        budget_seconds=0.001,
+    )
+
+    assert execution == {
+        "status": "timeout",
+        "first_red": None,
+        "budget_exceeded_after": ["tests/test_timeout.py"],
+    }
+    assert len(calls) == 1
+
+
 def test_d04_find_runtime_text_consumers_detects_non_py_literal_reference(
     tmp_path: Path,
 ) -> None:

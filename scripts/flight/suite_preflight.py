@@ -7,6 +7,7 @@ import ast
 import json
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -486,32 +487,62 @@ def _group_candidates_by_file(candidates: list[str]) -> dict[str, list[str]]:
     return groups
 
 
-def _run_candidates(project_root: Path, candidates: list[str]) -> dict:
+def _run_candidates(
+    project_root: Path,
+    candidates: list[str],
+    *,
+    budget_seconds: float | None = None,
+) -> dict:
     """Run candidates grouped by file, one pytest process per unique file.
 
     Before: ``candidates`` may repeat a file across several node-ids.
     During: invoke pytest once per unique file with all of that file's
-        candidate node-ids, stopping at the first file whose run is red.
-    After: return the same ``{"status", "first_red"}`` shape as before, now
-        reporting the file (not the node-id) that went red.
+        candidate node-ids, stopping at the first file whose run is red or
+        when the optional wall-clock budget is exhausted.
+    After: return a red, green or distinct timeout result without raising for
+        a budget expiry; the default ``None`` budget preserves the standalone
+        CLI's previous unbounded execution behavior.
     """
+    started = time.monotonic()
+    executed_files: list[str] = []
     for file_path, nodeids in _group_candidates_by_file(candidates).items():
-        result = subprocess.run(  # noqa: S603 - fixed pytest invocation
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                "-q",
-                "-p",
-                "no:cacheprovider",
-                "--maxfail=1",
-                *nodeids,
-            ],
-            cwd=project_root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        run_kwargs: dict[str, object] = {
+            "cwd": project_root,
+            "capture_output": True,
+            "text": True,
+            "check": False,
+        }
+        if budget_seconds is not None:
+            remaining = budget_seconds - (time.monotonic() - started)
+            if remaining <= 0:
+                return {
+                    "status": "timeout",
+                    "first_red": None,
+                    "budget_exceeded_after": executed_files,
+                }
+            run_kwargs["timeout"] = remaining
+        executed_files.append(file_path)
+        try:
+            result = subprocess.run(  # noqa: S603 - fixed pytest invocation
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-p",
+                    "no:cacheprovider",
+                    "--maxfail=1",
+                    *nodeids,
+                ],
+                **run_kwargs,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"[suite-preflight] TIMEOUT: {file_path}")
+            return {
+                "status": "timeout",
+                "first_red": None,
+                "budget_exceeded_after": executed_files,
+            }
         if result.returncode:
             first_red = {
                 "candidate": file_path,
@@ -547,6 +578,7 @@ def run_preflight(
     output_path: Path | None = None,
     changed_files: Sequence[str] | None = None,
     execute: bool = True,
+    budget_seconds: float | None = None,
 ) -> dict:
     """Build and persist a non-gating preflight report.
 
@@ -554,7 +586,8 @@ def run_preflight(
         ``changed_files`` provide hermetic fixtures. Canonical runner seals are
         never opened for writing and are not dependencies of this function.
     During: union previous failures, changed-test node-ids and AST importers;
-        optionally run candidates with ``--maxfail=1``.
+        optionally run candidates with ``--maxfail=1`` and the supplied
+        execution budget.
     After: write only ``last-preflight.json`` (or ``output_path``) and return
         the report, explicitly marked ``is_gate=False``.
     """
@@ -593,7 +626,7 @@ def run_preflight(
         | set(non_py_consumers["tests"])
     )
     execution = (
-        _run_candidates(root, candidates)
+        _run_candidates(root, candidates, budget_seconds=budget_seconds)
         if execute and candidates
         else {"status": "not_run", "first_red": None}
     )
