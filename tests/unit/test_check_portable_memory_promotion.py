@@ -358,6 +358,38 @@ def test_168b_tool_usage_without_identity_and_free_prose_is_an_orphan(
     assert "tool_usage" in result.stdout
 
 
+def test_168b_tool_usage_tool_prefix_without_called_is_an_orphan(
+    tmp_path: Path,
+) -> None:
+    """WOT-2026-168b P34: a ``Tool`` prefix alone is not telemetry.
+
+    Before: a ``tool_usage`` record without identity was excluded when its
+        signal merely started with ``Tool ``.
+    During: runs the guard with free prose beginning with ``Tool `` but lacking
+        the mechanical ``Tool <name> called`` shape.
+    After: the record remains an orphan (exit 4) and is reported.
+    """
+    repo = _make_repo(tmp_path)
+    real_lesson = {
+        "timestamp": "2026-07-12T10:00:00Z",
+        "topic": "tool_usage",
+        "signal": (
+            "Tool opencode ignora permisos en este caso y conviene revisarlo con calma"
+        ),
+        "source": "manual-note-prefix",
+        "applies_to": "all",
+        "confidence": 0.9,
+        "domain": "review-quality",
+    }
+    _write(repo / OBS_REL, [real_lesson])
+    _write(repo / _archive_rel(), [])
+
+    result = _run(repo)
+
+    assert result.returncode == EXIT_ORPHANS, result.stdout
+    assert "tool_usage" in result.stdout
+
+
 def test_corrupt_jsonl_is_a_tool_error(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     obs = repo / OBS_REL
