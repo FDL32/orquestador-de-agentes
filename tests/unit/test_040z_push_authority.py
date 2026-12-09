@@ -272,7 +272,14 @@ def test_test_branch_gate_realistic_fresh_seal_and_clean_gitleaks(
     )
 
 
-def test_native_test_branch_without_suite_seal_blocks(tmp_path: Path) -> None:
+def test_native_test_branch_without_verifier_module_blocks(tmp_path: Path) -> None:
+    """E2E real via --native (fail-closed): el rig solo copia este script, sin
+    scripts/flight/, asi que el motivo real es 'verificador no disponible', NO
+    'suite-seal-missing' (ese camino unitario ya lo cubre
+    test_test_branch_gate_without_suite_seal_blocks). Precision del motivo
+    senalada en revision P34 (MiMo BA257, nonce 9d4f46d9d16bb58a48e1bd7512d3656c):
+    el nombre y la asercion anteriores solo comprobaban rc != 0, lo que pasaria
+    igual para cualquier motivo de bloqueo."""
     work, script, env, sha = _build_single_script_rig(tmp_path)
     proc = subprocess.run(
         [sys.executable, str(script), "--native", "origin", "unused"],
@@ -286,7 +293,10 @@ def test_native_test_branch_without_suite_seal_blocks(tmp_path: Path) -> None:
         text=True,
         check=False,
     )
+    output = proc.stdout + proc.stderr
     assert proc.returncode != 0
+    assert "rama de prueba sin preflight" in output
+    assert "verificador no disponible" in output
     assert "rama de prueba sin preflight" in proc.stderr
 
 
