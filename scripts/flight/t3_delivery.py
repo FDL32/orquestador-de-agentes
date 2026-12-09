@@ -74,7 +74,7 @@ def _load_sibling(name: str):
 
 def _config(ops_dir: Path) -> dict[str, Any]:
     """Before: ops_dir es el directorio de operación elegido por el vuelo.
-    During: lee el fichero local o los dos placeholders de entorno.
+    During: lee el fichero local o los tres placeholders de entorno.
     After: devuelve configuración mínima sin imprimir ni persistir secretos.
     """
     data: dict[str, Any] = {}
@@ -392,7 +392,7 @@ def _confirm_loop(
 
 def _post_and_confirm(
     root: Path,
-    cfg: dict[str, str],
+    cfg: dict[str, Any],
     row: dict[str, Any],
     ref: str,
     timeout: float,

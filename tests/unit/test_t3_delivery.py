@@ -54,6 +54,7 @@ def _remove_real_webhook_environment(monkeypatch):
     """Elimina variables de webhook heredadas sin revelar sus valores."""
     monkeypatch.delenv("FLIGHT_T3_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("FLIGHT_T3_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("FLIGHT_T3_DIGEST_WINDOW_S", raising=False)
 
 
 def _subprocess_safe_env():
@@ -539,6 +540,23 @@ def test_wot141g_digest_window_config_is_defaulted_and_hard_clamped(tmp_path):
     config.pop("digest_window_s")
     path.write_text(json.dumps(config), encoding="utf-8")
     assert module._config(tmp_path)["digest_window_s"] == 300.0
+
+
+def test_wot141g_digest_window_config_reads_environment_fallback(tmp_path, monkeypatch):
+    module = _load()
+    monkeypatch.setenv("FLIGHT_T3_DIGEST_WINDOW_S", "120")
+    (tmp_path / "t3_webhook.json").write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "url": "https://placeholder.invalid",
+                "secret": "s",
+                "thread_id": "thread",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert module._config(tmp_path)["digest_window_s"] == 120.0
 
 
 def test_wot141g_no_regression_empty_digest_is_a_noop(tmp_path, monkeypatch):
