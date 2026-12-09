@@ -4715,7 +4715,8 @@ def check_im_tr_parado(out, st):  # noqa: C901
         child_statuses = {}
         for row in connection.execute(
             "SELECT thread_id, child_thread_id, origin, status "
-            "FROM orchestration_v2_projection_subagents"
+            "FROM orchestration_v2_projection_subagents "
+            "WHERE origin = 'app_owned'"
         ):
             parent, child, origin, status = row
             if not isinstance(parent, str) or not isinstance(child, str):

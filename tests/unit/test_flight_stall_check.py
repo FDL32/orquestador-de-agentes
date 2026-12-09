@@ -10522,6 +10522,25 @@ def test_im_tr_parado_hijo_sin_run_usa_status_proyectado(box, monkeypatch):
     assert box.m.check_im_tr_parado(out, state)[0][0] == "im-tr-parado-IM-184"
 
 
+def test_im_tr_parado_ignora_ruido_provider_native_ilegible(box, monkeypatch):
+    """Una fila provider_native con hijo NULL no ciega las filas app_owned."""
+    db = _im_tr_parado_fixture(box)
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_subagents "
+        "(thread_id, child_thread_id, origin, status, completion_delivery_state) "
+        "VALUES ('provider-parent', NULL, 'provider_native', NULL, NULL)"
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    out, state = {}, {}
+    assert box.m.check_im_tr_parado(out, state) == []
+    assert "im_tr_parado_ciego" not in out
+    box.clock.now += 61
+    assert box.m.check_im_tr_parado(out, state)[0][0] == "im-tr-parado-IM-184"
+
+
 @pytest.mark.parametrize("kind", ["missing-store", "missing-subagents", "bad-registry"])
 def test_im_tr_parado_fail_closed_observable(box, kind):
     """DoD (e): ausencia o ilegibilidad no produce silencio."""
