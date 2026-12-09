@@ -110,6 +110,7 @@ def test_dry_run_writes_explanation_to_seal_and_history(tmp_path, monkeypatch):
             focal_range=None,
             xdist_workers=None,
             baseline_base=None,
+            shards=1,
             passed_explanation="WOT-2026-251a",
             pytest_args=[],
         ),
