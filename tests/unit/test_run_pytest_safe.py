@@ -2721,6 +2721,7 @@ class TestRunHistoryInSummary:
             mod, tmp_path, monkeypatch, _REAL_SUMMARY_LOG
         )
 
+        assert "suite_regression" in summary
         existing_keys = set(summary) - {"suite_regression"}
         assert existing_keys == {
             "started_at",
