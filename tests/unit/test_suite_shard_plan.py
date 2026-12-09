@@ -1,0 +1,154 @@
+"""Acceptance tests for the WOT-2026-370b shard planner."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+import suite_shard_plan as sp  # noqa: E402
+
+
+def test_unknown_files_are_kept_in_one_serial_shard() -> None:
+    """c-10: unknown hermeticity is never sent to a parallel shard."""
+    nodeids = [
+        "tests/unit/test_unknown.py::test_a",
+        "tests/unit/test_known.py::test_b",
+        "tests/unit/test_known.py::test_c",
+    ]
+    manifest = {
+        "tests/unit/test_known.py": {
+            "duration_s": 10.0,
+            "hermetico": "declarado",
+        },
+        "tests/unit/test_unknown.py": {
+            "duration_s": 1.0,
+            "hermetico": "desconocido",
+        },
+    }
+
+    plan = sp.plan_shards(nodeids, manifest, 3)
+
+    serial = [shard for shard in plan if shard["mode"] == "serie"]
+    assert len(serial) == 1
+    assert serial[0]["nodeids"] == ["tests/unit/test_unknown.py::test_a"]
+    assert all(
+        nodeid not in serial[0]["nodeids"]
+        for shard in plan
+        if shard["mode"] == "paralelo"
+        for nodeid in shard["nodeids"]
+    )
+
+
+def test_lpt_is_deterministic_under_permuted_collection_and_uses_median() -> None:
+    """c-11: planning is pure, deterministic, and uses the history median."""
+    nodeids = [
+        "tests/unit/test_a.py::test_a",
+        "tests/unit/test_b.py::test_b",
+        "tests/unit/test_c.py::test_c",
+    ]
+    durations = {
+        "tests/unit/test_a.py": {"duration_s": 8.0, "hermetico": "declarado"},
+        "tests/unit/test_b.py": {"duration_s": None, "hermetico": "declarado"},
+        "tests/unit/test_c.py": {"duration_s": 2.0, "hermetico": "declarado"},
+    }
+
+    plan_a = sp.plan_shards(nodeids, durations, 2)
+    plan_b = sp.plan_shards(list(reversed(nodeids)), durations, 2)
+
+    assert plan_a == plan_b
+    assert plan_a[0]["estimated_duration_s"] == 8.0
+    assert plan_a[1]["estimated_duration_s"] == 7.0
+    assert (
+        sp.plan_shards(
+            nodeids,
+            {
+                **durations,
+                "tests/unit/test_c.py": {
+                    "duration_s": 20.0,
+                    "hermetico": "declarado",
+                },
+            },
+            2,
+        )
+        != plan_a
+    )
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("plan_shards must not perform I/O")
+
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(sp.subprocess, "run", forbidden)
+        monkeypatch.setattr(Path, "open", forbidden)
+        assert sp.plan_shards(nodeids, durations, 2) == plan_a
+    finally:
+        monkeypatch.undo()
+
+
+def test_capture_uses_exact_gate_arguments_and_seals_head_and_collection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Capture adds collect-only while preserving the gate's exact arguments."""
+    calls: list[list[str]] = []
+
+    class Result:
+        def __init__(self, stdout: str, returncode: int = 0) -> None:
+            self.stdout = stdout
+            self.stderr = ""
+            self.returncode = returncode
+
+    def fake_run(command, **kwargs):
+        calls.append(list(command))
+        if command[:3] == ["git", "rev-parse", "HEAD"]:
+            return Result("head-370b\n")
+        return Result("tests/unit/test_one.py::test_one\n1 test collected\n")
+
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+    captured = sp.capture(
+        tmp_path,
+        ["-m", "not eval", "tests", "-q", "-p", "no:cacheprovider"],
+        interpreter="python",
+    )
+
+    assert captured["head_sha"] == "head-370b"
+    assert captured["nodeids"] == ["tests/unit/test_one.py::test_one"]
+    assert captured["pytest_args"] == [
+        "-m",
+        "not eval",
+        "tests",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+    ]
+    assert calls[1][0:3] == ["python", "-m", "pytest"]
+    assert calls[1][3:] == [
+        "--collect-only",
+        "-m",
+        "not eval",
+        "tests",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+    ]
+    assert captured["collection_hash"] == sp.collection_hash(captured["nodeids"])
+
+
+def test_capture_rejects_collect_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """An incomplete live census cannot be used to create a shard plan."""
+
+    class Result:
+        stdout = ""
+        stderr = "collection failed"
+        returncode = 2
+
+    monkeypatch.setattr(sp.subprocess, "run", lambda *args, **kwargs: Result())
+    with pytest.raises(sp.CaptureError, match="collect-only"):
+        sp.capture(tmp_path, ["-m", "not eval", "tests"])

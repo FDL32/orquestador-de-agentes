@@ -648,7 +648,8 @@ NOT_THE_LINK = {
 # 221 -> 222: WOT-2026-251b added scripts/check_test_load_independence.py (clean file: it never names motor_destination_link, so no new exemption).
 # 222 -> 223: WOT-2026-073c added scripts/check_last_run_untracked.py (clean file: it never names motor_destination_link, so no new exemption).
 # 223 -> 224: WOT-2026-370a added scripts/suite_classify.py (clean file: it never names motor_destination_link, so no new exemption).
-SCRIPTS_COUNT = 224
+# 224 -> 225: WOT-2026-370b added scripts/suite_shard_plan.py (clean file: it never names motor_destination_link, so no new exemption).
+SCRIPTS_COUNT = 225
 CENSUS_DENOMINATOR = SCRIPTS_COUNT + 1
 
 # MEASURED on the 212 files (211 scripts/*.py + .agent/motor_checkpoint.py), 2026-11-02:

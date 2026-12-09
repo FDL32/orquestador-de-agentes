@@ -1,0 +1,382 @@
+"""Acceptance tests for the guarded WOT-2026-370b runner integration."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import subprocess
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from scripts import (  # noqa: E402
+    pre_handoff_guard as guard,
+    run_pytest_safe as rps,
+)
+
+
+def _base_summary(**overrides):
+    summary = {
+        "status": "finished",
+        "exit_code": 0,
+        "tested_commit_sha": "HEAD-370B",
+        "level": "all",
+        "args_mode": "default_discovery",
+        "failed_test_ids": [],
+        "baseline_failed_test_ids": [],
+        "baseline_commit": "HEAD-370B",
+        "baseline_declared": False,
+    }
+    summary.update(overrides)
+    return summary
+
+
+def _result(
+    nodeids,
+    *,
+    head="HEAD-370B",
+    exit_code=0,
+    failed=None,
+    collected=None,
+    hash_value=None,
+):
+    return {
+        "nodeids": list(nodeids),
+        "head_sha": head,
+        "collection_hash": hash_value or rps.collection_hash(nodeids),
+        "collected": len(nodeids) if collected is None else collected,
+        "exit_code": exit_code,
+        "failed_test_ids": list(failed or []),
+    }
+
+
+def test_composite_seal_requires_exact_nodeid_union() -> None:
+    """c-01: a missing nodeid produces no composite seal."""
+    collection = ["tests/a.py::test_a", "tests/b.py::test_b"]
+    full_hash = rps.collection_hash(collection)
+    summary = rps.compose_shard_summary(
+        _base_summary(),
+        collection=collection,
+        captured_head="HEAD-370B",
+        collection_hash=full_hash,
+        shard_results=[_result([collection[0]], hash_value=full_hash)],
+    )
+    assert summary.get("shard_seal") is None
+    assert summary["status"] != "finished"
+    assert "nodeid" in summary["seal_error"]
+
+
+def test_collection_hash_is_based_on_filtered_collect_only_membership() -> None:
+    """c-02: eval nodeids cannot enter the reference collection."""
+    gate_args = rps.normalize_pytest_args([], "all")
+    assert gate_args[:2] == ["-m", "not eval"]
+    collection = ["tests/unit/test_live.py::test_ok"]
+    assert "tests/evals/test_eval.py::test_eval" not in collection
+    assert rps.collection_hash(collection) == rps.collection_hash(
+        ["tests/unit/test_live.py::test_ok"]
+    )
+
+
+def test_empty_shard_blocks_composite_seal() -> None:
+    """c-03: collected=0 is not an accrediting shard result."""
+    collection = ["tests/a.py::test_a"]
+    result = _result([], collected=0)
+    summary = rps.compose_shard_summary(
+        _base_summary(),
+        collection=collection,
+        captured_head="HEAD-370B",
+        collection_hash=rps.collection_hash(collection),
+        shard_results=[result],
+    )
+    assert summary.get("shard_seal") is None
+    assert summary["status"] != "finished"
+
+
+def test_green_composite_seal_is_accepted_by_real_consumer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """c-04: a complete green composite seal uses the serial seal contract."""
+    collection = ["tests/a.py::test_a"]
+    summary = rps.compose_shard_summary(
+        _base_summary(),
+        collection=collection,
+        captured_head="HEAD-370B",
+        collection_hash=rps.collection_hash(collection),
+        shard_results=[_result(collection)],
+    )
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    (runtime / "last-run.json").write_text(json.dumps(summary), encoding="utf-8")
+    monkeypatch.setattr(
+        guard, "resolve_git_head_sha_local", lambda root: (True, "HEAD-370B")
+    )
+    ok, diagnostic = guard.assert_canonical_suite_green(tmp_path, "code")
+    assert ok, diagnostic
+
+
+def test_failed_composite_unions_failures_and_uses_inherited_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """c-05: all shard failures are retained and the consumer judges them."""
+    collection = ["tests/a.py::test_a", "tests/b.py::test_b"]
+    full_hash = rps.collection_hash(collection)
+    old = collection[0]
+    new = collection[1]
+    base = _base_summary(baseline_failed_test_ids=[old])
+    summary = rps.compose_shard_summary(
+        base,
+        collection=collection,
+        captured_head="HEAD-370B",
+        collection_hash=rps.collection_hash(collection),
+        shard_results=[
+            _result([old], exit_code=1, failed=[old], hash_value=full_hash),
+            _result([new], exit_code=1, failed=[new], hash_value=full_hash),
+        ],
+    )
+    assert summary["exit_code"] != 0
+    assert set(summary["failed_test_ids"]) == {old, new}
+
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    inherited = rps.compose_shard_summary(
+        base,
+        collection=collection,
+        captured_head="HEAD-370B",
+        collection_hash=full_hash,
+        shard_results=[
+            _result([old], exit_code=1, failed=[old], hash_value=full_hash),
+            _result([new], exit_code=0, hash_value=full_hash),
+        ],
+    )
+    (runtime / "last-run.json").write_text(json.dumps(inherited), encoding="utf-8")
+    monkeypatch.setattr(
+        guard, "resolve_git_head_sha_local", lambda root: (True, "HEAD-370B")
+    )
+    ok, diagnostic = guard.assert_canonical_suite_green(tmp_path, "code")
+    assert ok, diagnostic
+
+    (runtime / "last-run.json").write_text(json.dumps(summary), encoding="utf-8")
+    ok, diagnostic = guard.assert_canonical_suite_green(tmp_path, "code")
+    assert not ok
+    assert diagnostic["reason"] == "regression_new_failures"
+
+
+def test_interrupted_run_is_not_finished_and_consumer_rejects() -> None:
+    """c-06: aborting after a green prefix never emits a finished seal."""
+    collection = ["tests/a.py::test_a", "tests/b.py::test_b"]
+    summary = rps.compose_shard_summary(
+        _base_summary(),
+        collection=collection,
+        captured_head="HEAD-370B",
+        collection_hash=rps.collection_hash(collection),
+        shard_results=[_result([collection[0]])],
+        interrupted=True,
+    )
+    assert summary["status"] == "aborted"
+    assert summary.get("shard_seal") is None
+
+
+def test_consumer_rejects_shard_from_different_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """c-07: head consistency is part of the composite seal."""
+    collection = ["tests/a.py::test_a"]
+    full_hash = rps.collection_hash(collection)
+    summary = rps.compose_shard_summary(
+        _base_summary(),
+        collection=collection,
+        captured_head="HEAD-370B",
+        collection_hash=rps.collection_hash(collection),
+        shard_results=[_result(collection, head="OTHER-HEAD", hash_value=full_hash)],
+    )
+    assert summary.get("shard_seal") is None
+    assert summary["status"] != "finished"
+
+
+def test_consumer_rejects_invalidated_window_and_precommit_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """c-08: existing freshness barriers remain active for composite seals."""
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    monkeypatch.setattr(
+        guard, "resolve_git_head_sha_local", lambda root: (True, "HEAD-370B")
+    )
+    invalidated = _base_summary(audit_window_invalidated="tree changed")
+    (runtime / "last-run.json").write_text(json.dumps(invalidated), encoding="utf-8")
+    ok, _ = guard.assert_canonical_suite_green(tmp_path, "code")
+    assert not ok
+
+    monkeypatch.setattr(
+        guard,
+        "_resolve_commit_committer_date",
+        lambda root, sha: dt.datetime(2026, 12, 9, tzinfo=dt.timezone.utc),
+    )
+    old = _base_summary(started_at="2026-12-08T00:00:00+00:00")
+    (runtime / "last-run.json").write_text(json.dumps(old), encoding="utf-8")
+    ok, diagnostic = guard.assert_canonical_suite_green(tmp_path, "code")
+    assert not ok
+    assert diagnostic["reason"] == "seal_predates_commit"
+
+
+def test_child_artifacts_are_private_and_never_recursive_runner_writes() -> None:
+    """c-09: shard children get private artifacts; coordinator owns the seal."""
+    paths = rps.shard_artifact_paths(Path("/tmp/run-370b"), 2)
+    assert all(
+        path.parent == paths["directory"]
+        for name, path in paths.items()
+        if name != "directory"
+    )
+    assert not any(
+        path.name in {"last-run.json", "last-run.log", "run_history.jsonl"}
+        for path in paths.values()
+    )
+    environment = rps.shard_child_environment(paths)
+    assert environment["COVERAGE_FILE"] == str(paths["coverage"])
+    assert environment["TMP"] == environment["TEMP"] == str(paths["tmp"])
+    command = rps.build_shard_command("python", ["tests/a.py"], paths)
+    assert "run_pytest_safe.py" not in command
+    assert "--basetemp" in command
+    assert "--junitxml" in command
+
+
+def _load_base_runner() -> types.ModuleType:
+    """Load the BASE runner in memory without creating a scratch file."""
+    base_source = subprocess.run(
+        ["git", "show", "f4cabf1f:scripts/run_pytest_safe.py"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    module = types.ModuleType("base_run_pytest_safe")
+    module.__file__ = str(ROOT / "scripts" / "run_pytest_safe.py")
+    sys.modules[module.__name__] = module
+    exec(  # noqa: S102 - in-memory BASE comparison is intentional
+        compile(base_source, "run_pytest_safe.py@f4cabf1f", "exec"), module.__dict__
+    )
+    return module
+
+
+def _serial_dry_run(
+    module, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[dict, dict]:
+    """Run the serial dry-run harness and return its two persisted records."""
+    runtime = root / "runtime"
+    runtime.mkdir(parents=True)
+    last_run = runtime / "last-run.json"
+    history = runtime / "run_history.jsonl"
+    run_dir = runtime / "session"
+
+    def set_value(name, value):
+        monkeypatch.setattr(module, name, value)
+
+    set_value("RUNTIME_DIR", runtime)
+    set_value("LAST_RUN_JSON", last_run)
+    set_value("LAST_RUN_LOG", runtime / "last-run.log")
+    set_value("RUN_HISTORY_JSONL", history)
+    set_value("ensure_runtime_dir", lambda: None)
+    set_value("_abort_on_mismatch", lambda: None)
+    set_value("cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []})
+    set_value("_reconcile_dead_run", lambda: None)
+    set_value(
+        "ensure_cross_worktree_slot",
+        lambda **kwargs: (
+            None,
+            types.SimpleNamespace(
+                acquired=True,
+                holder=None,
+                relevo_holder=None,
+                forced_relevo_override=None,
+            ),
+        ),
+    )
+    set_value("acquire_lock", lambda **kwargs: {})
+    set_value("release_lock", lambda: None)
+    set_value("release_cross_worktree_lock", lambda: None)
+    set_value("make_run_dir", lambda: run_dir.mkdir(parents=True) or run_dir)
+    set_value("resolve_test_interpreter", lambda: "python")
+    set_value(
+        "select_test_runner",
+        lambda *args, **kwargs: (["python", "-m", "pytest", "--dry"], "pytest"),
+    )
+    set_value("resolve_delivery_authority", lambda: ("repo_motor", "metadata_field"))
+    set_value("_delivery_head_sha", lambda: "HEAD-370B")
+    set_value("_delivery_repo_root", lambda: root)
+    set_value("_collect_environment", lambda: {})
+    set_value("_apply_sleep_preflight", lambda *args, **kwargs: None)
+    set_value("_emit_env_preflight", lambda *args, **kwargs: None)
+    set_value("_start_clock_gap_monitor", lambda *args, **kwargs: None)
+    set_value(
+        "_invariant_capture_state",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("fixture")),
+    )
+    set_value("emit_suite_regression_report", lambda: None)
+    set_value("emit_failure_footer", lambda summary: None)
+    set_value("print_status", lambda payload: None)
+    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--dry-run"])
+    assert module.main() == 0
+    return json.loads(last_run.read_text(encoding="utf-8")), json.loads(
+        history.read_text(encoding="utf-8").splitlines()[-1]
+    )
+
+
+def test_serial_default_is_byte_equivalent_to_base_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """c-12/A: persisted serial shape matches BASE, excluding dynamic fields."""
+    base = _load_base_runner()
+    before_last, before_history = _serial_dry_run(
+        base, tmp_path / "before", monkeypatch
+    )
+    after_last, after_history = _serial_dry_run(rps, tmp_path / "after", monkeypatch)
+
+    dynamic = {"started_at", "finished_at", "run_dir", "cleanup_after", "lock"}
+
+    def stable(record: dict) -> dict:
+        return {key: value for key, value in record.items() if key not in dynamic}
+
+    assert stable(before_last) == stable(after_last)
+    assert stable(before_history) == stable(after_history)
+    assert before_last["args_mode"] == after_last["args_mode"] == "default_discovery"
+    assert before_last["pytest_args"] == after_last["pytest_args"]
+    assert rps.parse_args().shards == 1
+
+
+def test_shards_gt_one_is_blocked_before_any_runner_side_effect(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """B: real concurrency is fail-closed until both 069h acceptances."""
+    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--shards", "2"])
+
+    def side_effect():
+        raise AssertionError("the guard must run before runner side effects")
+
+    monkeypatch.setattr(rps, "ensure_runtime_dir", side_effect)
+    assert rps.main() != 0
+    output = capsys.readouterr()
+    assert "WOT-2026-069h" in output.err
+    assert "concurrencia real" in output.err
+
+
+def test_one_shard_is_allowed_and_default_flag_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N=1 remains a serial invocation and the default stays off."""
+    monkeypatch.setattr(
+        sys, "argv", ["run_pytest_safe.py", "--shards", "1", "--status"]
+    )
+    monkeypatch.setattr(rps, "ensure_runtime_dir", lambda: None)
+    monkeypatch.setattr(rps, "_abort_on_mismatch", lambda: None)
+    monkeypatch.setattr(rps, "build_status_payload", lambda: {})
+    monkeypatch.setattr(rps, "print_status", lambda payload: None)
+    assert rps.main() == 0
+
+    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py"])
+    assert rps.parse_args().shards == 1

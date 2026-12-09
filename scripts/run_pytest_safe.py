@@ -62,6 +62,12 @@ from scripts.prefix_resolver import (  # noqa: E402
     _git_env_without_repo_identity,
 )
 
+# WOT-2026-370b: the planner is deliberately separate from this coordinator;
+# this import exposes only the stable collection identity primitive here.
+from scripts.suite_shard_plan import (  # noqa: E402
+    collection_hash as _shard_collection_hash,
+)
+
 # WOT-2026-040t (Pieza 4): pre/post invariant over the audit window. Static
 # import so check_guard_wiring's AST walker reaches this call-site.
 from scripts.worktree_audit_invariant import (  # noqa: E402
@@ -224,6 +230,13 @@ EX_PRE_SUITE_BLOCKED = 78
 # unused by this runner and stays distinct from the existing suite conflict
 # (75), role (77), and pre-suite configuration (78) exits.
 EX_RELEVO_IN_PROGRESS = 76
+# WOT-2026-370b: shard concurrency is intentionally fail-closed until the two
+# WOT-2026-069h acceptance passes are complete.
+EX_SHARDS_BLOCKED = 79
+SHARDS_BLOCKED_MESSAGE = (
+    "WOT-2026-069h: la concurrencia real de shards queda bloqueada hasta "
+    "sus dos pasadas de aceptacion; esta version solo permite --shards 1."
+)
 # WOT-2026-021w: append-only run-history (one JSON line per run). Lives under the
 # already-gitignored RUNTIME_DIR (.gitignore .agent/runtime/pytest-safe/), so it
 # NEVER enters git (defense-in-depth). The record schema itself is deliberately
@@ -2909,6 +2922,16 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--shards",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "WOT-2026-370b: solicita N shards. El valor por defecto es 1; "
+            "la concurrencia real N>1 queda bloqueada por WOT-2026-069h."
+        ),
+    )
+    parser.add_argument(
         "--passed-explanation",
         default=None,
         metavar="TEXT",
@@ -2928,6 +2951,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.force_relevo is not None and not args.force_relevo.strip():
         parser.error("--force-relevo requiere un motivo no vacio")
+    if args.shards < 1:
+        parser.error("--shards requiere un entero positivo")
     return args
 
 
@@ -3142,6 +3167,182 @@ def normalize_pytest_args(raw_args: list[str], level: str) -> list[str]:
     return args
 
 
+def collection_hash(nodeids: Iterable[str]) -> str:
+    """Return the canonical collection identity used by shard seals.
+
+    Before: ``nodeids`` is a collect-only census or a shard result identity.
+    During: delegate to the planner's pure canonical hash helper.
+    After: return one deterministic hexadecimal digest without I/O.
+    """
+    return _shard_collection_hash(list(nodeids))
+
+
+def shard_artifact_paths(run_dir: Path, shard_index: int) -> dict[str, Path]:
+    """Return private child-artifact paths for one shard.
+
+    Before: ``run_dir`` is the coordinator-owned session directory and
+        ``shard_index`` identifies a positive child slot.
+    During: derive a private directory and all child-only artifacts.
+    After: return paths that never overlap the coordinator's last-run or
+        run-history files; no directories are created.
+    """
+    if shard_index < 0:
+        raise ValueError("shard_index must be non-negative")
+    directory = Path(run_dir) / f"shard-{shard_index}"
+    return {
+        "directory": directory,
+        "coverage": directory / ".coverage",
+        "tmp": directory / "tmp",
+        "basetemp": directory / "basetemp",
+        "junit": directory / "junit.xml",
+        "session": directory / "session.json",
+    }
+
+
+def shard_child_environment(paths: dict[str, Path]) -> dict[str, str]:
+    """Build the isolated environment variables assigned to one child."""
+    return {
+        "COVERAGE_FILE": str(paths["coverage"]),
+        "TMP": str(paths["tmp"]),
+        "TEMP": str(paths["tmp"]),
+    }
+
+
+def build_shard_command(
+    interpreter: str, pytest_args: list[str], paths: dict[str, Path]
+) -> list[str]:
+    """Build a direct pytest child command, never a recursive runner command."""
+    return [
+        interpreter,
+        "-m",
+        "pytest",
+        "--basetemp",
+        str(paths["basetemp"]),
+        "--junitxml",
+        str(paths["junit"]),
+        *pytest_args,
+    ]
+
+
+def _validate_shard_results(
+    expected: set[str],
+    captured_head: str,
+    collection_hash_value: str,
+    results: list[dict],
+) -> tuple[str | None, set[str], set[str], list[int]]:
+    """Validate child identities and collect their failures for the coordinator."""
+    if not results:
+        return "no shard results available", set(), set(), []
+    seen: set[str] = set()
+    failed: set[str] = set()
+    exit_codes: list[int] = []
+    for result in results:
+        nodeids = {
+            value for value in result.get("nodeids", []) if isinstance(value, str)
+        }
+        collected = result.get("collected")
+        if not nodeids or not isinstance(collected, int) or collected <= 0:
+            return (
+                "a shard collected zero tests and cannot accredit a seal",
+                seen,
+                failed,
+                exit_codes,
+            )
+        if collected != len(nodeids) or seen.intersection(nodeids):
+            return (
+                "shard nodeids are duplicated or count does not match",
+                seen,
+                failed,
+                exit_codes,
+            )
+        if result.get("head_sha") != captured_head:
+            return "a shard reported a different HEAD", seen, failed, exit_codes
+        if result.get("collection_hash") != collection_hash_value:
+            return (
+                "a shard reported a different collection hash",
+                seen,
+                failed,
+                exit_codes,
+            )
+        seen.update(nodeids)
+        failed.update(
+            value
+            for value in result.get("failed_test_ids", [])
+            if isinstance(value, str)
+        )
+        try:
+            exit_codes.append(int(result.get("exit_code", 1)))
+        except (TypeError, ValueError):
+            return "a shard reported an invalid exit code", seen, failed, exit_codes
+    if seen != expected:
+        return (
+            "union of shard nodeids differs from collect-only collection",
+            seen,
+            failed,
+            exit_codes,
+        )
+    return None, seen, failed, exit_codes
+
+
+def compose_shard_summary(
+    base_summary: dict,
+    *,
+    collection: Iterable[str],
+    captured_head: str,
+    collection_hash: str,
+    shard_results: Iterable[dict],
+    interrupted: bool = False,
+) -> dict:
+    """Compose a coordinator-owned seal from complete child results.
+
+    Before: ``base_summary`` carries the serial runner's normal seal fields;
+        ``collection`` and ``collection_hash`` come from one collect-only
+        capture; each child result reports its nodeids, count, HEAD, hash,
+        exit code and failed ids.
+    During: require exact membership, non-empty children, and matching HEAD /
+        collection hash. A failure is still a valid red seal; an incomplete or
+        interrupted run is explicitly not finished.
+    After: return a serial-format summary with the composite metadata, or an
+        aborted summary with ``shard_seal`` absent and an actionable error.
+    """
+    expected = {_value for _value in collection if _value}
+    results = [dict(result) for result in shard_results]
+    summary = dict(base_summary)
+    summary["tested_commit_sha"] = captured_head
+    summary["collection_hash"] = collection_hash
+    summary["shard_results"] = results
+
+    def abort(reason: str) -> dict:
+        summary["status"] = "aborted"
+        summary["exit_code"] = 1
+        summary["seal_error"] = reason
+        summary.pop("shard_seal", None)
+        return summary
+
+    if interrupted:
+        return abort("shard run interrupted before all shards completed")
+    if not expected:
+        return abort("collect-only returned no nodeids")
+    if collection_hash != _shard_collection_hash(sorted(expected)):
+        return abort("collection hash does not match collect-only nodeids")
+    reason, _, failed, exit_codes = _validate_shard_results(
+        expected, captured_head, collection_hash, results
+    )
+    if reason is not None:
+        return abort(reason)
+
+    summary["status"] = "finished"
+    summary["exit_code"] = next((code for code in exit_codes if code != 0), 0)
+    summary["failed_test_ids"] = sorted(failed)
+    summary["shard_seal"] = {
+        "head_sha": captured_head,
+        "collection_hash": collection_hash,
+        "collected": len(expected),
+        "shard_count": len(results),
+    }
+    return summary
+
+
 _RUNTIME_SNAPSHOT_EXCLUDED_DIRS: frozenset[str] = frozenset({"pytest-safe"})
 
 
@@ -3287,6 +3488,13 @@ def check_canonical_state_leak(snapshot: dict[str, str]) -> list[str]:  # noqa: 
 
 def main() -> int:  # noqa: C901
     args = parse_args()
+    if args.shards > 1:
+        print(
+            f"[pytest-safe] BLOQUEADO (exit {EX_SHARDS_BLOCKED}): "
+            f"{SHARDS_BLOCKED_MESSAGE}",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
     if args.level == "all":
         role_allowed, role_reason = _evaluate_role_gate(Path(PROJECT_ROOT.resolve()))
         print(f"[role-gate] {role_reason}")
