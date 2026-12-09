@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import warnings
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,12 @@ _MOTOR_ROOT_BOOTSTRAP = Path(__file__).resolve().parent.parent
 if str(_MOTOR_ROOT_BOOTSTRAP) not in sys.path:
     sys.path.insert(0, str(_MOTOR_ROOT_BOOTSTRAP))
 
+from bus.memory_retirement import (  # noqa: E402
+    derive_retirements,
+    load_reference_universe,
+)
 from bus.observation_domains import VALID_DOMAINS  # noqa: E402
+from bus.paired_destination import resolve_paired_destination  # noqa: E402
 
 # WOT-2026-047f: single source of truth for "is this record hook telemetry?".
 # Defined ONCE in bus/portable_memory_archive.py and consumed by
@@ -88,6 +94,7 @@ KEBAB_CASE_PATTERN = re.compile(r"^[a-z][a-z0-9-]*$")
 
 # AP-style observations declare the anti-pattern in the signal text itself.
 AP_SIGNAL_PATTERN = re.compile(r"^\s*AP-\d{2}\b")
+OBSERVATION_ID_PATTERN = re.compile(r"^obs-[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
 def validate_timestamp(value: Any) -> str | None:
@@ -249,6 +256,8 @@ def validate_id_ref_array(value: Any, field_name: str) -> str | None:
     for item in value:
         if not isinstance(item, str) or not item.strip():
             return f"cada elemento de {field_name} debe ser un id (string no vacio)"
+        if not OBSERVATION_ID_PATTERN.fullmatch(item):
+            return f"cada elemento de {field_name} debe ser un id valido (obs-...)"
     return None
 
 
@@ -331,7 +340,7 @@ def _validate_vigency_fields(
             if error:
                 errors.append(f"linea {line_num}: {error}")
 
-    for field_name in ("supersedes", "refines", "related"):
+    for field_name in ("supersedes", "refutes", "refines", "related"):
         if field_name in record:
             error = validate_id_ref_array(record[field_name], field_name)
             if error:
@@ -486,6 +495,7 @@ def validate_file(
         ]
 
     errors = []
+    records: list[dict[str, Any]] = []
     line_num = 0
 
     try:
@@ -523,6 +533,8 @@ def validate_file(
             )
             continue
 
+        records.append(record)
+
         # WOT-2026-047f: skip hook telemetry by PROVENANCE, never by label.
         # The default target is the GITIGNORED BUFFER where hooks dump
         # tool-call telemetry; that telemetry legitimately lacks domain/
@@ -543,7 +555,51 @@ def validate_file(
         line_errors = validate_observation(record, line_num, strict=strict)
         errors.extend(line_errors)
 
+    if strict and not errors:
+        _validate_retirement_relations(records, observations_path, errors)
+
     return len(errors) == 0, errors
+
+
+def _has_resolvable_admission(observations_path: Path) -> bool:
+    """Determinar si el archivo pertenece al motor o a un par resoluble."""
+    motor_root = Path(__file__).resolve().parent.parent.resolve()
+    try:
+        relative = observations_path.resolve().relative_to(motor_root)
+        if relative.parts[:3] == (".agent", "runtime", "memory"):
+            return True
+    except (OSError, ValueError):
+        return False
+    return resolve_paired_destination(motor_root) is not None
+
+
+def _validate_retirement_relations(
+    records: list[dict[str, Any]], observations_path: Path, errors: list[str]
+) -> None:
+    """Validar ciclos y relaciones colgantes contra el universo disponible."""
+    has_admission = _has_resolvable_admission(observations_path)
+    universe = list(records)
+    if has_admission:
+        try:
+            universe.extend(load_reference_universe(l1="both"))
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"no se pudo cargar el universo de memoria: {exc}")
+            return
+
+    result = derive_retirements(universe)
+    for warning in result.warnings:
+        lowered = warning.lower()
+        if "ciclo" in lowered:
+            errors.append(f"ciclo de retirada: {warning}")
+        elif "relacion colgante" in lowered:
+            if has_admission:
+                errors.append(f"relacion colgante ausente del universo: {warning}")
+            else:
+                warnings.warn(
+                    f"WARN: {warning} (sin admision resoluble)",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
 
 def main() -> int:
