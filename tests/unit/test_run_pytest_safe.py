@@ -2715,14 +2715,23 @@ class TestRunHistoryInSummary:
     def test_suite_regression_field_is_additive_to_existing_summary_keys(
         self, tmp_path: Path, monkeypatch
     ) -> None:
-        """m-02: the new field does not rename or remove legacy keys."""
+        """m-02: the new field does not rename or remove legacy keys.
+
+        WOT-2026-370e: ``suite_preflight`` is a second additive key wired
+        the same way (``emit_suite_preflight_report`` -> unconditional
+        ``summary["suite_preflight"] = ...`` once it is a dict); it lands
+        in every real run alongside ``suite_regression`` and must be
+        excluded here too, or this closed-set assertion breaks for any
+        future additive key.
+        """
         mod = load_runner_module()
         summary, _ = self._stub_main_with_log(
             mod, tmp_path, monkeypatch, _REAL_SUMMARY_LOG
         )
 
         assert "suite_regression" in summary
-        existing_keys = set(summary) - {"suite_regression"}
+        assert "suite_preflight" in summary
+        existing_keys = set(summary) - {"suite_regression", "suite_preflight"}
         assert existing_keys == {
             "started_at",
             "interpreter_kind",
