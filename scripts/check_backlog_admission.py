@@ -1551,6 +1551,12 @@ def _veredicto_con_recibo(
     de una heuristica sobre ids ni de `PYTHONHASHSEED`; `_parent_row_ids` usa
     exactamente el mismo conjunto determinista de revisiones, por lo que la
     deteccion de reintroducciones y la del baseline no pueden divergir.
+    El re-conteo y el `corpus_sha` se diagnostican por SEPARADO (cada issue
+    solo se anade si SU propia condicion falla en TODOS los padres); si cada
+    uno coincide pero con un padre DISTINTO, se anade un tercer issue propio
+    en vez de reutilizar el mensaje de `corpus_sha`, que seria falso en ese
+    caso. La aceptacion del recibo sigue exigiendo que AMBAS condiciones
+    coincidan contra el MISMO padre (`receipt_matches`).
     """
     candidate_line = next((r for r in added if raw_id in row_line_ids(r)), "")
     content_sha = _sha(candidate_line.rstrip("\r\n").encode("utf-8"))
@@ -1567,17 +1573,29 @@ def _veredicto_con_recibo(
             {path for _corpus, paths, _count in baselines for path in paths}
         )
         alta_entradas = _alta_entradas_declaradas(declared)
+        count_ok_any = any(
+            reconto == alta_entradas for _corpus, _paths, reconto in baselines
+        )
+        sha_ok_any = any(
+            corpus_sha == recibo.get("corpus_sha")
+            for corpus_sha, _paths, _reconto in baselines
+        )
         receipt_matches = any(
             reconto == alta_entradas and corpus_sha == recibo.get("corpus_sha")
             for corpus_sha, _paths, reconto in baselines
         )
-        if not any(reconto == alta_entradas for _corpus, _paths, reconto in baselines):
+        if not count_ok_any:
             issues.append(
                 f"re-conteo en la revision padre ({baselines[0][2]}) != entradas "
                 f"declaradas del repo del alta ({alta_entradas})"
             )
-        if not receipt_matches:
+        if not sha_ok_any:
             issues.append("corpus_sha no re-deriva en la revision padre del alta")
+        if count_ok_any and sha_ok_any and not receipt_matches:
+            issues.append(
+                "re-conteo y corpus_sha coinciden cada uno con un padre distinto: "
+                "el recibo no re-deriva conjuntamente contra NINGUN padre"
+            )
         if recibo.get("candidato_contenido_sha") != content_sha:
             issues.append("candidato_contenido_sha no coincide con la fila anadida")
         concurrente, issues = _concurrencia_de(

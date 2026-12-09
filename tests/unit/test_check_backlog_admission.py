@@ -3141,6 +3141,53 @@ def test_merge_corpus_baseline_and_parent_ids_use_same_parent_revisions(
     assert set(corpus_revisions) == set(row_id_revisions)
 
 
+def test_single_parent_count_mismatch_does_not_fabricate_corpus_sha_issue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """111a (correccion P38 1/3): el conteo y el corpus_sha se diagnostican
+    por separado en un commit de un solo padre.
+
+    Si solo el re-conteo falla pero `corpus_sha` SI coincide con el unico
+    padre, debe aparecer UNICAMENTE el issue de re-conteo. El issue
+    "corpus_sha no re-deriva" seria FALSO en este caso (MiMo/gemma4,
+    2026-12-09): antes de este fix, `receipt_matches` exigia la conjuncion
+    incluso para el mensaje de diagnostico, asi que un conteo erroneo
+    "contaminaba" el mensaje del sha aunque este fuera correcto.
+    """
+    repo = init_repo(tmp_path)
+    sha = "single-parent-sha"
+    candidate = row("WOT-2026-111a")
+    recibo = {
+        "corpus": [{"path": "surface.md", "repo": "alta", "entradas": 1}],
+        "corpus_sha": "corpus-sha-correcto",
+        "candidato_contenido_sha": cba._sha(candidate.rstrip("\n").encode("utf-8")),
+    }
+
+    monkeypatch.setattr(cba, "_commit_parents", lambda _repo, _sha: [])
+    monkeypatch.setattr(cba, "_check_recibo_fields", lambda _recibo: [])
+
+    def spy_derive(_repo, _surfaces, _revision, _root):
+        # conteo distinto de lo declarado (1), pero corpus_sha SI coincide.
+        return "corpus-sha-correcto", [], 99
+
+    monkeypatch.setattr(cba, "derive_corpus_sha", spy_derive)
+
+    _lines, finding, _registro = cba._veredicto_con_recibo(
+        repo,
+        sha,
+        "WOT-2026-111a",
+        [candidate],
+        "single parent con conteo erroneo",
+        recibo,
+        [],
+    )
+
+    assert finding["veredicto"] == cba.VER_INCOHERENTE
+    motivos = finding["motivos"]
+    assert any("re-conteo" in m for m in motivos)
+    assert not any("corpus_sha no re-deriva" in m for m in motivos)
+
+
 # Seccion DoD c: contraste del recibo, nunca confianza.
 
 
