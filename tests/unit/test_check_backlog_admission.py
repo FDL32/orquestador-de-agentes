@@ -444,14 +444,20 @@ def test_277d_d05_backlog_row_boundary_recognizes_two_letter_next_ticket(
     assert "FUGA_NO_DEBE_APARECER" not in result
 
 
-def test_277d_d06_backlog_row_boundary_still_misses_three_letter_next_ticket(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "next_row",
+    (
+        "| x | WOT-2026-089zab | FUGA_RESIDUO_DECLARADO |",
+        "| x | WOT-2026-275 | FUGA_RESIDUO_DECLARADO |",
+    ),
+)
+def test_277d_d06_backlog_row_boundary_still_misses_three_and_zero_letter_next_ticket(
+    tmp_path: Path, next_row: str
 ) -> None:
-    """d-06: gap preexistente de 3 letras, declarado como residuo, no se corrige."""
+    """d-06: gap preexistente de 3 y 0 letras, declarado como residuo, no se corrige."""
     backlog = tmp_path / "backlog.md"
     backlog.write_text(
-        "| x | WOT-2026-100a | Files Likely Touched: - foo.py |\n"
-        "| x | WOT-2026-089zab | FUGA_RESIDUO_DECLARADO |\n",
+        f"| x | WOT-2026-100a | Files Likely Touched: - foo.py |\n{next_row}\n",
         encoding="utf-8",
     )
     result = verify_delivery._backlog_row(backlog, "WOT-2026-100a")
