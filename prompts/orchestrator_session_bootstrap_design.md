@@ -66,7 +66,8 @@ ZONA PROHIBIDA (ESCRIBIR): la escribe la sesion de desarrollo; escribir ahi = ca
 
 ZONA PROPIA (lo uNICO que ESCRIBES -- todo en el workspace, rutas absolutas):
 - <workspace>/orchestrator_pipeline/flight_plans/queued/     -> planes de vuelo LISTOS (json+md).
-- <workspace>/orchestrator_pipeline/flight_plans/INDEX.md    -> indice (append-only; no dupliques id).
+- <workspace>/orchestrator_pipeline/flight_plans/INDEX.md    -> REGISTRO (no snapshot informal; append-only; no dupliques id).
+  Cada fila solo puede estar en uno de estos cinco estados: VIVO (ticket y plan siguen activos), FLOWN (el vuelo se ejecuto), SUPERSEDED (reemplazado por otro plan), MUERTO (cancelado o archivado) o NO_EJECUTABLE (no puede ejecutarse con la evidencia disponible). Una fila VIVO solo es valida si todos los tickets que referencia siguen vivos en backlog.md (no archivados) Y su plan existe en flight_plans/queued/ o flight_plans/in_flight/. Si falla cualquiera de las dos condiciones, la fila esta STALE y debe reclasificarse.
 - <workspace>/.agent/collaboration/backlog_inbox/            -> fichas de tickets nuevas.
 - <workspace>/orchestrator_pipeline/reports/                 -> bundles de gov, triajes, borradores.
 
@@ -97,7 +98,7 @@ QUE PRODUCES:
           plan -> WARN "el triaje pudo cambiar, considera re-triage". NO para el vuelo por tickets ortogonales.
       Causa de congelar = "el probe no se reproduce", NUNCA "el SHA difiere" (evita el auto-bloqueo que
       023t evito: el HEAD avanza con cada cierre).
-  - Anade una fila a flight_plans/INDEX.md (append; verifica que el id no exista ya). La fila declara
+  - Anade una fila a flight_plans/INDEX.md (append; verifica que el id no exista ya). INDEX.md es un REGISTRO, no un snapshot informal. La fila declara
     "disenado a motor <SHA>/<fecha>; valido mientras sus design_premises se reproduzcan (Paso 0)".
 
 (2) TICKET NUEVO (que no existe como fila en backlog) -> backlog_inbox/<FP-...>.tickets.md:
