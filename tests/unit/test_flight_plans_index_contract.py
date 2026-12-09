@@ -111,9 +111,13 @@ def test_canonical_prompts_define_registry_states_and_reconciliation(
         )[0]
         assert "validate_batch_dag" in snapshot
         assert "--live-backlog" in snapshot
+        assert "ls flight_plans/queued/" in snapshot
+        assert "rc != 0" in snapshot
     else:
         index_block = prompt.split("# 4. INDEX.md vs realidad", 1)[1].split(
             "Hay vuelo en curso", 1
         )[0]
         assert "_archive/backlog_done.md" in index_block
         assert "stale" in index_block.lower()
+        assert "backlog.md" in index_block
+        assert "flight_plans/queued" in index_block
