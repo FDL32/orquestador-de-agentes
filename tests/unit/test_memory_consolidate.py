@@ -161,6 +161,196 @@ def test_089e_una_entrada_con_id_nunca_es_ruido_descartable() -> None:
     assert is_droppable_noise({}) is True
 
 
+def test_168b_tool_usage_and_called_on_noise_are_narrowly_classified() -> None:
+    """WOT-2026-168b R-1: distingue telemetria de lecciones legitimas.
+
+    Before: una observacion sin ``id`` se clasifica solo por longitud y por el
+        sufijo ``called``.
+    During: ejerce los dos positivos nuevos y los controles negativos del
+        contrato, incluido el guard de ``id``.
+    After: solo la telemetria sin identidad o con la forma literal ``called on``
+        resulta descartable.
+
+    Mutation: quitar cualquiera de los predicados nuevos deja ROJO al menos un
+        control positivo o permite que una telemetria sobreviva.
+    """
+    assert is_droppable_noise({"topic": "tool_usage", "signal": "ok"}) is True
+    assert (
+        is_droppable_noise(
+            {
+                "topic": "tool_usage",
+                "signal": "Telemetry with enough length but no tool-shape marker",
+            }
+        )
+        is True
+    )
+    assert (
+        is_droppable_noise(
+            {"signal": "Tool Read called on fixture/path/file.py con relleno"}
+        )
+        is True
+    )
+
+    legit_prose = (
+        "Tool chain called a deprecated API in the legacy migration script and "
+        "broke the nightly build today"
+    )
+    assert is_droppable_noise({"topic": "lesson", "signal": legit_prose}) is False
+    assert (
+        is_droppable_noise(
+            {
+                "id": "obs-real",
+                "topic": "tool_usage",
+                "signal": "Tool Read called on fixture/path/file.py con relleno",
+            }
+        )
+        is False
+    )
+
+
+def test_168b_tool_usage_telemetry_is_not_archived_but_lesson_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WOT-2026-168b R-1: la ruta real de ``--apply`` filtra telemetria.
+
+    Before: una observacion ``tool_usage`` sin ``id`` con forma ``called on``
+        sobrevive hasta el archive junto a una leccion vieja.
+    During: ejecuta ``main --apply`` sobre un fixture relativo y lee las filas
+        realmente persistidas en el archive.
+    After: queda una sola leccion con ``id`` y cero telemetria.
+
+    Mutation: quitar el OR de ``is_droppable_noise`` o el match ``called on``
+        deja la telemetria en el archive y hace fallar este test.
+    """
+    import sys
+
+    import scripts.memory_consolidate as mc
+
+    old_timestamp = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    telemetry = {
+        "timestamp": old_timestamp,
+        "topic": "tool_usage",
+        "signal": "Tool Read called on fixture/path/file.py con relleno suficiente",
+        "source": "other_hook",
+    }
+    lesson = {
+        "timestamp": old_timestamp,
+        "id": "obs-168b-control-lesson",
+        "topic": "lesson",
+        "source_ticket": "WOT-2026-168b",
+        "signal": "Una leccion legitima debe viajar al archive y conservar su identidad",
+        "domain": "testing",
+    }
+    obs = tmp_path / "observations.jsonl"
+    obs.write_text(
+        "".join(json.dumps(item) + "\n" for item in (telemetry, lesson)),
+        encoding="utf-8",
+    )
+    archive = tmp_path / "archive"
+    monkeypatch.setattr(mc, "OBS", obs)
+    monkeypatch.setattr(mc, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(mc, "ARCHIVE_DIR", archive)
+    monkeypatch.setattr(mc, "MEMORY_MD", tmp_path / "MEMORY.md")
+    monkeypatch.setattr(mc, "MEMORY_RULES_MD", tmp_path / "memory_rules.md")
+    monkeypatch.setattr(mc, "MEMORY_PROFILE_MD", tmp_path / "memory_profile.md")
+    monkeypatch.setattr(mc, "REPORT", tmp_path / "CONSOLIDATION_REPORT.md")
+    monkeypatch.setattr(
+        mc, "TMP_REPORT", tmp_path / "runtime" / "tmp" / "CONSOLIDATION_REPORT.md"
+    )
+
+    monkeypatch.setattr(sys, "argv", ["memory_consolidate.py", "--apply"])
+    mc.main()
+
+    archived = [
+        entry
+        for path in archive.glob("observations.*.jsonl")
+        for entry in mc.parse_entries(path)
+    ]
+    assert [entry.get("topic") for entry in archived] == ["lesson"]
+    assert archived[0]["id"] == lesson["id"]
+
+
+def test_168b_apply_report_counts_real_archive_rows_and_dry_run_estimate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WOT-2026-168b P-2: reporta el valor escrito tras deduplicar.
+
+    Before: el informe de ``--apply`` usa la estimacion pre-apply aunque una
+        entrada ya exista en un mes anterior.
+    During: compara el dry-run (estimacion) y el apply (filas nuevas reales).
+    After: dry-run conserva 3 candidatas y apply reporta exactamente 2 filas
+        nuevas sobre la fila preexistente.
+
+    Mutation: escribir ``write_report`` antes de ``_apply_consolidation`` deja
+        el informe apply en 3 y el assert de igualdad cae.
+    """
+    import re
+    import sys
+
+    import scripts.memory_consolidate as mc
+
+    old_timestamp = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    duplicate = {
+        "timestamp": old_timestamp,
+        "topic": "already-archived",
+        "source_ticket": "WOT-2026-168b-dup",
+        "signal": "Esta leccion ya fue archivada en un mes anterior y no debe repetirse",
+        "domain": "testing",
+    }
+    new_entries = [
+        {
+            "timestamp": old_timestamp,
+            "topic": f"new-{index}",
+            "source_ticket": f"WOT-2026-168b-new-{index}",
+            "signal": f"Esta leccion nueva numero {index} debe viajar al archive",
+            "domain": "testing",
+        }
+        for index in (1, 2)
+    ]
+    obs = tmp_path / "observations.jsonl"
+    obs.write_text(
+        "".join(json.dumps(item) + "\n" for item in [duplicate, *new_entries]),
+        encoding="utf-8",
+    )
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "observations.2020-01.jsonl").write_text(
+        json.dumps(duplicate) + "\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(mc, "OBS", obs)
+    monkeypatch.setattr(mc, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(mc, "ARCHIVE_DIR", archive)
+    monkeypatch.setattr(mc, "MEMORY_MD", tmp_path / "MEMORY.md")
+    monkeypatch.setattr(mc, "MEMORY_RULES_MD", tmp_path / "memory_rules.md")
+    monkeypatch.setattr(mc, "MEMORY_PROFILE_MD", tmp_path / "memory_profile.md")
+    monkeypatch.setattr(mc, "REPORT", tmp_path / "CONSOLIDATION_REPORT.md")
+    monkeypatch.setattr(
+        mc, "TMP_REPORT", tmp_path / "runtime" / "tmp" / "CONSOLIDATION_REPORT.md"
+    )
+
+    def archive_row_count() -> int:
+        return sum(
+            len(mc.parse_entries(path)) for path in archive.glob("observations.*.jsonl")
+        )
+
+    before_count = archive_row_count()
+    monkeypatch.setattr(sys, "argv", ["memory_consolidate.py"])
+    mc.main()
+    dry_report = (tmp_path / "runtime" / "tmp" / "CONSOLIDATION_REPORT.md").read_text(
+        encoding="utf-8"
+    )
+    assert re.search(r"Entries archived \(>30d\): 3", dry_report)
+    assert archive_row_count() == before_count
+
+    monkeypatch.setattr(sys, "argv", ["memory_consolidate.py", "--apply"])
+    mc.main()
+    after_count = archive_row_count()
+    apply_report = (tmp_path / "CONSOLIDATION_REPORT.md").read_text(encoding="utf-8")
+    report_match = re.search(r"Entries archived \(>30d\): (\d+)", apply_report)
+    assert report_match is not None
+    assert int(report_match.group(1)) == after_count - before_count == 2
+
+
 def test_089e_la_rotacion_conserva_la_leccion_corta_con_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
