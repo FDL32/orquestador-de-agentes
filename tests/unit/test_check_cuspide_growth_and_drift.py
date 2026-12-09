@@ -43,6 +43,7 @@ def _load(name: str, path: Path):
 
 
 cgd = _load("check_cuspide_growth_and_drift", _SCRIPT)
+_MEASURE_SCRIPT = _ROOT / "scripts" / "measure_agents_md_units.py"
 
 
 def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -525,3 +526,97 @@ def test_guard_is_wired_by_config_and_classifier() -> None:
         manual = dict(hook)
         manual["stages"] = ["manual"]
         assert cgw._hook_fires(manual, None, ["AGENTS.md"]) is False
+
+
+def test_autoloaded_rule_snapshot_matches_working_tree_measurement(
+    tmp_path: Path,
+) -> None:
+    """a-01: tras commitear la fixture, gate Git y medidor coinciden."""
+    _init_repo(tmp_path)
+    _write(tmp_path, "AGENTS.md", "agents\n")
+    _write(tmp_path, "CLAUDE.md", "@AGENTS.md\n")
+    _write(tmp_path, ".claude/rules/startup.md", "# startup\n" + "x" * 37)
+    _write(
+        tmp_path,
+        ".claude/rules/conditional.md",
+        "---\npaths:\n  - 'src/**'\n---\n" + "y" * 41,
+    )
+    _commit_all(tmp_path, "baseline")
+
+    measure = _load("measure_md_units_ticket", _MEASURE_SCRIPT)
+    gate = cgd.measure_snapshot("HEAD", tmp_path)
+    index = cgd.measure_snapshot("INDEX", tmp_path)
+    closure = measure.resolve_closure(tmp_path / "CLAUDE.md")
+    measured = measure.gates(
+        (tmp_path / "AGENTS.md").read_bytes(),
+        closure + measure.autoloaded_rules(tmp_path),
+    )
+
+    assert gate.claude_chars == index.claude_chars == measured["claude_chars"]
+    assert ".claude/rules/startup.md" in gate.cuspide_files
+    assert ".claude/rules/conditional.md" not in gate.cuspide_files
+
+
+def test_commit_msg_blocks_growth_of_autoloaded_rule_over_cap(tmp_path: Path) -> None:
+    """a-02: crecer solo una regla sin paths por encima del cap bloquea."""
+    _init_repo(tmp_path)
+    _write(tmp_path, "AGENTS.md", "agents\n")
+    _write(tmp_path, "CLAUDE.md", "@AGENTS.md\n")
+    _write(tmp_path, ".claude/rules/startup.md", "small\n")
+    _commit_all(tmp_path, "baseline")
+
+    _write(tmp_path, ".claude/rules/startup.md", "x" * 40001)
+    _git(tmp_path, "add", ".claude/rules/startup.md")
+    changed = _git(tmp_path, "diff", "--cached", "--name-only")
+    assert changed.stdout.splitlines() == [".claude/rules/startup.md"]
+    message = _message(tmp_path, "grow startup rule")
+
+    result = _run(tmp_path, "commit-msg", str(message))
+
+    assert result.returncode == 1, result.stderr
+    assert "delta_chars" in result.stderr
+    assert "BLOCK" in result.stderr
+
+
+def test_conditional_rule_is_excluded_from_gate_and_measurement(tmp_path: Path) -> None:
+    """a-03: una regla con paths no suma chars en gate ni medidor."""
+    _init_repo(tmp_path)
+    _write(tmp_path, "AGENTS.md", "agents\n")
+    _write(tmp_path, "CLAUDE.md", "@AGENTS.md\n")
+    _write(
+        tmp_path,
+        ".claude/rules/conditional.md",
+        "---\npaths:\n  - 'src/**'\n---\n" + "z" * 200,
+    )
+    _commit_all(tmp_path, "baseline")
+
+    measure = _load("measure_md_units_conditional", _MEASURE_SCRIPT)
+    gate = cgd.measure_snapshot("HEAD", tmp_path)
+    closure = measure.resolve_closure(tmp_path / "CLAUDE.md")
+    measured = measure.gates(
+        (tmp_path / "AGENTS.md").read_bytes(),
+        closure + measure.autoloaded_rules(tmp_path),
+    )
+    expected = sum(len(path.read_text(encoding="utf-8")) for path in closure)
+
+    assert gate.claude_chars == expected
+    assert measured["claude_chars"] == expected
+    assert ".claude/rules/conditional.md" not in gate.cuspide_files
+
+
+def test_autoloaded_rule_blob_errors_are_measurement_errors(tmp_path: Path) -> None:
+    """a-04: blob ausente o no UTF-8 no cierre de reglas falla cerrado."""
+    _init_repo(tmp_path)
+    _write(tmp_path, "AGENTS.md", "agents\n")
+    _write(tmp_path, "CLAUDE.md", "@AGENTS.md\n")
+    _write(tmp_path, ".claude/rules/bad.md", b"\xff\xfe")
+    _commit_all(tmp_path, "baseline")
+
+    files = set(cgd._source_files(tmp_path, "HEAD"))
+    with pytest.raises(cgd.MeasurementError, match="no UTF-8"):
+        cgd._autoloaded_rules_chars(tmp_path, "HEAD", files)
+
+    files.remove(".claude/rules/bad.md")
+    files.add(".claude/rules/missing.md")
+    with pytest.raises(cgd.MeasurementError, match="ilegible"):
+        cgd._autoloaded_rules_chars(tmp_path, "HEAD", files)

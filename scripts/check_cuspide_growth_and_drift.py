@@ -164,6 +164,22 @@ def strip_comments(message: str) -> str:
     )
 
 
+def _rule_lacks_paths_frontmatter(text: str) -> bool:
+    """Decide si una regla Markdown se autocarga por carecer de ``paths:``.
+
+    Before: `text` es el contenido UTF-8 ya decodificado de una regla.
+    During: limita la búsqueda a un frontmatter delimitado por `---` y busca
+        una clave `paths:` al inicio de línea, como el medidor informativo.
+    After: devuelve `True` si no hay frontmatter válido o no declara `paths:`;
+        devuelve `False` cuando la regla es condicional.
+    """
+    if not text.startswith("---"):
+        return True
+    end = text.find("\n---", 3)
+    frontmatter = text[3:end] if end != -1 else ""
+    return re.search(r"^paths\s*:", frontmatter, re.MULTILINE) is None
+
+
 def _run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
     """Ejecuta git con lista de argumentos y devuelve el resultado crudo.
 
@@ -287,13 +303,46 @@ def _closure(repo: Path, source: str, files: set[str]) -> tuple[frozenset[str], 
     return frozenset(visited), total_chars
 
 
+def _autoloaded_rules_chars(
+    repo: Path, source: str, files: set[str]
+) -> tuple[frozenset[str], int]:
+    """Mide reglas `.claude/rules/*.md` autocargadas desde blobs git.
+
+    Before: `files` es la lista de rutas visibles en `source`.
+    During: lee cada regla directa, decodifica UTF-8 y aplica el mismo
+        predicado de frontmatter que el medidor informativo.
+    After: devuelve (reglas autocargadas, total de chars); lanza
+        MeasurementError si un blob esperado falta o no es UTF-8.
+    """
+    rule_paths = sorted(
+        rel
+        for rel in files
+        if posixpath.dirname(rel) == ".claude/rules" and rel.endswith(".md")
+    )
+    autoloaded: set[str] = set()
+    total_chars = 0
+    for rel in rule_paths:
+        raw = _blob(repo, source, rel)
+        if raw is None:
+            raise MeasurementError(f"blob ilegible en {source}:{rel}")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MeasurementError(f"blob no UTF-8 en {source}:{rel}: {exc}") from exc
+        if _rule_lacks_paths_frontmatter(text):
+            autoloaded.add(rel)
+            total_chars += len(text)
+    return frozenset(autoloaded), total_chars
+
+
 def measure_snapshot(source: str, repo: Path | None = None) -> Metrics:
     """Mide la cuspide en `INDEX`, `HEAD` o `HEAD^` desde blobs git.
 
     Before: `source` es una de las tres fuentes; `repo` permite apuntar a un
         fixture hermetico (por defecto, la raiz del motor).
-    During: lista los ficheros de la fuente, suma BYTES de cada `AGENTS.md` y
-        resuelve el cierre de `CLAUDE.md` en CHARS. No lee el working tree.
+    During: lista los ficheros de la fuente, suma BYTES de cada `AGENTS.md`,
+        resuelve el cierre de `CLAUDE.md` y suma reglas autocargadas en CHARS.
+        No lee el working tree.
     After: devuelve Metrics; una fuente inexistente (primer commit) mide 0.
     """
     root = repo or MOTOR_ROOT
@@ -308,7 +357,9 @@ def measure_snapshot(source: str, repo: Path | None = None) -> Metrics:
             raise MeasurementError(f"blob ilegible en {source}:{rel}")
         agents_bytes += len(raw)
     closure, claude_chars = _closure(root, source, files)
-    cuspide = frozenset(set(agents_files) | set(closure))
+    autoloaded_rules, rules_chars = _autoloaded_rules_chars(root, source, files)
+    claude_chars += rules_chars
+    cuspide = frozenset(set(agents_files) | set(closure) | set(autoloaded_rules))
     return Metrics(
         source=source,
         agents_bytes=agents_bytes,

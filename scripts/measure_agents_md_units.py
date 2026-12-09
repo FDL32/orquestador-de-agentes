@@ -30,6 +30,7 @@ if _REPO_ROOT not in sys.path:
 
 from scripts.check_cuspide_growth_and_drift import (  # noqa: E402
     ORCHESTRATOR_CLAUDE_CUSP_MAX_CHARS,
+    _rule_lacks_paths_frontmatter,
 )
 
 
@@ -539,12 +540,8 @@ def autoloaded_rules(repo_root: Path) -> list[Path]:
     result: list[Path] = []
     for p in sorted(rules_dir.glob("*.md")):
         text = p.read_text(encoding="utf-8")
-        if text.startswith("---"):
-            end = text.find("\n---", 3)
-            front = text[3:end] if end != -1 else ""
-            if re.search(r"^paths\s*:", front, re.MULTILINE):
-                continue
-        result.append(p)
+        if _rule_lacks_paths_frontmatter(text):
+            result.append(p)
     return result
 
 
