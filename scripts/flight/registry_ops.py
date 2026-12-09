@@ -101,9 +101,9 @@ RC_LOCK = 5
 RC_LOCK_RELEASE = 6
 CUTOFF_DATE = "2026-11-10"  # espejo de check_cell_conformance.CUTOFF_DATE
 CANONICAL_ROLES = ("implantacion", "triaje", "orquestadora", "supervisora")
-TICKET_RE = re.compile(r"(?:WOT|WT)-\d{4}-\d+[a-z]?", re.IGNORECASE)
+TICKET_RE = re.compile(r"(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}", re.IGNORECASE)
 BRIEF_TICKET_RE = re.compile(
-    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z]?)_", re.IGNORECASE
+    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z]{0,2})_", re.IGNORECASE
 )
 NON_CANONICAL_CLOSURE_PREFIXES = ("settled", "completed", "completada")
 _CELL_CHECKER = None

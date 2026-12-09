@@ -60,7 +60,7 @@ from typing import Any
 # OTHER ticket ids inside prose, and the word "pending" can appear inside
 # prose too -- substring matching would count both (layout/cell trap measured
 # in WOT-2026-024c). Prefix legacy-compat: WP-/WT- rows still resolve.
-_TICKET_CELL_RE = re.compile(r"[A-Z]{2,4}-\d{4}-\d{3}[a-z]?")
+_TICKET_CELL_RE = re.compile(r"[A-Z]{2,4}-\d{4}-\d{3}[a-z]{0,2}")
 
 
 REQUIRED_SCHEMA = "autonomous-batch-dag/v1"

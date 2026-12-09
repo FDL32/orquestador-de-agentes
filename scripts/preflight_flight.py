@@ -475,7 +475,7 @@ def _find_ticket_row(
     During: scans the first column matching a ticket-shaped cell.
     After: the row dict for that ticket, or None if not found.
     """
-    ticket_re = re.compile(r"[A-Z]{2,4}-\d{4}-\d{3}[a-z]?")
+    ticket_re = re.compile(r"[A-Z]{2,4}-\d{4}-\d{3}[a-z]{0,2}")
     for row in rows:
         for cell_value in row.values():
             stripped = cell_value.strip()

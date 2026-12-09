@@ -53,7 +53,9 @@ MANIFEST_WORKSPACE = "MANIFEST.workspace"
 # lista a WOT/WP/WT dejaria pasar un contrato real de otro repo. El grupo es
 # NO-CAPTURANTE para que ``findall`` devuelva el ID COMPLETO y no solo el
 # prefijo (si no, el remedio dice "WOT" en vez de "WOT-2026-021k").
-REAL_CONTRACT_RE = re.compile(r"^#{1,6}\s+([A-Z]{2,4}-\d{4}-\d+[a-z]?)\b", re.MULTILINE)
+REAL_CONTRACT_RE = re.compile(
+    r"^#{1,6}\s+([A-Z]{2,4}-\d{4}-\d+[a-z]{0,2})\b", re.MULTILINE
+)
 
 PLANNING_PREFIX = ".agent/planning/"
 

@@ -71,7 +71,7 @@ from check_distribution_agnostic import build_denominator
 # --- Classifier contract ----------------------------------------------------
 
 # Canonical ticket id on the distributed surface (WOT/WP/WT/CTL/EXF + 3-letter).
-TICKET_RE = re.compile(r"\b(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]?\b")
+TICKET_RE = re.compile(r"\b(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]{0,2}\b")
 
 # CLOSED narrative-marker set: prose that NARRATES a dogfooding case/session to a
 # foreign reader. Kept deliberately small and high-precision (Codex G1: a closed
@@ -87,7 +87,7 @@ NARRATIVE_MARKERS = (
 # ANCHOR-GUARDS (win over markers; target the DANGEROUS false-positive):
 #   - a code comment `# <TICKET>: ...` is procedencia and STAYS (AGENTS.md's own
 #     generador-vs-historia rule; may be asserted by a test, e.g. guard_wiring).
-CODE_COMMENT_ANCHOR_RE = re.compile(r"^\s*#\s*(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]?\s*:")
+CODE_COMMENT_ANCHOR_RE = re.compile(r"^\s*#\s*(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]{0,2}\s*:")
 #   - a bare rule anchor: the ONLY ticket reference on the line is a parenthetical
 #     `(WOT-...)` (optionally with an origin date). A DATE ALONE is NOT a narrative
 #     marker (Codex G3: else PROJECT.md status/provenance rows become accidental

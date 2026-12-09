@@ -30,15 +30,20 @@ from pathlib import Path
 import pytest
 from scripts import (
     backlog_db_compare as bdc,
+    census_dogfooding_narrative,
     check_backlog_admission as cba,
+    check_distributable_planning_clean,
     check_guard_wiring,
     prefix_resolver,
+    session_closeout,
+    validate_batch_dag,
 )
 from scripts.flight import (
     build_ticket,
     check_latido_alert_wiring,
     close_pipeline,
     cola_apta,
+    registry_ops,
 )
 from scripts.prepush_check import run_backlog_admission_check
 
@@ -52,10 +57,6 @@ FICHA_CARRIL_CONFORME = (
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_REASON_277C = (
-    "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c "
-    "dependiente de WOT-2026-277b"
-)
 _REASON_277D = (
     "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277d "
     "dependiente de WOT-2026-277b"
@@ -206,57 +207,75 @@ STRICT_ID_CONSUMERS = (
     },
     {
         "module": "scripts.preflight_flight",
-        "attribute": "_find_live_backlog_row.ticket_re",
+        "attribute": "_find_ticket_row.ticket_re",
         "regex": None,
-        "scope": "out-of-scope",
-        "reason": _REASON_277C,
+        "match": "source-call-site",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
         "source": _REPO_ROOT / "scripts/preflight_flight.py",
         "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"[A-Z]{2,4}-\d{4}-\d{3}[a-z]{0,2}",),
     },
     {
         "module": "scripts.flight.registry_ops",
         "attribute": "TICKET_RE / BRIEF_TICKET_RE",
-        "regex": None,
-        "scope": "out-of-scope",
-        "reason": _REASON_277C,
+        "regex": registry_ops.TICKET_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
         "source": _REPO_ROOT / "scripts/flight/registry_ops.py",
         "legacy_patterns": (r"\d+[a-z]?",),
+        "current_patterns": (
+            r"(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}",
+            r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z]{0,2})_",
+        ),
     },
     {
         "module": "scripts.census_dogfooding_narrative",
         "attribute": "TICKET_RE / CODE_COMMENT_ANCHOR_RE",
-        "regex": None,
-        "scope": "out-of-scope",
-        "reason": _REASON_277C,
+        "regex": census_dogfooding_narrative.TICKET_RE,
+        "match": "search",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
         "source": _REPO_ROOT / "scripts/census_dogfooding_narrative.py",
         "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (
+            r"\b(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]{0,2}\b",
+            r"^\s*#\s*(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]{0,2}\s*:",
+        ),
     },
     {
         "module": "scripts.session_closeout",
         "attribute": "TICKET_ID_FILENAME_RE",
-        "regex": None,
-        "scope": "out-of-scope",
-        "reason": _REASON_277C,
-        "source": _REPO_ROOT / "scripts/session_closeout.py",
+        "regex": re.compile(r"(?i)(?:[A-Z]{2,3}|PLAN)[_-]\d{4}[_-]\d{3}[a-z]?"),
+        "scope": "lax-no-change",
+        "match": "search",
+        "accepted": ("WOT_2026_089za", "WOT_2026_089zab"),
+        "rejected": (),
+        "source": Path(session_closeout.__file__),
         "legacy_patterns": (r"\d{3}[a-z]?",),
     },
     {
         "module": "scripts.validate_batch_dag",
         "attribute": "_TICKET_CELL_RE",
-        "regex": None,
-        "scope": "out-of-scope",
-        "reason": _REASON_277C,
+        "regex": validate_batch_dag._TICKET_CELL_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
         "source": _REPO_ROOT / "scripts/validate_batch_dag.py",
         "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"[A-Z]{2,4}-\d{4}-\d{3}[a-z]{0,2}",),
     },
     {
         "module": "scripts.check_distributable_planning_clean",
         "attribute": "REAL_CONTRACT_RE",
-        "regex": None,
-        "scope": "out-of-scope",
-        "reason": _REASON_277C,
+        "regex": check_distributable_planning_clean.REAL_CONTRACT_RE,
+        "match": "search",
+        "accepted": ("# WOT-2026-089za titulo",),
+        "rejected": ("# WOT-2026-089zab titulo",),
         "source": _REPO_ROOT / "scripts/check_distributable_planning_clean.py",
         "legacy_patterns": (r"\d+[a-z]?",),
+        "current_patterns": (r"^#{1,6}\s+([A-Z]{2,4}-\d{4}-\d+[a-z]{0,2})\b",),
     },
     {
         "module": "scripts.check_ghost_ticket_ids",
@@ -436,7 +455,7 @@ def _assert_consumer_entry(entry: dict) -> None:
     _assert_legacy_pattern_gone(entry, source, source_without_current)
     scope = entry.get("scope")
     if scope == "out-of-scope":
-        assert entry["reason"] in (_REASON_277C, _REASON_277D, _REASON_058N)
+        assert entry["reason"] in (_REASON_277D, _REASON_058N)
         return
     if scope == "lax-no-change":
         _assert_lax_no_change(entry)
@@ -457,9 +476,9 @@ def test_277b_b06_consumer_matrix_has_no_silent_divergence(monkeypatch):
     lax_no_change = [
         entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") == "lax-no-change"
     ]
-    assert len(in_scope) == 12
-    assert len(out_of_scope) == 10
-    assert len(lax_no_change) == 1
+    assert len(in_scope) == 17
+    assert len(out_of_scope) == 4
+    assert len(lax_no_change) == 2
     for entry in STRICT_ID_CONSUMERS:
         _assert_consumer_entry(entry)
     assert _ob_backlog_ref_is_valid(monkeypatch, "WOT-2026-089za")
