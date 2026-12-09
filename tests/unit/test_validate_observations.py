@@ -394,6 +394,26 @@ def test_validate_observation_accepts_valid_refutes():
     assert validate_observation(record, line_num=1) == []
 
 
+def test_validate_observation_rejects_malformed_refutes_end_to_end():
+    """La ruta completa rechaza refutes con id de forma invalida."""
+    record = {
+        "timestamp": "2026-05-27T12:00:00Z",
+        "topic": "mi-patron",
+        "signal": "Descripcion del problema",
+        "source": "manual",
+        "applies_to": "code",
+        "confidence": 0.95,
+        "domain": "testing",
+        "source_ticket": "WP-2026-177",
+        "refutes": ["missing-prefix"],
+    }
+
+    errors = validate_observation(record, line_num=1)
+
+    assert errors
+    assert any("refutes" in error for error in errors)
+
+
 def test_refutes_documentation_is_canonical_and_prompt_is_pointer():
     """La documentacion canonica existe y memory_upload no duplica el schema."""
     root = Path(__file__).parents[2]
