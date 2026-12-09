@@ -1258,8 +1258,13 @@ def main(argv: list[str] | None = None) -> int:
         "--no-heal",
         action="store_true",
         help=(
-            "Clasifica y valida en solo lectura; conserva las escrituras normales "
-            "del mapa y de --session-type."
+            "No-op hoy: la clasificacion de Fase A (DESTINO_ESTADO) ya es de "
+            "solo lectura sin este flag (classify_destination_adoption no "
+            "escribe ni ejecuta nada). Reservado para un futuro camino de "
+            "curacion que aun no existe; se acepta por paridad con --no-heal "
+            "de agent_controller.py --validate y para no romper invocaciones "
+            "existentes. Las escrituras normales del mapa y de --session-type "
+            "se conservan siempre, con o sin este flag."
         ),
     )
     parser.add_argument(
@@ -1290,8 +1295,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
-    # Compatibility with older Namespace fixtures: classification itself is
-    # read-only, and this flag documents that no healing path is enabled yet.
+    # No-op by design (see --no-heal help): classify_destination_adoption is
+    # already read-only with or without this flag. Reading it keeps
+    # compatibility with older Namespace fixtures that pass it explicitly.
     _no_heal = getattr(args, "no_heal", False)
 
     if not args.bootstrap:

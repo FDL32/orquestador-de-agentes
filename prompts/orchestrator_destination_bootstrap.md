@@ -36,10 +36,8 @@ La primera sección `## DESTINO_ESTADO` del mapa debe emitir exactamente uno de
 lectura: no depende del guard de prefijo citado abajo.
 
 Después de Fase A, si el usuario cita un ticket ID (ej. `EXF-2026-010a`) o un
-nombre de proyecto, verifica que estás en el repo correcto:
-
-El guard condicional de prefijo de IM-453 solo se ejecuta cuando el usuario cita
-un ticket ID o nombre de proyecto; verifica que estás en el repo correcto:
+nombre de proyecto, verifica que estás en el repo correcto: el guard condicional
+de prefijo de IM-453 solo se ejecuta en ese caso (no corre sin esa cita).
 
 ```powershell
 python <motor_root>/scripts/prefix_resolver.py --guard <TICKET_O_PROYECTO> --motor-root <motor_root>
