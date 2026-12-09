@@ -175,6 +175,24 @@ def test_require_terminal_accepts_blocked_final_hyphen_variant(
     assert main(["--require-terminal-for", ticket]) == 0
 
 
+def test_require_terminal_accepts_terminal_loose_contract(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """A terminal contract stored only in a loose file satisfies the guard."""
+    ticket = "WOT-2026-074l"
+    _write_contracts(tmp_path, "")
+    _write_loose_contract(
+        tmp_path,
+        f"TICKET_CONTRACT_{ticket}.md",
+        f"## {ticket}\n\n**status:** completed\nclosed: commit:abc\n",
+    )
+    _write_archive(tmp_path, f"| {ticket} | completed | nota | - | x | commit:abc |\n")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path))
+
+    assert main(["--require-terminal-for", ticket]) == 0
+
+
 def test_frozen_orphan_is_listed_and_exit_1(tmp_path: Path, monkeypatch) -> None:
     """A frozen contract with no row anywhere -> orphan -> exit 1.
 

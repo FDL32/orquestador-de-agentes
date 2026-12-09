@@ -209,6 +209,28 @@ def find_orphans(root: Path) -> list[str]:
     ]
 
 
+def _collect_contract_blocks(
+    blocks_by_id: dict[str, str],
+    contracts_text: str,
+    allowed_ids: set[str] | None = None,
+) -> None:
+    """Collect aggregate or loose contract blocks without overwriting existing ids.
+
+    Before: ``blocks_by_id`` contains higher-precedence blocks and ``contracts_text``
+    is one contract surface; ``allowed_ids`` optionally scopes loose ids.
+    During: split ``## `` blocks and resolve ``ticket_id:`` before header fallback.
+    After: mutate only the supplied map, preserving its existing entries.
+    """
+    for block in re.split(r"(?m)^## ", contracts_text):
+        ticket_id = _extract_ticket_id(block, _GENERIC_TICKET_ID_RE, _GENERIC_TICKET_RE)
+        if (
+            ticket_id
+            and ticket_id not in blocks_by_id
+            and (allowed_ids is None or ticket_id in allowed_ids)
+        ):
+            blocks_by_id[ticket_id] = block
+
+
 def find_required_terminal_errors(root: Path, ticket_ids: list[str]) -> list[str]:
     """Return named failures for requested contract blocks lacking terminal closure.
 
@@ -221,12 +243,14 @@ def find_required_terminal_errors(root: Path, ticket_ids: list[str]) -> list[str
     contracts = root / ".agent" / "planning" / "ticket_contracts.md"
     blocks_by_id: dict[str, str] = {}
     if contracts.exists():
-        for block in re.split(r"(?m)^## ", contracts.read_text(encoding="utf-8-sig")):
-            ticket_id = _extract_ticket_id(
-                block, _GENERIC_TICKET_ID_RE, _GENERIC_TICKET_RE
-            )
-            if ticket_id and ticket_id not in blocks_by_id:
-                blocks_by_id[ticket_id] = block
+        _collect_contract_blocks(
+            blocks_by_id, contracts.read_text(encoding="utf-8-sig")
+        )
+    for loose_contract in _loose_contract_files(root):
+        loose_text = loose_contract.read_text(encoding="utf-8-sig")
+        _collect_contract_blocks(
+            blocks_by_id, loose_text, set(_loose_contract_ids(loose_text, None))
+        )
 
     terminal_values = {
         normalized
