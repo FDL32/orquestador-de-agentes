@@ -1545,6 +1545,12 @@ def _veredicto_con_recibo(
 
     Contraste fail-closed (D3): campos, re-conteo externo en la revision padre,
     corpus_sha re-derivado, sha de la fila y concurrencia determinista (D6).
+    Para un merge, deriva el corpus contra TODOS los padres, ordenados por SHA,
+    y acepta el recibo solo si entradas y `corpus_sha` coinciden conjuntamente
+    con el estado pre-alta de ALGUNO de ellos. No depende del orden de padres,
+    de una heuristica sobre ids ni de `PYTHONHASHSEED`; `_parent_row_ids` usa
+    exactamente el mismo conjunto determinista de revisiones, por lo que la
+    deteccion de reintroducciones y la del baseline no pueden divergir.
     """
     candidate_line = next((r for r in added if raw_id in row_line_ids(r)), "")
     content_sha = _sha(candidate_line.rstrip("\r\n").encode("utf-8"))
@@ -1552,16 +1558,25 @@ def _veredicto_con_recibo(
     sin_pin: list[str] = []
     if not issues:
         declared = [s for s in recibo.get("corpus", []) if isinstance(s, dict)]
-        corpus_sha, sin_pin, reconto = derive_corpus_sha(
-            repo, declared, f"{sha}^", repo
+        parent_revisions = _parent_revisions(repo, sha)
+        baselines = [
+            derive_corpus_sha(repo, declared, parent, repo)
+            for parent in parent_revisions
+        ]
+        sin_pin = sorted(
+            {path for _corpus, paths, _count in baselines for path in paths}
         )
         alta_entradas = _alta_entradas_declaradas(declared)
-        if reconto != alta_entradas:
+        receipt_matches = any(
+            reconto == alta_entradas and corpus_sha == recibo.get("corpus_sha")
+            for corpus_sha, _paths, reconto in baselines
+        )
+        if not any(reconto == alta_entradas for _corpus, _paths, reconto in baselines):
             issues.append(
-                f"re-conteo en la revision padre ({reconto}) != entradas "
+                f"re-conteo en la revision padre ({baselines[0][2]}) != entradas "
                 f"declaradas del repo del alta ({alta_entradas})"
             )
-        if corpus_sha != recibo.get("corpus_sha"):
+        if not receipt_matches:
             issues.append("corpus_sha no re-deriva en la revision padre del alta")
         if recibo.get("candidato_contenido_sha") != content_sha:
             issues.append("candidato_contenido_sha no coincide con la fila anadida")
@@ -1607,6 +1622,19 @@ def _commit_parents(repo: Path, sha: str) -> list[str]:
     return out.split() if out else []
 
 
+def _parent_revisions(repo: Path, sha: str) -> tuple[str, ...]:
+    """Revisions pre-alta completas y ordenadas de forma determinista.
+
+    Before: ``sha`` identifica un commit auditable y ``repo`` es su Git.
+    During: recoge todos los padres reales; si el commit no los expone, usa el
+        fallback historico ``sha^`` y ordena lexicograficamente las revisiones.
+    After: devuelve el mismo conjunto estable para el baseline del corpus y
+        para la union de ids, sin depender del orden de Git ni de hashes Python.
+    """
+    parents = _commit_parents(repo, sha) or [f"{sha}^"]
+    return tuple(sorted(parents))
+
+
 def _parent_row_ids(repo: Path, sha: str, surfaces: list[str]) -> set[str]:
     """Ids presentes en la UNION de superficies en los padres del sha.
 
@@ -1627,7 +1655,7 @@ def _parent_row_ids(repo: Path, sha: str, surfaces: list[str]) -> set[str]:
     resultado es identico al anterior (no hay regresion).
     """
     ids: set[str] = set()
-    for parent in _commit_parents(repo, sha) or [f"{sha}^"]:
+    for parent in _parent_revisions(repo, sha):
         for surface in surfaces:
             content = rev_content(repo, parent, surface)
             if content is not None:

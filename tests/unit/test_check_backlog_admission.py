@@ -3089,6 +3089,58 @@ def test_merge_commit_no_marca_sin_recibo_un_id_ya_admitido_en_el_otro_padre(
     assert "RECIBO_COHERENTE" in out
 
 
+def test_merge_corpus_baseline_and_parent_ids_use_same_parent_revisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """111a: ambos caminos deben consultar todos los padres de un merge.
+
+    El espia distingue el defecto incluso con un merge limpio: el baseline del
+    corpus y `_parent_row_ids` tienen que observar exactamente las mismas dos
+    revisiones, sin inferirlas desde los ids ni desde `git show --cc`.
+    """
+    repo = init_repo(tmp_path)
+    sha = "merge-sha"
+    parents = ["parent-a", "parent-b"]
+    corpus_revisions: list[str | None] = []
+    row_id_revisions: list[str] = []
+    candidate = row("WOT-2026-111a")
+    recibo = {
+        "corpus": [{"path": "surface.md", "repo": "alta", "entradas": 1}],
+        "corpus_sha": "corpus-sha",
+        "candidato_contenido_sha": cba._sha(candidate.rstrip("\n").encode("utf-8")),
+    }
+
+    monkeypatch.setattr(cba, "_commit_parents", lambda _repo, _sha: parents)
+    monkeypatch.setattr(cba, "_check_recibo_fields", lambda _recibo: [])
+
+    def spy_derive(_repo, _surfaces, revision, _root):
+        corpus_revisions.append(revision)
+        return "corpus-sha", [], 1
+
+    def spy_rev_content(_repo, revision, _relpath):
+        row_id_revisions.append(revision)
+        return b""
+
+    monkeypatch.setattr(cba, "derive_corpus_sha", spy_derive)
+    monkeypatch.setattr(cba, "rev_content", spy_rev_content)
+
+    lines, _finding, _registro = cba._veredicto_con_recibo(
+        repo,
+        sha,
+        "WOT-2026-111a",
+        [candidate],
+        "merge with receipt",
+        recibo,
+        [],
+    )
+    cba._parent_row_ids(repo, sha, ["surface.md"])
+
+    assert "RECIBO_COHERENTE" in lines[0]
+    assert set(corpus_revisions) == set(parents)
+    assert set(row_id_revisions) == set(parents)
+    assert set(corpus_revisions) == set(row_id_revisions)
+
+
 # Seccion DoD c: contraste del recibo, nunca confianza.
 
 
