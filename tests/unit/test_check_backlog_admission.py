@@ -52,6 +52,15 @@ FICHA_CARRIL_CONFORME = (
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_REASON_277C = (
+    "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c "
+    "dependiente de WOT-2026-277b"
+)
+_REASON_277D = (
+    "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277d "
+    "dependiente de WOT-2026-277b"
+)
+_REASON_058N = "WOT-2026-058n (deuda ya declarada, no 277c)"
 
 # Matriz unica de consumidores estrictos censados por WOT-2026-277b. Los
 # consumidores inline usan ``attribute`` para nombrar el call-site real y
@@ -200,7 +209,7 @@ STRICT_ID_CONSUMERS = (
         "attribute": "_find_live_backlog_row.ticket_re",
         "regex": None,
         "scope": "out-of-scope",
-        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "reason": _REASON_277C,
         "source": _REPO_ROOT / "scripts/preflight_flight.py",
         "legacy_patterns": (r"\d{3}[a-z]?",),
     },
@@ -209,7 +218,7 @@ STRICT_ID_CONSUMERS = (
         "attribute": "TICKET_RE / BRIEF_TICKET_RE",
         "regex": None,
         "scope": "out-of-scope",
-        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "reason": _REASON_277C,
         "source": _REPO_ROOT / "scripts/flight/registry_ops.py",
         "legacy_patterns": (r"\d+[a-z]?",),
     },
@@ -218,7 +227,7 @@ STRICT_ID_CONSUMERS = (
         "attribute": "TICKET_RE / CODE_COMMENT_ANCHOR_RE",
         "regex": None,
         "scope": "out-of-scope",
-        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "reason": _REASON_277C,
         "source": _REPO_ROOT / "scripts/census_dogfooding_narrative.py",
         "legacy_patterns": (r"\d{3}[a-z]?",),
     },
@@ -227,7 +236,7 @@ STRICT_ID_CONSUMERS = (
         "attribute": "TICKET_ID_FILENAME_RE",
         "regex": None,
         "scope": "out-of-scope",
-        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "reason": _REASON_277C,
         "source": _REPO_ROOT / "scripts/session_closeout.py",
         "legacy_patterns": (r"\d{3}[a-z]?",),
     },
@@ -236,7 +245,7 @@ STRICT_ID_CONSUMERS = (
         "attribute": "_TICKET_CELL_RE",
         "regex": None,
         "scope": "out-of-scope",
-        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "reason": _REASON_277C,
         "source": _REPO_ROOT / "scripts/validate_batch_dag.py",
         "legacy_patterns": (r"\d{3}[a-z]?",),
     },
@@ -245,9 +254,61 @@ STRICT_ID_CONSUMERS = (
         "attribute": "REAL_CONTRACT_RE",
         "regex": None,
         "scope": "out-of-scope",
-        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "reason": _REASON_277C,
         "source": _REPO_ROOT / "scripts/check_distributable_planning_clean.py",
         "legacy_patterns": (r"\d+[a-z]?",),
+    },
+    {
+        "module": "scripts.check_ghost_ticket_ids",
+        "attribute": "_TICKET_RE / _ROW_RE",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": _REASON_058N,
+        "source": _REPO_ROOT / "scripts/check_ghost_ticket_ids.py",
+        "legacy_patterns": (r"\b(WOT-\d{4}-\d{3}[a-z])\b",),
+    },
+    {
+        "module": "tests.unit.test_install_agent_system",
+        "attribute": "leaked WOT contract scan",
+        "regex": re.compile(r"^##\s+WOT-\d{4}-\d+[a-z]?", re.MULTILINE),
+        "match": "search",
+        "scope": "lax-no-change",
+        "accepted": (
+            "## WOT-2026-275 titulo",
+            "## WOT-2026-089z titulo",
+            "## WOT-2026-089za titulo",
+            "## WOT-2026-089zab titulo",
+        ),
+        "rejected": (),
+        "source": _REPO_ROOT / "tests/unit/test_install_agent_system.py",
+        "legacy_patterns": (r"WOT-\d{4}-\d+[a-z]?",),
+    },
+    {
+        "module": "scripts.flight.check_pilares_views_fresh",
+        "attribute": "deuda WOT fullmatch",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": _REASON_277D,
+        "source": _REPO_ROOT / "scripts/flight/check_pilares_views_fresh.py",
+        "legacy_patterns": (r"WOT-\d{4}-\d{3}[a-z]",),
+    },
+    {
+        "module": "scripts.flight.flight_stall_check",
+        "attribute": "_ticket_from_session.slot search",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": _REASON_277D,
+        "source": _REPO_ROOT / "scripts/flight/flight_stall_check.py",
+        "legacy_patterns": (r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])",),
+    },
+    {
+        "module": "scripts.flight.verify_delivery",
+        "attribute": "backlog row end match",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": _REASON_277D,
+        "source": _REPO_ROOT / "scripts/flight/verify_delivery.py",
+        "legacy_patterns": (r"WOT-\d{4}-\d+[a-z]",),
     },
 )
 
@@ -324,49 +385,83 @@ def test_277b_b05_close_pipeline_ob_backlog_ref(
     assert _ob_backlog_ref_is_valid(monkeypatch, reference) is expected
 
 
+def _assert_legacy_pattern_gone(
+    entry: dict, source: str, source_without_current: str
+) -> None:
+    """legacy_patterns must vanish once amplified, or stay put when deferred."""
+    deferred = entry.get("scope") in ("out-of-scope", "lax-no-change")
+    for pattern in entry["legacy_patterns"]:
+        if deferred:
+            assert pattern in source, f"censo fuera de alcance perdido: {entry}"
+        else:
+            assert pattern not in source_without_current, (
+                f"consumidor estricto legacy sin ampliar: "
+                f"{entry['module']}:{entry['attribute']}"
+            )
+
+
+def _assert_lax_no_change(entry: dict) -> None:
+    """A lax detector must still recognize every accepted suffix length."""
+    for value in entry["accepted"]:
+        assert _consumer_match(entry, value), (
+            f"detector lax deja de reconocer {value}: "
+            f"{entry['module']}:{entry['attribute']}"
+        )
+
+
+def _assert_amplified_consumer(entry: dict, source: str) -> None:
+    """An in-scope consumer must carry the widened pattern and behave accordingly."""
+    for pattern in entry["current_patterns"]:
+        assert pattern in source, (
+            f"consumidor sin patron ampliado: {entry['module']}:{entry['attribute']}"
+        )
+    if entry["regex"] is None:
+        return
+    for value in entry["accepted"]:
+        assert _consumer_match(entry, value), (
+            f"no acepta {value}: {entry['module']}:{entry['attribute']}"
+        )
+    for value in entry["rejected"]:
+        assert _consumer_match(entry, value) is None, (
+            f"acepta 3+ letras {value}: {entry['module']}:{entry['attribute']}"
+        )
+
+
+def _assert_consumer_entry(entry: dict) -> None:
+    """Check one STRICT_ID_CONSUMERS row against its declared scope."""
+    source = entry["source"].read_text(encoding="utf-8")
+    source_without_current = source
+    for pattern in entry.get("current_patterns", ()):
+        source_without_current = source_without_current.replace(pattern, "")
+    _assert_legacy_pattern_gone(entry, source, source_without_current)
+    scope = entry.get("scope")
+    if scope == "out-of-scope":
+        assert entry["reason"] in (_REASON_277C, _REASON_277D, _REASON_058N)
+        return
+    if scope == "lax-no-change":
+        _assert_lax_no_change(entry)
+        return
+    _assert_amplified_consumer(entry, source)
+
+
 def test_277b_b06_consumer_matrix_has_no_silent_divergence(monkeypatch):
-    """b-06: every censused consumer is widened or explicitly deferred."""
+    """b-06: every censused consumer is widened, deferred with cause, or lax-no-change."""
     in_scope = [
-        entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") != "out-of-scope"
+        entry
+        for entry in STRICT_ID_CONSUMERS
+        if entry.get("scope") not in ("out-of-scope", "lax-no-change")
     ]
     out_of_scope = [
         entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") == "out-of-scope"
     ]
+    lax_no_change = [
+        entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") == "lax-no-change"
+    ]
     assert len(in_scope) == 12
-    assert len(out_of_scope) == 6
+    assert len(out_of_scope) == 10
+    assert len(lax_no_change) == 1
     for entry in STRICT_ID_CONSUMERS:
-        source = entry["source"].read_text(encoding="utf-8")
-        source_without_current = source
-        for pattern in entry.get("current_patterns", ()):
-            source_without_current = source_without_current.replace(pattern, "")
-        for pattern in entry["legacy_patterns"]:
-            if entry.get("scope") == "out-of-scope":
-                assert pattern in source, f"censo fuera de alcance perdido: {entry}"
-            else:
-                assert pattern not in source_without_current, (
-                    f"consumidor estricto legacy sin ampliar: "
-                    f"{entry['module']}:{entry['attribute']}"
-                )
-        if entry.get("scope") == "out-of-scope":
-            assert entry["reason"] == (
-                "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c "
-                "dependiente de WOT-2026-277b"
-            )
-            continue
-        for pattern in entry["current_patterns"]:
-            assert pattern in source, (
-                f"consumidor sin patron ampliado: "
-                f"{entry['module']}:{entry['attribute']}"
-            )
-        if entry["regex"] is not None:
-            for value in entry["accepted"]:
-                assert _consumer_match(entry, value), (
-                    f"no acepta {value}: {entry['module']}:{entry['attribute']}"
-                )
-            for value in entry["rejected"]:
-                assert _consumer_match(entry, value) is None, (
-                    f"acepta 3+ letras {value}: {entry['module']}:{entry['attribute']}"
-                )
+        _assert_consumer_entry(entry)
     assert _ob_backlog_ref_is_valid(monkeypatch, "WOT-2026-089za")
     assert not _ob_backlog_ref_is_valid(monkeypatch, "WOT-2026-089zab")
     fields = [
