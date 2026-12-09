@@ -372,17 +372,19 @@ class TestArchiveTicketEvents:
         )
         assert first is not None
 
-        ready_path = tmp_path / "child-ready"
+        started_path = tmp_path / "child-started"
+        finished_path = tmp_path / "child-finished"
         child_code = (
-            "from pathlib import Path; import sys; "
+            "from pathlib import Path; import sys; import time; "
             "from bus.event_bus import EventBus; "
-            "Path(sys.argv[2]).write_text('ready', encoding='ascii'); "
+            "Path(sys.argv[2]).write_text(f'{time.time():.9f}', encoding='ascii'); "
             "record = EventBus(Path(sys.argv[1])).emit("
             "'PROCESS_EVENT_B', ticket_id='WP-PROCESS', actor='CHILD', payload={}); "
+            "Path(sys.argv[3]).write_text(f'{time.time():.9f}', encoding='ascii'); "
             "print(record.sequence_number if record else 'NONE', flush=True)"
         )
         child = None
-        blocked_while_parent_held = False
+        release_time = 0.0
         try:
             with bus._event_lock:
                 child = subprocess.Popen(
@@ -391,7 +393,8 @@ class TestArchiveTicketEvents:
                         "-c",
                         child_code,
                         str(tmp_path),
-                        str(ready_path),
+                        str(started_path),
+                        str(finished_path),
                     ],
                     cwd=str(Path(__file__).resolve().parents[2]),
                     stdout=subprocess.PIPE,
@@ -399,13 +402,10 @@ class TestArchiveTicketEvents:
                     text=True,
                 )
                 deadline = time.monotonic() + 5
-                while (
-                    not ready_path.exists()
-                    and child.poll() is None
-                    and time.monotonic() < deadline
-                ):
+                while not started_path.exists() and time.monotonic() < deadline:
                     time.sleep(0.05)
-                blocked_while_parent_held = ready_path.exists() and child.poll() is None
+                time.sleep(1.0)
+            release_time = time.time()
 
             stdout, stderr = child.communicate(timeout=5)
         finally:
@@ -413,7 +413,10 @@ class TestArchiveTicketEvents:
                 child.terminate()
                 child.wait(timeout=5)
 
-        assert blocked_while_parent_held
+        started_time = float(started_path.read_text(encoding="ascii"))
+        finished_time = float(finished_path.read_text(encoding="ascii"))
+        assert started_time < release_time
+        assert finished_time + 0.01 >= release_time
         assert child.returncode == 0, stderr
         assert stdout.strip() == "2"
 
