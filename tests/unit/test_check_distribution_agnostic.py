@@ -167,6 +167,27 @@ def test_publishes_tests_denominator(fake_motor: Path):
     ), lines
 
 
+def test_publishes_tests_denominator_even_when_manifest_fails(fake_motor: Path):
+    """DoD (b) exige publicar SIEMPRE, tambien en la rama de error del manifest
+    (WOT-2026-070n, hallazgo MiMo pasada de paquete, ronda delta P38).
+
+    Un manifest ausente hace fallar el denominador PRINCIPAL antes de llegar al
+    de tests/: sin este test, ese camino podia dejar de publicar `tests/:` en
+    silencio (justo el defecto de "denominador que no se publica" que el guard
+    existe para prohibir, aplicado aqui a su PROPIO denominador secundario)."""
+    _wb(fake_motor / "tests" / "test_clean.py", "clean\n")
+    _commit_all(fake_motor)  # sin MANIFEST.distribute -> build_denominator falla
+
+    code, lines = cda.audit(fake_motor, _policy({}))
+
+    assert code == 1, lines
+    assert any(
+        "[dist-agnostic] tests/: 1 ficheros versionados auditados "
+        "(alcance ampliado WOT-2026-070n)" in line
+        for line in lines
+    ), lines
+
+
 def test_real_denominator_includes_tracked_flight_python_files():
     """Anchors tracked flight .py scripts only; the sibling .ps1 test covers PowerShell.
     Igualdad de CONJUNTOS (no any()): git ls-files es la verdad, build_denominator()

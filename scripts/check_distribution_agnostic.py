@@ -440,6 +440,17 @@ def audit(root: Path, policy: dict | None = None) -> tuple[int, list[str]]:
     allowlist = policy["allowlist"]
     out: list[str] = []
 
+    # WOT-2026-070n (hallazgo MiMo, ronda delta P38): se calcula y publica ANTES del
+    # denominador principal para que DoD (b) ("publica ese denominador en su salida")
+    # se cumpla en TODAS las ramas, incluida la de error del manifest -- un `return`
+    # temprano por manifest ausente/vacio ya no deja el denominador de tests/ sin
+    # calcular ni publicar en silencio.
+    tests_files, tests_err = build_tests_denominator(root)
+    out.append(
+        f"[dist-agnostic] tests/: {len(tests_files)} ficheros versionados auditados "
+        "(alcance ampliado WOT-2026-070n)"
+    )
+
     n_entries, files, err = build_denominator(root)
     if err is not None:
         out.append(f"[dist-agnostic] ERROR: {err}")
@@ -449,11 +460,6 @@ def audit(root: Path, policy: dict | None = None) -> tuple[int, list[str]]:
         )
         return 1, out
 
-    tests_files, tests_err = build_tests_denominator(root)
-    out.append(
-        f"[dist-agnostic] tests/: {len(tests_files)} ficheros versionados auditados "
-        "(alcance ampliado WOT-2026-070n)"
-    )
     if tests_err is not None:
         out.append(f"[dist-agnostic] ERROR: {tests_err}")
         return 1, out
