@@ -4663,14 +4663,19 @@ def check_im_tr_parado(out, st):  # noqa: C901
                 "payload_json",
             },
             "orchestration_v2_projection_runs": {"thread_id", "status", "ordinal"},
-            "orchestration_v2_projection_subagents": {"child_thread_id"},
+            "orchestration_v2_projection_subagents": {
+                "thread_id",
+                "child_thread_id",
+                "origin",
+                "status",
+                "completion_delivery_state",
+            },
             "orchestration_v2_projection_runtime_requests": {
                 "thread_id",
                 "status",
                 "resolved_at",
             },
         }
-        columns = {}
         for table, wanted in required.items():
             if table not in tables:
                 raise ValueError(f"store-schema-missing-table:{table}")
@@ -4682,7 +4687,6 @@ def check_im_tr_parado(out, st):  # noqa: C901
                 raise ValueError(
                     f"store-schema-missing-column:{table}:{sorted(missing)[0]}"
                 )
-            columns[table] = actual
         latest = {}
         for row in connection.execute(
             "SELECT thread_id, status, ordinal FROM orchestration_v2_projection_runs"
@@ -4700,16 +4704,6 @@ def check_im_tr_parado(out, st):  # noqa: C901
             ordinal = int(ordinal)
             if thread_id not in latest or ordinal > latest[thread_id][0]:
                 latest[thread_id] = (ordinal, status.casefold())
-        thread_payload = {}
-        for row in connection.execute(
-            "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL"
-        ):
-            if not isinstance(row[0], str):
-                raise ValueError("thread_id ilegible")
-            payload = json.loads(row[1])
-            if not isinstance(payload, dict):
-                raise ValueError("payload ilegible")
-            thread_payload[row[0]] = payload
         pending = {
             row[0]
             for row in connection.execute(
@@ -4717,36 +4711,22 @@ def check_im_tr_parado(out, st):  # noqa: C901
             )
             if isinstance(row[0], str)
         }
-        subagent_cols = columns["orchestration_v2_projection_subagents"]
-        parent_col = next(
-            (
-                name
-                for name in ("parent_thread_id", "parentThreadId", "thread_id")
-                if name in subagent_cols
-            ),
-            None,
-        )
         children = {thread_id: set() for _, thread_id in active}
+        child_statuses = {}
         for row in connection.execute(
-            "SELECT * FROM orchestration_v2_projection_subagents"
+            "SELECT thread_id, child_thread_id, origin, status "
+            "FROM orchestration_v2_projection_subagents"
         ):
-            child = row["child_thread_id"]
-            if not isinstance(child, str):
-                raise ValueError("child_thread_id ilegible")
-            parents = []
-            if parent_col is not None and isinstance(row[parent_col], str):
-                parents.append(row[parent_col])
-            else:
-                payload = thread_payload.get(child, {})
-                lineage = payload.get("lineage") if isinstance(payload, dict) else None
-                parent = (
-                    lineage.get("parentThreadId") if isinstance(lineage, dict) else None
-                )
-                if isinstance(parent, str):
-                    parents.append(parent)
-            for parent in parents:
-                if parent in children:
-                    children[parent].add(child)
+            parent, child, origin, status = row
+            if not isinstance(parent, str) or not isinstance(child, str):
+                raise ValueError("subagent id ilegible")
+            if not isinstance(origin, str) or not isinstance(status, str):
+                raise ValueError("subagent status ilegible")
+            if origin != "app_owned":
+                continue
+            child_statuses[child] = status.casefold()
+            if parent in children:
+                children[parent].add(child)
     except (
         OSError,
         sqlite3.Error,
@@ -4760,16 +4740,20 @@ def check_im_tr_parado(out, st):  # noqa: C901
         if connection is not None:
             connection.close()
 
-    terminal = {"completed", "failed", "interrupted", "cancelled"}
     found = []
     now = time.time()
     for code, thread_id in active:
         run_status = latest.get(thread_id, (None, ""))[1]
         child_in_flight = any(
-            latest.get(child, (None, ""))[1] not in terminal
+            latest.get(child, (None, child_statuses.get(child, "")))[1]
+            not in CO_TERMINAL_RUNS
             for child in children[thread_id]
         )
-        if run_status not in terminal or thread_id in pending or child_in_flight:
+        if (
+            run_status not in CO_TERMINAL_RUNS
+            or thread_id in pending
+            or child_in_flight
+        ):
             st[f"im_tr_parado_ticks_{thread_id}"] = 0
             st.pop(f"im_tr_parado_last_ts_{thread_id}", None)
             continue

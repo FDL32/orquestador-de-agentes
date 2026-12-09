@@ -10399,7 +10399,12 @@ def test_wot146n_cola_con_error_inesperado_es_no_medida(box, monkeypatch):
 
 
 def _im_tr_parado_fixture(
-    box, *, run_status="completed", child_status=None, pending=False
+    box,
+    *,
+    run_status="completed",
+    child_status=None,
+    child_run_status=None,
+    pending=False,
 ):
     """Before: ``box`` supplies a flight clock and temporary paths.
     During: create a real projection store with the detector's required schema.
@@ -10410,7 +10415,7 @@ def _im_tr_parado_fixture(
     connection.executescript(
         "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT, payload_json TEXT);"
         "CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT, ordinal INTEGER);"
-        "CREATE TABLE orchestration_v2_projection_subagents (parent_thread_id TEXT, child_thread_id TEXT);"
+        "CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT, origin TEXT, status TEXT, completion_delivery_state TEXT);"
         "CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, resolved_at TEXT);"
     )
     payload = json.dumps({"lineage": {"parentThreadId": "im:184"}})
@@ -10425,15 +10430,16 @@ def _im_tr_parado_fixture(
     if child_status is not None:
         connection.execute(
             "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?)",
-            ("child:184", payload),
+            ("child:184", json.dumps({"lineage": {"parentThreadId": "im:184"}})),
         )
+        if child_run_status is not None:
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)",
+                ("child:184", child_run_status),
+            )
         connection.execute(
-            "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)",
-            ("child:184", child_status),
-        )
-        connection.execute(
-            "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?)",
-            ("im:184", "child:184"),
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, NULL)",
+            ("im:184", "child:184", "app_owned", child_status),
         )
     if pending:
         connection.execute(
@@ -10501,9 +10507,19 @@ def test_im_tr_parado_failed_avisa_en_primera_lectura(box, monkeypatch):
 
 def test_im_tr_parado_no_marca_con_hijo_en_vuelo(box, monkeypatch):
     """CO-293/IM-478: hijo running impide el falso positivo."""
-    _im_tr_parado_fixture(box, child_status="running")
+    _im_tr_parado_fixture(box, child_status="running", child_run_status="running")
     monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
     assert box.m.check_im_tr_parado({}, {}) == []
+
+
+def test_im_tr_parado_hijo_sin_run_usa_status_proyectado(box, monkeypatch):
+    """Un hijo sin fila en runs usa el status real de subagents, no queda colgado."""
+    _im_tr_parado_fixture(box, child_status="completed")
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    state, out = {}, {}
+    assert box.m.check_im_tr_parado(out, state) == []
+    box.clock.now += 61
+    assert box.m.check_im_tr_parado(out, state)[0][0] == "im-tr-parado-IM-184"
 
 
 @pytest.mark.parametrize("kind", ["missing-store", "missing-subagents", "bad-registry"])
