@@ -53,6 +53,47 @@ except ImportError:
         raise ImportError("no se pudo cargar check_obligaciones_diferidas.py") from None
 
 
+_tick_trace_load_error: Exception | None = None
+try:
+    from . import tick_trace
+except Exception as _tick_trace_exc:
+    _tick_trace_load_error = _tick_trace_exc
+    _tick_trace_path = Path(__file__).resolve().with_name("tick_trace.py")
+    _tick_trace_spec = importlib.util.spec_from_file_location(
+        "_flight_tick_trace", _tick_trace_path
+    )
+    if (
+        _tick_trace_path.is_file()
+        and _tick_trace_spec is not None
+        and _tick_trace_spec.loader is not None
+    ):
+        try:
+            tick_trace = importlib.util.module_from_spec(_tick_trace_spec)
+            _tick_trace_spec.loader.exec_module(tick_trace)
+        except Exception as _tick_trace_exc:
+            _tick_trace_load_error = _tick_trace_exc
+            tick_trace = None
+    else:
+        tick_trace = None
+
+
+if tick_trace is not None:
+    QUEUE_MOTIVES = tick_trace.QUEUE_MOTIVES
+    LEGACY_QUEUE_MOTIVES = tick_trace.LEGACY_QUEUE_MOTIVES
+    EAP_QUEUE_MOTIVES = tick_trace.EAP_QUEUE_MOTIVES
+    QUEUE_MOTIVE_TABLE = tick_trace.QUEUE_MOTIVE_TABLE
+    parse_queue_motive = tick_trace.parse_queue_motive
+else:
+    QUEUE_MOTIVES = frozenset()
+    LEGACY_QUEUE_MOTIVES = frozenset()
+    EAP_QUEUE_MOTIVES = frozenset()
+    QUEUE_MOTIVE_TABLE = {}
+
+    def parse_queue_motive(_raw):
+        """Return no projection when the optional sibling trace module is unavailable."""
+        return None
+
+
 _role_key_load_error: Exception | None = None
 try:
     _role_key_path = (
@@ -152,18 +193,6 @@ _SUPERVISORA_ORDER_UUID_RE = re.compile(
 CO_TERMINAL_RUNS = frozenset(
     {"completed", "failed", "interrupted", "cancelled", "canceled"}
 )
-QUEUE_MOTIVES = {
-    "NO_DECLARADO",
-    "CADUCADO",
-    "CERO",
-    "SIN_BRIEF",
-    "FLT_NO_DISJUNTO",
-    "TOPE_ALCANZADO",
-    "SIN_GO",
-    "BUILDER_O_LENTE_VIVO",
-    "CUPO",
-    "OTRO",
-}
 FLIGHT_ROSTER_NAME = "flight_roster.json"
 ENCARGOS_TR_NAME = "ENCARGOS_TR.json"
 STATE_NAME = "stall_state.json"
@@ -800,7 +829,7 @@ def _p8_gap_report():
                 kind, launch_id, sessions, settled, connection, claimed
             ):
                 claimed.add(launch_id)
-                actions.append(f"{kind}_LANZADO")
+                actions.append(f"{kind}_LANZADO {launch_id}")
         action = (
             actions[0]
             if actions
@@ -810,16 +839,7 @@ def _p8_gap_report():
                 else None
             )
         )
-        if action is not None and action not in {
-            "IM_LANZADO",
-            "TR_LANZADO",
-            "SATURADO",
-            "PREPARACION_DELEGADA",
-            "BLOQUEO_USUARIO",
-            "CONGELACION",
-            "COLA_VACIA",
-            "NO_MEDIDO",
-        }:
+        if action is not None and parse_queue_motive(action) is None:
             action = None
         tr_target = TR_TOPE if CFG.c1_approved else 1
         if (dispatchable_im is not None and dispatchable_im > 0) or (
@@ -2533,13 +2553,211 @@ def _trace_ts(record):
         return None
 
 
-def _queue_reason(record):
-    """Validate the CUPO motive against the same tick's destination summary."""
-    motive = record.get("cola_motivo")
-    if motive != "CUPO":
-        return motive if motive in QUEUE_MOTIVES else "OTRO", "motivo " + str(
-            motive or "NO_DECLARADO"
+def _queue_missing_evidence(raw, cause):
+    """Build the observable fail-closed result for an EAP motive.
+
+    Before: ``raw`` is a parsed EAP declaration and ``cause`` describes the
+        unavailable or contradictory same-tick source.
+    During: preserve the declared action in a bounded diagnostic string.
+    After: return ``OTRO`` and a detail that names why the declaration did not
+        validate; no EAP action is silently accepted.
+    """
+    return "OTRO", f"motivo {raw} NO_MEDIDO: {cause}"
+
+
+def _queue_launch_evidence(raw, action, launch_id):
+    """Contrast an IM/TR launch motive with registry liveness and a confirmed run.
+
+    Before: ``CFG`` may point to a readable registry and projection store.
+    During: reuse ``is_declared_launch`` with the exact id from this tick.
+    After: return the raw EAP action only when all launch gates pass, otherwise
+        return a named fail-closed result and close the read-only connection.
+    """
+    registry = getattr(CFG, "registry", None)
+    store = getattr(CFG, "store", None)
+    if (
+        registry is None
+        or not registry.is_file()
+        or store is None
+        or not store.is_file()
+    ):
+        return _queue_missing_evidence(raw, "registry/store ausente")
+    connection = None
+    try:
+        checker = _load_cell_checker()
+        sessions = checker._registry(registry)
+        connection, _, settled = checker._store_lookup(store)
+        valid = is_declared_launch(
+            "IM" if action == "IM_LANZADO" else "TR",
+            launch_id,
+            sessions,
+            settled,
+            connection,
+            set(),
         )
+    except Exception as exc:
+        return _queue_missing_evidence(
+            raw, f"lanzamiento no medido: {type(exc).__name__}"
+        )
+    finally:
+        if connection is not None:
+            connection.close()
+    if not valid:
+        return _queue_missing_evidence(raw, "lanzamiento no confirmado o no vivo")
+    return raw, f"motivo {raw}: lanzamiento confirmado"
+
+
+def _queue_delegated_evidence(raw, launch_id, route):
+    """Contrast a delegated-preparation motive with its readable artifact.
+
+    Before: ``route`` is the path declared in the same tick as ``raw``.
+    During: open the exact file in binary mode without creating or changing it.
+    After: return the EAP motive only for a readable regular file, otherwise a
+        named fail-closed result.
+    """
+    del launch_id
+    path = Path(route)
+    try:
+        if not path.is_file():
+            raise OSError("fichero ausente")
+        with path.open("rb") as stream:
+            stream.read(1)
+    except (OSError, ValueError) as exc:
+        return _queue_missing_evidence(raw, f"PREPARACION_DELEGADA no legible: {exc}")
+    return raw, f"motivo {raw}: fichero legible"
+
+
+def _queue_registry_message_evidence(raw, message_id):
+    """Contrast a user-block motive with each session's ordered message id.
+
+    Before: ``CFG.registry`` points to the flight-owned registry JSON.
+    During: inspect only ``celda_asignacion.orden.messageId`` on each session.
+    After: return the motive only for an exact non-empty match, otherwise a
+        named fail-closed result without accepting alternate message fields.
+    """
+    path = getattr(CFG, "registry", None)
+    if path is None or not path.is_file():
+        return _queue_missing_evidence(raw, "registry ausente")
+    payload = _load_json_dict(path)
+    sessions = payload.get("sessions")
+    if not isinstance(sessions, list):
+        return _queue_missing_evidence(raw, "registry ilegible")
+    for session in sessions:
+        if not isinstance(session, dict):
+            continue
+        try:
+            current = session["celda_asignacion"]["orden"]["messageId"]
+        except (KeyError, TypeError):
+            continue
+        if isinstance(current, str) and current and current == message_id:
+            return raw, f"motivo {raw}: messageId vigente"
+    return _queue_missing_evidence(raw, "messageId no encontrado en celda_asignacion")
+
+
+def _queue_freeze_evidence(raw):
+    """Contrast CONGELACION against the current validated HUECO_MOTIVO object.
+
+    Before: the flight may contain a current per-type or legacy motive object.
+    During: reuse the existing validator, including non-empty text and author.
+    After: return the EAP motive only for a current CONGELACION declaration;
+        missing, invalid, or differently typed objects remain named blindness.
+    """
+    causes = []
+    for kind in HUECO_TYPES:
+        motive, cause = _read_hueco_motive(kind)
+        if motive is not None and motive.get("motivo") == "CONGELACION":
+            return raw, f"motivo {raw}: HUECO_MOTIVO vigente"
+        if cause:
+            causes.append(f"{kind}: {cause}")
+    return _queue_missing_evidence(
+        raw, "HUECO_MOTIVO no vigente (" + "; ".join(causes) + ")"
+    )
+
+
+def _queue_saturated_evidence(raw):
+    """Contrast SATURADO with the P8 TR progress fields.
+
+    Before: the P8 report is the current flight measurement or fails closed.
+    During: require numeric dispatchable TR work and a full live TR target.
+    After: return SATURADO only when both fields demonstrate a saturated TR
+        lane; a missing field is named as NO_MEDIDO.
+    """
+    try:
+        report, _ = _p8_gap_report()
+    except Exception as exc:
+        return _queue_missing_evidence(
+            raw, f"p8_gap_report no medido: {type(exc).__name__}"
+        )
+    if not isinstance(report, dict):
+        return _queue_missing_evidence(raw, "p8_gap_report no es un objeto")
+    dispatchable = report.get("despachables_tr")
+    tr_vivos = report.get("tr_vivos")
+    if (
+        isinstance(dispatchable, int)
+        and not isinstance(dispatchable, bool)
+        and dispatchable > 0
+        and isinstance(tr_vivos, int)
+        and not isinstance(tr_vivos, bool)
+        and tr_vivos >= TR_TOPE
+    ):
+        return raw, f"motivo {raw}: TR vivos={tr_vivos}, despachables_tr={dispatchable}"
+    return _queue_missing_evidence(
+        raw, "p8_gap_report.despachables_tr/tr_vivos ausentes o sin progreso"
+    )
+
+
+def _queue_eap_reason(record, parsed):
+    """Validate one parsed EAP action against its required same-tick source.
+
+    Before: ``record`` contains a syntactically valid EAP ``cola_motivo`` and
+        ``parsed`` is the canonical projection returned by ``parse_queue_motive``.
+    During: dispatch to exactly one of the seven source-specific contrasts.
+    After: return the accepted raw action or ``OTRO`` with a named evidence gap.
+    """
+    raw = record.get("cola_motivo")
+    action = parsed["action"]
+    arguments = parsed["arguments"]
+    if action in {"IM_LANZADO", "TR_LANZADO"}:
+        return _queue_launch_evidence(raw, action, arguments[0])
+    if action == "PREPARACION_DELEGADA":
+        return _queue_delegated_evidence(raw, arguments[0], arguments[1])
+    if action in {"COLA_VACIA", "NO_MEDIDO"}:
+        queue = _read_encargos_tr(
+            getattr(CFG, "encargos_tr", None), getattr(CFG, "t3_n", None)
+        )
+        if queue.get("estado") == action:
+            return raw, f"motivo {raw}: queue.estado={action} ({queue.get('motivo')})"
+        return _queue_missing_evidence(
+            raw, f"queue.estado={queue.get('estado')}: {queue.get('motivo')}"
+        )
+    if action == "CONGELACION":
+        return _queue_freeze_evidence(raw)
+    if action == "SATURADO":
+        return _queue_saturated_evidence(raw)
+    if action == "BLOQUEO_USUARIO":
+        return _queue_registry_message_evidence(raw, arguments[0])
+    return _queue_missing_evidence(raw, "accion EAP no soportada")
+
+
+def _queue_reason(record):
+    """Validate CUPO or an EAP motive against same-tick evidence.
+
+    Before: ``record`` is one trace record, possibly legacy, CUPO, or EAP.
+    During: preserve the legacy projection byte-for-byte; route only valid EAP
+        forms through their named source contrast.
+    After: return the canonical motive/detail pair, with unsupported or blind
+        EAP declarations downgraded to an observable ``OTRO`` result.
+    """
+    motive = record.get("cola_motivo")
+    parsed = parse_queue_motive(motive)
+    if parsed is not None and parsed["projection"] == "eap":
+        return _queue_eap_reason(record, parsed)
+    if isinstance(motive, str) and motive.partition(" ")[0] in EAP_QUEUE_MOTIVES:
+        return _queue_missing_evidence(motive, "forma EAP invalida")
+    if motive != "CUPO":
+        return (
+            motive if isinstance(motive, str) and motive in QUEUE_MOTIVES else "OTRO"
+        ), "motivo " + str(motive or "NO_DECLARADO")
     destination = record.get("destino")
     accounts = record.get("quota_accounts")
     if (

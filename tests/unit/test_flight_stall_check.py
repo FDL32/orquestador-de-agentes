@@ -3116,6 +3116,274 @@ def test_cola_despachable_cupo_contraste_cuenta(box, monkeypatch):
     assert "OTRO" in found[0][2] and "NO_MEDIDO" in found[0][2]
 
 
+def test_wot184i_m01_flight_imports_the_single_queue_motive_projection(box):
+    """m-01: flight_stall_check consumes tick_trace's canonical projections."""
+    tick_trace = _load(FSC_PATH.parent / "tick_trace.py", "tick_trace_184i_identity")
+    assert box.m.QUEUE_MOTIVES is tick_trace.QUEUE_MOTIVES or set(
+        box.m.QUEUE_MOTIVES
+    ) == set(tick_trace.QUEUE_MOTIVES)
+    assert set(box.m.EAP_QUEUE_MOTIVES) == set(tick_trace.EAP_QUEUE_MOTIVES)
+    assert box.m.parse_queue_motive("SIN_GO")["projection"] == "legacy"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("PREPARACION_DELEGADA IM-1", "OTRO"),
+        ("CONGELACION", "OTRO"),
+        ("COLA_VACIA", "OTRO"),
+    ],
+)
+def test_wot184i_m02_eap_reasons_without_evidence_are_named(box, raw, expected):
+    """m-02/m-03: EAP reasons fail closed and retain the missing source cause."""
+    box.m.CFG = types.SimpleNamespace(
+        ops=box.ops,
+        flight=box.flight,
+        cola=box.cola,
+        encargos_tr=box.flight / "missing-ENCARGOS_TR.json",
+        t3_n=1,
+        registry=box.flight / "missing-registry.json",
+        store=box.root / "missing.sqlite",
+        tick_trace=None,
+    )
+    motive, detail = box.m._queue_reason({"cola_motivo": raw})
+    assert motive == expected
+    assert "NO_MEDIDO" in detail or "ausente" in detail
+
+
+def test_wot184i_m02_eap_sources_are_contrasted(box, monkeypatch):
+    """m-02: each EAP source is required before its same-tick motive is accepted."""
+    delegated = box.root / "delegated.md"
+    delegated.write_text("ok\n", encoding="utf-8")
+    box.m.CFG = types.SimpleNamespace(
+        ops=box.ops,
+        flight=box.flight,
+        cola=box.cola,
+        encargos_tr=box.flight / "ENCARGOS_TR.json",
+        t3_n=1,
+        registry=box.flight / "session_registry.json",
+        store=box.harness_store,
+        tick_trace=None,
+    )
+    (box.m.CFG.encargos_tr).write_text(json.dumps({"encargos": []}), encoding="utf-8")
+    until = dt.datetime.fromtimestamp(
+        box.clock.now + 600, tz=dt.timezone.utc
+    ).isoformat()
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps(
+            {
+                "tipo": "TR",
+                "motivo": "CONGELACION",
+                "texto": "espera declarada",
+                "declarado_por": "CO-1",
+                "declarado_en": dt.datetime.fromtimestamp(
+                    box.clock.now, tz=dt.timezone.utc
+                ).isoformat(),
+                "hasta": until,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    assert box.m._queue_reason(
+        {"cola_motivo": "PREPARACION_DELEGADA IM-1 " + str(delegated)}
+    )[0].startswith("PREPARACION_DELEGADA")
+    assert box.m._queue_reason({"cola_motivo": "COLA_VACIA"})[0] == "COLA_VACIA"
+    freeze = box.m._queue_reason({"cola_motivo": "CONGELACION"})
+    assert freeze[0] == "CONGELACION", freeze
+    monkeypatch.setattr(
+        box.m, "_p8_gap_report", lambda: ({"despachables_tr": 2, "tr_vivos": 2}, [])
+    )
+    assert box.m._queue_reason({"cola_motivo": "SATURADO"})[0] == "SATURADO"
+
+
+def test_wot184i_m02_launch_and_user_block_sources_are_exact(box):
+    """m-02: launch declarations and user blocks use their exact registry sources."""
+    im = _im_tr_session("IM-184I", "im-184i")
+    im["celda_asignacion"] = {
+        "orden": {"messageId": "830f9401-0000-4000-8000-000000000001"}
+    }
+    tr = _im_tr_session("TR-184I", "tr-184i")
+    _p8_registry_and_store(
+        box,
+        [im, tr],
+        [("im-184i", "running", 1), ("tr-184i", "running", 1)],
+    )
+    _im_tr_cfg(box)
+    assert box.m._queue_reason({"cola_motivo": "IM_LANZADO IM-184I"})[0] == (
+        "IM_LANZADO IM-184I"
+    )
+    assert box.m._queue_reason({"cola_motivo": "TR_LANZADO TR-184I"})[0] == (
+        "TR_LANZADO TR-184I"
+    )
+    assert box.m._queue_reason(
+        {"cola_motivo": "BLOQUEO_USUARIO 830f9401-0000-4000-8000-000000000001"}
+    )[0].startswith("BLOQUEO_USUARIO")
+
+
+def test_wot184i_m03_no_medido_is_not_cola_vacia(box):
+    """m-03: NO_MEDIDO <causa> remains its own evidence-backed segment."""
+    path = box.flight / "ENCARGOS_TR.json"
+    box.m.CFG = types.SimpleNamespace(
+        ops=box.ops,
+        flight=box.flight,
+        cola=box.cola,
+        encargos_tr=path,
+        t3_n=1,
+        registry=None,
+        store=None,
+        tick_trace=None,
+    )
+    motive, detail = box.m._queue_reason({"cola_motivo": "NO_MEDIDO fuente_ausente"})
+    assert motive == "NO_MEDIDO fuente_ausente"
+    assert "fuente_ausente" in detail and "NO_MEDIDO" in detail
+    path.write_text(json.dumps({"encargos": []}), encoding="utf-8")
+    motive, detail = box.m._queue_reason({"cola_motivo": "NO_MEDIDO fuente_ausente"})
+    assert motive == "OTRO" and "COLA_VACIA" in detail
+
+
+def test_wot184i_m04_im_streak_and_tr_lane_are_independent(box, monkeypatch):
+    """m-04: IM streak thresholds stay tick-based and TR remains outside the IM detector."""
+    _write_cell_fixtures(box, 1)
+    box.m.CFG.ops = box.ops
+    now = [0.0]
+    monkeypatch.setattr(box.m.time, "time", lambda: now[0])
+    monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 1)
+    monkeypatch.setattr(box.m, "_rs1_tr_dispatchables", lambda: 99)
+    state = {}
+    assert box.m.check_cola_despachable({}, state) == []
+    now[0] = 600
+    assert box.m.check_cola_despachable({}, state)[0][1] == "AVISO"
+    now[0] = 3600
+    assert box.m.check_cola_despachable({}, state) == []
+    now[0] = 4200
+    assert box.m.check_cola_despachable({}, state)[0][1] == "AVISO"
+
+
+def test_wot184i_m05_legacy_queue_reason_and_v1_behavior_are_preserved(box):
+    """m-05: legacy reasons remain unchanged and v1 trace records stay readable."""
+    box.m.CFG = types.SimpleNamespace(ops=box.ops, tick_trace=None, quota_soft=90)
+    assert box.m._queue_reason({"cola_motivo": "SIN_GO"}) == (
+        "SIN_GO",
+        "motivo SIN_GO",
+    )
+    trace = box.ops / "tick_trace.jsonl"
+    trace.write_text(
+        json.dumps({"v": 1, "ts": "2026-12-09T10:00:00+00:00"}) + "\n", encoding="utf-8"
+    )
+    assert box.m._trace_records()[0]["v"] == 1
+
+
+@pytest.mark.parametrize(
+    ("mutation", "target", "original", "replacement", "assertion"),
+    [
+        (
+            "accepts_sin_ficha",
+            "tick",
+            "if action not in QUEUE_MOTIVE_TABLE:",
+            "if False:",
+            "assert module.parse_queue_motive('SIN_FICHA') is None",
+        ),
+        (
+            "accepts_missing_launch_id",
+            "tick",
+            "if not separator or not remainder or any(char.isspace() for char in remainder):",
+            "if False:",
+            "assert module.parse_queue_motive('IM_LANZADO') is None",
+        ),
+        (
+            "accepts_without_evidence",
+            "flight",
+            'return "OTRO", f"motivo {raw} NO_MEDIDO: {cause}"',
+            'return raw, f"motivo {raw} NO_MEDIDO: {cause}"',
+            "assert module._queue_reason({'cola_motivo': 'PREPARACION_DELEGADA IM-1 C:/missing'})[0] == 'OTRO'",
+        ),
+        (
+            "maps_no_medido_to_cola_vacia",
+            "flight",
+            'if queue.get("estado") == action:',
+            'if queue.get("estado") == "COLA_VACIA":',
+            "assert module._queue_reason({'cola_motivo': 'NO_MEDIDO causa'})[0] == 'OTRO'",
+        ),
+        (
+            "counts_noncontiguous_tick",
+            "flight",
+            "and 0 <= now - previous <= TICK_GAP_MAX_MIN * 60",
+            "and 0 <= now - previous",
+            "st = {}; assert module._hueco_transition(st, 'IM', True, 0) == 'AVISO'; assert module._hueco_transition(st, 'IM', True, 1861) == 'AVISO'",
+        ),
+        (
+            "fails_to_reset_after_gap",
+            "flight",
+            "firsts[kind] = now",
+            "firsts[kind] = firsts.get(kind, now)",
+            "st = {}; module._hueco_transition(st, 'IM', True, 0); module._hueco_transition(st, 'IM', True, 1861); assert st['hueco_puestos_first_tick']['IM'] == 1861",
+        ),
+        (
+            "uses_divergent_vocab_copy",
+            "flight",
+            "QUEUE_MOTIVES = tick_trace.QUEUE_MOTIVES",
+            'QUEUE_MOTIVES = (*tick_trace.QUEUE_MOTIVES, "DIVERGENTE")',
+            "assert set(module.QUEUE_MOTIVES) == set(module.tick_trace.QUEUE_MOTIVES)",
+        ),
+    ],
+)
+def test_wot184i_m06_mutation_controls_are_named_and_discriminating(
+    tmp_path, mutation, target, original, replacement, assertion
+):
+    """m-06: every mutation is red and its restored disposable copy is green."""
+    source_path = FSC_PATH.parent / (
+        "tick_trace.py" if target == "tick" else "flight_stall_check.py"
+    )
+    source = source_path.read_text(encoding="utf-8")
+    assert original in source, mutation
+    mutated_dir = tmp_path / ("mutant_" + mutation)
+    mutated_dir.mkdir()
+    mutated_path = mutated_dir / source_path.name
+    mutated_path.write_text(source.replace(original, replacement, 1), encoding="utf-8")
+    if target == "flight":
+        for sibling in ("check_obligaciones_diferidas.py", "tick_trace.py"):
+            shutil.copy(FSC_PATH.parent / sibling, mutated_dir / sibling)
+    else:
+        shutil.copy(FSC_PATH.parent / "tick_trace.py", mutated_path)
+        mutated_path.write_text(
+            source.replace(original, replacement, 1), encoding="utf-8"
+        )
+    loader = (
+        "import importlib.util, sys, types\n"
+        "from pathlib import Path\n"
+        "path = Path(sys.argv[1])\n"
+        "spec = importlib.util.spec_from_file_location('module', path)\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = module\n"
+        "spec.loader.exec_module(module)\n"
+        + (
+            "module.CFG = types.SimpleNamespace(encargos_tr=Path(sys.argv[2]))\n"
+            if mutation == "maps_no_medido_to_cola_vacia"
+            else ""
+        )
+        + assertion
+    )
+    queue_path = tmp_path / (mutation + "-ENCARGOS_TR.json")
+    queue_path.write_text(json.dumps({"encargos": []}), encoding="utf-8")
+    args = [sys.executable, "-c", loader, str(mutated_path)]
+    if mutation == "maps_no_medido_to_cola_vacia":
+        args.append(str(queue_path))
+    mutant = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert mutant.returncode != 0, mutation
+
+    restored_dir = tmp_path / ("restored_" + mutation)
+    restored_dir.mkdir()
+    restored_path = restored_dir / source_path.name
+    restored_path.write_text(source, encoding="utf-8")
+    if target == "flight":
+        for sibling in ("check_obligaciones_diferidas.py", "tick_trace.py"):
+            shutil.copy(FSC_PATH.parent / sibling, restored_dir / sibling)
+    args[args.index(str(mutated_path))] = str(restored_path)
+    restored = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert restored.returncode == 0, f"{mutation}: {restored.stderr}"
+
+
 def _ocio_fixture(
     box, count=1, ready=True, quota=40, markers=None, pending=False, quota_missing=False
 ):
