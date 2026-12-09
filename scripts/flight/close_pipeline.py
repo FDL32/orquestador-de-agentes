@@ -892,7 +892,8 @@ def _run_obligations_barrier(  # noqa: C901 - gate legacy + opt-in explicito
             if normalized in {"PENDIENTE", "EN_CURSO"}:
                 reference = str(row.get("backlog_ref", "")).strip()
                 if not re.fullmatch(
-                    r"[A-Z][A-Za-z0-9]*(?:-[0-9]{4})?-[0-9]+[a-z]?", reference
+                    r"[A-Z][A-Za-z0-9]*(?:-[0-9]{4})?-[0-9]+[a-z]{0,2}",
+                    reference,
                 ):
                     return {
                         "verdict": "FAIL",

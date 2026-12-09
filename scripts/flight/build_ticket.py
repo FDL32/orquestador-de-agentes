@@ -23,8 +23,8 @@ from typing import Any
 
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
-CURRENT_TICKET_RE = re.compile(r"^WOT-\d{4}-\d+[a-z](?:-[0-9]+)?$")
-FOREIGN_TICKET_RE = re.compile(r"\bWOT-\d{4}-\d+[a-z](?:-[0-9]+)?\b")
+CURRENT_TICKET_RE = re.compile(r"^WOT-\d{4}-\d+[a-z]{0,2}(?:-[0-9]+)?$")
+FOREIGN_TICKET_RE = re.compile(r"\bWOT-\d{4}-\d+[a-z]{0,2}(?:-[0-9]+)?\b")
 PATH_LINE_RE = re.compile(r"^\S+:\d+$")
 COMMAND_RC_RE = re.compile(r"(?:\brc\s+\d+|\brc=\d+)\s*$", re.IGNORECASE)
 
@@ -346,7 +346,7 @@ def build_bundle(
         raise BuildError(f"salida es un enlace simbolico: {raw_output}")
     output_path = raw_output.resolve()
     _prepare_output(output_path)
-    if not re.fullmatch(r"WOT-\d{4}-\d+[a-z](?:-[0-9]+)?", ticket):
+    if not re.fullmatch(r"WOT-\d{4}-\d+[a-z]{0,2}(?:-[0-9]+)?", ticket):
         raise BuildError("ticket invalido")
     if bundle_limit_bytes <= 0 or not bundle_limit_source.strip():
         raise BuildError("limite y fuente de limite son obligatorios")

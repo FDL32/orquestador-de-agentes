@@ -656,7 +656,7 @@ def _parity_fields_valid(fields: list[str]) -> bool:
     date_ok = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", parsed.get("fecha de alta", "")))
     expiry_ok = bool(
         re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiry)
-        or re.fullmatch(r"(?:WOT|WP)-\d{4}-\d{3}[a-z]?", expiry, re.I)
+        or re.fullmatch(r"(?:WOT|WP)-\d{4}-\d{3}[a-z]{0,2}", expiry, re.I)
     )
     return bool(parsed.get("dueno")) and source_ok and date_ok and expiry_ok
 

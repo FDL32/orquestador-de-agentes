@@ -249,7 +249,7 @@ CAUSA_CARRIL_DUPLICADO = "carril_duplicado"
 CAUSA_CARRIL_FUERA_VOCAB = "carril_fuera_de_vocabulario"
 CAUSA_TABLA_L1_L10_INCOMPLETA = "tabla_l1_l10_incompleta"
 # Forma canonica de id del contrato (requisito F2.1): acepta legacy WP-/WT-.
-ID_RE = re.compile(r"\b[A-Z]{2,6}-\d{4}-\d{2,3}[a-z]?\b")
+ID_RE = re.compile(r"\b[A-Z]{2,6}-\d{4}-\d{2,3}[a-z]{0,2}\b")
 
 VER_SIN_RECIBO = "SIN_RECIBO"
 VER_WARN_GRANDFATHERED = "WARN_GRANDFATHERED"

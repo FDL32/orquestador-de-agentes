@@ -48,9 +48,9 @@ LINK_REL = Path(".agent") / "config" / "motor_destination_link.json"
 LOCAL_OVERRIDES = Path(__file__).resolve().parent / "prefix_resolver.local.json"
 WOT_PREFIX = "WOT"
 # Canonical ticket ID: PREFIX-YYYY-NNNx (e.g. WOT-2026-020t, EXF-2026-010a)
-TICKET_ID_RE = re.compile(r"^[A-Z]{2,5}-\d{4}-\d{3}[a-z]$")
+TICKET_ID_RE = re.compile(r"^[A-Z]{2,5}-\d{4}-\d{3}[a-z]{1,2}$")
 # Malformed ticket ID: looks like one but doesn't match canonical pattern
-MALFORMED_ID_RE = re.compile(r"^[A-Za-z]{2,5}-\d{1,4}-\d{1,4}[a-z]?$")
+MALFORMED_ID_RE = re.compile(r"^[A-Za-z]{2,5}-\d{1,4}-\d{1,4}[a-z]{0,2}$")
 PREFIX_RE = re.compile(r"^[A-Z]{2,5}$")
 # WOT-2026-152a: the helper lives in THIS motor (the script's own location), not in
 # whatever ``--motor-root``/``motor_root`` a caller passes and not on ``sys.path``.

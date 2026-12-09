@@ -16,14 +16,14 @@ import sys
 from pathlib import Path
 
 
-DEPENDENCY_RE = re.compile(r"(?<![A-Za-z-])(?:WOT|WT)-\d{4}-\d+[a-z]?")
+DEPENDENCY_RE = re.compile(r"(?<![A-Za-z-])(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}(?![a-z0-9])")
 FLT_HEADER_RE = re.compile(
     r"^#+\s*(?:\d+(?:\.\d+)*\.?\s+)?Files Likely Touched\b", re.IGNORECASE
 )
 ACTIVE_CHECKER_NAME = "check_cell_conformance"
-SLOT_TICKET_RE = re.compile(r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])")
+SLOT_TICKET_RE = re.compile(r"(?<!\d)(\d{3}[a-z]{0,2})(?![a-z0-9])")
 BRIEF_TICKET_RE = re.compile(
-    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d{3}[a-z]?)_", re.IGNORECASE
+    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d{3}[a-z]{0,2})_", re.IGNORECASE
 )
 _IM_MEASURE_CACHE = {}
 

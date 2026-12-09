@@ -28,7 +28,18 @@ import sys
 from pathlib import Path
 
 import pytest
-from scripts import backlog_db_compare as bdc, check_backlog_admission as cba
+from scripts import (
+    backlog_db_compare as bdc,
+    check_backlog_admission as cba,
+    check_guard_wiring,
+    prefix_resolver,
+)
+from scripts.flight import (
+    build_ticket,
+    check_latido_alert_wiring,
+    close_pipeline,
+    cola_apta,
+)
 from scripts.prepush_check import run_backlog_admission_check
 
 
@@ -38,6 +49,373 @@ FICHA_CARRIL_CONFORME = (
     "| Clausula | Estado | Evidencia |\n"
     "|---|---|---|\n" + "".join(f"| L{i} | cumple | medida |\n" for i in range(1, 11))
 )
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# Matriz unica de consumidores estrictos censados por WOT-2026-277b. Los
+# consumidores inline usan ``attribute`` para nombrar el call-site real y
+# ``legacy_patterns``/``current_patterns`` para comprobar que la ampliacion
+# llego al codigo productivo. Las entradas fuera de alcance se mantienen aqui
+# para que b-06 falle ante una divergencia silenciosa, sin importar sus modulos.
+STRICT_ID_CONSUMERS = (
+    {
+        "module": "scripts.check_backlog_admission",
+        "attribute": "ID_RE",
+        "regex": cba.ID_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/check_backlog_admission.py",
+        "legacy_patterns": (r"\d{2,3}[a-z]?\b",),
+        "current_patterns": (r"\d{2,3}[a-z]{0,2}\b",),
+    },
+    {
+        "module": "scripts.prefix_resolver",
+        "attribute": "TICKET_ID_RE",
+        "regex": prefix_resolver.TICKET_ID_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-275", "WOT-2026-089zab"),
+        "source": _REPO_ROOT / "scripts/prefix_resolver.py",
+        "legacy_patterns": (r"\d{3}[a-z]$",),
+        "current_patterns": (r"\d{3}[a-z]{1,2}$",),
+    },
+    {
+        "module": "scripts.flight.cola_apta",
+        "attribute": "DEPENDENCY_RE",
+        "regex": cola_apta.DEPENDENCY_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/cola_apta.py",
+        "legacy_patterns": (r"\d+[a-z]?",),
+        "current_patterns": (r"\d+[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.cola_apta",
+        "attribute": "SLOT_TICKET_RE",
+        "regex": cola_apta.SLOT_TICKET_RE,
+        "match": "fullmatch",
+        "accepted": ("275", "089z", "089za"),
+        "rejected": ("089zab",),
+        "source": _REPO_ROOT / "scripts/flight/cola_apta.py",
+        "legacy_patterns": (r"\d{3}[a-z]",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.cola_apta",
+        "attribute": "BRIEF_TICKET_RE",
+        "regex": cola_apta.BRIEF_TICKET_RE,
+        "match": "search",
+        "accepted": (
+            "BRIEF_IM453_WOT-2026-275_",
+            "BRIEF_IM453_WOT-2026-089z_",
+            "BRIEF_IM453_WOT-2026-089za_",
+        ),
+        "rejected": ("BRIEF_IM453_WOT-2026-089zab_",),
+        "source": _REPO_ROOT / "scripts/flight/cola_apta.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.close_pipeline",
+        "attribute": "_run_obligations_barrier.backlog_ref fullmatch",
+        "regex": None,
+        "match": "production-call",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/close_pipeline.py",
+        "legacy_patterns": (r"-[0-9]+[a-z]?",),
+        "current_patterns": (r"-[0-9]+[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.check_guard_wiring",
+        "attribute": "_TICKET",
+        "regex": check_guard_wiring._TICKET,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/check_guard_wiring.py",
+        "legacy_patterns": (r"\d{3}[a-z]",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.check_guard_wiring",
+        "attribute": "_TICKET_ANYWHERE",
+        "regex": check_guard_wiring._TICKET_ANYWHERE,
+        "match": "search",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/check_guard_wiring.py",
+        "legacy_patterns": (r"\d{3}[a-z]",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.check_latido_alert_wiring",
+        "attribute": "_parity_fields_valid.expiry fullmatch",
+        "regex": None,
+        "match": "production-call",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/check_latido_alert_wiring.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.build_ticket",
+        "attribute": "CURRENT_TICKET_RE",
+        "regex": build_ticket.CURRENT_TICKET_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/build_ticket.py",
+        "legacy_patterns": (r"\d+[a-z](?:-[0-9]+)?",),
+        "current_patterns": (r"\d+[a-z]{0,2}(?:-[0-9]+)?",),
+    },
+    {
+        "module": "scripts.flight.build_ticket",
+        "attribute": "FOREIGN_TICKET_RE",
+        "regex": build_ticket.FOREIGN_TICKET_RE,
+        "match": "search",
+        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/build_ticket.py",
+        "legacy_patterns": (r"\d+[a-z](?:-[0-9]+)?",),
+        "current_patterns": (r"\d+[a-z]{0,2}(?:-[0-9]+)?",),
+    },
+    {
+        "module": "scripts.flight.build_ticket",
+        "attribute": "build_bundle.ticket fullmatch inline",
+        "regex": None,
+        "match": "source-call-site",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/build_ticket.py",
+        "legacy_patterns": (r"\d+[a-z](?:-[0-9]+)?",),
+        "current_patterns": (r"\d+[a-z]{0,2}(?:-[0-9]+)?",),
+    },
+    {
+        "module": "scripts.preflight_flight",
+        "attribute": "_find_live_backlog_row.ticket_re",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "source": _REPO_ROOT / "scripts/preflight_flight.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+    },
+    {
+        "module": "scripts.flight.registry_ops",
+        "attribute": "TICKET_RE / BRIEF_TICKET_RE",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "source": _REPO_ROOT / "scripts/flight/registry_ops.py",
+        "legacy_patterns": (r"\d+[a-z]?",),
+    },
+    {
+        "module": "scripts.census_dogfooding_narrative",
+        "attribute": "TICKET_RE / CODE_COMMENT_ANCHOR_RE",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "source": _REPO_ROOT / "scripts/census_dogfooding_narrative.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+    },
+    {
+        "module": "scripts.session_closeout",
+        "attribute": "TICKET_ID_FILENAME_RE",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "source": _REPO_ROOT / "scripts/session_closeout.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+    },
+    {
+        "module": "scripts.validate_batch_dag",
+        "attribute": "_TICKET_CELL_RE",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "source": _REPO_ROOT / "scripts/validate_batch_dag.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+    },
+    {
+        "module": "scripts.check_distributable_planning_clean",
+        "attribute": "REAL_CONTRACT_RE",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c dependiente de WOT-2026-277b",
+        "source": _REPO_ROOT / "scripts/check_distributable_planning_clean.py",
+        "legacy_patterns": (r"\d+[a-z]?",),
+    },
+)
+
+
+def _ob_backlog_ref_is_valid(monkeypatch, reference: str) -> bool:
+    """Exercise the production OB barrier with one candidate backlog reference."""
+    rows = [{"id": "OB-1", "backlog_ref": reference}]
+    monkeypatch.setattr(close_pipeline.od, "resolve_registro", lambda _root: "record")
+    monkeypatch.setattr(close_pipeline.od, "read_rows", lambda _record: rows)
+    monkeypatch.setattr(close_pipeline.od, "validate_rows", lambda _rows: [])
+    monkeypatch.setattr(
+        close_pipeline.od,
+        "normalized_state",
+        lambda _row: "PENDIENTE",
+    )
+    monkeypatch.setattr(
+        close_pipeline.od,
+        "measure_conditions",
+        lambda *_args: (set(), set()),
+    )
+    context = close_pipeline.PhaseContext(
+        project_root=Path("."),
+        motor_root=Path("."),
+        pipeline_id="WOT-2026-277b",
+        state_path=Path("state.json"),
+        repo_roots={},
+    )
+    result = close_pipeline._run_obligations_barrier(
+        context,
+        {"cierre_vuelo": True},
+    )
+    return result["verdict"] == "GREEN"
+
+
+def _consumer_match(entry: dict, value: str):
+    """Apply the declared matcher shape for a named regex consumer."""
+    regex = entry["regex"]
+    if entry["match"] == "fullmatch":
+        return regex.fullmatch(value)
+    return regex.search(value)
+
+
+def test_277b_b01_id_re_accepts_two_letters():
+    """b-01: ID_RE accepts a two-letter suffix."""
+    assert cba.ID_RE.fullmatch("WOT-2026-089za")
+
+
+def test_277b_b02_id_re_rejects_three_letters():
+    """b-02: ID_RE rejects a three-letter suffix fail-closed."""
+    assert cba.ID_RE.fullmatch("WOT-2026-089zab") is None
+
+
+def test_277b_b03_id_re_keeps_suffixless_ids():
+    """b-03: ID_RE keeps accepting a suffixless current ticket."""
+    assert cba.ID_RE.fullmatch("WOT-2026-275")
+
+
+def test_277b_b04_prefix_resolver_accepts_one_two_and_rejects_zero_and_three():
+    """b-04: prefix_resolver keeps its deliberate one/two-letter contract."""
+    assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-275") is None
+    assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-089z")
+    assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-089za")
+    assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-089zab") is None
+
+
+@pytest.mark.parametrize(
+    ("reference", "expected"),
+    (("WOT-2026-089za", True), ("WOT-2026-089zab", False)),
+)
+def test_277b_b05_close_pipeline_ob_backlog_ref(
+    monkeypatch, reference: str, expected: bool
+):
+    """b-05: the production OB backlog_ref matcher has the same boundary."""
+    assert _ob_backlog_ref_is_valid(monkeypatch, reference) is expected
+
+
+def test_277b_b06_consumer_matrix_has_no_silent_divergence(monkeypatch):
+    """b-06: every censused consumer is widened or explicitly deferred."""
+    in_scope = [
+        entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") != "out-of-scope"
+    ]
+    out_of_scope = [
+        entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") == "out-of-scope"
+    ]
+    assert len(in_scope) == 12
+    assert len(out_of_scope) == 6
+    for entry in STRICT_ID_CONSUMERS:
+        source = entry["source"].read_text(encoding="utf-8")
+        source_without_current = source
+        for pattern in entry.get("current_patterns", ()):
+            source_without_current = source_without_current.replace(pattern, "")
+        for pattern in entry["legacy_patterns"]:
+            if entry.get("scope") == "out-of-scope":
+                assert pattern in source, f"censo fuera de alcance perdido: {entry}"
+            else:
+                assert pattern not in source_without_current, (
+                    f"consumidor estricto legacy sin ampliar: "
+                    f"{entry['module']}:{entry['attribute']}"
+                )
+        if entry.get("scope") == "out-of-scope":
+            assert entry["reason"] == (
+                "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277c "
+                "dependiente de WOT-2026-277b"
+            )
+            continue
+        for pattern in entry["current_patterns"]:
+            assert pattern in source, (
+                f"consumidor sin patron ampliado: "
+                f"{entry['module']}:{entry['attribute']}"
+            )
+        if entry["regex"] is not None:
+            for value in entry["accepted"]:
+                assert _consumer_match(entry, value), (
+                    f"no acepta {value}: {entry['module']}:{entry['attribute']}"
+                )
+            for value in entry["rejected"]:
+                assert _consumer_match(entry, value) is None, (
+                    f"acepta 3+ letras {value}: {entry['module']}:{entry['attribute']}"
+                )
+    assert _ob_backlog_ref_is_valid(monkeypatch, "WOT-2026-089za")
+    assert not _ob_backlog_ref_is_valid(monkeypatch, "WOT-2026-089zab")
+    fields = [
+        "fuente: check_latido_alert_wiring.py:659",
+        "dueno: WOT-2026-277b",
+        "fecha de alta: 2026-12-08",
+        "caducidad o ticket de promocion: WOT-2026-089za",
+    ]
+    assert check_latido_alert_wiring._parity_fields_valid(fields)
+    fields[-1] = "caducidad o ticket de promocion: WOT-2026-089zab"
+    assert not check_latido_alert_wiring._parity_fields_valid(fields)
+
+
+@pytest.mark.parametrize(
+    "candidate_id",
+    ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+)
+def test_277b_b07_admission_accepts_zero_one_two_letters(candidate_id: str):
+    """b-07 positive cases: the real receipt identity check accepts 0/1/2."""
+    issues = cba._check_recibo_identity(
+        {
+            "recibo_version": cba.RECIBO_VERSION,
+            "candidato_id": candidate_id,
+            "candidato_contenido_sha": "sha256",
+        }
+    )
+    assert "candidato_id no canonico" not in issues
+
+
+def test_277b_b07_admission_rejects_three_letters():
+    """b-07 negative case: the real receipt identity check rejects 3 letters."""
+    issues = cba._check_recibo_identity(
+        {
+            "recibo_version": cba.RECIBO_VERSION,
+            "candidato_id": "WOT-2026-089zab",
+            "candidato_contenido_sha": "sha256",
+        }
+    )
+    assert "candidato_id no canonico" in issues
+
+
+@pytest.mark.parametrize(
+    "candidate_id",
+    ("W-2026-275za", "WOT-26-275za", "WOT_2026-275za"),
+)
+def test_277b_negative_control_keeps_other_invalid_ids_rejected(candidate_id: str):
+    """CO-285: suffix widening does not loosen unrelated invalid forms."""
+    assert cba.ID_RE.fullmatch(candidate_id) is None
+    assert prefix_resolver.TICKET_ID_RE.fullmatch(candidate_id) is None
 
 
 def test_146s_p01_persiste_veredicto_rc_huella(tmp_path):
