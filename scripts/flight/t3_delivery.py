@@ -34,6 +34,7 @@ CONFIG_NAME = "t3_webhook.json"
 STATE_DB_ENV = "T3_STATE_DB"
 URL_ENV = "FLIGHT_T3_WEBHOOK_URL"
 SECRET_ENV = "FLIGHT_T3_WEBHOOK_SECRET"  # noqa: S105
+DIGEST_WINDOW_ENV = "FLIGHT_T3_DIGEST_WINDOW_S"
 PERIOD_S = 10 * 60
 HTTP_POST: Callable[..., Any] | None = None
 NOW: Callable[[], float] = time.time
@@ -42,6 +43,9 @@ CONFIRM_INTERVAL_S = 1.0
 ALARM_STATE_NAME = "delivery_alarm_state.json"
 ALARM_RETRY_LIMIT = 3
 CLOCK_MARGIN_S = 2.0
+DIGEST_WINDOW_DEFAULT_S = 300.0
+DIGEST_WINDOW_MIN_S = 1.0
+DIGEST_WINDOW_MAX_S = 600.0
 
 
 def _redact(value: object) -> str:
@@ -68,7 +72,7 @@ def _load_sibling(name: str):
     return module
 
 
-def _config(ops_dir: Path) -> dict[str, str]:
+def _config(ops_dir: Path) -> dict[str, Any]:
     """Before: ops_dir es el directorio de operación elegido por el vuelo.
     During: lee el fichero local o los dos placeholders de entorno.
     After: devuelve configuración mínima sin imprimir ni persistir secretos.
@@ -84,11 +88,22 @@ def _config(ops_dir: Path) -> dict[str, str]:
             data = {}
     url = str(data.get("url") or os.environ.get(URL_ENV) or "")
     secret = str(data.get("secret") or os.environ.get(SECRET_ENV) or "")
+    raw_window = data.get("digest_window_s", os.environ.get(DIGEST_WINDOW_ENV))
+    try:
+        digest_window_s = float(
+            DIGEST_WINDOW_DEFAULT_S if raw_window is None else raw_window
+        )
+    except (TypeError, ValueError):
+        digest_window_s = DIGEST_WINDOW_DEFAULT_S
+    digest_window_s = max(
+        DIGEST_WINDOW_MIN_S, min(DIGEST_WINDOW_MAX_S, digest_window_s)
+    )
     return {
         "enabled": str(data.get("enabled", True)).lower(),
         "url": url,
         "secret": secret,
         "thread_id": str(data.get("thread_id") or ""),
+        "digest_window_s": digest_window_s,
     }
 
 
@@ -656,9 +671,17 @@ def drain_digest(
         for row in _digest_rows(root):
             key = (str(row.get("thread_id") or cfg["thread_id"]), str(row["source"]))
             grouped.setdefault(key, []).append(row)
+        window_s = float(cfg.get("digest_window_s", DIGEST_WINDOW_DEFAULT_S))
         delivered = 0
         started = NOW()
         for (thread_id, kind), group in grouped.items():
+            created_at = [
+                float(row["created_at"])
+                for row in group
+                if isinstance(row.get("created_at"), (int, float))
+            ]
+            if created_at and NOW() - min(created_at) < window_s:
+                continue
             remaining = budget_s - (NOW() - started)
             if remaining <= 0:
                 break
@@ -669,10 +692,18 @@ def drain_digest(
                     (thread_id + "|" + kind + "|" + "|".join(refs)).encode()
                 ).hexdigest()[:16]
             )
+            ordered_group = sorted(
+                group,
+                key=lambda row: (
+                    float(row["created_at"])
+                    if isinstance(row.get("created_at"), (int, float))
+                    else float("inf")
+                ),
+            )
             payload = {
                 "thread_id": thread_id,
                 "type": kind,
-                "count": len(group),
+                "count": len(ordered_group),
                 "notices": [
                     {
                         "ref": row.get("ref"),
@@ -681,7 +712,7 @@ def drain_digest(
                         "summary": row.get("summary", ""),
                         "confirmed": row.get("confirmed", False),
                     }
-                    for row in group
+                    for row in ordered_group
                 ],
             }
             result = wake(

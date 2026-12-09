@@ -303,6 +303,251 @@ def test_wot141f_f07_repeated_drain_posts_once(tmp_path):
     assert len(posts) == 1
 
 
+def _wot141g_config(module, root, window=5):
+    return {
+        "enabled": "true",
+        "url": "https://placeholder.invalid",
+        "secret": "s",
+        "thread_id": "fallback",
+        "digest_window_s": window,
+    }
+
+
+def test_wot141g_f2_01_digest_waits_for_coalescing_window(tmp_path, monkeypatch):
+    module = _load()
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(module, "NOW", lambda: clock["t"])
+    monkeypatch.setattr(module, "_config", lambda root: _wot141g_config(module, root))
+    _write_accumulated(
+        tmp_path,
+        [
+            {"ref": f"same-{index}", "source": "stall", "created_at": 1000 + index}
+            for index in range(3)
+        ],
+    )
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "_post_and_confirm",
+        lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO"},
+    )
+    clock["t"] = 1003.0
+    assert module.drain_digest(tmp_path) == 0
+    clock["t"] = 1005.0
+    assert module.drain_digest(tmp_path) == 1
+    assert len(calls) == 1
+
+
+def test_wot141g_f2_02_digest_never_mixes_threads(tmp_path, monkeypatch):
+    module = _load()
+    monkeypatch.setattr(module, "NOW", lambda: 1005.0)
+    monkeypatch.setattr(module, "_config", lambda root: _wot141g_config(module, root))
+    rows = [
+        {
+            "ref": f"{thread}-r",
+            "source": "stall",
+            "thread_id": thread,
+            "created_at": 1000.0,
+            "summary": thread,
+            "accumulated": True,
+        }
+        for thread in ("thread-a", "thread-b")
+    ]
+    (tmp_path / module.INBOX_NAME).write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "wake",
+        lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO"},
+    )
+    assert module.drain_digest(tmp_path) == 2
+    assert {json.loads(call[2])["thread_id"] for call in calls} == {
+        "thread-a",
+        "thread-b",
+    }
+
+
+def test_wot141g_f2_03_later_message_opens_new_window(tmp_path, monkeypatch):
+    module = _load()
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(module, "NOW", lambda: clock["t"])
+    monkeypatch.setattr(module, "_config", lambda root: _wot141g_config(module, root))
+    _write_accumulated(
+        tmp_path,
+        [{"ref": "first", "source": "stall", "summary": "one", "created_at": 1000}],
+    )
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "_post_and_confirm",
+        lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO"},
+    )
+    clock["t"] = 1005.0
+    assert module.drain_digest(tmp_path) == 1
+    clock["t"] = 1600.001
+    with (tmp_path / module.INBOX_NAME).open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "ref": "second",
+                    "source": "stall",
+                    "summary": "two",
+                    "created_at": 1600.001,
+                    "accumulated": True,
+                }
+            )
+            + "\n"
+        )
+    clock["t"] = 1604.0
+    assert module.drain_digest(tmp_path) == 0
+    clock["t"] = 1605.001
+    assert module.drain_digest(tmp_path) == 1
+    assert [json.loads(call[2]["summary"])["notices"][0]["ref"] for call in calls] == [
+        "first",
+        "second",
+    ]
+
+
+def test_wot141g_f2_04_digest_orders_all_ids_by_timestamp(tmp_path, monkeypatch):
+    module = _load()
+    monkeypatch.setattr(module, "NOW", lambda: 2000.0)
+    monkeypatch.setattr(module, "_config", lambda root: _wot141g_config(module, root))
+    rows = [
+        {"ref": "late", "created_at": 1002.0, "summary": "late"},
+        {"ref": "early", "created_at": 1000.0, "summary": "early"},
+        {"ref": "middle", "created_at": 1001.0, "summary": "middle"},
+    ]
+    _write_accumulated(tmp_path, [{**row, "source": "stall"} for row in rows])
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "wake",
+        lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO"},
+    )
+    assert module.drain_digest(tmp_path) == 1
+    assert [item["ref"] for item in json.loads(calls[0][2])["notices"]] == [
+        "early",
+        "middle",
+        "late",
+    ]
+
+
+def test_wot141g_f2_05_exception_markers_remain_immediate(tmp_path, monkeypatch):
+    module = _load()
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "_post_and_confirm",
+        lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO"},
+    )
+    immediate = [
+        ("BLOQUEO", "ordinary"),
+        ("BLOQUEO-2", "ordinary"),
+        ("BLOCKED", "ordinary"),
+        ("BLOCKED-2", "ordinary"),
+        ("CONSULTA_SEGUIR_PARAR", "ordinary"),
+        ("CONSULTA_SEGUIR_PARAR-2", "ordinary"),
+    ]
+    for ref, summary in immediate:
+        module.wake(ref, "stall", summary, ops_dir=tmp_path)
+    module.wake("ordinary", "stall", "ordinary", ops_dir=tmp_path)
+    assert len(calls) == len(immediate)
+    assert module.read_inbox(tmp_path, "ordinary")["accumulated"] is True
+
+
+def test_wot141g_f2_06_unconfirmed_202_digest_is_not_delivered(tmp_path):
+    module = _load()
+    _digest_config(tmp_path)
+    _write_accumulated(tmp_path, [{"ref": "r-1", "source": "stall"}])
+    module.HTTP_POST = lambda *_args: (202, {"deliveryId": "d1"})
+    module.CONFIRM_SLEEP = lambda _seconds: None
+    assert module.drain_digest(tmp_path, budget_s=0.1) == 0
+    assert "digested" not in module.read_inbox(tmp_path, "r-1")
+
+
+def test_wot141g_f2_07_repeated_message_ref_is_not_duplicated(tmp_path, monkeypatch):
+    module = _load()
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(module, "NOW", lambda: clock["t"])
+    monkeypatch.setattr(module, "_config", lambda root: _wot141g_config(module, root))
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "_post_and_confirm",
+        lambda *args, **kwargs: calls.append(args) or {"status": "ENTREGADO"},
+    )
+    module.wake("same", "stall", "one", ops_dir=tmp_path)
+    module.wake("same", "stall", "retry", ops_dir=tmp_path)
+    clock["t"] = 1005.0
+    assert module.drain_digest(tmp_path) == 1
+    payload = json.loads(calls[0][2]["summary"])
+    assert [item["ref"] for item in payload["notices"]] == ["same"]
+
+
+def test_wot141g_f2_08_digest_module_has_no_model_or_subprocess_imports():
+    tree = ast.parse(
+        (Path(__file__).parents[2] / "scripts" / "flight" / "t3_delivery.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    imports = {
+        alias.name.lower()
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    }
+    assert not any(
+        token in name
+        for name in imports
+        for token in ("subprocess", "requests", "openai", "anthropic")
+    )
+
+
+def test_wot141g_f2_09_changed_files_stay_within_ticket_whitelist():
+    result = subprocess.run(
+        ["git", "diff", "--name-only", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert set(result.stdout.splitlines()) <= {
+        "scripts/flight/t3_delivery.py",
+        "tests/unit/test_t3_delivery.py",
+        "scripts/flight/flight_stall_check.py",
+        "tests/unit/test_flight_stall_check.py",
+    }
+
+
+def test_wot141g_digest_window_config_is_defaulted_and_hard_clamped(tmp_path):
+    module = _load()
+    config = {
+        "enabled": True,
+        "url": "https://placeholder.invalid",
+        "secret": "s",
+        "thread_id": "thread",
+        "digest_window_s": 0,
+    }
+    path = tmp_path / "t3_webhook.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert module._config(tmp_path)["digest_window_s"] == 1.0
+    config["digest_window_s"] = 601
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert module._config(tmp_path)["digest_window_s"] == 600.0
+    config.pop("digest_window_s")
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert module._config(tmp_path)["digest_window_s"] == 300.0
+
+
+def test_wot141g_no_regression_empty_digest_is_a_noop(tmp_path, monkeypatch):
+    module = _load()
+    monkeypatch.setattr(module, "NOW", lambda: 1000.0)
+    assert module.drain_digest(tmp_path) == 0
+    assert not (tmp_path / module.INBOX_NAME).exists()
+
+
 def test_wot141f_f07_unconfirmed_retry_reuses_delivery_id(tmp_path):
     module = _load()
     _digest_config(tmp_path)
