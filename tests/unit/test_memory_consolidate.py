@@ -1699,6 +1699,7 @@ def test_apply_derives_once_and_reuses_result_for_l2_and_memory(
         overloaded=set(),
         warnings=[],
     )
+    calls_derive: list[int] = []
     calls: list[tuple[Path, str]] = []
     seen: list[object] = []
     monkeypatch.setattr(mc, "AGENT_DIR", tmp_path / ".agent")
@@ -1716,7 +1717,11 @@ def test_apply_derives_once_and_reuses_result_for_l2_and_memory(
         "load_reference_universe",
         lambda root, *, l1: calls.append((root, l1)) or [observation],
     )
-    monkeypatch.setattr(mc, "derive_retirements", lambda _entries: result)
+    monkeypatch.setattr(
+        mc,
+        "derive_retirements",
+        lambda _entries: calls_derive.append(1) or result,
+    )
     original_project = mc._project_l2_input
     original_regen = mc.regen_memory_md
 
@@ -1739,10 +1744,101 @@ def test_apply_derives_once_and_reuses_result_for_l2_and_memory(
     )
 
     assert calls == [(tmp_path, "active")]
+    assert len(calls_derive) == 1
     assert seen == [result, result]
     assert "lesson-old" in (tmp_path / "MEMORY.md").read_text(encoding="utf-8")
     assert "This lesson is superseded" not in (tmp_path / "memory_rules.md").read_text(
         encoding="utf-8"
+    )
+
+
+def test_retirement_wiring_preserves_bytes_without_relations_and_changes_with_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No relations preserve projections byte-for-byte; one relation changes one."""
+    import scripts.memory_consolidate as mc
+    from bus.memory_retirement import RetirementResult
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 9, 12, 0, tzinfo=tz)
+
+    monkeypatch.setattr(mc, "datetime", FrozenDatetime)
+    lesson = {
+        "id": "lesson-old",
+        "signal": "A stable lesson signal long enough to become an L2 rule.",
+        "topic": "memory",
+        "domain": "testing",
+        "timestamp": "2026-12-09T10:00:00+00:00",
+    }
+    replacement = {
+        "id": "lesson-new",
+        "signal": "A replacement lesson signal that supersedes the old one.",
+        "topic": "memory",
+        "domain": "testing",
+        "timestamp": "2026-12-09T11:00:00+00:00",
+        "supersedes": ["lesson-old"],
+    }
+
+    def run_apply(
+        root: Path,
+        entries: list[dict[str, object]],
+        result: RetirementResult,
+    ) -> tuple[str, str, str]:
+        monkeypatch.setattr(mc, "AGENT_DIR", root / ".agent")
+        monkeypatch.setattr(mc, "MEMORY_DIR", root)
+        monkeypatch.setattr(mc, "ARCHIVE_DIR", root / "archive")
+        monkeypatch.setattr(mc, "OBS", root / "observations.jsonl")
+        monkeypatch.setattr(mc, "MEMORY_MD", root / "MEMORY.md")
+        monkeypatch.setattr(mc, "MEMORY_RULES_MD", root / "memory_rules.md")
+        monkeypatch.setattr(mc, "MEMORY_PROFILE_MD", root / "memory_profile.md")
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "observations.jsonl").write_text(
+            "\n".join(json.dumps(entry) for entry in entries) + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(mc, "load_reference_universe", lambda _root, *, l1: entries)
+        monkeypatch.setattr(mc, "derive_retirements", lambda _entries: result)
+        mc._apply_consolidation(
+            recent=entries,
+            archivable=[],
+            stats={
+                "kept": len(entries),
+                "deduped": 0,
+                "dropped": 0,
+                "archived": 0,
+            },
+            verbose=False,
+        )
+        return tuple(
+            path.read_text(encoding="utf-8")
+            for path in (mc.MEMORY_RULES_MD, mc.MEMORY_PROFILE_MD, mc.MEMORY_MD)
+        )
+
+    empty_result = RetirementResult({}, {}, set(), [])
+    no_relation = run_apply(tmp_path / "plain", [lesson], empty_result)
+    expected_projected = mc._project_l2_input([lesson], [], [], retirement_result=None)
+    expected_rules = mc.generate_memory_rules_md(expected_projected)
+    expected_profile = mc.generate_memory_profile_md(expected_projected)
+    expected_memory = mc.regen_memory_md(
+        [lesson],
+        {"kept": 1, "deduped": 0, "dropped": 0, "archived": 0},
+        retirement_result=None,
+    )
+
+    assert no_relation == (expected_rules, expected_profile, expected_memory)
+
+    related = run_apply(
+        tmp_path / "related",
+        [lesson, replacement],
+        RetirementResult(
+            {"lesson-old": "superseded"}, {"lesson-old": "lesson-new"}, set(), []
+        ),
+    )
+    assert any(
+        actual != baseline
+        for actual, baseline in zip(related, no_relation, strict=True)
     )
 
 
