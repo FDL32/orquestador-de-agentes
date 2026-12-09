@@ -98,7 +98,7 @@ def test_missing_threshold_never_prepares_and_exact_marker_is_used(
 
     assert rc == 0
     assert "estado=NO_MEDIDO" in output
-    assert "motivo=sin_transcript" in output
+    assert "motivo=binding_obsoleto" in output
 
 
 def test_atomic_state_escalates_on_three_distinct_buckets(
@@ -295,7 +295,7 @@ def test_rc5_and_rc7_are_named_no_measurement(
     )
     monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
     ctx_tick.main(_args(tmp_path, roster, registry))
-    assert "motivo=lectura_vacia" in capsys.readouterr().out
+    assert "motivo=sin_asistente_aun" in capsys.readouterr().out
     _write_transcript(tmp_path / "b.jsonl", "CO-27", 1_000)
     ctx_tick.main(_args(tmp_path, roster, registry))
     assert "motivo=lectura_ambigua" in capsys.readouterr().out
@@ -499,6 +499,163 @@ def test_binding_obsoleto_fallback_elige_transcript_mas_activo(
     output = capsys.readouterr().out
     assert "estado=PREPARA" in output or "estado=HITO" in output
     assert "tramo=430478" in output
+
+
+def test_binding_vigente_mide_transcript_designado_aunque_b_sea_mas_nuevo(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: A and B share a marker, but a fresh binding designates A.
+
+    During: trusts the validated transcript identity and skips marker rediscovery.
+    After: the reading contains A's usage, not B's newer usage.
+    """
+    project_a = tmp_path / "project-a"
+    project_b = tmp_path / "project-b"
+    project_a.mkdir()
+    project_b.mkdir()
+    roster, registry = _setup(tmp_path, thresholds={"prepare_at": 100_000})
+    transcript_a = project_a / "a.jsonl"
+    transcript_b = project_b / "b.jsonl"
+    _write_transcript(transcript_a, "Eres CO-293", 216_470)
+    _write_transcript(transcript_b, "Eres CO-293", 430_478)
+    fresh = datetime.fromisoformat("2026-12-09T12:00:00").timestamp()
+    os.utime(transcript_a, (fresh - 60, fresh - 60))
+    os.utime(transcript_b, (fresh, fresh))
+    registry.write_text(
+        json.dumps(
+            {
+                "ctx_binding": {
+                    "s1": {
+                        "transcript_path": str(transcript_a),
+                        "session_id": "s1",
+                        "hilo": "thread-a",
+                        "ts": "2026-12-09T11:59:00",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+
+    ctx_tick.main(
+        _args(
+            tmp_path,
+            roster,
+            registry,
+            "--project-dir",
+            str(project_a),
+            "--project-dir",
+            str(project_b),
+            "--now",
+            "2026-12-09T12:00:00",
+            "--marker",
+            "Eres CO-293",
+        )
+    )
+
+    output = capsys.readouterr().out
+    assert "tramo=216470" in output
+    assert "motivo=umbral_prepare" in output
+
+
+def test_hito_persiste_boundary_y_generacion_idempotente(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: a session has a compact boundary and no prior tick state.
+
+    During: records the boundary and persists the active generation twice.
+    After: both reads retain one identical generation and compactation count.
+    """
+    roster, registry = _setup(tmp_path)
+    path = tmp_path / "a.jsonl"
+    path.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "user", "message": {"content": "CO-27"}}),
+                json.dumps({"type": "system", "subtype": "compact_boundary"}),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "usage": {"input_tokens": 600_000},
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+    state = _state(tmp_path)
+    for _ in range(2):
+        ctx_tick.main(
+            _args(
+                tmp_path,
+                roster,
+                registry,
+                "--state-file",
+                str(state),
+                "--now",
+                "2026-12-09T10:00:00",
+            )
+        )
+        capsys.readouterr()
+    entry = json.loads(state.read_text(encoding="utf-8"))["sessions"]["s1"]
+    assert entry["compactaciones_vistas"] == 1
+    assert entry["limite_persistido"]["generacion"] == "2026-12-09T10:00:00"
+
+
+def test_no_medido_reintenta_una_vez_y_persiste_limite(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Before: both reads remain unavailable for one tick.
+
+    During: performs exactly one injected wait/retry and persists the named limit.
+    After: the state records sin_transcript and the wait happens once.
+    """
+    roster, registry = _setup(tmp_path)
+    transcript = tmp_path / "a.jsonl"
+    registry.write_text(
+        json.dumps(
+            {
+                "ctx_binding": {
+                    "s1": {
+                        "transcript_path": str(transcript),
+                        "session_id": "s1",
+                        "hilo": "thread-a",
+                        "ts": "2026-12-09T09:59:00",
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    waits: list[float] = []
+    monkeypatch.setattr(ctx_tick, "_sleep", waits.append)
+
+    class EmptyContext:
+        def main(self, _argv):
+            return 2
+
+    monkeypatch.setattr(ctx_tick, "_load_sibling", lambda _name: EmptyContext())
+    ctx_tick.main(
+        _args(
+            tmp_path,
+            roster,
+            registry,
+            "--state-file",
+            str(_state(tmp_path)),
+            "--now",
+            "2026-12-09T10:00:00",
+        )
+    )
+    capsys.readouterr()
+    data = json.loads(_state(tmp_path).read_text(encoding="utf-8"))
+    assert waits == [5.0]
+    assert data["sessions"]["s1"]["limite_persistido"]["motivo"] == "sin_transcript"
 
 
 def test_non_active_co_returns_before_transcript_read(

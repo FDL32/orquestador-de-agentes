@@ -23,6 +23,7 @@ from typing import Any
 
 
 HITO = 500_000
+RETRY_DELAY_S = 5.0
 _sleep = time.sleep
 
 
@@ -107,7 +108,9 @@ def _bound_projects(  # noqa: C901
             except (OSError, TypeError, ValueError):
                 valid = False
             if valid:
-                return [Path(selected.get("project_dir", Path(transcript).parent))]
+                # The validated transcript is authoritative; do not rediscover a
+                # newer sibling merely because it shares the marker.
+                return [Path(transcript).parent]
             selected = None
         if isinstance(selected, (str, Path)):
             selected = [selected]
@@ -156,6 +159,36 @@ def _co_is_active(roster: Any, session_code: str) -> bool:
         isinstance(active, dict)
         and active.get("session_code", active.get("code")) == session_code
     )
+
+
+def _binding_is_valid(
+    registry: Any, code: str, now: datetime, window_minutes: int
+) -> bool:
+    """Before: registry is decoded and now is the tick clock.
+
+    During: verifies every identity field and transcript freshness in ctx_binding.
+    After: returns whether the binding can be trusted without marker discovery.
+    """
+    bindings = registry.get("ctx_binding") if isinstance(registry, dict) else None
+    selected = bindings.get(code) if isinstance(bindings, dict) else None
+    if not isinstance(selected, dict):
+        return False
+    transcript = selected.get("transcript_path")
+    timestamp = selected.get("ts")
+    if not (
+        isinstance(transcript, (str, Path))
+        and selected.get("session_id") == code
+        and isinstance(selected.get("hilo"), str)
+        and isinstance(timestamp, str)
+    ):
+        return False
+    try:
+        datetime.fromisoformat(timestamp)
+        return Path(transcript).is_file() and Path(transcript).stat().st_mtime >= (
+            now.timestamp() - window_minutes * 60
+        )
+    except (OSError, TypeError, ValueError):
+        return False
 
 
 def _state_path(args: argparse.Namespace) -> Path:
@@ -324,7 +357,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-file", type=Path, default=None)
     parser.add_argument("--now", default=None)
     parser.add_argument("--marker", action="append", required=True)
-    parser.add_argument("--retry-delay", type=float, default=5.0)
     return parser
 
 
@@ -383,6 +415,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         args.window_minutes,
         args.marker,
     )
+    binding_obsolete = not _binding_is_valid(
+        registry, args.session_code, now, args.window_minutes
+    )
     if not project_dirs:
         print(
             _line(
@@ -410,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         rc = int(ctx.main(call))
     if rc in {2, 5, 7}:
-        _sleep(max(0.0, args.retry_delay))
+        _sleep(RETRY_DELAY_S)
         retry_stdout = io.StringIO()
         retry_stderr = io.StringIO()
         with (
@@ -428,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         3: ("PREPARA", "umbral_prepare"),
         4: ("HITO", "umbral_hito"),
         2: ("NO_MEDIDO", "sin_transcript"),
-        5: ("NO_MEDIDO", "lectura_vacia"),
+        5: ("NO_MEDIDO", "sin_asistente_aun"),
         7: ("NO_MEDIDO", "lectura_ambigua"),
         6: ("FALLO", "transcript_ilegible"),
     }
@@ -444,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     if relevo:
         state, reason, segment, accumulated, compactations = (
             "NO_MEDIDO",
-            "transcript_no_vivo_no_coincide_sesion_activa",
+            "relevo_en_curso",
             0,
             0,
             0,
@@ -459,6 +494,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             0,
             0,
         )
+    if (
+        state == "NO_MEDIDO"
+        and reason == "sin_transcript"
+        and binding_obsolete
+        and not relevo
+    ):
+        reason = "binding_obsoleto"
     alert_status = "no_aplica"
     if state in {"OK", "PREPARA", "HITO"}:
         alert_rc = _alert(
@@ -510,8 +552,14 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 f"CONSULTA URGENTE {args.session_code}",
             )
             entry["count"] = 0
+        previous_limit = entry.get("limite_persistido", {})
+        generation = (
+            previous_limit.get("generacion", bucket)
+            if isinstance(previous_limit, dict)
+            else bucket
+        )
         entry["limite_persistido"] = {
-            "generacion": entry.get("generacion", bucket),
+            "generacion": generation,
             "ts": now.isoformat(),
             "motivo": reason,
         }
@@ -537,7 +585,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                     "pico": max(int(entry.get("pico", 0)), segment),
                     "compactaciones_vistas": compactations,
                     "limite_persistido": {
-                        "generacion": entry.get("generacion", _now_bucket(args.now)),
+                        "generacion": (
+                            entry.get("limite_persistido", {}).get(
+                                "generacion", _now_bucket(args.now)
+                            )
+                            if isinstance(entry.get("limite_persistido", {}), dict)
+                            else _now_bucket(args.now)
+                        ),
                         "ts": now.isoformat(),
                         "motivo": reason,
                     },
