@@ -199,6 +199,26 @@ def test_test_branch_gate_clean_and_non_motor_paths_pass(tmp_path: Path, monkeyp
     )
 
 
+def test_test_branch_gate_ignores_main_and_feature_refs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """m-04: main y una rama feature no activan el gate nuevo (ni siquiera
+    carga el verificador): la excepcion toca solo refs/heads/ci/prueba-*."""
+
+    def _boom():
+        raise AssertionError(
+            "el gate de rama de prueba no debe cargar el verificador para "
+            "refs que no empiecen por refs/heads/ci/prueba-"
+        )
+
+    monkeypatch.setattr(cpa, "_load_authorization_module", _boom)
+    lines = [
+        _line("refs/heads/main", "a" * 40),
+        _line("refs/heads/feature-x", "b" * 40),
+    ]
+    assert cpa._check_test_branch_gate(tmp_path, lines, {}) is None
+
+
 def test_test_branch_gate_realistic_fresh_seal_and_clean_gitleaks(
     tmp_path: Path, monkeypatch
 ) -> None:
