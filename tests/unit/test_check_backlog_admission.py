@@ -218,31 +218,47 @@ STRICT_ID_CONSUMERS = (
     },
     {
         "module": "scripts.flight.registry_ops",
-        "attribute": "TICKET_RE / BRIEF_TICKET_RE",
+        "attribute": "TICKET_RE",
         "regex": registry_ops.TICKET_RE,
         "match": "fullmatch",
         "accepted": ("WOT-2026-089za",),
         "rejected": ("WOT-2026-089zab",),
         "source": _REPO_ROOT / "scripts/flight/registry_ops.py",
-        "legacy_patterns": (r"\d+[a-z]?",),
-        "current_patterns": (
-            r"(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}",
-            r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z]{0,2})_",
-        ),
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.registry_ops",
+        "attribute": "BRIEF_TICKET_RE",
+        "regex": registry_ops.BRIEF_TICKET_RE,
+        "match": "search",
+        "accepted": ("BRIEF_IM453_WOT-2026-089za_",),
+        "rejected": ("BRIEF_IM453_WOT-2026-089zab_",),
+        "source": _REPO_ROOT / "scripts/flight/registry_ops.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z]{0,2})_",),
     },
     {
         "module": "scripts.census_dogfooding_narrative",
-        "attribute": "TICKET_RE / CODE_COMMENT_ANCHOR_RE",
+        "attribute": "TICKET_RE",
         "regex": census_dogfooding_narrative.TICKET_RE,
         "match": "search",
         "accepted": ("WOT-2026-089za",),
         "rejected": ("WOT-2026-089zab",),
         "source": _REPO_ROOT / "scripts/census_dogfooding_narrative.py",
         "legacy_patterns": (r"\d{3}[a-z]?",),
-        "current_patterns": (
-            r"\b(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]{0,2}\b",
-            r"^\s*#\s*(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]{0,2}\s*:",
-        ),
+        "current_patterns": (r"\b(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]{0,2}\b",),
+    },
+    {
+        "module": "scripts.census_dogfooding_narrative",
+        "attribute": "CODE_COMMENT_ANCHOR_RE",
+        "regex": census_dogfooding_narrative.CODE_COMMENT_ANCHOR_RE,
+        "match": "search",
+        "accepted": ("# WOT-2026-089za:",),
+        "rejected": ("# WOT-2026-089zab:",),
+        "source": _REPO_ROOT / "scripts/census_dogfooding_narrative.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"^\s*#\s*(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]{0,2}\s*:",),
     },
     {
         "module": "scripts.session_closeout",
@@ -476,7 +492,7 @@ def test_277b_b06_consumer_matrix_has_no_silent_divergence(monkeypatch):
     lax_no_change = [
         entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") == "lax-no-change"
     ]
-    assert len(in_scope) == 17
+    assert len(in_scope) == 19
     assert len(out_of_scope) == 4
     assert len(lax_no_change) == 2
     for entry in STRICT_ID_CONSUMERS:
