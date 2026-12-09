@@ -2579,6 +2579,11 @@ def _verify_suite_seal(  # noqa: C901
     return True, None
 
 
+# Public cross-module aliases: the pre-push guard loads this module lazily.
+is_motor_push = _is_motor_push
+verify_suite_seal = _verify_suite_seal
+
+
 def _pp_receipt_path(project_root: str | Path, repo: str, sha: str) -> Path:
     """Return the canonical pre-push receipt path for a repo/SHA pair."""
     return _suite_runtime_root(project_root) / f"receipt_{repo}_{sha}.json"

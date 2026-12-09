@@ -38,7 +38,10 @@ su PR sin frase. Condiciones, todas:
 
 - Solo la rama `ci/prueba-vuelo-20261026b` del motor: nunca `main` ni el destino.
 - Solo con la suite completa verde sobre ese mismo commit y gitleaks verde
-  (`verify_user_authorization.py --check-gates`).
+  (`verify_user_authorization.py --check-gates`). La barrera de pre-push de
+  `check_push_authority.py` queda cableada para `refs/heads/ci/prueba-*` del
+  motor: exige el sello `fresh_green` del SHA local y gitleaks sobre su ventana
+  de commits antes de dejar pasar el push crudo.
 - Sin `--no-verify` ni push forzado.
 - La PR se titula siempre con `[prueba CI, no fusionar]`.
 - Si algo no sale verde no se publica y se avisa al usuario por Telegram.
@@ -46,7 +49,9 @@ su PR sin frase. Condiciones, todas:
 El push a `main` y al destino SIGUE exigiendo frase. Horario de referencia (messageId
 `623b792e-e2f9-4ced-a14e-425dc4c14a36`): congelar a las 04:00 locales, rama de prueba hacia
 las 06:00 y frases de `main` y destino a las 09:30. La premisa viva es `push_rama_prueba` en
-`PREMISAS_VUELO.json` del vuelo. NORMA SIN CABLEAR.
+`PREMISAS_VUELO.json` del vuelo. La vía B queda cableada en el hook cliente; sus límites son
+`--no-verify`, la ausencia del hook nativo en un checkout y que el refspec explícito con
+`--force-with-lease` continúa siendo exclusivo del wrapper con frase.
 
 #### Memoria del cierre de pipeline: se presenta con el push (WOT-2026-239q)
 

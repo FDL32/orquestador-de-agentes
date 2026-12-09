@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from scripts import check_push_authority as cpa
 
@@ -87,6 +88,186 @@ def test_script_copied_alone_without_flight_imports_fine(tmp_path: Path) -> None
     assert "FileNotFoundError" not in output
     assert "ModuleNotFoundError" not in output
     assert "check_pipeline_close_receipt.py" not in output
+
+
+def test_test_branch_gate_without_suite_seal_blocks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    calls: list[str] = []
+
+    class FakeAuthorization:
+        @staticmethod
+        def is_motor_push(_root):
+            return True
+
+        @staticmethod
+        def verify_suite_seal(_root, _sha):
+            calls.append("suite")
+            return False, "suite-seal-missing"
+
+        @staticmethod
+        def ticket_window_gitleaks_gate(*_args, **_kwargs):
+            calls.append("gitleaks")
+            raise AssertionError("gitleaks must follow a valid suite seal")
+
+    monkeypatch.setattr(cpa, "_load_authorization_module", lambda: FakeAuthorization)
+    reason = cpa._check_test_branch_gate(
+        tmp_path,
+        [_line("refs/heads/ci/prueba-vuelo-20261026b", "a" * 40)],
+        {},
+    )
+    assert reason == "suite-seal-missing"
+    assert calls == ["suite"]
+
+
+def test_test_branch_gate_gitleaks_failure_blocks_after_suite(
+    tmp_path: Path, monkeypatch
+):
+    class FakeAuthorization:
+        @staticmethod
+        def is_motor_push(_root):
+            return True
+
+        @staticmethod
+        def verify_suite_seal(_root, _sha):
+            return True, None
+
+        @staticmethod
+        def ticket_window_gitleaks_gate(_root, range_spec):
+            assert range_spec == "b" * 40 + ".." + "a" * 40
+            return SimpleNamespace(allowed=False, reason="gitleaks-findings")
+
+    monkeypatch.setattr(cpa, "_load_authorization_module", lambda: FakeAuthorization)
+    reason = cpa._check_test_branch_gate(
+        tmp_path,
+        [
+            {
+                **_line("refs/heads/ci/prueba-vuelo-20261026b", "a" * 40),
+                "remote_sha": "b" * 40,
+            }
+        ],
+        {},
+    )
+    assert reason == "gitleaks-findings"
+
+
+def test_test_branch_gate_clean_and_non_motor_paths_pass(tmp_path: Path, monkeypatch):
+    calls: list[str] = []
+
+    class FakeAuthorization:
+        @staticmethod
+        def is_motor_push(_root):
+            calls.append("motor")
+            return True
+
+        @staticmethod
+        def verify_suite_seal(_root, _sha):
+            calls.append("suite")
+            return True, None
+
+        @staticmethod
+        def ticket_window_gitleaks_gate(_root, range_spec):
+            calls.append(range_spec)
+            return SimpleNamespace(allowed=True, reason="gitleaks-clean")
+
+    monkeypatch.setattr(cpa, "_load_authorization_module", lambda: FakeAuthorization)
+    assert (
+        cpa._check_test_branch_gate(
+            tmp_path,
+            [_line("refs/heads/ci/prueba-vuelo-20261026b", "a" * 40)],
+            {},
+        )
+        is None
+    )
+    assert calls == ["motor", "suite", "a" * 40]
+
+    class DestinationAuthorization(FakeAuthorization):
+        @staticmethod
+        def is_motor_push(_root):
+            return False
+
+    monkeypatch.setattr(
+        cpa, "_load_authorization_module", lambda: DestinationAuthorization
+    )
+    assert (
+        cpa._check_test_branch_gate(
+            tmp_path,
+            [_line("refs/heads/ci/prueba-vuelo-20261026b", "a" * 40)],
+            {},
+        )
+        is None
+    )
+
+
+def test_test_branch_gate_realistic_fresh_seal_and_clean_gitleaks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from scripts.flight import verify_user_authorization as vua
+
+    sha = "a" * 40
+    started_at = "2026-12-09T00:00:00.000Z"
+    finished_at = "2026-12-09T00:30:00.000Z"
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    seal = {
+        "status": "finished",
+        "exit_code": 0,
+        "tested_commit_sha": sha,
+        "level": "all",
+        "args_mode": "default_discovery",
+        "started_at": started_at,
+        "finished_at": finished_at,
+    }
+    (runtime / "last-run.json").write_text(json.dumps(seal), encoding="utf-8")
+    (runtime / "run_history.jsonl").write_text(
+        json.dumps(
+            {
+                "tested_commit_sha": sha,
+                "started_at": started_at,
+                "finished_at": finished_at,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        vua,
+        "assert_canonical_suite_green",
+        lambda *_: (True, {"reason": "fresh_green"}),
+    )
+    monkeypatch.setattr(vua, "is_motor_push", lambda _root: True)
+    monkeypatch.setattr(
+        vua,
+        "ticket_window_gitleaks_gate",
+        lambda _root, _range: vua.Decision(True, "gitleaks-clean"),
+    )
+    monkeypatch.setattr(cpa, "_load_authorization_module", lambda: vua)
+    assert (
+        cpa._check_test_branch_gate(
+            tmp_path,
+            [_line("refs/heads/ci/prueba-vuelo-20261026b", sha)],
+            {},
+        )
+        is None
+    )
+
+
+def test_native_test_branch_without_suite_seal_blocks(tmp_path: Path) -> None:
+    work, script, env, sha = _build_single_script_rig(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, str(script), "--native", "origin", "unused"],
+        cwd=work,
+        env=env,
+        input=(
+            f"refs/heads/ci/prueba-vuelo-20261026b {sha} "
+            f"refs/heads/ci/prueba-vuelo-20261026b {'0' * 40}\n"
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "rama de prueba sin preflight" in proc.stderr
 
 
 def test_receipt_verifier_missing_module_warns_but_passes_in_warn_mode(

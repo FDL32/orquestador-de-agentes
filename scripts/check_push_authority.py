@@ -47,11 +47,15 @@ ya remotos). La unica fuente completa de refs es un hook NATIVO. Forma:
 
 Limitaciones declaradas:
 - `git push --no-verify` salta todo hook cliente: la barrera dura es el
-  ruleset de main en origin (AGENTS.md).
+  ruleset de main en origin (AGENTS.md). Para `ci/prueba-*` del motor no hay
+  ruleset de servidor equivalente en origin: esta barrera es de cliente.
 - El hook nativo es estado LOCAL de `.git/hooks` (no versionado): hay que
   ejecutar `--install-native-hook` una vez por repo (comun a sus worktrees).
   Sin el, un push que pre-commit no ejecuta (borrado de main, ref nueva sobre
   commits ya remotos) NO pasa por ningun guard; con pre-commit si hay hook.
+- La condicion (c) del contrato de la ficha (refspec explicito y
+  `--force-with-lease`) sigue exclusivamente en `verify_user_authorization.py`
+  por el camino con frase; esta via B no la cubre ni la emula.
 - Depende de la mecanica `.legacy` de pre-commit (pin 4.5.1 en pyproject).
 - El fichero de sesion es POR CHECKOUT; un session_type.json viejo en una
   worktree reutilizada puede bloquear a una sesion nueva (el mensaje dice como
@@ -135,6 +139,51 @@ class _LazyReceiptModule:
 
 
 check_pipeline_close_receipt = _LazyReceiptModule()
+
+
+def _load_authorization_module():
+    """Carga el verificador de push solo cuando una rama de prueba lo requiere.
+
+    Before: el script puede ejecutarse como paquete o como copia nativa aislada.
+    During: resuelve `verify_user_authorization` por paquete o por ruta, sin
+        hacer obligatorio que exista `scripts/flight` para los pushes normales.
+    After: devuelve el modulo cargado o eleva `OSError` con una causa util.
+    """
+    if __package__:
+        try:
+            from scripts.flight import verify_user_authorization as module
+        except ImportError as exc:
+            raise OSError(
+                f"no se pudo cargar scripts.flight.verify_user_authorization: {exc}"
+            ) from exc
+        return module
+    authorization_path = (
+        Path(__file__).with_name("flight") / "verify_user_authorization.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "verify_user_authorization_native", authorization_path
+    )
+    if spec is None or spec.loader is None:
+        raise OSError(f"no se pudo cargar {authorization_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except OSError:
+        raise
+    except Exception as exc:  # pragma: no cover - defensivo
+        raise OSError(f"no se pudo cargar {authorization_path}: {exc}") from exc
+    return module
+
+
+class _LazyAuthorizationModule:
+    """Expone el verificador sin romper el shim nativo de una sola copia."""
+
+    def __getattr__(self, name: str):
+        return getattr(_load_authorization_module(), name)
+
+
+verify_user_authorization = _LazyAuthorizationModule()
 
 
 SESSION_TYPE_RELPATH = Path(".agent") / "runtime" / "session" / "session_type.json"
@@ -525,6 +574,16 @@ def run(
             from_native = True
         else:
             receipt_lines = _fallback_main_lines(project_root, environment)
+        test_branch_error = _check_test_branch_gate(
+            project_root, receipt_lines, environment
+        )
+        if test_branch_error:
+            print(
+                "[push-authority] FAIL: rama de prueba sin preflight "
+                f"({test_branch_error}).",
+                file=sys.stderr,
+            )
+            return 1
         receipt_error = _check_main_receipt(project_root, receipt_lines, environment)
         if receipt_error:
             print(
@@ -573,6 +632,16 @@ def native_gate(
         except PushRefsError as exc:
             print(f"[push-authority] {exc}", file=sys.stderr)
             lines, refs = [], None
+        test_branch_error = _check_test_branch_gate(project_root, lines, environment)
+        if test_branch_error:
+            print(
+                "[push-authority] FAIL: rama de prueba sin preflight "
+                f"({test_branch_error}).",
+                file=sys.stderr,
+            )
+            verdict = 1
+        else:
+            verdict = None
         receipt_error = _check_main_receipt(project_root, lines, environment)
         if receipt_error:
             enforce = (
@@ -587,7 +656,8 @@ def native_gate(
             )
             if enforce:
                 return 1
-        verdict = evaluate(project_root, refs, environment)
+        if verdict is None:
+            verdict = evaluate(project_root, refs, environment)
         common = git_common_dir(project_root)
         if common is None:
             raise OSError("no se pudo resolver el git-common-dir")
@@ -628,6 +698,63 @@ def _check_main_receipt(
             return f"excepcion del verificador: {type(exc).__name__}: {exc}"
         if not result.ok:
             return result.reason
+    return None
+
+
+def _check_test_branch_gate(
+    project_root: Path,
+    lines: list[dict[str, str]],
+    environment: dict[str, str],
+) -> str | None:
+    """Verifica sello de suite y gitleaks para ramas de prueba del motor.
+
+    Before: `lines` contiene las refspecs completas del push y el proyecto es
+        el checkout que las publica.
+    During: solo aplica a ramas `refs/heads/ci/prueba-*` no borradas del motor;
+        exige el sello `fresh_green` del SHA local y escanea la ventana desde
+        el SHA remoto, sin construir ni ejecutar un push.
+    After: devuelve el primer motivo de rechazo o `None` si todas las líneas
+        aplicables pasan. La condición de refspec/lease queda en el wrapper.
+
+    Limitaciones declaradas: `--no-verify` y un checkout sin el hook nativo
+    saltan esta barrera de cliente; origin no tiene ruleset equivalente para
+    `ci/prueba-*`. La condición (c) sigue exclusivamente en el wrapper con
+    frase y esta vía no la cubre ni la emula.
+    """
+    applicable = [
+        line
+        for line in lines
+        if line.get("remote_ref", "").startswith("refs/heads/ci/prueba-")
+        and line.get("local_sha", "") != ZERO_SHA
+    ]
+    if not applicable:
+        return None
+    try:
+        authorization = _load_authorization_module()
+    except OSError as exc:
+        return f"verificador no disponible: {exc}"
+    if not authorization.is_motor_push(project_root):
+        return None
+    for line in applicable:
+        sha = line.get("local_sha", "")
+        try:
+            ok, reason = authorization.verify_suite_seal(project_root, sha)
+        except (OSError, ValueError, TypeError) as exc:
+            return f"suite-verifier-unavailable: {exc}"
+        if not ok:
+            return reason or "suite-not-fresh-green"
+        remote_sha = line.get("remote_sha", "")
+        range_spec = (
+            f"{remote_sha}..{sha}" if remote_sha and remote_sha != ZERO_SHA else sha
+        )
+        try:
+            decision = authorization.ticket_window_gitleaks_gate(
+                project_root, range_spec
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            return f"gitleaks-unavailable: {exc}"
+        if not decision.allowed:
+            return decision.reason
     return None
 
 
