@@ -796,8 +796,12 @@ def test_list_expelled_excludes_derived_retirement_before_extraction(
         warnings=[],
     )
     calls: list[list[dict[str, object]]] = []
+    universe_calls: list[tuple[Path, str]] = []
     monkeypatch.setattr(
-        mc, "load_reference_universe", lambda *_args, **_kwargs: [lesson], raising=False
+        mc,
+        "load_reference_universe",
+        lambda root, *, l1: universe_calls.append((root, l1)) or [lesson],
+        raising=False,
     )
     monkeypatch.setattr(
         mc,
@@ -811,6 +815,7 @@ def test_list_expelled_excludes_derived_retirement_before_extraction(
     assert upcoming["candidates"] == 0
     assert upcoming["expelled"] == []
     assert len(calls) == 1
+    assert universe_calls == [(mc.AGENT_DIR.parent, "active")]
 
 
 def test_127f_r5_total_gt_candidates() -> None:

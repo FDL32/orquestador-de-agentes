@@ -1745,7 +1745,7 @@ def test_apply_derives_once_and_reuses_result_for_l2_and_memory(
 
     assert calls == [(tmp_path, "active")]
     assert len(calls_derive) == 1
-    assert seen == [result, result]
+    assert seen[0] is seen[1] is result
     assert "lesson-old" in (tmp_path / "MEMORY.md").read_text(encoding="utf-8")
     assert "This lesson is superseded" not in (tmp_path / "memory_rules.md").read_text(
         encoding="utf-8"
@@ -1816,14 +1816,15 @@ def test_retirement_wiring_preserves_bytes_without_relations_and_changes_with_on
             for path in (mc.MEMORY_RULES_MD, mc.MEMORY_PROFILE_MD, mc.MEMORY_MD)
         )
 
+    entries = [lesson, replacement]
     empty_result = RetirementResult({}, {}, set(), [])
-    no_relation = run_apply(tmp_path / "plain", [lesson], empty_result)
-    expected_projected = mc._project_l2_input([lesson], [], [], retirement_result=None)
+    no_relation = run_apply(tmp_path / "plain", entries, empty_result)
+    expected_projected = mc._project_l2_input(entries, [], [], retirement_result=None)
     expected_rules = mc.generate_memory_rules_md(expected_projected)
     expected_profile = mc.generate_memory_profile_md(expected_projected)
     expected_memory = mc.regen_memory_md(
-        [lesson],
-        {"kept": 1, "deduped": 0, "dropped": 0, "archived": 0},
+        entries,
+        {"kept": 2, "deduped": 0, "dropped": 0, "archived": 0},
         retirement_result=None,
     )
 
@@ -1831,7 +1832,7 @@ def test_retirement_wiring_preserves_bytes_without_relations_and_changes_with_on
 
     related = run_apply(
         tmp_path / "related",
-        [lesson, replacement],
+        entries,
         RetirementResult(
             {"lesson-old": "superseded"}, {"lesson-old": "lesson-new"}, set(), []
         ),
