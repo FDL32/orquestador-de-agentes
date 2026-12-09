@@ -175,11 +175,17 @@ def test_preflight_unions_failures_diff_tests_and_ast_importers(tmp_path: Path) 
 
 
 A05_CASES = (
-    # Partial: changed encoding_guard is not imported statically by this test.
+    # Included since WOT-2026-370d's non-py basename source: this diff
+    # changes .agent/config/agents.json, and test_guard_paths.py's own
+    # fixture helper (_make_agents_json) writes a throwaway local file with
+    # that same generic basename, which the textual scan cannot distinguish
+    # from a real reference (declared over-inclusion limit, see
+    # find_runtime_text_consumers docstring). Not a static import of
+    # encoding_guard either way.
     (
         "e0cd26a2",
         "tests/test_guard_paths.py::TestWot2026052c::test_versioned_tree_has_no_protected_path_matches",
-        "partial",
+        "included",
     ),
     # Included: this test file is in the current diff from the causal ancestor.
     (
@@ -193,11 +199,20 @@ A05_CASES = (
         "tests/unit/test_backlog_db_compare_emit_recibo.py::test_m04_out_falla_cerrado_sin_tocar_corpus_ni_ficha",
         "included",
     ),
-    # Partial: this target has no static import of the changed flight scripts.
+    # Included since WOT-2026-370d's non-py basename source: this diff
+    # changes .agent/rules/common/flight_push_policy.md, and this node-id's
+    # OWN FILE (test_doc_arranque_frio_consistencia.py) contains a genuine
+    # literal reference to "flight_push_policy.md" in a sibling test
+    # (test_quickstart_push_policy_remission:93,118) -- a real textual
+    # dependency the AST importer source cannot see (path built by joining
+    # string components, never a single ".py"-importable module name). File
+    # granularity sweeps in every node-id of that file, same as the
+    # pre-existing AST importer source; this node-id has no static import of
+    # the changed flight scripts either way.
     (
         "9a467d51",
         "tests/unit/test_doc_arranque_frio_consistencia.py::test_flight_supervision_unique_threshold_block",
-        "partial",
+        "included",
     ),
     # Included: this test file is in the current diff from the causal ancestor.
     (
@@ -346,3 +361,205 @@ def test_preflight_rejects_canonical_runner_output_path(tmp_path: Path) -> None:
         )
 
     assert last_run.read_bytes() == before
+
+
+def test_d01_history_missing_and_history_present_without_ids_are_distinguishable(
+    tmp_path: Path,
+) -> None:
+    """A pure call distinguishes an absent history from one without failed ids.
+
+    WOT-2026-370d d-01: a consumer must be able to branch on a structured
+    ``reason`` field without parsing the free-text ``cause`` string.
+    """
+    missing = sp._latest_failure_source(tmp_path / "does-not-exist.jsonl")
+    assert missing["status"] == "partial"
+    assert missing["reason"] == "history_missing"
+
+    present_without_ids = tmp_path / "present.jsonl"
+    _write_history(
+        present_without_ids,
+        [
+            {
+                "status": "finished",
+                "level": "all",
+                "finished_at": "2026-12-08T10:00:00+00:00",
+                "failed_test_ids": [],
+            }
+        ],
+    )
+    without_ids = sp._latest_failure_source(present_without_ids)
+    assert without_ids["status"] == "partial"
+    assert without_ids["reason"] == "history_present_without_ids"
+
+    assert missing["reason"] != without_ids["reason"]
+
+
+def test_d02_run_candidates_invokes_one_process_per_unique_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """M unique files cap the pytest invocations at M, never at N node-ids."""
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp.subprocess, "run", _fake_run)
+    candidates = [
+        "tests/test_a.py::test_one",
+        "tests/test_a.py::test_two",
+        "tests/test_a.py::test_three",
+        "tests/test_b.py::test_four",
+        "tests/test_b.py::test_five",
+        "tests/test_b.py::test_six",
+    ]
+    execution = sp._run_candidates(tmp_path, candidates)
+    assert execution["status"] == "green"
+    assert len(calls) == 2
+
+
+def test_d03_grouped_red_stops_before_the_next_file(tmp_path: Path) -> None:
+    """A red result in the first file's grouped run prevents the next file."""
+    repo = tmp_path
+    tests_dir = repo / "tests"
+    tests_dir.mkdir()
+    sentinel = repo / "file2_ran.txt"
+    (tests_dir / "test_file1.py").write_text(
+        "def test_red():\n    assert False\n\n\ndef test_green():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_file2.py").write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_marks_execution():\n"
+        f"    Path({sentinel.as_posix()!r}).write_text('ran')\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    candidates = [
+        "tests/test_file1.py::test_red",
+        "tests/test_file1.py::test_green",
+        "tests/test_file2.py::test_marks_execution",
+    ]
+    execution = sp._run_candidates(repo, candidates)
+    assert execution["status"] == "red"
+    assert execution["first_red"]["candidate"] == "tests/test_file1.py"
+    assert not sentinel.exists()
+
+
+def test_d04_find_runtime_text_consumers_detects_non_py_literal_reference(
+    tmp_path: Path,
+) -> None:
+    """A changed .agent/ yaml with no .py diff still surfaces its reader test."""
+    repo = tmp_path
+    (repo / ".agent" / "config").mkdir(parents=True)
+    yaml_path = repo / ".agent" / "config" / "guard_wiring_policy.yaml"
+    yaml_path.write_text("rules: []\n", encoding="utf-8")
+    tests_dir = repo / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_reads_yaml.py").write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_reads_yaml():\n"
+        "    content = Path('.agent/config/guard_wiring_policy.yaml').read_text()\n"
+        "    assert content\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_unrelated.py").write_text(
+        "def test_unrelated():\n    assert True\n", encoding="utf-8"
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    _git(
+        repo,
+        "add",
+        ".agent/config/guard_wiring_policy.yaml",
+        "tests/test_reads_yaml.py",
+        "tests/test_unrelated.py",
+    )
+    _git(repo, "commit", "-q", "-m", "initial")
+
+    consumers = sp.find_runtime_text_consumers(
+        repo, [".agent/config/guard_wiring_policy.yaml"]
+    )
+    assert consumers == ["tests/test_reads_yaml.py"]
+
+
+def test_d04_and_d05_preflight_includes_non_py_consumer_without_any_python_diff(
+    tmp_path: Path,
+) -> None:
+    """Mirrors the f898f512 case: a non-.py diff still surfaces its reader test.
+
+    Also covers d-05 on the mechanism that just fired: the report stays
+    ``is_gate=False`` and writes no canonical runner seal.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".agent" / "rules" / "common").mkdir(parents=True)
+    policy = repo / ".agent" / "rules" / "common" / "vuelo_pilares.md"
+    policy.write_text("# pilares\n", encoding="utf-8")
+    tests_dir = repo / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_pilares_fresh.py").write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_pilares_fresh():\n"
+        "    Path('.agent/rules/common/vuelo_pilares.md').read_text()\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    _git(
+        repo,
+        "add",
+        ".agent/rules/common/vuelo_pilares.md",
+        "tests/test_pilares_fresh.py",
+    )
+    _git(repo, "commit", "-q", "-m", "initial")
+    base = _git(repo, "rev-parse", "HEAD")
+    policy.write_text("# pilares actualizado\n", encoding="utf-8")
+    _git(repo, "add", ".agent/rules/common/vuelo_pilares.md")
+    _git(repo, "commit", "-q", "-m", "update policy")
+
+    seals_dir = repo / ".agent" / "runtime" / "pytest-safe"
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        history_path=seals_dir / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        execute=False,
+    )
+    assert "tests/test_pilares_fresh.py::test_pilares_fresh" in report["candidates"]
+    assert report["is_gate"] is False
+    assert not (seals_dir / "last-run.json").exists()
+    assert not (seals_dir / "last-run.log").exists()
+    assert not (seals_dir / "run_history.jsonl").exists()
+
+
+def test_d04_removing_the_new_source_drops_the_non_py_candidate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Control positivo: without the new source, the non-.py candidate is gone."""
+    repo = tmp_path
+    (repo / ".agent" / "config").mkdir(parents=True)
+    (repo / ".agent" / "config" / "guard_wiring_policy.yaml").write_text(
+        "rules: []\n", encoding="utf-8"
+    )
+    tests_dir = repo / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_reads_yaml.py").write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_reads_yaml():\n"
+        "    content = Path('.agent/config/guard_wiring_policy.yaml').read_text()\n"
+        "    assert content\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
+    report = sp.run_preflight(
+        repo,
+        history_path=tmp_path / "run_history.jsonl",
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=[".agent/config/guard_wiring_policy.yaml"],
+        execute=False,
+    )
+    assert "tests/test_reads_yaml.py::test_reads_yaml" not in report["candidates"]

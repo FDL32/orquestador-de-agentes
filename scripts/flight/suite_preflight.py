@@ -240,6 +240,87 @@ def find_related_tests_for_barrier(
     )
 
 
+NON_PY_RUNTIME_SUFFIXES = frozenset({".md", ".yaml", ".yml", ".json"})
+
+
+def find_runtime_text_consumers(
+    project_root: Path,
+    changed_files: Sequence[str],
+) -> list[str]:
+    """Find live tests that open a changed non-Python ``.agent/`` file by name.
+
+    Before: ``changed_files`` is the same normalized Git diff used by the
+        preflight; only ``.md``/``.yaml``/``.yml``/``.json`` paths under
+        ``.agent/`` are candidates, since those files have no AST to import.
+    During: scan every live test file's text for the changed path or its bare
+        file name as a literal substring; no YAML/Markdown parser is used.
+    After: return sorted unique test paths. A changed path referenced only via
+        a runtime-built variable (not a literal) is a declared limit, not a
+        bug: this mirrors the known textual-scan limit already declared for
+        ``find_related_tests_for_barrier``.
+
+    Known limits: matching a bare file name can over-include a test that only
+        builds an unrelated LOCAL fixture sharing that same generic name (for
+        example a test writing its own throwaway ``agents.json``). This is
+        the accepted direction for a non-gating discovery signal: an extra
+        candidate costs one additional focal run, while a missed real
+        importer (the defect WOT-2026-370d corrects) costs a late red in the
+        canonical suite.
+    """
+    source_files = {
+        _normalise_path(path)
+        for path in changed_files
+        if _normalise_path(path).startswith(".agent/")
+        and Path(_normalise_path(path)).suffix in NON_PY_RUNTIME_SUFFIXES
+    }
+    if not source_files:
+        return []
+
+    needles = source_files | {Path(path).name for path in source_files}
+    consumers: set[str] = set()
+    for test_file in _test_files(project_root):
+        path = project_root / Path(test_file)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        if any(needle in text for needle in needles):
+            consumers.add(test_file)
+    return sorted(consumers)
+
+
+def _source_non_py_consumers(changed_files: list[str], project_root: Path) -> dict:
+    """Build the non-Python ``.agent/`` runtime-text source and its fallback.
+
+    Additive to ``find_static_importers`` (WOT-2026-370d item 3): its result
+    is unioned into the final candidates, never replacing the AST importer
+    source.
+    """
+    consumer_files = find_runtime_text_consumers(project_root, changed_files)
+    tests = sorted(
+        {
+            nodeid
+            for path in consumer_files
+            for nodeid in _nodeids_for_file(project_root, path)
+        }
+    )
+    if tests:
+        return {
+            "status": "included",
+            "tests": tests,
+            "files": consumer_files,
+            "cause": "consumo textual de fichero no-.py bajo .agent/ detectado",
+        }
+    return {
+        "status": "partial",
+        "tests": [],
+        "files": [],
+        "cause": (
+            "ningún test abre por ruta literal un fichero no-.py bajo .agent/ del diff"
+        ),
+    }
+
+
 def _latest_failure_source(history_path: Path) -> dict:
     """Read the newest finished full-suite failure source by ``finished_at``.
 
@@ -253,6 +334,7 @@ def _latest_failure_source(history_path: Path) -> dict:
     if not history_path.exists():
         return {
             "status": "partial",
+            "reason": "history_missing",
             "tests": [],
             "cause": f"fuente de fallos previos ausente: {history_path}",
         }
@@ -261,6 +343,7 @@ def _latest_failure_source(history_path: Path) -> dict:
     except OSError as exc:
         return {
             "status": "partial",
+            "reason": "history_unreadable",
             "tests": [],
             "cause": f"fuente de fallos previos ilegible: {exc}",
         }
@@ -284,7 +367,8 @@ def _latest_failure_source(history_path: Path) -> dict:
             if aborted_seen
             else "fuente de fallos previos sin corrida finished level=all"
         )
-        return {"status": "partial", "tests": [], "cause": cause}
+        reason = "history_aborted_only" if aborted_seen else "history_without_full_run"
+        return {"status": "partial", "reason": reason, "tests": [], "cause": cause}
 
     latest = max(full_runs, key=lambda row: str(row.get("finished_at") or ""))
     failed = sorted(
@@ -297,11 +381,13 @@ def _latest_failure_source(history_path: Path) -> dict:
     if not failed:
         return {
             "status": "partial",
+            "reason": "history_present_without_ids",
             "tests": [],
             "cause": "última corrida completa sin fallos registrados",
         }
     return {
         "status": "included",
+        "reason": "included",
         "tests": failed,
         "cause": f"última corrida completa elegida por finished_at={latest.get('finished_at')!r}",
     }
@@ -386,9 +472,30 @@ def _source_importers(changed_files: list[str], project_root: Path) -> dict:
     }
 
 
-def _run_candidates(project_root: Path, candidates: list[str]) -> dict:
-    """Run candidates one at a time and stop at the first non-zero result."""
+def _group_candidates_by_file(candidates: list[str]) -> dict[str, list[str]]:
+    """Group candidate node-ids by their file, keeping first-seen file order.
+
+    Before: ``candidates`` are pytest node-ids or bare file paths.
+    During: split each candidate on its first ``::`` to recover the file.
+    After: return an ordered mapping of file path to its candidate node-ids.
+    """
+    groups: dict[str, list[str]] = {}
     for candidate in candidates:
+        file_path = candidate.split("::", 1)[0]
+        groups.setdefault(file_path, []).append(candidate)
+    return groups
+
+
+def _run_candidates(project_root: Path, candidates: list[str]) -> dict:
+    """Run candidates grouped by file, one pytest process per unique file.
+
+    Before: ``candidates`` may repeat a file across several node-ids.
+    During: invoke pytest once per unique file with all of that file's
+        candidate node-ids, stopping at the first file whose run is red.
+    After: return the same ``{"status", "first_red"}`` shape as before, now
+        reporting the file (not the node-id) that went red.
+    """
+    for file_path, nodeids in _group_candidates_by_file(candidates).items():
         result = subprocess.run(  # noqa: S603 - fixed pytest invocation
             [
                 sys.executable,
@@ -398,7 +505,7 @@ def _run_candidates(project_root: Path, candidates: list[str]) -> dict:
                 "-p",
                 "no:cacheprovider",
                 "--maxfail=1",
-                candidate,
+                *nodeids,
             ],
             cwd=project_root,
             capture_output=True,
@@ -407,12 +514,12 @@ def _run_candidates(project_root: Path, candidates: list[str]) -> dict:
         )
         if result.returncode:
             first_red = {
-                "candidate": candidate,
+                "candidate": file_path,
                 "exit_code": result.returncode,
                 "output_tail": result.stdout.splitlines()[-10:]
                 + result.stderr.splitlines()[-10:],
             }
-            print(f"[suite-preflight] PRIMER ROJO: {candidate}")
+            print(f"[suite-preflight] PRIMER ROJO: {file_path}")
             return {"status": "red", "first_red": first_red}
     return {"status": "green", "first_red": None}
 
@@ -478,8 +585,12 @@ def run_preflight(
             "cause": diff_cause,
         }
     importers = _source_importers(changed, root)
+    non_py_consumers = _source_non_py_consumers(changed, root)
     candidates = sorted(
-        set(previous["tests"]) | set(diff_source["tests"]) | set(importers["tests"])
+        set(previous["tests"])
+        | set(diff_source["tests"])
+        | set(importers["tests"])
+        | set(non_py_consumers["tests"])
     )
     execution = (
         _run_candidates(root, candidates)
@@ -487,7 +598,8 @@ def run_preflight(
         else {"status": "not_run", "first_red": None}
     )
     partial = any(
-        source["status"] == "partial" for source in (previous, diff_source, importers)
+        source["status"] == "partial"
+        for source in (previous, diff_source, importers, non_py_consumers)
     )
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -499,6 +611,7 @@ def run_preflight(
             "previous_failures": previous,
             "diff": diff_source,
             "importers": importers,
+            "non_py_consumers": non_py_consumers,
         },
         "candidates": candidates,
         "execution": execution,
