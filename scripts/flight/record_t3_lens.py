@@ -167,7 +167,7 @@ def _load_config() -> dict:
 
 def _find_candidate(config: dict, requested_key: str) -> tuple[dict, dict]:
     """Before: requested_key identifica una lente del panel.
-    During: resuelve de forma única por backend_key o registro_backend_key.
+    During: resuelve de forma única por backend_key exacto.
     After: devuelve candidato e identidad derivada del registro.
     """
     assignments = config.get("asignaciones")
