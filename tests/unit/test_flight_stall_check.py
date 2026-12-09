@@ -142,19 +142,6 @@ def _load(path=FSC_PATH, name="flight_stall_check_ut"):
     return mod
 
 
-def test_277d_d03_im_tr_ticket_accepts_two_letter_slot():
-    """d-03: ampliado, _im_tr_ticket deriva un slot de dos letras."""
-    mod = _load()
-    assert mod._im_tr_ticket({"slot": "089za"}) == "WOT-2026-089za"
-
-
-@pytest.mark.parametrize("slot", ("089zab", "275"))
-def test_277d_d04_im_tr_ticket_rejects_three_and_zero_letters(slot):
-    """d-04: fail-closed ante 3+ letras; sin regresion de dominio en 0 letras."""
-    mod = _load()
-    assert mod._im_tr_ticket({"slot": slot}) is None
-
-
 def _git(path, *args):
     subprocess.run(
         ["git", "-C", str(path), *GIT_ID, *args], check=True, capture_output=True

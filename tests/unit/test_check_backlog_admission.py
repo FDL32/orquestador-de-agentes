@@ -41,9 +41,12 @@ from scripts import (
 from scripts.flight import (
     build_ticket,
     check_latido_alert_wiring,
+    check_pilares_views_fresh,
     close_pipeline,
     cola_apta,
+    flight_stall_check,
     registry_ops,
+    verify_delivery,
 )
 from scripts.prepush_check import run_backlog_admission_check
 
@@ -382,6 +385,77 @@ def _ob_backlog_ref_is_valid(monkeypatch, reference: str) -> bool:
         {"cierre_vuelo": True},
     )
     return result["verdict"] == "GREEN"
+
+
+def _d01_d02_activity_tree(tmp_path: Path, debt: str, *, with_followup: bool) -> Path:
+    docs = tmp_path / ".agent" / "rules" / "common"
+    docs.mkdir(parents=True)
+    target = docs / "activity.md"
+    lines = [
+        "<"
+        + "!-- ACTIVIDAD: "
+        + f"A-01 | derivar el latido | PARCIAL | dueno=aqui | deuda={debt} -->"
+    ]
+    if with_followup:
+        lines.append("procedimiento real tras el ancla")
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return tmp_path
+
+
+def test_277d_d01_debt_fullmatch_accepts_two_letters(tmp_path: Path) -> None:
+    """d-01: ampliado, fullmatch acepta sufijo de dos letras en PARCIAL."""
+    root = _d01_d02_activity_tree(tmp_path, "WOT-2026-089za", with_followup=True)
+    result = check_pilares_views_fresh.activity_anchor_index(root)
+    assert result["A-01"]["deuda"] == "WOT-2026-089za"
+
+
+@pytest.mark.parametrize("debt", ("WOT-2026-089zab", "WOT-2026-275"))
+def test_277d_d02_debt_fullmatch_rejects_three_and_zero_letters(
+    tmp_path: Path, debt: str
+) -> None:
+    """d-02: fail-closed ante 3+ letras; sin regresion de dominio en 0 letras."""
+    root = _d01_d02_activity_tree(tmp_path, debt, with_followup=False)
+    with pytest.raises(ValueError, match=r"R4.*activity\.md:1"):
+        check_pilares_views_fresh.activity_anchor_index(root)
+
+
+def test_277d_d03_im_tr_ticket_accepts_two_letter_slot() -> None:
+    """d-03: ampliado, _im_tr_ticket deriva un slot de dos letras."""
+    assert flight_stall_check._im_tr_ticket({"slot": "089za"}) == "WOT-2026-089za"
+
+
+@pytest.mark.parametrize("slot", ("089zab", "275"))
+def test_277d_d04_im_tr_ticket_rejects_three_and_zero_letters(slot: str) -> None:
+    """d-04: fail-closed ante 3+ letras; sin regresion de dominio en 0 letras."""
+    assert flight_stall_check._im_tr_ticket({"slot": slot}) is None
+
+
+def test_277d_d05_backlog_row_boundary_recognizes_two_letter_next_ticket(
+    tmp_path: Path,
+) -> None:
+    """d-05: ampliado, el limite de fila reconoce un siguiente ticket de dos letras."""
+    backlog = tmp_path / "backlog.md"
+    backlog.write_text(
+        "| x | WOT-2026-100a | Files Likely Touched: - foo.py |\n"
+        "| x | WOT-2026-089za | FUGA_NO_DEBE_APARECER |\n",
+        encoding="utf-8",
+    )
+    result = verify_delivery._backlog_row(backlog, "WOT-2026-100a")
+    assert "FUGA_NO_DEBE_APARECER" not in result
+
+
+def test_277d_d06_backlog_row_boundary_still_misses_three_letter_next_ticket(
+    tmp_path: Path,
+) -> None:
+    """d-06: gap preexistente de 3 letras, declarado como residuo, no se corrige."""
+    backlog = tmp_path / "backlog.md"
+    backlog.write_text(
+        "| x | WOT-2026-100a | Files Likely Touched: - foo.py |\n"
+        "| x | WOT-2026-089zab | FUGA_RESIDUO_DECLARADO |\n",
+        encoding="utf-8",
+    )
+    result = verify_delivery._backlog_row(backlog, "WOT-2026-100a")
+    assert "FUGA_RESIDUO_DECLARADO" in result
 
 
 def _consumer_match(entry: dict, value: str):

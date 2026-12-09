@@ -172,27 +172,6 @@ def test_activity_anchor_index_rejects_local_owner_on_last_line(
         activity_anchor_index(tmp_path)
 
 
-def test_277d_d01_debt_fullmatch_accepts_two_letters(tmp_path: Path) -> None:
-    """d-01: ampliado, fullmatch acepta sufijo de dos letras en PARCIAL."""
-    _write_activity_tree(
-        tmp_path,
-        _activity_line(state="PARCIAL", debt="WOT-2026-089za"),
-        "procedimiento real tras el ancla",
-    )
-    result = activity_anchor_index(tmp_path)
-    assert result["A-01"]["deuda"] == "WOT-2026-089za"
-
-
-@pytest.mark.parametrize("debt", ("WOT-2026-089zab", "WOT-2026-275"))
-def test_277d_d02_debt_fullmatch_rejects_three_and_zero_letters(
-    tmp_path: Path, debt: str
-) -> None:
-    """d-02: fail-closed ante 3+ letras; sin regresion de dominio en 0 letras."""
-    _write_activity_tree(tmp_path, _activity_line(state="PARCIAL", debt=debt))
-    with pytest.raises(ValueError, match=r"R4.*activity\.md:1"):
-        activity_anchor_index(tmp_path)
-
-
 def test_activity_map_is_generated_and_part_of_freshness_contract(
     tmp_path: Path,
 ) -> None:

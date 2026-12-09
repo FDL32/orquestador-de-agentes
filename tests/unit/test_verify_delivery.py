@@ -9,34 +9,6 @@ from pathlib import Path
 from scripts.flight import verify_delivery
 
 
-def test_277d_d05_backlog_row_boundary_recognizes_two_letter_next_ticket(
-    tmp_path: Path,
-) -> None:
-    """d-05: ampliado, el limite de fila reconoce un siguiente ticket de dos letras."""
-    backlog = tmp_path / "backlog.md"
-    backlog.write_text(
-        "| x | WOT-2026-100a | Files Likely Touched: - foo.py |\n"
-        "| x | WOT-2026-089za | FUGA_NO_DEBE_APARECER |\n",
-        encoding="utf-8",
-    )
-    result = verify_delivery._backlog_row(backlog, "WOT-2026-100a")
-    assert "FUGA_NO_DEBE_APARECER" not in result
-
-
-def test_277d_d06_backlog_row_boundary_still_misses_three_letter_next_ticket(
-    tmp_path: Path,
-) -> None:
-    """d-06: gap preexistente de 3 letras, declarado como residuo, no se corrige."""
-    backlog = tmp_path / "backlog.md"
-    backlog.write_text(
-        "| x | WOT-2026-100a | Files Likely Touched: - foo.py |\n"
-        "| x | WOT-2026-089zab | FUGA_RESIDUO_DECLARADO |\n",
-        encoding="utf-8",
-    )
-    result = verify_delivery._backlog_row(backlog, "WOT-2026-100a")
-    assert "FUGA_RESIDUO_DECLARADO" in result
-
-
 def _git(cwd: Path, *args: str) -> str:
     result = subprocess.run(
         ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
