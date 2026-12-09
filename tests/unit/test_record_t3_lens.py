@@ -160,6 +160,11 @@ def _scorecard_bytes(project_root: Path) -> bytes | None:
     return path.read_bytes() if path.exists() else None
 
 
+def _substantive_output(nonce: str) -> str:
+    """Construye una salida mínima que aporta prosa y conserva el nonce."""
+    return f"Incorrecto: hallazgo sustantivo para {nonce}."
+
+
 def _read_rows(project_root: Path) -> list[dict]:
     """Before: scorecard contiene JSONL válido.
     During: decodifica todas sus filas.
@@ -288,7 +293,10 @@ def test_record_registers_panel_identity_and_level_receipt(tmp_path):
     """m-01/m-13: una ronda conforme deja una fila auditable y autorizada."""
     nonce = _emit(tmp_path)
     output = tmp_path / "lente.txt"
-    content = f"Informe completo para {nonce}: APPROVE"
+    content = (
+        f"Incorrecto: la salida aporta una objecion sustantiva para {nonce}.\n\n"
+        "```cite\npath: scripts/real_module.py\nline: 1\nquote: import os\n```"
+    )
     output.write_text(content, encoding="utf-8")
 
     result = _run(tmp_path, output, nonce=nonce)
@@ -316,6 +324,63 @@ def test_record_registers_panel_identity_and_level_receipt(tmp_path):
     assert cle.validate_level_receipt(row) == {"ok": True, "reason": "nivel-gate"}
 
 
+def test_record_rejects_non_backend_key_with_explicit_message(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-invalid-backend-key")
+    output = tmp_path / "lente.txt"
+    output.write_text(f"Incorrecto: hallazgo para {nonce}.", encoding="utf-8")
+
+    result = _run(tmp_path, output, nonce=nonce, candidato="nan/qwen4-35b-a3b")
+
+    assert result.returncode == 1
+    assert "backend_key" in result.stderr
+    assert "lentes_p34" in result.stderr
+
+
+def test_record_rejects_mojibake_before_scorecard_append(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-mojibake")
+    output = tmp_path / "lente.txt"
+    output.write_text(
+        f"Incorrecto: texto corrupto {chr(0x00C3)}{chr(0x00A9)} para {nonce}.",
+        encoding="utf-8",
+    )
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 1
+    assert "mojibake" in result.stderr
+    assert _scorecard_bytes(tmp_path) == before
+
+
+def test_record_rejects_nonce_and_cite_without_substantive_prose(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-neutral")
+    output = tmp_path / "lente.txt"
+    output.write_text(
+        f"{nonce}\n\n```cite\npath: scripts/real_module.py\nline: 1\nquote: import os\n```",
+        encoding="utf-8",
+    )
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 1
+    assert "no_contribution" in result.stderr
+
+
+def test_record_warns_on_self_declared_utc_but_registers(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-utc-warning")
+    output = tmp_path / "lente.txt"
+    output.write_text(
+        f"Inicio UTC: 2026-12-09T10:00Z\nIncorrecto: hallazgo sustantivo para {nonce}.\n\n"
+        "```cite\npath: scripts/real_module.py\nline: 1\nquote: import os\n```",
+        encoding="utf-8",
+    )
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 0, result.stderr
+    assert "UTC autodeclarado" in result.stdout
+
+
 def test_ba268_orden_explicita_registra_premium_con_peticion(tmp_path):
     """Before: BA268 es premium y supera el techo medio del MANAGER_REVIEW.
     During: registra el candidato explícito cuya orden aporta autoridad UUID.
@@ -323,7 +388,7 @@ def test_ba268_orden_explicita_registra_premium_con_peticion(tmp_path):
     """
     nonce = _emit(tmp_path, nonce="nonce-ba268")
     output = tmp_path / "ba268.txt"
-    output.write_text(nonce, encoding="utf-8")
+    output.write_text(_substantive_output(nonce), encoding="utf-8")
     result = rtl.record(_record_args(tmp_path, output, nonce, "BA268"))
 
     assert result == 0
@@ -394,7 +459,7 @@ def test_cli_bootstraps_from_cold_start_outside_repo(tmp_path):
 
     nonce = _emit(tmp_path, nonce="nonce-cold-start")
     output = tmp_path / "cold-start.txt"
-    output.write_text(f"Informe completo para {nonce}: APPROVE", encoding="utf-8")
+    output.write_text(_substantive_output(nonce), encoding="utf-8")
     record_result = _run(
         tmp_path,
         output,
@@ -456,7 +521,7 @@ def test_unreadable_runtime_ledger_is_rc2_without_append(tmp_path, artifact):
     """m-02: scorecard y nonces ilegibles son no medibles y no se anexan."""
     nonce = _emit(tmp_path)
     output = tmp_path / "lente.txt"
-    output.write_text(nonce, encoding="utf-8")
+    output.write_text(_substantive_output(nonce), encoding="utf-8")
     if artifact == "scorecard":
         ledger = tmp_path / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
         ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -513,7 +578,7 @@ def test_backend_identity_comes_from_registry(tmp_path):
     key = _distinct_registered_lens_key(config)
     nonce = _emit(tmp_path, nonce="nonce-gemini")
     output = tmp_path / "gemini.txt"
-    output.write_text(nonce, encoding="utf-8")
+    output.write_text(_substantive_output(nonce), encoding="utf-8")
 
     result = _run(tmp_path, output, nonce=nonce, candidato=key)
 
@@ -536,12 +601,12 @@ def test_issuer_backend_key_is_not_counted_but_other_candidate_is(tmp_path):
         nonce="nonce-issuer",
     )
     issuer_output = tmp_path / "issuer.txt"
-    issuer_output.write_text(nonce, encoding="utf-8")
+    issuer_output.write_text(_substantive_output(nonce), encoding="utf-8")
     assert _run(tmp_path, issuer_output, nonce=nonce, candidato="BA258").returncode == 0
 
     gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
     other_output = tmp_path / "other.txt"
-    other_output.write_text(nonce, encoding="utf-8")
+    other_output.write_text(_substantive_output(nonce), encoding="utf-8")
     assert (
         _run(tmp_path, other_output, nonce=nonce, candidato=gemini_key).returncode == 0
     )
@@ -556,7 +621,7 @@ def test_two_registered_lenses_pass_audit_commit_and_missing_receipt_fails(tmp_p
     gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
     for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
         output = tmp_path / f"{name}.txt"
-        output.write_text(nonce, encoding="utf-8")
+        output.write_text(_substantive_output(nonce), encoding="utf-8")
         result = _run(tmp_path, output, nonce=nonce, candidato=key)
         assert result.returncode == 0, result.stderr
 
@@ -601,7 +666,7 @@ def test_m07_check_family_subprocess_counts_registered_t3_lenses(tmp_path):
     gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
     for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
         output = destination / f"{name}.txt"
-        output.write_text(nonce, encoding="utf-8")
+        output.write_text(_substantive_output(nonce), encoding="utf-8")
         result = _run(destination, output, commit=tip, nonce=nonce, candidato=key)
         assert result.returncode == 0, result.stderr
 

@@ -95,6 +95,10 @@ con:
 
     python scripts/flight/record_t3_lens.py record --project-root <destino> --ticket <ticket> --commit-sha <sha> --loop-id UNI-2 --nonce <nonce> --candidato <clave-del-panel> --veredicto <APPROVE|CHANGES|BLOQUEA> --salida <fichero-salida> --thread-id <hilo-T3>
 
+En `lentes_p34`, `<clave-del-panel>` es el `backend_key` literal (por ejemplo,
+`BA273`). `registro_backend_key` se usa en otro bloque de `.agent/config/agents.json`,
+el de candidatos con `"tipo": "t3_session"`, fuera de `lentes_p34`.
+
 El registrador ata la fila del scorecard al commit, al nonce, a la identidad
 del panel y al hilo T3; la independencia es operacional, no criptográfica. La
 integración vuelve a ser scripts/flight/integrate_ticket.py, por fast-forward

@@ -25,11 +25,16 @@ from scripts.check_loop_execution import (  # noqa: E402
     effective_eligible,
     load_eligible_coverage,
 )
+from scripts.encoding_guard import find_mojibake  # noqa: E402
 from scripts.ensemble_dispatch import (  # noqa: E402
     append_scorecard,
     derive_usage,
     load_motor_config,
     read_emitted_nonces,
+)
+from scripts.filter_lens_output import (  # noqa: E402
+    classify_verdict,
+    detect_self_declared_utc,
 )
 from scripts.flight import resolver_asignacion  # noqa: E402
 
@@ -88,6 +93,23 @@ def _read_output(path: Path) -> str:
     if not content:
         raise RecordError("salida vacía")
     return content
+
+
+def _validate_output_content(content: str) -> list[str]:
+    """Valida aportación y devuelve las marcas UTC autodeclaradas.
+
+    Before: `content` contiene una salida UTF-8 no vacía con nonce.
+    During: rechaza mojibake y salidas neutrales antes del scorecard.
+    After: devuelve marcas UTC para emitir un aviso no bloqueante.
+    """
+    mojibake = find_mojibake(content)
+    if mojibake:
+        raise RecordError(f"mojibake detectado en la salida: {mojibake[0]!r}")
+    if classify_verdict(content) == "neutral":
+        raise RecordError(
+            "no_contribution: la salida no aporta prosa sustantiva (solo nonce/cite)"
+        )
+    return detect_self_declared_utc(content)
 
 
 def _read_nonces(project_root: Path) -> list[dict]:
@@ -155,13 +177,12 @@ def _find_candidate(config: dict, requested_key: str) -> tuple[dict, dict]:
         candidate
         for candidate in candidates
         if candidate.get("backend_key") == requested_key
-        or (
-            candidate.get("tipo") == "t3_session"
-            and candidate.get("registro_backend_key") == requested_key
-        )
     ]
     if len(matches) != 1:
-        raise RecordError(f"candidato fuera de lentes_p34 o no único: {requested_key}")
+        raise RecordError(
+            "candidato invalido para lentes_p34: se esperaba un backend_key "
+            f"(ej. BA273), recibido {requested_key!r}"
+        )
     try:
         info = resolver_asignacion.candidate_info(matches[0], registry["backend_keys"])
     except (KeyError, TypeError, ValueError) as exc:
@@ -257,6 +278,9 @@ def record(args: argparse.Namespace) -> int:
         content = _read_output(args.salida)
         if args.nonce not in content:
             raise RecordError("la salida no contiene el nonce literal")
+        utc_markers = _validate_output_content(content)
+        if utc_markers:
+            print(f"AVISO: UTC autodeclarado por la lente: {utc_markers}")
         if args.veredicto not in VERDICTS:
             raise RecordError(f"veredicto inválido: {args.veredicto}")
 

@@ -4,5 +4,6 @@ FICHEROS A LEER: Lista exacta de rutas (absolutas o relativas al root que declar
 ACCESO AL BACKLOG: Responde `si` + ruta exacta al backlog, o `no`.
 TAREA: Una frase que describa una tarea concreta, sin ambigüedad de alcance.
 RESPUESTA ACOTADA: Vocabulario cerrado: `SI` / `NO` / `NO VERIFICABLE`. Tope: 200 palabras.
+El Inicio/Fin UTC lo estampa siempre quien despacha la lente, mediante `date -u`, nunca la propia lente.
 
 Ejemplo de uso: completa las cuatro claves antes de enviar el encargo y conserva las rutas tal como fueron declaradas.

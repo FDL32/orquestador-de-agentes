@@ -35,6 +35,16 @@ def _load_filter():
 flo = _load_filter()
 
 
+def test_detect_self_declared_utc_finds_start_and_end_markers():
+    assert flo.detect_self_declared_utc("Inicio UTC: 2026-12-09T10:00Z\nFin UTC: ahora")
+
+
+def test_detect_self_declared_utc_ignores_unrelated_text():
+    assert (
+        flo.detect_self_declared_utc("La lente comenzó y terminó correctamente.") == []
+    )
+
+
 def _receipt(path: str, *, verdict: str) -> str:
     """Salida de lente con bloque ```receipt (el schema que valida el reuso)."""
     return (

@@ -89,7 +89,14 @@ def _record_candidate(
         nonce=f"nonce-{candidate.lower()}",
     )[0]
     output = tmp_path / "lens.txt"
-    output.write_text(nonce, encoding="utf-8")
+    output.write_text(
+        f"Confirmado: la resolucion de nivel aplica segun el registro.\n\n"
+        f"{nonce}\n\n"
+        "```cite\npath: scripts/filter_lens_output.py\nline: 1\n"
+        'quote: """Filtro de RUIDO sobre la SALIDA de una lente del ensemble (WOT-2026-027o).\n'
+        "```",
+        encoding="utf-8",
+    )
     previous = rtl._load_config
     rtl._load_config = lambda: config
     try:

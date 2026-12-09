@@ -218,6 +218,22 @@ def classify_verdict(text: str) -> str:
     return "neutral"
 
 
+_SELF_DECLARED_UTC_RE = re.compile(
+    r"^\s*(?:[-*>#\s]*)?(Inicio UTC|Fin UTC)\s*:",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def detect_self_declared_utc(text: str) -> list[str]:
+    """Detecta marcas UTC que una lente se atribuye a sí misma.
+
+    Before: `text` es la salida cruda de una lente.
+    During: busca únicamente los encabezados de Inicio/Fin UTC al comienzo de línea.
+    After: devuelve los nombres de las marcas encontradas, o una lista vacía.
+    """
+    return _SELF_DECLARED_UTC_RE.findall(text)
+
+
 def _candidate_roots(root: Path, extra_roots: Sequence[Path] | None) -> list[Path]:
     """Roots contra los que se intenta resolver una cita, en orden y sin duplicar.
 
