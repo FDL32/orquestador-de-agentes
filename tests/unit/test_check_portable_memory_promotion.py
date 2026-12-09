@@ -325,6 +325,39 @@ def test_non_repo_root_is_a_tool_error_not_a_finding(tmp_path: Path) -> None:
     )
 
 
+def test_168b_tool_usage_without_identity_and_free_prose_is_an_orphan(
+    tmp_path: Path,
+) -> None:
+    """WOT-2026-168b P34: topic alone must not hide a real lesson.
+
+    Before: a ``tool_usage`` record without identity was excluded from orphan
+        detection regardless of whether its signal looked like telemetry.
+    During: runs the guard with a manually written ``tool_usage`` lesson whose
+        signal is free prose and has neither ``id`` nor ``source_ticket``.
+    After: the free-prose lesson remains an orphan (exit 4) and is reported.
+    """
+    repo = _make_repo(tmp_path)
+    real_lesson = {
+        "timestamp": "2026-07-12T10:00:00Z",
+        "topic": "tool_usage",
+        "signal": (
+            "Se descubrio que el topic tool_usage tambien puede etiquetar una "
+            "nota manual sobre patrones de uso de herramientas, sin id ni ticket"
+        ),
+        "source": "manual-note",
+        "applies_to": "all",
+        "confidence": 0.9,
+        "domain": "review-quality",
+    }
+    _write(repo / OBS_REL, [real_lesson])
+    _write(repo / _archive_rel(), [])
+
+    result = _run(repo)
+
+    assert result.returncode == EXIT_ORPHANS, result.stdout
+    assert "tool_usage" in result.stdout
+
+
 def test_corrupt_jsonl_is_a_tool_error(tmp_path: Path) -> None:
     repo = _make_repo(tmp_path)
     obs = repo / OBS_REL
