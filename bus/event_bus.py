@@ -69,6 +69,19 @@ class _EventBusLock:
     Before: multiple EventBus threads or processes may target one runtime directory.
     During: an RLock is acquired first, then a separate lock file is retried.
     After: both locks are released in reverse order; timeout never degrades silently.
+
+    Known limits (WOT-2026-264a):
+    - The RLock is per-instance, not per-path: two separate EventBus instances
+      pointing at the same runtime_dir from the SAME process rely only on the
+      OS file lock for exclusion, not on this RLock. The file lock still fails
+      closed (TimeoutError) in that case, so correctness holds, but contention
+      between same-process instances is not covered by a dedicated test.
+    - Unlike filelock.FileLock, a nested `with` on the SAME instance within the
+      SAME thread is not reentrant at the file-lock layer: the RLock would let
+      the second entry through, but the OS lock retry would then time out
+      against itself. No code path nests today (emit and
+      archive_ticket_events are the only two call sites and do not call each
+      other), so this is a latent constraint, not an active bug.
     """
 
     def __init__(
@@ -700,6 +713,21 @@ class EventBus:
             - archived_count: number of events moved in THIS call
             - archive_path: path to archive file
             - kept_count: number of events remaining in active bus
+
+        Known limits (WOT-2026-264a):
+        - A hard crash between the archive file's os.replace and the live
+          file's os.replace can leave an orphaned `events_*.jsonl.tmp` file in
+          runtime_dir (the live-file temp was created but never replaced nor
+          cleaned up by the except-handler, which a hard crash never runs).
+          This is disk litter, not data loss or corruption: the live file
+          still holds every event the archive now has too, and the dedupe
+          below makes a retry converge without duplicating them.
+        - archived_count and message still report len(ticket_events) (the
+          live events found for this ticket in THIS call), not the count
+          after the event_id dedupe against existing_archived. This matches
+          the pre-existing contract and the tests that assert on it; it can
+          read as "more than what was actually new" on a retry after a
+          partial failure.
         """
         # Ensure archive directory exists
         archive_dir = self.runtime_dir / "archive"
