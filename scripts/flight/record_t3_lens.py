@@ -20,7 +20,11 @@ if str(_AGENT_DIR) not in sys.path:
     sys.path.append(str(_AGENT_DIR))
 
 from agents_config import AgentsConfigError  # noqa: E402
-from scripts.check_loop_execution import LEVEL_GATE_VERSION  # noqa: E402
+from scripts.check_loop_execution import (  # noqa: E402
+    LEVEL_GATE_VERSION,
+    effective_eligible,
+    load_eligible_coverage,
+)
 from scripts.ensemble_dispatch import (  # noqa: E402
     append_scorecard,
     derive_usage,
@@ -65,6 +69,10 @@ def _parser() -> argparse.ArgumentParser:
     record.add_argument("--veredicto", required=True)
     record.add_argument("--salida", type=Path, required=True)
     record.add_argument("--thread-id", required=True)
+    check_eligible_parser = commands.add_parser("check-eligible")
+    check_eligible_parser.add_argument("--candidato", required=True)
+    check_eligible_parser.add_argument("--loop-id", required=True)
+    check_eligible_parser.add_argument("--delivery-authority", default="repo_motor")
     return parser
 
 
@@ -290,13 +298,63 @@ def record(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_eligible(args: argparse.Namespace) -> int:
+    """Before: args identifica un candidato y un loop activo.
+    During: consulta la cobertura elegible declarada sin leer ni escribir artefactos de ronda.
+    After: imprime el veredicto de cobertura y devuelve rc 0, o rc 1/2 ante rechazo o ilegibilidad.
+    """
+    try:
+        config = _load_config()
+        shape = config["ensemble_registry"]["loop_shapes"].get(args.loop_id)
+        if not isinstance(shape, dict) or shape.get("status") != "active":
+            raise RecordError(f"loop_id no activo: {args.loop_id}")
+        _candidate, info = _find_candidate(config, args.candidato)
+        backend_key = info["backend_key"]
+        if not backend_key:
+            raise RecordError("el candidato no tiene backend_key de registro")
+
+        phase = "MANAGER_REVIEW"
+        entry, reason, key = load_eligible_coverage(
+            config, phase, args.delivery_authority
+        )
+        if entry is None and reason is None:
+            print(
+                "SIN_COBERTURA_DECLARADA "
+                f"backend_key={backend_key} "
+                f"clave=MANAGER_REVIEW:{args.delivery_authority}"
+            )
+            return 0
+        if entry is None and reason is not None:
+            raise RecordError(f"eligible_coverage invalida para {key}: {reason}")
+
+        eligible, _removed = effective_eligible(entry, config)
+        if backend_key in eligible:
+            print(f"ELEGIBLE backend_key={backend_key} clave={key}")
+            return 0
+        print(
+            f"NO_ELEGIBLE backend_key={backend_key} clave={key} "
+            f"acredita={','.join(sorted(eligible))}"
+        )
+        return 0
+    except UnreadableError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (RecordError, KeyError, TypeError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Before: argv es la línea de comandos del registrador.
-    During: argparse valida la forma y ejecuta record.
+    During: argparse valida la forma y ejecuta el subcomando solicitado.
     After: devuelve el código operativo; errores de argparse quedan en rc 2.
     """
     args = _parser().parse_args(argv)
-    return record(args)
+    if args.command == "record":
+        return record(args)
+    if args.command == "check-eligible":
+        return check_eligible(args)
+    raise RecordError(f"comando no soportado: {args.command}")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -638,3 +639,181 @@ def test_m07_check_family_subprocess_counts_registered_t3_lenses(tmp_path):
     )
     assert audited.returncode == 0, audited.stdout + audited.stderr
     assert audited.stdout.startswith("OK attest")
+
+
+def test_check_eligible_reports_not_eligible_for_ba267(capsys):
+    """Before: BA267 está registrado pero no acredita MANAGER_REVIEW del motor.
+    During: consulta el subcomando de elegibilidad con la autoridad explícita.
+    After: informa NO_ELEGIBLE y conserva rc 0.
+    """
+    result = rtl.main(
+        [
+            "check-eligible",
+            "--candidato",
+            "BA267",
+            "--loop-id",
+            "UNI-2",
+            "--delivery-authority",
+            "repo_motor",
+        ]
+    )
+
+    assert result == 0
+    output = capsys.readouterr().out
+    assert "NO_ELEGIBLE" in output
+    assert "backend_key=BA267" in output
+
+
+def test_check_eligible_reports_eligible_for_ba273(capsys):
+    """Before: BA273 figura en la cobertura declarada del motor.
+    During: ejecuta check-eligible contra UNI-2.
+    After: informa ELEGIBLE con rc 0.
+    """
+    result = rtl.main(
+        [
+            "check-eligible",
+            "--candidato",
+            "BA273",
+            "--loop-id",
+            "UNI-2",
+            "--delivery-authority",
+            "repo_motor",
+        ]
+    )
+
+    assert result == 0
+    assert "ELEGIBLE" in capsys.readouterr().out
+
+
+def test_check_eligible_reports_no_coverage_declared(capsys):
+    """Before: repo_destino no tiene entrada de cobertura declarada.
+    During: consulta la autoridad alternativa sin modificar configuración.
+    After: informa ausencia declarada y devuelve rc 0.
+    """
+    result = rtl.main(
+        [
+            "check-eligible",
+            "--candidato",
+            "BA273",
+            "--loop-id",
+            "UNI-2",
+            "--delivery-authority",
+            "repo_destino",
+        ]
+    )
+
+    assert result == 0
+    assert "SIN_COBERTURA_DECLARADA" in capsys.readouterr().out
+
+
+def test_check_eligible_default_delivery_authority_is_repo_motor(capsys):
+    """Before: la autoridad omitida debe ser repo_motor.
+    During: ejecuta la misma consulta sin el flag opcional.
+    After: BA273 conserva el veredicto ELEGIBLE.
+    """
+    result = rtl.main(["check-eligible", "--candidato", "BA273", "--loop-id", "UNI-2"])
+
+    assert result == 0
+    assert "ELEGIBLE" in capsys.readouterr().out
+
+
+def test_check_eligible_does_not_write_scorecard(monkeypatch, capsys):
+    """Before: el scorecard es un artefacto append-only potencialmente existente.
+    During: bloquea cualquier append y ejecuta la ruta de solo lectura.
+    After: no se llama append_scorecard y el artefacto permanece idéntico.
+    """
+    scorecard = ROOT / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    before = scorecard.read_bytes() if scorecard.exists() else None
+    calls = []
+
+    def fail_append(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("check-eligible no debe escribir el scorecard")
+
+    monkeypatch.setattr(rtl, "append_scorecard", fail_append)
+    assert (
+        rtl.main(["check-eligible", "--candidato", "BA273", "--loop-id", "UNI-2"]) == 0
+    )
+    capsys.readouterr()
+
+    after = scorecard.read_bytes() if scorecard.exists() else None
+    assert calls == []
+    assert after == before
+
+
+def test_check_eligible_imports_not_reimplements():
+    """Before: la lógica de cobertura es compartida por el guard canónico.
+    During: inspecciona el módulo productivo con AST.
+    After: exige importación y ausencia de reimplementación local.
+    """
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    function_names = {
+        node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+    }
+    imports = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and node.module
+        and node.module.endswith("check_loop_execution")
+    ]
+
+    assert not {"load_eligible_coverage", "effective_eligible"} & function_names
+    imported_names = {alias.name for node in imports for alias in node.names}
+    assert {"load_eligible_coverage", "effective_eligible"} <= imported_names
+
+
+def test_check_eligible_rc_matrix(capsys):
+    """Before: la CLI debe distinguir veredictos válidos de errores de entrada.
+    During: recorre candidatos y loop_id válidos e inválidos.
+    After: devuelve 0 para ambos veredictos y 1 para cada rechazo.
+    """
+    cases = [
+        (["BA273", "UNI-2"], 0),
+        (["BA267", "UNI-2"], 0),
+        (["NOPE", "UNI-2"], 1),
+        (["BA273", "NOPE-LOOP"], 1),
+    ]
+
+    for (candidate, loop_id), expected in cases:
+        result = rtl.main(
+            [
+                "check-eligible",
+                "--candidato",
+                candidate,
+                "--loop-id",
+                loop_id,
+            ]
+        )
+        assert result == expected
+        capsys.readouterr()
+
+
+def test_check_eligible_mutant_inverts_verdict(tmp_path, monkeypatch, capsys):
+    """Before: BA273 es elegible según el agents.json versionado.
+    During: muta solo una copia temporal de la configuración y repite la consulta.
+    After: el veredicto se invierte y el fichero original queda intacto.
+    """
+    source = ROOT / ".agent" / "config" / "agents.json"
+    original = source.read_bytes()
+    copied = tmp_path / "agents.json"
+    shutil.copy2(source, copied)
+    config_mutated = json.loads(copied.read_text(encoding="utf-8"))
+    eligible = config_mutated["ensemble_registry"]["eligible_coverage"][
+        "MANAGER_REVIEW:repo_motor"
+    ]["backend_keys"]
+    eligible.remove("BA273")
+
+    baseline = rtl.main(
+        ["check-eligible", "--candidato", "BA273", "--loop-id", "UNI-2"]
+    )
+    baseline_output = capsys.readouterr().out
+    monkeypatch.setattr(rtl, "_load_config", lambda: config_mutated)
+    mutated = rtl.main(["check-eligible", "--candidato", "BA273", "--loop-id", "UNI-2"])
+    mutated_output = capsys.readouterr().out
+
+    assert baseline == 0
+    assert "ELEGIBLE" in baseline_output
+    assert mutated == 0
+    assert "NO_ELEGIBLE" in mutated_output
+    assert source.read_bytes() == original
