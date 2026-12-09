@@ -975,6 +975,80 @@ def _primary_trigger_ficha(receipt: str = "") -> str:
     )
 
 
+def _flt_script_ficha(*paths: str) -> str:
+    """Build a conforming ficha with the requested FLT bullets."""
+    return (
+        FICHA_CARRIL_CONFORME
+        + "## Files Likely Touched\n"
+        + "".join(f"- {path}\n" for path in paths)
+    )
+
+
+def test_check_ficha_warns_flt_new_script_without_counter(
+    tmp_path: Path, capsys
+) -> None:
+    """An absent scripts/*.py FLT path emits a non-blocking warning."""
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(_flt_script_ficha("scripts/zz_tmp_nuevo.py"), encoding="utf-8")
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    assert (
+        "AVISO: flt_scripts_sin_contador: scripts/zz_tmp_nuevo.py declarado en FLT "
+        "sin tests/unit/test_152b2_link_readers_bom.py"
+    ) in capsys.readouterr().out
+
+
+def test_check_ficha_no_warning_when_counter_present(tmp_path: Path, capsys) -> None:
+    """The exact counter bullet suppresses the warning for absent scripts."""
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(
+        _flt_script_ficha(
+            "scripts/zz_tmp_nuevo.py", "tests/unit/test_152b2_link_readers_bom.py"
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    assert "flt_scripts_sin_contador" not in capsys.readouterr().out
+
+
+def test_check_ficha_no_warning_for_existing_scripts(tmp_path: Path, capsys) -> None:
+    """An existing scripts/*.py FLT path is not a new-script candidate."""
+    script = tmp_path / "scripts" / "check_loop_execution.py"
+    script.parent.mkdir()
+    script.write_text("# existing\n", encoding="utf-8")
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(
+        _flt_script_ficha("scripts/check_loop_execution.py"), encoding="utf-8"
+    )
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    assert "flt_scripts_sin_contador" not in capsys.readouterr().out
+
+
+def test_check_ficha_disk_check_uses_real_tree(tmp_path: Path, capsys) -> None:
+    """The warning changes when the candidate is created in the checked root."""
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(_flt_script_ficha("scripts/zz_tmp_nuevo.py"), encoding="utf-8")
+    args = ["--git-root", str(tmp_path), "--check-ficha", str(ficha)]
+
+    assert cba.main(args) == 0
+    assert "flt_scripts_sin_contador" in capsys.readouterr().out
+
+    candidate = tmp_path / "scripts" / "zz_tmp_nuevo.py"
+    candidate.parent.mkdir()
+    candidate.write_text("# now exists\n", encoding="utf-8")
+
+    assert cba.main(args) == 0
+    assert "flt_scripts_sin_contador" not in capsys.readouterr().out
+
+
 def test_wot_2026_231f_explicit_range_applies_primary_source(
     monkeypatch, tmp_path, capsys
 ):

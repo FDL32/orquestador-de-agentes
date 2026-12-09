@@ -803,6 +803,46 @@ def _primary_source_trigger(ficha_text: str) -> str | None:
     return None
 
 
+def check_flt_scripts_counter(ficha_text: str, root: Path) -> list[str]:
+    """Detecta scripts nuevos declarados en FLT sin su contador de pruebas.
+
+    Before: ``ficha_text`` contiene una ficha y ``root`` es la raíz del árbol
+        donde debe comprobarse la existencia de las rutas declaradas.
+    During: recorre únicamente la sección ``Files Likely Touched`` y recoge
+        bullets de ``scripts/*.py`` inexistentes, junto con el contador exacto.
+    After: devuelve avisos informativos para candidatos sin contador, sin
+        producir nunca un código de salida ni validar otras secciones.
+    """
+    in_flt = False
+    flt_paths: list[str] = []
+    for line in ficha_text.splitlines():
+        if re.fullmatch(
+            r"\s*##\s+(?:\d+[.)]?\s+)?Files Likely Touched\s*",
+            line,
+            re.IGNORECASE,
+        ):
+            in_flt = True
+            continue
+        if in_flt and re.match(r"\s*##\s+", line):
+            break
+        if in_flt and line.lstrip().startswith(("-", "*")):
+            bullet = line.lstrip()[1:].strip()
+            path = bullet.split()[0] if bullet else ""
+            normalized = path.strip().strip("`*-").rstrip(".,;:)")
+            flt_paths.append(normalized)
+
+    counter_path = "tests/unit/test_152b2_link_readers_bom.py"
+    if counter_path in flt_paths:
+        return []
+    return [
+        f"AVISO: flt_scripts_sin_contador: {path} declarado en FLT sin {counter_path}"
+        for path in flt_paths
+        if path.startswith("scripts/")
+        and path.endswith(".py")
+        and not (root / path).exists()
+    ]
+
+
 def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | None:
     """Aplica PRIMARY_SOURCE_CHECK a una alta posterior al cutoff.
 
@@ -963,7 +1003,9 @@ def _run_tr_lenses_cli(parser: argparse.ArgumentParser, ficha: Path | None) -> i
     return code
 
 
-def _run_ficha_contract_cli(parser: argparse.ArgumentParser, ficha: Path | None) -> int:
+def _run_ficha_contract_cli(
+    parser: argparse.ArgumentParser, ficha: Path | None, root: Path
+) -> int:
     """Ejecuta el modo CLI del contrato estructural de la ficha.
 
     Before: ``ficha`` es la ruta pasada con ``--check-ficha``.
@@ -976,6 +1018,7 @@ def _run_ficha_contract_cli(parser: argparse.ArgumentParser, ficha: Path | None)
         parser.error("--check-ficha exige una ruta")
     try:
         text = ficha.read_text(encoding="utf-8")
+        aviso_lines = check_flt_scripts_counter(text, root)
         code, contract_lines, marker, _cause = check_ficha_contract(text)
         carril_code, carril_lines, _carril, _carril_cause = check_ficha_carril(text)
         lens_code = 0
@@ -1001,7 +1044,11 @@ def _run_ficha_contract_cli(parser: argparse.ArgumentParser, ficha: Path | None)
     except (OSError, UnicodeDecodeError) as exc:
         print(f"MEDICION_FALLIDA: {exc}")
         return 2
-    print("\n".join([*contract_lines, *carril_lines, *lens_lines, *family_lines]))
+    print(
+        "\n".join(
+            [*aviso_lines, *contract_lines, *carril_lines, *lens_lines, *family_lines]
+        )
+    )
     return max(code, carril_code, lens_code, family_code)
 
 
@@ -2737,7 +2784,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     if args.check_tr_lenses:
         return _run_tr_lenses_cli(parser, args.ficha)
     if args.check_ficha is not None:
-        return _run_ficha_contract_cli(parser, args.check_ficha)
+        return _run_ficha_contract_cli(
+            parser, args.check_ficha, root=args.git_root or Path.cwd()
+        )
 
     repo = (args.git_root or Path.cwd()).resolve()
     surfaces = [args.backlog_file] + (args.archive_file or list(DEFAULT_ARCHIVES))
