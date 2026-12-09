@@ -134,7 +134,7 @@ def _backlog_row(backlog: Path, ticket: str) -> str:
         raise ValueError("backlog: ticket row not found")
     end = len(lines)
     for index in range(start + 1, len(lines)):
-        if re.match(r"^\|\s*[^|]+\|\s*WOT-\d{4}-\d+[a-z]\s*\|", lines[index]):
+        if re.match(r"^\|\s*[^|]+\|\s*WOT-\d{4}-\d+[a-z]{1,2}\s*\|", lines[index]):
             end = index
             break
     row = " ".join(line.strip() for line in lines[start:end])

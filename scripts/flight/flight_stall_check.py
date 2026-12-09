@@ -4156,7 +4156,7 @@ def _im_tr_ticket(session):
     slot = session.get("slot")
     if not isinstance(slot, str):
         return None
-    match = re.search(r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])", slot)
+    match = re.search(r"(?<!\d)(\d{3}[a-z]{1,2})(?![a-z0-9])", slot)
     return f"WOT-2026-{match.group(1)}" if match else None
 
 

@@ -322,17 +322,21 @@ STRICT_ID_CONSUMERS = (
         "module": "scripts.flight.check_pilares_views_fresh",
         "attribute": "deuda WOT fullmatch",
         "regex": None,
-        "scope": "out-of-scope",
-        "reason": _REASON_277D,
+        "match": "production-call",
+        "current_patterns": (r"WOT-\d{4}-\d{3}[a-z]{1,2}",),
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
         "source": _REPO_ROOT / "scripts/flight/check_pilares_views_fresh.py",
         "legacy_patterns": (r"WOT-\d{4}-\d{3}[a-z]",),
     },
     {
         "module": "scripts.flight.flight_stall_check",
-        "attribute": "_ticket_from_session.slot search",
+        "attribute": "_im_tr_ticket.slot search",
         "regex": None,
-        "scope": "out-of-scope",
-        "reason": _REASON_277D,
+        "match": "production-call",
+        "current_patterns": (r"(?<!\d)(\d{3}[a-z]{1,2})(?![a-z0-9])",),
+        "accepted": ("089za",),
+        "rejected": ("089zab",),
         "source": _REPO_ROOT / "scripts/flight/flight_stall_check.py",
         "legacy_patterns": (r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])",),
     },
@@ -340,8 +344,10 @@ STRICT_ID_CONSUMERS = (
         "module": "scripts.flight.verify_delivery",
         "attribute": "backlog row end match",
         "regex": None,
-        "scope": "out-of-scope",
-        "reason": _REASON_277D,
+        "match": "production-call",
+        "current_patterns": (r"WOT-\d{4}-\d+[a-z]{1,2}",),
+        "accepted": ("| x | WOT-2026-089za |",),
+        "rejected": ("| x | WOT-2026-089zab |",),
         "source": _REPO_ROOT / "scripts/flight/verify_delivery.py",
         "legacy_patterns": (r"WOT-\d{4}-\d+[a-z]",),
     },
@@ -492,8 +498,8 @@ def test_277b_b06_consumer_matrix_has_no_silent_divergence(monkeypatch):
     lax_no_change = [
         entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") == "lax-no-change"
     ]
-    assert len(in_scope) == 19
-    assert len(out_of_scope) == 4
+    assert len(in_scope) == 22
+    assert len(out_of_scope) == 1
     assert len(lax_no_change) == 2
     for entry in STRICT_ID_CONSUMERS:
         _assert_consumer_entry(entry)

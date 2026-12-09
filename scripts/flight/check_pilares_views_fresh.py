@@ -179,7 +179,7 @@ def activity_anchor_index(root: Path) -> dict[str, dict[str, str]]:  # noqa: C90
                     "R2", relative, line_number, "invalid activity state"
                 )
             if debt not in {"pendiente", "ninguna"} and not re.fullmatch(
-                r"WOT-\d{4}-\d{3}[a-z]", debt
+                r"WOT-\d{4}-\d{3}[a-z]{1,2}", debt
             ):
                 raise _activity_error("R4", relative, line_number, "invalid deuda")
             owner = owner_reference
