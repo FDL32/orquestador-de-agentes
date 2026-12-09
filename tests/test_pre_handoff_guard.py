@@ -1155,6 +1155,179 @@ class TestWorkPlanCommitGuard:
         )
 
 
+class TestCrossRootGuardFailClosedWOT2026264b:
+    """WOT-2026-264b: barrier 6 must fail closed on guard exceptions.
+
+    Before: destination and motor are separate real git repositories with a
+        committed plan and all handoff prerequisites prepared.
+    During: inject an exception in either barrier-6 dependency, or exercise
+        the healthy and contamination paths.
+    After: dependency failures block with ``cross_root_guard_error`` while
+        healthy results preserve the existing contamination contract.
+    """
+
+    TICKET = "WOT-2026-TEST"
+
+    @staticmethod
+    def _import_guard():
+        """Before: the guard script is not necessarily on ``sys.path``.
+
+        During: add the script directory and import the production module.
+        After: return the module used by ``run_guard`` tests.
+        """
+        sys.path.insert(0, str(SCRIPT_PATH.parent))
+        import pre_handoff_guard
+
+        return pre_handoff_guard
+
+    def _repos(self, tmp_path: Path) -> tuple[Path, Path]:
+        """Before: receive an empty temporary directory.
+
+        During: create two git repos and commit a destination work plan that
+        declares ``repo_destino`` as delivery authority.
+        After: return ``(project_root, motor_root)`` ready for ``run_guard``.
+        """
+        project_root = tmp_path / "destino"
+        motor_root = tmp_path / "motor"
+        init_git_repo(project_root)
+        init_git_repo(motor_root)
+
+        collab = project_root / ".agent" / "collaboration"
+        collab.mkdir(parents=True, exist_ok=True)
+        (collab / "work_plan.md").write_text(
+            "# Work Plan\n\n## Metadata\n"
+            "- **delivery_authority:** repo_destino\n"
+            "- **deliverable_type:** documentation\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["git", "add", "."], cwd=project_root, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "Add work plan"],
+            cwd=project_root,
+            check=True,
+            capture_output=True,
+        )
+        write_green_last_run(project_root, ticket_id=self.TICKET)
+        create_checkpoint_tag(project_root, f"checkpoint/review-{self.TICKET}")
+        return project_root, motor_root
+
+    def test_import_scope_gate_exception_is_fail_closed(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: ``_import_scope_gate`` raises during barrier 6.
+
+        During: isolate earlier scope consumers and run the real reciprocal
+        isolation branch.
+        After: the guard is invalid and records the fail-closed diagnostic.
+        """
+        pre_handoff_guard = self._import_guard()
+        project_root, motor_root = self._repos(tmp_path)
+
+        monkeypatch.setattr(
+            pre_handoff_guard,
+            "parse_files_likely_touched",
+            lambda *_args, **_kwargs: set(),
+        )
+        monkeypatch.setattr(
+            pre_handoff_guard,
+            "check_forbidden_surfaces",
+            lambda **_kwargs: [],
+        )
+
+        def raise_import_error():
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(pre_handoff_guard, "_import_scope_gate", raise_import_error)
+
+        result = pre_handoff_guard.run_guard(
+            project_root, self.TICKET, motor_root=motor_root
+        )
+
+        assert result["valid"] is False
+        assert "Barrera fail-closed" in result["cross_root_guard_error"]
+
+    def test_cross_root_contamination_exception_is_fail_closed(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: ``check_cross_root_contamination`` raises in barrier 6.
+
+        During: patch only the production scope-gate contamination check and
+        invoke the guard with distinct repository roots.
+        After: the guard is invalid and records the fail-closed diagnostic.
+        """
+        pre_handoff_guard = self._import_guard()
+        project_root, motor_root = self._repos(tmp_path)
+        scope_gate = pre_handoff_guard._import_scope_gate()
+
+        def raise_contamination(**_kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(
+            scope_gate, "check_cross_root_contamination", raise_contamination
+        )
+
+        result = pre_handoff_guard.run_guard(
+            project_root, self.TICKET, motor_root=motor_root
+        )
+
+        assert result["valid"] is False
+        assert "Barrera fail-closed" in result["cross_root_guard_error"]
+
+    def test_cross_root_guard_healthy_path_remains_valid(self, tmp_path: Path) -> None:
+        """Before: the non-authority repo has no productive contamination.
+
+        During: run the unpatched production guard.
+        After: the handoff remains valid with an empty contamination report.
+        """
+        pre_handoff_guard = self._import_guard()
+        project_root, motor_root = self._repos(tmp_path)
+
+        result = pre_handoff_guard.run_guard(
+            project_root, self.TICKET, motor_root=motor_root
+        )
+
+        assert result["valid"] is True
+        assert result["cross_root_contamination"] == []
+        assert "cross_root_guard_error" not in result
+
+    def test_cross_root_guard_reports_real_contamination(self, tmp_path: Path) -> None:
+        """Before: the motor contains an untracked productive file.
+
+        During: run the production cross-root scan without injecting errors.
+        After: contamination blocks handoff without using the error key.
+        """
+        pre_handoff_guard = self._import_guard()
+        project_root, motor_root = self._repos(tmp_path)
+        (motor_root / "foreign_productive.py").write_text(
+            "value = 1\n", encoding="utf-8"
+        )
+
+        result = pre_handoff_guard.run_guard(
+            project_root, self.TICKET, motor_root=motor_root
+        )
+
+        assert result["valid"] is False
+        assert any(
+            "foreign_productive.py" in entry
+            for entry in result["cross_root_contamination"]
+        )
+        assert "cross_root_guard_error" not in result
+
+    def test_redundant_import_error_except_pattern_is_removed(self) -> None:
+        """Before: the old redundant exception tuple is present in source.
+
+        During: inspect the production guard text.
+        After: the fail-open pattern is absent.
+        """
+        source = (SCRIPT_PATH.parent / "pre_handoff_guard.py").read_text(
+            encoding="utf-8"
+        )
+
+        assert "except (ImportError, Exception):" not in source
+
+
 class TestCanonicalSuiteGreenGate:
     """WOT-2026-010c: handoff requires a fresh green run_pytest_safe.
 

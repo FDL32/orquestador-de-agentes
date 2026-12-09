@@ -1604,8 +1604,12 @@ def run_guard(
                     )
                 if cross["operational"]:
                     result["excluded_operational"] = sorted(cross["operational"])
-            except (ImportError, Exception):  # noqa: S110
-                pass
+            except Exception as exc:
+                result["valid"] = False
+                result["cross_root_guard_error"] = (
+                    f"check_cross_root_contamination no pudo ejecutarse: {exc}. "
+                    "Barrera fail-closed (WOT-2026-009c)."
+                )
 
     return result
 
