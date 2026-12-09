@@ -202,8 +202,9 @@ A05_CASES = (
     # Included since WOT-2026-370d's non-py basename source: this diff
     # changes .agent/rules/common/flight_push_policy.md, and this node-id's
     # OWN FILE (test_doc_arranque_frio_consistencia.py) contains a genuine
-    # literal reference to "flight_push_policy.md" in a sibling test
-    # (test_quickstart_push_policy_remission:93,118) -- a real textual
+    # literal reference to "flight_push_policy.md" in two sibling tests
+    # (test_bootstrap_ciclo_sin_push_por_ticket:93 and
+    # test_quickstart_push_policy_remission:118) -- a real textual
     # dependency the AST importer source cannot see (path built by joining
     # string components, never a single ".py"-importable module name). File
     # granularity sweeps in every node-id of that file, same as the
