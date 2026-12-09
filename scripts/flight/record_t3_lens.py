@@ -35,6 +35,7 @@ from scripts.ensemble_dispatch import (  # noqa: E402
 from scripts.filter_lens_output import (  # noqa: E402
     classify_verdict,
     detect_self_declared_utc,
+    has_substantive_remainder,
 )
 from scripts.flight import resolver_asignacion  # noqa: E402
 
@@ -95,17 +96,25 @@ def _read_output(path: Path) -> str:
     return content
 
 
-def _validate_output_content(content: str) -> list[str]:
+def _validate_output_content(content: str, nonce: str) -> list[str]:
     """Valida aportación y devuelve las marcas UTC autodeclaradas.
 
-    Before: `content` contiene una salida UTF-8 no vacía con nonce.
-    During: rechaza mojibake y salidas neutrales antes del scorecard.
+    Before: `content` contiene una salida UTF-8 no vacía con `nonce` literal.
+    During: rechaza mojibake. Si `classify_verdict` da 'neutral' (ni objecion
+        ni confirmacion reconocida -- p.ej. un veredicto desnudo "APPROVE"
+        sin razonamiento, en castellano o en el vocabulario de veredicto),
+        solo se salva si queda prosa sustantiva mas alla del nonce, el
+        veredicto desnudo y el bloque cite (WOT-2026-372a ronda 3: un
+        APPROVE legitimo con razonamiento real no debe caer en no_contribution
+        solo porque su prosa no dispara un marcador de objecion en castellano).
     After: devuelve marcas UTC para emitir un aviso no bloqueante.
     """
     mojibake = find_mojibake(content)
     if mojibake:
         raise RecordError(f"mojibake detectado en la salida: {mojibake[0]!r}")
-    if classify_verdict(content) == "neutral":
+    if classify_verdict(content) == "neutral" and not has_substantive_remainder(
+        content, nonce
+    ):
         raise RecordError(
             "no_contribution: la salida no aporta prosa sustantiva (solo nonce/cite)"
         )
@@ -278,7 +287,7 @@ def record(args: argparse.Namespace) -> int:
         content = _read_output(args.salida)
         if args.nonce not in content:
             raise RecordError("la salida no contiene el nonce literal")
-        utc_markers = _validate_output_content(content)
+        utc_markers = _validate_output_content(content, args.nonce)
         if utc_markers:
             print(f"AVISO: UTC autodeclarado por la lente: {utc_markers}")
         if args.veredicto not in VERDICTS:

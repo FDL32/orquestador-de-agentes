@@ -234,6 +234,35 @@ def detect_self_declared_utc(text: str) -> list[str]:
     return _SELF_DECLARED_UTC_RE.findall(text)
 
 
+_CITE_BLOCK_RE = re.compile(r"```cite.*?```", re.DOTALL | re.IGNORECASE)
+_BARE_VERDICT_LINE_RE = re.compile(
+    r"^\s*[*#>\-\s]*(?:APPROVE|CHANGES|BLOQUEA)[*#\s]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_MIN_SUBSTANTIVE_CHARS = 20
+
+
+def has_substantive_remainder(text: str, nonce: str) -> bool:
+    """Mide si queda prosa real tras quitar la estructura obligatoria.
+
+    Before: `classify_verdict(text)` ya dio 'neutral' (ni objecion ni
+        confirmacion reconocida); `text` contiene `nonce` literal.
+    During: quita SOLO estructura reconocida -- el bloque ```cite```, una
+        linea que es unicamente el veredicto desnudo (APPROVE/CHANGES/
+        BLOQUEA, con o sin decoracion markdown) y el nonce literal -- sin
+        tocar el resto del texto.
+    After: True si lo que sobra supera un umbral minimo de caracteres (hay
+        prosa mas alla de la estructura obligatoria); False si la lente solo
+        repitio nonce+cite o un veredicto desnudo sin razonamiento (ese caso
+        base DEBE seguir dando False: no es un piso que el valor base ya
+        satisfaga).
+    """
+    remainder = _CITE_BLOCK_RE.sub(" ", text)
+    remainder = _BARE_VERDICT_LINE_RE.sub(" ", remainder)
+    remainder = remainder.replace(nonce, " ")
+    return len(remainder.strip()) >= _MIN_SUBSTANTIVE_CHARS
+
+
 def _candidate_roots(root: Path, extra_roots: Sequence[Path] | None) -> list[Path]:
     """Roots contra los que se intenta resolver una cita, en orden y sin duplicar.
 

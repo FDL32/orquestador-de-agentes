@@ -366,6 +366,50 @@ def test_record_rejects_nonce_and_cite_without_substantive_prose(tmp_path):
     assert "no_contribution" in result.stderr
 
 
+def test_record_accepts_approve_with_real_reasoning_and_no_objection_marker(tmp_path):
+    """WOT-2026-372a ronda 3: un APPROVE real (caso de produccion) no debe
+    clasificarse como no_contribution solo porque su prosa no dispara ningun
+    marcador de objecion en castellano (`pero`, `bug`, `riesgo`, ...) ni abre
+    con una confirmacion reconocida (`confirmado`, `de acuerdo`, ...). El
+    vocabulario de veredicto (APPROVE/CHANGES/BLOQUEA) es el que este propio
+    CLI exige via --veredicto; `classify_verdict` solo lo clasificaria como
+    'neutral' sin el fix de `has_substantive_remainder`."""
+    nonce = _emit(tmp_path, nonce="nonce-approve-sin-gatillo")
+    output = tmp_path / "lente.txt"
+    output.write_text(
+        "APPROVE\n\n"
+        f"git show confirma un unico cambio de 1 linea en el docstring de "
+        f"_find_candidate; el mutante revertido pone la suite en rojo y "
+        f"restaurado vuelve a verde. Nonce: {nonce}.",
+        encoding="utf-8",
+    )
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 0
+    assert "ronda registrada" in result.stdout
+
+
+def test_record_still_rejects_bare_approve_with_only_nonce_and_cite(tmp_path):
+    """El invariante que la ronda 3 NO relaja: un veredicto desnudo
+    (APPROVE/CHANGES/BLOQUEA) seguido solo de nonce y bloque cite -- sin
+    ninguna frase de razonamiento -- sigue siendo no_contribution. Si el fix
+    de la ronda 3 se relajara a "basta con que la lente diga APPROVE", este
+    caso base pasaria indebidamente (floor assertion)."""
+    nonce = _emit(tmp_path, nonce="nonce-approve-desnudo")
+    output = tmp_path / "lente.txt"
+    output.write_text(
+        f"APPROVE\n\n{nonce}\n\n"
+        "```cite\npath: scripts/real_module.py\nline: 1\nquote: import os\n```",
+        encoding="utf-8",
+    )
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 1
+    assert "no_contribution" in result.stderr
+
+
 def test_record_warns_on_self_declared_utc_but_registers(tmp_path):
     nonce = _emit(tmp_path, nonce="nonce-utc-warning")
     output = tmp_path / "lente.txt"
