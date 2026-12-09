@@ -102,6 +102,7 @@ from ensemble_dispatch import (  # noqa: E402
     load_motor_config,
     read_emitted_nonces,
     resolve_governed_commit_sha,
+    selectable_profiles,
 )
 from scripts.flight.verify_user_authorization import (  # noqa: E402
     INTEGRATION_CUTOFF,
@@ -1341,6 +1342,83 @@ def nonce_fanouts(
     return fanouts
 
 
+def fanout_composition(
+    scorecard_rows: list[dict],
+    emitted: list[dict],
+    *,
+    commit_sha: str,
+    loop_id: str | None = None,
+    fallback_events: list[dict] | None = None,
+    config: dict | None = None,
+) -> dict[str, dict]:
+    """Describe requested, live, and lost lenses for each valid nonce.
+
+    Before: ``scorecard_rows`` and ``emitted`` are the same inputs used by the
+        execution guard; optional fallback events are the append-only H3 source.
+    During: ``pedidas`` includes every structurally valid backend, while
+        ``vivas`` reuses ``nonce_fanouts``. A lost backend receives a sealed
+        ``failure_class`` only when its nonce and resolved profile match an H3
+        fallback event exactly.
+    After: returns deterministic nonce-keyed composition data without changing
+        the execution verdict or any existing aggregate.
+    """
+    valid_rounds = structurally_valid_rounds(
+        scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+    )
+    live = nonce_fanouts(
+        scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+    )
+    rows_by_nonce: dict[str, dict[str, dict]] = {}
+    for row in valid_rounds:
+        nonce = row["challenge_nonce"]
+        rows_by_nonce.setdefault(nonce, {}).setdefault(row["backend_key"], row)
+
+    try:
+        profiles = selectable_profiles(
+            config if config is not None else load_motor_config()
+        )
+    except Exception:
+        profiles = {}
+    profile_by_backend = {
+        profile.get("backend_key"): name
+        for name, profile in profiles.items()
+        if isinstance(name, str)
+        and isinstance(profile, dict)
+        and isinstance(profile.get("backend_key"), str)
+    }
+    sealed_classes = {
+        (event.get("challenge_nonce"), event.get("failed_profile")): event.get(
+            "failure_class"
+        )
+        for event in (fallback_events or [])
+        if isinstance(event, dict)
+    }
+
+    report: dict[str, dict] = {}
+    for nonce in sorted(rows_by_nonce):
+        requested = set(rows_by_nonce[nonce])
+        alive = live.get(nonce, set())
+        lost = sorted(requested - alive)
+        report[nonce] = {
+            "pedidas": sorted(requested),
+            "vivas": sorted(alive),
+            "perdidas": [
+                {
+                    "backend_key": backend_key,
+                    "failure_mode": _failure_mode_text(
+                        rows_by_nonce[nonce][backend_key]
+                    ),
+                    "failure_class": sealed_classes.get(
+                        (nonce, profile_by_backend.get(backend_key))
+                    ),
+                }
+                for backend_key in lost
+            ],
+            "completa": alive == requested,
+        }
+    return report
+
+
 def backend_labs_from_config(config: dict | None = None) -> dict[str, str]:
     """Extrae el mapa estricto ``backend_key -> lab`` del registro del motor.
 
@@ -1849,6 +1927,8 @@ def audit_commit(
     min_distinct: int,
     loop_id: str | None = None,
     backend_labs: dict[str, str] | None = None,
+    fallback_events: list[dict] | None = None,
+    config: dict | None = None,
 ) -> dict:
     """Veredicto para UN commit: {commit_sha, distinct_backends, min_distinct, ok}.
 
@@ -1927,6 +2007,14 @@ def audit_commit(
         # el minimo.
         "silent_rounds": silent_rounds(
             scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+        ),
+        "composicion": fanout_composition(
+            scorecard_rows,
+            emitted,
+            commit_sha=commit_sha,
+            loop_id=loop_id,
+            fallback_events=fallback_events,
+            config=config,
         ),
         # WOT-2026-044p (b): nonces emitidos sin rondas (bucle declarado pero
         # no acreditado). Se reportan SIEMPRE: es la peor senal porque el

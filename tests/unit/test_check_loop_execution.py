@@ -194,6 +194,191 @@ def test_real_flight_with_emitted_receipts_passes():
     v = cle.audit_commit(sc, emitted, commit_sha="abc", min_distinct=4)
     assert v["ok"] is True
     assert set(v["distinct_backends"]) == {"BA10", "BA11", "BA12", "BA13"}
+    assert {
+        key: v[key]
+        for key in (
+            "ok",
+            "min_distinct",
+            "distinct_backends",
+            "per_nonce",
+            "silent_rounds",
+        )
+    } == {
+        "ok": True,
+        "min_distinct": 4,
+        "distinct_backends": ["BA10", "BA11", "BA12", "BA13"],
+        "per_nonce": [
+            {
+                "nonce": "N1",
+                "backends": ["BA10", "BA11", "BA12", "BA13"],
+                "distinct": 4,
+                "ok": True,
+            }
+        ],
+        "silent_rounds": [],
+    }
+
+
+def _composition_fixture(*, substantive_lost=False):
+    emitted = [_emitted()]
+    rows = [_ronda(f"BA{number}") for number in range(10, 18)]
+    lost = rows[-1]
+    lost.update(
+        {
+            "outcome": "transport_failed",
+            "failure_mode": "quota exhausted by provider",
+            "output_chars": 0,
+            "evidencia": "" if not substantive_lost else "fallback text",
+        }
+    )
+    if substantive_lost:
+        lost.pop("outcome")
+        lost.pop("failure_mode")
+        lost["output_chars"] = 12
+        lost["evidencia"] = "respuesta"
+    return rows, emitted
+
+
+def _composition_config():
+    return {
+        "ensemble_profiles": {
+            f"profile_{number}": {"backend_key": f"BA{number}"}
+            for number in range(10, 18)
+        }
+    }
+
+
+def test_fanout_composition_reports_requested_and_live_sets():
+    rows, emitted = _composition_fixture()
+    report = cle.fanout_composition(rows, emitted, commit_sha="abc")
+
+    assert report["N1"]["pedidas"] == [f"BA{number}" for number in range(10, 18)]
+    assert report["N1"]["vivas"] == [f"BA{number}" for number in range(10, 17)]
+    assert report["N1"]["perdidas"] == [
+        {
+            "backend_key": "BA17",
+            "failure_mode": "quota exhausted by provider",
+            "failure_class": None,
+        }
+    ]
+    assert report["N1"]["completa"] is False
+
+
+def test_fanout_composition_correlates_only_sealed_fallback_classes():
+    rows, emitted = _composition_fixture()
+    rows[-1]["failure_mode"] = "privacy_preflight_blocked"
+    fallback_events = [
+        {
+            "challenge_nonce": "N1",
+            "failed_profile": "profile_16",
+            "failure_class": "network_timeout",
+        },
+    ]
+    report = cle.fanout_composition(
+        rows,
+        emitted,
+        commit_sha="abc",
+        fallback_events=fallback_events,
+        config=_composition_config(),
+    )
+    assert report["N1"]["perdidas"] == [
+        {
+            "backend_key": "BA17",
+            "failure_mode": "privacy_preflight_blocked",
+            "failure_class": None,
+        }
+    ]
+    fallback_events.insert(
+        0,
+        {
+            "challenge_nonce": "N1",
+            "failed_profile": "profile_17",
+            "failure_class": "quota_exhausted",
+        },
+    )
+    report = cle.fanout_composition(
+        rows,
+        emitted,
+        commit_sha="abc",
+        fallback_events=fallback_events,
+        config=_composition_config(),
+    )
+    assert report["N1"]["perdidas"][0]["failure_class"] == "quota_exhausted"
+    fallback_events[0]["failure_class"] = "unknown"
+    changed = cle.fanout_composition(
+        rows,
+        emitted,
+        commit_sha="abc",
+        fallback_events=fallback_events,
+        config=_composition_config(),
+    )
+    assert changed["N1"]["perdidas"][0]["failure_class"] == "unknown"
+    rows[-2]["outcome"] = "transport_failed"
+    rows[-2]["failure_mode"] = "network timeout"
+    rows[-2]["output_chars"] = 0
+    rows[-2]["evidencia"] = ""
+    report = cle.fanout_composition(
+        rows,
+        emitted,
+        commit_sha="abc",
+        fallback_events=fallback_events,
+        config=_composition_config(),
+    )
+    assert report["N1"]["perdidas"][-2:] == [
+        {
+            "backend_key": "BA16",
+            "failure_mode": "network timeout",
+            "failure_class": "network_timeout",
+        },
+        {
+            "backend_key": "BA17",
+            "failure_mode": "privacy_preflight_blocked",
+            "failure_class": "unknown",
+        },
+    ]
+
+
+def test_fanout_composition_is_complete_when_all_requested_lenses_live():
+    rows, emitted = _composition_fixture(substantive_lost=True)
+    report = cle.fanout_composition(rows, emitted, commit_sha="abc")
+    assert report["N1"]["completa"] is True
+    assert report["N1"]["perdidas"] == []
+
+
+def test_audit_commit_exposes_additive_composition_without_changing_verdict_fields():
+    rows, emitted = _composition_fixture()
+    verdict = cle.audit_commit(rows, emitted, commit_sha="abc", min_distinct=4)
+    assert {
+        key: verdict[key]
+        for key in (
+            "ok",
+            "min_distinct",
+            "distinct_backends",
+            "per_nonce",
+            "silent_rounds",
+        )
+    } == {
+        "ok": True,
+        "min_distinct": 4,
+        "distinct_backends": [f"BA{number}" for number in range(10, 17)],
+        "per_nonce": [
+            {
+                "nonce": "N1",
+                "backends": [f"BA{number}" for number in range(10, 17)],
+                "distinct": 7,
+                "ok": True,
+            }
+        ],
+        "silent_rounds": [
+            {
+                "backend_key": "BA17",
+                "diagnosis": "respuesta descartada por la adjudicacion: quota exhausted by provider",
+                "outcome": "transport_failed",
+                "failure_mode": "quota exhausted by provider",
+                "output_chars": 0,
+            }
+        ],
+    }
 
 
 # --------------------------------------------------------------------- ataques
@@ -3241,7 +3426,9 @@ def test_entry_without_reserve_matches_the_pre_152t_verdict_receipt_and_output(
     temporal, fuera del repo)."""
     v, receipt, printed = _rs_legacy_capture(monkeypatch, name, capsys)
     golden = _LEGACY_GOLDEN[name]
-    assert v == golden["verdict"]
+    assert {key: value for key, value in v.items() if key != "composicion"} == golden[
+        "verdict"
+    ]
     assert receipt == golden["receipt"]
     assert printed == golden["printed"]
 
