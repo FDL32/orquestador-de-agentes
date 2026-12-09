@@ -27,6 +27,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+from scripts.check_portable_memory_promotion import find_orphans
+from scripts.memory_consolidate import is_droppable_noise
+
 
 SCRIPT = (
     Path(__file__).resolve().parents[2]
@@ -325,16 +329,15 @@ def test_non_repo_root_is_a_tool_error_not_a_finding(tmp_path: Path) -> None:
     )
 
 
-def test_168b_tool_usage_without_identity_and_free_prose_is_an_orphan(
+def test_168b_tool_usage_without_identity_is_excluded_regardless_of_prose_shape(
     tmp_path: Path,
 ) -> None:
-    """WOT-2026-168b P34: topic alone must not hide a real lesson.
+    """WOT-2026-168b: topic alone excludes tool telemetry regardless of prose shape.
 
-    Before: a ``tool_usage`` record without identity was excluded from orphan
-        detection regardless of whether its signal looked like telemetry.
-    During: runs the guard with a manually written ``tool_usage`` lesson whose
+    Before: the narrowed predicate excluded only mechanically shaped telemetry.
+    During: runs the guard with a manually written ``tool_usage`` record whose
         signal is free prose and has neither ``id`` nor ``source_ticket``.
-    After: the free-prose lesson remains an orphan (exit 4) and is reported.
+    After: the record is excluded from orphan detection and the guard exits cleanly.
     """
     repo = _make_repo(tmp_path)
     real_lesson = {
@@ -354,20 +357,18 @@ def test_168b_tool_usage_without_identity_and_free_prose_is_an_orphan(
 
     result = _run(repo)
 
-    assert result.returncode == EXIT_ORPHANS, result.stdout
-    assert "tool_usage" in result.stdout
+    assert result.returncode == EXIT_OK, result.stdout + result.stderr
 
 
-def test_168b_tool_usage_tool_prefix_without_called_is_an_orphan(
+def test_168b_tool_usage_tool_prefix_without_called_is_excluded(
     tmp_path: Path,
 ) -> None:
-    """WOT-2026-168b P34: a ``Tool`` prefix alone is not telemetry.
+    """WOT-2026-168b: a ``Tool`` prefix alone is still excluded telemetry.
 
-    Before: a ``tool_usage`` record without identity was excluded when its
-        signal merely started with ``Tool ``.
+    Before: the narrowed predicate excluded only the mechanical ``called`` shape.
     During: runs the guard with free prose beginning with ``Tool `` but lacking
-        the mechanical ``Tool <name> called`` shape.
-    After: the record remains an orphan (exit 4) and is reported.
+        that shape.
+    After: the record is excluded from orphan detection and the guard exits cleanly.
     """
     repo = _make_repo(tmp_path)
     real_lesson = {
@@ -386,8 +387,36 @@ def test_168b_tool_usage_tool_prefix_without_called_is_an_orphan(
 
     result = _run(repo)
 
-    assert result.returncode == EXIT_ORPHANS, result.stdout
-    assert "tool_usage" in result.stdout
+    assert result.returncode == EXIT_OK, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [
+        "nota corta",
+        "prosa libre sobre patrones de uso de herramientas sin forma mecanica alguna",
+        "Tool opencode called on 2026-01-01",
+    ],
+)
+def test_168b_cross_clause_tool_usage_exclusion_is_symmetric(
+    tmp_path: Path, signal: str
+) -> None:
+    """WOT-2026-168b: clauses (a) and (b) agree for every signal shape.
+
+    Before: a signal-shape filter in ``find_orphans`` made some records appear
+        orphaned even though ``is_droppable_noise`` discarded them.
+    During: evaluates both clauses for the same unidentifiable ``tool_usage`` record.
+    After: (b) excludes the record and (a) classifies it as droppable noise.
+
+    Mutation: restoring the signal-shape filter in (b) makes the short and free-prose
+        parametrizations fail, proving this test detects the former contradiction.
+    """
+    record = {"topic": "tool_usage", "signal": signal}
+    _write(tmp_path / OBS_REL, [record])
+    _write(tmp_path / _archive_rel(), [])
+
+    assert find_orphans(tmp_path) == []
+    assert is_droppable_noise(record) is True
 
 
 def test_corrupt_jsonl_is_a_tool_error(tmp_path: Path) -> None:

@@ -53,7 +53,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -153,7 +152,6 @@ def find_orphans(root: Path) -> list[dict]:
             r.get("topic") == "tool_usage"
             and not r.get("id")
             and not r.get("source_ticket")
-            and re.match(r"^Tool \S+ called\b", str(r.get("signal", "")).strip())
         )
         and record_key(r) not in archived
     ]
