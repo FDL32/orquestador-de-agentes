@@ -590,7 +590,7 @@ def test_hito_persiste_boundary_y_generacion_idempotente(
     )
     monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
     state = _state(tmp_path)
-    for _ in range(2):
+    for now in ("2026-12-09T10:00:00", "2026-12-09T10:45:00"):
         ctx_tick.main(
             _args(
                 tmp_path,
@@ -599,7 +599,7 @@ def test_hito_persiste_boundary_y_generacion_idempotente(
                 "--state-file",
                 str(state),
                 "--now",
-                "2026-12-09T10:00:00",
+                now,
             )
         )
         capsys.readouterr()
