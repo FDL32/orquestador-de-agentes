@@ -330,14 +330,29 @@ def _serial_dry_run(
 def test_serial_default_is_byte_equivalent_to_base_shape(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """c-12/A: persisted serial shape matches BASE, excluding dynamic fields."""
+    """c-12/A: persisted serial shape matches BASE, excluding dynamic fields.
+
+    WOT-2026-370e: the `--dry-run` early return sits inside the same
+    `try` whose `finally` now also runs `emit_suite_preflight_report()`
+    (an early `return` still runs the enclosing `finally`), so `after`
+    gains the additive `suite_preflight` key that BASE (frozen pre-370e)
+    never had. Same additive-key shape as `suite_regression`, which BASE
+    already includes and this comparison has never had to exclude.
+    """
     base = _load_base_runner()
     before_last, before_history = _serial_dry_run(
         base, tmp_path / "before", monkeypatch
     )
     after_last, after_history = _serial_dry_run(rps, tmp_path / "after", monkeypatch)
 
-    dynamic = {"started_at", "finished_at", "run_dir", "cleanup_after", "lock"}
+    dynamic = {
+        "started_at",
+        "finished_at",
+        "run_dir",
+        "cleanup_after",
+        "lock",
+        "suite_preflight",
+    }
 
     def stable(record: dict) -> dict:
         return {key: value for key, value in record.items() if key not in dynamic}
