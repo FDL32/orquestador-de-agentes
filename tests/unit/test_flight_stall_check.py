@@ -2722,6 +2722,7 @@ BASE_DETECTOR_NAMES = {
     "presupuesto-nan",
     "co-sin-asentar",
     "obligaciones-citadas",
+    "im-tr-parado",
 }
 
 
@@ -2765,7 +2766,7 @@ def test_m03_resto_de_detectores_sigue_registrado_igual(box):
         "indexador",
     }
     assert set(box.m.DETECTOR_NAMES) == expected
-    assert len(box.m.DETECTOR_NAMES) == len(expected) == 16
+    assert len(box.m.DETECTOR_NAMES) == len(expected) == 17
 
 
 def test_m04_estado_con_eventos_abiertos_retirados_se_resuelven_y_otros_siguen_abiertos(
@@ -4314,7 +4315,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
             == 0
         )
         assert [call[0][0] for call in calls] == expected_keys
-        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 16
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 17
 
 
 def test_wot248a_tick_sin_marcador_es_identico_a_base_real(
@@ -10395,3 +10396,139 @@ def test_wot146n_cola_con_error_inesperado_es_no_medida(box, monkeypatch):
     monkeypatch.setattr(box.m, "_load_queue_checker", boom)
     found = box.m.check_hueco_puestos({}, {})
     assert "NO_MEDIDA" in found[0][2] and "cargador roto" in found[0][2]
+
+
+def _im_tr_parado_fixture(
+    box, *, run_status="completed", child_status=None, pending=False
+):
+    """Before: ``box`` supplies a flight clock and temporary paths.
+    During: create a real projection store with the detector's required schema.
+    After: return the configured module and store for direct detector assertions.
+    """
+    db = box.root / "im-tr-parado.sqlite"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT, payload_json TEXT);"
+        "CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT, ordinal INTEGER);"
+        "CREATE TABLE orchestration_v2_projection_subagents (parent_thread_id TEXT, child_thread_id TEXT);"
+        "CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, resolved_at TEXT);"
+    )
+    payload = json.dumps({"lineage": {"parentThreadId": "im:184"}})
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?)",
+        ("im:184", payload),
+    )
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)",
+        ("im:184", run_status),
+    )
+    if child_status is not None:
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?)",
+            ("child:184", payload),
+        )
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)",
+            ("child:184", child_status),
+        )
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?)",
+            ("im:184", "child:184"),
+        )
+    if pending:
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('im:184', 'pending', NULL)"
+        )
+    connection.commit()
+    connection.close()
+    registry = box.flight / "session_registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {
+                        "code": "IM-184",
+                        "role": "implantacion",
+                        "status": "ACTIVA",
+                        "threadId": "im:184",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    box.m.CFG = types.SimpleNamespace(store=db, registry=registry)
+    return db
+
+
+def test_im_tr_parado_detecta_ultima_run_terminal_sin_hijo(box, monkeypatch):
+    """DoD (a): una IM activa sin trabajo en vuelo aparece tras dos ticks."""
+    _im_tr_parado_fixture(box)
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    state, out = {}, {}
+    assert box.m.check_im_tr_parado(out, state) == []
+    box.clock.now += 61
+    found = box.m.check_im_tr_parado(out, state)
+    assert found[0][0] == "im-tr-parado-IM-184"
+
+
+def test_im_tr_parado_escalera_y_reinicio_por_brecha(box, monkeypatch):
+    """DoD (b): AVISO/URGENTE y reinicio después de una brecha."""
+    _im_tr_parado_fixture(box)
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    state, out = {}, {}
+    for _ in range(2):
+        box.m.check_im_tr_parado(out, state)
+        box.clock.now += 61
+    assert state["im_tr_parado_ticks_im:184"] == 2
+    box.m.check_im_tr_parado(out, state)
+    box.clock.now += 61
+    box.m.check_im_tr_parado(out, state)
+    box.clock.now += 61
+    found = box.m.check_im_tr_parado(out, state)
+    assert found[0][1] == "URGENTE"
+    box.clock.now += box.m.TICK_GAP_MAX_MIN * 60 + 1
+    box.m.check_im_tr_parado(out, state)
+    assert state["im_tr_parado_ticks_im:184"] == 1
+
+
+def test_im_tr_parado_failed_avisa_en_primera_lectura(box, monkeypatch):
+    """DoD (c): ``failed`` no espera la escalera."""
+    _im_tr_parado_fixture(box, run_status="failed")
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    assert box.m.check_im_tr_parado({}, {})[0][1] == "AVISO"
+
+
+def test_im_tr_parado_no_marca_con_hijo_en_vuelo(box, monkeypatch):
+    """CO-293/IM-478: hijo running impide el falso positivo."""
+    _im_tr_parado_fixture(box, child_status="running")
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    assert box.m.check_im_tr_parado({}, {}) == []
+
+
+@pytest.mark.parametrize("kind", ["missing-store", "missing-subagents", "bad-registry"])
+def test_im_tr_parado_fail_closed_observable(box, kind):
+    """DoD (e): ausencia o ilegibilidad no produce silencio."""
+    db = _im_tr_parado_fixture(box)
+    if kind == "missing-store":
+        box.m.CFG.store = box.root / "missing.sqlite"
+    elif kind == "missing-subagents":
+        connection = sqlite3.connect(db)
+        connection.execute("DROP TABLE orchestration_v2_projection_subagents")
+        connection.commit()
+        connection.close()
+    else:
+        box.m.CFG.registry.write_text("{", encoding="utf-8")
+    out = {}
+    found = box.m.check_im_tr_parado(out, {})
+    assert found[0][0] == "im-tr-parado-ciego" and out["im_tr_parado_ciego"]
+
+
+def test_im_tr_parado_sano_no_cambia_y_self_check(box, monkeypatch):
+    """DoD (f): sin IM/TR activas no hay salida adicional y self-check sigue verde."""
+    box.m.CFG = types.SimpleNamespace(
+        store=box.harness_store, registry=box.flight / "session_registry.json"
+    )
+    assert box.m.check_im_tr_parado({}, {}) == []
+    assert "im-tr-parado" in box.m.DETECTOR_NAMES
+    assert box.tick("--self-check", ops=False).rc == 0

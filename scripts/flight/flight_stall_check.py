@@ -213,6 +213,7 @@ OWNED_PREFIXES = (
     "hueco-puestos",
     "obligaciones-",
     "l6-",
+    "im-tr-parado-",
 )
 GIT_MARKERS = ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD")
 
@@ -236,6 +237,7 @@ DETECTOR_NAMES += ("im-sin-asentar",)
 DETECTOR_NAMES += ("l6",)
 DETECTOR_NAMES += ("indexador",)
 DETECTOR_NAMES += ("obligaciones-citadas",)
+DETECTOR_NAMES += ("im-tr-parado",)
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
 
@@ -4587,6 +4589,212 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
     return found
 
 
+def check_im_tr_parado(out, st):  # noqa: C901
+    """Detect active IM/TR threads whose latest turn ended without live work.
+
+    Before: ``CFG.registry`` and ``CFG.store`` identify the flight registry and
+        read-only projection store; ``st`` contains per-thread heartbeat state.
+    During: validate the registry/store schemas, cross latest runs with pending
+        requests and subagent latest runs, then apply contiguous tick thresholds.
+    After: return one finding per stalled thread, or one observable fail-closed
+        finding when an active IM/TR cannot be measured.
+    """
+
+    def blind(cause):
+        out["im_tr_parado_ciego"] = cause
+        return [("im-tr-parado-ciego", "AVISO", f"IM/TR parado ciego: {cause}")]
+
+    if CFG.registry is None or not CFG.registry.is_file():
+        return blind("registry no medido")
+    if CFG.store is None or not CFG.store.is_file():
+        return blind("store no medido")
+    try:
+        registry = json.loads(CFG.registry.read_text(encoding="utf-8"))
+        sessions = registry.get("sessions") if isinstance(registry, dict) else None
+        if not isinstance(sessions, list) or not all(
+            isinstance(item, dict) for item in sessions
+        ):
+            raise ValueError("registry ilegitimo")
+        active = []
+        for session in sessions:
+            code, role, status = (
+                session.get("code"),
+                session.get("role"),
+                session.get("status"),
+            )
+            if not (
+                role in ("implantacion", "triaje")
+                or (isinstance(code, str) and code.startswith(("IM-", "TR-")))
+            ):
+                continue
+            if not isinstance(code, str) or not isinstance(status, str):
+                raise ValueError("registry ilegitimo")
+            if status.startswith("ACTIVA"):
+                thread_id = _im_tr_thread_id(session)
+                if thread_id is None:
+                    raise ValueError("registry thread_id ilegible")
+                active.append((code, thread_id))
+        if not active:
+            return []
+    except (
+        OSError,
+        UnicodeError,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+        RecursionError,
+    ):
+        return blind("registry no medido")
+
+    connection = None
+    try:
+        connection = sqlite3.connect(f"file:{CFG.store}?mode=ro", uri=True, timeout=5.0)
+        connection.row_factory = sqlite3.Row
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        required = {
+            "orchestration_v2_projection_threads": {
+                "thread_id",
+                "deleted_at",
+                "payload_json",
+            },
+            "orchestration_v2_projection_runs": {"thread_id", "status", "ordinal"},
+            "orchestration_v2_projection_subagents": {"child_thread_id"},
+            "orchestration_v2_projection_runtime_requests": {
+                "thread_id",
+                "status",
+                "resolved_at",
+            },
+        }
+        columns = {}
+        for table, wanted in required.items():
+            if table not in tables:
+                raise ValueError(f"store-schema-missing-table:{table}")
+            actual = {
+                row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')
+            }
+            missing = wanted - actual
+            if missing:
+                raise ValueError(
+                    f"store-schema-missing-column:{table}:{sorted(missing)[0]}"
+                )
+            columns[table] = actual
+        latest = {}
+        for row in connection.execute(
+            "SELECT thread_id, status, ordinal FROM orchestration_v2_projection_runs"
+        ):
+            thread_id, status, ordinal = row
+            if (
+                not isinstance(thread_id, str)
+                or not isinstance(status, str)
+                or isinstance(ordinal, bool)
+                or not isinstance(ordinal, (int, float))
+            ):
+                raise ValueError("run ilegible")
+            if isinstance(ordinal, float) and not ordinal.is_integer():
+                raise ValueError("ordinal de run ilegible")
+            ordinal = int(ordinal)
+            if thread_id not in latest or ordinal > latest[thread_id][0]:
+                latest[thread_id] = (ordinal, status.casefold())
+        thread_payload = {}
+        for row in connection.execute(
+            "SELECT thread_id, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL"
+        ):
+            if not isinstance(row[0], str):
+                raise ValueError("thread_id ilegible")
+            payload = json.loads(row[1])
+            if not isinstance(payload, dict):
+                raise ValueError("payload ilegible")
+            thread_payload[row[0]] = payload
+        pending = {
+            row[0]
+            for row in connection.execute(
+                "SELECT thread_id FROM orchestration_v2_projection_runtime_requests WHERE resolved_at IS NULL AND status = 'pending'"
+            )
+            if isinstance(row[0], str)
+        }
+        subagent_cols = columns["orchestration_v2_projection_subagents"]
+        parent_col = next(
+            (
+                name
+                for name in ("parent_thread_id", "parentThreadId", "thread_id")
+                if name in subagent_cols
+            ),
+            None,
+        )
+        children = {thread_id: set() for _, thread_id in active}
+        for row in connection.execute(
+            "SELECT * FROM orchestration_v2_projection_subagents"
+        ):
+            child = row["child_thread_id"]
+            if not isinstance(child, str):
+                raise ValueError("child_thread_id ilegible")
+            parents = []
+            if parent_col is not None and isinstance(row[parent_col], str):
+                parents.append(row[parent_col])
+            else:
+                payload = thread_payload.get(child, {})
+                lineage = payload.get("lineage") if isinstance(payload, dict) else None
+                parent = (
+                    lineage.get("parentThreadId") if isinstance(lineage, dict) else None
+                )
+                if isinstance(parent, str):
+                    parents.append(parent)
+            for parent in parents:
+                if parent in children:
+                    children[parent].add(child)
+    except (
+        OSError,
+        sqlite3.Error,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+        RecursionError,
+    ):
+        return blind("store no medido")
+    finally:
+        if connection is not None:
+            connection.close()
+
+    terminal = {"completed", "failed", "interrupted", "cancelled"}
+    found = []
+    now = time.time()
+    for code, thread_id in active:
+        run_status = latest.get(thread_id, (None, ""))[1]
+        child_in_flight = any(
+            latest.get(child, (None, ""))[1] not in terminal
+            for child in children[thread_id]
+        )
+        if run_status not in terminal or thread_id in pending or child_in_flight:
+            st[f"im_tr_parado_ticks_{thread_id}"] = 0
+            st.pop(f"im_tr_parado_last_ts_{thread_id}", None)
+            continue
+        last_key = f"im_tr_parado_last_ts_{thread_id}"
+        tick_key = f"im_tr_parado_ticks_{thread_id}"
+        previous = st.get(last_key)
+        if isinstance(previous, (int, float)) and not isinstance(previous, bool):
+            elapsed = now - previous
+            ticks = 1 if elapsed > TICK_GAP_MAX_MIN * 60 else st.get(tick_key, 0) + 1
+        else:
+            ticks = 1
+        st[tick_key] = ticks
+        st[last_key] = now
+        if run_status == "failed" or ticks >= DIAG_TICKS:
+            level = "URGENTE" if ticks >= URGENTE_TICKS else "AVISO"
+            found.append(
+                (
+                    f"im-tr-parado-{code}",
+                    level,
+                    f"IM/TR parado: {code} ({thread_id}), ultima run {run_status}",
+                )
+            )
+    return found
+
+
 def check_obligaciones_citadas(out, st):  # noqa: C901, PERF203
     """Comprueba que las obligaciones diferidas abiertas aparecen citadas.
 
@@ -4697,6 +4905,7 @@ def _detect(out, st, only=None):
         "presupuesto-nan": lambda: check_nan_budget(out, st),
         "co-sin-asentar": lambda: check_co_sin_asentar(out, st),
         "im-sin-asentar": lambda: check_im_sin_asentar(out, st),
+        "im-tr-parado": lambda: check_im_tr_parado(out, st),
         "l6": lambda: check_l6(out),
         "p8-sin-tr": lambda: check_p8_sin_tr(out, st),
         "obligaciones-citadas": lambda: check_obligaciones_citadas(out, st),
@@ -4785,6 +4994,7 @@ def _reconcile(ca, out, found, a):
         or bool(out.get("nan_sources_unconfigured")),
         "co-sin-asentar": out.get("co_sin_asentar_ciego"),
         "im-sin-asentar": out.get("im_sin_asentar_ciego"),
+        "im-tr-parado-": out.get("im_tr_parado_ciego"),
         "hueco-puestos": out.get("hueco_puestos_ciego"),
         "obligaciones-": out.get("obligaciones_ciego"),
     }
