@@ -548,7 +548,7 @@ def autoloaded_rules(repo_root: Path) -> list[Path]:
     return result
 
 
-def _measure_hook_context(repo_root: Path) -> int | str:
+def _measure_hook_context(repo_root: Path) -> int | str:  # noqa: C901
     """Measure the real Claude SessionStart ``additionalContext`` payload.
 
     Before: *repo_root* is the project root containing the SessionStart hook.
@@ -596,6 +596,8 @@ def _measure_hook_context(repo_root: Path) -> int | str:
     context = hook_output.get("additionalContext")
     if not isinstance(context, str):
         return "NO VERIFICABLE (missing hookSpecificOutput.additionalContext)"
+    if context.strip() == "":
+        return "NO VERIFICABLE (empty additionalContext)"
     return len(context)
 
 

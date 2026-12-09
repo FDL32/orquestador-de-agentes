@@ -317,6 +317,8 @@ class TestHookContextMeasurement:
             ("invalid_json", "JSON"),
             ("invalid_bytes", "JSON"),
             ("missing_context", "missing"),
+            ("empty_context", "empty"),
+            ("whitespace_context", "empty"),
         ],
     )
     def test_invalid_hook_results_are_never_reported_as_zero(
@@ -334,6 +336,10 @@ class TestHookContextMeasurement:
                 stdout = b"{\xff"
             elif case == "missing_context":
                 stdout = b'{"hookSpecificOutput": {}}'
+            elif case == "empty_context":
+                stdout = b'{"hookSpecificOutput": {"additionalContext": ""}}'
+            elif case == "whitespace_context":
+                stdout = b'{"hookSpecificOutput": {"additionalContext": "   "}}'
             else:
                 stdout = b"not json"
             return SimpleNamespace(
