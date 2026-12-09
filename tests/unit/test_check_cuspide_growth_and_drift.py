@@ -620,3 +620,22 @@ def test_autoloaded_rule_blob_errors_are_measurement_errors(tmp_path: Path) -> N
     files.add(".claude/rules/missing.md")
     with pytest.raises(cgd.MeasurementError, match="ilegible"):
         cgd._autoloaded_rules_chars(tmp_path, "HEAD", files)
+
+
+def test_imported_autoloaded_rule_is_not_counted_twice(tmp_path: Path) -> None:
+    """Regresion: una rule importada por CLAUDE.md no duplica sus chars."""
+    _init_repo(tmp_path)
+    _write(tmp_path, "AGENTS.md", "agents\n")
+    _write(
+        tmp_path,
+        "CLAUDE.md",
+        "@AGENTS.md\n@.claude/rules/imported.md\n",
+    )
+    _write(tmp_path, ".claude/rules/imported.md", "r" * 67)
+    _commit_all(tmp_path, "baseline")
+
+    files = set(cgd._source_files(tmp_path, "HEAD"))
+    _, closure_chars = cgd._closure(tmp_path, "HEAD", files)
+    snapshot = cgd.measure_snapshot("HEAD", tmp_path)
+
+    assert snapshot.claude_chars == closure_chars

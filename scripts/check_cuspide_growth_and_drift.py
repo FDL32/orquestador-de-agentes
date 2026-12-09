@@ -304,20 +304,29 @@ def _closure(repo: Path, source: str, files: set[str]) -> tuple[frozenset[str], 
 
 
 def _autoloaded_rules_chars(
-    repo: Path, source: str, files: set[str]
+    repo: Path,
+    source: str,
+    files: set[str],
+    closure: frozenset[str] = frozenset(),
 ) -> tuple[frozenset[str], int]:
     """Mide reglas `.claude/rules/*.md` autocargadas desde blobs git.
 
-    Before: `files` es la lista de rutas visibles en `source`.
+    Before: `files` es la lista de rutas visibles en `source`; `closure` son
+        las rutas ya contabilizadas por el cierre de `CLAUDE.md`.
     During: lee cada regla directa, decodifica UTF-8 y aplica el mismo
-        predicado de frontmatter que el medidor informativo.
+        predicado de frontmatter que el medidor informativo, excluyendo las
+        rutas ya presentes en `closure`.
     After: devuelve (reglas autocargadas, total de chars); lanza
         MeasurementError si un blob esperado falta o no es UTF-8.
     """
     rule_paths = sorted(
         rel
         for rel in files
-        if posixpath.dirname(rel) == ".claude/rules" and rel.endswith(".md")
+        if (
+            posixpath.dirname(rel) == ".claude/rules"
+            and rel.endswith(".md")
+            and rel not in closure
+        )
     )
     autoloaded: set[str] = set()
     total_chars = 0
@@ -357,7 +366,9 @@ def measure_snapshot(source: str, repo: Path | None = None) -> Metrics:
             raise MeasurementError(f"blob ilegible en {source}:{rel}")
         agents_bytes += len(raw)
     closure, claude_chars = _closure(root, source, files)
-    autoloaded_rules, rules_chars = _autoloaded_rules_chars(root, source, files)
+    autoloaded_rules, rules_chars = _autoloaded_rules_chars(
+        root, source, files, closure
+    )
     claude_chars += rules_chars
     cuspide = frozenset(set(agents_files) | set(closure) | set(autoloaded_rules))
     return Metrics(
