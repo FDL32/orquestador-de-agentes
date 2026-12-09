@@ -412,7 +412,7 @@ def _interpreter_code(text: str, interpreter: str) -> str | None:
     match = re.search(
         rf"\b{interpreter}(?:\.exe)?\b[^|;&]*?\s-e\s+(['\"])(.*?)\1",
         text,
-        re.IGNORECASE,
+        re.IGNORECASE | re.DOTALL,
     )
     return match.group(2) if match else None
 
@@ -472,7 +472,7 @@ def _perl_dump(code: str) -> bool:
     After: return true only when one statement materializes ``%ENV``.
     """
     return any(
-        re.search(r"%ENV\b", statement) and not re.search(r"\bkeys\s+%ENV\b", statement)
+        re.search(r"%ENV\b", re.sub(r"\bkeys\s+%ENV\b", "", statement))
         for statement in _split_interpreter_statements(code)
     )
 
@@ -487,11 +487,8 @@ def _ruby_dump(code: str) -> bool:
     After: return true only when one statement materializes ``ENV``.
     """
     return any(
-        not re.search(r"\bENV\.keys\b", statement)
-        and (
-            re.search(r"\b(?:puts|p|pp)\s+ENV(?!\s*[.\[])\b", statement)
-            or re.search(r"\bENV\.to_h\b", statement)
-        )
+        re.search(r"\b(?:puts|p|pp)\s+ENV(?!\s*[.\[])\b", statement)
+        or re.search(r"\bENV\.to_h\b", statement)
         for statement in _split_interpreter_statements(code)
     )
 
@@ -506,11 +503,8 @@ def _node_dump(code: str) -> bool:
     After: return true only when one statement materializes ``process.env``.
     """
     return any(
-        not re.search(r"\bObject\.keys\s*\(\s*process\.env\s*\)", statement)
-        and (
-            re.search(r"\bconsole\.\w+\s*\(\s*process\.env\s*\)", statement)
-            or re.search(r"\bJSON\.stringify\s*\(\s*process\.env\s*\)", statement)
-        )
+        re.search(r"\bconsole\.\w+\s*\(\s*process\.env\s*\)", statement)
+        or re.search(r"\bJSON\.stringify\s*\(\s*process\.env\s*\)", statement)
         for statement in _split_interpreter_statements(code)
     )
 

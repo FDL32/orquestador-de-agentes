@@ -167,6 +167,23 @@ def test_a5_06_perl_ruby_node_per_statement():
     assert all(_run(command).returncode == 0 for command in allowed)
 
 
+def test_a5_06b_newline_and_same_statement_adversarial():
+    blocked = [
+        "ruby -e 'x=ENV.keys\nputs ENV'",
+        'node -e "x=Object.keys(process.env)\nconsole.log(process.env)"',
+        "perl -e 'print keys %ENV\nprint %ENV'",
+        "ruby -e 'puts ENV unless ENV.keys.empty?'",
+        'node -e "x = Object.keys(process.env), console.log(process.env)"',
+    ]
+    assert all(_run(command).returncode == 2 for command in blocked)
+    allowed = [
+        "ruby -e 'puts ENV.keys'",
+        'node -e "console.log(Object.keys(process.env))"',
+        "perl -e 'print keys %ENV'",
+    ]
+    assert all(_run(command).returncode == 0 for command in allowed)
+
+
 def test_a5_03_mutations_prove_each_new_mechanism_has_teeth(tmp_path):
     source = _HOOK.read_text(encoding="utf-8")
     cases = {
@@ -177,7 +194,8 @@ def test_a5_03_mutations_prove_each_new_mechanism_has_teeth(tmp_path):
         "perl": "perl -e 'print %ENV'",
         "ruby": "ruby -e 'puts ENV'",
         "node": 'node -e "console.log(process.env)"',
-        "per_statement": "ruby -e 'x=ENV.keys; puts ENV'",
+        "newline": "ruby -e 'x=ENV.keys\nputs ENV'",
+        "same_statement": "ruby -e 'puts ENV unless ENV.keys.empty?'",
         "sudo": "sudo -u runner printenv",
         "xargs": "xargs printenv",
         "absolute": "/usr/bin/printenv",
@@ -196,9 +214,17 @@ def test_a5_03_mutations_prove_each_new_mechanism_has_teeth(tmp_path):
         "perl": source.replace("and _perl_dump(perl_code):", "and False:"),
         "ruby": source.replace("and _ruby_dump(ruby_code):", "and False:"),
         "node": source.replace("and _node_dump(node_code):", "and False:"),
-        "per_statement": source.replace(
-            "for statement in _split_interpreter_statements(code)",
-            "for statement in (code,)",
+        "newline": source.replace("re.IGNORECASE | re.DOTALL,", "re.IGNORECASE,"),
+        "same_statement": source.replace(
+            """        re.search(r"\\b(?:puts|p|pp)\\s+ENV(?!\\s*[.\\[])\\b", statement)
+        or re.search(r"\\bENV\\.to_h\\b", statement)
+""",
+            """        not re.search(r"\\bENV\\.keys\\b", statement)
+        and (
+            re.search(r"\\b(?:puts|p|pp)\\s+ENV(?!\\s*[.\\[])\\b", statement)
+            or re.search(r"\\bENV\\.to_h\\b", statement)
+        )
+""",
         ),
         "sudo": source.replace(
             'if wrapper in {"sudo", "xargs"}:',
