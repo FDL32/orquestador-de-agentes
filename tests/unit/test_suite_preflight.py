@@ -563,3 +563,63 @@ def test_d04_removing_the_new_source_drops_the_non_py_candidate(
         execute=False,
     )
     assert "tests/test_reads_yaml.py::test_reads_yaml" not in report["candidates"]
+
+
+def test_d06_execute_true_detects_a_seeded_mutant_before_any_canonical_suite_invocation(
+    tmp_path: Path,
+) -> None:
+    """A mutant committed to an imported module is caught by execution alone.
+
+    WOT-2026-370d d-06 (HERMETIC per CO-288 2026-12-09 decision, NOT wired to
+    any automated path -- see module docstring / Non-goals: real wiring into
+    ``run_pytest_safe.py`` is deferred debt for WOT-2026-370e). This exercises
+    the preflight mechanism end-to-end as a plain function call: a mutant
+    seeded in a disposable fixture repo's imported module is detected by
+    ``run_preflight(execute=True)`` with zero invocation of the canonical
+    ``--level all`` suite anywhere in this test.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "calc.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_calc.py").write_text(
+        "from src import calc\n\n\ndef test_add():\n    assert calc.add(2, 2) == 4\n",
+        encoding="utf-8",
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    _git(repo, "add", "src/calc.py", "tests/test_calc.py")
+    _git(repo, "commit", "-q", "-m", "initial")
+    base = _git(repo, "rev-parse", "HEAD")
+
+    # Siembra el mutante en el modulo importado (copia desechable de tmp_path).
+    (repo / "src" / "calc.py").write_text(
+        "def add(a, b):\n    return a - b\n", encoding="utf-8"
+    )
+    _git(repo, "add", "src/calc.py")
+    _git(repo, "commit", "-q", "-m", "mutante: resta en vez de suma")
+
+    discovery_only = sp.run_preflight(
+        repo,
+        base=base,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight-discovery.json",
+        execute=False,
+    )
+    assert "tests/test_calc.py::test_add" in discovery_only["candidates"]
+    assert discovery_only["execution"]["status"] == "not_run"
+
+    executed = sp.run_preflight(
+        repo,
+        base=base,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight-executed.json",
+        execute=True,
+    )
+    assert "tests/test_calc.py::test_add" in executed["candidates"]
+    assert executed["execution"]["status"] == "red"
+    assert executed["execution"]["first_red"]["candidate"] == "tests/test_calc.py"
