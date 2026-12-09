@@ -682,7 +682,8 @@ def test_check_eligible_reports_eligible_for_ba273(capsys):
     )
 
     assert result == 0
-    assert "ELEGIBLE" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert output.split()[0] == "ELEGIBLE"
 
 
 def test_check_eligible_reports_no_coverage_declared(capsys):
@@ -714,7 +715,8 @@ def test_check_eligible_default_delivery_authority_is_repo_motor(capsys):
     result = rtl.main(["check-eligible", "--candidato", "BA273", "--loop-id", "UNI-2"])
 
     assert result == 0
-    assert "ELEGIBLE" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert output.split()[0] == "ELEGIBLE"
 
 
 def test_check_eligible_does_not_write_scorecard(monkeypatch, capsys):
@@ -813,7 +815,7 @@ def test_check_eligible_mutant_inverts_verdict(tmp_path, monkeypatch, capsys):
     mutated_output = capsys.readouterr().out
 
     assert baseline == 0
-    assert "ELEGIBLE" in baseline_output
+    assert baseline_output.split()[0] == "ELEGIBLE"
     assert mutated == 0
-    assert "NO_ELEGIBLE" in mutated_output
+    assert mutated_output.split()[0] == "NO_ELEGIBLE"
     assert source.read_bytes() == original
