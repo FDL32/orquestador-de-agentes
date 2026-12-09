@@ -6800,6 +6800,25 @@ def test_wot184h_fix5_invalid_launches_type_is_no_medido_not_broken(box):
     assert '"cola_motivo": "NO_MEDIDO"' in result.out
 
 
+def test_wot184i_co292_p8_action_preserves_queue_reader_states(box):
+    """CO-292: bare queue states remain actions, independently of EAP grammar."""
+    sessions = [_im_tr_session("IM-184I-STATE", "im-184i-state")]
+    _p8_registry_and_store(box, sessions)
+    _im_tr_cfg(box)
+    box.m.CFG.t3_n = 1
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (0, 0))
+    encargos = box.flight / "ENCARGOS_TR.json"
+    for payload, expected in (
+        ("{", "NO_MEDIDO"),
+        (json.dumps({"encargos": []}), "COLA_VACIA"),
+    ):
+        encargos.write_text(payload, encoding="utf-8")
+        box.m.CFG.encargos_tr = encargos
+        report, _found = box.m._p8_gap_report()
+        assert report["cola_motivo"] == expected
+        assert report["accion"] == expected
+
+
 def test_wot184h_m04_t3_n_is_configured_and_rejects_absent_or_non_integer():
     """m-04: T3 N is finite non-negative integer configuration, never editorial."""
     mod = _load()

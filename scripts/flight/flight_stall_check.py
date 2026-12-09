@@ -839,7 +839,11 @@ def _p8_gap_report():
                 else None
             )
         )
-        if action is not None and parse_queue_motive(action) is None:
+        if (
+            action is not None
+            and action not in {"NO_MEDIDO", "COLA_VACIA"}
+            and parse_queue_motive(action) is None
+        ):
             action = None
         tr_target = TR_TOPE if CFG.c1_approved else 1
         if (dispatchable_im is not None and dispatchable_im > 0) or (
