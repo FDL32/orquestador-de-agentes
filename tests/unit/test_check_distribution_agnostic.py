@@ -100,11 +100,17 @@ def _write_real_allowlist_fixtures(fake_motor: Path) -> None:
     """Keep real-policy allowlist entries live in a synthetic denominator."""
     policy = cda.load_policy()
     entries = ["scripts/flight/"]
+    matches: dict[str, dict[str, int]] = {}
     for entry in policy["allowlist"]:
         file_path = entry["file"]
         if file_path not in entries:
             entries.append(file_path)
-        _wb(fake_motor / file_path, entry["match"] + "\n")
+        count = int(entry.get("count", 1) or 0)
+        per_file = matches.setdefault(file_path, {})
+        per_file[entry["match"]] = max(per_file.get(entry["match"], 0), count)
+    for file_path, per_file in matches.items():
+        lines = [match for match, count in per_file.items() for _ in range(count)]
+        _wb(fake_motor / file_path, "\n".join(lines) + "\n")
     _wb(fake_motor / "MANIFEST.distribute", "\n".join(entries) + "\n")
 
 
@@ -126,6 +132,39 @@ def test_denominator_expands_directory_and_skips_untracked(fake_motor: Path):
     assert n_entries == 2  # AGENTS.md + pkg/
     assert set(files) == {"AGENTS.md", "pkg/a.py", "pkg/b.py", "pkg/c.py"}
     assert "pkg/untracked.py" not in files  # untracked never travels
+
+
+def test_tracked_tests_file_is_audited(fake_motor: Path):
+    """Tracked files below tests/ belong to the agnosticism denominator."""
+    _wb(fake_motor / "MANIFEST.distribute", "AGENTS.md\n")
+    _wb(fake_motor / "AGENTS.md", "clean\n")
+    _wb(fake_motor / "tests" / "test_machine_path.py", "path C:\\Users\\fixture\n")
+    _commit_all(fake_motor)
+
+    code, lines = cda.audit(
+        fake_motor,
+        _policy({"user_profile_root": {"pattern": r"C:[\\/]Users"}}),
+    )
+
+    assert code == 1, lines
+    assert any("tests/test_machine_path.py" in line for line in lines), lines
+
+
+def test_publishes_tests_denominator(fake_motor: Path):
+    """The expanded tests/ denominator is visible in the audit receipt."""
+    _wb(fake_motor / "MANIFEST.distribute", "AGENTS.md\n")
+    _wb(fake_motor / "AGENTS.md", "clean\n")
+    _wb(fake_motor / "tests" / "test_clean.py", "clean\n")
+    _commit_all(fake_motor)
+
+    code, lines = cda.audit(fake_motor, _policy({}))
+
+    assert code == 0, lines
+    assert any(
+        "[dist-agnostic] tests/: 1 ficheros versionados auditados "
+        "(alcance ampliado WOT-2026-070n)" in line
+        for line in lines
+    ), lines
 
 
 def test_real_denominator_includes_tracked_flight_python_files():

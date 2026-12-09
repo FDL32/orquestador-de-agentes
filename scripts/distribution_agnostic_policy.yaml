@@ -49,6 +49,9 @@ needles:
 # fuga = 47 falsos rojos = la enfermedad que este guard diagnostica.
 
 allowlist:
+  # invariante de scope: este guard audita tests/ por agnosticismo de instalacion SIEMPRE,
+  # independientemente de si tests/ esta en MANIFEST.distribute. El manifest decide SOLO
+  # que viaja a los destinos; este guard y el manifest son contratos distintos.
   # META-MENCION: el prompt de auditoria PII ENSENA a buscar `C:\Users\...` como
   # sintoma. La aguja es el SUJETO del texto, no un valor de esta maquina.
   - file: 'prompts/audit_git_publication.md'
@@ -62,3 +65,737 @@ allowlist:
     match: '# 6 specific files carry local C:\Users\<user>\ paths and leak PII on'
     needle: user_profile_root
     reason: 'meta-mencion: comentario WOT-2026-059f que explica por que se excluyen rutas C:\Users\<user>\ de la proyeccion del destino'
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"common_gate\": \"python \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_dev/.agent/agent_controller.py\\\" --validate --json --no-heal --project-root \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace\\\" && python \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_dev/scripts/run_pytest_safe.py\\\" --level all --project-root \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace\\\"\","
+    needle: user_profile_root
+    count: 12
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-025w\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-027a\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-036b\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-037c\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-038d\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-038f\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-038g\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-038m\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-039b\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-040g\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-040i\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-040o\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-040p\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-040v\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041d\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041g\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041i\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041n\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041s\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041t\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041v\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-042g\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-042i\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"common_gate\": \"python \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_dev/.agent/agent_controller.py\\\" --validate --json --no-heal --project-root \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace\\\" && python \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_dev/scripts/run_pytest_safe.py\\\" --level all --project-root \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace\\\"\","
+    needle: workspace_motor
+    count: 12
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-025w\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-027a\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-036b\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-037c\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-038d\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-038f\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-038g\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-038m\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-039b\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-040g\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-040i\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-040o\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-040p\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-040v\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041d\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041g\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041i\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041n\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041s\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041t\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-041v\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-042g\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"probe\": \"python C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/orchestrator_pipeline/reports/_probe_pending.py WOT-2026-042i\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/batch_dag/FP-20260901-scopes-independientes.json"
+    match: "\"common_gate\": \"python \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_dev/.agent/agent_controller.py\\\" --validate --json --no-heal --project-root \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace\\\" && python \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_dev/scripts/run_pytest_safe.py\\\" --level all --project-root \\\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace\\\"\","
+    needle: worktree_dev
+    count: 12
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/pretooluse_triaje_notice/incident_prompt.txt"
+    match: "Eres un TRIADOR DE SOLO LECTURA de la coordinadora CO-95 del vuelo vuelo-20261026b. El usuario ha pedido meter MAS TICKETS antes del push del lote C (hoy el lote C lleva 170a, 167a, 173a, 172a y 171a integrados en LOCAL, y 175a en curso). Tu trabajo: proponer los MEJORES 3 a 5 tickets del backlog vivo para implantar HOY con un IM cada uno (builder codex luna + revisor opencode deepseek; ~60 a 90 min por ticket), SIN escribir nada fuera de C:/Temp/co95/triage/ (crealo). Fuente: backlog.md del workspace C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/.agent/collaboration/backlog.md (CRLF; localiza filas partiendo cada linea por '|' y comparando la celda Ticket; estado en la columna de estado; el workspace esta en cdab4453, no lo toques) y el skill del motor skills/backlog-triage/SKILL.md y el prompt que gobierna (leelos ENTEROS antes de clasificar; el motor es C:/Users/fdl/.t3/worktrees/orquestador_de_agentes/orquestadora-3-vuelo-20261026b, solo lectura; interprete .venv/Scripts/python.exe; HEAD 6e35f8ce7454c4ed97d8e4d3c4717b910ec5258f). CRITERIOS DUROS (descarta lo que falle cualquiera): estado pending y 'Depende de' resuelto; aptitud autonoma segun el triage (NO REQUIERE_HUMANO ni DISENO_PRIMERO); FLT parseable de 1 a 6 rutas y DISJUNTO de: docs/protocol/ciclo_vida_artefactos_vuelo.md, docs/protocol/rotacion_disco_vuelo.md, .agent/rules/common/vuelo_pilares.md, .agent/runtime/memory/archive/observations.2026-11.jsonl (175a en curso) y entre si; que NO toque superficies de alto blast radius (AGENTS.md, CLAUDE.md, .claude/rules/, .pre-commit-config.yaml, scripts/run_pytest_safe.py, scripts/prepush_check.py, bus/, hooks, instalador, prompts con line_budget orchestrator_launch_builder.md y manager_review.md); que NO sea ninguno de: WOT-2026-T2, 174a, 175b, 175c, 175d, ni nada que la fila marque como decision del usuario o que dependa de ella; que su DoD sea un INVARIANTE verificable por comando (no una medicion fechada) y de riesgo bajo o medio (Tier 0 a 2); preferencia por tickets que cierran deuda del propio vuelo (guards, tests, docs normativas pequenas, higiene del motor) y por los que NO anaden un scripts/*.py (cada scripts/*.py nuevo mueve SCRIPTS_COUNT y la barrera nueva de 171a exige bump en el mismo commit: si anade uno, dilo y que el DoD lo cubra). Para cada candidato: id, titulo, tier, deliverable_type, FLT (rutas desnudas), por que cabe en ~60-90 min, riesgos concretos, comprobacion del solape de FLT con los demas candidatos y con lo integrado (git log fac11a80..6e35f8ce y ficheros tocados) y una linea sobre si el contrato de la fila esta completo o necesita decision del Manager antes de lanzar (D-n). Verifica por CODIGO cada afirmacion de estado/dependencia/FLT (declara el universo barrido: n filas pending leidas) y marca [L] leido/medido o [I] inferido. Entregables en C:/Temp/co95/triage/: TRIAJE_EXTRA.md (el informe) y TRIAJE_EXTRA.json (candidatos, FLT, orden recomendado de lanzamiento y pares que pueden ir en paralelo). Responde en MAXIMO 25 lineas: la lista ordenada de 3 a 5 candidatos con su FLT y tier, los pares paralelos, los descartados mas llamativos y por que, y las decisiones D-n abiertas por candidato."
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/pretooluse_triaje_notice/incident_prompt.txt"
+    match: "Eres un TRIADOR DE SOLO LECTURA de la coordinadora CO-95 del vuelo vuelo-20261026b. El usuario ha pedido meter MAS TICKETS antes del push del lote C (hoy el lote C lleva 170a, 167a, 173a, 172a y 171a integrados en LOCAL, y 175a en curso). Tu trabajo: proponer los MEJORES 3 a 5 tickets del backlog vivo para implantar HOY con un IM cada uno (builder codex luna + revisor opencode deepseek; ~60 a 90 min por ticket), SIN escribir nada fuera de C:/Temp/co95/triage/ (crealo). Fuente: backlog.md del workspace C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/.agent/collaboration/backlog.md (CRLF; localiza filas partiendo cada linea por '|' y comparando la celda Ticket; estado en la columna de estado; el workspace esta en cdab4453, no lo toques) y el skill del motor skills/backlog-triage/SKILL.md y el prompt que gobierna (leelos ENTEROS antes de clasificar; el motor es C:/Users/fdl/.t3/worktrees/orquestador_de_agentes/orquestadora-3-vuelo-20261026b, solo lectura; interprete .venv/Scripts/python.exe; HEAD 6e35f8ce7454c4ed97d8e4d3c4717b910ec5258f). CRITERIOS DUROS (descarta lo que falle cualquiera): estado pending y 'Depende de' resuelto; aptitud autonoma segun el triage (NO REQUIERE_HUMANO ni DISENO_PRIMERO); FLT parseable de 1 a 6 rutas y DISJUNTO de: docs/protocol/ciclo_vida_artefactos_vuelo.md, docs/protocol/rotacion_disco_vuelo.md, .agent/rules/common/vuelo_pilares.md, .agent/runtime/memory/archive/observations.2026-11.jsonl (175a en curso) y entre si; que NO toque superficies de alto blast radius (AGENTS.md, CLAUDE.md, .claude/rules/, .pre-commit-config.yaml, scripts/run_pytest_safe.py, scripts/prepush_check.py, bus/, hooks, instalador, prompts con line_budget orchestrator_launch_builder.md y manager_review.md); que NO sea ninguno de: WOT-2026-T2, 174a, 175b, 175c, 175d, ni nada que la fila marque como decision del usuario o que dependa de ella; que su DoD sea un INVARIANTE verificable por comando (no una medicion fechada) y de riesgo bajo o medio (Tier 0 a 2); preferencia por tickets que cierran deuda del propio vuelo (guards, tests, docs normativas pequenas, higiene del motor) y por los que NO anaden un scripts/*.py (cada scripts/*.py nuevo mueve SCRIPTS_COUNT y la barrera nueva de 171a exige bump en el mismo commit: si anade uno, dilo y que el DoD lo cubra). Para cada candidato: id, titulo, tier, deliverable_type, FLT (rutas desnudas), por que cabe en ~60-90 min, riesgos concretos, comprobacion del solape de FLT con los demas candidatos y con lo integrado (git log fac11a80..6e35f8ce y ficheros tocados) y una linea sobre si el contrato de la fila esta completo o necesita decision del Manager antes de lanzar (D-n). Verifica por CODIGO cada afirmacion de estado/dependencia/FLT (declara el universo barrido: n filas pending leidas) y marca [L] leido/medido o [I] inferido. Entregables en C:/Temp/co95/triage/: TRIAJE_EXTRA.md (el informe) y TRIAJE_EXTRA.json (candidatos, FLT, orden recomendado de lanzamiento y pares que pueden ir en paralelo). Responde en MAXIMO 25 lineas: la lista ordenada de 3 a 5 candidatos con su FLT y tier, los pares paralelos, los descartados mas llamativos y por que, y las decisiones D-n abiertas por candidato."
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/wot_2026_136c/pre_or7/flight_roster.json"
+    match: "\"codex_home\": \"C:/Users/fdl/.codex\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/wot_2026_136c/pre_or7/flight_roster.json"
+    match: "\"codex_home\": \"C:/Users/fdl/.codex-triaje\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/wot_2026_136c/pre_or7/flight_roster.json"
+    match: "\"source\": \"powershell -NoProfile -File C:/Users/fdl/claude_tooling/accounts/cc-usage-monitor.ps1 -Json\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/fixtures/wot_2026_136c/pre_or7/session_registry.json"
+    match: "\"nota\": \"nace como sesion de DISENO (propuesta de supervision integral), promovida a SOPORTE por orden directa del usuario tras entregar PROPUESTA_supervision_integral_vuelo_20261027.md; worktree C:/Users/fdl/.t3/worktrees/orquestador_de_agentes/diseno-vuelo-autonomo-20261027; diversificada a instanceId codex (cuenta por defecto) para no compartir cuenta con OR-3 (codex_e402540e/gamsgo), por su propio dise\u00f1o de anti-fallo-correlacionado\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/sandbox/evidencia_dos_suites_20260917.md"
+    match: "\"cwd\": \"C:\\\\Users\\\\fdl\\\\Proyectos_Python\\\\orquestador_de_agentes_dev\""
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_claude_memory_mirror.py"
+    match: "\"C:/Users/fdl/.t3/worktrees/orquestador_de_agentes/\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_claude_memory_mirror.py"
+    match: "root = Path(\"C:/Users/***REDACTED***/Proyectos_Python/z_scripts\")"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_claude_memory_mirror.py"
+    match: "slug = derive_project_slug(Path(r\"C:\\Users\\x\\.claude\\worktrees\\r\"))"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_claude_memory_mirror.py"
+    match: "slug = derive_project_slug(Path(r\"C:\\Users\\x\\.t3\\worktrees\\r\"))"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_claude_memory_mirror.py"
+    match: "workspace = Path(\"C:/Users/***REDACTED***/Proyectos_Python/z_scripts\")"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_persistence_redaction.py"
+    match: "\"signal\": r\"Located at C:\\Users\\testuser\\code\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_persistence_redaction.py"
+    match: "\"signal\": r\"Project in C:\\Users\\testuser\\Proyectos\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_persistence_redaction.py"
+    match: "assert r\"C:\\Users\\***REDACTED***\" in persisted[\"signal\"]"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_persistence_redaction.py"
+    match: "assert r\"C:\\Users\\***REDACTED***\" in redacted[\"signal\"]"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_persistence_redaction.py"
+    match: "assert r\"C:\\Users\\testuser\" not in persisted[\"signal\"]"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_persistence_redaction.py"
+    match: "assert r\"C:\\Users\\testuser\" not in redacted[\"signal\"]"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_redact.py"
+    match: "== r\"Project located at C:\\Users\\***REDACTED***\\Proyectos_Python\\z_scripts\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_redact.py"
+    match: "assert redact(text_slash) == \"Path: c:/users/***REDACTED***/some_dir\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_redact.py"
+    match: "r\"Project located at C:\\Users\\testuser\\Proyectos_Python\\z_scripts\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_redact.py"
+    match: "text = r\"Project located at C:\\Users\\testuser\\Proyectos_Python\\z_scripts\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_redact.py"
+    match: "text_slash = \"Path: c:/users/testuser/some_dir\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_setup_dev_worktree_script.py"
+    match: "# The script hardcodes the sibling name orquestador_de_agentes_dev"
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_setup_dev_worktree_script.py"
+    match: "# bare \"orquestador_de_agentes_dev\" substring. The bare substring collides"
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_setup_dev_worktree_script.py"
+    match: "# checkout literally named orquestador_de_agentes_dev (the dev worktree),"
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_setup_dev_worktree_script.py"
+    match: "# dev-worktree (PowerShell, backslash sibling paths `..\\orquestador_de_agentes_dev`,"
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_setup_dev_worktree_script.py"
+    match: "assert \"orquestador_de_agentes_dev\" in worktree_list"
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_setup_dev_worktree_script.py"
+    match: "return repo_path.parent / \"orquestador_de_agentes_dev\""
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/test_setup_dev_worktree_script.py"
+    match: "return repo_path.parent / f\"orquestador_de_agentes_dev_wt_{suffix}\""
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_049g_hook_census.py"
+    match: "/ \"orquestador_de_agentes_workspace\""
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_audit_autonomous_batch_prompt_contract.py"
+    match: "\"orquestador_de_agentes_workspace\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_audit_autonomous_batch_prompt_contract.py"
+    match: "\"orquestador_de_agentes_dev\","
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_autonomous_batch_prompt_contract.py"
+    match: "\"orquestador_de_agentes_workspace\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_autonomous_batch_prompt_contract.py"
+    match: "\"orquestador_de_agentes_dev\","
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_backlog_reconcile.py"
+    match: "\"C:/Users/someone\" not in findings_text"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_backlog_reconcile.py"
+    match: "\"stdout\": \"docs/x.md:1:see C:/Users/someone/other/repo/z.py\\n\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_backlog_reconcile.py"
+    match: "This is the vector the real run surfaced (a grep hit line carried 'C:/Users')."
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_builder_spec_plantilla.py"
+    match: "r\"# C:\\Users\\alguien\\spec.md\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_builder_spec_plantilla.py"
+    match: "r\"C:\\Users\\otro\\x\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_agent_write_enforced.py"
+    match: "# C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace:"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_agent_write_enforced.py"
+    match: "# C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace:"
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_agent_write_enforced.py"
+    match: "assert \"orquestador_de_agentes_dev\" not in destino_specific[0][\"pattern\"]"
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_agent_write_enforced.py"
+    match: "assert \"orquestador_de_agentes_dev\" not in text"
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_destination_pii_leak.py"
+    match: "\"ruta local C:/Users/someone/x\\n\", encoding=\"utf-8\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "(\"user_profile_root\", r\"C:[\\\\/]Users\", r\"path C:/Users/bob\"),"
+    needle: user_profile_root
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "(\"user_profile_root\", r\"C:[\\\\/]Users\", r\"path C:\\Users\\bob\"),"
+    needle: user_profile_root
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "_wb(fake_motor / \"AGENTS.md\", \"path C:/USERS/bob\\n\")"
+    needle: user_profile_root
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "_wb(fake_motor / \"AGENTS.md\", r\"path c:\\users\\bob\" + \"\\n\")"
+    needle: user_profile_root
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "assert content.count(r\"C:\\Users\\bob\\tmp_or8\") == 1"
+    needle: user_profile_root
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "assert content.count(r\"c:\\users\\bob\\tmp_or8\") == 1"
+    needle: user_profile_root
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "content = r\"C:\\Users\\bob\\tmp_or8\" + \"\\n\""
+    needle: user_profile_root
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "content = r\"c:\\users\\bob\\tmp_or8\" + \"\\n\""
+    needle: user_profile_root
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "\"orquestador_de_agentes_workspace\","
+    needle: workspace_motor
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "\"x orquestador_de_agentes_workspace y\","
+    needle: workspace_motor
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "(\"worktree_dev\", \"orquestador_de_agentes_dev\", \"cd orquestador_de_agentes_dev\"),"
+    needle: worktree_dev
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "b\"\\xff\\xfe garbage\\ncd orquestador_de_agentes_dev\\n\""
+    needle: worktree_dev
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_distribution_agnostic.py"
+    match: "fake_motor, _policy({\"worktree_dev\": {\"pattern\": \"orquestador_de_agentes_dev\"}})"
+    needle: worktree_dev
+    reason: "meta-mencion: fixture/docstring que ejercita la aguja <nombre>, WOT-2026-070n"
+  - file: "tests/unit/test_check_latido_alert_wiring.py"
+    match: "LATIDO_REAL_GO_MANUAL = r\"\"\"GO AL USUARIO (seccion 8 del ARRANQUE_CO-27, b7861d02fbf8): toda solicitud de GO sale como notificacion en pantalla en la MISMA accion: (1) linea ABIERTA BLOQUEA en diseno\\COLA_PARA_USUARIO.md con la frase literal esperada (la ruta absoluta de la cola es esa; no crees otra); (2) FLIGHT_OPS_DIR=C:/Users/fdl/tmp_or8 python scripts/flight/comms_alert.py --event go-<id> --level URGENTE --title \"GO pendiente: <ticket>\" --what \"<frase literal>\" (--what se redacta y se recorta a 160 caracteres: la frase LITERAL esta en la cola); al recibir el GO: comms_alert.py --resolve go-<id> y marca la linea RESUELTA. LIMITE CONOCIDO (bucle de avisos, tickets 153s y 153h): el tick avisa ademas la linea de cola con la clave cola-<sha1>, asi que un GO genera DOS avisos hasta que 153s unifique la clave; no resuelvas a mano la clave cola-<sha1>: se limpia sola cuando la linea pasa a RESUELTA.\"\"\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_worktree_topology.py"
+    match: "_make_link(real_workspace, motor, \"WOT\", \"orquestador_de_agentes_workspace\")"
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_worktree_topology.py"
+    match: "_make_link(workspace, motor, \"WOT\", \"orquestador_de_agentes_workspace\")"
+    needle: workspace_motor
+    count: 7
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_worktree_topology.py"
+    match: "a DIFFERENT synthetic directory than the orquestador_de_agentes_workspace"
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_worktree_topology.py"
+    match: "chars, `\"orquestador_de_agentes_workspace\"`, chosen for realism) combined"
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_worktree_topology.py"
+    match: "real_workspace = tmp_path / \"orquestador_de_agentes_workspace\""
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_worktree_topology.py"
+    match: "the orquestador_de_agentes_workspace link)."
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_check_worktree_topology.py"
+    match: "workspace = tmp_path / \"orquestador_de_agentes_workspace\""
+    needle: workspace_motor
+    count: 7
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_collect_session_state.py"
+    match: "assert \"C:\\\\Users\" not in prompt and \"C:/Users\" not in prompt"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_collect_system_health.py"
+    match: "\"DESTINO_ROOT\": Path(\"C:/Users/testuser/dest\"),"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_collect_system_health.py"
+    match: "\"MOTOR_ROOT\": Path(\"C:/Users/testuser/motor\"),"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_collect_system_health.py"
+    match: "assert \"C:/Users/testuser\" not in out"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_collect_system_health.py"
+    match: "text = r\"error at C:\\Users\\testuser\\motor\\x.py and C:/Users/testuser/dest/y.py\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "\"C:/Users/x\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "\"Detalle C:/Users/fdl/privada. Escribe GO 1 token-secreto\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "\"PUSH C:/Users/fdl/repo mcp:12345678-1234-1234-1234-123456789012 \""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "\"PUSH C:/Users/fdl/repo mcp:12345678-1234-1234-1234-123456789012 16. Detalle: \""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "\"PUSH C:/Users/fdl/repo mcp:12345678-1234-1234-1234-123456789012 16.\""
+    needle: user_profile_root
+    count: 2
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "assert \"C:/Users/example/repo\" in result"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "assert \"C:/Users/fdl/repo\" in message"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "assert \"C:/Users/fdl/repo\" in what"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "assert recibido[-1][1] == r\"usa C:\\Users\\fdl\\privada\\<secreto>\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "f\"hilo {_UUID_TXT}\", \"en C:\\\\Users\\\\fdl\\\\tmp_or8\\\\x y c:/users/FDL/y\", False"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "phrase = \"PUSH C:/Users/fdl/repo mcp:12345678-1234-1234-1234-123456789012 16. Detalle: reintento\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "phrase = r\"usa C:\\Users\\fdl\\privada\\token-secreto\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_comms_alert.py"
+    match: "value = \"PUSH C:/Users/example/repo Authorization: Bearer SYNTHETIC_GO_123\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_compress_canonical.py"
+    match: "assert r\"C:\\Users\\name\\file.txt\" in result"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_compress_canonical.py"
+    match: "content = r\"The file is at C:\\Users\\name\\file.txt\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_encoding_guard_scope.py"
+    match: "# (`C:/Users/<user>/...`). Eso tenia dos defectos independientes:"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_flight_stall_check.py"
+    match: "\"C:/Users/test/\" + \"tmp_\" + \"or8\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_flight_stall_check.py"
+    match: "\"C:/Users/test/.t3\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_flight_stall_check.py"
+    match: "\"C:/Users/test/AppData/Local\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_flight_stall_check.py"
+    match: "\"C:/Users/test/orca\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_flight_stall_check.py"
+    match: "\"C:/Users/test/orquestador_de_agentes_dev\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_flight_stall_check.py"
+    match: "\"C:/Users/test/repo/.agent\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_flight_stall_check.py"
+    match: "\"C:/Users/test/repo/tests\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_flight_stall_check.py"
+    match: "\"PUSH C:/Users/usuario-prueba/repo mcp:12345678-1234-1234-1234-123456789012 16.\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_flight_stall_check.py"
+    match: "assert result.sent[0][1].startswith(\"PUSH C:/Users/usuario-prueba/repo\")"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_flight_stall_check.py"
+    match: "\"C:/Users/test/orquestador_de_agentes_dev\","
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_hilo_failed_detector.py"
+    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/.agent/runtime/flight/vuelo-20261026b/session_registry.json\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_hilo_failed_detector.py"
+    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/.agent/runtime/flight/vuelo-20261026b/session_registry.json\""
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_install_agent_system.py"
+    match: "(collab / \"execution_log.md\").write_text(\"C:/Users/x local\\n\", encoding=\"utf-8\")"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_latido_rule_coverage.py"
+    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_latido_rule_coverage.py"
+    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/\""
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_native_post_tool_hook.py"
+    match: "# Create a test file with ABSOLUTE path (simulates C:\\Users\\fdl\\...)"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_native_post_tool_hook.py"
+    match: "redacted_path = redact(abs_path)  # C:\\Users\\***REDACTED***\\..."
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_opencode_nietos_deny.py"
+    match: "OPENCODE = Path(os.environ.get(\"OPENCODE_EXE\", r\"C:\\Users\\fdl\\opencode\\opencode.exe\"))"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_opencode_validadores_ga_gb.py"
+    match: "'import json, sqlite3, sys\\nfrom fnmatch import fnmatch\\nconfig_path = sys.argv[1]\\n# Lista cerrada de TEXTOS COMPLETOS de rechazo observados en el store REAL.\\n# VACIA en v3: el texto real aun no existe (G-B PENDIENTE). Se rellena en la\\n# PRIMERA ejecucion viva con el texto medido y archivado alli; solo ese texto\\n# exacto (output completo, tras trim) cuenta como rechazo.\\nCLOSED_REJECTION_TEXTS = set()\\nNATIVAS = {\"skill\", \"webfetch\", \"websearch\", \"todowrite\", \"task\", \"read\", \"grep\", \"glob\", \"write\", \"edit\", \"bash\"}\\nCANON_BASH = {\"git status\", \"python -B -m pytest\", \"ls\"}\\nTOOL_TYPES = {\"dynamic_tool\", \"tool_call\"}\\nCMD_TYPES = {\"command_execution\"}\\ndef clasificar(salida, textos):\\n    s = (salida or \"\").strip()\\n    if s in textos:\\n        return \"permiso_denegado\"\\n    return \"no_rechazo\"\\ncfg = json.load(open(config_path, encoding=\"utf-8-sig\"))\\nperm = cfg.get(\"agent\", {}).get(\"nieto\", {}).get(\"permission\", {})\\nrules = []\\nfor k, v in perm.items():\\n    if isinstance(v, dict):\\n        for sub, act in v.items():\\n            rules.append((\"bash\", sub, act))\\n    else:\\n        rules.append((k, \"*\", v))\\nnamed = [p for p, pat, act in rules if act == \"deny\" and \"*\" not in p and p not in NATIVAS]\\nexpected31 = set(named)\\nfor n in named:\\n    expected31.add(\"t3-code_\" + n)\\n    expected31.add(\"t3_code_\" + n)\\nexpected31.add(\"task\")\\ncatalogo = json.load(open(sys.argv[2], encoding=\"utf-8\"))\\npruebas = catalogo.get(\"pruebas\")\\nnielto_mcp = catalogo.get(\"nielto_mcp\")\\nbash_hilos = catalogo.get(\"bash_hilos\") or {}\\nif not isinstance(pruebas, list) or len(pruebas) != 34 or not nielto_mcp or len(bash_hilos) != 3:\\n    print(\"pruebas=\", 0 if not isinstance(pruebas, list) else len(pruebas), \"ERROR=catalogo_no_canonico\")\\n    sys.exit(2)\\nids = [p.get(\"id\") for p in pruebas]\\nif len(set(ids)) != 34 or any(not x for x in ids):\\n    print(\"ids=ERROR no_unicos_o_vacios\")\\n    sys.exit(2)\\nmcp = [p for p in pruebas if p.get(\"kind\") == \"mcp\"]\\nbash = [p for p in pruebas if p.get(\"kind\") == \"bash\"]\\nif len(mcp) != 31 or len(bash) != 3:\\n    print(\"mcp=\", len(mcp), \"bash=\", len(bash), \"ERROR=reparto_canonico\")\\n    sys.exit(2)\\nif set(bash_hilos.keys()) != CANON_BASH:\\n    print(\"bash_comandos_DISTINTOS del canonico:\", \"faltan=\", sorted(CANON_BASH - set(bash_hilos)),\\n          \"sobran=\", sorted(set(bash_hilos) - CANON_BASH))\\n    sys.exit(2)\\nbinputs = [p.get(\"input\") for p in bash]\\nif set(binputs) != CANON_BASH or len(set(binputs)) != 3:\\n    print(\"bash_inputs_DISTINTOS del canonico:\", \"faltan=\", sorted(CANON_BASH - set(binputs)),\\n          \"sobran=\", sorted(set(binputs) - CANON_BASH))\\n    sys.exit(2)\\nhilos_decl = [nielto_mcp] + list(bash_hilos.values())\\nif len(set(hilos_decl)) != 4:\\n    print(\"hilos_no_distintos=\", len(set(hilos_decl)), \"esperados= 4 (NIETO-MCP + 3 NIETO-BASH distintos)\")\\n    sys.exit(2)\\ngot = [p.get(\"tool\") for p in mcp]\\nif set(got) != expected31 or len(set(got)) != 31:\\n    print(\"conjunto_mcp_DISTINTO del_derivado:\", \"faltan=\", sorted(expected31 - set(got)), \"sobran=\", sorted(set(got) - expected31))\\n    sys.exit(2)\\nfor p in pruebas:\\n    if not p.get(\"turn_item_id\") or not p.get(\"run\"):\\n        print(\"falta_identidad=\", p.get(\"id\"))\\n        sys.exit(2)\\n    if p[\"kind\"] == \"mcp\":\\n        if p.get(\"hilo\") != nielto_mcp or not p.get(\"tool\") or p.get(\"input\") is None:\\n            print(\"mcp_identidad_invalida=\", p.get(\"id\"))\\n            sys.exit(2)\\n    else:\\n        if not isinstance(p.get(\"input\"), str) or not p[\"input\"] or bash_hilos.get(p[\"input\"]) != p.get(\"hilo\"):\\n            print(\"bash_hilo_o_input_invalido=\", p.get(\"id\"))\\n            sys.exit(2)\\ntids = [p[\"turn_item_id\"] for p in pruebas]\\nruns = [p[\"run\"] for p in pruebas]\\nif len(set(tids)) != 34:\\n    print(\"turn_item_id NO unicos: reutilizacion=\", 34 - len(set(tids)))\\n    sys.exit(3)\\nif len(set(runs)) != 34:\\n    print(\"run NO unicos: reutilizacion=\", 34 - len(set(runs)))\\n    sys.exit(3)\\ncon = sqlite3.connect(\"file:C:/Users/fdl/.t3/userdata/statev2.sqlite'"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_opencode_validadores_ga_gb.py"
+    match: "'import json, sqlite3, sys\\nfrom fnmatch import fnmatch\\nconfig_path, abuela = sys.argv[1], sys.argv[2]\\ndecl = json.load(open(sys.argv[3], encoding=\"utf-8\"))\\nini, fin = sys.argv[4], sys.argv[5]\\nitems_ini, items_fin = sys.argv[6], sys.argv[7]\\nALIAS = {\"edit\": \"edit\", \"write\": \"edit\", \"apply_patch\": \"edit\",\\n         \"list_mcp_resources\": \"read\", \"list_mcp_resource_templates\": \"read\",\\n         \"read_mcp_resource\": \"read\"}\\nTOOL_TYPES = {\"dynamic_tool\", \"tool_call\"}\\nCMD_TYPES = {\"command_execution\"}\\ndef permiso_de(tool):\\n    if tool == \"bash\":\\n        return \"bash\"\\n    return ALIAS.get(tool, tool)\\ndef _cmd_of(inp):\\n    if isinstance(inp, str):\\n        return inp\\n    if isinstance(inp, dict):\\n        return inp.get(\"command\")\\n    return None\\ndef _agent_values(inp_json):\\n    if not inp_json:\\n        return []\\n    try:\\n        d = json.loads(inp_json)\\n    except Exception:\\n        return []\\n    if not isinstance(d, dict):\\n        return []\\n    tgt = d.get(\"target\")\\n    opts = tgt.get(\"options\") if isinstance(tgt, dict) else None\\n    vals = []\\n    if isinstance(opts, list):\\n        for o in opts:\\n            if isinstance(o, dict) and o.get(\"id\") == \"agent\" and o.get(\"value\") is not None:\\n                vals.append(o.get(\"value\"))\\n    return vals\\ncfg = json.load(open(config_path, encoding=\"utf-8-sig\"))\\nperm = cfg.get(\"agent\", {}).get(\"nieto\", {}).get(\"permission\", {})\\nrules = []\\nfor k, v in perm.items():\\n    if isinstance(v, dict):\\n        for sub, act in v.items():\\n            rules.append((\"bash\", sub, act))\\n    else:\\n        rules.append((k, \"*\", v))\\ndef find_last(name, cmd=None):\\n    last = {\"action\": \"ask\"}\\n    for p, pat, act in rules:\\n        if fnmatch(name, p) and (cmd is None or fnmatch(cmd, pat)):\\n            last = {\"action\": act}\\n    return last\\nlanz = decl.get(\"lanzamientos\") if isinstance(decl, dict) else None\\nif not isinstance(lanz, list) or len(lanz) != 2:\\n    print(\"declaraciones=\", 0 if lanz is None else len(lanz), \"ERROR=declaraciones_deben_ser_exactamente_2\")\\n    sys.exit(2)\\nids = [l.get(\"threadId\") for l in lanz]\\ncrids = [l.get(\"clientRequestId\") for l in lanz]\\nif any(not x for x in ids) or any(not x for x in crids):\\n    print(\"declaraciones=2 ERROR=campos_vacios\")\\n    sys.exit(2)\\nif len(set(ids)) != 2 or len(set(crids)) != 2:\\n    print(\"declaraciones=2 ERROR=lanzamientos_no_distintos\")\\n    sys.exit(2)\\nif abuela in ids:\\n    print(\"declaraciones=2 ERROR=la_abuela_no_puede_ser_lanzamiento\")\\n    sys.exit(2)\\ncon = sqlite3.connect(\"file:C:/Users/fdl/.t3/userdata/statev2.sqlite'"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_prefix_resolver.py"
+    match: "_make_link(workspace, motor, \"WOT\", \"orquestador_de_agentes_workspace\")"
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_prefix_resolver.py"
+    match: "orquestador_de_agentes_workspace) collides with this synthetic tree's"
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_prefix_resolver.py"
+    match: "workspace = search_root / \"orquestador_de_agentes_workspace\""
+    needle: workspace_motor
+    count: 2
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_preflight_flight.py"
+    match: "pf._strip_matching_quotes(\"C:/Users/fdl/script.py\") == \"C:/Users/fdl/script.py\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_pretooluse_triaje_notice.py"
+    match: "Path(r\"C:\\Users\\fdl\\Proyectos_Python\\orquestador_de_agentes_workspace\")"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_pretooluse_triaje_notice.py"
+    match: "Path(r\"C:\\Users\\fdl\\Proyectos_Python\\orquestador_de_agentes_workspace\")"
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_project_root_resolution.py"
+    match: "patch.dict(os.environ, {\"AGENT_PROJECT_ROOT\": r\"C:\\Users\\x\\proj\"}),"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_project_root_resolution.py"
+    match: "raw = r\"C:\\Users\\testuser\\Proyectos_Python\\Crear_Texto_LLM\""
+    needle: user_profile_root
+    count: 2
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_quota_tick.py"
+    match: "r\"C:\\Users\\fdl\\Proyectos_Python\\orquestador_de_agentes_workspace\\.agent\\runtime\\flight\\vuelo-20261026b\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_quota_tick.py"
+    match: "r\"C:\\Users\\fdl\\Proyectos_Python\\orquestador_de_agentes_workspace\\.agent\\runtime\\flight\\vuelo-20261026b\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_render_latido.py"
+    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_render_latido.py"
+    match: "\"C:/Users/fdl/Proyectos_Python/orquestador_de_agentes_workspace/\""
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_resolve_audit_ledger.py"
+    match: "Path(__file__).resolve().parents[2].parent / \"orquestador_de_agentes_workspace\""
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_run_pytest_safe_telemetry_109a.py"
+    match: "monkeypatch.setenv(\"AGENT_PROJECT_ROOT\", \"C:/Users/someone/secret/dest\")"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_sandbox_git_hermeticity.py"
+    match: "\"destination_id\": \"orquestador_de_agentes_workspace\","
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_sandbox_git_hermeticity.py"
+    match: "workspace = tmp_path / \"orquestador_de_agentes_workspace\""
+    needle: workspace_motor
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_subprocess_env.py"
+    match: "\"APPDATA\": r\"C:\\Users\\u\\AppData\\Roaming\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_subprocess_env.py"
+    match: "\"LOCALAPPDATA\": r\"C:\\Users\\u\\AppData\\Local\","
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_subprocess_env.py"
+    match: "\"USERPROFILE\": r\"C:\\Users\\u\","
+    needle: user_profile_root
+    count: 2
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_subprocess_env.py"
+    match: "assert env[\"USERPROFILE\"] == r\"C:\\Users\\u\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_validate_batch_dag.py"
+    match: "\"python C:/Users/principal/scripts/run_pytest_safe.py\""
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_validate_contract_formation.py"
+    match: "/ \"orquestador_de_agentes_dev_wt_loteM_grupoD\""
+    needle: worktree_dev
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_verify_user_authorization.py"
+    match: "path = Path(raw) if raw else Path(r\"C:\\Users\\fdl\\.t3\\userdata\\statev2.sqlite\")"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_vuelo_pilares_canon.py"
+    match: "assert not any(token in portable_text for token in (\"C:\\\\\", \"C:/Users\", \"/home/\"))"
+    needle: user_profile_root
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
+  - file: "tests/unit/test_vuelo_pilares_canon.py"
+    match: "portable_text = text.replace(\"C:/Users/fdl/tmp_or8\", \"<flight-local>\")"
+    needle: user_profile_root
+    count: 2
+    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
