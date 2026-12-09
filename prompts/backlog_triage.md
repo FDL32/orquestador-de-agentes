@@ -194,7 +194,7 @@ Get-ChildItem <destino>/orchestrator_pipeline/flight_plans/staged/ -File
 cat <destino>/orchestrator_pipeline/flight_plans/INDEX.md
 ```
 
-INDEX.md es un REGISTRO de planes, no un snapshot informal. Para cada fila VIVO, cruza el ticket contra `backlog.md` y `_archive/backlog_done.md`, y cruza el plan contra el contenido real de `flight_plans/queued/` y `flight_plans/in_flight/`. Sin verificar las DOS superficies (backlog + filesystem de planes), la fila no puede darse por VIVO: se declara `INDEX_STALE` y se reclasifica como FLOWN, SUPERSEDED, MUERTO o NO_EJECUTABLE según corresponda.
+INDEX.md es un REGISTRO de planes, no un snapshot informal. Para cada fila VIVO, cruza todos los tickets que referencia la fila contra `backlog.md` y `_archive/backlog_done.md`, y cruza el plan contra el contenido real de `flight_plans/queued/` y `flight_plans/in_flight/`. Sin verificar las DOS superficies (backlog + filesystem de planes), la fila no puede darse por VIVO: se declara `INDEX_STALE` y se reclasifica como FLOWN, SUPERSEDED, MUERTO o NO_EJECUTABLE según corresponda.
 
 Hay vuelo en curso si CUALQUIERA de estas condiciones se cumple:
 - `git worktree list` muestra worktrees distintos del principal (aparte del checkout base).

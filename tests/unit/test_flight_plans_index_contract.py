@@ -5,9 +5,6 @@ from pathlib import Path
 import pytest
 
 
-REGISTRY_STATES = {"VIVO", "FLOWN", "SUPERSEDED", "MUERTO", "NO_EJECUTABLE"}
-
-
 def reconcile_index_row(
     index_path: Path, backlog_path: Path, flight_plans_path: Path
 ) -> str:
@@ -23,9 +20,7 @@ def reconcile_index_row(
         part.strip() for part in row.split("|") if part.strip().startswith("WOT-")
     )
     backlog = backlog_path.read_text(encoding="utf-8")
-    ticket_is_pending = (
-        ticket_id in backlog and f"{ticket_id} [archived]" not in backlog
-    )
+    ticket_is_pending = ticket_id in backlog
     plan_exists = any(
         path.exists()
         for folder in ("queued", "in_flight")
@@ -50,10 +45,12 @@ def write_synthetic_fixture(
     (flight_plans_path / "queued").mkdir(parents=True)
     (flight_plans_path / "in_flight").mkdir()
     index_path.write_text(
-        f"| FP-20261026-registry | VIVO | {ticket_id} |\n", encoding="utf-8"
+        f"| FP-20261026-registry | {ticket_id} | VIVO | 2026-10-26 |\n",
+        encoding="utf-8",
     )
-    backlog_marker = f"{ticket_id} [archived]" if archived else f"{ticket_id} pending"
-    backlog_path.write_text(backlog_marker + "\n", encoding="utf-8")
+    backlog_path.write_text(
+        "" if archived else f"{ticket_id} pending\n", encoding="utf-8"
+    )
     if with_plan:
         (flight_plans_path / "queued" / f"FP-20261026-{ticket_id}.md").write_text(
             "synthetic plan\n", encoding="utf-8"
@@ -107,3 +104,16 @@ def test_canonical_prompts_define_registry_states_and_reconciliation(
         "NO_EJECUTABLE",
     ):
         assert literal in prompt
+
+    if prompt_name == "orchestrator_session_bootstrap_design.md":
+        snapshot = prompt.split("1. SNAPSHOT DE ESTADO", 1)[1].split(
+            "2. DETECTAR SESIoN DE DESARROLLO ACTIVA", 1
+        )[0]
+        assert "validate_batch_dag" in snapshot
+        assert "--live-backlog" in snapshot
+    else:
+        index_block = prompt.split("# 4. INDEX.md vs realidad", 1)[1].split(
+            "Hay vuelo en curso", 1
+        )[0]
+        assert "_archive/backlog_done.md" in index_block
+        assert "stale" in index_block.lower()
