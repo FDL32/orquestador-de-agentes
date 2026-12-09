@@ -417,28 +417,101 @@ def _interpreter_code(text: str, interpreter: str) -> str | None:
     return match.group(2) if match else None
 
 
+def _split_interpreter_statements(code: str) -> list[str]:  # noqa: C901
+    """Split interpreter code at top-level semicolons and newlines.
+
+    Before: ``code`` is the quoted ``-e`` or ``-c`` body of Perl, Ruby, or
+    Node, and may contain quoted strings or nested expressions.
+    During: track quote state and balanced parentheses, brackets, and braces;
+    split only on separators outside all of those constructs.
+    After: return non-empty statement fragments for independent matching.
+    """
+    statements: list[str] = []
+    start = 0
+    quote: str | None = None
+    escaped = False
+    nesting: list[str] = []
+    closing = {
+        ")": "(",
+        "]": "[",
+        "}": "{",
+    }
+    for index, char in enumerate(code):
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in ("'", '"'):
+            quote = char
+            continue
+        if char in "([{":
+            nesting.append(char)
+            continue
+        if char in ")]}":
+            if nesting and nesting[-1] == closing[char]:
+                nesting.pop()
+            continue
+        if char in ";\n" and not nesting:
+            statements.append(code[start:index])
+            start = index + 1
+    statements.append(code[start:])
+    return [statement for statement in statements if statement.strip()]
+
+
 def _perl_dump(code: str) -> bool:
-    """Detect Perl environment dumps while allowing ``keys %ENV``."""
-    return bool(re.search(r"%ENV\b", code) and not re.search(r"\bkeys\s+%ENV\b", code))
+    """Detect Perl environment dumps while allowing ``keys %ENV``.
+
+    Before: ``code`` is a Perl ``-e`` body that may contain several
+    semicolon- or newline-separated statements.
+    During: inspect each statement independently so a names-only statement
+    cannot mask a value-dumping statement elsewhere in the body.
+    After: return true only when one statement materializes ``%ENV``.
+    """
+    return any(
+        re.search(r"%ENV\b", statement) and not re.search(r"\bkeys\s+%ENV\b", statement)
+        for statement in _split_interpreter_statements(code)
+    )
 
 
 def _ruby_dump(code: str) -> bool:
-    """Detect Ruby environment materialization while allowing ``ENV.keys``."""
-    if re.search(r"\bENV\.keys\b", code):
-        return False
-    return bool(
-        re.search(r"\b(?:puts|p|pp)\s+ENV(?!\s*[.\[])\b", code)
-        or re.search(r"\bENV\.to_h\b", code)
+    """Detect Ruby environment materialization while allowing ``ENV.keys``.
+
+    Before: ``code`` is a Ruby ``-e`` body that may contain several
+    semicolon- or newline-separated statements.
+    During: inspect each statement independently so a names-only statement
+    cannot mask a value-dumping statement elsewhere in the body.
+    After: return true only when one statement materializes ``ENV``.
+    """
+    return any(
+        not re.search(r"\bENV\.keys\b", statement)
+        and (
+            re.search(r"\b(?:puts|p|pp)\s+ENV(?!\s*[.\[])\b", statement)
+            or re.search(r"\bENV\.to_h\b", statement)
+        )
+        for statement in _split_interpreter_statements(code)
     )
 
 
 def _node_dump(code: str) -> bool:
-    """Detect Node environment serialization while allowing object keys."""
-    if re.search(r"\bObject\.keys\s*\(\s*process\.env\s*\)", code):
-        return False
-    return bool(
-        re.search(r"\bconsole\.\w+\s*\(\s*process\.env\s*\)", code)
-        or re.search(r"\bJSON\.stringify\s*\(\s*process\.env\s*\)", code)
+    """Detect Node environment serialization while allowing object keys.
+
+    Before: ``code`` is a Node ``-e`` body that may contain several
+    semicolon- or newline-separated statements.
+    During: inspect each statement independently so a names-only statement
+    cannot mask a value-dumping statement elsewhere in the body.
+    After: return true only when one statement materializes ``process.env``.
+    """
+    return any(
+        not re.search(r"\bObject\.keys\s*\(\s*process\.env\s*\)", statement)
+        and (
+            re.search(r"\bconsole\.\w+\s*\(\s*process\.env\s*\)", statement)
+            or re.search(r"\bJSON\.stringify\s*\(\s*process\.env\s*\)", statement)
+        )
+        for statement in _split_interpreter_statements(code)
     )
 
 
