@@ -381,6 +381,47 @@ def test_audit_commit_exposes_additive_composition_without_changing_verdict_fiel
     }
 
 
+def test_receipt_view_includes_composition_additively():
+    rows, emitted = _composition_fixture()
+    verdict = cle.audit_commit(rows, emitted, commit_sha="abc", min_distinct=4)
+    receipt = cle._receipt_view(verdict)
+    assert receipt["composicion"] == verdict["composicion"]
+
+
+def test_print_verdict_names_incomplete_composition(capsys):
+    rows, emitted = _composition_fixture()
+    verdict = cle.audit_commit(rows, emitted, commit_sha="abc", min_distinct=4)
+    cle._print_verdict(verdict)
+    output = capsys.readouterr().out
+    assert "INCOMPLETA N1...: 7/8 lentes vivas" in output
+    assert "BA17:quota exhausted by provider" in output
+
+
+def test_fallback_event_without_profile_never_matches_unresolved_backend():
+    rows, emitted = _composition_fixture()
+    rows[-1]["failure_mode"] = "privacy_preflight_blocked"
+    report = cle.fanout_composition(
+        rows,
+        emitted,
+        commit_sha="abc",
+        fallback_events=[
+            {
+                "challenge_nonce": "N1",
+                "failed_profile": None,
+                "failure_class": "quota_exhausted",
+            }
+        ],
+        config={"ensemble_profiles": {}},
+    )
+    assert report["N1"]["perdidas"] == [
+        {
+            "backend_key": "BA17",
+            "failure_mode": "privacy_preflight_blocked",
+            "failure_class": None,
+        }
+    ]
+
+
 # --------------------------------------------------------------------- ataques
 def test_degraded_loop_same_backend_fails():
     """VECTOR PRINCIPAL: 4 rondas del MISMO backend (8 instancias del mismo modelo,
@@ -3412,8 +3453,14 @@ def _rs_legacy_capture(monkeypatch, name, capsys):
     }[name]
     v = _rs_audit(monkeypatch, rows, entry=entry, keys=tuple(entry["backend_keys"]))
     capsys.readouterr()
-    cle._print_verdict(v)
-    return v, cle._receipt_view(v), capsys.readouterr().out
+    legacy_v = {key: value for key, value in v.items() if key != "composicion"}
+    cle._print_verdict(legacy_v)
+    receipt = {
+        key: value
+        for key, value in cle._receipt_view(legacy_v).items()
+        if key != "composicion"
+    }
+    return v, receipt, capsys.readouterr().out
 
 
 @pytest.mark.parametrize("name", sorted(_LEGACY_GOLDEN))

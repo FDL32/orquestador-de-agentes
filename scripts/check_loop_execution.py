@@ -1358,7 +1358,9 @@ def fanout_composition(
     During: ``pedidas`` includes every structurally valid backend, while
         ``vivas`` reuses ``nonce_fanouts``. A lost backend receives a sealed
         ``failure_class`` only when its nonce and resolved profile match an H3
-        fallback event exactly.
+        fallback event exactly. ``selectable_profiles`` may fail while loading
+        or filtering the configuration; that case falls back to ``{}`` and
+        leaves all failure classes unresolved.
     After: returns deterministic nonce-keyed composition data without changing
         the execution verdict or any existing aggregate.
     """
@@ -1391,7 +1393,7 @@ def fanout_composition(
             "failure_class"
         )
         for event in (fallback_events or [])
-        if isinstance(event, dict)
+        if isinstance(event, dict) and event.get("failed_profile") is not None
     }
 
     report: dict[str, dict] = {}
@@ -2253,6 +2255,7 @@ def _receipt_view(v: dict) -> dict:
         "override": v.get("override"),
         "exempt": v.get("exempt"),
         "debt": v.get("debt"),
+        "composicion": v.get("composicion"),
         "ok": v.get("ok"),
     }
     if v.get("reserve_policy") is not None:
@@ -2427,6 +2430,30 @@ def _print_lab_warnings(v: dict) -> None:
         )
 
 
+def _print_composition_warnings(v: dict) -> None:
+    """Imprime las composiciones incompletas por nonce.
+
+    Before: ``v`` es un veredicto que puede contener ``composicion``.
+    During: recorre solo nonces con ``completa`` falsa y nombra las lentes
+        perdidas, incluyendo su modo de fallo.
+    After: deja una linea ``INCOMPLETA`` por nonce afectado, sin alterar el
+        veredicto ni su codigo de salida.
+    """
+    for nonce, composition in (v.get("composicion") or {}).items():
+        if composition.get("completa"):
+            continue
+        lost = [
+            f"{item.get('backend_key')}:{item.get('failure_mode') or 'sin modo'}"
+            for item in composition.get("perdidas") or []
+        ]
+        print(
+            f"[loop-exec]   INCOMPLETA {nonce[:12]}...: "
+            f"{len(composition.get('vivas') or [])}/"
+            f"{len(composition.get('pedidas') or [])} lentes vivas; "
+            f"perdidas={lost}"
+        )
+
+
 def _print_verdict(v: dict) -> None:
     """Imprime UN veredicto por-commit y sus senales, todas NOMBRADAS.
 
@@ -2441,6 +2468,7 @@ def _print_verdict(v: dict) -> None:
         f"{v['distinct_backends']}"
     )
     _print_lab_warnings(v)
+    _print_composition_warnings(v)
     # WOT-2026-129y: bloqueos de cobertura NOMBRADOS (DoD 2) antes de senales.
     if v.get("coverage_error"):
         print(f"[loop-exec]   COBERTURA {v.get('coverage_key')}: {v['coverage_error']}")
