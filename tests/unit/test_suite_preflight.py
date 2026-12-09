@@ -565,6 +565,64 @@ def test_d04_removing_the_new_source_drops_the_non_py_candidate(
     assert "tests/test_reads_yaml.py::test_reads_yaml" not in report["candidates"]
 
 
+def test_a05_9a467d51_included_case_depends_on_the_new_non_py_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Control positivo (CO-288 2026-12-09): 9a467d51 es un hallazgo REAL, no un floor assertion.
+
+    Sin ``find_runtime_text_consumers``, este SHA real ya NO debe incluir el
+    node-id: eso demuestra que el cambio de A05_CASES de ``partial`` a
+    ``included`` depende GENUINAMENTE de la fuente nueva de WOT-2026-370d, no
+    de un comportamiento que el AST importer ya daba antes de este ticket.
+    """
+    root = Path(__file__).resolve().parents[2]
+    sha = "9a467d51"
+    nodeid = (
+        "tests/unit/test_doc_arranque_frio_consistencia.py::"
+        "test_flight_supervision_unique_threshold_block"
+    )
+    assert _git(root, "cat-file", "-t", sha) == "commit"
+
+    monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
+    report = sp.run_preflight(
+        root,
+        base=sha,
+        history_path=tmp_path / f"{sha}.jsonl",
+        output_path=tmp_path / f"{sha}.last-preflight.json",
+        execute=False,
+    )
+    assert nodeid not in report["candidates"]
+
+
+def test_a05_e0cd26a2_included_case_depends_on_the_new_non_py_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Control positivo (CO-288 2026-12-09): e0cd26a2 tambien depende de la fuente nueva.
+
+    Sobre-inclusion declarada (colision con el fixture generico ``agents.json``
+    de ``test_guard_paths.py``), pero igualmente depende del mecanismo nuevo,
+    no de comportamiento preexistente: sin la fuente nueva, el node-id
+    desaparece.
+    """
+    root = Path(__file__).resolve().parents[2]
+    sha = "e0cd26a2"
+    nodeid = (
+        "tests/test_guard_paths.py::TestWot2026052c::"
+        "test_versioned_tree_has_no_protected_path_matches"
+    )
+    assert _git(root, "cat-file", "-t", sha) == "commit"
+
+    monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
+    report = sp.run_preflight(
+        root,
+        base=sha,
+        history_path=tmp_path / f"{sha}.jsonl",
+        output_path=tmp_path / f"{sha}.last-preflight.json",
+        execute=False,
+    )
+    assert nodeid not in report["candidates"]
+
+
 def test_d06_execute_true_detects_a_seeded_mutant_before_any_canonical_suite_invocation(
     tmp_path: Path,
 ) -> None:
