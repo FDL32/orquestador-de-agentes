@@ -229,7 +229,9 @@ def find_required_terminal_errors(root: Path, ticket_ids: list[str]) -> list[str
                 blocks_by_id[ticket_id] = block
 
     terminal_values = {
-        value.lower() for value in terminal_state_strings(include_legacy=True)
+        normalized
+        for value in terminal_state_strings(include_legacy=True)
+        for normalized in (value.lower(), value.lower().replace("_", "-"))
     }
     errors: list[str] = []
     for ticket_id in ticket_ids:

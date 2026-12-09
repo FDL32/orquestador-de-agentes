@@ -153,6 +153,28 @@ def test_close_prompt_requires_terminal_contract_guard() -> None:
     assert "--require-terminal-for <id>" in prompt
 
 
+def test_require_terminal_accepts_blocked_final_hyphen_variant(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """The canonical blocked-final spelling is accepted as terminal."""
+    ticket = "WOT-2026-074l"
+    _write_contracts(
+        tmp_path,
+        _frozen_block(
+            ticket,
+            ticket,
+            body="- **status:** blocked-final\n- closed: commit:abc\n",
+        ).replace("- **status:** frozen", "", 1),
+    )
+    _write_archive(
+        tmp_path, f"| {ticket} | blocked-final | nota | - | x | commit:abc |\n"
+    )
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path))
+
+    assert main(["--require-terminal-for", ticket]) == 0
+
+
 def test_frozen_orphan_is_listed_and_exit_1(tmp_path: Path, monkeypatch) -> None:
     """A frozen contract with no row anywhere -> orphan -> exit 1.
 
