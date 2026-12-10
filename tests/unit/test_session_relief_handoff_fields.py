@@ -1403,6 +1403,10 @@ def test_wot_2026_241c_censo_campos_retirados_sin_excepciones():
     exista en `git ls-files`. During: busca cada clave retirada sin excepciones.
     After: ninguna clave retirada aparece en ningun fichero legible del arbol.
     """
+    assert len(CAMPOS_RETIRADOS) == 7, (
+        "si esta tupla encoge, el censo deja de vigilar un nombre retirado sin que "
+        "ningun otro test lo note (mutante c-08 medido: escapa sin esta asercion)"
+    )
     universo = sorted(set(_universo_versionado()) | {PROTOCOLO_REL})
     aciertos, leidos, no_leidos = _censo_campos_politica(
         set(), universo, CAMPOS_RETIRADOS
@@ -1766,7 +1770,7 @@ def _discrepancias_indice(texto: str, indice: list[FilaIndice]) -> list[str]:
 
 
 def test_dod_136h_protocolo_indice_de_campos_de_quota():
-    """WOT-2026-136l DoD 1-3: el indice fija las 33 claves de `quota` y donde se desarrolla.
+    """WOT-2026-136l DoD 1-3: el indice fija las 26 claves de `quota` y donde se desarrolla.
 
     Before: el protocolo tiene la subseccion "Indice de campos de quota". During: itera
     la especificacion (sin un `if` por campo) y busca cada ruta completa entre comillas
