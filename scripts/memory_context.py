@@ -983,8 +983,25 @@ def _rotate_recall_log(root: Path, keep_since_str: str | None) -> int:  # noqa: 
     for line in log_lines:
         try:
             record = json.loads(line)
-            timestamp = record.get("timestamp") if isinstance(record, dict) else None
-            parsed = _parse_iso_date(timestamp) if isinstance(timestamp, str) else None
+            if not isinstance(record, dict):
+                parsed = None
+            else:
+                v = record.get("v")
+                if type(v) is not int or v not in (1, 2):
+                    parsed = None
+                else:
+                    timestamp = record.get("timestamp")
+                    caller = record.get("caller", "unknown")
+                    session_val = record.get("session")
+                    if (
+                        not isinstance(timestamp, str)
+                        or not timestamp
+                        or not isinstance(caller, str)
+                        or not (session_val is None or isinstance(session_val, str))
+                    ):
+                        parsed = None
+                    else:
+                        parsed = _parse_iso_date(timestamp)
         except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
             parsed = None
         if parsed is None or parsed >= keep_since:

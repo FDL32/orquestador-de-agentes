@@ -718,7 +718,7 @@ def test_g01_rotate_moves_old_lines_and_keeps_new_lines(monkeypatch, tmp_path):
 
 
 def test_g02_rotation_sibling_is_gitignored():
-    """The date sibling uses the same ignore policy as the principal log."""
+    """The date sibling and rotation temporaries are gitignored."""
     result = subprocess.run(
         [
             "git",
@@ -730,6 +730,17 @@ def test_g02_rotation_sibling_is_gitignored():
         cwd=str(MOTOR_ROOT),
     )
     assert result.returncode == 0
+    temporary = subprocess.run(
+        [
+            "git",
+            "check-ignore",
+            "--no-index",
+            "-q",
+            ".agent/runtime/memory/.recall_log.abc.tmp",
+        ],
+        cwd=str(MOTOR_ROOT),
+    )
+    assert temporary.returncode == 0
 
 
 def test_g03_usage_report_is_unchanged_after_rotation(monkeypatch, tmp_path):
@@ -799,12 +810,26 @@ def test_g07_rotation_retains_lines_with_invalid_or_missing_timestamp(
     root = tmp_path / "g07"
     log_file = root / ".agent" / "runtime" / "memory" / "recall_log.jsonl"
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    old_october = json.dumps({"timestamp": "2026-10-01T00:00:00+00:00"})
+
+    def valid_record(timestamp: str) -> str:
+        return json.dumps(
+            {
+                "v": 2,
+                "timestamp": timestamp,
+                "caller": "agent",
+                "mode": "query",
+                "query": "g07",
+                "results": [],
+                "session": None,
+            }
+        )
+
+    old_october = valid_record("2026-10-01T00:00:00+00:00")
     invalid_timestamp = json.dumps({"timestamp": "no-es-fecha", "marker": "invalid"})
     missing_timestamp = json.dumps({"marker": "missing"})
     plain_text = "not-json-at-all"
-    old_november = json.dumps({"timestamp": "2026-11-01T00:00:00+00:00"})
-    recent = json.dumps({"timestamp": "2026-12-01T00:00:00+00:00"})
+    old_november = valid_record("2026-11-01T00:00:00+00:00")
+    recent = valid_record("2026-12-01T00:00:00+00:00")
     original = [
         old_october,
         invalid_timestamp,
@@ -825,7 +850,76 @@ def test_g07_rotation_retains_lines_with_invalid_or_missing_timestamp(
         plain_text,
         recent,
     ]
+    assert log_file.with_name("recall_log.2026-10.jsonl").read_text(
+        encoding="utf-8"
+    ).splitlines() == [old_october]
+    assert log_file.with_name("recall_log.2026-11.jsonl").read_text(
+        encoding="utf-8"
+    ).splitlines() == [old_november]
     assert len(_all_rotation_lines(root)) == before
+
+
+def test_g10_rotation_never_moves_a_schema_invalid_line_even_if_dated(
+    monkeypatch, tmp_path
+):
+    """A dated JSON record without a valid schema version stays principal."""
+    from scripts.memory_context import _run
+
+    root = tmp_path / "g10"
+    log_file = root / ".agent" / "runtime" / "memory" / "recall_log.jsonl"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    invalid_dated = json.dumps(
+        {"timestamp": "2026-10-01T00:00:00+00:00", "marker": "missing-v"}
+    )
+    log_file.write_text(invalid_dated + "\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+
+    assert _run(_rotation_args("2026-12-01T00:00:00+00:00")) == 0
+    assert log_file.read_text(encoding="utf-8").splitlines() == [invalid_dated]
+    assert not log_file.with_name("recall_log.2026-10.jsonl").exists()
+
+
+def test_g11_usage_report_stable_with_schema_invalid_dated_line(monkeypatch, tmp_path):
+    """Usage-report output is unchanged when rotation retains an invalid line."""
+    from datetime import datetime, timezone
+
+    from scripts.memory_context import _run, _usage_report
+
+    root = tmp_path / "g11"
+    log_file = root / ".agent" / "runtime" / "memory" / "recall_log.jsonl"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    invalid_dated = json.dumps(
+        {"timestamp": "2026-10-01T00:00:00+00:00", "marker": "missing-v"}
+    )
+    valid_old = json.dumps(
+        {
+            "v": 2,
+            "timestamp": "2026-11-01T00:00:00+00:00",
+            "caller": "agent",
+            "mode": "query",
+            "query": "g11",
+            "results": [],
+            "session": None,
+        }
+    )
+    log_file.write_text(invalid_dated + "\n" + valid_old + "\n", encoding="utf-8")
+    now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+
+    before = mock.patch("sys.stdout", new_callable=__import__("io").StringIO)
+    with before as output:
+        assert _usage_report(root, "2026-12-01", 30, now=now) == 0
+    before_json = json.loads(output.getvalue())
+
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    assert _run(_rotation_args("2026-12-01")) == 0
+
+    after = mock.patch("sys.stdout", new_callable=__import__("io").StringIO)
+    with after as output:
+        assert _usage_report(root, "2026-12-01", 30, now=now) == 0
+    after_json = json.loads(output.getvalue())
+    before_json.pop("now")
+    after_json.pop("now")
+    assert after_json == before_json
 
 
 def test_g08_rotation_groups_each_line_by_its_own_month(monkeypatch, tmp_path):
