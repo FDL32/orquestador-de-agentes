@@ -735,15 +735,15 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         and not relevo
     ):
         reason = _binding_failure_reason(registry, args.session_code)
-    if marker_discrepancy and state in {"OK", "PREPARA", "HITO"}:
-        reason = "marker_discrepa"
-    elif (
+    if (
         identity_source == "identidad"
         and state in {"OK", "PREPARA", "HITO"}
         and age_last_usage is not None
         and age_last_usage > args.window_minutes * 60
     ):
         reason = "identidad_obsoleta"
+    elif marker_discrepancy and state in {"OK", "PREPARA", "HITO"}:
+        reason = "marker_discrepa"
     alert_status = "no_aplica"
     if state in {"OK", "PREPARA", "HITO"}:
         alert_rc = _alert(
@@ -758,6 +758,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             _notify_user(args, "No se pudo entregar el aviso de contexto")
     if state in {"OK", "PREPARA", "HITO"} and identity_source == "marker":
         state, reason = "DEGRADADO", "marker_degradado"
+    elif (
+        state in {"OK", "PREPARA", "HITO"}
+        and identity_source == "identidad"
+        and reason == "identidad_obsoleta"
+    ):
+        state = "DEGRADADO"
     elif state in {"OK", "PREPARA", "HITO"} and identity_source == "cache":
         state, reason = "DEGRADADO", "cache_degradada"
     if relevo:

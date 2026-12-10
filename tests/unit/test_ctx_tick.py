@@ -835,6 +835,38 @@ def test_identity_route_ignores_first_marker_and_reports_co299_fields(
     assert not registry.read_text(encoding="utf-8").startswith('{"identity_cache"')
 
 
+def test_identity_obsoleta_degrada_y_conserva_escalada(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    roster, registry, database, claude_home = _identity_setup(tmp_path)
+    transcript = next((claude_home / "projects").rglob("*.jsonl"))
+    transcript.write_text(
+        transcript.read_text(encoding="utf-8").replace(
+            "2026-12-10T12:00:00", "2026-12-10T10:00:00"
+        ),
+        encoding="utf-8",
+    )
+    state_file = tmp_path / "ops" / "ctx_tick_state.json"
+    state_file.write_text(
+        json.dumps({"sessions": {"s1": {"count": 2, "bucket": "2026-12-10T12:00:00"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+    args = _identity_args(roster, registry, tmp_path, database, claude_home)
+    args.extend(("--state-file", str(state_file)))
+
+    ctx_tick.main(args)
+
+    output = capsys.readouterr().out
+    assert "estado=DEGRADADO" in output
+    assert "estado=OK" not in output
+    assert "estado=PREPARA" not in output
+    assert "estado=HITO" not in output
+    assert "motivo=identidad_obsoleta" in output
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state["sessions"]["s1"]["count"] == 2
+
+
 def test_identity_ambiguity_is_fail_closed_without_marker_fallback(
     tmp_path: Path, capsys, monkeypatch
 ) -> None:

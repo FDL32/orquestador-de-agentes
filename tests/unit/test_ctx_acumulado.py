@@ -114,6 +114,26 @@ def test_empty_marker_is_named_no_match_not_argparse_crash(
     assert "ningun transcript" in captured.err
 
 
+def test_exact_context_boundaries_keep_prepare_and_hito_contract(
+    tmp_path: Path, capsys
+) -> None:
+    """a-09: fija las cuatro fronteras exactas del relevo por tramo actual."""
+    cases = (
+        (399_999, ["--prepare-at", "400000"], 0, "ESTADO: OK"),
+        (400_000, ["--prepare-at", "400000"], 3, "ESTADO: PREPARA"),
+        (499_999, ["--hito", "500000"], 0, "ESTADO: OK"),
+        (500_000, ["--hito", "500000"], 4, "ESTADO: CERRAR_Y_SALTAR"),
+    )
+    for index, (usage, options, expected_rc, expected_state) in enumerate(cases):
+        transcript = tmp_path / f"boundary-{index}.jsonl"
+        _write_transcript(transcript, "RELEVO APLICADO", [usage])
+
+        rc = ctx_acumulado.main(["--transcript", str(transcript), *options])
+
+        assert rc == expected_rc
+        assert expected_state in capsys.readouterr().out
+
+
 def test_rc3_when_current_context_reaches_prepare_threshold(
     tmp_path: Path, capsys
 ) -> None:
