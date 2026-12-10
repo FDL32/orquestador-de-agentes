@@ -441,6 +441,44 @@ def check_checkpoint_alignment(project_root: Path, ticket_id: str) -> tuple[bool
         return (True, False)
 
 
+def check_motor_checkpoint_alignment(
+    motor_root: Path, ticket_id: str
+) -> tuple[bool, bool]:
+    """Check M3 alignment strictly for an external repo_motor delivery.
+
+    Before: ``motor_root`` is the delivery authority for a topology-aware
+        handoff and ``ticket_id`` identifies the active ticket.
+    During: resolves the tag and HEAD, requires the tag commit to be an
+        ancestor of HEAD, and requires that commit subject to name the ticket.
+    After: returns the same ``(missing_checkpoint, checkpoint_misaligned)``
+        shape as :func:`check_checkpoint_alignment`, while always enforcing
+        the subject check, including when tag and HEAD are equal.
+    """
+    mc = _import_motor_checkpoint()
+    tag_name = f"checkpoint/review-{ticket_id}"
+    try:
+        tag_ok, tag_commit = mc.resolve_git_tag_sha(motor_root, tag_name)
+        if not tag_ok:
+            return (True, False)
+
+        head_ok, _head_commit = mc.resolve_git_head_sha(motor_root)
+        if not head_ok or not mc.is_git_ancestor_of_head(motor_root, tag_commit):
+            return (False, True)
+
+        subject = subprocess.run(
+            ["git", "log", "-1", "--format=%s", tag_commit],
+            capture_output=True,
+            text=True,
+            cwd=motor_root,
+            timeout=30,
+        )
+        if subject.returncode != 0 or ticket_id not in subject.stdout:
+            return (False, True)
+        return (False, False)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return (False, True)
+
+
 def _parse_utc(value: object) -> datetime | None:
     """Parse an ISO-8601 timestamp into an aware UTC ``datetime``.
 
@@ -1350,9 +1388,22 @@ def run_guard(
     _delivery_root = resolve_delivery_root(
         project_root=project_root, motor_root=motor_root, delivery_authority=_da
     )
-    missing_checkpoint, checkpoint_misaligned = check_checkpoint_alignment(
-        _delivery_root, ticket_id
-    )
+    if (
+        _da == "repo_motor"
+        and motor_root is not None
+        and motor_root.resolve() != project_root.resolve()
+        and _delivery_root.resolve() == motor_root.resolve()
+    ):
+        # The generic helper intentionally retains its legacy tag==HEAD fast
+        # path for standalone repositories. External motor topology must also
+        # enforce the ticket subject at HEAD, so use the strict motor variant.
+        missing_checkpoint, checkpoint_misaligned = check_motor_checkpoint_alignment(
+            _delivery_root, ticket_id
+        )
+    else:
+        missing_checkpoint, checkpoint_misaligned = check_checkpoint_alignment(
+            _delivery_root, ticket_id
+        )
     if missing_checkpoint:
         result["valid"] = False
         result["missing_checkpoint"] = True

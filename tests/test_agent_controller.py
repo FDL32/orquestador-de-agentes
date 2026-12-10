@@ -4072,6 +4072,145 @@ class TestExternalMotorCheckpointTopology:
         )
         assert tag_in_ws.returncode != 0, "Tag should NOT exist in workspace"
 
+    def test_cli_pre_handoff_then_mark_ready_uses_ancestral_motor_checkpoint(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """CLI flow must tag the ticket commit after an unrelated motor commit."""
+        motor_repo = tmp_path / "motor"
+        workspace = tmp_path / "workspace"
+        self._init_git_repo(motor_repo)
+        self._init_git_repo(workspace)
+        self._create_work_plan(workspace)
+        self._create_execution_log(workspace)
+        subprocess.run(
+            ["git", "add", ".agent"], cwd=workspace, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "add work_plan"],
+            cwd=workspace,
+            check=True,
+            capture_output=True,
+        )
+
+        (motor_repo / "src").mkdir(parents=True, exist_ok=True)
+        (motor_repo / "src" / "module.py").write_text("# productive change\n")
+        subprocess.run(
+            ["git", "add", "."], cwd=motor_repo, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", f"feat({self._PLAN_ID}): implement fix"],
+            cwd=motor_repo,
+            check=True,
+            capture_output=True,
+        )
+        delivery_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=motor_repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        (motor_repo / "notes.md").write_text("foreign work\n")
+        subprocess.run(
+            ["git", "add", "notes.md"], cwd=motor_repo, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "unrelated work"],
+            cwd=motor_repo,
+            check=True,
+            capture_output=True,
+        )
+
+        self._seed_archival_detector(motor_repo)
+        subprocess.run(
+            ["git", "add", "scripts/delivery_hygiene_check.py"],
+            cwd=motor_repo,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "seed test detector"],
+            cwd=motor_repo,
+            check=True,
+            capture_output=True,
+        )
+        monkeypatch.setattr(agent_controller, "_MOTOR_ROOT", motor_repo)
+        monkeypatch.setattr(agent_controller, "PROJECT_ROOT", workspace)
+        monkeypatch.setattr(
+            agent_controller,
+            "read_file",
+            lambda path: (
+                self._PLAN_CONTENT
+                if "work_plan" in str(path).lower()
+                else (
+                    "# Execution Log\n\n**Estado:** IN_PROGRESS\n"
+                    if "execution_log" in str(path).lower()
+                    else ""
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            agent_controller,
+            "_ensure_active_builder_round",
+            lambda plan_id: (True, 1, None),
+        )
+        monkeypatch.setattr(agent_controller, "BUS_AVAILABLE", False)
+        monkeypatch.setattr(
+            agent_controller, "_check_implementation_evidence", lambda _: []
+        )
+        monkeypatch.setattr(
+            agent_controller, "_emit_builder_exit", lambda *a, **kw: None
+        )
+        monkeypatch.setattr(
+            agent_controller, "_sync_mark_ready_targets", lambda *a, **kw: None
+        )
+        monkeypatch.setattr(agent_controller, "_reset_circuit_breaker", lambda _: None)
+        monkeypatch.setattr(
+            agent_controller, "_release_builder_lock", lambda *a, **kw: None
+        )
+        monkeypatch.setattr(
+            agent_controller, "_auto_archive_closed_artifacts", lambda: None
+        )
+        monkeypatch.setattr(
+            agent_controller,
+            "_read_deliverable_type",
+            lambda content, default="code": "code",
+        )
+        monkeypatch.setattr(
+            agent_controller,
+            "_parse_raw_flt_paths",
+            lambda content, **kwargs: {
+                ".agent/agent_controller.py",
+                "tests/test_agent_controller.py",
+                "src/module.py",
+            },
+        )
+
+        def run_cli(*args: str) -> tuple[int, str]:
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                ["agent_controller.py", *args, "--project-root", str(workspace)],
+            )
+            return self._capture_output(agent_controller.main)
+
+        pre_code, pre_output = run_cli("--pre-handoff")
+        assert pre_code == 0, pre_output
+        tagged_sha = subprocess.run(
+            ["git", "rev-parse", f"checkpoint/review-{self._PLAN_ID}^{{}}"],
+            cwd=motor_repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        assert tagged_sha == delivery_sha
+
+        ready_code, ready_output = run_cli("--mark-ready")
+        assert ready_code == 0, ready_output
+        assert (
+            "marked as ready" in ready_output.lower() or "Motor scope" in ready_output
+        )
+
     def test_mark_ready_finds_checkpoint_in_motor(
         self, tmp_path: Path, monkeypatch
     ) -> None:
@@ -5165,6 +5304,12 @@ class TestBuilderBriefExclusion:
                 return MagicMock(returncode=1, stdout="", stderr="")
             if "rev-parse HEAD" in cmd_str:
                 return MagicMock(returncode=0, stdout="abc123\n", stderr="")
+            if len(cmd) >= 2 and cmd[:2] == ["git", "log"]:
+                return MagicMock(
+                    returncode=0,
+                    stdout="abc123\x00WP-2026-173: productive change\n",
+                    stderr="",
+                )
             if len(cmd) >= 2 and cmd[:2] == ["git", "add"]:
                 return MagicMock(returncode=0, stdout="", stderr="")
             if len(cmd) >= 2 and cmd[:2] == ["git", "commit"]:

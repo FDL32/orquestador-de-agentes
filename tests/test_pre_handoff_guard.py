@@ -2977,6 +2977,12 @@ class TestCheckpointAncestorTagWOT2026067c:
 
         return pre_handoff_guard
 
+    def _import_motor_checkpoint(self):
+        sys.path.insert(0, str(SCRIPT_PATH.parent.parent / ".agent"))
+        import motor_checkpoint
+
+        return motor_checkpoint
+
     @staticmethod
     def _run_git(repo: Path, *args: str) -> str:
         r = subprocess.run(
@@ -3093,6 +3099,52 @@ class TestCheckpointAncestorTagWOT2026067c:
         # the pair: every other barrier is green, the subject gate is what bit
         assert output["dirty_tree"] is False
         assert (output["canonical_suite"] or {}).get("reason") == "fresh_green"
+
+    def test_try_motor_tag_selects_latest_ticket_ancestor(self, tmp_path: Path) -> None:
+        """M3 must target the latest first-parent commit naming the ticket."""
+        repo, delivery_sha, _ = self._buried_delivery_repo(tmp_path)
+        motor_checkpoint = self._import_motor_checkpoint()
+
+        ok, error = motor_checkpoint.try_motor_tag(repo, self.TICKET, json_output=True)
+
+        assert ok is True, error
+        tagged_sha = self._run_git(
+            repo, "rev-parse", f"checkpoint/review-{self.TICKET}^{{}}"
+        )
+        assert tagged_sha == delivery_sha
+        resolved, files, error = motor_checkpoint.resolve_motor_checkpoint_files(
+            repo, self.TICKET
+        )
+        assert resolved is True, error
+        assert "ticket_marker" in " ".join(files)
+
+    def test_try_motor_tag_fails_without_ticket_candidate(self, tmp_path: Path) -> None:
+        """No candidate commit must fail and leave the checkpoint tag absent."""
+        repo = tmp_path / "repo"
+        init_git_repo(repo)
+        (repo / "foreign.txt").write_text("foreign\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "add", "foreign.txt"], cwd=repo, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "unrelated work"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        motor_checkpoint = self._import_motor_checkpoint()
+
+        ok, error = motor_checkpoint.try_motor_tag(repo, self.TICKET, json_output=True)
+
+        assert ok is False
+        assert "checkpoint_target_not_found" in error
+        tag_probe = subprocess.run(
+            ["git", "rev-parse", f"checkpoint/review-{self.TICKET}^{{}}"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert tag_probe.returncode != 0
 
     def test_unit_tag_equal_head_stays_aligned_legacy(self, tmp_path: Path) -> None:
         """tag == HEAD keeps passing without a subject check (zero-regression).
@@ -3325,6 +3377,29 @@ class TestCheckpointResolvesDeliveryAuthorityWOT2026098a:
         assert result["missing_checkpoint"] is False
         assert result["checkpoint_misaligned"] is False
         assert result["checkpoint_tag"] == f"checkpoint/review-{self.TICKET}"
+
+    def test_repo_motor_head_tag_without_subject_is_misaligned(
+        self, tmp_path: Path
+    ) -> None:
+        """External motor topology must enforce the ticket subject at HEAD."""
+        destino, motor = self._repos(tmp_path, "repo_motor")
+        (motor / "foreign.txt").write_text("foreign\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "add", "foreign.txt"], cwd=motor, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "unrelated work"],
+            cwd=motor,
+            check=True,
+            capture_output=True,
+        )
+        create_checkpoint_tag(motor, f"checkpoint/review-{self.TICKET}")
+
+        result = self._guard(destino, motor)
+
+        assert result["valid"] is False
+        assert result["missing_checkpoint"] is False
+        assert result["checkpoint_misaligned"] is True
 
     def test_repo_motor_tag_only_in_destino_is_not_consulted(
         self, tmp_path: Path
