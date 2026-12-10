@@ -790,6 +790,82 @@ def test_g04_rotation_preserves_total_line_count(monkeypatch, tmp_path):
     ).is_file()
 
 
+def test_g07_rotation_retains_lines_with_invalid_or_missing_timestamp(
+    monkeypatch, tmp_path
+):
+    """Malformed or timestamp-less lines remain verbatim in the principal log."""
+    from scripts.memory_context import _run
+
+    root = tmp_path / "g07"
+    log_file = root / ".agent" / "runtime" / "memory" / "recall_log.jsonl"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    old_october = json.dumps({"timestamp": "2026-10-01T00:00:00+00:00"})
+    invalid_timestamp = json.dumps({"timestamp": "no-es-fecha", "marker": "invalid"})
+    missing_timestamp = json.dumps({"marker": "missing"})
+    plain_text = "not-json-at-all"
+    old_november = json.dumps({"timestamp": "2026-11-01T00:00:00+00:00"})
+    recent = json.dumps({"timestamp": "2026-12-01T00:00:00+00:00"})
+    original = [
+        old_october,
+        invalid_timestamp,
+        missing_timestamp,
+        plain_text,
+        old_november,
+        recent,
+    ]
+    log_file.write_text("\n".join(original) + "\n", encoding="utf-8")
+    before = len(_all_rotation_lines(root))
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+
+    assert _run(_rotation_args("2026-12-01T00:00:00+00:00")) == 0
+
+    assert log_file.read_text(encoding="utf-8").splitlines() == [
+        invalid_timestamp,
+        missing_timestamp,
+        plain_text,
+        recent,
+    ]
+    assert len(_all_rotation_lines(root)) == before
+
+
+def test_g08_rotation_groups_each_line_by_its_own_month(monkeypatch, tmp_path):
+    """Each moved line is written to the sibling matching its own month."""
+    from scripts.memory_context import _run
+
+    root = tmp_path / "g08"
+    log_file = _write_rotation_log(
+        root,
+        [
+            "2026-10-01T00:00:00+00:00",
+            "2026-11-01T00:00:00+00:00",
+            "2026-12-01T00:00:00+00:00",
+        ],
+    )
+    original = log_file.read_text(encoding="utf-8").splitlines()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+
+    assert _run(_rotation_args("2026-12-01")) == 0
+
+    october = log_file.with_name("recall_log.2026-10.jsonl")
+    november = log_file.with_name("recall_log.2026-11.jsonl")
+    assert october.read_text(encoding="utf-8").splitlines() == [original[0]]
+    assert november.read_text(encoding="utf-8").splitlines() == [original[1]]
+    assert log_file.read_text(encoding="utf-8").splitlines() == [original[2]]
+
+
+def test_g09_rotation_requires_keep_since(monkeypatch, tmp_path):
+    """Rotation without a cutoff returns 2 before touching any file."""
+    from scripts.memory_context import _run
+
+    root = tmp_path / "g09"
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    args = _rotation_args("2026-12-01")
+    args.keep_since = None
+
+    assert _run(args) == 2
+    assert not root.exists()
+
+
 def test_g05_rotation_failure_leaves_real_files_unchanged(monkeypatch, tmp_path):
     """A failure during replacement rolls back every already-replaced file."""
     from scripts.memory_context import _run
