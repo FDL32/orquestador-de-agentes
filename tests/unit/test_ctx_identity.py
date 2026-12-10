@@ -98,6 +98,26 @@ def test_resolve_reports_ambiguous_and_unknown_schema(tmp_path: Path) -> None:
     )
 
 
+def test_resolve_reports_store_thread_and_transcript_absence(tmp_path: Path) -> None:
+    assert (
+        ctx_identity.resolve(THREAD_ID, tmp_path / "missing.sqlite", tmp_path)["motivo"]
+        == "sin_store"
+    )
+
+    database = _db(tmp_path / "unknown-thread")
+    home = _home(tmp_path / "unknown-thread-home")
+    assert ctx_identity.resolve("missing-thread", database, home)["motivo"] == (
+        "hilo_desconocido"
+    )
+
+    empty_home = tmp_path / "empty-home" / "claude"
+    (empty_home / "projects").mkdir(parents=True)
+    database = _db(tmp_path / "no-transcript")
+    assert ctx_identity.resolve(THREAD_ID, database, empty_home)["motivo"] == (
+        "sin_transcript"
+    )
+
+
 def test_resolve_rejects_weak_uuid_driver_and_unknown_home(tmp_path: Path) -> None:
     cases = (
         (
