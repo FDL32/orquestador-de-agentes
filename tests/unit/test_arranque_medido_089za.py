@@ -410,6 +410,38 @@ def test_b06_message_id_invalido_se_excluye_de_la_derivacion(monkeypatch, tmp_pa
     assert "not-a-uuid" not in orders["definicion"]
 
 
+def test_b06_sin_message_ids_rompe_la_derivacion(monkeypatch, tmp_path):
+    """Before: ninguna orden de las secciones 8 y 9 tiene UUID verificable.
+
+    During: se reproduce el arranque con ambos messageId sustituidos por texto.
+    After: la derivacion declara NO MEDIDO y el agregado queda no-cero.
+    """
+    flight = tmp_path / "vuelo"
+    flight.mkdir()
+    transcript = _write_fixture(flight)
+    operation = flight / "diseno" / "OPERACION_EN_CURSO_CO-281.md"
+    operation.write_text(
+        operation.read_text(encoding="utf-8")
+        .replace(ORDER_IDS[0], "sin-id-1")
+        .replace(ORDER_IDS[1], "sin-id-2"),
+        encoding="utf-8",
+    )
+    _prepare_manifest(flight)
+    _install_siblings(monkeypatch, transcript)
+
+    result = HOOK.arranque_medido(
+        thread_id="thread-t3-1",
+        flight_dir=flight,
+        store_path=tmp_path / "store.sqlite",
+        claude_home=tmp_path / "claude",
+    )
+
+    orders = result["ordenes_verificadas"]
+    assert orders["rc"] == 1
+    assert orders["definicion"] == "NO MEDIDO"
+    assert result["rc"] != 0
+
+
 def test_cli_arranque_medido_emite_json(monkeypatch, tmp_path, capsys):
     """Before: los siblings y el manifiesto están disponibles.
 
