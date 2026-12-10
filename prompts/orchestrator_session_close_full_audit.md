@@ -36,10 +36,10 @@ El contrato del auditor lo gobierna integramente `prompts/audit_agent_output.md`
 prompt NO lo reproduce, solo lo aplica al cierre de sesion. MODO read-only por
 defecto: audita y propone el cambio minimo; no parchea salvo instruccion explicita.
 
-### Dos modos: cierre FINAL vs mid-flight (WOT-2026-029c)
+### Tres modos: cierre FINAL, cierre FINAL-diferido por causa ajena y mid-flight (WOT-2026-029c)
 
 Este prompt esta escrito para el cierre FINAL de una sesion. Antes de correrlo,
-DECIDE en cual de los dos modos estas -- porque el Bloque 3 (cierre canonico) es
+DECIDE en cual de los tres modos estas -- porque el Bloque 3 (cierre canonico) es
 DESTRUCTIVO del estado de continuacion y no debe ejecutarse a mitad de vuelo:
 
 - **Cierre FINAL** (modo por defecto de este prompt): la sesion TERMINO, no queda
@@ -78,6 +78,24 @@ DESTRUCTIVO del estado de continuacion y no debe ejecutarse a mitad de vuelo:
   por definicion -> Bloques 1/2/2.5 SI, Bloque 3 NO. La seccion "Cuando NO usarlo"
   de abajo (ticket `IN_PROGRESS`) se refiere al Bloque 3, no a la auditoria.
 
+- **Cierre FINAL-diferido por causa ajena**: la sesion TERMINO y no queda trabajo
+  propio abierto, pero el Bloque 3 esta bloqueado por un gate en rojo cuya
+  propiedad es ajena y cuyo defecto ya esta fichado en OTRO ticket. cita por comando la
+  ficha viva del gate ajeno (ruta, id y salida verificable), registra
+  esa citacion en el parte de parada y deja constancia de que el Bloque 3 queda
+  diferido. Este modo no permite declarar un falso verde ni dejar la sesion abierta indefinidamente:
+  la sesion queda cerrada con el diferimiento explicito
+  y el seguimiento queda en la ficha ajena.
+
+  `--skip-gates` (WOT-2026-020i) no convierte este modo en un waiver. Degrada los
+  fallos bloqueantes de `prepush_check` a `rc=0`, como muestra
+  `.agent/agent_controller.py:7364` al reenviar el flag,
+  `scripts/session_closeout.py:3309` al pasarlo a prepush y
+  `scripts/prepush_check.py:5469` al devolver `0`. Pero NO cubre pasos bloqueantes
+  posteriores de `session_closeout` (roster, latido e hilo fallido), ni sustituye
+  la cita verificable de una ficha ajena. La ficha viva sigue siendo necesaria;
+  un waiver libre no es valido.
+
 Distincion con skills hermanas:
 - `system-health-audit` = salud de las 3 capas (es el Bloque 1 de esta pasada).
 - `audit-pipeline` = meta-auditoria post-pipeline TRANSVERSAL del backlog completo (TODOS los tickets cerrados, no uno solo).
@@ -94,7 +112,7 @@ Auditas el cierre de esta sesion como AUDITOR adversarial, no como narrador.
 
 CONTRATO: rige `prompts/audit_agent_output.md` (CEM v0) en su totalidad; no se reproduce aqui. En una frase operativa: rige `prompts/_shared/evidence_contract.md` (criterio y etiquetas de hallazgo), y responde con conclusiones + evidencia citada, no con volcados de archivos. Para los detalles del contrato (frontera del auditor, verificacion topologica, checklist esceptico, clasificacion CEM) lee el prompt fuente; no los repitas en tu reporte.
 
-REGLA DE PARADA (especifica de esta pasada de cierre): si cualquier gate sale en rojo, o si un hallazgo contradice una afirmacion previa del Builder/Manager, DETENTE. No avances a la promocion de memoria. Surfacea la contradiccion explicitamente (claim original vs evidencia real) en vez de taparla. La memoria solo se promociona sobre una sesion verde y reconciliada.
+REGLA DE PARADA (especifica de esta pasada de cierre): si cualquier gate sale en rojo, o si un hallazgo contradice una afirmacion previa del Builder/Manager, DETENTE. Si es rojo-propio, DETENTE y volver al Builder: no lo conviertas en un diferimiento. Si es rojo-ajeno ya fichado en una ficha viva y verificable, usa el tercer modo, cierre FINAL-diferido por causa ajena, con la cita por comando y el registro en el parte de parada. No avances a la promocion de memoria. Surfacea la contradiccion explicitamente (claim original vs evidencia real) en vez de taparla. La memoria solo se promociona sobre una sesion verde y reconciliada.
 
 Ejecuta en este orden y reporta por bloque:
 
