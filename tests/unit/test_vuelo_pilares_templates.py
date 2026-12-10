@@ -1103,3 +1103,189 @@ def test_mutation_m07_reintroducing_canon_citation_fails() -> None:
     )
     with pytest.raises(AssertionError):
         assert ".agent/rules/common/vuelo_pilares.md" not in mutated
+
+
+# WOT-2026-283a: versioned TR brief template (BRIEF_TR_PLANTILLA.md).
+#
+# This template is validated with the shared ``parse_template`` marker
+# contract (same syntax as HANDOFF_PLANTILLA.md), but it is deliberately kept
+# OUT of ``TEMPLATE_PATHS``: that tuple drives the LATIDO/ARRANQUE-specific
+# pillar-citation and relevo invariants (P8/P9/P28/P29, "LAS TRES condiciones"
+# relevo block), which do not apply to a TR dispatch brief. Its own
+# invariants live below, on their own path constant.
+
+BRIEF_TR_TEMPLATE_PATH = TEMPLATES_DIR / "BRIEF_TR_PLANTILLA.md"
+BRIEF_TR_DOC_TEMPLATE_PATH = TEMPLATES_DIR / "BRIEF_TR_DOC_PLANTILLA.md"
+BRIEF_TR_REQUIRED_MARKERS: frozenset[str] = frozenset({"BASE_MEDIDA", "ID_LIBRE"})
+FROZEN_BASE_HASH_RE = re.compile(r"`[0-9a-f]{7,40}`")
+FROZEN_TICKET_ID_RE = re.compile(r"WOT-2026-\d{3}")
+BRIEF_TR_SAMPLE_VALUES: dict[str, str] = {
+    "TR_CODIGO": "999",
+    "TR_TITULO": "ejemplo de instancia",
+    "CO_CODIGO": "CO-999",
+    "CO_THREAD_ID": "mcp:launch:deadbeef",
+    "MOTOR_ROOT": "<motor>",
+    "DESTINO_ROOT": "<destino>",
+    "FLIGHT_DIR": "<flight>",
+    "PYTHON": "<python>",
+    "FECHA_EMISION": "2026-12-10",
+    "RAMA_TR": "triaje/tr999-20261210",
+    "BASE_MEDIDA": "abc12345",
+    "CORTE_MINUTOS": "90",
+    "ID_LIBRE": "WOT-2026-999",
+    "IDS_OCUPADOS": "990-998",
+    "DATOS_DE_PARTIDA": "ejemplo de dato medido hoy",
+    "INSTRUCCION_ENTREGA": "ejemplo de instruccion de entrega",
+}
+
+
+def assert_no_frozen_id_or_base_literal(body: str) -> None:
+    """a8-02: reject a committed git-sha or ticket-id literal outside markers.
+
+    Before: ``body`` is a BRIEF_TR_PLANTILLA.md body, after its marker header.
+    During: scan for a backtick-wrapped hex token (a frozen BASE sha, the
+    ``**BASE**: `92defacd` `` shape real briefs repeat) and for a literal
+    ``WOT-2026-NNN`` ticket id (a frozen free-id range, the
+    "a partir de WOT-2026-276" shape real briefs repeat) -- the two literals
+    that caused the drift this template fixes (FICHA WOT-2026-283a s.1).
+    After: return silently when neither literal is present; otherwise raise
+    ``ValueError`` naming the violated invariant.
+    """
+    if FROZEN_BASE_HASH_RE.search(body):
+        raise ValueError("template contains a frozen BASE hash literal")
+    if FROZEN_TICKET_ID_RE.search(body):
+        raise ValueError("template contains a frozen ticket-id literal")
+
+
+def render_brief_tr_plantilla(text: str, values: dict[str, str]) -> str:
+    """Substitute every ``{{MARKER}}`` in ``text`` with its value from ``values``.
+
+    Before: ``text`` is the complete BRIEF_TR_PLANTILLA.md content and
+    ``values`` maps marker name to replacement string.
+    During: replace each ``{{marker}}`` occurrence literally, one marker at a
+    time.
+    After: return the rendered text; any marker absent from ``values`` is left
+    unsubstituted, so an incomplete mapping is visible in the result.
+    """
+    rendered = text
+    for marker, value in values.items():
+        rendered = rendered.replace("{{" + marker + "}}", value)
+    return rendered
+
+
+def test_brief_tr_plantilla_exists_with_complete_marker_contract() -> None:
+    """a8-01/a8-02: the template exists and declares>=3 markers, used=declared."""
+    text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    declared, used = parse_template(text)
+    assert declared == used
+    assert len(declared) >= 3
+    assert declared >= BRIEF_TR_REQUIRED_MARKERS
+
+
+def test_brief_tr_plantilla_is_not_confused_with_brief_tr_doc_plantilla() -> None:
+    """a8-01 control positivo: BRIEF_TR_DOC_PLANTILLA.md uses a distinct contract.
+
+    TR-DOC uses a frontmatter (``role``/``route_kind``) header, not the
+    ``<!-- Marcadores declarados -->`` marker header BRIEF_TR_PLANTILLA.md
+    uses; the two templates cannot be mistaken for one another by shape.
+    """
+    doc_text = BRIEF_TR_DOC_TEMPLATE_PATH.read_text(encoding="utf-8")
+    brief_text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    assert HEADER_RE.search(brief_text) is not None
+    assert HEADER_RE.search(doc_text) is None
+
+
+def test_brief_tr_plantilla_has_no_frozen_id_or_base_literal() -> None:
+    """a8-02: the real template declares BASE/id by marker, never frozen."""
+    text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    header = HEADER_RE.search(text)
+    assert header is not None
+    assert_no_frozen_id_or_base_literal(text[header.end() :])
+
+
+@pytest.mark.parametrize(
+    ("fragment", "reason"),
+    [
+        ("**BASE**: `76c44587`", "frozen BASE hash"),
+        ("IDs nuevos: libres a partir de WOT-2026-276", "frozen ticket-id"),
+    ],
+)
+def test_mutation_brief_tr_plantilla_frozen_literal_is_caught(
+    fragment: str, reason: str
+) -> None:
+    """a8-02 control positivo: re-introducing either frozen literal fails."""
+    text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    header = HEADER_RE.search(text)
+    assert header is not None
+    mutated = text[header.end() :] + "\n" + fragment
+    with pytest.raises(ValueError, match=reason):
+        assert_no_frozen_id_or_base_literal(mutated)
+
+
+def test_brief_tr_plantilla_rendered_with_concrete_values_keeps_format() -> None:
+    """a8-02 control positivo: a brief generated with concrete values keeps format."""
+    text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    declared, _used = parse_template(text)
+    assert set(BRIEF_TR_SAMPLE_VALUES) == declared
+    rendered = render_brief_tr_plantilla(text, BRIEF_TR_SAMPLE_VALUES)
+    assert "{{" not in rendered and "}}" not in rendered
+    assert "# BRIEF TR-999 - ejemplo de instancia" in rendered
+    assert "**BASE**: `abc12345`" in rendered
+    assert "IDs nuevos: libres a partir de WOT-2026-999" in rendered
+
+
+def test_mutation_brief_tr_plantilla_incomplete_render_is_caught() -> None:
+    """Mutant: omitting one marker value leaves it unrendered, and that is visible."""
+    text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    partial_values = dict(BRIEF_TR_SAMPLE_VALUES)
+    del partial_values["BASE_MEDIDA"]
+    rendered = render_brief_tr_plantilla(text, partial_values)
+    with pytest.raises(AssertionError):
+        assert "{{" not in rendered
+
+
+def test_manifiesto_references_brief_tr_plantilla_distinct_from_tr_doc() -> None:
+    """a8-03: the manifiesto references the canonical template, separate from TR-DOC."""
+    manifiesto = MANIFIESTO_ROLES_PATH.read_text(encoding="utf-8")
+    assert "prompts/vuelo_pilares_templates/BRIEF_TR_PLANTILLA.md" in manifiesto
+    assert "distinta de `BRIEF_TR_DOC_PLANTILLA.md`" in manifiesto
+
+
+def test_mutation_manifiesto_dropping_brief_tr_plantilla_distinction_fails() -> None:
+    """a8-03 control positivo: dropping the TR-DOC distinction note fails."""
+    manifiesto = MANIFIESTO_ROLES_PATH.read_text(encoding="utf-8")
+    mutated = manifiesto.replace("distinta de `BRIEF_TR_DOC_PLANTILLA.md`", "")
+    with pytest.raises(AssertionError):
+        assert "distinta de `BRIEF_TR_DOC_PLANTILLA.md`" in mutated
+
+
+def find_flight_instance_briefs(root: Path) -> list[Path]:
+    """a8-04: locate any dated, per-flight TR brief instance under ``root``.
+
+    Before: ``root`` is a directory tree to scan.
+    During: match the filename shape real flight instances use
+    (``BRIEF_TR<...>_<8-digit-date>.md``, e.g. ``BRIEF_TR352_..._20261207.md``),
+    excluding the versioned template directory itself.
+    After: return every match; an empty list proves the tree holds no
+    historical per-flight instance that a repo_motor-only change could
+    regenerate or edit (FICHA WOT-2026-283a s.3 "No regenerar entregas
+    pasadas").
+    """
+    pattern = re.compile(r"^BRIEF_TR.*_\d{8}\.md$")
+    return [
+        p
+        for p in root.rglob("*.md")
+        if pattern.match(p.name) and "vuelo_pilares_templates" not in p.parts
+    ]
+
+
+def test_repo_motor_holds_no_historical_flight_brief_instance() -> None:
+    """a8-04: repo_motor never holds a past per-flight TR brief instance."""
+    motor_root = Path(__file__).parents[2]
+    assert find_flight_instance_briefs(motor_root) == []
+
+
+def test_mutation_a_landed_flight_brief_instance_is_caught(tmp_path: Path) -> None:
+    """a8-04 control positivo: a historical instance landing here is detected."""
+    (tmp_path / "BRIEF_TR999_ejemplo_20261210.md").write_text("x", encoding="utf-8")
+    assert find_flight_instance_briefs(tmp_path) != []

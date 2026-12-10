@@ -55,6 +55,8 @@ scripts/curate_memory.py
 # WOT-2026-178a: plantilla versionada consumida por scripts/flight/render_latido.py.
 prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md
 prompts/vuelo_pilares_templates/MANIFIESTO_ARRANQUE_ROLES.md
+# WOT-2026-283a: plantilla de brief TR citada desde MANIFIESTO_ARRANQUE_ROLES.md.
+prompts/vuelo_pilares_templates/BRIEF_TR_PLANTILLA.md
 prompts/_shared/encargo_corto_template.md
 prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md
 prompts/vuelo_pilares_views/vista_CO.md
