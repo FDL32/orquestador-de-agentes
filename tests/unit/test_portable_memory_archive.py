@@ -1524,6 +1524,22 @@ def test_391a_a01_format_archive_without_cap_is_newest_first() -> None:
     assert entry_lines[1].endswith(f"id: {old['id']})")
 
 
+def test_391a_a05_format_archive_places_missing_timestamp_last() -> None:
+    """WOT-2026-391a a-05: una entrada sin fecha queda al final."""
+    dated = _observation("WOT-2026-391A-DATED")
+    dated["timestamp"] = "2026-01-01T00:00:00+00:00"
+    dated["signal"] = "dated " * 100
+    undated = _observation("WOT-2026-391A-UNDATED")
+    undated.pop("timestamp")
+    undated["signal"] = "undated " * 100
+
+    formatted = memory_loader._format_archive_as_text([undated, dated])
+    entry_lines = [line for line in formatted.splitlines() if line.startswith("- [")]
+
+    assert entry_lines[0].endswith(f"id: {dated['id']})")
+    assert entry_lines[1].endswith(f"id: {undated['id']})")
+
+
 def test_391a_a02_review_context_budget_keeps_newest_not_oldest(wired: Path) -> None:
     """WOT-2026-391a a-02: el presupuesto conserva el extremo reciente."""
     entries = []
