@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+from scripts.flight import cola_apta
 from scripts.flight.plan_reposicion import build_plan, render_markdown
 
 
@@ -142,3 +144,45 @@ def test_adviser_does_not_mutate_registry_or_backlog(tmp_path: Path) -> None:
         read_at="2026-12-10T18:00:00Z",
     )
     assert {path: path.read_bytes() for path in (registry, backlog)} == before
+
+
+def test_adviser_has_no_write_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    registry, backlog, fichas = _inputs(tmp_path)
+    original_open = Path.open
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("write path invoked")
+
+    def guarded_open(path, mode="r", *args, **kwargs):
+        if any(flag in mode for flag in ("w", "a", "+", "x")):
+            raise AssertionError("write path invoked")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", forbidden)
+    monkeypatch.setattr(Path, "open", guarded_open)
+    monkeypatch.setattr(json, "dump", forbidden)
+    build_plan(
+        registry_path=registry,
+        backlog_path=backlog,
+        fichas_dir=fichas,
+        quota={"estado": "OK"},
+        read_at="2026-12-10T18:00:00Z",
+    )
+
+
+def test_tiene_brief_is_unchanged_after_advisory(tmp_path: Path) -> None:
+    registry, backlog, fichas = _inputs(tmp_path)
+    before = cola_apta.cola_apta(backlog, registry, fichas)
+    build_plan(
+        registry_path=registry,
+        backlog_path=backlog,
+        fichas_dir=fichas,
+        quota={"estado": "OK"},
+        read_at="2026-12-10T18:00:00Z",
+    )
+    after = cola_apta.cola_apta(backlog, registry, fichas)
+    assert [row["tiene_brief"] for row in before] == [
+        row["tiene_brief"] for row in after
+    ]
