@@ -2733,16 +2733,36 @@ def resolve_lens_repo_root(
     return str(resuelto), "destino"
 
 
-def create_lens_snapshot(repo_root: Path) -> Path:
+def create_lens_snapshot(
+    repo_root: Path, *, extra_gitignored_globs: list[str] | None = None
+) -> Path:
     """Create a disposable, filtered git-archive snapshot for a verifier.
 
     Before: ``repo_root`` is a git repository whose current HEAD is the
-        evidence source.
+        evidence source. ``extra_gitignored_globs`` (optional) names
+        *gitignored* path globs (POSIX-relative to ``repo_root``) that the
+        verifier must also see even though HEAD never has them.
     During: archive HEAD without a shell, extract into a fresh temporary
         directory, remove forbidden paths, and compare remaining files to
         ``git ls-tree -r --name-only -z HEAD`` under the same exclusion predicate.
+        Afterwards, for each glob in ``extra_gitignored_globs``, copy matching
+        *working-tree* files into the snapshot IF AND ONLY IF ``git
+        check-ignore`` confirms each one is gitignored -- never a merely
+        untracked-but-unignored file (that would readmit the exact
+        work-in-progress leak ``test_snapshot_ignores_staged_uncommitted_files``
+        guards against: a verifier judging against uncommitted code changes
+        instead of the HEAD it is supposed to audit).
     After: return the snapshot path, or raise ``DispatchBlockedError`` without
         returning a partial snapshot when the invariant cannot be proven.
+
+    WOT content_es tapiz_nacimiento (2026-12-09/10): ``output/**`` y
+    ``data/intake/**`` son artefactos de contenido gitignorados por diseno
+    (nunca pensados como "codigo fuente versionado"), pero el VERIFICADOR
+    los necesita para su encargo real (articulo + request.yaml). Sin esta
+    excepcion, create_lens_snapshot garantizaba el aislamiento a costa de
+    volver el rol estructuralmente ciego a su propio objeto de trabajo --
+    4 rondas reales colgaron devolviendo "INSUFICIENTE: el articulo no
+    existe en la instantanea" en vez de verificar nada.
     """
     root = Path(repo_root).resolve()
     target = Path(tempfile.mkdtemp(prefix="ensemble-lens-"))
@@ -2804,10 +2824,57 @@ def create_lens_snapshot(repo_root: Path) -> Path:
             raise DispatchBlockedError(
                 f"snapshot git incompleto o contaminado: esperado={expected!r}, actual={actual!r}"
             )
+        _copy_extra_gitignored_files(
+            root, target, extra_gitignored_globs or [], excluded
+        )
         return target
     except Exception:
         shutil.rmtree(target, ignore_errors=True)
         raise
+
+
+def _copy_extra_gitignored_files(
+    root: Path,
+    target: Path,
+    globs: list[str],
+    excluded: Callable[[Path], bool],
+) -> None:
+    """Copy explicitly-requested gitignored files into a verifier snapshot.
+
+    Before: ``root`` is the real repo, ``target`` the snapshot directory
+        already validated against HEAD, ``globs`` the caller-declared
+        gitignored paths to readmit, ``excluded`` the same forbidden-path
+        predicate ``create_lens_snapshot`` enforces for HEAD.
+    During: for each glob match that is a regular file and not forbidden,
+        confirm via ``git check-ignore`` that it is truly gitignored before
+        copying it.
+    After: mutates ``target`` in place; raises nothing of its own (a
+        ``git`` invocation failure here only means the file is skipped,
+        never silently promoted to ``trusted``).
+    """
+    for glob in globs:
+        for candidate in sorted(root.glob(glob)):
+            if not candidate.is_file():
+                continue
+            relative = candidate.relative_to(root)
+            if excluded(relative):
+                continue
+            check = subprocess.run(
+                ["git", "check-ignore", "-q", "--", str(relative)],  # noqa: S607
+                cwd=root,
+                capture_output=True,
+                shell=False,
+                check=False,
+            )
+            if check.returncode != 0:
+                # 0 = ignorado; 1 = NO ignorado (podria ser untracked real o
+                # staged); >1 = error. Solo 0 autoriza la copia -- el mismo
+                # invariante que protege
+                # test_snapshot_ignores_staged_uncommitted_files.
+                continue
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(candidate, destination)
 
 
 def tree_fingerprint(root: Path) -> str:  # noqa: C901
@@ -3186,7 +3253,10 @@ def send_to_profile(
         and (Path(cwd_lente) / ".git").exists()
     ):
         verifier_before = tree_fingerprint(Path(cwd_lente))
-        verifier_snapshot = create_lens_snapshot(Path(cwd_lente))
+        verifier_snapshot = create_lens_snapshot(
+            Path(cwd_lente),
+            extra_gitignored_globs=profile.get("verifier_extra_gitignored_globs"),
+        )
         backend_cfg = {**backend_cfg, "repo_root": str(verifier_snapshot)}
     try:
         return transport(profile, backend_cfg, messages, timeout)

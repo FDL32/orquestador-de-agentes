@@ -101,6 +101,35 @@ def test_snapshot_ignores_staged_uncommitted_files(tmp_path):
     assert not (snapshot / "staged.md").exists()
 
 
+def test_snapshot_extra_gitignored_globs_copies_only_truly_ignored_files(tmp_path):
+    """A verifier needs gitignored content artifacts without readmitting WIP.
+
+    Before: ``output/`` is gitignored (content artifacts, not source); a
+        staged-but-uncommitted file under a tracked path is NOT gitignored
+        (it is the exact leak `test_snapshot_ignores_staged_uncommitted_files`
+        guards against).
+    During: request ``output/*.html`` as an extra glob alongside an untracked
+        file under a tracked, non-ignored directory.
+    After: only the gitignored file is copied; the untracked-but-unignored
+        file stays absent, same invariant as the staged-file test above.
+    """
+    repo = _git_repo(tmp_path / "repo")
+    (repo / "committed.md").write_text("ok", encoding="utf-8")
+    (repo / ".gitignore").write_text("output/\n", encoding="utf-8")
+    _commit(repo)
+    output_dir = repo / "output"
+    output_dir.mkdir()
+    (output_dir / "draft.html").write_text("<p>draft</p>", encoding="utf-8")
+    (repo / "untracked_not_ignored.md").write_text("wip", encoding="utf-8")
+    snapshot = ed.create_lens_snapshot(
+        repo, extra_gitignored_globs=["output/*.html", "untracked_not_ignored.md"]
+    )
+    assert (snapshot / "output" / "draft.html").read_text(encoding="utf-8") == (
+        "<p>draft</p>"
+    )
+    assert not (snapshot / "untracked_not_ignored.md").exists()
+
+
 def test_no_substitute_rethrows_and_default_falls_back(tmp_path, monkeypatch):
     config = _config()
     monkeypatch.setattr(
