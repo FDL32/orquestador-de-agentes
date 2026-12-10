@@ -1153,6 +1153,35 @@ def _archive_for_domain(domain: str | None) -> list[dict[str, Any]]:
     return [e for e in archived if str(e.get("domain") or "").lower() == wanted]
 
 
+def _truncate_review_archive_text(
+    archive_text: str, budget: int, footer_template: str
+) -> str:
+    """Trim review archive lines while declaring entries omitted by the budget.
+
+    Before: ``archive_text`` contains a formatted archive and ``budget`` is a
+        character budget for the review context.
+    During: keeps non-entry lines and drops whole ``- [`` entry lines once the
+        budget would be exceeded, then formats ``footer_template`` with the
+        number of dropped entries.
+    After: returns the original text when it fits, or the trimmed text with a
+        declaration when entries were omitted.
+    """
+    if len(archive_text) <= budget:
+        return archive_text
+    keep: list[str] = []
+    used = 0
+    dropped = 0
+    for linea in archive_text.split("\n"):
+        if linea.startswith("- [") and used + len(linea) + 1 > budget:
+            dropped += 1
+            continue
+        keep.append(linea)
+        used += len(linea) + 1
+    if dropped:
+        keep.extend(["", footer_template.format(dropped=dropped)])
+    return "\n".join(keep)
+
+
 def get_review_context(domain: str | None = None) -> str:
     """Load context for review: portable archive + L2 rules, falling back to L1.
 
@@ -1168,6 +1197,8 @@ def get_review_context(domain: str | None = None) -> str:
             domain when given). Falls back to L1 raw observations if L2 is
             empty. Precedence is per ENTRY only against L1, exactly as A1 does
             it: L2 is prose, not entries, so there is nothing to dedup against.
+            Curated lessons with ``memory_class`` are budgeted before the rest;
+            each formatted partition retains its own archive header.
     After: Returns a markdown string combining the portable memory section and
            the local rules/observations. Never returns None.
     """
@@ -1192,26 +1223,44 @@ def get_review_context(domain: str | None = None) -> str:
     # numero de entradas ya le costo 14 de 74. Pero SI con techo en BYTES: ver
     # `_REVIEW_BYTE_BUDGET`. Se recortan lineas ENTERAS por el final (las mas
     # antiguas: el formateador emite newest-first) y se declara cuantas.
-    archive_text = _format_archive_as_text(archived)
-    if len(archive_text) > _REVIEW_BYTE_BUDGET:
-        keep: list[str] = []
-        used = 0
-        dropped = 0
-        for linea in archive_text.split("\n"):
-            if linea.startswith("- [") and used + len(linea) + 1 > _REVIEW_BYTE_BUDGET:
-                dropped += 1
-                continue
-            keep.append(linea)
-            used += len(linea) + 1
-        if dropped:
-            keep.extend(
-                [
-                    "",
-                    f"[{dropped} leccion(es) mas no mostrada(s) por presupuesto "
-                    "de review. Alcanzalas con `--recall --query <termino>`.]",
-                ]
+    protegidas = [
+        entry for entry in archived if entry.get("memory_class") and is_lesson(entry)
+    ]
+    if not protegidas:
+        # Esta rama conserva exactamente el flujo anterior cuando no hay nada
+        # curado que proteger.
+        archive_text = _truncate_review_archive_text(
+            _format_archive_as_text(archived),
+            _REVIEW_BYTE_BUDGET,
+            "[{dropped} leccion(es) mas no mostrada(s) por presupuesto de review. "
+            "Alcanzalas con `--recall --query <termino>`.]",
+        )
+    else:
+        resto = [
+            entry
+            for entry in archived
+            if not (entry.get("memory_class") and is_lesson(entry))
+        ]
+        texto_protegidas = _format_archive_as_text(protegidas)
+        if len(texto_protegidas) > _REVIEW_BYTE_BUDGET:
+            archive_text = _truncate_review_archive_text(
+                texto_protegidas,
+                _REVIEW_BYTE_BUDGET,
+                "[{dropped} leccion(es) ESTABLE(S) no mostrada(s) por presupuesto "
+                "de review. Alcanzalas con `--recall --query <termino>`.]",
             )
-        archive_text = "\n".join(keep)
+        else:
+            # The duplicated archive header is intentional: each partition is
+            # formatted independently before the required concatenation.
+            texto_resto = _truncate_review_archive_text(
+                _format_archive_as_text(resto),
+                _REVIEW_BYTE_BUDGET - len(texto_protegidas),
+                "[{dropped} leccion(es) mas no mostrada(s) por presupuesto de review. "
+                "Alcanzalas con `--recall --query <termino>`.]",
+            )
+            archive_text = "\n\n".join(
+                section for section in (texto_protegidas, texto_resto) if section
+            )
     sections = [s for s in (archive_text, local) if s]
     return "\n\n".join(sections)
 

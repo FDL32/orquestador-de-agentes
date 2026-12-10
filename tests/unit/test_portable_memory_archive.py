@@ -1508,6 +1508,96 @@ def test_057b_review_context_has_a_declared_budget(
     )
 
 
+def test_058b_protected_review_preserves_lessons_and_legacy_domains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """WOT-2026-058b: protege curadas y conserva el corte ordinario del resto."""
+    root = tmp_path / "repo"
+    archive = root / ".agent/runtime/memory/archive/observations.2026-07.jsonl"
+
+    legacy = []
+    for i in range(2):
+        entry = _observation(f"LEGACY-{i}", topic=f"legacy-{i}")
+        entry["domain"] = "legacy-domain"
+        legacy.append(entry)
+
+    rest = []
+    for i in range(15):
+        entry = _observation(f"REST-{i:03d}", topic=f"recent-{i}")
+        entry["domain"] = "review-quality"
+        entry["topic"] = f"{'t' * 5000}-{i}"
+        entry["signal"] = "R" * 2000
+        entry["timestamp"] = f"2026-09-{i + 1:02d}T00:00:00+00:00"
+        rest.append(entry)
+
+    protected = _observation("PROTECTED-OLD", topic="old-protected")
+    protected["domain"] = "review-quality"
+    protected["memory_class"] = "contrato-operativo"
+    protected["signal"] = "P" * 2000
+    protected["timestamp"] = "2020-01-01T00:00:00+00:00"
+    _write_jsonl(archive, [*legacy, *rest, protected])
+    monkeypatch.setattr(memory_loader, "get_agent_dir", lambda: root / ".agent")
+
+    legacy_expected = memory_loader._format_archive_as_text(legacy)
+    assert memory_loader.get_review_context("legacy-domain") == legacy_expected
+
+    review = memory_loader.get_review_context("review-quality")
+    assert "id: PROTECTED-OLD" in review
+    assert review.count("# Portable Memory (tracked archive)") == 2
+    shown_rest = {
+        line.split("id: ", 1)[1].rstrip(")")
+        for line in review.splitlines()
+        if "id: REST-" in line
+    }
+
+    today_rest_text = memory_loader._format_archive_as_text(rest)
+    expected_rest_lines = []
+    used = 0
+    for line in today_rest_text.split("\n"):
+        if (
+            line.startswith("- [")
+            and used + len(line) + 1 > memory_loader._REVIEW_BYTE_BUDGET
+        ):
+            continue
+        expected_rest_lines.append(line)
+        used += len(line) + 1
+    expected_rest_ids = {
+        line.split("id: ", 1)[1].rstrip(")")
+        for line in expected_rest_lines
+        if "id: REST-" in line
+    }
+
+    assert shown_rest == expected_rest_ids
+    assert len(expected_rest_ids) < len(rest)
+    assert memory_loader._REVIEW_BYTE_BUDGET == 40000
+
+
+def test_058b_overflowing_protected_review_uses_distinct_footer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """WOT-2026-058b: el desborde curado declara un footer distinguible."""
+    root = tmp_path / "repo"
+    entries = []
+    for i in range(120):
+        entry = _observation(f"STABLE-{i:03d}", topic=f"stable-{i}")
+        entry["domain"] = "review-quality"
+        entry["memory_class"] = "arquitectura-estable"
+        entry["signal"] = "S" * 2000
+        entry["timestamp"] = f"2026-10-{i + 1:02d}T00:00:00+00:00"
+        entries.append(entry)
+    _write_jsonl(
+        root / ".agent/runtime/memory/archive/observations.2026-10.jsonl", entries
+    )
+    monkeypatch.setattr(memory_loader, "get_agent_dir", lambda: root / ".agent")
+
+    assert len(memory_loader._format_archive_as_text(entries)) > 40000
+    review = memory_loader.get_review_context("review-quality")
+
+    marker = "ESTABLE(S) no mostrada(s) por presupuesto de review"
+    assert marker in review
+    assert "leccion(es) mas no mostrada(s) por presupuesto" not in review
+
+
 def test_generate_stable_id_is_idempotent_on_existing_id() -> None:
     """WOT-2026-045e: un record que YA tiene `id` lo conserva TAL CUAL (no se
     reemplaza). Es el requisito de identidad: una vez asignado, no cambia.
