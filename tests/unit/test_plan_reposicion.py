@@ -133,6 +133,26 @@ def test_quota_measurement_error_is_fail_closed(tmp_path: Path) -> None:
     assert plan["candidatos"] == []
 
 
+def test_schema_v2_quota_ok_allows_an_advisory_plan(tmp_path: Path) -> None:
+    registry, backlog, fichas = _inputs(tmp_path)
+
+    def measure():
+        return {
+            "QUOTA_JSON_SCHEMA": 2,
+            "rc_info": 0,
+            "accounts": [{"cuenta": "codex", "calidad_medida": "OK"}],
+        }
+
+    plan = build_plan(
+        registry_path=registry,
+        backlog_path=backlog,
+        fichas_dir=fichas,
+        read_at="2026-12-10T18:00:00Z",
+        quota_measure=measure,
+    )
+    assert plan["estado"] == "PLAN"
+
+
 def test_adviser_does_not_mutate_registry_or_backlog(tmp_path: Path) -> None:
     registry, backlog, fichas = _inputs(tmp_path)
     before = {path: path.read_bytes() for path in (registry, backlog)}

@@ -77,6 +77,16 @@ def _quota_state(quota: Any) -> str:
             return str(state)
         if quota.get("calidad_medida") in {"OK", "FRESH"}:
             return "OK"
+        if quota.get("QUOTA_JSON_SCHEMA") == 2:
+            accounts = quota.get("accounts")
+            rc_info = quota.get("rc_info")
+            qualities = {
+                entry.get("calidad_medida")
+                for entry in accounts or []
+                if isinstance(entry, dict)
+            }
+            if accounts and qualities and qualities <= {"OK", "RESERVA"}:
+                return {0: "OK", 3: "AVISO", 4: "FREEZE"}.get(rc_info, "BLOQUEADO_CUPO")
     return "BLOQUEADO_CUPO"
 
 
