@@ -82,6 +82,22 @@ def test_registry_read_retry_is_recorded(tmp_path: Path) -> None:
 
 def test_liveness_and_p10_are_separate_blocks(tmp_path: Path) -> None:
     registry, backlog, fichas = _inputs(tmp_path)
+    registry.write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {"code": "IM-1", "role": "implantacion", "status": "ACTIVA"},
+                    {
+                        "code": "CO-1",
+                        "role": "coordinadora",
+                        "status": "ACTIVA",
+                        "p10": True,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
     plan = build_plan(
         registry_path=registry,
         backlog_path=backlog,
@@ -91,4 +107,38 @@ def test_liveness_and_p10_are_separate_blocks(tmp_path: Path) -> None:
     )
     assert "vivacidad_confirmada" in plan
     assert "ocupacion_P10" in plan
-    assert plan["vivacidad_confirmada"] == plan["ocupacion_P10"]
+    assert plan["vivacidad_confirmada"]["count"] == 1
+    assert plan["ocupacion_P10"]["count"] == 1
+    assert plan["vivacidad_confirmada"]["sesiones"] != plan["ocupacion_P10"]["sesiones"]
+
+
+def test_quota_measurement_error_is_fail_closed(tmp_path: Path) -> None:
+    registry, backlog, fichas = _inputs(tmp_path)
+
+    def measure():
+        from scripts.flight.quota_gate import NoMedidoError
+
+        raise NoMedidoError("fixture")
+
+    plan = build_plan(
+        registry_path=registry,
+        backlog_path=backlog,
+        fichas_dir=fichas,
+        read_at="2026-12-10T18:00:00Z",
+        quota_measure=measure,
+    )
+    assert plan["estado"] == "BLOQUEADO_CUPO"
+    assert plan["candidatos"] == []
+
+
+def test_adviser_does_not_mutate_registry_or_backlog(tmp_path: Path) -> None:
+    registry, backlog, fichas = _inputs(tmp_path)
+    before = {path: path.read_bytes() for path in (registry, backlog)}
+    build_plan(
+        registry_path=registry,
+        backlog_path=backlog,
+        fichas_dir=fichas,
+        quota={"estado": "OK"},
+        read_at="2026-12-10T18:00:00Z",
+    )
+    assert {path: path.read_bytes() for path in (registry, backlog)} == before

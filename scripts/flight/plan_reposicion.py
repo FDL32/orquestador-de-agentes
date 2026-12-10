@@ -19,11 +19,19 @@ from typing import Any
 
 
 try:
-    from scripts.flight import cola_apta
+    from scripts.flight import (
+        check_cell_conformance,
+        cola_apta,
+        quota_gate,
+        resolver_asignacion,
+    )
 except (
     ModuleNotFoundError
 ):  # cold-script checker imports this file outside the package root
+    import check_cell_conformance
     import cola_apta
+    import quota_gate
+    import resolver_asignacion
 
 
 DEFAULT_RETRIES = 1
@@ -47,9 +55,11 @@ def read_registry_with_retry(
     attempts = 0
     last_value = None
     for attempt in range(retries + 1):
-        before = registry.stat().st_mtime_ns
+        before_stat = registry.stat()
+        before = (before_stat.st_mtime_ns, before_stat.st_size)
         value = reader(registry)
-        after = registry.stat().st_mtime_ns
+        after_stat = registry.stat()
+        after = (after_stat.st_mtime_ns, after_stat.st_size)
         last_value = value
         if before == after or attempt == retries:
             return last_value, attempts
@@ -77,8 +87,20 @@ def _live_sessions(registry: Any) -> list[dict[str, Any]]:
         item
         for item in sessions
         if isinstance(item, dict)
-        and item.get("role") in {"implantacion", "im", "tr"}
-        and str(item.get("status", "")).casefold() in {"active", "activa", "viva"}
+        and item.get("role") == "implantacion"
+        and check_cell_conformance.is_activa(item.get("status"))
+    ]
+
+
+def _p10_sessions(registry: Any) -> list[dict[str, Any]]:
+    """Before: registry is parsed JSON. During: select explicit unsettled P10 entries. After: return only occupation facts."""
+    sessions = registry.get("sessions", []) if isinstance(registry, dict) else []
+    return [
+        item
+        for item in sessions
+        if isinstance(item, dict)
+        and (item.get("p10") is True or item.get("nivel") == "P10")
+        and not item.get("settled", False)
     ]
 
 
@@ -111,11 +133,18 @@ def build_plan(
     p23_active: bool = False,
     top_n: int = DEFAULT_TOP_N,
     registry_reader: Callable[[Path], Any] = _read_json,
+    quota_measure: Callable[[], Any] | None = None,
+    assignment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Before: all paths are readable and ``read_at`` is injected. During: assemble an advisory. After: return a non-authorizing plan."""
     registry, retries = read_registry_with_retry(registry_path, registry_reader)
     live = _live_sessions(registry)
     decisions = cola_apta.cola_apta(backlog_path, registry_path, fichas_dir)
+    if quota is None and quota_measure is not None:
+        try:
+            quota = quota_measure()
+        except quota_gate.NoMedidoError:
+            quota = None
     quota_status = _quota_state(quota)
     frozen = bool(p40_active or p23_active)
     expiry = datetime.fromisoformat(read_at.replace("Z", "+00:00")) + timedelta(
@@ -131,6 +160,22 @@ def build_plan(
     )
     if not candidates and plan_status != "BLOQUEADO_CUPO":
         candidates = [{"ticket": None, "defectos_ficha": ["sin candidato"]}]
+    assignment_result = None
+    if assignment:
+        try:
+            assignment_result = resolver_asignacion.resolve(
+                assignment["asignaciones"],
+                assignment["puesto"],
+                assignment.get("backend_keys", {}),
+            )
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            resolver_asignacion.SinCandidatoError,
+        ) as exc:
+            assignment_result = {"estado": "NO_RESUELTO", "motivo": str(exc)}
+    p10 = _p10_sessions(registry)
     return {
         "read_at": read_at,
         "caduca_at": expiry.isoformat().replace("+00:00", "Z"),
@@ -138,12 +183,13 @@ def build_plan(
         "NO AUTORIZA NADA": True,
         "reintentos_lectura": retries,
         "vivacidad_confirmada": {"sesiones": live, "count": len(live)},
-        "ocupacion_P10": {"sesiones": live, "count": len(live)},
+        "ocupacion_P10": {"sesiones": p10, "count": len(p10)},
         "candidatos": candidates,
         "comandos_dry_run": [
             "python scripts/flight/plan_reposicion.py --thread-id <THREAD_ID>"
         ],
         "caducable_por": {"P40": p40_active, "P23": p23_active},
+        "asignacion": assignment_result,
     }
 
 
@@ -189,15 +235,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fichas-dir")
     parser.add_argument("--read-at", required=True)
     parser.add_argument("--quota-json")
+    parser.add_argument("--flight-dir")
+    parser.add_argument("--assignment-json")
+    parser.add_argument("--thread-id", default="<THREAD_ID>")
     parser.add_argument("--markdown", action="store_true")
     args = parser.parse_args(argv)
     quota = _read_json(Path(args.quota_json)) if args.quota_json else None
+    assignment = (
+        _read_json(Path(args.assignment_json)) if args.assignment_json else None
+    )
+    quota_measure = (
+        (lambda: quota_gate.measure(args.flight_dir)) if args.flight_dir else None
+    )
     plan = build_plan(
         registry_path=args.registry,
         backlog_path=args.backlog,
         fichas_dir=args.fichas_dir,
         quota=quota,
         read_at=args.read_at,
+        quota_measure=quota_measure,
+        assignment=assignment,
     )
     print(
         render_markdown(plan)
