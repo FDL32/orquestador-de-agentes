@@ -27,7 +27,12 @@ SHA40 = re.compile(r"^[0-9a-f]{40}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
-def _run_script(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+def _run_script(
+    *args: str,
+    cwd: Path,
+    extra_env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Before: receive CLI arguments and an isolated current directory.
 
     During: execute the future script with deterministic UTF-8 environment
@@ -37,6 +42,8 @@ def _run_script(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     """
     environment = os.environ.copy()
     environment.update({"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
+    if extra_env:
+        environment.update(extra_env)
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args],
         cwd=cwd,
@@ -46,6 +53,7 @@ def _run_script(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         errors="replace",
         capture_output=True,
         check=False,
+        timeout=timeout,
     )
 
 
@@ -136,7 +144,17 @@ def _emit(repo: Path, out: Path, *args: str) -> dict[str, object]:
 
     After: return the independently decoded emitted state.
     """
-    result = _run_script("--emit", "--out", str(out), *args, cwd=repo)
+    defaults = (
+        "--rol",
+        "builder",
+        "--hilo",
+        "IM-213B",
+        "--runtime-mode",
+        "4capas",
+        "--delivery-authority",
+        "repo_motor",
+    )
+    result = _run_script("--emit", "--out", str(out), *defaults, *args, cwd=repo)
     assert result.returncode == 0, result.stderr or result.stdout
     return _load(out)
 
@@ -151,6 +169,43 @@ def _write_state(path: Path, state: dict[str, object]) -> None:
     path.write_text(
         json.dumps(state, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
+    )
+
+
+def _verification_fixture(
+    tmp_path: Path, *, exit_code: int = 0
+) -> tuple[Path, Path, str]:
+    """Before: receive an isolated directory and the fixture exit code.
+
+    During: create a Python command that records execution in a marker file.
+
+    After: return the fixture, marker, and shell-safe command string.
+    """
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    fixture = tmp_path / "verification_fixture.py"
+    marker = tmp_path / "verification-ran.txt"
+    fixture.write_text(
+        "import pathlib\n"
+        "import sys\n"
+        "pathlib.Path(sys.argv[1]).write_text('ran\\n', encoding='utf-8')\n"
+        "raise SystemExit(int(sys.argv[2]))\n",
+        encoding="utf-8",
+    )
+    command = subprocess.list2cmdline(
+        [sys.executable, str(fixture), str(marker), str(exit_code)]
+    )
+    return fixture, marker, command
+
+
+def _verify_command(state_path: Path) -> str:
+    """Before: receive a signed-state path for a nested verification.
+
+    During: build the production CLI command with an absolute state path.
+
+    After: return one shell-compatible command string.
+    """
+    return subprocess.list2cmdline(
+        [sys.executable, str(SCRIPT), "--verify", str(state_path)]
     )
 
 
@@ -187,7 +242,7 @@ def test_emit_bare_writes_valid_state(tmp_path: Path) -> None:
     assert "sign_relevo_state.py" in state["comando_verificacion"]
     assert "\n" not in state["comando_verificacion"]
     assert SHA40.fullmatch(state["sha_datos"])
-    assert state["sha_datos"] == _git(repo, "rev-parse", "HEAD")
+    assert state["sha_datos"] == _git(REPO_ROOT, "rev-parse", "HEAD")
     assert re.fullmatch(r"[0-9a-f]{64}", state["sha_estado"])
     raw = out.read_text(encoding="utf-8")
     assert raw.count('"identidad"') == 1
@@ -229,21 +284,21 @@ def test_emit_explicit_campos_override(tmp_path: Path) -> None:
     }
     assert state["recibo"] == {"go_fila": "GO-17", "mensaje_id": "MSG-213A"}
     assert state["comando_verificacion"] == "python -c \"print('ok')\""
-    assert state["sha_datos"] == _git(repo, "rev-parse", "HEAD")
+    assert state["sha_datos"] == _git(REPO_ROOT, "rev-parse", "HEAD")
 
 
 def test_emit_non_git_cwd_fails(tmp_path: Path) -> None:
     """Before: use a temporary directory without Git metadata.
 
-    During: request bare emission into a not-yet-existing output path.
+    During: request emission into a not-yet-existing output path.
 
-    After: require failure and absence of the output artifact.
+    After: require success because the SHA source is the motor repository.
     """
     assert SCRIPT.is_file(), "script no existe todavia"
     out = tmp_path / "must-not-exist.json"
     result = _run_script("--emit", "--out", str(out), cwd=tmp_path)
-    assert result.returncode != 0
-    assert not out.exists()
+    assert result.returncode == 0
+    assert out.exists()
 
 
 def test_verify_intact_exit_zero(tmp_path: Path) -> None:
@@ -258,6 +313,175 @@ def test_verify_intact_exit_zero(tmp_path: Path) -> None:
     _emit(repo, out)
     result = _run_script("--verify", str(out), cwd=repo)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("exit_code, expected_rc", [(0, 0), (3, 15)])
+def test_verify_depth_one_still_executes(
+    tmp_path: Path, exit_code: int, expected_rc: int
+) -> None:
+    """Before: emit a valid state with a marker-writing verification command.
+
+    During: verify it with caller-supplied depth one.
+
+    After: require command execution and preserve success or failure mapping.
+    """
+    repo = _git_repo(tmp_path)
+    _, marker, command = _verification_fixture(tmp_path, exit_code=exit_code)
+    state_path = repo / "state.json"
+    _emit(repo, state_path, "--comando", command)
+
+    result = _run_script(
+        "--verify",
+        str(state_path),
+        cwd=repo,
+        extra_env={"SIGN_RELEVO_STATE_VERIFY": "1"},
+    )
+
+    assert marker.is_file()
+    assert result.returncode == expected_rc, result.stderr or result.stdout
+
+
+def test_verify_depth_two_blocks_fail_closed(tmp_path: Path) -> None:
+    """Before: emit a state whose command would leave an observable marker.
+
+    During: verify it with externally supplied maximum depth.
+
+    After: require no command execution and explicit rc 16 failure.
+    """
+    repo = _git_repo(tmp_path)
+    _, marker, command = _verification_fixture(tmp_path)
+    state_path = repo / "state.json"
+    _emit(repo, state_path, "--comando", command)
+
+    result = _run_script(
+        "--verify",
+        str(state_path),
+        cwd=repo,
+        extra_env={"SIGN_RELEVO_STATE_VERIFY": "2"},
+    )
+
+    assert not marker.exists()
+    assert result.returncode == 16
+
+
+@pytest.mark.parametrize("depth_value", ["abc", "", "-1", " 1 ", "1.5"])
+def test_verify_malformed_depth_values_treated_as_zero(
+    tmp_path: Path, depth_value: str
+) -> None:
+    """Before: emit a state with a successful marker-writing command.
+
+    During: verify it for each malformed external depth representation.
+
+    After: require malformed values to behave as direct depth zero execution.
+    """
+    repo = _git_repo(tmp_path)
+    _, marker, command = _verification_fixture(tmp_path)
+    state_path = repo / "state.json"
+    _emit(repo, state_path, "--comando", command)
+
+    result = _run_script(
+        "--verify",
+        str(state_path),
+        cwd=repo,
+        extra_env={"SIGN_RELEVO_STATE_VERIFY": depth_value},
+    )
+
+    assert marker.is_file()
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_verify_real_chaining_cuts_at_depth_two(tmp_path: Path) -> None:
+    """Before: create signed states in a two-level verification chain.
+
+    During: verify A, then extend the chain from A through B to C.
+
+    After: require A->B to execute fully and A->B->C to fail closed at C.
+    """
+    repo = _git_repo(tmp_path)
+    _, marker_b, command_b = _verification_fixture(tmp_path / "b")
+    state_b_path = repo / "state-b.json"
+    _emit(repo, state_b_path, "--comando", command_b)
+    state_a_path = repo / "state-a.json"
+    _emit(repo, state_a_path, "--comando", _verify_command(state_b_path))
+
+    result = _run_script("--verify", str(state_a_path), cwd=repo, timeout=10)
+
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert marker_b.is_file()
+
+    _, marker_c, command_c = _verification_fixture(tmp_path / "c")
+    state_c_path = repo / "state-c.json"
+    _emit(repo, state_c_path, "--comando", command_c)
+    state_b = _load(state_b_path)
+    state_b["comando_verificacion"] = _verify_command(state_c_path)
+    state_b["sha_estado"] = _digest(state_b)
+    _write_state(state_b_path, state_b)
+
+    result = _run_script("--verify", str(state_a_path), cwd=repo, timeout=10)
+
+    assert result.returncode == 16, result.stderr or result.stdout
+    assert not marker_c.exists()
+
+
+@pytest.mark.parametrize(
+    ("field_path", "replacement"),
+    [
+        ((section, field), value)
+        for section, field in (
+            ("identidad", "rol"),
+            ("identidad", "hilo"),
+            ("autoridad", "runtimeMode"),
+            ("autoridad", "delivery_authority"),
+        )
+        for value in ("PENDIENTE_RELLENO", "")
+    ],
+)
+def test_verify_placeholder_or_empty_identity_authority_rc_11(
+    tmp_path: Path, field_path: tuple[str, ...], replacement: str
+) -> None:
+    """Before: create a valid emitted state.
+
+    During: replace one identity or authority value and repair its digest.
+
+    After: require the schema-specific exit code 11.
+    """
+    repo = _git_repo(tmp_path)
+    source = repo / "state.json"
+    state = _emit(repo, source)
+    target: dict[str, object] = state
+    for key in field_path[:-1]:
+        target = target[key]
+    target[field_path[-1]] = replacement
+    state["sha_estado"] = _digest(state)
+    candidate = repo / "invalid-placeholder.json"
+    _write_state(candidate, state)
+    result = _run_script("--verify", str(candidate), cwd=repo)
+    assert result.returncode == 11
+
+
+def test_verify_real_identity_authority_values_rc_zero(tmp_path: Path) -> None:
+    """Before: create an emitted state with real identity and authority.
+
+    During: verify it without mutation.
+
+    After: require successful schema and digest validation.
+    """
+    repo = _git_repo(tmp_path)
+    candidate = repo / "valid.json"
+    _emit(
+        repo,
+        candidate,
+        "--rol",
+        "builder",
+        "--hilo",
+        "IM-488",
+        "--runtime-mode",
+        "4capas",
+        "--delivery-authority",
+        "repo_motor",
+    )
+    result = _run_script("--verify", str(candidate), cwd=repo)
+    assert result.returncode == 0
 
 
 @pytest.mark.parametrize(
@@ -468,8 +692,85 @@ def test_handoff_plantilla_exists_no_head_points_estado() -> None:
     assert TEMPLATE.is_file(), "NO EXISTE = conteo de partida no existe"
     content = TEMPLATE.read_text(encoding="utf-8")
     assert content.count("HEAD") == 0
-    assert "diseno/ESTADO_RELEVO_VIGENTE.json" in content
-    assert "{{" in content
+    assert content.count("{{FLIGHT_DIR}}/diseno/ESTADO_RELEVO_VIGENTE.json") == 1
+    assert content.count("`diseno/ESTADO_RELEVO_VIGENTE.json`") == 0
+    header = content.split("\n", 1)[0]
+    for marker in ("VUELO_ID", "RECEPTOR", "FLIGHT_DIR", "PYTHON", "MOTOR_ROOT"):
+        assert "{{" + marker + "}}" in header
+
+
+@pytest.mark.parametrize(
+    "out_factory",
+    [
+        lambda repo: repo / "otra.json",
+        lambda repo: repo / "no-diseno" / "ESTADO_RELEVO_VIGENTE.json",
+    ],
+)
+def test_select_vigente_rejects_noncanonical_output(
+    tmp_path: Path, out_factory
+) -> None:
+    """Before: create one valid candidate and a noncanonical output path.
+
+    During: select the candidate through the real CLI.
+
+    After: reject the path without creating its output file.
+    """
+    repo = _git_repo(tmp_path / "repo")
+    candidates = repo / "candidates"
+    candidates.mkdir()
+    _emit(repo, candidates / "candidate.json")
+    out = out_factory(repo)
+    result = _run_script(
+        "--select-vigente",
+        "--candidates",
+        str(candidates),
+        "--out",
+        str(out),
+        cwd=repo,
+    )
+    assert result.returncode != 0
+    assert not out.exists()
+
+
+def test_select_vigente_accepts_canonical_output(tmp_path: Path) -> None:
+    """Before: create one valid candidate and the canonical output path.
+
+    During: select the candidate through the real CLI.
+
+    After: require successful creation of the canonical artifact.
+    """
+    repo = _git_repo(tmp_path / "repo")
+    candidates = repo / "candidates"
+    candidates.mkdir()
+    _emit(repo, candidates / "candidate.json")
+    out = repo / "diseno" / "ESTADO_RELEVO_VIGENTE.json"
+    out.parent.mkdir()
+    result = _run_script(
+        "--select-vigente",
+        "--candidates",
+        str(candidates),
+        "--out",
+        str(out),
+        cwd=repo,
+    )
+    assert result.returncode == 0
+    assert out.is_file()
+
+
+def test_emit_uses_script_root_sha_with_foreign_cwd(tmp_path: Path) -> None:
+    """Before: create a Git repository unrelated to the motor.
+
+    During: emit while the process current directory is that foreign repo.
+
+    After: require ``sha_datos`` to identify the motor repository.
+    """
+    foreign_repo = _git_repo(tmp_path / "foreign")
+    out = foreign_repo / "state.json"
+    result = _run_script("--emit", "--out", str(out), cwd=foreign_repo)
+    assert result.returncode == 0, result.stderr
+    state = _load(out)
+    assert state["sha_datos"] == _git(REPO_ROOT, "rev-parse", "HEAD")
+    assert state["sha_datos"] != _git(foreign_repo, "rev-parse", "HEAD")
 
 
 def test_select_vigente_deterministic(tmp_path: Path) -> None:
@@ -501,7 +802,8 @@ def test_select_vigente_deterministic(tmp_path: Path) -> None:
     zzz = candidates / "zzz_state.json"
     os.utime(aaa, (2_000_000_000, 2_000_000_000))
     os.utime(zzz, (1_000_000_000, 1_000_000_000))
-    out = repo / "selected.json"
+    out = repo / "diseno" / "ESTADO_RELEVO_VIGENTE.json"
+    out.parent.mkdir()
     result = _run_script(
         "--select-vigente",
         "--candidates",

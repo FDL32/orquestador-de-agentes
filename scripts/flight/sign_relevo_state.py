@@ -43,6 +43,10 @@ SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_TEXT = "PENDIENTE_RELLENO"
 DEFAULT_COMMAND = "python scripts/flight/sign_relevo_state.py --selfcheck"
 SCRIPT_ROOT = Path(__file__).resolve().parents[2]
+# 0 = invocacion directa; 1 = un nivel de anidamiento legitimo (el comando de
+# un estado verifica otro estado); 2 = segundo anidamiento, se corta para
+# evitar cadenas sin limite.
+MAX_DEPTH = 2
 
 
 def _digest(state: dict[str, Any]) -> str:
@@ -86,12 +90,13 @@ def _atomic_write(path: Path, data: bytes) -> None:
 def _git_sha() -> str:
     """Read and strictly normalize the repository data identifier.
 
-    Before: the process current directory is the repository to sign.
-    During: run ``git -C <cwd> rev-parse HEAD`` without shell interpretation.
+    Before: the signer script belongs to the motor repository.
+    During: run ``git -C <SCRIPT_ROOT> rev-parse HEAD`` without shell
+    interpretation.
     After: return exactly forty lowercase hexadecimal characters or raise.
     """
     result = subprocess.run(  # noqa: S603 - contract requires subprocess git
-        ["git", "-C", str(Path.cwd()), "rev-parse", "HEAD"],  # noqa: S607
+        ["git", "-C", str(SCRIPT_ROOT), "rev-parse", "HEAD"],  # noqa: S607
         text=True,
         encoding="utf-8",
         errors="replace",
@@ -158,6 +163,10 @@ def _schema_ok(state: dict[str, Any]) -> bool:
             for field in fields
         ):
             return False
+        if section in ("identidad", "autoridad") and any(
+            value[field] == DEFAULT_TEXT for field in fields
+        ):
+            return False
     command = state.get("comando_verificacion")
     if (
         not isinstance(command, str)
@@ -173,14 +182,25 @@ def _schema_ok(state: dict[str, Any]) -> bool:
     return isinstance(state.get("sha_estado"), str)
 
 
-def _validate(
+def _validate(  # noqa: C901 - ordered contract checks
     path: Path, *, run_command: bool = True
 ) -> tuple[int, dict[str, Any] | None]:
     """Validate one state and optionally execute its verification command.
 
     Before: path points to a purported signed state.
-    During: apply the contract's ordered error classes without reading Git.
-    After: return zero and the state when valid, otherwise the precise nonzero rc.
+    During: apply the contract's ordered error classes without reading Git. When
+    ``run_command`` is true, parse ``SIGN_RELEVO_STATE_VERIFY`` as a strict
+    non-negative integer depth, execute below ``MAX_DEPTH``, and pass the next
+    depth to the child command.
+    After: return zero and the state when valid, otherwise the precise nonzero
+    rc; return rc 16 when verification recursion reaches ``MAX_DEPTH``.
+
+    Known limitation: un llamador externo que fije
+    ``SIGN_RELEVO_STATE_VERIFY=2`` (o mas) SI evita la ejecucion del comando de
+    verificacion; la proteccion no es que NINGUN valor externo pueda bloquear,
+    sino que si lo hace, el resultado es SIEMPRE rc 16 (fallo explicito), nunca
+    rc 0 (exito fingido sin ejecutar) -- esa es la brecha real que D5 cierra,
+    invirtiendo fail-open en fail-closed.
     """
     try:
         state = _read_json(path)
@@ -199,9 +219,13 @@ def _validate(
         return 13, None
     if state["sha_estado"] != _digest(state):
         return 14, None
-    if run_command and not os.environ.get("SIGN_RELEVO_STATE_VERIFY"):
+    raw_depth = os.environ.get("SIGN_RELEVO_STATE_VERIFY", "")
+    depth = int(raw_depth) if raw_depth.isascii() and raw_depth.isdigit() else 0
+    if run_command:
+        if depth >= MAX_DEPTH:
+            return 16, None
         environment = os.environ.copy()
-        environment["SIGN_RELEVO_STATE_VERIFY"] = "1"
+        environment["SIGN_RELEVO_STATE_VERIFY"] = str(depth + 1)
         try:
             result = subprocess.run(  # noqa: S602 - contract requires shell=True
                 state["comando_verificacion"],
@@ -212,6 +236,8 @@ def _validate(
             )
         except (OSError, ValueError):
             return 15, None
+        if result.returncode == 16:
+            return 16, None
         if result.returncode != 0:
             return 15, None
     return 0, state
@@ -310,6 +336,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch
         return _validate(Path(args.verify))[0]
     if args.candidates is None or args.out is None:
         return 2
+    # 17 is reserved for a noncanonical --select-vigente output path.
+    if (
+        args.out.name != "ESTADO_RELEVO_VIGENTE.json"
+        or args.out.parent.name != "diseno"
+    ):
+        return 17
     try:
         candidates = list(args.candidates.glob("*.json"))
     except OSError:
@@ -329,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch
             except (OSError, ValueError):
                 continue
     if not valid:
+        # Rc 16 tambien cubre la profundidad de recursion de verificacion excedida.
         return 16
     latest_date = max(item[0] for item in valid)
     _, _, data = min(
