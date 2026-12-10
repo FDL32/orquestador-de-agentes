@@ -404,7 +404,7 @@ def _classification_prefixes_are_coherent(
     )
     if link_check is None or not link_check.ok or project_prefix_check is None:
         return False
-    text = (project_root / "PROJECT.md").read_text(encoding="utf-8")
+    text = (project_root / "PROJECT.md").read_text(encoding="utf-8-sig")
     project_prefixes = re.findall(r"(?im)^\s*Ticket prefix:\s*(\S+)\s*$", text)
     if len(project_prefixes) != 1:
         return False
