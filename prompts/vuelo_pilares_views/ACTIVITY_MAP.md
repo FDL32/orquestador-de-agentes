@@ -1,5 +1,5 @@
 <!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->
-<!-- ACTIVITY_UNIVERSE: mode=git ls-files; files=190 -->
+<!-- ACTIVITY_UNIVERSE: mode=git ls-files; files=191 -->
 <!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->
 <!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md fbcc69ba423cfd0de131155ed54b5ec16ae35a24c7718b11fcd0abfa2fb62292 -->
 <!-- SOURCE_SHA256: .agent/rules/common/espera_trabajo_paralelo.md e881874c9393781173697b091cd38e677b74ecb3150d27026c779bd11a0bf54c -->
