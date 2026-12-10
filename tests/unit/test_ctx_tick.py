@@ -7,7 +7,7 @@ import json
 import os
 import sqlite3
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -865,6 +865,54 @@ def test_identity_obsoleta_degrada_y_conserva_escalada(
     assert "motivo=identidad_obsoleta" in output
     state = json.loads(state_file.read_text(encoding="utf-8"))
     assert state["sessions"]["s1"]["count"] == 2
+
+
+def test_identity_timestamp_z_y_now_offset_miden_edad_real(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """Un transcript UTC fresco no se degrada por el offset local del proceso."""
+    roster, registry, database, claude_home = _identity_setup(tmp_path)
+    transcript = next((claude_home / "projects").rglob("*.jsonl"))
+    transcript.write_text(
+        transcript.read_text(encoding="utf-8").replace(
+            "2026-12-10T12:00:00", "2026-12-10T10:50:00Z"
+        ),
+        encoding="utf-8",
+    )
+    args = _identity_args(roster, registry, tmp_path, database, claude_home)
+    now_index = args.index("--now") + 1
+    args[now_index] = "2026-12-10T12:00:00+01:00"
+    monkeypatch.setattr(ctx_tick, "_alert", lambda *args: 0)
+
+    ctx_tick.main(args)
+
+    output = capsys.readouterr().out
+    assert "estado=OK" in output
+    assert "identidad_obsoleta" not in output
+    assert "estado=DEGRADADO" not in output
+    assert "edad_ultimo_usage=600" in output
+
+
+def test_identity_cache_round_trip_preserves_utc_age(tmp_path: Path) -> None:
+    state_path = tmp_path / "ops" / "ctx_tick_state.json"
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("{}\n", encoding="utf-8")
+    verified_at = datetime(2026, 12, 10, 11, 0, tzinfo=timezone.utc)
+    later = verified_at + timedelta(seconds=600)
+    identity = {
+        "native_id": str(uuid.uuid4()),
+        "transcript_path": str(transcript),
+        "project_dir": str(tmp_path),
+    }
+
+    ctx_tick._persist_identity_cache(state_path, "s1", identity, verified_at)
+    cached = ctx_tick._identity_cache_entry(state_path, "s1", later)
+
+    assert cached is not None
+    assert cached["verified_at"].endswith("+00:00")
+    parsed = ctx_tick._parse_timestamp(cached["verified_at"])
+    assert parsed is not None and parsed.tzinfo == timezone.utc
+    assert ctx_tick._age_seconds(parsed, later) == 600
 
 
 def test_identity_ambiguity_is_fail_closed_without_marker_fallback(

@@ -17,7 +17,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -391,7 +391,7 @@ def _parse_timestamp(value: object) -> datetime | None:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
-    return parsed.replace(tzinfo=None) if parsed.tzinfo is not None else parsed
+    return parsed.astimezone(timezone.utc)
 
 
 def _age_seconds(moment: datetime | None, now: datetime) -> int | None:
@@ -418,7 +418,7 @@ def _last_usage_age(ctx: Any, transcript: Path, now: datetime) -> int | None:
             latest = candidate
     if latest is None:
         try:
-            latest = datetime.fromtimestamp(transcript.stat().st_mtime)
+            latest = datetime.fromtimestamp(transcript.stat().st_mtime, tz=timezone.utc)
         except OSError:
             return None
     return _age_seconds(latest, now)
@@ -565,7 +565,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         )
         return 0
     try:
-        now = datetime.fromisoformat(args.now) if args.now else datetime.now()
+        now = (
+            datetime.fromisoformat(args.now) if args.now else datetime.now(timezone.utc)
+        ).astimezone(timezone.utc)
     except ValueError:
         print(_line(args.session_code, "FALLO", 0, 0, 0, "reloj_invalido", "no_aplica"))
         return 1
