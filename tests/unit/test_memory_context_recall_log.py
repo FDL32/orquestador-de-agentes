@@ -643,3 +643,201 @@ def test_d09_family_mode_logs_explicit_caller(monkeypatch, tmp_path):
     )[0]
     assert entry["mode"] == "family"
     assert entry["caller"] == "builder"
+
+
+# ---------------------------------------------------------------------------
+# (ix) G1: date-based recall-log rotation (WOT-2026-124g)
+# ---------------------------------------------------------------------------
+
+
+def _write_rotation_log(root: Path, timestamps: list[str]) -> Path:
+    """Create a valid synthetic recall log for the G1 rotation matrix."""
+    log_file = root / ".agent" / "runtime" / "memory" / "recall_log.jsonl"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps(
+            {
+                "v": 2,
+                "timestamp": timestamp,
+                "caller": "agent",
+                "mode": "query",
+                "query": f"q-{index}",
+                "results": [],
+                "session": None,
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+        for index, timestamp in enumerate(timestamps)
+    ]
+    log_file.write_text("".join(lines), encoding="utf-8")
+    return log_file
+
+
+def _rotation_args(keep_since: str) -> argparse.Namespace:
+    """Build a mirrored Namespace and add only the new rotation flags."""
+    args = _build_args("query", query="unused")
+    args.recall = False
+    args.query = None
+    args.rotate_recall_log = True
+    args.keep_since = keep_since
+    return args
+
+
+def _all_rotation_lines(root: Path) -> list[str]:
+    """Return raw lines from the principal and all date siblings."""
+    memory_dir = root / ".agent" / "runtime" / "memory"
+    lines: list[str] = []
+    for path in sorted(memory_dir.glob("recall_log*.jsonl")):
+        lines.extend(path.read_text(encoding="utf-8").splitlines())
+    return lines
+
+
+def test_g01_rotate_moves_old_lines_and_keeps_new_lines(monkeypatch, tmp_path):
+    """Old lines move exactly; lines at/after the cutoff stay in order."""
+    from scripts.memory_context import _run
+
+    root = tmp_path / "g01"
+    log_file = _write_rotation_log(
+        root,
+        [
+            "2026-11-01T10:00:00+00:00",
+            "2026-11-30T23:59:59+00:00",
+            "2026-12-01T00:00:00+00:00",
+            "2026-12-10T12:00:00+00:00",
+        ],
+    )
+    original = log_file.read_text(encoding="utf-8").splitlines()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+
+    assert _run(_rotation_args("2026-12-01T00:00:00+00:00")) == 0
+
+    assert log_file.read_text(encoding="utf-8").splitlines() == original[2:]
+    sibling = log_file.with_name("recall_log.2026-11.jsonl")
+    assert sibling.read_text(encoding="utf-8").splitlines() == original[:2]
+
+
+def test_g02_rotation_sibling_is_gitignored():
+    """The date sibling uses the same ignore policy as the principal log."""
+    result = subprocess.run(
+        [
+            "git",
+            "check-ignore",
+            "--no-index",
+            "-q",
+            ".agent/runtime/memory/recall_log.2026-11.jsonl",
+        ],
+        cwd=str(MOTOR_ROOT),
+    )
+    assert result.returncode == 0
+
+
+def test_g03_usage_report_is_unchanged_after_rotation(monkeypatch, tmp_path):
+    """Rotating before the report cutoff preserves report counts."""
+    from datetime import datetime, timezone
+
+    from scripts.memory_context import _run, _usage_report
+
+    root = tmp_path / "g03"
+    _write_rotation_log(
+        root,
+        [
+            "2026-11-30T23:00:00+00:00",
+            "2026-12-01T00:00:00+00:00",
+            "2026-12-02T00:00:00+00:00",
+        ],
+    )
+    now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    before = mock.patch("sys.stdout", new_callable=__import__("io").StringIO)
+    with before as output:
+        assert _usage_report(root, "2026-12-01", 30, now=now) == 0
+    before_json = json.loads(output.getvalue())
+
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    assert _run(_rotation_args("2026-12-01")) == 0
+    assert (
+        root / ".agent" / "runtime" / "memory" / "recall_log.2026-11.jsonl"
+    ).is_file()
+
+    after = mock.patch("sys.stdout", new_callable=__import__("io").StringIO)
+    with after as output:
+        assert _usage_report(root, "2026-12-01", 30, now=now) == 0
+    after_json = json.loads(output.getvalue())
+    before_json.pop("now")
+    after_json.pop("now")
+    assert after_json == before_json
+
+
+def test_g04_rotation_preserves_total_line_count(monkeypatch, tmp_path):
+    """The principal plus siblings contain the same number of lines."""
+    from scripts.memory_context import _run
+
+    root = tmp_path / "g04"
+    _write_rotation_log(
+        root,
+        [
+            "2026-10-01T00:00:00+00:00",
+            "2026-11-01T00:00:00+00:00",
+            "2026-12-01T00:00:00+00:00",
+        ],
+    )
+    before = len(_all_rotation_lines(root))
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    assert _run(_rotation_args("2026-12-01")) == 0
+    assert len(_all_rotation_lines(root)) == before
+    assert (
+        root / ".agent" / "runtime" / "memory" / "recall_log.2026-10.jsonl"
+    ).is_file()
+
+
+def test_g05_rotation_failure_leaves_real_files_unchanged(monkeypatch, tmp_path):
+    """A failure during replacement rolls back every already-replaced file."""
+    from scripts.memory_context import _run
+
+    root = tmp_path / "g05"
+    log_file = _write_rotation_log(
+        root,
+        ["2026-11-01T00:00:00+00:00", "2026-12-01T00:00:00+00:00"],
+    )
+    original = {path: path.read_bytes() for path in root.rglob("*.jsonl")}
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    real_replace = __import__("os").replace
+    calls = 0
+
+    def fail_second(source, destination):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("synthetic replace failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr("scripts.memory_context.os.replace", fail_second)
+    assert _run(_rotation_args("2026-12-01")) == 1
+    assert {path: path.read_bytes() for path in root.rglob("*.jsonl")} == original
+    assert not list((root / ".agent" / "runtime" / "memory").glob(".recall_log*.tmp"))
+    assert not log_file.with_name("recall_log.2026-11.jsonl").exists()
+
+
+def test_g06_rotation_is_idempotent_and_invalid_cutoff_is_closed(monkeypatch, tmp_path):
+    """A second pass is a no-op; invalid dates return 2 without writes."""
+    from scripts.memory_context import _run
+
+    root = tmp_path / "g06"
+    log_file = _write_rotation_log(
+        root,
+        ["2026-11-01T00:00:00+00:00", "2026-12-01T00:00:00+00:00"],
+    )
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    assert _run(_rotation_args("2026-12-01")) == 0
+    sibling = root / ".agent" / "runtime" / "memory" / "recall_log.2026-11.jsonl"
+    assert sibling.is_file()
+    snapshot = {path: path.read_bytes() for path in root.rglob("*.jsonl")}
+    assert _run(_rotation_args("2026-12-01")) == 0
+    assert {path: path.read_bytes() for path in root.rglob("*.jsonl")} == snapshot
+
+    invalid_snapshot = {path: path.read_bytes() for path in root.rglob("*.jsonl")}
+    assert _run(_rotation_args("not-a-date")) == 2
+    assert {
+        path: path.read_bytes() for path in root.rglob("*.jsonl")
+    } == invalid_snapshot
+    assert log_file.exists()

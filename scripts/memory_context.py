@@ -933,6 +933,140 @@ def _usage_report(  # noqa: C901
     return 0
 
 
+def _rotate_recall_log(root: Path, keep_since_str: str | None) -> int:  # noqa: C901
+    """Rotate old recall telemetry into date-partitioned sibling files.
+
+    WOT-2026-124g. Lines at or after ``keep_since_str`` remain in the
+    principal log; older valid records move to ``recall_log.YYYY-MM.jsonl``.
+    Invalid lines are retained in the principal log, matching the tolerant
+    reader used by :func:`_usage_report`.
+
+    Before: ``root`` identifies the project and ``keep_since_str`` is an
+        ISO-8601 cutoff.
+    During: reads all affected files, stages every new file in the same
+        directory, then replaces real files and rolls back replacements if a
+        later replacement fails.
+    After: returns 0 after a successful or empty rotation, 2 for an invalid
+        cutoff, or 1 for an I/O/atomic replacement failure.
+    """
+    import json
+    import tempfile
+    from contextlib import suppress
+
+    if not keep_since_str:
+        print("--keep-since is required with --rotate-recall-log", file=sys.stderr)
+        return 2
+    keep_since = _parse_iso_date(keep_since_str)
+    if keep_since is None:
+        print(
+            f"Error: invalid --keep-since value: {keep_since_str!r}",
+            file=sys.stderr,
+        )
+        return 2
+
+    log_dir = root / ".agent" / "runtime" / "memory"
+    log_file = log_dir / "recall_log.jsonl"
+    try:
+        log_lines = (
+            log_file.read_text(encoding="utf-8", errors="replace").splitlines(
+                keepends=True
+            )
+            if log_file.is_file()
+            else []
+        )
+    except OSError as exc:
+        print(f"Error: cannot read {log_file}: {exc}", file=sys.stderr)
+        return 1
+
+    retained: list[str] = []
+    moved: dict[Path, list[str]] = {}
+    for line in log_lines:
+        try:
+            record = json.loads(line)
+            timestamp = record.get("timestamp") if isinstance(record, dict) else None
+            parsed = _parse_iso_date(timestamp) if isinstance(timestamp, str) else None
+        except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
+            parsed = None
+        if parsed is None or parsed >= keep_since:
+            retained.append(line)
+            continue
+        sibling = log_dir / f"recall_log.{parsed.strftime('%Y-%m')}.jsonl"
+        moved.setdefault(sibling, []).append(line)
+
+    if not moved:
+        print("Rotacion de recall_log: 0 lineas movidas (sin cambios).")
+        return 0
+
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        contents: dict[Path, str] = {log_file: "".join(retained)}
+        for sibling, new_lines in moved.items():
+            existing = (
+                sibling.read_text(encoding="utf-8", errors="replace")
+                if sibling.is_file()
+                else ""
+            )
+            if existing and not existing.endswith(("\n", "\r")):
+                existing += "\n"
+            contents[sibling] = existing + "".join(new_lines)
+    except OSError as exc:
+        print(f"Error: cannot prepare recall-log rotation: {exc}", file=sys.stderr)
+        return 1
+
+    staged: dict[Path, Path] = {}
+    backups: dict[Path, Path | None] = {}
+    replaced: list[Path] = []
+    try:
+        for destination, content in contents.items():
+            fd, temporary = tempfile.mkstemp(
+                prefix=".recall_log.", suffix=".tmp", dir=log_dir
+            )
+            temporary_path = Path(temporary)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(content)
+            staged[destination] = temporary_path
+
+            if destination.exists():
+                fd, backup = tempfile.mkstemp(
+                    prefix=".recall_log.backup.", suffix=".tmp", dir=log_dir
+                )
+                backup_path = Path(backup)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(destination.read_bytes())
+                backups[destination] = backup_path
+            else:
+                backups[destination] = None
+
+        for destination, temporary_path in staged.items():
+            os.replace(temporary_path, destination)
+            replaced.append(destination)
+    except (OSError, ValueError) as exc:
+        for destination in reversed(replaced):
+            backup = backups.get(destination)
+            try:
+                if backup is None:
+                    destination.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, destination)
+            except OSError:
+                pass
+        print(f"Error: cannot atomically rotate recall log: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        for temporary_path in (*staged.values(), *backups.values()):
+            if temporary_path is not None:
+                with suppress(OSError):
+                    temporary_path.unlink(missing_ok=True)
+
+    summary = ", ".join(
+        f"{path.name} ({len(lines)})" for path, lines in sorted(moved.items())
+    )
+    print(
+        f"Rotacion de recall_log: {sum(map(len, moved.values()))} lineas movidas a {summary}."
+    )
+    return 0
+
+
 def _write_recall_log(
     root: Path,
     caller: str,
@@ -1275,6 +1409,17 @@ def main() -> int:
         default=30,
         help=("Window in days for --usage-report verdict (default: 30)."),
     )
+    parser.add_argument(
+        "--rotate-recall-log",
+        action="store_true",
+        help="Rotate old recall telemetry into monthly sibling logs.",
+    )
+    parser.add_argument(
+        "--keep-since",
+        type=str,
+        default=None,
+        help="Keep recall-log records at/after this ISO-8601 timestamp.",
+    )
 
     args = parser.parse_args()
 
@@ -1336,6 +1481,12 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
             print("Error: Use only one mode flag at a time", file=sys.stderr)
             return 1
         mode = "usage_report"
+
+    if getattr(args, "rotate_recall_log", False):
+        if mode:
+            print("Error: Use only one mode flag at a time", file=sys.stderr)
+            return 1
+        mode = "rotate_recall_log"
 
     # Default mode
     if not mode:
@@ -1565,6 +1716,12 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
             Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
             args.since,
             args.window_days,
+        )
+
+    elif mode == "rotate_recall_log":
+        return _rotate_recall_log(
+            Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+            getattr(args, "keep_since", None),
         )
 
     return 0
