@@ -1535,7 +1535,12 @@ def test_058b_protected_review_preserves_lessons_and_legacy_domains(
     protected["memory_class"] = "contrato-operativo"
     protected["signal"] = "P" * 2000
     protected["timestamp"] = "2020-01-01T00:00:00+00:00"
-    _write_jsonl(archive, [*legacy, *rest, protected])
+    protected_wide = _observation("PROTECTED-WIDE", topic="w" * 5000)
+    protected_wide["domain"] = "review-quality"
+    protected_wide["memory_class"] = "arquitectura-estable"
+    protected_wide["signal"] = "Q" * 2000
+    protected_entries = [protected, protected_wide]
+    _write_jsonl(archive, [*legacy, *rest, *protected_entries])
     monkeypatch.setattr(memory_loader, "get_agent_dir", lambda: root / ".agent")
 
     legacy_expected = memory_loader._format_archive_as_text(legacy)
@@ -1550,25 +1555,28 @@ def test_058b_protected_review_preserves_lessons_and_legacy_domains(
         if "id: REST-" in line
     }
 
-    today_rest_text = memory_loader._format_archive_as_text(rest)
-    expected_rest_lines = []
-    used = 0
-    for line in today_rest_text.split("\n"):
-        if (
-            line.startswith("- [")
-            and used + len(line) + 1 > memory_loader._REVIEW_BYTE_BUDGET
-        ):
-            continue
-        expected_rest_lines.append(line)
-        used += len(line) + 1
-    expected_rest_ids = {
-        line.split("id: ", 1)[1].rstrip(")")
-        for line in expected_rest_lines
-        if "id: REST-" in line
-    }
+    texto_protegidas = memory_loader._format_archive_as_text(protected_entries)
+    texto_resto = memory_loader._format_archive_as_text(rest)
 
-    assert shown_rest == expected_rest_ids
-    assert len(expected_rest_ids) < len(rest)
+    def surviving_rest_ids(budget: int) -> set[str]:
+        used = 0
+        shown = set()
+        for line in texto_resto.split("\n"):
+            if line.startswith("- [") and used + len(line) + 1 > budget:
+                continue
+            if "id: REST-" in line:
+                shown.add(line.split("id: ", 1)[1].rstrip(")"))
+            used += len(line) + 1
+        return shown
+
+    full_budget_ids = surviving_rest_ids(memory_loader._REVIEW_BYTE_BUDGET)
+    reduced_budget_ids = surviving_rest_ids(
+        memory_loader._REVIEW_BYTE_BUDGET - len(texto_protegidas)
+    )
+
+    assert full_budget_ids != reduced_budget_ids
+    assert shown_rest == reduced_budget_ids and shown_rest != full_budget_ids
+    assert len(reduced_budget_ids) < len(rest)
     assert memory_loader._REVIEW_BYTE_BUDGET == 40000
 
 
