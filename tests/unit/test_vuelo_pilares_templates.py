@@ -1120,6 +1120,7 @@ BRIEF_TR_REQUIRED_MARKERS: frozenset[str] = frozenset({"BASE_MEDIDA", "ID_LIBRE"
 FROZEN_BASE_HASH_RE = re.compile(r"`[0-9a-f]{7,40}`")
 FROZEN_TICKET_ID_RE = re.compile(r"WOT-2026-\d{3}")
 BRIEF_TR_SAMPLE_VALUES: dict[str, str] = {
+    "VUELO_ID": "vuelo-00000000z",
     "TR_CODIGO": "999",
     "TR_TITULO": "ejemplo de instancia",
     "CO_CODIGO": "CO-999",
@@ -1230,6 +1231,7 @@ def test_brief_tr_plantilla_rendered_with_concrete_values_keeps_format() -> None
     rendered = render_brief_tr_plantilla(text, BRIEF_TR_SAMPLE_VALUES)
     assert "{{" not in rendered and "}}" not in rendered
     assert "# BRIEF TR-999 - ejemplo de instancia" in rendered
+    assert "**Vuelo**: vuelo-00000000z." in rendered
     assert "**BASE**: `abc12345`" in rendered
     assert "IDs nuevos: libres a partir de WOT-2026-999" in rendered
 

@@ -1,4 +1,4 @@
-<!-- Marcadores declarados: {{TR_CODIGO}} {{TR_TITULO}} {{CO_CODIGO}} {{CO_THREAD_ID}} {{MOTOR_ROOT}} {{DESTINO_ROOT}} {{FLIGHT_DIR}} {{PYTHON}} {{FECHA_EMISION}} {{RAMA_TR}} {{BASE_MEDIDA}} {{CORTE_MINUTOS}} {{ID_LIBRE}} {{IDS_OCUPADOS}} {{DATOS_DE_PARTIDA}} {{INSTRUCCION_ENTREGA}} -->
+<!-- Marcadores declarados: {{VUELO_ID}} {{TR_CODIGO}} {{TR_TITULO}} {{CO_CODIGO}} {{CO_THREAD_ID}} {{MOTOR_ROOT}} {{DESTINO_ROOT}} {{FLIGHT_DIR}} {{PYTHON}} {{FECHA_EMISION}} {{RAMA_TR}} {{BASE_MEDIDA}} {{CORTE_MINUTOS}} {{ID_LIBRE}} {{IDS_OCUPADOS}} {{DATOS_DE_PARTIDA}} {{INSTRUCCION_ENTREGA}} -->
 
 # BRIEF TR-{{TR_CODIGO}} - {{TR_TITULO}}
 
@@ -9,7 +9,7 @@ ambos caducan en cuanto el motor o el backlog avanzan.
 
 ESTADO: VIGENTE (emitido por {{CO_CODIGO}}, coordinadora, {{FECHA_EMISION}}). Sin lentes sobre este brief.
 
-**Vuelo**: vuelo-20261026b. **Codigo**: TR-{{TR_CODIGO}}.
+**Vuelo**: {{VUELO_ID}}. **Codigo**: TR-{{TR_CODIGO}}.
 **Reporta a**: {{CO_CODIGO}} (`{{CO_THREAD_ID}}`) por `t3_thread_send`, modo queue; si releva, te avisara la entrante.
 Tu threadId lo lees con `t3_thread_configure` sin argumentos. Responde y razona en castellano.
 M = {{MOTOR_ROOT}} (motor del vuelo). D = {{DESTINO_ROOT}} (destino). V = {{FLIGHT_DIR}}.
