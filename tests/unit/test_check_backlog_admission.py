@@ -1129,6 +1129,61 @@ def test_wot_2026_231f_partial_head_uses_merge_base_and_stops_at_head(
     )
 
 
+def test_default_range_is_single_source_for_closeout_and_partial_cli(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    """El rango implicito se resuelve en una unica fuente mutable.
+
+    Before: el repositorio sintetico tiene una alta post-base y el contrato
+        documentado se calcula de forma independiente con git.
+    During: se comprueba el rango productivo por closeout y por CLI parcial,
+        y despues se muta el unico resolver a ``HEAD..HEAD``.
+    After: ambos caminos dejan de auditar la alta cuando cambia esa fuente.
+    """
+    repo = init_repo(tmp_path)
+    commit_alta(repo, row("WOT-2026-161c"), "alta sin recibo")
+    expected_base = git(repo, "merge-base", "origin/main", "HEAD").strip()
+    expected_head = git(repo, "rev-parse", "HEAD").strip()
+    expected = (expected_base, expected_head)
+
+    assert cba.resolve_default_range(repo) == expected
+
+    close_code, close_lines, skipped, _findings = cba._audit_closeout(
+        repo, cutoff_sha=""
+    )
+    close_output = "\n".join(close_lines)
+    assert not skipped
+    assert close_code == 1, close_output
+    assert f"rango auditado: {expected_base[:12]}..{expected_head[:12]}" in close_output
+
+    cli_code = cba.main(["--git-root", str(repo), "--head", expected_head])
+    cli_output = capsys.readouterr().out
+    assert cli_code == 1
+    assert f"rango auditado: {expected_base[:12]}..{expected_head[:12]}" in cli_output
+
+    monkeypatch.setattr(
+        cba, "resolve_default_range", lambda _repo: (expected_head, expected_head)
+    )
+
+    mutated_close_code, mutated_close_lines, skipped, _findings = cba._audit_closeout(
+        repo, cutoff_sha=""
+    )
+    mutated_close_output = "\n".join(mutated_close_lines)
+    assert not skipped
+    assert mutated_close_code == 0, mutated_close_output
+    assert f"0 commits en el rango {expected_head[:12]}..{expected_head[:12]}" in (
+        mutated_close_output
+    )
+
+    mutated_cli_code = cba.main(["--git-root", str(repo), "--head", expected_head])
+    mutated_cli_output = capsys.readouterr().out
+    assert mutated_cli_code == 0
+    assert (
+        f"rango auditado: {expected_head[:12]}..{expected_head[:12]} (0 commit(s))"
+        in (mutated_cli_output)
+    )
+
+
 def test_wot_2026_231f_explicit_range_applies_c14_to_tr_ficha(
     monkeypatch, tmp_path, capsys
 ):

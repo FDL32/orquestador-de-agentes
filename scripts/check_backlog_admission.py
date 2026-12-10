@@ -2621,8 +2621,7 @@ def _audit_closeout(
     elif cutoff_sha == "":
         cutoff_sha = None
     try:
-        base = git(repo, "merge-base", "origin/main", "HEAD").strip()
-        head = git(repo, "rev-parse", "HEAD").strip()
+        base, head = resolve_default_range(repo)
     except MeasurementError as exc:
         return (
             0,
@@ -2651,6 +2650,23 @@ def _audit_closeout(
         repo, head, altas, lines, findings, code
     )
     return code, lines, False, findings
+
+
+def resolve_default_range(repo: Path) -> tuple[str, str]:
+    """Resuelve el rango canonico implicito del gate de admision.
+
+    Before: ``repo`` es un repositorio git con ``origin/main`` y un ``HEAD``
+        resolubles.
+    During: calcula una sola vez la base ``merge-base(origin/main, HEAD)`` y
+        el extremo ``HEAD`` que usan los caminos de rango por defecto.
+    After: devuelve ``(base, head)`` como punto unico de verdad; los callers
+        con ``--base`` y ``--head`` explicitos siguen pudiendo sobrescribir
+        cada extremo de forma independiente.
+    """
+    return (
+        git(repo, "merge-base", "origin/main", "HEAD").strip(),
+        git(repo, "rev-parse", "HEAD").strip(),
+    )
 
 
 def _apply_lens_and_primary_checks(
@@ -2863,10 +2879,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             )
         elif args.base or args.head:
             altas = []
-            resolved_base = (
-                args.base or git(repo, "merge-base", "origin/main", "HEAD").strip()
-            )
-            resolved_head = args.head or git(repo, "rev-parse", "HEAD").strip()
+            default_base, default_head = resolve_default_range(repo)
+            resolved_base = args.base or default_base
+            resolved_head = args.head or default_head
             code, lines, findings = audit_range(
                 repo,
                 resolved_base,
