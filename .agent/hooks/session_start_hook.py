@@ -97,12 +97,19 @@ After: imprime `{"hookSpecificOutput": {"hookEventName": "SessionStart",
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import hashlib
 import importlib.util
+import io
 import json
+import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 
 # Instruccion que viaja SIEMPRE, incluso si la memoria no carga: el indice son
@@ -737,6 +744,317 @@ def _read_source() -> str:
         return ""
 
 
+def _load_flight_sibling(name: str) -> Any:
+    """Carga un modulo de ``scripts/flight`` por ruta fisica.
+
+    Before: ``name`` identifica un modulo versionado junto a los medidores.
+    During: resuelve la carpeta del motor desde este hook y ejecuta el loader
+        sin depender del cwd ni de imports globales de los hermanos.
+    After: devuelve el modulo cargado o propaga un error de importacion.
+    """
+    motor = Path(__file__).resolve().parents[2]
+    path = motor / "scripts" / "flight" / name
+    spec = importlib.util.spec_from_file_location(f"session_arranque_{path.stem}", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"no se pudo cargar {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _invoke_flight_main(module: Any, argv: list[str]) -> tuple[int, str]:
+    """Ejecuta un CLI de vuelo y captura su salida sin imprimir payloads.
+
+    Before: ``module.main`` acepta una lista de argumentos y devuelve rc.
+    During: redirige stdout/stderr solo durante la medicion.
+    After: devuelve ``(rc, salida)``; errores de contrato se convierten en rc 2.
+    """
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            rc = module.main(argv)
+        return int(rc), output.getvalue().strip()
+    except Exception as exc:
+        return 2, f"{type(exc).__name__}: {exc}"
+
+
+def _component(
+    rc: int,
+    value: Any,
+    source: str,
+    cause: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Construye una medicion publica con rc, valor y fuente.
+
+    Before: ``rc`` es el resultado de una ruta de medicion.
+    During: conserva el valor y una causa explicita para rc distinto de cero.
+    After: devuelve un diccionario estable y serializable.
+    """
+    result: dict[str, Any] = {
+        "rc": int(rc),
+        "valor": value,
+        "fuente": source,
+    }
+    if cause:
+        result["causa"] = cause
+    result.update(extra)
+    return result
+
+
+def _manifest_path(flight_dir: Path, day: str | None = None) -> Path:
+    """Devuelve la ruta determinista de la instancia diaria del manifiesto.
+
+    Before: ``flight_dir`` es un vuelo temporal o activo ya resuelto.
+    During: usa una fecha UTC inyectable solo para hacer las pruebas reproducibles.
+    After: devuelve una ruta bajo ``flight/diseno`` sin explorar otras raices.
+    """
+    stamp = day or datetime.now(timezone.utc).strftime("%Y%m%d")
+    return flight_dir / "diseno" / f"MANIFIESTO_ARRANQUE_ROLES_{stamp}.md"
+
+
+def materialize_manifest(
+    flight_dir: str | Path,
+    template_path: str | Path | None = None,
+    motor_root: str | Path | None = None,
+    day: str | None = None,
+) -> dict[str, str]:
+    """Materializa el manifiesto por vuelo y devuelve ruta y hash.
+
+    Before: ``flight_dir`` es un directorio de vuelo; la plantilla versionada
+        puede omitirse para usar la plantilla del motor que aloja este hook.
+    During: expande los tres placeholders contractuales y escribe una instancia
+        UTF-8 estable bajo ``diseno``.
+    After: devuelve ``ruta`` absoluta y ``sha256`` del fichero materializado;
+        cualquier error de lectura/escritura se propaga al llamador.
+    """
+    flight = Path(flight_dir).resolve()
+    motor = (
+        Path(motor_root).resolve()
+        if motor_root
+        else Path(__file__).resolve().parents[2]
+    )
+    template = (
+        Path(template_path)
+        if template_path is not None
+        else motor
+        / "prompts"
+        / "vuelo_pilares_templates"
+        / "MANIFIESTO_ARRANQUE_ROLES.md"
+    )
+    content = template.read_text(encoding="utf-8")
+    rendered = (
+        content.replace("<motor>", str(motor))
+        .replace("<flight>", str(flight))
+        .replace("<fecha>", day or datetime.now(timezone.utc).strftime("%Y%m%d"))
+    )
+    target = _manifest_path(flight, day=day)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(rendered, encoding="utf-8", newline="\n")
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    return {"ruta": str(target), "sha256": digest}
+
+
+def _read_manifest(flight_dir: Path) -> dict[str, Any]:
+    """Lee una única instancia vigente del manifiesto sin crearla.
+
+    Before: ``flight_dir`` puede no tener instancia o puede tener más de una.
+    During: enumera solo nombres canónicos y verifica que el contenido sea legible.
+    After: devuelve rc, ruta y hash, o una causa ``NO MEDIDO`` nombrada.
+    """
+    try:
+        candidates = sorted(
+            (flight_dir / "diseno").glob("MANIFIESTO_ARRANQUE_ROLES_*.md"),
+            key=str,
+        )
+        if not candidates:
+            return _component(
+                1, "NO MEDIDO", "manifiesto:instancia", "instancia ausente"
+            )
+        if len(candidates) != 1:
+            return _component(
+                1,
+                "NO MEDIDO",
+                "manifiesto:instancia",
+                "instancia ambigua",
+            )
+        target = candidates[0]
+        raw = target.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        return _component(
+            0,
+            str(target),
+            "manifiesto:instancia",
+            sha256=digest,
+        )
+    except (OSError, UnicodeError, ValueError) as exc:
+        return _component(
+            1,
+            "NO MEDIDO",
+            "manifiesto:instancia",
+            f"instancia ilegible: {exc}",
+        )
+
+
+_MESSAGE_ID_RE = re.compile(
+    r"(?i)messageId\s*[:=]\s*[`{[]?"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})"
+)
+
+
+def _verified_orders(flight_dir: Path) -> dict[str, Any]:
+    """Deriva una definición de las órdenes verificadas de secciones 8 y 9.
+
+    Before: ``flight_dir/diseno`` contiene como máximo un OPERACION_EN_CURSO.
+    During: limita la lectura a las secciones 8 y 9 y exige la etiqueta messageId
+        con UUID para no aceptar una orden inventada fuera del registro.
+    After: devuelve items ordenados, definición y fuente, o rc no medido.
+    """
+    try:
+        documents = sorted((flight_dir / "diseno").glob("OPERACION_EN_CURSO_*.md"))
+        if len(documents) != 1:
+            return {
+                "rc": 1,
+                "items": [],
+                "definicion": "NO MEDIDO",
+                "fuente": "registro:secciones-8-9",
+                "causa": "registro de operacion ausente o ambiguo",
+            }
+        source = documents[0]
+        lines = source.read_text(encoding="utf-8").splitlines()
+        in_scope = False
+        scoped: list[str] = []
+        for line in lines:
+            heading = re.match(r"^##\s+(\d+)(?:\.|\s|$)", line.strip())
+            if heading:
+                in_scope = heading.group(1) in {"8", "9"}
+            if in_scope:
+                scoped.append(line)
+        items: list[dict[str, str]] = []
+        for line in scoped:
+            match = _MESSAGE_ID_RE.search(line)
+            if match:
+                items.append({"messageId": match.group(1), "definicion": line.strip()})
+        if not items:
+            return {
+                "rc": 1,
+                "items": [],
+                "definicion": "NO MEDIDO",
+                "fuente": str(source),
+                "causa": "sin messageId verificable en secciones 8 y 9",
+            }
+        definition = " | ".join(item["definicion"] for item in items)
+        return {
+            "rc": 0,
+            "items": items,
+            "definicion": definition,
+            "fuente": str(source),
+        }
+    except (OSError, UnicodeError, ValueError) as exc:
+        return {
+            "rc": 1,
+            "items": [],
+            "definicion": "NO MEDIDO",
+            "fuente": "registro:secciones-8-9",
+            "causa": f"registro ilegible: {exc}",
+        }
+
+
+def arranque_medido(
+    thread_id: str,
+    flight_dir: str | Path,
+    store_path: str | Path,
+    claude_home: str | Path,
+    monitor: str | Path | None = None,
+) -> dict[str, Any]:
+    """Mide contexto, cupo, modo, manifiesto y órdenes del arranque.
+
+    Before: ``thread_id`` se puede resolver en el store T3 y ``flight_dir`` es
+        el vuelo a citar; los módulos de vuelo se cargan por ruta física.
+    During: resuelve primero identidad, pasa el transcript explícito a
+        ctx_acumulado, ejecuta quota_tick y lee stop_consult_mode en modo status.
+        Añade la instancia del manifiesto y la derivación de órdenes verificadas.
+    After: devuelve un bloque reproducible con rc por componente y ``rc`` global
+        igual al peor rc observado; ningún fallo queda como verde silencioso.
+    """
+    flight = Path(flight_dir).resolve()
+    components: dict[str, dict[str, Any]] = {}
+    try:
+        identity = _load_flight_sibling("ctx_identity.py").resolve(
+            thread_id, store_path, claude_home
+        )
+    except Exception as exc:
+        identity = {"transcript_path": None, "fuente": None, "motivo": str(exc)}
+
+    transcript = identity.get("transcript_path") if isinstance(identity, dict) else None
+    identity_source = identity.get("fuente") if isinstance(identity, dict) else None
+    identity_reason = identity.get("motivo") if isinstance(identity, dict) else None
+    if not transcript or not Path(transcript).is_file():
+        components["contexto"] = _component(
+            2,
+            "NO MEDIDO",
+            "ctx_identity",
+            identity_reason or "transcript no resuelto",
+        )
+    else:
+        ctx = _load_flight_sibling("ctx_acumulado.py")
+        ctx_rc, ctx_output = _invoke_flight_main(
+            ctx, ["--transcript", str(Path(transcript))]
+        )
+        components["contexto"] = _component(
+            ctx_rc,
+            Path(transcript).name if ctx_rc == 0 else "NO MEDIDO",
+            f"ctx_identity:{identity_source} -> ctx_acumulado --transcript",
+            None if ctx_rc == 0 else ctx_output or "ctx_acumulado no midio",
+            transcript=str(Path(transcript)),
+        )
+
+    quota_args = ["--flight-dir", str(flight)]
+    if monitor is not None:
+        quota_args.extend(["--monitor", str(monitor)])
+    quota_rc, quota_output = _invoke_flight_main(
+        _load_flight_sibling("quota_tick.py"), quota_args
+    )
+    quota_no_measured = (
+        quota_rc != 0
+        and re.search(r"no[_ ]medido", quota_output, flags=re.IGNORECASE) is not None
+    )
+    components["cupo"] = _component(
+        quota_rc,
+        "NO MEDIDO" if quota_no_measured else quota_output.splitlines()[-1:] or "",
+        "quota_tick:main",
+        quota_output if quota_rc != 0 else None,
+    )
+
+    mode_rc, mode_output = _invoke_flight_main(
+        _load_flight_sibling("stop_consult_mode.py"),
+        ["status", "--flight-dir", str(flight)],
+    )
+    mode_match = re.search(r"stop_consult_mode:\s*([A-Za-z]+)", mode_output)
+    mode_value = mode_match.group(1) if mode_match else "NO MEDIDO"
+    components["modo_consulta"] = _component(
+        mode_rc,
+        mode_value,
+        "stop_consult_mode:status",
+        None if mode_rc == 0 and mode_match else mode_output or "modo no medido",
+    )
+
+    manifest = _read_manifest(flight)
+    orders = _verified_orders(flight)
+    components["manifiesto"] = manifest
+    components["ordenes_verificadas"] = orders
+    all_rc = [item["rc"] for item in components.values()]
+    return {
+        "thread_id": thread_id,
+        "flight_dir": str(flight),
+        "componentes": components,
+        "manifiesto": manifest,
+        "ordenes_verificadas": orders,
+        "rc": max(all_rc, default=1),
+    }
+
+
 def _load_context(
     root: Path, source: str = "", budget: int | None = None
 ) -> str | None:
@@ -1019,7 +1337,67 @@ def _print_context_safely(context: str, system_message: str | None = None) -> No
         sys.stdout.flush()
 
 
-def main() -> int:
+def _arranque_parser() -> argparse.ArgumentParser:
+    """Construye el parser del bloque de arranque medido.
+
+    Before: se invoca solo cuando aparece ``--arranque-medido``.
+    During: declara rutas explícitas y la materialización opcional.
+    After: devuelve un parser sin efectos de lectura o escritura.
+    """
+    parser = argparse.ArgumentParser(description="Mide el arranque de un vuelo")
+    parser.add_argument("--arranque-medido", action="store_true")
+    parser.add_argument("--thread-id", required=True)
+    parser.add_argument("--flight-dir", required=True, type=Path)
+    parser.add_argument("--store-path", default=os.environ.get("T3_STORE_PATH"))
+    parser.add_argument(
+        "--claude-home",
+        default=os.environ.get("CLAUDE_HOME", str(Path.home() / ".claude")),
+    )
+    parser.add_argument("--monitor", default=None)
+    parser.add_argument("--materialize-manifest", action="store_true")
+    parser.add_argument("--manifest-template", default=None, type=Path)
+    parser.add_argument("--motor-root", default=None, type=Path)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Ejecuta SessionStart o el subcomando explícito de arranque medido.
+
+    Before: sin argumentos recibe el payload JSON de SessionStart; con
+        ``--arranque-medido`` recibe las rutas del vuelo y del hilo.
+    During: conserva el flujo histórico del hook o serializa el resultado del
+        bloque medido con su rc global.
+    After: devuelve 0 en SessionStart y el peor rc en el modo medido.
+    """
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args:
+        args = _arranque_parser().parse_args(raw_args)
+        if not args.arranque_medido:
+            return 2
+        if args.store_path is None:
+            result = {
+                "rc": 2,
+                "componentes": {},
+                "causa": "store T3 no resuelto; pasa --store-path o T3_STORE_PATH",
+            }
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+            return 2
+        if args.materialize_manifest:
+            materialize_manifest(
+                args.flight_dir,
+                template_path=args.manifest_template,
+                motor_root=args.motor_root,
+            )
+        result = arranque_medido(
+            thread_id=args.thread_id,
+            flight_dir=args.flight_dir,
+            store_path=args.store_path,
+            claude_home=args.claude_home,
+            monitor=args.monitor,
+        )
+        print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+        return int(result["rc"])
+
     # El payload decide la puerta de memoria (WOT-2026-100a); `_read_source`
     # drena stdin en TODOS los casos (tambien si no trae `source`), para no
     # dejar la tuberia del llamante a medias.
