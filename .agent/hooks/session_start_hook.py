@@ -1370,7 +1370,7 @@ def main(argv: list[str] | None = None) -> int:
     After: devuelve 0 en SessionStart y el peor rc en el modo medido.
     """
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    if raw_args:
+    if raw_args and raw_args[0] == "--arranque-medido":
         args = _arranque_parser().parse_args(raw_args)
         if not args.arranque_medido:
             return 2
