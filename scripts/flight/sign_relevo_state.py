@@ -18,7 +18,7 @@ import os
 import re
 import subprocess
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -125,7 +125,7 @@ def _state_for_emit(args: argparse.Namespace) -> dict[str, Any]:
     state = {
         "identidad": identidad,
         "autoridad": autoridad,
-        "fecha_utc": datetime.utcnow().strftime(DATE_FORMAT),
+        "fecha_utc": datetime.now(timezone.utc).strftime(DATE_FORMAT),
         "recibo": recibo,
         "comando_verificacion": args.comando,
         "sha_datos": _git_sha(),
@@ -220,9 +220,13 @@ def _validate(  # noqa: C901 - ordered contract checks
     if state["sha_estado"] != _digest(state):
         return 14, None
     raw_depth = os.environ.get("SIGN_RELEVO_STATE_VERIFY", "")
-    depth = int(raw_depth) if raw_depth.isascii() and raw_depth.isdigit() else 0
+    try:
+        depth = int(raw_depth) if raw_depth.isascii() and raw_depth.isdigit() else 0
+    except (ValueError, OverflowError):
+        depth = 0
     if run_command:
         if depth >= MAX_DEPTH:
+            # comparte codigo 16 con main: glob/candidatos/escritura de seleccion.
             return 16, None
         environment = os.environ.copy()
         environment["SIGN_RELEVO_STATE_VERIFY"] = str(depth + 1)
@@ -237,6 +241,7 @@ def _validate(  # noqa: C901 - ordered contract checks
         except (OSError, ValueError):
             return 15, None
         if result.returncode == 16:
+            # comparte codigo 16 con main: glob/candidatos/escritura de seleccion.
             return 16, None
         if result.returncode != 0:
             return 15, None
@@ -336,15 +341,18 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch
         return _validate(Path(args.verify))[0]
     if args.candidates is None or args.out is None:
         return 2
-    # 17 is reserved for a noncanonical --select-vigente output path.
+    # 17 is reserved for a noncanonical --select-vigente output path; unlike 16,
+    # it is not shared with validation-depth or selection I/O failures.
     if (
         args.out.name != "ESTADO_RELEVO_VIGENTE.json"
         or args.out.parent.name != "diseno"
     ):
+        # comparte codigo 17 con la categoria de salida no canonica de seleccion.
         return 17
     try:
         candidates = list(args.candidates.glob("*.json"))
     except OSError:
+        # comparte codigo 16 con _validate: profundidad de recursion excedida.
         return 16
     valid: list[tuple[datetime, str, bytes]] = []
     for candidate in candidates:
@@ -361,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch
             except (OSError, ValueError):
                 continue
     if not valid:
-        # Rc 16 tambien cubre la profundidad de recursion de verificacion excedida.
+        # comparte codigo 16 con _validate: profundidad de recursion excedida.
         return 16
     latest_date = max(item[0] for item in valid)
     _, _, data = min(
@@ -370,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch
     try:
         _atomic_write(args.out, data)
     except (OSError, ValueError):
+        # comparte codigo 16 con _validate: profundidad de recursion excedida.
         return 16
     return 0
 

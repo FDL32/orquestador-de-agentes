@@ -197,6 +197,27 @@ def _verification_fixture(
     return fixture, marker, command
 
 
+def _append_verification_fixture(tmp_path: Path) -> tuple[Path, Path, str]:
+    """Before: receive an isolated directory for an execution-count fixture.
+
+    During: create a Python command that appends one line on every execution.
+
+    After: return the fixture, append-only marker, and shell-safe command.
+    """
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    fixture = tmp_path / "append_verification_fixture.py"
+    marker = tmp_path / "verification-executions.txt"
+    fixture.write_text(
+        "import pathlib\n"
+        "import sys\n"
+        "with pathlib.Path(sys.argv[1]).open('a', encoding='utf-8') as handle:\n"
+        "    handle.write('ran\\n')\n",
+        encoding="utf-8",
+    )
+    command = subprocess.list2cmdline([sys.executable, str(fixture), str(marker)])
+    return fixture, marker, command
+
+
 def _verify_command(state_path: Path) -> str:
     """Before: receive a signed-state path for a nested verification.
 
@@ -364,7 +385,7 @@ def test_verify_depth_two_blocks_fail_closed(tmp_path: Path) -> None:
     assert result.returncode == 16
 
 
-@pytest.mark.parametrize("depth_value", ["abc", "", "-1", " 1 ", "1.5"])
+@pytest.mark.parametrize("depth_value", ["abc", "", "-1", " 1 ", "1.5", "9" * 5000])
 def test_verify_malformed_depth_values_treated_as_zero(
     tmp_path: Path, depth_value: str
 ) -> None:
@@ -388,6 +409,24 @@ def test_verify_malformed_depth_values_treated_as_zero(
 
     assert marker.is_file()
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_verify_single_execution_per_call(tmp_path: Path) -> None:
+    """Before: emit a state with an append-only execution marker.
+
+    During: verify the state once through the real CLI.
+
+    After: require exactly one marker line, proving one command execution.
+    """
+    repo = _git_repo(tmp_path)
+    _, marker, command = _append_verification_fixture(tmp_path)
+    state_path = repo / "state.json"
+    _emit(repo, state_path, "--comando", command)
+
+    result = _run_script("--verify", str(state_path), cwd=repo)
+
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert marker.read_text(encoding="utf-8").splitlines() == ["ran"]
 
 
 def test_verify_real_chaining_cuts_at_depth_two(tmp_path: Path) -> None:
@@ -728,7 +767,7 @@ def test_select_vigente_rejects_noncanonical_output(
         str(out),
         cwd=repo,
     )
-    assert result.returncode != 0
+    assert result.returncode == 17
     assert not out.exists()
 
 
