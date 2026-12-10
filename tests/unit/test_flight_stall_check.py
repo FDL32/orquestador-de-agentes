@@ -3627,12 +3627,14 @@ def test_ocio_con_cola_aviso(box, case):  # noqa: C901 - source cases remain exp
     first = box.m.check_ocio_con_cola(out, st)
     if case == "dos_ticks_im_ready_sin_eventos_emite":
         assert box.tick("--test-detector", "ocio-con-cola").rc == 0
+        box.clock.now += 600
     if case == "solo_un_tick_no_emite":
         assert first == []
         return
     if case == "reinicio_tras_gate_falso":
         out["cola_abiertas"] = 0
         assert box.m.check_ocio_con_cola(dict(out), st) == []
+        box.clock.now += 600
         assert box.m.check_ocio_con_cola(dict(out), st)
         out["cola_abiertas"] = 1
         assert box.m.check_ocio_con_cola(dict(out), st) == []
@@ -3667,6 +3669,83 @@ def test_ocio_con_cola_aviso(box, case):  # noqa: C901 - source cases remain exp
         assert second == []
     if case == "cambio_im_entre_ticks_no_emite":
         assert box.m.check_ocio_con_cola(dict(out), st) == []
+
+
+def test_wot389a_detector_selecciona_lanzable_sin_brief(box, monkeypatch):
+    """a-03: el detector ignora ready_con_brief y consume lanzable."""
+    rows = [
+        {"ticket": "WOT-2026-389a", "lanzable": True, "ready_con_brief": False},
+        {"ticket": "WOT-2026-389b", "lanzable": False, "ready_con_brief": True},
+    ]
+    monkeypatch.setattr(box.m, "_hueco_flight_dir", lambda: box.flight)
+    box.m.CFG = types.SimpleNamespace(
+        cola=box.cola, registry=box.flight / "session_registry.json"
+    )
+    monkeypatch.setattr(
+        box.m,
+        "_load_queue_checker",
+        lambda: types.SimpleNamespace(cola_apta=lambda *_args: rows),
+    )
+
+    candidates, cause = box.m._hueco_queue_detail([])
+
+    assert candidates == "WOT-2026-389a"
+    assert cause is None
+
+
+@pytest.mark.parametrize(
+    ("queue_result", "expected_state"),
+    [
+        ([], "COLA_VACIA"),
+        (OSError("ruta ilegible"), "NO_MEDIDO"),
+        (ValueError("esquema invalido"), "NO_MEDIDO"),
+    ],
+    ids=["cola-vacia", "ruta-ilegible", "excepcion-cargador"],
+)
+def test_wot389a_cola_vacia_y_fallo_son_estados_distintos(
+    box, monkeypatch, queue_result, expected_state
+):
+    """a-06: una medición válida vacía no se confunde con un fallo fail-closed."""
+    monkeypatch.setattr(box.m, "_hueco_flight_dir", lambda: box.flight)
+    box.m.CFG = types.SimpleNamespace(
+        cola=box.cola, registry=box.flight / "session_registry.json"
+    )
+    if isinstance(queue_result, Exception):
+        monkeypatch.setattr(
+            box.m,
+            "_load_queue_checker",
+            lambda: (_ for _ in ()).throw(queue_result),
+        )
+    else:
+        monkeypatch.setattr(
+            box.m,
+            "_load_queue_checker",
+            lambda: types.SimpleNamespace(cola_apta=lambda *_args: queue_result),
+        )
+
+    candidates, cause = box.m._hueco_queue_detail([])
+
+    assert candidates is None
+    assert cause.startswith(expected_state + ":")
+
+
+def test_wot389a_evento_de_plaza_mide_diez_minutos(box, monkeypatch):
+    """a-04/a-05: el aviso depende del timestamp persistido, nunca de ticks."""
+    out, state = _ocio_fixture(box)
+    now = [1000.0]
+    monkeypatch.setattr(box.m.time, "time", lambda: now[0])
+
+    assert box.m.check_ocio_con_cola(out, state) == []
+    assert state["ocio_con_cola_evento_ts"] == 1000.0
+    now[0] = 1599.0
+    assert box.m.check_ocio_con_cola(dict(out), state) == []
+    now[0] = 1600.0
+    assert box.m.check_ocio_con_cola(dict(out), state)
+
+    state_without_event = {"ocio_con_cola_ids": state["ocio_con_cola_ids"]}
+    now[0] = 2600.0
+    assert box.m.check_ocio_con_cola(dict(out), state_without_event) == []
+    assert "ocio_con_cola_evento_ts" in state_without_event
 
 
 def test_ocio_con_cola_filtra_status_y_resolved_at(box):
@@ -3844,11 +3923,13 @@ def test_ocio_con_cola_reconciliacion(box, case):
     if case == "aparicion_desaparicion_recaida":
         measured, state = _ocio_fixture(box)
         assert box.m.check_ocio_con_cola(measured, state) == []
+        box.clock.now += 600
         assert box.m.check_ocio_con_cola(dict(measured), state)
         measured["cola_abiertas"] = 1
         assert box.m.check_ocio_con_cola(dict(measured), state) == []
         measured["cola_abiertas"] = 0
         assert box.m.check_ocio_con_cola(dict(measured), state) == []
+        box.clock.now += 600
         assert box.m.check_ocio_con_cola(dict(measured), state)
     out = (
         {"ocio_con_cola_ciego": "cuota-desconocida"}
@@ -9539,6 +9620,7 @@ def test_wot146n_b2_candidato_y_cola_no_medida(box, monkeypatch):
                     "ticket": "WOT-2026-146n",
                     "apta": True,
                     "tiene_brief": True,
+                    "lanzable": True,
                     "flt_conocido": True,
                     "flt_conflicto": False,
                 }
@@ -9554,7 +9636,7 @@ def test_wot146n_b2_candidato_y_cola_no_medida(box, monkeypatch):
 
     monkeypatch.setattr(box.m, "_load_queue_checker", lambda: QueueEmpty())
     found = box.m.check_hueco_puestos({}, {})
-    assert "cola medida: sin candidato IM-ready" in found[0][2]
+    assert "cola medida: sin candidato lanzable" in found[0][2]
 
     monkeypatch.setattr(
         box.m,
@@ -9562,7 +9644,7 @@ def test_wot146n_b2_candidato_y_cola_no_medida(box, monkeypatch):
         lambda: (_ for _ in ()).throw(ValueError("cola rota")),
     )
     found = box.m.check_hueco_puestos({}, {})
-    assert "NO_MEDIDA" in found[0][2] and "cola rota" in found[0][2]
+    assert "NO_MEDIDO" in found[0][2] and "cola rota" in found[0][2]
 
 
 def test_wot146n_c6_cola_no_medida_nombra_im_sin_ticket(box, monkeypatch):
@@ -9582,7 +9664,7 @@ def test_wot146n_c6_cola_no_medida_nombra_im_sin_ticket(box, monkeypatch):
 
     monkeypatch.setattr(box.m, "_load_queue_checker", lambda: QueueEmpty())
     found = box.m.check_hueco_puestos({}, {})
-    assert "NO_MEDIDA" in found[0][2] and "IM-0" in found[0][2]
+    assert "NO_MEDIDO" in found[0][2] and "IM-0" in found[0][2]
 
 
 @pytest.mark.parametrize(
@@ -9979,7 +10061,7 @@ def test_wot146n_fila_historica_sin_ticket_no_declara_no_medida(box, monkeypatch
 
     monkeypatch.setattr(box.m, "_load_queue_checker", lambda: Queue())
     detail = box.m.check_hueco_puestos({}, {})[0][2]
-    assert "cola medida: sin candidato IM-ready" in detail
+    assert "cola medida: sin candidato lanzable" in detail
     assert "IM-VIEJA" not in detail
 
 
@@ -10395,7 +10477,7 @@ def test_wot146n_cola_con_error_inesperado_es_no_medida(box, monkeypatch):
 
     monkeypatch.setattr(box.m, "_load_queue_checker", boom)
     found = box.m.check_hueco_puestos({}, {})
-    assert "NO_MEDIDA" in found[0][2] and "cargador roto" in found[0][2]
+    assert "NO_MEDIDO" in found[0][2] and "cargador roto" in found[0][2]
 
 
 def _im_tr_parado_fixture(

@@ -161,7 +161,6 @@ TICK_GAP_MAX_MIN = 30
 COLA_TICK_MIN_SEPARATION_S = 60
 VIGILANCE_PERIOD_S = 10 * 60
 WATCHDOG_STATE_NAME = "watchdog_state.json"
-OCIO_TICKS_MIN = 2
 OCIO_IM_MIN = 2
 HUECO_MOTIVO_NAME = "HUECO_MOTIVO.json"
 HUECO_FIRST_TICK_KEY = "hueco_puestos_first_tick"
@@ -1408,28 +1407,24 @@ def check_l6(out):
 
 
 def _reset_ocio_con_cola(st):
-    """Reset the persisted ocio-con-cola streak and identity.
+    """Reset the persisted ocio-con-cola event timing.
 
     Before: ``st`` is the mutable heartbeat state.
-    During: clear both the consecutive-tick counter and its identity snapshot.
-    After: the next qualifying tick starts a fresh streak.
+    During: remove the qualifying plaza event timestamp and legacy tick counter.
+    After: the next qualifying tick must create a fresh timestamp.
     """
-    st["ocio_con_cola_ticks"] = 0
+    st.pop("ocio_con_cola_evento_ts", None)
+    st.pop("ocio_con_cola_ticks", None)
 
 
 def _is_im_ready(row):
-    """Return whether one cola_apta row is an IM-READY work item.
+    """Return whether one cola_apta row is an IM-launchable work item.
 
     Before: ``row`` is a dictionary returned by the sibling queue module.
-    During: apply the five fixed IM-READY fields without considering TR state.
-    After: return a boolean eligibility decision.
+    During: consume the queue's canonical ``lanzable`` predicate.
+    After: return its boolean launchability decision without consulting briefs.
     """
-    return (
-        row.get("apta")
-        and row.get("tiene_brief")
-        and row.get("flt_conocido")
-        and not row.get("flt_conflicto")
-    )
+    return bool(row.get("lanzable"))
 
 
 def _hueco_flight_dir():
@@ -1456,17 +1451,18 @@ def _hueco_queue_detail(sessions):
     Before: ``CFG.cola`` and the registry are the routes selected for this tick.
     During: ask the sibling queue checker for eligible rows and retain at most
         three ticket identifiers; malformed or missing queue data is named.
-    After: return ``(candidate_text, cause)`` with exactly one non-empty member.
+    After: return ``(candidate_text, cause)``; causes begin with ``NO_MEDIDO``
+        for failed reads and ``COLA_VACIA`` for valid empty measurements.
     """
     flight_dir = _hueco_flight_dir()
     if flight_dir is None:
-        return None, "cola NO_MEDIDA: flight-dir no medido"
+        return None, "NO_MEDIDO: flight-dir no medido"
     backlog = flight_dir.parents[2] / "collaboration" / "backlog.md"
     try:
         queue_checker = _load_queue_checker()
         rows = queue_checker.cola_apta(backlog, CFG.registry, backlog.parent)
     except Exception as exc:  # la cola es informativa: su fallo no ciega el hueco
-        return None, f"cola NO_MEDIDA: {type(exc).__name__}: {exc}"
+        return None, f"NO_MEDIDO: {type(exc).__name__}: {exc}"
     candidates = [
         str(row.get("ticket"))
         for row in rows
@@ -1480,10 +1476,10 @@ def _hueco_queue_detail(sessions):
         if session.get("role") == "implantacion" and not _im_tr_ticket(session)
     ]
     if missing:
-        return None, "cola NO_MEDIDA: sesiones sin ticket derivable: " + ", ".join(
+        return None, "NO_MEDIDO: sesiones sin ticket derivable: " + ", ".join(
             missing[:3]
         )
-    return None, "cola medida: sin candidato IM-ready"
+    return None, "COLA_VACIA: cola medida: sin candidato lanzable"
 
 
 def _hueco_motive_path():
@@ -2036,15 +2032,16 @@ def _runtime_requests_schema(connection):
 
 
 def check_ocio_con_cola(out, st):  # noqa: C901 - source gates stay explicit
-    """Detect queued IM-ready work with fewer than two stable live IMs.
+    """Detect queued launchable work with fewer than two stable live IMs.
 
     Before: ``CFG`` resolves flight, registry, store, and quota paths; ``out`` contains
         the results of the preceding queue and git detectors.
     During: measure live IMs through the shared checker/store, apply the started grace,
         inspect the sibling queue module, and reject measurable approval, queue, quota,
         or git explanations.
-    After: return the ``ocio-con-cola`` AVISO only after two qualifying ticks; persist
-        the identity and streak, or reset them whenever any gate is false.
+    After: return the ``ocio-con-cola`` AVISO only after 10 minutes from a
+        persisted qualifying-plaza event; persist its identity and timestamp,
+        or reset them whenever any gate is false.
     """
     if (
         CFG.registry is None
@@ -2130,11 +2127,15 @@ def check_ocio_con_cola(out, st):  # noqa: C901 - source gates stay explicit
         _reset_ocio_con_cola(st)
         st["ocio_con_cola_ids"] = sorted(live_ids)
         return []
-    ticks = _count(st.get("ocio_con_cola_ticks")) + 1
-    st.update({"ocio_con_cola_ticks": ticks, "ocio_con_cola_ids": sorted(live_ids)})
-    if ticks < OCIO_TICKS_MIN:
+    st["ocio_con_cola_ids"] = sorted(live_ids)
+    if "ocio_con_cola_evento_ts" not in st:
+        st["ocio_con_cola_evento_ts"] = time.time()
         return []
-    return [("ocio-con-cola", "AVISO", "Hay trabajo IM-READY y menos de dos IM vivos")]
+    if time.time() - st["ocio_con_cola_evento_ts"] < VIGILANCE_PERIOD_S:
+        return []
+    return [
+        ("ocio-con-cola", "AVISO", "Hay trabajo IM lanzable y menos de dos IM vivos")
+    ]
 
 
 def check_disk(out):
