@@ -2674,6 +2674,7 @@ def resolve_lens_repo_root(
     profile: dict,
     backend_cfg: dict,
     project_root: Path | None = None,
+    override_scope: str | None = None,
 ) -> tuple[str | None, str]:
     """Ambito desde el que debe observar la lente, y su etiqueta auditable.
 
@@ -2681,9 +2682,9 @@ def resolve_lens_repo_root(
         opcionalmente, `repo_scope: "destino"`); `backend_cfg` es su entrada de
         `backends` (puede declarar `repo_root` explicito, contrato 038o);
         `project_root` es el destino-rol ya resuelto por el caller, o None.
-    During: decide por precedencia -- canal sin filesystem, `repo_root`
-        explicito del backend, perfil que no pide destino, y por ultimo la
-        resolucion del destino desde `project_root` o `AGENT_PROJECT_ROOT`.
+    During: decide por precedencia -- `repo_root` explicito del backend, canal sin
+        filesystem, override de ambito, perfil que no pide destino, y por ultimo
+        la resolucion del destino desde `project_root` o `AGENT_PROJECT_ROOT`.
         No lee ningun fichero ni lanza procesos.
     After: retorna `(cwd_o_None, scope)`. NUNCA lanza: un ticket code-only, o
         un vuelo sin destino resoluble, cae a la conducta heredada (el hijo
@@ -2702,17 +2703,20 @@ def resolve_lens_repo_root(
     explicito: la etiqueta `motor` pasa a ser una garantia del cwd real del
     hijo, no una suposicion sobre el cwd heredado del padre.
     """
+    # Contrato WOT-2026-038o intacto: un `repo_root` declarado manda y su
+    # conducta no cambia, incluso frente al override y al canal sin filesystem.
+    declared = backend_cfg.get("repo_root")
+    if declared is not None:
+        return str(declared), "declarado"
     # Limite de CLASE, no bug: un `channel: api` no tiene filesystem que apuntar
     # (NON-GOAL explicito de la ficha). Se etiqueta para que el scorecard no
     # mezcle dos poblaciones con tasas de acierto distintas.
     if profile.get("channel") == "api":
         return None, "sin-fs"
-    # Contrato WOT-2026-038o intacto: un `repo_root` declarado manda y su
-    # conducta no cambia.
-    declared = backend_cfg.get("repo_root")
-    if declared is not None:
-        return str(declared), "declarado"
-    if profile.get("repo_scope") != "destino":
+    effective_scope = (
+        override_scope if override_scope is not None else profile.get("repo_scope")
+    )
+    if effective_scope != "destino":
         # WOT-2026-055m: cwd explicito, no None -- ver nota del docstring.
         return str(MOTOR_ROOT), "motor"
     candidato = project_root or os.environ.get("AGENT_PROJECT_ROOT") or ""
@@ -3051,6 +3055,7 @@ def send_to_profile(
     # el, a la conducta heredada. Aditivo: cero efecto sobre los perfiles que no
     # declaran `repo_scope`.
     project_root: Path | None = None,
+    repo_scope_override: str | None = None,
     # 120 s no daba: un reto de review sobre un repo real hace que el backend
     # CLI inspeccione arbol e historial. Medido 2026-07-31: prompt trivial
     # rc=0 en 10,1 s; payload real de 1,9 KB rc=0 en 143,4 s. Con 120 s el
@@ -3111,7 +3116,12 @@ def send_to_profile(
     # dejaria fuera la ruta por la que circulan los bundles reales. La unica
     # otra salida de codigo del motor (run_codex_audit) NO resuelve ambito
     # por perfil: lo recibe de forma explicita via `repo_root` (WOT-2026-038l).
-    cwd_lente, lens_scope = resolve_lens_repo_root(profile, backend_cfg, project_root)
+    cwd_lente, lens_scope = resolve_lens_repo_root(
+        profile,
+        backend_cfg,
+        project_root,
+        override_scope=repo_scope_override,
+    )
     profile[_LENS_SCOPE_KEY] = lens_scope
     if cwd_lente is not None and backend_cfg.get("repo_root") != cwd_lente:
         # COPIA, nunca mutacion: `backend_cfg` es la entrada COMPARTIDA de
@@ -6703,6 +6713,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
     *,
     config: dict,
     project_root: Path,
+    repo_scope_override: str | None = None,
     ticket: str,
     task_type: str,
     rol: str,
@@ -6895,6 +6906,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
             sensitivity=sensitivity,
             transport=transport,
             project_root=project_root,
+            repo_scope_override=repo_scope_override,
             peticion_usuario=peticion_usuario,
             peticion_store_path=peticion_store_path,
             peticion_anchor=peticion_anchor,
@@ -6990,6 +7002,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
                     tried_profiles=_tried_profiles | {profile_name},
                     author_model=author_model,
                     reviewer_model=reviewer_model,
+                    repo_scope_override=repo_scope_override,
                 )
             raise
         if no_substitute:
@@ -7016,6 +7029,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
             tried_profiles=_tried_profiles | {profile_name},
             author_model=author_model,
             reviewer_model=reviewer_model,
+            repo_scope_override=repo_scope_override,
         )
     latency_ms = round((time.perf_counter() - _t0) * 1000)
     # WOT-2026-086k (Decision 2 de `DEC-086K-001`): el canal `agent` NO lanza
@@ -7128,6 +7142,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
             tried_profiles=_tried_profiles | {profile_name},
             author_model=author_model,
             reviewer_model=reviewer_model,
+            repo_scope_override=repo_scope_override,
         )
 
     return reply
@@ -7199,6 +7214,7 @@ def _retry_with_similar_fallback(
     tried_profiles: frozenset[str],
     author_model: str | None = None,
     reviewer_model: str | None = None,
+    repo_scope_override: str | None = None,
 ) -> str:
     """Reintenta UNA vez con `resolve_similar_fallback` tras un transport_failed.
 
@@ -7320,6 +7336,7 @@ def _retry_with_similar_fallback(
         challenge_nonce=challenge_nonce,
         author_model=author_model,
         reviewer_model=reviewer_model,
+        repo_scope_override=repo_scope_override,
         _tried_profiles=tried_profiles,
     )
 
@@ -8926,6 +8943,7 @@ def _watchdog_child_argv(args) -> list[str]:
         ("--challenge-nonce", args.challenge_nonce),
         ("--author-model", getattr(args, "author_model", None)),
         ("--reviewer-model", getattr(args, "reviewer_model", None)),
+        ("--repo-scope", getattr(args, "repo_scope", None)),
         ("--session-id", args.session_id),
         ("--project-root", args.project_root),
     ):
@@ -9314,6 +9332,7 @@ def _cmd_loop_round(args, config) -> int:  # noqa: C901 - WOT-2026-152s-2 anade 
             peticion_store_path=getattr(args, "peticion_store_path", None),
             peticion_anchor=getattr(args, "peticion_anchor", None),
             no_substitute=getattr(args, "no_substitute", False),
+            repo_scope_override=getattr(args, "repo_scope", None),
         )
     except BackendTimeoutError as exc:
         print(
@@ -10043,6 +10062,15 @@ def main(argv: list[str] | None = None) -> int:
     p_loop.add_argument("--ronda", type=int, default=1)
     p_loop.add_argument("--context-kind", default="diff")
     p_loop.add_argument(
+        "--repo-scope",
+        choices=["destino", "motor"],
+        default=None,
+        help=(
+            "override aditivo de ambito por ronda (WOT-2026-055l); gana al "
+            "repo_scope del perfil, pierde ante repo_root del backend"
+        ),
+    )
+    p_loop.add_argument(
         "--commit-sha",
         default=None,
         help="commit bajo review (WOT-2026-040b); OBLIGATORIO junto con "
@@ -10320,6 +10348,7 @@ def _retry_with_nan_leader_fallback(
     tried_profiles: frozenset[str],
     author_model: str | None = None,
     reviewer_model: str | None = None,
+    repo_scope_override: str | None = None,
 ) -> str:
     """Specialized fallback for synthesis using the best nan model from leaders.json."""
     fallback_profile, fallback_selection = _get_best_nan_for_task(
@@ -10388,5 +10417,6 @@ def _retry_with_nan_leader_fallback(
         challenge_nonce=challenge_nonce,
         author_model=author_model,
         reviewer_model=reviewer_model,
+        repo_scope_override=repo_scope_override,
         _tried_profiles=tried_profiles,
     )

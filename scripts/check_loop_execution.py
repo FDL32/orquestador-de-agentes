@@ -1121,6 +1121,50 @@ def structurally_valid_rounds(
     return rounds
 
 
+def has_substantive_destination_lens(
+    scorecard_rows: list[dict],
+    emitted: list[dict],
+    *,
+    commit_sha: str,
+    loop_id: str | None = None,
+) -> bool:
+    """Indica si un commit tiene al menos una lente sustantiva de destino.
+
+    Before: ``scorecard_rows`` y ``emitted`` son las lecturas del scorecard y del
+        ledger; ``commit_sha`` identifica el commit auditado y ``loop_id`` limita
+        opcionalmente la ronda acreditable.
+    During: conserva solo rondas estructuralmente validas, exige exactamente
+        ``lens_scope == "destino"``, un ``backend_key`` real, outcome distinto de
+        ``no-aportacion``/``usage-error`` y evidencia u output positivo.
+    After: devuelve ``True`` solo si existe una fila que satisface todo el
+        contrato; ambito ausente o desconocido no cuenta. No escribe.
+    """
+    for row in structurally_valid_rounds(
+        scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+    ):
+        if row.get("lens_scope") != "destino":
+            continue
+        if row.get("outcome") in {"no-aportacion", "usage-error"}:
+            continue
+        if not is_substantive(row):
+            continue
+        output_chars = row.get("output_chars")
+        has_output = (
+            isinstance(output_chars, (int, float))
+            and not isinstance(output_chars, bool)
+            and output_chars > 0
+        )
+        evidencia = row.get("evidencia")
+        has_evidence = (
+            isinstance(evidencia, str)
+            and bool(evidencia.strip())
+            and evidencia.strip() != EMPTY_EVIDENCIA_MARKER
+        )
+        if has_output or has_evidence:
+            return True
+    return False
+
+
 # WOT-2026-044l: el join commit+nonce+backend_key (arriba) prueba EJECUCION,
 # no que la ronda auditara el bundle correcto -- un commit citado por bucles
 # sobre OTRA cosa (medido 2026-08-11: 17 citas, 0 legitimas) pasaba esa barrera
@@ -2072,7 +2116,7 @@ def summarize_loop_groups(
     return groups
 
 
-def audit(
+def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un auditor ya en el umbral
     project_root: Path,
     *,
     commit_shas: list[str],
@@ -2123,6 +2167,12 @@ def audit(
             for r in scorecard_rows
             if isinstance(r, dict) and r.get("commit_sha") == sha
         ]
+        destination_lens_ok = has_substantive_destination_lens(
+            rows_for_sha,
+            emitted,
+            commit_sha=sha,
+            loop_id=loop_id,
+        )
         tickets = sorted(
             {
                 t
@@ -2178,6 +2228,8 @@ def audit(
         if plan["block_reason"] is not None:
             verdict["ok"] = False
             verdict["coverage_error"] = plan["block_reason"]
+        if not destination_lens_ok:
+            verdict["ok"] = False
         verdict.update(
             {
                 "loop_id": loop_id,

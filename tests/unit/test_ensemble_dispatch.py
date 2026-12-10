@@ -4129,6 +4129,40 @@ def test_055m_profile_without_repo_scope_forces_explicit_motor_cwd(monkeypatch):
     assert (cwd, scope) == (str(ed.MOTOR_ROOT), "motor")
 
 
+def test_055l_repo_scope_override_none_preserves_legacy_resolution(monkeypatch):
+    """Sin override, un perfil sin ``repo_scope`` conserva el ambito motor."""
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(Path.cwd()))
+    cwd, scope = ed.resolve_lens_repo_root(
+        {"channel": "agent"}, {}, None, override_scope=None
+    )
+    assert (cwd, scope) == (str(ed.MOTOR_ROOT), "motor")
+
+
+def test_055l_repo_scope_override_destino_forces_destination_without_profile_scope(
+    tmp_path,
+):
+    """El override destino activa la rama de destino aunque falte en el perfil."""
+    destino = tmp_path / "repo_destino"
+    destino.mkdir()
+    cwd, scope = ed.resolve_lens_repo_root(
+        {"channel": "agent"}, {}, destino, override_scope="destino"
+    )
+    assert (cwd, scope) == (str(destino.resolve()), "destino")
+
+
+def test_055l_declared_backend_repo_root_wins_over_repo_scope_override(tmp_path):
+    """El ``repo_root`` del backend sigue ganando al override aditivo."""
+    declarado = tmp_path / "declarado"
+    declarado.mkdir()
+    cwd, scope = ed.resolve_lens_repo_root(
+        {"channel": "agent", "repo_scope": "destino"},
+        {"repo_root": str(declarado)},
+        tmp_path / "destino_ignorado",
+        override_scope="motor",
+    )
+    assert (cwd, scope) == (str(declarado), "declarado")
+
+
 def test_055m_mutation_dispatch_from_destino_cwd_no_longer_mislabels_motor(
     monkeypatch, tmp_path
 ):
@@ -11284,6 +11318,7 @@ def _sc_row(ts: str, **overrides) -> dict:
         "outcome": "ok",
         "evidencia": "raw/x.json (10c)",
         "output_chars": 10,
+        "lens_scope": "destino",
         "latency_ms": 1000.0,
     }
     row.update(overrides)
