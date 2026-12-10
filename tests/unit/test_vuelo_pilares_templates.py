@@ -35,9 +35,9 @@ REQUIRED_MARKERS_BY_TEMPLATE: dict[Path, frozenset[str]] = {
 ABSOLUTE_ROUTE_RE = re.compile(
     r"(?:[A-Za-z]:[\\/]|/home/|/Users/|\\\\[^\\/\s]+[\\/][^\\/\s]+)"
 )
-UPPER_TOKEN_RE = re.compile(r"\{\{[A-Z_]+\}\}")
+UPPER_TOKEN_RE = re.compile(r"\{\{[A-Z0-9_]+\}\}")
 ANY_TOKEN_RE = re.compile(r"\{\{[^{}]*\}\}")
-VALID_TOKEN_RE = re.compile(r"\{\{[A-Za-z_]*\}\}")
+VALID_TOKEN_RE = re.compile(r"\{\{[A-Za-z0-9_]*\}\}")
 HEADER_RE = re.compile(r"\A<!-- Marcadores declarados: (.*?) -->")
 KNOWN_CRITERION_FRAGMENTS = (
     "IM fresco por ticket",
@@ -1291,3 +1291,88 @@ def test_mutation_a_landed_flight_brief_instance_is_caught(tmp_path: Path) -> No
     """a8-04 control positivo: a historical instance landing here is detected."""
     (tmp_path / "BRIEF_TR999_ejemplo_20261210.md").write_text("x", encoding="utf-8")
     assert find_flight_instance_briefs(tmp_path) != []
+
+
+# WOT-2026-232j: versioned IM dispatch brief template.
+BRIEF_IM_TEMPLATE_PATH = TEMPLATES_DIR / "BRIEF_IM_PLANTILLA.md"
+BRIEF_IM_REQUIRED_MARKERS: frozenset[str] = frozenset(
+    {"TICKET", "BASE_MOTOR", "FLT", "LENTES", "FICHA_SHA12", "CO"}
+)
+BRIEF_IM_SAMPLE_VALUES: dict[str, str] = {
+    "TICKET": "ticket-ejemplo",
+    "BASE_MOTOR": "base-ejemplo",
+    "FLT": "- prompts/ejemplo.md",
+    "LENTES": "qwen4 y deepseek",
+    "FICHA_SHA12": "ficha-ejemplo",
+    "CO": "CO-ejemplo (mcp:ejemplo, queue)",
+}
+
+
+def test_brief_im_plantilla_exists_with_complete_marker_contract() -> None:
+    """a-01/a-02: the IM template declares and uses exactly six markers."""
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    declared, used = parse_template(text)
+    assert declared == used == BRIEF_IM_REQUIRED_MARKERS
+    assert text.startswith(
+        "<!-- Marcadores declarados: {{TICKET}} {{BASE_MOTOR}} {{FLT}} "
+        "{{LENTES}} {{FICHA_SHA12}} {{CO}} -->"
+    )
+
+
+def test_brief_im_plantilla_is_portable_and_remits_to_x09() -> None:
+    """a-02/a-04: the IM template stays portable and delegates protocol rules."""
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    header = HEADER_RE.search(text)
+    assert header is not None
+    body = text[header.end() :]
+    assert "X-09" in body
+    assert ".agent/rules/common/vuelo_pilares.md" not in body
+    assert_no_frozen_id_or_base_literal(body)
+
+
+def test_brief_im_plantilla_rendered_with_concrete_values_keeps_format() -> None:
+    """a-03: a complete value map renders every IM marker."""
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    rendered = render_brief_tr_plantilla(text, BRIEF_IM_SAMPLE_VALUES)
+    assert "{{" not in rendered and "}}" not in rendered
+    assert "# Brief IM - ticket-ejemplo" in rendered
+    assert "base-ejemplo" in rendered
+    assert "- prompts/ejemplo.md" in rendered
+
+
+def test_mutation_brief_im_plantilla_incomplete_render_is_visible() -> None:
+    """a-03 control positive: an incomplete map leaves its marker visible."""
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    partial_values = dict(BRIEF_IM_SAMPLE_VALUES)
+    del partial_values["FICHA_SHA12"]
+    rendered = render_brief_tr_plantilla(text, partial_values)
+    assert "{{FICHA_SHA12}}" in rendered
+
+
+@pytest.mark.parametrize("mutation", ["remove_body_marker", "add_orphan_marker"])
+def test_mutation_brief_im_plantilla_marker_contract_fails(mutation: str) -> None:
+    """a-01 control positive: missing or undeclared markers are rejected."""
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    if mutation == "remove_body_marker":
+        header, body = text.split("\n\n", 1)
+        mutated = header + "\n\n" + body.replace("{{CO}}", "CO")
+    else:
+        mutated = text.replace("{{CO}}", "{{OTRO}}", 1)
+    with pytest.raises(ValueError):
+        parse_template(mutated)
+
+
+def test_manifiesto_references_brief_im_plantilla() -> None:
+    """a-05: the role manifest points to the canonical IM template."""
+    manifiesto = MANIFIESTO_ROLES_PATH.read_text(encoding="utf-8")
+    assert "prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md" in manifiesto
+
+
+def test_mutation_manifiesto_dropping_brief_im_reference_fails() -> None:
+    """a-05 control positive: removing the IM reference is observable."""
+    manifiesto = MANIFIESTO_ROLES_PATH.read_text(encoding="utf-8")
+    mutated = manifiesto.replace(
+        "prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md", ""
+    )
+    with pytest.raises(AssertionError):
+        assert "prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md" in mutated

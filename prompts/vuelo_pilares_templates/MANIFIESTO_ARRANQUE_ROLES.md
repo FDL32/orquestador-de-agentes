@@ -83,7 +83,7 @@ implantar y usa esta tabla como inventario mínimo del paquete IM.
 
 | artefacto | ruta | nota |
 |---|---|---|
-| brief IM | `<flight>/diseno/BRIEF_IM_<TICKET>_<fecha>.md` | Existe; ejemplo `BRIEF_IM_212a_20261121.md`. |
+| brief IM | `<flight>/diseno/BRIEF_IM_<TICKET>_<fecha>.md` | Plantilla canónica: `prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md`; existe una instancia por vuelo. |
 | contrato de lanzamiento Builder | `<motor>/prompts/orchestrator_launch_builder.md` | Existe; contrato de invocación y entrega del Builder. |
 | relevo de sesión | `<motor>/prompts/t3_role_session_relief.md` | Existe; alivio y relevo de sesión. |
 | jerarquía de memoria | `<motor>/.agent/rules/common/memory_hierarchy.md` | Existe; arquitectura de memoria para expansión. |

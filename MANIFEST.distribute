@@ -57,6 +57,8 @@ prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md
 prompts/vuelo_pilares_templates/MANIFIESTO_ARRANQUE_ROLES.md
 # WOT-2026-283a: plantilla de brief TR citada desde MANIFIESTO_ARRANQUE_ROLES.md.
 prompts/vuelo_pilares_templates/BRIEF_TR_PLANTILLA.md
+# WOT-2026-232j: plantilla de brief IM citada desde MANIFIESTO_ARRANQUE_ROLES.md.
+prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md
 prompts/_shared/encargo_corto_template.md
 prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md
 prompts/vuelo_pilares_views/vista_CO.md
