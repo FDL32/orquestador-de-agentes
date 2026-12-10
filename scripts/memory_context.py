@@ -779,6 +779,33 @@ def _parse_iso_date(s: str) -> datetime | None:  # noqa: F821
     return parsed
 
 
+def _valid_recall_record_timestamp(record: object) -> str | None:
+    """Return a recall record timestamp when its shared schema is valid.
+
+    Before: ``record`` may be any JSON-decoded value from the recall log.
+    During: validates the version, timestamp, caller, and session fields.
+    After: returns the timestamp text for a valid record, otherwise ``None``;
+        timestamp parsing remains the responsibility of each caller.
+    """
+    if not isinstance(record, dict):
+        return None
+    v = record.get("v")
+    if type(v) is not int or v not in (1, 2):
+        return None
+
+    timestamp = record.get("timestamp")
+    caller = record.get("caller", "unknown")
+    session_val = record.get("session")
+    if (
+        not isinstance(timestamp, str)
+        or not timestamp
+        or not isinstance(caller, str)
+        or not (session_val is None or isinstance(session_val, str))
+    ):
+        return None
+    return timestamp
+
+
 def _usage_report(  # noqa: C901
     root: Path,
     since_str: str | None,
@@ -850,25 +877,12 @@ def _usage_report(  # noqa: C901
             # Valid JSON is not a valid record: a list/null/string line, or a
             # non-text timestamp/caller/session, is counted as invalid instead
             # of raising (codex review of ae04a8fe, MAJOR 1).
-            if not isinstance(rec, dict):
+            ts_str = _valid_recall_record_timestamp(rec)
+            if ts_str is None:
                 lineas_invalidas += 1
                 continue
-            v = rec.get("v")
-            if type(v) is not int or v not in (1, 2):
-                lineas_invalidas += 1
-                continue
-
-            ts_str = rec.get("timestamp")
             caller = rec.get("caller", "unknown")
             session_val = rec.get("session")
-            if (
-                not isinstance(ts_str, str)
-                or not ts_str
-                or not isinstance(caller, str)
-                or not (session_val is None or isinstance(session_val, str))
-            ):
-                lineas_invalidas += 1
-                continue
 
             try:
                 ts = dt.fromisoformat(ts_str)
@@ -983,25 +997,8 @@ def _rotate_recall_log(root: Path, keep_since_str: str | None) -> int:  # noqa: 
     for line in log_lines:
         try:
             record = json.loads(line)
-            if not isinstance(record, dict):
-                parsed = None
-            else:
-                v = record.get("v")
-                if type(v) is not int or v not in (1, 2):
-                    parsed = None
-                else:
-                    timestamp = record.get("timestamp")
-                    caller = record.get("caller", "unknown")
-                    session_val = record.get("session")
-                    if (
-                        not isinstance(timestamp, str)
-                        or not timestamp
-                        or not isinstance(caller, str)
-                        or not (session_val is None or isinstance(session_val, str))
-                    ):
-                        parsed = None
-                    else:
-                        parsed = _parse_iso_date(timestamp)
+            timestamp = _valid_recall_record_timestamp(record)
+            parsed = _parse_iso_date(timestamp) if timestamp is not None else None
         except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
             parsed = None
         if parsed is None or parsed >= keep_since:
