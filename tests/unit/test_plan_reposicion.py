@@ -193,8 +193,16 @@ def test_adviser_has_no_write_path(
 
 
 def test_tiene_brief_is_unchanged_after_advisory(tmp_path: Path) -> None:
-    registry, backlog, fichas = _inputs(tmp_path)
+    registry, backlog, fichas = _inputs(
+        tmp_path,
+        rows=(
+            "| ticket | title | scope | state | depends on | reactivation |\n"
+            "|---|---|---|---|---|---|\n"
+            "| WOT-2026-999a | candidato | IM | pending | - | - |\n"
+        ),
+    )
     before = cola_apta.cola_apta(backlog, registry, fichas)
+    assert before
     build_plan(
         registry_path=registry,
         backlog_path=backlog,
