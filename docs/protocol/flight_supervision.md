@@ -1,6 +1,6 @@
 # Protocolo de supervision de vuelo: relevo, autoridad y cuentas
 
-> **Origen:** WOT-2026-136h. Regla de cuenta y envios entre sesiones indexados y versionados aqui;
+> **Origen:** WOT-2026-136h; enmienda WOT-2026-241c (D5). Regla de cuenta y envios entre sesiones indexados y versionados aqui;
 > autoridad, supervision y relevo solo indexados (X-09).
 
 ---
@@ -160,17 +160,11 @@ ejecutable (ningun codigo ni prompt los lee de aqui).
 |---|---|---|
 | soft_freeze_block_pct | 101 | roster `quota.soft_freeze_block_pct` (umbral soft: ver P1) |
 | hard_stop_block_pct | 101 | roster `quota.hard_stop_block_pct` (umbral hard: ver P1 y "Precedencia ante discrepancia") |
-| enter_when_block_pct_le | 60 | roster `quota.account_policy.enter_when_block_pct_le` (P3 IR) |
-| harbor_block_pct_max | 80 | roster `quota.account_policy.harbor_block_pct_max` (P3 IR y refugio valido del umbral hard) |
-| leave_when_block_pct_ge | 90 | roster `quota.account_policy.leave_when_block_pct_ge` (P2 VOLVER) |
-| min_dwell_min | 45 | roster `quota.account_policy.min_dwell_min` (P3 IR) |
-| enter_requires_consecutive_valid_readings | 2 | roster `quota.account_policy.enter_requires_consecutive_valid_readings` (P3 IR) |
-| max_moves_per_tick | 1 | roster `quota.account_policy.max_moves_per_tick` (P4 Banda) |
 
-**Nota:** ningun codigo ni prompt lee estos numeros desde el protocolo; el dato
-vivo sigue siendo el roster. El censo de ocho nombres de campo (en el test) es
-un PROXY declarado de "esos literales", con UNA excepcion explicita: el fixture
-congelado de 136c bajo `tests/fixtures/`, que no se edita.
+**Nota de enmienda 2026-11-28 (D5):** las demas filas se retiraron porque la
+salida solo ocurre al agotarse y la vuelta ocurre al reset; los cortes intermedios
+ya no gobiernan movimientos. Ningun codigo ni prompt lee estos numeros desde el
+protocolo; el dato vivo sigue siendo el roster.
 
 ### Umbrales de relevo por contexto (fuente de cifras: flight_roster.json)
 
@@ -196,27 +190,28 @@ Las clausulas P1 a P8 se aplican en este orden de precedencia.
   - Excepcion del umbral soft, roster `quota.reserve_for_orquestadora`: "la orquestadora
     para sus propios bucles en soft; conserva margen para cerrar e integrar".
   - Umbral hard, roster `quota.action_hard`: "mover PRECEDE a interrumpir: si hay
-    refugio valido (cuenta de refugio con block_pct <= account_policy.harbor_block_pct_max
-    y lectura fresca, stale=false) se mueve el hilo segun account_policy;
-    t3_thread_interrupt de implantacion y triaje si NO hay refugio valido o la lectura
-    esta stale o nula; el ticket queda aparcado con su estado escrito".
+    refugio valido (cuenta de refugio no agotada y lectura fresca, stale=false) se mueve
+    el hilo segun account_policy; t3_thread_interrupt de implantacion y triaje si NO hay
+    refugio valido o la lectura esta stale o nula; el ticket queda aparcado con su estado
+    escrito".
   - Umbral hard, `REGLA_CUENTA_vigente.md` P1: "interrupt de implantadores, precede
     a todo".
-- **P2 VOLVER:** hilo en preferida y preferida.block_pct >= 90 y
-  refugio.block_pct < 90 -> mover a refugio AHORA (el dwell NO aplica a salir) (roster
-  `quota.account_policy.min_dwell_applies_to`).
-  Si ambas >= 90: no mover, FREEZE soft y avisar a la supervisora directa de la
-  coordinadora (cadena de supervision del roster).
-- **P3 IR (entrar en preferida), TODAS a la vez:** preferida.block_pct (maximo de
-  ventanas, venga de la ventana que venga: si la bloqueante es la semanal vale igual
-  mientras este <= 60; si la semanal supera 60 no se entra, porque un reset de 5h no la
-  alivia) <= 60 en DOS lecturas consecutivas validas (stale=false, no nulas; 2 min entre
-  ellas o la del tick anterior del ledger); refugio.block_pct <= 80; no ambas >= 90;
-  hilo no running (hueco natural); ningun movimiento de ese hilo en los ultimos 45 min;
-  no haber hecho VOLVER desde el ultimo reset de la cuenta preferida (roster
-  `quota.account_policy.after_leave_wait_until_reset`).
-- **P4 Banda 61..89:** no mover. Sin historial de ritmo: un solo hilo de cebo y esperar
-  2 ticks antes de mover otro. Maximo 1 movimiento por tick. Orden de movimiento (roster
+- **P2 SALIR (solo al agotarse):** AGOTADA = alguna ventana (5h o semanal) marca 100%
+  o un hilo se para por limite de uso. Hilo de implantacion o triaje en cuenta preferida
+  y preferida AGOTADA -> mover TODOS los hilos de esos tipos a refugio AHORA, tambien por
+  la ventana semanal (el dwell NO aplica a salir); ningun valor por debajo del agotamiento
+  mueve un hilo. Si ambas cuentas estan agotadas: no mover, suspender el despacho y
+  avisar a la supervisora directa de la coordinadora.
+- **P3 VOLVER (al reset):** los hilos en refugio por agotamiento vuelven TODOS a la vez al
+  reset de la ventana agotada mas 60 s, con lectura fresca (stale=false, no nula) y solo
+  si la cuenta preferida queda por debajo de 85% en esa ventana (P7 punto 5); si no baja,
+  se reintenta y despues se avisa; hilo no running (hueco natural); tras salir se espera
+  al reset (roster `quota.account_policy.after_leave_wait_until_reset`). La coordinadora
+  mueve y REVIVE; la supervisora verifica en su latido. Mecanismo:
+  `docs/protocol/ciclo_cuentas_madre_hija.md`, NORMA SIN CABLEAR hasta WOT-2026-241b.
+- **P4 sin banda intermedia:** entre el arranque y el agotamiento no se mueve ningun hilo,
+  sea cual sea el porcentaje (sin cambio a 60, 80, 90 ni 95); los hilos se mueven en
+  bloque, nunca de uno en uno. Orden de movimiento (roster
   `quota.account_policy.move_order`): implantacion y despues triaje.
 - **P5 Fail-closed:** monitor stale, nulo o con error; proveedor no mapeado; hilo
   fuera de alcance -> no mover y anotar (roster `quota.account_policy.stale_fail_closed`).
@@ -248,20 +243,18 @@ Las clausulas P1 a P8 se aplican en este orden de precedencia.
 - Se mueven solo los hilos que gobierna la coordinadora: implantacion y triaje si hay
   uno vivo (se comprueba con `t3_thread_list`, NO con el registro de sesiones, que
   esta desfasado).
-- Sobre implantacion y triaje, P2 VOLVER y P3 IR los aplica el latido de la
+- Sobre implantacion y triaje, P2 SALIR y P3 VOLVER los aplica el latido de la
   coordinadora vigente, que se resuelve leyendo `orquestador_activo` del registro de
   sesiones; no se nombra una sesion concreta.
 - NUNCA sesiones supervisoras ni asentadas.
-- Para la propia coordinadora, VOLVER lo ejecuta su supervisora directa (resuelta de
-  `cadena_consulta`, posicion 1) desde su latido, solo si se cumplen a la vez:
-  preferida.block_pct >= 90, refugio.block_pct < 90, ambas lecturas con stale=false,
-  la coordinadora no esta running, no existe marca de NO_MOVER, y el run de la
-  supervisora tiene cupo. Verificacion P7 con dos lecturas. Si la supervisora directa
-  no puede ejecutarlo, VOLVER es MANUAL del usuario y se avisa por el buzon de la
-  supervisora. La coordinadora no se mueve a si misma.
-- P3 IR sobre la coordinadora: no se automatiza; la mueve el usuario (roster
-  `quota.account_policy.coordinator_policy_ref`: politica de la coordinadora, este punto
-  y el anterior).
+- La coordinadora y la supervisora corren en cuenta de refugio y no son sujeto de
+  movimiento (roster `quota.account_policy.coordinator_policy_ref`); la coordinadora no
+  se mueve a si misma ni la mueve la supervisora.
+- **CUENTAS CODEX** (orden del usuario a24ebc35, 2026-11-28): los lanzamientos codex
+  (implantadores, revisores, lentes y subagentes) alternan entre las dos cuentas codex
+  del vuelo para un consumo parejo; cada cuenta se mide por separado con la sonda de
+  codex (una medicion por directorio de codex). NORMA SIN CABLEAR hasta WOT-2026-241e:
+  hasta entonces la coordinadora elige la cuenta de cada lanzamiento a mano.
 
 ### Estado de las fuentes
 
@@ -270,6 +263,9 @@ fuera de commit) son las dos fuentes de las que se transcribe este contrato. El
 roster YA contiene `quota.account_policy` (el dato vivo de los numeros y de la
 politica de movimiento); este ticket no edita el roster ni retira
 `REGLA_CUENTA_vigente.md`.
+
+Desde 2026-11-28 la orden del usuario D5 prevalece sobre REGLA_CUENTA_vigente.md
+para los hilos de implantacion y triaje.
 
 Cuando el roster declara `quota.account_policy.account_sources`, cada cuenta declara
 la fuente de su medicion de cupo; las hijas de ese mapa son nombres de cuenta y se
@@ -331,44 +327,35 @@ cierre de sesion y AVISA de la deriva; no corrige ni el indice ni el roster.
 | `quota.account_policy.preferred_account` | Seccion 5 (contrato) |
 | `quota.account_policy.harbor_account` | Seccion 5 (contrato) |
 | `quota.account_policy.block_pct_definition` | Cuando se mira cada umbral |
-| `quota.account_policy.enter_when_block_pct_le` | Valores vigentes |
-| `quota.account_policy.enter_requires_consecutive_valid_readings` | Valores vigentes |
-| `quota.account_policy.harbor_block_pct_max` | Valores vigentes |
-| `quota.account_policy.leave_when_block_pct_ge` | Valores vigentes |
-| `quota.account_policy.min_dwell_min` | Valores vigentes |
-| `quota.account_policy.min_dwell_applies_to` | P2 |
 | `quota.account_policy.after_leave_wait_until_reset` | P3 |
 | `quota.account_policy.stale_fail_closed` | P5 |
-| `quota.account_policy.max_moves_per_tick` | Valores vigentes |
 | `quota.account_policy.move_order` | P4 |
 | `quota.account_policy.apply_at` | P8 |
 | `quota.account_policy.supersedes_cc_watch` | No transcrito |
 | `quota.account_policy.coordinator_policy_ref` | Alcance |
 | `quota.account_policy.numbers_source` | Precedencia ante discrepancia |
+| `quota.account_policy.regla` | Precedencia ante discrepancia |
 | `quota.account_policy.version` | No transcrito |
 | `quota.account_policy.updated_at` | No transcrito |
 | `quota.account_policy.updated_by` | No transcrito |
 
 ### Precedencia ante discrepancia
 
-El roster declara en `quota.account_policy.numbers_source` que el fichero de la regla
-manda sobre su bloque hasta retirarlo: "si difiere de este bloque manda ese fichero
-hasta retirarlo". Aplicada esa clausula tal cual, mientras
-`REGLA_CUENTA_vigente.md` no se retire manda ese fichero donde las dos fuentes
-difieran.
+La orden del usuario D5 (2026-11-28) manda sobre el fichero externo y sobre cualquier
+valor de este bloque que difiera de D5; el fichero externo queda historico y retirarlo
+es deuda de la coordinadora. Esto prevalece sobre el fichero externo y sobre cualquier
+valor del bloque, incluida la clausula de `quota.account_policy.numbers_source`.
+La clave `quota.account_policy.regla` desarrolla esta precedencia.
 
 ### Huecos detectados
 
-- **ABIERTO: efecto del umbral hard.** El roster (`quota.action_hard`) dice que mover
-  PRECEDE a interrumpir y distingue refugio valido de sin refugio; `REGLA_CUENTA_vigente.md`
-  P1 dice "interrupt de implantadores, precede a todo". Este protocolo transcribe las dos
-  y NO elige: la decision es de la coordinadora o del usuario, y alinear el roster o la
-  regla es otro ticket. Mientras tanto aplica la clausula de precedencia de arriba.
-- **ABIERTO: lectura stale o nula.** `REGLA_CUENTA_vigente.md` P5 (fail-closed) dice
-  "monitor stale, nulo o con error; proveedor no mapeado; hilo fuera de alcance -> no
-  mover y anotar"; el roster (`quota.action_hard`) dice que con la lectura stale o nula
-  se interrumpe a implantacion y triaje si no hay refugio valido. Este protocolo
-  transcribe las dos y NO elige; misma decision pendiente que el hueco anterior.
+- **RESUELTO: efecto del umbral hard.** D5 (2026-11-28) fija que mover PRECEDE a
+  interrumpir cuando existe refugio valido; si no existe, la lectura esta stale o es
+  nula, se interrumpe y el ticket queda aparcado con su estado escrito.
+- **RESUELTO: lectura stale o nula.** P5 conserva el fail-closed para el movimiento
+  ordinario ("monitor stale, nulo o con error; proveedor no mapeado; hilo fuera de
+  alcance -> no mover y anotar"); P1 gobierna el caso hard y ordena interrumpir cuando
+  no hay refugio valido o la lectura esta stale o nula.
 - **ABIERTO: escrituras concurrentes del ledger.** El helper no serializa: sin lock,
   dos `record` simultaneos pueden intercalar y `check` y `record` no son atomicos (ver
   seccion 6, "Limite: sin serializacion de escrituras"). El helper es ADVISORY y el
@@ -376,8 +363,8 @@ difieran.
 - Lectura no vinculante de la supervisora directa (opinion, no decide): el roster
   deberia ganar, porque `REGLA_CUENTA_vigente.md` se declara interina y los numeros de
   los umbrales son del roster.
-- Duda sobre el alcance de `numbers_source`: habla de numeros, pero su texto dice "si
-  difiere de este bloque"; este protocolo no decide si cubre tambien los efectos.
+- Duda sobre el alcance de `numbers_source`: resuelta por D5, que prevalece sobre el
+  fichero externo y sobre cualquier valor del bloque que difiera de D5.
 
 ---
 

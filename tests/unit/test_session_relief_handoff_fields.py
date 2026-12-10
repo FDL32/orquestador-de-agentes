@@ -792,7 +792,7 @@ def test_dod_7b_encabezado_coherente():
 # ---------------------------------------------------------------------------
 
 
-# Los ocho nombres de campo de la politica de cuenta se construyen por FRAGMENTOS: este
+# Los dos nombres de corte de la politica de cuenta se construyen por FRAGMENTOS: este
 # fichero no puede repetirlos literales porque es un fichero versionado y el censo del
 # DoD 2 lo recorre como a cualquier otro (no se excluye a si mismo).
 CAMPOS_POLITICA_CUENTA: tuple[str, ...] = tuple(
@@ -800,11 +800,19 @@ CAMPOS_POLITICA_CUENTA: tuple[str, ...] = tuple(
     for partes in (
         ("soft", "freeze", "block", "pct"),
         ("hard", "stop", "block", "pct"),
+    )
+)
+# Las siete claves retiradas tambien se construyen por fragmentos: el censo de todo el
+# arbol versionado debe exigir cero apariciones, incluida la documentacion.
+CAMPOS_RETIRADOS: tuple[str, ...] = tuple(
+    "_".join(partes)
+    for partes in (
         ("enter", "when", "block", "pct", "le"),
         ("harbor", "block", "pct", "max"),
         ("leave", "when", "block", "pct", "ge"),
         ("min", "dwell", "min"),
         ("enter", "requires", "consecutive", "valid", "readings"),
+        ("min", "dwell", "applies", "to"),
         ("max", "moves", "per", "tick"),
     )
 )
@@ -812,7 +820,7 @@ CAMPOS_POLITICA_CUENTA: tuple[str, ...] = tuple(
 VALORES_VIGENTES_2026_10_30: dict[str, str] = dict(
     zip(
         CAMPOS_POLITICA_CUENTA,
-        ("101", "101", "60", "80", "90", "45", "2", "1"),
+        ("101", "101"),
         strict=True,
     )
 )
@@ -836,14 +844,18 @@ ACCION_SOFT_ROSTER = (
     "FREEZE de tickets nuevos: las sesiones terminan el ticket en curso y paran"
 )
 ACCION_HARD_ROSTER = (
-    "mover PRECEDE a interrumpir: si hay refugio valido (cuenta de refugio con "
-    f"block_pct <= account_policy.{CAMPOS_POLITICA_CUENTA[3]} y lectura fresca, "
-    "stale=false) se mueve el hilo segun account_policy; t3_thread_interrupt de "
+    "mover PRECEDE a interrumpir: si hay refugio valido (cuenta de refugio no agotada "
+    "y lectura fresca, stale=false) se mueve el hilo segun account_policy; "
+    "t3_thread_interrupt de "
     "implantacion y triaje si NO hay refugio valido o la lectura esta stale o nula; "
     "el ticket queda aparcado con su estado escrito"
 )
 ACCION_HARD_REGLA_P1 = "interrupt de implantadores, precede a todo"
-CLAUSULA_NUMBERS_SOURCE = "si difiere de este bloque manda ese fichero hasta retirarlo"
+CLAUSULA_NUMBERS_SOURCE = (
+    "D5 (2026-11-28) manda sobre el fichero externo y sobre cualquier valor de este "
+    "bloque que difiera de D5; el fichero externo queda historico y retirarlo es deuda "
+    "de la coordinadora"
+)
 CADENCIA_ROSTER = "cada latido de la orquestadora y antes de autorizar un ticket nuevo"
 
 
@@ -872,33 +884,33 @@ CONDICIONES_CLAUSULA: dict[str, tuple[str, ...]] = {
         'bucles en soft; conserva margen para cerrar e integrar"',
     ),
     "2": (
-        "hilo en preferida",
-        "preferida.block_pct >= 90",
-        "refugio.block_pct < 90",
-        "mover a refugio AHORA",
+        "AGOTADA = alguna ventana (5h o semanal) marca 100% o un hilo se para por limite de uso",
+        "Hilo de implantacion o triaje en cuenta preferida y preferida AGOTADA",
+        "mover TODOS los hilos de esos tipos a refugio AHORA",
+        "tambien por la ventana semanal",
         "(el dwell NO aplica a salir)",
-        "Si ambas >= 90: no mover, FREEZE soft y avisar a la supervisora directa de la "
-        "coordinadora (cadena de supervision del roster)",
+        "ningun valor por debajo del agotamiento mueve un hilo",
+        "Si ambas cuentas estan agotadas: no mover, suspender el despacho y avisar a la "
+        "supervisora directa de la coordinadora",
     ),
     "3": (
-        "TODAS a la vez",
-        "(maximo de ventanas, venga de la ventana que venga:",
-        "si la bloqueante es la semanal vale igual mientras este <= 60",
-        "si la semanal supera 60 no se entra, porque un reset de 5h no la alivia",
-        ") <= 60 en DOS lecturas consecutivas validas",
-        "stale=false, no nulas",
-        "2 min entre ellas o la del tick anterior del ledger",
-        "refugio.block_pct <= 80",
-        "no ambas >= 90",
+        "hilos en refugio por agotamiento vuelven TODOS a la vez",
+        "reset de la ventana agotada mas 60 s",
+        "lectura fresca (stale=false, no nula)",
+        "solo si la cuenta preferida queda por debajo de 85% en esa ventana (P7 punto 5)",
+        "si no baja, se reintenta y despues se avisa",
         "hilo no running (hueco natural)",
-        "ningun movimiento de ese hilo en los ultimos 45 min",
-        "no haber hecho VOLVER desde el ultimo reset de la cuenta preferida",
+        "tras salir se espera al reset (roster `quota.account_policy.after_leave_wait_until_reset`)",
+        "La coordinadora mueve y REVIVE",
+        "la supervisora verifica en su latido",
+        "docs/protocol/ciclo_cuentas_madre_hija.md",
+        "NORMA SIN CABLEAR hasta WOT-2026-241b",
     ),
     "4": (
-        "Banda 61..89:** no mover",
-        "Sin historial de ritmo: un solo hilo de cebo",
-        "esperar 2 ticks antes de mover otro",
-        "Maximo 1 movimiento por tick",
+        "entre el arranque y el agotamiento no se mueve ningun hilo",
+        "sea cual sea el porcentaje",
+        "sin cambio a 60, 80, 90 ni 95",
+        "los hilos se mueven en bloque, nunca de uno en uno",
         "Orden de movimiento (roster `quota.account_policy.move_order`): "
         "implantacion y despues triaje",
     ),
@@ -933,24 +945,26 @@ CONDICIONES_SUBSECCION: dict[str, tuple[str, ...]] = {
         "implantacion y triaje si hay uno vivo",
         "se comprueba con `t3_thread_list`, NO con el registro de sesiones, "
         "que esta desfasado",
-        "P2 VOLVER y P3 IR los aplica el latido de la coordinadora vigente",
+        "P2 SALIR y P3 VOLVER los aplica el latido de la coordinadora vigente",
         "`orquestador_activo` del registro de sesiones",
         "NUNCA sesiones supervisoras ni asentadas",
-        "VOLVER lo ejecuta su supervisora directa",
-        "`cadena_consulta`, posicion 1",
-        "desde su latido",
-        "preferida.block_pct >= 90",
-        "refugio.block_pct < 90",
-        "ambas lecturas con stale=false",
-        "la coordinadora no esta running",
-        "no existe marca de NO_MOVER",
-        "el run de la supervisora tiene cupo",
-        "Verificacion P7 con dos lecturas",
-        "VOLVER es MANUAL del usuario y se avisa por el buzon de la supervisora",
-        "La coordinadora no se mueve a si misma",
-        "P3 IR sobre la coordinadora: no se automatiza; la mueve el usuario",
+        "La coordinadora y la supervisora corren en cuenta de refugio",
+        "no son sujeto de movimiento",
+        "`quota.account_policy.coordinator_policy_ref`",
+        "la coordinadora no se mueve a si misma ni la mueve la supervisora",
+        "CUENTAS CODEX",
+        "orden del usuario a24ebc35, 2026-11-28",
+        "los lanzamientos codex (implantadores, revisores, lentes y subagentes) alternan "
+        "entre las dos cuentas codex del vuelo",
+        "consumo parejo",
+        "cada cuenta se mide por separado con la sonda de codex",
+        "una medicion por directorio de codex",
+        "NORMA SIN CABLEAR hasta WOT-2026-241e",
+        "la coordinadora elige la cuenta de cada lanzamiento a mano",
     ),
     "Estado de las fuentes": (
+        "Desde 2026-11-28 la orden del usuario D5 prevalece sobre REGLA_CUENTA_vigente.md "
+        "para los hilos de implantacion y triaje",
         "No transcrito (sigue en la fuente, por seccion)",
         "el objetivo de la regla",
         "inferencia por comportamiento no verificada por la configuracion oficial",
@@ -974,6 +988,12 @@ CONDICIONES_SUBSECCION: dict[str, tuple[str, ...]] = {
         'supervisoras ni asentadas"',
         "(5) en P6 la fuente nombra el fichero del ledger: el protocolo no lo "
         "transcribe, porque la ruta del ledger va siempre por argumento",
+    ),
+    "Precedencia ante discrepancia": (
+        CLAUSULA_NUMBERS_SOURCE,
+        "D5",
+        "el fichero externo queda historico",
+        "retirarlo es deuda de la coordinadora",
     ),
     # Punteros a los campos del roster que el documento promete transcribir.
     "5. Regla de cuenta (contrato)": (
@@ -1097,11 +1117,13 @@ def _universo_versionado() -> list[str]:
 
 
 def _censo_campos_politica(
-    excepciones: set[str], universo: list[str]
+    excepciones: set[str],
+    universo: list[str],
+    campos: tuple[str, ...] = CAMPOS_POLITICA_CUENTA,
 ) -> tuple[list[str], int, int]:
     """Before: `universo` son rutas relativas a `MOTOR_ROOT`.
 
-    During: lee cada fichero no excluido como UTF-8 y busca los ocho nombres de campo.
+    During: lee cada fichero no excluido como UTF-8 y busca los nombres de campo pedidos.
     After: (aciertos, leidos, no_leidos); un fichero ilegible cuenta en `no_leidos`, no
     desaparece del denominador.
     """
@@ -1117,7 +1139,7 @@ def _censo_campos_politica(
             no_leidos += 1
             continue
         leidos += 1
-        if any(campo in texto for campo in CAMPOS_POLITICA_CUENTA):
+        if any(campo in texto for campo in campos):
             aciertos.append(rel)
     return aciertos, leidos, no_leidos
 
@@ -1280,15 +1302,16 @@ def test_dod_136h_protocolo_seccion_5_efecto_de_umbrales_y_discrepancia():
         ),
     ):
         assert cita in donde, f"falta la cita literal: {etiqueta}."
-    assert "numbers_source" in precedencia and "manda ese fichero" in precedencia
+    assert (
+        "numbers_source" in precedencia
+        and "manda sobre el fichero externo" in precedencia
+    )
 
     huecos = _normalizar(_extract_section(texto, "Huecos detectados"))
     assert huecos, "Control positivo: subseccion de huecos no encontrada."
-    assert "ABIERTO: efecto del umbral hard" in huecos
-    # Segundo hueco: la regla (P5: stale o nulo => no mover) y el roster (stale o nulo
-    # => interrumpir si no hay refugio valido) tambien difieren.
-    assert "ABIERTO: lectura stale o nula" in huecos
-    # Tercer hueco: el limite de concurrencia del ledger tambien figura como ABIERTO.
+    assert "RESUELTO: efecto del umbral hard" in huecos
+    assert "RESUELTO: lectura stale o nula" in huecos
+    # El limite de concurrencia del ledger sigue figurando como ABIERTO.
     assert "ABIERTO: escrituras concurrentes del ledger" in huecos
     assert "no mover y anotar" in huecos
 
@@ -1299,12 +1322,12 @@ def test_dod_136h_protocolo_seccion_5_efecto_de_umbrales_y_discrepancia():
     assert "Deuda declarada" not in texto
 
 
-def test_dod_136h_censo_ocho_campos_de_la_politica():
-    """DoD 2: ningun otro fichero versionado repite los ocho nombres de campo.
+def test_dod_136h_censo_campos_de_la_politica():
+    """DoD 2: ningun otro fichero versionado repite los dos cortes de cuenta.
 
     Before: el motor es un repositorio git; el protocolo puede estar aun sin versionar.
     During: recorre `git ls-files` filtrado por `TEXT_EXTENSIONS` (mas el protocolo, para
-    que el censo lo vea tambien antes del commit) y busca los ocho nombres.
+    que el censo lo vea tambien antes del commit) y busca los dos nombres.
     After: falla si un fichero fuera de las excepciones los repite, si el censo es
     ciego (sin excepciones no ve el protocolo ni el fixture) o si el denominador, los
     ficheros LEIDOS, no cuadra o hay ficheros ilegibles.
@@ -1333,7 +1356,7 @@ def test_dod_136h_censo_ocho_campos_de_la_politica():
     )
     assert no_leidos == 0, f"ficheros de texto versionados ilegibles: {no_leidos}"
     assert aciertos == [], (
-        f"ficheros versionados que repiten campos de la politica: {aciertos} "
+        f"ficheros versionados que repiten cortes de la politica: {aciertos} "
         f"(universo={len(universo)} leidos={leidos})"
     )
 
@@ -1365,12 +1388,49 @@ def test_dod_136h_censo_ocho_campos_muerde_en_un_arbol_aislado(tmp_path, monkeyp
     monkeypatch.setitem(globals(), "MOTOR_ROOT", tmp_path)
     (tmp_path / "limpio.md").write_text("sin campos de politica\n", encoding="utf-8")
     (tmp_path / "sucio.md").write_text(
-        f"copia: {CAMPOS_POLITICA_CUENTA[5]} = 45\n", encoding="utf-8"
+        f"copia: {CAMPOS_POLITICA_CUENTA[1]} = 101\n", encoding="utf-8"
     )
     (tmp_path / "roto.md").write_bytes(b"\xff\xfe\x00 no es utf-8")
     universo = ["limpio.md", "sucio.md", "roto.md"]
     assert _censo_campos_politica(set(), universo) == (["sucio.md"], 2, 1)
     assert _censo_campos_politica({"sucio.md"}, universo) == ([], 1, 1)
+
+
+def test_wot_2026_241c_censo_campos_retirados_sin_excepciones():
+    """WOT-2026-241c: las siete claves retiradas no aparecen en el arbol versionado.
+
+    Before: el motor es el arbol versionado y el protocolo se incluye aunque aun no
+    exista en `git ls-files`. During: busca cada clave retirada sin excepciones.
+    After: ninguna clave retirada aparece en ningun fichero legible del arbol.
+    """
+    universo = sorted(set(_universo_versionado()) | {PROTOCOLO_REL})
+    aciertos, leidos, no_leidos = _censo_campos_politica(
+        set(), universo, CAMPOS_RETIRADOS
+    )
+    assert leidos > 0 and no_leidos == 0
+    assert aciertos == []
+
+
+def test_wot_2026_241c_censo_retirados_muerde_en_un_arbol_aislado(
+    tmp_path, monkeypatch
+):
+    """WOT-2026-241c: cada clave retirada reaparecida vuelve rojo el censo."""
+    monkeypatch.setitem(globals(), "MOTOR_ROOT", tmp_path)
+    (tmp_path / "limpio.md").write_text("sin campos de politica\n", encoding="utf-8")
+    (tmp_path / "roto.md").write_bytes(b"\xff\xfe\x00 no es utf-8")
+    for campo in CAMPOS_RETIRADOS:
+        (tmp_path / "sucio.md").write_text(f"copia: {campo}\n", encoding="utf-8")
+        universo = ["limpio.md", "sucio.md", "roto.md"]
+        assert _censo_campos_politica(set(), universo, CAMPOS_RETIRADOS) == (
+            ["sucio.md"],
+            2,
+            1,
+        )
+        assert _censo_campos_politica({"sucio.md"}, universo, CAMPOS_RETIRADOS) == (
+            [],
+            1,
+            1,
+        )
 
 
 def test_dod_136h_protocolo_cero_nombres_sesion():
@@ -1474,7 +1534,7 @@ def test_dod_136h_protocolo_condiciones_el_comprobador_muerde():
     """
     texto = PROTOCOL_PATH.read_text(encoding="utf-8")
     por_clausula = _clausulas_de_la_regla(texto)
-    cita = "2 min entre ellas o la del tick anterior del ledger"
+    cita = "reset de la ventana agotada mas 60 s"
     assert _fragmentos_que_faltan(por_clausula["3"], (cita,)) == []
     assert cita in por_clausula["3"]
     quitada = por_clausula["3"].replace(cita, "")
@@ -1488,7 +1548,7 @@ def test_dod_136h_protocolo_condiciones_el_comprobador_muerde():
 # ---------------------------------------------------------------------------
 # WOT-2026-136l: indice de campos del bloque `quota` del roster.
 # ---------------------------------------------------------------------------
-# Los ocho nombres numericos de la politica se construyen aqui por FRAGMENTOS en una tupla
+# Los dos nombres numericos de la politica se construyen aqui por FRAGMENTOS en una tupla
 # PROPIA: este fichero entra en el censo del DoD 2 como cualquier otro. No se lee ni se
 # reutiliza la tupla `CAMPOS_POLITICA_CUENTA` de arriba. Riesgo conocido: las dos pueden
 # divergir; lo cubren el test del indice (un fragmento distinto cambia las claves
@@ -1498,12 +1558,6 @@ NUMERICOS_QUOTA: dict[str, str] = {
     for alias, partes in (
         ("soft", ("soft", "freeze", "block", "pct")),
         ("hard", ("hard", "stop", "block", "pct")),
-        ("enter", ("enter", "when", "block", "pct", "le")),
-        ("requires", ("enter", "requires", "consecutive", "valid", "readings")),
-        ("harbor", ("harbor", "block", "pct", "max")),
-        ("leave", ("leave", "when", "block", "pct", "ge")),
-        ("dwell", ("min", "dwell", "min")),
-        ("moves", ("max", "moves", "per", "tick")),
     )
 }
 # Las dos claves hijas de `provider_map` son un nombre de cuenta y de proveedor (N5): el
@@ -1533,7 +1587,7 @@ def _indice_quota(num: dict[str, str]) -> list[FilaIndice]:
     During: arma la especificacion del indice: (clave completa, texto de la celda
     "Donde se desarrolla", destinos). Cada destino es (ambito, fragmento) y el fragmento
     se busca en ESE ambito del protocolo, nunca en el documento entero.
-    After: la lista ordenada de las 31 filas del protocolo; las dos exentas no figuran.
+    After: la lista ordenada de las 26 filas del protocolo; las dos exentas no figuran.
     """
     pol = "quota.account_policy."
     valores = "Valores vigentes"
@@ -1603,19 +1657,12 @@ def _indice_quota(num: dict[str, str]) -> list[FilaIndice]:
             "Cuando se mira cada umbral",
             (("Cuando se mira cada umbral", f"`{pol}block_pct_definition`"),),
         ),
-        (pol + num["enter"], valores, ((valores, f"`{pol}{num['enter']}`"),)),
-        (pol + num["requires"], valores, ((valores, f"`{pol}{num['requires']}`"),)),
-        (pol + num["harbor"], valores, ((valores, f"`{pol}{num['harbor']}`"),)),
-        (pol + num["leave"], valores, ((valores, f"`{pol}{num['leave']}`"),)),
-        (pol + num["dwell"], valores, ((valores, f"`{pol}{num['dwell']}`"),)),
-        (pol + "min_dwell_applies_to", "P2", (("P2", f"`{pol}min_dwell_applies_to`"),)),
         (
             pol + "after_leave_wait_until_reset",
             "P3",
             (("P3", f"`{pol}after_leave_wait_until_reset`"),),
         ),
         (pol + "stale_fail_closed", "P5", (("P5", f"`{pol}stale_fail_closed`"),)),
-        (pol + num["moves"], valores, ((valores, f"`{pol}{num['moves']}`"),)),
         (pol + "move_order", "P4", (("P4", f"`{pol}move_order`"),)),
         (pol + "apply_at", "P8", (("P8", f"`{pol}apply_at`"),)),
         (
@@ -1632,6 +1679,11 @@ def _indice_quota(num: dict[str, str]) -> list[FilaIndice]:
             pol + "numbers_source",
             "Precedencia ante discrepancia",
             (("Precedencia ante discrepancia", f"`{pol}numbers_source`"),),
+        ),
+        (
+            pol + "regla",
+            "Precedencia ante discrepancia",
+            (("Precedencia ante discrepancia", f"`{pol}regla`"),),
         ),
         (pol + "version", "No transcrito", (("No transcrito", "`version`"),)),
         (pol + "updated_at", "No transcrito", (("No transcrito", "`updated_at`"),)),
@@ -1719,18 +1771,18 @@ def test_dod_136h_protocolo_indice_de_campos_de_quota():
     Before: el protocolo tiene la subseccion "Indice de campos de quota". During: itera
     la especificacion (sin un `if` por campo) y busca cada ruta completa entre comillas
     invertidas en su ambito; los seis nombres antes ausentes estan junto a su regla.
-    After: falla nombrando la clave y el ambito; 31 filas + 2 exentas por clave exacta = 33.
+    After: falla nombrando la clave y el ambito; 26 filas + 2 nodos con hijas exentas.
     """
     texto = PROTOCOL_PATH.read_text(encoding="utf-8")
     indice = _indice_quota(NUMERICOS_QUOTA)
     assert _extract_section(texto, ENCABEZADO_INDICE), (
         "Control positivo: falta el indice."
     )
-    assert len(indice) == 32 and len(EXENTAS_POR_CLAVE) == 4, (
+    assert len(indice) == 26 and len(EXENTAS_POR_CLAVE) == 4, (
         len(indice),
         EXENTAS_POR_CLAVE,
     )
-    assert len({c for c, _, _ in indice}) == 32, (
+    assert len({c for c, _, _ in indice}) == 26, (
         "claves duplicadas en la especificacion."
     )
     assert all("*" not in c for c in EXENTAS_POR_CLAVE), (
@@ -1743,7 +1795,7 @@ def test_dod_136h_protocolo_indice_el_comprobador_muerde():
     """Control positivo del indice: cada clase de fragmento, al quitarla, pone rojo.
 
     Before: el protocolo real no tiene discrepancias. During: aplica sobre el texto una
-    mutacion por clase (cada uno de los seis nombres, una fila terminal, el padre, las
+    mutacion por clase (cada uno de los cinco nombres, una fila terminal, el padre, las
     exentas, un numerico, una fila ajena) y una tupla numerica alterada. After: cada
     mutacion produce discrepancias; el borrado es lo que cambia el resultado.
     """
@@ -1753,15 +1805,14 @@ def test_dod_136h_protocolo_indice_el_comprobador_muerde():
     cabeza, marca, cola = texto.partition(f"### {ENCABEZADO_INDICE}")
     assert marca, "Control positivo: falta el indice."
 
-    seis = (
+    campos = (
         "provider_map_status",
-        "min_dwell_applies_to",
         "after_leave_wait_until_reset",
         "stale_fail_closed",
         "apply_at",
         "coordinator_policy_ref",
     )
-    for nombre in seis:
+    for nombre in campos:
         clave = f"quota.account_policy.{nombre}"
         assert f"`{clave}`" in cabeza, f"el nombre {nombre} no esta junto a su regla."
         mutada = cabeza.replace(f"`{clave}`", "`campo`") + marca + cola
@@ -1826,16 +1877,14 @@ def test_dod_136h_protocolo_indice_el_comprobador_muerde():
     assert sin_padre != texto and _discrepancias_indice(sin_padre, indice)
     # Un numerico: quitar su fila de "Valores vigentes" (su ambito) pone rojo ese ambito.
     sin_valor = (
-        cabeza.replace(
-            f"`quota.account_policy.{NUMERICOS_QUOTA['leave']}`", "`campo`", 1
-        )
+        cabeza.replace(f"`quota.{NUMERICOS_QUOTA['soft']}`", "`campo`", 1)
         + marca
         + cola
     )
     assert _discrepancias_indice(sin_valor, indice)
     # La tupla numerica propia: un fragmento distinto cambia las claves esperadas y cae.
     alterada = dict(
-        NUMERICOS_QUOTA, moves=NUMERICOS_QUOTA["moves"].replace("tick", "tock")
+        NUMERICOS_QUOTA, hard=NUMERICOS_QUOTA["hard"].replace("stop", "halt")
     )
     assert _discrepancias_indice(texto, _indice_quota(alterada))
 
