@@ -1508,6 +1508,42 @@ def test_057b_review_context_has_a_declared_budget(
     )
 
 
+def test_391a_a01_format_archive_without_cap_is_newest_first() -> None:
+    """WOT-2026-391a a-01: el formateador ordena por recencia sin cap."""
+    old = _observation("WOT-2026-391A-OLD")
+    old["timestamp"] = "2026-01-01T00:00:00+00:00"
+    old["signal"] = "old " * 100
+    new = _observation("WOT-2026-391A-NEW")
+    new["timestamp"] = "2026-12-01T00:00:00+00:00"
+    new["signal"] = "new " * 100
+
+    formatted = memory_loader._format_archive_as_text([old, new])
+    entry_lines = [line for line in formatted.splitlines() if line.startswith("- [")]
+
+    assert entry_lines[0].endswith(f"id: {new['id']})")
+    assert entry_lines[1].endswith(f"id: {old['id']})")
+
+
+def test_391a_a02_review_context_budget_keeps_newest_not_oldest(wired: Path) -> None:
+    """WOT-2026-391a a-02: el presupuesto conserva el extremo reciente."""
+    entries = []
+    for i in range(15):
+        entry_id = f"WOT-2026-391A-{i:02d}"
+        entry = _observation(entry_id)
+        entry["domain"] = "review-quality"
+        entry["timestamp"] = f"2026-01-{i + 1:02d}T00:00:00+00:00"
+        entry["topic"] = f"{'t' * 5000}-{i}"
+        entry["signal"] = f"{entry_id} " + "R" * 2000
+        entries.append(entry)
+    _write_jsonl(_archive(wired), entries)
+
+    review = memory_loader.get_review_context(domain="review-quality")
+
+    assert entries[-1]["id"] in review
+    assert entries[0]["id"] not in review
+    assert "por presupuesto de review" in review
+
+
 def test_058b_protected_review_preserves_lessons_and_legacy_domains(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

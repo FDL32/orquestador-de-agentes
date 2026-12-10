@@ -692,7 +692,11 @@ def _format_archive_as_text(
     vigent = [o for o in observations if o.get("status") not in _STALE_STATUSES]
     stale = [o for o in observations if o.get("status") in _STALE_STATUSES]
     total = total_override if total_override is not None else len(observations)
-    shown = vigent if cap is None else _cap_preserving_origins(vigent, cap)
+    shown = (
+        _sorted_newest_first(vigent)
+        if cap is None
+        else _cap_preserving_origins(vigent, cap)
+    )
     # WOT-2026-112a (D1b): compute per-origin counts from the tagged union.
     _origin_counts: dict[str, int] = {}
     # The compact caller historically supplied the already-capped list, so its
