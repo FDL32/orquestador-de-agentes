@@ -248,8 +248,13 @@ class TestProjectRootDestination:
         assert result.stdout == ""
         assert result.stderr == ""
 
-    def test_simulated_destination_wrapper_and_missing_root_are_safe(self, tmp_path):
-        """D2/D3/m-06: a resolved link works; absent infrastructure skips."""
+    def test_simulated_destination_wrapper_resolves_link_and_runs_guard(self, tmp_path):
+        """D2/m-06: wrapper resolves link, then invokes the guard normally.
+
+        The guard itself never reads the link; resolving it is the wrapper's
+        responsibility outside this FLT. This test proves the boundary:
+        wrapper resolves -> guard runs with the destination root.
+        """
         destination, head = _git_repo(tmp_path, "destination")
         link = destination / ".agent" / "config" / "motor_destination_link.json"
         link.parent.mkdir(parents=True)
@@ -262,17 +267,47 @@ class TestProjectRootDestination:
         )
 
         linked = _run_cli(destination)
-        missing = _run_cli(tmp_path / "not-a-project")
         after = sorted(
             path.relative_to(destination).as_posix() for path in destination.rglob("*")
         )
 
         assert linked.returncode == 0
         assert "AVISO" in linked.stdout
-        assert missing.returncode == 0
-        assert missing.stdout == ""
-        assert missing.stderr == ""
         assert before == after
+
+    def test_simulated_wrapper_skips_without_link_without_invoking_guard(
+        self, tmp_path
+    ):
+        """D2/D3/m-06: no link means wrapper SKIP, with zero guard calls.
+
+        The guard never reads ``motor_destination_link.json`` itself. This
+        explicitly models the wrapper boundary: when discovery fails, the
+        wrapper does not invoke the guard, so the result is a safe zero-call
+        SKIP rather than a guard execution against an unknown root.
+        """
+        destination_without_link = tmp_path / "destination-without-link"
+        destination_without_link.mkdir()
+        invocations = []
+
+        def simulated_wrapper(root):
+            link_path = root / ".agent" / "config" / "motor_destination_link.json"
+            if not link_path.is_file():
+                return "SKIP"
+            invocations.append(root)
+            return _run_cli(root)
+
+        result = simulated_wrapper(destination_without_link)
+
+        assert result == "SKIP"
+        assert invocations == []
+
+    def test_missing_root_passed_to_guard_is_safe(self, tmp_path):
+        """D3/m-06: a nonexistent root passed to the guard exits silently."""
+        result = _run_cli(tmp_path / "not-a-project")
+
+        assert result.returncode == 0
+        assert result.stdout == ""
+        assert result.stderr == ""
 
     def test_wrong_motor_root_is_a_reachable_negative_control(self, tmp_path):
         """D4/m-03: passing the motor root misses the destination receipt."""
