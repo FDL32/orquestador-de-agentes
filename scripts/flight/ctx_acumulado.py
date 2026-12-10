@@ -1,7 +1,8 @@
 """Mide el contexto acumulado de una coordinadora en transcripts JSONL.
 
 Before: se reciben uno o mas directorios de proyecto y marcadores que identifican
-    la sesion por su primer mensaje de usuario; los transcripts se leen solamente.
+    la sesion por su primer mensaje de usuario, o un transcript concreto por ruta;
+    los transcripts se leen solamente.
 During: se suman los tokens actuales y los tramos cerrados por compactacion, y se
     aplica el umbral de preparacion o de cierre.
 After: se imprime una medicion; rc 0 es OK, rc 3 PREPARA, rc 4 CERRAR_Y_SALTAR
@@ -257,11 +258,12 @@ def _parser() -> argparse.ArgumentParser:
     """Before: no se requiere estado externo.
 
     During: construye el parser del contrato CLI.
-    After: devuelve un parser con project-dir y marker repetibles y obligatorios.
+    After: devuelve un parser con project-dir/marker legacy opcionales y transcript.
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--project-dir", type=Path, action="append", required=True)
-    parser.add_argument("--marker", action="append", required=True)
+    parser.add_argument("--project-dir", type=Path, action="append", default=[])
+    parser.add_argument("--transcript", type=Path, default=None)
+    parser.add_argument("--marker", action="append", default=[])
     parser.add_argument("--default-pre", type=int, default=HITO)
     parser.add_argument("--hito", type=int, default=HITO)
     parser.add_argument("--prepare-at", type=int, default=None)
@@ -279,6 +281,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     After: devuelve 0/2/3/4/5/6/7 segun la lectura y la entrega del aviso.
     """
     args = _parser().parse_args(argv)
+    if args.transcript is None and not args.project_dir:
+        print("ERROR: se requiere --transcript o --project-dir", file=sys.stderr)
+        return 2
     if args.default_pre <= 0:
         print("ERROR: default-pre debe ser positivo", file=sys.stderr)
         return 2
@@ -290,16 +295,23 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         return 2
     measurements: list[dict[str, Any]] = []
     unreadable: str | None = None
-    for path in _transcript_paths(args.project_dir):
+    marker_values = [marker for marker in args.marker if marker]
+    paths = (
+        [args.transcript]
+        if args.transcript is not None
+        else _transcript_paths(args.project_dir)
+    )
+    for path in paths:
         try:
             records = _json_records(path)
             text = _first_user_text(records)
-            if any(
+            matches = args.transcript is not None or any(
                 (re.search(re.escape(marker) + r"(?![\w])", text) is not None)
                 if args.marker_exact
                 else marker in text
-                for marker in args.marker
-            ):
+                for marker in marker_values
+            )
+            if matches:
                 measurements.append(_measure(path, args.default_pre))
         except (OSError, UnicodeDecodeError, ValueError) as exc:  # noqa: PERF203
             unreadable = str(exc)

@@ -90,6 +90,30 @@ def test_rc0_when_current_context_is_below_prepare_threshold(
     assert "ESTADO: OK" in stdout
 
 
+def test_transcript_directo_no_exige_marker(tmp_path: Path, capsys) -> None:
+    """a-01: una identidad ya resuelta mide la ruta concreta sin texto indicial."""
+    path = tmp_path / "native-id.jsonl"
+    _write_transcript(path, "RELEVO APLICADO", [12_345])
+
+    rc = ctx_acumulado.main(["--transcript", str(path)])
+
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "tramo=12345" in captured.out
+
+
+def test_empty_marker_is_named_no_match_not_argparse_crash(
+    tmp_path: Path, capsys
+) -> None:
+    _write_transcript(tmp_path / "a.jsonl", "otro texto", [1_000])
+
+    rc = ctx_acumulado.main(["--project-dir", str(tmp_path), "--marker", ""])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "ningun transcript" in captured.err
+
+
 def test_rc3_when_current_context_reaches_prepare_threshold(
     tmp_path: Path, capsys
 ) -> None:
