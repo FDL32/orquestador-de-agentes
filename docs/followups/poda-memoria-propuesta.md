@@ -103,9 +103,10 @@ Segun la "Salida" del protocolo citado, cuando esto ocurre el resultado es
 ## 5. Propuesta de poda en seco: candidatas y equivalente versionado (c-03)
 
 Snapshot 2026-12-10 (comando: `python scripts/memory_consolidate.py
---list-expelled` sobre D, `AGENT_PROJECT_ROOT=D`). De las 288 candidatas
-totales medidas por ese comando, estas son las 13 que la proxima
-consolidacion real expulsaria del buffer L2 (top-30 por recencia); NINGUNA
+--list-expelled` sobre D, `AGENT_PROJECT_ROOT=D`; salida literal `total: 288,
+candidatas: 43, expulsadas: 13`). De las 43 candidatas (sobre un universo
+total de 288 entradas) medidas por ese comando, estas son las 13 que la
+proxima consolidacion real expulsaria del buffer L2 (top-30 por recencia); NINGUNA
 se borra, todas siguen accesibles por `--recall`/`--full` en L1
 (`observations.jsonl`) hoy, y pasarian a `archive/observations.<mes>.jsonl`
 tras una consolidacion real:
@@ -126,10 +127,11 @@ tras una consolidacion real:
 | obs-chat-recovery-pattern | chat-manager-builder-recovery | idem | linea propia en L1 |
 | obs-bom-validator-drift | bom-breaks-lightweight-validators | idem | linea propia en L1 |
 
-**Pie de omisiones (c-03):** de las 288 candidatas que mide el comando
-citado, aqui se detallan solo las 13 en el borde de expulsion de la proxima
-consolidacion. Las 30 que hoy publica `memory_rules.md` permanecen dentro del
-buffer L2 y NO son candidatas de esta propuesta. Ninguna leccion canonica
+**Pie de omisiones (c-03):** de las 43 candidatas (sobre un universo total de
+288 entradas) que mide el comando citado, aqui se detallan solo las 13 en el
+borde de expulsion de la proxima consolidacion. Las 30 restantes (43 - 13 =
+30, que coinciden con las que hoy publica `memory_rules.md`) permanecen
+dentro del buffer L2 y NO son candidatas de esta propuesta. Ninguna leccion canonica
 versionada queda inaccesible: todas las listadas siguen enteras en L1/archive
 y recuperables por `--recall`/`--full`.
 
