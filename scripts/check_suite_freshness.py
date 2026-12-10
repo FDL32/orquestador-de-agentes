@@ -30,6 +30,7 @@ After: imprime el aviso si procede; exit 0 SIEMPRE, incluso ante fichero
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -40,12 +41,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LAST_RUN = PROJECT_ROOT / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
 
 
-def _head() -> str | None:
-    """HEAD actual del motor, o None si git no responde."""
+def _head(project_root: Path = PROJECT_ROOT) -> str | None:
+    """HEAD actual del proyecto indicado, o None si git no responde."""
     try:
         out = subprocess.run(
             ["git", "rev-parse", "HEAD"],  # noqa: S607
-            cwd=PROJECT_ROOT,
+            cwd=project_root,
             capture_output=True,
             text=True,
             timeout=10,
@@ -55,17 +56,39 @@ def _head() -> str | None:
     return out.stdout.strip() or None if out.returncode == 0 else None
 
 
-def _last_run() -> dict | None:
+def _last_run(last_run: Path | None = None) -> dict | None:
     """Contenido de last-run.json, o None si no se puede leer."""
+    if last_run is None:
+        last_run = LAST_RUN
     try:
-        return json.loads(LAST_RUN.read_text(encoding="utf-8"))
+        return json.loads(last_run.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Exit 0 SIEMPRE. Solo imprime cuando el aviso es accionable."""
-    data = _last_run()
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--project-root")
+    try:
+        args = parser.parse_args([] if argv is None else argv)
+    except SystemExit:
+        return 0
+
+    if args.project_root:
+        project_root = Path(args.project_root).resolve()
+        data = _last_run(
+            project_root / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+        )
+        head = _head(project_root)
+    else:
+        # El wrapper esperado en repo_destino vive en
+        # scripts/check_suite_freshness_hook.py, resuelve
+        # .agent/config/motor_destination_link.json e invoca este guard con
+        # --project-root <destino>.
+        data = _last_run()
+        head = _head()
+
     if not data:
         return 0  # sin corrida previa: nada que invalidar
 
@@ -78,7 +101,6 @@ def main() -> int:
         return 0
 
     tested = str(data.get("tested_commit_sha") or "")
-    head = _head()
     if not tested or not head:
         return 0
 
@@ -99,4 +121,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
