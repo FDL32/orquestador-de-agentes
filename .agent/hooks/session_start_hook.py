@@ -1035,11 +1035,12 @@ def arranque_medido(
     )
     mode_match = re.search(r"stop_consult_mode:\s*([A-Za-z]+)", mode_output)
     mode_value = mode_match.group(1) if mode_match else "NO MEDIDO"
+    mode_final_rc = mode_rc if mode_match else max(mode_rc, 1)
     components["modo_consulta"] = _component(
-        mode_rc,
+        mode_final_rc,
         mode_value,
         "stop_consult_mode:status",
-        None if mode_rc == 0 and mode_match else mode_output or "modo no medido",
+        None if mode_final_rc == 0 else mode_output or "modo no medido",
     )
 
     manifest = _read_manifest(flight)
@@ -1384,19 +1385,28 @@ def main(argv: list[str] | None = None) -> int:
             }
             print(json.dumps(result, ensure_ascii=True, sort_keys=True))
             return 2
-        if args.materialize_manifest:
-            materialize_manifest(
-                args.flight_dir,
-                template_path=args.manifest_template,
-                motor_root=args.motor_root,
+        try:
+            if args.materialize_manifest:
+                materialize_manifest(
+                    args.flight_dir,
+                    template_path=args.manifest_template,
+                    motor_root=args.motor_root,
+                )
+            result = arranque_medido(
+                thread_id=args.thread_id,
+                flight_dir=args.flight_dir,
+                store_path=args.store_path,
+                claude_home=args.claude_home,
+                monitor=args.monitor,
             )
-        result = arranque_medido(
-            thread_id=args.thread_id,
-            flight_dir=args.flight_dir,
-            store_path=args.store_path,
-            claude_home=args.claude_home,
-            monitor=args.monitor,
-        )
+        except Exception as exc:
+            result = {
+                "rc": 2,
+                "componentes": {},
+                "causa": f"{type(exc).__name__}: {exc}",
+            }
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+            return 2
         print(json.dumps(result, ensure_ascii=True, sort_keys=True))
         return int(result["rc"])
 
