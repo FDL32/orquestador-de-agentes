@@ -102,6 +102,15 @@ def _run_cli(root: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _simulated_wrapper(root: Path, invocations: list[Path]):
+    """Resolve a destination link before optionally invoking the guard."""
+    link_path = root / ".agent" / "config" / "motor_destination_link.json"
+    if not link_path.is_file():
+        return "SKIP"
+    invocations.append(root)
+    return _run_cli(root)
+
+
 @pytest.fixture
 def wired(monkeypatch, tmp_path):
     """Apunta el guard al fixture y fija el HEAD, sin tocar el repo real."""
@@ -266,11 +275,13 @@ class TestProjectRootDestination:
             path.relative_to(destination).as_posix() for path in destination.rglob("*")
         )
 
-        linked = _run_cli(destination)
+        invocations = []
+        linked = _simulated_wrapper(destination, invocations)
         after = sorted(
             path.relative_to(destination).as_posix() for path in destination.rglob("*")
         )
 
+        assert invocations == [destination]
         assert linked.returncode == 0
         assert "AVISO" in linked.stdout
         assert before == after
@@ -289,14 +300,7 @@ class TestProjectRootDestination:
         destination_without_link.mkdir()
         invocations = []
 
-        def simulated_wrapper(root):
-            link_path = root / ".agent" / "config" / "motor_destination_link.json"
-            if not link_path.is_file():
-                return "SKIP"
-            invocations.append(root)
-            return _run_cli(root)
-
-        result = simulated_wrapper(destination_without_link)
+        result = _simulated_wrapper(destination_without_link, invocations)
 
         assert result == "SKIP"
         assert invocations == []
