@@ -86,6 +86,23 @@ Referencia: C4 de PROPUESTA v3.
 
 ---
 
+## 2.6. Pregunta al usuario sin bloquear el vuelo (WOT-2026-141b, norma Fase 0)
+
+**Norma Fase 0 (sin codigo, textual):** no uses AskUserQuestion; anota la pregunta en PREGUNTAS PARA EL USUARIO y sigue con trabajo independiente.
+
+La escalera ante una pregunta al usuario es: (1) anotarla en PREGUNTAS PARA EL USUARIO con el formato minimo de abajo, (2) seguir con trabajo independiente dentro del alcance del ticket activo, (3) esperar a que el latido o un mensaje del usuario la resuelva.
+
+**Formato minimo de cada entrada nueva en PREGUNTAS PARA EL USUARIO** (los 4 campos son obligatorios; ejemplo literal copiable):
+
+- clase: C1
+- defecto: NO (sin decision del usuario, no se asume aprobacion)
+- premisas: <lo que se sabe hasta ahora, con fuente y hora>
+- hora/estado: 2026-12-10T12:00Z, PENDIENTE
+
+Referencia: TANDA 1 de WOT-2026-141b (fila del backlog), hija de WOT-2026-141a. TANDA 2 (plazo, decision por silencio, PushNotification, interrupcion de coordinadora) sigue FUERA de alcance.
+
+---
+
 ## 3. Arbol A/B por ranura con umbral configurable
 
 ### Declaracion del campo en el roster

@@ -143,6 +143,8 @@
 Reporte final: 1-3 líneas con lo medido, incluido el rc del guard y el estado
 de cupo.
 
+Pregunta al usuario (WOT-2026-141b, norma Fase 0): no uses AskUserQuestion; anota la pregunta en PREGUNTAS PARA EL USUARIO y sigue con trabajo independiente.
+
 ## Addendum del vuelo
 
 Este bloque queda vacio por defecto. Las altas futuras conservan este esquema:
