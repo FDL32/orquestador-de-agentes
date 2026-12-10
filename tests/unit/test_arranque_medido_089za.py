@@ -202,6 +202,20 @@ def test_b02_cupo_sin_monitor_es_no_medido_explicito(monkeypatch, tmp_path):
     assert calls["quota"]
 
 
+def test_b02_cupo_medido_con_exito_devuelve_valor_string(monkeypatch, tmp_path):
+    """Before: el monitor devuelve ``QUOTA OK`` con rc cero.
+
+    During: se materializa la rama de éxito del componente de cupo.
+    After: ``valor`` es un string, no una lista derivada de un slice.
+    """
+    result, _calls = _measure(monkeypatch, tmp_path, quota_rc=0)
+
+    quota = result["componentes"]["cupo"]
+    assert quota["rc"] == 0
+    assert isinstance(quota["valor"], str)
+    assert quota["valor"] == "QUOTA OK"
+
+
 def test_b03_modo_vigente_se_lee_del_estado(monkeypatch, tmp_path):
     """Before: el estado del vuelo declara ``block``.
 

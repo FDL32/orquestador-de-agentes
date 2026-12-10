@@ -1022,7 +1022,9 @@ def arranque_medido(
     )
     components["cupo"] = _component(
         quota_rc,
-        "NO MEDIDO" if quota_no_measured else quota_output.splitlines()[-1:] or "",
+        "NO MEDIDO"
+        if quota_no_measured
+        else (quota_output.splitlines()[-1] if quota_output.splitlines() else ""),
         "quota_tick:main",
         quota_output if quota_rc != 0 else None,
     )
