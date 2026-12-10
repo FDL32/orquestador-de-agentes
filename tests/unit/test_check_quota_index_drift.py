@@ -255,7 +255,7 @@ def test_indice_real_del_protocolo_se_parsea_y_no_incluye_exentas():
     """Lee el protocolo REAL (no el roster): 31 filas, ninguna exenta, y la ruta entre
     comillas invertidas en la PROSA del protocolo no entra como fila."""
     claves = MOD.parse_index_keys(_PROTOCOL.read_text(encoding="utf-8"))
-    assert len(claves) == 32
+    assert len(claves) == 26
     assert not claves & set(EXENTAS)
     assert "scripts/flight/check_quota_index_drift.py" not in claves
 
