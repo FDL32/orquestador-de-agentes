@@ -101,6 +101,7 @@ skills/
 # Configuracion esencial
 .agent/config/agents.json
 .agent/config/hooks_config.json
+.agent/config/model_launch_options.json
 .agent/project_manifest.toml
 .agent/.version_manifest.json
 .agent/known_models.json

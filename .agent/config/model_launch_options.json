@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "measured_at": "2026-12-10T23:09:05Z",
+  "source": "orchestrator_capabilities",
+  "stale_after_days": 30,
+  "providerInstanceId_map": {
+    "opencode": "opencode",
+    "kilo": "acpRegistry_kilo"
+  },
+  "entries": {
+    "opencode": {
+      "nan/gemma4": {
+        "option_id": "variant",
+        "values": ["none", "low", "medium", "high", "max"]
+      },
+      "nan/mimo-v2.6-flash": {
+        "option_id": "variant",
+        "values": ["low", "medium", "high"]
+      },
+      "nan/qwen4-35b-a3b": {
+        "option_id": null,
+        "values": []
+      },
+      "nan/deepseek-v4-flash": {
+        "option_id": "variant",
+        "values": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+      }
+    },
+    "kilo": {
+      "nan/gemma4": {
+        "option_id": "effort",
+        "values": ["none", "low", "medium", "high", "max"]
+      },
+      "nan/mimo-v2.6-flash": {
+        "option_id": "effort",
+        "values": ["low", "medium", "high"]
+      },
+      "nan/deepseek-v4-flash": {
+        "option_id": "effort",
+        "values": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+      }
+    }
+  }
+}

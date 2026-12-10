@@ -32,7 +32,9 @@ def _resolver():
     return _load(RESOLVER_PATH, "resolver_for_render_tests")
 
 
-def _backend(family, model, level="medio", backend="kilo", status="active"):
+def _backend(
+    family, model, level="medio", backend="kilo", status="active", effort="alto"
+):
     """Before: recibe los datos publicos de un backend. During: crea su registro minimo. After: devuelve un dict."""
     return {
         "backend": backend,
@@ -40,7 +42,7 @@ def _backend(family, model, level="medio", backend="kilo", status="active"):
         "family": family,
         "nivel": level,
         "niveles": [level],
-        "esfuerzo": "alto",
+        "esfuerzo": effort,
         "status": status,
     }
 
@@ -592,3 +594,102 @@ def test_backend_key_candidate_shows_its_variant():
     plain = render._description({"backend_key": "BA07"}, backends, resolver)
     assert with_variant == "deepseek nan/deepseek-v4-flash variant=high"
     assert plain == "deepseek nan/deepseek-v4-flash"
+
+
+def _effort_declaration(candidates_by_post):
+    """Before: WOT-2026-390a necesita puestos minimos para render_effort_view. During: construye asignaciones validas solo para los puestos dados. After: devuelve el dict completo con todos los PUESTOS (vacios salvo los pedidos)."""
+    resolver = _resolver()
+    base = {
+        "nivel": "medio",
+        "refugio": [{"backend_key": "BA05", "cuenta": "codex"}],
+        "orden": {"messageId": "f130d0e9-6480-4a2c-adb0-b68fd31b9fc0"},
+    }
+    assignments = {}
+    for post in resolver.PUESTOS:
+        candidatos = candidates_by_post.get(post, [])
+        assignments[post] = {**base, "candidatos": candidatos}
+    return assignments
+
+
+def test_render_effort_view_muestra_fijable_no_fijable_y_no_medido_por_ausencia():
+    """Before: tres candidatos reales (gemma4 maximo, qwen4 maximo, codex sin snapshot). During: render_effort_view resuelve cada uno contra el snapshot real. After: fijable (variant=max), no_fijable y no_medido conviven en la vista (DoD a-07, vista opt-in)."""
+    render = _load(RENDER_PATH, "render_effort_view_states")
+    resolver = _resolver()
+    backends = {
+        "BA259": _backend(
+            "gemma", "nan/gemma4", level="base", backend="opencode", effort="maximo"
+        ),
+        "BA273": _backend(
+            "qwen",
+            "nan/qwen4-35b-a3b",
+            level="base",
+            backend="opencode",
+            effort="maximo",
+        ),
+        "BA05": _backend(
+            "codex", "gpt-5.6-luna", level="alto", backend="codex", effort="alto"
+        ),
+    }
+    assignments = _effort_declaration(
+        {
+            "co": [
+                {"backend_key": "BA259"},
+                {"backend_key": "BA273"},
+                {"backend_key": "BA05"},
+            ]
+        }
+    )
+    view = render.render_effort_view(assignments, backends, resolver=resolver)
+    assert "gemma nan/gemma4 (BA259) variant=max" in view
+    assert "qwen nan/qwen4-35b-a3b (BA273) no_fijable" in view
+    assert "codex gpt-5.6-luna (BA05) no_medido" in view
+
+
+def test_render_effort_view_muestra_no_medido_por_caducidad():
+    """Before: un candidato gemma4 maximo SI esta en el snapshot pero este esta caducado. During: render_effort_view usa un resolvedor con un snapshot stale inyectado. After: la vista muestra no_medido por caducidad, no por ausencia (DoD a-04, segundo caso, visible en la vista opt-in)."""
+    render = _load(RENDER_PATH, "render_effort_view_stale")
+    resolver = _resolver()
+    stale_snapshot = {
+        "schema_version": 1,
+        "measured_at": "2020-01-01T00:00:00Z",
+        "source": "orchestrator_capabilities",
+        "stale_after_days": 1,
+        "entries": {
+            "opencode": {
+                "nan/gemma4": {
+                    "option_id": "variant",
+                    "values": ["none", "low", "medium", "high", "max"],
+                }
+            }
+        },
+    }
+    resolver._load_model_launch_options = lambda path=None: stale_snapshot
+    backends = {
+        "BA259": _backend(
+            "gemma", "nan/gemma4", level="base", backend="opencode", effort="maximo"
+        ),
+    }
+    assignments = _effort_declaration({"co": [{"backend_key": "BA259"}]})
+    view = render.render_effort_view(assignments, backends, resolver=resolver)
+    assert "gemma nan/gemma4 (BA259) no_medido" in view
+
+
+def test_mutation_render_effort_view_ignora_candidate_get_variant():
+    """Before: control positivo. During: un candidato declara 'variant' manual que CONTRADICE el estado real del resolvedor. After: la vista refleja el estado del resolvedor (effort=medium), nunca el valor manual del candidato -- si leyera candidate.get('variant') este test fallaria."""
+    render = _load(RENDER_PATH, "render_effort_view_mutation")
+    resolver = _resolver()
+    backends = {
+        "BA256": _backend(
+            "deepseek",
+            "nan/deepseek-v4-flash",
+            level="medio",
+            backend="kilo",
+            effort="medio",
+        ),
+    }
+    assignments = _effort_declaration(
+        {"co": [{"backend_key": "BA256", "variant": "valor-manual-que-no-es-real"}]}
+    )
+    view = render.render_effort_view(assignments, backends, resolver=resolver)
+    assert "effort=medium" in view
+    assert "valor-manual-que-no-es-real" not in view

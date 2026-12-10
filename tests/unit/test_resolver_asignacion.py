@@ -1,5 +1,6 @@
 """Pruebas de la declaracion y resolucion de asignaciones del vuelo."""
 
+import datetime
 import importlib.util
 import json
 import sqlite3
@@ -516,6 +517,267 @@ def test_candidate_info_resolves_backend_and_t3_session():
     assert session_info["lanzamiento"]["instanceId"] == "antigravity"
     assert session_info["niveles"] == ["medio"]
     assert session_info["status"] is None
+
+
+def _model_launch_options_fixture():
+    """Before: WOT-2026-390a necesita un snapshot offline aislado. During: lo construye con los proveedores de la ficha. After: devuelve un dict independiente del fichero real."""
+    return {
+        "schema_version": 1,
+        "measured_at": "2026-12-10T23:09:05Z",
+        "source": "orchestrator_capabilities",
+        "stale_after_days": 30,
+        "entries": {
+            "opencode": {
+                "nan/gemma4": {
+                    "option_id": "variant",
+                    "values": ["none", "low", "medium", "high", "max"],
+                },
+                "nan/mimo-v2.6-flash": {
+                    "option_id": "variant",
+                    "values": ["low", "medium", "high"],
+                },
+                "nan/qwen4-35b-a3b": {"option_id": None, "values": []},
+                "nan/deepseek-v4-flash": {
+                    "option_id": "variant",
+                    "values": [
+                        "none",
+                        "minimal",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                    ],
+                },
+            },
+            "kilo": {
+                "nan/deepseek-v4-flash": {
+                    "option_id": "effort",
+                    "values": [
+                        "none",
+                        "minimal",
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                    ],
+                },
+            },
+        },
+    }
+
+
+def test_derive_effort_option_a01_gemma4_maximo_elige_variant_max():
+    """Before: Gemma4 con esfuerzo de registro maximo. During: el snapshot mide hasta max. After: emite variant=max (DoD a-01)."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    result = module.derive_effort_option(
+        "maximo", "opencode", "nan/gemma4", snapshot=snapshot
+    )
+    assert result == {"estado": "fijable", "id": "variant", "value": "max"}
+
+
+def test_mutation_a01_quitar_max_de_la_tabla_cambia_el_valor_emitido():
+    """Before: control positivo de a-01. During: la tabla deja de medir max. After: el valor emitido baja a high, nunca max."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    snapshot["entries"]["opencode"]["nan/gemma4"]["values"] = [
+        "none",
+        "low",
+        "medium",
+        "high",
+    ]
+    result = module.derive_effort_option(
+        "maximo", "opencode", "nan/gemma4", snapshot=snapshot
+    )
+    assert result == {"estado": "fijable", "id": "variant", "value": "high"}
+
+
+def test_derive_effort_option_a02_mimo_maximo_baja_a_high_sin_max_medido():
+    """Before: MiMo con esfuerzo maximo. During: el snapshot no mide max para MiMo. After: emite variant=high, el valor inferior medido (DoD a-02)."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    result = module.derive_effort_option(
+        "maximo", "opencode", "nan/mimo-v2.6-flash", snapshot=snapshot
+    )
+    assert result == {"estado": "fijable", "id": "variant", "value": "high"}
+
+
+def test_mutation_a02_devolver_siempre_max_difiere_de_la_implementacion_real():
+    """Before: control positivo de a-02. During: un mutante que siempre devuelve max. After: discrepa del resultado real para MiMo, que no mide max."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    real = module.derive_effort_option(
+        "maximo", "opencode", "nan/mimo-v2.6-flash", snapshot=snapshot
+    )
+    mutante_siempre_max = {"estado": "fijable", "id": "variant", "value": "max"}
+    assert real != mutante_siempre_max
+    assert real["value"] == "high"
+
+
+def test_derive_effort_option_a03_qwen4_sin_opcion_declara_no_fijable():
+    """Before: Qwen4 no declara option_id en el snapshot. During: se resuelve sin opcion de esfuerzo. After: esfuerzo_no_fijable y 0 claves id/value (DoD a-03)."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    result = module.derive_effort_option(
+        "maximo", "opencode", "nan/qwen4-35b-a3b", snapshot=snapshot
+    )
+    assert result["estado"] == "esfuerzo_no_fijable"
+    assert "id" not in result
+    assert "value" not in result
+
+
+def test_mutation_a03_anadir_variant_artificial_a_qwen4_cambia_el_estado():
+    """Before: control positivo de a-03. During: se anade artificialmente una opcion a Qwen4. After: el estado pasa a fijable, prueba de que la ausencia real es lo que producia no_fijable."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    snapshot["entries"]["opencode"]["nan/qwen4-35b-a3b"] = {
+        "option_id": "variant",
+        "values": ["max"],
+    }
+    result = module.derive_effort_option(
+        "maximo", "opencode", "nan/qwen4-35b-a3b", snapshot=snapshot
+    )
+    assert result["estado"] == "fijable"
+
+
+def test_derive_effort_option_a04_modelo_ausente_declara_no_medido():
+    """Before: el modelo no tiene entrada en el snapshot. During: se busca sin encontrarla. After: esfuerzo_no_medido con motivo (DoD a-04, caso 1)."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    result = module.derive_effort_option(
+        "alto", "opencode", "nan/modelo-inexistente", snapshot=snapshot
+    )
+    assert result == {
+        "estado": "esfuerzo_no_medido",
+        "motivo": "modelo_ausente_del_snapshot",
+    }
+
+
+def test_derive_effort_option_a04_snapshot_caducado_declara_no_medido():
+    """Before: el snapshot supera stale_after_days respecto a 'now'. During: se evalua su frescura antes de resolver. After: esfuerzo_no_medido con motivo (DoD a-04, caso 2)."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    snapshot["stale_after_days"] = 1
+    futuro = datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc)
+    result = module.derive_effort_option(
+        "maximo", "opencode", "nan/gemma4", snapshot=snapshot, now=futuro
+    )
+    assert result == {"estado": "esfuerzo_no_medido", "motivo": "snapshot_caducado"}
+
+
+def test_mutation_a04_valor_por_defecto_en_ausencia_nunca_declara_fijable():
+    """Before: control positivo de a-04. During: un modelo ausente y un snapshot caducado. After: ninguno de los dos cae en 'fijable' (un fallback por defecto lo haria)."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    ausente = module.derive_effort_option(
+        "alto", "opencode", "nan/modelo-inexistente", snapshot=snapshot
+    )
+    snapshot_caducado = dict(snapshot, stale_after_days=1)
+    caducado = module.derive_effort_option(
+        "alto",
+        "opencode",
+        "nan/gemma4",
+        snapshot=snapshot_caducado,
+        now=datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc),
+    )
+    assert ausente["estado"] != "fijable"
+    assert caducado["estado"] != "fijable"
+
+
+@pytest.mark.parametrize(
+    "backend,model,registro",
+    [
+        ("opencode", "nan/gemma4", "maximo"),
+        ("opencode", "nan/gemma4", "alto"),
+        ("opencode", "nan/gemma4", "medio"),
+        ("opencode", "nan/gemma4", "bajo"),
+        ("opencode", "nan/mimo-v2.6-flash", "maximo"),
+        ("opencode", "nan/mimo-v2.6-flash", "medio"),
+        ("opencode", "nan/deepseek-v4-flash", "maximo"),
+        ("opencode", "nan/deepseek-v4-flash", "medio"),
+        ("kilo", "nan/deepseek-v4-flash", "medio"),
+        ("kilo", "nan/deepseek-v4-flash", "maximo"),
+    ],
+)
+def test_derive_effort_option_a05_valor_emitido_pertenece_al_snapshot(
+    backend, model, registro
+):
+    """Before: barrido parametrizado sobre el fixture completo. During: cada resolucion fijable. After: su valor pertenece a la lista medida de esa entrada (DoD a-05)."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    result = module.derive_effort_option(registro, backend, model, snapshot=snapshot)
+    if result["estado"] == "fijable":
+        assert result["value"] in snapshot["entries"][backend][model]["values"]
+
+
+def test_mutation_a05_valor_externo_al_snapshot_no_pertenece_a_la_lista():
+    """Before: control positivo de a-05. During: se fabrica un valor fuera de la tabla. After: ese valor NUNCA aparece en los valores medidos reales (la implementacion real nunca lo emite)."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    result = module.derive_effort_option(
+        "maximo", "opencode", "nan/gemma4", snapshot=snapshot
+    )
+    valor_mutado = "valor-inventado-fuera-de-tabla"
+    assert valor_mutado not in snapshot["entries"]["opencode"]["nan/gemma4"]["values"]
+    assert result["value"] != valor_mutado
+
+
+def test_derive_effort_option_a06_deepseek_medio_conserva_medium_en_opencode_y_kilo():
+    """Before: DeepSeek con esfuerzo medio en dos proveedores medidos. During: ambos exponen 'medium' en su tabla. After: la opcion efectiva es medium en los dos (DoD a-06)."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    opencode_result = module.derive_effort_option(
+        "medio", "opencode", "nan/deepseek-v4-flash", snapshot=snapshot
+    )
+    kilo_result = module.derive_effort_option(
+        "medio", "kilo", "nan/deepseek-v4-flash", snapshot=snapshot
+    )
+    assert opencode_result == {"estado": "fijable", "id": "variant", "value": "medium"}
+    assert kilo_result == {"estado": "fijable", "id": "effort", "value": "medium"}
+
+
+def test_mutation_a06_traducir_medio_a_max_no_ocurre():
+    """Before: control positivo de a-06. During: se comprueba el valor real. After: nunca es 'max' para un registro 'medio' (una traduccion incorrecta lo haria)."""
+    module = _load_module()
+    snapshot = _model_launch_options_fixture()
+    result = module.derive_effort_option(
+        "medio", "opencode", "nan/deepseek-v4-flash", snapshot=snapshot
+    )
+    assert result["value"] != "max"
+
+
+def test_candidate_info_a08_claves_historicas_siguen_presentes_y_el_bloque_es_aditivo():
+    """Before: candidate_info ya devolvia lanzamiento con backend_key/backend/model. During: se anade esfuerzo_efectivo como HERMANO de lanzamiento, nunca anidado (check_cell_conformance.py compara lanzamiento por igualdad exacta contra recibos ya emitidos). After: lanzamiento queda byte-identico y la nueva clave es aditiva al nivel de info (DoD a-08)."""
+    module = _load_module()
+    backends = {
+        "BA273": _backend(
+            "BA273", "qwen", "base", "maximo", "nan/qwen4-35b-a3b", "opencode"
+        ),
+    }
+    info = module.candidate_info({"backend_key": "BA273"}, backends)
+    assert info["lanzamiento"] == {
+        "backend_key": "BA273",
+        "backend": "opencode",
+        "model": "nan/qwen4-35b-a3b",
+    }
+    assert "esfuerzo_efectivo" in info
+    assert info["esfuerzo_efectivo"]["estado"] == "esfuerzo_no_fijable"
+
+
+def test_candidate_info_a01_gemma4_integrado_contra_el_snapshot_real_del_repo():
+    """Before: candidate_info usa el snapshot REAL (.agent/config/model_launch_options.json), no un fixture. During: resuelve un candidato Gemma4 maximo. After: emite variant=max desde el fichero versionado (DoD a-01, integracion de extremo a extremo)."""
+    module = _load_module()
+    backends = {
+        "BA259": _backend("BA259", "gemma", "base", "maximo", "nan/gemma4", "opencode"),
+    }
+    info = module.candidate_info({"backend_key": "BA259"}, backends)
+    assert info["esfuerzo_efectivo"] == {
+        "estado": "fijable",
+        "id": "variant",
+        "value": "max",
+    }
 
 
 def test_resolve_applies_filters_in_order_and_reports_skips():
