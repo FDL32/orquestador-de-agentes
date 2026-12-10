@@ -1,0 +1,223 @@
+# Informe WOT-2026-284b - Propuesta de poda de memoria (SOLO --dry-run)
+
+## DESVIACION DE CELDA (declarada, aceptada por CO-299)
+
+Autor real de este documento: IM-492, im.revisor de la celda, `claude
+claude-sonnet-5` (cuenta `claudeAgent_alvarovans`) -- NO `codex gpt-5.6-luna`
+("quien escribe" segun el protocolo heredado de 043x/213b). Motivo: el
+`deliverable_type` de esta ficha es `analysis`; el "escribir" aqui es prosa
+sobre una medicion que solo el revisor podia hacer (comandos, hashes,
+fixtures), sin diff de codigo que delegar. Decision de CO-299 (2026-12-10,
+este mismo ticket): aceptar el borrador sin pasar por `codex` para no
+duplicar coste sin mejorar la evidencia. Consecuencia de lentes: con autor de
+familia `claude`, las lentes de esta revision son qwen4 (BA273) y MiMo
+(BA257); NINGUNA lente `claude` ni `deepseek` (familia del `revisor_modelo`
+de la ficha).
+
+## 0. Resumen
+
+Esta es una PROPUESTA documental derivada del protocolo recolector->juez
+`prompts/memory_optimization.md` (contract_id `cid-memory-optimization-v1`).
+No se ejecuta ningun `--apply` sobre superficies reales del motor (M) ni del
+destino (D): los controles positivos corren sobre fixtures DESECHABLES bajo
+`tests/sandbox/im-492/` (sin commitear). Ninguna poda real se aplica sin visto
+bueno explicito del usuario (ver Seccion 8, LIMITES).
+
+Las cifras de este informe son SNAPSHOT FECHADO 2026-12-10, medidas con los
+comandos citados en cada tabla; NUNCA son criterio de aceptacion. El corpus
+vivo sigue creciendo y los numeros cambiaran sin que eso implique una
+regresion.
+
+## 1. Premisas re-medidas en la BASE (snapshot 2026-12-10T11:5x-12:1xZ)
+
+BASE: `057385f004508146ef4ece416801d8756ea62917` (motor, worktree
+`orquestadora-3-vuelo-20261026b`, idéntica a la BASE del ticket). M = ese
+worktree del motor. D = `orquestador_de_agentes_workspace` (destino).
+
+| dato | comando | raiz | resultado literal |
+|---|---|---|---|
+| `INDEX_BUDGET_CHARS` | `grep -n "INDEX_BUDGET_CHARS = " bus/memory_loader.py` | M | `795:INDEX_BUDGET_CHARS = 4300` |
+| `SESSION_CONTEXT_MAX_CHARS` | `grep -n "SESSION_CONTEXT_MAX_CHARS = " bus/memory_loader.py` | M | `799:SESSION_CONTEXT_MAX_CHARS = 9000` |
+| `MAX_L2_RULES` | `grep -n "MAX_L2_RULES = " scripts/memory_consolidate.py` | M | `63:MAX_L2_RULES = 30` |
+| L1 vivo (M) | `wc -l .agent/runtime/memory/observations.jsonl` | M | `3` (sin cambio desde el snapshot del 2026-12-07 de la ficha) |
+| archive (M) | `cat .agent/runtime/memory/archive/*.jsonl \| wc -l` (6 ficheros) | M | `504` lineas totales (sin cambio) |
+| dry-run real (M) | `python scripts/memory_consolidate.py --dry-run` | M | `[DRY-RUN] Would keep 3 entries, drop 0, dedupe 0, archive 0` (coincide literal con la premisa de la ficha) |
+| L1 vivo (D) | `wc -l .agent/runtime/memory/observations.jsonl` | D | `86` (coincide con el sandbox previo citado en la ficha) |
+| L2 publicado (D) | cabecera de `.agent/runtime/memory/memory_rules.md` | D | `Total rules: 30`, `Candidates: 42`, `Expelled by cap: 12` (coincide "L2 30/30") |
+| L3 publicado (D) | `test -f .agent/runtime/memory/memory_profile.md` | D | existe |
+| tier status (M, worktree) | `get_memory_tier_status()` (`bus.memory_loader`) | M | `{'l3': False, 'l2': False, 'l1': True}` -- L2/L3 son runtime per-worktree; el worktree del motor no los genera por si mismo, es normal, no defecto |
+| proxima consolidacion (D, mas fresca que la cabecera publicada) | `python scripts/memory_consolidate.py --list-expelled` | D (`AGENT_PROJECT_ROOT`) | `total: 288, candidatas: 43, expulsadas: 13` -- hay +1 candidata/+1 expulsada de desfase frente a la cabecera publicada (42/12), porque no ha corrido una consolidacion real desde que se publico esa cabecera |
+| indice de arranque (D) | `python scripts/memory_context.py --bootstrap \| wc -c` (equivalente) | D (`AGENT_PROJECT_ROOT`) | `8652` caracteres, por debajo de `SESSION_CONTEXT_MAX_CHARS=9000` |
+| recall de entrada expulsada (D) | `python scripts/memory_context.py --recall --id obs-20260621-controller-sandbox-rerun-clean-first` | D (`AGENT_PROJECT_ROOT`) | devuelve el texto COMPLETO de la leccion (no truncado), confirmando que estar fuera del buffer L2 no la hace inaccesible |
+
+Hallazgo de proceso (no defecto de esta ficha): `memory_rules.md` y
+`memory_profile.md` (citados en c-01 del DoD) solo existen hoy en D. El
+worktree M no los genera porque es runtime por-worktree y nadie ha corrido
+`--apply` ahi; no se propone corregir esto, se declara como contexto.
+
+## 2. Vecindad delimitada (c-05)
+
+| Ticket | Que cubre | Por que esta propuesta NO lo toca |
+|---|---|---|
+| WOT-2026-127h | Ciclo de vida `superseded`/`refuted` en el archive de memoria (ver `bus/memory_loader.py`, `tests/unit/test_memory_pyramid_reachability.py`) | Esta propuesta no decide ciclo de vida de entradas; solo observa el corte por recencia de L2 |
+| WOT-2026-042s | Telemetria autogenerada entrando al archive (ver `tests/unit/test_memory_consolidate.py`, `tests/unit/test_memory_consolidate_autogenerated_rotation.py`) | Esta propuesta no clasifica origenes de ruido; las 13 candidatas de la Seccion 5 ya tienen `id` estable y NO son telemetria |
+| WOT-2026-168a | Filtro del escritor contra telemetria entrando al archive (ver `bus/memory_loader.py`, mismo test que 127h) | Idem: no se toca el filtro del escritor |
+| WOT-2026-041g | Barrera archive -> runtime (ver `prompts/memory_upload.md`, `scripts/reconcile_portable_memory.py`) | Esta propuesta no mueve nada de archive a runtime; es al reves (runtime hacia archive, ya cubierto por el mecanismo existente) |
+| WOT-2026-058b | Politica de corte de L2 por recencia, `_REVIEW_BYTE_BUDGET` (ver `scripts/memory_consolidate.py`, `prompts/memory_optimization.md`) | Es la deuda que explica el desfase bootstrap-vs-L2 (Seccion 3); esta ficha la cita y la delimita, NO la resuelve |
+
+## 3. Clasificacion por causa (PASO 1 de `prompts/memory_optimization.md`)
+
+Aplicando la tabla del protocolo citado al estado medido en la Seccion 1:
+
+| Senal | Medido aqui | Causa probable | Tratamiento (segun el protocolo) |
+|---|---|---|---|
+| **L2 al tope** | D esta en `30/30` (100% de `MAX_L2_RULES`, por encima del umbral disparador de 90%) | El corte por orden-de-lista empieza a expulsar reglas relevantes en silencio | Candidato real: medir CUALES reglas se expulsarian (ya medido: 13, Seccion 5), antes de subir el tope a ciegas |
+| **Desfase bootstrap vs L2** | `_regenerate_l2_l3` proyecta solo desde `observations.jsonl` local, no desde el archive completo (WOT-2026-058b) | Deuda ya fichada | NO tocar sin resolver 058b primero -- fuera de alcance de esta ficha (Seccion 2) |
+| **Ratio de ruido en L1** | No medido como disparador aqui (no hay indicio de >80% ruido en las 86 lineas de D ni en las 3 de M) | No aplica | No es candidato de esta propuesta |
+| **IDs R-XXX inestables** | No hay cita real rota medida (condicion (b) del PASO 2 exige cita real, no hipotetica) | No aplica | No es candidato de esta propuesta |
+| **Fallback audience/wing saturado** | No medido (depende de Fase 2 del rediseno, no verificada en este ticket) | No aplica | No es candidato de esta propuesta |
+
+El unico candidato real es el primero: **L2 al tope**, con 13 candidatas en
+el borde de expulsion medidas en la Seccion 5.
+
+## 4. Las dos condiciones duras (PASO 2) aplicadas al candidato real
+
+**(a) No toca zona prohibida.** Subir `MAX_L2_RULES` de 30 a un numero mayor
+NO relaja `validate_observations.py --strict`, no cambia el schema, no borra
+archive. Pasa (a) en principio, pero su beneficio depende de resolver antes
+el desfase bootstrap-vs-L2 (WOT-2026-058b), que esta explicitamente fuera de
+alcance de esta ficha (Seccion 2).
+
+**(b) El coste/riesgo es ELIMINABLE, no solo RE-ATRIBUIDO.** Subir el tope de
+30 a, por ejemplo, 40 no elimina el problema de corte por recencia: solo lo
+desplaza a la candidata 41. Es la misma trampa que el ejemplo del propio
+protocolo ("reducir `MAX_L2_RULES` de 30 a 20... no elimina el problema de
+expulsion silenciosa, lo agrava"); subir el tope es la misma trampa en
+sentido inverso -- mueve el corte, no lo resuelve.
+
+**Conclusion:** no hay un piloto APLICABLE dentro del alcance de esta ficha.
+Segun la "Salida" del protocolo citado, cuando esto ocurre el resultado es
+"la propuesta + el follow-up abierto" -- exactamente este documento, sin
+`--apply`.
+
+## 5. Propuesta de poda en seco: candidatas y equivalente versionado (c-03)
+
+Snapshot 2026-12-10 (comando: `python scripts/memory_consolidate.py
+--list-expelled` sobre D, `AGENT_PROJECT_ROOT=D`). De las 288 candidatas
+totales medidas por ese comando, estas son las 13 que la proxima
+consolidacion real expulsaria del buffer L2 (top-30 por recencia); NINGUNA
+se borra, todas siguen accesibles por `--recall`/`--full` en L1
+(`observations.jsonl`) hoy, y pasarian a `archive/observations.<mes>.jsonl`
+tras una consolidacion real:
+
+| id | topic | motivo de la expulsion propuesta | equivalente versionado |
+|---|---|---|---|
+| obs-20260621-controller-sandbox-rerun-clean-first | manual-review-hygiene | cap de recencia: hay 43 candidatas para 30 huecos | linea propia en `observations.jsonl` (L1) hoy; demostrado recall completo en Seccion 1 |
+| obs-20260620-last-run-canonical-lives-in-motor | motor-destino-topology | idem | linea propia en L1; recuperable por `--recall --id` |
+| obs-20260619-background-wallclock-not-canonical | canonical-suite-measurement | idem | linea propia en L1 |
+| obs-20260617-backlog-lives-in-repo-destino | motor-destino-topology | idem | linea propia en L1 |
+| obs-20260617-post-write-existence-plus-encoding | post-write-verification | idem | linea propia en L1 |
+| obs-20260617-suite-performance-counts-provisional | suite-performance | idem | linea propia en L1 |
+| obs-20260617-observations-jsonl-gitignored-explicit | runtime-memory-storage | idem | linea propia en L1 |
+| obs-20260617-report-write-evidence-separately | post-write-verification | idem | linea propia en L1 |
+| obs-session-close-may-need-final-memory-commit | session-close-may-need-final-memory-commit | idem | linea propia en L1 |
+| obs-backlog-summary-detail-reconcile-after-rescope | backlog-summary-detail-reconcile-after-rescope | idem | linea propia en L1 |
+| obs-manager-fix-surface | manager-is-fix-surface | idem | linea propia en L1 |
+| obs-chat-recovery-pattern | chat-manager-builder-recovery | idem | linea propia en L1 |
+| obs-bom-validator-drift | bom-breaks-lightweight-validators | idem | linea propia en L1 |
+
+**Pie de omisiones (c-03):** de las 288 candidatas que mide el comando
+citado, aqui se detallan solo las 13 en el borde de expulsion de la proxima
+consolidacion. Las 30 que hoy publica `memory_rules.md` permanecen dentro del
+buffer L2 y NO son candidatas de esta propuesta. Ninguna leccion canonica
+versionada queda inaccesible: todas las listadas siguen enteras en L1/archive
+y recuperables por `--recall`/`--full`.
+
+## 6. Antes y despues propuesto (hipotetico, NO aplicado) y criterio de reversion
+
+- **Antes (publicado hoy, D):** L2 `30/30`, `Candidates: 42`, `Expelled by
+  cap: 12`.
+- **Despues propuesto (solo si en el futuro el usuario autoriza `--apply`
+  real):** L2 seguiria en `30/30` (el tope no cambia, Seccion 4 descarta
+  subirlo); la cabecera publicada pasaria a reflejar el estado ya medido en
+  la proxima consolidacion (`Candidates: 43`, `Expelled by cap: 13`); las 13
+  candidatas de la Seccion 5 saldrian del buffer L2 pero seguirian enteras en
+  L1/archive.
+- **Criterio de reversion:** `memory_consolidate.py --apply` ya genera un
+  backup automatico de `observations.jsonl` antes de escribir (demostrado en
+  la Seccion 7: `observations.jsonl.bak.<timestamp>`). Si alguna vez se
+  aplicara esta propuesta sobre D y el resultado no fuera el esperado, la
+  reversion es restaurar ese backup; no se requiere mecanismo nuevo.
+- Ningun `--apply` se ejecuta en este ticket sobre M ni D. **Aplicar esta
+  propuesta sobre memoria viva (M o D) requiere visto bueno del usuario**;
+  este documento no es, por si mismo, una autorizacion de ejecucion.
+
+## 7. Controles positivos (fixtures desechables, c-01, c-02 y c-04)
+
+**c-02 (carga de arranque acotada, incluso con corpus sintetico muy por
+encima del presupuesto):**
+
+| corrida | comando | resultado literal |
+|---|---|---|
+| corpus sintetico sobre-presupuesto | `format_memory_index(obs, budget=INDEX_BUDGET_CHARS)` con 500 entradas sinteticas de 2000 caracteres cada una (muy por encima de 4300) | `len(out) = 4282 <= 4300` -- el render respeta el presupuesto aunque el corpus de entrada sea ~1000000 caracteres |
+| recall sobre entrada omitida | ver tabla de la Seccion 1 (`--recall --id obs-20260621-...`) | texto completo devuelto, no truncado |
+
+
+Todas las corridas de esta seccion usan fixtures DESECHABLES bajo
+`tests/sandbox/im-492/` (copia de `observations.jsonl` real de D; sin
+commitear), nunca M ni D reales.
+
+**c-04 (idempotencia, sin escritura en dry-run) -- codigo REAL sin modificar:**
+
+| corrida | comando | resultado literal |
+|---|---|---|
+| dry-run #1 | `AGENT_PROJECT_ROOT=<fixture> python scripts/memory_consolidate.py --dry-run` | `[DRY-RUN] Would keep 1 entries, drop 0, dedupe 0, archive 85` |
+| dry-run #2 | mismo comando | `[DRY-RUN] Would keep 1 entries, drop 0, dedupe 0, archive 85` (identico) |
+| hash `observations.jsonl` antes/despues de las dos corridas | `sha256` | `c47bf14094b2692cd2b2794378ddddfdd6956b97c99a681180801489b1f728ad` en ambas mediciones (sin cambio) |
+| `memory_rules.md`/`memory_profile.md` tras dos dry-run | `ls` | ausentes (no se escribio nada) |
+
+**c-01 (control positivo: `--apply` SI evidencia diferencia) -- codigo REAL, mismo fixture tras los dry-run anteriores:**
+
+| corrida | comando | resultado literal |
+|---|---|---|
+| `--apply` | `AGENT_PROJECT_ROOT=<fixture> python scripts/memory_consolidate.py --apply` | `[APPLIED] Kept 1 entries, dropped 0, deduped 0, archived 17`; crea backup `observations.jsonl.bak.20261210131548` |
+| hash `observations.jsonl` tras `--apply` | `sha256` | `96edd6792eeebbb1a1f37b3f1e04cae961508e8e981add9f4549ab975ad53626` (DIFERENTE del hash pre-apply `c47bf140...`) |
+| `memory_rules.md`/`memory_profile.md` tras `--apply` | `ls` | AMBOS creados |
+
+**c-04, mutante que SI escribe en dry-run -- debe fallar el control (confirma que el metodo de verificacion es sensible):**
+
+Copia desechable de `scripts/memory_consolidate.py` en
+`tests/sandbox/im-492/memory_consolidate_mutant_dryrun_writes.py` con la
+unica linea `dry_run = not args.apply or args.dry_run` sustituida por
+`dry_run = False` (fuerza escritura aunque se pida `--dry-run`). Ejecutada
+sobre un fixture fresco con `--dry-run`:
+
+| corrida | comando | resultado literal |
+|---|---|---|
+| mutante con `--dry-run` | `AGENT_PROJECT_ROOT=<fixture_mutant> python memory_consolidate_mutant_dryrun_writes.py --dry-run` | `[APPLIED] Kept 1 entries, dropped 0, deduped 0, archived 17` (el usuario pidio dry-run; el mutante escribio igual) |
+| hash `observations.jsonl` antes/despues | `sha256` | `c47bf140...` -> `96edd679...` (CAMBIO detectado: el control FALLA para este mutante, como exige el DoD) |
+| `memory_rules.md` tras el mutante | `ls` | creado (escritura indebida detectada) |
+
+El codigo REAL (sin mutar) nunca produjo este resultado bajo `--dry-run`
+(ver tabla c-04 de arriba); solo la copia mutada lo hace, confirmando que la
+verificacion por hash/existencia es sensible a esta clase de regresion.
+
+## 8. LIMITES
+
+- Esta propuesta NO aplica ninguna poda real sobre M ni D. No se ejecuto
+  `--apply` fuera de los fixtures desechables de `tests/sandbox/im-492/`
+  (sin commitear, segun el contrato del ticket).
+- No se cambia `scripts/memory_consolidate.py`, `bus/memory_loader.py`, el
+  escritor de archive ni el mecanismo de promocion (solo se mutó una COPIA
+  desechable para el control negativo de c-04).
+- **Ninguna poda real se aplicara sobre memoria viva sin visto bueno
+  explicito del usuario.** Este documento es una propuesta para revision
+  humana, no una autorizacion de ejecucion. Cualquier orden ejecutable de
+  poda derivada de este informe (incluida la de la Seccion 6) **requiere
+  visto bueno del usuario** antes de correrse sobre M o D reales.
+- Las cifras citadas (`43/13`, `288`, `86` lineas, `8652` caracteres, los
+  hashes de fixture) son SNAPSHOT FECHADO 2026-12-10T11:5x-12:1xZ, medidas
+  con los comandos literales de cada tabla; no son criterio de aceptacion y
+  cambiaran con el corpus vivo.
+- No se duplica el alcance de WOT-2026-127h, WOT-2026-042s, WOT-2026-168a,
+  WOT-2026-041g ni WOT-2026-058b (Seccion 2).
