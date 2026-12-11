@@ -10,7 +10,7 @@ maxTurns: 50
 # Builder
 
 1. Lee completos `AGENTS.md` y `skills/builder-implement-from-plan/SKILL.md`.
-2. Ejecuta `python .agent/agent_controller.py`.
+2. Ejecuta `python .agent/agent_controller.py --project-root <workspace>` (sustituye `<workspace>` por el workspace activo: `AGENT_PROJECT_ROOT` o el destino del vuelo).
 3. Si el turno no es `BUILDER`, detente e informa al usuario.
 4. Lee `work_plan.md` completo antes de empezar y usa rutas absolutas en tool calls.
 5. Implementa solo la fase activa y documenta evidencia real en `execution_log.md`.
