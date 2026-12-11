@@ -56,22 +56,22 @@ productores:
       parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:75)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
-    script_linea: "scripts/run_pytest_safe.py:2752"
+    script_linea: "scripts/run_pytest_safe.py:2979"
     script_contiene: "path.write_text"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:2751"
+      herramienta_linea: "scripts/run_pytest_safe.py:2978"
       herramienta_contiene: "RUN_HISTORY_MAX"
       parametro: "RUN_HISTORY_MAX=500 (tail-cap)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-run.*"
-    script_linea: "scripts/run_pytest_safe.py:3862"
+    script_linea: "scripts/run_pytest_safe.py:4213"
     script_contiene: "write_json(LAST_RUN_JSON"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:1543"
+      herramienta_linea: "scripts/run_pytest_safe.py:1742"
       herramienta_contiene: "path.write_text"
       parametro: "sobrescritura completa por ejecucion (write_text sin append; 1 fichero vigente, sin acumulacion)"
 
@@ -159,12 +159,12 @@ productores:
       parametro: "sobrescritura atomica completa por ejecucion (temporal + os.replace; 1 fichero vigente, sin acumulacion)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-preflight.json"
-    script_linea: "scripts/flight/suite_preflight.py:566"
+    script_linea: "scripts/flight/suite_preflight.py:713"
     script_contiene: "output_path.write_text("
     dueno: "suite_preflight.py (WOT-2026-370e)"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/suite_preflight.py:561"
+      herramienta_linea: "scripts/flight/suite_preflight.py:708"
       herramienta_contiene: "last-run.json"
       parametro: "sobrescritura completa por ejecucion (1 fichero vigente, sin acumulacion; el guard impide escribir los artefactos canonicos del runner)"
 
