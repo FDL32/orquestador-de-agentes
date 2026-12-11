@@ -125,13 +125,22 @@ def test_i1_eta_aviso_plazo_configurable_y_fail_open(tmp_path, monkeypatch):
 
 def test_i1_eta_aviso_diagnostico_no_altera_exit_code(tmp_path, monkeypatch, capsys):
     hist = tmp_path / "run_history.jsonl"
+    agent_dir = tmp_path / ".agent"
+    runtime_dir = agent_dir / "runtime" / "pytest-safe"
+    runtime_dir.mkdir(parents=True)
     hist.write_text(
         '{"level": "unit", "args_mode": "explicit_args", "status": "finished", '
         '"duration_s": 121.0}\n',
         encoding="utf-8",
     )
+    monkeypatch.setattr(rps, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(rps, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(rps, "_AGENT_DIR", agent_dir)
+    monkeypatch.setattr(rps, "AGENT_DIR", agent_dir)
+    monkeypatch.setattr(rps, "RUNTIME_DIR", runtime_dir)
     monkeypatch.setattr(rps, "RUN_HISTORY_JSONL", hist)
     monkeypatch.setattr(rps, "LAST_RUN_JSON", tmp_path / "last-run.json")
+    monkeypatch.setattr(rps, "LAST_RUN_LOG", runtime_dir / "last-run.log")
     monkeypatch.setenv(rps.SUITE_ETA_DEADLINE_ENV, "2")
     monkeypatch.setattr(
         sys,
@@ -182,6 +191,8 @@ def test_i1_eta_aviso_diagnostico_no_altera_exit_code(tmp_path, monkeypatch, cap
     monkeypatch.setattr(rps, "write_json", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(rps, "_emit_env_preflight", lambda *_args: None)
     monkeypatch.setattr(rps, "_start_clock_gap_monitor", lambda *_args: None)
+    monkeypatch.setattr(rps, "emit_suite_preflight_report", lambda: {})
+    monkeypatch.setattr(rps, "emit_suite_regression_report", lambda: {})
     monkeypatch.setattr(rps, "release_lock", lambda: None)
     monkeypatch.setattr(rps, "release_cross_worktree_lock", lambda: None)
 

@@ -2647,6 +2647,10 @@ def suite_eta_note(path: Path, level: str, args_mode: str) -> str:
     antiguo domine el resultado. Se usa el MAXIMO como techo reciente, en vez
     de un percentil, para que una serie creciente no subestime el plazo que el
     mecanismo de lanzamiento debe reservar.
+    El valor exacto N=3 ancla la practica documentada en
+    ``.agent/rules/common/comandos_tests_runner_detail.md:34`` (``max(ultimas
+    3 corridas) x 1,25 como aviso``): N=2 seria ruidoso ante un outlier, y N=5/10
+    volveria a arrastrar el historico antiguo que este ajuste evita.
 
     Before: `path` apunta a run_history.jsonl (puede no existir); `level` y
         `args_mode` definen comparabilidad. El plazo por defecto es
