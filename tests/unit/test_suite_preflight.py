@@ -876,7 +876,9 @@ def test_t3_c_registry_yaml_text_consumer_remains_selected(
     assert nodeid not in mutant["candidates"]
 
 
-def test_t3_d_unreadable_producer_registry_is_partial_not_green(tmp_path: Path) -> None:
+def test_t3_d_unreadable_producer_registry_is_partial_not_green(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """An invalid registry is an evidence gap, never a valid empty registry."""
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -894,8 +896,9 @@ def test_t3_d_unreadable_producer_registry_is_partial_not_green(tmp_path: Path) 
     assert source["status"] == "partial"
     assert set(source) == {"status", "tests", "files", "cause"}
     assert report["verdict"] == "PARCIAL"
-    # El mutante que convierte el error en ``empty`` ocultaría la evidencia y
-    # permitiría VERDE cuando las demás fuentes no tienen huecos.
+    monkeypatch.setattr(sp, "_load_producer_registry", lambda path: ([], None))
+    mutant = sp._source_producer_citations(["scripts/flight/ctx_tick.py"], [], repo)
+    assert mutant["status"] == "empty"
 
 
 def test_t3_e_pipe_glob_in_ruta_o_patron_selects_registry_guard(tmp_path: Path) -> None:
