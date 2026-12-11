@@ -332,13 +332,18 @@ def test_file_budget_missing_top_files_degrades_without_crash(tmp_path: Path) ->
     assert not any("[file]" in w for w in warns), warns
 
 
-def test_main_exits_zero_for_dry_run_history(tmp_path: Path) -> None:
+def test_main_exits_zero_for_dry_run_history(tmp_path: Path, capsys) -> None:
     """c7-c at the main() level: absent/corrupt are already covered via main()
     (test_missing_file_exits_zero_no_crash, test_corrupt_line_is_skipped_not_crash);
     dry-run was only exercised via analyze(), not through the CLI entrypoint.
+
+    ``exit 0`` alone would pass even if the dry-run branch were deleted (main()
+    always returns 0, lens finding BA256): assert the printed info names the
+    dry-run reason, so this actually exercises that branch through the CLI.
     """
     hist = _write(tmp_path / "h.jsonl", [*_STABLE, _rec(999.0, status="dry-run")])
     assert csr.main(["--history", str(hist)]) == 0
+    assert "dry-run" in capsys.readouterr().out
 
 
 def test_close_prompt_states_the_complete_run_criterion() -> None:
