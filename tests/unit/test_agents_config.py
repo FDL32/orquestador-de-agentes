@@ -8,6 +8,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +25,7 @@ if str(_agent_dir) not in sys.path:
     sys.path.insert(0, str(_agent_dir))
 
 
+import agents_config as _agents_config  # noqa: E402
 from agents_config import (  # noqa: E402
     MIGRATIONS,
     AgentsConfigError,
@@ -38,6 +40,7 @@ from agents_config import (  # noqa: E402
     migrate_agents_config,
     resolve_executable,
 )
+from runtime.project_root import clear_cache, resolve_project_root  # noqa: E402
 
 
 # WOT-2026-019o (leccion 024t): las expectativas de la cadena de migraciones se
@@ -45,6 +48,66 @@ from agents_config import (  # noqa: E402
 # caduca sola con cada migracion nueva sin que el invariante haya cambiado.
 ALL_MIGRATION_IDS = [m.id for m in MIGRATIONS]
 LATEST_SCHEMA = MIGRATIONS[-1].to_version
+
+
+def _stub_migration_report(*, dry_run):
+    return SimpleNamespace(applied=[], skipped=[], backups=[])
+
+
+def test_cli_main_restores_project_root_after_success(monkeypatch, tmp_path):
+    previous = str(tmp_path / "previous")
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", previous)
+    monkeypatch.setattr(_agents_config, "migrate_agents_config", _stub_migration_report)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["agents_config.py", "--migrate", "--dry-run", "--project-root", str(producer)],
+    )
+
+    with pytest.raises(SystemExit, match="0"):
+        _agents_config._cli_main()
+    assert os.environ["AGENT_PROJECT_ROOT"] == previous
+
+
+def test_cli_main_restores_project_root_after_system_exit(monkeypatch, tmp_path):
+    previous = str(tmp_path / "previous")
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", previous)
+    monkeypatch.setattr(
+        _agents_config,
+        "migrate_agents_config",
+        lambda **kwargs: (_ for _ in ()).throw(SystemExit(23)),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["agents_config.py", "--migrate", "--project-root", str(producer)],
+    )
+
+    with pytest.raises(SystemExit, match="23"):
+        _agents_config._cli_main()
+    assert os.environ["AGENT_PROJECT_ROOT"] == previous
+
+
+def test_cli_main_clears_project_root_cache_after_restore(monkeypatch, tmp_path):
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    clear_cache()
+    monkeypatch.setattr(_agents_config, "migrate_agents_config", _stub_migration_report)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["agents_config.py", "--migrate", "--dry-run", "--project-root", str(producer)],
+    )
+
+    with pytest.raises(SystemExit, match="0"):
+        _agents_config._cli_main()
+    assert "AGENT_PROJECT_ROOT" not in os.environ
+    assert resolve_project_root() == _project_root.resolve()
 
 
 VALID_CONFIG = {

@@ -43,6 +43,61 @@ from agent_controller import (  # noqa: E402
     validate_state_files,
     write_file,
 )
+from runtime.project_root import clear_cache, resolve_project_root  # noqa: E402
+
+
+def test_main_restores_project_root_after_success(monkeypatch, tmp_path):
+    previous = str(tmp_path / "previous")
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", previous)
+    monkeypatch.setattr(agent_controller, "_handle_validate", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["agent_controller.py", "--validate", "--project-root", str(producer)],
+    )
+
+    assert agent_controller.main() == 0
+    assert agent_controller.os.environ["AGENT_PROJECT_ROOT"] == previous
+
+
+def test_main_restores_project_root_after_system_exit(monkeypatch, tmp_path):
+    previous = str(tmp_path / "previous")
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", previous)
+    monkeypatch.setattr(
+        agent_controller,
+        "_ensure_runtime_dirs",
+        lambda: (_ for _ in ()).throw(SystemExit(23)),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["agent_controller.py", "--validate", "--project-root", str(producer)],
+    )
+
+    with pytest.raises(SystemExit, match="23"):
+        agent_controller.main()
+    assert agent_controller.os.environ["AGENT_PROJECT_ROOT"] == previous
+
+
+def test_main_clears_project_root_cache_after_restore(monkeypatch, tmp_path):
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    clear_cache()
+    monkeypatch.setattr(agent_controller, "_handle_validate", lambda *args, **kwargs: 0)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["agent_controller.py", "--validate", "--project-root", str(producer)],
+    )
+
+    assert agent_controller.main() == 0
+    assert "AGENT_PROJECT_ROOT" not in agent_controller.os.environ
+    assert resolve_project_root() == PROJECT_ROOT.resolve()
 
 
 def test_agent_controller_help_lists_critical_flags() -> None:
