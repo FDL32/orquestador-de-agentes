@@ -686,6 +686,18 @@ def test_mutation_a04_valor_por_defecto_en_ausencia_nunca_declara_fijable():
     assert caducado["estado"] != "fijable"
 
 
+def test_derive_effort_option_a04_snapshot_ilegible_declara_no_medido():
+    """Before: el snapshot no existe o esta corrupto (p.ej. destino sin sync del fichero versionado). During: _load_model_launch_options devuelve None (rama fail-closed que a-04 declaraba pero ningun test ejercitaba). After: esfuerzo_no_medido con motivo snapshot_ilegible (hallazgo de la pasada MiMo WOT-2026-390a)."""
+    module = _load_module()
+    module._load_model_launch_options = lambda path=module.MODEL_LAUNCH_OPTIONS_PATH: (
+        None
+    )
+    result = module.derive_effort_option(
+        "alto", "opencode", "nan/gemma4", snapshot=None
+    )
+    assert result == {"estado": "esfuerzo_no_medido", "motivo": "snapshot_ilegible"}
+
+
 @pytest.mark.parametrize(
     "backend,model,registro",
     [
@@ -704,12 +716,12 @@ def test_mutation_a04_valor_por_defecto_en_ausencia_nunca_declara_fijable():
 def test_derive_effort_option_a05_valor_emitido_pertenece_al_snapshot(
     backend, model, registro
 ):
-    """Before: barrido parametrizado sobre el fixture completo. During: cada resolucion fijable. After: su valor pertenece a la lista medida de esa entrada (DoD a-05)."""
+    """Before: barrido parametrizado sobre el fixture completo, las 10 combinaciones son fijables por diseno (todas tienen option_id). During: cada resolucion. After: estado SIEMPRE fijable y su valor pertenece a la lista medida de esa entrada (DoD a-05; la guarda 'if fijable' anterior era vacua -- un mutante que colapsara todo a no_fijable la habria dejado pasar en silencio sin afirmar nada; hallazgo de la pasada MiMo WOT-2026-390a)."""
     module = _load_module()
     snapshot = _model_launch_options_fixture()
     result = module.derive_effort_option(registro, backend, model, snapshot=snapshot)
-    if result["estado"] == "fijable":
-        assert result["value"] in snapshot["entries"][backend][model]["values"]
+    assert result["estado"] == "fijable"
+    assert result["value"] in snapshot["entries"][backend][model]["values"]
 
 
 def test_mutation_a05_valor_externo_al_snapshot_no_pertenece_a_la_lista():
@@ -767,8 +779,17 @@ def test_candidate_info_a08_claves_historicas_siguen_presentes_y_el_bloque_es_ad
 
 
 def test_candidate_info_a01_gemma4_integrado_contra_el_snapshot_real_del_repo():
-    """Before: candidate_info usa el snapshot REAL (.agent/config/model_launch_options.json), no un fixture. During: resuelve un candidato Gemma4 maximo. After: emite variant=max desde el fichero versionado (DoD a-01, integracion de extremo a extremo)."""
+    """Before: candidate_info usa el snapshot REAL (.agent/config/model_launch_options.json), no un fixture. During: resuelve un candidato Gemma4 maximo con measured_at reescrito a 'ahora' (nunca se compara contra el reloj de pared real: MiMo, WOT-2026-390a, caza que medir con measured_at fijo caduca solo el 2027-01-09 sin tocar codigo). After: emite variant=max desde los VALORES reales del fichero versionado (DoD a-01, integracion de extremo a extremo)."""
     module = _load_module()
+    real_snapshot = module._load_model_launch_options()
+    assert real_snapshot is not None, (
+        "el snapshot real .agent/config/model_launch_options.json no existe o es ilegible"
+    )
+    fresh_snapshot = {
+        **real_snapshot,
+        "measured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    module._load_model_launch_options = lambda path=None: fresh_snapshot
     backends = {
         "BA259": _backend("BA259", "gemma", "base", "maximo", "nan/gemma4", "opencode"),
     }

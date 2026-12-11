@@ -1,5 +1,6 @@
 """Pruebas hermeticas del render y la proyeccion de asignaciones."""
 
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -612,9 +613,17 @@ def _effort_declaration(candidates_by_post):
 
 
 def test_render_effort_view_muestra_fijable_no_fijable_y_no_medido_por_ausencia():
-    """Before: tres candidatos reales (gemma4 maximo, qwen4 maximo, codex sin snapshot). During: render_effort_view resuelve cada uno contra el snapshot real. After: fijable (variant=max), no_fijable y no_medido conviven en la vista (DoD a-07, vista opt-in)."""
+    """Before: tres candidatos reales (gemma4 maximo, qwen4 maximo, codex sin snapshot). During: render_effort_view resuelve cada uno contra los VALORES del snapshot real con measured_at reescrito a 'ahora' (nunca contra el reloj de pared real: MiMo, WOT-2026-390a, caza que medir con measured_at fijo caduca solo el 2027-01-09 sin tocar codigo). After: fijable (variant=max), no_fijable y no_medido conviven en la vista (DoD a-07, vista opt-in)."""
     render = _load(RENDER_PATH, "render_effort_view_states")
     resolver = _resolver()
+    real_snapshot = resolver._load_model_launch_options()
+    assert real_snapshot is not None, (
+        "el snapshot real .agent/config/model_launch_options.json no existe o es ilegible"
+    )
+    resolver._load_model_launch_options = lambda path=None: {
+        **real_snapshot,
+        "measured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
     backends = {
         "BA259": _backend(
             "gemma", "nan/gemma4", level="base", backend="opencode", effort="maximo"
@@ -678,6 +687,14 @@ def test_mutation_render_effort_view_ignora_candidate_get_variant():
     """Before: control positivo. During: un candidato declara 'variant' manual que CONTRADICE el estado real del resolvedor. After: la vista refleja el estado del resolvedor (effort=medium), nunca el valor manual del candidato -- si leyera candidate.get('variant') este test fallaria."""
     render = _load(RENDER_PATH, "render_effort_view_mutation")
     resolver = _resolver()
+    real_snapshot = resolver._load_model_launch_options()
+    assert real_snapshot is not None, (
+        "el snapshot real .agent/config/model_launch_options.json no existe o es ilegible"
+    )
+    resolver._load_model_launch_options = lambda path=None: {
+        **real_snapshot,
+        "measured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
     backends = {
         "BA256": _backend(
             "deepseek",
