@@ -761,8 +761,16 @@ def test_mutation_a06_traducir_medio_a_max_no_ocurre():
 
 
 def test_candidate_info_a08_claves_historicas_siguen_presentes_y_el_bloque_es_aditivo():
-    """Before: candidate_info ya devolvia lanzamiento con backend_key/backend/model. During: se anade esfuerzo_efectivo como HERMANO de lanzamiento, nunca anidado (check_cell_conformance.py compara lanzamiento por igualdad exacta contra recibos ya emitidos). After: lanzamiento queda byte-identico y la nueva clave es aditiva al nivel de info (DoD a-08)."""
+    """Before: candidate_info ya devolvia lanzamiento con backend_key/backend/model. During: se anade esfuerzo_efectivo como HERMANO de lanzamiento, nunca anidado (check_cell_conformance.py compara lanzamiento por igualdad exacta contra recibos ya emitidos); usa el snapshot REAL con measured_at reescrito a 'ahora' (nunca el reloj de pared real: sin esto, 'esfuerzo_no_fijable' se volveria 'esfuerzo_no_medido' por caducidad el 2027-01-09 sin tocar codigo -- hallazgo de la ronda delta qwen4, WOT-2026-390a, que la primera pasada de este fix dejo sin cubrir). After: lanzamiento queda byte-identico y la nueva clave es aditiva al nivel de info (DoD a-08)."""
     module = _load_module()
+    real_snapshot = module._load_model_launch_options()
+    assert real_snapshot is not None, (
+        "el snapshot real .agent/config/model_launch_options.json no existe o es ilegible"
+    )
+    module._load_model_launch_options = lambda path=None: {
+        **real_snapshot,
+        "measured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
     backends = {
         "BA273": _backend(
             "BA273", "qwen", "base", "maximo", "nan/qwen4-35b-a3b", "opencode"
