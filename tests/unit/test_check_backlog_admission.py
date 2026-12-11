@@ -4807,8 +4807,8 @@ def test_6p_exempt_other_verdict_same_id_and_commit_not_degraded(tmp_path, monke
     assert cba.VER_SIN_RECIBO in _verdicts(findings2, ticket)
 
 
-def test_6p_exempt_list_contract_is_the_closed_18():
-    """(d) la lista es cerrada: 18 tuplas bien formadas, incluidas las cuatro
+def test_6p_exempt_list_contract_is_the_closed_19():
+    """(d) la lista es cerrada: 19 tuplas bien formadas, incluidas las cuatro
     de 262a y la tupla sin id de RECIBO_INCOHERENTE."""
     exempt = cba.ADMISSION_6P_RETROACTIVE_EXEMPT
     assert len(exempt) == 19
