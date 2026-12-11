@@ -74,7 +74,14 @@ def test_main_clears_project_root_cache_after_restore(monkeypatch, tmp_path):
     producer.mkdir()
     monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
     clear_cache()
-    monkeypatch.setattr(_manager_review_bridge, "_main_dispatch", lambda args: 0)
+
+    def _dispatch_and_populate_cache(args):
+        resolve_project_root()
+        return 0
+
+    monkeypatch.setattr(
+        _manager_review_bridge, "_main_dispatch", _dispatch_and_populate_cache
+    )
     monkeypatch.setattr(
         sys,
         "argv",

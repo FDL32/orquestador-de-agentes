@@ -97,7 +97,14 @@ def test_cli_main_clears_project_root_cache_after_restore(monkeypatch, tmp_path)
     producer.mkdir()
     monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
     clear_cache()
-    monkeypatch.setattr(_agents_config, "migrate_agents_config", _stub_migration_report)
+
+    def _stub_migration_report_resolving(*, dry_run):
+        resolve_project_root()
+        return _stub_migration_report(dry_run=dry_run)
+
+    monkeypatch.setattr(
+        _agents_config, "migrate_agents_config", _stub_migration_report_resolving
+    )
     monkeypatch.setattr(
         sys,
         "argv",
