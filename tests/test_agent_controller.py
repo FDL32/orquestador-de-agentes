@@ -4078,6 +4078,9 @@ class TestExternalMotorCheckpointTopology:
         """CLI flow must tag the ticket commit after an unrelated motor commit."""
         motor_repo = tmp_path / "motor"
         workspace = tmp_path / "workspace"
+        # main() exporta AGENT_PROJECT_ROOT a os.environ y monkeypatch solo
+        # restaura sys.argv: sin esto la variable se filtra al resto de la suite.
+        monkeypatch.setenv("AGENT_PROJECT_ROOT", str(workspace))
         self._init_git_repo(motor_repo)
         self._init_git_repo(workspace)
         self._create_work_plan(workspace)
