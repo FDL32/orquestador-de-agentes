@@ -2703,16 +2703,16 @@ def resolve_lens_repo_root(
     explicito: la etiqueta `motor` pasa a ser una garantia del cwd real del
     hijo, no una suposicion sobre el cwd heredado del padre.
     """
-    # Contrato WOT-2026-038o intacto: un `repo_root` declarado manda y su
-    # conducta no cambia, incluso frente al override y al canal sin filesystem.
-    declared = backend_cfg.get("repo_root")
-    if declared is not None:
-        return str(declared), "declarado"
     # Limite de CLASE, no bug: un `channel: api` no tiene filesystem que apuntar
     # (NON-GOAL explicito de la ficha). Se etiqueta para que el scorecard no
     # mezcle dos poblaciones con tasas de acierto distintas.
     if profile.get("channel") == "api":
         return None, "sin-fs"
+    # Contrato WOT-2026-038o intacto: un `repo_root` declarado manda y su
+    # conducta no cambia, incluso frente al override.
+    declared = backend_cfg.get("repo_root")
+    if declared is not None:
+        return str(declared), "declarado"
     effective_scope = (
         override_scope if override_scope is not None else profile.get("repo_scope")
     )

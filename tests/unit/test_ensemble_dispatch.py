@@ -11318,7 +11318,6 @@ def _sc_row(ts: str, **overrides) -> dict:
         "outcome": "ok",
         "evidencia": "raw/x.json (10c)",
         "output_chars": 10,
-        "lens_scope": "destino",
         "latency_ms": 1000.0,
     }
     row.update(overrides)

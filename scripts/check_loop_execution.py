@@ -2126,6 +2126,7 @@ def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un a
     phase: str | None = None,
     delivery_authority: str | None = None,
     config: dict | None = None,
+    require_destino_lens: bool = False,
 ) -> list[dict]:
     """Veredicto por cada commit del vuelo, leyendo scorecard + emitted del destino.
 
@@ -2135,6 +2136,8 @@ def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un a
         cobertura declarada NO puede bajar del minimo derivado (WOT-2026-129y D5).
         `phase`+`delivery_authority` JUNTOS activan la cobertura elegible
         declarada; sin ambos, el camino es byte-legacy (prepush/cierre no cambian).
+        `require_destino_lens` activa explícitamente el gate de ámbito de destino;
+        su default False conserva el veredicto heredado.
     During: lee scorecard y emitted_nonces (ambos estrictos-UTF8); por commit
         resuelve el minimo (cobertura/declared/strict/exento, D4-D6), cuenta con
         `audit_commit` y, si hay cobertura valida, filtra a las claves elegibles
@@ -2228,7 +2231,7 @@ def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un a
         if plan["block_reason"] is not None:
             verdict["ok"] = False
             verdict["coverage_error"] = plan["block_reason"]
-        if not destination_lens_ok:
+        if require_destino_lens and not destination_lens_ok:
             verdict["ok"] = False
         verdict.update(
             {
@@ -2669,6 +2672,14 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     ap.add_argument(
+        "--require-destino-lens",
+        action="store_true",
+        help=(
+            "exige una ronda valida y sustantiva con lens_scope=destino "
+            "(WOT-2026-055l); por defecto conserva la conducta heredada"
+        ),
+    )
+    ap.add_argument(
         "--lens-reliability",
         action="store_true",
         help=(
@@ -2719,6 +2730,7 @@ def main(argv: list[str] | None = None) -> int:
         loop_id=args.loop_id,
         phase=args.phase,
         delivery_authority=args.delivery_authority,
+        require_destino_lens=args.require_destino_lens,
     )
     failures = [v for v in verdicts if not v["ok"]]
     for v in verdicts:

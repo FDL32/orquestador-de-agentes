@@ -528,9 +528,6 @@ def _valid_level_receipt_fields():
         "nivel_clave": "medio",
         "peticion": None,
         "techo": 7000,
-        "lens_scope": "destino",
-        "evidencia": "respuesta",
-        "output_chars": 1,
     }
 
 
@@ -981,11 +978,7 @@ def test_end_to_end_substantive_fanout_passes_through_run_loop_round(
     }
     monkeypatch.setattr(ed, "_backend_version", lambda *a, **k: "v0")
 
-    def fake_send(profile_name, *args, config, **kwargs):
-        config["ensemble_profiles"][profile_name][ed._LENS_SCOPE_KEY] = "destino"
-        return "REFUTA: " + "x" * 900
-
-    monkeypatch.setattr(ed, "send_to_profile", fake_send)
+    monkeypatch.setattr(ed, "send_to_profile", lambda *a, **k: "REFUTA: " + "x" * 900)
     for i, bk in enumerate(("BA10", "BA11", "BA12", "BA13")):
         ed.run_loop_round(
             f"p{i}",
@@ -2147,14 +2140,7 @@ def _audit_cov(monkeypatch, rows, emitted, **kwargs):
 def _cov_rows(*backends, ticket="WOT-2026-129y", nonce="N1"):
     """Rondas (una por backend) con ticket+phase del flujo real."""
     return [
-        {
-            **_ronda(bk, nonce=nonce),
-            "ticket": ticket,
-            "phase": "MANAGER_REVIEW",
-            "lens_scope": "destino",
-            "evidencia": "respuesta",
-            "output_chars": 1,
-        }
+        {**_ronda(bk, nonce=nonce), "ticket": ticket, "phase": "MANAGER_REVIEW"}
         for bk in backends
     ]
 
@@ -2479,14 +2465,7 @@ _DEBT_FICHA = "WOT-2026-143b"
 
 def _audit_sha(monkeypatch, sha, rows=(), emitted=(), dtype="mixed"):
     """`cle.audit` de UN sha con scorecard/emitted parcheados (sin disco)."""
-    audit_rows = []
-    for row in rows:
-        normalized = dict(row)
-        normalized.setdefault("lens_scope", "destino")
-        normalized.setdefault("evidencia", "respuesta")
-        normalized.setdefault("output_chars", 1)
-        audit_rows.append(normalized)
-    monkeypatch.setattr(cle, "_read_scorecard", lambda root: (audit_rows, "x"))
+    monkeypatch.setattr(cle, "_read_scorecard", lambda root: (list(rows), "x"))
     monkeypatch.setattr(cle, "read_emitted_nonces", lambda root: list(emitted))
     return cle.audit(Path("dummy"), commit_shas=[sha], deliverable_type=dtype)[0]
 
@@ -3002,7 +2981,6 @@ def _rs_row(backend, *, hang=None, answered=True, nonce="N1", sec=5, commit="abc
         backend_key=backend,
         commit_sha=commit,
         challenge_nonce=nonce,
-        lens_scope="destino",
         output_chars=50 if answered else 0,
     )
     return row
@@ -3028,7 +3006,16 @@ def _rs_entry(**over):
     return entry
 
 
-def _rs_audit(monkeypatch, rows, *, entry=None, statuses=None, emitted=None, keys=None):
+def _rs_audit(
+    monkeypatch,
+    rows,
+    *,
+    entry=None,
+    statuses=None,
+    emitted=None,
+    keys=None,
+    require_destino_lens=False,
+):
     config = _cov_config(
         keys=keys or ("BA03", "BA07", "BA254", "BA11"),
         entry=entry or _rs_entry(),
@@ -3037,13 +3024,14 @@ def _rs_audit(monkeypatch, rows, *, entry=None, statuses=None, emitted=None, key
     return _audit_cov(
         monkeypatch,
         rows,
-        emitted or [_emitted(loop="UNI-X")],
+        emitted or [_emitted()],
         deliverable_type="code",
         config=config,
+        require_destino_lens=require_destino_lens,
     )
 
 
-def test_055l_destination_lens_scope_valid_substantive_round_counts():
+def test_055l_destination_lens_scope_valid_substantive_round_counts(monkeypatch):
     """Una ronda valida, sustantiva y de destino satisface el filtro nuevo."""
     row = _rs_row("BA03")
     row["lens_scope"] = "destino"
@@ -3053,9 +3041,15 @@ def test_055l_destination_lens_scope_valid_substantive_round_counts():
         )
         is True
     )
+    v = _rs_audit(
+        monkeypatch,
+        [row, _rs_row("BA07")],
+        require_destino_lens=True,
+    )
+    assert v["ok"] is True
 
 
-def test_055l_missing_lens_scope_does_not_count():
+def test_055l_missing_lens_scope_does_not_count(monkeypatch):
     """La ausencia de ``lens_scope`` no puede convertirse en destino por defecto."""
     row = _rs_row("BA03")
     row.pop("lens_scope")
@@ -3065,9 +3059,19 @@ def test_055l_missing_lens_scope_does_not_count():
         )
         is False
     )
+    second = _rs_row("BA07")
+    second.pop("lens_scope")
+    legacy = _rs_audit(monkeypatch, [row, second])
+    assert legacy["ok"] is True
+    v = _rs_audit(
+        monkeypatch,
+        [row, second],
+        require_destino_lens=True,
+    )
+    assert v["ok"] is False
 
 
-def test_055l_motor_lens_scope_does_not_count():
+def test_055l_motor_lens_scope_does_not_count(monkeypatch):
     """Una ronda valida del motor no acredita la lente de destino."""
     row = _rs_row("BA03")
     row["lens_scope"] = "motor"
@@ -3077,6 +3081,16 @@ def test_055l_motor_lens_scope_does_not_count():
         )
         is False
     )
+    second = _rs_row("BA07")
+    second["lens_scope"] = "motor"
+    legacy = _rs_audit(monkeypatch, [row, second])
+    assert legacy["ok"] is True
+    v = _rs_audit(
+        monkeypatch,
+        [row, second],
+        require_destino_lens=True,
+    )
+    assert v["ok"] is False
 
 
 def _rs_not_eligible(v):
