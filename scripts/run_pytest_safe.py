@@ -248,6 +248,9 @@ SHARDS_BLOCKED_MESSAGE = (
 # fail-open (a tracker failure never aborts a pytest run).
 RUN_HISTORY_JSONL = _LazyPath(lambda: RUNTIME_DIR.resolve() / "run_history.jsonl")
 RUN_HISTORY_MAX = 500
+SUITE_ETA_RECENT_RUNS = 3
+SUITE_ETA_DEADLINE_MINUTES = 120.0
+SUITE_ETA_DEADLINE_ENV = "PYTEST_SAFE_ETA_DEADLINE_MINUTES"
 
 # Umbral medido como 30 s = 182x el sobrepaso maximo medido del tick (0.1643 s
 # con la maquina cargada); el incidente fue 3641 s.
@@ -2632,22 +2635,32 @@ def parse_run_metrics(log_text: str) -> dict:
 
 
 def suite_eta_note(path: Path, level: str, args_mode: str) -> str:
-    """WOT-2026-069g (I1): ETA de la corrida, mediana del historico comparable.
+    """WOT-2026-069g (I1): ETA con techo de la ventana reciente comparable.
 
     Funcion PURA de lectura (sin subsistema): antes de lanzar la suite el
     operador ve cuantos minutos le esperan, derivados de DURACIONES YA
     MEDIDAS (``duration_s``) -- no de una pasada de coleccion (coste extra,
     descartado por el bucle de lentes).
 
+    La ventana usa ``SUITE_ETA_RECENT_RUNS`` corridas terminadas porque limita
+    la estimacion a la tendencia operativa actual sin dejar que un historico
+    antiguo domine el resultado. Se usa el MAXIMO como techo reciente, en vez
+    de un percentil, para que una serie creciente no subestime el plazo que el
+    mecanismo de lanzamiento debe reservar.
+
     Before: `path` apunta a run_history.jsonl (puede no existir); `level` y
-        `args_mode` definen comparabilidad.
+        `args_mode` definen comparabilidad. El plazo por defecto es
+        ``SUITE_ETA_DEADLINE_MINUTES`` (120 minutos, tarea en segundo plano de
+        2 horas) y puede configurarse con ``SUITE_ETA_DEADLINE_ENV``.
     During: lee lineas JSON, conserva las terminadas (status=="finished") de
-        mismo level+args_mode con ``duration_s`` numerico; mediana por
-        ordenacion. CUALQUIER error de lectura/count/parsing cae al mensaje
-        sin-historico (fail-open: la ETA es diagnostico, nunca gate).
-    After: devuelve una nota legible con mediana en minutos y n de corridas,
-        o "sin historico comparable (primera corrida de este nivel)".
-        No lanza nunca. No escribe.
+        mismo level+args_mode con ``duration_s`` numerico; toma las ultimas N y
+        su maximo. Un plazo invalido vuelve al valor por defecto. CUALQUIER
+        error de lectura/count/parsing cae al mensaje sin-historico (fail-open:
+        la ETA y su aviso son diagnostico, nunca gate).
+    After: devuelve una nota legible con el techo reciente en minutos, n de
+        corridas y, si corresponde, un aviso explicito para lanzar desprendido,
+        o "sin historico comparable (primera corrida de este nivel)". No lanza
+        nunca. No escribe ni modifica el exit_code de la corrida.
     """
     fallback = "sin historico comparable (primera corrida de este nivel)"
     try:
@@ -2670,16 +2683,30 @@ def suite_eta_note(path: Path, level: str, args_mode: str) -> str:
                 durations.append(float(row["duration_s"]))
         if not durations:
             return fallback
-        durations.sort()
-        mid = len(durations) // 2
-        if len(durations) % 2:
-            median = durations[mid]
-        else:
-            median = (durations[mid - 1] + durations[mid]) / 2
-        return (
-            f"ETA estimada ~{median / 60:.1f} min "
-            f"(mediana duration_s, {len(durations)} corrida(s) comparable(s))"
+        recent_durations = durations[-SUITE_ETA_RECENT_RUNS:]
+        eta_seconds = max(recent_durations)
+        deadline_raw = os.environ.get(SUITE_ETA_DEADLINE_ENV)
+        try:
+            deadline_minutes = (
+                SUITE_ETA_DEADLINE_MINUTES
+                if deadline_raw is None
+                else float(deadline_raw)
+            )
+            if deadline_minutes < 0:
+                deadline_minutes = SUITE_ETA_DEADLINE_MINUTES
+        except (TypeError, ValueError):
+            deadline_minutes = SUITE_ETA_DEADLINE_MINUTES
+        note = (
+            f"ETA estimada ~{eta_seconds / 60:.1f} min "
+            f"(techo duration_s, {len(recent_durations)} corrida(s) "
+            f"comparable(s) en ventana reciente)"
         )
+        if eta_seconds > deadline_minutes * 60:
+            note += (
+                f" AVISO: ETA supera el plazo configurado de "
+                f"{deadline_minutes:.1f} min; lanzar el proceso desprendido."
+            )
+        return note
     except Exception:
         return fallback
 
@@ -3755,7 +3782,7 @@ def main() -> int:  # noqa: C901
             file=sys.stderr,
         )
     # WOT-2026-069g (I1): la ETA se deriva de duraciones YA medidas en el
-    # historico comparable (mediana de duration_s). Se imprime antes de
+    # historico comparable (techo de una ventana reciente de duration_s). Se imprime antes de
     # lanzar el hijo para que el primer receptor sea el operador en vivo.
     print(
         f"[pytest-safe] {suite_eta_note(RUN_HISTORY_JSONL, args.level, args_mode)}",

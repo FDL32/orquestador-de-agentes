@@ -5,8 +5,9 @@ Cubre lo adjudicado por el bucle 1->3 lentes (PROP-SUITE-2026-09-14, seccion ADJ
 - I1: el registro de `run_history.jsonl` nombra `started_at` e
   `interpreter_kind` (whitelist deliberada en `append_run_history`, no un
   None heredado: la premisa v1 del dossier era FALSA y las 3 lentes lo
-  cazaron -- `duration_s` ya se grababa). La ETA se deriva por mediana de
-  `duration_s` de corridas comparables (level + args_mode), funcion pura.
+  cazaron -- `duration_s` ya se grababa). La ETA se deriva por el maximo
+  reciente de `duration_s` de corridas comparables (level + args_mode), funcion
+  pura, y avisa si supera el plazo configurable.
 - I2: el caso motor de `resolve_test_interpreter` prefiere el `.venv` del
   propio repo CUANDO el probe de pytest pasa; si no, cae a `sys.executable`
   CON el WARN de WOT-2026-041h intacto (rechazo ruidoso, nunca silencio).
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -73,14 +75,19 @@ def test_i1_registro_nombre_started_e_interpreter(hist_file):
     assert '"duration_s": 3885.74' in row  # control anti-sobre-correccion
 
 
-def test_i1_eta_mediana_corridas_comparables(tmp_path):
+def test_i1_eta_techo_reciente_corridas_comparables(tmp_path):
     hist = tmp_path / "run_history.jsonl"
     rows = [
-        # comparables: level=all default_discovery finished con duration
+        # Historico comparable creciente: el techo de las 3 ultimas es 300s;
+        # la mediana de todo el historico seria 180s.
         '{"level": "all", "args_mode": "default_discovery", "status": "finished", '
         '"duration_s": 60.0}',
         '{"level": "all", "args_mode": "default_discovery", "status": "finished", '
         '"duration_s": 120.0}',
+        '{"level": "all", "args_mode": "default_discovery", "status": "finished", '
+        '"duration_s": 180.0}',
+        '{"level": "all", "args_mode": "default_discovery", "status": "finished", '
+        '"duration_s": 240.0}',
         '{"level": "all", "args_mode": "default_discovery", "status": "finished", '
         '"duration_s": 300.0}',
         # NO comparables: otro level / row sin duracion / crash
@@ -91,8 +98,95 @@ def test_i1_eta_mediana_corridas_comparables(tmp_path):
     ]
     hist.write_text("\n".join(rows) + "\n", encoding="utf-8")
     note = rps.suite_eta_note(hist, level="all", args_mode="default_discovery")
-    assert "ETA estimada ~2.0 min" in note  # mediana (120s), no media (300 arrastra)
-    assert "3 corrida" in note  # denominador: n corridas comparables
+    assert "ETA estimada ~5.0 min" in note  # techo reciente (300s), no mediana total
+    assert "3 corrida" in note  # denominador: ventana reciente
+
+
+def test_i1_eta_aviso_plazo_configurable_y_fail_open(tmp_path, monkeypatch):
+    hist = tmp_path / "run_history.jsonl"
+    hist.write_text(
+        '{"level": "unit", "args_mode": "explicit_args", "status": "finished", '
+        '"duration_s": 90.0}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(rps.SUITE_ETA_DEADLINE_ENV, "2")
+    below = rps.suite_eta_note(hist, level="unit", args_mode="explicit_args")
+    assert "AVISO: ETA supera el plazo configurado" not in below
+
+    hist.write_text(
+        '{"level": "unit", "args_mode": "explicit_args", "status": "finished", '
+        '"duration_s": 121.0}\n',
+        encoding="utf-8",
+    )
+    above = rps.suite_eta_note(hist, level="unit", args_mode="explicit_args")
+    assert "AVISO: ETA supera el plazo configurado" in above
+    assert "lanzar el proceso desprendido" in above
+
+
+def test_i1_eta_aviso_diagnostico_no_altera_exit_code(tmp_path, monkeypatch, capsys):
+    hist = tmp_path / "run_history.jsonl"
+    hist.write_text(
+        '{"level": "unit", "args_mode": "explicit_args", "status": "finished", '
+        '"duration_s": 121.0}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(rps, "RUN_HISTORY_JSONL", hist)
+    monkeypatch.setattr(rps, "LAST_RUN_JSON", tmp_path / "last-run.json")
+    monkeypatch.setenv(rps.SUITE_ETA_DEADLINE_ENV, "2")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_pytest_safe.py", "--level", "unit", "--dry-run", "--", "tests"],
+    )
+    monkeypatch.setattr(rps, "_abort_on_mismatch", lambda: None)
+    monkeypatch.setattr(
+        rps, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+    )
+    monkeypatch.setattr(rps, "_reconcile_dead_run", lambda: None)
+    cross_lock = SimpleNamespace(
+        acquired=True,
+        holder=None,
+        relevo_holder=None,
+        forced_relevo_override=None,
+    )
+    monkeypatch.setattr(
+        rps, "ensure_cross_worktree_slot", lambda **_kwargs: (None, cross_lock)
+    )
+    monkeypatch.setattr(rps, "acquire_lock", lambda **_kwargs: {})
+    monkeypatch.setattr(rps, "make_run_dir", lambda: tmp_path / "run")
+    monkeypatch.setattr(
+        rps,
+        "apply_focal_selection",
+        lambda pytest_args, select_from_diff: (list(pytest_args), "test"),
+    )
+    monkeypatch.setattr(rps, "resolve_test_interpreter", lambda: sys.executable)
+    monkeypatch.setattr(
+        rps,
+        "select_test_runner",
+        lambda *_args, **_kwargs: ([sys.executable, "-m", "pytest"], "pytest"),
+    )
+    monkeypatch.setattr(rps, "_delivery_repo_root", lambda: tmp_path)
+    monkeypatch.setattr(rps, "_delivery_head_sha", lambda: "base-sha")
+    monkeypatch.setattr(
+        rps,
+        "_invariant_capture_state",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            head="base-sha", status="", head_reflog_len=0
+        ),
+    )
+    monkeypatch.setattr(
+        rps, "resolve_delivery_authority", lambda: ("repo_motor", "test")
+    )
+    monkeypatch.setattr(rps, "_collect_environment", lambda: {})
+    monkeypatch.setattr(rps, "_apply_sleep_preflight", lambda *_args: None)
+    monkeypatch.setattr(rps, "write_json", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(rps, "_emit_env_preflight", lambda *_args: None)
+    monkeypatch.setattr(rps, "_start_clock_gap_monitor", lambda *_args: None)
+    monkeypatch.setattr(rps, "release_lock", lambda: None)
+    monkeypatch.setattr(rps, "release_cross_worktree_lock", lambda: None)
+
+    assert rps.main() == 0
+    assert "AVISO: ETA supera el plazo configurado" in capsys.readouterr().err
 
 
 def test_i1_eta_sin_historico_dice_sin_historico(tmp_path):
@@ -106,6 +200,13 @@ def test_i1_eta_fall_open_file_inexistente(tmp_path):
     note = rps.suite_eta_note(
         tmp_path / "no-existe.jsonl", level="all", args_mode="default_discovery"
     )
+    assert "sin historico comparable" in note
+
+
+def test_i1_eta_fall_open_json_corrupto(tmp_path):
+    hist = tmp_path / "run_history.jsonl"
+    hist.write_text('{"level": "unit",\n', encoding="utf-8")
+    note = rps.suite_eta_note(hist, level="all", args_mode="default_discovery")
     assert "sin historico comparable" in note
 
 
