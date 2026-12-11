@@ -895,10 +895,36 @@ def test_t3_d_unreadable_producer_registry_is_partial_not_green(
     source = report["sources"]["producer_citations"]
     assert source["status"] == "partial"
     assert set(source) == {"status", "tests", "files", "cause"}
-    assert report["verdict"] == "PARCIAL"
+
+    included = {"status": "included", "tests": [], "files": [], "cause": "stub"}
+    monkeypatch.setattr(
+        sp,
+        "_latest_failure_source",
+        lambda *args, **kwargs: {"status": "included", "tests": [], "cause": "stub"},
+    )
+    monkeypatch.setattr(sp, "_source_diff", lambda *args, **kwargs: included)
+    monkeypatch.setattr(sp, "_source_importers", lambda *args, **kwargs: included)
+    monkeypatch.setattr(
+        sp, "_source_non_py_consumers", lambda *args, **kwargs: included
+    )
+    isolated = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight-isolated.json",
+        changed_files=["scripts/flight/ctx_tick.py"],
+        execute=False,
+    )
+    assert isolated["verdict"] == "PARCIAL"
+
     monkeypatch.setattr(sp, "_load_producer_registry", lambda path: ([], None))
-    mutant = sp._source_producer_citations(["scripts/flight/ctx_tick.py"], [], repo)
-    assert mutant["status"] == "empty"
+    mutant = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight-mutant.json",
+        changed_files=["scripts/flight/ctx_tick.py"],
+        execute=False,
+    )
+    assert mutant["verdict"] == "VERDE"
 
 
 def test_t3_e_pipe_glob_in_ruta_o_patron_selects_registry_guard(tmp_path: Path) -> None:

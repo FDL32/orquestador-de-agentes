@@ -486,6 +486,8 @@ def _source_producer_citations(
         diff sets.
     After: return an informational source with stable status/tests/files/cause
         keys; this source never becomes a gate by itself.
+    Known limits: ``fnmatch.fnmatchcase`` requires an intermediate directory
+        for the literal ``.../flight/**/LATIDO*`` shape; it misses direct children.
     """
     registry_path = project_root / ".agent" / "config" / "producer_registry.yaml"
     entries, load_cause = _load_producer_registry(registry_path)
