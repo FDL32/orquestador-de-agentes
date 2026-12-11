@@ -33,6 +33,7 @@ def _rec(
     failed_count: int = 0,
     errors: int = 0,
     slow: dict[str, float] | None = None,
+    files: dict[str, float] | None = None,
     sha: str = "abc1234",
     args_mode: str = "default_discovery",
     passed: int = 4000,
@@ -44,12 +45,16 @@ def _rec(
     ``"default"``, a value that appears in ZERO of the 498 measured records
     (the real domain is ``default_discovery`` | ``explicit_args``); an unreal
     fixture cannot exercise the filter this ticket adds.
+
+    WOT-2026-393j: ``files`` is omitted entirely (no ``top_files`` key) unless
+    given -- that is the REAL shape of a pre-109a record (ficha risk: old runs
+    may lack ``top_files``), not an empty list.
     """
     top = [
         {"seconds": s, "phase": "call", "nodeid": nid}
         for nid, s in (slow or {}).items()
     ]
-    return {
+    rec = {
         "finished_at": "2026-07-17T00:00:00+00:00",
         "level": level,
         "args_mode": args_mode,
@@ -63,6 +68,11 @@ def _rec(
         "top_slowest": top,
         "tested_commit_sha": sha,
     }
+    if files is not None:
+        rec["top_files"] = [
+            {"file": file_, "seconds": s, "rows": 1} for file_, s in files.items()
+        ]
+    return rec
 
 
 def _write(path: Path, records: list[dict]) -> Path:
@@ -279,6 +289,56 @@ def test_report_publishes_its_denominator(tmp_path: Path) -> None:
     hist = _write(tmp_path / "h.jsonl", records)
     _warns, info = csr.analyze(csr._iter_records(hist), window=5, threshold_pct=20.0)
     assert "1 filtrada" in info, f"discarded count not published; info={info!r}"
+
+
+# --------------------------------------------- WOT-2026-393j: per-file budget
+#
+# C7 (ficha FICHA_WOT-2026-393j.md): the reporter adds a PER-FILE budget derived
+# from ``top_files`` (WOT-2026-109a), over the SAME comparable ``history`` window
+# the total-duration check already builds -- mirrors ``_check_nodeids`` but keyed
+# by file instead of nodeid.
+
+
+def test_degraded_file_budget_emits_warn(tmp_path: Path) -> None:
+    """One file's median ~50.0s; current 80.0s (+60%) -> per-file WARN naming it."""
+    slow_hist = [_rec(250.0, files={"tests/x.py": s}) for s in (50.0, 50.5, 49.5)]
+    cur = _rec(250.0, files={"tests/x.py": 80.0})
+    hist = _write(tmp_path / "h.jsonl", [*slow_hist, cur])
+    warns, _info = csr.analyze(csr._iter_records(hist), window=5, threshold_pct=20.0)
+    assert any("tests/x.py" in w and "[file]" in w for w in warns), warns
+
+
+def test_stable_file_budget_is_silent(tmp_path: Path) -> None:
+    slow_hist = [_rec(250.0, files={"tests/x.py": s}) for s in (50.0, 50.5, 49.5)]
+    cur = _rec(250.0, files={"tests/x.py": 51.0})
+    hist = _write(tmp_path / "h.jsonl", [*slow_hist, cur])
+    warns, _info = csr.analyze(csr._iter_records(hist), window=5, threshold_pct=20.0)
+    assert not any("[file]" in w for w in warns), warns
+
+
+def test_file_budget_missing_top_files_degrades_without_crash(tmp_path: Path) -> None:
+    """Old-shape history (no ``top_files``) + a current row that HAS it -> no crash.
+
+    Ficha risk: ``top_files`` can be absent on corridas antiguas. Every ``_rec()``
+    call without ``files=`` already omits the key (the REAL old shape), so with
+    only the current row carrying ``top_files`` there are 0 historic samples for
+    that file -- below MIN_NODEID_SAMPLES, the budget degrades SILENTLY (no WARN,
+    no exception), never a false green via a crash swallowed elsewhere.
+    """
+    old_hist = [_rec(250.0), _rec(252.0), _rec(248.0)]  # no top_files at all
+    cur = _rec(250.0, files={"tests/new.py": 999.0})
+    hist = _write(tmp_path / "h.jsonl", [*old_hist, cur])
+    warns, _info = csr.analyze(csr._iter_records(hist), window=5, threshold_pct=20.0)
+    assert not any("[file]" in w for w in warns), warns
+
+
+def test_main_exits_zero_for_dry_run_history(tmp_path: Path) -> None:
+    """c7-c at the main() level: absent/corrupt are already covered via main()
+    (test_missing_file_exits_zero_no_crash, test_corrupt_line_is_skipped_not_crash);
+    dry-run was only exercised via analyze(), not through the CLI entrypoint.
+    """
+    hist = _write(tmp_path / "h.jsonl", [*_STABLE, _rec(999.0, status="dry-run")])
+    assert csr.main(["--history", str(hist)]) == 0
 
 
 def test_close_prompt_states_the_complete_run_criterion() -> None:

@@ -155,6 +155,57 @@ def _nodeid_seconds(rec: dict[str, Any]) -> dict[str, float]:
     return out
 
 
+def _file_seconds(rec: dict[str, Any]) -> dict[str, float]:
+    """Map file -> seconds from a record's ``top_files`` (robust to shape).
+
+    WOT-2026-393j: mirrors ``_nodeid_seconds`` but keys off ``top_files``
+    (WOT-2026-109a, aggregated per test FILE) instead of ``top_slowest``.
+    ``top_files`` is absent on pre-109a records -- that is the real shape of an
+    old run, not a malformed one -- so a missing/non-list field returns {}
+    rather than raising, letting the caller treat it as zero samples.
+    """
+    out: dict[str, float] = {}
+    top = rec.get("top_files")
+    if not isinstance(top, list):
+        return out
+    for entry in top:
+        if not isinstance(entry, dict):
+            continue
+        file_ = entry.get("file")
+        secs = entry.get("seconds")
+        if isinstance(file_, str) and isinstance(secs, (int, float)):
+            out[file_] = max(out.get(file_, 0.0), float(secs))
+    return out
+
+
+def _check_file_budgets(
+    current: dict[str, Any], history: list[dict[str, Any]], threshold_pct: float
+) -> list[str]:
+    """WARN strings for each current ``top_files`` entry that regressed (393j).
+
+    Per-FILE counterpart of ``_check_nodeids``, over the SAME comparable
+    ``history`` window the caller already built for the total-duration check
+    (ficha DoD b: same window). A file with fewer than ``MIN_NODEID_SAMPLES``
+    historic samples -- including every file on a history with no ``top_files``
+    at all (ficha risk: absent on old runs) -- is skipped, degrading silently
+    instead of emitting a false WARN or raising.
+    """
+    warns: list[str] = []
+    cur_map = _file_seconds(current)
+    for file_, cur_secs in sorted(cur_map.items(), key=lambda kv: -kv[1]):
+        samples = [s for r in history if (s := _file_seconds(r).get(file_)) is not None]
+        if len(samples) < MIN_NODEID_SAMPLES:
+            continue  # not enough history for this file to judge
+        baseline = statistics.median(samples)
+        delta = _pct_delta(cur_secs, baseline)
+        if delta is not None and delta > threshold_pct:
+            warns.append(
+                f"WARN [file] {file_}: {cur_secs:.2f}s vs median "
+                f"{baseline:.2f}s (+{delta:.1f}% > {threshold_pct:.0f}%)"
+            )
+    return warns
+
+
 def _pct_delta(current: float, baseline: float) -> float | None:
     """Percentage growth of ``current`` over ``baseline`` (None if baseline<=0)."""
     if baseline <= 0:
@@ -253,6 +304,7 @@ def analyze(
     if total:
         warns.append(total)
     warns.extend(_check_nodeids(current, history, threshold_pct))
+    warns.extend(_check_file_budgets(current, history, threshold_pct))
 
     sha = str(current.get("tested_commit_sha") or "?")[:10]
     # WOT-2026-043l: publish the denominator. A report that does not say how many
