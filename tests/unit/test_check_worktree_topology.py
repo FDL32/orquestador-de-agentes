@@ -199,9 +199,9 @@ def test_case_a_wot_dev_correct_workspace_exits_zero(tmp_path: Path) -> None:
 
 def test_case_b_wot_primary_detached_exits_one(tmp_path: Path) -> None:
     motor, _dev = _make_git_tree(tmp_path)
-    workspace = tmp_path / "orquestador_de_agentes_workspace"
+    workspace = tmp_path / "ws_session"
     workspace.mkdir()
-    _make_link(workspace, motor, "WOT", "orquestador_de_agentes_workspace")
+    _make_link(workspace, motor, "WOT", "ws_session")
 
     # cwd == motor (the detached primary checkout itself)
     exit_code, message = check_topology("WOT-2026-021g", motor, motor, workspace)
@@ -819,6 +819,43 @@ def test_wot_dev_main_still_valid_after_flight_support(tmp_path: Path) -> None:
     exit_code, message = check_topology("WOT-2026-027h", dev, motor, workspace)
     assert exit_code == 0, message
     assert "correcta" in message
+
+
+def _add_session_worktree(motor: Path, tmp_path: Path, branch: str, name: str) -> Path:
+    """Add a T3-session-type worktree whose branch is neither 'main' nor
+    'flight/<suffix>' (e.g. a triage branch 'triaje/tr318-20261206').
+
+    WOT-2026-126c: a T3 session branch is NOT canonical WOT topology; the
+    worktree basename does NOT end in _dev and the branch does not start
+    with 'flight/', mirroring a real session checkout."""
+    wt = tmp_path / name
+    subprocess.run(
+        ["git", "worktree", "add", "-b", branch, str(wt), "main"],
+        cwd=motor,
+        check=True,
+        capture_output=True,
+    )
+    return wt
+
+
+def test_session_branch_rejected_names_both_alternatives(tmp_path: Path) -> None:
+    """WOT-2026-126c DoD (b): una rama de sesion T3 (ni main, ni _dev/main, ni
+    flight/<suffix>) se rechaza con rc 1 y el mensaje nombra AMBAS
+    alternativas: _dev (scripts/setup_dev_worktree.ps1) y, como el ticket
+    tiene sufijo de vuelo, flight/<suffix>. Antes del fix el mensaje generico
+    solo nombraba _dev (evidencia de la ficha, rama tipo triaje/tr318-20261206)."""
+    motor, _dev = _make_git_tree(tmp_path)
+    workspace = tmp_path / "orquestador_de_agentes_workspace"
+    workspace.mkdir()
+    _make_link(workspace, motor, "WOT", "orquestador_de_agentes_workspace")
+    session = _add_session_worktree(
+        motor, tmp_path, "triaje/tr318-20261206", "orquestador_wt_session"
+    )
+
+    exit_code, message = check_topology("WOT-2026-124h", session, motor, workspace)
+    assert exit_code == 1, message
+    assert "_dev" in message and "setup_dev_worktree.ps1" in message
+    assert "flight/124h" in message
 
 
 # ---------------------------------------------------------------------------
