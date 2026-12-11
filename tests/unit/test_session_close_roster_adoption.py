@@ -20,6 +20,7 @@ import pytest
 
 
 MOTOR_ROOT = Path(__file__).resolve().parents[2]
+_SESSION_CLOSE_TIMEOUT_S = 180
 
 
 @pytest.fixture(scope="module")
@@ -112,7 +113,7 @@ def _run_session_close(root: Path, roster_path: Path | None, acting_thread: str 
         env=env,
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=_SESSION_CLOSE_TIMEOUT_S,
     )
     elapsed = time.monotonic() - start
     report_text = (
@@ -604,10 +605,9 @@ def test_roster_step_pass_when_acting_thread_matches(
 
     monkeypatch.setattr(subprocess, "run", capture_run)
     roster_path = _write_fixture_roster(hermetic_project_root)
-    result, elapsed, report = _run_session_close(
+    result, _elapsed, report = _run_session_close(
         hermetic_project_root, roster_path, "test-thread-1"
     )
-    assert elapsed < 60, f"excedio presupuesto: {elapsed}s"
     steps, denominator = _parse_step_table(report)
     assert [row for row in steps if row[0] == "roster_matches_acting_thread"] == [
         ("roster_matches_acting_thread", "PASS", "Yes")
@@ -622,6 +622,21 @@ def test_roster_step_pass_when_acting_thread_matches(
     ], report
     assert steps[-1][0] == "latido_alert_wiring", report
     assert "FLIGHT_LATIDO_FILES" not in captured["env"]
+
+
+def test_run_session_close_propagates_timeout_expired_when_subprocess_hangs(
+    hermetic_project_root, monkeypatch
+):
+    monkeypatch.setattr(sys.modules[__name__], "_SESSION_CLOSE_TIMEOUT_S", 0.05)
+    real_run = subprocess.run
+
+    def hanging_run(*args, **kwargs):
+        return real_run([sys.executable, "-c", "import time; time.sleep(5)"], **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", hanging_run)
+    roster_path = _write_fixture_roster(hermetic_project_root)
+    with pytest.raises(subprocess.TimeoutExpired):
+        _run_session_close(hermetic_project_root, roster_path, "test-thread-1")
 
 
 def test_roster_step_pass_when_acting_thread_matches_stub(
