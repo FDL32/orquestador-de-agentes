@@ -26,7 +26,6 @@ from runtime.project_root import clear_cache, resolve_project_root  # noqa: E402
 _prev_project_root = os.environ.get("AGENT_PROJECT_ROOT")
 try:
     _pre_parser = argparse.ArgumentParser(add_help=False)
-    _pre_parser.add_argument("--project-root")
     _pre_args, _ = _pre_parser.parse_known_args()
     _pre_root = getattr(_pre_args, "project_root", None)
     if _pre_root:

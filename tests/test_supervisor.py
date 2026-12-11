@@ -75,6 +75,12 @@ def test_supervisor_main_clears_project_root_cache_after_restore(monkeypatch, tm
 
 
 def test_supervisor_import_does_not_leave_project_root_override(monkeypatch, tmp_path):
+    """Keep the defensive property documented while the pre-parser branch is dead.
+
+    Regression note: this currently passes trivially because the pre-parser has
+    never registered ``--project-root`` since WOT-2026-070g. The assertion
+    protects the property if that branch is reactivated in a future ticket.
+    """
     previous = str(tmp_path / "previous")
     producer = tmp_path / "producer"
     producer.mkdir()
@@ -87,6 +93,7 @@ def test_supervisor_import_does_not_leave_project_root_override(monkeypatch, tmp
 
     try:
         importlib.reload(_ticket_supervisor)
+        assert getattr(_ticket_supervisor._pre_args, "project_root", None) is None
         assert os.environ["AGENT_PROJECT_ROOT"] == previous
     finally:
         monkeypatch.setattr(sys, "argv", ["pytest"])
