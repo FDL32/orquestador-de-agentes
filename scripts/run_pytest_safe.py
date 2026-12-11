@@ -3365,6 +3365,24 @@ def pytest_args_mode(raw_args: list[str]) -> str:
     return EXPLICIT_ARGS_MODE if strip_pytest_separator(raw_args) else DEFAULT_ARGS_MODE
 
 
+def explicit_test_files(raw_args: list[str]) -> list[str] | None:
+    """Extract explicit test-file/nodeid targets from pytest remainder args.
+
+    Before: ``raw_args`` contains the user's pytest arguments, optionally after
+        the ``--`` separator.
+    During: keeps only file/nodeid targets and ignores pytest option values.
+    After: returns normalized file targets, or ``None`` for discovery/options.
+    """
+    targets: list[str] = []
+    for argument in strip_pytest_separator(raw_args):
+        if argument.startswith("-"):
+            continue
+        file_name = argument.split("::", 1)[0].replace("\\", "/")
+        if file_name.endswith(".py"):
+            targets.append(file_name)
+    return targets or None
+
+
 def default_test_target() -> str:
     return "tests/"
 
@@ -3379,21 +3397,89 @@ def print_default_discovery_notice(args_mode: str) -> None:
     )
 
 
+def _resolve_all_level_lane(
+    args_mode: str,
+    registry_lane: tuple[str, ...],
+    requested_files: Iterable[str] | None,
+    meta: dict,
+) -> list[str] | None:
+    """Validate and select the explicit all-level lane before enabling xdist.
+
+    Before: the acceptance lane, pytest argument mode, and explicit targets
+        have been resolved by the caller.
+    During: invokes both lane guards and records a serial fallback reason for
+        discovery, missing targets, or mixed/out-of-lane selections.
+    After: returns only the selected parallel files, or ``None`` for serial.
+    """
+    if not registry_lane:
+        meta["fallback_reason"] = (
+            "xdist only for level=unit unless level=all has a current acceptance lane"
+        )
+        return None
+    if args_mode == DEFAULT_ARGS_MODE:
+        meta["fallback_reason"] = (
+            "level=all default_discovery remains serial, even with "
+            "an acceptance registry"
+        )
+        return None
+    candidates = list(requested_files or [])
+    if not candidates:
+        meta["fallback_reason"] = (
+            "level=all requires explicit test files in the declared parallel lane"
+        )
+        return None
+    selected_lane, serial_lane = select_parallel_lane(candidates, registry_lane)
+    try:
+        validate_parallel_lane(
+            candidates,
+            registry_lane,
+            parallel_nodeids=selected_lane,
+        )
+    except ValueError as exc:
+        meta["fallback_reason"] = str(exc)
+        return None
+    if serial_lane:
+        meta["fallback_reason"] = (
+            "level=all explicit targets include files outside the declared "
+            f"parallel lane: {serial_lane}"
+        )
+        return None
+    return selected_lane
+
+
+def _parse_xdist_workers(requested: str, meta: dict) -> int | None:
+    """Parse a requested worker count and record invalid values."""
+    raw = requested.strip().lower()
+    if raw == "auto":
+        cpu = os.cpu_count() or 2
+        return min(8, max(2, cpu // 2))
+    try:
+        workers = int(raw)
+    except ValueError:
+        meta["fallback_reason"] = f"invalid --xdist-workers value {requested!r}"
+        return None
+    if workers < 2:
+        meta["fallback_reason"] = f"xdist needs >=2 workers (got {workers})"
+        return None
+    return workers
+
+
 def resolve_xdist(
     requested: str | None,
     level: str,
     args_mode: str,
     *,
     acceptance: ShardAcceptanceRegistry | None = None,
+    requested_files: Iterable[str] | None = None,
 ) -> tuple[int | None, dict]:
     """Decide whether xdist runs, with an auditable fallback (WOT-2026-011e).
 
     Before: ``requested`` is the raw --xdist-workers value (None == not asked).
     During: xdist is enabled for the historic unit/default-discovery contract,
         or for level=all only when a validated aligerado registry declares a
-        non-empty lane. The all-level registry path always selects loadfile.
-        Any other scope (integration, explicit/focal args, bad value) falls
-        back to serial with a stable reason.
+        non-empty lane and the explicit requested files are contained in it.
+        The all-level registry path selects loadfile only for that subset;
+        default discovery and mixed/out-of-lane targets stay serial.
     After: returns (workers or None, metadata dict). workers is None == serial.
         Never silently pass-opens: the metadata always carries why.
     """
@@ -3410,37 +3496,37 @@ def resolve_xdist(
     registry_lane: tuple[str, ...] = ()
     if acceptance is not None:
         registry_lane = acceptance.parallel_files
-    if level != "unit" and not (level == "all" and registry_lane):
+    selected_lane: list[str] | None = None
+    if level == "all":
+        selected_lane = _resolve_all_level_lane(
+            args_mode,
+            registry_lane,
+            requested_files,
+            meta,
+        )
+        if selected_lane is None:
+            return None, meta
+    elif level != "unit":
         meta["fallback_reason"] = (
             "xdist only for level=unit unless level=all has a current "
             f"acceptance lane (got level={level!r})"
         )
         return None, meta
-    if args_mode != DEFAULT_ARGS_MODE:
+    if level == "unit" and args_mode != DEFAULT_ARGS_MODE:
         meta["fallback_reason"] = (
             f"xdist only for default-discovery subset (got args_mode={args_mode!r})"
         )
         return None, meta
 
-    raw = requested.strip().lower()
-    if raw == "auto":
-        cpu = os.cpu_count() or 2
-        workers = min(8, max(2, cpu // 2))
-    else:
-        try:
-            workers = int(raw)
-        except ValueError:
-            meta["fallback_reason"] = f"invalid --xdist-workers value {requested!r}"
-            return None, meta
-        if workers < 2:
-            meta["fallback_reason"] = f"xdist needs >=2 workers (got {workers})"
-            return None, meta
+    workers = _parse_xdist_workers(requested, meta)
+    if workers is None:
+        return None, meta
 
     meta["enabled"] = True
     meta["workers"] = workers
     if level == "all":
         meta["dist"] = "loadfile"
-        meta["parallel_files"] = list(registry_lane)
+        meta["parallel_files"] = selected_lane or []
     return workers, meta
 
 
@@ -3852,6 +3938,7 @@ def main() -> int:  # noqa: C901
             )
 
     args_mode = pytest_args_mode(raw_pytest_args)
+    requested_files = explicit_test_files(raw_pytest_args)
     pytest_args = normalize_pytest_args(raw_pytest_args, args.level)
     # WOT-2026-011e: opt-in xdist for an explicit unit subset only; auditable
     # fallback to serial otherwise. Never touches the canonical close path.
@@ -3860,6 +3947,7 @@ def main() -> int:  # noqa: C901
         args.level,
         args_mode,
         acceptance=acceptance,
+        requested_files=requested_files,
     )
     xdist_flags = ["-n", str(xdist_workers)] if xdist_workers else []
     if xdist_workers and xdist_meta.get("dist") == "loadfile":

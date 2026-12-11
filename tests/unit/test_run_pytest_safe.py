@@ -834,7 +834,46 @@ def test_xdist_falls_back_to_serial_on_level_all() -> None:
 def test_xdist_loadfile_is_enabled_for_all_only_with_current_lane(
     tmp_path: Path,
 ) -> None:
-    """k-d: all-level loadfile needs a valid registry and declared lane."""
+    """k-d: explicit all-level files inside the lane enable loadfile."""
+    mod = load_runner_module()
+    path = tmp_path / "acceptance.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "protocol": "aligerado",
+                "status": "accepted",
+                "guarantees": {
+                    "parallel_pass_repeated": {"passed": True, "runs": 2},
+                    "serial_closing_suite": {"passed": True},
+                    "collection_hash_matches_serial": {"passed": True},
+                    "per_test_comparison": {"passed": True},
+                    "worker_state_leak_detector": {"passed": True},
+                    "worker_session_tmp_isolation": {"passed": True},
+                },
+                "parallel_lane": ["tests/unit/test_heavy.py"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry = mod.load_shard_acceptance_registry(path)
+    workers, meta = mod.resolve_xdist(
+        "2",
+        "all",
+        mod.EXPLICIT_ARGS_MODE,
+        acceptance=registry,
+        requested_files=["tests/unit/test_heavy.py"],
+    )
+    assert workers == 2
+    assert meta["enabled"] is True
+    assert meta["dist"] == "loadfile"
+    assert meta["parallel_files"] == ["tests/unit/test_heavy.py"]
+
+
+def test_xdist_loadfile_registered_default_discovery_stays_serial(
+    tmp_path: Path,
+) -> None:
+    """k-f: all-level default discovery is always the serial close path."""
     mod = load_runner_module()
     path = tmp_path / "acceptance.json"
     path.write_text(
@@ -863,10 +902,9 @@ def test_xdist_loadfile_is_enabled_for_all_only_with_current_lane(
         mod.DEFAULT_ARGS_MODE,
         acceptance=registry,
     )
-    assert workers == 2
-    assert meta["enabled"] is True
-    assert meta["dist"] == "loadfile"
-    assert meta["parallel_files"] == ["tests/unit/test_heavy.py"]
+    assert workers is None
+    assert meta["enabled"] is False
+    assert "default_discovery" in meta["fallback_reason"]
 
 
 def test_xdist_loadfile_without_acceptance_registry_stays_serial() -> None:
