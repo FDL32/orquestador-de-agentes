@@ -3093,6 +3093,30 @@ def test_055l_motor_lens_scope_does_not_count(monkeypatch):
     assert v["ok"] is False
 
 
+def test_055l_mutation_verify_lens_scope_count_protects_blinded_lens(monkeypatch):
+    """Clausula (d), mutation-verify: el bucle base (conteo real) cae por
+    suelo de ambito ante una lente cegada a motor por el override; el
+    mutante que elimina el conteo por ``lens_scope`` (sustituye
+    ``has_substantive_destination_lens`` por un ``True`` fijo, como si la
+    lente cegada pasara desapercibida) deja pasar esa misma ronda. Restaurar
+    el conteo real (deshacer el monkeypatch) vuelve a bloquearla."""
+    row = _rs_row("BA03")
+    row["lens_scope"] = "motor"  # cegada por override: debia ser destino
+    second = _rs_row("BA07")
+    second["lens_scope"] = "motor"
+
+    base = _rs_audit(monkeypatch, [row, second], require_destino_lens=True)
+    assert base["ok"] is False
+
+    monkeypatch.setattr(cle, "has_substantive_destination_lens", lambda *a, **k: True)
+    mutado = _rs_audit(monkeypatch, [row, second], require_destino_lens=True)
+    assert mutado["ok"] is True
+
+    monkeypatch.undo()
+    restaurado = _rs_audit(monkeypatch, [row, second], require_destino_lens=True)
+    assert restaurado["ok"] is False
+
+
 def _rs_not_eligible(v):
     return {x["backend_key"]: x["reason"] for x in v["not_eligible_backends"]}
 

@@ -2682,10 +2682,10 @@ def resolve_lens_repo_root(
         opcionalmente, `repo_scope: "destino"`); `backend_cfg` es su entrada de
         `backends` (puede declarar `repo_root` explicito, contrato 038o);
         `project_root` es el destino-rol ya resuelto por el caller, o None.
-    During: decide por precedencia -- `repo_root` explicito del backend, canal sin
-        filesystem, override de ambito, perfil que no pide destino, y por ultimo
-        la resolucion del destino desde `project_root` o `AGENT_PROJECT_ROOT`.
-        No lee ningun fichero ni lanza procesos.
+    During: decide por precedencia -- canal sin filesystem, `repo_root`
+        explicito del backend, override de ambito, perfil que no pide destino,
+        y por ultimo la resolucion del destino desde `project_root` o
+        `AGENT_PROJECT_ROOT`. No lee ningun fichero ni lanza procesos.
     After: retorna `(cwd_o_None, scope)`. NUNCA lanza: un ticket code-only, o
         un vuelo sin destino resoluble, cae a la conducta heredada (el hijo
         hereda el cwd del padre) en vez de empezar a fallar -- es el
