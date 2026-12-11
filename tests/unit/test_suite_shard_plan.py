@@ -12,6 +12,41 @@ SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import suite_shard_plan as sp  # noqa: E402
+from scripts import run_pytest_safe as rps  # noqa: E402
+
+
+def test_parallel_lane_contains_only_declared_files() -> None:
+    """k-e: undeclared files are deterministically assigned to serial."""
+    nodeids = [
+        "tests/unit/test_heavy_b.py::test_two",
+        "tests/unit/test_serial.py::test_one",
+        "tests/unit/test_heavy_a.py::test_three",
+    ]
+    parallel, serial = rps.select_parallel_lane(
+        nodeids,
+        ["tests/unit/test_heavy_a.py", "tests/unit/test_heavy_b.py"],
+    )
+    assert parallel == [
+        "tests/unit/test_heavy_a.py::test_three",
+        "tests/unit/test_heavy_b.py::test_two",
+    ]
+    assert serial == ["tests/unit/test_serial.py::test_one"]
+
+
+def test_parallel_lane_rejects_an_undeclared_file_in_parallel_selection() -> None:
+    """k-e mutant: an undeclared file cannot enter the parallel lane."""
+    with pytest.raises(ValueError, match="no declarado"):
+        rps.validate_parallel_lane(
+            [
+                "tests/unit/test_heavy.py::test_one",
+                "tests/unit/test_serial.py::test_two",
+            ],
+            ["tests/unit/test_heavy.py"],
+            parallel_nodeids=[
+                "tests/unit/test_heavy.py::test_one",
+                "tests/unit/test_serial.py::test_two",
+            ],
+        )
 
 
 def test_unknown_files_are_kept_in_one_serial_shard() -> None:

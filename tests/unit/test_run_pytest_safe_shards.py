@@ -367,17 +367,96 @@ def test_serial_default_is_byte_equivalent_to_base_shape(
 def test_shards_gt_one_is_blocked_before_any_runner_side_effect(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """B: real concurrency is fail-closed until both 069h acceptances."""
+    """k-a: absent acceptance registry keeps real concurrency fail-closed."""
     monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--shards", "2"])
 
     def side_effect():
         raise AssertionError("the guard must run before runner side effects")
 
     monkeypatch.setattr(rps, "ensure_runtime_dir", side_effect)
-    assert rps.main() != 0
+    assert rps.main() == rps.EX_SHARDS_BLOCKED
     output = capsys.readouterr()
     assert "WOT-2026-069h" in output.err
-    assert "concurrencia real" in output.err
+    assert "registro de aceptacion" in output.err
+    assert "ausente" in output.err
+
+
+def _acceptance_registry(**overrides: object) -> dict[str, object]:
+    """Return a complete synthetic WOT-2026-393k acceptance registry."""
+    guarantees = {
+        "parallel_pass_repeated": {"passed": True, "runs": 2},
+        "serial_closing_suite": {"passed": True},
+        "collection_hash_matches_serial": {"passed": True},
+        "per_test_comparison": {"passed": True},
+        "worker_state_leak_detector": {"passed": True},
+        "worker_session_tmp_isolation": {
+            "passed": True,
+            "evidence": "tests/conftest.py::ProjectTmpPathFactory",
+        },
+    }
+    registry: dict[str, object] = {
+        "schema_version": 1,
+        "protocol": "aligerado",
+        "status": "accepted",
+        "guarantees": guarantees,
+        "parallel_lane": [
+            "tests/unit/test_heavy_a.py",
+            "tests/unit/test_heavy_b.py",
+        ],
+    }
+    registry.update(overrides)
+    return registry
+
+
+def test_valid_acceptance_registry_allows_shards_past_this_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """k-b: a current synthetic registry is accepted before runner effects."""
+    registry_path = tmp_path / "acceptance.json"
+    registry_path.write_text(json.dumps(_acceptance_registry()), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_pytest_safe.py",
+            "--shards",
+            "2",
+            "--shard-acceptance-registry",
+            str(registry_path),
+        ],
+    )
+
+    def side_effect():
+        raise AssertionError("the acceptance guard must have passed")
+
+    monkeypatch.setattr(rps, "ensure_runtime_dir", side_effect)
+    with pytest.raises(AssertionError, match="acceptance guard"):
+        rps.main()
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "parallel_pass_repeated",
+        "serial_closing_suite",
+        "collection_hash_matches_serial",
+        "per_test_comparison",
+        "worker_state_leak_detector",
+        "worker_session_tmp_isolation",
+    ],
+)
+def test_acceptance_registry_requires_each_guarantee(
+    missing: str, tmp_path: Path
+) -> None:
+    """k-c: every one of the six guarantees is independently mandatory."""
+    payload = _acceptance_registry()
+    guarantees = dict(payload["guarantees"])
+    del guarantees[missing]
+    payload["guarantees"] = guarantees
+    path = tmp_path / f"missing-{missing}.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert rps.load_shard_acceptance_registry(path) is None
 
 
 def test_one_shard_is_allowed_and_default_flag_is_off(

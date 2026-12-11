@@ -114,6 +114,191 @@ LAST_RUN_LOG = _LazyPath(lambda: RUNTIME_DIR.resolve() / "last-run.log")
 LAST_RUN_JSON = _LazyPath(lambda: RUNTIME_DIR.resolve() / "last-run.json")
 
 
+@dataclasses.dataclass(frozen=True)
+class ShardAcceptanceRegistry:
+    """Validated WOT-2026-393k acceptance data.
+
+    Before: a JSON object has been loaded from the configured registry path.
+    During: the schema, all six guarantees, and the deterministic lane are
+        validated before this value is created.
+    After: callers can use ``parallel_files`` as the only accepted parallel
+        lane; invalid or absent registries never produce this object.
+    """
+
+    path: Path
+    schema_version: int
+    protocol: str
+    parallel_files: tuple[str, ...]
+    guarantees: frozenset[str]
+
+
+def shard_acceptance_registry_path(path: str | Path | None = None) -> Path:
+    """Resolve the acceptance registry from CLI, environment, or default.
+
+    Before: ``path`` is an optional explicit registry location.
+    During: explicit path wins, then ``PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY``,
+        then the absent-by-default project config path.
+    After: returns an absolute path without performing I/O.
+    """
+    candidate = path
+    if candidate is None:
+        candidate = os.environ.get(SHARD_ACCEPTANCE_REGISTRY_ENV)
+    if not candidate:
+        candidate = Path(PROJECT_ROOT) / DEFAULT_SHARD_ACCEPTANCE_REGISTRY
+    return Path(candidate).expanduser().resolve()
+
+
+def _normalise_test_file(value: object) -> str | None:
+    """Return a safe repository-relative test file path, or ``None``."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip().replace("\\", "/")
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:/", raw):
+        return None
+    parts = raw.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _validate_acceptance_guarantees(payload: dict) -> tuple[bool, str]:
+    """Validate all six mandatory acceptance guarantees.
+
+    Before: ``payload`` is a decoded registry object.
+    During: checks each named guarantee and the required two parallel runs.
+    After: returns a stable failure reason or ``(True, "ok")``.
+    """
+    guarantees = payload.get("guarantees")
+    if not isinstance(guarantees, dict):
+        return False, "falta guarantees"
+    for key in SHARD_ACCEPTANCE_GUARANTEES:
+        value = guarantees.get(key)
+        if not isinstance(value, dict) or value.get("passed") is not True:
+            return False, f"falta garantia {key}"
+        if key == "parallel_pass_repeated" and value.get("runs") != 2:
+            return False, "parallel_pass_repeated requiere runs=2"
+    return True, "ok"
+
+
+def _validate_acceptance_lane(payload: dict) -> tuple[bool, str]:
+    """Validate the non-empty relative deterministic parallel lane.
+
+    Before: ``payload`` is a decoded registry object.
+    During: normalizes paths and rejects absolute, duplicate, or empty entries.
+    After: returns a stable failure reason or ``(True, "ok")``.
+    """
+    lane = payload.get("parallel_lane")
+    if not isinstance(lane, list) or not lane:
+        return False, "parallel_lane vacio o ausente"
+    normalised = [_normalise_test_file(item) for item in lane]
+    if any(item is None for item in normalised):
+        return False, "parallel_lane contiene una ruta no relativa"
+    if len(set(normalised)) != len(normalised):
+        return False, "parallel_lane contiene duplicados"
+    return True, "ok"
+
+
+def validate_shard_acceptance_registry(payload: object) -> tuple[bool, str]:
+    """Validate the versioned six-guarantee acceptance schema.
+
+    Before: ``payload`` is decoded JSON, possibly malformed or incomplete.
+    During: requires schema version 1, the aligerado protocol, accepted status,
+        all six passed guarantees, and a non-empty relative parallel lane.
+    After: returns ``(True, "ok")`` only for a registry safe to consume.
+    """
+    if not isinstance(payload, dict):
+        return False, "el JSON no contiene un objeto"
+    if payload.get("schema_version") != SHARD_ACCEPTANCE_SCHEMA_VERSION:
+        return False, "schema_version no soportada"
+    if payload.get("protocol") != "aligerado":
+        return False, "protocol no es aligerado"
+    if payload.get("status") not in {"accepted", "vigente"}:
+        return False, "status no es accepted/vigente"
+
+    valid, reason = _validate_acceptance_guarantees(payload)
+    if not valid:
+        return False, reason
+    return _validate_acceptance_lane(payload)
+
+
+def _load_shard_acceptance_registry(
+    path: str | Path | None = None,
+) -> tuple[ShardAcceptanceRegistry | None, str, Path]:
+    """Load and validate the configured acceptance registry fail-closed."""
+    registry_path = shard_acceptance_registry_path(path)
+    try:
+        raw = json.loads(registry_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "ausente", registry_path
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        return None, f"ilegible ({exc})", registry_path
+
+    valid, reason = validate_shard_acceptance_registry(raw)
+    if not valid:
+        return None, f"invalido ({reason})", registry_path
+    lane = tuple(_normalise_test_file(item) for item in raw["parallel_lane"])
+    return (
+        ShardAcceptanceRegistry(
+            path=registry_path,
+            schema_version=raw["schema_version"],
+            protocol=raw["protocol"],
+            parallel_files=lane,
+            guarantees=frozenset(raw["guarantees"]),
+        ),
+        "ok",
+        registry_path,
+    )
+
+
+def load_shard_acceptance_registry(
+    path: str | Path | None = None,
+) -> ShardAcceptanceRegistry | None:
+    """Return the validated acceptance registry, or ``None`` fail-closed."""
+    registry, _, _ = _load_shard_acceptance_registry(path)
+    return registry
+
+
+def select_parallel_lane(
+    nodeids: Iterable[str], declared_files: Iterable[str]
+) -> tuple[list[str], list[str]]:
+    """Split nodeids deterministically into declared parallel and serial lanes.
+
+    Before: ``nodeids`` is a collected test set and ``declared_files`` is the
+        versioned heavy-file allowlist.
+    During: compares normalized file portions and sorts both lanes by nodeid.
+    After: no nodeid outside the allowlist can appear in the parallel lane.
+    """
+    declared = {_normalise_test_file(item) for item in declared_files}
+    if None in declared:
+        raise ValueError("parallel lane contiene una ruta no relativa")
+    parallel: list[str] = []
+    serial: list[str] = []
+    for nodeid in nodeids:
+        file_name = _normalise_test_file(str(nodeid).split("::", 1)[0])
+        if file_name in declared:
+            parallel.append(nodeid)
+        else:
+            serial.append(nodeid)
+    return sorted(parallel), sorted(serial)
+
+
+def validate_parallel_lane(
+    nodeids: Iterable[str],
+    declared_files: Iterable[str],
+    *,
+    parallel_nodeids: Iterable[str],
+) -> None:
+    """Reject any proposed parallel nodeid outside the declared file lane."""
+    declared = {_normalise_test_file(item) for item in declared_files}
+    known = set(nodeids)
+    for nodeid in parallel_nodeids:
+        if nodeid not in known:
+            raise ValueError(f"nodeid no colectado: {nodeid}")
+        file_name = _normalise_test_file(str(nodeid).split("::", 1)[0])
+        if file_name not in declared:
+            raise ValueError(f"fichero no declarado en carril paralelo: {file_name}")
+
+
 @functools.lru_cache(maxsize=1)
 def _resolve_git_common_dir() -> Path | None:
     """Resolve the ``.git`` common dir shared by every worktree of this repo.
@@ -233,9 +418,20 @@ EX_RELEVO_IN_PROGRESS = 76
 # WOT-2026-370b: shard concurrency is intentionally fail-closed until the two
 # WOT-2026-069h acceptance passes are complete.
 EX_SHARDS_BLOCKED = 79
+SHARD_ACCEPTANCE_REGISTRY_ENV = "PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY"
+DEFAULT_SHARD_ACCEPTANCE_REGISTRY = ".agent/config/shard_acceptance_registry.json"
+SHARD_ACCEPTANCE_SCHEMA_VERSION = 1
+SHARD_ACCEPTANCE_GUARANTEES = (
+    "parallel_pass_repeated",
+    "serial_closing_suite",
+    "collection_hash_matches_serial",
+    "per_test_comparison",
+    "worker_state_leak_detector",
+    "worker_session_tmp_isolation",
+)
 SHARDS_BLOCKED_MESSAGE = (
     "WOT-2026-069h: la concurrencia real de shards queda bloqueada hasta "
-    "sus dos pasadas de aceptacion; esta version solo permite --shards 1."
+    "que exista un registro de aceptacion aligerada vigente."
 )
 # WOT-2026-021w: append-only run-history (one JSON line per run). Lives under the
 # already-gitignored RUNTIME_DIR (.gitignore .agent/runtime/pytest-safe/), so it
@@ -2970,7 +3166,18 @@ def parse_args() -> argparse.Namespace:
         metavar="N",
         help=(
             "WOT-2026-370b: solicita N shards. El valor por defecto es 1; "
-            "la concurrencia real N>1 queda bloqueada por WOT-2026-069h."
+            "la concurrencia real N>1 requiere el registro de aceptacion "
+            "aligerada de WOT-2026-393k."
+        ),
+    )
+    parser.add_argument(
+        "--shard-acceptance-registry",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Ruta al registro versionado de aceptacion aligerada. Si se omite, "
+            f"usa {SHARD_ACCEPTANCE_REGISTRY_ENV} o "
+            f"{DEFAULT_SHARD_ACCEPTANCE_REGISTRY}."
         ),
     )
     parser.add_argument(
@@ -3173,15 +3380,20 @@ def print_default_discovery_notice(args_mode: str) -> None:
 
 
 def resolve_xdist(
-    requested: str | None, level: str, args_mode: str
+    requested: str | None,
+    level: str,
+    args_mode: str,
+    *,
+    acceptance: ShardAcceptanceRegistry | None = None,
 ) -> tuple[int | None, dict]:
     """Decide whether xdist runs, with an auditable fallback (WOT-2026-011e).
 
     Before: ``requested`` is the raw --xdist-workers value (None == not asked).
-    During: xdist is enabled ONLY for an explicit unit subset
-        (level == "unit" AND args_mode == default discovery). Any other scope
-        (integration/all, explicit/focal args, bad value) falls back to serial
-        with a stable reason. "auto" maps to min(8, max(2, cpu//2)).
+    During: xdist is enabled for the historic unit/default-discovery contract,
+        or for level=all only when a validated aligerado registry declares a
+        non-empty lane. The all-level registry path always selects loadfile.
+        Any other scope (integration, explicit/focal args, bad value) falls
+        back to serial with a stable reason.
     After: returns (workers or None, metadata dict). workers is None == serial.
         Never silently pass-opens: the metadata always carries why.
     """
@@ -3195,8 +3407,14 @@ def resolve_xdist(
     if requested is None:
         meta["fallback_reason"] = "not_requested"
         return None, meta
-    if level != "unit":
-        meta["fallback_reason"] = f"xdist only for level=unit (got level={level!r})"
+    registry_lane: tuple[str, ...] = ()
+    if acceptance is not None:
+        registry_lane = acceptance.parallel_files
+    if level != "unit" and not (level == "all" and registry_lane):
+        meta["fallback_reason"] = (
+            "xdist only for level=unit unless level=all has a current "
+            f"acceptance lane (got level={level!r})"
+        )
         return None, meta
     if args_mode != DEFAULT_ARGS_MODE:
         meta["fallback_reason"] = (
@@ -3220,6 +3438,9 @@ def resolve_xdist(
 
     meta["enabled"] = True
     meta["workers"] = workers
+    if level == "all":
+        meta["dist"] = "loadfile"
+        meta["parallel_files"] = list(registry_lane)
     return workers, meta
 
 
@@ -3559,10 +3780,14 @@ def check_canonical_state_leak(snapshot: dict[str, str]) -> list[str]:  # noqa: 
 
 def main() -> int:  # noqa: C901
     args = parse_args()
-    if args.shards > 1:
+    acceptance, acceptance_reason, acceptance_path = _load_shard_acceptance_registry(
+        args.shard_acceptance_registry
+    )
+    if args.shards > 1 and acceptance is None:
         print(
             f"[pytest-safe] BLOQUEADO (exit {EX_SHARDS_BLOCKED}): "
-            f"{SHARDS_BLOCKED_MESSAGE}",
+            f"{SHARDS_BLOCKED_MESSAGE} Registro de aceptacion ausente o "
+            f"invalido en {acceptance_path} ({acceptance_reason}).",
             file=sys.stderr,
         )
         return EX_SHARDS_BLOCKED
@@ -3630,8 +3855,15 @@ def main() -> int:  # noqa: C901
     pytest_args = normalize_pytest_args(raw_pytest_args, args.level)
     # WOT-2026-011e: opt-in xdist for an explicit unit subset only; auditable
     # fallback to serial otherwise. Never touches the canonical close path.
-    xdist_workers, xdist_meta = resolve_xdist(args.xdist_workers, args.level, args_mode)
+    xdist_workers, xdist_meta = resolve_xdist(
+        args.xdist_workers,
+        args.level,
+        args_mode,
+        acceptance=acceptance,
+    )
     xdist_flags = ["-n", str(xdist_workers)] if xdist_workers else []
+    if xdist_workers and xdist_meta.get("dist") == "loadfile":
+        xdist_flags.extend(["--dist", "loadfile"])
     # CTL-2026-007b (Fase 2.4): run the suite with the delivery repo's
     # interpreter so the destination's deps are present. Falls back to
     # sys.executable for the motor/single-repo case.
