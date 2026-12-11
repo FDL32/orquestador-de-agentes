@@ -309,6 +309,8 @@ ADMISSION_6P_RETROACTIVE_EXEMPT = frozenset(
         ("WOT-2026-232b", "e27d130640ee", "LENTES_TR_NO_CONFORME"),
         ("WOT-2026-231f", "397be8a9e923", "LENTES_TR_NO_CONFORME"),
         ("WOT-2026-175d", "b0bd43aa083a", "LENTES_TR_NO_CONFORME"),
+        # DEC 2026-12-10T23:28:22Z, messageId e867021f-15f1-4dbd-a473-9b8670dbbd78 (usuario): "1. hacemos excencion". WOT-2026-392a.
+        ("WOT-2026-127i", "ff49ab446381", "ID_EN_OTRA_RAMA"),
         # Ampliacion DEC 2026-11-27, messageId bc710729-b42c-470a-94ab-7baf8ef2f2db
         # (usuario): los 2 hallazgos del commit de alta de 231e. El RECIBO_INCOHERENTE
         # no lleva candidato_id porque su recibo no parsea como JSON: su clave real
@@ -2430,6 +2432,8 @@ def _exemption_dec(candidate_id: str | None) -> str:
         return "DEC bd521da6 (WOT-2026-262a)"
     if candidate_id in {"WOT-2026-088p", "WOT-2026-141b"}:
         return "DEC 5be64f90 (WOT-2026-231r)"
+    if candidate_id == "WOT-2026-127i":
+        return "DEC e867021f (WOT-2026-392a)"
     return "DEC 5ed73b6a (WOT-2026-161c)"
 
 

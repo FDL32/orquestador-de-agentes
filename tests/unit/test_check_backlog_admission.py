@@ -4629,6 +4629,69 @@ def test_6p_262a_same_id_other_sha_still_fails():
     assert lines == []
 
 
+def test_6p_392a_exact_tuple_degrades_to_warn():
+    """La tupla exacta de 392a degrada ID_EN_OTRA_RAMA a WARN retroactivo."""
+    finding = {
+        "candidato_id": "WOT-2026-127i",
+        "commit": "ff49ab446381deadbeef",
+        "veredicto": cba.VER_OTRA_RAMA,
+        "motivos": [],
+    }
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption([finding], lines) == 1
+    assert finding["veredicto"] == cba.VER_ADMISSION_WARN_RETROACTIVE
+    assert finding["veredicto_original"] == cba.VER_OTRA_RAMA
+    assert lines == [
+        "ALTA WOT-2026-127i en ff49ab446381 -> VEREDICTO: "
+        "ADMISSION_6P_WARN_RETROACTIVE: ID_EN_OTRA_RAMA; "
+        "exencion retroactiva DEC e867021f (WOT-2026-392a)"
+    ]
+
+
+def test_6p_392a_same_id_other_sha_or_verdict_still_fails():
+    """La exencion de 392a no casa si cambia el sha o el veredicto."""
+    findings = [
+        {
+            "candidato_id": "WOT-2026-127i",
+            "commit": "0" * 12,
+            "veredicto": cba.VER_OTRA_RAMA,
+            "motivos": [],
+        },
+        {
+            "candidato_id": "WOT-2026-127i",
+            "commit": "ff49ab446381deadbeef",
+            "veredicto": cba.VER_SIN_RECIBO,
+            "motivos": [],
+        },
+    ]
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption(findings, lines) == 0
+    assert [finding["veredicto"] for finding in findings] == [
+        cba.VER_OTRA_RAMA,
+        cba.VER_SIN_RECIBO,
+    ]
+    assert all("veredicto_original" not in finding for finding in findings)
+    assert lines == []
+
+
+def test_6p_392a_sibling_candidate_same_sha_still_fails():
+    """La exencion de 392a no se propaga al candidato hermano 127j."""
+    finding = {
+        "candidato_id": "WOT-2026-127j",
+        "commit": "ff49ab446381deadbeef",
+        "veredicto": cba.VER_OTRA_RAMA,
+        "motivos": [],
+    }
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption([finding], lines) == 0
+    assert finding["veredicto"] == cba.VER_OTRA_RAMA
+    assert "veredicto_original" not in finding
+    assert lines == []
+
+
 @pytest.mark.parametrize(
     "candidate_id, expected",
     [
@@ -4639,6 +4702,7 @@ def test_6p_262a_same_id_other_sha_still_fails():
         ("WOT-2026-088p", "DEC 5be64f90 (WOT-2026-231r)"),
         ("WOT-2026-141b", "DEC 5be64f90 (WOT-2026-231r)"),
         ("WOT-2026-232b", "DEC 5ed73b6a (WOT-2026-161c)"),
+        ("WOT-2026-127i", "DEC e867021f (WOT-2026-392a)"),
     ],
 )
 def test_6p_exemption_dec_preserves_named_decisions(candidate_id, expected):
@@ -4747,7 +4811,7 @@ def test_6p_exempt_list_contract_is_the_closed_18():
     """(d) la lista es cerrada: 18 tuplas bien formadas, incluidas las cuatro
     de 262a y la tupla sin id de RECIBO_INCOHERENTE."""
     exempt = cba.ADMISSION_6P_RETROACTIVE_EXEMPT
-    assert len(exempt) == 18
+    assert len(exempt) == 19
     for candidate_id, sha12, verdict in exempt:
         if candidate_id is None:
             assert (sha12, verdict) == ("2ef767a50dcb", cba.VER_INCOHERENTE)
@@ -4758,6 +4822,7 @@ def test_6p_exempt_list_contract_is_the_closed_18():
     assert cba.VER_ADMISSION_WARN_RETROACTIVE not in cba.FAIL_VERDICTS
     assert sum(1 for entry in exempt if entry[0] is None) == 1
     assert ("WOT-2026-231e", "2ef767a50dcb", "SIN_RECIBO") in exempt
+    assert ("WOT-2026-127i", "ff49ab446381", cba.VER_OTRA_RAMA) in exempt
     # WOT-2026-231r: solo el commit de alta exacto de 141b, y solo c-14.
     assert [entry for entry in exempt if entry[0] == "WOT-2026-141b"] == [
         ("WOT-2026-141b", "b54bf8cb23db", "LENTES_TR_NO_CONFORME")
