@@ -37,6 +37,33 @@ def _write_history(path: Path, rows: list[dict]) -> None:
     )
 
 
+def _write_producer_registry(repo: Path, content: str) -> None:
+    """Create the producer-registry fixture consumed by preflight tests."""
+    registry = repo / ".agent" / "config" / "producer_registry.yaml"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(content, encoding="utf-8")
+
+
+def _write_registry_guard_test(repo: Path) -> str:
+    """Create the node-id selected by producer-registry citations."""
+    test_file = repo / "tests" / "unit" / "test_check_producer_registry.py"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text(
+        "def test_registry_guard():\n    assert True\n", encoding="utf-8"
+    )
+    return "tests/unit/test_check_producer_registry.py::test_registry_guard"
+
+
+def _init_fixture_git(repo: Path, *paths: str) -> None:
+    """Initialize Git so production test census sees the fixture tests."""
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    if paths:
+        _git(repo, "add", *paths)
+        _git(repo, "commit", "-q", "-m", "initial")
+
+
 @pytest.mark.parametrize(
     ("label", "rows", "expected_status", "cause_fragment"),
     [
@@ -710,3 +737,231 @@ def test_d06_execute_true_detects_a_seeded_mutant_before_any_canonical_suite_inv
     assert "tests/test_calc.py::test_add" in executed["candidates"]
     assert executed["execution"]["status"] == "red"
     assert executed["execution"]["first_red"]["candidate"] == "tests/test_calc.py"
+
+
+def test_t3_a_literal_producer_citation_includes_registry_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A changed cited producer selects the registry guard, and only the new source does."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    nodeid = _write_registry_guard_test(repo)
+    _write_producer_registry(
+        repo,
+        "productores:\n"
+        "  - ruta_o_patron: scripts/flight/ctx_tick.py\n"
+        "    script_linea: 'scripts/flight/ctx_tick.py:235'\n",
+    )
+    _init_fixture_git(
+        repo,
+        ".agent/config/producer_registry.yaml",
+        "tests/unit/test_check_producer_registry.py",
+    )
+
+    report = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        changed_files=["scripts/flight/ctx_tick.py"],
+        execute=False,
+    )
+    assert nodeid in report["candidates"]
+    assert report["sources"]["producer_citations"]["status"] == "included"
+
+    monkeypatch.setattr(
+        sp,
+        "_source_producer_citations",
+        lambda *args, **kwargs: {
+            "status": "empty",
+            "tests": [],
+            "files": [],
+            "cause": "x",
+        },
+    )
+    mutant = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history-mutant.jsonl",
+        output_path=repo / "last-preflight-mutant.json",
+        changed_files=["scripts/flight/ctx_tick.py"],
+        execute=False,
+    )
+    assert nodeid not in mutant["candidates"]
+
+
+def test_t3_b_deleted_cited_producer_is_discovered_with_explicit_deleted_filter(
+    tmp_path: Path,
+) -> None:
+    """A deleted cited producer selects the guard even though ACMR omits deletions."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    nodeid = _write_registry_guard_test(repo)
+    producer = repo / "scripts" / "flight" / "ctx_tick.py"
+    producer.parent.mkdir(parents=True, exist_ok=True)
+    producer.write_text("def tick():\n    return True\n", encoding="utf-8")
+    _write_producer_registry(
+        repo,
+        "productores:\n"
+        "  - ruta_o_patron: scripts/flight/ctx_tick.py\n"
+        "    script_linea: 'scripts/flight/ctx_tick.py:1'\n",
+    )
+    _init_fixture_git(
+        repo,
+        "scripts/flight/ctx_tick.py",
+        ".agent/config/producer_registry.yaml",
+        "tests/unit/test_check_producer_registry.py",
+    )
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "rm", "-q", "scripts/flight/ctx_tick.py")
+    _git(repo, "commit", "-q", "-m", "delete cited producer")
+
+    assert "scripts/flight/ctx_tick.py" not in sp._diff_files(repo, base, "HEAD")
+    assert sp._diff_files(repo, base, "HEAD", diff_filter="D") == [
+        "scripts/flight/ctx_tick.py"
+    ]
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        execute=False,
+    )
+    assert nodeid in report["candidates"]
+    assert report["sources"]["producer_citations"]["status"] == "included"
+
+
+def test_t3_c_registry_yaml_text_consumer_remains_selected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The existing textual source still selects a test that reads changed YAML."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_producer_registry(
+        repo,
+        "productores:\n"
+        "  - ruta_o_patron: scripts/flight/other.py\n"
+        "    script_linea: 'scripts/flight/other.py:1'\n",
+    )
+    test_file = repo / "tests" / "test_reads_producer_registry.py"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_reads_producer_registry():\n"
+        "    assert Path('.agent/config/producer_registry.yaml').read_text()\n",
+        encoding="utf-8",
+    )
+    nodeid = "tests/test_reads_producer_registry.py::test_reads_producer_registry"
+    _init_fixture_git(
+        repo,
+        ".agent/config/producer_registry.yaml",
+        "tests/test_reads_producer_registry.py",
+    )
+
+    report = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        changed_files=[".agent/config/producer_registry.yaml"],
+        execute=False,
+    )
+    assert nodeid in report["candidates"]
+
+    monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
+    mutant = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history-mutant.jsonl",
+        output_path=repo / "last-preflight-mutant.json",
+        changed_files=[".agent/config/producer_registry.yaml"],
+        execute=False,
+    )
+    assert nodeid not in mutant["candidates"]
+
+
+def test_t3_d_unreadable_producer_registry_is_partial_not_green(tmp_path: Path) -> None:
+    """An invalid registry is an evidence gap, never a valid empty registry."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_producer_registry(repo, "productores: [\n")
+    _init_fixture_git(repo, ".agent/config/producer_registry.yaml")
+
+    report = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        changed_files=["scripts/flight/ctx_tick.py"],
+        execute=False,
+    )
+    source = report["sources"]["producer_citations"]
+    assert source["status"] == "partial"
+    assert set(source) == {"status", "tests", "files", "cause"}
+    assert report["verdict"] == "PARCIAL"
+    # El mutante que convierte el error en ``empty`` ocultaría la evidencia y
+    # permitiría VERDE cuando las demás fuentes no tienen huecos.
+
+
+def test_t3_e_pipe_glob_in_ruta_o_patron_selects_registry_guard(tmp_path: Path) -> None:
+    """Pipe-separated fnmatch alternatives select a matching runtime path."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    nodeid = _write_registry_guard_test(repo)
+    pattern = ".agent/runtime/flight/**/LATIDO*|.agent/runtime/flight/**/ARRANQUE*"
+    _write_producer_registry(
+        repo,
+        "productores:\n"
+        f"  - ruta_o_patron: '{pattern}'\n"
+        "    script_linea: 'scripts/flight/other.py:1'\n",
+    )
+    changed = ".agent/runtime/flight/vuelo-x/LATIDO_FOO.md"
+    assert changed != pattern.split("|")[0]
+    _init_fixture_git(
+        repo,
+        ".agent/config/producer_registry.yaml",
+        "tests/unit/test_check_producer_registry.py",
+    )
+
+    report = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        changed_files=[changed],
+        execute=False,
+    )
+    assert nodeid in report["candidates"]
+    assert report["sources"]["producer_citations"]["status"] == "included"
+
+
+def test_diff_files_three_positional_args_preserve_acmr_compatibility(
+    tmp_path: Path,
+) -> None:
+    """The legacy three-positional call keeps ACMR and excludes deletions."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "old.txt").write_text("old\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    _git(repo, "add", "old.txt")
+    _git(repo, "commit", "-q", "-m", "initial")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "added.txt").write_text("added\n", encoding="utf-8")
+    _git(repo, "rm", "-q", "old.txt")
+    _git(repo, "add", "added.txt")
+    _git(repo, "commit", "-q", "-m", "replace old")
+
+    assert sp._diff_files(repo, base, "HEAD") == ["added.txt"]
+    assert sp._diff_files(repo, base, "HEAD", diff_filter="D") == ["old.txt"]
+
+
+def test_preflight_always_reports_producer_citations_with_stable_shape(
+    tmp_path: Path,
+) -> None:
+    """Every report exposes the producer-citation source contract."""
+    report = sp.run_preflight(
+        tmp_path,
+        history_path=tmp_path / "run_history.jsonl",
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+    source = report["sources"]["producer_citations"]
+    assert set(source) == {"status", "tests", "files", "cause"}
+    assert source["status"] in {"partial", "empty", "included"}

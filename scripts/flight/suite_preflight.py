@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
 import json
+import re
 import subprocess
 import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
 
+import yaml
+
 
 SCHEMA_VERSION = 1
 DEFAULT_HISTORY = Path(".agent/runtime/pytest-safe/run_history.jsonl")
 DEFAULT_OUTPUT = Path(".agent/runtime/pytest-safe/last-preflight.json")
 EXCLUDED_TEST_DIRECTORIES = frozenset({"sandbox", "debug", "deprecated"})
+_PRODUCER_CITATION = re.compile(r"^(?P<path>.+):(?P<line>[1-9][0-9]*)$")
 
 
 def _normalise_path(value: str) -> str:
@@ -394,18 +399,158 @@ def _latest_failure_source(history_path: Path) -> dict:
     }
 
 
-def _diff_files(project_root: Path, base: str, head_ref: str) -> list[str]:
+def _load_producer_registry(path: Path) -> tuple[list | None, str | None]:
+    """Load the producer registry and return entries or a descriptive gap.
+
+    Before: ``path`` names the versioned producer registry of a project.
+    During: read UTF-8 YAML and require a mapping with a list-valued
+        ``productores`` field.
+    After: return ``(entries, None)`` on valid structure, or ``(None, cause)``
+        when the file is absent, unreadable or structurally invalid.
+    """
+    try:
+        value = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        return None, f"registro de productores ilegible: {path}: {exc}"
+    if not isinstance(value, dict):
+        return None, "registro de productores debe ser un objeto YAML"
+    entries = value.get("productores")
+    if not isinstance(entries, list):
+        return None, "registro de productores: productores debe ser una lista"
+    return entries, None
+
+
+def _producer_citation_path(value: object) -> str | None:
+    """Return the normalized path component of a valid producer citation.
+
+    Before: ``value`` may be any YAML value from a registry citation field.
+    During: match the local ``path:positive-line`` citation contract.
+    After: return the normalized path, or ``None`` for an invalid value.
+    """
+    if not isinstance(value, str):
+        return None
+    match = _PRODUCER_CITATION.fullmatch(value)
+    if match is None:
+        return None
+    return _normalise_path(match.group("path"))
+
+
+def _parse_producer_citations(entries: list) -> tuple[set[str], list[str]] | None:
+    """Parse all producer citations and split patterns into glob alternatives.
+
+    Before: ``entries`` is the list returned by ``_load_producer_registry``.
+    During: validate every entry and every ``path:line`` citation with the
+        local producer-registry citation contract.
+    After: return literal cited paths and all non-empty glob alternatives, or
+        ``None`` when any entry/citation cannot be parsed safely.
+    """
+    literal_paths: set[str] = set()
+    glob_alternatives: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        pattern = entry.get("ruta_o_patron")
+        if not isinstance(pattern, str) or not pattern.strip():
+            return None
+        alternatives = [alternative.strip() for alternative in pattern.split("|")]
+        if any(not alternative for alternative in alternatives):
+            return None
+        glob_alternatives.extend(
+            _normalise_path(alternative) for alternative in alternatives
+        )
+
+        citation_values = [entry.get("script_linea")]
+        rotation = entry.get("rotacion")
+        if rotation is not None:
+            if not isinstance(rotation, dict):
+                return None
+            if "herramienta_linea" in rotation:
+                citation_values.append(rotation.get("herramienta_linea"))
+        for citation in citation_values:
+            citation_path = _producer_citation_path(citation)
+            if citation_path is None:
+                return None
+            literal_paths.add(citation_path)
+    return literal_paths, glob_alternatives
+
+
+def _source_producer_citations(
+    changed_files: list[str], deleted_files: list[str], project_root: Path
+) -> dict:
+    """Select the registry guard when a cited producer changed or was deleted.
+
+    Before: ``changed_files`` and ``deleted_files`` are repository-relative
+        paths from the preflight diff; the registry is under ``project_root``.
+    During: load and validate every registry citation, then match exact cited
+        paths and ``fnmatchcase`` glob alternatives against the union of both
+        diff sets.
+    After: return an informational source with stable status/tests/files/cause
+        keys; this source never becomes a gate by itself.
+    """
+    registry_path = project_root / ".agent" / "config" / "producer_registry.yaml"
+    entries, load_cause = _load_producer_registry(registry_path)
+    if load_cause is not None or entries is None:
+        return {
+            "status": "partial",
+            "tests": [],
+            "files": [],
+            "cause": load_cause or "registro de productores no cargado",
+        }
+    parsed = _parse_producer_citations(entries)
+    if parsed is None:
+        return {
+            "status": "partial",
+            "tests": [],
+            "files": [],
+            "cause": "registro de productores con una cita no parseable",
+        }
+
+    literal_paths, glob_alternatives = parsed
+    all_changed = {
+        _normalise_path(path) for path in set(changed_files) | set(deleted_files)
+    }
+    literal_matches = sorted(literal_paths & all_changed)
+    glob_matches = sorted(
+        (alternative, path)
+        for alternative in glob_alternatives
+        for path in all_changed
+        if fnmatch.fnmatchcase(path, alternative)
+    )
+    if not literal_matches and not glob_matches:
+        return {
+            "status": "empty",
+            "tests": [],
+            "files": [],
+            "cause": "ningún patrón ni cita del registro de productores coincide con el diff",
+        }
+
+    reasons = [f"cita literal {path}" for path in literal_matches]
+    reasons.extend(
+        f"patrón {alternative} -> {path}" for alternative, path in glob_matches
+    )
+    test_file = "tests/unit/test_check_producer_registry.py"
+    return {
+        "status": "included",
+        "tests": _nodeids_for_file(project_root, test_file),
+        "files": [test_file],
+        "cause": "coincidencia del registro de productores: " + "; ".join(reasons),
+    }
+
+
+def _diff_files(
+    project_root: Path, base: str, head_ref: str, *, diff_filter: str = "ACMR"
+) -> list[str]:
     """Return changed paths in the explicit ``base..head`` range.
 
     Before: ``base`` and ``head_ref`` are Git revisions in the same repository.
     During: query names only with a read-only diff and normalize paths.
-    After: return sorted unique changed paths.
+    After: return sorted unique changed paths selected by ``diff_filter``.
     """
     output = _run_git(
         project_root,
         "diff",
         "--name-only",
-        "--diff-filter=ACMR",
+        f"--diff-filter={diff_filter}",
         base,
         head_ref,
     )
@@ -599,13 +744,16 @@ def run_preflight(
         resolved_base = base or _resolve_default_base(root, head)
         if resolved_base is None:
             changed = []
+            deleted = []
             diff_cause = "base no resolvible: merge-base(origin/main, HEAD)"
         else:
             changed = _diff_files(root, resolved_base, head)
+            deleted = _diff_files(root, resolved_base, head, diff_filter="D")
             diff_cause = None
     else:
         resolved_base = base
         changed = sorted({_normalise_path(path) for path in changed_files})
+        deleted = []
         diff_cause = None
 
     previous = _latest_failure_source(history)
@@ -619,11 +767,13 @@ def run_preflight(
         }
     importers = _source_importers(changed, root)
     non_py_consumers = _source_non_py_consumers(changed, root)
+    producer_citations = _source_producer_citations(changed, deleted, root)
     candidates = sorted(
         set(previous["tests"])
         | set(diff_source["tests"])
         | set(importers["tests"])
         | set(non_py_consumers["tests"])
+        | set(producer_citations["tests"])
     )
     execution = (
         _run_candidates(root, candidates, budget_seconds=budget_seconds)
@@ -632,7 +782,13 @@ def run_preflight(
     )
     partial = any(
         source["status"] == "partial"
-        for source in (previous, diff_source, importers, non_py_consumers)
+        for source in (
+            previous,
+            diff_source,
+            importers,
+            non_py_consumers,
+            producer_citations,
+        )
     )
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -645,6 +801,7 @@ def run_preflight(
             "diff": diff_source,
             "importers": importers,
             "non_py_consumers": non_py_consumers,
+            "producer_citations": producer_citations,
         },
         "candidates": candidates,
         "execution": execution,
