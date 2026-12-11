@@ -593,8 +593,22 @@ def main() -> int:
 
         from runtime.project_root import clear_cache
 
+        _prev_project_root = os.environ.get("AGENT_PROJECT_ROOT")
         os.environ["AGENT_PROJECT_ROOT"] = str(args.project_root.resolve())
         clear_cache()
+        try:
+            return _main_dispatch(args)
+        finally:
+            if _prev_project_root is None:
+                os.environ.pop("AGENT_PROJECT_ROOT", None)
+            else:
+                os.environ["AGENT_PROJECT_ROOT"] = _prev_project_root
+            clear_cache()
+
+    return _main_dispatch(args)
+
+
+def _main_dispatch(args) -> int:
     project_root = _project_root()
     supervisor = SequentialTicketSupervisor(project_root=project_root, auto_sync=True)
     review = ReviewBridge(event_bus=supervisor.event_bus, project_root=project_root)
@@ -654,7 +668,7 @@ def main() -> int:
         )
         return 0
 
-    parser.error("Use --watch or --once")
+    build_parser().error("Use --watch or --once")
     return 2
 
 

@@ -1,13 +1,96 @@
 from __future__ import annotations
 
+import importlib
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+import scripts.ticket_supervisor as _ticket_supervisor
 from bus.state_machine import StateMachine, TicketState
 from bus.supervisor import SequentialTicketSupervisor, SupervisorState
+from runtime.project_root import clear_cache, resolve_project_root
+
+
+def test_supervisor_main_restores_project_root_after_success(monkeypatch, tmp_path):
+    previous = str(tmp_path / "previous")
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    observed_roots = []
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", previous)
+    monkeypatch.setattr(
+        _ticket_supervisor,
+        "_main_dispatch",
+        lambda args: observed_roots.append(os.environ.get("AGENT_PROJECT_ROOT")) or 0,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ticket_supervisor.py", "--once", "--project-root", str(producer)],
+    )
+
+    assert _ticket_supervisor.main() == 0
+    assert observed_roots == [str(producer.resolve())]
+    assert os.environ["AGENT_PROJECT_ROOT"] == previous
+
+
+def test_supervisor_main_restores_project_root_after_system_exit(monkeypatch, tmp_path):
+    previous = str(tmp_path / "previous")
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", previous)
+    monkeypatch.setattr(
+        _ticket_supervisor,
+        "_main_dispatch",
+        lambda args: (_ for _ in ()).throw(SystemExit(23)),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ticket_supervisor.py", "--once", "--project-root", str(producer)],
+    )
+
+    with pytest.raises(SystemExit, match="23"):
+        _ticket_supervisor.main()
+    assert os.environ["AGENT_PROJECT_ROOT"] == previous
+
+
+def test_supervisor_main_clears_project_root_cache_after_restore(monkeypatch, tmp_path):
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    clear_cache()
+    monkeypatch.setattr(_ticket_supervisor, "_main_dispatch", lambda args: 0)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ticket_supervisor.py", "--once", "--project-root", str(producer)],
+    )
+
+    assert _ticket_supervisor.main() == 0
+    assert "AGENT_PROJECT_ROOT" not in os.environ
+    assert resolve_project_root() == Path(__file__).resolve().parent.parent
+
+
+def test_supervisor_import_does_not_leave_project_root_override(monkeypatch, tmp_path):
+    previous = str(tmp_path / "previous")
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", previous)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ticket_supervisor.py", "--project-root", str(producer)],
+    )
+
+    try:
+        importlib.reload(_ticket_supervisor)
+        assert os.environ["AGENT_PROJECT_ROOT"] == previous
+    finally:
+        monkeypatch.setattr(sys, "argv", ["pytest"])
+        importlib.reload(_ticket_supervisor)
 
 
 def _write_work_plan(path):
@@ -4245,7 +4328,7 @@ def test_run_reactive_stays_alive_after_requeue(tmp_path, monkeypatch):
     # Behavioral proof: loop continued past the requeue iteration.
     # With the old break, sleep was never reached (sleep_calls == []).
     assert len(sleep_calls) >= 1, (
-        "Loop must reach time.sleep after requeue — no early break"
+        "Loop must reach time.sleep after requeue - no early break"
     )
 
 
@@ -4921,7 +5004,7 @@ def test_watchdog_skips_when_ticket_not_ready_for_review(tmp_path, monkeypatch):
 
     popen_calls: list = []
     monkeypatch.setattr(_subprocess, "Popen", lambda cmd, **kw: popen_calls.append(cmd))
-    # Ticket is IN_PROGRESS, not READY_FOR_REVIEW — watchdog guard must block here.
+    # Ticket is IN_PROGRESS, not READY_FOR_REVIEW - watchdog guard must block here.
     monkeypatch.setattr(
         supervisor, "_current_state", lambda tid: TicketState.IN_PROGRESS
     )
@@ -5648,7 +5731,7 @@ def test_wt197_bootstrap_requeues_builder_on_spurious_ready_for_review(
         actor="SUPERVISOR",
         payload={"reason": "changes_decision"},
     )
-    # Crash here — bus left in READY_FOR_REVIEW (no IN_PROGRESS transition was written)
+    # Crash here - bus left in READY_FOR_REVIEW (no IN_PROGRESS transition was written)
     sup.event_bus.emit(
         "STATE_CHANGED",
         ticket_id=ticket_id,
@@ -5743,7 +5826,7 @@ def test_wt197_bootstrap_does_not_requeue_on_legitimate_ready_for_review(
     all_events = sup.event_bus.read_events()
     latest_seq = all_events[-1].sequence_number if all_events else changes_seq + 2
 
-    # Watermark advanced past the CHANGES event — Builder acknowledged it
+    # Watermark advanced past the CHANGES event - Builder acknowledged it
     sup.save_state(
         SupervisorState(
             active_ticket=ticket_id,
@@ -5770,7 +5853,7 @@ def test_wt197_bootstrap_does_not_requeue_on_legitimate_ready_for_review(
 def test_wt197_no_double_requeue_when_watermark_already_covers_changes(
     tmp_path, monkeypatch
 ):
-    """WT-2026-197: Regresión — si last_requeue_trigger_sequence ya cubre el seq del CHANGES,
+    """WT-2026-197: Regresión - si last_requeue_trigger_sequence ya cubre el seq del CHANGES,
     no debe producirse un segundo requeue aunque el estado sea READY_FOR_REVIEW.
 
     This guards against the WT-2026-189 double-requeue pattern being re-introduced.
@@ -5798,7 +5881,7 @@ def test_wt197_no_double_requeue_when_watermark_already_covers_changes(
         },
     )
 
-    # Watermark already covers the CHANGES — a previous bootstrap already processed it
+    # Watermark already covers the CHANGES - a previous bootstrap already processed it
     sup.save_state(
         SupervisorState(
             active_ticket=ticket_id,
@@ -5859,7 +5942,7 @@ def test_claim_requeue_excl_only_one_winner(tmp_path):
 
 
 def test_claim_requeue_blocks_second_path_same_sequence(tmp_path):
-    """TP-02: Two callers for same (ticket_id, trigger_seq) — only one wins."""
+    """TP-02: Two callers for same (ticket_id, trigger_seq) - only one wins."""
     sup = _make_supervisor_with_claims(tmp_path)
     ticket_id = "WT-2026-199"
     trigger_seq = 200
@@ -6019,7 +6102,7 @@ def test_claim_not_reclaimed_when_relaunch_already_emitted(tmp_path):
         actor="SUPERVISOR",
         payload={"from_state": "N/A", "to_state": "IN_PROGRESS", "reason": "Start"},
     )
-    # This is the REVIEW_DECISION that acts as trigger — seq=2
+    # This is the REVIEW_DECISION that acts as trigger - seq=2
     sup.event_bus.emit(
         "REVIEW_DECISION",
         ticket_id=ticket_id,

@@ -12,41 +12,49 @@ import sys
 from pathlib import Path
 
 
-# WOT-2026-070g (Eje 1): pre-parse --project-root BEFORE importing
-# runtime.project_root, so resolve_project_root() sees the env var at
-# import time (it uses lru_cache and falls back to motor root).
-_pre_parser = argparse.ArgumentParser(add_help=False)
-_pre_args, _ = _pre_parser.parse_known_args()
-_pre_root = getattr(_pre_args, "project_root", None)
-if _pre_root:
-    os.environ["AGENT_PROJECT_ROOT"] = str(Path(_pre_root).resolve())
-
-
 # Bootstrap: project root must be on sys.path before importing runtime.project_root.
 _PROJECT_ROOT_BOOTSTRAP = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT_BOOTSTRAP) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT_BOOTSTRAP))
 
-# WP-2026-122 / WP-2026-155: Centralized path resolution via runtime.project_root
-from runtime.project_root import resolve_project_root  # noqa: E402
+from runtime.project_root import clear_cache, resolve_project_root  # noqa: E402
 
 
-_PROJECT_ROOT = resolve_project_root()
-if str(_PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(_PROJECT_ROOT))
-_AGENT_DIR = _PROJECT_ROOT / ".agent"
-if str(_AGENT_DIR) not in sys.path:
-    sys.path.insert(0, str(_AGENT_DIR))
+# WOT-2026-070g: the pre-parse and all initialization that depends on the
+# temporary environment are scoped to this block. Imports leave the caller's
+# environment untouched while the CLI still resolves its requested root.
+_prev_project_root = os.environ.get("AGENT_PROJECT_ROOT")
+try:
+    _pre_parser = argparse.ArgumentParser(add_help=False)
+    _pre_parser.add_argument("--project-root")
+    _pre_args, _ = _pre_parser.parse_known_args()
+    _pre_root = getattr(_pre_args, "project_root", None)
+    if _pre_root:
+        os.environ["AGENT_PROJECT_ROOT"] = str(Path(_pre_root).resolve())
+        clear_cache()
+
+    # WP-2026-122 / WP-2026-155: Centralized path resolution via runtime.project_root
+    _PROJECT_ROOT = resolve_project_root()
+    if str(_PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(_PROJECT_ROOT))
+    _AGENT_DIR = _PROJECT_ROOT / ".agent"
+    if str(_AGENT_DIR) not in sys.path:
+        sys.path.insert(0, str(_AGENT_DIR))
+
+    from bus.supervisor import (
+        SequentialTicketSupervisor,
+    )
+finally:
+    if _prev_project_root is None:
+        os.environ.pop("AGENT_PROJECT_ROOT", None)
+    else:
+        os.environ["AGENT_PROJECT_ROOT"] = _prev_project_root
+    clear_cache()
 
 
 def _project_root() -> Path:
     """Return the resolved project root (cached for performance)."""
     return _PROJECT_ROOT
-
-
-from bus.supervisor import (  # noqa: E402
-    SequentialTicketSupervisor,
-)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -101,7 +109,23 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if args.project_root is not None:
+        _prev_project_root = os.environ.get("AGENT_PROJECT_ROOT")
+        os.environ["AGENT_PROJECT_ROOT"] = str(Path(args.project_root).resolve())
+        clear_cache()
+        try:
+            return _main_dispatch(args)
+        finally:
+            if _prev_project_root is None:
+                os.environ.pop("AGENT_PROJECT_ROOT", None)
+            else:
+                os.environ["AGENT_PROJECT_ROOT"] = _prev_project_root
+            clear_cache()
 
+    return _main_dispatch(args)
+
+
+def _main_dispatch(args) -> int:
     # WOT-2026-070g (Eje 1): fail explicit when no project root is available.
     # Without --project-root / AGENT_PROJECT_ROOT the supervisor would fall
     # back to the motor root and write into the neutral seed.

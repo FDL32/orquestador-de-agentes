@@ -3,14 +3,16 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+import scripts.manager_review_bridge as _manager_review_bridge
 from bus.event_bus import EventBus
 from bus.exceptions import ConcurrentStateError
 from bus.review_bridge import ReviewBridge, ReviewDecision
 from bus.supervisor import SequentialTicketSupervisor, SupervisorState
-from runtime.project_root import clear_cache
+from runtime.project_root import clear_cache, resolve_project_root
 from scripts.manager_review_bridge import (
     BridgeState,
     _bridge_heartbeat,
@@ -28,6 +30,60 @@ from scripts.manager_review_bridge import (
 # Save reference to the real _ensure_repomix_context before the autouse
 # fixture _mock_repomix_for_tests monkeypatches it at class level.
 _REAL_ENSURE_REPOMIX_CONTEXT = ReviewBridge._ensure_repomix_context
+
+
+def test_main_restores_project_root_after_success(monkeypatch, tmp_path):
+    previous = str(tmp_path / "previous")
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", previous)
+    monkeypatch.setattr(_manager_review_bridge, "_main_dispatch", lambda args: 0)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["manager_review_bridge.py", "--once", "--project-root", str(producer)],
+    )
+
+    assert _manager_review_bridge.main() == 0
+    assert os.environ["AGENT_PROJECT_ROOT"] == previous
+
+
+def test_main_restores_project_root_after_system_exit(monkeypatch, tmp_path):
+    previous = str(tmp_path / "previous")
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", previous)
+    monkeypatch.setattr(
+        _manager_review_bridge,
+        "_main_dispatch",
+        lambda args: (_ for _ in ()).throw(SystemExit(23)),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["manager_review_bridge.py", "--once", "--project-root", str(producer)],
+    )
+
+    with pytest.raises(SystemExit, match="23"):
+        _manager_review_bridge.main()
+    assert os.environ["AGENT_PROJECT_ROOT"] == previous
+
+
+def test_main_clears_project_root_cache_after_restore(monkeypatch, tmp_path):
+    producer = tmp_path / "producer"
+    producer.mkdir()
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    clear_cache()
+    monkeypatch.setattr(_manager_review_bridge, "_main_dispatch", lambda args: 0)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["manager_review_bridge.py", "--once", "--project-root", str(producer)],
+    )
+
+    assert _manager_review_bridge.main() == 0
+    assert "AGENT_PROJECT_ROOT" not in os.environ
+    assert resolve_project_root() == Path(__file__).resolve().parent.parent
 
 
 class DummySupervisor:
