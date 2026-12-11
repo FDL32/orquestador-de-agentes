@@ -95,7 +95,7 @@ def measure(tmp_path: Path, entry: dict, *extra: str):
     )
 
 
-@pytest.mark.parametrize("session_pct", [None, 100])
+@pytest.mark.parametrize("session_pct", [None, 100, 50])
 def test_a01_weekly_100_always_uses_weekly_reset(tmp_path, session_pct):
     """Weekly exhaustion wins even when session is unopened or exhausted."""
     result = measure(
@@ -109,6 +109,34 @@ def test_a01_weekly_100_always_uses_weekly_reset(tmp_path, session_pct):
     assert result["reloj_ventana"] == "semanal"
     assert result["elegible_retorno"] is False
     assert result["runAt_utc"] == "2026-12-12T15:00:30Z"
+
+
+def test_a01_real_weekly_exhausted_fixture_ignores_session_validity():
+    """The real weekly-exhausted fixture keeps its weekly clock with session 6."""
+    module = load_module()
+    result = module.measure(
+        "alvarovans",
+        ROOT / "tests" / "fixtures" / "cc-usage-cache-weekly-exhausted.json",
+        now="2026-11-21T14:00:00Z",
+    )
+    assert result["medida"] == "MEDIDO"
+    assert result["causa"] == "semanal_agotada"
+    assert result["reset_fuente"] == "weekly"
+
+
+def test_a01_weekly_exhausted_ignores_expired_session_reset(tmp_path):
+    """A weekly terminal value wins even when the session reset is expired."""
+    result = measure(
+        tmp_path,
+        cache_entry(
+            weekly_pct=100,
+            session_pct=50,
+            session_reset=NOW - timedelta(seconds=1),
+        ),
+    )
+    assert result["medida"] == "MEDIDO"
+    assert result["causa"] == "semanal_agotada"
+    assert result["reset_fuente"] == "weekly"
 
 
 @pytest.mark.parametrize("weekly_pct", [99, 99.6])

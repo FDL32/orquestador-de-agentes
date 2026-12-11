@@ -279,6 +279,8 @@ def _validate_entry(
         raise CacheProblemError("semanal_ausente")
     _validate_pct(weekly_pct)
     weekly_reset = _valid_reset(weekly_reset_value, now)
+    if weekly_pct == 100:
+        return weekly_pct, weekly_reset, False, None, False, None
 
     session_present, session_pct = _window_value(
         entry, "session", "pct", window_ids=window_ids
@@ -314,12 +316,8 @@ def _choose_result(
 ) -> OrderedDict[str, Any]:
     """Select one validated row and construct its positive result."""
     if weekly_pct == 100:
-        if session_present and session_pct not in (None, 0, 100):
-            if not session_reset_present or session_reset_value is None:
-                raise CacheProblemError("dato_desconocido")
-            _valid_reset(session_reset_value, now)
-        # Rows one and two are deliberately fixed false; this must not be
-        # generalized to the explicit return flag used only by rows 3/4.
+        # Row one is independent of every session field.  Keep it fixed false;
+        # this must not be generalized to the explicit return flag used by rows 3/4.
         return _measured(
             clock="semanal",
             run_at=_run_at(weekly_reset),
@@ -341,8 +339,6 @@ def _choose_result(
             reset_source=None,
         )
     if not session_reset_present or session_reset_value is None:
-        if session_pct > 0:
-            raise CacheProblemError("dato_desconocido")
         raise CacheProblemError("dato_desconocido")
     session_reset = _valid_reset(session_reset_value, now)
     if session_pct == 100:
