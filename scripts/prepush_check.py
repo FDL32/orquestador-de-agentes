@@ -1088,17 +1088,12 @@ def run_settings_canonical_drift_check(project_root: Path) -> CheckResult:
                 output=f"NO_VERIFICABLE: error interno al evaluar settings: {exc}",
             )
 
-        census_output = io.StringIO()
         try:
-            with contextlib.redirect_stdout(census_output):
-                drift_main(["--project-root", str(motor_root)])
-            census_note = census_output.getvalue().strip()
+            drift_main(["--project-root", str(motor_root)])
         except Exception as exc:
-            census_note = f"WARN: censo de flota no ejecutable: {exc}"
+            print(f"WARN: censo de flota no ejecutable: {exc}")
 
         output = evaluation.output
-        if census_note:
-            output = f"{output}\n{census_note}"
         return CheckResult(
             name=name,
             passed=evaluation.passed,
