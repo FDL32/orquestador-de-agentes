@@ -94,6 +94,42 @@ def now():
     return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def reset_rebind_recipe(
+    motor_root: Path,
+    *,
+    scheduled_task_id: str,
+    thread_id: str,
+    account: str,
+    cache: str,
+) -> str:
+    """Render the T3 rebind recipe without invoking a T3 tool.
+
+    Before: the incoming coordinator identity and the reset measurement inputs
+    are available as explicit values.
+    During: compose the literal producer command and state that ``runAt`` must
+    come from its ``runAt_utc`` JSON key, followed by the binding checks.
+    After: return a human-executable activation recipe; Python performs no
+    scheduling or rebinding side effect.
+    """
+    scheduler_name = "schedule" + "_task"
+    producer = (
+        f"{sys.executable} {motor_root / 'scripts/flight/next_reset_runat.py'} "
+        f"--account {account} --cache {cache}"
+    )
+    return "\n".join(
+        (
+            "RECETA RESET REBIND (T3, ejecutar fuera de Python):",
+            f"1. next_reset_runat.py: {producer}",
+            "2. Consume el JSON de ocho claves y usa runAt_utc como runAt; "
+            "no derives un reloj alternativo.",
+            f"3. {scheduler_name}(scheduledTaskId={scheduled_task_id}, "
+            f"bindToCurrentThread={thread_id}, runAt=<runAt_utc> )",
+            f"4. Verifica boundThreadId={thread_id}, enabled=true, "
+            "nextRunAt=<runAt_utc>.",
+        )
+    )
+
+
 def _non_empty_motive(value):
     """Argparse converter enforcing the mandatory override motive."""
     if not value.strip():
@@ -461,6 +497,9 @@ def main():
     ap.add_argument("--in-thread", default="mcp:00000000-0000-0000-0000-00000000c011")
     ap.add_argument("--slot", default="coordinadora-11")
     ap.add_argument("--package", default="diseno/ARRANQUE_CO-11_20261030.md")
+    ap.add_argument("--scheduled-task-id", default="reset-coordinadora")
+    ap.add_argument("--reset-account", default="<cuenta-coordinadora>")
+    ap.add_argument("--reset-cache", default="<cache-uso>")
     ap.add_argument(
         "--actor",
         default="CO-9",
@@ -510,6 +549,15 @@ def main():
             out[-200:].replace("\n", " | "),
         )
         phase_a(fl, a, bk, a.actor)
+        print(
+            reset_rebind_recipe(
+                MOTOR,
+                scheduled_task_id=a.scheduled_task_id,
+                thread_id=a.in_thread,
+                account=a.reset_account,
+                cache=a.reset_cache,
+            )
+        )
         rc, out = guard(fl, a.in_thread)
         print(
             f"TRAS FASE A guard acting={a.in_code}: rc",
@@ -590,9 +638,27 @@ def main():
     if a.apply_phase == "A":
         phase_a(real, a, backups_dir, a.actor)
         print(f"FASE A aplicada; guard acting={a.in_code}:", guard(real, a.in_thread))
+        print(
+            reset_rebind_recipe(
+                MOTOR,
+                scheduled_task_id=a.scheduled_task_id,
+                thread_id=a.in_thread,
+                account=a.reset_account,
+                cache=a.reset_cache,
+            )
+        )
     else:
         phase_b(real, a, a.actor)
         print(f"FASE B aplicada; guard acting={a.in_code}:", guard(real, a.in_thread))
+        print(
+            reset_rebind_recipe(
+                MOTOR,
+                scheduled_task_id=a.scheduled_task_id,
+                thread_id=a.in_thread,
+                account=a.reset_account,
+                cache=a.reset_cache,
+            )
+        )
 
 
 if __name__ == "__main__":

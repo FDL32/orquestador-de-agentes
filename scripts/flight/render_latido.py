@@ -153,6 +153,20 @@ _TICK_REQUIRED_SIGNATURES = (
 )
 _TICK_SUPERVISORA_MARKER = "<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->"
 _TICK_SUPERVISORA_END = "<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->"
+_RESET_VERSION_MARKER = "<!-- LATIDO_RESET_BLOCK_VERSION: 1 -->"
+_RESET_VERSION_END = "<!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->"
+_RESET_SUPERVISORA_MARKER = "<!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->"
+_RESET_SUPERVISORA_END = "<!-- END LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->"
+_RESET_REQUIRED_KEYS = (
+    "medida",
+    "reloj_ventana",
+    "runAt_utc",
+    "elegible_retorno",
+    "causa",
+    "checked_at",
+    "reset_fuente",
+    "proxima_comprobacion",
+)
 _TICK_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[2]
     / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
@@ -240,6 +254,87 @@ def _template_tick_block(role: str = "coordinadora") -> str:
             "la plantilla del bloque de tick no contiene sus tres comandos"
         )
     return block
+
+
+def _template_reset_block(role: str) -> str:
+    """Read and validate the role-specific versioned reset recipe.
+
+    Before: the canonical template contains one reset block for each role.
+    During: select the role marker, require exactly one complete pair, and
+    require two executable calls to ``next_reset_runat.py`` plus all contract
+    keys in the block.
+    After: return the complete marked block or raise ``ValueError``.
+    """
+    try:
+        template = _TICK_TEMPLATE_PATH.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(
+            f"no se pudo leer la plantilla del bloque de reset: {exc}"
+        ) from exc
+    if role == "supervisora":
+        marker, block_end = _RESET_SUPERVISORA_MARKER, _RESET_SUPERVISORA_END
+    elif role == "coordinadora":
+        marker, block_end = _RESET_VERSION_MARKER, _RESET_VERSION_END
+    else:
+        raise ValueError(f"rol sin bloque de reset: {role}")
+    if template.count(marker) != 1 or template.count(block_end) != 1:
+        raise ValueError(f"bloque de reset ausente o duplicado para {role}")
+    start = template.index(marker)
+    end = template.index(block_end, start) + len(block_end)
+    block = template[start:end]
+    if block.count("next_reset_runat.py") != 2:
+        raise ValueError(f"bloque de reset incompleto para {role}")
+    missing = [key for key in _RESET_REQUIRED_KEYS if key not in block]
+    if missing:
+        raise ValueError(f"bloque de reset sin claves JSON: {', '.join(missing)}")
+    return block
+
+
+def _validate_reset_blocks(template: str) -> list[str]:
+    """Validate both reset recipes before a template is rendered.
+
+    Before: ``template`` is the source selected by ``--template``.
+    During: require both role markers and executable reset calls in code fences.
+    After: return plain diagnostics; an empty list means the recipes are sound.
+    """
+    problems: list[str] = []
+    for role, marker, closing in (
+        ("coordinadora", _RESET_VERSION_MARKER, _RESET_VERSION_END),
+        ("supervisora", _RESET_SUPERVISORA_MARKER, _RESET_SUPERVISORA_END),
+    ):
+        if template.count(marker) != 1 or template.count(closing) != 1:
+            problems.append(f"bloque de reset ausente o duplicado para {role}")
+            continue
+        start = template.index(marker)
+        end = template.index(closing, start)
+        block = template[start:end]
+        orders, order_problems = _extract_code_orders(block)
+        problems.extend(f"reset {role}: {item}" for item in order_problems)
+        reset_orders = [order for order in orders if "next_reset_runat.py" in order]
+        if len(reset_orders) != 2:
+            problems.append(
+                f"bloque de reset de {role} debe contener exactamente dos ordenes"
+            )
+        missing = [key for key in _RESET_REQUIRED_KEYS if key not in block]
+        if missing:
+            problems.append(f"reset {role} sin claves JSON: {', '.join(missing)}")
+    return problems
+
+
+def _extract_code_orders(text: str) -> tuple[list[str], list[str]]:
+    """Extract non-comment lines from fenced code for template validation."""
+    orders: list[str] = []
+    problems: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            inside = not inside
+        elif inside and stripped and not stripped.startswith("#"):
+            orders.append(stripped)
+    if inside:
+        problems.append("bloque de codigo sin cerrar")
+    return orders, problems
 
 
 def _ensure_tick_block(text: str) -> str:
@@ -1212,6 +1307,7 @@ def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
     if not text:
         problems.extend(declared_markers)
         return 2, _failure("", problems)
+    problems.extend(_validate_reset_blocks(text))
     if args.template_sha12 is not None and args.template_sha12 != template_sha12:
         problems.append(
             "--template-sha12 no coincide: "

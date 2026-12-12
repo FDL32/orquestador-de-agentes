@@ -76,6 +76,26 @@
     ```
     <!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->
 
+    <!-- LATIDO_RESET_BLOCK_VERSION: 1 -->
+    ```text
+    # Activacion: mide siempre el reloj y consume las ocho claves JSON sin redefinirlas.
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py --account <cuenta-coordinadora> --cache <cache-uso> --retorno-ventana-agotada-antes <retorno>
+    # Disparo/rearme: vuelve a medir antes de rearmar el latido de este hilo.
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py --account <cuenta-coordinadora> --cache <cache-uso> --retorno-ventana-agotada-antes <retorno>
+    # Consume exactamente: medida, reloj_ventana, runAt_utc, elegible_retorno, causa, checked_at, reset_fuente, proxima_comprobacion.
+    ```
+    <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->
+
+    <!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->
+    ```text
+    # Activacion: mide el reloj de la supervisora y conserva las ocho claves JSON.
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py --account <cuenta-supervisora> --cache <cache-uso> --retorno-ventana-agotada-antes <retorno>
+    # Disparo/rearme: mide de nuevo antes de rearmar el latido del hilo supervisor.
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py --account <cuenta-supervisora> --cache <cache-uso> --retorno-ventana-agotada-antes <retorno>
+    # Consume exactamente: medida, reloj_ventana, runAt_utc, elegible_retorno, causa, checked_at, reset_fuente, proxima_comprobacion.
+    ```
+    <!-- END LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->
+
     En la ventana entre el congelado del motor y el push: aplica P43
     (RATIFICADA, vinculante).
 

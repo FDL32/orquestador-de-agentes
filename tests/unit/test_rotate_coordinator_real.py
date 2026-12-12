@@ -258,6 +258,27 @@ def _make_phase_a_args(**overrides: object):
     return type("Args", (), base)()
 
 
+def test_activation_prints_reset_rebind_recipe_without_t3_call() -> None:
+    """WOT-2026-394b: rebind output delegates scheduling to the T3 operator."""
+
+    module = _load_module()
+    recipe = module.reset_rebind_recipe(
+        MOTOR_ROOT,
+        scheduled_task_id="reset-co-11",
+        thread_id=IN_THREAD,
+        account="CO-11",
+        cache="cache.json",
+    )
+    assert "scheduledTaskId=reset-co-11" in recipe
+    assert f"bindToCurrentThread={IN_THREAD}" in recipe
+    assert "runAt=<runAt_utc>" in recipe
+    assert "boundThreadId=" in recipe
+    assert "enabled=true" in recipe
+    assert "nextRunAt=<runAt_utc>" in recipe
+    source = MODULE_PATH.read_text(encoding="utf-8")
+    assert "schedule_task" not in source
+
+
 def _load_writer():
     """Load flight_roster_writer.py once per session, cached by real module name.
 

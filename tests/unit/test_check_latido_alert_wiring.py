@@ -73,6 +73,58 @@ INVENTORY_FLOOR = {
 }
 
 
+def test_reset_wiring_positive_has_two_role_blocks() -> None:
+    """WOT-2026-394b control positivo: ambos bloques versionados pasan."""
+
+    template = (
+        _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    assert chk._reset_recipe_diagnostics("coordinadora", template) == []
+    assert chk._reset_recipe_diagnostics("supervisora", template) == []
+
+
+def test_reset_wiring_rejects_legacy_phrase() -> None:
+    """WOT-2026-394b c1: la receta obsoleta tiene control negativo."""
+
+    template = (
+        _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    diagnostics = chk._reset_recipe_diagnostics(
+        "coordinadora", template + "ultimo reset + 5 h"
+    )
+    assert any("ultimo reset + 5 h" in item for item in diagnostics)
+
+
+def test_reset_wiring_rejects_prose_only_order() -> None:
+    """WOT-2026-394b c2: prosa fuera del fence no es cableado."""
+
+    template = (
+        _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    mutated = template.replace(
+        "{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py",
+        "La prosa cita next_reset_runat.py",
+        1,
+    )
+    assert chk._reset_recipe_diagnostics("coordinadora", mutated)
+
+
+def test_reset_wiring_rejects_missing_or_duplicate_role_block() -> None:
+    """WOT-2026-394b c3/c4: cada rol tiene un bloque único."""
+
+    template = (
+        _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    opening = "<!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->"
+    closing = "<!-- END LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->"
+    start, end = template.index(opening), template.index(closing) + len(closing)
+    missing = template[:start] + template[end:]
+    assert chk._reset_recipe_diagnostics("supervisora", missing)
+    block = template[start:end]
+    duplicate = template + "\n" + block
+    assert chk._reset_recipe_diagnostics("supervisora", duplicate)
+
+
 def _powershell_path() -> str:
     """Before: SYSTEMROOT puede faltar. During: elige una raiz real o falsa absoluta.
     After: devuelve la ruta completa a powershell.exe. Mutant: quitar el fallback produce una ruta relativa.

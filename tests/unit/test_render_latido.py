@@ -10,6 +10,8 @@ import pytest
 import scripts.flight.render_latido as render_latido_module
 from scripts.flight.render_latido import (
     _main,
+    _template_reset_block,
+    _validate_reset_blocks,
     check_post_derivacion,
     predecessor_sha12,
     reduce_roster,
@@ -27,6 +29,31 @@ REAL_CO_143 = Path(
     ".agent/runtime/flight/vuelo-20261026b/diseno/"
     "LATIDO_CO-143_v7.1_20261120.md"
 )
+
+
+def test_reset_recipe_has_one_versioned_block_per_role_and_two_code_orders() -> None:
+    """WOT-2026-394b: both role recipes are executable and distinct."""
+
+    template = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    assert _validate_reset_blocks(template) == []
+    coordinator = _template_reset_block("coordinadora")
+    supervisor = _template_reset_block("supervisora")
+    assert coordinator != supervisor
+    assert coordinator.count("next_reset_runat.py") == 2
+    assert supervisor.count("next_reset_runat.py") == 2
+    assert template.count("LATIDO_RESET_BLOCK_VERSION: 1") == 1
+    assert template.count("LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1") == 1
+
+
+def test_reset_recipe_mutant_without_code_order_is_rejected() -> None:
+    """WOT-2026-394b: prose mentioning reset does not satisfy the recipe."""
+
+    template = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    mutated = template.replace(
+        "    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py",
+        "    reset producer next_reset_runat.py",
+    )
+    assert _validate_reset_blocks(mutated)
 
 
 def _from_template_roster(tmp_path: Path, *, role_key: str = "orquestador") -> Path:
