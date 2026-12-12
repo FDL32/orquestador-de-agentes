@@ -1331,7 +1331,14 @@ def test_dec_9556aa2d_exempts_five_altas_with_their_own_label(
     lines: list[str] = []
     finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, lines)
     assert finding is not None
-    assert (ticket, historical_sha12, expected_verdict) in _WOT_2026_397A_PRIMARY_CASES
+    ficha_candidates = sorted(
+        (Path.home().parent / "Proyectos_Python").glob(
+            "*/.agent/collaboration/FICHA_WOT-2026-397a.md"
+        )
+    )
+    assert ficha_candidates
+    ficha = ficha_candidates[0].read_text(encoding="utf-8")
+    assert f"| {ticket} | `{historical_sha12}` |" in ficha
     assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
     assert "DEC 9556aa2d (WOT-2026-397a)" in lines[-1]
     assert "WOT-2026-397a" in lines[-1]
@@ -1340,6 +1347,18 @@ def test_dec_9556aa2d_exempts_five_altas_with_their_own_label(
 
 def test_dec_9556aa2d_closed_sets_reject_synthetic_sixth_id():
     """Un sexto id no entra en ninguna de las dos listas nominales."""
+    assert (
+        frozenset(
+            {
+                "WOT-2026-369b",
+                "WOT-2026-146x",
+                "WOT-2026-387j",
+                "WOT-2026-232j",
+                "WOT-2026-390a",
+            }
+        )
+        == cba.PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
+    )
     synthetic = "WOT-2026-999z"
     assert synthetic not in cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT
     assert synthetic not in cba.PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
