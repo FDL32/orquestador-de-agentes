@@ -279,6 +279,42 @@ def test_activation_prints_reset_rebind_recipe_without_t3_call() -> None:
     assert "schedule_task" not in source
 
 
+def test_main_rehearsal_prints_reset_rebind_recipe(tmp_path: Path) -> None:
+    """WOT-2026-394b a-04: main imprime la receta por su camino real."""
+
+    fl_dir = _make_fixtures(tmp_path)
+    backups_dir = tmp_path / "backups"
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(backups_dir),
+        "--out-code",
+        OUT_CODE,
+        "--out-thread",
+        OUT_THREAD,
+        "--in-code",
+        IN_CODE,
+        "--in-thread",
+        IN_THREAD,
+        "--rehearsal",
+        "--reset-account",
+        IN_CODE,
+        "--reset-cache",
+        "cache.json",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "RECETA RESET REBIND (T3, ejecutar fuera de Python):" in result.stdout
+    assert f"bindToCurrentThread={IN_THREAD}" in result.stdout
+    assert "runAt=<runAt_utc>" in result.stdout
+    assert "boundThreadId=" in result.stdout
+    assert "enabled=true" in result.stdout
+    assert "nextRunAt=<runAt_utc>" in result.stdout
+
+
 def _load_writer():
     """Load flight_roster_writer.py once per session, cached by real module name.
 

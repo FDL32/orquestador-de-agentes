@@ -530,6 +530,16 @@ def _reset_recipe_diagnostics(role: str, text: str) -> list[str]:
         return diagnostics
     orders, problems = extract_orders(block)
     diagnostics.extend(problems)
+    activation_comments = re.findall(r"(?im)^\s*#.*activacion", block)
+    dispatch_comments = re.findall(r"(?im)^\s*#.*(?:disparo|rearme)", block)
+    if len(activation_comments) != 1:
+        diagnostics.append(
+            "el bloque de reset debe contener exactamente un comentario de Activacion"
+        )
+    if len(dispatch_comments) != 1:
+        diagnostics.append(
+            "el bloque de reset debe contener exactamente un comentario de Disparo/rearme"
+        )
     reset_orders = [order for _, order in orders if "next_reset_runat.py" in order]
     if len(reset_orders) != 2:
         diagnostics.append(

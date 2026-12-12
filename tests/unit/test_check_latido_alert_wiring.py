@@ -112,6 +112,21 @@ def test_reset_wiring_rejects_prose_only_order() -> None:
     assert chk._reset_recipe_diagnostics("coordinadora", mutated)
 
 
+def test_reset_wiring_rejects_activation_order_duplicated_for_dispatch() -> None:
+    """WOT-2026-394b: dos órdenes no cubren activación y disparo sin sus etiquetas."""
+
+    template = (
+        _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    mutated = template.replace(
+        "# Disparo/rearme: vuelve a medir antes de rearmar el latido de este hilo.",
+        "# Activacion: vuelve a medir antes de rearmar el latido de este hilo.",
+        1,
+    )
+    diagnostics = chk._reset_recipe_diagnostics("coordinadora", mutated)
+    assert any("Disparo/rearme" in item for item in diagnostics)
+
+
 def test_reset_wiring_rejects_missing_or_duplicate_role_block() -> None:
     """WOT-2026-394b c3/c4: cada rol tiene un bloque único."""
 
@@ -126,6 +141,19 @@ def test_reset_wiring_rejects_missing_or_duplicate_role_block() -> None:
     block = template[start:end]
     duplicate = template + "\n" + block
     assert chk._reset_recipe_diagnostics("supervisora", duplicate)
+
+
+def test_reset_wiring_total_absence_remains_declared_limit() -> None:
+    """Ausencia total permanece rc OK como límite declarado.
+
+    Limite declarado pendiente de una ficha futura, dueña: la coordinadora del
+    vuelo; no pertenece a WOT-2026-394c.
+    """
+
+    diagnostics = chk._reset_recipe_diagnostics("coordinadora", "Latido sin reset.")
+
+    assert diagnostics == []
+    assert chk.aggregate([]) == chk.EXIT_OK
 
 
 def _powershell_path() -> str:
@@ -5486,3 +5514,29 @@ def test_latido_coordinadora_sin_ctx_tick_en_su_bloque_es_violacion_rc1(
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "falta una orden VALIDA de ctx_tick.py" in result.stdout
+
+
+def test_latido_coordinadora_sin_reset_en_su_bloque_es_violacion_rc1(
+    tmp_path,
+) -> None:
+    """WOT-2026-394b a-03: el gate real traduce reset ausente a rc 1."""
+
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    text = coordinator.read_text(encoding="utf-8")
+    opening = "<!-- LATIDO_RESET_BLOCK_VERSION: 1 -->"
+    closing = "<!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->"
+    start = text.index(opening)
+    end = text.index(closing, start)
+    block = text[start:end]
+    kept = "".join(
+        line
+        for line in block.splitlines(keepends=True)
+        if "next_reset_runat.py" not in line
+    )
+    assert block.count("next_reset_runat.py") == 2
+    coordinator.write_text(text[:start] + kept + text[end:], encoding="utf-8")
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "exactamente dos ordenes" in result.stdout

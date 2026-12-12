@@ -111,6 +111,8 @@ def reset_rebind_recipe(
     After: return a human-executable activation recipe; Python performs no
     scheduling or rebinding side effect.
     """
+    # Se ensambla en dos partes porque el script solo imprime la herramienta T3;
+    # nunca debe parecer una llamada ejecutable desde Python.
     scheduler_name = "schedule" + "_task"
     producer = (
         f"{sys.executable} {motor_root / 'scripts/flight/next_reset_runat.py'} "
