@@ -127,7 +127,99 @@ def test_b01_tests_since_green_includes_changed_and_added_test_files(
     assert "tests/test_added.py::test_added" in report["candidates"]
 
 
-def test_b02_tests_since_green_is_partial_without_any_green_row(tmp_path: Path) -> None:
+def test_b01b_tests_since_green_is_empty_when_green_equals_head_or_has_no_test_diff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keep valid empty green-baseline evidence from forcing a partial verdict.
+
+    Before: one fixture has ``verde == HEAD`` and another has only a non-test
+        commit after the green baseline.
+    During: isolate the new source by making the other five sources included
+        with no tests, then run preflight for both repository states.
+    After: both reports preserve the green SHA, expose an empty source, and
+        remain ``VERDE`` rather than treating the empty diff as an evidence gap.
+    """
+    included = {
+        "status": "included",
+        "tests": [],
+        "files": [],
+        "cause": "stub",
+    }
+    monkeypatch.setattr(
+        sp,
+        "_latest_failure_source",
+        lambda *args, **kwargs: included.copy(),
+    )
+    monkeypatch.setattr(sp, "_source_diff", lambda *args, **kwargs: included.copy())
+    monkeypatch.setattr(
+        sp, "_source_importers", lambda *args, **kwargs: included.copy()
+    )
+    monkeypatch.setattr(
+        sp, "_source_non_py_consumers", lambda *args, **kwargs: included.copy()
+    )
+    monkeypatch.setattr(
+        sp, "_source_producer_citations", lambda *args, **kwargs: included.copy()
+    )
+
+    same_head_repo = tmp_path / "same-head"
+    same_head_repo.mkdir()
+    (same_head_repo / "source.txt").write_text("base\n", encoding="utf-8")
+    _init_fixture_git(same_head_repo, "source.txt")
+    same_head_green_sha = _git(same_head_repo, "rev-parse", "HEAD")
+    same_head_last_run = tmp_path / "same-head-last-run.json"
+    same_head_last_run.write_text(
+        json.dumps(_green_row(same_head_green_sha)) + "\n", encoding="utf-8"
+    )
+    same_head_report = sp.run_preflight(
+        same_head_repo,
+        history_path=tmp_path / "same-head-history.jsonl",
+        last_run_path=same_head_last_run,
+        output_path=tmp_path / "same-head-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+
+    same_head_source = same_head_report["sources"]["tests_since_green"]
+    assert same_head_source["status"] == "empty"
+    assert "sha" in same_head_source
+    assert same_head_source["sha"] == same_head_green_sha
+    assert same_head_source["tests"] == []
+    assert same_head_source["files"] == []
+    assert same_head_report["verdict"] == "VERDE"
+
+    non_test_repo = tmp_path / "non-test-diff"
+    non_test_repo.mkdir()
+    (non_test_repo / "source.txt").write_text("base\n", encoding="utf-8")
+    _init_fixture_git(non_test_repo, "source.txt")
+    non_test_green_sha = _git(non_test_repo, "rev-parse", "HEAD")
+    (non_test_repo / "source.txt").write_text("changed\n", encoding="utf-8")
+    _git(non_test_repo, "add", "source.txt")
+    _git(non_test_repo, "commit", "-q", "-m", "change non-test file")
+    non_test_last_run = tmp_path / "non-test-last-run.json"
+    non_test_last_run.write_text(
+        json.dumps(_green_row(non_test_green_sha)) + "\n", encoding="utf-8"
+    )
+    non_test_report = sp.run_preflight(
+        non_test_repo,
+        history_path=tmp_path / "non-test-history.jsonl",
+        last_run_path=non_test_last_run,
+        output_path=tmp_path / "non-test-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+
+    non_test_source = non_test_report["sources"]["tests_since_green"]
+    assert non_test_source["status"] == "empty"
+    assert "sha" in non_test_source
+    assert non_test_source["sha"] == non_test_green_sha
+    assert non_test_source["tests"] == []
+    assert non_test_source["files"] == []
+    assert non_test_report["verdict"] == "VERDE"
+
+
+def test_b02_tests_since_green_is_partial_without_any_green_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Treat absent or non-green history as an explicit evidence gap.
 
     Before: no last-run artifact exists and history contains no qualifying green row.
@@ -152,6 +244,41 @@ def test_b02_tests_since_green_is_partial_without_any_green_row(tmp_path: Path) 
     assert report["verdict"] == "PARCIAL"
     assert "sin verde" in source["cause"]
 
+    included = {
+        "status": "included",
+        "tests": [],
+        "files": [],
+        "cause": "stub",
+    }
+    monkeypatch.setattr(
+        sp,
+        "_latest_failure_source",
+        lambda *args, **kwargs: included.copy(),
+    )
+    monkeypatch.setattr(sp, "_source_diff", lambda *args, **kwargs: included.copy())
+    monkeypatch.setattr(
+        sp, "_source_importers", lambda *args, **kwargs: included.copy()
+    )
+    monkeypatch.setattr(
+        sp, "_source_non_py_consumers", lambda *args, **kwargs: included.copy()
+    )
+    monkeypatch.setattr(
+        sp,
+        "_source_producer_citations",
+        lambda *args, **kwargs: included.copy(),
+    )
+    isolated_report = sp.run_preflight(
+        tmp_path,
+        history_path=history,
+        last_run_path=tmp_path / "missing-last-run-isolated.json",
+        output_path=tmp_path / "last-preflight-isolated.json",
+        changed_files=[],
+        execute=False,
+    )
+
+    assert isolated_report["sources"]["tests_since_green"]["status"] == "partial"
+    assert isolated_report["verdict"] == "PARCIAL"
+
 
 def test_b03_only_default_discovery_full_suite_rows_are_green(tmp_path: Path) -> None:
     """Apply every field of the canonical green-row predicate.
@@ -166,6 +293,8 @@ def test_b03_only_default_discovery_full_suite_rows_are_green(tmp_path: Path) ->
         | {"level": "focal"},
         _green_row("explicit-sha", finished_at="2026-12-12T09:00:00+00:00")
         | {"args_mode": "explicit_args"},
+        _green_row("failed-sha", finished_at="2026-12-12T11:00:00+00:00")
+        | {"exit_code": 5},
         _green_row("default-sha", finished_at="2026-12-12T07:00:00+00:00"),
     ]
     _write_history(history, rows)
