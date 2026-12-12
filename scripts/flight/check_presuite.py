@@ -622,38 +622,39 @@ def _ps6a_ticket_observation(root: Path) -> tuple[int, str, float]:
             "--format=%H%x00%(trailers:key=Ticket,only,unfold)%x00",
             range_spec,
         )
+        if rc != 0:
+            detail = output.strip() or f"rc={rc}"
+            return (
+                0,
+                f"PS6a NO_VERIFICABLE: lectura de Git fallida: {detail}",
+                time.monotonic() - started,
+            )
+
+        commits: list[tuple[str, str]] = []
+        for record in output.split("\x00\n"):
+            fields = record.split("\x00", 1)
+            commit = fields[0].strip()
+            if not commit:
+                continue
+            trailer = fields[1].strip() if len(fields) == 2 else ""
+            commits.append((commit, trailer))
+
+        missing = [commit for commit, trailer in commits if not trailer]
+        warnings = [
+            f"WARN PS6a: commit {commit} sin trailer exacto Ticket:"
+            for commit in missing
+        ]
+        summary = (
+            f"PS6a: {len(commits)} commits inspeccionados; "
+            f"{len(missing)} commits sin trailer Ticket"
+        )
+        return 0, "\n".join([*warnings, summary]), time.monotonic() - started
     except Exception as exc:  # PS6a is strictly fail-open by contract.
         return (
             0,
-            f"PS6a NO_VERIFICABLE: no se pudo resolver el rango: {exc}",
+            f"PS6a NO_VERIFICABLE: lectura o parseo de Git: {exc}",
             time.monotonic() - started,
         )
-    if rc != 0:
-        detail = output.strip() or f"rc={rc}"
-        return (
-            0,
-            f"PS6a NO_VERIFICABLE: lectura de Git fallida: {detail}",
-            time.monotonic() - started,
-        )
-
-    commits: list[tuple[str, str]] = []
-    for record in output.split("\x00\n"):
-        fields = record.split("\x00", 1)
-        commit = fields[0].strip()
-        if not commit:
-            continue
-        trailer = fields[1].strip() if len(fields) == 2 else ""
-        commits.append((commit, trailer))
-
-    missing = [commit for commit, trailer in commits if not trailer]
-    warnings = [
-        f"WARN PS6a: commit {commit} sin trailer exacto Ticket:" for commit in missing
-    ]
-    summary = (
-        f"PS6a: {len(commits)} commits inspeccionados; "
-        f"{len(missing)} commits sin trailer Ticket"
-    )
-    return 0, "\n".join([*warnings, summary]), time.monotonic() - started
 
 
 def _ps6a_observation(repo: str, root: Path) -> tuple[int, str, float]:

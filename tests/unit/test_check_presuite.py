@@ -429,6 +429,20 @@ def test_ps6a_unexpected_read_error_stays_fail_open(tmp_path, monkeypatch):
     )
 
 
+def test_ps6a_non_string_output_stays_fail_open(tmp_path, monkeypatch):
+    """Before: Git returns an invalid non-string output payload.
+    During: PS6a attempts to parse the payload.
+    After: the parser failure becomes NO_VERIFICABLE with rc zero.
+    """
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "range")
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, None, 0.0))
+
+    observation = check_presuite._ps6a_ticket_observation(tmp_path)
+
+    assert observation[0] == 0
+    assert "NO_VERIFICABLE" in observation[1]
+
+
 def test_ps6a_git_error_is_unverifiable_and_non_blocking(tmp_path, monkeypatch):
     """Before: Git cannot resolve or read the PS range.
     During: PS6a records the read failure.
