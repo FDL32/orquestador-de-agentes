@@ -101,9 +101,12 @@ def test_reset_wiring_rejects_prose_only_order() -> None:
     template = (
         _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
     ).read_text(encoding="utf-8")
-    mutated = template.replace(
-        "{{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py",
-        "La prosa cita next_reset_runat.py",
+    order = "    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py"
+    mutated = template.replace(order + " --account", " --account", 1)
+    mutated = mutated.replace(
+        "    <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
+        "    La prosa cita next_reset_runat.py\n"
+        "    <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
         1,
     )
     assert chk._reset_recipe_diagnostics("coordinadora", mutated)

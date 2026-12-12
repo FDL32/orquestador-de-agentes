@@ -41,17 +41,21 @@ def test_reset_recipe_has_one_versioned_block_per_role_and_two_code_orders() -> 
     assert coordinator != supervisor
     assert coordinator.count("next_reset_runat.py") == 2
     assert supervisor.count("next_reset_runat.py") == 2
-    assert template.count("LATIDO_RESET_BLOCK_VERSION: 1") == 1
-    assert template.count("LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1") == 1
+    assert template.count("<!-- LATIDO_RESET_BLOCK_VERSION: 1 -->") == 1
+    assert template.count("<!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->") == 1
 
 
 def test_reset_recipe_mutant_without_code_order_is_rejected() -> None:
     """WOT-2026-394b: prose mentioning reset does not satisfy the recipe."""
 
     template = LATIDO_TEMPLATE.read_text(encoding="utf-8")
-    mutated = template.replace(
-        "    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py",
-        "    reset producer next_reset_runat.py",
+    order = "    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py"
+    mutated = template.replace(order + " --account", " --account", 1)
+    mutated = mutated.replace(
+        "    <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
+        "    reset producer next_reset_runat.py\n"
+        "    <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
+        1,
     )
     assert _validate_reset_blocks(mutated)
 
