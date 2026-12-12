@@ -328,12 +328,7 @@ def test_ps6a_classifies_ticket_trailer_and_missing_trailer(tmp_path, monkeypatc
         "_git",
         lambda *_: (
             0,
-            "\n".join(
-                [
-                    "goodsha\x00Ticket: WOT-2026-396a\x00",
-                    "badsha\x00\x00",
-                ]
-            ),
+            "goodsha\x00Ticket: WOT-2026-396a\n\x00\nbadsha\x00\x00\n",
             0.0,
         ),
     )
@@ -352,7 +347,7 @@ def test_ps6a_prose_mention_is_not_a_ticket_trailer(tmp_path, monkeypatch):
     After: the commit remains a warning regardless of prose content.
     """
     monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "range")
-    outputs = ["prosesha\x00\x00", "prosesha\x00\x00"]
+    outputs = ["prosesha\x00\x00\n", "prosesha\x00\x00\n"]
     monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, outputs.pop(), 0.0))
 
     with_prose = check_presuite._ps6a_ticket_observation(tmp_path)
@@ -362,6 +357,76 @@ def test_ps6a_prose_mention_is_not_a_ticket_trailer(tmp_path, monkeypatch):
     assert "prosesha" in without_prose[1]
     assert "1 commits sin trailer Ticket" in with_prose[1]
     assert "1 commits sin trailer Ticket" in without_prose[1]
+
+
+def test_ps6a_real_git_trailer_and_prose_cases(tmp_path):
+    """Before: Git owns two commits, one trailer and one prose mention.
+    During: read the real ``git log`` trailer format over the real range.
+    After: only the prose-only commit is warned about.
+    """
+    root = _init_repo(tmp_path / "real-ps6a")
+    base = _git(root, "rev-parse", "HEAD")
+    _git(root, "update-ref", "refs/remotes/origin/main", base)
+    (root / "file.txt").write_text("trailer commit\n", encoding="utf-8")
+    _git(root, "add", "file.txt")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "subject\n\nTicket: WOT-2026-396a",
+    )
+    (root / "file.txt").write_text("prose-only commit\n", encoding="utf-8")
+    _git(root, "add", "file.txt")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "prose subject",
+        "-m",
+        "WOT-2026-396a mentioned in prose only",
+    )
+
+    observation = check_presuite._ps6a_ticket_observation(root)
+
+    assert observation[0] == 0
+    assert "2 commits inspeccionados" in observation[1]
+    assert "1 commits sin trailer Ticket" in observation[1]
+    assert observation[1].count("WARN PS6a:") == 1
+
+
+def test_ps6a_unexpected_read_error_stays_fail_open(tmp_path, monkeypatch):
+    """Before: the Git reader raises an unexpected exception.
+    During: run PS6a and the aggregate formatter with that failure.
+    After: PS6a and the global PS result remain non-blocking.
+    """
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "range")
+
+    def raise_unexpected(*args):
+        raise TypeError("unexpected reader failure")
+
+    monkeypatch.setattr(check_presuite, "_git", raise_unexpected)
+    observation = check_presuite._ps6a_ticket_observation(tmp_path)
+    assert observation[0] == 0
+    assert "NO_VERIFICABLE" in observation[1]
+
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
+    assert (
+        check_presuite.run_ps(
+            "motor", tmp_path, tmp_path, "a" * 40, tmp_path / "evidence"
+        )
+        == 0
+    )
 
 
 def test_ps6a_git_error_is_unverifiable_and_non_blocking(tmp_path, monkeypatch):

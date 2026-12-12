@@ -622,7 +622,7 @@ def _ps6a_ticket_observation(root: Path) -> tuple[int, str, float]:
             "--format=%H%x00%(trailers:key=Ticket,only,unfold)%x00",
             range_spec,
         )
-    except (OSError, RuntimeError, ValueError) as exc:
+    except Exception as exc:  # PS6a is strictly fail-open by contract.
         return (
             0,
             f"PS6a NO_VERIFICABLE: no se pudo resolver el rango: {exc}",
