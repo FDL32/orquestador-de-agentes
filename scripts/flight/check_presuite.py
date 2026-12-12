@@ -25,6 +25,20 @@ from pathlib import Path
 from typing import Any
 
 
+try:
+    from . import declared_phase
+except ImportError:
+    _declared_path = Path(__file__).resolve().with_name("declared_phase.py")
+    _declared_spec = importlib.util.spec_from_file_location(
+        "_presuite_declared_phase", _declared_path
+    )
+    if _declared_spec is None or _declared_spec.loader is None:
+        raise ImportError("no se pudo cargar declared_phase.py") from None
+    declared_phase = importlib.util.module_from_spec(_declared_spec)
+    sys.modules[_declared_spec.name] = declared_phase
+    _declared_spec.loader.exec_module(declared_phase)
+
+
 STEP_NAMES = (
     "PS0a",
     "PS0b",
@@ -1004,7 +1018,37 @@ def _receipt_phase(  # noqa: C901
         entry["tested_sha"] = sha
     if missing:
         entry["missing_reasons"] = missing
+    if phase in {"K", "L2"} and item.get("verdict") == "DECLARADO":
+        entry["declaration"] = item.get("declaration")
     return entry
+
+
+def _state_declaration_error(
+    state: dict[str, Any], project_root: Path, phase: str
+) -> str | None:
+    """Validate state-carried declaration metadata through the shared helper."""
+
+    item = state.get("phases", {}).get(phase)
+    if not isinstance(item, dict) or item.get("verdict") != "DECLARADO":
+        return None
+    declaration = item.get("declaration")
+    target_sha = state.get("sha_by_repo", {}).get("motor")
+    if not isinstance(declaration, dict) or not isinstance(target_sha, str):
+        return f"declaration {phase} incompleta"
+    result = declared_phase.load_and_validate(
+        project_root,
+        state.get("pipeline_id", ""),
+        phase,
+        target_sha,
+        artifact_path=declaration.get("artifact_path"),
+    )
+    if not result.ok:
+        return f"declaration {phase}: {result.reason}"
+    expected = result.metadata or {}
+    for field in ("artifact_path", "sha256", "user_message_id", "expires_at"):
+        if declaration.get(field) != expected.get(field):
+            return f"declaration {phase}.{field} no coincide con artefacto"
+    return None
 
 
 def _remote_verdict(
@@ -1080,6 +1124,13 @@ def _receipt(  # noqa: C901
             "reason": "remote-unreadable",
         }, 1
     derived_repo = auth._repo_from_url(url)
+    receipt_path = (
+        root
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / f"receipt_{derived_repo}_{sha}.json"
+    )
     reasons: list[str] = []
     baselines = state.get("remote_sha_by_repo")
     baseline = baselines.get(repo) if isinstance(baselines, dict) else None
@@ -1089,6 +1140,9 @@ def _receipt(  # noqa: C901
     suite_started = suite_record.get("started_at")
     suite_finished = suite_record.get("finished_at")
     suite_duration = suite_record.get("duration_s")
+    phase_names = ["K", "L1", "PS", "S", "PP"]
+    if isinstance(state.get("phases", {}).get("L2"), dict):
+        phase_names.append("L2")
     phases = {
         phase: _receipt_phase(
             state,
@@ -1100,7 +1154,7 @@ def _receipt(  # noqa: C901
             suite_duration,
             time.monotonic() - pp_started if pp_started is not None else None,
         )
-        for phase in ("K", "L1", "PS", "S", "PP")
+        for phase in phase_names
     }
     phases["PP"] = {
         "verdict": "PASS" if pp_ok else "FAIL",
@@ -1116,6 +1170,19 @@ def _receipt(  # noqa: C901
         ).hexdigest(),
         "tested_sha": sha,
     }
+    previous: dict[str, Any] = {}
+    try:
+        previous = json.loads(receipt_path.read_text(encoding="utf-8"))
+        previous_pp = previous.get("phases", {}).get("PP")
+    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
+        previous_pp = None
+    if (
+        isinstance(previous_pp, dict)
+        and previous.get("sha40") == sha
+        and previous_pp.get("verdict") == ("PASS" if pp_ok else "FAIL")
+        and previous_pp.get("rc") == (0 if pp_ok else 1)
+    ):
+        phases["PP"] = previous_pp
     phrase_collector = getattr(auth, "collect_push_context", None)
     if callable(phrase_collector):
         try:
@@ -1140,8 +1207,18 @@ def _receipt(  # noqa: C901
         reasons.append("motor-sha-unreadable")
     if suite_started is None or suite_finished is None:
         reasons.append("suite-window-unreadable")
+    project_root = Path(state.get("project_root", root)).resolve()
+    for phase in ("K", "L2"):
+        declaration_error = _state_declaration_error(state, project_root, phase)
+        if declaration_error:
+            reasons.append(declaration_error)
     if not all(
-        item.get("verdict") in {"GREEN", "PASS"} and item.get("rc", 0) == 0
+        (item.get("verdict") in {"GREEN", "PASS"} and item.get("rc", 0) == 0)
+        or (
+            item.get("verdict") == "DECLARADO"
+            and item.get("rc", 0) == 0
+            and "declaration" in item
+        )
         for item in phases.values()
     ):
         reasons.append("phase-failed")
@@ -1151,18 +1228,15 @@ def _receipt(  # noqa: C901
         "repo": derived_repo,
         "sha40": sha,
         "remote_sha": remote_sha,
+        "motor_sha": motor_sha,
+        "project_root": str(project_root),
+        "pipeline_complete": state.get("status") == "CERRADO" and "L2" in phases,
         "verdict": verdict,
         "phases": phases,
     }
     if reasons:
         payload["reason"] = "; ".join(reasons)
-    path = (
-        root
-        / ".agent"
-        / "runtime"
-        / "pipeline_close"
-        / f"receipt_{derived_repo}_{sha}.json"
-    )
+    path = receipt_path
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         _backup_receipt(path)

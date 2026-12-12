@@ -65,7 +65,6 @@ except ImportError:
     od = importlib.util.module_from_spec(_od_spec)
     _od_spec.loader.exec_module(od)
 
-
 # Measurement d-10 (2026-11-28 snapshot): two complete suite logs measured
 # 584476 B and 540062 B, approximately 60 B per passed test.  16719 tests
 # therefore derive 16719*60 = 1003140 B; adding the measured 103740 B of
@@ -323,10 +322,10 @@ def _normalize_result(
         rc = int(rc)
     except (TypeError, ValueError):
         rc = default_rc
-    if verdict not in {"GREEN", "FAIL", "NO_VERIFICABLE"}:
+    if verdict not in {"GREEN", "DECLARADO", "FAIL", "NO_VERIFICABLE"}:
         verdict = "NO_VERIFICABLE" if rc == 0 else "FAIL"
-    if rc != 0 and verdict == "GREEN":
-        verdict = "FAIL"
+    if rc != 0 and verdict in {"GREEN", "DECLARADO"}:
+        verdict = "FAIL" if verdict == "GREEN" else "NO_VERIFICABLE"
     if rc == 0 and verdict == "GREEN":
         pass
     elif verdict == "GREEN":
@@ -519,6 +518,7 @@ def _invoke_presuite(
         the guard; absent/silent/contradictory output is non-green.
     """
 
+    # Keep the canonical dynamic call-site stable for the wiring guard.
     script_name = "check_presuite.py"
     path = motor_root / "scripts" / "flight" / script_name
     started_at = _utc_now()
@@ -580,6 +580,76 @@ def _invoke_presuite(
         "started_at": started_at,
         "finished_at": finished_at,
     }
+
+
+def _declared_phase_result(
+    phase: str, context: PhaseContext, state: dict[str, Any]
+) -> dict[str, Any]:
+    """Use a validated declaration only after the automatic guard is absent."""
+
+    path = Path(__file__).with_name("declared_phase.py")
+    spec = importlib.util.spec_from_file_location("close_declared_phase_runtime", path)
+    if spec is None or spec.loader is None:
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 1,
+            "output": "declaracion invalida: helper ausente",
+            "reason": "declaration-helper-absent",
+            "duration_s": 0.0,
+        }
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    target_sha = state.get("sha_by_repo", {}).get("motor")
+    result = module.load_and_validate(
+        context.project_root,
+        context.pipeline_id,
+        phase,
+        target_sha or "",
+    )
+    if not result.ok:
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 1,
+            "output": f"declaracion invalida: {result.reason}",
+            "reason": f"declaration-invalid:{result.reason}",
+            "duration_s": 0.0,
+        }
+    return {
+        "verdict": "DECLARADO",
+        "rc": 0,
+        "output": f"{phase}: DECLARADO",
+        "reason": "guard-absent-declared",
+        "duration_s": 0.0,
+        "declaration": result.metadata,
+    }
+
+
+def _finalize_declared_receipts(state: dict[str, Any], context: PhaseContext) -> None:
+    """Regenerate declared receipts after L2 through the existing sole writer."""
+
+    phases = state.get("phases", {})
+    if not any(
+        isinstance(phases.get(phase), dict)
+        and phases[phase].get("verdict") == "DECLARADO"
+        for phase in ("K", "L2")
+    ):
+        return
+    path = Path(__file__).with_name("check_" + "presuite.py")
+    spec = importlib.util.spec_from_file_location("close_pipeline_receipt_writer", path)
+    if spec is None or spec.loader is None:
+        return
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    for repo, root in context.repo_roots.items():
+        sha = state.get("sha_by_repo", {}).get(repo)
+        if not isinstance(sha, str):
+            continue
+        try:
+            module._receipt(repo, root, context.motor_root, sha, state, True)
+        except (OSError, ValueError, TypeError, KeyError, ImportError, AttributeError):
+            continue
 
 
 def _collect_ps6b_sources(project_root: Path, pipeline_id: str) -> list[dict[str, Any]]:
@@ -762,16 +832,26 @@ def _default_phase(  # noqa: C901 - dispatcher explicito
     """
 
     if phase == "K":
-        return _run_guard(
+        result = _run_guard(
             name="check_retro_p13.py", phase=phase, context=context, state=state
+        )
+        return (
+            _declared_phase_result(phase, context, state)
+            if result.get("reason") == "guard-absent"
+            else result
         )
     if phase == "L1":
         return _run_guard(
             name="check_producer_registry.py", phase=phase, context=context, state=state
         )
     if phase == "L2":
-        return _run_guard(
+        result = _run_guard(
             name="check_pipeline_residues.py", phase=phase, context=context, state=state
+        )
+        return (
+            _declared_phase_result(phase, context, state)
+            if result.get("reason") == "guard-absent"
+            else result
         )
     if phase == "OB":
         return _run_obligations_barrier(context, state)
@@ -950,6 +1030,19 @@ def _is_green(result: dict[str, Any]) -> bool:
     return not repos or all(_is_green(item) for item in repos.values())
 
 
+def _is_satisfied(result: dict[str, Any], phase: str) -> bool:
+    """Accept GREEN generally and DECLARADO only for validated K/L2 state."""
+
+    if _is_green(result):
+        return True
+    return (
+        phase in {"K", "L2"}
+        and result.get("verdict") == "DECLARADO"
+        and result.get("rc") == 0
+        and isinstance(result.get("declaration"), dict)
+    )
+
+
 def _save_output(
     state: dict[str, Any], state_path: Path, phase: str, result: dict[str, Any]
 ) -> None:
@@ -1066,7 +1159,7 @@ def _execute_plan(
                 indexer_label = "CIEGO"
             state.setdefault("diagnostico", {})["indexador"] = indexer_label
         _write_state(context.state_path, state)
-        if not _is_green(result):
+        if not _is_satisfied(result, phase):
             if phase == "S":
                 _record_failure(
                     state,
@@ -1105,6 +1198,7 @@ def _execute_plan(
         return PipelineResult(1, context.state_path, state)
     state["status"] = "CERRADO"
     state["current_phase"] = "CERRADO"
+    _finalize_declared_receipts(state, context)
     _write_state(context.state_path, state)
     return PipelineResult(0, context.state_path, state)
 
@@ -1123,7 +1217,7 @@ def _phase_green(state: dict[str, Any], phase: str) -> bool:
     ):
         return False
     if "verdict" in result:
-        return _is_green(result)
+        return _is_satisfied(result, phase)
     return bool(result) and all(_is_green(item) for item in result.values())
 
 

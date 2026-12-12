@@ -16,16 +16,33 @@ owns that policy while this module remains a pure, fast verifier.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 
+try:
+    from . import declared_phase
+except ImportError:
+    _declared_path = Path(__file__).resolve().with_name("declared_phase.py")
+    _declared_spec = importlib.util.spec_from_file_location(
+        "_receipt_declared_phase", _declared_path
+    )
+    if _declared_spec is None or _declared_spec.loader is None:
+        raise ImportError("no se pudo cargar declared_phase.py") from None
+    declared_phase = importlib.util.module_from_spec(_declared_spec)
+    sys.modules[_declared_spec.name] = declared_phase
+    _declared_spec.loader.exec_module(declared_phase)
+
+
 PIPELINE_CLOSE = Path(".agent") / "runtime" / "pipeline_close"
 LINK_PATH = Path(".agent") / "config" / "motor_destination_link.json"
 PHASES = ("K", "L1", "PS", "S", "PP")
+DECLARABLE_PHASES = ("K", "L2")
 ZERO_SHA = "0" * 40
 
 
@@ -105,7 +122,10 @@ def _validate_phases(data: dict[str, Any], sha: str) -> list[str]:  # noqa: C901
             errors.append(f"veredicto ausente para {name}")
             continue
         phase_verdict = entry.get("verdict")
-        if phase_verdict not in {"GREEN", "PASS"}:
+        allowed_verdicts = {"GREEN", "PASS"}
+        if name in DECLARABLE_PHASES:
+            allowed_verdicts.add("DECLARADO")
+        if phase_verdict not in allowed_verdicts:
             if not str(phase_verdict or "").strip():
                 errors.append(f"veredicto ausente para {name}")
             else:
@@ -141,6 +161,74 @@ def _validate_phases(data: dict[str, Any], sha: str) -> list[str]:  # noqa: C901
             errors.append(
                 f"orden temporal invalido: {left}.{left_field} < {right}.{right_field}"
             )
+    return errors
+
+
+def _validate_declarations(  # noqa: C901
+    data: dict[str, Any], repo: Path, sha: str
+) -> list[str]:
+    """Validate receipt metadata through the single declaration helper."""
+
+    phases = _phase_map(data) or {}
+    has_l2 = "L2" in phases
+    has_declared = any(
+        isinstance(phases.get(phase), dict)
+        and (
+            phases[phase].get("verdict") == "DECLARADO"
+            or "declaration" in phases[phase]
+        )
+        for phase in DECLARABLE_PHASES
+    )
+    if not has_l2 and not has_declared and not data.get("pipeline_complete"):
+        return []
+    errors: list[str] = []
+    if not has_l2:
+        errors.append("L2 ausente en recibo final")
+    motor_sha = data.get("motor_sha") or (phases.get("S") or {}).get("tested_sha")
+    pipeline_id = data.get("pipeline_id")
+    if not isinstance(pipeline_id, str) or not pipeline_id:
+        errors.append("pipeline_id ausente para declaracion")
+        return errors
+    project_value = data.get("project_root", str(repo))
+    project_root = (
+        Path(project_value).resolve() if isinstance(project_value, str) else repo
+    )
+    for phase in DECLARABLE_PHASES:
+        entry = phases.get(phase)
+        if not isinstance(entry, dict):
+            continue
+        declaration = entry.get("declaration")
+        if entry.get("verdict") == "DECLARADO":
+            if not isinstance(declaration, dict):
+                errors.append(f"declaration ausente para {phase}")
+                continue
+            artifact_path = declaration.get("artifact_path")
+            if not isinstance(motor_sha, str):
+                errors.append(f"SHA motor ausente para {phase}")
+                continue
+            result = declared_phase.load_and_validate(
+                project_root,
+                pipeline_id,
+                phase,
+                motor_sha,
+                artifact_path=artifact_path,
+            )
+            if not result.ok:
+                errors.append(f"declaration {phase}: {result.reason}")
+                continue
+            expected = result.metadata or {}
+            errors.extend(
+                f"declaration {phase}.{field} no coincide con artefacto"
+                for field in (
+                    "artifact_path",
+                    "sha256",
+                    "user_message_id",
+                    "expires_at",
+                )
+                if declaration.get(field) != expected.get(field)
+            )
+        elif "declaration" in entry:
+            errors.append(f"DECLARADO sustituido por {entry.get('verdict')} en {phase}")
     return errors
 
 
@@ -193,6 +281,7 @@ def verify(
     if not str(data.get("remote_sha", "")).strip():
         return _failure("remote_sha ausente en recibo")
     errors = _validate_phases(data, sha)
+    errors.extend(_validate_declarations(data, root, sha))
     link_error = _destination_link_matches(root, motor, data)
     if link_error:
         errors.append(link_error)

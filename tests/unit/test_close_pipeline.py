@@ -9,12 +9,13 @@ After: el modulo debe poder satisfacer la matriz sin modificar consumidores.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import subprocess
 import sys
 import textwrap
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,50 @@ from scripts.flight import close_pipeline as cp
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _write_phase_declaration(
+    project_root: Path,
+    pipeline_id: str,
+    phase: str,
+    target_sha: str,
+    *,
+    user_message_id: str = "4d00825b-04bb-41b1-a450-50f428d579e2",
+    expires_at: str | None = None,
+) -> Path:
+    expires_at = (
+        expires_at or (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    )
+    payload = {
+        "schema": "pipeline-phase-declaration-v1",
+        "pipeline_id": pipeline_id,
+        "phase": phase,
+        "verdict": "DECLARADO",
+        "target_guard": {
+            "K": "check_retro_p13.py",
+            "L2": "check_pipeline_residues.py",
+        }[phase],
+        "target_sha": target_sha,
+        "reason": "decision humana trazable",
+        "user_message_id": user_message_id,
+        "expires_at": expires_at,
+    }
+    canonical = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    payload["sha256"] = hashlib.sha256(canonical).hexdigest()
+    path = (
+        project_root
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / pipeline_id
+        / "declarations"
+        / f"{phase}.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
 
 
 def _git(root: Path, *args: str) -> str:
@@ -184,6 +229,79 @@ def test_m04_unverifiable_phase_is_never_green(tmp_path, outcome):
     assert result.rc != 0
     data = json.loads(result.state_path.read_text(encoding="utf-8"))
     assert data["status"] != "CERRADO"
+
+
+def test_declared_phase_validates_canonical_artifact_and_rejects_each_boundary(
+    tmp_path,
+):
+    from scripts.flight import declared_phase
+
+    sha = "a" * 40
+    path = _write_phase_declaration(tmp_path, "p398b", "K", sha)
+    valid = declared_phase.load_and_validate(tmp_path, "p398b", "K", sha)
+    assert valid.ok
+    assert valid.path == path.resolve()
+
+    mutations = {
+        "hash": lambda data: data.__setitem__("sha256", "b" * 64),
+        "phase": lambda data: data.__setitem__("phase", "L2"),
+        "guard": lambda data: data.__setitem__("target_guard", "wrong.py"),
+        "sha": lambda data: data.__setitem__("target_sha", "c" * 40),
+        "uuid": lambda data: data.__setitem__("user_message_id", "TBD"),
+        "expiry": lambda data: data.__setitem__(
+            "expires_at", "2000-01-01T00:00:00+00:00"
+        ),
+    }
+    for label, mutate in mutations.items():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        mutate(data)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        result = declared_phase.load_and_validate(tmp_path, "p398b", "K", sha)
+        assert not result.ok, label
+        assert label in result.reason
+        _write_phase_declaration(tmp_path, "p398b", "K", sha)
+
+
+def test_default_phase_uses_declared_only_for_absent_guard_and_keeps_resume_order(
+    tmp_path,
+):
+    motor, destino = _context(tmp_path)
+    state_path = (
+        destino / ".agent" / "runtime" / "pipeline_close" / "p398b" / "state.json"
+    )
+    state = cp._new_state(destino, motor, "p398b", state_path)
+    sha = state["sha_by_repo"]["motor"]
+    _write_phase_declaration(destino, "p398b", "K", sha)
+    context = cp._make_context(destino, motor, "p398b", state_path)
+
+    result = cp._default_phase("K", context, state)
+
+    assert result["verdict"] == "DECLARADO"
+    assert result["rc"] == 0
+    assert result["declaration"]["artifact_path"] == str(
+        destino
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / "p398b"
+        / "declarations"
+        / "K.json"
+    )
+
+    declaration_path = (
+        destino
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / "p398b"
+        / "declarations"
+        / "K.json"
+    )
+    declaration_path.unlink()
+    blocked = cp._default_phase("K", context, state)
+    assert blocked["verdict"] == "NO_VERIFICABLE"
+    assert blocked["rc"] != 0
+    assert "declaration" in blocked["reason"]
 
 
 def test_m05_destination_commit_returns_only_destination_to_ps(tmp_path):

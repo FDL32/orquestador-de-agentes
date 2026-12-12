@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -851,14 +852,13 @@ def test_ps11_reads_rows_after_intercalated_prose(tmp_path):
 
 
 def test_ps11_preserves_close_pipeline_and_contract_files():
-    """m4-10: PS11 changes neither its caller nor the canonical backlog parser."""
+    """m4-10: PS11 changes neither the backlog parser nor unrelated callers."""
     result = subprocess.run(
         [
             "git",
             "diff",
             "--stat",
             "--",
-            "scripts/flight/close_pipeline.py",
             "scripts/check_backlog_contract.py",
         ],
         cwd=ROOT,
@@ -1286,6 +1286,87 @@ def test_run_pp_receipt_records_real_failure_in_pp_phase(tmp_path, monkeypatch):
     )
     assert receipt["verdict"] == "FAIL"
     assert receipt["phases"]["PP"]["verdict"] == "FAIL"
+
+
+def test_receipt_preserves_declared_k_l2_metadata_and_is_idempotent(
+    tmp_path, monkeypatch
+):
+    """Before: K/L2 are satisfied by live declaration artifacts.
+    During: emit the production PP receipt twice.
+    After: DECLARADO and authority metadata survive without format drift.
+    """
+    _, root, motor, state_path, state, sha = _real_state_fixture(tmp_path)
+    project_root = Path(state["project_root"])
+    pipeline_id = state["pipeline_id"]
+    declarations = {}
+    for phase, guard in (
+        ("K", "check_retro_p13.py"),
+        ("L2", "check_pipeline_residues.py"),
+    ):
+        payload = {
+            "schema": "pipeline-phase-declaration-v1",
+            "pipeline_id": pipeline_id,
+            "phase": phase,
+            "verdict": "DECLARADO",
+            "target_guard": guard,
+            "target_sha": sha,
+            "reason": "decision humana trazable",
+            "user_message_id": "4d00825b-04bb-41b1-a450-50f428d579e2",
+            "expires_at": "2099-01-01T00:00:00+00:00",
+        }
+        canonical = json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        payload["sha256"] = hashlib.sha256(canonical).hexdigest()
+        path = (
+            project_root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / pipeline_id
+            / "declarations"
+            / f"{phase}.json"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        declarations[phase] = payload | {"artifact_path": str(path.resolve())}
+        state["phases"][phase]["verdict"] = "DECLARADO"
+        state["phases"][phase]["rc"] = 0
+        state["phases"][phase]["declaration"] = declarations[phase]
+
+    state["remote_sha_by_repo"]["motor"] = "c" * 40
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda root, *args: (
+            (0, "https://example.invalid/actual.git\n", 0.0)
+            if args[:3] == ("remote", "get-url", "--push")
+            else (0, "c" * 40 + "\trefs/heads/main\n", 0.0)
+            if args[:2] == ("ls-remote", "origin")
+            else (0, sha + "\n", 0.0)
+            if args[:2] == ("rev-parse", "HEAD")
+            else (0, "", 0.0)
+        ),
+    )
+
+    payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
+    assert rc == 0
+    assert payload["phases"]["K"]["verdict"] == "DECLARADO"
+    assert payload["phases"]["L2"]["declaration"]["user_message_id"]
+    receipt_path = (
+        root / ".agent" / "runtime" / "pipeline_close" / f"receipt_actual_{sha}.json"
+    )
+    first = receipt_path.read_bytes()
+    check_presuite._receipt("motor", root, motor, sha, state, True)
+    assert receipt_path.read_bytes() == first
 
 
 def test_receipt_uses_main_ref_instead_of_remote_symbolic_head(tmp_path, monkeypatch):

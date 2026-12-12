@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -74,6 +76,58 @@ def test_verify_rejects_missing_receipt_and_accepts_valid_receipt(
     assert receipt.verify(tmp_path, sha, tmp_path).ok
 
 
+def test_verify_accepts_declared_k_l2_only_with_live_complete_metadata(
+    tmp_path: Path,
+) -> None:
+    sha = "a" * 40
+    pipeline_id = "p398b"
+    k = _write_declaration(tmp_path, pipeline_id, "K", sha)
+    l2 = _write_declaration(tmp_path, pipeline_id, "L2", sha)
+    path = _write_receipt(tmp_path, sha)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["pipeline_id"] = pipeline_id
+    data["phases"]["K"] = {
+        "verdict": "DECLARADO",
+        "rc": 0,
+        "started_at": "2026-01-01T00:00:00+00:00",
+        "finished_at": "2026-01-01T00:01:00+00:00",
+        "sha256": "k",
+        "declaration": k,
+    }
+    data["phases"]["L2"] = {
+        "verdict": "DECLARADO",
+        "rc": 0,
+        "started_at": "2026-01-01T00:05:01+00:00",
+        "finished_at": "2026-01-01T00:06:00+00:00",
+        "sha256": "l2",
+        "declaration": l2,
+    }
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    assert receipt.verify(tmp_path, sha, tmp_path).ok
+
+    for field in ("artifact_path", "sha256", "user_message_id", "expires_at"):
+        broken = json.loads(path.read_text(encoding="utf-8"))
+        broken["phases"]["K"]["declaration"].pop(field)
+        path.write_text(json.dumps(broken), encoding="utf-8")
+        result = receipt.verify(tmp_path, sha, tmp_path)
+        assert not result.ok, field
+        assert field in result.reason
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    broken = json.loads(path.read_text(encoding="utf-8"))
+    broken["phases"]["K"]["verdict"] = "GREEN"
+    path.write_text(json.dumps(broken), encoding="utf-8")
+    assert not receipt.verify(tmp_path, sha, tmp_path).ok
+
+    broken["phases"]["K"]["verdict"] = "DECLARADO"
+    broken["phases"]["K"]["declaration"]["artifact_path"] = str(
+        tmp_path / "outside.json"
+    )
+    path.write_text(json.dumps(broken), encoding="utf-8")
+    assert not receipt.verify(tmp_path, sha, tmp_path).ok
+
+
 def test_verify_ensayo_allows_missing_final_receipt(tmp_path: Path) -> None:
     result = receipt.verify(tmp_path, "a" * 40, tmp_path, ensayo=True)
     assert result.ok
@@ -103,6 +157,39 @@ def _write_receipt_data(root: Path, sha: str, data: dict) -> Path:
     path = next((root / receipt.PIPELINE_CLOSE).glob(f"receipt_*_{sha}.json"))
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
+
+
+def _write_declaration(root: Path, pipeline_id: str, phase: str, sha: str) -> dict:
+    payload = {
+        "schema": "pipeline-phase-declaration-v1",
+        "pipeline_id": pipeline_id,
+        "phase": phase,
+        "verdict": "DECLARADO",
+        "target_guard": {
+            "K": "check_retro_p13.py",
+            "L2": "check_pipeline_residues.py",
+        }[phase],
+        "target_sha": sha,
+        "reason": "decision humana trazable",
+        "user_message_id": "4d00825b-04bb-41b1-a450-50f428d579e2",
+        "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+    }
+    canonical = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    payload["sha256"] = hashlib.sha256(canonical).hexdigest()
+    path = (
+        root
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / pipeline_id
+        / "declarations"
+        / f"{phase}.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return payload | {"artifact_path": str(path.resolve())}
 
 
 @pytest.mark.parametrize(
