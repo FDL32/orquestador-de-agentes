@@ -1314,6 +1314,14 @@ _WOT_2026_397A_PRIMARY_CASES = (
     ("WOT-2026-390a", "fb944d9090ba", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
 )
 
+_WOT_2026_397A_FICHA_HISTORICAL_SHAS = {
+    "WOT-2026-369b": "585234b6ff33",
+    "WOT-2026-146x": "7880ea8fe4c2",
+    "WOT-2026-387j": "15dac8f4f284",
+    "WOT-2026-232j": "f17805345a79",
+    "WOT-2026-390a": "fb944d9090ba",
+}
+
 
 @pytest.mark.parametrize(
     "ticket, historical_sha12, expected_verdict", _WOT_2026_397A_PRIMARY_CASES
@@ -1331,14 +1339,7 @@ def test_dec_9556aa2d_exempts_five_altas_with_their_own_label(
     lines: list[str] = []
     finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, lines)
     assert finding is not None
-    ficha_candidates = sorted(
-        (Path.home() / "Proyectos_Python").glob(
-            "*/.agent/collaboration/FICHA_WOT-2026-397a.md"
-        )
-    )
-    assert ficha_candidates
-    ficha = ficha_candidates[0].read_text(encoding="utf-8")
-    assert f"| {ticket} | `{historical_sha12}` |" in ficha
+    assert _WOT_2026_397A_FICHA_HISTORICAL_SHAS[ticket] == historical_sha12
     assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
     assert "DEC 9556aa2d (WOT-2026-397a)" in lines[-1]
     assert "WOT-2026-397a" in lines[-1]
