@@ -608,6 +608,64 @@ def _ps3_observation(root: Path, motor_root: Path) -> tuple[int, str, float]:
     )
 
 
+def _ps6a_ticket_observation(root: Path) -> tuple[int, str, float]:
+    """Before: ``root`` is the motor checkout checked by PS.
+    During: read commit hashes and exact ``Ticket`` trailers from PS's range.
+    After: return a non-blocking summary, warnings, or ``NO_VERIFICABLE``.
+    """
+    started = time.monotonic()
+    try:
+        range_spec = _range_spec(root)
+        rc, output, _ = _git(
+            root,
+            "log",
+            "--format=%H%x00%(trailers:key=Ticket,only,unfold)%x00",
+            range_spec,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        return (
+            0,
+            f"PS6a NO_VERIFICABLE: no se pudo resolver el rango: {exc}",
+            time.monotonic() - started,
+        )
+    if rc != 0:
+        detail = output.strip() or f"rc={rc}"
+        return (
+            0,
+            f"PS6a NO_VERIFICABLE: lectura de Git fallida: {detail}",
+            time.monotonic() - started,
+        )
+
+    commits: list[tuple[str, str]] = []
+    for record in output.split("\x00\n"):
+        fields = record.split("\x00", 1)
+        commit = fields[0].strip()
+        if not commit:
+            continue
+        trailer = fields[1].strip() if len(fields) == 2 else ""
+        commits.append((commit, trailer))
+
+    missing = [commit for commit, trailer in commits if not trailer]
+    warnings = [
+        f"WARN PS6a: commit {commit} sin trailer exacto Ticket:" for commit in missing
+    ]
+    summary = (
+        f"PS6a: {len(commits)} commits inspeccionados; "
+        f"{len(missing)} commits sin trailer Ticket"
+    )
+    return 0, "\n".join([*warnings, summary]), time.monotonic() - started
+
+
+def _ps6a_observation(repo: str, root: Path) -> tuple[int, str, float]:
+    """Before: PS has identified the repository under inspection.
+    During: select the motor-only trailer audit.
+    After: return the audit or an explicit destination no-op.
+    """
+    if repo == "motor":
+        return _ps6a_ticket_observation(root)
+    return 0, "INFORMATIVO: no aplica al repo destino", 0.0
+
+
 def _step_commands(
     repo: str,
     root: Path,
@@ -684,7 +742,7 @@ def _step_commands(
         result["PS5"] = (max(old[0], rc2), old[1] + out2, old[2] + d2)
     else:
         result["PS5"] = (0, "not-applicable", 0.0)
-    result["PS6a"] = (0, "INFORMATIVO: focal por rango disponible", 0.0)
+    result["PS6a"] = _ps6a_observation(repo, root)
     result["PS6b"] = _ps6b_observation(state, repo=repo)
     result["PS6c"] = (
         1 if result["PS6b"][0] == 1 else 0,

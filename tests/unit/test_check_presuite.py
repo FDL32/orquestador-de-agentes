@@ -296,6 +296,142 @@ def _patch_unrelated_presuite_steps(monkeypatch, *real_command_fragments: str) -
     monkeypatch.setattr(check_presuite, "_run", selective_run)
 
 
+def test_ps6a_reads_the_existing_motor_range_without_mutation(tmp_path, monkeypatch):
+    """Before: PS owns a remote-to-HEAD range.
+    During: PS6a asks Git to read exactly that range.
+    After: the range is forwarded unchanged and the step remains informational.
+    """
+    calls = []
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "origin/main..HEAD")
+
+    def fake_git(root, *args):
+        calls.append((root, args))
+        return 0, "a" * 40 + "\x00Ticket: WOT-2026-396a\x00", 0.0
+
+    monkeypatch.setattr(check_presuite, "_git", fake_git)
+
+    observation = check_presuite._ps6a_ticket_observation(tmp_path)
+
+    assert observation[0] == 0
+    assert len(calls) == 1
+    assert calls[0][1][-1] == "origin/main..HEAD"
+
+
+def test_ps6a_classifies_ticket_trailer_and_missing_trailer(tmp_path, monkeypatch):
+    """Before: two commits have one exact Ticket trailer and one omission.
+    During: parse Git's trailer-only output.
+    After: only the omission is warned about.
+    """
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "range")
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda *_: (
+            0,
+            "\n".join(
+                [
+                    "goodsha\x00Ticket: WOT-2026-396a\x00",
+                    "badsha\x00\x00",
+                ]
+            ),
+            0.0,
+        ),
+    )
+
+    observation = check_presuite._ps6a_ticket_observation(tmp_path)
+
+    assert observation[0] == 0
+    assert "goodsha" not in observation[1]
+    assert "badsha" in observation[1]
+    assert "1 commits sin trailer Ticket" in observation[1]
+
+
+def test_ps6a_prose_mention_is_not_a_ticket_trailer(tmp_path, monkeypatch):
+    """Before: a commit body mentions the ticket but has no Git trailer.
+    During: inspect only Git's parsed Ticket trailer field.
+    After: the commit remains a warning regardless of prose content.
+    """
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "range")
+    outputs = ["prosesha\x00\x00", "prosesha\x00\x00"]
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, outputs.pop(), 0.0))
+
+    with_prose = check_presuite._ps6a_ticket_observation(tmp_path)
+    without_prose = check_presuite._ps6a_ticket_observation(tmp_path)
+
+    assert "prosesha" in with_prose[1]
+    assert "prosesha" in without_prose[1]
+    assert "1 commits sin trailer Ticket" in with_prose[1]
+    assert "1 commits sin trailer Ticket" in without_prose[1]
+
+
+def test_ps6a_git_error_is_unverifiable_and_non_blocking(tmp_path, monkeypatch):
+    """Before: Git cannot resolve or read the PS range.
+    During: PS6a records the read failure.
+    After: the observation is NO_VERIFICABLE with rc zero.
+    """
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "bad-range")
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (2, "range failed", 0.0))
+
+    observation = check_presuite._ps6a_ticket_observation(tmp_path)
+
+    assert observation[0] == 0
+    assert "NO_VERIFICABLE" in observation[1]
+    assert "sin trailer" not in observation[1]
+
+
+def test_ps6a_is_wired_into_motor_step_with_the_ps_range(tmp_path, monkeypatch):
+    """Before: the motor PS step map is assembled.
+    During: observe the PS6a production call.
+    After: the call is present and receives the motor root unchanged.
+    """
+    captured = []
+    monkeypatch.setattr(
+        check_presuite,
+        "_ps6a_ticket_observation",
+        lambda root: captured.append(root) or (0, "PS6a observed", 0.0),
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps0a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *args: (0, "ok"))
+    monkeypatch.setattr(
+        check_presuite, "_run_precommit_prepush", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_receipt_verify",
+        lambda *args, **kwargs: type("R", (), {"ok": True, "reason": "ok"})(),
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *args: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        )(),
+    )
+    monkeypatch.setattr(check_presuite, "_run", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite, "_ps10_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps6b_observation", lambda *args, **kwargs: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "origin/main..HEAD")
+
+    observations = check_presuite._step_commands("motor", tmp_path, tmp_path, "a" * 40)
+
+    assert captured == [tmp_path]
+    assert observations["PS6a"] == (0, "PS6a observed", 0.0)
+
+
 def _write_destination_backlog(root: Path, *, broken: bool) -> None:
     """Write a production-shaped destination backlog for the real PS3 script."""
     (root / ".agent" / "config").mkdir(parents=True, exist_ok=True)
