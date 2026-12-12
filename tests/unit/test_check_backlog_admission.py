@@ -1332,7 +1332,7 @@ def test_dec_9556aa2d_exempts_five_altas_with_their_own_label(
     finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, lines)
     assert finding is not None
     ficha_candidates = sorted(
-        (Path.home().parent / "Proyectos_Python").glob(
+        (Path.home() / "Proyectos_Python").glob(
             "*/.agent/collaboration/FICHA_WOT-2026-397a.md"
         )
     )
