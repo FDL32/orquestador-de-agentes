@@ -280,6 +280,15 @@ PRIMARY_SOURCE_RETROACTIVE_EXEMPT = frozenset(
         "WOT-2026-266d",
         "WOT-2026-281a",
         "WOT-2026-283a",
+        # DEC 2026-12-11T23:20:17Z, messageId 9556aa2d-9b76-4f53-85fc-4110e633daf5
+        # (usuario): exencion retroactiva NOMINAL de 5 altas. Lista cerrada: nunca
+        # por fecha ni corte. Se retira cuando las 5 queden regularizadas con
+        # fichas y recibos historicos conformes. WOT-2026-397a.
+        "WOT-2026-369b",
+        "WOT-2026-146x",
+        "WOT-2026-387j",
+        "WOT-2026-232j",
+        "WOT-2026-390a",
     }
 )  # DEC 2026-11-27, messageId ee81f56e-9921-46df-af71-e2e01b6030fd (usuario, '1', opcion 1): exencion retroactiva nombrada, nunca por fecha/corte. WOT-2026-231f.
 PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909 = frozenset(
@@ -291,6 +300,15 @@ PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909 = frozenset(
         "WOT-2026-283a",
     }
 )  # subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por DEC e0f1a909.
+PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D = frozenset(
+    {
+        "WOT-2026-369b",
+        "WOT-2026-146x",
+        "WOT-2026-387j",
+        "WOT-2026-232j",
+        "WOT-2026-390a",
+    }
+)  # subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por DEC 9556aa2d (WOT-2026-397a).
 VER_PRIMARY_SOURCE_WARN_RETROACTIVE = "PRIMARY_SOURCE_CHECK_WARN_RETROACTIVE"
 # DEC 2026-11-27, messageId 5ed73b6a-0792-4ec3-82db-614355d13ac5 (usuario): exencion
 # retroactiva del gate 6p (admision) para los 11 hallazgos medidos. Arreglo de fondo:
@@ -326,6 +344,9 @@ ADMISSION_6P_RETROACTIVE_EXEMPT = frozenset(
         ("WOT-2026-109f", "060b4ded923c", "LENTES_TR_NO_CONFORME"),
         ("WOT-2026-088x", "9c0162d835c2", "LENTES_TR_NO_CONFORME"),
         ("WOT-2026-088y", "1b2f6c39d2f6", "LENTES_TR_NO_CONFORME"),
+        # DEC 2026-12-11T23:20:17Z, messageId 9556aa2d-9b76-4f53-85fc-4110e633daf5
+        # (usuario): c-14 de 369b, exencion retroactiva nominal. WOT-2026-397a.
+        ("WOT-2026-369b", "585234b6ff33", "LENTES_TR_NO_CONFORME"),
     }
 )
 VER_ADMISSION_WARN_RETROACTIVE = "ADMISSION_6P_WARN_RETROACTIVE"
@@ -887,7 +908,11 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
                 else (
                     "DEC e0f1a909 (CO-284 2026-12-08)"
                     if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909
-                    else "DEC ee81f56e (WOT-2026-231f)"
+                    else (
+                        "DEC 9556aa2d (WOT-2026-397a)"
+                        if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
+                        else "DEC ee81f56e (WOT-2026-231f)"
+                    )
                 )
             )
         else:
@@ -2434,6 +2459,8 @@ def _exemption_dec(candidate_id: str | None) -> str:
         return "DEC 5be64f90 (WOT-2026-231r)"
     if candidate_id == "WOT-2026-127i":
         return "DEC e867021f (WOT-2026-392a)"
+    if candidate_id == "WOT-2026-369b":
+        return "DEC 9556aa2d (WOT-2026-397a)"
     return "DEC 5ed73b6a (WOT-2026-161c)"
 
 

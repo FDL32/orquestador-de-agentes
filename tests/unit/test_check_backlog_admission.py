@@ -1306,6 +1306,103 @@ def test_dec_e0f1a909_exempts_five_altas_with_their_own_label(
     assert finding2["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
 
 
+_WOT_2026_397A_PRIMARY_CASES = (
+    ("WOT-2026-369b", "585234b6ff33", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+    ("WOT-2026-146x", "7880ea8fe4c2", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+    ("WOT-2026-387j", "15dac8f4f284", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+    ("WOT-2026-232j", "f17805345a79", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+    ("WOT-2026-390a", "fb944d9090ba", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+)
+
+
+@pytest.mark.parametrize(
+    "ticket, historical_sha12, expected_verdict", _WOT_2026_397A_PRIMARY_CASES
+)
+def test_dec_9556aa2d_exempts_five_altas_with_their_own_label(
+    monkeypatch, tmp_path, ticket, historical_sha12, expected_verdict
+):
+    """Las cinco altas nominales conservan su tabla id/commit/veredicto y DEC."""
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    commit = commit_alta_with_ficha(
+        repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
+    )
+    lines: list[str] = []
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, lines)
+    assert finding is not None
+    assert (ticket, historical_sha12, expected_verdict) in _WOT_2026_397A_PRIMARY_CASES
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
+    assert "DEC 9556aa2d (WOT-2026-397a)" in lines[-1]
+    assert "WOT-2026-397a" in lines[-1]
+    assert "DEC ee81f56e" not in lines[-1]
+
+
+def test_dec_9556aa2d_closed_sets_reject_synthetic_sixth_id():
+    """Un sexto id no entra en ninguna de las dos listas nominales."""
+    synthetic = "WOT-2026-999z"
+    assert synthetic not in cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT
+    assert synthetic not in cba.PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
+
+
+def test_dec_9556aa2d_global_positive_and_sixth_negative(monkeypatch, tmp_path):
+    """Las cinco pasan globalmente; un sexto defecto conserva el fallo."""
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    monkeypatch.setattr(cba, "LENSES_CUTOFF_SHA", "unresolvable-lenses-cutoff")
+    altas: list[dict] = []
+    for ticket, _historical_sha12, _expected_verdict in _WOT_2026_397A_PRIMARY_CASES:
+        commit = commit_alta_with_ficha(
+            repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
+        )
+        altas.append({"id": ticket, "commit": commit})
+
+    code, lines, findings = cba._apply_lens_and_primary_checks(
+        repo, altas[-1]["commit"], altas, ["VEREDICTO GLOBAL: RECIBO_COHERENTE"], [], 0
+    )
+    assert code == 0
+    assert "VEREDICTO GLOBAL: FALLO" not in "\n".join(lines)
+    assert {finding["candidato_id"] for finding in findings} == {
+        ticket for ticket, _sha12, _verdict in _WOT_2026_397A_PRIMARY_CASES
+    }
+    assert all(
+        finding["veredicto"] == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
+        for finding in findings
+    )
+    assert all("9556aa2d" in finding["motivos"][0] for finding in findings)
+    assert all("WOT-2026-397a" in finding["motivos"][0] for finding in findings)
+
+    synthetic = "WOT-2026-999z"
+    synthetic_commit = commit_alta_with_ficha(
+        repo, row(synthetic), "alta no exenta", synthetic, _primary_trigger_ficha()
+    )
+    code2, lines2, findings2 = cba._apply_lens_and_primary_checks(
+        repo,
+        synthetic_commit,
+        [{"id": synthetic, "commit": synthetic_commit}],
+        ["VEREDICTO GLOBAL: RECIBO_COHERENTE"],
+        [],
+        0,
+    )
+    assert code2 == 1
+    assert any(
+        finding["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+        for finding in findings2
+    )
+    assert "VEREDICTO GLOBAL: FALLO" in "\n".join(lines2)
+
+
+def test_dec_9556aa2d_decision_and_withdrawal_are_traceable():
+    """El codigo conserva el messageId y la condicion de retirada nominal."""
+    source = (
+        Path(__file__).resolve().parents[2] / "scripts" / "check_backlog_admission.py"
+    ).read_text(encoding="utf-8")
+    assert "9556aa2d-9b76-4f53-85fc-4110e633daf5" in source
+    assert "Se retira cuando las 5 queden regularizadas con" in source
+    assert "fichas y recibos historicos conformes" in source
+
+
 def test_wot_2026_231f_exemption_does_not_skip_c14(monkeypatch, tmp_path):
     """La exención de PRIMARY_SOURCE no altera el control c-14."""
     repo = init_repo(tmp_path)
@@ -1341,6 +1438,11 @@ def test_wot_2026_231f_exempt_conforming_primary_stays_conforme(monkeypatch, tmp
             "WOT-2026-266d",
             "WOT-2026-281a",
             "WOT-2026-283a",
+            "WOT-2026-369b",
+            "WOT-2026-146x",
+            "WOT-2026-387j",
+            "WOT-2026-232j",
+            "WOT-2026-390a",
         }
     )
     assert isinstance(cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT, frozenset)
@@ -4570,6 +4672,12 @@ _WOT_2026_262A_EXEMPTIONS = (
     ("WOT-2026-088y", "1b2f6c39d2f6", cba.LENTES_TR_NO_CONFORME),
 )
 
+_WOT_2026_397A_6P_EXEMPTION = (
+    "WOT-2026-369b",
+    "585234b6ff33",
+    cba.LENTES_TR_NO_CONFORME,
+)
+
 
 def _exempt(monkeypatch, *tuples: tuple[str, str, str]) -> None:
     monkeypatch.setattr(cba, "ADMISSION_6P_RETROACTIVE_EXEMPT", frozenset(tuples))
@@ -4692,6 +4800,72 @@ def test_6p_392a_sibling_candidate_same_sha_still_fails():
     assert lines == []
 
 
+def test_6p_397a_exact_tuple_degrades_to_warn():
+    """La tupla exacta de 369b degrada c-14 a WARN retroactivo."""
+    candidate_id, sha12, verdict = _WOT_2026_397A_6P_EXEMPTION
+    finding = {
+        "candidato_id": candidate_id,
+        "commit": f"{sha12}deadbeef",
+        "veredicto": verdict,
+        "motivos": [],
+    }
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption([finding], lines) == 1
+    assert finding["veredicto"] == cba.VER_ADMISSION_WARN_RETROACTIVE
+    assert finding["veredicto_original"] == verdict
+    assert lines == [
+        "ALTA WOT-2026-369b en 585234b6ff33 -> VEREDICTO: "
+        "ADMISSION_6P_WARN_RETROACTIVE: LENTES_TR_NO_CONFORME; "
+        "exencion retroactiva DEC 9556aa2d (WOT-2026-397a)"
+    ]
+
+
+def test_6p_397a_same_id_other_sha_or_verdict_still_fails():
+    """La exencion de 369b no casa si cambia el sha o el veredicto."""
+    candidate_id, sha12, verdict = _WOT_2026_397A_6P_EXEMPTION
+    findings = [
+        {
+            "candidato_id": candidate_id,
+            "commit": "0" * 12,
+            "veredicto": verdict,
+            "motivos": [],
+        },
+        {
+            "candidato_id": candidate_id,
+            "commit": f"{sha12}deadbeef",
+            "veredicto": cba.VER_SIN_RECIBO,
+            "motivos": [],
+        },
+    ]
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption(findings, lines) == 0
+    assert [finding["veredicto"] for finding in findings] == [
+        cba.LENTES_TR_NO_CONFORME,
+        cba.VER_SIN_RECIBO,
+    ]
+    assert all("veredicto_original" not in finding for finding in findings)
+    assert lines == []
+
+
+def test_6p_397a_sibling_candidate_same_sha_still_fails():
+    """La exencion de 369b no se propaga a otro candidato con el mismo sha."""
+    _candidate_id, sha12, verdict = _WOT_2026_397A_6P_EXEMPTION
+    finding = {
+        "candidato_id": "WOT-2026-369c",
+        "commit": f"{sha12}deadbeef",
+        "veredicto": verdict,
+        "motivos": [],
+    }
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption([finding], lines) == 0
+    assert finding["veredicto"] == verdict
+    assert "veredicto_original" not in finding
+    assert lines == []
+
+
 @pytest.mark.parametrize(
     "candidate_id, expected",
     [
@@ -4703,6 +4877,7 @@ def test_6p_392a_sibling_candidate_same_sha_still_fails():
         ("WOT-2026-141b", "DEC 5be64f90 (WOT-2026-231r)"),
         ("WOT-2026-232b", "DEC 5ed73b6a (WOT-2026-161c)"),
         ("WOT-2026-127i", "DEC e867021f (WOT-2026-392a)"),
+        ("WOT-2026-369b", "DEC 9556aa2d (WOT-2026-397a)"),
     ],
 )
 def test_6p_exemption_dec_preserves_named_decisions(candidate_id, expected):
@@ -4808,10 +4983,10 @@ def test_6p_exempt_other_verdict_same_id_and_commit_not_degraded(tmp_path, monke
 
 
 def test_6p_exempt_list_contract_is_the_closed_19():
-    """(d) la lista es cerrada: 19 tuplas bien formadas, incluidas las cuatro
+    """(d) la lista es cerrada: 20 tuplas bien formadas, incluidas las cuatro
     de 262a y la tupla sin id de RECIBO_INCOHERENTE."""
     exempt = cba.ADMISSION_6P_RETROACTIVE_EXEMPT
-    assert len(exempt) == 19
+    assert len(exempt) == 20
     for candidate_id, sha12, verdict in exempt:
         if candidate_id is None:
             assert (sha12, verdict) == ("2ef767a50dcb", cba.VER_INCOHERENTE)
@@ -4829,6 +5004,7 @@ def test_6p_exempt_list_contract_is_the_closed_19():
     ]
     assert all(entry[0] != "WOT-2026-088p" for entry in exempt)
     assert set(_WOT_2026_262A_EXEMPTIONS) <= exempt
+    assert _WOT_2026_397A_6P_EXEMPTION in exempt
 
 
 def test_6p_new_alta_without_receipt_not_in_list_still_fails(tmp_path):
