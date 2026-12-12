@@ -7,6 +7,7 @@ import faulthandler
 import hashlib
 import importlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -433,6 +434,27 @@ def _restore_env(name: str, value: str | None) -> None:
         os.environ.pop(name, None)
     else:
         os.environ[name] = value
+
+
+@pytest.fixture(autouse=True)
+def _isolate_agent_project_root(request: pytest.FixtureRequest) -> None:
+    """Restore ``AGENT_PROJECT_ROOT`` after every test without failing it.
+
+    Before: capture the variable's current value immediately before the test
+    body runs.
+    During: allow the test to execute, then log a value-preserving isolation
+    warning if the variable changed, appeared, or disappeared.
+    After: restore the exact captured value or absence through ``_restore_env``.
+    """
+    original_value = os.environ.get("AGENT_PROJECT_ROOT")
+    try:
+        yield
+    finally:
+        if os.environ.get("AGENT_PROJECT_ROOT") != original_value:
+            logging.getLogger(__name__).warning(
+                "AGENT_PROJECT_ROOT fuga detectada en %s", request.node.nodeid
+            )
+        _restore_env("AGENT_PROJECT_ROOT", original_value)
 
 
 def _force_remove_readonly(func, path, _exc) -> None:
