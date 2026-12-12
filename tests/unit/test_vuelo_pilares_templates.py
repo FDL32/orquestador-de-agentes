@@ -11,6 +11,7 @@ raises ``ValueError`` with an actionable reason.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -1274,11 +1275,28 @@ def find_flight_instance_briefs(root: Path) -> list[Path]:
     pasadas").
     """
     pattern = re.compile(r"^BRIEF_TR.*_\d{8}\.md$")
-    return [
-        p
-        for p in root.rglob("*.md")
-        if pattern.match(p.name) and "vuelo_pilares_templates" not in p.parts
-    ]
+    # Prune ephemeral, untracked trees: the per-session pytest sandbox (it can
+    # hold dangling junctions that make ``rglob`` raise FileNotFoundError) and
+    # the gitignored runtime scratch. ``onerror`` keeps a vanished dir from
+    # aborting the scan.
+    pruned = {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ("tests", "sandbox"),
+        (".agent", "runtime"),
+    }
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _exc: None):
+        here = Path(dirpath)
+        rel = here.relative_to(root).parts
+        dirnames[:] = [
+            d for d in dirnames if d not in pruned and (*rel, d)[-2:] not in pruned
+        ]
+        if "vuelo_pilares_templates" in here.parts:
+            continue
+        found.extend(here / f for f in filenames if pattern.match(f))
+    return found
 
 
 def test_repo_motor_holds_no_historical_flight_brief_instance() -> None:
