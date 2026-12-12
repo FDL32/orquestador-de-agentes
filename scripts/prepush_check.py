@@ -1046,44 +1046,72 @@ def run_hook_delivery_check(project_root: Path) -> CheckResult:
 
 
 def run_settings_canonical_drift_check(project_root: Path) -> CheckResult:
-    """WOT-2026-166a: WARN y censo de settings en cada ejecucion de prepush.
+    """WOT-2026-166b: gate del proyecto y censo informativo de settings.
 
-    Before: ``project_root`` resoluble (checkout del motor); el modulo del guard
-        vive en ``scripts/check_settings_canonical_drift.py``.
-    During: import ESTATICO del modulo e invocacion de ``main()``. El guard
-        censa en cada ejecucion los destinos con ``.claude/settings.json``,
-        informa denominador, numero de problemas y si cada fallo tiene el gate
-        en ``.github/workflows``. La salida es WARN y conserva
-        ``is_blocking=False``.
-    After: el resultado queda ``passed=True`` e ``is_blocking=False`` aunque el
-        censo encuentre drift, porque hacerlo bloqueante queda fuera de este
-        ticket. Las excepciones se convierten en WARN no bloqueante.
-
-    En topologia de worktrees el remedio para un destino fuera del default es
-    ``--destino-root`` o la variable ``AGENT_DESTINOS_ROOT``.
+    Before: ``project_root`` es la raiz activa y ``_MOTOR_ROOT`` es el fallback
+        del motor; el gate reutilizable vive en el motor.
+    During: resuelve el motor enlazado, evalua el settings del proyecto y corre
+        por separado el censo informativo contra esa raiz del motor.
+    After: el veredicto del proyecto conserva su clasificacion y bloqueo; una
+        incidencia del censo solo queda anotada en la salida.
     """
-    name = "Settings Canonical Drift Check (WOT-2026-129l, WARN)"
+    name = "Settings Canonical Drift Check (WOT-2026-166b, project gate + fleet census)"
+
+    motor_root = _MOTOR_ROOT
+    try:
+        from runtime.motor_link import resolve_motor_root
+    except ImportError:
+        resolve_motor_root = None  # type: ignore[assignment]
+    if resolve_motor_root is not None:
+        try:
+            resolved_motor_root = resolve_motor_root(project_root)
+        except Exception:
+            resolved_motor_root = None
+        if resolved_motor_root is not None:
+            motor_root = resolved_motor_root
 
     try:
-        from scripts.check_settings_canonical_drift import main as drift_main
+        from scripts.check_settings_canonical_drift import (
+            ProjectSettingsEvaluation,
+            evaluate_project_settings,
+            main as drift_main,
+        )
 
-        drift_main(["--project-root", str(project_root.resolve())])
-        # stdout_result is always 0 (main always returns 0); captured output
-        # was already printed by the module.
-        output = "drift check completed (WOT-2026-129l, rc=0)"
+        try:
+            evaluation = evaluate_project_settings(project_root, motor_root)
+        except Exception as exc:
+            evaluation = ProjectSettingsEvaluation(
+                status="NO_VERIFICABLE",
+                passed=False,
+                is_blocking=True,
+                skipped=False,
+                output=f"NO_VERIFICABLE: error interno al evaluar settings: {exc}",
+            )
+
+        census_output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(census_output):
+                drift_main(["--project-root", str(motor_root)])
+            census_note = census_output.getvalue().strip()
+        except Exception as exc:
+            census_note = f"WARN: censo de flota no ejecutable: {exc}"
+
+        output = evaluation.output
+        if census_note:
+            output = f"{output}\n{census_note}"
         return CheckResult(
             name=name,
-            passed=True,
+            passed=evaluation.passed,
             output=output,
-            is_blocking=False,
+            is_blocking=evaluation.is_blocking,
+            skipped=evaluation.skipped,
         )
     except Exception as exc:
-        # R-A: nunca propaga excepcion; convierte cualquier fallo en WARN.
         return CheckResult(
             name=name,
             passed=False,
-            output=f"WARN: settings canonical drift check error interno: {exc}",
-            is_blocking=False,
+            output=f"NO_VERIFICABLE: error interno del adaptador: {exc}",
+            is_blocking=True,
         )
 
 
@@ -5239,10 +5267,8 @@ def run_preflight_check(
     # consumidor (transcripts). SKIP sin coste si no hay transcripts.
     results.append(run_hook_delivery_check(project_root))
 
-    # 5-cuatro. Settings Canonical Drift Check (WOT-2026-129l; WARN, corre en
-    # TODO push, no solo en cierre -- is_blocking=False siempre, skip sin coste
-    # si diff no toca triggers canonicos). FUERA de closeout_mode: corre en todo
-    # push para capturar la ventana de fallo (DoD 3).
+    # 5-cuatro. Settings Canonical Drift Check (WOT-2026-166b; gate del proyecto
+    # y censo de flota informativo, corre en TODO push).
     results.append(run_settings_canonical_drift_check(project_root))
     # 5-quinquies. Asignaciones derivadas (WOT-2026-229a; bloqueante solo en
     # el motor, WARN visible cuando este preflight audita un destino externo).

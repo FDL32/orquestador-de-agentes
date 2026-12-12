@@ -182,19 +182,111 @@ def test_link_ilegible_is_fail_visible(mini_motor: Path, tmp_path: Path) -> None
     assert "ilegible" in output or "invalido" in output
 
 
-def test_c01_prepush_warn_is_non_blocking(
+def test_b01_project_settings_stale_blocks_push(mini_motor: Path, monkeypatch):
+    """A stale project settings file fails the blocking project gate."""
+    settings_path = mini_motor / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text('{"__STALE__": true}', encoding="ascii")
+
+    from scripts import prepush_check
+
+    monkeypatch.setattr(prepush_check, "_MOTOR_ROOT", mini_motor)
+    result = prepush_check.run_settings_canonical_drift_check(mini_motor)
+    reproducible_command = (
+        f"python {mini_motor / 'scripts' / 'check_claude_settings_portability.py'} "
+        f"{settings_path}"
+    )
+    assert result.passed is False
+    assert result.is_blocking is True
+    assert reproducible_command in result.output
+    assert str(settings_path) in result.output
+
+
+def test_b01_control_negativo_clean_settings_passes(mini_motor: Path, monkeypatch):
+    """A clean project settings file passes while remaining blocking."""
+    settings_path = mini_motor / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text('{"hooks": {}}', encoding="ascii")
+
+    from scripts import prepush_check
+
+    monkeypatch.setattr(prepush_check, "_MOTOR_ROOT", mini_motor)
+    result = prepush_check.run_settings_canonical_drift_check(mini_motor)
+    assert result.passed is True
+    assert result.is_blocking is True
+    assert result.skipped is False
+
+
+def test_b03_no_verificable_gate_ausente(tmp_path: Path, monkeypatch):
+    """A present settings file without its gate is a blocking unknown."""
+    project = tmp_path / "project"
+    (project / ".claude").mkdir(parents=True)
+    (project / ".claude" / "settings.json").write_text(
+        '{"hooks": {}}', encoding="ascii"
+    )
+
+    from scripts import prepush_check
+
+    monkeypatch.setattr(prepush_check, "_MOTOR_ROOT", project)
+    result = prepush_check.run_settings_canonical_drift_check(project)
+    assert result.passed is False
+    assert result.is_blocking is True
+    assert "gate script ausente" in result.output
+
+
+def test_b03_no_verificable_settings_corrupto(mini_motor: Path, monkeypatch):
+    """Unreadable JSON is classified before invoking the portability gate."""
+    settings_path = mini_motor / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text("{broken", encoding="ascii")
+
+    from scripts import prepush_check
+
+    monkeypatch.setattr(prepush_check, "_MOTOR_ROOT", mini_motor)
+    result = prepush_check.run_settings_canonical_drift_check(mini_motor)
+    assert result.passed is False
+    assert result.is_blocking is True
+    assert "parsear" in result.output or "ilegible" in result.output
+
+
+def test_b04_skip_sin_settings(mini_motor: Path, monkeypatch):
+    """A project without settings is an explicit non-blocking skip."""
+    from scripts import prepush_check
+
+    monkeypatch.setattr(prepush_check, "_MOTOR_ROOT", mini_motor)
+    result = prepush_check.run_settings_canonical_drift_check(mini_motor)
+    assert result.passed is True
+    assert result.skipped is True
+    assert "SKIP" in result.output
+    assert "sin .claude/settings.json" in result.output
+
+
+def test_b05_censo_de_flota_no_tapa_ni_es_tapado(
     mini_motor: Path, tmp_path: Path, monkeypatch
 ):
-    """The real prepush adapter returns a passed, non-blocking warning result."""
+    """The informational fleet census never changes the project verdict."""
     destinos = tmp_path / "destinos"
     _make_destino(destinos, "stale", stale=True)
+
+    settings_path = mini_motor / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text('{"hooks": {}}', encoding="ascii")
+
+    from scripts import prepush_check
+
+    monkeypatch.setattr(prepush_check, "_MOTOR_ROOT", mini_motor)
     monkeypatch.setenv("AGENT_DESTINOS_ROOT", str(destinos))
-
-    from scripts.prepush_check import run_settings_canonical_drift_check
-
-    result = run_settings_canonical_drift_check(mini_motor)
+    result = prepush_check.run_settings_canonical_drift_check(mini_motor)
     assert result.passed is True
-    assert result.is_blocking is False
+    assert result.is_blocking is True
+
+    settings_path.write_text('{"__STALE__": true}', encoding="ascii")
+    empty_census = tmp_path / "empty-destinos"
+    empty_census.mkdir()
+    monkeypatch.setenv("AGENT_DESTINOS_ROOT", str(empty_census))
+    result = prepush_check.run_settings_canonical_drift_check(mini_motor)
+    assert result.passed is False
+    assert result.is_blocking is True
 
 
 class TestWiringVisible:
@@ -212,8 +304,8 @@ class TestWiringVisible:
             motor_root / "scripts" / "prepush_check.py"
         ).read_text(encoding="utf-8")
 
-    def test_run_is_blocking_false(self) -> None:
-        """The adapter source keeps the explicit non-blocking contract."""
+    def test_adapter_evaluates_project_settings(self) -> None:
+        """The adapter source calls the project-level evaluator."""
         source = (
             Path(__file__).resolve().parents[2] / "scripts" / "prepush_check.py"
         ).read_text(encoding="utf-8", errors="replace")
@@ -227,4 +319,13 @@ class TestWiringVisible:
             if node.name == "run_settings_canonical_drift_check"
         )
         target_text = ast.get_source_segment(source, target) or ""
-        assert "is_blocking=False" in target_text
+        assert "evaluate_project_settings" in target_text
+
+    def test_adapter_call_remains_in_preflight_sequence(self) -> None:
+        """The preflight sequence still invokes the settings adapter."""
+        source = (
+            Path(__file__).resolve().parents[2] / "scripts" / "prepush_check.py"
+        ).read_text(encoding="utf-8", errors="replace")
+        assert (
+            "results.append(run_settings_canonical_drift_check(project_root))" in source
+        )
