@@ -60,6 +60,18 @@ def test_reset_recipe_mutant_without_code_order_is_rejected() -> None:
     assert _validate_reset_blocks(mutated)
 
 
+def test_reset_recipe_mutant_with_renamed_contract_key_is_rejected() -> None:
+    """WOT-2026-394b a-02: renombrar una clave JSON rompe la receta."""
+
+    template = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    mutated = template.replace(
+        "reset_fuente, proxima_comprobacion.",
+        "reset_fuente, proxima_revisada.",
+        1,
+    )
+    assert _validate_reset_blocks(mutated)
+
+
 def _from_template_roster(tmp_path: Path, *, role_key: str = "orquestador") -> Path:
     """Return a production-shaped roster fixture path for template rendering.
 
