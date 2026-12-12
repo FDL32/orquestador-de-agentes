@@ -313,10 +313,20 @@ def test_relevo_is_additive_for_ternary_reads(tmp_path):
         _roster(with_relevo=True),
         {"orquestador_activo": "c-coord"},
     )
-    for role in ("coordinadora", "supervisora", "ancestro"):
+    for role, thread in (
+        ("coordinadora", "t-coord"),
+        ("supervisora", "t-supervisor"),
+        ("ancestro", "t-ancestor"),
+    ):
         left = _run(legacy, "get", role)
         right = _run(with_relevo, "get", role)
         assert (left.returncode, left.stdout) == (right.returncode, right.stdout)
+        left = _run(legacy, "whoami", "--thread-id", thread)
+        right = _run(with_relevo, "whoami", "--thread-id", thread)
+        assert (left.returncode, left.stdout) == (right.returncode, right.stdout)
+    assert flight_roles.check_roster(
+        _roster(with_relevo=True), registry={"orquestador_activo": "c-coord"}
+    ) == (0, [])
 
 
 def test_no_subcommand_writes_to_flight_dir_and_writes_are_scoped():
@@ -405,7 +415,9 @@ def test_module_does_not_read_or_print_environment(tmp_path):
     tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
     forbidden = {"environ", "getenv"}
     assert not any(
-        isinstance(node, ast.Name) and node.id in forbidden for node in ast.walk(tree)
+        (isinstance(node, ast.Name) and node.id in forbidden)
+        or (isinstance(node, ast.Attribute) and node.attr in forbidden)
+        for node in ast.walk(tree)
     )
     flight = _write_flight(tmp_path, _roster(), {"orquestador_activo": "c-coord"})
     synthetic = "SYNTHETIC_FLIGHT_ROLES_SENTINEL"
@@ -491,7 +503,9 @@ def test_library_api_matches_cli_and_has_no_io(tmp_path):
             node.attr for node in ast.walk(function) if isinstance(node, ast.Attribute)
         }
         assert not names.intersection({"open", "environ", "getenv"})
-        assert not attrs.intersection({"read_text", "read_bytes"})
+        assert not attrs.intersection(
+            {"read_text", "read_bytes", "open", "environ", "getenv"}
+        )
     roster = _roster(with_relevo=True)
     roles = flight_roles.read_roles(roster)
     assert flight_roles.coordinator_code(roster) == "c-coord"
