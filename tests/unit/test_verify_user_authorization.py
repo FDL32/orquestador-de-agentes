@@ -2342,6 +2342,181 @@ def test_wrapper_dry_run_does_not_push_or_consume(tmp_path):
     assert not ledger.path.exists()
 
 
+def test_push_argv_dry_run_adds_only_the_flag(tmp_path):
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+    assert reason is None
+    assert context is not None
+
+    dry_run_argv = vua._push_argv(context, dry_run=True)
+    normal_argv = vua._push_argv(context, dry_run=False)
+    without_flag = dry_run_argv.copy()
+    without_flag.remove("--dry-run")
+
+    assert without_flag == normal_argv
+    assert dry_run_argv.count("--dry-run") == 1
+    assert context.remote in dry_run_argv
+    assert f"{context.full_sha}:refs/heads/{context.branch}" in dry_run_argv
+    assert (
+        f"--force-with-lease=refs/heads/{context.branch}:{context.remote_sha}"
+        in dry_run_argv
+    )
+
+
+def test_cli_print_phrase_blocks_when_pre_push_hook_rejects(tmp_path, capsys):
+    root, _bare = make_git_repo(tmp_path)
+    advance(root)
+    hook = root / ".git" / "hooks" / "pre-push"
+    hook.write_text(
+        "#!/bin/sh\nprintf '%s\\n' 'HOOK-MARCADOR-ROJO' >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    os.chmod(hook, 0o755)  # noqa: S103 - Git hook must be executable
+    db = build_db(tmp_path / "db")
+    ledger_path = tmp_path / "ledger.jsonl"
+
+    rc = vua.main(
+        [
+            "--print-phrase",
+            "--project-root",
+            str(root),
+            "--db",
+            str(db),
+            "--anchor-message-id",
+            ANCHOR_ID,
+            "--environment-id",
+            "env-synthetic",
+            "--ledger",
+            str(ledger_path),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert rc == vua.EXIT_REJECTED
+    assert "Frase canonica" not in captured.out
+    assert "push-dry-run-failed" in captured.out
+    assert "git -c push.followTags=false push --dry-run" in captured.out
+    assert "HOOK-MARCADOR-ROJO" in captured.out
+    assert not ledger_path.exists()
+
+
+def test_cli_print_phrase_allows_when_pre_push_hook_is_green(tmp_path, capsys):
+    root, _bare = make_git_repo(tmp_path)
+    advance(root)
+    hook = root / ".git" / "hooks" / "pre-push"
+    hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(hook, 0o755)  # noqa: S103 - Git hook must be executable
+    db = build_db(tmp_path / "db")
+    ledger_path = tmp_path / "ledger.jsonl"
+
+    rc = vua.main(
+        [
+            "--print-phrase",
+            "--project-root",
+            str(root),
+            "--db",
+            str(db),
+            "--anchor-message-id",
+            ANCHOR_ID,
+            "--environment-id",
+            "env-synthetic",
+            "--ledger",
+            str(ledger_path),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert rc == vua.EXIT_ALLOWED
+    assert "Frase canonica" in captured.out
+    assert "--no-verify" not in captured.out
+    assert not ledger_path.exists()
+
+
+def test_run_push_dry_run_not_verifiable_on_ls_remote_failure(tmp_path):
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+    assert reason is None
+    assert context is not None
+
+    def runner(args):
+        if list(args) == ["rev-parse", "HEAD"]:
+            return 0, f"{context.full_sha}\n", ""
+        if list(args) == ["ls-remote", context.remote, "refs/heads/main"]:
+            return 1, "", "remote unavailable"
+        raise AssertionError(f"inesperado: {args}")
+
+    result = vua.run_push_dry_run(context, git_runner=runner)
+
+    assert result.ok is False
+    assert result.reason.startswith("push-dry-run-not-verifiable")
+
+
+def test_run_push_dry_run_not_verifiable_on_head_moved(tmp_path):
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+    assert reason is None
+    assert context is not None
+
+    def runner(args):
+        if list(args) == ["rev-parse", "HEAD"]:
+            return 0, f"{'0' * 40}\n", ""
+        raise AssertionError(f"inesperado: {args}")
+
+    result = vua.run_push_dry_run(context, git_runner=runner)
+
+    assert result.ok is False
+    assert result.reason.startswith("push-dry-run-not-verifiable")
+
+
+def test_run_push_dry_run_ok_with_real_git_and_clean_state(tmp_path):
+    root, bare = make_git_repo(tmp_path)
+    base = _git(bare, "rev-parse", "refs/heads/main").stdout.strip()
+    head = advance(root)
+    context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+    assert reason is None
+    assert context is not None
+
+    result = vua.run_push_dry_run(context)
+
+    assert result.ok is True
+    assert result.reason is None
+    assert result.rc == 0
+    assert _git(bare, "rev-parse", "refs/heads/main").stdout.strip() == base
+
+
+def test_wrapper_execute_authorized_push_dry_run_still_skips_hooks(tmp_path):
+    root, _bare = make_git_repo(tmp_path)
+    head = advance(root)
+    hook = root / ".git" / "hooks" / "pre-push"
+    hook.write_text(
+        "#!/bin/sh\nprintf '%s\\n' fired > hook_fired.txt\nexit 1\n",
+        encoding="utf-8",
+    )
+    os.chmod(hook, 0o755)  # noqa: S103 - Git hook must be executable
+    context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+    assert reason is None
+    assert context is not None
+    db = build_db(
+        tmp_path / "db",
+        rows=[{"message_id": SYNTH_THREAD, "text": context.expected.phrase}],
+    )
+    ledger = vua.PushAuthorityLedger(tmp_path / "ledger.jsonl")
+
+    result = vua.execute_authorized_push(
+        context,
+        anchor_message_id=ANCHOR_ID,
+        db_path=db,
+        ledger=ledger,
+        dry_run=True,
+    )
+
+    assert result.exit_code == vua.EXIT_ALLOWED
+    assert not (root / "hook_fired.txt").exists()
+
+
 def _gitleaks_context(
     tmp_path: Path,
     *,
