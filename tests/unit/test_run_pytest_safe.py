@@ -222,6 +222,76 @@ def test_explicit_args_are_not_reported_as_default_discovery() -> None:
     assert runner.pytest_args_mode(["tests/unit"]) == runner.EXPLICIT_ARGS_MODE
 
 
+def test_canonical_suite_warning_covers_close_order_and_state_leak_triage() -> None:
+    runner = load_runner_module()
+
+    warning = runner.canonical_suite_warning("all", runner.DEFAULT_ARGS_MODE)
+
+    assert warning is not None
+    assert warning.count("AVISO") == 1
+    assert "K -> L1 -> PS -> S" in warning
+    assert "close_pipeline.py" in warning
+    assert "bisec" in warning.lower()
+    assert "sospechoso-previo + afectado" in warning
+    assert "antes de relanzar" in warning
+    assert all(
+        term not in warning.lower() for term in ("carga", "cpu", "antivirus", "memoria")
+    )
+
+
+@pytest.mark.parametrize(
+    ("level", "args_mode"),
+    [("unit", "default_discovery"), ("all", "explicit_args")],
+)
+def test_noncanonical_lanes_receive_no_suite_warning(
+    level: str, args_mode: str
+) -> None:
+    runner = load_runner_module()
+
+    assert runner.canonical_suite_warning(level, args_mode) is None
+
+
+def test_main_keeps_real_pytest_rc_when_warning_helper_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = load_runner_module()
+
+    def fail_while_building_warning(level: str, args_mode: str) -> str:
+        raise RuntimeError("synthetic warning construction failure")
+
+    monkeypatch.setattr(runner, "canonical_suite_warning", fail_while_building_warning)
+    harness = TestFailedTestIdsInSummary()
+    data = harness._stub_main(
+        runner,
+        tmp_path,
+        monkeypatch,
+        stream_return=(1, ["tests/test_red.py::test_red"], [], False),
+    )
+
+    captured = capsys.readouterr()
+    assert data["exit_code"] == 1
+    assert "NO_VERIFICABLE" in captured.err
+
+
+def test_canonical_suite_warning_does_not_change_success_stamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = load_runner_module()
+    harness = TestFailedTestIdsInSummary()
+
+    data = harness._stub_main(
+        runner,
+        tmp_path,
+        monkeypatch,
+        stream_return=(0, [], [], False),
+    )
+
+    capsys.readouterr()
+    assert data["exit_code"] == 0
+    assert data["status"] == "finished"
+    assert data["tested_commit_sha"] == "abc123"
+
+
 def _write_junit_xml(path: Path, cases: str, *, failures: int, errors: int) -> None:
     path.write_text(
         f"""<?xml version="1.0" encoding="utf-8"?>

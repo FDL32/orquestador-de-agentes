@@ -3397,6 +3397,26 @@ def print_default_discovery_notice(args_mode: str) -> None:
     )
 
 
+def canonical_suite_warning(level: str, args_mode: str) -> str | None:
+    """Build the manual-suite warning only for canonical default discovery.
+
+    Before: ``level`` and ``args_mode`` describe the already-resolved runner
+        selection.
+    During: returns one informative line for the canonical all-level lane.
+    After: returns ``None`` for unit, focal, or explicit-argument lanes and
+        performs no I/O or state mutation.
+    """
+    if level != "all" or args_mode != DEFAULT_ARGS_MODE:
+        return None
+    return (
+        "[pytest-safe] AVISO: la invocación manual no acredita por sí sola "
+        "el orden K -> L1 -> PS -> S; consulta scripts/flight/close_pipeline.py "
+        "para el cierre canónico. Si un test pasa aislado y falla en suite, "
+        "biseca la fuga de estado con la pareja sospechoso-previo + afectado "
+        "antes de relanzar."
+    )
+
+
 def _resolve_all_level_lane(
     args_mode: str,
     registry_lane: tuple[str, ...],
@@ -3938,6 +3958,17 @@ def main() -> int:  # noqa: C901
             )
 
     args_mode = pytest_args_mode(raw_pytest_args)
+    try:
+        suite_warning = canonical_suite_warning(args.level, args_mode)
+    except Exception as exc:
+        print(
+            "[pytest-safe] AVISO NO_VERIFICABLE: no se pudo construir el aviso "
+            f"de suite ({exc}); la corrida continúa sin cambios.",
+            file=sys.stderr,
+        )
+    else:
+        if suite_warning:
+            print(suite_warning, file=sys.stderr)
     requested_files = explicit_test_files(raw_pytest_args)
     pytest_args = normalize_pytest_args(raw_pytest_args, args.level)
     # WOT-2026-011e: opt-in xdist for an explicit unit subset only; auditable
