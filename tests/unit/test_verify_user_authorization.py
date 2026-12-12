@@ -2364,6 +2364,35 @@ def test_push_argv_dry_run_adds_only_the_flag(tmp_path):
     )
 
 
+def test_push_argv_uses_non_default_remote_and_branch(tmp_path):
+    root, bare = make_git_repo(tmp_path)
+    _git(root, "remote", "add", "upstream", str(bare))
+    _git(root, "checkout", "-b", "release")
+    _git(root, "push", "upstream", "HEAD:refs/heads/release")
+    _git(root, "fetch", "upstream")
+    head = advance(root, "release")
+    context, reason = vua.collect_push_context(
+        root,
+        tested_commit_sha=head,
+        remote="upstream",
+        branch="release",
+    )
+    assert reason is None
+    assert context is not None
+
+    dry_run_argv = vua._push_argv(context, dry_run=True)
+    normal_argv = vua._push_argv(context, dry_run=False)
+    expected_refspec = f"{context.full_sha}:refs/heads/release"
+    expected_lease = f"--force-with-lease=refs/heads/release:{context.remote_sha}"
+
+    for argv in (dry_run_argv, normal_argv):
+        assert "origin" not in argv
+        assert "upstream" in argv
+        assert "refs/heads/main" not in argv
+        assert expected_refspec in argv
+        assert expected_lease in argv
+
+
 def test_cli_print_phrase_blocks_when_pre_push_hook_rejects(tmp_path, capsys):
     root, _bare = make_git_repo(tmp_path)
     advance(root)
