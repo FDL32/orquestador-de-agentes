@@ -143,17 +143,59 @@ def test_reset_wiring_rejects_missing_or_duplicate_role_block() -> None:
     assert chk._reset_recipe_diagnostics("supervisora", duplicate)
 
 
-def test_reset_wiring_total_absence_remains_declared_limit() -> None:
+def test_reset_wiring_total_absence_remains_declared_limit(tmp_path) -> None:
     """Ausencia total permanece rc OK como límite declarado.
 
-    Limite declarado pendiente de una ficha futura, dueña: la coordinadora del
-    vuelo; no pertenece a WOT-2026-394c.
+    Limite declarado pendiente de WOT-2026-394d (ID reservado por CO-315,
+    pendiente de admision); no pertenece a WOT-2026-394c.
     """
 
-    diagnostics = chk._reset_recipe_diagnostics("coordinadora", "Latido sin reset.")
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    reset_blocks = (
+        (
+            "<!-- LATIDO_RESET_BLOCK_VERSION: 1 -->",
+            "<!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
+        ),
+        (
+            "<!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->",
+            "<!-- END LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->",
+        ),
+    )
+    for path in (coordinator, supervisor):
+        text = path.read_text(encoding="utf-8")
+        for opening, closing in reset_blocks:
+            start = text.index(opening)
+            end = text.index(closing, start) + len(closing)
+            text = text[:start] + text[end:]
+        path.write_text(text, encoding="utf-8")
 
-    assert diagnostics == []
-    assert chk.aggregate([]) == chk.EXIT_OK
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_latido_coordinadora_reset_labels_are_end_to_end_violacion_rc1(
+    tmp_path,
+) -> None:
+    """WOT-2026-394b: duplicar Activacion deja el gate en rc 1."""
+
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    label = "# Disparo/rearme: vuelve a medir antes de rearmar el latido de este hilo."
+    text = coordinator.read_text(encoding="utf-8")
+    assert text.count(label) == 1
+    coordinator.write_text(
+        text.replace(
+            label,
+            "# Activacion: vuelve a medir antes de rearmar el latido de este hilo.",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Disparo/rearme" in result.stdout
 
 
 def _powershell_path() -> str:
