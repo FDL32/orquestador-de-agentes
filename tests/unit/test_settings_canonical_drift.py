@@ -8,6 +8,7 @@ import subprocess
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -200,6 +201,53 @@ def test_b01_project_settings_stale_blocks_push(mini_motor: Path, monkeypatch):
     assert result.is_blocking is True
     assert reproducible_command in result.output
     assert str(settings_path) in result.output
+
+
+def test_b01_project_settings_stale_blocks_preflight(mini_motor: Path, monkeypatch):
+    """A real settings failure propagates to run_preflight_check's exit code."""
+    settings_path = mini_motor / ".claude" / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text('{"__STALE__": true}', encoding="ascii")
+
+    from scripts import prepush_check
+
+    monkeypatch.setattr(prepush_check, "_MOTOR_ROOT", mini_motor)
+    mock_pass = prepush_check.CheckResult(name="Mock", passed=True, output="OK")
+    with (
+        patch(
+            "scripts.prepush_check.run_delivery_hygiene_check",
+            return_value=mock_pass,
+        ),
+        patch("scripts.prepush_check.run_ruff_check", return_value=mock_pass),
+        patch("scripts.prepush_check.run_ruff_format_check", return_value=mock_pass),
+        patch(
+            "scripts.prepush_check.run_agent_controller_validate",
+            return_value=mock_pass,
+        ),
+        patch("scripts.prepush_check.run_git_status_check", return_value=mock_pass),
+        patch(
+            "scripts.prepush_check.run_arranque_budget_check",
+            return_value=mock_pass,
+        ),
+        patch(
+            "scripts.prepush_check.run_suite_regression_check",
+            return_value=mock_pass,
+        ),
+        patch("scripts.prepush_check.run_hook_delivery_check", return_value=mock_pass),
+        patch("scripts.prepush_check.run_asignaciones_check", return_value=mock_pass),
+        patch(
+            "scripts.prepush_check.run_pilares_views_fresh_check",
+            return_value=mock_pass,
+        ),
+        patch(
+            "scripts.prepush_check.run_portable_memory_archive_check",
+            return_value=mock_pass,
+        ),
+        patch("scripts.prepush_check.run_validate_all", return_value=mock_pass),
+    ):
+        exit_code = prepush_check.run_preflight_check(mini_motor)
+
+    assert exit_code == 1
 
 
 def test_b01_control_negativo_clean_settings_passes(mini_motor: Path, monkeypatch):
