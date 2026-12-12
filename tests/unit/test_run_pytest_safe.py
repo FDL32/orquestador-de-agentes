@@ -292,6 +292,26 @@ def test_canonical_suite_warning_does_not_change_success_stamp(
     assert data["tested_commit_sha"] == "abc123"
 
 
+def test_main_prints_canonical_suite_warning_on_default_discovery_all_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A mutant that silences the print call must fail this test (b-05)."""
+    runner = load_runner_module()
+    harness = TestFailedTestIdsInSummary()
+
+    harness._stub_main(
+        runner,
+        tmp_path,
+        monkeypatch,
+        stream_return=(0, [], [], False),
+        argv=["run_pytest_safe.py", "--level", "all"],
+    )
+
+    captured = capsys.readouterr()
+    assert "K -> L1 -> PS -> S" in captured.err
+    assert "[pytest-safe] AVISO" in captured.err
+
+
 def _write_junit_xml(path: Path, cases: str, *, failures: int, errors: int) -> None:
     path.write_text(
         f"""<?xml version="1.0" encoding="utf-8"?>
