@@ -87,12 +87,14 @@ os.environ.pop("AGENT_PROJECT_ROOT", None)
 
 
 def test_absent_leaks():
-    assert "AGENT_PROJECT_ROOT" not in os.environ
+    value = os.environ.get("AGENT_PROJECT_ROOT")
+    assert value is None
     os.environ["AGENT_PROJECT_ROOT"] = "sensitive-route-value"
 
 
 def test_absent_restored():
-    assert "AGENT_PROJECT_ROOT" not in os.environ
+    value = os.environ.get("AGENT_PROJECT_ROOT")
+    assert value is None
 """,
     )
 
@@ -120,12 +122,14 @@ os.environ["AGENT_PROJECT_ROOT"] = "explicit-initial-root"
 
 
 def test_present_leaks():
-    assert os.environ["AGENT_PROJECT_ROOT"] == "explicit-initial-root"
+    value = os.environ.get("AGENT_PROJECT_ROOT")
+    assert value == "explicit-initial-root"
     os.environ["AGENT_PROJECT_ROOT"] = "sensitive-route-value"
 
 
 def test_present_restored():
-    assert os.environ["AGENT_PROJECT_ROOT"] == "explicit-initial-root"
+    value = os.environ.get("AGENT_PROJECT_ROOT")
+    assert value == "explicit-initial-root"
 """,
     )
 
