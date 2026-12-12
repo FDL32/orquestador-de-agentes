@@ -64,6 +64,240 @@ def _init_fixture_git(repo: Path, *paths: str) -> None:
         _git(repo, "commit", "-q", "-m", "initial")
 
 
+def _green_row(sha: str, *, finished_at: str = "2026-12-12T10:00:00+00:00") -> dict:
+    """Build the canonical full-suite green row used by fixture tests.
+
+    Before: ``sha`` identifies the commit tested by a successful full suite.
+    During: populate the exact fields consumed by the preflight green predicate.
+    After: return a serializable row suitable for ``last-run.json`` or JSONL.
+    """
+    return {
+        "status": "finished",
+        "exit_code": 0,
+        "level": "all",
+        "args_mode": "default_discovery",
+        "tested_commit_sha": sha,
+        "finished_at": finished_at,
+    }
+
+
+def test_b01_tests_since_green_includes_changed_and_added_test_files(
+    tmp_path: Path,
+) -> None:
+    """Discover changed and added test files from the last green commit.
+
+    Before: a fixture repository has a green base commit and two later test-file changes.
+    During: run preflight with the ordinary diff source empty to isolate the new source.
+    After: both file paths and their node-ids are included from ``tests_since_green``.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    existing = repo / "tests" / "test_existing.py"
+    existing.parent.mkdir(parents=True)
+    existing.write_text("def test_existing():\n    assert True\n", encoding="utf-8")
+    _init_fixture_git(repo, "tests/test_existing.py")
+    green_sha = _git(repo, "rev-parse", "HEAD")
+
+    existing.write_text(
+        "def test_existing():\n    assert True\n\n\ndef test_changed():\n    assert True\n",
+        encoding="utf-8",
+    )
+    added = repo / "tests" / "test_added.py"
+    added.write_text("def test_added():\n    assert True\n", encoding="utf-8")
+    _git(repo, "add", "tests/test_existing.py", "tests/test_added.py")
+    _git(repo, "commit", "-q", "-m", "change tests")
+
+    last_run = tmp_path / "last-run.json"
+    last_run.write_text(json.dumps(_green_row(green_sha)) + "\n", encoding="utf-8")
+    report = sp.run_preflight(
+        repo,
+        base=green_sha,
+        history_path=tmp_path / "run_history.jsonl",
+        last_run_path=last_run,
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+
+    source = report["sources"]["tests_since_green"]
+    assert source["status"] == "included"
+    assert source["sha"] == green_sha
+    assert source["files"] == ["tests/test_added.py", "tests/test_existing.py"]
+    assert "tests/test_existing.py::test_changed" in report["candidates"]
+    assert "tests/test_added.py::test_added" in report["candidates"]
+
+
+def test_b02_tests_since_green_is_partial_without_any_green_row(tmp_path: Path) -> None:
+    """Treat absent or non-green history as an explicit evidence gap.
+
+    Before: no last-run artifact exists and history contains no qualifying green row.
+    During: build a discovery-only report with no changed-file override.
+    After: the new source is partial, contributes no tests, and makes the verdict partial.
+    """
+    history = tmp_path / "run_history.jsonl"
+    _write_history(history, [{"status": "started", "level": "all"}])
+    report = sp.run_preflight(
+        tmp_path,
+        history_path=history,
+        last_run_path=tmp_path / "missing-last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+
+    source = report["sources"]["tests_since_green"]
+    assert source["status"] == "partial"
+    assert source["tests"] == []
+    assert source["sha"] is None
+    assert report["verdict"] == "PARCIAL"
+    assert "sin verde" in source["cause"]
+
+
+def test_b03_only_default_discovery_full_suite_rows_are_green(tmp_path: Path) -> None:
+    """Apply every field of the canonical green-row predicate.
+
+    Before: history has focal, explicit-args, and fully qualifying rows.
+    During: resolve the newest acceptable row through the fallback history reader.
+    After: the two non-green rows are rejected and the qualifying row is selected.
+    """
+    history = tmp_path / "run_history.jsonl"
+    rows = [
+        _green_row("focal-sha", finished_at="2026-12-12T08:00:00+00:00")
+        | {"level": "focal"},
+        _green_row("explicit-sha", finished_at="2026-12-12T09:00:00+00:00")
+        | {"args_mode": "explicit_args"},
+        _green_row("default-sha", finished_at="2026-12-12T07:00:00+00:00"),
+    ]
+    _write_history(history, rows)
+
+    sha, cause = sp._latest_green_commit(tmp_path / "missing-last-run.json", history)
+
+    assert sha == "default-sha"
+    assert "fallback de run_history" in cause
+
+
+def test_b04_unresolvable_and_non_ancestor_green_commits_are_partial(
+    tmp_path: Path,
+) -> None:
+    """Report unresolved and valid-but-unrelated green SHAs without raising.
+
+    Before: one last-run row names a missing SHA and another names a commit on a sibling branch.
+    During: evaluate both rows against the fixture repository HEAD.
+    After: each result is partial and clears ``sha`` because ancestry is unproven.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    source = repo / "source.txt"
+    source.write_text("base\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.txt")
+    main_branch = _git(repo, "branch", "--show-current")
+    _git(repo, "checkout", "-q", "-b", "sibling")
+    sibling = repo / "sibling.txt"
+    sibling.write_text("sibling\n", encoding="utf-8")
+    _git(repo, "add", "sibling.txt")
+    _git(repo, "commit", "-q", "-m", "sibling commit")
+    sibling_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", main_branch)
+
+    history = tmp_path / "run_history.jsonl"
+    missing_last_run = tmp_path / "missing-sha.json"
+    missing_last_run.write_text(
+        json.dumps(_green_row("does-not-exist")) + "\n", encoding="utf-8"
+    )
+    missing = sp._source_tests_since_green(repo, "HEAD", history, missing_last_run)
+    assert missing["status"] == "partial"
+    assert missing["sha"] is None
+
+    non_ancestor_last_run = tmp_path / "non-ancestor.json"
+    non_ancestor_last_run.write_text(
+        json.dumps(_green_row(sibling_sha)) + "\n", encoding="utf-8"
+    )
+    non_ancestor = sp._source_tests_since_green(
+        repo, "HEAD", history, non_ancestor_last_run
+    )
+    assert non_ancestor["status"] == "partial"
+    assert non_ancestor["sha"] is None
+
+
+def test_b05_candidates_are_exactly_the_other_five_sources_without_green(
+    tmp_path: Path,
+) -> None:
+    """Keep the candidate set exact when the new source has no green baseline.
+
+    Before: a source module and its importing test are committed, with no green artifact.
+    During: compare candidates against the union of the five pre-existing sources.
+    After: tests_since_green contributes only partial status and no node-ids. This is the
+        set-exact control that ``test_a05_real_ancestor_cases_are_included_or_explicitly_partial``
+        does not cover because that test checks membership only.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "calc.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_calc.py").write_text(
+        "from src import calc\n\n\ndef test_add():\n    assert calc.add(1, 1) == 2\n",
+        encoding="utf-8",
+    )
+    _init_fixture_git(repo, "src/calc.py", "tests/test_calc.py")
+
+    report = sp.run_preflight(
+        repo,
+        history_path=tmp_path / "run_history.jsonl",
+        last_run_path=tmp_path / "missing-last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=["src/calc.py"],
+        execute=False,
+    )
+    other_sources = (
+        "previous_failures",
+        "diff",
+        "importers",
+        "non_py_consumers",
+        "producer_citations",
+    )
+    expected = {
+        test for name in other_sources for test in report["sources"][name]["tests"]
+    }
+    assert set(report["candidates"]) == expected
+    assert report["sources"]["tests_since_green"]["tests"] == []
+
+
+def test_b06_execute_false_does_not_invoke_candidate_runner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Preserve discovery-only execution semantics with the new source present.
+
+    Before: a changed test file would produce a candidate and the green baseline is absent.
+    During: replace the candidate runner and call preflight with ``execute=False``.
+    After: no candidate runner invocation occurs, so pytest cannot be launched.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    test_file = repo / "tests" / "test_candidate.py"
+    test_file.parent.mkdir()
+    test_file.write_text("def test_candidate():\n    assert True\n", encoding="utf-8")
+    calls: list[object] = []
+
+    def _unexpected_runner(*args: object, **kwargs: object) -> dict:
+        calls.append((args, kwargs))
+        return {"status": "green", "first_red": None}
+
+    monkeypatch.setattr(sp, "_run_candidates", _unexpected_runner)
+    sp.run_preflight(
+        repo,
+        history_path=tmp_path / "run_history.jsonl",
+        last_run_path=tmp_path / "missing-last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=["tests/test_candidate.py"],
+        execute=False,
+    )
+
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     ("label", "rows", "expected_status", "cause_fragment"),
     [
@@ -286,6 +520,7 @@ def test_a05_real_ancestor_cases_are_included_or_explicitly_partial(
             root,
             base=sha,
             history_path=tmp_path / f"{sha}.jsonl",
+            last_run_path=tmp_path / "no-green-last-run.json",
             output_path=tmp_path / f"{sha}.last-preflight.json",
             execute=False,
         )
@@ -644,6 +879,7 @@ def test_a05_9a467d51_included_case_depends_on_the_new_non_py_source(
         root,
         base=sha,
         history_path=tmp_path / f"{sha}.jsonl",
+        last_run_path=tmp_path / "no-green-last-run.json",
         output_path=tmp_path / f"{sha}.last-preflight.json",
         execute=False,
     )
@@ -673,6 +909,7 @@ def test_a05_e0cd26a2_included_case_depends_on_the_new_non_py_source(
         root,
         base=sha,
         history_path=tmp_path / f"{sha}.jsonl",
+        last_run_path=tmp_path / "no-green-last-run.json",
         output_path=tmp_path / f"{sha}.last-preflight.json",
         execute=False,
     )
@@ -917,6 +1154,7 @@ def test_t3_d_unreadable_producer_registry_is_partial_not_green(
     assert isolated["verdict"] == "PARCIAL"
 
     monkeypatch.setattr(sp, "_load_producer_registry", lambda path: ([], None))
+    monkeypatch.setattr(sp, "_source_tests_since_green", lambda *a, **k: included)
     mutant = sp.run_preflight(
         repo,
         history_path=repo / "run_history.jsonl",

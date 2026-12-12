@@ -19,6 +19,7 @@ import yaml
 SCHEMA_VERSION = 1
 DEFAULT_HISTORY = Path(".agent/runtime/pytest-safe/run_history.jsonl")
 DEFAULT_OUTPUT = Path(".agent/runtime/pytest-safe/last-preflight.json")
+DEFAULT_LAST_RUN = Path(".agent/runtime/pytest-safe/last-run.json")
 EXCLUDED_TEST_DIRECTORIES = frozenset({"sandbox", "debug", "deprecated"})
 _PRODUCER_CITATION = re.compile(r"^(?P<path>.+):(?P<line>[1-9][0-9]*)$")
 
@@ -716,12 +717,136 @@ def _write_report(report: dict, output_path: Path) -> None:
     )
 
 
+def _is_ancestor(project_root: Path, candidate: str, ref: str) -> bool | None:
+    """Return True/False for Git ancestry, or None when a SHA does not resolve."""
+    result = subprocess.run(  # noqa: S603 - fixed read-only Git command
+        ["git", "merge-base", "--is-ancestor", candidate, ref],  # noqa: S607
+        cwd=project_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode in (0, 1):
+        return result.returncode == 0
+    return None
+
+
+def _latest_green_commit(  # noqa: C901
+    last_run_path: Path, history_path: Path
+) -> tuple[str | None, str]:
+    """Resolve the newest full-suite green ``tested_commit_sha``.
+
+    Deuda declarada (WOT-2026-393n): replica a mano el predicado de verde de
+    ``check_suite_freshness.py`` (inline en su ``main()``, no importable sin
+    efectos laterales). Si ese predicado cambia alli, sincronizar aqui.
+    """
+
+    def _is_green_row(row: dict) -> bool:
+        if row.get("status") != "finished" or row.get("exit_code") != 0:
+            return False
+        if row.get("level") != "all" or row.get("args_mode") != "default_discovery":
+            return False
+        return bool(row.get("tested_commit_sha"))
+
+    try:
+        data = json.loads(last_run_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict) and _is_green_row(data):
+        return str(data["tested_commit_sha"]), f"verde en {last_run_path}"
+
+    if not history_path.exists():
+        return (
+            None,
+            f"sin verde: {last_run_path} ausente/no verde y {history_path} ausente",
+        )
+    try:
+        lines = history_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None, f"sin verde: {history_path} ilegible"
+    green_rows = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(row, dict) and _is_green_row(row):
+            green_rows.append(row)
+    if not green_rows:
+        return (
+            None,
+            f"sin verde: ninguna fila finished/exit0/level=all/default_discovery con sha en {history_path}",
+        )
+    latest = max(green_rows, key=lambda row: str(row.get("finished_at") or ""))
+    return str(
+        latest["tested_commit_sha"]
+    ), f"verde en {history_path} (fallback de run_history)"
+
+
+def _source_tests_since_green(
+    project_root: Path, head_ref: str, history_path: Path, last_run_path: Path
+) -> dict:
+    """Report test files touched since the latest green ``tested_commit_sha``."""
+    green_sha, cause = _latest_green_commit(last_run_path, history_path)
+    if green_sha is None:
+        return {
+            "status": "partial",
+            "tests": [],
+            "files": [],
+            "cause": cause,
+            "sha": None,
+        }
+    ancestor = _is_ancestor(project_root, green_sha, head_ref)
+    if ancestor is not True:
+        return {
+            "status": "partial",
+            "tests": [],
+            "files": [],
+            "sha": None,
+            "cause": f"sha verde {green_sha} no resuelve o no es ancestro de {head_ref}",
+        }
+    head_sha = _run_git(project_root, "rev-parse", head_ref)
+    if green_sha == head_sha:
+        return {
+            "status": "empty",
+            "tests": [],
+            "files": [],
+            "sha": green_sha,
+            "cause": "verde == HEAD: sin tests cambiados",
+        }
+    changed = _diff_files(project_root, green_sha, head_ref)
+    test_files = sorted(path for path in changed if _is_test_file(path))
+    if not test_files:
+        return {
+            "status": "empty",
+            "tests": [],
+            "files": test_files,
+            "sha": green_sha,
+            "cause": "verde existe; diff sin ficheros de test modificados",
+        }
+    tests = sorted(
+        {
+            nodeid
+            for path in test_files
+            for nodeid in _nodeids_for_file(project_root, path)
+        }
+    )
+    return {
+        "status": "included",
+        "tests": tests,
+        "files": test_files,
+        "sha": green_sha,
+        "cause": "ficheros de test modificados desde el ultimo verde",
+    }
+
+
 def run_preflight(
     project_root: Path,
     *,
     base: str | None = None,
     head_ref: str | None = None,
     history_path: Path | None = None,
+    last_run_path: Path | None = None,
     output_path: Path | None = None,
     changed_files: Sequence[str] | None = None,
     execute: bool = True,
@@ -741,6 +866,7 @@ def run_preflight(
     root = project_root.resolve()
     head = head_ref or "HEAD"
     history = history_path or root / DEFAULT_HISTORY
+    last_run = last_run_path if last_run_path is not None else root / DEFAULT_LAST_RUN
     output = output_path or root / DEFAULT_OUTPUT
     if changed_files is None:
         resolved_base = base or _resolve_default_base(root, head)
@@ -770,12 +896,14 @@ def run_preflight(
     importers = _source_importers(changed, root)
     non_py_consumers = _source_non_py_consumers(changed, root)
     producer_citations = _source_producer_citations(changed, deleted, root)
+    tests_since_green = _source_tests_since_green(root, head, history, last_run)
     candidates = sorted(
         set(previous["tests"])
         | set(diff_source["tests"])
         | set(importers["tests"])
         | set(non_py_consumers["tests"])
         | set(producer_citations["tests"])
+        | set(tests_since_green["tests"])
     )
     execution = (
         _run_candidates(root, candidates, budget_seconds=budget_seconds)
@@ -790,6 +918,7 @@ def run_preflight(
             importers,
             non_py_consumers,
             producer_citations,
+            tests_since_green,
         )
     )
     report = {
@@ -804,6 +933,7 @@ def run_preflight(
             "importers": importers,
             "non_py_consumers": non_py_consumers,
             "producer_citations": producer_citations,
+            "tests_since_green": tests_since_green,
         },
         "candidates": candidates,
         "execution": execution,
