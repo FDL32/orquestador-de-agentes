@@ -158,3 +158,14 @@ automatico TERCERO sobre el HEAD integrado), aqui no existe ningun verificador a
 equivalente -- el riesgo es MAYOR que en un equipo con CI, no igual. `check_suite_freshness.py`
 no es comparable: es local y depende de que `pre_handoff_guard` corra aguas abajo, lo cual no
 ocurre en un push de vuelo sin ticket formal.
+
+#### Política operativa de 24 h post-push (WOT-2026-369e)
+
+1. Antes de abrir una ola, se declaran sus IM y TR, las cuentas y modelos que intervienen, el ticket, el FLT y sus dependencias. La ola no puede superar el tope vivo de 2 IM y 2 TR, ni combinar FLT que colisionen.
+2. Las sesiones usan el marcador de contexto de la barrera de lecturas completas, con remisión por ID a WOT-2026-369d, y el principio de no-crecer, con remisión por ID a WOT-2026-127g; no se leen completos los paquetes, briefs ni listados T3, sino solo sus títulos y la Section 1 mediante lectura local acotada.
+3. El congelado vigente conserva literalmente este horario: congelar a las 04:00 locales, rama de prueba hacia las 06:00 y frases de main y destino a las 09:30. Cualquier cambio de horario exige una orden del usuario y una resolución explícita del mensaje del usuario pendiente de resolución; cualquier otra propuesta queda pendiente de decisión del usuario.
+4. Solo una orden del usuario permite congelar motor y destino y ejecutar la receta de suite final. Esa receta exige cero builders y cero lentes vivos; un ensayo corto solo comprueba la secuencia y nunca declara la suite verde.
+5. Se mide y conserva la duración real. Un intento abortado o una espera superior al límite operativo deja estado bloqueado y evidencia, nunca un verde por timeout; el límite se fija en la receta ratificada y no se deduce de un único snapshot.
+6. Se exige una frase literal por repositorio: una para el motor y otra para el destino, ambas vinculadas al HEAD exacto. Si el remoto avanzó o aparece un rechazo non-fast-forward, se exige una frase nueva; una frase consumida no se reutiliza.
+7. La memoria consolidada se presenta con el push; el push único y agrupado solo se realiza tras autorización humana explícita y, hoy, queda sin autorizacion de push vigente hoy porque faltan el ejecutor y una frase nueva del usuario.
+8. Para K/L2, esta sección remite por ID a WOT-2026-239z y no repite sus reglas. El cierre manual no se presenta como GREEN y nunca se declara GREEN afirmativo.

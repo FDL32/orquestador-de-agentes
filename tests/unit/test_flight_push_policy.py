@@ -186,3 +186,91 @@ def test_a06_pp_section_has_no_placeholders_and_no_affirmative_green() -> None:
     for phrase in negation_phrases:
         stripped = stripped.replace(phrase, "")
     assert "GREEN" not in stripped
+
+
+_TBETA_SECTION_START = "#### Política operativa de 24 h post-push (WOT-2026-369e)"
+_MEMORY_SECTION_START = "#### Memoria del cierre de pipeline"
+
+
+def _tbeta_section() -> str:
+    text = _read(_FLIGHT_PUSH_POLICY)
+    start = text.index(_TBETA_SECTION_START)
+    return text[start:]
+
+
+def _tbeta_section_normal() -> str:
+    return _normal(_tbeta_section())
+
+
+def test_b01_tbeta_section_is_unique_with_eight_ordered_steps_distinct_from_239z() -> (
+    None
+):
+    text = _read(_FLIGHT_PUSH_POLICY)
+    assert text.count(_TBETA_SECTION_START) == 1
+    section = _tbeta_section()
+    steps = re.findall(r"(?m)^(\d)\.\s", section)
+    assert steps == [str(n) for n in range(1, 9)]
+    assert text.index(_TBETA_SECTION_START) > text.index(_PP_SECTION_START)
+
+
+def test_b02_tbeta_requires_one_phrase_per_repo_for_exact_head() -> None:
+    section = _tbeta_section_normal()
+    assert (
+        "una frase literal por repositorio: una para el motor y otra para el destino,"
+        " ambas vinculadas al HEAD exacto"
+    ) in section
+
+
+def test_b03_tbeta_remote_advance_requires_new_phrase() -> None:
+    section = _tbeta_section_normal()
+    assert "remoto avanzó" in section
+    assert "non-fast-forward" in section
+    assert "non-fast-forward, se exige una frase nueva" in section
+    assert "no se reutiliza" in section
+
+
+def test_b04_tbeta_suite_watchdog_no_false_green() -> None:
+    section = _tbeta_section_normal()
+    for marker in ("<", ">", "TODO", "POR_FIJAR", "MESSAGEID_USUARIO_PENDIENTE"):
+        assert marker not in section
+    negation_phrases = (
+        "no se presenta como GREEN",
+        "nunca se declara GREEN afirmativo",
+    )
+    for phrase in negation_phrases:
+        assert phrase in section
+    stripped = section
+    for phrase in negation_phrases:
+        stripped = stripped.replace(phrase, "")
+    assert "GREEN" not in stripped
+
+
+def test_b05_tbeta_remits_to_t_alfa_and_127g_without_new_guard() -> None:
+    section = _tbeta_section_normal()
+    assert "WOT-2026-369d" in section
+    assert "WOT-2026-127g" in section
+    assert "remite" in section
+    assert "scripts/" not in section
+
+
+def test_b06_tbeta_memory_and_grouped_push_tied_to_authorization() -> None:
+    section = _tbeta_section_normal()
+    assert "memoria consolidada" in section
+    assert "sin autorizacion de push vigente hoy" in section
+    assert "se autoriza el push" not in section
+    assert "push realizado" not in section
+    assert "push en curso" not in section
+    assert "push único y agrupado" in section
+    assert "autorización humana explícita" in section
+
+
+def test_tbeta_section_outside_memory_block_has_no_messageid_placeholder() -> None:
+    text = _read(_FLIGHT_PUSH_POLICY)
+    memory_start = text.index(_MEMORY_SECTION_START)
+    pp_start = text.index(_PP_SECTION_START)
+    tbeta_start = text.index(_TBETA_SECTION_START)
+    tbeta_end = tbeta_start + len(_tbeta_section())
+    assert memory_start < pp_start < tbeta_start
+    assert tbeta_start >= pp_start or tbeta_end <= memory_start
+    assert "\n" + _MEMORY_SECTION_START not in _tbeta_section()
+    assert "MESSAGEID_USUARIO_PENDIENTE" not in _tbeta_section()
