@@ -28,6 +28,7 @@ Tras tomar posesion (Fase B), definir objetivo y primera accion, y activar el la
      Se considera valido solo si pasa `scripts/flight/check_latido_alert_wiring.py
      --parity --latido-file coordinadora=<ruta>` contra
      `prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md`.
+     `--parity` valida solo la forma del documento: pasos, marcadores, esqueleto y addendum; no su semántica ni su wiring vivo: sin `--roster-path`, parity-only ejecuta únicamente `run_parity` y no `run_check`; el wiring vivo comprueba scripts tracked, igualdad con `HEAD` e intérprete fijado.
   2. Si no existe predecesor valido (hueco de cadena, migracion o primera
      coordinadora), usar `scripts/flight/render_latido.py --from-template` para
      sustituir los marcadores de la plantilla directamente y DECLARAR el hueco

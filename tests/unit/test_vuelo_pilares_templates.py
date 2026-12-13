@@ -875,6 +875,13 @@ def test_arranque_canon_declares_validation_boundary_in_prose() -> None:
     text = ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
     phrase = "La validacion del ARRANQUE es separada de la del LATIDO"
     assert text.count(phrase) == 1
+    semantic_boundary_phrase = (
+        "`--parity` valida solo la forma del documento: pasos, marcadores, esqueleto y addendum; "
+        "no su semántica ni su wiring vivo: sin `--roster-path`, parity-only ejecuta únicamente "
+        "`run_parity` y no `run_check`; el wiring vivo comprueba scripts tracked, igualdad con "
+        "`HEAD` e intérprete fijado."
+    )
+    assert text.count(semantic_boundary_phrase) == 1
 
 
 @pytest.mark.parametrize("pillar", ["P8", "P9"])
