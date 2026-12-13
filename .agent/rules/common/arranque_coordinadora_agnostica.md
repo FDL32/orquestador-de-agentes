@@ -24,12 +24,20 @@ Tras tomar posesion (Fase B), definir objetivo y primera accion, y activar el la
   a mano reinterpretando P2/P8/P9/P21/P27 en prosa propia (X-09, skill apunta/prompt
   gobierna). Dos vias, por este orden de preferencia:
   1. Si existe un predecesor valido (`diseno/LATIDO_CO-<n-1>_v*.md` del inmediato
-     anterior en la cadena), derivar con `scripts/flight/render_latido.py`.
+     anterior en la cadena), derivar con `scripts/flight/render_latido.py --predecessor <ruta>`.
+     Se considera valido solo si pasa `scripts/flight/check_latido_alert_wiring.py
+     --parity --latido-file coordinadora=<ruta>` contra
+     `prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md`.
   2. Si no existe predecesor valido (hueco de cadena, migracion o primera
-     coordinadora), sustituir los marcadores de la plantilla directamente y
-     DECLARAR el hueco en la cabecera del documento resultante (nunca fabricar una
-     cadena de predecesores retroactiva). Escribir el resultado en
+     coordinadora), usar `scripts/flight/render_latido.py --from-template` para
+     sustituir los marcadores de la plantilla directamente y DECLARAR el hueco
+     en la cabecera del documento resultante (nunca fabricar una cadena de
+     predecesores retroactiva). Escribir el resultado en
      `diseno/LATIDO_CO-<n>_v*.md` antes de programar el latido.
+  - La validacion del ARRANQUE es separada de la del LATIDO: usa
+    `scripts/flight/check_latido_alert_wiring.py --arranque-file <ruta>` contra
+    `prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md`; no sirve para validar
+    un predecesor de LATIDO. No se admite una tercera via para crear el latido: queda prohibido copiarlo, sustituir sus marcadores o ejecutar un guion propio a partir del latido de otra coordinadora.
   - El prompt del `schedule_task` REMITE al documento resultante ("Sigue ENTERO
     <ruta>.md"); no copia ni reinterpreta sus pasos. Comprobacion mecanica minima
     antes de activarlo: `grep -c "Sigue ENTERO.*LATIDO_CO-" <prompt>` >= 1.

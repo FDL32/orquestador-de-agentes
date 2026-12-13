@@ -730,6 +730,153 @@ def test_real_arranque_first_steps_order_objetivo_accion_latido() -> None:
     )
 
 
+ARRANQUE_CANON_PATH = (
+    Path(__file__).parents[2]
+    / ".agent"
+    / "rules"
+    / "common"
+    / "arranque_coordinadora_agnostica.md"
+)
+THIRD_LATIDO_CREATION_PROHIBITION = (
+    "No se admite una tercera via para crear el latido: queda prohibido copiarlo, "
+    "sustituir sus marcadores o ejecutar un guion propio a partir del latido de "
+    "otra coordinadora."
+)
+ARRANQUE_ADDENDUM_FIELDS = (
+    "- fuente:",
+    "- dueno:",
+    "- fecha de alta:",
+    "- caducidad o ticket de promocion:",
+)
+
+
+def assert_arranque_canon_latido_protocol(text: str) -> None:
+    """Require the canonical predecessor and template-only creation flags.
+
+    Before: ``text`` is the complete ARRANQUE coordinator canon.
+    During: count the real renderer flags and require the explicit third-way
+    prohibition in the Step 2 protocol.
+    After: return silently only when the protocol is mechanically pinned.
+    """
+    if text.count("render_latido.py --from-template") != 1:
+        raise ValueError("canon must cite --from-template exactly once")
+    if text.count("--parity --latido-file") != 1:
+        raise ValueError("canon must cite parity validation exactly once")
+    if text.count(THIRD_LATIDO_CREATION_PROHIBITION) != 1:
+        raise ValueError("canon is missing the third-way latido prohibition")
+
+
+def test_arranque_canon_pins_predecessor_and_template_flags() -> None:
+    """d-01 positive: the canon names each real creation/validation flag once."""
+    assert_arranque_canon_latido_protocol(
+        ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
+    )
+
+
+def test_arranque_canon_does_not_use_arranque_validation_for_predecessor() -> None:
+    """d-01 negative: ARRANQUE validation is not predecessor LATIDO parity."""
+    text = ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
+    predecessor_start = text.index("1. Si existe un predecesor valido")
+    predecessor_end = text.index("\n  2. Si no existe", predecessor_start)
+    predecessor_block = text[predecessor_start:predecessor_end]
+    assert "--arranque-file" not in predecessor_block
+    assert "--arranque-file" in text
+    assert "ARRANQUE_PLANTILLA.md" in text
+
+
+def test_arranque_canon_third_way_prohibition_fails_when_mutated() -> None:
+    """d-01 mutant A3: removing the real prohibition must fail its assertion."""
+    text = ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(text, THIRD_LATIDO_CREATION_PROHIBITION, "")
+    with pytest.raises(ValueError, match="third-way latido prohibition"):
+        assert_arranque_canon_latido_protocol(candidate)
+
+
+def assert_arranque_has_single_empty_addendum(text: str) -> None:
+    """Require the versioned empty ARRANQUE addendum block.
+
+    Before: ``text`` is the complete ARRANQUE template.
+    During: count the addendum heading and its four schema fields.
+    After: return silently only for one empty-by-default addendum schema.
+    """
+    assert re.findall(
+        r"^[ \t]*##\s+.*addendum.*$", text, re.IGNORECASE | re.MULTILINE
+    ) == ["## Addendum del vuelo"]
+    for field in ARRANQUE_ADDENDUM_FIELDS:
+        assert text.count(field) == 1
+
+
+def test_real_arranque_has_single_empty_addendum_schema() -> None:
+    """d-03 positive: ARRANQUE carries the four-field addendum schema once."""
+    assert_arranque_has_single_empty_addendum(
+        TEMPLATE_PATHS[1].read_text(encoding="utf-8")
+    )
+
+
+def assert_arranque_step_6b_remits_to_canon(text: str) -> None:
+    """Require step 6b to remit without copying LATIDO creation mechanics.
+
+    Before: ``text`` is the complete ARRANQUE template with its marker header.
+    During: isolate step 6b and check the canonical Step 2 citation while
+    rejecting the renderer and parity flags in the template body.
+    After: return silently only when the template delegates the protocol.
+    """
+    header = HEADER_RE.search(text)
+    if header is None:
+        raise ValueError("template is missing marker header")
+    body = text[header.end() :]
+    start = body.find("6b.")
+    end = body.find("\n7.", start)
+    if start < 0 or end < 0:
+        raise ValueError("ARRANQUE step 6b boundaries are missing")
+    step = body[start:end]
+    for literal in (
+        "Sigue ENTERO",
+        "Paso 2",
+        ".agent/rules/common/arranque_coordinadora_agnostica.md",
+        "predecesor valido",
+        "via prohibida",
+    ):
+        if literal not in step:
+            raise ValueError(f"step 6b is missing remittance: {literal}")
+    if "render_latido.py --from-template" in body:
+        raise ValueError("ARRANQUE body copies the template creation flag")
+    if "--parity --latido-file" in body:
+        raise ValueError("ARRANQUE body copies LATIDO parity validation")
+
+
+def test_real_arranque_step_6b_remits_to_canon_without_copying_flags() -> None:
+    """d-03 remittance: step 6b cites Step 2 and keeps its mechanics canonical."""
+    assert_arranque_step_6b_remits_to_canon(
+        TEMPLATE_PATHS[1].read_text(encoding="utf-8")
+    )
+
+
+def test_arranque_step_6b_undeclared_marker_mutant_fails() -> None:
+    """d-03 mutant: an undeclared marker in step 6b is rejected by the parser."""
+    text = TEMPLATE_PATHS[1].read_text(encoding="utf-8")
+    candidate = mutate_once(text, "via prohibida", "via prohibida {{FANTASMA}}")
+    with pytest.raises(ValueError, match="body marker is undeclared"):
+        parse_template(candidate)
+
+
+def test_arranque_step_6b_absolute_route_mutant_fails() -> None:
+    """d-03 mutant: an absolute route in step 6b is rejected by the parser."""
+    text = TEMPLATE_PATHS[1].read_text(encoding="utf-8")
+    candidate = mutate_once(
+        text, "Sigue ENTERO", r"Sigue ENTERO C:\workspace\latido.md"
+    )
+    with pytest.raises(ValueError, match="absolute route"):
+        parse_template(candidate)
+
+
+def test_arranque_canon_declares_validation_boundary_in_prose() -> None:
+    """d-04 documentary assertion: ARRANQUE and LATIDO checks are separate."""
+    text = ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
+    phrase = "La validacion del ARRANQUE es separada de la del LATIDO"
+    assert text.count(phrase) == 1
+
+
 @pytest.mark.parametrize("pillar", ["P8", "P9"])
 def test_real_templates_cite_p8_p9_with_its_real_state(pillar: str) -> None:
     """Require P8 and P9 cited with their real canon state in both templates.

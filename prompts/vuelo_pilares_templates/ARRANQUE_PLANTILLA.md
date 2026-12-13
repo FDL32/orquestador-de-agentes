@@ -56,6 +56,10 @@
    vuelo; las lecciones completas viven en el ARRANQUE real derivado, no en
    esta plantilla.
 
+6b. Sigue ENTERO el Paso 2 del canon
+    `.agent/rules/common/arranque_coordinadora_agnostica.md` para resolver el
+    predecesor valido y respetar la via prohibida de creacion del latido.
+
 7. Tabla por puesto vigente para TR e IM:
 
 | Puesto | TR | IM |
@@ -76,3 +80,12 @@ Estilo de cita: en toda respuesta al usuario, cita los documentos con un enlace 
 Reporte final breve: identidad, HEAD heredado y primer resultado medido.
 
 Nota de alcance: la cabecera declara los nombres de marcador entre parentesis angulares; un render de sustitucion directa solo reemplaza las apariciones con doble llave, por lo que la cabecera queda intacta y el objetivo no se duplica.
+
+## Addendum del vuelo
+
+Este bloque queda vacio por defecto. Las altas futuras conservan este esquema:
+
+- fuente:
+- dueno:
+- fecha de alta:
+- caducidad o ticket de promocion:
