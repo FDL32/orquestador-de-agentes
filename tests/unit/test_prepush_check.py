@@ -2031,6 +2031,7 @@ def test_gov_rounds_adjudicated_passes(tmp_path, monkeypatch):
 
     adjudication = {
         "event": "adjudicacion",
+        "session_id": "S1",
         "ticket": "WOT-X",
         "ronda": "1",
         "rol": "challenger",
@@ -2103,15 +2104,44 @@ def test_gov_rounds_scorecard_missing_passes_no_ensembles(tmp_path, monkeypatch)
     assert "no hubo" in res.output
 
 
-def test_gov_rounds_pairing_is_cell_based_known_debt(tmp_path, monkeypatch):
-    """KNOWN LIMITATION (deuda): el pairing por (ticket,ronda,rol) cruza
-    sesiones; un futuro fix debe invertir esta asercion.
+def test_gov_rounds_cross_session_adjudication_does_not_satisfy(tmp_path, monkeypatch):
+    """WOT-2026-048v (L10): una adjudicacion de OTRA sesion (S2) no puede tapar
+    en silencio una ronda sin adjudicar de la sesion EN CURSO (S1); esto
+    reemplaza la deuda conocida declarada por la rama implantador/048v-20261206
+    (`_adjudicated_cells` es session-agnostic por diseno, pero el filtro de
+    `adjudicated` en este check ahora exige session_id == sid, salvo las
+    celdas auto-resueltas por `ronda`/no-aportacion).
     """
     from scripts import init_session_scratch
 
     adjudication = {
         "event": "adjudicacion",
         "session_id": "S2",
+        "ticket": "WOT-X",
+        "ronda": "1",
+        "rol": "challenger",
+        "outcome": "adoptada",
+    }
+    _write_gov_scorecard(tmp_path, [_gov_round_row(), adjudication])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is False
+    assert "WOT-X" in res.output
+
+
+def test_gov_rounds_same_session_adjudication_satisfies(tmp_path, monkeypatch):
+    """Contraparte positiva: una adjudicacion de la MISMA sesion (S1) SI
+    satisface la ronda, confirmando que el filtro de L10 no sobre-bloquea.
+    """
+    from scripts import init_session_scratch
+
+    adjudication = {
+        "event": "adjudicacion",
+        "session_id": "S1",
         "ticket": "WOT-X",
         "ronda": "1",
         "rol": "challenger",

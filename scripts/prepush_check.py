@@ -1384,10 +1384,13 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
     viva puede no estar resuelta desde scratch.
     During: lee el scorecard JSONL de la sesion viva, cruza rondas de
     `CONTRACT_AUDIT`/`MANAGER_REVIEW` con sus adjudicaciones y solo considera
-    rondas que contienen texto.
+    rondas que contienen texto. Una adjudicacion/supersede SOLO cuenta si su
+    propio `session_id` coincide con la sesion EN CURSO (L10): adjudicar en
+    OTRA sesion no satisface una ronda de esta sesion, para no mezclar
+    gobierno historico con el cierre actual.
     After: retorna un check bloqueante verde cuando no hay rondas, la sesion no
-    se puede resolver o todas las rondas estan adjudicadas; en caso contrario
-    lista cada ronda de gobierno sin adjudicar.
+    se puede resolver o todas las rondas estan adjudicadas (en la MISMA
+    sesion); en caso contrario lista cada ronda de gobierno sin adjudicar.
     """
     from scripts.ensemble_dispatch import _adjudicated_cells
     from scripts.init_session_scratch import resolve_current_session_id
@@ -1450,7 +1453,21 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
     # (transport_failed/quota/missing-nonce) que _is_non_sample_round descarta
     # de la auto-resolucion y por tanto SI cuentan como sin adjudicar. Declarado
     # en WOT-2026-048v.
-    adjudicated = set(_adjudicated_cells(rows).keys())
+    #
+    # WOT-2026-048v (L10): una fila `adjudicacion`/`supersede` lleva su PROPIO
+    # `session_id` (la sesion en que se ADJUDICA, nunca la del source; ver
+    # docstring de `adjudicate()`). Sin filtrar por sesion aqui, una
+    # adjudicacion de OTRA sesion con el mismo (ticket, ronda, rol) tapaba en
+    # silencio una ronda sin adjudicar de la sesion EN CURSO -- el falso VERDE
+    # que L10 prohibe. Una celda auto-resuelta por `ronda`/no-aportacion SI se
+    # conserva sin filtro de sesion: se resuelve a si misma, no a una
+    # adjudicacion externa.
+    all_adjudicated = _adjudicated_cells(rows)
+    adjudicated = {
+        key
+        for key, row in all_adjudicated.items()
+        if row.get("event") == "ronda" or row.get("session_id") == sid
+    }
 
     universe = [
         row
