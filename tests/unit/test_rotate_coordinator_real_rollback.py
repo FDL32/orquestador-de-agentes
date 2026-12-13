@@ -196,6 +196,17 @@ def test_phase_b_missing_threads_fails_closed_without_writes(tmp_path: Path):
     assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
 
 
+def test_phase_b_rejects_expired_phase_a_window_without_writes(tmp_path: Path):
+    """B rejects an expired phase-A journal before validating or writing ACK effects."""
+    module, fl, args = _a_fixture(tmp_path, expired=True)
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(
+        module.RotationRejectedError, match=r"plazo de fase B vencido \(900 s\)"
+    ):
+        module.phase_b(fl, args, "TEST")
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+
+
 def test_rollback_restores_surfaces_append_only_and_preserves_limit(tmp_path: Path):
     """Expired rollback restores the snapshot with a new version and no limit write."""
     module, fl, args = _a_fixture(tmp_path, extra=True, expired=True)
