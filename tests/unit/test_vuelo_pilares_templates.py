@@ -85,7 +85,7 @@ def parse_template(text: str) -> tuple[set[str], set[str]]:
     header = HEADER_RE.search(text)
     if header is None:
         raise ValueError("template is missing marker header")
-    declared = {token.strip("{}") for token in header.group(1).split()}
+    declared = {token.strip("{}<>") for token in header.group(1).split()}
     if not declared:
         raise ValueError("template declares no markers")
     body_text = text[header.end() :]
@@ -242,11 +242,36 @@ def test_real_latido_relevo_requires_three_conditions() -> None:
 
 def test_arranque_missing_head_sha_marker_fails_explicitly() -> None:
     text = TEMPLATE_PATHS[1].read_text(encoding="utf-8")
-    assert text.count("{{HEAD_SHA}}") == 2
-    candidate = text.replace("{{HEAD_SHA}}", "")
+    assert text.count("{{HEAD_SHA}}") == 1
+    candidate = text.replace("{{HEAD_SHA}}", "").replace("<HEAD_SHA>", "")
     declared, _used = parse_template(candidate)
     with pytest.raises(ValueError, match="missing required marker: HEAD_SHA"):
         assert_required_markers(TEMPLATE_PATHS[1], declared)
+
+
+def test_arranque_header_substitution_does_not_duplicate_objetivo() -> None:
+    """h-04/h-05: direct substitution replaces the objective exactly once.
+
+    Before: the real ARRANQUE template declares and uses its markers.
+    During: render every declared marker, then mutate only the in-memory header
+    to restore the objective's double-brace declaration and count both forms.
+    After: the real template renders one objective, while the header mutant
+    reproduces the historical duplication with two.
+    """
+    text = TEMPLATE_PATHS[1].read_text(encoding="utf-8")
+    declared, _used = parse_template(text)
+    values = {name: f"VALOR_{name}" for name in declared}
+
+    rendered = text
+    for name, value in values.items():
+        rendered = rendered.replace("{{" + name + "}}", value)
+    assert rendered.count("VALOR_OBJETIVO_TEXTO") == 1
+
+    mutated = text.replace("<OBJETIVO_TEXTO>", "{{OBJETIVO_TEXTO}}", 1)
+    mutated_rendered = mutated
+    for name, value in values.items():
+        mutated_rendered = mutated_rendered.replace("{{" + name + "}}", value)
+    assert mutated_rendered.count("VALOR_OBJETIVO_TEXTO") == 2
 
 
 def test_latido_missing_motor_root_marker_fails_explicitly() -> None:

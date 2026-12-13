@@ -1,4 +1,4 @@
-<!-- Marcadores declarados: {{ROL}} {{ID_PROPIO}} {{HILO_PROPIO}} {{VUELO_ID}} {{ID_SUPERVISORA}} {{HILO_SUPERVISORA}} {{ID_COORDINADORA}} {{HILO_COORDINADORA}} {{CASCADA_CONTEXTO}} {{MOTOR_ROOT}} {{FLIGHT_DIR}} {{OPS_DIR}} {{PYTHON}} {{CADENCIA_MIN}} {{COMANDO_CUPO_OPCIONAL}} {{HEAD_SHA}} {{RAMA_VUELO}} {{OBJETIVO_TEXTO}} {{GO_MENSAJE_ID}} -->
+<!-- Marcadores declarados: <ROL> <ID_PROPIO> <HILO_PROPIO> <VUELO_ID> <ID_SUPERVISORA> <HILO_SUPERVISORA> <ID_COORDINADORA> <HILO_COORDINADORA> <CASCADA_CONTEXTO> <MOTOR_ROOT> <FLIGHT_DIR> <OPS_DIR> <PYTHON> <CADENCIA_MIN> <COMANDO_CUPO_OPCIONAL> <HEAD_SHA> <RAMA_VUELO> <OBJETIVO_TEXTO> <GO_MENSAJE_ID> -->
 
 # Plantilla de ARRANQUE
 
@@ -74,3 +74,5 @@ duplican nombres de modelo aqui para evitar divergencia cuando cambie la composi
 Estilo de cita: en toda respuesta al usuario, cita los documentos con un enlace markdown de ruta absoluta (texto del enlace entre corchetes y la ruta completa entre parentesis).
 
 Reporte final breve: identidad, HEAD heredado y primer resultado medido.
+
+Nota de alcance: la cabecera declara los nombres de marcador entre parentesis angulares; un render de sustitucion directa solo reemplaza las apariciones con doble llave, por lo que la cabecera queda intacta y el objetivo no se duplica.
