@@ -16,6 +16,7 @@ shared (no "same module under two names = two instances" seam).
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 
@@ -363,3 +364,151 @@ class TestReadFailedDoesNotDegrade:
         assert warnings == []
         assert len(errors) == 1
         assert "read FAILED" in errors[0]
+
+
+def _real_event_bus(tmp_path):
+    from bus.event_bus import EventBus
+
+    return EventBus(tmp_path / "events")
+
+
+def _emit_bootstrap_event(event_bus):
+    return event_bus.emit(
+        event_type="STATE_CHANGED",
+        ticket_id=TICKET,
+        actor="SUPERVISOR",
+        payload={
+            "from_state": "BOOTSTRAP",
+            "to_state": "IN_PROGRESS",
+            "reason": "Initial state bootstrap for launcher preflight",
+            "source": "bootstrap",
+        },
+    )
+
+
+class TestBootstrapEvidenceExclusion:
+    """WOT-2026-273: bootstrap-only bus history is not work evidence."""
+
+    def test_bootstrap_only_is_not_worked_ticket_evidence(self, tmp_path):
+        mod = _load_closure_invariants()
+        bus = _real_event_bus(tmp_path)
+        assert _emit_bootstrap_event(bus) is not None
+
+        state = mod._has_worked_ticket_events(bus, TICKET)
+
+        assert state is mod.BusTicketEventState.WITHOUT_EVENTS
+
+    def test_real_builder_exit_remains_worked_ticket_evidence(self, tmp_path):
+        mod = _load_closure_invariants()
+        bus = _real_event_bus(tmp_path)
+        assert _emit_bootstrap_event(bus) is not None
+        assert (
+            bus.emit(
+                event_type="BUILDER_EXIT",
+                ticket_id=TICKET,
+                actor="BUILDER",
+                payload={
+                    "exit_reason": "normal completion",
+                    "completion_summary": "done",
+                },
+            )
+            is not None
+        )
+
+        state = mod._has_worked_ticket_events(bus, TICKET)
+        errors, warnings = mod.check_post_closure_built_exit(bus, TICKET, "COMPLETED")
+
+        assert state is mod.BusTicketEventState.WITH_EVENTS
+        assert errors == []
+        assert warnings == []
+
+    def test_built_exit_bootstrap_only_is_warning_not_error(self, tmp_path):
+        mod = _load_closure_invariants()
+        bus = _real_event_bus(tmp_path)
+        assert _emit_bootstrap_event(bus) is not None
+
+        errors, warnings = mod.check_post_closure_built_exit(bus, TICKET, "COMPLETED")
+
+        assert errors == []
+        assert len(warnings) == 1
+        assert warnings[0] == (
+            f"Ticket {TICKET} has only bootstrap evidence in the bus; "
+            "cannot verify BUILDER_EXIT"
+        )
+
+    def test_real_event_without_builder_exit_stays_error(self, tmp_path):
+        mod = _load_closure_invariants()
+        bus = _real_event_bus(tmp_path)
+        assert (
+            bus.emit(
+                event_type="STATE_CHANGED",
+                ticket_id=TICKET,
+                actor="SUPERVISOR",
+                payload={"to_state": "COMPLETED"},
+            )
+            is not None
+        )
+
+        errors, warnings = mod.check_post_closure_built_exit(bus, TICKET, "COMPLETED")
+
+        assert len(errors) == 1
+        assert "Missing BUILDER_EXIT" in errors[0]
+        assert warnings == []
+
+    def test_state_changed_bootstrap_only_remains_warning(self, tmp_path):
+        """Bootstrap STATE_CHANGED was already a warning via the normal branch."""
+        mod = _load_closure_invariants()
+        bus = _real_event_bus(tmp_path)
+        assert _emit_bootstrap_event(bus) is not None
+
+        # Before WOT-2026-273 this case warned through the existing state-event
+        # drift branch; the private predicate keeps it a warning explicitly.
+        errors, warnings = mod.check_post_closure_state_changed(
+            bus, TICKET, "COMPLETED"
+        )
+
+        assert errors == []
+        assert warnings == [
+            f"Ticket {TICKET} has only bootstrap evidence in the bus; "
+            "cannot verify STATE_CHANGED"
+        ]
+
+    def test_payload_without_source_is_real_evidence(self, tmp_path):
+        mod = _load_closure_invariants()
+        bus = _real_event_bus(tmp_path)
+        assert (
+            bus.emit(
+                event_type="STATE_CHANGED",
+                ticket_id=TICKET,
+                actor="SUPERVISOR",
+                payload={"to_state": "COMPLETED"},
+            )
+            is not None
+        )
+
+        state = mod._has_worked_ticket_events(bus, TICKET)
+
+        assert state is mod.BusTicketEventState.WITH_EVENTS
+
+    def test_non_dict_payload_fails_closed(self, tmp_path):
+        mod = _load_closure_invariants()
+        bus = _real_event_bus(tmp_path)
+        bus.events_path.write_text(
+            json.dumps(
+                {
+                    "event_id": "legacy-malformed",
+                    "event_type": "STATE_CHANGED",
+                    "ticket_id": TICKET,
+                    "actor": "SUPERVISOR",
+                    "timestamp": "2026-12-13T00:00:00+00:00",
+                    "payload": 123,
+                    "sequence_number": 1,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        state = mod._has_worked_ticket_events(bus, TICKET)
+
+        assert state is mod.BusTicketEventState.READ_FAILED
