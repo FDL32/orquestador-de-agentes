@@ -587,9 +587,8 @@ def _declared_phase_result(
 ) -> dict[str, Any]:
     """Use a validated declaration only after the automatic guard is absent."""
 
-    path = Path(__file__).with_name("declared_phase.py")
-    spec = importlib.util.spec_from_file_location("close_declared_phase_runtime", path)
-    if spec is None or spec.loader is None:
+    module = _load_declared_phase()
+    if module is None:
         return {
             "verdict": "NO_VERIFICABLE",
             "rc": 1,
@@ -597,9 +596,6 @@ def _declared_phase_result(
             "reason": "declaration-helper-absent",
             "duration_s": 0.0,
         }
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
     target_sha = state.get("sha_by_repo", {}).get("motor")
     result = module.load_and_validate(
         context.project_root,
@@ -625,15 +621,24 @@ def _declared_phase_result(
     }
 
 
+def _load_declared_phase():
+    """Load the shared declaration validator for runtime and resume checks."""
+
+    path = Path(__file__).with_name("declared_phase.py")
+    spec = importlib.util.spec_from_file_location("close_declared_phase_runtime", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def _finalize_declared_receipts(state: dict[str, Any], context: PhaseContext) -> None:
     """Regenerate declared receipts after L2 through the existing sole writer."""
 
     phases = state.get("phases", {})
-    if not any(
-        isinstance(phases.get(phase), dict)
-        and phases[phase].get("verdict") == "DECLARADO"
-        for phase in ("K", "L2")
-    ):
+    if not isinstance(phases.get("L2"), dict):
         return
     path = Path(__file__).with_name("check_" + "presuite.py")
     spec = importlib.util.spec_from_file_location("close_pipeline_receipt_writer", path)
@@ -642,14 +647,15 @@ def _finalize_declared_receipts(state: dict[str, Any], context: PhaseContext) ->
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    for repo, root in context.repo_roots.items():
-        sha = state.get("sha_by_repo", {}).get(repo)
-        if not isinstance(sha, str):
-            continue
-        try:
-            module._receipt(repo, root, context.motor_root, sha, state, True)
-        except (OSError, ValueError, TypeError, KeyError, ImportError, AttributeError):
-            continue
+    sha = state.get("sha_by_repo", {}).get("destino")
+    if not isinstance(sha, str):
+        return
+    try:
+        module._receipt(
+            "destino", context.project_root, context.motor_root, sha, state, True
+        )
+    except (OSError, ValueError, TypeError, KeyError, ImportError, AttributeError):
+        return
 
 
 def _collect_ps6b_sources(project_root: Path, pipeline_id: str) -> list[dict[str, Any]]:
@@ -1217,6 +1223,41 @@ def _phase_green(state: dict[str, Any], phase: str) -> bool:
     ):
         return False
     if "verdict" in result:
+        if phase in {"K", "L2"} and result.get("verdict") == "DECLARADO":
+            declaration = result.get("declaration")
+            target_sha = state.get("sha_by_repo", {}).get("motor")
+            project_root = state.get("project_root")
+            pipeline_id = state.get("pipeline_id")
+            if (
+                not isinstance(declaration, dict)
+                or not isinstance(target_sha, str)
+                or not isinstance(project_root, str)
+                or not isinstance(pipeline_id, str)
+            ):
+                return False
+            module = _load_declared_phase()
+            if module is None:
+                return False
+            current = module.load_and_validate(
+                project_root,
+                pipeline_id,
+                phase,
+                target_sha,
+                artifact_path=declaration.get("artifact_path"),
+            )
+            if not current.ok:
+                return False
+            expected = current.metadata or {}
+            if any(
+                declaration.get(field) != expected.get(field)
+                for field in (
+                    "artifact_path",
+                    "sha256",
+                    "user_message_id",
+                    "expires_at",
+                )
+            ):
+                return False
         return _is_satisfied(result, phase)
     return bool(result) and all(_is_green(item) for item in result.values())
 

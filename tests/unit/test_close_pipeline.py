@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -302,6 +303,150 @@ def test_default_phase_uses_declared_only_for_absent_guard_and_keeps_resume_orde
     assert blocked["verdict"] == "NO_VERIFICABLE"
     assert blocked["rc"] != 0
     assert "declaration" in blocked["reason"]
+
+
+def test_declared_finalization_writes_destination_only_and_keeps_motor_clean(tmp_path):
+    motor, destino, _ = _remote_repositories(tmp_path)
+    auth_path = motor / "scripts" / "flight" / "verify_user_authorization.py"
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "scripts" / "flight" / auth_path.name, auth_path)
+    (motor / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _git(motor, "add", str(auth_path.relative_to(motor)))
+    _git(motor, "add", ".gitignore")
+    _git(
+        motor,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "fixture authorization",
+    )
+    pipeline_id = "declared-receipt"
+    state_path = _state(destino, pipeline_id)
+    seed = cp._new_state(destino, motor, pipeline_id, state_path)
+    motor_sha = seed["sha_by_repo"]["motor"]
+    _write_phase_declaration(destino, pipeline_id, "K", motor_sha)
+    _write_phase_declaration(destino, pipeline_id, "L2", motor_sha)
+    stamp = destino / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(
+        json.dumps(
+            {
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "finished_at": "2026-01-01T00:01:00+00:00",
+                "duration_s": 60.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def runner(phase, context, state):
+        if phase in {"K", "L2"}:
+            return cp._default_phase(phase, context, state)
+        return _green_runner(phase, context, state)
+
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline_id,
+        phase_runner=runner,
+    )
+    assert result.rc == 0
+    receipts = list(
+        (destino / ".agent" / "runtime" / "pipeline_close").glob("receipt_*.json")
+    )
+    assert receipts
+    assert not list(
+        (motor / ".agent" / "runtime" / "pipeline_close").glob("receipt_*.json")
+    )
+    assert _git(motor, "status", "--porcelain") == ""
+
+
+def test_green_l2_finalization_writes_destination_receipt_with_l2(tmp_path):
+    motor, destino, _ = _remote_repositories(tmp_path)
+    auth_path = motor / "scripts" / "flight" / "verify_user_authorization.py"
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "scripts" / "flight" / auth_path.name, auth_path)
+    (motor / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _git(motor, "add", str(auth_path.relative_to(motor)))
+    _git(motor, "add", ".gitignore")
+    _git(
+        motor,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "fixture authorization",
+    )
+    stamp = destino / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(
+        json.dumps(
+            {
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "finished_at": "2026-01-01T00:01:00+00:00",
+                "duration_s": 60.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="green-receipt",
+        phase_runner=_green_runner,
+    )
+    assert result.rc == 0
+    receipts = list(
+        (destino / ".agent" / "runtime" / "pipeline_close").glob("receipt_*.json")
+    )
+    assert receipts
+    receipt_data = json.loads(receipts[0].read_text(encoding="utf-8"))
+    assert receipt_data["phases"]["L2"]["verdict"] == "GREEN"
+
+
+def test_resume_revalidates_declared_artifact_before_satisfying_phase(tmp_path):
+    motor, destino = _context(tmp_path)
+    pipeline_id = "resume-declared"
+    state_path = _state(destino, pipeline_id)
+    seed = cp._new_state(destino, motor, pipeline_id, state_path)
+    motor_sha = seed["sha_by_repo"]["motor"]
+    _write_phase_declaration(destino, pipeline_id, "K", motor_sha)
+    _write_phase_declaration(destino, pipeline_id, "L2", motor_sha)
+
+    def runner(phase, context, state):
+        if phase in {"K", "L2"}:
+            return cp._default_phase(phase, context, state)
+        return _green_runner(phase, context, state)
+
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline_id,
+        phase_runner=runner,
+    )
+    assert initial.rc == 0
+    (
+        destino
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / pipeline_id
+        / "declarations"
+        / "K.json"
+    ).unlink()
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline_id,
+        phase_runner=runner,
+    )
+    assert resumed.rc == 1
+    assert resumed.state["status"] == "BLOCKED"
 
 
 def test_m05_destination_commit_returns_only_destination_to_ps(tmp_path):

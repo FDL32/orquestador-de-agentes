@@ -116,15 +116,18 @@ def _validate_phases(data: dict[str, Any], sha: str) -> list[str]:  # noqa: C901
         else:
             errors.append(f"veredicto global invalido: {data.get('verdict')!r}")
     parsed: dict[str, dict[str, datetime]] = {}
-    for name in PHASES:
+    phase_names = (*PHASES, "L2") if isinstance(phases.get("L2"), dict) else PHASES
+    for name in phase_names:
         entry = phases.get(name)
         if not isinstance(entry, dict):
             errors.append(f"veredicto ausente para {name}")
             continue
         phase_verdict = entry.get("verdict")
-        allowed_verdicts = {"GREEN", "PASS"}
+        allowed_verdicts = {"GREEN", "DECLARADO"}
+        if name not in DECLARABLE_PHASES:
+            allowed_verdicts.add("PASS")
         if name in DECLARABLE_PHASES:
-            allowed_verdicts.add("DECLARADO")
+            allowed_verdicts.add("GREEN")
         if phase_verdict not in allowed_verdicts:
             if not str(phase_verdict or "").strip():
                 errors.append(f"veredicto ausente para {name}")

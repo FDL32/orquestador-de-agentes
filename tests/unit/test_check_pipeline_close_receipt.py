@@ -128,6 +128,28 @@ def test_verify_accepts_declared_k_l2_only_with_live_complete_metadata(
     assert not receipt.verify(tmp_path, sha, tmp_path).ok
 
 
+def test_verify_rejects_pass_for_k_or_l2(tmp_path: Path) -> None:
+    sha = "a" * 40
+    path = _write_receipt(tmp_path, sha)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["pipeline_id"] = "p398b"
+    data["phases"]["L2"] = {
+        "verdict": "GREEN",
+        "rc": 0,
+        "started_at": "2026-01-01T00:05:01+00:00",
+        "finished_at": "2026-01-01T00:06:00+00:00",
+        "sha256": "l2",
+    }
+    path.write_text(json.dumps(data), encoding="utf-8")
+    for phase in ("K", "L2"):
+        mutated = json.loads(json.dumps(data))
+        mutated["phases"][phase]["verdict"] = "PASS"
+        path.write_text(json.dumps(mutated), encoding="utf-8")
+        result = receipt.verify(tmp_path, sha, tmp_path)
+        assert not result.ok
+        assert phase in result.reason
+
+
 def test_verify_ensayo_allows_missing_final_receipt(tmp_path: Path) -> None:
     result = receipt.verify(tmp_path, "a" * 40, tmp_path, ensayo=True)
     assert result.ok
