@@ -93,7 +93,6 @@ def test_phase_b_validates_receipt_identity_window_and_nonce_without_writes(
         ("late", {"ack_ts": "2020-01-01T00:00:00+00:00"}),
         ("nonce", {"nonce": "reused"}),
     ]
-    module._read_journal(fl)["consumed_nonces"] = {"reused": "other-relevo"}
     journal = module._read_journal(fl)
     journal["consumed_nonces"] = {"reused": "other-relevo"}
     _write_json(module._journal_path(fl), journal)
@@ -227,6 +226,20 @@ def test_rollback_restores_surfaces_append_only_and_preserves_limit(tmp_path: Pa
     first = copy.deepcopy(journal)
     module.rollback(fl, args, "TEST")
     assert module._read_journal(fl) == first
+
+
+def test_phase_b_rejects_valid_ack_after_completed_rollback_without_writes(
+    tmp_path: Path,
+):
+    """A valid late receipt cannot reopen a completed rollback window."""
+    module, fl, args = _a_fixture(tmp_path, expired=True)
+    module.rollback(fl, args, "TEST")
+    assert module._read_journal(fl)["state"] == "RB_DONE"
+    _write_receipt(module, fl, args, nonce="valid-after-rollback")
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(module.RotationRejectedError, match="rollback"):
+        module.phase_b(fl, args, "TEST")
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
 
 
 def test_rollback_is_reentrant_after_registry_failure(tmp_path: Path, monkeypatch):
