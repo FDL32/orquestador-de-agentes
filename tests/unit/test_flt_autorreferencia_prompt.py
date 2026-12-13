@@ -22,7 +22,6 @@ from scope_gate import (  # noqa: E402
 
 
 _TICKET_CONTRACT_PATH = ".agent/planning/ticket_contracts.md"
-_ROUTE_BULLET = re.compile(r"`-\s+\\?`\.agent/planning/ticket_contracts\.md\\?``")
 
 
 def _find_flt_autorreferencia_instruction(prompt_text: str) -> dict[str, object]:
@@ -55,7 +54,7 @@ def _find_flt_autorreferencia_instruction(prompt_text: str) -> dict[str, object]
         len(lines),
     )
     candidate_indexes = [
-        index for index, line in enumerate(lines) if _ROUTE_BULLET.search(line)
+        index for index, line in enumerate(lines) if "Obligatorio: incluye" in line
     ]
     if not candidate_indexes:
         return {
@@ -246,6 +245,54 @@ def test_scope_gate_parser_keeps_ticket_contract_route_strict(tmp_path: Path) ->
     assert ticket_path in _outside_flt({ticket_path}, malformed_plan), (
         "M6 must preserve the real scope blocking effect"
     )
-    assert ticket_path not in EXCLUDE_FILES_REL, (
+    ticket_basename = Path(ticket_path).name
+    assert ticket_basename not in EXCLUDE_FILES_REL, (
         "scope exclusions must not relax ticket_contracts.md scrutiny"
+    )
+
+
+def test_prompt_flt_example_round_trips_through_scope_gate(tmp_path: Path) -> None:
+    """Before: read the productive prompt and locate its FLT example route.
+
+    During: parse a work plan built from the extracted route and mutate that
+    route in memory with a backslash to model the rejected legacy example.
+
+    After: require the clean example to round-trip exactly and the mutation to
+    miss the exact productive route.
+    """
+    prompt_path = (
+        _PROJECT_ROOT / "prompts" / "orchestrator_prepare_and_launch_ticket.md"
+    )
+    prompt_text = prompt_path.read_text(encoding="utf-8")
+    match = re.search(r"ruta entre backticks:\s*`([^`]+)`", prompt_text)
+    assert match is not None, "prompt lacks the stable FLT example anchor"
+    extracted = match.group(1)
+    assert extracted == _TICKET_CONTRACT_PATH, (
+        "prompt FLT example does not name the productive route exactly"
+    )
+
+    clean_plan = _write_synthetic_work_plan(tmp_path, f"- `{extracted}`")
+    clean_flt = parse_flt_raw_paths(
+        clean_plan,
+        delivery_authority="repo_motor",
+        target="motor",
+        deliverable_type="mixed",
+    )
+    assert _TICKET_CONTRACT_PATH in clean_flt, (
+        "clean prompt example did not round-trip through the real parser"
+    )
+    assert "/.agent/planning/ticket_contracts.md/" not in clean_flt, (
+        "clean prompt example produced slash-wrapped route"
+    )
+
+    legacy_fragment = extracted.replace(".", "\\.", 1)
+    legacy_plan = _write_synthetic_work_plan(tmp_path, f"- `{legacy_fragment}`")
+    legacy_flt = parse_flt_raw_paths(
+        legacy_plan,
+        delivery_authority="repo_motor",
+        target="motor",
+        deliverable_type="mixed",
+    )
+    assert _TICKET_CONTRACT_PATH not in legacy_flt, (
+        "legacy escaped example unexpectedly produced the exact productive route"
     )
