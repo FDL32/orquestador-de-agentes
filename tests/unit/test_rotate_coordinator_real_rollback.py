@@ -177,6 +177,25 @@ def test_phase_b_rejects_live_foreign_marker_for_any_phase(tmp_path: Path, monke
     assert paths.relevo_lock.exists()
 
 
+def test_phase_b_missing_threads_fails_closed_without_writes(tmp_path: Path):
+    """Arguments without thread identities cannot reach the B write path."""
+    module, fl, valid_args = _a_fixture(tmp_path)
+    incomplete = type(
+        "IncompleteArgs",
+        (),
+        {
+            "in_code": valid_args.in_code,
+            "out_code": valid_args.out_code,
+            "reason": valid_args.reason,
+            "ack_receipt": valid_args.ack_receipt,
+        },
+    )()
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(module.RotationRejectedError, match=r"identidad.*incompleta"):
+        module.phase_b(fl, incomplete, "TEST")
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+
+
 def test_rollback_restores_surfaces_append_only_and_preserves_limit(tmp_path: Path):
     """Expired rollback restores the snapshot with a new version and no limit write."""
     module, fl, args = _a_fixture(tmp_path, extra=True, expired=True)

@@ -336,6 +336,7 @@ def _make_phase_a_args(**overrides: object):
         "out_code": OUT_CODE,
         "in_thread": IN_THREAD,
         "in_code": IN_CODE,
+        "ack_receipt": None,
         "slot": "coordinadora-11",
         "package": "fixture",
         "approved_by": "fixture",
@@ -1046,6 +1047,23 @@ def test_phase_a_allows_unit_suite_and_records_forced_override(
     assert override["forced_suite_override"]["actor"] == "TEST"
     assert override["forced_suite_override"]["ts"]
 
+    journal = module._read_journal(fl_dir)
+    receipt_path = fl_dir / "diseno" / "RECIBO_ACK_CO-11.json"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        receipt_path,
+        {
+            "relevo_id": journal["relevo_id"],
+            "out_code": args.out_code,
+            "out_thread": args.out_thread,
+            "in_code": args.in_code,
+            "in_thread": args.in_thread,
+            "ack_ts": journal["phase_a_ts"],
+            "nonce": "forced-override-test",
+            "by": "SUP-1",
+        },
+    )
+    args.ack_receipt = str(receipt_path)
     module.phase_b(fl_dir, args, "TEST")
     assert not module._coordination.resolve_coordination_paths(
         fl_dir

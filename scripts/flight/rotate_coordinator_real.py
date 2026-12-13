@@ -573,6 +573,13 @@ def _phase_a_impl(fl, a, backups, actor):
 
 def _phase_b_impl(fl, a, actor):  # noqa: C901
     """Complete B from an A journal using durable, replayable effects."""
+    try:
+        if not a.in_thread or not a.out_thread:
+            raise RotationRejectedError("identidad de fase B incompleta: faltan hilos")
+    except AttributeError as exc:
+        raise RotationRejectedError(
+            "identidad de fase B incompleta: faltan hilos"
+        ) from exc
     journal = _read_journal(fl)
     if journal.get("state") == "B_DONE":
         return journal
@@ -609,19 +616,7 @@ def _phase_b_impl(fl, a, actor):  # noqa: C901
     current = _parse_ts(current_ts)
     if current < phase_ts or current > phase_ts + datetime.timedelta(seconds=900):
         raise RotationRejectedError("plazo de fase B vencido (900 s)")
-    if not hasattr(a, "ack_receipt"):
-        receipt = {
-            "relevo_id": journal["relevo_id"],
-            "out_code": a.out_code,
-            "out_thread": a.out_thread,
-            "in_code": a.in_code,
-            "in_thread": a.in_thread,
-            "ack_ts": journal["phase_a_ts"],
-            "nonce": f"direct-{a.in_code}",
-            "by": actor,
-        }
-    else:
-        receipt = _validate_ack(fl, a, journal, current_ts)
+    receipt = _validate_ack(fl, a, journal, current_ts)
 
     active_ts = journal.get("active_ts")
     if active_ts is None:
