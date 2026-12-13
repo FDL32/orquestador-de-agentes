@@ -116,6 +116,22 @@ def test_049g_real_settings_commands_follow_session_start_generator(
     assert _derive_real_settings_commands()[6] == "CENTINELA_TEST_B03"
 
 
+def test_049g_no_duplicate_session_start_fallback_literal_in_tests() -> None:
+    """No test source may copy the legacy SessionStart fallback text."""
+    fallback_literal = (
+        "Carga manual: python scripts/memory_context.py"
+        " --bootstrap si el script existe."
+    )
+    matches = [
+        path
+        for path in (_ROOT / "tests").rglob("*.py")
+        if "__pycache__" not in path.parts
+        and fallback_literal in path.read_text(encoding="utf-8")
+    ]
+
+    assert matches == []
+
+
 def test_049g_settings_realistic_seven_commands_are_exactly_seven_hooks(
     tmp_path: Path,
 ) -> None:
