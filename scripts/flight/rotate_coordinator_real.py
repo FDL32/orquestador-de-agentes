@@ -185,13 +185,6 @@ def _validate_approved_by(value: str, flight_dir: Path) -> str:
     return value
 
 
-def _validate_exception_actor_msgid(value: str | None) -> str | None:
-    """Validate the optional actor exception and return its raw messageId."""
-    if value is None:
-        return None
-    return _validate_user_msg_value(value, "--excepcion-actor-msgid")
-
-
 _JOURNAL_STATES = frozenset({"A_DONE", "B_INTENT", "B_DONE", "RB_INTENT", "RB_DONE"})
 
 
@@ -715,14 +708,6 @@ def _phase_a_impl(fl, a, backups, actor):
         reason=f"relevo planificado {a.out_code} -> {a.in_code}; ancestro_directo = supervisora previa; {reason}",
     )
     # 3) supervisor por el escritor (el vigente pasa a cadena_contexto, cabeza)
-    exception_value = getattr(a, "excepcion_actor_msgid", None)
-    exception_message_id = getattr(a, "excepcion_actor_message_id", None)
-    if (
-        exception_value
-        and exception_message_id is None
-        and exception_value.startswith("user-msg:")
-    ):
-        exception_message_id = exception_value[len("user-msg:") :]
     W.write_supervisor(
         roster_p,
         a.out_thread,
@@ -730,8 +715,6 @@ def _phase_a_impl(fl, a, backups, actor):
         changes_log_path=log_p,
         actor=actor,
         reason=f"relevo planificado {a.out_code} -> {a.in_code}; el supervisor es la coordinadora anterior (regla estructural); {reason}",
-        excepcion=exception_value,
-        excepcion_message_id=exception_message_id,
     )
 
 
@@ -1348,7 +1331,6 @@ def main():
         default=None,
         help="Permite rotar con suite viva registrando el motivo.",
     )
-    ap.add_argument("--excepcion-actor-msgid", default=None)
     ap.add_argument("--ack-receipt", default=None)
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--rehearsal", action="store_true")
@@ -1366,9 +1348,6 @@ def main():
     real = Path(a.fl_dir)
     try:
         a.approved_by = _validate_approved_by(a.approved_by, real)
-        a.excepcion_actor_message_id = _validate_exception_actor_msgid(
-            a.excepcion_actor_msgid
-        )
     except RotationRejectedError as exc:
         print(str(exc), file=sys.stderr)
         return 3

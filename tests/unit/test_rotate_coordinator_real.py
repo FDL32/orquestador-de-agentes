@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -58,6 +59,80 @@ def _write_json(path: Path, data: object) -> None:
     path.write_bytes(
         (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     )
+
+
+def _create_user_approval_store(path: Path) -> None:
+    """Create the measured SQLite projection used by approved-by tests.
+
+    Before: path points inside an isolated pytest temporary directory.
+    During: create the real projection tables and one user plus one assistant row.
+    After: leave a readable store for the rotator's read-only user-msg validator.
+    """
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT,
+                thread_id TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                streaming INTEGER,
+                payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                deleted_at TEXT
+            );
+            """
+        )
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)",
+            (
+                "mcp:approval-thread",
+                "2026-11-27T10:00:00.000Z",
+                "2026-11-27T10:00:00.000Z",
+                None,
+            ),
+        )
+        connection.executemany(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    "11111111-2222-3333-4444-555555555555",
+                    "mcp:approval-thread",
+                    "2026-11-27T10:01:00.001Z",
+                    "2026-11-27T10:01:00.001Z",
+                    0,
+                    json.dumps(
+                        {
+                            "createdBy": "user",
+                            "creationSource": "web",
+                            "text": "orden de usuario",
+                        }
+                    ),
+                ),
+                (
+                    "22222222-2222-2222-2222-222222222222",
+                    "mcp:approval-thread",
+                    "2026-11-27T10:02:00.001Z",
+                    "2026-11-27T10:02:00.001Z",
+                    0,
+                    json.dumps(
+                        {
+                            "createdBy": "assistant",
+                            "creationSource": "web",
+                            "text": "respuesta",
+                        }
+                    ),
+                ),
+            ],
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def _init_fixture_git(path: Path) -> None:
@@ -1552,3 +1627,70 @@ def test_main_requires_actor_thread_and_rejects_freeform_approved_by(
     )
     assert missing_order.returncode == 3
     assert "source inexistente" in missing_order.stdout + missing_order.stderr
+
+
+@pytest.mark.parametrize(
+    "approved_by",
+    [
+        "user-msg:not-a-uuid",
+        "user-msg:33333333-3333-3333-3333-333333333333",
+        "user-msg:22222222-2222-2222-2222-222222222222",
+    ],
+    ids=["bad-format", "message-missing", "not-user"],
+)
+def test_main_approved_by_user_msg_rejects_invalid_real_store_authority(
+    tmp_path: Path, monkeypatch, approved_by: str
+) -> None:
+    """The real rotator rejects invalid user-msg approval authority.
+
+    Before: a temporary flight and real projection store contain one user and
+        one assistant message.
+    During: run rehearsal with malformed, missing, or non-user approval.
+    After: every invalid authority returns the rotator's validation rejection.
+    """
+    database = tmp_path / "statev2.sqlite"
+    _create_user_approval_store(database)
+    monkeypatch.setenv("T3_STATE_DB", str(database))
+    fl_dir = _make_fixtures(tmp_path)
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(tmp_path / "backups"),
+        "--rehearsal",
+        "--approved-by",
+        approved_by,
+    )
+    assert result.returncode == 3
+    assert "approved-by" in result.stdout + result.stderr
+
+
+def test_main_approved_by_user_msg_accepts_existing_user_message(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The real rotator accepts an existing user-created approval message.
+
+    Before: a real temporary projection contains the approved user message.
+    During: run the CLI rehearsal through --approved-by user-msg:<UUID36>.
+    After: the rehearsal succeeds without mutating the real flight fixture.
+    """
+    database = tmp_path / "statev2.sqlite"
+    _create_user_approval_store(database)
+    monkeypatch.setenv("T3_STATE_DB", str(database))
+    fl_dir = _make_fixtures(tmp_path)
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(tmp_path / "backups"),
+        "--rehearsal",
+        "--approved-by",
+        "user-msg:11111111-2222-3333-4444-555555555555",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
