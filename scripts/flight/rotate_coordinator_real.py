@@ -488,6 +488,95 @@ def phase_b(fl, a, actor):
         _finish_relevo(paths)
 
 
+def _validar_paquete_relevo(fl_dir, args, *, abortar_si_falla):  # noqa: C901
+    """Validate the handoff package before a CLI phase-A rotation.
+
+    Before: ``fl_dir`` points to the live flight directory and ``args`` contains
+        the package and optional handoff paths supplied by the CLI.
+    During: read the handoff, run the real startup-parity checker, and verify the
+        real signed-state file with a filtered subprocess environment.
+    After: print the three ordered results and return ``True`` only when every
+        check passes; rehearsal callers never abort on a failed check.
+    """
+    package = Path(args.package)
+    if not package.is_absolute():
+        package = Path(fl_dir) / package
+    state_path = Path(fl_dir) / "diseno" / "ESTADO_RELEVO_VIGENTE.json"
+    environment = os.environ.copy()
+    environment.pop("FLIGHT_ROSTER_PATH", None)
+
+    parity_command = [
+        sys.executable,
+        str(MOTOR / "scripts" / "flight" / "check_latido_alert_wiring.py"),
+        "--arranque-file",
+        str(package),
+    ]
+    try:
+        parity_result = subprocess.run(  # noqa: S603 - command uses controlled paths
+            parity_command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=environment,
+            check=False,
+        )
+        parity_rc = parity_result.returncode
+    except (OSError, ValueError):
+        parity_rc = 2
+
+    verify_command = [
+        sys.executable,
+        str(MOTOR / "scripts" / "flight" / "sign_relevo_state.py"),
+        "--verify",
+        str(state_path),
+    ]
+    try:
+        verify_result = subprocess.run(  # noqa: S603 - command uses controlled paths
+            verify_command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=environment,
+            check=False,
+        )
+        verify_rc = verify_result.returncode
+    except (OSError, ValueError):
+        verify_rc = 2
+
+    handoff = getattr(args, "handoff", None)
+    if handoff is None:
+        handoff_cause = "handoff no declarado"
+    else:
+        try:
+            handoff_text = Path(handoff).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            handoff_text = ""
+        if (
+            "diseno/ESTADO_RELEVO_VIGENTE.json" not in handoff_text
+            or not state_path.is_file()
+        ):
+            handoff_cause = "no cita diseno/ESTADO_RELEVO_VIGENTE.json"
+        else:
+            handoff_cause = "ok"
+
+    print(f"PARIDAD ARRANQUE: rc {parity_rc}")
+    print(f"ESTADO FIRMADO: rc {verify_rc}")
+    print(f"HANDOFF: {handoff_cause}")
+
+    causes = []
+    if parity_rc != 0:
+        causes.append(f"PARIDAD ARRANQUE rc {parity_rc}")
+    if verify_rc != 0:
+        causes.append(f"ESTADO FIRMADO rc {verify_rc}")
+    if handoff_cause != "ok":
+        causes.append(f"HANDOFF: {handoff_cause}")
+    if abortar_si_falla and causes:
+        for cause in causes:
+            print(f"RECHAZO: {cause}")
+        return False
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--motor-root", default=Path(__file__).resolve().parents[2])
@@ -499,6 +588,7 @@ def main():
     ap.add_argument("--in-thread", default="mcp:00000000-0000-0000-0000-00000000c011")
     ap.add_argument("--slot", default="coordinadora-11")
     ap.add_argument("--package", default="diseno/ARRANQUE_CO-11_20261030.md")
+    ap.add_argument("--handoff", default=None)
     ap.add_argument("--scheduled-task-id", default="reset-coordinadora")
     ap.add_argument("--reset-account", default="<cuenta-coordinadora>")
     ap.add_argument("--reset-cache", default="<cache-uso>")
@@ -550,6 +640,7 @@ def main():
             rc,
             out[-200:].replace("\n", " | "),
         )
+        _validar_paquete_relevo(real, a, abortar_si_falla=False)
         phase_a(fl, a, bk, a.actor)
         print(
             reset_rebind_recipe(
@@ -638,6 +729,8 @@ def main():
             "--in-thread es el marcador de ensayo: pasa el threadId real de la entrante"
         )
     if a.apply_phase == "A":
+        if not _validar_paquete_relevo(real, a, abortar_si_falla=True):
+            return 1
         phase_a(real, a, backups_dir, a.actor)
         print(f"FASE A aplicada; guard acting={a.in_code}:", guard(real, a.in_thread))
         print(

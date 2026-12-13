@@ -29,6 +29,7 @@ OUT_THREAD = "mcp:faa4a4cd-6d32-4bb1-a936-ee99a5925c39"
 OUT_CODE = "CO-10"
 IN_THREAD = "mcp:00000000-0000-0000-0000-00000000c011"
 IN_CODE = "CO-11"
+REAL_IN_THREAD = "mcp:incoming-real"
 
 
 def _load_module():
@@ -219,6 +220,92 @@ def _make_fixtures(
     )
     (fl_dir / "roster_changes.jsonl").write_text("", encoding="utf-8")
     return fl_dir
+
+
+def _make_relevo_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Create a real startup, signed-state, and handoff package.
+
+    Before: ``tmp_path`` is an isolated pytest directory.
+    During: materialize every double-brace startup marker and emit the signed
+        state through the production signer with all identity fields explicit.
+    After: return the flight directory, startup file, and handoff file.
+    """
+    fl_dir = _make_fixtures(tmp_path)
+    registry_path = fl_dir / "session_registry.json"
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    for session in registry["sessions"]:
+        if session["code"] == IN_CODE:
+            session["threadId"] = REAL_IN_THREAD
+    _write_json(registry_path, registry)
+
+    design_dir = fl_dir / "diseno"
+    design_dir.mkdir()
+    template = (
+        MOTOR_ROOT / "prompts" / "vuelo_pilares_templates" / "ARRANQUE_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    values = {
+        "ID_PROPIO": IN_CODE,
+        "ROL": "coordinadora",
+        "VUELO_ID": "vuelo-fixture",
+        "HILO_PROPIO": REAL_IN_THREAD,
+        "ID_SUPERVISORA": "CO-9",
+        "HILO_SUPERVISORA": "mcp:supervisor-thread",
+        "ID_COORDINADORA": IN_CODE,
+        "HILO_COORDINADORA": REAL_IN_THREAD,
+        "CASCADA_CONTEXTO": "ninguna",
+        "MOTOR_ROOT": str(MOTOR_ROOT).replace("\\", "/"),
+        "FLIGHT_DIR": str(fl_dir).replace("\\", "/"),
+        "OPS_DIR": str(tmp_path / "ops").replace("\\", "/"),
+        "PYTHON": str(Path(sys.executable)).replace("\\", "/"),
+        "CADENCIA_MIN": "5",
+        "COMANDO_CUPO_OPCIONAL": "NO MEDIDO",
+        "HEAD_SHA": "1c213a9a5018cc7bdcea160d24925f573494e541",
+        "RAMA_VUELO": "implantador/232k-20261213",
+        "OBJETIVO_TEXTO": "validar el relevo de coordinadora",
+        "GO_MENSAJE_ID": "fixture-go",
+    }
+    for marker, value in values.items():
+        template = template.replace("{{" + marker + "}}", value)
+    assert "{{" not in template
+    package = design_dir / "ARRANQUE_fixture.md"
+    package.write_text(template, encoding="utf-8", newline="\n")
+
+    state = design_dir / "ESTADO_RELEVO_VIGENTE.json"
+    signer = MOTOR_ROOT / "scripts" / "flight" / "sign_relevo_state.py"
+    command = f'"{sys.executable}" "{signer}" --selfcheck'
+    emitted = subprocess.run(
+        [
+            sys.executable,
+            str(signer),
+            "--emit",
+            "--out",
+            str(state),
+            "--rol",
+            "coordinadora",
+            "--hilo",
+            REAL_IN_THREAD,
+            "--runtime-mode",
+            "engine-dev",
+            "--delivery-authority",
+            "fixture-authority",
+            "--go-fila",
+            "WOT-2026-232k",
+            "--mensaje-id",
+            "fixture-message",
+            "--comando",
+            command,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert emitted.returncode == 0, emitted.stdout + emitted.stderr
+    handoff = design_dir / "HANDOFF_fixture.md"
+    handoff.write_text(
+        "Estado vigente: diseno/ESTADO_RELEVO_VIGENTE.json\n", encoding="utf-8"
+    )
+    return fl_dir, package, handoff
 
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
@@ -957,3 +1044,195 @@ def test_phase_a_missing_level_blocks_fail_closed(tmp_path: Path) -> None:
 
     with pytest.raises(module.RotationRejectedError, match="suite canonica"):
         module.phase_a(fl_dir, _make_phase_a_args(), tmp_path / "backups", "TEST")
+
+
+def _apply_phase_a(
+    fl_dir: Path,
+    package: Path,
+    backups_dir: Path,
+    *,
+    handoff: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run apply-phase A with a real, non-marker incoming thread."""
+    args = [
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(backups_dir),
+        "--out-code",
+        OUT_CODE,
+        "--out-thread",
+        OUT_THREAD,
+        "--in-code",
+        IN_CODE,
+        "--in-thread",
+        REAL_IN_THREAD,
+        "--package",
+        str(package.relative_to(fl_dir)),
+        "--apply-phase",
+        "A",
+    ]
+    if handoff is not None:
+        args.extend(["--handoff", str(handoff)])
+    return _run_cli(*args)
+
+
+def test_apply_phase_a_validates_real_package_and_writes(tmp_path: Path) -> None:
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    before = {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    }
+
+    result = _apply_phase_a(fl_dir, package, tmp_path / "backups", handoff=handoff)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PARIDAD ARRANQUE: rc 0" in result.stdout
+    assert "ESTADO FIRMADO: rc 0" in result.stdout
+    assert "HANDOFF: ok" in result.stdout
+    after = {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    }
+    assert after != before
+
+
+@pytest.mark.parametrize("invalid_kind", ["mismatch", "empty"])
+def test_apply_phase_a_rejects_real_arranque_rc_without_writing(
+    tmp_path: Path, invalid_kind: str
+) -> None:
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    if invalid_kind == "mismatch":
+        package.write_text(
+            package.read_text(encoding="utf-8").replace(
+                "3. Objetivo propio:", "3. Objetivo roto:", 1
+            ),
+            encoding="utf-8",
+        )
+        expected_rc = 1
+    else:
+        package.write_text("", encoding="utf-8")
+        expected_rc = 2
+    before = {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    }
+
+    result = _apply_phase_a(fl_dir, package, tmp_path / "backups", handoff=handoff)
+
+    assert result.returncode != 0
+    assert f"PARIDAD ARRANQUE: rc {expected_rc}" in result.stdout
+    assert {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    } == before
+
+
+@pytest.mark.parametrize("invalid_kind", ["valid", "empty"])
+def test_rehearsal_prints_real_arranque_rc_and_continues(
+    tmp_path: Path, invalid_kind: str
+) -> None:
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    if invalid_kind == "empty":
+        package.write_text("", encoding="utf-8")
+        expected_rc = 2
+    else:
+        expected_rc = 0
+
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(tmp_path / "backups"),
+        "--out-code",
+        OUT_CODE,
+        "--out-thread",
+        OUT_THREAD,
+        "--in-code",
+        IN_CODE,
+        "--in-thread",
+        REAL_IN_THREAD,
+        "--package",
+        str(package.relative_to(fl_dir)),
+        "--handoff",
+        str(handoff),
+        "--rehearsal",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"PARIDAD ARRANQUE: rc {expected_rc}" in result.stdout
+
+
+def test_phase_a_direct_still_has_no_cli_package_requirements(tmp_path: Path) -> None:
+    module = _load_module_under_test()
+    fl_dir = _make_fixtures(tmp_path)
+    args = _make_phase_a_args()
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    assert not hasattr(args, "handoff")
+    assert not hasattr(args, "arranque")
+
+    module.phase_a(fl_dir, args, backups_dir, "TEST")
+
+
+def test_apply_phase_a_rejects_missing_handoff_without_writing(tmp_path: Path) -> None:
+    fl_dir, package, _handoff = _make_relevo_fixtures(tmp_path)
+    before = {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    }
+
+    result = _apply_phase_a(fl_dir, package, tmp_path / "backups")
+
+    assert result.returncode != 0
+    assert "HANDOFF: handoff no declarado" in result.stdout
+    assert {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    } == before
+
+
+def test_apply_phase_a_rejects_handoff_without_signed_state_citation(
+    tmp_path: Path,
+) -> None:
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    handoff.write_text("sin la referencia requerida\n", encoding="utf-8")
+    before = {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    }
+
+    result = _apply_phase_a(fl_dir, package, tmp_path / "backups", handoff=handoff)
+
+    assert result.returncode != 0
+    assert "HANDOFF: no cita diseno/ESTADO_RELEVO_VIGENTE.json" in result.stdout
+    assert {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    } == before
+
+
+def test_apply_phase_a_rejects_corrupt_signed_state_without_writing(
+    tmp_path: Path,
+) -> None:
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    state = fl_dir / "diseno" / "ESTADO_RELEVO_VIGENTE.json"
+    state.write_bytes(state.read_bytes().replace(b'"sha_estado"', b'"sha_estadq"', 1))
+    before = {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    }
+
+    result = _apply_phase_a(fl_dir, package, tmp_path / "backups", handoff=handoff)
+
+    assert result.returncode != 0
+    assert "ESTADO FIRMADO: rc " in result.stdout
+    assert "RECHAZO: ESTADO FIRMADO rc " in result.stdout
+    assert {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    } == before
