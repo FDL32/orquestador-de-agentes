@@ -156,3 +156,9 @@ Nota: la tabla de celdas por puesto (bloque I de la fuente de diseno) no se sube
 Ejecutar `python scripts/flight/measure_startup_context.py` con las fuentes disponibles.
 El informe agregado se conserva en `docs/audit/wot-2026-088u-arranque-ligero.md`.
 La medicion describe el arranque por componente y no promete ahorro.
+
+## I) Clave de roster `ancestro_directo`
+Lector canonico: `scripts/flight/flight_roles.py` (no se redefine la
+semantica de `active_roles.ancestro_directo` aqui). `flight_stall_check.py`
+y `post_relevo_check.py` son consumidores de la clave, no fuentes
+adicionales. No aparece `FUNCION_ancestro.md` como artefacto implementado.
