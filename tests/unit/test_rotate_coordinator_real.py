@@ -638,6 +638,8 @@ def test_phase_b_writes_post_rotation_deadline(tmp_path: Path) -> None:
             "ack_ts": journal["phase_a_ts"],
             "nonce": "legacy-deadline-test",
             "by": "SUP-1",
+            "actor_thread": journal["actor_thread"],
+            "actor_code": journal["actor_code"],
         },
     )
     args.ack_receipt = str(receipt_path)
@@ -1078,6 +1080,8 @@ def test_phase_a_allows_unit_suite_and_records_forced_override(
             "ack_ts": journal["phase_a_ts"],
             "nonce": "forced-override-test",
             "by": "SUP-1",
+            "actor_thread": journal["actor_thread"],
+            "actor_code": journal["actor_code"],
         },
     )
     args.ack_receipt = str(receipt_path)
@@ -1459,6 +1463,49 @@ def test_phase_a_records_actor_and_phase_b_crosses_journal_and_ack(
         module.phase_b(fl_dir, args, "TEST")
     assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
     assert (fl_dir / "relevo_journal.json").read_bytes() == before_journal
+
+
+@pytest.mark.parametrize(
+    "actor_fields",
+    [{}, {"actor_thread": "mcp:supervisor-thread"}],
+    ids=["missing-both", "missing-actor-code"],
+)
+def test_phase_b_rejects_ack_without_complete_actor_identity(
+    tmp_path: Path, actor_fields: dict[str, str]
+) -> None:
+    """B rejects ACKs missing either recorded actor identity field.
+
+    Before: phase A has recorded the supervisor actor in an isolated fixture.
+    During: write an ACK with no actor fields or only actor_thread, then run B.
+    After: B raises the specific fail-closed error before changing any bytes.
+    """
+    module = _load_module_under_test()
+    fl_dir = _make_fixtures(tmp_path)
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    args = _make_phase_a_args()
+    module.phase_a(fl_dir, args, backups_dir, "TEST")
+    journal = module._read_journal(fl_dir)
+    receipt = fl_dir / "diseno" / f"RECIBO_ACK_{args.in_code}.json"
+    payload = {
+        "relevo_id": journal["relevo_id"],
+        "out_code": args.out_code,
+        "out_thread": args.out_thread,
+        "in_code": args.in_code,
+        "in_thread": args.in_thread,
+        "ack_ts": journal["phase_a_ts"],
+        "nonce": "missing-actor-test",
+        "by": "SUP-1",
+        **actor_fields,
+    }
+    _write_json(receipt, payload)
+    args.ack_receipt = str(receipt)
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+    with pytest.raises(
+        module.RotationRejectedError, match="ACK sin identidad de actor"
+    ):
+        module.phase_b(fl_dir, args, "TEST")
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
 
 
 def test_main_requires_actor_thread_and_rejects_freeform_approved_by(

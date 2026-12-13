@@ -325,17 +325,15 @@ def _validate_ack(fl, args, journal, now_value):  # noqa: C901
     for key in ("out_code", "out_thread", "in_code", "in_thread"):
         if receipt[key] != getattr(args, key):
             raise RotationRejectedError("identidad del recibo ACK no coincide")
-    has_actor_fields = "actor_thread" in receipt or "actor_code" in receipt
-    if has_actor_fields:
-        if any(
-            not isinstance(receipt.get(key), str) or not receipt[key].strip()
-            for key in ("actor_thread", "actor_code")
-        ):
-            raise RotationRejectedError("identidad actor del recibo ACK incompleta")
-        if receipt["actor_thread"] != journal.get("actor_thread") or receipt[
-            "actor_code"
-        ] != journal.get("actor_code"):
-            raise RotationRejectedError("actor del recibo ACK no coincide con fase A")
+    if any(
+        not isinstance(receipt.get(key), str) or not receipt[key].strip()
+        for key in ("actor_thread", "actor_code")
+    ):
+        raise RotationRejectedError("ACK sin identidad de actor")
+    if receipt["actor_thread"] != journal.get("actor_thread") or receipt[
+        "actor_code"
+    ] != journal.get("actor_code"):
+        raise RotationRejectedError("actor del recibo ACK no coincide con fase A")
     if receipt["relevo_id"] != journal.get("relevo_id"):
         raise RotationRejectedError("relevo_id del ACK no coincide")
     phase_ts = _parse_ts(journal.get("phase_a_ts"))

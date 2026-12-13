@@ -55,6 +55,8 @@ def _write_receipt(
             "ack_ts": ack_ts or journal["phase_a_ts"],
             "nonce": nonce,
             "by": "SUP-1",
+            "actor_thread": args.actor_thread,
+            "actor_code": "TEST",
         },
     )
     return path
