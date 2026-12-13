@@ -25,6 +25,7 @@ import json
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -961,6 +962,162 @@ def test_d03_mutant_rejects_second_triador_family():
 def _write_ficha(repo: Path, ticket: str, text: str) -> None:
     path = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
     path.write_text(text, encoding="utf-8")
+
+
+@contextmanager
+def _temporary_ticket_worktree(repo: Path, parent: Path, branch: str):
+    """Create and remove one real temporary triaje/implantador worktree."""
+    worktree = parent / branch.replace("/", "-")
+    git(repo, "worktree", "add", "-b", branch, str(worktree), "main")
+    try:
+        yield worktree
+    finally:
+        git(repo, "worktree", "remove", "--force", str(worktree))
+
+
+def _approved_history_ficha() -> str:
+    return (
+        FICHA_CARRIL_CONFORME
+        + "lente_1: nan_api|deepseek-v4-flash|APPROVE\n"
+        + "lente_2: kilo|nan/glm5.3-flash|APPROVE\n"
+    )
+
+
+def test_f01_check_ficha_rejects_same_id_in_real_sibling_worktree(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """f-01: an exact duplicate in a real sibling names its collision path."""
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    repo = init_repo(tmp_path / "motor")
+    ticket = "WOT-2026-266c"
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+
+    with _temporary_ticket_worktree(repo, tmp_path, "triaje/f01") as sibling:
+        sibling_ficha = sibling / ".agent" / "collaboration" / ficha.name
+        sibling_ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+        rc = cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)])
+
+    output = capsys.readouterr().out
+    assert rc == 1
+    assert "VEREDICTO: FICHA_ID_COLISION" in output
+    assert str(sibling_ficha) in output
+
+
+def test_f02_check_ficha_uses_exact_id_suffix_boundary(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """f-02: 266, 266a and 266c coexist without prefix collisions."""
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    repo = init_repo(tmp_path / "motor")
+    ticket = "WOT-2026-266c"
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+
+    with _temporary_ticket_worktree(repo, tmp_path, "implantador/f02") as sibling:
+        for other_ticket in ("WOT-2026-266", "WOT-2026-266a"):
+            _write_ficha(sibling, other_ticket, FICHA_CARRIL_CONFORME)
+        rc = cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)])
+
+    output = capsys.readouterr().out
+    assert rc == 0
+    assert "VEREDICTO: FICHA_ID_COLISION" not in output
+
+
+def test_f03_check_ficha_excludes_only_fully_admitted_historical_copy(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """f-03: APPROVE/APPROVE + no reservation + D admission is excludable."""
+    repo = init_repo(tmp_path / "motor")
+    ticket = "WOT-2026-266c"
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    destination = init_repo(tmp_path / "destination", backlog_extra=row(ticket))
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(destination))
+
+    with _temporary_ticket_worktree(repo, tmp_path, "triaje/f03") as sibling:
+        _write_ficha(sibling, ticket, _approved_history_ficha())
+        rc = cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)])
+
+    output = capsys.readouterr().out
+    assert rc == 0
+    assert "VEREDICTO: FICHA_ID_COLISION" not in output
+
+
+def test_f03_additional_provisional_copy_without_d_admission_fails_closed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Two APPROVE lenses do not exclude an id that D has not admitted."""
+    repo = init_repo(tmp_path / "motor")
+    ticket = "WOT-2026-266c"
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    destination = init_repo(tmp_path / "destination")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(destination))
+
+    with _temporary_ticket_worktree(
+        repo, tmp_path, "triaje/f03-provisional"
+    ) as sibling:
+        sibling_ficha = sibling / ".agent" / "collaboration" / ficha.name
+        sibling_ficha.write_text(_approved_history_ficha(), encoding="utf-8")
+        rc = cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)])
+
+    output = capsys.readouterr().out
+    assert rc == 1
+    assert str(sibling_ficha) in output
+
+
+def test_f04_check_ficha_cli_is_wired_to_collision_scan(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """f-04: the collision is enforced through the real --check-ficha CLI."""
+    repo = init_repo(tmp_path / "motor")
+    destination = init_repo(tmp_path / "destination")
+    ticket = "WOT-2026-266c"
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    destination_ficha = destination / ".agent" / "collaboration" / ficha.name
+    destination_ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(destination))
+
+    assert cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)]) == 1
+    output = capsys.readouterr().out
+    assert "VEREDICTO: FICHA_ID_COLISION" in output
+    assert str(destination_ficha) in output
+
+    destination_ficha.unlink()
+    assert cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)]) == 0
+    assert "VEREDICTO: FICHA_ID_COLISION" not in capsys.readouterr().out
+
+
+def test_f05_measurement_warning_does_not_hide_seen_collision(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """f-05: an unreadable worktree scan warns; a D collision still fails."""
+    candidate_root = tmp_path / "candidate"
+    candidate_root.mkdir()
+    ficha = candidate_root / "FICHA_WOT-2026-266c.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+
+    assert (
+        cba.main(["--git-root", str(candidate_root), "--check-ficha", str(ficha)]) == 0
+    )
+    warning = capsys.readouterr().out
+    assert "AVISO: FICHA_ID_SCAN_NO_MEDIBLE" in warning
+
+    destination = tmp_path / "destination"
+    (destination / ".agent" / "collaboration").mkdir(parents=True)
+    destination_ficha = destination / ".agent" / "collaboration" / ficha.name
+    destination_ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(destination))
+
+    assert (
+        cba.main(["--git-root", str(candidate_root), "--check-ficha", str(ficha)]) == 1
+    )
+    output = capsys.readouterr().out
+    assert "AVISO: FICHA_ID_SCAN_NO_MEDIBLE" in output
+    assert "VEREDICTO: FICHA_ID_COLISION" in output
+    assert str(destination_ficha) in output
 
 
 def _primary_trigger_ficha(receipt: str = "") -> str:

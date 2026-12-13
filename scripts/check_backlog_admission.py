@@ -91,6 +91,7 @@ import argparse
 import difflib
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -244,6 +245,7 @@ CAUSA_FICHA_NO_PRESENTE = "ficha_no_presente_en_commit_de_alta"
 CARRIL_KEY = "carril"
 CARRIL_VALUES = ("L", "E", "E-r", "D")
 CARRIL_PILAR = "P42"
+RESERVA_ACTIVA_KEY = "reserva_activa"
 CAUSA_CARRIL_AUSENTE = "carril_ausente_o_mal_escrito"
 CAUSA_CARRIL_DUPLICADO = "carril_duplicado"
 CAUSA_CARRIL_FUERA_VOCAB = "carril_fuera_de_vocabulario"
@@ -866,6 +868,285 @@ def check_flt_scripts_counter(ficha_text: str, root: Path) -> list[str]:
     ]
 
 
+def _ficha_id_from_name(name: str) -> str | None:
+    """Extrae un ID solo si el nombre completo es una ficha canónica.
+
+    Before: ``name`` es el nombre de una entrada encontrada en un worktree.
+    During: aplica ``fullmatch`` a ``FICHA_<ID>.md`` y vuelve a validar el ID
+        con ``ID_RE`` para conservar la frontera exacta de sufijo.
+    After: devuelve el ID completo o ``None`` para cualquier prefijo parcial.
+    """
+    match = re.fullmatch(r"FICHA_(?P<ticket>.+)\.md", name)
+    if match is None:
+        return None
+    ticket = match.group("ticket")
+    return ticket if ID_RE.fullmatch(ticket) is not None else None
+
+
+def _same_canonical_path(left: Path, right: Path) -> bool:
+    """Compara dos rutas con ``samefile`` y un fallback para entradas nuevas.
+
+    Before: ambas rutas representan artefactos que pueden estar en worktrees
+        distintos o uno de ellos puede carecer todavía de inode estable.
+    During: resuelve ambas rutas y usa ``samefile`` cuando el sistema puede
+        medirlo; si no, compara las rutas canónicas.
+    After: devuelve ``True`` solo cuando ambas rutas identifican el mismo
+        artefacto medible.
+    """
+    left_resolved = left.resolve()
+    right_resolved = right.resolve()
+    try:
+        return left_resolved.samefile(right_resolved)
+    except (FileNotFoundError, OSError):
+        return left_resolved == right_resolved
+
+
+def _path_is_inside(path: Path, directory: Path) -> bool:
+    """Indica si ``path`` pertenece al worktree ``directory``.
+
+    Before: ``path`` y ``directory`` son rutas del mismo sistema de archivos.
+    During: resuelve ambas rutas y prueba la relación de descendencia sin
+        depender de prefijos textuales.
+    After: devuelve ``True`` para el propio directorio o un descendiente.
+    """
+    try:
+        path.resolve().relative_to(directory.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _git_worktree_entries(root: Path) -> list[tuple[Path, str | None]]:
+    """Lista worktrees y sus ramas con la salida porcelain de Git.
+
+    Before: ``root`` es el repo motor que debe revelar los worktrees vivos.
+    During: ejecuta ``git worktree list --porcelain`` y asocia cada entrada
+        ``worktree`` con su línea ``branch`` inmediata.
+    After: devuelve rutas canónicas y referencias de rama; propaga el fallo
+        de medición para que el caller emita un aviso fail-open.
+    """
+    output = git(root, "worktree", "list", "--porcelain")
+    entries: list[tuple[Path, str | None]] = []
+    current_path: Path | None = None
+    current_branch: str | None = None
+    for line in output.splitlines():
+        if line.startswith("worktree "):
+            if current_path is not None:
+                entries.append((current_path.resolve(), current_branch))
+            current_path = Path(line[len("worktree ") :].strip())
+            current_branch = None
+        elif line.startswith("branch ") and current_path is not None:
+            current_branch = line[len("branch ") :].strip()
+    if current_path is not None:
+        entries.append((current_path.resolve(), current_branch))
+    return entries
+
+
+def _header_values(text: str) -> dict[str, list[str]]:
+    """Devuelve claves planas de la cabecera anterior al primer encabezado.
+
+    Before: ``text`` es el contenido UTF-8 de una ficha candidata.
+    During: reconoce líneas ``clave: valor`` sin interpretar el cuerpo de la
+        ficha como cabecera.
+    After: devuelve todos los valores por clave normalizada, preservando el
+        valor textual para que los guards puedan exigir terminales exactos.
+    """
+    values: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        if line.lstrip().startswith("##"):
+            break
+        key, separator, raw_value = line.partition(":")
+        if not separator:
+            continue
+        values.setdefault(key.strip().casefold(), []).append(raw_value.strip())
+    return values
+
+
+def _has_two_terminal_approves(text: str) -> bool:
+    """Comprueba los dos terminales RAW ``APPROVE`` de una ficha histórica.
+
+    Before: ``text`` puede contener cero, una o varias líneas de lentes.
+    During: exige exactamente ``lente_1`` y ``lente_2`` con tres campos y el
+        tercer campo textual ``APPROVE``.
+    After: devuelve ``True`` solo si las dos lentes requeridas están presentes
+        y ambas tienen el veredicto terminal aprobado.
+    """
+    values = _header_values(text)
+    verdicts: dict[str, str] = {}
+    for key in ("lente_1", "lente_2"):
+        declared = values.get(key, [])
+        if len(declared) != 1:
+            return False
+        parts = [part.strip() for part in declared[0].split("|")]
+        if len(parts) != 3 or any(not part for part in parts):
+            return False
+        verdicts[key] = parts[2]
+    return verdicts == {"lente_1": "APPROVE", "lente_2": "APPROVE"}
+
+
+def _has_active_reservation(text: str) -> bool:
+    """Detecta la marca de reserva activa en la cabecera de una ficha.
+
+    Before: ``text`` es una ficha candidata o una copia encontrada.
+    During: consulta únicamente ``reserva_activa: si`` en la cabecera y no
+        trata valores desconocidos como una reserva válida.
+    After: devuelve ``True`` solo para la marca afirmativa exacta.
+    """
+    return _header_values(text).get(RESERVA_ACTIVA_KEY, []) == ["si"]
+
+
+def _destination_admits_id(destination: Path, ticket: str) -> tuple[bool, list[str]]:
+    """Busca el ID como evidencia de admisión en la cola y el archive de D.
+
+    Before: ``destination`` es un directorio D alcanzable y ``ticket`` es un
+        ID canónico completo.
+    During: lee las dos superficies de backlog existentes y busca el ticket
+        con límites de token, sin convertir una mención de prefijo en admisión.
+    After: devuelve ``(admitido, avisos)``; un archivo ausente significa que
+        no hay evidencia, mientras que un archivo ilegible es no medible.
+    """
+    pattern = re.compile(rf"(?<![A-Za-z0-9-]){re.escape(ticket)}(?![A-Za-z0-9-])")
+    warnings: list[str] = []
+    for relative in (DEFAULT_BACKLOG, *DEFAULT_ARCHIVES):
+        path = destination / relative
+        if not path.exists():
+            continue
+        try:
+            if pattern.search(path.read_text(encoding="utf-8")):
+                return True, warnings
+        except (OSError, UnicodeDecodeError) as exc:
+            warnings.append(
+                f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo leer D {path}: {exc}"
+            )
+    return False, warnings
+
+
+def _historical_copy_is_excludable(
+    text: str, ticket: str, destination: Path | None
+) -> tuple[bool, list[str]]:
+    """Aplica las tres condiciones AND para excluir una copia histórica.
+
+    Before: ``text`` es una copia del mismo ID y ``destination`` es D si se
+        pudo localizar.
+    During: exige APPROVE/APPROVE, ausencia de reserva activa y admisión
+        verificable del ID en backlog/archive de D.
+    After: devuelve ``True`` únicamente cuando las tres condiciones son ciertas;
+        cualquier medición incompleta conserva la colisión.
+    """
+    if destination is None or not _has_two_terminal_approves(text):
+        return False, []
+    if _has_active_reservation(text):
+        return False, []
+    return _destination_admits_id(destination, ticket)
+
+
+def _check_ficha_id_collisions(  # noqa: C901
+    ficha: Path, root: Path
+) -> tuple[int, list[str]]:
+    """Detecta copias activas del mismo ID en worktrees hermanos o en D.
+
+    Before: ``ficha`` es la ficha evaluada, ``root`` es el repo motor y D se
+        localiza mediante ``AGENT_PROJECT_ROOT`` cuando está disponible.
+    During: excluye la ficha evaluada por ruta canónica, escanea solo ramas
+        ``triaje/*``/``implantador/*`` y aplica la exclusión histórica estricta.
+    After: devuelve rc 1 con veredictos mecánicos y rutas para colisiones; los
+        fallos de medición producen avisos fail-open sin borrar colisiones.
+    """
+    ticket = _ficha_id_from_name(ficha.name)
+    if ticket is None:
+        return 0, []
+
+    warnings: list[str] = []
+    collisions: list[Path] = []
+    destination: Path | None = None
+    raw_destination = os.environ.get("AGENT_PROJECT_ROOT")
+    if not raw_destination:
+        warnings.append(
+            "AVISO: FICHA_ID_SCAN_NO_MEDIBLE: D inalcanzable; "
+            "AGENT_PROJECT_ROOT no esta definido"
+        )
+    else:
+        candidate_destination = Path(raw_destination).resolve()
+        try:
+            if not candidate_destination.is_dir():
+                raise OSError("la ruta no es un directorio existente")
+        except OSError as exc:
+            warnings.append(
+                f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: D inalcanzable en "
+                f"{candidate_destination}: {exc}"
+            )
+        else:
+            destination = candidate_destination
+            destination_ficha = destination / ".agent" / "collaboration" / ficha.name
+            try:
+                if destination_ficha.is_file() and not _same_canonical_path(
+                    ficha, destination_ficha
+                ):
+                    text = destination_ficha.read_text(encoding="utf-8")
+                    excluded, history_warnings = _historical_copy_is_excludable(
+                        text, ticket, destination
+                    )
+                    warnings.extend(history_warnings)
+                    if not excluded:
+                        collisions.append(destination_ficha.resolve())
+            except (OSError, UnicodeDecodeError) as exc:
+                warnings.append(
+                    f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo leer "
+                    f"{destination_ficha}: {exc}"
+                )
+
+    try:
+        entries = _git_worktree_entries(root)
+    except (MeasurementError, OSError, UnicodeDecodeError) as exc:
+        warnings.append(
+            f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudieron listar "
+            f"worktrees desde {root}: {exc}"
+        )
+        entries = []
+
+    for worktree, branch in entries:
+        if branch is None or not branch.startswith(
+            ("refs/heads/triaje/", "refs/heads/implantador/")
+        ):
+            continue
+        if _path_is_inside(ficha, worktree):
+            continue
+        try:
+            paths = sorted(worktree.rglob("FICHA_*.md"))
+        except OSError as exc:
+            warnings.append(
+                f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo recorrer "
+                f"{worktree}: {exc}"
+            )
+            continue
+        for candidate in paths:
+            if _ficha_id_from_name(candidate.name) != ticket:
+                continue
+            if _same_canonical_path(ficha, candidate):
+                continue
+            try:
+                text = candidate.read_text(encoding="utf-8")
+                excluded, history_warnings = _historical_copy_is_excludable(
+                    text, ticket, destination
+                )
+                warnings.extend(history_warnings)
+            except (OSError, UnicodeDecodeError) as exc:
+                warnings.append(
+                    f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo leer "
+                    f"{candidate}: {exc}"
+                )
+                excluded = False
+            if not excluded:
+                collisions.append(candidate.resolve())
+
+    unique_collisions = sorted({path for path in collisions})
+    collision_lines = [
+        f"VEREDICTO: FICHA_ID_COLISION: {ticket} aparece en {path}"
+        for path in unique_collisions
+    ]
+    return (1 if unique_collisions else 0), [*warnings, *collision_lines]
+
+
 def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | None:
     """Aplica PRIMARY_SOURCE_CHECK a una alta posterior al cutoff.
 
@@ -1068,15 +1349,23 @@ def _run_ficha_contract_cli(
             for path in sorted(ficha.parent.glob("FICHA_*.md"))
         }
         family_code, family_lines = check_family_numbering(family_fichas)
+        collision_code, collision_lines = _check_ficha_id_collisions(ficha, root)
     except (OSError, UnicodeDecodeError) as exc:
         print(f"MEDICION_FALLIDA: {exc}")
         return 2
     print(
         "\n".join(
-            [*aviso_lines, *contract_lines, *carril_lines, *lens_lines, *family_lines]
+            [
+                *aviso_lines,
+                *contract_lines,
+                *carril_lines,
+                *lens_lines,
+                *family_lines,
+                *collision_lines,
+            ]
         )
     )
-    return max(code, carril_code, lens_code, family_code)
+    return max(code, carril_code, lens_code, family_code, collision_code)
 
 
 def git(repo: Path, *args: str) -> str:
