@@ -498,7 +498,15 @@ def test_wot232l_checker_ignores_roster_environment_override(tmp_path, monkeypat
     result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
 
     assert result.rc == 1
-    assert any(call[0] == "post-relevo-CO-IN-latido-sin-paridad" for call in calls)
+    alert = next(
+        call for call in calls if call[0] == "post-relevo-CO-IN-latido-sin-paridad"
+    )
+    monkeypatch.delenv("FLIGHT_ROSTER_PATH", raising=False)
+    monkeypatch.delenv("FLIGHT_LATIDO_FILES", raising=False)
+    control = module._post_relevo_latido_check(flight, "CO-IN")
+
+    assert control is not None
+    assert alert[1] == f"CO-IN: {control[0]}: {control[1]}"
 
 
 def test_m04_registry_with_non_object_session_is_unreadable(tmp_path):
