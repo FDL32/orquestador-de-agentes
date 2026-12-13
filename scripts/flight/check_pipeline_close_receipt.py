@@ -123,11 +123,11 @@ def _validate_phases(data: dict[str, Any], sha: str) -> list[str]:  # noqa: C901
             errors.append(f"veredicto ausente para {name}")
             continue
         phase_verdict = entry.get("verdict")
-        allowed_verdicts = {"GREEN", "DECLARADO"}
-        if name not in DECLARABLE_PHASES:
-            allowed_verdicts.add("PASS")
+        allowed_verdicts = {"GREEN"}
         if name in DECLARABLE_PHASES:
-            allowed_verdicts.add("GREEN")
+            allowed_verdicts.add("DECLARADO")
+        else:
+            allowed_verdicts.add("PASS")
         if phase_verdict not in allowed_verdicts:
             if not str(phase_verdict or "").strip():
                 errors.append(f"veredicto ausente para {name}")

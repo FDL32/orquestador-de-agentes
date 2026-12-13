@@ -150,6 +150,21 @@ def test_verify_rejects_pass_for_k_or_l2(tmp_path: Path) -> None:
         assert phase in result.reason
 
 
+def test_verify_rejects_declared_verdict_for_non_declarable_phase(
+    tmp_path: Path,
+) -> None:
+    sha = "a" * 40
+    path = _write_receipt(tmp_path, sha)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["phases"]["S"]["verdict"] = "DECLARADO"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    result = receipt.verify(tmp_path, sha, tmp_path)
+
+    assert not result.ok
+    assert "S" in result.reason
+
+
 def test_verify_ensayo_allows_missing_final_receipt(tmp_path: Path) -> None:
     result = receipt.verify(tmp_path, "a" * 40, tmp_path, ensayo=True)
     assert result.ok
