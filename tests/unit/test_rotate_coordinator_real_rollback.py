@@ -524,7 +524,11 @@ def test_phase_b_deadline_boundary(tmp_path: Path, monkeypatch, seconds: int):
 def test_phase_b_rejects_future_ack_without_writes(tmp_path: Path):
     """B rejects an ACK timestamp later than the current clock."""
     module, fl, args = _a_fixture(tmp_path)
-    _write_receipt(module, fl, args, ack_ts="2099-01-01T00:00:00+00:00")
+    journal = module._read_journal(fl)
+    future_ack = (
+        module._parse_ts(journal["phase_a_ts"]) + datetime.timedelta(seconds=5)
+    ).isoformat()
+    _write_receipt(module, fl, args, ack_ts=future_ack)
     before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
     with pytest.raises(module.RotationRejectedError, match="ACK fuera"):
         module.phase_b(fl, args, "TEST")
