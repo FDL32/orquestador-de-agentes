@@ -295,6 +295,20 @@ def test_get_and_whoami_fail_closed_on_bad_roster_and_missing_role(tmp_path):
         assert result.returncode == 2 and result.stdout == ""
 
 
+def test_get_rejects_a_field_absent_from_the_requested_role(tmp_path):
+    flight = _write_flight(tmp_path, _roster(), {"orquestador_activo": "c-coord"})
+    result = _run(flight, "get", "supervisora", "--campo", "estado")
+    assert result.returncode == 2 and result.stdout == ""
+
+
+def test_whoami_does_not_answer_on_an_incoherent_roster(tmp_path):
+    roster = _roster()
+    roster["active_roles"]["supervisor"]["predecessor_threadId"] = "wrong"
+    flight = _write_flight(tmp_path, roster, {"orquestador_activo": "c-coord"})
+    result = _run(flight, "whoami", "--thread-id", "t-coord")
+    assert result.returncode == 3 and result.stdout == ""
+
+
 def test_require_stable_cli_for_check_and_get(tmp_path):
     flight = _write_flight(
         tmp_path, _roster(state="PENDIENTE_ACK"), {"orquestador_activo": "c-coord"}
@@ -331,11 +345,26 @@ def test_relevo_is_additive_for_ternary_reads(tmp_path):
 
 def test_no_subcommand_writes_to_flight_dir_and_writes_are_scoped():
     source = ast.parse(SCRIPT.read_text(encoding="utf-8"))
-    forbidden = {"open", "write_text", "write_bytes", "replace", "copy", "copy2"}
+    forbidden_attrs = {
+        "open",
+        "write_text",
+        "write_bytes",
+        "replace",
+        "copy",
+        "copy2",
+        "move",
+        "rename",
+    }
     for node in ast.walk(source):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+        if not isinstance(node, ast.Call):
             continue
-        if node.func.attr not in forbidden:
+        if isinstance(node.func, ast.Attribute):
+            flagged = node.func.attr in forbidden_attrs
+        elif isinstance(node.func, ast.Name):
+            flagged = node.func.id == "open"
+        else:
+            continue
+        if not flagged:
             continue
         owner = next(
             (
@@ -465,6 +494,8 @@ def test_isolated_cold_copy_executes_without_scripts_package(tmp_path):
             check=False,
         )
         assert result.returncode == expected
+    isolated_module = _load_module(copied_script, "test_flight_roles_isolated_copy")
+    assert isolated_module.coordinator_code(_roster()) == "c-coord"
 
 
 def test_realistic_roster_shape_and_legacy_supervisor_without_estado(tmp_path):
@@ -488,6 +519,16 @@ def test_realistic_roster_shape_and_legacy_supervisor_without_estado(tmp_path):
     ):
         result = _run(flight, "get", role)
         assert result.returncode == 0 and result.stdout.strip() == expected
+    broken = json.loads(json.dumps(roster))
+    del broken["active_roles"]["supervisor"]["predecessor_threadId"]
+    broken_flight = _write_flight(
+        tmp_path / "broken", broken, {"orquestador_activo": "c-coord"}
+    )
+    rc, violations = flight_roles.check_roster(
+        broken, registry={"orquestador_activo": "c-coord"}
+    )
+    assert rc == 3 and "V2b" in violations
+    assert _run(broken_flight, "check").returncode == 3
 
 
 def test_library_api_matches_cli_and_has_no_io(tmp_path):
