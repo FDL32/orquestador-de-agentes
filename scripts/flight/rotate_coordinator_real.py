@@ -622,7 +622,9 @@ def _phase_b_impl(fl, a, actor):  # noqa: C901
     current_ts = now()
     phase_ts = _parse_ts(journal.get("phase_a_ts"))
     current = _parse_ts(current_ts)
-    if current < phase_ts or current > phase_ts + datetime.timedelta(seconds=900):
+    if journal.get("active_ts") is None and (
+        current < phase_ts or current > phase_ts + datetime.timedelta(seconds=900)
+    ):
         raise RotationRejectedError("plazo de fase B vencido (900 s)")
     receipt = _validate_ack(fl, a, journal, current_ts)
 
@@ -805,7 +807,29 @@ def _rollback_impl(fl, a, actor):  # noqa: C901
         W._atomic_write_json(roster_path, restored)
 
     registry = load_registry(registry_path)
-    registry["sessions"] = copy.deepcopy(snapshot["registry_sessions"])
+    touched = {
+        code
+        for code in (
+            a.out_code,
+            a.in_code,
+            (snapshot.get("roster_supervisor") or {}).get("session_code"),
+        )
+        if code is not None
+    }
+    snapshot_by_code = {row["code"]: row for row in snapshot["registry_sessions"]}
+    restored_codes = set()
+    restored_sessions = []
+    for row in registry.get("sessions", []):
+        code = row.get("code")
+        if code not in touched:
+            restored_sessions.append(row)
+        elif code in snapshot_by_code and code not in restored_codes:
+            restored_sessions.append(copy.deepcopy(snapshot_by_code[code]))
+            restored_codes.add(code)
+    for code in touched - restored_codes:
+        if code in snapshot_by_code:
+            restored_sessions.extend([copy.deepcopy(snapshot_by_code[code])])
+    registry["sessions"] = restored_sessions
     registry["orquestador_activo"] = snapshot["registry_orquestador_activo"]
     registry["cadena_consulta"] = copy.deepcopy(snapshot["registry_cadena_consulta"])
     registry["actualizado"] = rollback_ts

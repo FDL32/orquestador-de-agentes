@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import importlib.util
 import json
 from pathlib import Path
@@ -212,6 +213,45 @@ def test_phase_b_is_idempotent_repairs_partial_and_preserves_x1(
     assert (fl / "roster_changes.jsonl").read_bytes() == first_log
 
 
+def test_phase_b_repairs_sealed_intent_after_deadline(tmp_path: Path, monkeypatch):
+    """A sealed B_INTENT remains repairable after its initial window expires."""
+    module, fl, args = _a_fixture(tmp_path)
+    original_save = module.save_registry
+
+    def fail_before_save(path, data):
+        raise OSError("save B failure")
+
+    monkeypatch.setattr(module, "save_registry", fail_before_save)
+    with pytest.raises(OSError):
+        module.phase_b(fl, args, "TEST")
+    partial = module._read_journal(fl)
+    sealed_active_ts = partial["active_ts"]
+    partial.update(
+        {
+            "phase_a_ts": "2020-01-01T00:00:00+00:00",
+            "ack_deadline": "2020-01-01T00:15:00+00:00",
+        }
+    )
+    _write_json(module._journal_path(fl), partial)
+    monkeypatch.setattr(module, "save_registry", original_save)
+    _write_receipt(
+        module,
+        fl,
+        args,
+        ack_ts="2020-01-01T00:01:00+00:00",
+        nonce=partial["ack_nonce"],
+    )
+    module.phase_b(fl, args, "TEST")
+    journal = module._read_journal(fl)
+    registry = _read(fl / "session_registry.json")
+    assert journal["state"] == "B_DONE"
+    assert journal["active_ts"] == sealed_active_ts
+    assert (
+        next(row["activo_ts"] for row in registry["sessions"] if row["code"] == IN_CODE)
+        == sealed_active_ts
+    )
+
+
 def test_phase_b_rejects_live_foreign_marker_for_any_phase(tmp_path: Path, monkeypatch):
     """B never overwrites a live marker owned by another process."""
     module, fl, args = _a_fixture(tmp_path)
@@ -385,6 +425,56 @@ def test_rollback_restores_surfaces_append_only_and_preserves_limit(tmp_path: Pa
     assert module._read_journal(fl) == first
 
 
+def test_rollback_preserves_sessions_added_after_phase_a(tmp_path: Path):
+    """Rollback restores only A-touched sessions and preserves unrelated rows."""
+    module, fl, args = _a_fixture(tmp_path, expired=True)
+    journal = module._read_journal(fl)
+    registry = _read(fl / "session_registry.json")
+    registry["sessions"].extend(
+        [
+            {
+                "code": "IM-999",
+                "role": "implantador",
+                "slot": "builder-999",
+                "threadId": "mcp:implantador-999",
+                "started": "2026-12-13T10:00:00+00:00",
+                "status": "ACTIVA",
+            },
+            {
+                "code": "IM-998",
+                "role": "implantador",
+                "slot": "builder-998",
+                "threadId": "mcp:implantador-998",
+                "started": "2026-12-13T10:00:00+00:00",
+                "status": "ACTIVA",
+            },
+        ]
+    )
+    registry["sessions"][-1]["status"] = "ACTIVA-MODIFICADA"
+    _write_json(fl / "session_registry.json", registry)
+    expected_unrelated = {
+        row["code"]: copy.deepcopy(row)
+        for row in registry["sessions"]
+        if row["code"] in {"IM-998", "IM-999"}
+    }
+    module.rollback(fl, args, "TEST")
+    after = _read(fl / "session_registry.json")
+    actual_unrelated = {
+        row["code"]: row
+        for row in after["sessions"]
+        if row["code"] in expected_unrelated
+    }
+    assert actual_unrelated == expected_unrelated
+    snapshot_by_code = {
+        row["code"]: row for row in journal["snapshot"]["registry_sessions"]
+    }
+    touched = {OUT_CODE, IN_CODE, "SUP-1"}
+    actual_touched = {
+        row["code"]: row for row in after["sessions"] if row["code"] in touched
+    }
+    assert actual_touched == {code: snapshot_by_code[code] for code in touched}
+
+
 def test_phase_b_rejects_valid_ack_after_completed_rollback_without_writes(
     tmp_path: Path,
 ):
@@ -396,6 +486,81 @@ def test_phase_b_rejects_valid_ack_after_completed_rollback_without_writes(
     before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
     with pytest.raises(module.RotationRejectedError, match="rollback"):
         module.phase_b(fl, args, "TEST")
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+
+
+@pytest.mark.parametrize("seconds", [899, 901])
+def test_phase_b_deadline_boundary(tmp_path: Path, monkeypatch, seconds: int):
+    """B accepts 899 seconds and rejects 901 seconds from phase A."""
+    module, fl, args = _a_fixture(tmp_path)
+    current = "2026-12-13T12:00:00+00:00"
+    phase = (
+        module._parse_ts(current) - datetime.timedelta(seconds=seconds)
+    ).isoformat()
+    journal = module._read_journal(fl)
+    journal.update(
+        {
+            "phase_a_ts": phase,
+            "ack_deadline": (
+                module._parse_ts(phase) + datetime.timedelta(seconds=900)
+            ).isoformat(),
+        }
+    )
+    _write_json(module._journal_path(fl), journal)
+    _write_receipt(module, fl, args, ack_ts=phase, nonce=f"boundary-{seconds}")
+    monkeypatch.setattr(module, "now", lambda: current)
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    if seconds == 899:
+        module.phase_b(fl, args, "TEST")
+        assert module._read_journal(fl)["state"] == "B_DONE"
+    else:
+        with pytest.raises(
+            module.RotationRejectedError, match=r"plazo de fase B vencido \(900 s\)"
+        ):
+            module.phase_b(fl, args, "TEST")
+        assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+
+
+def test_phase_b_rejects_future_ack_without_writes(tmp_path: Path):
+    """B rejects an ACK timestamp later than the current clock."""
+    module, fl, args = _a_fixture(tmp_path)
+    _write_receipt(module, fl, args, ack_ts="2099-01-01T00:00:00+00:00")
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(module.RotationRejectedError, match="ACK fuera"):
+        module.phase_b(fl, args, "TEST")
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+
+
+def test_rollback_rejects_open_ack_window_without_writes(tmp_path: Path):
+    """Rollback is unavailable while the ACK deadline remains open."""
+    module, fl, args = _a_fixture(tmp_path)
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(module.RotationRejectedError, match="ACK aun dentro"):
+        module.rollback(fl, args, "TEST")
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+
+
+def test_rollback_rejects_roster_cas_mismatch_without_writes(tmp_path: Path):
+    """Rollback rejects a roster version changed after phase A."""
+    module, fl, args = _a_fixture(tmp_path, expired=True)
+    roster = _read(fl / "flight_roster.json")
+    module.orchestrator_entry(roster["active_roles"])["version"] += 1
+    _write_json(fl / "flight_roster.json", roster)
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(module.RotationRejectedError, match="CAS de rollback"):
+        module.rollback(fl, args, "TEST")
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+
+
+def test_rollback_rejects_corrupt_backup_without_writes(tmp_path: Path):
+    """Rollback rejects a changed phase-A backup before writing flight files."""
+    module, fl, args = _a_fixture(tmp_path, expired=True)
+    journal = module._read_journal(fl)
+    backup = Path(journal["backup_paths"]["flight_roster.json"])
+    backup.write_bytes(backup.read_bytes() + b"corrupt")
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(module.RotationRejectedError, match="hash de rollback"):
+        module.rollback(fl, args, "TEST")
     assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
 
 
