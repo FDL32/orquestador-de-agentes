@@ -62,6 +62,50 @@ que es el momento en que se interactua con el usuario. Si la aprueba, primero se
 push y despues, al INICIO del pipeline siguiente, se incorporan la memoria y las demas
 optimizaciones de proceso. (CAMBIO 2026-11-28; id 90b32f19-5a31-4673-99ec-a983d9d2905d)
 
+#### Procedimiento minimo de cierre manual y recibo PP (WOT-2026-239z)
+
+La seccion agrega unicamente este procedimiento descriptivo; no convierte el cierre
+manual en GREEN, no edita `state.json` para simular una fase y no duplica las reglas
+de push, autorizacion ni memoria de las secciones de arriba. Invariante: si K o L2 no
+son verificables, el cierre queda DECLARADO/BLOQUEADO, con evidencia, motivo y
+messageId del usuario; nunca se presenta como cierre automatico GREEN.
+
+Cuando el remoto avanzo (push no-fast-forward), el Gate 2 ya fijado arriba (seccion
+"Extension: push a una rama con trafico concurrente") sigue aplicando sin excepcion ni
+duplicado aqui; toda frase consumida sobre un HEAD que cambio exige una frase nueva
+sobre el HEAD vigente, igual que fija la regla de arriba.
+
+El procedimiento manual vigente contiene estos pasos, en este orden:
+
+1. Medir y anunciar los HEAD y el estado de M y D antes de comenzar; si el estado no
+   cumple las precondiciones del cierre, detenerse y dejar la evidencia.
+2. Ejecutar el intento normal de `close_pipeline resume --cierre-vuelo` y conservar su
+   rc y salida. Si K o L2 no son verificables, nombrar esa condicion explicitamente;
+   no escribir un veredicto verde ni mutar el estado para ocultar la condicion
+   declarada.
+3. Ejecutar las comprobaciones restantes que correspondan al cierre (L1, PS, S y PP)
+   por sus vias productivas, conservando el rc real y la salida de cada una. Un fallo
+   sigue siendo fallo.
+4. Declarar en el informe que fases no quedaron verificadas automaticamente y que
+   evidencia permite continuar; la declaracion cita literalmente el messageId del
+   usuario de la desviacion -- sin ese messageId no hay declaracion valida.
+5. Escribir el recibo manual unicamente en
+   `.agent/runtime/pipeline_close/receipt_{derived_repo}_{sha}.json`, con la marca de
+   escrito a mano, la declaracion de K/L2 y la evidencia de las fases ejecutadas. El
+   lector canonico busca esa raiz `pipeline_close`.
+6. Solicitar y verificar la frase literal del usuario para el HEAD exacto que se va a
+   publicar. No hay push sin esa frase, y una frase ya consumida no se reutiliza; si el
+   HEAD cambia tras la verificacion (Gate 2, rechazo non-fast-forward o cualquier otra
+   causa) se exige una frase nueva sobre el HEAD nuevo.
+7. El unico refresco del estado es `close_pipeline resume`; las comprobaciones
+   standalone no autorizan editar `state.json` a mano.
+
+Esta seccion se retira o pasa a historico cuando WOT-2026-398b y WOT-2026-398c esten
+integradas y verdes y el recibo reproducible deje de requerir escritura manual. A
+2026-12-13, WOT-2026-398b no esta integrada y WOT-2026-398c no existe: ninguna via
+automatica sustituye hoy este procedimiento. La retirada no se decide por un messageId
+aislado.
+
 #### Extension: push a una rama con trafico concurrente de otras sesiones (2026-10-14)
 
 > Este apartado es el mecanismo GIT reactivo (que hacer cuando la rama ya avanzo). La capa

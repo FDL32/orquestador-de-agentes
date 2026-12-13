@@ -23,6 +23,7 @@ produccion que ejecutar.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 
@@ -40,6 +41,10 @@ _DESIGN = _MOTOR_ROOT / "prompts" / "orchestrator_session_bootstrap_design.md"
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
+
+
+def _normal(text: str) -> str:
+    return " ".join(text.split())
 
 
 def test_agents_md_declares_flight_level_push() -> None:
@@ -113,3 +118,71 @@ def test_memory_upload_points_to_flight_push_policy_memory_contract() -> None:
     text = _read(_MEMORY_UPLOAD)
     assert ".agent/rules/common/flight_push_policy.md" in text
     assert "90b32f19-5a31-4673-99ec-a983d9d2905d" in text
+
+
+_PP_SECTION_START = "#### Procedimiento minimo de cierre manual y recibo PP"
+_PP_SECTION_END = "#### Extension: push a una rama con trafico concurrente"
+
+
+def _pp_section() -> str:
+    text = _read(_FLIGHT_PUSH_POLICY)
+    start = text.index(_PP_SECTION_START)
+    end = text.index(_PP_SECTION_END, start)
+    return text[start:end]
+
+
+def _pp_section_normal() -> str:
+    return _normal(_pp_section())
+
+
+def test_a01_pp_section_is_unique_with_seven_ordered_steps() -> None:
+    text = _read(_FLIGHT_PUSH_POLICY)
+    assert text.count(_PP_SECTION_START) == 1
+    section = _pp_section()
+    steps = re.findall(r"(?m)^(\d)\.\s", section)
+    assert steps == [str(n) for n in range(1, 8)]
+
+
+def test_a02_pp_section_keeps_order_and_names_k_l2_without_green() -> None:
+    section = _pp_section_normal()
+    idx_k = section.index("Si K o L2 no son verificables")
+    idx_l1 = section.index("L1, PS, S y PP")
+    assert idx_k < idx_l1
+    assert "nunca se presenta como cierre automatico GREEN" in section
+
+
+def test_a03_pp_section_receipt_root_and_handwritten_mark() -> None:
+    section = _pp_section_normal()
+    assert ".agent/runtime/pipeline_close/receipt_{derived_repo}_{sha}.json" in section
+    assert "escrito a mano" in section
+
+
+def test_a04_pp_section_requires_messageid_and_phrase_per_head() -> None:
+    section = _pp_section_normal()
+    assert "messageId" in section
+    assert "frase nueva" in section
+    assert "no se reutiliza" in section
+
+
+def test_a05_pp_section_declares_withdrawal_condition() -> None:
+    section = _pp_section_normal()
+    assert "WOT-2026-398b" in section
+    assert "WOT-2026-398c" in section
+    assert "integradas y verdes" in section
+    assert "no se decide por un messageId aislado" in section
+
+
+def test_a06_pp_section_has_no_placeholders_and_no_affirmative_green() -> None:
+    section = _pp_section_normal()
+    for marker in ("<", ">", "TODO", "POR_FIJAR", "MESSAGEID_USUARIO_PENDIENTE"):
+        assert marker not in section
+    negation_phrases = (
+        "no convierte el cierre manual en GREEN",
+        "nunca se presenta como cierre automatico GREEN",
+    )
+    for phrase in negation_phrases:
+        assert phrase in section
+    stripped = section
+    for phrase in negation_phrases:
+        stripped = stripped.replace(phrase, "")
+    assert "GREEN" not in stripped
