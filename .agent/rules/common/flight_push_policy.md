@@ -91,8 +91,18 @@ El procedimiento manual vigente contiene estos pasos, en este orden:
    usuario de la desviacion -- sin ese messageId no hay declaracion valida.
 5. Escribir el recibo manual unicamente en
    `.agent/runtime/pipeline_close/receipt_{derived_repo}_{sha}.json`, con la marca de
-   escrito a mano, la declaracion de K/L2 y la evidencia de las fases ejecutadas. El
-   lector canonico busca esa raiz `pipeline_close`.
+   `escrito a mano`, la declaracion de K/L2 y la evidencia de las fases ejecutadas. El
+   lector canonico valida K/L2 como `DECLARADO` mediante el artefacto
+   `.agent/runtime/pipeline_close/{pipeline_id}/declarations/{phase}.json`, cuyo schema
+   real es `pipeline-phase-declaration-v1`, leido de `declared_phase.SCHEMA`. Esta via
+   queda limitada a las fases K y L2 cuando el guard automatico esta ausente; si el guard
+   automatico existe y falla, no lo sustituye. Solo opera cuando `reason == "guard-absent"`;
+   aqui `reason` describe el resultado del guard ausente, no el campo libre de la
+   declaracion. `declared_phase.py` y `check_pipeline_close_receipt.py` remiten a la
+   validacion canonica. La cita de autoridad nombra, sin reimplementar sus reglas, los diez
+   campos de autoridad que load_and_validate exige al cierre: `schema`, `pipeline_id`,
+   `phase`, `verdict` (`DECLARADO`), `target_guard`, `target_sha` del motor, `reason`,
+   `user_message_id`, `expires_at` y `sha256`.
 6. Solicitar y verificar la frase literal del usuario para el HEAD exacto que se va a
    publicar. No hay push sin esa frase, y una frase ya consumida no se reutiliza; si el
    HEAD cambia tras la verificacion (Gate 2, rechazo non-fast-forward o cualquier otra
@@ -100,11 +110,9 @@ El procedimiento manual vigente contiene estos pasos, en este orden:
 7. El unico refresco del estado es `close_pipeline resume`; las comprobaciones
    standalone no autorizan editar `state.json` a mano.
 
-Esta seccion se retira o pasa a historico cuando WOT-2026-398b y WOT-2026-398c esten
-integradas y verdes y el recibo reproducible deje de requerir escritura manual. A
-2026-12-13, WOT-2026-398b no esta integrada y WOT-2026-398c no existe: ninguna via
-automatica sustituye hoy este procedimiento. La retirada no se decide por un messageId
-aislado.
+Esta seccion se retira o pasa a historico unicamente cuando WOT-2026-398b y WOT-2026-398c
+esten integradas y verdes y el recibo reproducible deje de requerir escritura manual. la
+retirada no se decide por un messageId aislado.
 
 #### Extension: push a una rama con trafico concurrente de otras sesiones (2026-10-14)
 

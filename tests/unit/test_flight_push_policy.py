@@ -188,6 +188,85 @@ def test_a06_pp_section_has_no_placeholders_and_no_affirmative_green() -> None:
     assert "GREEN" not in stripped
 
 
+def test_u01_declaration_route_keeps_exactly_seven_steps() -> None:
+    section = _pp_section_normal()
+    route = ".agent/runtime/pipeline_close/{pipeline_id}/declarations/{phase}.json"
+    assert route in section
+    for segment in ("pipeline_close", "{pipeline_id}", "declarations", "{phase}.json"):
+        assert segment in section
+    steps = re.findall(r"(?m)^(\d)\.\s", _pp_section())
+    assert steps == [str(n) for n in range(1, 8)]
+
+
+def test_u02_policy_schema_matches_declared_phase() -> None:
+    from scripts.flight import declared_phase
+
+    section = _pp_section_normal()
+    assert "declared_phase.SCHEMA" in section
+    assert declared_phase.SCHEMA == "pipeline-phase-declaration-v1"
+    assert declared_phase.SCHEMA in section
+
+
+def test_u03_declarations_are_only_for_guard_absent_k_or_l2() -> None:
+    section = _pp_section_normal()
+    assert "K/L2" in section
+    assert 'reason == "guard-absent"' in section
+    assert "guard automatico esta ausente" in section
+    assert "si el guard automatico existe y falla, no lo sustituye" in section
+
+
+def test_u04_authority_fields_match_declared_phase_source() -> None:
+    from scripts.flight import declared_phase
+
+    section = _pp_section_normal()
+    anchor = "los diez campos de autoridad que load_and_validate exige al cierre:"
+    start = section.index(anchor)
+    authority_sentence = section[start : section.index(".", start) + 1]
+    fields = (
+        "schema",
+        "pipeline_id",
+        "phase",
+        "verdict",
+        "target_guard",
+        "target_sha",
+        "reason",
+        "user_message_id",
+        "expires_at",
+        "sha256",
+    )
+    assert "`verdict` (`DECLARADO`)" in authority_sentence
+    source = Path(declared_phase.__file__).read_text(encoding="utf-8")
+    for field in fields:
+        assert f"`{field}`" in authority_sentence
+        assert f'"{field}"' in source
+
+
+def test_u05_withdrawal_waits_for_both_follow_ups_without_obsolete_claim() -> None:
+    section = _pp_section_normal()
+    assert (
+        "unicamente cuando WOT-2026-398b y WOT-2026-398c esten integradas y verdes"
+        in section
+    )
+    assert "recibo reproducible deje de requerir escritura manual" in section
+    assert "la retirada no se decide por un messageId aislado" in section
+    assert "WOT-2026-398b no esta integrada" not in section
+
+
+def test_u06_new_policy_text_keeps_negative_green_and_placeholder_controls() -> None:
+    section = _pp_section_normal()
+    for marker in ("<", ">", "TODO", "POR_FIJAR", "MESSAGEID_USUARIO_PENDIENTE"):
+        assert marker not in section
+    allowed_negations = (
+        "no convierte el cierre manual en GREEN",
+        "nunca se presenta como cierre automatico GREEN",
+    )
+    stripped = section
+    for phrase in allowed_negations:
+        assert phrase in section
+        stripped = stripped.replace(phrase, "")
+    assert "GREEN" not in stripped
+
+
 _TBETA_SECTION_START = "#### Política operativa de 24 h post-push (WOT-2026-369e)"
 _MEMORY_SECTION_START = "#### Memoria del cierre de pipeline"
 
