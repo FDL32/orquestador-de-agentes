@@ -208,9 +208,12 @@ def _validate_ack(fl, args, journal, now_value):  # noqa: C901
     consumed = journal.get("consumed_nonces", {})
     if isinstance(consumed, list):
         consumed = {nonce: "legacy" for nonce in consumed}
-    if not isinstance(consumed, dict):
+    history = journal.get("nonce_history", {})
+    if isinstance(history, list):
+        history = {nonce: "legacy" for nonce in history}
+    if not isinstance(consumed, dict) or not isinstance(history, dict):
         raise RotationRejectedError("registro de nonces ilegible")
-    prior_relevo = consumed.get(receipt["nonce"])
+    prior_relevo = history.get(receipt["nonce"], consumed.get(receipt["nonce"]))
     if prior_relevo is not None and prior_relevo != receipt["relevo_id"]:
         raise RotationRejectedError("nonce ACK reutilizado en otro relevo")
     return receipt
@@ -582,7 +585,12 @@ def _phase_b_impl(fl, a, actor):  # noqa: C901
         ) from exc
     journal = _read_journal(fl)
     if journal.get("state") == "B_DONE":
-        return journal
+        if (
+            journal.get("in_thread") == a.in_thread
+            and journal.get("out_thread") == a.out_thread
+        ):
+            return journal
+        raise RotationRejectedError("B_DONE de otro relevo; no hay ventana A/B")
     if journal.get("state") == "RB_DONE":
         raise RotationRejectedError("no hay ventana A/B tras rollback")
     if journal.get("state") not in ("A_DONE", "B_INTENT"):
@@ -634,6 +642,10 @@ def _phase_b_impl(fl, a, actor):  # noqa: C901
                 "ack_by": receipt["by"],
                 "consumed_nonces": {
                     **consumed,
+                    receipt["nonce"]: receipt["relevo_id"],
+                },
+                "nonce_history": {
+                    **journal.get("nonce_history", {}),
                     receipt["nonce"]: receipt["relevo_id"],
                 },
             }
@@ -924,12 +936,34 @@ def phase_a(fl, a, backups, actor):
             for path in (roster_path, registry_path, log_path)
         }
         previous = _read_journal(fl) if _journal_path(fl).exists() else {}
+        same_identity = bool(previous) and (
+            previous.get("out_thread") == a.out_thread
+            and previous.get("in_thread") == a.in_thread
+        )
+        reusable = same_identity and previous.get("state") not in {
+            "B_DONE",
+            "RB_DONE",
+        }
+        # A reuses an open same-identity relay; a closed or different relay is new.
+        # B_DONE matches its identity as a no-op, otherwise it rejects as foreign.
+        consumed_nonces = previous.get("consumed_nonces", {}) if reusable else {}
+        nonce_history = previous.get("nonce_history", {})
+        if not isinstance(nonce_history, dict):
+            nonce_history = {}
+        prior_consumed = previous.get("consumed_nonces", {})
+        if isinstance(prior_consumed, list):
+            prior_consumed = {nonce: "legacy" for nonce in prior_consumed}
+        if isinstance(prior_consumed, dict):
+            nonce_history = {**nonce_history, **prior_consumed}
+        relevo_id = (
+            previous.get("relevo_id")
+            if reusable
+            else f"{a.out_code}->{a.in_code}:{a.in_thread}:{phase_a_ts}"
+        )
         _write_journal(
             _journal_path(fl),
             {
-                "relevo_id": previous.get(
-                    "relevo_id", f"{a.out_code}->{a.in_code}:{a.in_thread}"
-                ),
+                "relevo_id": relevo_id,
                 "out_code": a.out_code,
                 "out_thread": a.out_thread,
                 "in_code": a.in_code,
@@ -946,7 +980,8 @@ def phase_a(fl, a, backups, actor):
                 },
                 "backup_paths": backup_paths,
                 "snapshot": _snapshot_for_rollback(roster_before, registry_before),
-                "consumed_nonces": previous.get("consumed_nonces", {}),
+                "consumed_nonces": consumed_nonces,
+                "nonce_history": nonce_history,
                 "state": "A_DONE",
             },
         )

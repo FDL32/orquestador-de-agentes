@@ -22,6 +22,8 @@ OUT_CODE = HELPERS.OUT_CODE
 IN_CODE = HELPERS.IN_CODE
 OUT_THREAD = HELPERS.OUT_THREAD
 IN_THREAD = HELPERS.IN_THREAD
+SECOND_CODE = "CO-12"
+SECOND_THREAD = "mcp:incoming-second"
 _load_module = HELPERS._load_module
 _load_writer = HELPERS._load_writer
 _make_fixtures = HELPERS._make_fixtures
@@ -78,6 +80,45 @@ def _a_fixture(tmp_path: Path, *, extra: bool = False, expired: bool = False):
     args.ack_receipt = str(fl / "diseno" / f"RECIBO_ACK_{args.in_code}.json")
     _write_receipt(module, fl, args)
     return module, fl, args
+
+
+def _add_second_incoming(fl: Path) -> None:
+    """Add a real pending registry row for the next coordinator."""
+    registry_path = fl / "session_registry.json"
+    registry = _read(registry_path)
+    registry["sessions"].append(
+        {
+            "code": SECOND_CODE,
+            "role": "orquestadora",
+            "slot": "coordinadora-12",
+            "threadId": SECOND_THREAD,
+            "started": "2026-10-28T10:00:00+00:00",
+            "status": "PENDIENTE_ACK",
+        }
+    )
+    _write_json(registry_path, registry)
+
+
+def _run_second_relevo(
+    module, fl: Path, first_args, backups: Path, *, out_code: str, out_thread: str
+):
+    """Run A2 and B2 from the first relay's closed journal."""
+    _add_second_incoming(fl)
+    second_args = _make_phase_a_args(
+        out_code=out_code,
+        out_thread=out_thread,
+        in_code=SECOND_CODE,
+        in_thread=SECOND_THREAD,
+        slot="coordinadora-12",
+        package="fixture-second",
+        approved_by="fixture-second",
+    )
+    second_backups = backups / "second"
+    second_backups.mkdir()
+    module.phase_a(fl, second_args, second_backups, "TEST")
+    journal_a2 = module._read_journal(fl)
+    second_args.ack_receipt = str(fl / "diseno" / f"RECIBO_ACK_{SECOND_CODE}.json")
+    return second_args, journal_a2
 
 
 def test_phase_b_validates_receipt_identity_window_and_nonce_without_writes(
@@ -204,6 +245,75 @@ def test_phase_b_rejects_expired_phase_a_window_without_writes(tmp_path: Path):
     ):
         module.phase_b(fl, args, "TEST")
     assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+
+
+@pytest.mark.parametrize("sequence", ["b", "b_then_rejected_rollback", "rollback"])
+def test_multi_relevo_gets_new_id_and_preserves_nonce_history(
+    tmp_path: Path, sequence: str
+):
+    """Closed journals never make a later relay look like the prior relay."""
+    module, fl, first_args = _a_fixture(tmp_path, expired=sequence == "rollback")
+    first_backups = tmp_path / "backups"
+    first_nonce = "nonce-first-relevo"
+    _write_receipt(module, fl, first_args, nonce=first_nonce)
+    if sequence == "rollback":
+        module.rollback(fl, first_args, "TEST")
+    else:
+        module.phase_b(fl, first_args, "TEST")
+        if sequence == "b_then_rejected_rollback":
+            with pytest.raises(module.RotationRejectedError, match="fase B"):
+                module.rollback(fl, first_args, "TEST")
+    journal_1 = module._read_journal(fl)
+    second_args, journal_2 = _run_second_relevo(
+        module,
+        fl,
+        first_args,
+        first_backups,
+        out_code=first_args.in_code if sequence != "rollback" else OUT_CODE,
+        out_thread=first_args.in_thread if sequence != "rollback" else OUT_THREAD,
+    )
+    assert journal_2["relevo_id"] != journal_1["relevo_id"]
+    assert journal_2["consumed_nonces"] == {}
+
+    if sequence != "rollback":
+        _write_receipt(module, fl, second_args, nonce=first_nonce)
+        before_reused_nonce = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+        with pytest.raises(module.RotationRejectedError, match="nonce ACK reutilizado"):
+            module.phase_b(fl, second_args, "TEST")
+        assert {
+            name: (fl / name).read_bytes() for name in HELPERS.FILES
+        } == before_reused_nonce
+
+    second_nonce = "nonce-second-relevo"
+    _write_receipt(module, fl, second_args, nonce=second_nonce)
+    module.phase_b(fl, second_args, "TEST")
+    journal_2_done = module._read_journal(fl)
+    assert journal_2_done["state"] == "B_DONE"
+    assert journal_2_done["relevo_id"] != journal_1["relevo_id"]
+    before_foreign_b = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(module.RotationRejectedError, match="B_DONE de otro relevo"):
+        module.phase_b(fl, first_args, "TEST")
+    assert {
+        name: (fl / name).read_bytes() for name in HELPERS.FILES
+    } == before_foreign_b
+    activation_lines = [
+        json.loads(line)
+        for line in (fl / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and '"change": "orquestador_activation_ack"' in line
+    ]
+    assert sum(
+        f"relevo_id={journal_1['relevo_id']}" in row["detail"]
+        for row in activation_lines
+    ) == (1 if sequence == "b" or sequence == "b_then_rejected_rollback" else 0)
+    assert (
+        sum(
+            f"relevo_id={journal_2_done['relevo_id']}" in row["detail"]
+            for row in activation_lines
+        )
+        == 1
+    )
 
 
 def test_rollback_restores_surfaces_append_only_and_preserves_limit(tmp_path: Path):
