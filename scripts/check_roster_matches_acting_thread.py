@@ -287,6 +287,8 @@ def check_pendiente_ack(
     active_roles: dict,
     role: str,
     changes_log: Path,
+    *,
+    require_activo: bool = False,
 ) -> list[str]:
     """Checkpoint (b): stale or unexplained PENDIENTE_ACK.
 
@@ -339,6 +341,9 @@ def check_pendiente_ack(
             f"(b) PENDIENTE_ACK caducado: transicion a {session_code} con ts={dt.isoformat()}, "
             f"transcurridos {int(elapsed_secs)}s (> 900s)"
         ]
+
+    if require_activo:
+        return [f"(b) PENDIENTE_ACK reciente: {role} no esta ACTIVO (--require-activo)"]
 
     return []
 
@@ -433,6 +438,8 @@ def find_violations(  # noqa: C901
     registry_path: Path,
     changes_log: Path,
     role: str,
+    *,
+    require_activo: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Run all 4 checkpoints and return (violations, notes).
 
@@ -478,8 +485,17 @@ def find_violations(  # noqa: C901
                 continue  # Skip strings, None, etc. (e.g., _schema_note)
             if check_role in ("rules", "session_types", "capacity"):
                 continue
+            same_role = check_role == role or (
+                check_role in ("orquestador", "coordinadora")
+                and role in ("orquestador", "coordinadora")
+            )
             violations.extend(
-                check_pendiente_ack(active_roles, check_role, changes_log)
+                check_pendiente_ack(
+                    active_roles,
+                    check_role,
+                    changes_log,
+                    require_activo=require_activo and same_role,
+                )
             )
 
     # (c) Doble ACTIVA - singleton roles only, derived from map values
@@ -785,6 +801,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ROLE,
         help=f"Rol a comprobar (default: '{DEFAULT_ROLE}').",
     )
+    parser.add_argument(
+        "--require-activo",
+        action="store_true",
+        default=False,
+        help="Exige que PENDIENTE_ACK reciente del rol comprobado cuente como no activo.",
+    )
     return parser
 
 
@@ -862,6 +884,7 @@ def main(argv: list[str] | None = None) -> int:
         registry_path=registry_path,
         changes_log=changes_log,
         role=role,
+        require_activo=args.require_activo,
     )
 
     if not violations:

@@ -46,6 +46,7 @@ def _run_guard(
     changes_log: Path | str | None = None,
     role: str | None = None,
     env_extra: dict[str, str] | None = None,
+    require_activo: bool = False,
 ) -> tuple[int, str, str]:
     """Run check_roster_matches_acting_thread.py and return (rc, stdout, stderr)."""
     args = [sys.executable, str(_SCRIPTS_DIR / "check_roster_matches_acting_thread.py")]
@@ -76,6 +77,8 @@ def _run_guard(
         )
     if role is not None:
         args.extend(["--role", role])
+    if require_activo:
+        args.append("--require-activo")
 
     env = dict(__import__("os").environ)
     env_extra = env_extra or {}
@@ -534,6 +537,196 @@ def test_5_checkpoint_b_recent_pendiente_ack(tmp_path: Path) -> None:
     )
     # Should be PASS (0) if only (b) is checked and (a), (c), (d) are clean
     assert rc == 0, f"Expected PASS (exit 0), got {rc}: {stdout}\n{stderr}"
+
+
+def test_387t_f01_require_activo_opt_in(tmp_path: Path) -> None:
+    """Recent PENDIENTE_ACK passes without the opt-in and fails with it."""
+    roster_data = {
+        "active_roles": {
+            "orquestador": {
+                "threadId": "mcp:thread-1",
+                "estado": "PENDIENTE_ACK",
+            }
+        }
+    }
+    line_dict = _write_roster_with_transition(tmp_path, role="orquestador")
+    line_dict["ts"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    registry_data = _make_registry_with_activa("orquestador", "mcp:thread-1")
+    roster_p = tmp_path / "roster.json"
+    registry_p = tmp_path / "registry.json"
+    changes_p = tmp_path / "changes.jsonl"
+    _write_tmp_json(roster_p, roster_data)
+    _write_tmp_json(registry_p, registry_data)
+    changes_p.write_text(json.dumps(line_dict) + "\n", encoding="utf-8")
+
+    legacy = _run_guard(
+        roster_path=roster_p,
+        acting_thread="mcp:thread-1",
+        registry_path=registry_p,
+        changes_log=changes_p,
+    )
+    opt_in = _run_guard(
+        roster_path=roster_p,
+        acting_thread="mcp:thread-1",
+        registry_path=registry_p,
+        changes_log=changes_p,
+        require_activo=True,
+    )
+
+    assert legacy[0] == 0, legacy[1]
+    assert opt_in[0] == 1, opt_in[1]
+
+
+def test_387t_f02_legacy_unchanged(tmp_path: Path) -> None:
+    """The existing invocation without the flag keeps its observable output."""
+    roster_data = {
+        "active_roles": {
+            "orquestador": {
+                "threadId": "mcp:thread-1",
+                "estado": "PENDIENTE_ACK",
+            }
+        }
+    }
+    line_dict = _write_roster_with_transition(tmp_path, role="orquestador")
+    line_dict["ts"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    roster_p = tmp_path / "roster.json"
+    registry_p = tmp_path / "registry.json"
+    changes_p = tmp_path / "changes.jsonl"
+    _write_tmp_json(roster_p, roster_data)
+    _write_tmp_json(
+        registry_p,
+        _make_registry_with_activa("orquestador", "mcp:thread-1"),
+    )
+    changes_p.write_text(json.dumps(line_dict) + "\n", encoding="utf-8")
+
+    rc, stdout, stderr = _run_guard(
+        roster_path=roster_p,
+        acting_thread="mcp:thread-1",
+        registry_path=registry_p,
+        changes_log=changes_p,
+    )
+
+    assert rc == 0
+    assert stdout == (
+        "[roster-check] OK: roster y acting_thread coinciden "
+        "(role='orquestador', thread='mcp:thread-1')\n"
+    )
+    assert stderr == ""
+
+
+def test_387t_f03_recent_pendiente_ack_is_not_activo(tmp_path: Path) -> None:
+    """The opt-in reports a recent PENDIENTE_ACK as not ACTIVO."""
+    roster_data = {
+        "active_roles": {
+            "orquestador": {
+                "threadId": "mcp:thread-1",
+                "estado": "PENDIENTE_ACK",
+            }
+        }
+    }
+    line_dict = _write_roster_with_transition(tmp_path, role="orquestador")
+    line_dict["ts"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+    roster_p = tmp_path / "roster.json"
+    registry_p = tmp_path / "registry.json"
+    changes_p = tmp_path / "changes.jsonl"
+    _write_tmp_json(roster_p, roster_data)
+    _write_tmp_json(registry_p, {"sessions": []})
+    changes_p.write_text(json.dumps(line_dict) + "\n", encoding="utf-8")
+
+    rc, stdout, _ = _run_guard(
+        roster_path=roster_p,
+        acting_thread="mcp:thread-1",
+        registry_path=registry_p,
+        changes_log=changes_p,
+        require_activo=True,
+    )
+
+    assert rc == 1
+    assert "PENDIENTE_ACK reciente" in stdout
+    assert "no esta ACTIVO" in stdout
+
+
+def test_387t_f04_expired_frontier(tmp_path: Path) -> None:
+    """The 900-second boundary stays fixed, including with the opt-in."""
+    for elapsed_seconds, expected_without_flag, expected_with_flag in (
+        (899, 0, 1),
+        (901, 1, 1),
+    ):
+        case_dir = tmp_path / str(elapsed_seconds)
+        case_dir.mkdir()
+        roster_data = {
+            "active_roles": {
+                "orquestador": {
+                    "threadId": "mcp:thread-1",
+                    "estado": "PENDIENTE_ACK",
+                }
+            }
+        }
+        line_dict = _write_roster_with_transition(case_dir, role="orquestador")
+        line_dict["ts"] = (
+            datetime.now(timezone.utc) - timedelta(seconds=elapsed_seconds)
+        ).isoformat()
+        roster_p = case_dir / "roster.json"
+        registry_p = case_dir / "registry.json"
+        changes_p = case_dir / "changes.jsonl"
+        _write_tmp_json(roster_p, roster_data)
+        _write_tmp_json(registry_p, {"sessions": []})
+        changes_p.write_text(json.dumps(line_dict) + "\n", encoding="utf-8")
+
+        for require_activo, expected_rc in (
+            (False, expected_without_flag),
+            (True, expected_with_flag),
+        ):
+            rc, stdout, _ = _run_guard(
+                roster_path=roster_p,
+                acting_thread="mcp:thread-1",
+                registry_path=registry_p,
+                changes_log=changes_p,
+                require_activo=require_activo,
+            )
+            assert rc == expected_rc, (
+                f"elapsed={elapsed_seconds}, require_activo={require_activo}: {stdout}"
+            )
+            if elapsed_seconds == 901:
+                assert "caducado" in stdout
+                assert "--require-activo" not in stdout
+
+
+def test_387t_f05_identity_failure_unchanged(tmp_path: Path) -> None:
+    """The opt-in does not alter checkpoint (a) identity failures."""
+    roster_data = {
+        "active_roles": {
+            "orquestador": {
+                "threadId": "mcp:thread-1",
+                "estado": "ACTIVO",
+            }
+        }
+    }
+    roster_p = tmp_path / "roster.json"
+    registry_p = tmp_path / "registry.json"
+    changes_p = tmp_path / "changes.jsonl"
+    _write_tmp_json(roster_p, roster_data)
+    _write_tmp_json(registry_p, {"sessions": []})
+    _write_tmp_json(changes_p, {})
+
+    legacy = _run_guard(
+        roster_path=roster_p,
+        acting_thread="mcp:different-thread",
+        registry_path=registry_p,
+        changes_log=changes_p,
+    )
+    opt_in = _run_guard(
+        roster_path=roster_p,
+        acting_thread="mcp:different-thread",
+        registry_path=registry_p,
+        changes_log=changes_p,
+        require_activo=True,
+    )
+
+    assert legacy[0] == 1
+    assert opt_in[0] == 1
+    assert legacy[1] == opt_in[1]
+    assert "(a) identidad" in opt_in[1]
 
 
 # --- Test 6: Checkpoint (b) with mixed legacy and canonical lines ---
