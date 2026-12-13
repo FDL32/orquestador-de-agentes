@@ -398,6 +398,9 @@ def test_wot232l_selector_excludes_supervisora_files(tmp_path):
         (design / f"LATIDO_CO-322{marker}v99_20261214.md").write_text(
             "invalid supervisor decoy\n", encoding="utf-8"
         )
+    (design / "LATIDO_CO-322_v99_supervisora_20261214.md").write_text(
+        "invalid supervisor decoy\n", encoding="utf-8"
+    )
 
     assert module._post_relevo_latido_check(flight, "CO-322") is None
 
