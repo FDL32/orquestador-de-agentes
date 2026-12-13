@@ -10,8 +10,13 @@ the broken `C:\\c\\...` that pathlib would produce.
 from __future__ import annotations
 
 import importlib.util
+import io
+import os
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -85,6 +90,112 @@ def test_main_strips_leading_double_dash(capsys):
 def test_main_runs_command_after_double_dash(capsys):
     rc = run_and_exit.main(["--", sys.executable, "-c", "import sys; sys.exit(4)"])
     assert rc == 4
+
+
+def test_b01_finally_prints_rc_even_if_emission_raises_unexpectedly(
+    monkeypatch, capsys
+):
+    """The finally block reports the rc even for an unexpected emission error."""
+
+    def boom(stream, text):
+        raise RuntimeError("fallo no relacionado con encoding")
+
+    monkeypatch.setattr(run_and_exit, "_emit_line", boom)
+    with pytest.raises(RuntimeError):
+        run_and_exit.run_and_exit(
+            [sys.executable, "-c", "print('hola'); import sys; sys.exit(7)"]
+        )
+    out = capsys.readouterr().out
+    assert "[run-and-exit] exit_code: 7" in out
+
+
+def test_cli_preserves_exit_code_when_output_is_not_cp1252():
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "cp1252"
+    child_code = (
+        "import sys; sys.stdout.buffer.write('\\u274c\\n'.encode('utf-8')); sys.exit(7)"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(PROJECT_ROOT / "scripts" / "tools" / "run_and_exit.py"),
+            "--tail",
+            "60",
+            "--",
+            sys.executable,
+            "-c",
+            child_code,
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 7
+    assert "[run-and-exit] exit_code: 7" in result.stdout + result.stderr
+    assert len(result.stdout.splitlines()) == 2
+    assert "Traceback" not in result.stderr
+
+
+def test_cli_preserves_exit_code_for_invalid_utf8_output():
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "cp1252"
+    child_code = (
+        "import sys; sys.stdout.buffer.write(b'\\xff\\xfe\\x00invalid\\n'); sys.exit(5)"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(PROJECT_ROOT / "scripts" / "tools" / "run_and_exit.py"),
+            "--tail",
+            "60",
+            "--",
+            sys.executable,
+            "-c",
+            child_code,
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 5
+    assert "[run-and-exit] exit_code: 5" in result.stdout + result.stderr
+    assert len(result.stdout.splitlines()) == 2
+
+
+def test_emit_line_degrades_encoding_for_streams_with_and_without_buffer():
+    class NoBufferStream:
+        encoding = "ascii"
+
+        def __init__(self):
+            self.calls = []
+
+        def write(self, text):
+            self.calls.append(text)
+            if len(self.calls) == 1:
+                raise UnicodeEncodeError("ascii", text, 0, 1, "not representable")
+            return len(text)
+
+    no_buffer = NoBufferStream()
+    run_and_exit._emit_line(no_buffer, "❌")
+    assert no_buffer.calls == ["❌\n", "\\u274c\n"]
+
+    class BufferedStream:
+        encoding = "ascii"
+
+        def __init__(self):
+            self.buffer = io.BytesIO()
+
+        def write(self, text):
+            raise UnicodeEncodeError("ascii", text, 0, 1, "not representable")
+
+        def flush(self):
+            return None
+
+    buffered = BufferedStream()
+    run_and_exit._emit_line(buffered, "❌")
+    assert buffered.buffer.getvalue() == b"\\u274c\n"
 
 
 # ---- winpath ----------------------------------------------------------------
