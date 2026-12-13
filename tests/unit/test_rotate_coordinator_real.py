@@ -602,11 +602,27 @@ def test_phase_b_writes_post_rotation_deadline(tmp_path: Path) -> None:
     writer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(writer)
     module.W = writer
-    args = type(
-        "Args",
-        (),
-        {"in_code": "CO-11", "out_code": "CO-10", "reason": "test"},
-    )()
+    args = _make_phase_a_args(reason="test")
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    module.phase_a(fl_dir, args, backups_dir, "TEST")
+    journal = module._read_journal(fl_dir)
+    receipt_path = fl_dir / "diseno" / "RECIBO_ACK_CO-11.json"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        receipt_path,
+        {
+            "relevo_id": journal["relevo_id"],
+            "out_code": args.out_code,
+            "out_thread": args.out_thread,
+            "in_code": args.in_code,
+            "in_thread": args.in_thread,
+            "ack_ts": journal["phase_a_ts"],
+            "nonce": "legacy-deadline-test",
+            "by": "SUP-1",
+        },
+    )
+    args.ack_receipt = str(receipt_path)
 
     module.phase_b(fl_dir, args, "TEST")
 

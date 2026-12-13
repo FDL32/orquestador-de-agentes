@@ -573,27 +573,6 @@ def _phase_a_impl(fl, a, backups, actor):
 
 def _phase_b_impl(fl, a, actor):  # noqa: C901
     """Complete B from an A journal using durable, replayable effects."""
-    if not hasattr(a, "in_thread") or not hasattr(a, "out_thread"):
-        reg_path = Path(fl) / "session_registry.json"
-        W.write_role_estado(
-            Path(fl) / "flight_roster.json",
-            "orquestador",
-            "ACTIVO",
-            changes_log_path=Path(fl) / "roster_changes.jsonl",
-            actor=actor,
-            reason=f"ACK medido de {a.in_code}; relevo completado; {a.reason}",
-        )
-        registry = load_registry(reg_path)
-        active_ts = now()
-        deadline = _parse_ts(active_ts) + datetime.timedelta(minutes=7)
-        for row in registry["sessions"]:
-            if row.get("code") == a.in_code:
-                row["status"] = f"ACTIVA (ACK medido {active_ts})"
-                row["activo_ts"] = active_ts
-                row["post_relevo_plazo"] = deadline.isoformat(timespec="seconds")
-        registry["actualizado"] = active_ts
-        save_registry(reg_path, registry)
-        return None
     journal = _read_journal(fl)
     if journal.get("state") == "B_DONE":
         return journal
