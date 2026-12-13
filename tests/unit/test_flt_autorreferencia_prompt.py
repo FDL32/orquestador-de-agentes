@@ -53,8 +53,11 @@ def _find_flt_autorreferencia_instruction(prompt_text: str) -> dict[str, object]
         ),
         len(lines),
     )
+    # Use route plus work_plan because M3 removes "Obligatorio:" and must not collapse with M1.
     candidate_indexes = [
-        index for index, line in enumerate(lines) if "Obligatorio: incluye" in line
+        index
+        for index, line in enumerate(lines)
+        if _TICKET_CONTRACT_PATH in line and "work_plan" in line
     ]
     if not candidate_indexes:
         return {
