@@ -456,20 +456,15 @@ def test_q17_reserva_asistida_escribe_una_linea_y_no_repite_fallidos(tmp_path):
     [
         ("im", (), ("BA273", "BA256")),
         ("im", ("BA273",), ("BA259", "BA256")),
-        ("im", ("BA273", "BA259"), ("BA258", "BA256")),
-        ("im", ("BA258",), ("BA273", "BA256")),
+        ("im", ("BA273", "BA259"), None),
         ("im", ("BA256",), ("BA273", "BA257")),
         ("im", ("BA256", "BA257"), None),
-        ("im", ("BA273", "BA258", "BA259"), None),
         ("tr", (), ("BA273", "BA257")),
         ("tr", ("BA273",), ("BA259", "BA257")),
-        ("tr", ("BA273", "BA259"), ("BA258", "BA257")),
-        ("tr", ("BA258",), ("BA273", "BA257")),
-        ("tr", ("BA273", "BA258"), ("BA259", "BA257")),
+        ("tr", ("BA273", "BA259"), None),
         ("tr", ("BA257",), ("BA273", "BA271")),
         ("tr", ("BA257", "BA271"), ("BA273", "BA267")),
         ("tr", ("BA257", "BA271", "BA267"), None),
-        ("tr", ("BA273", "BA258", "BA259"), None),
     ],
 )
 def test_orden_exacto_del_panel_por_papel_y_celda(celda, caidas, esperado):
@@ -491,6 +486,20 @@ def test_orden_exacto_del_panel_por_papel_y_celda(celda, caidas, esperado):
         panel["revision_1"]["info"]["backend_key"],
         panel["revision_2"]["info"]["backend_key"],
     ) == esperado
+
+
+def test_ba258_is_absent_from_both_cell_candidate_chains():
+    """Before: las celdas compartian la reserva qwen3.6.
+    During: inspecciona las listas reales de candidatos de IM y TR.
+    After: BA258 no puede entrar en ninguna cadena de composicion.
+    """
+    _document, assignments = resolver.load_declaration(CONFIG_PATH)
+    for post in ("im.v1", "tr.revisor", "tr.subagentes", "lentes_p34"):
+        keys = [
+            candidate.get("backend_key")
+            for candidate in assignments[post]["candidatos"]
+        ]
+        assert "BA258" not in keys
 
 
 @pytest.mark.parametrize(

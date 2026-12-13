@@ -96,53 +96,73 @@ def test_qwen4_family_quota_and_free_pool_are_declared():
     )
 
 
-def test_ba273_precedes_ba258_and_ba258_is_last_in_all_six_posts():
-    """Before: cada puesto contiene BA258 y el lector BA273 con su orden.
-    During: comprueba la posicion relativa y la orden de cada alta.
-    After: BA273 va delante de BA258 y BA258 es el ULTIMO candidato del puesto
-    (orden del usuario 2026-12-07: qwen3.6 inventa citas, al final de la cola).
+def test_ba258_is_absent_and_each_post_has_the_expected_last_candidate():
+    """Before: cada puesto conserva su cadena de candidatos materializada.
+    During: comprueba la ausencia de BA258 y el nuevo ultimo candidato.
+    After: BA258 no aparece en ningun puesto y cada cola termina en su reserva
+    vigente.
     """
     assignments = _config()["asignaciones"]
+    expected_last = {
+        "lentes_p34": "BA06",
+        "im.v1": "BA261",
+        "tr.revisor": "BA261",
+        "tr.subagentes": "BA273",
+        "lente_de_cierre": "BA261",
+        "bucle_retro": "BA261",
+    }
     for post in TARGET_POSTS:
         candidates = assignments[post]["candidatos"]
         keys = [candidate.get("backend_key") for candidate in candidates]
         ba273_index = keys.index("BA273")
         assert candidates[ba273_index]["orden"]["messageId"] == ORDER_ID
-        assert keys.index("BA258") > ba273_index
-        assert keys[-1] == "BA258"
+        assert "BA258" not in keys
+        assert keys[-1] == expected_last[post]
 
 
 @pytest.mark.parametrize(
     ("without", "expected"),
-    [((), "BA273"), (("BA273",), "BA259"), (("BA273", "BA259"), "BA258")],
+    [((), "BA273"), (("BA273",), "BA259"), (("BA273", "BA259"), None)],
 )
-def test_reader_fallback_chain_is_ba273_ba259_ba258(without, expected):
-    """Before: el panel tiene la cadena qwen4/gemma4/qwen3.6.
+def test_reader_fallback_chain_stops_after_ba259(without, expected):
+    """Before: el panel tiene la cadena qwen4/gemma4.
     During: fuerza caidas de nivel en una copia del registro.
-    After: el lector sigue exactamente BA273, BA259 y, la ultima, BA258.
+    After: el lector sigue exactamente BA273 y BA259, y falla sin ambos.
     """
     config = _config()
     backend_keys = copy.deepcopy(config["ensemble_registry"]["backend_keys"])
     for key in without:
         backend_keys[key]["niveles"] = ["premium"]
 
+    if expected is None:
+        with pytest.raises(resolver.SinCandidatoError):
+            resolver.resolve_panel_lentes_p34(
+                config["asignaciones"], backend_keys, "codex", "claude", celda="im"
+            )
+        return
     panel = resolver.resolve_panel_lentes_p34(
         config["asignaciones"], backend_keys, "codex", "claude", celda="im"
     )
     assert panel["revision_1"]["info"]["backend_key"] == expected
 
 
-def test_ba258_remains_active_and_is_not_replaced():
-    """Before: qwen3.6 debe conservar su papel de reserva.
-    During: inspecciona estado y todas las listas del alcance.
-    After: BA258 sigue activo, presente y sin marcador de sustitucion.
+def test_ba258_remains_active_but_is_not_dispatched():
+    """Before: qwen3.6 conserva su identidad de registro.
+    During: inspecciona estado y todas las listas ejecutables del alcance.
+    After: BA258 sigue activo, no se usa como candidato y no tiene reemplazo.
     """
     config = _config()
     entry = config["ensemble_registry"]["backend_keys"]["BA258"]
     assert entry["status"] == "active"
     assert "replaced_by" not in entry
     for post in TARGET_POSTS:
-        assert any(
-            candidate.get("backend_key") == "BA258"
+        assert all(
+            candidate.get("backend_key") != "BA258"
             for candidate in config["asignaciones"][post]["candidatos"]
         )
+    assert (
+        "BA258"
+        not in config["ensemble_registry"]["eligible_coverage"][
+            "MANAGER_REVIEW:repo_motor"
+        ]["backend_keys"]
+    )

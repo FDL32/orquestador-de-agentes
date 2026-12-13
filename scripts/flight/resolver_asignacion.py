@@ -28,10 +28,9 @@ UUID_RE = re.compile(
 # historico como alias de compatibilidad para recibos y celdas ya emitidos.
 PUESTO_ALIASES = {"tr.escritor": "tr.triador"}
 # Orden fijo del papel lector de ``resolve_panel_lentes_p34``. DUPLICA el orden
-# relativo que el panel ya declara en ``im.v1``, ``lentes_p34`` y ``tr.revisor``
-# (BA258/qwen3.6 al final, orden del usuario 2026-12-07: inventa citas); un
-# test de regresion ata ambas fuentes para que no diverjan en silencio.
-LECTOR_ORDEN_FIJO = ("BA273", "BA259", "BA258")
+# relativo que el panel ya declara en ``im.v1``, ``lentes_p34`` y ``tr.revisor``.
+# BA258/qwen3.6 conserva su identidad, pero queda fuera de la cadena ejecutable.
+LECTOR_ORDEN_FIJO = ("BA273", "BA259")
 PUESTOS = (
     "co",
     "co_subagentes",
@@ -658,9 +657,8 @@ def resolve_panel_lentes_p34(
 
     Before: ``asignaciones`` declara ``lentes_p34`` y ``backend_keys`` contiene
         el registro de identidad; las familias de autor y revisor son texto.
-    During: intenta BA273, BA259 y, la ultima, BA258 (qwen3.6, al final por orden del
-        usuario 2026-12-07: inventa citas) para el lector, y BA256/BA257 para el
-        verificador, reutilizando los filtros y la forma de ``resolve``.
+    During: intenta BA273 y BA259 para el lector, y BA256/BA257 para el verificador,
+        reutilizando los filtros y la forma de ``resolve``.
     After: devuelve dos resoluciones con las claves ``revision_1`` y
         ``revision_2`` o lanza ``SinCandidatoError`` sin cruzar papeles.
     """

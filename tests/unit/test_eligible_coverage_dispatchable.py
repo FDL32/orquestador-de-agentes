@@ -33,8 +33,8 @@ Retirar claves de este conjunto es otro ticket, con revisión de las auditorías
 históricas; no se permite exentar por backend, comodín ni "except kilo".
 """
 
-LENSES_TICKET_222C = ("BA258", "BA259", "BA150", "BA151")
-"""Cuatro lentes de nivel base o medio que WOT-2026-222c declara elegibles.
+LENSES_TICKET_222C = ("BA259", "BA150", "BA151")
+"""Tres lentes de nivel base o medio que WOT-2026-222c declara elegibles.
 
 Su presencia se exige AQUI ademas del test c-01: quitar una de ellas de la
 lista deja este archivo en rojo (mutacion 1 de la FICHA s.3), no solo c-01.
@@ -125,6 +125,7 @@ def test_ticket_lenses_stay_declared_eligible():
         "MANAGER_REVIEW:repo_motor"
     ]
     declared = set(entry["backend_keys"])
+    assert "BA258" not in declared
     for key in LENSES_TICKET_222C:
         assert key in declared, (
             f"lente base/medio ausente de la cobertura elegible: {key}"
