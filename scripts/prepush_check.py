@@ -1454,19 +1454,18 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
     # de la auto-resolucion y por tanto SI cuentan como sin adjudicar. Declarado
     # en WOT-2026-048v.
     #
-    # WOT-2026-048v (L10): una fila `adjudicacion`/`supersede` lleva su PROPIO
-    # `session_id` (la sesion en que se ADJUDICA, nunca la del source; ver
-    # docstring de `adjudicate()`). Sin filtrar por sesion aqui, una
-    # adjudicacion de OTRA sesion con el mismo (ticket, ronda, rol) tapaba en
-    # silencio una ronda sin adjudicar de la sesion EN CURSO -- el falso VERDE
-    # que L10 prohibe. Una celda auto-resuelta por `ronda`/no-aportacion SI se
-    # conserva sin filtro de sesion: se resuelve a si misma, no a una
-    # adjudicacion externa.
+    # WOT-2026-048v (L10, CHANGES ronda 1 lente qwen4 BA273): la exencion
+    # `event == "ronda"` reabria el falso VERDE que L10 prohibe. La clave de
+    # `_adjudicated_cells` es (ticket, ronda, rol) SIN session_id, asi que una
+    # ronda MUDA (no-aportacion) de OTRA sesion con la MISMA clave tapaba en
+    # silencio una ronda CON TEXTO de la sesion en curso. El filtro correcto
+    # exige session_id == sid para TODA celda retenida, sin excepcion: la
+    # leniencia same-session de no-aportacion se conserva igual, porque esas
+    # filas llevan su PROPIO session_id == sid (poblado por `_record_round`
+    # via `resolve_default_session_id`), y la fuga cross-session cierra.
     all_adjudicated = _adjudicated_cells(rows)
     adjudicated = {
-        key
-        for key, row in all_adjudicated.items()
-        if row.get("event") == "ronda" or row.get("session_id") == sid
+        key for key, row in all_adjudicated.items() if row.get("session_id") == sid
     }
 
     universe = [

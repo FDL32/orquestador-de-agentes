@@ -2157,6 +2157,40 @@ def test_gov_rounds_same_session_adjudication_satisfies(tmp_path, monkeypatch):
     assert res.passed is True
 
 
+def test_gov_rounds_cross_session_mute_round_does_not_mask_text_round(
+    tmp_path, monkeypatch
+):
+    """WOT-2026-048v (L10, hallazgo lente qwen4 BA273 ronda 1): una ronda MUDA
+    (no-aportacion) de OTRA sesion (S2) con la MISMA clave (ticket,ronda,rol)
+    no puede tapar en silencio una ronda CON TEXTO sin adjudicar de la sesion
+    EN CURSO (S1). Antes del fix, `_adjudicated_cells` auto-resolvia la celda
+    via la fila muda de S2 y la exencion `event == "ronda"` la conservaba sin
+    filtro de sesion -> falso VERDE confirmado por probe real del revisor.
+    """
+    from scripts import init_session_scratch
+
+    s1_round_with_text = _gov_round_row()  # session_id S1, output_chars 120
+    s2_mute_round = {
+        "event": "ronda",
+        "session_id": "S2",
+        "phase": "MANAGER_REVIEW",
+        "ticket": "WOT-X",
+        "ronda": "1",
+        "rol": "challenger",
+        "output_chars": 0,
+        "outcome": "no-aportacion",
+    }
+    _write_gov_scorecard(tmp_path, [s1_round_with_text, s2_mute_round])
+    monkeypatch.setattr(
+        init_session_scratch, "resolve_current_session_id", lambda _: "S1"
+    )
+
+    res = pc_module.run_gov_rounds_adjudication_check(tmp_path)
+
+    assert res.passed is False
+    assert "WOT-X" in res.output
+
+
 def test_gov_rounds_partial_corruption_skips(tmp_path, monkeypatch):
     from scripts import init_session_scratch
 
