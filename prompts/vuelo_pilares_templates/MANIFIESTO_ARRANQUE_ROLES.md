@@ -42,6 +42,7 @@ manda el manifiesto.
 | IM | `python scripts/memory_context.py --recall --query "implantacion y contrato del Builder"` |
 
 ## F) Paquetes por rol
+no pasar runtimeMode a delegate_task/t3_thread_launch/create_threads al lanzar lentes o subagentes; el material de las lentes vive dentro del worktree propio de la sesion, en ruta relativa
 
 ### CO
 
