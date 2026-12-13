@@ -277,7 +277,7 @@ def test_arranque_header_substitution_does_not_duplicate_objetivo() -> None:
 def test_latido_missing_motor_root_marker_fails_explicitly() -> None:
     text = TEMPLATE_PATHS[0].read_text(encoding="utf-8")
     # D2: cada orden del bloque de tick usa ahora la ruta absoluta del motor.
-    assert text.count("{{MOTOR_ROOT}}") == 18
+    assert text.count("{{MOTOR_ROOT}}") == 22
     candidate = text.replace("{{MOTOR_ROOT}}", "")
     declared, _used = parse_template(candidate)
     with pytest.raises(ValueError, match="missing required marker: MOTOR_ROOT"):
