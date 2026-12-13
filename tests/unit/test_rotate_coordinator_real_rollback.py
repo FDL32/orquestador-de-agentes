@@ -177,8 +177,10 @@ def test_phase_b_is_idempotent_repairs_partial_and_preserves_x1(
     monkeypatch.setattr(module, "save_registry", fail_before_save)
     with pytest.raises(OSError):
         module.phase_b(fl, args, "TEST")
-    assert module._read_journal(fl)["state"] == "B_INTENT"
-    assert module._read_journal(fl)["active_ts"]
+    partial_journal = module._read_journal(fl)
+    assert partial_journal["state"] == "B_INTENT"
+    repaired_active_ts = partial_journal["active_ts"]
+    assert repaired_active_ts
     assert "activo_ts" not in next(
         row
         for row in _read(fl / "session_registry.json")["sessions"]
@@ -189,6 +191,15 @@ def test_phase_b_is_idempotent_repairs_partial_and_preserves_x1(
     first_journal = module._read_journal(fl)
     first_registry = _read(fl / "session_registry.json")
     first_log = (fl / "roster_changes.jsonl").read_bytes()
+    assert first_journal["active_ts"] == repaired_active_ts
+    assert (
+        next(
+            row["activo_ts"]
+            for row in first_registry["sessions"]
+            if row["code"] == IN_CODE
+        )
+        == repaired_active_ts
+    )
     assert (
         _read(fl / "flight_roster.json")["active_roles"]["orquestador"][
             "nota_sintetica"
