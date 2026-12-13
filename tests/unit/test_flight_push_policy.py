@@ -209,7 +209,7 @@ def test_u02_policy_schema_matches_declared_phase() -> None:
 
 def test_u03_declarations_are_only_for_guard_absent_k_or_l2() -> None:
     section = _pp_section_normal()
-    assert "K/L2" in section
+    assert "lector canonico valida K/L2 como `DECLARADO`" in section
     assert 'reason == "guard-absent"' in section
     assert "guard automatico esta ausente" in section
     assert "si el guard automatico existe y falla, no lo sustituye" in section
