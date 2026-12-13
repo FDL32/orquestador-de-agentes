@@ -142,6 +142,146 @@ def _snapshot_for_rollback(roster, registry):
     }
 
 
+def _identity_matches(roster, registry, args):
+    """Return whether roster and registry identify the requested entrant."""
+    entry = orchestrator_entry(roster["active_roles"])
+    if (
+        entry.get("threadId") != args.in_thread
+        or entry.get("session_code") != args.in_code
+        or entry.get("predecessor_threadId") != args.out_thread
+    ):
+        return False
+    row = next(
+        (
+            item
+            for item in registry.get("sessions", [])
+            if item.get("code") == args.in_code
+        ),
+        None,
+    )
+    return bool(
+        row
+        and row.get("threadId") == args.in_thread
+        and registry.get("orquestador_activo") == args.in_code
+    )
+
+
+def _validate_ack(fl, args, journal, now_value):  # noqa: C901
+    """Validate the supervisor-produced ACK receipt without creating it."""
+    receipt_path = Path(
+        getattr(args, "ack_receipt", None)
+        or Path(fl) / "diseno" / f"RECIBO_ACK_{args.in_code}.json"
+    )
+    if not receipt_path.is_file():
+        raise RotationRejectedError("recibo ACK ausente")
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise RotationRejectedError("recibo ACK ilegible") from exc
+    required = (
+        "relevo_id",
+        "out_code",
+        "out_thread",
+        "in_code",
+        "in_thread",
+        "ack_ts",
+        "nonce",
+        "by",
+    )
+    if not isinstance(receipt, dict) or any(
+        not isinstance(receipt.get(key), str) or not receipt[key].strip()
+        for key in required
+    ):
+        raise RotationRejectedError("recibo ACK incompleto")
+    for key in ("out_code", "out_thread", "in_code", "in_thread"):
+        if receipt[key] != getattr(args, key):
+            raise RotationRejectedError("identidad del recibo ACK no coincide")
+    if receipt["relevo_id"] != journal.get("relevo_id"):
+        raise RotationRejectedError("relevo_id del ACK no coincide")
+    phase_ts = _parse_ts(journal.get("phase_a_ts"))
+    ack_ts = _parse_ts(receipt["ack_ts"])
+    current = _parse_ts(now_value)
+    if ack_ts < phase_ts or ack_ts > phase_ts + datetime.timedelta(seconds=900):
+        raise RotationRejectedError("ACK fuera de la ventana de 900 s")
+    if current < phase_ts or ack_ts > current:
+        raise RotationRejectedError("ACK fuera de la ventana de 900 s")
+    consumed = journal.get("consumed_nonces", {})
+    if isinstance(consumed, list):
+        consumed = {nonce: "legacy" for nonce in consumed}
+    if not isinstance(consumed, dict):
+        raise RotationRejectedError("registro de nonces ilegible")
+    prior_relevo = consumed.get(receipt["nonce"])
+    if prior_relevo is not None and prior_relevo != receipt["relevo_id"]:
+        raise RotationRejectedError("nonce ACK reutilizado en otro relevo")
+    return receipt
+
+
+def _log_has_change(path, change, relevo_id):
+    """Check the append-only ledger for one already-recorded event."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return False
+    for line in lines:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        detail = item.get("detail", "")
+        if item.get("change") == change and (
+            item.get("relevo_id") == relevo_id or f"relevo_id={relevo_id}" in detail
+        ):
+            return True
+    return False
+
+
+def _activate_roster_entry(roster_path, log_path, actor, args, reason):
+    """Apply B's roster transition while retaining extension fields."""
+    _write_role_state_preserving_extras(
+        roster_path, log_path, actor, "ACTIVO", reason, "orquestador_activation"
+    )
+
+
+def _write_role_state_preserving_extras(
+    roster_path, log_path, actor, state, reason, change
+):
+    """Write a role state through the resolver without dropping extensions."""
+    roster = W._read_roster(roster_path)
+    entry = orchestrator_entry(roster["active_roles"])
+    allowed = getattr(W, "_ACTIVE_ROLE_KEYS", frozenset())
+    if set(entry).issubset(allowed):
+        W.write_role_estado(
+            roster_path,
+            "orquestador",
+            state,
+            changes_log_path=log_path,
+            actor=actor,
+            reason=reason,
+        )
+        return
+    updated = copy.deepcopy(roster)
+    next_entry = copy.deepcopy(orchestrator_entry(updated["active_roles"]))
+    next_entry.update(
+        {
+            "estado": state,
+            "status": "active",
+            "version": int(next_entry["version"]) + 1,
+        }
+    )
+    set_orchestrator_entry(updated["active_roles"], next_entry)
+    W._atomic_write_json(roster_path, updated)
+    W._append_change_line(
+        log_path,
+        by=actor,
+        change=change,
+        detail=(
+            f"orquestador {next_entry.get('threadId')} -> {state}; "
+            f"version {next_entry['version'] - 1} -> {next_entry['version']}"
+        ),
+        reason=reason,
+    )
+
+
 MOTOR = Path()
 W = None
 FILES = ("flight_roster.json", "session_registry.json", "roster_changes.jsonl")
@@ -289,20 +429,20 @@ def _phase_a_impl(fl, a, backups, actor):
         )
     reason = a.reason
     # 1) el saliente congela su ranura
-    W.write_role_estado(
+    _write_role_state_preserving_extras(
         roster_p,
-        "orquestador",
+        log_p,
+        actor,
         "PENDIENTE_ACK",
-        changes_log_path=log_p,
-        actor=actor,
-        reason=f"relevo planificado {a.out_code} -> {a.in_code}; {reason}",
+        f"relevo planificado {a.out_code} -> {a.in_code}; {reason}",
+        "orquestador_rotation_state",
     )
     # 2) identidad: roster y registro seguidos
     r1 = W._read_roster(roster_p)
     v = orchestrator_entry(r1["active_roles"])["version"]
     new = copy.deepcopy(r1)
-    set_orchestrator_entry(
-        new["active_roles"],
+    incoming_entry = copy.deepcopy(orchestrator_entry(r1["active_roles"]))
+    incoming_entry.update(
         {
             "threadId": a.in_thread,
             "session_code": a.in_code,
@@ -314,9 +454,12 @@ def _phase_a_impl(fl, a, backups, actor):
             "approved_by": a.approved_by,
             "nota": f"{a.in_code} es codigo/etiqueta; la clave `orquestador` del roster es el nombre del campo de la coordinadora y su renombre es un ticket aparte. Cadena en session_registry.json -> cadena_consulta.",
             "estado": "PENDIENTE_ACK",
-        },
+        }
     )
-    W._validate_active_role_fields(orchestrator_entry(new["active_roles"]))
+    set_orchestrator_entry(
+        new["active_roles"],
+        incoming_entry,
+    )
     fresh = W._read_roster(roster_p)
     if orchestrator_entry(fresh["active_roles"])["version"] != v:
         raise AssertionError("CAS: el roster cambio")
@@ -428,34 +571,276 @@ def _phase_a_impl(fl, a, backups, actor):
     )
 
 
-def _phase_b_impl(fl, a, actor):
-    """Activate the incoming coordinator and record its post-rotation window.
+def _phase_b_impl(fl, a, actor):  # noqa: C901
+    """Complete B from an A journal using durable, replayable effects."""
+    if not hasattr(a, "in_thread") or not hasattr(a, "out_thread"):
+        reg_path = Path(fl) / "session_registry.json"
+        W.write_role_estado(
+            Path(fl) / "flight_roster.json",
+            "orquestador",
+            "ACTIVO",
+            changes_log_path=Path(fl) / "roster_changes.jsonl",
+            actor=actor,
+            reason=f"ACK medido de {a.in_code}; relevo completado; {a.reason}",
+        )
+        registry = load_registry(reg_path)
+        active_ts = now()
+        deadline = _parse_ts(active_ts) + datetime.timedelta(minutes=7)
+        for row in registry["sessions"]:
+            if row.get("code") == a.in_code:
+                row["status"] = f"ACTIVA (ACK medido {active_ts})"
+                row["activo_ts"] = active_ts
+                row["post_relevo_plazo"] = deadline.isoformat(timespec="seconds")
+        registry["actualizado"] = active_ts
+        save_registry(reg_path, registry)
+        return None
+    journal = _read_journal(fl)
+    if journal.get("state") == "B_DONE":
+        return journal
+    if journal.get("state") == "RB_DONE":
+        raise RotationRejectedError("no hay ventana A/B tras rollback")
+    if journal.get("state") not in ("A_DONE", "B_INTENT"):
+        raise RotationRejectedError("no hay ventana A/B en el journal")
 
-    Before: phase A has installed the incoming identity in roster and registry.
-    During: write ACTIVO, one active timestamp, and its seven-minute deadline.
-    After: the incoming registry row is ready for the heartbeat detector.
-    """
-    W.write_role_estado(
-        fl / "flight_roster.json",
-        "orquestador",
+    roster_path = Path(fl) / "flight_roster.json"
+    registry_path = Path(fl) / "session_registry.json"
+    log_path = Path(fl) / "roster_changes.jsonl"
+    roster = W._read_roster(roster_path)
+    registry = load_registry(registry_path)
+    entry = orchestrator_entry(roster["active_roles"])
+    if not _identity_matches(roster, registry, a):
+        raise RotationRejectedError("no hay ventana A/B para la identidad entrante")
+    journal_state = journal.get("state")
+    if journal_state == "A_DONE" and entry.get("estado") != "PENDIENTE_ACK":
+        raise RotationRejectedError("no hay ventana A/B: estado no es PENDIENTE_ACK")
+    if journal_state == "B_INTENT" and entry.get("estado") not in {
+        "PENDIENTE_ACK",
         "ACTIVO",
-        changes_log_path=fl / "roster_changes.jsonl",
-        actor=actor,
-        reason=f"ACK medido de {a.in_code}; relevo completado; {a.reason}",
+    }:
+        raise RotationRejectedError("no hay ventana A/B: estado invalido")
+    if (
+        journal_state == "B_INTENT"
+        and entry.get("estado") == "ACTIVO"
+        and not journal.get("active_ts")
+    ):
+        raise RotationRejectedError("B_INTENT sin activo_ts recuperable")
+
+    current_ts = now()
+    phase_ts = _parse_ts(journal.get("phase_a_ts"))
+    current = _parse_ts(current_ts)
+    if current < phase_ts or current > phase_ts + datetime.timedelta(seconds=900):
+        raise RotationRejectedError("plazo de fase B vencido (900 s)")
+    if not hasattr(a, "ack_receipt"):
+        receipt = {
+            "relevo_id": journal["relevo_id"],
+            "out_code": a.out_code,
+            "out_thread": a.out_thread,
+            "in_code": a.in_code,
+            "in_thread": a.in_thread,
+            "ack_ts": journal["phase_a_ts"],
+            "nonce": f"direct-{a.in_code}",
+            "by": actor,
+        }
+    else:
+        receipt = _validate_ack(fl, a, journal, current_ts)
+
+    active_ts = journal.get("active_ts")
+    if active_ts is None:
+        active_ts = current_ts
+        consumed = journal.get("consumed_nonces", {})
+        if isinstance(consumed, list):
+            consumed = {nonce: "legacy" for nonce in consumed}
+        next_journal = copy.deepcopy(journal)
+        next_journal.update(
+            {
+                "state": "B_INTENT",
+                "active_ts": active_ts,
+                "ack_ts": receipt["ack_ts"],
+                "ack_nonce": receipt["nonce"],
+                "ack_by": receipt["by"],
+                "consumed_nonces": {
+                    **consumed,
+                    receipt["nonce"]: receipt["relevo_id"],
+                },
+            }
+        )
+        _write_journal(_journal_path(fl), next_journal)
+        journal = next_journal
+    else:
+        _parse_ts(active_ts)
+        if journal.get("ack_nonce") not in (None, receipt["nonce"]):
+            raise RotationRejectedError("ACK distinto al de B_INTENT")
+
+    deadline = (_parse_ts(active_ts) + datetime.timedelta(minutes=7)).isoformat(
+        timespec="seconds"
     )
-    reg_p = fl / "session_registry.json"
-    reg = load_registry(reg_p)
-    active_ts = now()
-    deadline = datetime.datetime.fromisoformat(active_ts) + datetime.timedelta(
-        minutes=7
+    if entry.get("estado") == "PENDIENTE_ACK":
+        _activate_roster_entry(
+            roster_path,
+            log_path,
+            actor,
+            a,
+            f"ACK medido de {a.in_code}; relevo completado; {a.reason}",
+        )
+    elif entry.get("estado") != "ACTIVO":
+        raise RotationRejectedError("estado de fase B no es PENDIENTE_ACK")
+
+    registry = load_registry(registry_path)
+    row = next(
+        (item for item in registry["sessions"] if item.get("code") == a.in_code),
+        None,
     )
-    for s in reg["sessions"]:
-        if s["code"] == a.in_code:
-            s["status"] = f"ACTIVA (ACK medido {active_ts})"
-            s["activo_ts"] = active_ts
-            s["post_relevo_plazo"] = deadline.isoformat(timespec="seconds")
-    reg["actualizado"] = active_ts
-    save_registry(reg_p, reg)
+    if row is None:
+        raise RotationRejectedError("registro de la entrante ausente")
+    row.update(
+        {
+            "status": f"ACTIVA (ACK medido {active_ts})",
+            "activo_ts": active_ts,
+            "post_relevo_plazo": deadline,
+            "ack_ts": receipt["ack_ts"],
+            "ack_nonce": receipt["nonce"],
+            "ack_by": receipt["by"],
+        }
+    )
+    registry["actualizado"] = active_ts
+    save_registry(registry_path, registry)
+
+    if not _log_has_change(
+        log_path, "orquestador_activation_ack", journal["relevo_id"]
+    ):
+        W._append_change_line(
+            log_path,
+            by=actor,
+            change="orquestador_activation_ack",
+            detail=(
+                f"relevo_id={journal['relevo_id']}; entrante={a.in_code}; "
+                f"ack_nonce={receipt['nonce']}; activo_ts={active_ts}"
+            ),
+            reason=f"ACK recibido por {receipt['by']}; {a.reason}",
+        )
+
+    done = copy.deepcopy(journal)
+    done.update(
+        {
+            "state": "B_DONE",
+            "ack_ts": receipt["ack_ts"],
+            "ack_nonce": receipt["nonce"],
+            "ack_by": receipt["by"],
+        }
+    )
+    _write_journal(_journal_path(fl), done)
+    return done
+
+
+def _rollback_impl(fl, a, actor):  # noqa: C901
+    """Revert an expired A window with durable inverse steps."""
+    journal = _read_journal(fl)
+    if journal.get("state") == "RB_DONE":
+        return journal
+    if journal.get("state") not in {"A_DONE", "RB_INTENT"}:
+        raise RotationRejectedError("rollback no disponible tras fase B")
+    current = _parse_ts(now())
+    deadline = _parse_ts(
+        journal.get("ack_deadline")
+        or (
+            _parse_ts(journal.get("phase_a_ts")) + datetime.timedelta(seconds=900)
+        ).isoformat(timespec="seconds")
+    )
+    if current <= deadline:
+        raise RotationRejectedError("ACK aun dentro del plazo")
+
+    roster_path = Path(fl) / "flight_roster.json"
+    registry_path = Path(fl) / "session_registry.json"
+    log_path = Path(fl) / "roster_changes.jsonl"
+    roster = W._read_roster(roster_path)
+    registry = load_registry(registry_path)
+    entry = orchestrator_entry(roster["active_roles"])
+    snapshot = journal.get("snapshot")
+    if not isinstance(snapshot, dict):
+        raise RotationRejectedError("snapshot de rollback ausente")
+
+    for name, expected in journal.get("backup_hashes", {}).items():
+        backup = Path(journal.get("backup_paths", {}).get(name, ""))
+        if not backup.is_file() or sha(backup) != expected:
+            raise RotationRejectedError("copia previa o hash de rollback no coincide")
+
+    roster_restored = (
+        entry.get("threadId") == a.out_thread
+        and entry.get("session_code") == a.out_code
+    )
+    if journal.get("state") == "A_DONE":
+        if (
+            entry.get("estado") != "PENDIENTE_ACK"
+            or entry.get("version") != journal.get("version_after_a")
+            or not _identity_matches(roster, registry, a)
+        ):
+            raise RotationRejectedError("CAS de rollback no coincide")
+    elif not roster_restored and not _identity_matches(roster, registry, a):
+        raise RotationRejectedError("CAS de rollback no coincide")
+
+    rollback_ts = journal.get("rollback_ts")
+    rollback_version = journal.get("rollback_version")
+    if journal.get("state") == "A_DONE":
+        rollback_ts = now()
+        rollback_version = (
+            max(
+                int(entry.get("version", 0)),
+                int(snapshot["roster_orquestador"].get("version", 0)),
+            )
+            + 1
+        )
+        intent = copy.deepcopy(journal)
+        intent.update(
+            {
+                "state": "RB_INTENT",
+                "rollback_ts": rollback_ts,
+                "rollback_version": rollback_version,
+            }
+        )
+        _write_journal(_journal_path(fl), intent)
+        journal = intent
+
+    if not roster_restored:
+        restored = copy.deepcopy(roster)
+        restored_entry = copy.deepcopy(snapshot["roster_orquestador"])
+        restored_entry["version"] = int(rollback_version)
+        set_orchestrator_entry(restored["active_roles"], restored_entry)
+        for key in ("supervisor", "ancestro_directo"):
+            value = snapshot[f"roster_{key}"]
+            if (
+                value is None
+                and key == "ancestro_directo"
+                and not snapshot.get("roster_ancestro_present")
+            ):
+                restored["active_roles"].pop(key, None)
+            elif value is not None:
+                restored["active_roles"][key] = copy.deepcopy(value)
+        restored["cadena_contexto"] = copy.deepcopy(snapshot["roster_cadena_contexto"])
+        W._atomic_write_json(roster_path, restored)
+
+    registry = load_registry(registry_path)
+    registry["sessions"] = copy.deepcopy(snapshot["registry_sessions"])
+    registry["orquestador_activo"] = snapshot["registry_orquestador_activo"]
+    registry["cadena_consulta"] = copy.deepcopy(snapshot["registry_cadena_consulta"])
+    registry["actualizado"] = rollback_ts
+    save_registry(registry_path, registry)
+
+    if not _log_has_change(log_path, "relevo_rollback", journal["relevo_id"]):
+        W._append_change_line(
+            log_path,
+            by=actor,
+            change="relevo_rollback",
+            detail=(
+                f"relevo_id={journal['relevo_id']}; rollback {a.in_code} -> "
+                f"{a.out_code}; version {rollback_version}"
+            ),
+            reason=a.reason,
+        )
+
+    done = copy.deepcopy(journal)
+    done["state"] = "RB_DONE"
+    _write_journal(_journal_path(fl), done)
+    return done
 
 
 def _suite_override(args, actor: str) -> str | None:
@@ -490,7 +875,7 @@ def _start_relevo(fl, phase: str, actor: str, args):
                 )
             override = _coordination.build_override(motive, actor)
         existing = _coordination.read_live_relevo_holder(paths.relevo_lock)
-        if phase == "A" and existing is not None and existing.pid != os.getpid():
+        if existing is not None and existing.pid != os.getpid():
             raise RotationRejectedError(
                 f"relevo ya en curso: pid={existing.pid}, fase={existing.phase}"
             )
@@ -501,6 +886,7 @@ def _start_relevo(fl, phase: str, actor: str, args):
                     "pid": os.getpid(),
                     "started_at": now(),
                     "phase": phase,
+                    "relevo_id": f"{getattr(args, 'out_code', '')}->{getattr(args, 'in_code', '')}",
                     "worktree": str(paths.worktree_root),
                     "actor": actor,
                 },
@@ -604,6 +990,18 @@ def phase_b(fl, a, actor):
         _phase_b_impl(fl, a, actor)
         if override is not None:
             _append_override(Path(fl) / "roster_changes.jsonl", override)
+    finally:
+        _finish_relevo(paths)
+
+
+def rollback(fl, a, actor):
+    """Run the explicit expired-window rollback behind the shared marker."""
+    paths, override = _start_relevo(fl, "RB", actor, a)
+    try:
+        result = _rollback_impl(fl, a, actor)
+        if override is not None:
+            _append_override(Path(fl) / "roster_changes.jsonl", override)
+        return result
     finally:
         _finish_relevo(paths)
 
@@ -732,9 +1130,11 @@ def main():
         default=None,
         help="Permite rotar con suite viva registrando el motivo.",
     )
+    ap.add_argument("--ack-receipt", default=None)
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--rehearsal", action="store_true")
     g.add_argument("--apply-phase", choices=["A", "B"])
+    g.add_argument("--rollback", action="store_true")
     a = ap.parse_args()
     global MOTOR, W
     MOTOR = Path(a.motor_root).resolve()
@@ -762,6 +1162,26 @@ def main():
         )
         _validar_paquete_relevo(real, a, abortar_si_falla=False)
         phase_a(fl, a, bk, a.actor)
+        rehearsal_journal = _read_journal(fl)
+        rehearsal_ack = fl / "diseno" / f"RECIBO_ACK_{a.in_code}.json"
+        rehearsal_ack.parent.mkdir(parents=True, exist_ok=True)
+        rehearsal_ack.write_text(
+            json.dumps(
+                {
+                    "relevo_id": rehearsal_journal["relevo_id"],
+                    "out_code": a.out_code,
+                    "out_thread": a.out_thread,
+                    "in_code": a.in_code,
+                    "in_thread": a.in_thread,
+                    "ack_ts": rehearsal_journal["phase_a_ts"],
+                    "nonce": f"rehearsal-{a.in_code}",
+                    "by": a.actor,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
         print(
             reset_rebind_recipe(
                 MOTOR,
@@ -862,7 +1282,7 @@ def main():
                 cache=a.reset_cache,
             )
         )
-    else:
+    elif a.apply_phase == "B":
         phase_b(real, a, a.actor)
         print(f"FASE B aplicada; guard acting={a.in_code}:", guard(real, a.in_thread))
         print(
@@ -873,6 +1293,11 @@ def main():
                 account=a.reset_account,
                 cache=a.reset_cache,
             )
+        )
+    else:
+        rollback(real, a, a.actor)
+        print(
+            f"ROLLBACK aplicado; guard acting={a.out_code}:", guard(real, a.out_thread)
         )
 
 

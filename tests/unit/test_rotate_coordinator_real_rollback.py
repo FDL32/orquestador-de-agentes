@@ -1,0 +1,222 @@
+"""Focused phase-B and rollback contract tests for the real coordinator."""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+
+HELPERS_PATH = Path(__file__).with_name("test_rotate_coordinator_real.py")
+HELPERS_SPEC = importlib.util.spec_from_file_location(
+    "rotate_helpers_387b", HELPERS_PATH
+)
+assert HELPERS_SPEC is not None and HELPERS_SPEC.loader is not None
+HELPERS = importlib.util.module_from_spec(HELPERS_SPEC)
+HELPERS_SPEC.loader.exec_module(HELPERS)
+
+OUT_CODE = HELPERS.OUT_CODE
+IN_CODE = HELPERS.IN_CODE
+OUT_THREAD = HELPERS.OUT_THREAD
+IN_THREAD = HELPERS.IN_THREAD
+_load_module = HELPERS._load_module
+_load_writer = HELPERS._load_writer
+_make_fixtures = HELPERS._make_fixtures
+_make_phase_a_args = HELPERS._make_phase_a_args
+_write_json = HELPERS._write_json
+
+
+def _read(path: Path) -> dict:
+    """Read one canonical fixture JSON document."""
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_receipt(
+    module, fl: Path, args, *, ack_ts: str | None = None, nonce: str = "n-1"
+) -> Path:
+    """Create only a test producer receipt inside the isolated flight."""
+    journal = module._read_journal(fl)
+    path = fl / "diseno" / f"RECIBO_ACK_{args.in_code}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        path,
+        {
+            "relevo_id": journal["relevo_id"],
+            "out_code": args.out_code,
+            "out_thread": args.out_thread,
+            "in_code": args.in_code,
+            "in_thread": args.in_thread,
+            "ack_ts": ack_ts or journal["phase_a_ts"],
+            "nonce": nonce,
+            "by": "SUP-1",
+        },
+    )
+    return path
+
+
+def _a_fixture(tmp_path: Path, *, extra: bool = False, expired: bool = False):
+    """Build a real A_DONE fixture and its isolated ACK receipt."""
+    module = _load_module()
+    module.W = _load_writer()
+    fl = _make_fixtures(tmp_path)
+    if extra:
+        roster = _read(fl / "flight_roster.json")
+        roster["active_roles"]["orquestador"]["nota_sintetica"] = "control-x1"
+        _write_json(fl / "flight_roster.json", roster)
+    args = _make_phase_a_args()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    module.phase_a(fl, args, backups, "TEST")
+    journal = module._read_journal(fl)
+    if expired:
+        journal["phase_a_ts"] = "2020-01-01T00:00:00+00:00"
+        journal["ack_deadline"] = "2020-01-01T00:15:00+00:00"
+        _write_json(module._journal_path(fl), journal)
+    args.ack_receipt = str(fl / "diseno" / f"RECIBO_ACK_{args.in_code}.json")
+    _write_receipt(module, fl, args)
+    return module, fl, args
+
+
+def test_phase_b_validates_receipt_identity_window_and_nonce_without_writes(
+    tmp_path: Path,
+):
+    """Five invalid receipts reject before any flight artifact is changed."""
+    module, fl, args = _a_fixture(tmp_path)
+    receipt = fl / "diseno" / f"RECIBO_ACK_{IN_CODE}.json"
+    cases = [
+        ("missing", None),
+        ("empty", {"nonce": ""}),
+        ("identity", {"in_thread": "wrong"}),
+        ("late", {"ack_ts": "2020-01-01T00:00:00+00:00"}),
+        ("nonce", {"nonce": "reused"}),
+    ]
+    module._read_journal(fl)["consumed_nonces"] = {"reused": "other-relevo"}
+    journal = module._read_journal(fl)
+    journal["consumed_nonces"] = {"reused": "other-relevo"}
+    _write_json(module._journal_path(fl), journal)
+    original = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    for kind, update in cases:
+        if kind == "missing":
+            receipt.unlink()
+        else:
+            current = _read(receipt) if receipt.exists() else {}
+            current.update(update or {})
+            _write_json(receipt, current)
+        before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+        try:
+            module.phase_b(fl, args, "TEST")
+        except module.RotationRejectedError:
+            pass
+        else:
+            pytest.fail(f"caso invalido aceptado: {kind}")
+        assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+        if kind == "missing":
+            _write_receipt(module, fl, args, nonce="valid-after-missing")
+        else:
+            _write_receipt(module, fl, args, nonce="valid-after-" + kind)
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == original
+
+
+def test_phase_b_is_idempotent_repairs_partial_and_preserves_x1(
+    tmp_path: Path, monkeypatch
+):
+    """B reuses its first timestamp and repairs a durable partial transition."""
+    module, fl, args = _a_fixture(tmp_path, extra=True)
+    original_save = module.save_registry
+    failed = {"value": False}
+
+    def fail_before_save(path, data):
+        if not failed["value"]:
+            failed["value"] = True
+            raise OSError("save B failure")
+        return original_save(path, data)
+
+    monkeypatch.setattr(module, "save_registry", fail_before_save)
+    with pytest.raises(OSError):
+        module.phase_b(fl, args, "TEST")
+    assert module._read_journal(fl)["state"] == "B_INTENT"
+    assert module._read_journal(fl)["active_ts"]
+    assert "activo_ts" not in next(
+        row
+        for row in _read(fl / "session_registry.json")["sessions"]
+        if row["code"] == IN_CODE
+    )
+    monkeypatch.setattr(module, "save_registry", original_save)
+    module.phase_b(fl, args, "TEST")
+    first_journal = module._read_journal(fl)
+    first_registry = _read(fl / "session_registry.json")
+    first_log = (fl / "roster_changes.jsonl").read_bytes()
+    assert (
+        _read(fl / "flight_roster.json")["active_roles"]["orquestador"][
+            "nota_sintetica"
+        ]
+        == "control-x1"
+    )
+    module.phase_b(fl, args, "TEST")
+    assert module._read_journal(fl) == first_journal
+    assert _read(fl / "session_registry.json") == first_registry
+    assert (fl / "roster_changes.jsonl").read_bytes() == first_log
+
+
+def test_phase_b_rejects_live_foreign_marker_for_any_phase(tmp_path: Path, monkeypatch):
+    """B never overwrites a live marker owned by another process."""
+    module, fl, args = _a_fixture(tmp_path)
+    paths = module._coordination.resolve_coordination_paths(fl)
+    paths.relevo_lock.parent.mkdir(parents=True, exist_ok=True)
+    paths.relevo_lock.write_text(
+        json.dumps({"pid": 9999, "phase": "A"}), encoding="utf-8"
+    )
+    monkeypatch.setattr(module._coordination, "is_pid_running", lambda pid: True)
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(module.RotationRejectedError, match="relevo ya en curso"):
+        module.phase_b(fl, args, "TEST")
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+    assert paths.relevo_lock.exists()
+
+
+def test_rollback_restores_surfaces_append_only_and_preserves_limit(tmp_path: Path):
+    """Expired rollback restores the snapshot with a new version and no limit write."""
+    module, fl, args = _a_fixture(tmp_path, extra=True, expired=True)
+    sentinel = tmp_path / "limite.json"
+    sentinel.write_bytes(b"LIMITE\x00intacto\xff")
+    before_log = (fl / "roster_changes.jsonl").read_bytes()
+    module.rollback(fl, args, "TEST")
+    roster = _read(fl / "flight_roster.json")
+    registry = _read(fl / "session_registry.json")
+    assert roster["active_roles"]["orquestador"]["session_code"] == OUT_CODE
+    assert roster["active_roles"]["orquestador"]["version"] == 4
+    assert roster["active_roles"]["orquestador"]["nota_sintetica"] == "control-x1"
+    assert registry["orquestador_activo"] == OUT_CODE
+    assert sentinel.read_bytes() == b"LIMITE\x00intacto\xff"
+    assert (fl / "roster_changes.jsonl").read_bytes().startswith(before_log)
+    journal = module._read_journal(fl)
+    assert journal["state"] == "RB_DONE"
+    first = copy.deepcopy(journal)
+    module.rollback(fl, args, "TEST")
+    assert module._read_journal(fl) == first
+
+
+def test_rollback_is_reentrant_after_registry_failure(tmp_path: Path, monkeypatch):
+    """RB_INTENT remains durable and retry completes without a second log line."""
+    module, fl, args = _a_fixture(tmp_path, expired=True)
+    original_save = module.save_registry
+    calls = {"count": 0}
+
+    def fail_once(path, data):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError("rollback registry failure")
+        return original_save(path, data)
+
+    monkeypatch.setattr(module, "save_registry", fail_once)
+    with pytest.raises(OSError):
+        module.rollback(fl, args, "TEST")
+    assert module._read_journal(fl)["state"] == "RB_INTENT"
+    monkeypatch.setattr(module, "save_registry", original_save)
+    module.rollback(fl, args, "TEST")
+    assert module._read_journal(fl)["state"] == "RB_DONE"
+    lines = (fl / "roster_changes.jsonl").read_text(encoding="utf-8").splitlines()
+    assert sum('"change": "relevo_rollback"' in line for line in lines) == 1
