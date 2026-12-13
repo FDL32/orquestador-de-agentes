@@ -16,6 +16,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -70,6 +71,8 @@ _CO_SETTLED_STATUS_MARKERS = (
 _SUPERVISORA_ORDER_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+_LATIDO_DATE_RE = re.compile(r"_(\d{8})\.md$")
+_LATIDO_VERSION_RE = re.compile(r"_v(\d+(?:\.\d+)*)(?:_|\.md$)")
 
 
 def _supervisora_identity(sessions):
@@ -195,6 +198,115 @@ def _load_sibling(name: str):
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _post_relevo_latido_check(  # noqa: C901 - selector and rc mapping are one contract
+    flight_dir: Path, incoming: str
+) -> tuple[str, str] | None:
+    """Check the active coordinator heartbeat against the canonical template.
+
+    Before: ``flight_dir`` identifies one flight and ``incoming`` is the active
+        coordinator code.
+    During: select one unambiguous coordinator heartbeat from ``diseno/`` and
+        invoke the real parity checker without flight-selection environment
+        overrides.
+    After: return no result for a conforming heartbeat or an urgent suffix and
+        bounded detail for missing, non-conforming, or unreadable input.
+    """
+    try:
+        design_dir = flight_dir / "diseno"
+        if not design_dir.is_dir():
+            return None
+        prefix = f"LATIDO_{incoming}_v"
+        candidates = sorted(
+            path
+            for path in design_dir.iterdir()
+            if path.is_file()
+            and path.name.startswith(prefix)
+            and "_sup_" not in path.name
+            and "_supervisora_" not in path.name
+        )
+        if not candidates:
+            return (
+                "latido-sin-fichero",
+                f"no existe un latido de coordinadora con prefijo {prefix} en {design_dir}",
+            )
+
+        parsed: list[tuple[Path, str | None, tuple[int, ...]]] = []
+        for candidate in candidates:
+            version_match = _LATIDO_VERSION_RE.search(candidate.name)
+            if version_match is None:
+                return (
+                    "latido-paridad-ilegible",
+                    f"version no parseable en candidatos: {candidate.name}",
+                )
+            date_match = _LATIDO_DATE_RE.search(candidate.name)
+            parsed.append(
+                (
+                    candidate,
+                    date_match.group(1) if date_match else None,
+                    tuple(int(part) for part in version_match.group(1).split(".")),
+                )
+            )
+        if len(parsed) > 1 and any(date is None for _, date, _ in parsed):
+            names = ", ".join(path.name for path, _, _ in parsed)
+            return (
+                "latido-paridad-ilegible",
+                f"candidatos indistinguibles por fecha: {names}",
+            )
+        ordered = sorted(
+            parsed,
+            key=lambda item: (item[1] or "", item[2]),
+            reverse=True,
+        )
+        if len(ordered) > 1 and (
+            ordered[0][1] == ordered[1][1] and ordered[0][2] == ordered[1][2]
+        ):
+            names = ", ".join(path.name for path, _, _ in ordered)
+            return (
+                "latido-paridad-ilegible",
+                f"candidatos ambiguos con misma fecha y version: {names}",
+            )
+        winner = ordered[0][0].resolve()
+        checker_path = (
+            Path(__file__).with_name("check_latido_alert_wiring.py").resolve()
+        )
+        env = os.environ.copy()
+        env.pop("FLIGHT_ROSTER_PATH", None)
+        env.pop("FLIGHT_LATIDO_FILES", None)
+        result = subprocess.run(  # noqa: S603 - executable and checker path are fixed
+            [
+                sys.executable,
+                str(checker_path),
+                "--parity",
+                "--latido-file",
+                f"coordinadora={winner}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            check=False,
+        )
+        detail = (result.stdout or "") + (result.stderr or "")
+        detail = detail.strip() or "checker de paridad sin salida"
+        if len(detail) > 4000:
+            detail = detail[:4000] + "..."
+        if result.returncode == 0:
+            return None
+        if result.returncode == 1:
+            return "latido-sin-paridad", detail
+        if result.returncode == 2:
+            return "latido-paridad-ilegible", detail
+        return (
+            "latido-paridad-ilegible",
+            f"checker devolvio rc {result.returncode}: {detail}",
+        )
+    except Exception as exc:
+        return (
+            "latido-paridad-ilegible",
+            f"fallo del checker de paridad: {type(exc).__name__}: {exc}",
+        )
 
 
 def _alert(
@@ -607,6 +719,7 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             connection, _, settled = checker._store_lookup(store_path)
         except Exception as exc:
             return CheckResult(2, f"ERROR: store T3 no medido: {exc}")
+        latido_result = _post_relevo_latido_check(flight_dir, incoming)
         live_ims = sum(
             item.get("role") == "implantacion" and checker.is_activa(item.get("status"))
             for item in sessions
@@ -620,6 +733,9 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             reasons.append("sin IM/TR creados tras el ACTIVO con reporta_a")
         outgoing = _outgoing_code(registry, session, roster)
         urgent_items = []
+        if latido_result is not None:
+            suffix, detail = latido_result
+            urgent_items.append((f"{key}-{suffix}", f"{suffix}: {detail}"))
         transferred_codes = _transferred_codes_from_registry_changes(changes_path)
         if outgoing is not None:
             outgoing_session = _session(registry, outgoing)
@@ -727,6 +843,9 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             f"{key}-asiento-sin-drenar",
             f"{key}-traspaso-pendiente",
             f"{key}-traspaso-sin-aviso",
+            f"{key}-latido-sin-paridad",
+            f"{key}-latido-sin-fichero",
+            f"{key}-latido-paridad-ilegible",
         }
         owned_keys = {
             item_key

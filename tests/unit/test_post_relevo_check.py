@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -187,6 +188,91 @@ def _fixture(tmp_path: Path, *, deadline="2026-11-16T17:07:00+00:00"):
     return flight, ops, tmp_path / "backlog.md", registry
 
 
+def _materialize_template_latido(tmp_path: Path, output: Path) -> None:
+    """Materialize one real coordinator heartbeat from the canonical template."""
+    roster = tmp_path / "render-roster.json"
+    _write_json(
+        roster,
+        {
+            "active_roles": {
+                "orquestador": {
+                    "threadId": "mcp:launch:" + "a" * 64,
+                    "session_code": "CO-IN",
+                },
+                "supervisor": {
+                    "threadId": "mcp:launch:" + "b" * 64,
+                    "session_code": "SUP-1",
+                },
+            },
+            "cadena_contexto": [
+                {
+                    "threadId": "mcp:launch:" + "c" * 64,
+                    "session_code": "CO-CTX",
+                }
+            ],
+        },
+    )
+    root = MODULE_PATH.parents[2]
+    canonical_template = (
+        root / "prompts" / "vuelo_pilares_templates" / "LATIDO_PLANTILLA.md"
+    )
+    command = [
+        sys.executable,
+        str(root / "scripts" / "flight" / "render_latido.py"),
+        "--from-template",
+        "--template",
+        str(canonical_template),
+        "--roster",
+        str(roster),
+        "--rol",
+        "coordinadora",
+        "--vuelo-id",
+        "vuelo-test-232l",
+        "--motor-root",
+        str(root),
+        "--flight-dir",
+        str(tmp_path / "flight"),
+        "--ops-dir",
+        str(tmp_path / "ops"),
+        "--backlog",
+        str(tmp_path / "backlog.md"),
+        "--python",
+        sys.executable,
+        "--powershell",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        "--latido-coordinadora",
+        str(tmp_path / "latido-coordinadora.md"),
+        "--latido-supervisora",
+        str(tmp_path / "latido-supervisora.md"),
+        "--cadencia-min",
+        "5",
+        "--comando-cupo-opcional",
+        "noop",
+        "--out",
+        str(output),
+    ]
+    result = subprocess.run(command, capture_output=True, check=False)
+    assert result.returncode == 0, result.stdout.decode("utf-8", errors="replace")
+    # The parity CLI requires this envelope; the renderer currently omits it.
+    rendered = output.read_text(encoding="utf-8")
+    rendered = rendered.replace("Fuente: ", "# Fuente: ", 1)
+    output.write_text(
+        rendered.replace(
+            "ESTADO: VIGENTE\n",
+            "ESTADO: VIGENTE\n<!-- GENERADO por test -->\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _design(flight: Path) -> Path:
+    """Create and return the heartbeat design directory for a new fixture."""
+    design = flight / "diseno"
+    design.mkdir()
+    return design
+
+
 def test_no_marker_is_not_evaluated(tmp_path):
     """Missing deadline is an explicit fail-open result.
 
@@ -204,6 +290,212 @@ def test_no_marker_is_not_evaluated(tmp_path):
 
     assert result.rc == 0
     assert "NO EVALUADO" in result.message
+
+
+def test_wot232l_generated_latido_is_silent(tmp_path):
+    """d-04/L-M1 control: a real template rendering passes parity silently."""
+    module = _load_module()
+    flight, _ops, _backlog, _registry = _fixture(tmp_path)
+    design = _design(flight)
+    output = design / "LATIDO_CO-IN_v1_20261213.md"
+    _materialize_template_latido(tmp_path, output)
+
+    assert module._post_relevo_latido_check(flight, "CO-IN") is None
+
+
+def test_wot232l_changed_latido_emits_sin_paridad(tmp_path, monkeypatch):
+    """d-04/L-M2: the real checker rc 1 becomes an urgent detector key."""
+    module = _load_module()
+    flight, ops, backlog, _registry = _fixture(tmp_path)
+    design = _design(flight)
+    output = design / "LATIDO_CO-IN_v1_20261213.md"
+    _materialize_template_latido(tmp_path, output)
+    output.write_text(
+        output.read_text(encoding="utf-8") + "\nmutacion\n", encoding="utf-8"
+    )
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append(args) or 0
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    key = "post-relevo-CO-IN-latido-sin-paridad"
+    assert any(call[0] == key and "latido-sin-paridad" in call[1] for call in calls)
+    assert "latido-sin-paridad" in result.message
+
+
+def test_wot232l_missing_latido_emits_sin_fichero(tmp_path, monkeypatch):
+    """d-04/L-M3: an existing design directory with no candidate is urgent."""
+    module = _load_module()
+    flight, ops, backlog, _registry = _fixture(tmp_path)
+    _design(flight)
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append(args) or 0
+    )
+
+    module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert any(call[0] == "post-relevo-CO-IN-latido-sin-fichero" for call in calls)
+
+
+def test_wot232l_unreadable_latido_is_paridad_ilegible(tmp_path):
+    """d-04/L-M4: the real checker rc 2 is not confused with rc 1."""
+    module = _load_module()
+    flight, _ops, _backlog, _registry = _fixture(tmp_path)
+    design = _design(flight)
+    (design / "LATIDO_CO-IN_v1_20261213.md").write_text(
+        "sin cabecera ni marcadores\n", encoding="utf-8"
+    )
+
+    result = module._post_relevo_latido_check(flight, "CO-IN")
+
+    assert result is not None
+    assert result[0] == "latido-paridad-ilegible"
+    assert "latido-sin-paridad" not in result[0]
+
+
+def test_wot232l_ambiguous_candidates_are_ilegible(tmp_path):
+    """d-06/L-M8: equal date/version candidates never select the first file."""
+    module = _load_module()
+    flight, _ops, _backlog, _registry = _fixture(tmp_path)
+    design = _design(flight)
+    for suffix in ("a", "b"):
+        (design / f"LATIDO_CO-IN_v7_{suffix}_20261213.md").write_text(
+            "irrelevante\n", encoding="utf-8"
+        )
+
+    result = module._post_relevo_latido_check(flight, "CO-IN")
+
+    assert result is not None
+    assert result[0] == "latido-paridad-ilegible"
+    assert "misma fecha y version" in result[1]
+
+
+def test_wot232l_selector_requires_exact_prefix(tmp_path):
+    """d-06/L-M7: CO-32 does not accidentally select a CO-322 heartbeat."""
+    module = _load_module()
+    flight, _ops, _backlog, _registry = _fixture(tmp_path)
+    design = _design(flight)
+    exact = design / "LATIDO_CO-32_v1_20261213.md"
+    _materialize_template_latido(tmp_path, exact)
+    (design / "LATIDO_CO-322_v99_20261214.md").write_text(
+        "invalid newer decoy\n", encoding="utf-8"
+    )
+
+    assert module._post_relevo_latido_check(flight, "CO-32") is None
+
+
+def test_wot232l_selector_excludes_supervisora_files(tmp_path):
+    """d-06/L-M9: supervisor heartbeats are excluded from coordinator selection."""
+    module = _load_module()
+    flight, _ops, _backlog, _registry = _fixture(tmp_path)
+    design = _design(flight)
+    exact = design / "LATIDO_CO-322_v1_20261213.md"
+    _materialize_template_latido(tmp_path, exact)
+    for marker in ("_sup_", "_supervisora_"):
+        (design / f"LATIDO_CO-322{marker}v99_20261214.md").write_text(
+            "invalid supervisor decoy\n", encoding="utf-8"
+        )
+
+    assert module._post_relevo_latido_check(flight, "CO-322") is None
+
+
+def test_wot232l_selector_uses_date_then_natural_version(tmp_path):
+    """d-06/L-M10: newest date wins and v10 sorts after v9 naturally."""
+    module = _load_module()
+    flight, _ops, _backlog, _registry = _fixture(tmp_path)
+    design = _design(flight)
+    latest = design / "LATIDO_CO-IN_v10_20261214.md"
+    _materialize_template_latido(tmp_path, latest)
+    (design / "LATIDO_CO-IN_v9_20261214.md").write_text(
+        "invalid lexical decoy\n", encoding="utf-8"
+    )
+    assert module._post_relevo_latido_check(flight, "CO-IN") is None
+
+    older = design / "LATIDO_CO-IN_v99_20261213.md"
+    older.write_text("invalid older date decoy\n", encoding="utf-8")
+    assert module._post_relevo_latido_check(flight, "CO-IN") is None
+
+
+def test_wot232l_old_fixture_without_design_stays_inert(tmp_path, monkeypatch):
+    """d-05/L-M6: old fixtures without diseno ignore stray unreadable files."""
+    module = _load_module()
+    flight, ops, backlog, _registry = _fixture(tmp_path)
+    (flight / "LATIDO_CO-IN_v1_20261213.md").write_text("ilegible\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append(args) or 0
+    )
+
+    module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert not any("latido-" in call[0] for call in calls)
+
+
+def test_wot232l_alert_resolves_after_latido_regeneration(tmp_path, monkeypatch):
+    """d-04/L-M5: regeneration resolves the owned heartbeat key automatically."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    registry["sessions"].append(
+        {
+            "code": "IM-NEW",
+            "role": "implantacion",
+            "started": "2026-11-16T17:08:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-IN",
+        }
+    )
+    _write_json(flight / "session_registry.json", registry)
+    design = _design(flight)
+    output = design / "LATIDO_CO-IN_v1_20261213.md"
+    _materialize_template_latido(tmp_path, output)
+    output.write_text(
+        output.read_text(encoding="utf-8") + "\nmutacion\n", encoding="utf-8"
+    )
+
+    def seed_alert(key, _message, alert_dir, _session_code, *, level="URGENTE"):
+        alerts = module._load_sibling("comms_alert.py")
+        alerts.configure(str(alert_dir))
+        alerts.mark_seen(key, level, owner="post_relevo")
+        return 0
+
+    monkeypatch.setattr(module, "_alert", seed_alert)
+    first = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+    assert first.rc == 1
+    key = "post-relevo-CO-IN-latido-sin-paridad"
+    assert key in json.loads((ops / "post_relevo_state.json").read_text())["active"]
+
+    _materialize_template_latido(tmp_path, output)
+    second = module.evaluate(flight, ops, backlog, now="2026-11-16T17:22:00+00:00")
+
+    assert second.message == "OK: relevo atendido"
+    assert key not in json.loads((ops / "post_relevo_state.json").read_text())["active"]
+
+
+def test_wot232l_checker_ignores_roster_environment_override(tmp_path, monkeypatch):
+    """deuda 3/L-M11: an unrelated roster env value cannot alter parity."""
+    module = _load_module()
+    flight, ops, backlog, _registry = _fixture(tmp_path)
+    design = _design(flight)
+    output = design / "LATIDO_CO-IN_v1_20261213.md"
+    _materialize_template_latido(tmp_path, output)
+    output.write_text(
+        output.read_text(encoding="utf-8") + "\nmutacion\n", encoding="utf-8"
+    )
+    unrelated = tmp_path / "unrelated-roster.json"
+    unrelated.write_text('{"active_roles": {}}', encoding="utf-8")
+    monkeypatch.setenv("FLIGHT_ROSTER_PATH", str(unrelated))
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append(args) or 0
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 1
+    assert any(call[0] == "post-relevo-CO-IN-latido-sin-paridad" for call in calls)
 
 
 def test_m04_registry_with_non_object_session_is_unreadable(tmp_path):
