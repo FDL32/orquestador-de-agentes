@@ -63,6 +63,85 @@ class RotationRejectedError(ValueError):
     """Raised when phase_a cannot compute a valid previous-supervisor identity."""
 
 
+_JOURNAL_STATES = frozenset({"A_DONE", "B_INTENT", "B_DONE", "RB_INTENT", "RB_DONE"})
+
+
+def _journal_path(fl):
+    """Return the runtime journal at the root of the flight directory.
+
+    Before: ``fl`` identifies an isolated flight directory.
+    During: resolve the journal path without reading or writing any other
+        flight artifact.
+    After: return the append-free journal location beside the roster files.
+    """
+    return Path(fl) / "relevo_journal.json"
+
+
+def _write_journal(path, data):
+    """Persist a validated journal object with same-directory replacement.
+
+    Before: ``data`` is a mapping with one of the five canonical states.
+    During: serialize UTF-8 JSON to a sibling temporary file and replace the
+        target atomically.
+    After: the target contains the exact serialized object or the old target
+        remains untouched when serialization or replacement fails.
+    """
+    target = Path(path)
+    if not isinstance(data, dict) or data.get("state") not in _JOURNAL_STATES:
+        raise RotationRejectedError("estado de journal invalido")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        tmp.write_bytes(
+            json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+        )
+        os.replace(tmp, target)
+    except (OSError, TypeError, ValueError):
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _read_journal(fl):
+    """Read the durable journal and reject absent or malformed state."""
+    path = _journal_path(fl)
+    if not path.exists():
+        raise RotationRejectedError("journal de relevo ausente")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise RotationRejectedError("journal de relevo ilegible") from exc
+    if not isinstance(data, dict) or data.get("state") not in _JOURNAL_STATES:
+        raise RotationRejectedError("estado de journal invalido")
+    return data
+
+
+def _parse_ts(value):
+    """Parse an ISO timestamp into an aware datetime or reject it."""
+    try:
+        parsed = datetime.datetime.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise RotationRejectedError("timestamp de relevo invalido") from exc
+    if parsed.tzinfo is None:
+        raise RotationRejectedError("timestamp de relevo sin zona horaria")
+    return parsed
+
+
+def _snapshot_for_rollback(roster, registry):
+    """Capture only the reversible roster and registry surfaces."""
+    roles = roster.get("active_roles", {})
+    return {
+        "roster_orquestador": copy.deepcopy(orchestrator_entry(roles)),
+        "roster_supervisor": copy.deepcopy(roles.get("supervisor")),
+        "roster_ancestro_directo": copy.deepcopy(roles.get("ancestro_directo")),
+        "roster_ancestro_present": "ancestro_directo" in roles,
+        "roster_cadena_contexto": copy.deepcopy(roster.get("cadena_contexto")),
+        "registry_sessions": copy.deepcopy(registry.get("sessions", [])),
+        "registry_orquestador_activo": registry.get("orquestador_activo"),
+        "registry_cadena_consulta": copy.deepcopy(registry.get("cadena_consulta")),
+        "registry_actualizado": registry.get("actualizado"),
+    }
+
+
 MOTOR = Path()
 W = None
 FILES = ("flight_roster.json", "session_registry.json", "roster_changes.jsonl")
@@ -469,7 +548,48 @@ def phase_a(fl, a, backups, actor):
     """Run phase A behind the suite barrier and leave its marker for phase B."""
     paths, override = _start_relevo(fl, "A", actor, a)
     try:
+        roster_before = W._read_roster(Path(fl) / "flight_roster.json")
+        registry_before = load_registry(Path(fl) / "session_registry.json")
         _phase_a_impl(fl, a, backups, actor)
+        roster_path = Path(fl) / "flight_roster.json"
+        registry_path = Path(fl) / "session_registry.json"
+        log_path = Path(fl) / "roster_changes.jsonl"
+        phase_a_ts = now()
+        phase_a_dt = _parse_ts(phase_a_ts)
+        backup_paths = {
+            path.name: str(
+                Path(backups)
+                / (path.name + f".pre_rotacion_{a.in_code.lower().replace('-', '')}")
+            )
+            for path in (roster_path, registry_path, log_path)
+        }
+        previous = _read_journal(fl) if _journal_path(fl).exists() else {}
+        _write_journal(
+            _journal_path(fl),
+            {
+                "relevo_id": previous.get(
+                    "relevo_id", f"{a.out_code}->{a.in_code}:{a.in_thread}"
+                ),
+                "out_code": a.out_code,
+                "out_thread": a.out_thread,
+                "in_code": a.in_code,
+                "in_thread": a.in_thread,
+                "phase_a_ts": phase_a_ts,
+                "ack_deadline": (
+                    phase_a_dt + datetime.timedelta(seconds=900)
+                ).isoformat(timespec="seconds"),
+                "version_after_a": orchestrator_entry(
+                    W._read_roster(roster_path)["active_roles"]
+                )["version"],
+                "backup_hashes": {
+                    name: sha(path) for name, path in backup_paths.items()
+                },
+                "backup_paths": backup_paths,
+                "snapshot": _snapshot_for_rollback(roster_before, registry_before),
+                "consumed_nonces": previous.get("consumed_nonces", {}),
+                "state": "A_DONE",
+            },
+        )
         if override is not None:
             _append_override(Path(fl) / "roster_changes.jsonl", override)
     except Exception:

@@ -1099,6 +1099,53 @@ def test_apply_phase_a_validates_real_package_and_writes(tmp_path: Path) -> None
     assert after != before
 
 
+@pytest.mark.parametrize(
+    "state", ["A_DONE", "B_INTENT", "B_DONE", "RB_INTENT", "RB_DONE"]
+)
+@pytest.mark.parametrize("fault_point", ["before", "after"])
+def test_relevo_journal_transition_property_is_atomic_and_replayable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    fault_point: str,
+) -> None:
+    """T0: every journal state survives a failure and a replay.
+
+    Before: an isolated flight directory contains no live journal.
+    During: inject a failure immediately before or after the atomic replace,
+        then replay the same transition.
+    After: the journal is one of the canonical states and replay converges to
+        byte-identical content without leaving a temporary file.
+    """
+    module = _load_module()
+    journal_path = tmp_path / "flight" / "relevo_journal.json"
+    journal_path.parent.mkdir()
+    payload = {
+        "relevo_id": "fixture-relevo",
+        "phase_a_ts": "2026-12-13T10:00:00+00:00",
+        "state": state,
+        "active_ts": "2026-12-13T10:01:00+00:00",
+    }
+    real_replace = module.os.replace
+
+    def failing_replace(source: str | bytes, target: str | bytes) -> None:
+        if fault_point == "before":
+            raise OSError("fault before journal replace")
+        real_replace(source, target)
+        raise OSError("fault after journal replace")
+
+    monkeypatch.setattr(module.os, "replace", failing_replace)
+    with pytest.raises(OSError):
+        module._write_journal(journal_path, payload)
+    monkeypatch.setattr(module.os, "replace", real_replace)
+    module._write_journal(journal_path, payload)
+    first = journal_path.read_bytes()
+    module._write_journal(journal_path, payload)
+    assert journal_path.read_bytes() == first
+    assert module._read_journal(tmp_path / "flight")["state"] == state
+    assert not journal_path.with_name("relevo_journal.json.tmp").exists()
+
+
 @pytest.mark.parametrize("invalid_kind", ["mismatch", "empty"])
 def test_apply_phase_a_rejects_real_arranque_rc_without_writing(
     tmp_path: Path, invalid_kind: str
