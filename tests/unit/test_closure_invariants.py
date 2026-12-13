@@ -456,13 +456,37 @@ class TestBootstrapEvidenceExclusion:
         assert warnings == []
 
     def test_state_changed_bootstrap_only_remains_warning(self, tmp_path):
-        """Bootstrap STATE_CHANGED was already a warning via the normal branch."""
+        """Bootstrap STATE_CHANGED preserves the existing drift warning."""
         mod = _load_closure_invariants()
         bus = _real_event_bus(tmp_path)
         assert _emit_bootstrap_event(bus) is not None
 
-        # Before WOT-2026-273 this case warned through the existing state-event
-        # drift branch; the private predicate keeps it a warning explicitly.
+        # The real bootstrap event is itself STATE_CHANGED, so the new
+        # no-state-event predicate is intentionally not activated here.
+        errors, warnings = mod.check_post_closure_state_changed(
+            bus, TICKET, "COMPLETED"
+        )
+
+        assert errors == []
+        assert warnings == [
+            "STATE_CHANGED to_state='IN_PROGRESS' differs from log_status='COMPLETED'"
+        ]
+
+    def test_state_changed_synthetic_bootstrap_without_state_event_warns(
+        self, tmp_path
+    ):
+        mod = _load_closure_invariants()
+        bus = _real_event_bus(tmp_path)
+        assert (
+            bus.emit(
+                event_type="SESSION_CLOSE_RECORDED",
+                ticket_id=TICKET,
+                actor="SUPERVISOR",
+                payload={"source": "bootstrap"},
+            )
+            is not None
+        )
+
         errors, warnings = mod.check_post_closure_state_changed(
             bus, TICKET, "COMPLETED"
         )

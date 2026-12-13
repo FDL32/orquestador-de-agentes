@@ -286,26 +286,28 @@ def check_post_closure_state_changed(
     errors: list[str] = []
     warnings: list[str] = []
     state_event = event_bus.latest_event(ticket_id=plan_id, event_type="STATE_CHANGED")
-    state = _has_worked_ticket_events(event_bus, plan_id)
-    if state is BusTicketEventState.READ_FAILED:
-        errors.append(
-            f"INVARIANT: bus read FAILED while checking STATE_CHANGED for "
-            f"ticket {plan_id}: events store unreadable, absence cannot "
-            "be verified"
-        )
-    elif state is BusTicketEventState.WITHOUT_EVENTS:
-        if _has_only_bootstrap_evidence(event_bus, plan_id):
+    if not state_event:
+        state = _has_worked_ticket_events(event_bus, plan_id)
+        if state is BusTicketEventState.READ_FAILED:
+            errors.append(
+                f"INVARIANT: bus read FAILED while checking STATE_CHANGED for "
+                f"ticket {plan_id}: events store unreadable, absence cannot "
+                "be verified"
+            )
+        elif state is BusTicketEventState.WITH_EVENTS:
+            errors.append(
+                f"INVARIANT: Missing STATE_CHANGED event for ticket {plan_id}"
+            )
+        elif _has_only_bootstrap_evidence(event_bus, plan_id):
             warnings.append(
                 f"Ticket {plan_id} has only bootstrap evidence in the bus; "
                 "cannot verify STATE_CHANGED"
             )
-        elif not state_event:
+        else:
             warnings.append(
                 f"Cannot verify STATE_CHANGED for ticket {plan_id}: "
                 "runtime bus has no events for this ticket (bus absent in this context)"
             )
-    elif not state_event:
-        errors.append(f"INVARIANT: Missing STATE_CHANGED event for ticket {plan_id}")
     else:
         bus_state = state_event.payload.get("to_state")
         if bus_state and bus_state != log_status:
