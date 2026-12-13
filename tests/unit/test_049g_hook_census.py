@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import sys
 from pathlib import Path
 
 from scripts import check_guard_wiring as cgw
+
+
+_ROOT = Path(__file__).resolve().parents[2]
+cge = None
 
 
 def _make_motor(root: Path, config_yaml: str, extra_scripts: dict[str, str]) -> Path:
@@ -29,15 +35,34 @@ CONFIG_UNREGISTERED = (
 )
 
 
-REAL_SETTINGS_COMMANDS = [
-    "python -c \"import sys,json,subprocess; from pathlib import Path; r=next((p for p in [Path('.').resolve()]+list(Path('.').resolve().parents) if (p/'.claude').exists()),Path('.').resolve()); e=r/'.agent'/'hooks'/'claude_guard_entry.py'; l=r/'.agent'/'config'/'motor_destination_link.json'; e=e if e.exists() else ((Path(json.loads(l.read_text(encoding='utf-8-sig'))['motor_root'])/'.agent'/'hooks'/'claude_guard_entry.py') if l.exists() else e); sys.exit(subprocess.run([sys.executable,str(e)],input=sys.stdin.buffer.read(),cwd=str(r)).returncode) if e.exists() else (sys.stderr.write('SECURITY HOOK INACTIVE: claude_guard_entry.py not found; write blocked (fail-closed).'),sys.exit(2))\"",
-    "python -c \"import sys,json,subprocess; from pathlib import Path; r=next((p for p in [Path('.').resolve()]+list(Path('.').resolve().parents) if (p/'.claude').exists()),Path('.').resolve()); e=r/'.agent'/'hooks'/'native_post_tool_hook.py'; l=r/'.agent'/'config'/'motor_destination_link.json'; e=e if e.exists() else ((Path(json.loads(l.read_text(encoding='utf-8-sig'))['motor_root'])/'.agent'/'hooks'/'native_post_tool_hook.py') if l.exists() else e); sys.exit(subprocess.run([sys.executable,str(e)],input=sys.stdin.buffer.read(),cwd=str(r)).returncode) if e.exists() else (sys.stderr.write('HOOK INACTIVE: native_post_tool_hook.py not found; hook failed (fail-closed).'),sys.exit(2))\"",
-    "python -c \"import sys,json,subprocess; from pathlib import Path; r=next((p for p in [Path('.').resolve()]+list(Path('.').resolve().parents) if (p/'.claude').exists()),Path('.').resolve()); e=r/'.agent'/'hooks'/'pre_compact_hook.py'; l=r/'.agent'/'config'/'motor_destination_link.json'; e=e if e.exists() else ((Path(json.loads(l.read_text(encoding='utf-8-sig'))['motor_root'])/'.agent'/'hooks'/'pre_compact_hook.py') if l.exists() else e); sys.exit(subprocess.run([sys.executable,str(e)],input=sys.stdin.buffer.read(),cwd=str(r)).returncode) if e.exists() else (sys.stderr.write('HOOK INACTIVE: pre_compact_hook.py not found; hook failed (fail-closed).'),sys.exit(2))\"",
-    "python -c \"import sys,json,subprocess; from pathlib import Path; r=next((p for p in [Path('.').resolve()]+list(Path('.').resolve().parents) if (p/'.claude').exists()),Path('.').resolve()); e=r/'scripts'/'encoding_post_write_hook.py'; l=r/'.agent'/'config'/'motor_destination_link.json'; e=e if e.exists() else ((Path(json.loads(l.read_text(encoding='utf-8-sig'))['motor_root'])/'scripts'/'encoding_post_write_hook.py') if l.exists() else e); sys.exit(subprocess.run([sys.executable,str(e)],input=sys.stdin.buffer.read(),cwd=str(r)).returncode) if e.exists() else (sys.stderr.write('HOOK INACTIVE: encoding_post_write_hook.py not found; hook failed (fail-closed).'),sys.exit(2))\"",
-    "python -c \"import sys,json,subprocess; from pathlib import Path; r=next((p for p in [Path('.').resolve()]+list(Path('.').resolve().parents) if (p/'.claude').exists()),Path('.').resolve()); e=r/'.agent'/'hooks'/'native_stop_hook.py'; l=r/'.agent'/'config'/'motor_destination_link.json'; e=e if e.exists() else ((Path(json.loads(l.read_text(encoding='utf-8-sig'))['motor_root'])/'.agent'/'hooks'/'native_stop_hook.py') if l.exists() else e); sys.exit(subprocess.run([sys.executable,str(e)],input=sys.stdin.buffer.read(),cwd=str(r)).returncode) if e.exists() else (sys.stderr.write('HOOK INACTIVE: native_stop_hook.py not found; hook failed (fail-closed).'),sys.exit(2))\"",
-    "python -c \"import sys,json,subprocess; from pathlib import Path; r=next((p for p in [Path('.').resolve()]+list(Path('.').resolve().parents) if (p/'.claude').exists()),Path('.').resolve()); e=r/'.agent'/'hooks'/'subagent_stop_hook.py'; l=r/'.agent'/'config'/'motor_destination_link.json'; e=e if e.exists() else ((Path(json.loads(l.read_text(encoding='utf-8-sig'))['motor_root'])/'.agent'/'hooks'/'subagent_stop_hook.py') if l.exists() else e); sys.exit(subprocess.run([sys.executable,str(e)],input=sys.stdin.buffer.read(),cwd=str(r)).returncode) if e.exists() else (sys.stderr.write('HOOK INACTIVE: subagent_stop_hook.py not found; hook failed (fail-closed).'),sys.exit(2))\"",
-    "python -c \"import sys,json,subprocess; from pathlib import Path; r=next((p for p in [Path('.').resolve()]+list(Path('.').resolve().parents) if (p/'.claude').exists()),Path('.').resolve()); e=r/'.agent'/'hooks'/'session_start_hook.py'; l=r/'.agent'/'config'/'motor_destination_link.json'; e=e if e.exists() else ((Path(json.loads(l.read_text(encoding='utf-8-sig'))['motor_root'])/'.agent'/'hooks'/'session_start_hook.py') if l.exists() else e); sys.exit(subprocess.run([sys.executable,str(e)],input=sys.stdin.buffer.read(),cwd=str(r)).returncode) if e.exists() else print(json.dumps({'hookSpecificOutput':{'hookEventName':'SessionStart','additionalContext':'Memoria del proyecto NO disponible en este arranque: session_start_hook.py no encontrado en este destino (ni via motor_destination_link.json). Sesion continua sin contexto automatico (fail-open deliberado, WOT-2026-058a). Carga manual: python scripts/memory_context.py --bootstrap si el script existe.'},'systemMessage':'SessionStart degradado: hook de memoria ausente en este destino; la sesion continua sin memoria automatica (fail-open deliberado, WOT-2026-058a).'}))\"",
-]
+def _derive_real_settings_commands() -> list[str]:
+    """Before: the settings hook commands must mirror their canonical sources.
+
+    During: call each generator from the loaded canonical guard-entry module.
+    After: return the seven commands in settings.json order.
+    """
+    global cge
+    if cge is None:
+        spec = importlib.util.spec_from_file_location(
+            "test_049g_claude_guard_entry",
+            _ROOT / ".agent" / "hooks" / "claude_guard_entry.py",
+        )
+        cge = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = cge
+        spec.loader.exec_module(cge)
+
+    return [
+        cge.canonical_hook_command(),
+        cge.canonical_command_for("native_post_tool_hook.py"),
+        cge.canonical_command_for("pre_compact_hook.py"),
+        cge.canonical_command_for("encoding_post_write_hook.py", parent="scripts"),
+        cge.canonical_command_for("native_stop_hook.py"),
+        cge.canonical_command_for("subagent_stop_hook.py"),
+        cge.canonical_session_start_command(),
+    ]
+
+
+REAL_SETTINGS_COMMANDS = _derive_real_settings_commands()
 
 
 def _write_settings(root: Path, commands: list[str]) -> None:
@@ -51,6 +76,44 @@ def _write_settings(root: Path, commands: list[str]) -> None:
     (root / ".claude" / "settings.json").write_text(
         json.dumps(settings), encoding="utf-8"
     )
+
+
+def test_049g_real_settings_commands_derive_from_canonical_generators() -> None:
+    """The seven fixture commands match generators and retain their shape."""
+    expected = [
+        cge.canonical_hook_command(),
+        cge.canonical_command_for("native_post_tool_hook.py"),
+        cge.canonical_command_for("pre_compact_hook.py"),
+        cge.canonical_command_for("encoding_post_write_hook.py", parent="scripts"),
+        cge.canonical_command_for("native_stop_hook.py"),
+        cge.canonical_command_for("subagent_stop_hook.py"),
+        cge.canonical_session_start_command(),
+    ]
+    expected_scripts = (
+        "claude_guard_entry.py",
+        "native_post_tool_hook.py",
+        "pre_compact_hook.py",
+        "encoding_post_write_hook.py",
+        "native_stop_hook.py",
+        "subagent_stop_hook.py",
+        "session_start_hook.py",
+    )
+
+    assert expected == REAL_SETTINGS_COMMANDS
+    for command, script in zip(REAL_SETTINGS_COMMANDS, expected_scripts, strict=True):
+        assert command.startswith('python -c "')
+        assert script in command
+
+
+def test_049g_real_settings_commands_follow_session_start_generator(
+    monkeypatch,
+) -> None:
+    """Changing the canonical SessionStart generator updates derived commands."""
+    monkeypatch.setattr(
+        cge, "canonical_session_start_command", lambda: "CENTINELA_TEST_B03"
+    )
+
+    assert _derive_real_settings_commands()[6] == "CENTINELA_TEST_B03"
 
 
 def test_049g_settings_realistic_seven_commands_are_exactly_seven_hooks(
