@@ -247,6 +247,42 @@ def test_phase_b_missing_threads_fails_closed_without_writes(tmp_path: Path):
     assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
 
 
+def test_phase_b_rejects_roster_identity_mismatch_without_writes(tmp_path: Path):
+    """B rejects a roster entrant whose thread differs from the requested one."""
+    module, fl, args = _a_fixture(tmp_path)
+    roster = _read(fl / "flight_roster.json")
+    module.orchestrator_entry(roster["active_roles"])["threadId"] = "mcp:foreign"
+    _write_json(fl / "flight_roster.json", roster)
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(module.RotationRejectedError, match="identidad entrante"):
+        module.phase_b(fl, args, "TEST")
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+
+
+@pytest.mark.parametrize(
+    ("estado", "thread_id", "message"),
+    [
+        ("ACTIVO", "mcp:foreign", "identidad entrante"),
+        ("ACTIVO", IN_THREAD, "estado no es PENDIENTE_ACK"),
+        ("SALIENTE_MUERTO", IN_THREAD, "estado no es PENDIENTE_ACK"),
+    ],
+)
+def test_phase_b_rejects_foreign_or_invalid_roster_state_without_writes(
+    tmp_path: Path, estado: str, thread_id: str, message: str
+):
+    """B requires the A_DONE roster identity and PENDIENTE_ACK state."""
+    module, fl, args = _a_fixture(tmp_path)
+    roster = _read(fl / "flight_roster.json")
+    entry = module.orchestrator_entry(roster["active_roles"])
+    entry["threadId"] = thread_id
+    entry["estado"] = estado
+    _write_json(fl / "flight_roster.json", roster)
+    before = {name: (fl / name).read_bytes() for name in HELPERS.FILES}
+    with pytest.raises(module.RotationRejectedError, match=message):
+        module.phase_b(fl, args, "TEST")
+    assert {name: (fl / name).read_bytes() for name in HELPERS.FILES} == before
+
+
 def test_phase_b_rejects_expired_phase_a_window_without_writes(tmp_path: Path):
     """B rejects an expired phase-A journal before validating or writing ACK effects."""
     module, fl, args = _a_fixture(tmp_path, expired=True)
