@@ -219,6 +219,9 @@ def _make_fixtures(
         },
     )
     (fl_dir / "roster_changes.jsonl").write_text("", encoding="utf-8")
+    design_dir = fl_dir / "diseno"
+    design_dir.mkdir()
+    (design_dir / "fixture.md").write_text("# Fixture order\n", encoding="utf-8")
     return fl_dir
 
 
@@ -239,7 +242,7 @@ def _make_relevo_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
     _write_json(registry_path, registry)
 
     design_dir = fl_dir / "diseno"
-    design_dir.mkdir()
+    design_dir.mkdir(exist_ok=True)
     template = (
         MOTOR_ROOT / "prompts" / "vuelo_pilares_templates" / "ARRANQUE_PLANTILLA.md"
     ).read_text(encoding="utf-8")
@@ -308,15 +311,23 @@ def _make_relevo_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
     return fl_dir, package, handoff
 
 
-def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    *args: str, inject_defaults: bool = True
+) -> subprocess.CompletedProcess[str]:
     """Run the delivered module as a real subprocess.
 
     Before: args contains a complete CLI invocation after the module path.
     During: executes the module with the current test interpreter.
     After: returns captured stdout, stderr, and the literal process return code.
     """
+    cli_args = list(args)
+    if inject_defaults:
+        if "--actor-thread" not in cli_args:
+            cli_args.extend(["--actor-thread", "mcp:supervisor-thread"])
+        if "--approved-by" not in cli_args:
+            cli_args.extend(["--approved-by", "order:fixture#anchor"])
     return subprocess.run(
-        [sys.executable, str(MODULE_PATH), *args],
+        [sys.executable, str(MODULE_PATH), *cli_args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -341,8 +352,14 @@ def _make_phase_a_args(**overrides: object):
         "package": "fixture",
         "approved_by": "fixture",
         "reason": "test",
+        "actor_thread": "mcp:supervisor-thread",
     }
     base.update(overrides)
+    if "actor_thread" not in overrides and overrides.get("out_thread") == IN_THREAD:
+        # A completed relay promotes the previous outgoing coordinator to the
+        # supervisor role.  The immutable rollback tests import this helper and
+        # use ``out_thread=IN_THREAD`` for their second relay.
+        base["actor_thread"] = OUT_THREAD
     return type("Args", (), base)()
 
 
@@ -1317,3 +1334,174 @@ def test_apply_phase_a_rejects_corrupt_signed_state_without_writing(
         name: (fl_dir / name).read_bytes()
         for name in ("flight_roster.json", "session_registry.json")
     } == before
+
+
+def test_phase_actions_require_actor_thread_before_any_write(tmp_path: Path) -> None:
+    """Actor actions reject a missing or blank actor_thread before mutation.
+
+    Before: isolated fixtures are intact and argument objects omit or blank the
+        actor_thread attribute.
+    During: invoke phase A, phase B, and rollback through their public APIs.
+    After: every action raises RotationRejectedError without changing the three
+        rotation artifacts or creating a relevo marker.
+    """
+    module = _load_module_under_test()
+    fl_dir = _make_fixtures(tmp_path)
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    base = _make_phase_a_args()
+    no_attribute = type(
+        "NoActorThread",
+        (),
+        {
+            key: value
+            for key, value in base.__class__.__dict__.items()
+            if not key.startswith("__") and key != "actor_thread"
+        },
+    )()
+    cases = [
+        no_attribute,
+        _make_phase_a_args(actor_thread=""),
+        _make_phase_a_args(actor_thread="   "),
+    ]
+    for args in cases:
+        before = {name: (fl_dir / name).read_bytes() for name in FILES}
+        with pytest.raises(module.RotationRejectedError):
+            module.phase_a(fl_dir, args, backups_dir, "TEST")
+        with pytest.raises(module.RotationRejectedError):
+            module.phase_b(fl_dir, args, "TEST")
+        with pytest.raises(module.RotationRejectedError):
+            module.rollback(fl_dir, args, "TEST")
+        assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+
+
+def test_phase_a_pre_guard_uses_real_supervisor_identity(tmp_path: Path) -> None:
+    """PRE-A rejects a non-supervisor actor thread without mutating fixtures.
+
+    Before: the real checker fixture names mcp:supervisor-thread as supervisor.
+    During: phase A runs with a different actor_thread and invokes the checker.
+    After: the checker rejection is surfaced and all rotation bytes remain equal.
+    """
+    module = _load_module_under_test()
+    fl_dir = _make_fixtures(tmp_path)
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    args = _make_phase_a_args(actor_thread="mcp:not-the-supervisor")
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+
+    with pytest.raises(module.RotationRejectedError, match="PRE-A"):
+        module.phase_a(fl_dir, args, backups_dir, "TEST")
+
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+    assert not module._coordination.resolve_coordination_paths(
+        fl_dir
+    ).relevo_lock.exists()
+
+
+def test_phase_a_records_actor_and_phase_b_crosses_journal_and_ack(
+    tmp_path: Path,
+) -> None:
+    """A records actor identity and B rejects a mismatched ACK before writing.
+
+    Before: a real temporary roster and registry accept the supervisor actor.
+    During: phase A records identity, then B receives an ACK naming another actor.
+    After: the journal and ledger expose A's identity and B rejects without edits.
+    """
+    module = _load_module_under_test()
+    fl_dir = _make_fixtures(tmp_path)
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    args = _make_phase_a_args()
+    module.phase_a(fl_dir, args, backups_dir, "TEST")
+    journal = module._read_journal(fl_dir)
+    assert journal["actor_thread"] == args.actor_thread
+    assert journal["actor_code"] == "TEST"
+    records = [
+        json.loads(line)
+        for line in (fl_dir / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    actor_record = next(row for row in records if row["change"] == "actor_identity")
+    assert actor_record["actor_thread"] == args.actor_thread
+    assert actor_record["actor_code"] == "TEST"
+
+    before_actor_mismatch = {name: (fl_dir / name).read_bytes() for name in FILES}
+    args.actor_thread = "mcp:foreign-actor"
+    with pytest.raises(module.RotationRejectedError, match="actor"):
+        module.phase_b(fl_dir, args, "TEST")
+    assert {
+        name: (fl_dir / name).read_bytes() for name in FILES
+    } == before_actor_mismatch
+    args.actor_thread = "mcp:supervisor-thread"
+
+    receipt = fl_dir / "diseno" / f"RECIBO_ACK_{args.in_code}.json"
+    _write_json(
+        receipt,
+        {
+            "relevo_id": journal["relevo_id"],
+            "out_code": args.out_code,
+            "out_thread": args.out_thread,
+            "in_code": args.in_code,
+            "in_thread": args.in_thread,
+            "ack_ts": journal["phase_a_ts"],
+            "nonce": "actor-cross-test",
+            "by": "SUP-1",
+            "actor_thread": "mcp:foreign-actor",
+            "actor_code": "FOREIGN",
+        },
+    )
+    args.ack_receipt = str(receipt)
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+    before_journal = (fl_dir / "relevo_journal.json").read_bytes()
+    with pytest.raises(module.RotationRejectedError, match="actor"):
+        module.phase_b(fl_dir, args, "TEST")
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+    assert (fl_dir / "relevo_journal.json").read_bytes() == before_journal
+
+
+def test_main_requires_actor_thread_and_rejects_freeform_approved_by(
+    tmp_path: Path,
+) -> None:
+    """CLI authority flags reject omission and free-form approval text.
+
+    Before: a valid temporary fixture is available for a rehearsal command.
+    During: invoke the real CLI once without actor_thread and once with prose.
+    After: argparse rejects the missing actor and validation rejects the prose.
+    """
+    fl_dir = _make_fixtures(tmp_path)
+    common = [
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(tmp_path / "backups"),
+        "--approved-by",
+        "order:fixture#anchor",
+        "--rehearsal",
+    ]
+    missing_actor = _run_cli(*common, inject_defaults=False)
+    assert missing_actor.returncode == 2
+    assert "actor-thread" in missing_actor.stderr
+
+    freeform = _run_cli(
+        *common,
+        "--actor-thread",
+        "mcp:supervisor-thread",
+        "--approved-by",
+        "supervisora por contexto",
+    )
+    assert freeform.returncode == 3
+    assert "approved-by" in freeform.stdout + freeform.stderr
+
+    missing_order = _run_cli(
+        *common,
+        "--actor-thread",
+        "mcp:supervisor-thread",
+        "--approved-by",
+        "order:missing#anchor",
+    )
+    assert missing_order.returncode == 3
+    assert "source inexistente" in missing_order.stdout + missing_order.stderr

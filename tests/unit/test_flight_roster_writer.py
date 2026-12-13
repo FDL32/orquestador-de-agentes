@@ -1271,6 +1271,8 @@ class TestCliRotation:
                 "mcp:diferente",
                 "--excepcion",
                 "supervisor efectivo distinto",
+                "--excepcion-message-id",
+                "11111111-2222-3333-4444-555555555555",
                 "--changes-log",
                 str(changes_p),
                 "--actor",
@@ -1548,12 +1550,14 @@ class TestWriteSupervisor:
             actor="test",
             reason="supervisor efectivo distinto",
             excepcion="supervisor efectivo distinto del predecesor",
+            excepcion_message_id="11111111-2222-3333-4444-555555555555",
         )
 
         assert result["active_roles"]["supervisor"]["threadId"] == "mcp:sup-diferente"
         exc = result["excepcion_supervisor"]
         assert exc["motivo"] == "supervisor efectivo distinto del predecesor"
         assert exc["coordinadora_threadId"] == "mcp:orq-previo"
+        assert exc["messageId"] == "11111111-2222-3333-4444-555555555555"
 
     def test_write_supervisor_after_excepcion_cleans_excepcion(self, tmp_path):
         """DoD 1: rotation without excepcion after a previous one -> clears excepcion."""
@@ -2644,6 +2648,47 @@ class TestT2RequiredException:
                 excepcion="   ",  # whitespace only -> normalized to absent
             )
 
+    def test_excepcion_requires_message_id_and_preserves_it(self, tmp_path):
+        """The exception gate rejects omission before publishing the roster.
+
+        Before: a real roster permits a supervisor exception rotation.
+        During: call write_supervisor once without and once with a UUID36 messageId.
+        After: omission raises without bytes changing and the valid write stores the
+            exact approved messageId.
+        """
+        from scripts.flight_roster_writer import (
+            RosterInvalidSupervisor,
+            write_supervisor,
+        )
+
+        roster_p = TestWriteSupervisor()._make_roster_with_predecessor(
+            tmp_path, "mcp:orq-previo", "mcp:sup-viejo", "mcp:sup-antiguo"
+        )
+        changes_p = tmp_path / "roster_changes.jsonl"
+        changes_p.write_text("", encoding="utf-8")
+        before = roster_p.read_bytes(), changes_p.read_bytes()
+        kwargs = {
+            "changes_log_path": changes_p,
+            "actor": "test",
+            "reason": "actor exception",
+            "excepcion": "user-msg:11111111-2222-3333-4444-555555555555",
+        }
+        with pytest.raises(RosterInvalidSupervisor):
+            write_supervisor(roster_p, "mcp:sup-diferente", "diff-code", **kwargs)
+        assert (roster_p.read_bytes(), changes_p.read_bytes()) == before
+
+        result = write_supervisor(
+            roster_p,
+            "mcp:sup-diferente",
+            "diff-code",
+            excepcion_message_id="11111111-2222-3333-4444-555555555555",
+            **kwargs,
+        )
+        assert (
+            result["excepcion_supervisor"]["messageId"]
+            == "11111111-2222-3333-4444-555555555555"
+        )
+
     def test_rotation_orquestador_without_predecessor_and_no_exception_raises(
         self, tmp_path
     ):
@@ -3044,7 +3089,12 @@ def _sweep_flag_cells() -> list:  # noqa: C901
                     if d[n]:
                         flags += [_SWEEP_OPT[n], val[n]]
                 if exc:
-                    flags += ["--excepcion", "motivo-x"]
+                    flags += [
+                        "--excepcion",
+                        "motivo-x",
+                        "--excepcion-message-id",
+                        "11111111-2222-3333-4444-555555555555",
+                    ]
                 role_complete = bool(d["role"] and d["estado"])
                 role_any = bool(d["role"] or d["estado"])
                 rot_any = bool(d["thread"] or d["code"])

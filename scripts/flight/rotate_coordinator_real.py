@@ -17,6 +17,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -61,6 +62,134 @@ except Exception as _role_key_exc:
 
 class RotationRejectedError(ValueError):
     """Raised when phase_a cannot compute a valid previous-supervisor identity."""
+
+
+ACTOR_ROLE_SUPERVISOR = "supervisor"
+_UUID36_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_ORDER_APPROVAL_RE = re.compile(
+    r"^order:(?P<source>[A-Za-z0-9][A-Za-z0-9_.-]{2,127})#"
+    r"(?P<anchor>[A-Za-z0-9][A-Za-z0-9_.-]{0,63})$"
+)
+
+
+def _require_actor_thread(args, phase: str) -> str:
+    """Require a non-empty actor thread before a phase can acquire a marker.
+
+    Before: ``args`` may be a CLI namespace or a programmatic lightweight object.
+    During: read actor_thread with ``getattr`` and reject missing/blank values.
+    After: return the explicit thread identity or raise RotationRejectedError
+        without touching any rotation artifact.
+    """
+    value = getattr(args, "actor_thread", None)
+    if not isinstance(value, str) or not value.strip():
+        raise RotationRejectedError(
+            f"identidad actor incompleta: actor_thread ausente en fase {phase}"
+        )
+    return value
+
+
+def _validate_journal_actor(journal: dict, args, actor: str) -> None:
+    """Cross the executing actor against the identity recorded by phase A.
+
+    Before: ``journal`` is the durable A/B record and args/actor identify the
+        caller attempting B or rollback.
+    During: compare both actor_thread and actor_code without consulting POST-A
+        roster identity as a substitute.
+    After: return only for an exact match; otherwise reject before writes.
+    """
+    recorded_thread = journal.get("actor_thread")
+    recorded_code = journal.get("actor_code")
+    requested_thread = _require_actor_thread(args, "B/RB")
+    if (
+        not isinstance(recorded_thread, str)
+        or not recorded_thread
+        or recorded_thread != requested_thread
+        or not isinstance(recorded_code, str)
+        or not recorded_code
+        or recorded_code != actor
+    ):
+        raise RotationRejectedError("actor de fase A no coincide con el ejecutor")
+
+
+def _append_actor_identity_record(
+    path: Path, *, actor: str, actor_thread: str, relevo_id: str
+) -> None:
+    """Append the structured A actor identity to roster_changes.jsonl."""
+    payload = {
+        "ts": now(),
+        "by": actor,
+        "change": "actor_identity",
+        "detail": f"relevo_id={relevo_id}; ejecutor de fase A",
+        "reason": "identidad explicita de actor de relevo",
+        "relevo_id": relevo_id,
+        "actor_thread": actor_thread,
+        "actor_code": actor,
+    }
+    try:
+        with Path(path).open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except (OSError, TypeError, ValueError) as exc:
+        raise RotationRejectedError(
+            "no se pudo registrar la identidad de fase A"
+        ) from exc
+
+
+def _load_user_msgs_module():
+    """Load the FLT read-only message validator without a package-cycle import."""
+    try:
+        return importlib.import_module("scripts.flight.user_msgs")
+    except (ImportError, ModuleNotFoundError):
+        path = Path(__file__).resolve().with_name("user_msgs.py")
+        spec = importlib.util.spec_from_file_location("flight_user_msgs", path)
+        if spec is None or spec.loader is None:
+            raise ImportError("no se pudo cargar user_msgs.py") from None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+
+
+def _validate_user_msg_value(value: str, flag: str) -> str:
+    """Validate ``user-msg:<UUID36>`` and return the raw UUID36 messageId."""
+    prefix = "user-msg:"
+    if not isinstance(value, str) or not value.startswith(prefix):
+        raise RotationRejectedError(f"{flag} debe tener forma user-msg:<messageId>")
+    message_id = value[len(prefix) :]
+    if _UUID36_RE.fullmatch(message_id) is None:
+        raise RotationRejectedError(f"{flag} tiene messageId con formato invalido")
+    decision = _load_user_msgs_module().validate_user_message_id(message_id)
+    if not decision.valid:
+        raise RotationRejectedError(f"{flag} rechazado: {decision.code}")
+    return message_id
+
+
+def _validate_approved_by(value: str, flight_dir: Path) -> str:
+    """Validate the two auditable approved-by forms against flight evidence."""
+    if not isinstance(value, str) or not value:
+        raise RotationRejectedError("--approved-by es obligatorio")
+    if value.startswith("user-msg:"):
+        _validate_user_msg_value(value, "--approved-by")
+        return value
+    match = _ORDER_APPROVAL_RE.fullmatch(value)
+    if match is None:
+        raise RotationRejectedError(
+            "--approved-by solo acepta user-msg:<messageId> u order:<source-id>#<anchor>"
+        )
+    source = match.group("source")
+    order_file = flight_dir / "diseno" / f"{source}.md"
+    if not order_file.is_file():
+        raise RotationRejectedError("--approved-by order source inexistente")
+    return value
+
+
+def _validate_exception_actor_msgid(value: str | None) -> str | None:
+    """Validate the optional actor exception and return its raw messageId."""
+    if value is None:
+        return None
+    return _validate_user_msg_value(value, "--excepcion-actor-msgid")
 
 
 _JOURNAL_STATES = frozenset({"A_DONE", "B_INTENT", "B_DONE", "RB_INTENT", "RB_DONE"})
@@ -196,6 +325,17 @@ def _validate_ack(fl, args, journal, now_value):  # noqa: C901
     for key in ("out_code", "out_thread", "in_code", "in_thread"):
         if receipt[key] != getattr(args, key):
             raise RotationRejectedError("identidad del recibo ACK no coincide")
+    has_actor_fields = "actor_thread" in receipt or "actor_code" in receipt
+    if has_actor_fields:
+        if any(
+            not isinstance(receipt.get(key), str) or not receipt[key].strip()
+            for key in ("actor_thread", "actor_code")
+        ):
+            raise RotationRejectedError("identidad actor del recibo ACK incompleta")
+        if receipt["actor_thread"] != journal.get("actor_thread") or receipt[
+            "actor_code"
+        ] != journal.get("actor_code"):
+            raise RotationRejectedError("actor del recibo ACK no coincide con fase A")
     if receipt["relevo_id"] != journal.get("relevo_id"):
         raise RotationRejectedError("relevo_id del ACK no coincide")
     phase_ts = _parse_ts(journal.get("phase_a_ts"))
@@ -296,7 +436,7 @@ def _load_coordination_module():
         from scripts import run_pytest_safe
 
         return run_pytest_safe
-    except ModuleNotFoundError:
+    except (ImportError, ModuleNotFoundError):
         path = Path(__file__).resolve().parents[1] / "run_pytest_safe.py"
         spec = importlib.util.spec_from_file_location(
             "_rotate_coordination_run_pytest_safe", path
@@ -365,15 +505,28 @@ def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:12]
 
 
-def guard(fl, acting):
+def guard(fl, acting, *, role: str | None = None):
+    """Run the real roster checker for an acting thread and optional role.
+
+    Before: ``fl`` contains a synthetic or live flight roster and ``acting`` is
+        an explicit thread identity.
+    During: invoke the checker with controlled paths and append ``--role`` when
+        the caller needs a role-specific identity check.
+    After: return the real checker return code and compact output.
+    """
     cmd = [
         sys.executable,
-        str(MOTOR / "scripts/check_roster_matches_acting_thread.py"),
+        str(
+            (MOTOR if Path() != MOTOR else Path(__file__).resolve().parents[2])
+            / "scripts/check_roster_matches_acting_thread.py"
+        ),
         "--roster-path",
         str(fl / "flight_roster.json"),
         "--acting-thread",
         acting,
     ]
+    if role is not None:
+        cmd.extend(["--role", role])
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")  # noqa: S603 - command uses controlled paths
     return r.returncode, (r.stdout + r.stderr).strip()
 
@@ -564,6 +717,14 @@ def _phase_a_impl(fl, a, backups, actor):
         reason=f"relevo planificado {a.out_code} -> {a.in_code}; ancestro_directo = supervisora previa; {reason}",
     )
     # 3) supervisor por el escritor (el vigente pasa a cadena_contexto, cabeza)
+    exception_value = getattr(a, "excepcion_actor_msgid", None)
+    exception_message_id = getattr(a, "excepcion_actor_message_id", None)
+    if (
+        exception_value
+        and exception_message_id is None
+        and exception_value.startswith("user-msg:")
+    ):
+        exception_message_id = exception_value[len("user-msg:") :]
     W.write_supervisor(
         roster_p,
         a.out_thread,
@@ -571,6 +732,8 @@ def _phase_a_impl(fl, a, backups, actor):
         changes_log_path=log_p,
         actor=actor,
         reason=f"relevo planificado {a.out_code} -> {a.in_code}; el supervisor es la coordinadora anterior (regla estructural); {reason}",
+        excepcion=exception_value,
+        excepcion_message_id=exception_message_id,
     )
 
 
@@ -595,6 +758,7 @@ def _phase_b_impl(fl, a, actor):  # noqa: C901
         raise RotationRejectedError("no hay ventana A/B tras rollback")
     if journal.get("state") not in ("A_DONE", "B_INTENT"):
         raise RotationRejectedError("no hay ventana A/B en el journal")
+    _validate_journal_actor(journal, a, actor)
 
     roster_path = Path(fl) / "flight_roster.json"
     registry_path = Path(fl) / "session_registry.json"
@@ -723,6 +887,7 @@ def _phase_b_impl(fl, a, actor):  # noqa: C901
 def _rollback_impl(fl, a, actor):  # noqa: C901
     """Revert an expired A window with durable inverse steps."""
     journal = _read_journal(fl)
+    _validate_journal_actor(journal, a, actor)
     if journal.get("state") == "RB_DONE":
         return journal
     if journal.get("state") not in {"A_DONE", "RB_INTENT"}:
@@ -942,6 +1107,12 @@ def _append_override(log_path: Path, override: dict) -> None:
 
 def phase_a(fl, a, backups, actor):
     """Run phase A behind the suite barrier and leave its marker for phase B."""
+    actor_thread = _require_actor_thread(a, "A")
+    pre_rc, pre_out = guard(fl, actor_thread, role=ACTOR_ROLE_SUPERVISOR)
+    if pre_rc != 0:
+        raise RotationRejectedError(
+            f"PRE-A actor supervisor rechazado rc={pre_rc}: {pre_out}"
+        )
     paths, override = _start_relevo(fl, "A", actor, a)
     try:
         roster_before = W._read_roster(Path(fl) / "flight_roster.json")
@@ -1006,8 +1177,16 @@ def phase_a(fl, a, backups, actor):
                 "snapshot": _snapshot_for_rollback(roster_before, registry_before),
                 "consumed_nonces": consumed_nonces,
                 "nonce_history": nonce_history,
+                "actor_thread": actor_thread,
+                "actor_code": actor,
                 "state": "A_DONE",
             },
+        )
+        _append_actor_identity_record(
+            Path(fl) / "roster_changes.jsonl",
+            actor=actor,
+            actor_thread=actor_thread,
+            relevo_id=relevo_id,
         )
         if override is not None:
             _append_override(Path(fl) / "roster_changes.jsonl", override)
@@ -1018,6 +1197,7 @@ def phase_a(fl, a, backups, actor):
 
 def phase_b(fl, a, actor):
     """Run phase B behind the suite barrier and complete the handoff marker."""
+    _require_actor_thread(a, "B")
     paths, override = _start_relevo(fl, "B", actor, a)
     try:
         _phase_b_impl(fl, a, actor)
@@ -1029,6 +1209,7 @@ def phase_b(fl, a, actor):
 
 def rollback(fl, a, actor):
     """Run the explicit expired-window rollback behind the shared marker."""
+    _require_actor_thread(a, "RB")
     paths, override = _start_relevo(fl, "RB", actor, a)
     try:
         result = _rollback_impl(fl, a, actor)
@@ -1149,8 +1330,14 @@ def main():
         help="quien ejecuta el script (la supervisora), no el saliente",
     )
     ap.add_argument(
+        "--actor-thread",
+        required=True,
+        help="hilo explicito de la supervisora que ejecuta la rotacion",
+    )
+    ap.add_argument(
         "--approved-by",
-        default="supervisora CO-9 (sin objecion; mensaje co9-co10-relevo-co11-1235)",
+        required=True,
+        help="user-msg:<messageId> o order:<source-id>#<anchor>",
     )
     ap.add_argument(
         "--reason",
@@ -1163,6 +1350,7 @@ def main():
         default=None,
         help="Permite rotar con suite viva registrando el motivo.",
     )
+    ap.add_argument("--excepcion-actor-msgid", default=None)
     ap.add_argument("--ack-receipt", default=None)
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--rehearsal", action="store_true")
@@ -1177,8 +1365,16 @@ def main():
     sys.path.insert(0, str(MOTOR / "scripts"))
     W = importlib.import_module("flight_roster_writer")
     backups_dir = Path(a.backups_dir).resolve()
-    backups_dir.mkdir(parents=True, exist_ok=True)
     real = Path(a.fl_dir)
+    try:
+        a.approved_by = _validate_approved_by(a.approved_by, real)
+        a.excepcion_actor_message_id = _validate_exception_actor_msgid(
+            a.excepcion_actor_msgid
+        )
+    except RotationRejectedError as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+    backups_dir.mkdir(parents=True, exist_ok=True)
     if a.rehearsal:
         before = {p: sha(real / p) for p in FILES}
         tmp = Path(tempfile.mkdtemp(prefix="rot_v2_"))
@@ -1209,6 +1405,8 @@ def main():
                     "ack_ts": rehearsal_journal["phase_a_ts"],
                     "nonce": f"rehearsal-{a.in_code}",
                     "by": a.actor,
+                    "actor_thread": rehearsal_journal["actor_thread"],
+                    "actor_code": rehearsal_journal["actor_code"],
                 },
                 ensure_ascii=False,
             ),
