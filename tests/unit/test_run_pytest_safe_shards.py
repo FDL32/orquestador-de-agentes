@@ -352,6 +352,13 @@ def test_serial_default_is_byte_equivalent_to_base_shape(
         "cleanup_after",
         "lock",
         "suite_preflight",
+        "run_id",
+        "collection_hash",
+        "nodeids",
+        "test_statuses",
+        "junit_sha256",
+        "xdist",
+        "runner",
     }
 
     def stable(record: dict) -> dict:

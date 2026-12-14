@@ -56,22 +56,31 @@ productores:
       parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:74)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
-    script_linea: "scripts/run_pytest_safe.py:2979"
+    script_linea: "scripts/run_pytest_safe.py:3155"
     script_contiene: "path.write_text"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:2978"
+      herramienta_linea: "scripts/run_pytest_safe.py:3153"
       herramienta_contiene: "RUN_HISTORY_MAX"
       parametro: "RUN_HISTORY_MAX=500 (tail-cap)"
 
+  - ruta_o_patron: ".agent/runtime/pytest-safe/telemetry/<sha>/<run_id>/**"
+    script_linea: "scripts/run_pytest_safe.py:2964"
+    script_contiene: "artifact_dir.mkdir"
+    dueno: "run_pytest_safe.py (WOT-2026-370i)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "WOT-2026-370i"
+      criterio_salida: "telemetria saneada ligada a SHA/run_id; la retencion y rotacion posterior quedan pendientes de un ticket especifico"
+
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-run.*"
-    script_linea: "scripts/run_pytest_safe.py:4651"
+    script_linea: "scripts/run_pytest_safe.py:4840"
     script_contiene: "write_json(LAST_RUN_JSON"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:1742"
+      herramienta_linea: "scripts/run_pytest_safe.py:1748"
       herramienta_contiene: "path.write_text"
       parametro: "sobrescritura completa por ejecucion (write_text sin append; 1 fichero vigente, sin acumulacion)"
 

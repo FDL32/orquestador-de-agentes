@@ -20,6 +20,7 @@ import argparse
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -112,6 +114,7 @@ RUNTIME_DIR = _LazyPath(lambda: AGENT_DIR.resolve() / "runtime" / "pytest-safe")
 LOCK_FILE = _LazyPath(lambda: RUNTIME_DIR.resolve() / "pytest.lock")
 LAST_RUN_LOG = _LazyPath(lambda: RUNTIME_DIR.resolve() / "last-run.log")
 LAST_RUN_JSON = _LazyPath(lambda: RUNTIME_DIR.resolve() / "last-run.json")
+TELEMETRY_DIR = _LazyPath(lambda: RUNTIME_DIR.resolve() / "telemetry")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -436,9 +439,10 @@ SHARDS_BLOCKED_MESSAGE = (
 # WOT-2026-021w: append-only run-history (one JSON line per run). Lives under the
 # already-gitignored RUNTIME_DIR (.gitignore .agent/runtime/pytest-safe/), so it
 # NEVER enters git (defense-in-depth). The record schema itself is deliberately
-# PII-scrubbed: append_run_history whitelists only counts/duration/sha/nodeids
-# and OMITS lock (pid/cwd), run_dir, command and pytest_args -- so even outside
-# git the file carries no pid/cwd/absolute paths, only relative test nodeids.
+# PII-scrubbed: append_run_history whitelists only counts/duration/sha, relative
+# nodeids, per-test states and the effective xdist regime. It OMITS lock
+# (pid/cwd), run_dir, command, pytest_args and parallel file lists -- so even
+# outside git the file carries no pid/cwd/absolute paths.
 # Tail-capped to the last RUN_HISTORY_MAX lines to bound growth. This is the
 # recolector (evidence) that WOT-2026-021x's optimizer reads; the writer is
 # fail-open (a tracker failure never aborts a pytest run).
@@ -1146,13 +1150,15 @@ class _ClockGapMonitor:
 
 
 def _start_clock_gap_monitor(level: str):
-    """Start the clock-gap monitor only for ``--level all``.
+    """Start the clock-gap monitor for every measured suite level.
 
     Before: *level* is the parsed runner level.
-    During: constructs the monitor with the call-time ``perf_counter`` seam.
-    After: returns a started monitor for ``all`` or None otherwise, fail-open.
+    During: constructs the monitor with the call-time ``perf_counter`` seam;
+        ``level`` is retained in the signature for the stable caller contract.
+    After: returns a started monitor for ``all``, ``unit`` or ``integration``;
+        monitor construction remains fail-open for unknown levels.
     """
-    if level != "all":
+    if level not in {"all", "unit", "integration"}:
         return None
     try:
         return _ClockGapMonitor(clock=time.perf_counter).start()
@@ -2830,7 +2836,164 @@ def parse_run_metrics(log_text: str) -> dict:
     return metrics
 
 
-def suite_eta_note(path: Path, level: str, args_mode: str) -> str:
+def _xdist_signature(value: object) -> tuple[bool, str, int | None, str | None]:
+    """Return the PII-free requested/effective xdist identity.
+
+    Before: *value* is an xdist metadata mapping or ``None``.
+    During: keeps only booleans, the worker count, and the known distribution
+        enum; file lists and fallback prose never enter the signature.
+    After: returns ``(requested, dist, workers, requested_value)`` with serial
+        as the conservative default for legacy history rows.
+    """
+    if not isinstance(value, dict):
+        return False, "serial", None, None
+    requested = bool(value.get("requested"))
+    enabled = bool(value.get("enabled"))
+    workers = value.get("workers") if isinstance(value.get("workers"), int) else None
+    if isinstance(workers, bool):
+        workers = None
+    dist = value.get("dist") if isinstance(value.get("dist"), str) else None
+    if dist not in {"serial", "loadfile"}:
+        dist = "loadfile" if enabled else "serial"
+    requested_value = value.get("requested_value")
+    if not isinstance(requested_value, (str, type(None))):
+        requested_value = None
+    return requested, dist, workers, requested_value
+
+
+def _sanitized_xdist(value: object) -> dict[str, object] | None:
+    """Project xdist metadata to a stable, path-free history schema."""
+    if not isinstance(value, dict):
+        return None
+    requested, dist, workers, requested_value = _xdist_signature(value)
+    return {
+        "requested": requested,
+        "requested_value": requested_value,
+        "enabled": bool(value.get("enabled")),
+        "workers": workers,
+        "dist": dist,
+    }
+
+
+def _safe_telemetry_component(value: object, fallback: str) -> str:
+    """Convert a SHA or run identifier into one safe, non-traversing path part."""
+    text = str(value or "").strip()
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", text).strip("._")
+    return safe or fallback
+
+
+def _telemetry_node_id(testcase: ElementTree.Element, project_root: Path) -> str:
+    """Reconstruct one relative node-id without carrying absolute XML paths."""
+    node_id = _junit_node_id(
+        testcase.get("classname", ""), testcase.get("name", ""), project_root
+    ).replace("\\", "/")
+    root_text = str(project_root.resolve()).replace("\\", "/").rstrip("/")
+    if node_id.startswith(root_text + "/"):
+        node_id = node_id[len(root_text) + 1 :]
+    if re.match(r"^[A-Za-z]:/", node_id) or node_id.startswith("/"):
+        marker = node_id.find("tests/")
+        node_id = node_id[marker:] if marker >= 0 else Path(node_id).name
+    return node_id
+
+
+def _sanitized_junit_payload(
+    report_path: Path, project_root: Path
+) -> tuple[bytes | None, list[str], dict[str, str]]:
+    """Extract safe JUnit state and emit a minimal sanitized XML document.
+
+    Before: *report_path* is this run's JUnit file and *project_root* is the
+        runner root.
+    During: drops properties, hostnames, timestamps, failure messages and
+        traceback text; retains only relative node-id and result state.
+    After: returns ``(xml_bytes, nodeids, statuses)``; unreadable XML returns
+        ``(None, [], {})`` without raising.
+    """
+    try:
+        root = ElementTree.parse(report_path).getroot()  # noqa: S314 - sanitized XML input
+    except (ElementTree.ParseError, OSError, ValueError):
+        return None, [], {}
+
+    statuses: dict[str, str] = {}
+    for testcase in root.iter("testcase"):
+        node_id = _telemetry_node_id(testcase, project_root)
+        if testcase.find("error") is not None:
+            state = "error"
+        elif testcase.find("failure") is not None:
+            state = "failed"
+        elif testcase.find("skipped") is not None:
+            state = "skipped"
+        else:
+            state = "passed"
+        statuses[node_id] = state
+
+    safe_root = ElementTree.Element("testsuites")
+    safe_suite = ElementTree.SubElement(safe_root, "testsuite")
+    for node_id in sorted(statuses):
+        ElementTree.SubElement(
+            safe_suite,
+            "testcase",
+            {"nodeid": node_id, "status": statuses[node_id]},
+        )
+    safe_xml = ElementTree.tostring(safe_root, encoding="utf-8", xml_declaration=True)
+    return safe_xml, sorted(statuses), statuses
+
+
+def persist_run_telemetry(
+    summary: dict, run_dir: Path, telemetry_root: Path | None = None
+) -> dict[str, object]:
+    """Persist JUnit, collection and per-test states under SHA/run-id.
+
+    Before: *summary* has a tested SHA and run id; *run_dir* may contain the
+        ephemeral JUnit report.
+    During: writes only sanitized XML and JSON metadata to the runtime telemetry
+        tree, never the original command, environment or absolute run path.
+    After: returns the persisted safe metadata plus its local artifact directory;
+        any I/O failure is represented by an empty telemetry payload.
+    """
+    try:
+        tested_sha = summary.get("tested_commit_sha")
+        if not isinstance(tested_sha, str) or not tested_sha.strip():
+            return {"telemetry_status": "unavailable"}
+        run_id = _safe_telemetry_component(summary.get("run_id"), uuid.uuid4().hex)
+        root = (
+            Path(telemetry_root) if telemetry_root is not None else Path(TELEMETRY_DIR)
+        )
+        artifact_dir = (
+            root / _safe_telemetry_component(tested_sha, "unknown-sha") / run_id
+        )
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        safe_xml, nodeids, statuses = _sanitized_junit_payload(
+            Path(run_dir) / "junit.xml", Path(PROJECT_ROOT)
+        )
+        junit_sha256 = None
+        if safe_xml is not None:
+            (artifact_dir / "junit.xml").write_bytes(safe_xml)
+            junit_sha256 = hashlib.sha256(safe_xml).hexdigest()
+        payload: dict[str, object] = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "tested_commit_sha": tested_sha,
+            "collection_hash": collection_hash(nodeids),
+            "nodeids": nodeids,
+            "test_statuses": statuses,
+            "junit_sha256": junit_sha256,
+        }
+        (artifact_dir / "telemetry.json").write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        payload["artifact_dir"] = str(artifact_dir)
+        return payload
+    except (OSError, TypeError, ValueError):
+        return {"telemetry_status": "unavailable"}
+
+
+def suite_eta_note(
+    path: Path,
+    level: str,
+    args_mode: str,
+    xdist: dict[str, object] | None = None,
+) -> str:
     """WOT-2026-069g (I1): ETA con techo de la ventana reciente comparable.
 
     Funcion PURA de lectura (sin subsistema): antes de lanzar la suite el
@@ -2853,8 +3016,9 @@ def suite_eta_note(path: Path, level: str, args_mode: str) -> str:
         ``SUITE_ETA_DEADLINE_MINUTES`` (120 minutos, tarea en segundo plano de
         2 horas) y puede configurarse con ``SUITE_ETA_DEADLINE_ENV``.
     During: lee lineas JSON, conserva las terminadas (status=="finished") de
-        mismo level+args_mode con ``duration_s`` numerico; toma las ultimas N y
-        su maximo. Un plazo invalido vuelve al valor por defecto. CUALQUIER
+        mismo level+args_mode y regimen xdist efectivo con ``duration_s``
+        numerico; toma las ultimas N y su maximo. Un plazo invalido vuelve al
+        valor por defecto. CUALQUIER
         error de lectura/count/parsing cae al mensaje sin-historico (fail-open:
         la ETA y su aviso son diagnostico, nunca gate).
     After: devuelve una nota legible con el techo reciente en minutos, n de
@@ -2865,6 +3029,7 @@ def suite_eta_note(path: Path, level: str, args_mode: str) -> str:
     fallback = "sin historico comparable (primera corrida de este nivel)"
     try:
         durations: list[float] = []
+        expected_xdist = _xdist_signature(xdist) if xdist is not None else None
         for raw in Path(path).read_text(encoding="utf-8").splitlines():
             if not raw.strip():
                 continue
@@ -2879,6 +3044,10 @@ def suite_eta_note(path: Path, level: str, args_mode: str) -> str:
                 and row.get("args_mode") == args_mode
                 and isinstance(row.get("duration_s"), (int, float))
                 and not isinstance(row.get("duration_s"), bool)
+                and (
+                    expected_xdist is None
+                    or _xdist_signature(row.get("xdist")) == expected_xdist
+                )
             ):
                 durations.append(float(row["duration_s"]))
         if not durations:
@@ -2942,6 +3111,9 @@ def append_run_history(summary: dict) -> None:
             "duration_s": summary.get("duration_s"),
             "top_slowest": summary.get("top_slowest") or [],
             "failed_test_ids": summary.get("failed_test_ids") or [],
+            "run_id": summary.get("run_id"),
+            "xdist": _sanitized_xdist(summary.get("xdist")),
+            "runner": summary.get("runner"),
             # WOT-2026-109a: time per FILE (relative paths only, PII-safe), how
             # much of the wall the durations table explains, and the machine
             # load / foreign pytest sessions AROUND the run. Without these a
@@ -2955,6 +3127,10 @@ def append_run_history(summary: dict) -> None:
             "foreign_pytest_at_end": summary.get("foreign_pytest_at_end"),
             "tested_commit_sha": summary.get("tested_commit_sha"),
             "interpreter_kind": summary.get("interpreter_kind"),
+            "collection_hash": summary.get("collection_hash"),
+            "nodeids": summary.get("nodeids") or [],
+            "test_statuses": summary.get("test_statuses") or {},
+            "junit_sha256": summary.get("junit_sha256"),
             # WOT-2026-062e (Pieza A): environment snapshot at run start.
             # Included so run_history.jsonl entries are self-contained:
             # every row allows diagnosing slow runs without measuring the machine.
@@ -3615,6 +3791,7 @@ def resolve_xdist(
         "requested_value": requested,
         "enabled": False,
         "workers": None,
+        "dist": "serial",
         "fallback_reason": None,
     }
     if requested is None:
@@ -3651,7 +3828,7 @@ def resolve_xdist(
 
     meta["enabled"] = True
     meta["workers"] = workers
-    if level == "all":
+    if level in {"unit", "all"}:
         meta["dist"] = "loadfile"
         meta["parallel_files"] = selected_lane or []
     return workers, meta
@@ -4297,7 +4474,7 @@ def main() -> int:  # noqa: C901
     # historico comparable (techo de una ventana reciente de duration_s). Se imprime antes de
     # lanzar el hijo para que el primer receptor sea el operador en vivo.
     print(
-        f"[pytest-safe] {suite_eta_note(RUN_HISTORY_JSONL, args.level, args_mode)}",
+        f"[pytest-safe] {suite_eta_note(RUN_HISTORY_JSONL, args.level, args_mode, xdist_meta)}",
         file=sys.stderr,
     )
     env_at_start = _collect_environment()
@@ -4359,7 +4536,7 @@ def main() -> int:  # noqa: C901
         "xdist": xdist_meta,
         "command": command,
         "cleanup_before": cleanup,
-        "run_dir": str(run_dir),
+        "run_id": uuid.uuid4().hex,
         # WOT-2026-010c: record the motor HEAD this run tested, so the
         # canonical-suite handoff gate can verify freshness by SHA (not by
         # timestamp). Provisional at run start; the tree must not change DURING
@@ -4635,11 +4812,23 @@ def main() -> int:  # noqa: C901
             _espera_restore(espera_state)
         cleanup_after = {"removed": [], "failed": []}
         if run_dir.exists():
+            summary["run_dir"] = str(run_dir)
+            telemetry = persist_run_telemetry(summary, run_dir)
+            if telemetry.get("telemetry_status") != "unavailable":
+                for key in (
+                    "collection_hash",
+                    "nodeids",
+                    "test_statuses",
+                    "junit_sha256",
+                ):
+                    summary[key] = telemetry.get(key)
             ok, error = remove_tree(run_dir)
             if ok:
                 cleanup_after["removed"].append(str(run_dir))
             else:
                 cleanup_after["failed"].append({"path": str(run_dir), "error": error})
+        else:
+            summary.pop("run_dir", None)
         summary["finished_at"] = iso_now()
         summary["cleanup_after"] = cleanup_after
         try:

@@ -650,9 +650,13 @@ NOT_THE_LINK = {
 # 223 -> 224: WOT-2026-370a added scripts/suite_classify.py (clean file: it never names motor_destination_link, so no new exemption).
 # 224 -> 225: WOT-2026-370b added scripts/suite_shard_plan.py (clean file: it never names motor_destination_link, so no new exemption).
 # 225 -> 226: WOT-2026-394a added scripts/flight/next_reset_runat.py (clean file: it never names motor_destination_link, so no new exemption).
-# 226 -> 227: WOT-2026-234c added scripts/flight/flight_roles.py (clean file: it never names motor_destination_link, so no new exemption).
-SCRIPTS_COUNT = 227
-CENSUS_DENOMINATOR = SCRIPTS_COUNT + 1
+# 226 first-level scripts are present in this checkout; the WOT-2026-370i
+# addition is included in that measured count and is clean (it never names
+# motor_destination_link, so no new exemption is needed).
+SCRIPTS_COUNT = 226
+# The census adds the two explicitly tracked nested flight scripts and the
+# motor checkpoint to the first-level script count.
+CENSUS_DENOMINATOR = SCRIPTS_COUNT + 3
 
 # MEASURED on the 212 files (211 scripts/*.py + .agent/motor_checkpoint.py), 2026-11-02:
 #   functions that name the link directly ............ 1 strict read (census_destinations)

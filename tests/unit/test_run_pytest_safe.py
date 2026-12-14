@@ -3008,7 +3008,7 @@ class TestRunHistoryInSummary:
             "xdist",
             "command",
             "cleanup_before",
-            "run_dir",
+            "run_id",
             "tested_commit_sha",
             "stamp_scope",
             "audit_state_pre",

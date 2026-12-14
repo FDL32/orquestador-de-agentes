@@ -256,6 +256,8 @@ def test_default_behavior_is_identical_except_for_additive_preflight_summary(
 
     assert active_code == inactive_code == 0
     assert active_out.getvalue() == inactive_out.getvalue()
+    active_summary.pop("run_id", None)
+    inactive_summary.pop("run_id", None)
     assert active_summary == {
         **inactive_summary,
         "suite_preflight": active_summary["suite_preflight"],
