@@ -4654,14 +4654,21 @@ def _parse_provider_reset_at(
     return naive.replace(tzinfo=timezone.utc)
 
 
-def read_quarantine(project_root: Path) -> dict:
+def read_quarantine(  # noqa: C901 - WOT-2026-267 valida la fuente antes del filtro
+    project_root: Path, *, config: dict
+) -> dict:
     """Carga `backend_quarantine.json` DESCARTANDO entradas vencidas al leer.
 
     Before: `project_root` es el destino-rol (artefacto project_root-scoped,
-        igual que leaders/status).
-    During: lee el JSON; parsea `expires_at` por entrada; descarta vencidas
-        (`<= ahora`) y tambien entradas con `expires_at` ilegible -- una
-        cuarentena corrupta no debe bloquear (sobre-bloquear por datos
+        igual que leaders/status); `config` es la configuracion activa que
+        necesitan las funciones de derivacion en memoria.
+    During: lee el JSON y compara `fallback_events_sha256` con el SHA-256
+        actual de `fallback_events.jsonl`. Si difieren, deriva en memoria las
+        tablas desde la fuente real (`_quarantine_buckets` y
+        `_quarantine_tables`) y no usa las tablas obsoletas del artefacto.
+        Con hash coincidente, parsea `expires_at` por entrada y descarta
+        vencidas (`<= ahora`) y tambien entradas con `expires_at` ilegible --
+        una cuarentena corrupta no debe bloquear (sobre-bloquear por datos
         ilegibles es peor que no bloquear: la cuarentena OPTIMIZA, no es
         autoridad). Sin paso de limpieza aparte: la Seccion 6 del diseno
         recomienda filtrar en el momento de LEER, y asi se implementa.
@@ -4679,6 +4686,15 @@ def read_quarantine(project_root: Path) -> dict:
     except (OSError, ValueError):
         return empty
     now = datetime.now(timezone.utc)
+    events_path = project_root / FALLBACK_EVENTS_REL
+    try:
+        raw_events = events_path.read_bytes() if events_path.exists() else b""
+    except OSError:
+        raw_events = b""
+    if data.get("fallback_events_sha256") != hashlib.sha256(raw_events).hexdigest():
+        buckets = _quarantine_buckets(raw_events, now=now, config=config)
+        by_backend, by_profile = _quarantine_tables(buckets, config=config, now=now)
+        return {"by_backend": by_backend, "by_profile": by_profile}
     out = {"by_backend": {}, "by_profile": {}}
     for section in ("by_backend", "by_profile"):
         entries = data.get(section)
@@ -4755,7 +4771,7 @@ def _split_quarantined(
     skipped: list[dict] = []
     if project_root is None or not names:
         return names, skipped
-    quarantine = read_quarantine(project_root)
+    quarantine = read_quarantine(project_root, config=config)
     runnable: list[str] = []
     for name in names:
         reason = quarantine_reason(name, config=config, quarantine=quarantine)
@@ -6113,7 +6129,7 @@ def resolve_fallback_backend(
         candidates = _filter_quarantined(
             candidates,
             config=config,
-            quarantine=read_quarantine(project_root),
+            quarantine=read_quarantine(project_root, config=config),
         )
     if not candidates:
         raise DispatchBlockedError(
@@ -6301,7 +6317,7 @@ def resolve_similar_fallback(
     # Cuarentena: un solo disco-read por invocacion; el filtro se aplica
     # ANTES del ranking (precedencia Seccion 5-bis: 1) cuarentena,
     # 2) ranking de latencia, 3) leaders/status NO participan).
-    quarantine = read_quarantine(project_root)
+    quarantine = read_quarantine(project_root, config=config)
 
     if familia is None:
         return resolve_fallback_backend(
@@ -7249,7 +7265,7 @@ def _ultimate_claude_fallback(
         cuarentenado) -- el caller propaga entonces la excepcion original.
         Nunca lanza.
     """
-    quarantine = read_quarantine(project_root)
+    quarantine = read_quarantine(project_root, config=config)
     for name, prof in (config.get("ensemble_profiles") or {}).items():
         if prof.get("backend") != "claude" or name in excluded:
             continue
@@ -8045,7 +8061,7 @@ def _plan_free_candidates(  # noqa: C901
     )
     selectable = selectable_profiles(config)
     registry_keys = config.get("ensemble_registry", {}).get("backend_keys", {})
-    quarantine = read_quarantine(project_root)
+    quarantine = read_quarantine(project_root, config=config)
     eligible: list[tuple[str, str]] = []
     for model in declared:
         bare = str(model).removeprefix("nan/")
@@ -8113,7 +8129,7 @@ def build_plan_rows(
         selected.extend(name for name in free if name not in selected)
     registry = config.get("ensemble_registry", {})
     keys = registry.get("backend_keys", {})
-    quarantine = read_quarantine(project_root)
+    quarantine = read_quarantine(project_root, config=config)
     raw_flight_dir = os.environ.get("FLIGHT_DIR", "").strip()
     flight_dir = Path(raw_flight_dir) if raw_flight_dir else None
     rows: list[dict] = []
