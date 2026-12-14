@@ -1564,3 +1564,35 @@ def test_gate_fingerprint_invalidates_new_untracked_file(tmp_path: Path) -> None
     current, reason = sp.evidence_is_current(repo, report)
     assert current is False
     assert "huella" in reason
+
+
+def test_working_tree_parsing_preserves_unstaged_path_and_rename_tokens(
+    tmp_path: Path,
+) -> None:
+    """Preserve the first unstaged path and consume rename origins correctly.
+
+    Before: a tracked file is modified only in the working tree and a second
+        tracked file is renamed in a real Git fixture.
+    During: read the changed paths and fingerprints through the production
+        porcelain-status parser.
+    After: the full unstaged path is selected, its content changes the
+        fingerprint, and the rename origin does not become a truncated path.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a_file.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "old_file.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _init_fixture_git(repo, "a_file.py", "old_file.py")
+
+    before = sp.capture_tree_fingerprint(repo)
+    (repo / "a_file.py").write_text("VALUE = 3\n", encoding="utf-8")
+    assert "a_file.py" in sp._working_tree_files(repo)
+    assert "_file.py" not in sp._working_tree_files(repo)
+    assert sp.capture_tree_fingerprint(repo) != before
+
+    _git(repo, "restore", "a_file.py")
+    _git(repo, "mv", "old_file.py", "new_file.py")
+    _git(repo, "add", "-A")
+    rename_paths = sp._working_tree_files(repo)
+    assert "new_file.py" in rename_paths
+    assert "_file.py" not in rename_paths

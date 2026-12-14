@@ -38,13 +38,14 @@ def _normalise_path(value: str) -> str:
     return path
 
 
-def _run_git(project_root: Path, *args: str) -> str:
+def _run_git(project_root: Path, *args: str, raw: bool = False) -> str:
     """Run a read-only Git command and return stdout or raise a clear error.
 
     Before: ``project_root`` is a Git repository and ``args`` is a fixed
         read-only query supplied by this module.
     During: execute Git without a shell and capture its textual result.
-    After: return stripped stdout; a non-zero command raises ``RuntimeError``.
+    After: return stdout, optionally preserving its delimiters and whitespace;
+        a non-zero command raises ``RuntimeError``.
     """
     result = subprocess.run(  # noqa: S603 - fixed read-only Git command
         ["git", *args],  # noqa: S607
@@ -56,7 +57,7 @@ def _run_git(project_root: Path, *args: str) -> str:
     if result.returncode:
         detail = result.stderr.strip() or result.stdout.strip()
         raise RuntimeError(f"git fallo rc={result.returncode}: {detail}")
-    return result.stdout.strip()
+    return result.stdout if raw else result.stdout.strip()
 
 
 def _working_tree_entries(project_root: Path) -> list[tuple[str, str]]:
@@ -75,17 +76,26 @@ def _working_tree_entries(project_root: Path) -> list[tuple[str, str]]:
         "--porcelain=v1",
         "-z",
         "--untracked-files=all",
+        raw=True,
     )
-    # ``_run_git`` strips stdout, which is safe here because a NUL-delimited
-    # status record cannot use a trailing NUL as meaningful path content.
-    records = [record for record in raw.split("\x00") if record]
+    # Preserve spaces in the first status record: an unstaged-only entry starts
+    # with a literal space.  Only the NUL terminator of the complete output is
+    # discarded, never whitespace from a path or status code.
+    records = [record for record in raw.rstrip("\x00").split("\x00") if record]
     entries: list[tuple[str, str]] = []
-    for record in records:
+    index = 0
+    while index < len(records):
+        record = records[index]
+        index += 1
         if len(record) < 4:
             continue
         status = record[:2]
         path = _normalise_path(record[3:])
         entries.append((status, path))
+        if status[0] in {"R", "C"} and index < len(records):
+            # Porcelain v1 -z emits the rename/copy origin as a bare second
+            # token, without another XY status prefix.
+            index += 1
     return sorted(set(entries))
 
 
