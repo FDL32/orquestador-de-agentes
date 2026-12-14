@@ -3849,6 +3849,18 @@ def compose_shard_summary(
 
 
 _RUNTIME_SNAPSHOT_EXCLUDED_DIRS: frozenset[str] = frozenset({"pytest-safe"})
+# Live-session files written by .agent/hooks/native_stop_hook.py:
+# verification_mode.json, espera_checklist_mode.json, espera_observations.json,
+# and verification_observations.json. They are first-level runtime sentinels,
+# not test-owned canonical state.
+_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES: frozenset[str] = frozenset(
+    {
+        "verification_mode.json",
+        "espera_checklist_mode.json",
+        "espera_observations.json",
+        "verification_observations.json",
+    }
+)
 
 
 def snapshot_canonical_state() -> dict[str, str]:
@@ -3867,7 +3879,9 @@ def snapshot_canonical_state() -> dict[str, str]:
     tests into the motor's real .agent/runtime/ (e.g. builder_session.json,
     circuit_breaker.json) are also detected. Excludes directories listed in
     ``_RUNTIME_SNAPSHOT_EXCLUDED_DIRS`` (currently only "pytest-safe", which
-    holds the runner's own artefacts).
+    holds the runner's own artefacts) and
+    ``_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES`` (the four live-session hook
+    sentinels written at runtime top-level).
 
     CTL-2026-012j: WOT files are keyed by their path RELATIVE to the collab dir
     (e.g. ``_archive/plan_audit/AUDIT_WOT-2026-015l.md``), not by basename. The
@@ -3931,8 +3945,12 @@ def _snapshot_runtime_top_level() -> dict[str, str]:
     if not runtime_dir.is_dir():
         return snapshot
     for entry in sorted(runtime_dir.iterdir()):
-        if entry.is_dir() or entry.name in _RUNTIME_SNAPSHOT_EXCLUDED_DIRS:
-            continue  # non-recursive by design; excluded dirs/files by _RUNTIME_SNAPSHOT_EXCLUDED_DIRS
+        if (
+            entry.is_dir()
+            or entry.name in _RUNTIME_SNAPSHOT_EXCLUDED_DIRS
+            or entry.name in _RUNTIME_SNAPSHOT_SESSION_HOOK_FILES
+        ):
+            continue  # non-recursive; exclude runner artefacts and hook sentinels
         try:
             snapshot[f"runtime/{entry.name}"] = entry.read_text(
                 encoding="utf-8", errors="replace"
@@ -3949,7 +3967,9 @@ def check_canonical_state_leak(snapshot: dict[str, str]) -> list[str]:  # noqa: 
     ``collab``), so both ``collaboration/...`` and ``runtime/...`` keys
     resolve correctly.  Detects file deletion (None sentinel) and new files
     (key not in snapshot).  Runtime entries are always excluded if their name
-    is in ``_RUNTIME_SNAPSHOT_EXCLUDED_DIRS`` (currently only "pytest-safe").
+    is in ``_RUNTIME_SNAPSHOT_EXCLUDED_DIRS`` (the runner's ``pytest-safe``
+    directory) or ``_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES`` (the four exact
+    live-session hook sentinels).
 
     Returns a list of leaked file keys (content changed, newly created, or
     deleted during the run).
@@ -3969,8 +3989,12 @@ def check_canonical_state_leak(snapshot: dict[str, str]) -> list[str]:  # noqa: 
     runtime_dir = _AGENT_DIR / "runtime"
     if runtime_dir.is_dir():
         for entry in runtime_dir.iterdir():
-            if entry.is_dir() or entry.name in _RUNTIME_SNAPSHOT_EXCLUDED_DIRS:
-                continue  # dirs excluded; _RUNTIME_SNAPSHOT_EXCLUDED_DIRS entries also excluded
+            if (
+                entry.is_dir()
+                or entry.name in _RUNTIME_SNAPSHOT_EXCLUDED_DIRS
+                or entry.name in _RUNTIME_SNAPSHOT_SESSION_HOOK_FILES
+            ):
+                continue  # exclude runner artefacts and exact hook sentinels
             rkey = f"runtime/{entry.name}"
             if rkey not in snapshot:
                 # New file in runtime/ is always a leak (even 0-byte: key not

@@ -2244,6 +2244,76 @@ class TestStateLeakRuntimeFiles:
         assert leaked == []
 
 
+class TestStateLeakSessionHookFiles:
+    """WOT-2026-091h: live session hook sentinels are not suite leaks."""
+
+    _HOOK_FILES = (
+        "verification_mode.json",
+        "espera_checklist_mode.json",
+        "espera_observations.json",
+        "verification_observations.json",
+    )
+
+    def test_existing_hook_files_can_change_without_leak(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        agent_dir = tmp_path / ".agent"
+        runtime_dir = agent_dir / "runtime"
+        runtime_dir.mkdir(parents=True)
+        for name in self._HOOK_FILES:
+            (runtime_dir / name).write_text("before", encoding="utf-8")
+
+        monkeypatch.setattr(mod, "_AGENT_DIR", agent_dir)
+        snapshot = mod.snapshot_canonical_state()
+        for name in self._HOOK_FILES:
+            (runtime_dir / name).write_text("after", encoding="utf-8")
+
+        leaked = mod.check_canonical_state_leak(snapshot)
+        assert not any(f"runtime/{name}" in leaked for name in self._HOOK_FILES)
+
+    def test_new_hook_files_are_not_reported_as_leaks(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        agent_dir = tmp_path / ".agent"
+        runtime_dir = agent_dir / "runtime"
+        runtime_dir.mkdir(parents=True)
+        monkeypatch.setattr(mod, "_AGENT_DIR", agent_dir)
+        snapshot = mod.snapshot_canonical_state()
+
+        for name in self._HOOK_FILES:
+            (runtime_dir / name).write_text("created by stop hook", encoding="utf-8")
+
+        leaked = mod.check_canonical_state_leak(snapshot)
+        assert not any(f"runtime/{name}" in leaked for name in self._HOOK_FILES)
+
+    def test_non_hook_runtime_file_remains_a_positive_control(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        agent_dir = tmp_path / ".agent"
+        runtime_dir = agent_dir / "runtime"
+        runtime_dir.mkdir(parents=True)
+        fixture = runtime_dir / "builder_session.json"
+        fixture.write_text("before", encoding="utf-8")
+        monkeypatch.setattr(mod, "_AGENT_DIR", agent_dir)
+        snapshot = mod.snapshot_canonical_state()
+
+        fixture.write_text("after", encoding="utf-8")
+        leaked = mod.check_canonical_state_leak(snapshot)
+        assert "runtime/builder_session.json" in leaked
+
+    def test_session_hook_file_constant_is_unique_and_complete(self) -> None:
+        source = RUNNER_PATH.read_text(encoding="utf-8")
+        constant_name = "_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES"
+        assert source.count(constant_name) >= 1
+        assert source.count(f"{constant_name}: frozenset[str]") == 1
+        for name in self._HOOK_FILES:
+            assert name in source
+        assert ".agent/hooks/native_stop_hook.py" in source
+
+
 class TestStateLeakWotFiles:
     """WOT-2026-020f: check_canonical_state_leak must detect deletion of
     *_WOT-*.md files (AUDIT_WOT-*, PLAN_WOT-*), not just the 4 canonical files."""
