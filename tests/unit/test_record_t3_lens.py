@@ -24,7 +24,7 @@ LOOP_ID = "UNI-2"
 INTEGRATE = ROOT / "scripts" / "flight" / "integrate_ticket.py"
 
 
-def _distinct_registered_lens_key(config: dict, anchor_key: str = "BA258") -> str:
+def _distinct_registered_lens_key(config: dict, anchor_key: str = "BA273") -> str:
     """Before: el panel declara candidatos y el registro sus familias.
     During: deriva las claves elegibles y escoge la primera de familia distinta.
     After: devuelve una identidad determinista o falla ruidosamente.
@@ -66,7 +66,7 @@ def _record_command(
     *,
     commit: str = COMMIT,
     nonce: str = "nonce-143e",
-    candidato: str = "BA258",
+    candidato: str = "BA273",
     veredicto: str = "APPROVE",
     extra: tuple[str, ...] = (),
 ) -> list[str]:
@@ -124,7 +124,7 @@ def _run(
     *,
     commit: str = COMMIT,
     nonce: str = "nonce-143e",
-    candidato: str = "BA258",
+    candidato: str = "BA273",
     veredicto: str = "APPROVE",
     extra: tuple[str, ...] = (),
     cwd: Path = ROOT,
@@ -310,9 +310,9 @@ def test_record_registers_panel_identity_and_level_receipt(tmp_path):
     assert row["phase"] == "MANAGER_REVIEW"
     assert row["task_type"] == "code-review"
     assert row["rol"] == "challenger"
-    assert row["backend_key"] == "BA258"
+    assert row["backend_key"] == "BA273"
     assert row["backend"] == "opencode"
-    assert row["model"] == "nan/qwen3.6"
+    assert row["model"] == "nan/qwen4-35b-a3b"
     assert row["commit_sha"] == COMMIT
     assert row["challenge_nonce"] == nonce
     assert row["output_chars"] == len(content)
@@ -556,7 +556,7 @@ def test_rejections_leave_scorecard_unchanged(tmp_path, case, kwargs):
         output,
         commit=kwargs.get("commit", COMMIT),
         nonce=kwargs.get("nonce", emitted_nonce),
-        candidato=kwargs.get("candidato", "BA258"),
+        candidato=kwargs.get("candidato", "BA273"),
         veredicto=kwargs.get("veredicto", "APPROVE"),
     )
     after = _scorecard_bytes(tmp_path)
@@ -659,12 +659,12 @@ def test_issuer_backend_key_is_not_counted_but_other_candidate_is(tmp_path):
         commit_sha=COMMIT,
         loop_id=LOOP_ID,
         issuer_role="orchestrator",
-        issuer_backend_key="BA258",
+        issuer_backend_key="BA273",
         nonce="nonce-issuer",
     )
     issuer_output = tmp_path / "issuer.txt"
     issuer_output.write_text(_substantive_output(nonce), encoding="utf-8")
-    assert _run(tmp_path, issuer_output, nonce=nonce, candidato="BA258").returncode == 0
+    assert _run(tmp_path, issuer_output, nonce=nonce, candidato="BA273").returncode == 0
 
     gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
     other_output = tmp_path / "other.txt"
@@ -681,7 +681,7 @@ def test_two_registered_lenses_pass_audit_commit_and_missing_receipt_fails(tmp_p
     """m-13: dos filas válidas acreditan; quitar el recibo bloquea el audit."""
     nonce = _emit(tmp_path, nonce="nonce-audit")
     gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
-    for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
+    for name, key in (("qwen", "BA273"), ("gemini", gemini_key)):
         output = tmp_path / f"{name}.txt"
         output.write_text(_substantive_output(nonce), encoding="utf-8")
         result = _run(tmp_path, output, nonce=nonce, candidato=key)
@@ -726,7 +726,7 @@ def test_m07_check_family_subprocess_counts_registered_t3_lenses(tmp_path):
 
     nonce = _emit(destination, commit=tip, nonce="nonce-m07")
     gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
-    for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
+    for name, key in (("qwen", "BA273"), ("gemini", gemini_key)):
         output = destination / f"{name}.txt"
         output.write_text(_substantive_output(nonce), encoding="utf-8")
         result = _run(destination, output, commit=tip, nonce=nonce, candidato=key)
