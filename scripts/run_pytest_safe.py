@@ -3936,9 +3936,11 @@ def _snapshot_runtime_top_level() -> dict[str, str]:
     WOT-2026-091a: non-recursive by design -- directories are always skipped
     and entries whose name is in ``_RUNTIME_SNAPSHOT_EXCLUDED_DIRS`` are
     skipped too (currently only "pytest-safe", which holds the runner's own
-    artefacts).  Entries are excluded by name, not by full path: a future
-    runner artefact landing at the top-level must be added there explicitly
-    so the barrier keeps ignoring it.
+    artefacts).  WOT-2026-091h: entries whose name is in
+    ``_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES`` (the four live-session hook
+    sentinels) are skipped as well.  Entries are excluded by name, not by
+    full path: a future runner artefact landing at the top-level must be
+    added there explicitly so the barrier keeps ignoring it.
     """
     snapshot: dict[str, str] = {}
     runtime_dir = _AGENT_DIR / "runtime"

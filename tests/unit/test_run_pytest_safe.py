@@ -2305,13 +2305,17 @@ class TestStateLeakSessionHookFiles:
         assert "runtime/builder_session.json" in leaked
 
     def test_session_hook_file_constant_is_unique_and_complete(self) -> None:
-        source = RUNNER_PATH.read_text(encoding="utf-8")
+        """WOT-2026-091h: assert the evaluated constant, not a substring of the
+        comment above it (a substring check on source text is satisfied by the
+        comment even if a name is dropped from the actual frozenset)."""
+        mod = load_runner_module()
+        assert frozenset(self._HOOK_FILES) == mod._RUNTIME_SNAPSHOT_SESSION_HOOK_FILES
+
         constant_name = "_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES"
-        assert source.count(constant_name) >= 1
-        assert source.count(f"{constant_name}: frozenset[str]") == 1
-        for name in self._HOOK_FILES:
-            assert name in source
-        assert ".agent/hooks/native_stop_hook.py" in source
+        lines = RUNNER_PATH.read_text(encoding="utf-8").splitlines()
+        definitions = [ln for ln in lines if ln.startswith(constant_name)]
+        assert len(definitions) == 1
+        assert ".agent/hooks/native_stop_hook.py" in "\n".join(lines)
 
 
 class TestStateLeakWotFiles:
