@@ -4207,7 +4207,7 @@ def _calibration_result_signature(result: dict) -> dict[str, object]:
     }
 
 
-def compare_calibration_passes(
+def compare_calibration_passes(  # noqa: C901
     passes: Iterable[dict], reference: dict | None = None
 ) -> dict[str, object]:
     """Compare exactly two calibration passes against one serial contract.
@@ -4231,14 +4231,29 @@ def compare_calibration_passes(
         return {"accepted": False, "reason": "argumentos divergentes entre pasadas"}
     if reference is not None:
         reference_signature = _calibration_result_signature(reference)
+        if not reference_signature["complete"]:
+            return {
+                "accepted": False,
+                "reason": "la referencia serial no produjo sello completo",
+            }
         if (
             first["head_sha"] != reference_signature["head_sha"]
+            or first["pytest_args"] != reference_signature["pytest_args"]
             or first["collection_hash"] != reference_signature["collection_hash"]
             or first["nodeids"] != reference_signature["nodeids"]
         ):
             return {
                 "accepted": False,
                 "reason": "divergencia frente a referencia serial",
+            }
+        if (
+            first["failed_test_ids"] != reference_signature["failed_test_ids"]
+            or first["error_test_ids"] != reference_signature["error_test_ids"]
+            or first["failure_details"] != reference_signature["failure_details"]
+        ):
+            return {
+                "accepted": False,
+                "reason": "resultado por test divergente frente a referencia serial",
             }
     if (
         first["collection_hash"] != second["collection_hash"]
@@ -4288,10 +4303,22 @@ def _pytest_args_for_shard(
 ) -> list[str]:
     """Replace collection targets with one exact private shard membership."""
     targets = set(explicit_test_files(pytest_args) or [])
+    default_option_values = {
+        DEFAULT_PYTEST_ARGS[index + 1]
+        for index, argument in enumerate(DEFAULT_PYTEST_ARGS[:-1])
+        if argument in {"-p"}
+    }
+    default_targets = {
+        argument.replace("\\", "/")
+        for argument in DEFAULT_PYTEST_ARGS
+        if not argument.startswith("-") and argument not in default_option_values
+    }
     retained: list[str] = []
     for argument in strip_pytest_separator(pytest_args):
         normalized = argument.replace("\\", "/").split("::", 1)[0]
-        if normalized in targets and normalized.endswith(".py"):
+        if normalized in default_targets or (
+            normalized in targets and normalized.endswith(".py")
+        ):
             continue
         retained.append(argument)
     retained.extend(
@@ -4412,10 +4439,10 @@ def _run_shard_child(
     result.update(junit)
     if junit.get("enumeration_status") != "complete" and output:
         result["failed_test_ids"] = sorted(
-            re.findall(r"^FAILED\\s+(\\S+)", output, flags=re.MULTILINE)
+            re.findall(r"^FAILED\s+(\S+)", output, flags=re.MULTILINE)
         )
         result["error_test_ids"] = sorted(
-            re.findall(r"^ERROR\\s+(\\S+)", output, flags=re.MULTILINE)
+            re.findall(r"^ERROR\s+(\S+)", output, flags=re.MULTILINE)
         )
     return result
 
@@ -4509,7 +4536,9 @@ def _execute_shard_pass(
 def _calibration_lane_path(args) -> Path | None:
     """Resolve an explicit calibration lane, never defaulting to acceptance."""
     value = (
-        args.shards_calibration if isinstance(args.shards_calibration, str) else None
+        getattr(args, "shards_calibration", False)
+        if isinstance(getattr(args, "shards_calibration", False), str)
+        else None
     )
     value = value or args.shard_lane
     return Path(value).expanduser().resolve() if value else None
@@ -4556,6 +4585,43 @@ def _run_shards_calibration(args) -> int:
         ):
             raise ValueError("lane no aparece en la coleccion capturada")
         artifact_dir = _calibration_artifact_dir()
+        serial_summary = _execute_shard_pass(
+            interpreter=interpreter,
+            pytest_args=pytest_args,
+            collection=collection,
+            plans=[
+                {
+                    "index": 0,
+                    "mode": "serie",
+                    "files": sorted(
+                        {
+                            str(nodeid).split("::", 1)[0]
+                            for nodeid in collection["nodeids"]
+                        }
+                    ),
+                    "nodeids": list(collection["nodeids"]),
+                }
+            ],
+            run_dir=artifact_dir / "serial-reference",
+        )
+
+        def calibration_record(summary: dict[str, object]) -> dict[str, object]:
+            """Convert one executed summary into comparable calibration evidence."""
+            seal = summary.get("shard_seal")
+            return {
+                "head_sha": collection["head_sha"],
+                "collection_hash": collection["collection_hash"],
+                "pytest_args": pytest_args,
+                "nodeids": collection["nodeids"] if isinstance(seal, dict) else [],
+                "failed_test_ids": summary.get("failed_test_ids", []),
+                "error_test_ids": summary.get("error_test_ids", []),
+                "failure_details": summary.get("failure_details", {}),
+                "complete": summary.get("status") == "finished"
+                and isinstance(seal, dict),
+                "summary": summary,
+            }
+
+        serial_reference = calibration_record(serial_summary)
         pass_records: list[dict[str, object]] = []
         for pass_number in (1, 2):
             summary = _execute_shard_pass(
@@ -4565,30 +4631,7 @@ def _run_shards_calibration(args) -> int:
                 plans=plans,
                 run_dir=artifact_dir / f"pass-{pass_number}",
             )
-            seal = summary.get("shard_seal")
-            pass_records.append(
-                {
-                    "head_sha": collection["head_sha"],
-                    "collection_hash": collection["collection_hash"],
-                    "pytest_args": pytest_args,
-                    "nodeids": collection["nodeids"] if isinstance(seal, dict) else [],
-                    "failed_test_ids": summary.get("failed_test_ids", []),
-                    "error_test_ids": summary.get("error_test_ids", []),
-                    "failure_details": summary.get("failure_details", {}),
-                    "complete": summary.get("status") == "finished"
-                    and bool(summary.get("shard_seal")),
-                    "summary": summary,
-                }
-            )
-        serial_reference = {
-            "head_sha": collection["head_sha"],
-            "collection_hash": collection["collection_hash"],
-            "pytest_args": pytest_args,
-            "nodeids": collection["nodeids"],
-            "failed_test_ids": [],
-            "error_test_ids": [],
-            "failure_details": {},
-        }
+            pass_records.append(calibration_record(summary))
         comparison = compare_calibration_passes(pass_records, serial_reference)
         evidence = {
             "schema_version": SHARD_LANE_SCHEMA_VERSION,
@@ -4865,7 +4908,7 @@ def main() -> int:  # noqa: C901
     # Calibration is a separate pilot path. It must not load/reconcile the
     # canonical run state before deciding whether its bounded invocation is
     # legal, and it never emits a closing seal.
-    if args.shards_calibration:
+    if getattr(args, "shards_calibration", False):
         return _run_shards_calibration(args)
     suite_preflight_gate: dict[str, object] | None = None
     acceptance, acceptance_reason, acceptance_path = _load_shard_acceptance_registry(
@@ -4876,6 +4919,14 @@ def main() -> int:  # noqa: C901
             f"[pytest-safe] BLOQUEADO (exit {EX_SHARDS_BLOCKED}): "
             f"{SHARDS_BLOCKED_MESSAGE} Registro de aceptacion ausente o "
             f"invalido en {acceptance_path} ({acceptance_reason}).",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
+    if args.level == "all" and args.shards > 1:
+        print(
+            f"[pytest-safe] BLOQUEADO (exit {EX_SHARDS_BLOCKED}): "
+            "--level all debe ejecutarse exclusivamente en serie; "
+            "--shards > 1 no puede producir un sello canonico.",
             file=sys.stderr,
         )
         return EX_SHARDS_BLOCKED

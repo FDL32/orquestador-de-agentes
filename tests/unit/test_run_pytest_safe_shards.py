@@ -464,6 +464,41 @@ def test_valid_acceptance_registry_allows_shards_past_this_guard(
         rps.main()
 
 
+def test_all_level_shards_are_blocked_even_with_valid_acceptance_registry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """g-g: the canonical all-level suite remains structurally serial."""
+    registry_path = tmp_path / "acceptance.json"
+    registry_path.write_text(json.dumps(_acceptance_registry()), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_pytest_safe.py",
+            "--level",
+            "all",
+            "--shards",
+            "2",
+            "--shard-acceptance-registry",
+            str(registry_path),
+        ],
+    )
+    monkeypatch.setattr(
+        rps,
+        "ensure_runtime_dir",
+        lambda: (_ for _ in ()).throw(AssertionError("side effect after block")),
+    )
+    monkeypatch.setattr(
+        rps,
+        "_run_shard_coordinator",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("coordinator reached")),
+    )
+
+    assert rps.main() == rps.EX_SHARDS_BLOCKED
+    output = capsys.readouterr()
+    assert "--level all debe ejecutarse exclusivamente en serie" in output.err
+
+
 @pytest.mark.parametrize(
     "missing",
     [
@@ -579,6 +614,54 @@ def test_composite_summary_retains_error_ids_and_failure_cause() -> None:
     assert summary["failure_details"][nodeid] == detail
 
 
+def test_shard_child_fallback_parses_failed_and_error_lines_when_junit_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """g-c: an unreadable JUnit report still preserves pytest outcome lines."""
+    paths = rps.shard_artifact_paths(tmp_path / "run", 0)
+    state = {
+        "tests": [
+            {
+                "nodeid": "tests/a.py::test_failed",
+                "baseline": {},
+                "observed": {},
+                "leaks": [],
+            },
+            {
+                "nodeid": "tests/a.py::test_error",
+                "baseline": {},
+                "observed": {},
+                "leaks": [],
+            },
+        ]
+    }
+    paths["state"].parent.mkdir(parents=True)
+    paths["state"].write_text(json.dumps(state), encoding="utf-8")
+    monkeypatch.setattr(
+        rps.subprocess,
+        "run",
+        lambda *args, **kwargs: types.SimpleNamespace(
+            returncode=1,
+            stdout="FAILED tests/a.py::test_failed - assertion\n"
+            "ERROR tests/a.py::test_error\n",
+            stderr="",
+        ),
+    )
+
+    result = rps._run_shard_child(
+        "python",
+        ["tests/a.py::test_failed", "tests/a.py::test_error"],
+        paths,
+        project_root=tmp_path,
+        captured_head="HEAD-370G",
+        captured_hash="hash",
+    )
+
+    assert result["enumeration_status"] == "incomplete"
+    assert result["failed_test_ids"] == ["tests/a.py::test_failed"]
+    assert result["error_test_ids"] == ["tests/a.py::test_error"]
+
+
 def test_calibration_comparison_requires_two_identical_passes() -> None:
     """g-f: one pass or a changed per-test outcome cannot be accepted."""
     first = {
@@ -611,6 +694,34 @@ def test_calibration_comparison_requires_two_identical_passes() -> None:
         rejected = rps.compare_calibration_passes([first, mutated])
         assert rejected["accepted"] is False
         assert marker in rejected["reason"]
+
+
+def test_calibration_comparison_rejects_matching_parallel_result_against_serial_failure() -> (
+    None
+):
+    """g-f: matching parallel passes cannot override a real serial outcome."""
+    common = {
+        "head_sha": "HEAD-370G",
+        "collection_hash": "hash",
+        "pytest_args": ["-m", "not integration", "tests/a.py"],
+        "nodeids": ["tests/a.py::test_a"],
+        "error_test_ids": [],
+        "failure_details": {},
+        "complete": True,
+    }
+    parallel = {**common, "failed_test_ids": []}
+    serial = {
+        **common,
+        "failed_test_ids": ["tests/a.py::test_a"],
+        "failure_details": {
+            "tests/a.py::test_a": {"tipo": "AssertionError", "firma": "boom"}
+        },
+    }
+
+    verdict = rps.compare_calibration_passes([parallel, dict(parallel)], serial)
+
+    assert verdict["accepted"] is False
+    assert "resultado por test" in verdict["reason"]
 
 
 def test_main_dispatches_ordinary_shards_only_after_acceptance(
@@ -788,3 +899,85 @@ def test_calibration_real_two_passes_keep_canonical_artifacts_unchanged(
     assert result == 0
     assert payload["accepted"] is True
     assert len(payload["passes"]) == 2
+    assert payload["serial_reference"]["complete"] is True
+
+
+def test_ordinary_shards_default_discovery_produce_finished_seal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """g-5: default ``tests`` discovery is removed before the real child run."""
+    registry_path = tmp_path / "acceptance.json"
+    registry_path.write_text(
+        json.dumps(
+            _acceptance_registry(parallel_lane=["tests/unit/test_suite_shard_plan.py"])
+        ),
+        encoding="utf-8",
+    )
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    last_run = runtime / "last-run.json"
+    last_log = runtime / "last-run.log"
+    history = runtime / "run_history.jsonl"
+    nodeid = (
+        "tests/unit/test_suite_shard_plan.py::"
+        "test_unknown_files_are_kept_in_one_serial_shard"
+    )
+    collection = {
+        "head_sha": "HEAD-370G",
+        "nodeids": [nodeid],
+        "collection_hash": rps.collection_hash([nodeid]),
+    }
+    seen_child_args: list[list[str]] = []
+    original_child = rps._run_shard_child
+
+    def capture_child(*args, **kwargs):
+        seen_child_args.append(list(args[1]))
+        return original_child(*args, **kwargs)
+
+    monkeypatch.setattr(rps, "LAST_RUN_JSON", last_run)
+    monkeypatch.setattr(rps, "LAST_RUN_LOG", last_log)
+    monkeypatch.setattr(rps, "RUN_HISTORY_JSONL", history)
+    monkeypatch.setattr(rps, "make_run_dir", lambda: tmp_path / "run")
+    monkeypatch.setattr(
+        rps, "_capture_shard_collection", lambda *args, **kwargs: collection
+    )
+    monkeypatch.setattr(rps, "_run_shard_child", capture_child)
+    monkeypatch.setattr(rps, "resolve_test_interpreter", lambda: sys.executable)
+    monkeypatch.setattr(rps, "ensure_runtime_dir", lambda: None)
+    monkeypatch.setattr(rps, "_abort_on_mismatch", lambda: None)
+    monkeypatch.setattr(
+        rps, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+    )
+    monkeypatch.setattr(rps, "_reconcile_dead_run", lambda: None)
+    monkeypatch.setattr(rps, "acquire_lock", lambda **kwargs: {"pid": 1})
+    monkeypatch.setattr(rps, "release_lock", lambda: None)
+    monkeypatch.setattr(
+        rps,
+        "ensure_cross_worktree_slot",
+        lambda **kwargs: (None, types.SimpleNamespace(acquired=False)),
+    )
+    monkeypatch.setattr(rps, "release_cross_worktree_lock", lambda: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_pytest_safe.py",
+            "--level",
+            "unit",
+            "--shards",
+            "2",
+            "--shard-acceptance-registry",
+            str(registry_path),
+        ],
+    )
+
+    result = rps.main()
+    assert result == 0, (
+        last_run.read_text(encoding="utf-8") if last_run.exists() else result
+    )
+    seal = json.loads(last_run.read_text(encoding="utf-8"))
+    assert seal["status"] == "finished"
+    assert seal["exit_code"] == 0
+    assert seen_child_args
+    assert "tests" not in seen_child_args[0]
+    assert rps._shard_nodeid_for_private_cwd(nodeid, ROOT) in seen_child_args[0]
