@@ -1522,6 +1522,7 @@ def test_gate_budget_starts_before_selection_and_times_out(
     assert report["execution"]["status"] == "selection_timeout"
     assert report["blocked"] is False
     assert report["blocking_reasons"] == []
+    assert report["verdict"] == "PARCIAL"
     assert run_calls == []
 
 

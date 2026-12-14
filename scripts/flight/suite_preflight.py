@@ -1093,7 +1093,7 @@ def run_preflight(  # noqa: C901
         execution = _run_candidates(root, candidates, budget_seconds=remaining_budget)
     else:
         execution = {"status": "not_run", "first_red": None}
-    partial = any(
+    partial = execution.get("status") in {"timeout", "selection_timeout"} or any(
         source["status"] == "partial"
         for source in (
             previous,
