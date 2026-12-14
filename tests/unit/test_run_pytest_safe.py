@@ -153,6 +153,13 @@ def load_runner_module():
         module.CROSS_WORKTREE_LOCK_FILE = _RUN_HISTORY_REDIRECT["cross_lock_file"]
         module.RELEVO_LOCK_FILE = _RUN_HISTORY_REDIRECT["relevo_lock_file"]
         module.RELEVO_SUITE_MUTEX = _RUN_HISTORY_REDIRECT["relevo_suite_mutex"]
+        # WOT-2026-370i: same structural barrier for the new telemetry tree
+        # (persist_run_telemetry writes junit.xml/telemetry.json under
+        # TELEMETRY_DIR from main()'s finally block). Without this, a
+        # harness that runs a real pytest subprocess with run_dir populated
+        # persists telemetry under the REAL repo runtime even though the
+        # other write paths above are already isolated.
+        module.TELEMETRY_DIR = _RUN_HISTORY_REDIRECT["telemetry_dir"]
     _LOADED_RUNNERS.append(module)
     return module
 
@@ -183,6 +190,9 @@ def _isolate_run_history(tmp_path):
             "cross_lock_file": base / "agent-runtime" / "pytest-canonical.lock",
             "relevo_lock_file": base / "agent-runtime" / "relevo.lock",
             "relevo_suite_mutex": base / "agent-runtime" / "relevo_suite.mutex",
+            # WOT-2026-370i: isolate the telemetry tree persist_run_telemetry
+            # writes to from main()'s finally block (see load_runner_module).
+            "telemetry_dir": base / "telemetry",
         }
     )
     # Redirect any runner already loaded during THIS test (rare: load happens in
@@ -195,6 +205,7 @@ def _isolate_run_history(tmp_path):
         mod.CROSS_WORKTREE_LOCK_FILE = _RUN_HISTORY_REDIRECT["cross_lock_file"]
         mod.RELEVO_LOCK_FILE = _RUN_HISTORY_REDIRECT["relevo_lock_file"]
         mod.RELEVO_SUITE_MUTEX = _RUN_HISTORY_REDIRECT["relevo_suite_mutex"]
+        mod.TELEMETRY_DIR = _RUN_HISTORY_REDIRECT["telemetry_dir"]
     yield
     _LOADED_RUNNERS.clear()
     _RUN_HISTORY_REDIRECT.clear()

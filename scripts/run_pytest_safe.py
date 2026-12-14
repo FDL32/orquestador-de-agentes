@@ -2977,6 +2977,18 @@ def persist_run_telemetry(
             "nodeids": nodeids,
             "test_statuses": statuses,
             "junit_sha256": junit_sha256,
+            # WOT-2026-370i: without these, compare_suite_measurements.py's
+            # telemetry-directory mode (its documented second input form)
+            # can never match on xdist/result fields: _xdist_regime() and
+            # _compare_result_fields() read the same sanitized keys the
+            # run_history row already carries (see append_run_history).
+            "status": summary.get("status"),
+            "exit_code": summary.get("exit_code"),
+            "passed": summary.get("passed"),
+            "skipped": summary.get("skipped"),
+            "failed_count": summary.get("failed_count"),
+            "errors": summary.get("errors"),
+            "xdist": _sanitized_xdist(summary.get("xdist")),
         }
         (artifact_dir / "telemetry.json").write_text(
             json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n",
