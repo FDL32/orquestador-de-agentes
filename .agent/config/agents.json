@@ -2568,6 +2568,94 @@
           "medio"
         ],
         "nivel_max": "medio"
+      },
+      "BA276": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "backend_version": null,
+        "status": "active",
+        "lab": "DeepSeek",
+        "family": "deepseek",
+        "tier": "flash",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario, messageId 6bb22250-c025-42ae-88ea-006ee290d22b (2026-12-14)",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
+      },
+      "BA277": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "opencode-go/minimax-m3.1-flash",
+        "backend_version": null,
+        "status": "active",
+        "lab": "MiniMax",
+        "family": "minimax",
+        "tier": "flash",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario, messageId 6bb22250-c025-42ae-88ea-006ee290d22b (2026-12-14)",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
+      },
+      "BA278": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "opencode-go/qwen3.8-flash",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Alibaba",
+        "family": "qwen",
+        "tier": "flash",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario, messageId 6bb22250-c025-42ae-88ea-006ee290d22b (2026-12-14)",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
+      },
+      "BA279": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "opencode-go/mimo-v2.6-flash",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Xiaomi",
+        "family": "mimo",
+        "tier": "flash",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario, messageId 6bb22250-c025-42ae-88ea-006ee290d22b (2026-12-14)",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
       }
     },
     "loop_shapes": {
