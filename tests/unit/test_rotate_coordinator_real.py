@@ -1694,3 +1694,26 @@ def test_main_approved_by_user_msg_accepts_existing_user_message(
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+
+
+def test_phase_a_pre_guard_isolates_supervisor_role_from_orquestador(
+    tmp_path: Path,
+) -> None:
+    """PRE-A rejects the orquestador thread, isolating the supervisor role.
+
+    Before: the fixture names mcp:supervisor-thread as supervisor and OUT_THREAD
+        as the orquestador.
+    During: phase A runs with the orquestador's thread as actor_thread.
+    After: the supervisor-role guard rejects before changing any fixture bytes.
+    """
+    module = _load_module_under_test()
+    fl_dir = _make_fixtures(tmp_path)
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    args = _make_phase_a_args(actor_thread=OUT_THREAD)
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+
+    with pytest.raises(module.RotationRejectedError, match="PRE-A"):
+        module.phase_a(fl_dir, args, backups_dir, "TEST")
+
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
