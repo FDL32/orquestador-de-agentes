@@ -3208,6 +3208,24 @@ def parse_args() -> argparse.Namespace:
 
 SUITE_PREFLIGHT_BUDGET_SECONDS = 5.0
 
+# WOT-2026-370h: harness-only override for the fixed informative-preflight
+# budget above. Production invocations never set this env var, so the
+# default stays 5.0s unchanged; it exists so a timing-sensitive test (the
+# informative preflight's candidate execution window) can decouple from
+# machine-load variance without touching the productive constant.
+_PREFLIGHT_BUDGET_OVERRIDE_ENV = "PYTEST_SAFE_PREFLIGHT_BUDGET_S_TEST_OVERRIDE"
+
+
+def _informative_preflight_budget_seconds() -> float:
+    """Return the informative preflight's execution budget in seconds."""
+    override = os.environ.get(_PREFLIGHT_BUDGET_OVERRIDE_ENV)
+    if override:
+        try:
+            return float(override)
+        except ValueError:
+            pass
+    return SUITE_PREFLIGHT_BUDGET_SECONDS
+
 
 def _canonical_suite_gate_applies(args) -> bool:
     """Return whether the mandatory consumer gate applies to this invocation."""
@@ -3313,7 +3331,7 @@ def emit_suite_preflight_report(
         report = suite_preflight.run_preflight(
             Path(PROJECT_ROOT),
             execute=True,
-            budget_seconds=SUITE_PREFLIGHT_BUDGET_SECONDS,
+            budget_seconds=_informative_preflight_budget_seconds(),
         )
         payload = dict(report)
         payload["present"] = True

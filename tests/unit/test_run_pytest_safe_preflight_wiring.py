@@ -289,6 +289,12 @@ def test_e05_real_runner_persists_mutant_preflight_result(tmp_path: Path) -> Non
 
     env = os.environ.copy()
     env["AGENT_PROJECT_ROOT"] = str(repo)
+    # WOT-2026-370h: decouple from the fixed 5s informative-preflight budget
+    # (run_pytest_safe.py SUITE_PREFLIGHT_BUDGET_SECONDS) so a loaded machine
+    # cannot turn the expected "red" execution into "timeout" (observed in
+    # the 2026-12-14T07:30Z canonical run). This overrides only this
+    # subprocess's env, never the productive default.
+    env["PYTEST_SAFE_PREFLIGHT_BUDGET_S_TEST_OVERRIDE"] = "60"
     result = subprocess.run(
         [
             sys.executable,
