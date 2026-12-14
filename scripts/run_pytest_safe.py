@@ -3154,9 +3154,10 @@ def parse_args() -> argparse.Namespace:
         metavar="N|auto",
         help=(
             "WOT-2026-011e: opt-in local de paralelizacion con pytest-xdist. "
-            "Solo se habilita para subset unitario explicito (--level unit + "
-            "descubrimiento por defecto). Fuera de ese contrato cae a serial con "
-            "razon auditable. NO cambia el camino canonico de cierre (--level all)."
+            "Con --level unit solo aplica al descubrimiento por defecto. Con "
+            "--level all exige un registro de aceptacion valido (WOT-2026-069h; "
+            "sin el, falla) y solo paraleliza ficheros explicitos de su lista. "
+            "Fuera de ese contrato cae a serial con razon auditable."
         ),
     )
     parser.add_argument(
