@@ -18,21 +18,28 @@ Antes de operar, la sesion confirma su identidad y rol contra el flight roster:
 ## Paso 2: Activacion del latido de 15 minutos (latido)
 
 <!-- ACTIVIDAD: A-01 | derivar el latido | TIPIFICADA | dueno=aqui | deuda=ninguna -->
-Tras tomar posesion (Fase B), definir objetivo y primera accion, y activar el latido:
+Tras tomar posesion (Fase B), definir la primera accion y activar el latido:
+- **Primero la plantilla (AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k):**
+  el latido se genera desde la plantilla (via 2), tambien cuando hay predecesor.
+  Del predecesor solo se toman datos medidos (ids, hilos, pendientes, remisiones),
+  nunca reglas ni patrones; la fuente original se lee antes del traspaso. En
+  conflicto entre un documento de predecesor y la plantilla, manda la plantilla.
 - **Contenido del prompt (WOT-2026-232b, 2026-11-25):** el contenido del latido se
   deriva de `prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md`, nunca se redacta
   a mano reinterpretando P2/P8/P9/P21/P27 en prosa propia (X-09, skill apunta/prompt
-  gobierna). Dos vias, por este orden de preferencia:
+  gobierna). Casos:
   1. Si existe un predecesor valido (`diseno/LATIDO_CO-<n-1>_v*.md` del inmediato
-     anterior en la cadena), derivar con `scripts/flight/render_latido.py --predecessor <ruta>`.
-     Se considera valido solo si pasa `scripts/flight/check_latido_alert_wiring.py
+     anterior en la cadena), es solo fuente de datos; el latido sale de la via 2.
+     La via `--predecessor` no se usa mientras dure este ajuste interino.
+     Un predecesor se considera valido solo si pasa `scripts/flight/check_latido_alert_wiring.py
      --parity --latido-file coordinadora=<ruta>` contra
      `prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md`.
      `--parity` valida solo la forma del documento: pasos, marcadores, esqueleto y addendum; no su semántica ni su wiring vivo: sin `--roster-path`, parity-only ejecuta únicamente `run_parity` y no `run_check`; el wiring vivo comprueba scripts tracked, igualdad con `HEAD` e intérprete fijado.
   2. Si no existe predecesor valido (hueco de cadena, migracion o primera
-     coordinadora), usar `scripts/flight/render_latido.py --from-template` para
-     sustituir los marcadores de la plantilla directamente y DECLARAR el hueco
-     en la cabecera del documento resultante (nunca fabricar una cadena de
+     coordinadora), y tambien si existe (via unica interina), usar
+     `scripts/flight/render_latido.py --from-template` para sustituir los
+     marcadores de la plantilla directamente. Sin predecesor valido, DECLARAR el
+     hueco en la cabecera del documento resultante (nunca fabricar una cadena de
      predecesores retroactiva). Escribir el resultado en
      `diseno/LATIDO_CO-<n>_v*.md` antes de programar el latido.
   - La validacion del ARRANQUE es separada de la del LATIDO: usa

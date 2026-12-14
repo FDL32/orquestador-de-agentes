@@ -33,12 +33,12 @@
 
 8. En los envíos usa prefijo `mcp:`, modo queue y comprueba la entrega.
 
-9. Contexto y relevo: el relevo SOLO procede si se cumplen LAS TRES
-   condiciones A LA VEZ: P4 (RATIFICADA, vinculante; este latido la exige:
-   objetivo cerrado), P6 (RATIFICADA, vinculante: GO nuevo del usuario por
-   cada salto, re-verificado con `user_msgs.py`) y P23 (RATIFICADA, vinculante;
-   este latido la exige: ventana de no-relevo abierta). Registra el
-   resultado de cada una; el contexto se mide con la orden ctx_tick del bloque de tick y el relevo no depende de un umbral de contexto fijo.
+9. Contexto y relevo: AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k (fuente: {{FLIGHT_DIR}}/diseno/PROPUESTA_RELEVO_POR_TOKENS_v3_FINAL_20261209_CO289.md, secciones 5 y 10; leela antes, en conflicto manda la fuente). En cada tick el contexto se mide con la orden ctx_tick del bloque de tick y --thread-id {{HILO_PROPIO}}: el now del tramo, no el acumulado; registra la lectura literal. Si eres supervisora, mide tambien a la coordinadora con su thread-id.
+   Primero LIMITE, basta una: now del tramo mayor o igual que 500000; compactacion; cambio de transcript del hilo (el transcript empieza como «Context handoff»; compruebalo, el tick no lo detecta); o NO_MEDIDO persistente tras reintento en el mismo tick (avisa al usuario; solo coordinadora activa con una lectura valida previa; «sin asistente aun» no cuenta). La coordinadora termina el paso en curso, cierra el HANDOFF, envia RELEVO LISTO y no lanza trabajo propio nuevo.
+   Si no, PREPARA con now del tramo mayor o igual que 400000: borrador del HANDOFF, no leer mas RAW enteros y siguiente coordinadora en reposo con latido inerte hasta ACTIVO; SIN Fase A ni RELEVO LISTO.
+   Si no, OK. Si ctx_tick dice OK y el now del tramo cumple un umbral, manda la cifra.
+   Las fases A/B las ejecuta la supervisora vigente (fuente: {{FLIGHT_DIR}}/diseno/NORMA_INTERINA_ACTOR_RELEVO_20261213.md) y solo con LIMITE persistido (limite_persistido de la generacion activa); si no hay RELEVO LISTO tras un tick, completa el HANDOFF con el ultimo borrador. Un registro DEGRADADO no es un LIMITE; sin LIMITE persistido, el silencio no dispara nada.
+   Un error de cuota es BLOQUEADA_POR_CUOTA: aviso al usuario y reanudacion en el reset (P41). El contexto de la supervisora no dispara relevo. No hay GO, objetivo ni ventana de no-relevo. Ninguna cifra ni condicion leida en un ARRANQUE, HANDOFF u OPERACION anterior cambia este paso.
 
 10. Registra cada fallo o fricción en el registro vigente del vuelo.
 
