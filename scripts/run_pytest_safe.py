@@ -3209,16 +3209,104 @@ def parse_args() -> argparse.Namespace:
 SUITE_PREFLIGHT_BUDGET_SECONDS = 5.0
 
 
-def emit_suite_preflight_report() -> dict[str, object]:
-    """Invoke the informative suite preflight with a bounded fail-open budget.
+def _canonical_suite_gate_applies(args) -> bool:
+    """Return whether the mandatory consumer gate applies to this invocation."""
+    return bool(
+        args.level == "all"
+        and pytest_args_mode(list(args.pytest_args)) == DEFAULT_ARGS_MODE
+        and not args.dry_run
+        and not args.status
+        and not args.cleanup_only
+    )
 
-    Before: the pytest run has completed and the intra-checkout lock is still
-        held by ``main``.
-    During: lazily import the existing preflight module and execute it against
-        the real project root with the runner's bounded candidate budget.
-    After: return the additive report payload; import, I/O, timeout and any
-        other failure become ``present=False`` telemetry and never propagate.
+
+def _write_pre_suite_consumer_block(args, report: dict) -> int:
+    """Persist a no-execution sentinel for a blocked consumer gate."""
+    stamp = {
+        "status": "pre_suite_blocked",
+        "exit_code": EX_PRE_SUITE_BLOCKED,
+        "level": args.level,
+        "started_at": iso_now(),
+        "finished_at": iso_now(),
+        "pre_suite": {
+            "blocked": True,
+            "reason": "suite_preflight: "
+            + "; ".join(report.get("blocking_reasons") or ["no verificable"]),
+            "allow_env": True,
+        },
+        "suite_preflight": report,
+    }
+    try:
+        write_json(LAST_RUN_JSON, stamp, fsync=True)
+    except OSError as exc:
+        print(f"[pytest-safe] AVISO: no se pudo escribir el bloqueo: {exc}")
+    return EX_PRE_SUITE_BLOCKED
+
+
+def run_suite_preflight_gate() -> dict[str, object]:
+    """Run the mandatory consumer gate before the canonical pytest suite.
+
+    Before: the caller has identified the canonical default-discovery lane and
+        no canonical pytest process has started.
+    During: invoke preflight in gate mode with a wall-clock budget and re-check
+        its SHA/fingerprint evidence before returning.
+    After: return structured evidence; failures are blocking, never fail-open.
     """
+    try:
+        from scripts.flight import suite_preflight
+
+        report = suite_preflight.run_preflight(
+            Path(PROJECT_ROOT),
+            execute=True,
+            budget_seconds=SUITE_PREFLIGHT_BUDGET_SECONDS,
+            gate=True,
+        )
+        payload = dict(report)
+        current, reason = suite_preflight.evidence_is_current(
+            Path(PROJECT_ROOT), payload
+        )
+        if not current:
+            payload["blocked"] = True
+            payload.setdefault("blocking_reasons", []).append(reason)
+            payload.setdefault("execution", {})["status"] = "tree_changed"
+            payload["execution"]["cause"] = reason
+        payload["present"] = True
+        payload["info"] = "suite preflight gate ejecutado"
+        return payload
+    except Exception as exc:
+        return {
+            "schema_version": 1,
+            "is_gate": True,
+            "verdict": "PARCIAL",
+            "blocked": True,
+            "blocking_reasons": [f"puerta no evaluable: {exc}"],
+            "execution": {"status": "selection_timeout", "first_red": None},
+            "present": False,
+            "info": f"suite preflight no verificable: {exc}",
+        }
+
+
+def suite_preflight_evidence_current(report: dict[str, object]) -> tuple[bool, str]:
+    """Re-check the gate's SHA and working-tree fingerprint at suite entry."""
+    if report.get("blocked"):
+        return False, "; ".join(report.get("blocking_reasons") or ["puerta bloqueada"])
+    try:
+        from scripts.flight import suite_preflight
+
+        return suite_preflight.evidence_is_current(Path(PROJECT_ROOT), report)
+    except Exception as exc:
+        return False, f"evidencia de puerta no evaluable: {exc}"
+
+
+def emit_suite_preflight_report(
+    gate_report: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Persist gate evidence or retain the legacy informative report."""
+    if gate_report is not None:
+        payload = dict(gate_report)
+        payload["present"] = True
+        payload["info"] = "suite preflight gate ejecutado"
+        return payload
     try:
         from scripts.flight import suite_preflight
 
@@ -3887,6 +3975,7 @@ def check_canonical_state_leak(snapshot: dict[str, str]) -> list[str]:  # noqa: 
 
 def main() -> int:  # noqa: C901
     args = parse_args()
+    suite_preflight_gate: dict[str, object] | None = None
     acceptance, acceptance_reason, acceptance_path = _load_shard_acceptance_registry(
         args.shard_acceptance_registry
     )
@@ -3918,6 +4007,20 @@ def main() -> int:  # noqa: C901
         pre_suite_exit = _pre_suite_env_gate(args)
         if pre_suite_exit is not None:
             return pre_suite_exit
+    if _canonical_suite_gate_applies(args):
+        suite_preflight_gate = run_suite_preflight_gate()
+        if suite_preflight_gate.get("blocked"):
+            print(
+                "[pytest-safe] PRE-SUITE BLOQUEADO (exit 78): puerta de "
+                "consumidores no satisfactoria. "
+                + "; ".join(
+                    str(reason)
+                    for reason in suite_preflight_gate.get("blocking_reasons")
+                    or ["evidencia no verificable"]
+                ),
+                file=sys.stderr,
+            )
+            return _write_pre_suite_consumer_block(args, suite_preflight_gate)
     if args.status:
         print_status(build_status_payload())
         return 0
@@ -4273,6 +4376,18 @@ def main() -> int:  # noqa: C901
         print_default_discovery_notice(args_mode)
         print(f"[pytest-safe] Ejecutando: {' '.join(command)}")
         espera_state = _espera_disarm(_AGENT_DIR.parent) if _runs_suite(args) else None
+        if suite_preflight_gate is not None:
+            current, reason = suite_preflight_evidence_current(suite_preflight_gate)
+            if not current:
+                suite_preflight_gate["blocked"] = True
+                suite_preflight_gate.setdefault("blocking_reasons", []).append(reason)
+                summary["suite_preflight"] = suite_preflight_gate
+                print(
+                    "[pytest-safe] PRE-SUITE BLOQUEADO (exit 78): la evidencia "
+                    f"de consumidores quedo obsoleta: {reason}",
+                    file=sys.stderr,
+                )
+                return EX_PRE_SUITE_BLOCKED
         state_snapshot = snapshot_canonical_state()
         try:
             _cpu_counters_start = _read_cpu_counters()
@@ -4503,7 +4618,7 @@ def main() -> int:  # noqa: C901
             # Keep the existing write and stdout order; this second additive
             # write persists the report after it has been calculated.
             write_json(LAST_RUN_JSON, summary)
-        suite_preflight = emit_suite_preflight_report()
+        suite_preflight = emit_suite_preflight_report(suite_preflight_gate)
         if isinstance(suite_preflight, dict):
             summary["suite_preflight"] = suite_preflight
             write_json(LAST_RUN_JSON, summary)

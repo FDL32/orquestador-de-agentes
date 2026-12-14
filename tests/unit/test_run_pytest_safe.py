@@ -121,6 +121,10 @@ def load_runner_module():
     module._probe_cpu_load = lambda window_s=0.3: (None, [])
     module._probe_foreign_pytest = lambda: (None, [])
     module._probe_sleep_ac = lambda: (0, [])
+    # Existing main() harnesses exercise post-suite bookkeeping with synthetic
+    # non-Git roots. The mandatory gate has dedicated tests below; keep these
+    # legacy harnesses focused by disabling only the lane predicate here.
+    module._canonical_suite_gate_applies = lambda args: False
     # WOT-2026-022g: structural anti-contamination. If the autouse fixture has
     # installed a redirect, EVERY freshly loaded runner points its run-history /
     # last-run write paths at the per-test tmp. A new harness that calls main()
@@ -6299,3 +6303,69 @@ def test_resolve_focal_args_from_range_uses_explicit_git_range(tmp_path, monkeyp
 
     assert selected == []
     assert reason == "range_no_safe_mapping: no consumer test resolved"
+
+
+def test_370f_gate_runs_before_canonical_pytest_and_keeps_gate_evidence(
+    tmp_path, monkeypatch, capsys
+):
+    """The productive canonical lane invokes the consumer gate first."""
+    calls = []
+    mod, _ = _harness_191a(tmp_path, monkeypatch, capsys, ["--level", "all"])
+    monkeypatch.setattr(mod, "_canonical_suite_gate_applies", lambda args: True)
+    monkeypatch.setattr(
+        mod,
+        "run_suite_preflight_gate",
+        lambda: (
+            calls.append("gate")
+            or {
+                "is_gate": True,
+                "blocked": False,
+                "head": "sha191a",
+                "tree_fingerprint": "fingerprint",
+                "blocking_reasons": [],
+                "execution": {"status": "green", "first_red": None},
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        mod,
+        "suite_preflight_evidence_current",
+        lambda report: calls.append("entry-check") or (True, "fresh"),
+    )
+    monkeypatch.setattr(
+        mod,
+        "stream_pytest",
+        lambda command: calls.append("suite") or (0, [], [], False),
+    )
+    assert mod.main() == 0
+    assert calls.index("gate") < calls.index("entry-check") < calls.index("suite")
+
+
+def test_370f_blocked_gate_writes_no_execution_sentinel(tmp_path, monkeypatch, capsys):
+    """A red gate preserves its cause and prevents any canonical invocation."""
+    calls = []
+    mod, base = _harness_191a(tmp_path, monkeypatch, capsys, ["--level", "all"])
+    monkeypatch.setattr(mod, "_canonical_suite_gate_applies", lambda args: True)
+    monkeypatch.setattr(
+        mod,
+        "run_suite_preflight_gate",
+        lambda: {
+            "is_gate": True,
+            "blocked": True,
+            "blocking_reasons": ["consumidor rojo: tests/unit/test_record.py rc=1"],
+            "execution": {
+                "status": "red",
+                "first_red": {"candidate": "tests/unit/test_record.py", "exit_code": 1},
+            },
+        },
+    )
+    monkeypatch.setattr(
+        mod,
+        "stream_pytest",
+        lambda command: calls.append("suite") or (0, [], [], False),
+    )
+    assert mod.main() == mod.EX_PRE_SUITE_BLOCKED
+    assert calls == []
+    stamp = json.loads((base / "last-run.json").read_text(encoding="utf-8"))
+    assert stamp["status"] == "pre_suite_blocked"
+    assert "consumidor rojo" in stamp["pre_suite"]["reason"]

@@ -1361,3 +1361,206 @@ def test_preflight_always_reports_producer_citations_with_stable_shape(
     source = report["sources"]["producer_citations"]
     assert set(source) == {"status", "tests", "files", "cause"}
     assert source["status"] in {"partial", "empty", "included"}
+
+
+def _gate_included(*tests: str) -> dict:
+    """Return a source fixture with the legacy and gate fields separated."""
+    return {
+        "status": "included",
+        "tests": list(tests),
+        "files": [test.split("::", 1)[0] for test in tests],
+        "cause": "fixture incluido",
+    }
+
+
+def test_gate_agents_json_selects_record_t3_lens_text_consumer() -> None:
+    """A literal agents.json reader remains in the mandatory consumer census."""
+    root = Path(__file__).resolve().parents[2]
+    consumers = sp.find_runtime_text_consumers(root, [".agent/config/agents.json"])
+    assert "tests/unit/test_record_t3_lens.py" in consumers
+
+
+def test_gate_partial_optional_continues_and_mandatory_partial_blocks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Partial optional evidence does not short-circuit later mandatory sources."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.py")
+    base = _git(repo, "rev-parse", "HEAD")
+    included = _gate_included()
+    optional_partial = {
+        "status": "partial",
+        "tests": [],
+        "files": [],
+        "cause": "opcional incompleto",
+    }
+    mandatory_partial = {
+        "status": "partial",
+        "tests": [],
+        "files": [],
+        "cause": "obligatorio incompleto",
+    }
+    calls: list[str] = []
+    monkeypatch.setattr(sp, "_latest_failure_source", lambda *a, **k: included)
+    monkeypatch.setattr(sp, "_source_diff", lambda *a, **k: included)
+    monkeypatch.setattr(sp, "_source_importers", lambda *a, **k: optional_partial)
+    monkeypatch.setattr(
+        sp,
+        "_source_non_py_consumers",
+        lambda *a, **k: calls.append("consumers") or included,
+    )
+    monkeypatch.setattr(
+        sp,
+        "_source_producer_citations",
+        lambda *a, **k: calls.append("producers") or included,
+    )
+    monkeypatch.setattr(
+        sp,
+        "_source_tests_since_green",
+        lambda *a, **k: calls.append("green") or mandatory_partial,
+    )
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        changed_files=["source.py"],
+        history_path=tmp_path / "history.jsonl",
+        last_run_path=tmp_path / "last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        execute=False,
+        gate=True,
+    )
+    assert calls == ["consumers", "producers", "green"]
+    assert report["sources"]["importers"]["applicability"] == "partial"
+    assert report["sources"]["importers"]["mandatory"] is False
+    assert report["sources"]["tests_since_green"]["mandatory"] is True
+    assert report["blocked"] is True
+    assert "obligatorio incompleto" in " ".join(report["blocking_reasons"])
+
+
+def test_gate_red_consumer_blocks_and_persists_cause(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A consumer failure blocks independently of the canonical suite."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.py")
+    base = _git(repo, "rev-parse", "HEAD")
+    included = _gate_included("tests/test_consumer.py::test_consumer")
+    monkeypatch.setattr(sp, "_latest_failure_source", lambda *a, **k: included)
+    for name in (
+        "_source_diff",
+        "_source_importers",
+        "_source_non_py_consumers",
+        "_source_producer_citations",
+        "_source_tests_since_green",
+    ):
+        monkeypatch.setattr(sp, name, lambda *a, **k: included)
+    monkeypatch.setattr(
+        sp,
+        "_run_candidates",
+        lambda *a, **k: {
+            "status": "red",
+            "first_red": {
+                "candidate": "tests/test_consumer.py",
+                "exit_code": 1,
+                "output_tail": ["assertion failed"],
+            },
+        },
+    )
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        changed_files=["source.py"],
+        history_path=tmp_path / "history.jsonl",
+        last_run_path=tmp_path / "last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        execute=True,
+        gate=True,
+    )
+    assert report["execution"]["status"] == "red"
+    assert report["blocked"] is True
+    assert "tests/test_consumer.py" in " ".join(report["blocking_reasons"])
+    persisted = json.loads((tmp_path / "last-preflight.json").read_text())
+    assert persisted["execution"]["first_red"]["output_tail"] == ["assertion failed"]
+
+
+def test_gate_budget_starts_before_selection_and_times_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An exhausted selection budget blocks before candidate execution."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.py")
+    base = _git(repo, "rev-parse", "HEAD")
+    included = _gate_included()
+    for name in (
+        "_latest_failure_source",
+        "_source_diff",
+        "_source_importers",
+        "_source_non_py_consumers",
+        "_source_producer_citations",
+        "_source_tests_since_green",
+    ):
+        monkeypatch.setattr(sp, name, lambda *a, **k: included)
+    run_calls: list[object] = []
+    monkeypatch.setattr(sp, "_run_candidates", lambda *a, **k: run_calls.append(True))
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        changed_files=["source.py"],
+        history_path=tmp_path / "history.jsonl",
+        last_run_path=tmp_path / "last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        execute=True,
+        budget_seconds=0,
+        gate=True,
+    )
+    assert report["execution"]["status"] == "selection_timeout"
+    assert report["blocked"] is True
+    assert run_calls == []
+
+
+def test_gate_fingerprint_invalidates_new_untracked_file(tmp_path: Path) -> None:
+    """Adding an untracked file invalidates otherwise complete gate evidence."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.py")
+    base = _git(repo, "rev-parse", "HEAD")
+    included = _gate_included()
+    original = {
+        name: getattr(sp, name)
+        for name in (
+            "_latest_failure_source",
+            "_source_diff",
+            "_source_importers",
+            "_source_non_py_consumers",
+            "_source_producer_citations",
+            "_source_tests_since_green",
+        )
+    }
+    try:
+        for name in original:
+            setattr(sp, name, lambda *a, **k: included)
+        report = sp.run_preflight(
+            repo,
+            base=base,
+            changed_files=[],
+            history_path=tmp_path / "history.jsonl",
+            last_run_path=tmp_path / "last-run.json",
+            output_path=tmp_path / "last-preflight.json",
+            execute=False,
+            gate=True,
+        )
+    finally:
+        for name, value in original.items():
+            setattr(sp, name, value)
+    assert report["blocked"] is False
+    (repo / "new.txt").write_text("new\n", encoding="utf-8")
+    current, reason = sp.evidence_is_current(repo, report)
+    assert current is False
+    assert "huella" in reason

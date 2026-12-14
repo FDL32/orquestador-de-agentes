@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
+import hashlib
 import json
 import re
 import subprocess
@@ -56,6 +57,93 @@ def _run_git(project_root: Path, *args: str) -> str:
         detail = result.stderr.strip() or result.stdout.strip()
         raise RuntimeError(f"git fallo rc={result.returncode}: {detail}")
     return result.stdout.strip()
+
+
+def _working_tree_entries(project_root: Path) -> list[tuple[str, str]]:
+    """Return Git's staged, unstaged, deleted and untracked paths.
+
+    Before: ``project_root`` is the repository whose delivery tree is being
+        measured.
+    During: read porcelain status with NUL separators and retain the status
+        code plus the path, including untracked files.
+    After: return deterministic path entries suitable for selection and a
+        content fingerprint; Git failures remain explicit.
+    """
+    raw = _run_git(
+        project_root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+    )
+    # ``_run_git`` strips stdout, which is safe here because a NUL-delimited
+    # status record cannot use a trailing NUL as meaningful path content.
+    records = [record for record in raw.split("\x00") if record]
+    entries: list[tuple[str, str]] = []
+    for record in records:
+        if len(record) < 4:
+            continue
+        status = record[:2]
+        path = _normalise_path(record[3:])
+        entries.append((status, path))
+    return sorted(set(entries))
+
+
+def _working_tree_files(project_root: Path) -> list[str]:
+    """Return all paths changed in the working tree, including new files."""
+    return sorted({path for _status, path in _working_tree_entries(project_root)})
+
+
+def capture_tree_fingerprint(project_root: Path) -> str:
+    """Hash staged, unstaged and untracked tree state for gate freshness.
+
+    Before: ``project_root`` is readable and is a Git repository.
+    During: hash status, normalized path names and current file bytes; deleted
+        paths contribute an explicit deletion marker.
+    After: return a SHA-256 digest that changes when any measured tree entry
+        or its content changes.
+    """
+    digest = hashlib.sha256()
+    for status, relative in _working_tree_entries(project_root):
+        path = project_root / Path(relative)
+        try:
+            content = path.read_bytes() if path.is_file() else b"<deleted>"
+        except OSError as exc:
+            raise RuntimeError(f"huella ilegible para {relative}: {exc}") from exc
+        digest.update(status.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(content).digest())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def evidence_is_current(project_root: Path, report: dict) -> tuple[bool, str]:
+    """Check that a gate report still describes the current delivery tree.
+
+    Before: ``report`` is a gate report containing a full ``head`` and tree
+        fingerprint.
+    During: resolve HEAD and recompute the fingerprint without mutating files.
+    After: return ``(True, reason)`` only when both values match; any read or
+        resolution failure is a blocking, explicit reason.
+    """
+    expected_head = report.get("head")
+    expected_fingerprint = report.get("tree_fingerprint")
+    if not isinstance(expected_head, str) or not expected_head:
+        return False, "evidencia sin SHA completo"
+    if not isinstance(expected_fingerprint, str) or not expected_fingerprint:
+        return False, "evidencia sin huella del arbol"
+    try:
+        actual_head = _run_git(project_root, "rev-parse", "HEAD")
+        actual_fingerprint = capture_tree_fingerprint(project_root)
+    except (OSError, RuntimeError) as exc:
+        return False, f"evidencia no evaluable al entrar: {exc}"
+    if actual_head != expected_head:
+        return False, f"SHA cambio: evidencia={expected_head}, actual={actual_head}"
+    if actual_fingerprint != expected_fingerprint:
+        return False, "la huella del arbol cambio desde la puerta"
+    return True, "SHA y huella siguen vigentes"
 
 
 def _is_test_file(path: str) -> bool:
@@ -784,7 +872,11 @@ def _latest_green_commit(  # noqa: C901
 
 
 def _source_tests_since_green(
-    project_root: Path, head_ref: str, history_path: Path, last_run_path: Path
+    project_root: Path,
+    head_ref: str,
+    history_path: Path,
+    last_run_path: Path,
+    working_tree_files: Sequence[str] | None = None,
 ) -> dict:
     """Report test files touched since the latest green ``tested_commit_sha``."""
     green_sha, cause = _latest_green_commit(last_run_path, history_path)
@@ -806,7 +898,8 @@ def _source_tests_since_green(
             "cause": f"sha verde {green_sha} no resuelve o no es ancestro de {head_ref}",
         }
     head_sha = _run_git(project_root, "rev-parse", head_ref)
-    if green_sha == head_sha:
+    working_files = {_normalise_path(path) for path in (working_tree_files or ())}
+    if green_sha == head_sha and not working_files:
         return {
             "status": "empty",
             "tests": [],
@@ -814,7 +907,7 @@ def _source_tests_since_green(
             "sha": green_sha,
             "cause": "verde == HEAD: sin tests cambiados",
         }
-    changed = _diff_files(project_root, green_sha, head_ref)
+    changed = set(_diff_files(project_root, green_sha, head_ref)) | working_files
     test_files = sorted(path for path in changed if _is_test_file(path))
     if not test_files:
         return {
@@ -840,7 +933,49 @@ def _source_tests_since_green(
     }
 
 
-def run_preflight(
+def _gate_source_metadata(source: dict, *, mandatory_partial: bool) -> dict:
+    """Add gate applicability metadata without changing legacy source fields."""
+    enriched = dict(source)
+    status = source.get("status")
+    if status == "included":
+        applicability = "applicable"
+        mandatory = True
+    elif status == "empty":
+        applicability = "not_applicable"
+        mandatory = False
+    else:
+        applicability = "partial"
+        mandatory = mandatory_partial
+    enriched["applicability"] = applicability
+    enriched["mandatory"] = mandatory
+    return enriched
+
+
+def _gate_blocking_reasons(sources: dict[str, dict], execution: dict) -> list[str]:
+    """Return stable reasons that prevent the canonical suite from starting."""
+    reasons = [
+        f"fuente obligatoria no evaluable: {name}: {source.get('cause', '')}"
+        for name, source in sources.items()
+        if source.get("applicability") == "partial" and source.get("mandatory")
+    ]
+    execution_status = execution.get("status")
+    if execution_status == "red":
+        first_red = execution.get("first_red") or {}
+        reasons.append(
+            "consumidor rojo: "
+            f"{first_red.get('candidate', 'desconocido')} "
+            f"rc={first_red.get('exit_code', 'desconocido')}"
+        )
+    elif execution_status in {"timeout", "selection_timeout"}:
+        reasons.append("presupuesto de puerta agotado durante la ejecucion")
+    elif execution_status == "tree_changed":
+        reasons.append(
+            str(execution.get("cause") or "el arbol cambio durante la puerta")
+        )
+    return reasons
+
+
+def run_preflight(  # noqa: C901
     project_root: Path,
     *,
     base: str | None = None,
@@ -851,8 +986,9 @@ def run_preflight(
     changed_files: Sequence[str] | None = None,
     execute: bool = True,
     budget_seconds: float | None = None,
+    gate: bool = False,
 ) -> dict:
-    """Build and persist a non-gating preflight report.
+    """Build and persist a preflight report, optionally as a suite gate.
 
     Before: ``project_root`` identifies the repository; optional paths and
         ``changed_files`` provide hermetic fixtures. Canonical runner seals are
@@ -861,13 +997,34 @@ def run_preflight(
         optionally run candidates with ``--maxfail=1`` and the supplied
         execution budget.
     After: write only ``last-preflight.json`` (or ``output_path``) and return
-        the report, explicitly marked ``is_gate=False``.
+        the report. The legacy default remains informative; ``gate=True`` adds
+        applicability, SHA/fingerprint freshness and blocking verdict fields.
     """
     root = project_root.resolve()
+    gate_started = time.monotonic() if gate else None
     head = head_ref or "HEAD"
     history = history_path or root / DEFAULT_HISTORY
     last_run = last_run_path if last_run_path is not None else root / DEFAULT_LAST_RUN
     output = output_path or root / DEFAULT_OUTPUT
+    working_tree_files: list[str] = []
+    tree_fingerprint: str | None = None
+    gate_setup_cause: str | None = None
+    if gate:
+        try:
+            head = _run_git(root, "rev-parse", head)
+            tree_fingerprint = capture_tree_fingerprint(root)
+            working_tree_files = _working_tree_files(root)
+        except (OSError, RuntimeError) as exc:
+            gate_setup_cause = f"puerta no evaluable al iniciar: {exc}"
+
+    def _budget_expired() -> bool:
+        return bool(
+            gate
+            and budget_seconds is not None
+            and gate_started is not None
+            and time.monotonic() - gate_started >= budget_seconds
+        )
+
     if changed_files is None:
         resolved_base = base or _resolve_default_base(root, head)
         if resolved_base is None:
@@ -878,11 +1035,21 @@ def run_preflight(
             changed = _diff_files(root, resolved_base, head)
             deleted = _diff_files(root, resolved_base, head, diff_filter="D")
             diff_cause = None
+        if gate and gate_setup_cause is not None:
+            diff_cause = gate_setup_cause
+        if gate and _budget_expired() and diff_cause is None:
+            diff_cause = "presupuesto agotado durante resolucion de base/huella"
     else:
         resolved_base = base
         changed = sorted({_normalise_path(path) for path in changed_files})
         deleted = []
         diff_cause = None
+    if gate and gate_setup_cause is not None and diff_cause is None:
+        diff_cause = gate_setup_cause
+    if gate:
+        changed = sorted(set(changed) | set(working_tree_files))
+        if _budget_expired() and diff_cause is None:
+            diff_cause = "presupuesto agotado durante seleccion"
 
     previous = _latest_failure_source(history)
     diff_source = _source_diff(changed, root)
@@ -896,7 +1063,9 @@ def run_preflight(
     importers = _source_importers(changed, root)
     non_py_consumers = _source_non_py_consumers(changed, root)
     producer_citations = _source_producer_citations(changed, deleted, root)
-    tests_since_green = _source_tests_since_green(root, head, history, last_run)
+    tests_since_green = _source_tests_since_green(
+        root, head, history, last_run, working_tree_files
+    )
     candidates = sorted(
         set(previous["tests"])
         | set(diff_source["tests"])
@@ -905,11 +1074,21 @@ def run_preflight(
         | set(producer_citations["tests"])
         | set(tests_since_green["tests"])
     )
-    execution = (
-        _run_candidates(root, candidates, budget_seconds=budget_seconds)
-        if execute and candidates
-        else {"status": "not_run", "first_red": None}
-    )
+    if gate and _budget_expired():
+        execution = {
+            "status": "selection_timeout",
+            "first_red": None,
+            "cause": "presupuesto agotado durante resolucion de base/huella/seleccion",
+        }
+    elif execute and candidates:
+        remaining_budget = budget_seconds
+        if gate and budget_seconds is not None and gate_started is not None:
+            remaining_budget = max(
+                0.0, budget_seconds - (time.monotonic() - gate_started)
+            )
+        execution = _run_candidates(root, candidates, budget_seconds=remaining_budget)
+    else:
+        execution = {"status": "not_run", "first_red": None}
     partial = any(
         source["status"] == "partial"
         for source in (
@@ -923,7 +1102,7 @@ def run_preflight(
     )
     report = {
         "schema_version": SCHEMA_VERSION,
-        "is_gate": False,
+        "is_gate": gate,
         "verdict": "PARCIAL" if partial else "VERDE",
         "base": resolved_base,
         "head": head,
@@ -938,6 +1117,62 @@ def run_preflight(
         "candidates": candidates,
         "execution": execution,
     }
+    if gate:
+        gate_sources = {
+            "previous_failures": _gate_source_metadata(
+                previous, mandatory_partial=False
+            ),
+            "diff": _gate_source_metadata(
+                diff_source, mandatory_partial=diff_cause is not None
+            ),
+            "importers": _gate_source_metadata(importers, mandatory_partial=False),
+            "non_py_consumers": _gate_source_metadata(
+                non_py_consumers, mandatory_partial=False
+            ),
+            "producer_citations": _gate_source_metadata(
+                producer_citations, mandatory_partial=True
+            ),
+            "tests_since_green": _gate_source_metadata(
+                tests_since_green, mandatory_partial=True
+            ),
+        }
+        report["sources"] = gate_sources
+        if tree_fingerprint is not None:
+            report["tree_fingerprint"] = tree_fingerprint
+        report["selection_started_at_monotonic"] = gate_started
+        report["selection_elapsed_s"] = (
+            time.monotonic() - gate_started if gate_started is not None else None
+        )
+        report["head_ref"] = head_ref or "HEAD"
+        report["blocking_reasons"] = _gate_blocking_reasons(gate_sources, execution)
+        if tree_fingerprint is not None:
+            try:
+                current_head = _run_git(root, "rev-parse", "HEAD")
+                current_fingerprint = capture_tree_fingerprint(root)
+            except (OSError, RuntimeError) as exc:
+                execution["status"] = "tree_changed"
+                execution["cause"] = f"evidencia final no evaluable: {exc}"
+                report["blocking_reasons"] = _gate_blocking_reasons(
+                    gate_sources, execution
+                )
+            else:
+                if current_head != head:
+                    execution["status"] = "tree_changed"
+                    execution["cause"] = (
+                        f"SHA cambio durante la puerta: evidencia={head}, "
+                        f"actual={current_head}"
+                    )
+                    report["blocking_reasons"] = _gate_blocking_reasons(
+                        gate_sources, execution
+                    )
+                elif current_fingerprint != tree_fingerprint:
+                    execution["status"] = "tree_changed"
+                    execution["cause"] = "el arbol cambio durante la puerta"
+                    report["blocking_reasons"] = _gate_blocking_reasons(
+                        gate_sources, execution
+                    )
+        report["blocked"] = bool(report["blocking_reasons"])
+        report["verdict"] = "PARCIAL" if partial or report["blocked"] else "VERDE"
     _write_report(report, output)
     return report
 
