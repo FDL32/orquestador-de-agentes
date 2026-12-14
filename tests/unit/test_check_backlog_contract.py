@@ -3003,6 +3003,78 @@ def test_lost_id_absent_from_both_surfaces_fails(tmp_path: Path) -> None:
     assert "WOT-2026-090r" in errors[0], f"must reference WOT-2026-090r: {errors}"
 
 
+def test_lost_id_from_parent_without_origin_advance(tmp_path: Path) -> None:
+    """A row born after origin/main and deleted from HEAD is still detected."""
+    _make_git_repo_with_origin(tmp_path)
+
+    row = "| Alta | WOT-2026-999z | ticket born locally | s | pending | - | x | - |\n"
+    _write_backlog_and_commit(tmp_path, row, "parent state")
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=test@test.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "head marker",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        check=True,
+    )
+
+    collab = tmp_path / ".agent" / "collaboration"
+    (collab / "backlog.md").write_text(_HEADER + "\n", encoding="utf-8")
+    archive = collab / "_archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "backlog_done.md").write_text("# historico\n", encoding="utf-8")
+
+    errors = cbc.validate_lost_ids(tmp_path)
+    assert len(errors) >= 1, f"expected parent lost-ID violation, got: {errors}"
+    assert "WOT-2026-999z" in errors[0], f"must name the lost ID: {errors}"
+    assert "PERDIDO" in errors[0], f"must say PERDIDO: {errors}"
+    assert "WOT-2026-090r" in errors[0], f"must reference the contract: {errors}"
+    assert "padre" in errors[0], f"must identify the parent origin: {errors}"
+
+
+def test_lost_id_from_parent_moved_to_archive_is_not_lost(tmp_path: Path) -> None:
+    """A row born after origin/main and moved to archive remains covered."""
+    _make_git_repo_with_origin(tmp_path)
+
+    row = "| Alta | WOT-2026-999z | ticket moved locally | s | pending | - | x | - |\n"
+    _write_backlog_and_commit(tmp_path, row, "parent state")
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=test@test.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "head marker",
+        ],
+        cwd=str(tmp_path),
+        capture_output=True,
+        check=True,
+    )
+
+    collab = tmp_path / ".agent" / "collaboration"
+    (collab / "backlog.md").write_text(_HEADER + "\n", encoding="utf-8")
+    archive = collab / "_archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "backlog_done.md").write_text(
+        "| Alta | WOT-2026-999z | archived locally | s | completed | - | x | commit:abc |\n",
+        encoding="utf-8",
+    )
+
+    assert cbc.validate_lost_ids(tmp_path) == []
+
+
 def test_archived_row_is_not_a_lost_id(tmp_path: Path) -> None:
     """CONTROL NEGATIVO: row moved from backlog to archive (PLAN 3.2/CA-c)
     -> green. The ID is absent from backlog at HEAD but present in archive
