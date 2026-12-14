@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import json
 import subprocess
 import sys
@@ -701,6 +702,39 @@ def test_composite_summary_rejects_missing_or_leaking_worker_report() -> None:
         )
         assert summary["status"] == "aborted"
         assert "seal_error" in summary
+
+
+def test_ordinary_coordinator_does_not_activate_compound_seal_consumer() -> None:
+    """g-g: the canonical consumer remains outside the shard coordinator."""
+    source = inspect.getsource(rps._run_shard_coordinator)
+    assert "assert_canonical_suite_green" not in source
+    assert "pre_handoff_guard" not in source
+
+
+def test_coordinator_plan_keeps_external_files_serial() -> None:
+    """g-h: only declared lane files can enter a parallel plan."""
+    collection = {
+        "nodeids": [
+            "tests/unit/test_declared.py::test_a",
+            "tests/unit/test_external.py::test_b",
+        ]
+    }
+    plans = rps._build_shard_plans(
+        collection,
+        ("tests/unit/test_declared.py",),
+        2,
+    )
+
+    assert all(
+        "tests/unit/test_external.py" not in plan["files"]
+        for plan in plans
+        if plan["mode"] == "paralelo"
+    )
+    assert any(
+        "tests/unit/test_external.py" in plan["files"]
+        for plan in plans
+        if plan["mode"] == "serie"
+    )
 
 
 def test_calibration_real_two_passes_keep_canonical_artifacts_unchanged(
