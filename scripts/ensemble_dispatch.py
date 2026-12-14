@@ -4691,7 +4691,11 @@ def read_quarantine(  # noqa: C901 - WOT-2026-267 valida la fuente antes del fil
         raw_events = events_path.read_bytes() if events_path.exists() else b""
     except OSError:
         raw_events = b""
-    if data.get("fallback_events_sha256") != hashlib.sha256(raw_events).hexdigest():
+    declared_hash = data.get("fallback_events_sha256")
+    if (
+        declared_hash is not None
+        and declared_hash != hashlib.sha256(raw_events).hexdigest()
+    ):
         buckets = _quarantine_buckets(raw_events, now=now, config=config)
         by_backend, by_profile = _quarantine_tables(buckets, config=config, now=now)
         return {"by_backend": by_backend, "by_profile": by_profile}
