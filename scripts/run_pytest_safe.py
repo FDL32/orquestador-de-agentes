@@ -3897,6 +3897,15 @@ def main() -> int:  # noqa: C901
             file=sys.stderr,
         )
         return EX_SHARDS_BLOCKED
+    if args.level == "all" and args.xdist_workers is not None and acceptance is None:
+        print(
+            f"[pytest-safe] BLOQUEADO (exit {EX_SHARDS_BLOCKED}): "
+            f"{SHARDS_BLOCKED_MESSAGE} La opcion --xdist-workers con "
+            f"--level all requiere un registro de aceptacion aligerada "
+            f"valido en {acceptance_path} ({acceptance_reason}).",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
     if args.level == "all":
         role_allowed, role_reason = _evaluate_role_gate(Path(PROJECT_ROOT.resolve()))
         print(f"[role-gate] {role_reason}")

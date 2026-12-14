@@ -381,6 +381,28 @@ def test_shards_gt_one_is_blocked_before_any_runner_side_effect(
     assert "ausente" in output.err
 
 
+def test_all_level_xdist_without_acceptance_is_blocked_before_side_effects(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """h-01: all-level xdist cannot silently fall back to serial."""
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_pytest_safe.py", "--level", "all", "--xdist-workers", "2"],
+    )
+
+    def side_effect():
+        raise AssertionError("the xdist guard must run before runner side effects")
+
+    monkeypatch.setattr(rps, "ensure_runtime_dir", side_effect)
+    assert rps.main() == rps.EX_SHARDS_BLOCKED
+    output = capsys.readouterr()
+    assert "--xdist-workers" in output.err
+    assert "--level all" in output.err
+    assert "registro de aceptacion" in output.err
+    assert "ausente" in output.err
+
+
 def _acceptance_registry(**overrides: object) -> dict[str, object]:
     """Return a complete synthetic WOT-2026-393k acceptance registry."""
     guarantees = {
