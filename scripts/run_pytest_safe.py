@@ -67,7 +67,10 @@ from scripts.prefix_resolver import (  # noqa: E402
 # WOT-2026-370b: the planner is deliberately separate from this coordinator;
 # this import exposes only the stable collection identity primitive here.
 from scripts.suite_shard_plan import (  # noqa: E402
+    CaptureError as _ShardCaptureError,
+    capture as _capture_shard_collection,
     collection_hash as _shard_collection_hash,
+    plan_shards as _plan_shards,
 )
 
 # WOT-2026-040t (Pieza 4): pre/post invariant over the audit window. Static
@@ -261,6 +264,56 @@ def load_shard_acceptance_registry(
     return registry
 
 
+def validate_shard_lane_payload(payload: object) -> tuple[bool, str]:
+    """Validate the standalone versioned lane used by calibration.
+
+    Before: ``payload`` is decoded JSON from a calibration lane declaration.
+    During: require the lane schema/version and the same safe relative-path
+        rules as the fail-closed acceptance registry, without requiring any
+        acceptance guarantees.
+    After: return ``(True, "ok")`` only for one non-empty deterministic lane.
+    """
+    if not isinstance(payload, dict):
+        return False, "el JSON de lane no contiene un objeto"
+    if payload.get("schema_version") != SHARD_LANE_SCHEMA_VERSION:
+        return False, "schema_version de lane no soportada"
+    lane_version = payload.get("lane_version")
+    if not isinstance(lane_version, str) or not lane_version.strip():
+        return False, "lane_version ausente"
+    return _validate_acceptance_lane(payload)
+
+
+def load_shard_lane(path: str | Path) -> tuple[str, ...]:
+    """Load a versioned calibration lane without consulting acceptance state.
+
+    Before: ``path`` names a JSON lane declaration.
+    During: decode and validate the declaration using
+        :func:`validate_shard_lane_payload`.
+    After: return normalized relative test-file paths, or raise ``ValueError``
+        with a fail-closed diagnostic; filesystem/JSON errors are explicit.
+    """
+    lane_path = Path(path).expanduser().resolve()
+    try:
+        payload = json.loads(lane_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ValueError(f"lane ausente: {lane_path}") from exc
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"lane ilegible: {lane_path}: {exc}") from exc
+    valid, reason = validate_shard_lane_payload(payload)
+    if not valid:
+        raise ValueError(f"lane invalida: {reason}")
+    return tuple(_normalise_test_file(item) for item in payload["parallel_lane"])
+
+
+def shard_lane_fingerprint(lane: Iterable[str]) -> str:
+    """Return a deterministic digest for one normalized calibration lane."""
+    values = sorted({_normalise_test_file(item) for item in lane if item})
+    if any(value is None for value in values):
+        raise ValueError("lane contiene una ruta no relativa")
+    payload = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def select_parallel_lane(
     nodeids: Iterable[str], declared_files: Iterable[str]
 ) -> tuple[list[str], list[str]]:
@@ -424,6 +477,7 @@ EX_SHARDS_BLOCKED = 79
 SHARD_ACCEPTANCE_REGISTRY_ENV = "PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY"
 DEFAULT_SHARD_ACCEPTANCE_REGISTRY = ".agent/config/shard_acceptance_registry.json"
 SHARD_ACCEPTANCE_SCHEMA_VERSION = 1
+SHARD_LANE_SCHEMA_VERSION = 1
 SHARD_ACCEPTANCE_GUARANTEES = (
     "parallel_pass_repeated",
     "serial_closing_suite",
@@ -3370,6 +3424,26 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--shard-lane",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Declaracion JSON versionada de lane para --shards-calibration; "
+            "no es un registro de aceptacion."
+        ),
+    )
+    parser.add_argument(
+        "--shards-calibration",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="LANE_PATH",
+        help=(
+            "Ejecuta dos pasadas de calibracion acotada sin tocar los tres "
+            "artefactos canonicos; puede recibir directamente la ruta de lane."
+        ),
+    )
+    parser.add_argument(
         "--passed-explanation",
         default=None,
         metavar="TEXT",
@@ -3889,24 +3963,49 @@ def shard_artifact_paths(run_dir: Path, shard_index: int) -> dict[str, Path]:
         "tmp": directory / "tmp",
         "basetemp": directory / "basetemp",
         "junit": directory / "junit.xml",
+        "log": directory / "pytest.log",
+        "state": directory / "worker-state.json",
         "session": directory / "session.json",
     }
 
 
-def shard_child_environment(paths: dict[str, Path]) -> dict[str, str]:
-    """Build the isolated environment variables assigned to one child."""
-    return {
+def shard_child_environment(
+    paths: dict[str, Path], project_root: Path | None = None
+) -> dict[str, str]:
+    """Build the isolated environment variables assigned to one child.
+
+    Before: ``paths`` is one private worker artifact mapping.
+    During: assign private temporary, coverage, detector-report, and import
+        roots without inheriting repository identity variables.
+    After: return only child overrides; the caller merges them over a scrubbed
+        parent environment.
+    """
+    environment = {
         "COVERAGE_FILE": str(paths["coverage"]),
         "TMP": str(paths["tmp"]),
         "TEMP": str(paths["tmp"]),
+        "TMPDIR": str(paths["tmp"]),
+        "PYTEST_SAFE_STATE_REPORT": str(paths["state"]),
     }
+    if project_root is not None:
+        environment["PYTEST_SAFE_PROJECT_ROOT"] = str(Path(project_root).resolve())
+        environment["PYTHONPATH"] = str(Path(project_root).resolve())
+    return environment
 
 
 def build_shard_command(
-    interpreter: str, pytest_args: list[str], paths: dict[str, Path]
+    interpreter: str,
+    pytest_args: list[str],
+    paths: dict[str, Path],
+    project_root: Path | None = None,
 ) -> list[str]:
-    """Build a direct pytest child command, never a recursive runner command."""
-    return [
+    """Build a direct pytest child command, never a recursive runner command.
+
+    ``project_root`` is optional for compatibility with the WOT-2026-370b
+    helper contract. Coordinator children pass it so their cwd can be private
+    while pytest still resolves the repository root deterministically.
+    """
+    command = [
         interpreter,
         "-m",
         "pytest",
@@ -3916,9 +4015,12 @@ def build_shard_command(
         str(paths["junit"]),
         *pytest_args,
     ]
+    if project_root is not None:
+        command[3:3] = ["--rootdir", str(Path(project_root).resolve())]
+    return command
 
 
-def _validate_shard_results(
+def _validate_shard_results(  # noqa: C901
     expected: set[str],
     captured_head: str,
     collection_hash_value: str,
@@ -3931,6 +4033,20 @@ def _validate_shard_results(
     failed: set[str] = set()
     exit_codes: list[int] = []
     for result in results:
+        if result.get("state_report_missing"):
+            return (
+                "worker state report ausente o ilegible",
+                seen,
+                failed,
+                exit_codes,
+            )
+        if result.get("state_leaks"):
+            return (
+                "worker state leak detectado",
+                seen,
+                failed,
+                exit_codes,
+            )
         nodeids = {
             value for value in result.get("nodeids", []) if isinstance(value, str)
         }
@@ -3954,6 +4070,21 @@ def _validate_shard_results(
         if result.get("collection_hash") != collection_hash_value:
             return (
                 "a shard reported a different collection hash",
+                seen,
+                failed,
+                exit_codes,
+            )
+        reported_outcomes = {
+            value
+            for value in [
+                *result.get("failed_test_ids", []),
+                *result.get("error_test_ids", []),
+            ]
+            if isinstance(value, str)
+        }
+        if not reported_outcomes.issubset(nodeids):
+            return (
+                "shard reported a failure outside its collected nodeids",
                 seen,
                 failed,
                 exit_codes,
@@ -4003,6 +4134,7 @@ def compose_shard_summary(
     results = [dict(result) for result in shard_results]
     summary = dict(base_summary)
     summary["tested_commit_sha"] = captured_head
+    summary["collection"] = sorted(expected)
     summary["collection_hash"] = collection_hash
     summary["shard_results"] = results
 
@@ -4028,6 +4160,24 @@ def compose_shard_summary(
     summary["status"] = "finished"
     summary["exit_code"] = next((code for code in exit_codes if code != 0), 0)
     summary["failed_test_ids"] = sorted(failed)
+    error_ids = sorted(
+        {
+            value
+            for result in results
+            for value in result.get("error_test_ids", [])
+            if isinstance(value, str)
+        }
+    )
+    failure_details: dict[str, object] = {}
+    for result in results:
+        details = result.get("failure_details", {})
+        if isinstance(details, dict):
+            failure_details.update(
+                {key: value for key, value in details.items() if isinstance(key, str)}
+            )
+    summary["error_test_ids"] = error_ids
+    summary["failure_details"] = failure_details
+    summary["errors"] = len(error_ids)
     summary["shard_seal"] = {
         "head_sha": captured_head,
         "collection_hash": collection_hash,
@@ -4035,6 +4185,510 @@ def compose_shard_summary(
         "shard_count": len(results),
     }
     return summary
+
+
+def _calibration_result_signature(result: dict) -> dict[str, object]:
+    """Normalize one calibration pass for per-test comparison."""
+    raw_nodeids = result.get("nodeids", [])
+    if not isinstance(raw_nodeids, (list, tuple, set)):
+        raw_nodeids = []
+    nodeids = sorted(str(value) for value in raw_nodeids if value)
+    failed = sorted(str(value) for value in result.get("failed_test_ids", []) if value)
+    errors = sorted(str(value) for value in result.get("error_test_ids", []) if value)
+    return {
+        "complete": result.get("complete", True) is True,
+        "head_sha": result.get("head_sha"),
+        "collection_hash": result.get("collection_hash"),
+        "pytest_args": list(result.get("pytest_args", [])),
+        "nodeids": nodeids,
+        "failed_test_ids": failed,
+        "error_test_ids": errors,
+        "failure_details": result.get("failure_details", {}),
+    }
+
+
+def compare_calibration_passes(
+    passes: Iterable[dict], reference: dict | None = None
+) -> dict[str, object]:
+    """Compare exactly two calibration passes against one serial contract.
+
+    Before: ``passes`` contains child/coordinator evidence for the same lane.
+    During: require two records and compare HEAD, arguments, collection and
+        every per-test failure/error/detail outcome. When ``reference`` is
+        supplied, each pass must also match its serial collection identity.
+    After: return an auditable accepted/rejected verdict; no file is written.
+    """
+    records = [dict(item) for item in passes]
+    if len(records) != 2:
+        return {"accepted": False, "reason": "se requieren exactamente dos pasadas"}
+    first = _calibration_result_signature(records[0])
+    second = _calibration_result_signature(records[1])
+    if not first["complete"] or not second["complete"]:
+        return {"accepted": False, "reason": "una pasada no produjo sello completo"}
+    if first["head_sha"] != second["head_sha"]:
+        return {"accepted": False, "reason": "SHA divergente entre pasadas"}
+    if first["pytest_args"] != second["pytest_args"]:
+        return {"accepted": False, "reason": "argumentos divergentes entre pasadas"}
+    if reference is not None:
+        reference_signature = _calibration_result_signature(reference)
+        if (
+            first["head_sha"] != reference_signature["head_sha"]
+            or first["collection_hash"] != reference_signature["collection_hash"]
+            or first["nodeids"] != reference_signature["nodeids"]
+        ):
+            return {
+                "accepted": False,
+                "reason": "divergencia frente a referencia serial",
+            }
+    if (
+        first["collection_hash"] != second["collection_hash"]
+        or first["nodeids"] != second["nodeids"]
+    ):
+        return {"accepted": False, "reason": "coleccion divergente entre pasadas"}
+    if (
+        first["failed_test_ids"] != second["failed_test_ids"]
+        or first["error_test_ids"] != second["error_test_ids"]
+        or first["failure_details"] != second["failure_details"]
+    ):
+        return {"accepted": False, "reason": "resultado por test divergente"}
+    return {
+        "accepted": True,
+        "reason": "dos pasadas identicas frente al contrato serial",
+        "head_sha": first["head_sha"],
+        "collection_hash": first["collection_hash"],
+        "nodeids": first["nodeids"],
+    }
+
+
+def _shard_nodeid_for_private_cwd(nodeid: str, project_root: Path) -> str:
+    """Make a collected nodeid executable from a private worker cwd."""
+    file_name, separator, suffix = str(nodeid).partition("::")
+    absolute = (Path(project_root) / file_name).resolve()
+    return f"{absolute}{separator}{suffix}" if separator else str(absolute)
+
+
+def _normalise_child_nodeid(nodeid: str, project_root: Path) -> str:
+    """Normalize a child report nodeid back to the collect-only spelling."""
+    file_name, separator, suffix = str(nodeid).partition("::")
+    candidate = Path(file_name)
+    try:
+        if candidate.is_absolute():
+            file_name = (
+                candidate.resolve().relative_to(project_root.resolve()).as_posix()
+            )
+    except (OSError, ValueError):
+        file_name = candidate.as_posix()
+    else:
+        file_name = file_name.replace("\\", "/")
+    return f"{file_name}{separator}{suffix}" if separator else file_name
+
+
+def _pytest_args_for_shard(
+    pytest_args: list[str], nodeids: Iterable[str], project_root: Path
+) -> list[str]:
+    """Replace collection targets with one exact private shard membership."""
+    targets = set(explicit_test_files(pytest_args) or [])
+    retained: list[str] = []
+    for argument in strip_pytest_separator(pytest_args):
+        normalized = argument.replace("\\", "/").split("::", 1)[0]
+        if normalized in targets and normalized.endswith(".py"):
+            continue
+        retained.append(argument)
+    retained.extend(
+        _shard_nodeid_for_private_cwd(nodeid, project_root)
+        for nodeid in sorted(nodeids)
+    )
+    return retained
+
+
+def _worker_state_report(path: Path) -> tuple[list[str], list[dict], str | None]:
+    """Read and validate the child detector report, fail-closed."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError) as exc:
+        return [], [], f"worker state report ausente o ilegible: {exc}"
+    if not isinstance(payload, dict) or not isinstance(payload.get("tests"), list):
+        return [], [], "worker state report sin lista tests"
+    nodeids: list[str] = []
+    leaks: list[dict] = []
+    for record in payload["tests"]:
+        if not isinstance(record, dict) or not isinstance(record.get("nodeid"), str):
+            return [], [], "worker state report contiene un registro invalido"
+        if (
+            not isinstance(record.get("baseline"), dict)
+            or not isinstance(record.get("observed"), dict)
+            or not isinstance(record.get("leaks"), list)
+        ):
+            return [], [], "worker state report sin baseline/observed/leaks"
+        nodeids.append(record["nodeid"])
+        leaks.extend(item for item in record["leaks"] if isinstance(item, dict))
+    if len(nodeids) != len(set(nodeids)):
+        return [], [], "worker state report contiene nodeids duplicados"
+    return nodeids, leaks, None
+
+
+def _run_shard_child(
+    interpreter: str,
+    pytest_args: list[str],
+    paths: dict[str, Path],
+    *,
+    project_root: Path,
+    captured_head: str,
+    captured_hash: str,
+) -> dict[str, object]:
+    """Execute one direct pytest child and collect private evidence."""
+    directory = paths["directory"]
+    directory.mkdir(parents=True, exist_ok=True)
+    paths["tmp"].mkdir(parents=True, exist_ok=True)
+    paths["basetemp"].mkdir(parents=True, exist_ok=True)
+    command = build_shard_command(
+        interpreter,
+        pytest_args,
+        paths,
+        project_root=project_root,
+    )
+    environment = _git_env_without_repo_identity()
+    environment.update(shard_child_environment(paths, project_root))
+    inherited_pythonpath = os.environ.get("PYTHONPATH")
+    if inherited_pythonpath:
+        environment["PYTHONPATH"] = (
+            str(project_root) + os.pathsep + inherited_pythonpath
+        )
+    timeout: float | None
+    try:
+        timeout = float(os.environ.get("MAX_RUNTIME_SECONDS", "14400"))
+    except (TypeError, ValueError):
+        timeout = 14400.0
+    output = ""
+    try:
+        completed = subprocess.run(  # noqa: S603 - command is coordinator-built
+            command,
+            cwd=directory,
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        exit_code = int(completed.returncode)
+        output = (completed.stdout or "") + (completed.stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        exit_code = 124
+        output = (exc.stdout or "") + (exc.stderr or "")
+    except OSError as exc:
+        exit_code = 1
+        output = f"worker launch failed: {exc}\n"
+    with contextlib.suppress(OSError):
+        paths["log"].write_text(output, encoding="utf-8")
+
+    nodeids, leaks, report_error = _worker_state_report(paths["state"])
+    nodeids = [_normalise_child_nodeid(nodeid, project_root) for nodeid in nodeids]
+    result: dict[str, object] = {
+        "nodeids": nodeids,
+        "head_sha": captured_head,
+        "collection_hash": captured_hash,
+        "collected": len(nodeids),
+        "exit_code": exit_code,
+        "failed_test_ids": [],
+        "error_test_ids": [],
+        "failure_details": {},
+        "command": command,
+        "worker_cwd": str(directory),
+        "worker_tmp": str(paths["tmp"]),
+    }
+    if report_error:
+        result["state_report_missing"] = report_error
+    if leaks:
+        result["state_leaks"] = leaks
+    metrics = parse_run_metrics(output)
+    junit = _parse_junit_report(
+        paths["junit"],
+        project_root=project_root,
+        failed_count=metrics.get("failed_count"),
+        errors=metrics.get("errors"),
+    )
+    result.update(junit)
+    if junit.get("enumeration_status") != "complete" and output:
+        result["failed_test_ids"] = sorted(
+            re.findall(r"^FAILED\\s+(\\S+)", output, flags=re.MULTILINE)
+        )
+        result["error_test_ids"] = sorted(
+            re.findall(r"^ERROR\\s+(\\S+)", output, flags=re.MULTILINE)
+        )
+    return result
+
+
+def _shard_lane_manifest(lane: Iterable[str]) -> dict[str, dict[str, object]]:
+    """Mark only the declared lane as measured/hermetic for the planner."""
+    return {
+        file_name: {"duration_s": 1.0, "hermetico": "declarado"}
+        for file_name in sorted(lane)
+    }
+
+
+def _prepare_shard_inputs(args) -> tuple[list[str], str | None, str, str]:
+    """Resolve the same normalized pytest arguments used by capture/children."""
+    raw_args, focal_reason = apply_focal_selection(
+        list(args.pytest_args), select_from_diff=args.select_from_diff
+    )
+    if args.focal_range:
+        focal_extra, focal_reason = resolve_focal_args_from_range(args.focal_range)
+        if focal_extra:
+            raw_args = ["--", *strip_pytest_separator(raw_args), *focal_extra]
+    normalized = normalize_pytest_args(raw_args, args.level)
+    return normalized, focal_reason, pytest_args_mode(raw_args), str(PROJECT_ROOT)
+
+
+def _build_shard_plans(
+    collection: dict[str, object], lane: tuple[str, ...], shard_count: int
+) -> list[dict[str, object]]:
+    """Build and validate a deterministic plan whose parallel files are allowlisted."""
+    nodeids = list(collection.get("nodeids", []))
+    parallel, _serial = select_parallel_lane(nodeids, lane)
+    validate_parallel_lane(nodeids, lane, parallel_nodeids=parallel)
+    plans = _plan_shards(nodeids, _shard_lane_manifest(lane), shard_count)
+    declared = set(lane)
+    for plan in plans:
+        if plan.get("mode") != "paralelo":
+            continue
+        for file_name in plan.get("files", []):
+            if file_name not in declared:
+                raise ValueError(
+                    f"fichero no declarado en carril paralelo: {file_name}"
+                )
+    return plans
+
+
+def _execute_shard_pass(
+    *,
+    interpreter: str,
+    pytest_args: list[str],
+    collection: dict[str, object],
+    plans: list[dict[str, object]],
+    run_dir: Path,
+) -> dict[str, object]:
+    """Execute every planned shard and reduce its private evidence."""
+    project_root = Path(PROJECT_ROOT).resolve()
+    captured_head = str(collection["head_sha"])
+    captured_hash = str(collection["collection_hash"])
+    results: list[dict[str, object]] = []
+    for plan in plans:
+        index = int(plan["index"])
+        paths = shard_artifact_paths(run_dir, index)
+        child_args = _pytest_args_for_shard(
+            pytest_args, plan.get("nodeids", []), project_root
+        )
+        results.append(
+            _run_shard_child(
+                interpreter,
+                child_args,
+                paths,
+                project_root=project_root,
+                captured_head=captured_head,
+                captured_hash=captured_hash,
+            )
+        )
+    base = {
+        "status": "started",
+        "exit_code": 1,
+        "level": "unit",
+        "args_mode": pytest_args_mode(pytest_args),
+        "pytest_args": list(pytest_args),
+    }
+    return compose_shard_summary(
+        base,
+        collection=collection["nodeids"],
+        captured_head=captured_head,
+        collection_hash=captured_hash,
+        shard_results=results,
+    )
+
+
+def _calibration_lane_path(args) -> Path | None:
+    """Resolve an explicit calibration lane, never defaulting to acceptance."""
+    value = (
+        args.shards_calibration if isinstance(args.shards_calibration, str) else None
+    )
+    value = value or args.shard_lane
+    return Path(value).expanduser().resolve() if value else None
+
+
+def _calibration_artifact_dir() -> Path:
+    """Return a durable ignored directory outside canonical last-run artifacts."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    directory = Path(RUNTIME_DIR) / "calibration" / f"run-{stamp}-{os.getpid()}"
+    directory.mkdir(parents=True, exist_ok=False)
+    return directory
+
+
+def _run_shards_calibration(args) -> int:
+    """Run two bounded shard passes without canonical runner reconciliation."""
+    if args.level == "all" or args.xdist_workers is not None:
+        print(
+            "[pytest-safe] BLOQUEADO: --shards-calibration solo admite "
+            "--level unit y no se combina con --xdist-workers.",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
+    lane_path = _calibration_lane_path(args)
+    if lane_path is None:
+        print(
+            "[pytest-safe] BLOQUEADO: calibracion requiere --shard-lane "
+            "(lane JSON versionada).",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
+    try:
+        lane = load_shard_lane(lane_path)
+        pytest_args, focal_reason, args_mode, project_root = _prepare_shard_inputs(args)
+        interpreter = resolve_test_interpreter()
+        collection = _capture_shard_collection(
+            Path(project_root), pytest_args, interpreter=interpreter
+        )
+        plans = _build_shard_plans(collection, lane, max(args.shards, 2))
+        if not any(
+            file_name in set(lane)
+            for plan in plans
+            for file_name in plan.get("files", [])
+            if plan.get("mode") == "paralelo"
+        ):
+            raise ValueError("lane no aparece en la coleccion capturada")
+        artifact_dir = _calibration_artifact_dir()
+        pass_records: list[dict[str, object]] = []
+        for pass_number in (1, 2):
+            summary = _execute_shard_pass(
+                interpreter=interpreter,
+                pytest_args=pytest_args,
+                collection=collection,
+                plans=plans,
+                run_dir=artifact_dir / f"pass-{pass_number}",
+            )
+            seal = summary.get("shard_seal")
+            pass_records.append(
+                {
+                    "head_sha": collection["head_sha"],
+                    "collection_hash": collection["collection_hash"],
+                    "pytest_args": pytest_args,
+                    "nodeids": collection["nodeids"] if isinstance(seal, dict) else [],
+                    "failed_test_ids": summary.get("failed_test_ids", []),
+                    "error_test_ids": summary.get("error_test_ids", []),
+                    "failure_details": summary.get("failure_details", {}),
+                    "complete": summary.get("status") == "finished"
+                    and bool(summary.get("shard_seal")),
+                    "summary": summary,
+                }
+            )
+        serial_reference = {
+            "head_sha": collection["head_sha"],
+            "collection_hash": collection["collection_hash"],
+            "pytest_args": pytest_args,
+            "nodeids": collection["nodeids"],
+            "failed_test_ids": [],
+            "error_test_ids": [],
+            "failure_details": {},
+        }
+        comparison = compare_calibration_passes(pass_records, serial_reference)
+        evidence = {
+            "schema_version": SHARD_LANE_SCHEMA_VERSION,
+            "mode": "shards-calibration",
+            "accepted": bool(comparison.get("accepted")),
+            "lane_path": str(lane_path),
+            "lane_fingerprint": shard_lane_fingerprint(lane),
+            "lane": list(lane),
+            "head_sha": collection["head_sha"],
+            "pytest_args": pytest_args,
+            "focal_reason": focal_reason,
+            "args_mode": args_mode,
+            "collection_hash": collection["collection_hash"],
+            "collection": collection["nodeids"],
+            "serial_reference": serial_reference,
+            "plans": plans,
+            "comparison": comparison,
+            "passes": pass_records,
+            "canonical_artifacts_touched": False,
+        }
+        evidence_path = artifact_dir / "calibration.json"
+        write_json(evidence_path, evidence, fsync=True)
+        print(f"[pytest-safe] calibracion: evidencia en {evidence_path}")
+        return 0 if comparison.get("accepted") else 1
+    except (_ShardCaptureError, OSError, ValueError) as exc:
+        print(
+            f"[pytest-safe] BLOQUEADO: calibracion no verificable: {exc}",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
+
+
+def _run_shard_coordinator(args, acceptance: ShardAcceptanceRegistry) -> int:
+    """Run the accepted ordinary coordinator and persist its composite summary."""
+    pytest_args, focal_reason, args_mode, project_root = _prepare_shard_inputs(args)
+    interpreter = resolve_test_interpreter()
+    run_dir = make_run_dir()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cross_exit, _cross_result = ensure_cross_worktree_slot(
+        force_parallel=args.force_parallel,
+        wait_lock=args.wait_lock,
+        level=args.level,
+        force_relevo=args.force_relevo,
+    )
+    if cross_exit is not None:
+        return cross_exit
+    lock = acquire_lock(force_unlock=args.force_unlock)
+    try:
+        collection = _capture_shard_collection(
+            Path(project_root), pytest_args, interpreter=interpreter
+        )
+        plans = _build_shard_plans(collection, acceptance.parallel_files, args.shards)
+        summary = _execute_shard_pass(
+            interpreter=interpreter,
+            pytest_args=pytest_args,
+            collection=collection,
+            plans=plans,
+            run_dir=run_dir,
+        )
+        summary.update(
+            {
+                "started_at": iso_now(),
+                "finished_at": iso_now(),
+                "level": args.level,
+                "args_mode": args_mode,
+                "pytest_args": pytest_args,
+                "focal_selection": (
+                    {"requested": True, "reason": focal_reason}
+                    if args.select_from_diff
+                    else None
+                ),
+                "run_dir": str(run_dir),
+                "lock": lock,
+                "acceptance_registry": str(acceptance.path),
+                "shard_plan": plans,
+                "environment_at_start": _collect_environment(),
+            }
+        )
+        write_json(LAST_RUN_LOG, {"shards": summary.get("shard_results", [])})
+        write_json(LAST_RUN_JSON, summary, fsync=True)
+        append_run_history(summary)
+        emit_failure_footer(summary)
+        return int(summary.get("exit_code", 1))
+    except (_ShardCaptureError, OSError, ValueError) as exc:
+        summary = {
+            "status": "aborted",
+            "exit_code": 1,
+            "tested_commit_sha": _delivery_head_sha(),
+            "level": args.level,
+            "args_mode": args_mode,
+            "pytest_args": pytest_args,
+            "seal_error": str(exc),
+        }
+        write_json(LAST_RUN_JSON, summary, fsync=True)
+        append_run_history(summary)
+        return 1
+    finally:
+        remove_tree(run_dir)
+        release_lock()
+        release_cross_worktree_lock()
 
 
 _RUNTIME_SNAPSHOT_EXCLUDED_DIRS: frozenset[str] = frozenset({"pytest-safe"})
@@ -4208,6 +4862,11 @@ def check_canonical_state_leak(snapshot: dict[str, str]) -> list[str]:  # noqa: 
 
 def main() -> int:  # noqa: C901
     args = parse_args()
+    # Calibration is a separate pilot path. It must not load/reconcile the
+    # canonical run state before deciding whether its bounded invocation is
+    # legal, and it never emits a closing seal.
+    if args.shards_calibration:
+        return _run_shards_calibration(args)
     suite_preflight_gate: dict[str, object] | None = None
     acceptance, acceptance_reason, acceptance_path = _load_shard_acceptance_registry(
         args.shard_acceptance_registry
@@ -4270,6 +4929,12 @@ def main() -> int:  # noqa: C901
             print("Consulta el estado con --status antes de relanzar pytest.")
             return 1
         return 0
+
+    if args.shards > 1:
+        # Ordinary shard execution reconciles stale canonical state exactly as
+        # the serial path does, then delegates the run to the coordinator.
+        _reconcile_dead_run()
+        return _run_shard_coordinator(args, acceptance)
 
     # WOT-2026-062e (Pieza B): reconcile dead runs BEFORE acquiring a new lock.
     # If last-run.json shows status=started with a dead PID, mark it aborted

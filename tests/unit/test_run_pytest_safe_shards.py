@@ -503,3 +503,254 @@ def test_one_shard_is_allowed_and_default_flag_is_off(
 
     monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py"])
     assert rps.parse_args().shards == 1
+
+
+def test_calibration_lane_is_versioned_and_does_not_require_acceptance_registry(
+    tmp_path: Path,
+) -> None:
+    """g-e: calibration validates a standalone lane declaration."""
+    lane_path = tmp_path / "lane.json"
+    lane_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "lane_version": "370g-unit-v1",
+                "parallel_lane": ["tests/unit/test_heavy_a.py"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    lane = rps.load_shard_lane(lane_path)
+
+    assert lane == ("tests/unit/test_heavy_a.py",)
+    assert rps.shard_lane_fingerprint(lane)
+    assert rps.validate_shard_lane_payload(
+        {
+            "schema_version": 1,
+            "lane_version": "370g-unit-v1",
+            "parallel_lane": list(lane),
+        }
+    )
+
+
+def test_calibration_lane_rejects_absolute_or_duplicate_members(tmp_path: Path) -> None:
+    """g-h mutant: calibration cannot widen or ambiguate the declared lane."""
+    for name, members in {
+        "absolute": [str(tmp_path / "tests" / "a.py")],
+        "duplicate": ["tests/a.py", "tests/a.py"],
+    }.items():
+        path = tmp_path / f"{name}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "lane_version": "370g-unit-v1",
+                    "parallel_lane": members,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="lane"):
+            rps.load_shard_lane(path)
+
+
+def test_composite_summary_retains_error_ids_and_failure_cause() -> None:
+    """g-c: a red shard keeps the failing node and its structured cause."""
+    nodeid = "tests/a.py::test_a"
+    detail = {"tipo": "AssertionError", "firma": "expected 1 == 2"}
+    summary = rps.compose_shard_summary(
+        _base_summary(),
+        collection=[nodeid],
+        captured_head="HEAD-370B",
+        collection_hash=rps.collection_hash([nodeid]),
+        shard_results=[
+            {
+                **_result([nodeid], exit_code=1),
+                "error_test_ids": [nodeid],
+                "failure_details": {nodeid: detail},
+            }
+        ],
+    )
+
+    assert summary["exit_code"] == 1
+    assert summary["error_test_ids"] == [nodeid]
+    assert summary["failure_details"][nodeid] == detail
+
+
+def test_calibration_comparison_requires_two_identical_passes() -> None:
+    """g-f: one pass or a changed per-test outcome cannot be accepted."""
+    first = {
+        "head_sha": "HEAD-370G",
+        "collection_hash": "hash",
+        "pytest_args": ["-m", "not eval", "tests/unit/test_a.py"],
+        "nodeids": ["tests/unit/test_a.py::test_a"],
+        "failed_test_ids": [],
+        "error_test_ids": [],
+        "failure_details": {},
+    }
+    second = dict(first)
+
+    assert rps.compare_calibration_passes([first, second])["accepted"] is True
+    assert rps.compare_calibration_passes([first])["accepted"] is False
+
+    changed = dict(second)
+    changed["failed_test_ids"] = list(first["nodeids"])
+    verdict = rps.compare_calibration_passes([first, changed])
+    assert verdict["accepted"] is False
+    assert "result" in verdict["reason"]
+
+    for field, value, marker in (
+        ("head_sha", "OTHER-HEAD", "SHA"),
+        ("pytest_args", ["-m", "not eval", "tests/unit/other.py"], "argumentos"),
+        ("collection_hash", "other-hash", "coleccion"),
+    ):
+        mutated = dict(second)
+        mutated[field] = value
+        rejected = rps.compare_calibration_passes([first, mutated])
+        assert rejected["accepted"] is False
+        assert marker in rejected["reason"]
+
+
+def test_main_dispatches_ordinary_shards_only_after_acceptance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """g-a: accepted ordinary mode invokes the coordinator sentinel."""
+    registry_path = tmp_path / "acceptance.json"
+    registry_path.write_text(json.dumps(_acceptance_registry()), encoding="utf-8")
+    called: list[object] = []
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_pytest_safe.py",
+            "--level",
+            "unit",
+            "--shards",
+            "2",
+            "--shard-acceptance-registry",
+            str(registry_path),
+        ],
+    )
+    monkeypatch.setattr(rps, "_abort_on_mismatch", lambda: None)
+    monkeypatch.setattr(rps, "ensure_runtime_dir", lambda: None)
+    monkeypatch.setattr(rps, "_runs_suite", lambda args: False)
+    monkeypatch.setattr(
+        rps, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+    )
+    monkeypatch.setattr(rps, "_reconcile_dead_run", lambda: None)
+    monkeypatch.setattr(
+        rps,
+        "_run_shard_coordinator",
+        lambda args, acceptance: called.append((args, acceptance)) or 37,
+    )
+
+    assert rps.main() == 37
+    assert called and called[0][1].parallel_files
+
+
+def test_calibration_dispatches_before_dead_run_reconciliation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """g-e: calibration is a separate path and never reconciles last-run."""
+    lane_path = tmp_path / "lane.json"
+    lane_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "lane_version": "370g-unit-v1",
+                "parallel_lane": ["tests/unit/test_heavy_a.py"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_pytest_safe.py", "--shards-calibration", str(lane_path)],
+    )
+    monkeypatch.setattr(
+        rps,
+        "_run_shards_calibration",
+        lambda args: 41,
+    )
+    monkeypatch.setattr(
+        rps,
+        "_reconcile_dead_run",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("calibration reconciled canonical state")
+        ),
+    )
+
+    assert rps.main() == 41
+
+
+def test_composite_summary_rejects_missing_or_leaking_worker_report() -> None:
+    """g-d: a missing report or an observed leak cannot accredit a seal."""
+    nodeid = "tests/a.py::test_a"
+    base = _base_summary()
+    common = _result([nodeid])
+    for marker in ("state_report_missing", "state_leaks"):
+        result = {**common, marker: "synthetic"}
+        summary = rps.compose_shard_summary(
+            base,
+            collection=[nodeid],
+            captured_head="HEAD-370B",
+            collection_hash=rps.collection_hash([nodeid]),
+            shard_results=[result],
+        )
+        assert summary["status"] == "aborted"
+        assert "seal_error" in summary
+
+
+def test_calibration_real_two_passes_keep_canonical_artifacts_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """g-e/g-f: two bounded real passes use private evidence only."""
+    lane_path = tmp_path / "lane.json"
+    lane_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "lane_version": "370g-unit-v1",
+                "parallel_lane": ["tests/unit/test_suite_shard_plan.py"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    last_run = runtime / "last-run.json"
+    last_log = runtime / "last-run.log"
+    history = runtime / "run_history.jsonl"
+    last_run.write_bytes(b"last-run-sentinel")
+    last_log.write_bytes(b"last-log-sentinel")
+    history.write_bytes(b"history-sentinel\n")
+    monkeypatch.setattr(rps, "RUNTIME_DIR", runtime)
+    monkeypatch.setattr(rps, "LAST_RUN_JSON", last_run)
+    monkeypatch.setattr(rps, "LAST_RUN_LOG", last_log)
+    monkeypatch.setattr(rps, "RUN_HISTORY_JSONL", history)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_pytest_safe.py",
+            "--shards-calibration",
+            str(lane_path),
+            "--shards",
+            "2",
+            "--",
+            "tests/unit/test_suite_shard_plan.py",
+        ],
+    )
+
+    result = rps.main()
+    assert last_run.read_bytes() == b"last-run-sentinel"
+    assert last_log.read_bytes() == b"last-log-sentinel"
+    assert history.read_bytes() == b"history-sentinel\n"
+    evidence = list((runtime / "calibration").glob("*/calibration.json"))
+    assert len(evidence) == 1
+    payload = json.loads(evidence[0].read_text(encoding="utf-8"))
+    assert result == 0
+    assert payload["accepted"] is True
+    assert len(payload["passes"]) == 2

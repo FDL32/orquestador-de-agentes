@@ -112,6 +112,109 @@ REAL_SYSTEM_TEMP = Path(
 ).resolve()
 
 
+# WOT-2026-370g: direct shard children opt into a per-worker state detector.
+# The ordinary test process does not set this variable, so these hooks are
+# inert for the serial suite and for existing xdist invocations.
+_SHARD_STATE_REPORT = os.environ.get("PYTEST_SAFE_STATE_REPORT")
+_SHARD_STATE_ENV_NAMES = ("TMP", "TEMP", "TMPDIR", "PYTHONPATH", "COVERAGE_FILE")
+_SHARD_STATE_BASELINES: dict[str, dict[str, object]] = {}
+_SHARD_STATE_RECORDS: list[dict[str, object]] = []
+
+
+def _shard_state_snapshot() -> dict[str, object]:
+    """Capture cwd, sys.path, and selected environment presence states.
+
+    Before: the worker has been isolated by the shard coordinator.
+    During: read only process-local state; environment evidence stores names
+        and ``set``/``unset`` states, never variable values.
+    After: return a serializable baseline or observation snapshot.
+    """
+    return {
+        "cwd": str(Path.cwd().resolve()),
+        "sys_path": [str(Path(value).resolve()) for value in sys.path if value],
+        "environment": {
+            name: "set" if name in os.environ else "unset"
+            for name in _SHARD_STATE_ENV_NAMES
+        },
+    }
+
+
+def _shard_state_diff(
+    before: dict[str, object], after: dict[str, object]
+) -> list[dict[str, object]]:
+    """Return leak records without exposing selected environment values."""
+    leaks: list[dict[str, object]] = []
+    if before.get("cwd") != after.get("cwd"):
+        leaks.append(
+            {"kind": "cwd", "before": before.get("cwd"), "after": after.get("cwd")}
+        )
+    if before.get("sys_path") != after.get("sys_path"):
+        leaks.append(
+            {
+                "kind": "sys.path",
+                "before": before.get("sys_path"),
+                "after": after.get("sys_path"),
+            }
+        )
+    before_env = before.get("environment", {})
+    after_env = after.get("environment", {})
+    if isinstance(before_env, dict) and isinstance(after_env, dict):
+        leaks.extend(
+            {
+                "kind": "environment",
+                "name": name,
+                "before": before_env.get(name),
+                "after": after_env.get(name),
+            }
+            for name in _SHARD_STATE_ENV_NAMES
+            if before_env.get(name) != after_env.get(name)
+        )
+    return leaks
+
+
+def _write_shard_state_report() -> None:
+    """Persist the complete worker detector report when a child opted in."""
+    if not _SHARD_STATE_REPORT:
+        return
+    try:
+        target = Path(_SHARD_STATE_REPORT)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(
+                {
+                    "worker_id": os.environ.get("PYTEST_XDIST_WORKER", "master"),
+                    "pid": os.getpid(),
+                    "tests": _SHARD_STATE_RECORDS,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+    except (OSError, TypeError, ValueError):
+        # The coordinator treats a missing/invalid report as a hard failure.
+        return
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> None:
+    """Check state before pytest restores fixtures and append worker evidence."""
+    del nextitem
+    if not _SHARD_STATE_REPORT:
+        return
+    before = _SHARD_STATE_BASELINES.pop(item.nodeid, _shard_state_snapshot())
+    after = _shard_state_snapshot()
+    _SHARD_STATE_RECORDS.append(
+        {
+            "nodeid": item.nodeid,
+            "baseline": before,
+            "observed": after,
+            "leaks": _shard_state_diff(before, after),
+        }
+    )
+    _write_shard_state_report()
+
+
 class LiveStateGuardError(RuntimeError):
     """Represent an unallowlisted live-state open in ``block`` mode.
 
@@ -681,6 +784,7 @@ def _isolate_git_discovery_global(
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     """Remove the session runtime once pytest finishes."""
+    _write_shard_state_report()
     # WOT-2026-070i: flush and close heartbeat file handle.
     if heartbeat is not None:  # type: ignore
         with contextlib.suppress(Exception):
@@ -748,10 +852,13 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     _LIVE_STATE_CURRENT_PHASE = "session-setup"
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """Track the current nodeid's eval exemption during test setup and call."""
     global _LIVE_STATE_CURRENT_EVAL
     _LIVE_STATE_CURRENT_EVAL = item.get_closest_marker("eval") is not None
+    if _SHARD_STATE_REPORT:
+        _SHARD_STATE_BASELINES[item.nodeid] = _shard_state_snapshot()
 
 
 def pytest_runtest_logstart(

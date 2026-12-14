@@ -97,7 +97,17 @@ def capture(
     if head_result.returncode != 0 or not head:
         raise CaptureError("unable to capture HEAD before collect-only")
 
-    command = [interpreter or sys.executable, "-m", "pytest", "--collect-only", *args]
+    # ``-q`` is a collector-output modifier, not a gate argument. Without it
+    # pytest 9 emits the hierarchical collection tree rather than one nodeid
+    # per line, which makes the capture parser fail closed with an empty census.
+    command = [
+        interpreter or sys.executable,
+        "-m",
+        "pytest",
+        "--collect-only",
+        "-q",
+        *args,
+    ]
     result = subprocess.run(  # noqa: S603 - interpreter and args are explicit
         command,
         cwd=root,

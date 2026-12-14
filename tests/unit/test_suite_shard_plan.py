@@ -164,6 +164,7 @@ def test_capture_uses_exact_gate_arguments_and_seals_head_and_collection(
     assert calls[1][0:3] == ["python", "-m", "pytest"]
     assert calls[1][3:] == [
         "--collect-only",
+        "-q",
         "-m",
         "not eval",
         "tests",
