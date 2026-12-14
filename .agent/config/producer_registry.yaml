@@ -56,12 +56,12 @@ productores:
       parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:74)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
-    script_linea: "scripts/run_pytest_safe.py:3155"
+    script_linea: "scripts/run_pytest_safe.py:3167"
     script_contiene: "path.write_text"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:3153"
+      herramienta_linea: "scripts/run_pytest_safe.py:3165"
       herramienta_contiene: "RUN_HISTORY_MAX"
       parametro: "RUN_HISTORY_MAX=500 (tail-cap)"
 
@@ -75,7 +75,7 @@ productores:
       criterio_salida: "telemetria saneada ligada a SHA/run_id; la retencion y rotacion posterior quedan pendientes de un ticket especifico"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-run.*"
-    script_linea: "scripts/run_pytest_safe.py:4840"
+    script_linea: "scripts/run_pytest_safe.py:4852"
     script_contiene: "write_json(LAST_RUN_JSON"
     dueno: "run_pytest_safe.py"
     clase: rotacion
