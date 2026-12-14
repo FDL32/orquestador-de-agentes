@@ -3274,11 +3274,12 @@ def emit_suite_regression_report() -> dict[str, object]:
         return _payload([], "suite regression no verificable -> reporte omitido")
 
 
-def emit_failure_footer(summary: dict) -> None:
+def emit_failure_footer(summary: dict, *, artifact_path: Path | None = None) -> None:
     """Emit the final red-run footer without affecting execution.
 
     Before: ``summary`` contains the persisted metrics and result enumeration
-        for the just-completed run.
+        for the just-completed run; ``artifact_path`` optionally identifies a
+        private non-canonical summary.
     During: read the failure counts and, when complete, the first ten real
         failure/error node-ids; print nothing for non-red runs.
     After: returns ``None`` in every circumstance, including malformed summary
@@ -3297,14 +3298,16 @@ def emit_failure_footer(summary: dict) -> None:
                 *list(summary.get("error_test_ids") or []),
             ][:10]
             if ids:
+                location = artifact_path or LAST_RUN_JSON
                 print(
                     f"[pytest-safe] FALLO: {failed_count} fallidos, {errors} errores: "
-                    f"{', '.join(ids)} (lista completa en {LAST_RUN_JSON})"
+                    f"{', '.join(ids)} (lista completa en {location})"
                 )
                 return
+        location = artifact_path or LAST_RUN_JSON
         print(
             f"[pytest-safe] FALLO: {failed_count} fallidos, {errors} errores "
-            f"(enumeracion incompleta) -> lista completa en {LAST_RUN_JSON}"
+            f"(enumeracion incompleta) -> lista completa en {location}"
         )
     except Exception:  # noqa: S110 - fail-open footer, never abort the run
         pass
@@ -4552,6 +4555,21 @@ def _calibration_artifact_dir() -> Path:
     return directory
 
 
+def _shard_artifact_dir() -> Path:
+    """Create the durable private directory for one ordinary shard run.
+
+    Before: the ordinary coordinator is about to execute one accepted shard
+        plan and has not reserved a private summary directory.
+    During: create a unique directory below ``RUNTIME_DIR / "shards"`` using
+        the UTC timestamp and process id, without touching canonical seals.
+    After: return an existing directory reserved exclusively for this run.
+    """
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    directory = Path(RUNTIME_DIR) / "shards" / f"run-{stamp}-{os.getpid()}"
+    directory.mkdir(parents=True, exist_ok=False)
+    return directory
+
+
 def _run_shards_calibration(args) -> int:
     """Run two bounded shard passes without canonical runner reconciliation."""
     if args.level == "all" or args.xdist_workers is not None:
@@ -4665,7 +4683,7 @@ def _run_shards_calibration(args) -> int:
 
 
 def _run_shard_coordinator(args, acceptance: ShardAcceptanceRegistry) -> int:
-    """Run the accepted ordinary coordinator and persist its composite summary."""
+    """Run the accepted ordinary coordinator and persist private evidence."""
     pytest_args, focal_reason, args_mode, project_root = _prepare_shard_inputs(args)
     interpreter = resolve_test_interpreter()
     run_dir = make_run_dir()
@@ -4679,7 +4697,9 @@ def _run_shard_coordinator(args, acceptance: ShardAcceptanceRegistry) -> int:
     if cross_exit is not None:
         return cross_exit
     lock = acquire_lock(force_unlock=args.force_unlock)
+    artifact_dir: Path | None = None
     try:
+        artifact_dir = _shard_artifact_dir()
         collection = _capture_shard_collection(
             Path(project_root), pytest_args, interpreter=interpreter
         )
@@ -4710,10 +4730,8 @@ def _run_shard_coordinator(args, acceptance: ShardAcceptanceRegistry) -> int:
                 "environment_at_start": _collect_environment(),
             }
         )
-        write_json(LAST_RUN_LOG, {"shards": summary.get("shard_results", [])})
-        write_json(LAST_RUN_JSON, summary, fsync=True)
-        append_run_history(summary)
-        emit_failure_footer(summary)
+        write_json(artifact_dir / "shard_summary.json", summary, fsync=True)
+        emit_failure_footer(summary, artifact_path=artifact_dir / "shard_summary.json")
         return int(summary.get("exit_code", 1))
     except (_ShardCaptureError, OSError, ValueError) as exc:
         summary = {
@@ -4725,8 +4743,12 @@ def _run_shard_coordinator(args, acceptance: ShardAcceptanceRegistry) -> int:
             "pytest_args": pytest_args,
             "seal_error": str(exc),
         }
-        write_json(LAST_RUN_JSON, summary, fsync=True)
-        append_run_history(summary)
+        if artifact_dir is None:
+            with contextlib.suppress(OSError):
+                artifact_dir = _shard_artifact_dir()
+        if artifact_dir is not None:
+            with contextlib.suppress(OSError):
+                write_json(artifact_dir / "shard_summary.json", summary, fsync=True)
         return 1
     finally:
         remove_tree(run_dir)
@@ -4982,9 +5004,8 @@ def main() -> int:  # noqa: C901
         return 0
 
     if args.shards > 1:
-        # Ordinary shard execution reconciles stale canonical state exactly as
-        # the serial path does, then delegates the run to the coordinator.
-        _reconcile_dead_run()
+        # Ordinary shard execution has private evidence only; canonical state
+        # belongs exclusively to the serial closing path.
         return _run_shard_coordinator(args, acceptance)
 
     # WOT-2026-062e (Pieza B): reconcile dead runs BEFORE acquiring a new lock.

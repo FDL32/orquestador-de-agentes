@@ -905,7 +905,7 @@ def test_calibration_real_two_passes_keep_canonical_artifacts_unchanged(
 def test_ordinary_shards_default_discovery_produce_finished_seal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """g-5: default ``tests`` discovery is removed before the real child run."""
+    """g-5: ordinary shards use private evidence and preserve canonical files."""
     registry_path = tmp_path / "acceptance.json"
     registry_path.write_text(
         json.dumps(
@@ -918,6 +918,17 @@ def test_ordinary_shards_default_discovery_produce_finished_seal(
     last_run = runtime / "last-run.json"
     last_log = runtime / "last-run.log"
     history = runtime / "run_history.jsonl"
+    canonical_paths = (last_run, last_log, history)
+    for path, sentinel in zip(
+        canonical_paths,
+        (
+            b"success-last-run-sentinel",
+            b"success-last-log-sentinel",
+            b"success-history-sentinel\n",
+        ),
+        strict=True,
+    ):
+        path.write_bytes(sentinel)
     nodeid = (
         "tests/unit/test_suite_shard_plan.py::"
         "test_unknown_files_are_kept_in_one_serial_shard"
@@ -937,6 +948,7 @@ def test_ordinary_shards_default_discovery_produce_finished_seal(
     monkeypatch.setattr(rps, "LAST_RUN_JSON", last_run)
     monkeypatch.setattr(rps, "LAST_RUN_LOG", last_log)
     monkeypatch.setattr(rps, "RUN_HISTORY_JSONL", history)
+    monkeypatch.setattr(rps, "RUNTIME_DIR", runtime)
     monkeypatch.setattr(rps, "make_run_dir", lambda: tmp_path / "run")
     monkeypatch.setattr(
         rps, "_capture_shard_collection", lambda *args, **kwargs: collection
@@ -972,12 +984,48 @@ def test_ordinary_shards_default_discovery_produce_finished_seal(
     )
 
     result = rps.main()
-    assert result == 0, (
-        last_run.read_text(encoding="utf-8") if last_run.exists() else result
-    )
-    seal = json.loads(last_run.read_text(encoding="utf-8"))
+    assert result == 0
+    assert last_run.read_bytes() == b"success-last-run-sentinel"
+    assert last_log.read_bytes() == b"success-last-log-sentinel"
+    assert history.read_bytes() == b"success-history-sentinel\n"
+    private_artifacts = sorted((runtime / "shards").glob("*/shard_summary.json"))
+    assert len(private_artifacts) == 1
+    seal = json.loads(private_artifacts[0].read_text(encoding="utf-8"))
     assert seal["status"] == "finished"
     assert seal["exit_code"] == 0
     assert seen_child_args
     assert "tests" not in seen_child_args[0]
     assert rps._shard_nodeid_for_private_cwd(nodeid, ROOT) in seen_child_args[0]
+
+    for path, sentinel in zip(
+        canonical_paths,
+        (
+            b"failure-last-run-sentinel",
+            b"failure-last-log-sentinel",
+            b"failure-history-sentinel\n",
+        ),
+        strict=True,
+    ):
+        path.write_bytes(sentinel)
+
+    failed_summary = {
+        "status": "finished",
+        "exit_code": 1,
+        "failed_test_ids": [nodeid],
+        "error_test_ids": [],
+        "failed_count": 1,
+        "errors": 0,
+        "enumeration_status": "complete",
+    }
+    monkeypatch.setattr(rps, "_execute_shard_pass", lambda **kwargs: failed_summary)
+
+    assert rps.main() == 1
+    assert last_run.read_bytes() == b"failure-last-run-sentinel"
+    assert last_log.read_bytes() == b"failure-last-log-sentinel"
+    assert history.read_bytes() == b"failure-history-sentinel\n"
+    private_artifacts = sorted((runtime / "shards").glob("*/shard_summary.json"))
+    assert len(private_artifacts) == 2
+    failed_seal = json.loads(private_artifacts[-1].read_text(encoding="utf-8"))
+    assert failed_seal["status"] == "finished"
+    assert failed_seal["exit_code"] == 1
+    assert failed_seal["failed_test_ids"] == [nodeid]
