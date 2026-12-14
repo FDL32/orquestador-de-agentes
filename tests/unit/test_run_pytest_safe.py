@@ -6369,3 +6369,44 @@ def test_370f_blocked_gate_writes_no_execution_sentinel(tmp_path, monkeypatch, c
     stamp = json.loads((base / "last-run.json").read_text(encoding="utf-8"))
     assert stamp["status"] == "pre_suite_blocked"
     assert "consumidor rojo" in stamp["pre_suite"]["reason"]
+
+
+def test_370f_green_gate_without_serial_seal_does_not_close(tmp_path: Path):
+    """The real handoff consumer rejects a gate report without last-run seal."""
+    from scripts.pre_handoff_guard import assert_canonical_suite_green
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    def git(*args: str) -> str:
+        """Run one isolated Git fixture command and return its stdout."""
+        result = subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+        )
+        return result.stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "WOT test")
+    git("add", "source.py")
+    git("commit", "-q", "-m", "initial")
+    head = git("rev-parse", "HEAD")
+    seal = repo / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    seal.parent.mkdir(parents=True)
+    seal.write_text(
+        json.dumps(
+            {
+                "suite_preflight": {
+                    "is_gate": True,
+                    "verdict": "VERDE",
+                    "head": head,
+                    "tree_fingerprint": "fingerprint",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    accepted, diagnosis = assert_canonical_suite_green(repo, "code")
+    assert accepted is False
+    assert diagnosis["reason"] == "status_not_finished (None)"
