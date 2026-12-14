@@ -4618,7 +4618,10 @@ def main() -> int:  # noqa: C901
             # Keep the existing write and stdout order; this second additive
             # write persists the report after it has been calculated.
             write_json(LAST_RUN_JSON, summary)
-        suite_preflight = emit_suite_preflight_report(suite_preflight_gate)
+        if suite_preflight_gate is not None:
+            suite_preflight = emit_suite_preflight_report(suite_preflight_gate)
+        else:
+            suite_preflight = emit_suite_preflight_report()
         if isinstance(suite_preflight, dict):
             summary["suite_preflight"] = suite_preflight
             write_json(LAST_RUN_JSON, summary)

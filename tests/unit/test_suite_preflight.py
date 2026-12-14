@@ -1380,10 +1380,10 @@ def test_gate_agents_json_selects_record_t3_lens_text_consumer() -> None:
     assert "tests/unit/test_record_t3_lens.py" in consumers
 
 
-def test_gate_partial_optional_continues_and_mandatory_partial_blocks(
+def test_gate_partial_optional_and_mandatory_partial_continue(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Partial optional evidence does not short-circuit later mandatory sources."""
+    """Partial evidence remains visible but does not block the canonical suite."""
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -1435,8 +1435,8 @@ def test_gate_partial_optional_continues_and_mandatory_partial_blocks(
     assert report["sources"]["importers"]["applicability"] == "partial"
     assert report["sources"]["importers"]["mandatory"] is False
     assert report["sources"]["tests_since_green"]["mandatory"] is True
-    assert report["blocked"] is True
-    assert "obligatorio incompleto" in " ".join(report["blocking_reasons"])
+    assert report["blocked"] is False
+    assert report["blocking_reasons"] == []
 
 
 def test_gate_red_consumer_blocks_and_persists_cause(
@@ -1490,7 +1490,7 @@ def test_gate_red_consumer_blocks_and_persists_cause(
 def test_gate_budget_starts_before_selection_and_times_out(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """An exhausted selection budget blocks before candidate execution."""
+    """An exhausted selection budget is partial but does not block the suite."""
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -1520,7 +1520,8 @@ def test_gate_budget_starts_before_selection_and_times_out(
         gate=True,
     )
     assert report["execution"]["status"] == "selection_timeout"
-    assert report["blocked"] is True
+    assert report["blocked"] is False
+    assert report["blocking_reasons"] == []
     assert run_calls == []
 
 

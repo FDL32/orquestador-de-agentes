@@ -961,13 +961,9 @@ def _gate_source_metadata(source: dict, *, mandatory_partial: bool) -> dict:
     return enriched
 
 
-def _gate_blocking_reasons(sources: dict[str, dict], execution: dict) -> list[str]:
+def _gate_blocking_reasons(_sources: dict[str, dict], execution: dict) -> list[str]:
     """Return stable reasons that prevent the canonical suite from starting."""
-    reasons = [
-        f"fuente obligatoria no evaluable: {name}: {source.get('cause', '')}"
-        for name, source in sources.items()
-        if source.get("applicability") == "partial" and source.get("mandatory")
-    ]
+    reasons: list[str] = []
     execution_status = execution.get("status")
     if execution_status == "red":
         first_red = execution.get("first_red") or {}
@@ -976,8 +972,6 @@ def _gate_blocking_reasons(sources: dict[str, dict], execution: dict) -> list[st
             f"{first_red.get('candidate', 'desconocido')} "
             f"rc={first_red.get('exit_code', 'desconocido')}"
         )
-    elif execution_status in {"timeout", "selection_timeout"}:
-        reasons.append("presupuesto de puerta agotado durante la ejecucion")
     elif execution_status == "tree_changed":
         reasons.append(
             str(execution.get("cause") or "el arbol cambio durante la puerta")

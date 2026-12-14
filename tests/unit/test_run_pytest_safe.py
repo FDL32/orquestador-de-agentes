@@ -125,6 +125,13 @@ def load_runner_module():
     # non-Git roots. The mandatory gate has dedicated tests below; keep these
     # legacy harnesses focused by disabling only the lane predicate here.
     module._canonical_suite_gate_applies = lambda args: False
+    # Legacy main() harnesses must not execute the informative preflight's
+    # nested pytest discovery. Dedicated preflight tests override this seam
+    # explicitly when they exercise the report itself.
+    module.emit_suite_preflight_report = lambda *_a, **_k: {
+        "present": False,
+        "info": "preflight informativo desactivado en el harness de main() (WOT-2026-370h)",
+    }
     # WOT-2026-022g: structural anti-contamination. If the autouse fixture has
     # installed a redirect, EVERY freshly loaded runner points its run-history /
     # last-run write paths at the per-test tmp. A new harness that calls main()
