@@ -2547,6 +2547,28 @@
         ],
         "nivel_max": "premium"
       },
+      "BA275": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "opencode-go/glm-5.3",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Zhipu",
+        "family": "glm",
+        "tier": "full",
+        "generation": 1,
+        "nivel": "premium",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "premium",
+        "nivel_decidido_por": "autorizacion del usuario, messageId 28239230-51ff-4b8e-83e3-8b0e69d6fe8f (2026-12-14)",
+        "niveles": [
+          "premium"
+        ],
+        "nivel_max": "premium"
+      },
       "BA210": {
         "backend": "subq_api",
         "lens_class": "texto",
@@ -3792,6 +3814,13 @@
           },
           "orden": {
             "messageId": "dd80b3fc-537d-4857-a5ee-f30c06513973"
+          }
+        },
+        {
+          "backend_key": "BA275",
+          "auto_select": false,
+          "orden": {
+            "messageId": "28239230-51ff-4b8e-83e3-8b0e69d6fe8f"
           }
         }
       ],
