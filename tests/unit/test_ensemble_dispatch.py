@@ -6257,6 +6257,32 @@ def test_read_quarantine_rederives_stale_hash_and_preserves_matching_or_absent(
     assert absent == {"by_backend": {}, "by_profile": {}}
 
 
+def test_read_quarantine_preserves_legacy_artifact_without_hash(tmp_path):
+    """Un artefacto legacy sin la clave hash conserva sus tablas vigentes."""
+    config = _config()
+    root = tmp_path / "legacy"
+    artifact = _write_quarantine(
+        root,
+        by_profile={
+            "p_chal": {
+                "backend": "fake",
+                "reason_class": "network_timeout",
+                "expires_at": _future_iso(),
+            }
+        },
+        fallback_events_sha256="legacy-hash",
+    )
+    data = json.loads(artifact.read_text(encoding="utf-8"))
+    assert "fallback_events_sha256" in data
+    del data["fallback_events_sha256"]
+    artifact.write_text(json.dumps(data), encoding="utf-8")
+
+    quarantine = ed.read_quarantine(root, config=config)
+
+    assert list(quarantine["by_profile"]) == ["p_chal"]
+    assert quarantine["by_profile"]["p_chal"]["reason_class"] == "network_timeout"
+
+
 def test_resolve_similar_fallback_quarantine_beats_ranking_order(tmp_path, monkeypatch):
     """Precedencia (diseno 5-bis): el filtro de cuarentena se aplica ANTES
     del ranking y sin gastar red. p_chal es el PRIMER candidato de familia
