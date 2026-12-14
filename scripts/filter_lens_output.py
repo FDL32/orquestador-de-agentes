@@ -137,15 +137,16 @@ _NEGATOR_FALSE_FRIENDS = ("sin embargo",)
 # se pierde.
 _NEGATION_WINDOW = 12
 
-# Schema lens-answer/v1: bloque ```cite con path/line/quote. NO admite
-# command/exit_code -- un receipt de EJECUCION emitido por una lente sin
-# filesystem es fabricacion estructural (H9 cerrado por construccion en esta
-# ruta: el call-site del ensemble es CITE-ONLY).
+# Schema lens-answer/v1: bloque ```cite con path/line/quote. Acepta las claves
+# en forma plana o como elementos de lista Markdown. NO admite command/exit_code
+# -- un receipt de EJECUCION emitido por una lente sin filesystem es fabricacion
+# estructural (H9 cerrado por construccion en esta ruta: el call-site del
+# ensemble es CITE-ONLY).
 _RECEIPT_PRESENT_RE = re.compile(r"```receipt\s*\n", re.DOTALL)
 _CITE_FENCE_RE = re.compile(r"```cite\s*\n(.*?)```", re.DOTALL)
-_CITE_PATH_RE = re.compile(r"^path:\s*(.+)$", re.MULTILINE)
-_CITE_LINE_RE = re.compile(r"^line:\s*(.+)$", re.MULTILINE)
-_CITE_QUOTE_RE = re.compile(r"^quote:\s*(.+)$", re.MULTILINE)
+_CITE_PATH_RE = re.compile(r"^(?:[-*+]\s+)?path:\s*(.+)$", re.MULTILINE)
+_CITE_LINE_RE = re.compile(r"^(?:[-*+]\s+)?line:\s*(.+)$", re.MULTILINE)
+_CITE_QUOTE_RE = re.compile(r"^(?:[-*+]\s+)?quote:\s*(.+)$", re.MULTILINE)
 
 # Longitud minima de `quote`. Un quote de 1-2 caracteres casaria con cualquier
 # linea y convertiria la verificacion en un sello de goma (hueco cazado por
@@ -326,10 +327,12 @@ def validate_lens_cites(
         lentes auditan artefactos del MOTOR mientras el runtime vive en el
         DESTINO, y con un solo root toda cita legitima al motor se descartaba
         como `fabricated_citation`.
-    During: por cada bloque ```cite exige `path:` relativo, resoluble DENTRO de
-        alguno de los roots candidatos, `line:` entero existente en el fichero,
-        y `quote:` de al menos `_MIN_QUOTE_LEN` caracteres que APAREZCA en esa
-        linea. La cita se acepta si verifica COMPLETA contra AL MENOS UN root;
+    During: por cada bloque ```cite acepta claves `path:`, `line:` y `quote:`
+        en forma plana o como elementos de lista Markdown, y exige que `path:`
+        sea relativo, resoluble DENTRO de alguno de los roots candidatos,
+        `line:` entero existente en el fichero, y `quote:` de al menos
+        `_MIN_QUOTE_LEN` caracteres que APAREZCA en esa linea. La cita se acepta
+        si verifica COMPLETA contra AL MENOS UN root;
         el invariante anti-fabricacion no se relaja: un path que no resuelve en
         NINGUN root, que escapa de TODOS, o cuyo quote no esta en la linea
         citada, sigue siendo fabricacion. Todo read-only: abrir, leer, comparar
