@@ -211,33 +211,164 @@ def extract_relevo_block(text: str) -> str:
     return text[start:] if end < 0 else text[start:end]
 
 
-def assert_relevo_requires_three_conditions(text: str) -> None:
-    """Require the operational conjunction in LATIDO step 9.
+# Frases que niegan expresamente las condiciones retiradas: se admite una vez cada una.
+RETIRED_CONDITION_NEGATIONS = (
+    "No hay GO, objetivo ni ventana de no-relevo.",
+    "Sin GO, sin ventana de no-relevo y sin objetivo:",
+    "no se exige GO ni objetivo (paso 3a).",
+)
+RETIRED_ANYWHERE_RE = re.compile(
+    r"\bGO\b|GO_MENSAJE|\bP(?:4|6|23)\b|350(?:[ .]?000|k\b)"
+)
+RETIRED_IN_RELEVO_RE = re.compile(r"ventana|objetivo", re.IGNORECASE)
+LATIDO_RELEVO_BLOCKS = (("9. Contexto y relevo:", "\n\n10."),)
+ARRANQUE_RELEVO_BLOCKS = (
+    ("3a. Relevo por medicion", "\n3b."),
+    ("5. PRIMEROS PASOS", "\n5b."),
+)
+LATIDO_RELEVO_REQUIRED = (
+    "now del tramo mayor o igual que 500000",
+    "compactacion",
+    "cambio de transcript del hilo",
+    "NO_MEDIDO persistente",
+    "PREPARA con now del tramo mayor o igual que 400000",
+    "SIN Fase A ni RELEVO LISTO",
+    "las ejecuta la supervisora vigente",
+    "solo con LIMITE persistido",
+    "No hay GO, objetivo ni ventana de no-relevo.",
+)
+ARRANQUE_RELEVO_REQUIRED = (
+    "Sin GO, sin ventana de no-relevo y sin objetivo:",
+    "now mayor o igual que 500000",
+    "compactacion",
+    "cambio de transcript del hilo",
+    "NO_MEDIDO persistente",
+    "now mayor o igual que 400000",
+    "NO hay Fase A ni RELEVO LISTO",
+    "las ejecuta la supervisora vigente",
+    "solo con LIMITE persistido",
+)
 
-    Before: ``text`` is a complete LATIDO template.
-    During: inspect the body for all three pillar citations and an explicit
-    conjunction, preserving the separate-result requirement.
-    After: return silently only for the corrected relevo step; otherwise raise
-    ``ValueError`` naming the missing operational invariant.
+
+def extract_block(text: str, start_marker: str, end_marker: str) -> str:
+    """Return one step, whitespace-normalized, or an empty string if absent."""
+    start = text.find(start_marker)
+    end = text.find(end_marker, start)
+    if start < 0 or end < 0:
+        return ""
+    return " ".join(text[start:end].split())
+
+
+def assert_no_retired_relevo_conditions(
+    text: str, relevo_blocks: tuple[tuple[str, str], ...] = ()
+) -> None:
+    """Reject the retired GO, objective, window and 350000 relevo conditions.
+
+    Before: ``text`` is a complete template with its marker header.
+    During: drop each explicit negation once, scan the whole body for GO, the
+    retired pillars and 350000, and the relevo blocks for window/objective.
+    After: return silently when none reappears; otherwise raise ``ValueError``.
     """
     header = HEADER_RE.search(text)
     if header is None:
         raise ValueError("template is missing marker header")
-    block = extract_relevo_block(text[header.end() :])
-    if not all(pillar in block for pillar in ("P4", "P6", "P23")):
-        raise ValueError("relevo must cite P4, P6 and P23")
-    if not re.search(r"LAS TRES.*A LA VEZ", block, re.DOTALL):
-        raise ValueError("relevo must require all three conditions together")
-    if "resultado de cada una" not in block:
-        raise ValueError("relevo must record each condition result")
-    if not re.search(r"GO nuevo.*cada salto", block, re.DOTALL):
-        raise ValueError("relevo must require GO per jump (P6 semantics)")
+    body = text[header.end() :]
+    scanned = [(RETIRED_ANYWHERE_RE, " ".join(body.split()))]
+    for start_marker, end_marker in relevo_blocks:
+        block = extract_block(body, start_marker, end_marker)
+        if not block:
+            raise ValueError(f"relevo block is missing: {start_marker}")
+        scanned.append((RETIRED_IN_RELEVO_RE, block))
+    for pattern, fragment in scanned:
+        for negation in RETIRED_CONDITION_NEGATIONS:
+            fragment = fragment.replace(negation, "", 1)
+        match = pattern.search(fragment)
+        if match:
+            raise ValueError(f"retired relevo condition: {match.group(0)}")
 
 
-def test_real_latido_relevo_requires_three_conditions() -> None:
-    assert_relevo_requires_three_conditions(
-        TEMPLATE_PATHS[0].read_text(encoding="utf-8")
+def assert_relevo_is_by_measurement(
+    text: str,
+    relevo_blocks: tuple[tuple[str, str], ...],
+    required: tuple[str, ...],
+) -> None:
+    """Require the current relevo rule inside its step and no retired condition.
+
+    Before: ``text`` is a complete LATIDO or ARRANQUE template.
+    During: check the required literals inside the first relevo block only, then
+    run :func:`assert_no_retired_relevo_conditions`.
+    After: return silently or raise ``ValueError`` naming the invariant.
+    """
+    block = extract_block(text, *relevo_blocks[0])
+    for literal in required:
+        if literal not in block:
+            raise ValueError(f"relevo rule is missing: {literal}")
+    assert_no_retired_relevo_conditions(text, relevo_blocks)
+
+
+RELEVO_RULES = {
+    "latido": (TEMPLATE_PATHS[0], LATIDO_RELEVO_BLOCKS, LATIDO_RELEVO_REQUIRED),
+    "arranque": (TEMPLATE_PATHS[1], ARRANQUE_RELEVO_BLOCKS, ARRANQUE_RELEVO_REQUIRED),
+}
+
+
+@pytest.mark.parametrize("name", RELEVO_RULES)
+def test_real_template_relevo_is_by_measurement(name: str) -> None:
+    path, blocks, required = RELEVO_RULES[name]
+    assert_relevo_is_by_measurement(path.read_text(encoding="utf-8"), blocks, required)
+
+
+def test_real_handoff_has_no_retired_relevo_conditions() -> None:
+    assert_no_retired_relevo_conditions(
+        (TEMPLATES_DIR / "HANDOFF_PLANTILLA.md").read_text(encoding="utf-8")
     )
+
+
+@pytest.mark.parametrize(
+    "reintroduced",
+    [
+        "Exige GO nuevo del usuario.",
+        "Cita {{GO_MENSAJE_ID}}.",
+        "Exige P6.",
+        "Exige el objetivo cerrado.",
+        "Exige la ventana de no-relevo abierta.",
+        "Pide relevo a 350000.",
+        "Pide relevo a ~350k.",
+        "No hay GO, objetivo ni ventana de no-relevo. Sin GO no hay relevo.",
+    ],
+)
+@pytest.mark.parametrize(
+    ("name", "anchor"),
+    [
+        ("latido", "Si no, OK."),
+        ("arranque", "OK, el resto: no prepares relevo."),
+        ("arranque", "y despues el latido propio."),
+    ],
+)
+def test_reintroduced_retired_condition_fails_on_real_template(
+    name: str, anchor: str, reintroduced: str
+) -> None:
+    path, blocks, required = RELEVO_RULES[name]
+    candidate = mutate_once(
+        path.read_text(encoding="utf-8"), anchor, f"{anchor} {reintroduced}"
+    )
+    with pytest.raises(ValueError, match="retired relevo condition"):
+        assert_relevo_is_by_measurement(candidate, blocks, required)
+
+
+def test_reintroduced_350000_fails_on_real_handoff() -> None:
+    text = (TEMPLATES_DIR / "HANDOFF_PLANTILLA.md").read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="retired relevo condition: 350000"):
+        assert_no_retired_relevo_conditions(text + "\nPide relevo a 350000.\n")
+
+
+def test_relevo_rule_outside_step_nine_fails_on_real_template() -> None:
+    path, blocks, required = RELEVO_RULES["latido"]
+    literal = "SIN Fase A ni RELEVO LISTO"
+    candidate = mutate_once(path.read_text(encoding="utf-8"), literal, "")
+    candidate = mutate_once(candidate, "\n\n10.", f"\n\n10. {literal}.")
+    with pytest.raises(ValueError, match=f"relevo rule is missing: {literal}"):
+        assert_relevo_is_by_measurement(candidate, blocks, required)
 
 
 def test_arranque_missing_head_sha_marker_fails_explicitly() -> None:
@@ -392,24 +523,6 @@ def fixture_template() -> str:
 # Plantilla
 
 Identidad: {{ROL}} / {{ID_PROPIO}}
-"""
-
-
-@pytest.fixture
-def fixture_relevo_template() -> str:
-    return """<!-- Marcadores declarados: {{ROL}} {{ID_PROPIO}} -->
-# Plantilla
-
-8. Envíos: comprueba la entrega.
-
-9. Contexto y relevo: el relevo SOLO procede si se cumplen LAS TRES
-   condiciones A LA VEZ: P4 (NO RATIFICADA en el canon; objetivo cerrado),
-   P6 (RATIFICADA, vinculante: GO nuevo, re-verificado con `user_msgs.py` por
-   cada salto) y
-   P23 (NO RATIFICADA en el canon; ventana de no-relevo abierta). Registra el
-   resultado de cada una.
-
-10. Registra el estado.
 """
 
 
@@ -568,71 +681,6 @@ def test_arranque_missing_p29_citation_fails_on_real_template() -> None:
         assert_pillar_cited_with_state(candidate, "P29", "RATIFICADA")
 
 
-def test_relevo_fixture_without_three_conditions_fails_explicitly(
-    fixture_template: str,
-) -> None:
-    candidate = mutate_once(
-        fixture_template,
-        "# Plantilla",
-        "# Plantilla\n\n9. P6 (RATIFICADA): aplica.",
-    )
-    with pytest.raises(ValueError, match="P4, P6 and P23"):
-        assert_relevo_requires_three_conditions(candidate)
-
-
-def test_relevo_fixture_with_three_conditions_is_positive(
-    fixture_relevo_template: str,
-) -> None:
-    assert_relevo_requires_three_conditions(fixture_relevo_template)
-
-
-def test_relevo_conjunction_outside_step_nine_fails(
-    fixture_relevo_template: str,
-) -> None:
-    candidate = mutate_once(
-        fixture_relevo_template,
-        "9. Contexto y relevo:",
-        "8. Contexto previo: LAS TRES condiciones A LA VEZ.\n\n9. Contexto y relevo:",
-    )
-    candidate = mutate_once(
-        candidate,
-        "LAS TRES\n   condiciones A LA VEZ: ",
-        "se cumplen: ",
-    )
-    with pytest.raises(ValueError, match="all three conditions together"):
-        assert_relevo_requires_three_conditions(candidate)
-
-
-def test_relevo_without_go_per_jump_fails(fixture_relevo_template: str) -> None:
-    candidate = mutate_once(
-        fixture_relevo_template,
-        "GO nuevo, re-verificado con `user_msgs.py`",
-        "no se requiere GO",
-    )
-    with pytest.raises(ValueError, match="GO per jump"):
-        assert_relevo_requires_three_conditions(candidate)
-
-
-@pytest.mark.parametrize(
-    ("old", "new", "reason"),
-    [
-        ("P23", "", "P4, P6 and P23"),
-        (
-            "LAS TRES\n   condiciones A LA VEZ",
-            "",
-            "all three conditions together",
-        ),
-        ("resultado de cada una", "", "record each condition result"),
-    ],
-)
-def test_relevo_block_negative_mutates_one_unique_fragment(
-    fixture_relevo_template: str, old: str, new: str, reason: str
-) -> None:
-    candidate = mutate_once(fixture_relevo_template, old, new)
-    with pytest.raises(ValueError, match=reason):
-        assert_relevo_requires_three_conditions(candidate)
-
-
 @pytest.mark.parametrize(
     "fragment",
     ["puedes lanzar el rotador", "lo lanza la supervisora"],
@@ -699,33 +747,28 @@ def test_real_arranque_primera_accion_before_latido() -> None:
     assert_primera_accion_before_latido(TEMPLATE_PATHS[1].read_text(encoding="utf-8"))
 
 
-def assert_first_steps_order_objetivo_accion_latido(text: str) -> None:
-    """Require the declared first-steps order in ARRANQUE step 5.
+def assert_first_steps_order_medicion_accion_latido(text: str) -> None:
+    """Require the current first-steps order in ARRANQUE step 5.
 
     Before: ``text`` is a complete ARRANQUE template with its marker header.
-    During: normalize the body by whitespace and look for the declared order
-    literal, keeping the P24, P6 and go-message requirements of the step.
-    After: return silently when the order and every preserved element appear;
-    otherwise raise ``ValueError`` naming the missing element.
+    During: isolate step 5, check the order literal and the P24 citation, then
+    reject any retired GO/objective/window condition.
+    After: return silently when all hold; otherwise raise ``ValueError``.
     """
-    header = HEADER_RE.search(text)
-    if header is None:
-        raise ValueError("template is missing marker header")
-    normalized = " ".join(text[header.end() :].split())
+    block = extract_block(text, *ARRANQUE_RELEVO_BLOCKS[1])
     required = (
-        "objetivo con C0 y P medidos, primera accion, y despues el latido propio",
+        "medir el estado y tu contexto, primera accion, y despues el latido propio",
         "P24 (RATIFICADA, vinculante)",
-        "P6 (RATIFICADA, vinculante)",
-        "{{GO_MENSAJE_ID}}",
     )
     for fragment in required:
-        if fragment not in normalized:
+        if fragment not in block:
             raise ValueError(f"step 5 is missing element: {fragment}")
+    assert_no_retired_relevo_conditions(text, ARRANQUE_RELEVO_BLOCKS)
 
 
-def test_real_arranque_first_steps_order_objetivo_accion_latido() -> None:
-    """Pin the declared objetivo/accion/latido order in ARRANQUE step 5."""
-    assert_first_steps_order_objetivo_accion_latido(
+def test_real_arranque_first_steps_order_medicion_accion_latido() -> None:
+    """Pin the declared medicion/accion/latido order in ARRANQUE step 5."""
+    assert_first_steps_order_medicion_accion_latido(
         TEMPLATE_PATHS[1].read_text(encoding="utf-8")
     )
 
