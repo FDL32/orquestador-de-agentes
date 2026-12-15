@@ -770,6 +770,101 @@ def test_asiento_apply_preserves_brief_and_updates_fields(tmp_path):
     assert updated["brief"] == "preserve me"
 
 
+_EVIDENCIA_OCIOSO_FIELDS = (
+    "listo_at",
+    "p28_closed_at",
+    "j5_drained_at",
+    "disparador_integracion",
+    "disparador_cumplido_at",
+)
+
+
+@pytest.mark.parametrize("field", _EVIDENCIA_OCIOSO_FIELDS)
+def test_asiento_evidencia_fecha_no_iso_rechaza_sin_mutar_registry(tmp_path, field):
+    """h-01: una fecha no ISO se rechaza antes de escribir el registry."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [session()])
+    before = registry.read_bytes()
+    payload = json.dumps({"date": "ayer", "fuente": "builder"})
+
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-1",
+        "--" + field.replace("_", "-"),
+        payload,
+        "--by",
+        "b",
+        "--reason",
+        "r",
+        "--apply",
+        cwd=ROOT,
+    )
+
+    assert result.returncode == _REGISTRY_OPS_MODULE.RC_INVALID
+    assert ".date" in result.stderr
+    assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize("field", _EVIDENCIA_OCIOSO_FIELDS)
+def test_asiento_evidencia_fuente_faltante_rc2_sin_mutar_registry(tmp_path, field):
+    """h-09: una fuente ausente se rechaza con rc 2 sin escribir el registry."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [session()])
+    before = registry.read_bytes()
+    payload = json.dumps({"date": "2026-12-15T10:00:00+00:00"})
+
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-1",
+        "--" + field.replace("_", "-"),
+        payload,
+        "--by",
+        "b",
+        "--reason",
+        "r",
+        "--apply",
+        cwd=ROOT,
+    )
+
+    assert result.returncode == _REGISTRY_OPS_MODULE.RC_INVALID
+    assert registry.read_bytes() == before
+
+
+def test_asiento_j5_drained_at_es_independiente(tmp_path):
+    """h-06 parcial: j5_drained_at puede asentarse sin las otras evidencias."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [session()])
+    payload = {
+        "date": "2026-12-15T10:00:00+00:00",
+        "fuente": "builder",
+    }
+
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-1",
+        "--j5-drained-at",
+        json.dumps(payload),
+        "--by",
+        "b",
+        "--reason",
+        "r",
+        "--apply",
+        cwd=ROOT,
+    )
+
+    assert result.returncode == 0
+    updated = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert updated["j5_drained_at"] == payload
+    assert "listo_at" not in updated
+    assert "p28_closed_at" not in updated
+
+
 @pytest.mark.parametrize("command", ["asiento", "nota"])
 def test_existing_code_is_required(command, tmp_path):
     registry = tmp_path / "registry.json"

@@ -119,6 +119,18 @@ MUTABLE_FIELDS = (
     "worktree",
     "generation",
     "lentes",
+    "listo_at",
+    "p28_closed_at",
+    "j5_drained_at",
+    "disparador_integracion",
+    "disparador_cumplido_at",
+)
+EVIDENCIA_OCIOSO_FIELDS = (
+    "listo_at",
+    "p28_closed_at",
+    "j5_drained_at",
+    "disparador_integracion",
+    "disparador_cumplido_at",
 )
 SNAPSHOT_FIELDS = ("threadId", "settled", "status", "updatedAt", "modelo", "cuenta")
 RECONCILE_FIELDS = ("settled", "status", "updatedAt", "modelo", "cuenta")
@@ -881,6 +893,41 @@ def _parse_json_field(value, field, expected):
     return parsed
 
 
+def _validate_evidencia_ocioso(field, payload):
+    """Valida la fecha y la fuente de una evidencia de hueco ocioso.
+
+    Before: ``payload`` es el objeto JSON de una de las cinco evidencias
+        mutables de ``asiento``.
+    During: exige una fecha ISO8601 timezone-aware y una fuente textual no vacia.
+    After: retorna el payload original o lanza ``RegistryError`` rc 2 sin I/O.
+    """
+    date_value = payload.get("date")
+    if not isinstance(date_value, str) or not date_value.strip():
+        raise RegistryError(
+            f"{field}.date debe ser una fecha ISO8601 timezone-aware",
+            RC_INVALID,
+        )
+    try:
+        parsed = datetime.fromisoformat(date_value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise RegistryError(
+            f"{field}.date debe ser una fecha ISO8601 timezone-aware",
+            RC_INVALID,
+        ) from exc
+    if parsed.tzinfo is None:
+        raise RegistryError(
+            f"{field}.date debe ser una fecha ISO8601 timezone-aware",
+            RC_INVALID,
+        )
+    source = payload.get("fuente")
+    if not isinstance(source, str) or not source.strip():
+        raise RegistryError(
+            f"{field}.fuente debe ser texto no vacio",
+            RC_INVALID,
+        )
+    return payload
+
+
 _LENTES_PREVISTAS_ERROR = (
     "alta de IM/TR exige --lentes-previstas con al menos dos textos no vacios "
     "y distintos tras strip().casefold(); una tarea sin lentes va a un "
@@ -1222,6 +1269,9 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
         for field, value in changes.items():
             if field == "lentes":
                 value = _parse_json_field(value, field, list)
+            elif field in EVIDENCIA_OCIOSO_FIELDS:
+                value = _parse_json_field(value, field, dict)
+                _validate_evidencia_ocioso(field, value)
             projected[field] = value
         if "status" in changes:
             _check_cierre_no_canonico(
@@ -1247,6 +1297,9 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
     for field, value in changes.items():
         if field == "lentes":
             value = _parse_json_field(value, field, list)
+        elif field in EVIDENCIA_OCIOSO_FIELDS:
+            value = _parse_json_field(value, field, dict)
+            _validate_evidencia_ocioso(field, value)
         projected[field] = value
     if "status" in changes:
         _check_cierre_no_canonico(
@@ -1265,6 +1318,9 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
         for field, value in changes.items():
             if field == "lentes":
                 value = _parse_json_field(value, field, list)
+            elif field in EVIDENCIA_OCIOSO_FIELDS:
+                value = _parse_json_field(value, field, dict)
+                _validate_evidencia_ocioso(field, value)
             projected[field] = value
         if "status" in changes:
             _check_cierre_no_canonico(
