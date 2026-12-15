@@ -9708,6 +9708,150 @@ def _wot146n_hueco_fixture(box, im_count, tr_count, confirmed=None):
     return sessions
 
 
+def _wot146k_set_evidence(box, session_indexes, *, minutes_ago=0, dates=None):
+    """Add the three lane-B evidence timestamps to selected registry rows."""
+    registry_path = box.flight / "session_registry.json"
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    now = dt.datetime.fromtimestamp(math.floor(box.clock.now), tz=dt.timezone.utc)
+    for session_index in session_indexes:
+        if dates is None:
+            timestamp = (now - dt.timedelta(minutes=minutes_ago)).isoformat()
+            values = {
+                field: {"date": timestamp}
+                for field in ("listo_at", "p28_closed_at", "j5_drained_at")
+            }
+        else:
+            values = {
+                field: {"date": value.isoformat()} for field, value in dates.items()
+            }
+        registry["sessions"][session_index].update(values)
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "missing", [None, "listo_at", "p28_closed_at", "j5_drained_at"]
+)
+def test_wot146k_h02_hueco_ocioso_exige_las_tres_evidencias(box, missing):
+    """h-02: solo las tres evidencias completas declaran hueco ocioso."""
+    timestamp = "2026-12-15T10:00:00+00:00"
+    session = {
+        "code": "IM-0",
+        "listo_at": {"date": timestamp},
+        "p28_closed_at": {"date": timestamp},
+        "j5_drained_at": {"date": timestamp},
+    }
+    if missing is not None:
+        session.pop(missing)
+
+    assert box.m._es_hueco_ocioso(session, box.clock.now) is (missing is None)
+
+
+def test_wot146k_h03_reloj_hueco_ocioso_es_la_fecha_maxima(box):
+    """h-03: el reloj ocioso usa la fecha más tardía de las tres."""
+    now = dt.datetime.fromtimestamp(box.clock.now, tz=dt.timezone.utc)
+    dates = {
+        "listo_at": now - dt.timedelta(minutes=120),
+        "p28_closed_at": now - dt.timedelta(minutes=60),
+        "j5_drained_at": now - dt.timedelta(minutes=90),
+    }
+    session = {
+        "code": "IM-0",
+        **{field: {"date": value.isoformat()} for field, value in dates.items()},
+    }
+
+    assert box.m._hueco_ocioso_clock(session) == dates["p28_closed_at"]
+
+
+@pytest.mark.parametrize(
+    ("minutes_ago", "expected_level"),
+    [(59, None), (60, "AVISO"), (239, "AVISO"), (240, "URGENTE")],
+)
+def test_wot146k_h04_alerta_hueco_ocioso_por_umbral(box, minutes_ago, expected_level):
+    """h-04: hueco ocioso avisa a 60 minutos y escala a cuatro horas."""
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+    _wot146k_set_evidence(box, [0], minutes_ago=minutes_ago)
+
+    found = box.m.check_hueco_puestos({}, {})
+    alerts = [item for item in found if item[0] == "hueco-ocioso-IM-0"]
+
+    assert [(item[0], item[1]) for item in alerts] == (
+        [] if expected_level is None else [("hueco-ocioso-IM-0", expected_level)]
+    )
+
+
+def test_wot146k_h05_alerta_hueco_ocioso_escala_en_ticks(box):
+    """h-05: la misma sesión cambia de AVISO a URGENTE al avanzar el reloj."""
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+    _wot146k_set_evidence(box, [0], minutes_ago=60)
+    first = box.m.check_hueco_puestos({}, {})
+    box.clock.now += 180 * 60
+    second = box.m.check_hueco_puestos({}, {})
+
+    assert next(item[1] for item in first if item[0] == "hueco-ocioso-IM-0") == "AVISO"
+    assert (
+        next(item[1] for item in second if item[0] == "hueco-ocioso-IM-0") == "URGENTE"
+    )
+
+
+def test_wot146k_h06_sin_j5_no_excluye_ni_alerta(box):
+    """h-06: sin drenaje J5 la IM sigue trabajando y no tiene alerta propia."""
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+    registry_path = box.flight / "session_registry.json"
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    timestamp = dt.datetime.fromtimestamp(box.clock.now, tz=dt.timezone.utc).isoformat()
+    registry["sessions"][0].update(
+        {
+            "listo_at": {"date": timestamp},
+            "p28_closed_at": {"date": timestamp},
+        }
+    )
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+    out = {"cola_abiertas": 0}
+    found = box.m.check_hueco_puestos(out, {})
+
+    assert out["hueco_puestos"]["IM"] == 1
+    assert not any(item[0] == "hueco-ocioso-IM-0" for item in found)
+
+
+def test_wot146k_h08_hueco_puestos_im_nace_sin_gate_de_cola(box):
+    """h-08: dos IM ociosas abren el hueco real aunque la cola esté vacía."""
+    _wot146n_hueco_fixture(box, 2, 2, {"IM-0", "IM-1", "TR-0", "TR-1"})
+    _wot146k_set_evidence(box, [0, 1], minutes_ago=0)
+    out = {"cola_abiertas": 0}
+
+    found = box.m.check_hueco_puestos(out, {})
+
+    assert [item[0] for item in found] == ["hueco-puestos-im"]
+    assert out["hueco_puestos"] == {"IM": 2, "TR": 0}
+
+    _wot146n_hueco_fixture(box, 2, 2, {"IM-0", "IM-1", "TR-0", "TR-1"})
+    normal = box.m.check_hueco_puestos({"cola_abiertas": 0}, {})
+    assert not any(item[0] == "hueco-puestos-im" for item in normal)
+
+
+def test_wot146k_h12_reconcile_hueco_ocioso_respeta_ceguera(box):
+    """h-12: la alerta ociosa se limpia al medir y sobrevive si el detector está ciego."""
+    key = "hueco-ocioso-IM-0"
+    box.ca.event(key, "AVISO", None, "hueco", False, False, owner="stall")
+    box.m._reconcile(
+        box.ca,
+        {},
+        [],
+        types.SimpleNamespace(dry_run=False),
+    )
+    assert f"event:{key}" not in box.ca_state()
+
+    box.ca.event(key, "AVISO", None, "hueco", False, False, owner="stall")
+    box.m._reconcile(
+        box.ca,
+        {"hueco_puestos_ciego": "store no medido"},
+        [],
+        types.SimpleNamespace(dry_run=False),
+    )
+    assert f"event:{key}" in box.ca_state()
+
+
 def test_wot146n_b1_hueco_tr_no_depende_de_cola_y_escala(box):
     """B1/R2: un hueco TR avisa, persiste en el siguiente tick y desaparece al cubrirse."""
     _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})

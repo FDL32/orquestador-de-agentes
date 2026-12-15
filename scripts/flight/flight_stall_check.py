@@ -210,6 +210,7 @@ OWNED_PREFIXES = (
     "co-sin-asentar",
     "im-sin-asentar",
     "hueco-puestos",
+    "hueco-ocioso-",
     "obligaciones-",
     "l6-",
     "im-tr-parado-",
@@ -1514,6 +1515,42 @@ def _parse_utc_timestamp(raw):
     return value.astimezone(dt.timezone.utc)
 
 
+def _hueco_ocioso_clock(session):
+    """Return the latest complete evidence timestamp for an idle IM session.
+
+    Before: ``session`` is an untrusted registry row that may omit or corrupt
+        any of the three lane-B evidence objects.
+    During: parse each evidence ``date`` through the shared UTC parser and
+        reject the whole set when one field is absent or invalid.
+    After: return the maximum aware UTC timestamp, or ``None`` without raising.
+    """
+    if not isinstance(session, dict):
+        return None
+    timestamps = []
+    for field in ("listo_at", "p28_closed_at", "j5_drained_at"):
+        evidence = session.get(field)
+        if not isinstance(evidence, dict):
+            return None
+        timestamp = _parse_utc_timestamp(evidence.get("date"))
+        if timestamp is None:
+            return None
+        timestamps.append(timestamp)
+    return max(timestamps)
+
+
+def _es_hueco_ocioso(session, now):
+    """Return whether a coordinator IM has the complete idle evidence set.
+
+    Before: ``session`` is a registry row and ``now`` is the detector epoch.
+    During: require parseable ``listo_at``, ``p28_closed_at`` and
+        ``j5_drained_at`` evidence; liveness/settlement is already filtered by
+        ``_live_im_tr_split`` before this predicate is used.
+    After: return ``True`` only for three complete evidence timestamps; malformed
+        or incomplete rows return ``False`` without raising.
+    """
+    return _hueco_ocioso_clock(session) is not None
+
+
 def _hueco_motive_timing(payload, path, now):
     """Validate expiry and maximum duration for a parsed motive payload.
 
@@ -1933,18 +1970,39 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
     ]
     sup_ims = [session for session in sup_ims if session.get("threadId") in confirmed]
     sup_trs = [session for session in sup_trs if session.get("threadId") in confirmed]
-    counts = {"IM": len(coord_ims), "TR": len(coord_trs)}
+    now = time.time()
+    im_trabajando = [s for s in coord_ims if not _es_hueco_ocioso(s, now)]
+    counts = {"IM": len(im_trabajando), "TR": len(coord_trs)}
     gaps = {
         kind: max((IM_TOPE if kind == "IM" else TR_TOPE) - count, 0)
         for kind, count in counts.items()
     }
     out["hueco_puestos"] = {kind: gaps[kind] for kind in HUECO_TYPES}
     out["puesto_supervisora"] = {"IM": len(sup_ims), "TR": len(sup_trs)}
-    now = time.time()
     receipt, receipt_cause = _read_rs3_receipt(now)
     if receipt is None and receipt_cause is not None:
         out["rs3_recibo_causa"] = receipt_cause
     found = []
+    for session in coord_ims:
+        clock = _hueco_ocioso_clock(session)
+        if clock is None:
+            continue
+        elapsed_min = max(now - clock.timestamp(), 0) / 60
+        if elapsed_min >= 240:
+            level = "URGENTE"
+        elif elapsed_min >= 60:
+            level = "AVISO"
+        else:
+            continue
+        code = session.get("code")
+        if isinstance(code, str) and code:
+            found.append(
+                (
+                    f"hueco-ocioso-{code}",
+                    level,
+                    f"hueco ocioso {code}: {int(elapsed_min)} min desde evidencias completas",
+                )
+            )
     # Solo las sesiones vivas pueden cegar la cola: las filas historicas no.
     candidates, queue_cause = _hueco_queue_detail(unconfirmed_ims)
     if len(sup_ims) > 1 or len(sup_trs) > 1:
@@ -4993,6 +5051,7 @@ def _reconcile(ca, out, found, a):
         "im-sin-asentar": out.get("im_sin_asentar_ciego"),
         "im-tr-parado-": out.get("im_tr_parado_ciego"),
         "hueco-puestos": out.get("hueco_puestos_ciego"),
+        "hueco-ocioso-": out.get("hueco_puestos_ciego"),
         "obligaciones-": out.get("obligaciones_ciego"),
     }
     if out.get("ocio_con_cola_ciego"):
