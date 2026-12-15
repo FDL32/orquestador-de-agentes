@@ -7261,6 +7261,122 @@ def test_im_sin_asentar_146f_m04_recibo_profundidad_real(box, tmp_path):
     assert out["im_sin_asentar"] == []
 
 
+@pytest.mark.parametrize("status", ["cancelada", "parada", "fallida"])
+@pytest.mark.parametrize("trigger", ["receipt", "run"])
+def test_im_sin_asentar_146aa_terminales_excluye_recibo_y_run(box, status, trigger):
+    """WOT-2026-146aa: terminales no generan hallazgo con ningún disparador real."""
+    session = _im_tr_session(
+        f"IM-146aa-{status}-{trigger}",
+        f"thread-146aa-{status}-{trigger}",
+        ticket=f"WOT-2026-146aa-{status}-{trigger}",
+        status=status,
+    )
+    run_status = "completed" if trigger == "run" else "running"
+    _im_tr_store(
+        box, [_im_tr_row(session["threadId"])], [(session["threadId"], run_status, 1)]
+    )
+    _im_tr_registry(box, [session])
+    if trigger == "receipt":
+        _im_tr_receipts(box, [session["ticket"]])
+    _im_tr_cfg(box)
+    out = {}
+
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert found == []
+    assert out["im_sin_asentar"] == []
+    assert out["im_sin_asentar_terminales"] == [
+        {"code": session["code"], "status": status, "threadId": session["threadId"]}
+    ]
+
+
+def test_im_sin_asentar_146aa_terminales_casefold_y_status_exacto(box):
+    """WOT-2026-146aa: casefold excluye caja distinta, pero no estados con sufijo."""
+    sessions = [
+        _im_tr_session("IM-146aa-PARADA", "thread-parada", status="PARADA"),
+        _im_tr_session("IM-146aa-CANCELADA", "thread-cancelada", status="Cancelada"),
+        _im_tr_session("IM-146aa-extra", "thread-extra", status="fallida-extra"),
+    ]
+    _im_tr_store(
+        box,
+        [_im_tr_row(session["threadId"]) for session in sessions],
+        [(session["threadId"], "completed", 1) for session in sessions],
+    )
+    _im_tr_registry(box, sessions)
+    _im_tr_cfg(box)
+    out = {}
+
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert {item["code"] for item in out["im_sin_asentar"]} == {"IM-146aa-extra"}
+    assert {
+        item["code"]: item["status"] for item in out["im_sin_asentar_terminales"]
+    } == {
+        "IM-146aa-PARADA": "parada",
+        "IM-146aa-CANCELADA": "cancelada",
+    }
+    assert {item[0] for item in found} == {"im-sin-asentar-IM-146aa-extra"}
+
+
+def test_im_sin_asentar_146aa_activa_sigue_en_sin_asentar(box):
+    """WOT-2026-146aa: ACTIVA con run completada conserva el hallazgo."""
+    session = _im_tr_session("IM-146aa-activa", "thread-activa", status="ACTIVA")
+    _im_tr_store(
+        box, [_im_tr_row(session["threadId"])], [(session["threadId"], "completed", 1)]
+    )
+    _im_tr_registry(box, [session])
+    _im_tr_cfg(box)
+    out = {}
+
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert out["im_sin_asentar"] == [
+        {"code": session["code"], "threadId": session["threadId"], "ticket": None}
+    ]
+    assert out["im_sin_asentar_terminales"] == []
+    assert found[0][0] == "im-sin-asentar-IM-146aa-activa"
+
+
+def test_im_sin_asentar_146aa_terminal_sin_thread_no_es_omitida(box):
+    """WOT-2026-146aa: una terminal sin hilo registra ``None`` y no se omite."""
+    session = _im_tr_session("IM-146aa-sin-thread", None, status="fallida")
+    _im_tr_store(box, [])
+    _im_tr_registry(box, [session])
+    _im_tr_cfg(box)
+    out = {}
+
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert found == []
+    assert out["im_sin_asentar"] == []
+    assert out["im_sin_asentar_omitidas"] == []
+    assert out["im_sin_asentar_terminales"] == [
+        {"code": session["code"], "status": "fallida", "threadId": None}
+    ]
+
+
+def test_im_sin_asentar_146aa_terminales_no_cuentan_para_topes(box):
+    """WOT-2026-146aa: varias terminales no disparan el tope IM/TR."""
+    sessions = [
+        _im_tr_session(f"IM-146aa-cap-{index}", f"thread-cap-{index}", status="fallida")
+        for index in range(3)
+    ]
+    _im_tr_store(
+        box,
+        [_im_tr_row(session["threadId"]) for session in sessions],
+        [(session["threadId"], "completed", 1) for session in sessions],
+    )
+    _im_tr_registry(box, sessions)
+    _im_tr_cfg(box)
+    out = {}
+
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert found == []
+    assert out["im_sin_asentar"] == []
+    assert len(out["im_sin_asentar_terminales"]) == 3
+
+
 def test_im_sin_asentar_146f_m05_ticket_slot_y_frontera(box):
     """m-05: solo el slot posterior a la frontera dispara por el recibo sintetico."""
     sessions = [
@@ -7408,6 +7524,7 @@ def test_im_sin_asentar_146f_omitidas_existe_tambien_en_rutas_ciegas(box):
     out = {}
     found = box.m.check_im_sin_asentar(out, {})
     assert out["im_sin_asentar_omitidas"] == []
+    assert out["im_sin_asentar_terminales"] == []
     assert out["im_sin_asentar_ciego"] == "store no medido"
     assert found[0][:2] == ("im-sin-asentar", "AVISO")
 

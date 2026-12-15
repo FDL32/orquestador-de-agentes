@@ -4420,6 +4420,7 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
     """
     del st
     out["im_sin_asentar_omitidas"] = []
+    out["im_sin_asentar_terminales"] = []
 
     def blind(cause):
         """Return the fixed-key finding for an unreadable measurement.
@@ -4525,6 +4526,16 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
             continue
         if not isinstance(code, str) or not isinstance(status, str):
             return blind("registry no medido")
+        status_folded = status.casefold()
+        if status_folded in {"cancelada", "parada", "fallida"}:
+            out["im_sin_asentar_terminales"].append(
+                {
+                    "code": code,
+                    "status": status_folded,
+                    "threadId": _im_tr_thread_id(session),
+                }
+            )
+            continue
         if status.startswith("ASENTADA"):
             continue
         thread_id = _im_tr_thread_id(session)
