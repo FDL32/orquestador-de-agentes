@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 import scripts.run_pytest_safe as rps
+import scripts.suite_regression_report as srr
 from scripts.compare_suite_measurements import compare_measurements
 
 
@@ -237,3 +238,20 @@ def test_comparator_accepts_equal_measurements_and_rejects_mutations() -> None:
         changed = dict(base)
         changed.update(mutation)
         assert compare_measurements(base, changed), mutation
+
+
+def test_consumer_tolerates_missing_additive_schema_key_but_reads_it_when_present() -> (
+    None
+):
+    """i-07: run_history grows ADDITIVELY -- a consumer reading a pre-370i row
+    (missing a newer key such as ``top_files``) must not crash, and the same
+    consumer must still read the key correctly on a current row that carries it.
+    """
+    pre_370i_row = {"tested_commit_sha": "abc123", "level": "all"}
+    assert srr._file_seconds(pre_370i_row) == {}
+
+    current_row = {
+        "tested_commit_sha": "abc123",
+        "top_files": [{"file": "tests/unit/test_a.py", "seconds": 1.5}],
+    }
+    assert srr._file_seconds(current_row) == {"tests/unit/test_a.py": 1.5}

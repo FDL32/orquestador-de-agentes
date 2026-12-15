@@ -2929,6 +2929,36 @@ class TestRunHistoryInSummary:
         assert summary["duration_s"] == 219.73
         assert len(summary["top_slowest"]) == 3
 
+    def test_run_dir_absent_from_summary_when_directory_never_materialized(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """i-10: ``run_dir`` must never enter the summary as a phantom path.
+
+        The stubbed harness never runs real pytest, so the ``run_dir``
+        ``make_run_dir()`` returns is never created on disk -- exactly the
+        real-world case of a run that dies before writing to its basetemp.
+        """
+        mod = load_runner_module()
+        summary, _ = self._stub_main_with_log(
+            mod, tmp_path, monkeypatch, _REAL_SUMMARY_LOG
+        )
+        assert "run_dir" not in summary
+
+    def test_run_dir_published_and_cleaned_up_when_directory_exists(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """i-10: an existing ``run_dir`` is published in the summary, then
+        removed (never left behind as leaked state)."""
+        mod = load_runner_module()
+        existing_run_dir = tmp_path / "existing-run"
+        existing_run_dir.mkdir(parents=True)
+        monkeypatch.setattr(mod, "make_run_dir", lambda: existing_run_dir)
+        summary, _ = self._stub_main_with_log(
+            mod, tmp_path, monkeypatch, _REAL_SUMMARY_LOG
+        )
+        assert summary.get("run_dir") == str(existing_run_dir)
+        assert not existing_run_dir.exists()
+
     @staticmethod
     def _regression_history(durations: list[float]) -> list[dict]:
         return [
