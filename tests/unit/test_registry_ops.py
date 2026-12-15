@@ -808,6 +808,39 @@ def test_asiento_evidencia_fecha_no_iso_rechaza_sin_mutar_registry(tmp_path, fie
 
 
 @pytest.mark.parametrize("field", _EVIDENCIA_OCIOSO_FIELDS)
+def test_asiento_evidencia_fecha_offset_no_utc_rechaza_sin_mutar_registry(
+    tmp_path, field
+):
+    """O1 (lentes BA256/BA273): el consumidor (_hueco_ocioso_clock) solo
+    acepta offset UTC; el escritor debe rechazar cualquier otro offset en
+    vez de persistir una evidencia que el detector descartaria en silencio.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [session()])
+    before = registry.read_bytes()
+    payload = json.dumps({"date": "2026-12-15T10:00:00+02:00", "fuente": "builder"})
+
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-1",
+        "--" + field.replace("_", "-"),
+        payload,
+        "--by",
+        "b",
+        "--reason",
+        "r",
+        "--apply",
+        cwd=ROOT,
+    )
+
+    assert result.returncode == _REGISTRY_OPS_MODULE.RC_INVALID
+    assert ".date" in result.stderr
+    assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize("field", _EVIDENCIA_OCIOSO_FIELDS)
 def test_asiento_evidencia_fuente_faltante_rc2_sin_mutar_registry(tmp_path, field):
     """h-09: una fuente ausente se rechaza con rc 2 sin escribir el registry."""
     registry = tmp_path / "registry.json"

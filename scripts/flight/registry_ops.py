@@ -39,7 +39,7 @@ import re
 import sqlite3
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 
@@ -911,12 +911,12 @@ def _validate_evidencia_ocioso(field, payload):
         parsed = datetime.fromisoformat(date_value.strip().replace("Z", "+00:00"))
     except ValueError as exc:
         raise RegistryError(
-            f"{field}.date debe ser una fecha ISO8601 timezone-aware",
+            f"{field}.date debe ser una fecha ISO8601 en UTC (offset +00:00 o 'Z')",
             RC_INVALID,
         ) from exc
-    if parsed.tzinfo is None:
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
         raise RegistryError(
-            f"{field}.date debe ser una fecha ISO8601 timezone-aware",
+            f"{field}.date debe ser una fecha ISO8601 en UTC (offset +00:00 o 'Z')",
             RC_INVALID,
         )
     source = payload.get("fuente")
