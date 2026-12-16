@@ -1056,6 +1056,128 @@ def test_receipt_phase_rejects_missing_or_mismatched_ps_sidecar(tmp_path):
     assert "ps-sidecar-missing-or-corrupt" in entry["missing_reasons"]["sidecar"]
 
 
+def test_receipt_phase_rejects_corrupt_ps_sidecar(tmp_path):
+    """Before: a complete PS sidecar is replaced by truncated JSON.
+    During: read the canonical sidecar through the receipt phase.
+    After: corruption is rejected with a typed fail-closed reason.
+    """
+    sha = "e" * 40
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    _publish_valid_ps_sidecar(state_path, state, "motor", sha)
+    (state_path.parent / "presuite" / "motor" / "ps-result-v1.json").write_text(
+        '{"repo":', encoding="utf-8"
+    )
+
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+
+    assert entry["missing_reasons"]["sidecar"] == "ps-sidecar-missing-or-corrupt"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("repo", "destino", "ps-sidecar-repo-mismatch"),
+        ("pipeline_id", "other-pipeline", "ps-sidecar-pipeline-mismatch"),
+        ("tested_sha", "f" * 40, "ps-sidecar-sha-mismatch"),
+    ],
+)
+def test_receipt_phase_rejects_ps_sidecar_identity_mismatch(
+    tmp_path, field, value, reason
+):
+    """Before: a valid sidecar carries one identity field from another run.
+    During: request the PS receipt for the current pipeline and repository.
+    After: the mismatched identity is rejected with its specific reason.
+    """
+    sha = "e" * 40
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    _publish_valid_ps_sidecar(state_path, state, "motor", sha)
+    sidecar_path = state_path.parent / "presuite" / "motor" / "ps-result-v1.json"
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar[field] = value
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+
+    assert reason in entry["missing_reasons"]["sidecar"]
+
+
+def test_receipt_phase_rejects_incoherent_ps_sidecar_verdict_and_rc(tmp_path):
+    """Before: PS sidecar identity and evidence are valid but verdict/rc disagree.
+    During: build the receipt phase from that sidecar.
+    After: the incoherent result is rejected fail-closed.
+    """
+    sha = "e" * 40
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    _publish_valid_ps_sidecar(state_path, state, "motor", sha)
+    sidecar_path = state_path.parent / "presuite" / "motor" / "ps-result-v1.json"
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar["verdict"] = "FAIL"
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+
+    assert "ps-sidecar-verdict-rc-incoherent" in entry["missing_reasons"]["sidecar"]
+
+
+def test_receipt_phase_rejects_ps_sidecar_without_duration(tmp_path):
+    """Before: every PS sidecar field is valid except duration_s.
+    During: consume it through the receipt phase.
+    After: the missing duration is typed as invalid instead of raising KeyError.
+    """
+    sha = "e" * 40
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    _publish_valid_ps_sidecar(state_path, state, "motor", sha)
+    sidecar_path = state_path.parent / "presuite" / "motor" / "ps-result-v1.json"
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar.pop("duration_s")
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+
+    assert "ps-sidecar-duration-invalid" in entry["missing_reasons"]["sidecar"]
+
+
+def test_run_ps_republishes_identical_sidecar_without_temp_residue(
+    tmp_path, monkeypatch
+):
+    """Before: deterministic PS observations target one evidence directory.
+    During: publish PS twice through the production runner.
+    After: both publications are byte-identical and leave no temporary files.
+    """
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
+    monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:00:00+00:00")
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    evidence_dir = state_path.parent / "presuite" / "motor"
+    sha = "e" * 40
+
+    assert (
+        check_presuite.run_ps("motor", tmp_path, tmp_path, sha, evidence_dir, state)
+        == 0
+    )
+    first = (evidence_dir / "ps-result-v1.json").read_bytes()
+    assert (
+        check_presuite.run_ps("motor", tmp_path, tmp_path, sha, evidence_dir, state)
+        == 0
+    )
+    second = (evidence_dir / "ps-result-v1.json").read_bytes()
+
+    assert second == first
+    assert not list(evidence_dir.glob("*.tmp"))
+
+
 def test_ps_sidecars_are_namespaced_for_motor_and_destino(tmp_path, monkeypatch):
     """Before: motor and destino share one pipeline state and evidence root.
     During: execute both PS runs against that shared root with repo namespaces.

@@ -305,6 +305,47 @@ def test_default_phase_uses_declared_only_for_absent_guard_and_keeps_resume_orde
     assert "declaration" in blocked["reason"]
 
 
+def test_resume_pipeline_builds_l1_ps_s_plan_with_valid_declared_boundaries(
+    tmp_path, monkeypatch
+):
+    """Before: K and L2 have valid declarations in an interrupted pipeline.
+    During: invoke the production resume planner and intercept execution.
+    After: the real resume plan starts L1, then PS and S, without rerunning K.
+    """
+    motor, destino = _context(tmp_path)
+    pipeline_id = "resume-declared-order"
+    state_path = _state(destino, pipeline_id)
+    state = cp._new_state(destino, motor, pipeline_id, state_path)
+    context = cp._make_context(destino, motor, pipeline_id, state_path)
+    motor_sha = state["sha_by_repo"]["motor"]
+    _write_phase_declaration(destino, pipeline_id, "K", motor_sha)
+    _write_phase_declaration(destino, pipeline_id, "L2", motor_sha)
+    state["phases"]["K"] = cp._default_phase("K", context, state)
+    state["phases"]["L2"] = cp._default_phase("L2", context, state)
+    state["status"] = "BLOCKED"
+    state["current_phase"] = "L1"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    captured = {}
+
+    def capture_plan(current_state, current_context, plan, phase_runner):
+        del current_context, phase_runner
+        captured["plan"] = list(plan)
+        return cp.PipelineResult(1, state_path, current_state)
+
+    monkeypatch.setattr(cp, "_execute_plan", capture_plan)
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline_id,
+        phase_runner=_green_runner,
+    )
+
+    assert resumed.rc == 1
+    assert captured["plan"][:3] == ["L1", "PS", "S"]
+    assert "K" not in captured["plan"]
+
+
 def test_declared_finalization_writes_destination_only_and_keeps_motor_clean(tmp_path):
     motor, destino, _ = _remote_repositories(tmp_path)
     auth_path = motor / "scripts" / "flight" / "verify_user_authorization.py"

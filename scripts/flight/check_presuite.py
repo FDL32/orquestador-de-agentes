@@ -907,6 +907,9 @@ def _read_ps_sidecar(  # noqa: C901
     rc = sidecar.get("rc")
     if (rc == 0) != (verdict == "GREEN"):
         reasons.append("ps-sidecar-verdict-rc-incoherent")
+    duration_s = sidecar.get("duration_s")
+    if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+        reasons.append("ps-sidecar-duration-invalid")
     if not isinstance(sidecar.get("started_at"), str) or not isinstance(
         sidecar.get("finished_at"), str
     ):
