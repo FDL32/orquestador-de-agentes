@@ -1011,10 +1011,6 @@ def test_run_ps_publishes_atomic_sidecar_without_mutating_state(
     }
     monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
     monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:00:00+00:00")
-    monotonic_values = iter((100.0, 101.0, 100.0, 101.0))
-    monkeypatch.setattr(
-        check_presuite.time, "monotonic", lambda: next(monotonic_values)
-    )
     state_path = tmp_path / "state.json"
     state_path.write_text('{"pipeline_id":"pipe-398c"}\n', encoding="utf-8")
     state_before = state_path.read_bytes()
@@ -1161,6 +1157,10 @@ def test_run_ps_republishes_identical_sidecar_without_temp_residue(
     }
     monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
     monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:00:00+00:00")
+    monotonic_values = iter((100.0, 101.0, 100.0, 101.0))
+    monkeypatch.setattr(
+        check_presuite.time, "monotonic", lambda: next(monotonic_values)
+    )
     state_path = tmp_path / "state.json"
     state_path.write_text("{}\n", encoding="utf-8")
     state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
