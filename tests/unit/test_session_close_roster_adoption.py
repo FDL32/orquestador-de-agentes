@@ -375,9 +375,11 @@ def _write_hermetic_latidos(motor_root: Path, root: Path) -> dict[str, Path]:
         f"{python} {scripts / 'tick_trace.py'} --ops-dir {ops} --coordinator CO-52 "
         f"--roster-sha12 0123456789ab --guard-rc 0 --quota-rc 0 --quota-summary ok",
         f"{python} {scripts / 'ctx_tick.py'} --project-dir {root} --session-code CO-52 "
+        "--thread-id test-thread-1 "
         f"--role coordinadora --roster-path {roster} --session-registry "
         f"{root / 'fixture_roster' / 'session_registry.json'} --ops-dir {ops} --marker marker-1",
         f"{python} {scripts / 'ctx_tick.py'} --project-dir {root} --session-code SU-52 "
+        "--thread-id test-thread-1 "
         f"--role coordinadora --roster-path {roster} --session-registry "
         f"{root / 'fixture_roster' / 'session_registry.json'} --ops-dir {ops} --marker marker-2",
         f"{python} {motor_scripts / 'check_roster_matches_acting_thread.py'} "
@@ -397,9 +399,11 @@ def _write_hermetic_latidos(motor_root: Path, root: Path) -> dict[str, Path]:
         "-Title t -Message m",
         f"{python} {scripts / 'quota_tick.py'} --flight-dir {ops}",
         f"{python} {scripts / 'ctx_tick.py'} --project-dir {root} --session-code CO-52 "
+        "--thread-id test-thread-2 "
         f"--role supervisora --roster-path {roster} --session-registry "
         f"{root / 'fixture_roster' / 'session_registry.json'} --ops-dir {ops} --marker marker-1",
         f"{python} {scripts / 'ctx_tick.py'} --project-dir {root} --session-code SU-52 "
+        "--thread-id test-thread-2 "
         f"--role supervisora --roster-path {roster} --session-registry "
         f"{root / 'fixture_roster' / 'session_registry.json'} --ops-dir {ops} --marker marker-2",
         f"{python} {motor_scripts / 'check_roster_matches_acting_thread.py'} "
