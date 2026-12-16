@@ -181,6 +181,9 @@ def _publish_valid_ps_sidecar(
                 "evidence_sha256": digest,
             }
         )
+    phase = state.get("phases", {}).get("PS", {})
+    started_at = phase.get("started_at", "2026-01-01T00:00:00+00:00")
+    finished_at = phase.get("finished_at", "2026-01-01T00:00:01+00:00")
     check_presuite._write_ps_sidecar(
         evidence_dir / "ps-result-v1.json",
         {
@@ -189,8 +192,8 @@ def _publish_valid_ps_sidecar(
             "tested_sha": sha,
             "verdict": "GREEN",
             "rc": 0,
-            "started_at": "2026-01-01T00:00:00+00:00",
-            "finished_at": "2026-01-01T00:00:01+00:00",
+            "started_at": started_at,
+            "finished_at": finished_at,
             "duration_s": 1.0,
             "steps": steps,
             "evidence_sha256": evidence_sha256,
