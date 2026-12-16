@@ -11285,3 +11285,28 @@ def test_wot146v_cableado_en_detect_y_test_detector(box):
     assert result.rc == 0
     assert "test-detector: dependientes-elegibles" in result.out
     assert box.tick("--self-check", ops=False).rc == 0
+
+
+def test_wot146v_f4_ciego_no_reconcilia_aviso_previo(box, monkeypatch):
+    """F4 (lente deepseek, ronda 2): un tick sin registry/root medibles marca
+    ciego y NO borra un AVISO dependiente-elegible previo, igual que
+    busqueda-huerfana/im-sin-asentar con sus propios *_ciego."""
+    monkeypatch.setattr(box.m, "_generalized_registry_sessions", lambda: None)
+    monkeypatch.setattr(
+        box.m, "_generalized_project_root", lambda: box.root / "destino-ciego"
+    )
+    box.ca.event(
+        "dependiente-elegible-WOT-2026-201a-WOT-2026-202a",
+        "AVISO",
+        None,
+        "active",
+        False,
+        False,
+        owner="stall",
+    )
+    out = {}
+    found = box.m.check_dependientes_elegibles(out, {})
+    assert found == []
+    assert out["dependientes_elegibles_ciego"] == "registry no medido"
+    box.m._reconcile(box.ca, out, found, types.SimpleNamespace(dry_run=False))
+    assert "event:dependiente-elegible-WOT-2026-201a-WOT-2026-202a" in box.ca_state()

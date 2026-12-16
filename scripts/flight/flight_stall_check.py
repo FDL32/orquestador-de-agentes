@@ -4913,13 +4913,16 @@ def check_dependientes_elegibles(out, st):  # noqa: C901 - cruza tres superficie
     del st
     root = _generalized_project_root()
     if root is None:
+        out["dependientes_elegibles_ciego"] = "root no resoluble"
         return []
-    bound, _error = ensure_bound(root)
+    bound, error = ensure_bound(root)
     if not bound:
+        out["dependientes_elegibles_ciego"] = error or "ticket_prefix no enlazado"
         return []
     rows = _generalized_backlog_rows(root)
     sessions = _generalized_registry_sessions()
     if sessions is None:
+        out["dependientes_elegibles_ciego"] = "registry no medido"
         return []
     live = {
         _generalized_session_ticket(session): session
@@ -5564,6 +5567,7 @@ def _reconcile(ca, out, found, a):
         "hueco-puestos": out.get("hueco_puestos_ciego"),
         "hueco-ocioso-": out.get("hueco_puestos_ciego"),
         "obligaciones-": out.get("obligaciones_ciego"),
+        "dependiente-elegible-": out.get("dependientes_elegibles_ciego"),
     }
     if out.get("ocio_con_cola_ciego"):
         blind["ocio-con-cola"] = True
