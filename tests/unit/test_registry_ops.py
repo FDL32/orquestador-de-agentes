@@ -775,6 +775,56 @@ def test_alta_claim_persists_identity_and_repeated_consumption_is_explicit(
     }
 
 
+def test_alta_rejects_repeated_thread_id_with_distinct_claim_identity(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(registry)
+    common = [
+        "alta",
+        "--role",
+        "orquestadora",
+        "--slot",
+        "slot-thread-claim",
+        "--thread-id",
+        "thread-reused-claim",
+        "--started",
+        "2026-12-16T10:00:00+00:00",
+        "--status",
+        "ACTIVA",
+        "--generation",
+        "1",
+        "--by",
+        "test",
+        "--reason",
+        "thread-claim",
+        "--apply",
+    ]
+
+    first = run_cli(
+        registry,
+        *common,
+        "--code",
+        "IM-THREAD-CLAIM-A",
+        "--ticket",
+        "WOT-2026-387c",
+        ledger=ledger,
+    )
+    second = run_cli(
+        registry,
+        *common,
+        "--code",
+        "IM-THREAD-CLAIM-B",
+        "--ticket",
+        "WOT-2026-388c",
+        ledger=ledger,
+    )
+
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 4
+    assert "claim ya consumido" in second.stderr
+    assert "threadId=thread-reused-claim" in second.stderr
+
+
 def test_alta_rejects_incompatible_active_ticket_role_claim(tmp_path):
     registry = tmp_path / "registry.json"
     write_registry(
