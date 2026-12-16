@@ -1145,6 +1145,36 @@ def test_receipt_phase_rejects_ps_sidecar_without_duration(tmp_path):
     assert "ps-sidecar-duration-invalid" in entry["missing_reasons"]["sidecar"]
 
 
+@pytest.mark.parametrize(
+    ("removed", "replacement", "reason"),
+    [
+        ("verdict", {"rc": 1}, "ps-sidecar-verdict-missing"),
+        ("rc", {"verdict": "FAIL"}, "ps-sidecar-rc-missing"),
+    ],
+)
+def test_receipt_phase_rejects_ps_sidecar_without_verdict_or_rc(
+    tmp_path, removed, replacement, reason
+):
+    """Before: a sidecar omits one required verdict/return-code field.
+    During: read it through the fail-closed receipt path.
+    After: the absent field yields a typed reason instead of KeyError or acceptance.
+    """
+    sha = "e" * 40
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    _publish_valid_ps_sidecar(state_path, state, "motor", sha)
+    sidecar_path = state_path.parent / "presuite" / "motor" / "ps-result-v1.json"
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar.pop(removed)
+    sidecar.update(replacement)
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+
+    assert reason in entry["missing_reasons"]["sidecar"]
+
+
 def test_run_ps_republishes_identical_sidecar_without_temp_residue(
     tmp_path, monkeypatch
 ):

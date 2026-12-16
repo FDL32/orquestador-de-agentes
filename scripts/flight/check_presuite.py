@@ -904,8 +904,22 @@ def _read_ps_sidecar(  # noqa: C901
     if sidecar.get("tested_sha") != sha:
         reasons.append("ps-sidecar-sha-mismatch")
     verdict = sidecar.get("verdict")
+    if "verdict" not in sidecar:
+        reasons.append("ps-sidecar-verdict-missing")
+    elif not isinstance(verdict, str) or not verdict:
+        reasons.append("ps-sidecar-verdict-invalid")
     rc = sidecar.get("rc")
-    if (rc == 0) != (verdict == "GREEN"):
+    if "rc" not in sidecar:
+        reasons.append("ps-sidecar-rc-missing")
+    elif isinstance(rc, bool) or not isinstance(rc, int):
+        reasons.append("ps-sidecar-rc-invalid")
+    if (
+        isinstance(verdict, str)
+        and bool(verdict)
+        and isinstance(rc, int)
+        and not isinstance(rc, bool)
+        and ((rc == 0) != (verdict == "GREEN"))
+    ):
         reasons.append("ps-sidecar-verdict-rc-incoherent")
     duration_s = sidecar.get("duration_s")
     if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
