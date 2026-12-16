@@ -952,6 +952,63 @@ def test_run_ps_prints_duration_for_each_step(tmp_path, monkeypatch, capsys):
     assert all("duration_s=" in line for line in step_lines)
 
 
+def test_run_ps_publishes_atomic_sidecar_without_mutating_state(
+    tmp_path, monkeypatch, capsys
+):
+    """Before: PS has deterministic observations and a read-only state file.
+    During: publish the canonical result sidecar beside the evidence logs.
+    After: the sidecar is complete, indexed, and state.json is byte-for-byte unchanged.
+    """
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
+    monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:00:00+00:00")
+    state_path = tmp_path / "state.json"
+    state_path.write_text('{"pipeline_id":"pipe-398c"}\n', encoding="utf-8")
+    state_before = state_path.read_bytes()
+    evidence_dir = tmp_path / "presuite"
+
+    assert (
+        check_presuite.run_ps(
+            "motor",
+            tmp_path,
+            tmp_path,
+            "a" * 40,
+            evidence_dir,
+            {"pipeline_id": "pipe-398c"},
+        )
+        == 0
+    )
+    sidecar = json.loads((evidence_dir / "ps-result-v1.json").read_text())
+    assert sidecar["pipeline_id"] == "pipe-398c"
+    assert sidecar["repo"] == "motor"
+    assert sidecar["tested_sha"] == "a" * 40
+    assert sidecar["verdict"] == "GREEN" and sidecar["rc"] == 0
+    assert [step["name"] for step in sidecar["steps"]] == list(
+        check_presuite.STEP_NAMES
+    )
+    assert state_path.read_bytes() == state_before
+    assert not list(evidence_dir.glob("*.tmp"))
+    capsys.readouterr()
+
+
+def test_receipt_phase_rejects_missing_or_mismatched_ps_sidecar(tmp_path):
+    """Before: state carries a green PS summary without a real sidecar.
+    During: build the PS receipt phase from the production sidecar reader.
+    After: the phase is fail-closed and cannot certify the orphaned state summary.
+    """
+    sha = "b" * 40
+    state = {
+        "pipeline_id": "pipe-398c",
+        "state_path": str(tmp_path / "state.json"),
+        "ps.motor." + sha: {"verdict": "GREEN", "rc": 0, "output": "VERDICT: GREEN"},
+    }
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+    assert entry["sha256"] is None
+    assert "ps-sidecar-missing-or-corrupt" in entry["missing_reasons"]["sidecar"]
+
+
 def test_run_ps_forwards_optional_state_without_changing_legacy_arguments(
     tmp_path, monkeypatch
 ):

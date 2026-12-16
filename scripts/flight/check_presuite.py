@@ -19,7 +19,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import suppress
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -158,6 +160,29 @@ def _write_evidence(directory: Path, name: str, text: str) -> str:
     data = text.encode("utf-8", errors="replace")
     path.write_bytes(data)
     return hashlib.sha256(data).hexdigest()
+
+
+def _write_ps_sidecar(path: Path, payload: dict[str, Any]) -> None:
+    """Before: ``payload`` is the complete PS result and evidence index.
+    During: publish it through a sibling temporary file, flush, fsync, and replace.
+    After: readers see either a complete previous sidecar or the complete new one.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False, sort_keys=True, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def _load_script(root: Path, relative: str, name: str) -> Any:
@@ -790,8 +815,11 @@ def run_ps(
     During: measure every named step and write complete evidence files.
     After: print exactly one aggregate verdict and all sixteen STEP lines.
     """
+    started_at = _now()
     observations = _step_commands(repo, root, motor_root, sha, state)
     failures = []
+    steps: list[dict[str, Any]] = []
+    evidence_sha256: dict[str, str] = {}
     for name in STEP_NAMES:
         rc, text, duration = observations.get(name, (127, "missing step", 0.0))
         digest = _write_evidence(evidence_dir, name, text)
@@ -801,10 +829,32 @@ def run_ps(
             verdict = "GREEN" if rc == 0 else ("NO_VERIFICABLE" if rc == 3 else "FAIL")
         if name in BLOCKING_STEPS and verdict != "GREEN":
             failures.append(name)
+        steps.append(
+            {
+                "name": name,
+                "verdict": verdict,
+                "duration_s": duration,
+                "evidence_sha256": digest,
+            }
+        )
+        evidence_sha256[name] = digest
         print(
             f"STEP {name}: {verdict} duration_s={duration:.2f} evidence_sha256={digest}"
         )
     aggregate = "GREEN" if not failures else "FAIL"
+    finished_at = _now()
+    sidecar = {
+        "pipeline_id": state.get("pipeline_id") if isinstance(state, dict) else None,
+        "repo": repo,
+        "tested_sha": sha,
+        "verdict": aggregate,
+        "rc": 0 if aggregate == "GREEN" else 1,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "steps": steps,
+        "evidence_sha256": evidence_sha256,
+    }
+    _write_ps_sidecar(evidence_dir / "ps-result-v1.json", sidecar)
     print(f"VERDICT: {aggregate}")
     return 0 if aggregate == "GREEN" else 1
 
@@ -819,6 +869,68 @@ def _phase_entry(
     if phase == "PS":
         return state.get(f"ps.{repo}.{sha}", {})
     return state.get("phases", {}).get(phase, {})
+
+
+def _read_ps_sidecar(  # noqa: C901
+    state: dict[str, Any], repo: str, sha: str
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Before: a PS receipt identity and its pipeline state are available.
+    During: read the canonical sidecar and verify its structure, identity, and log hashes.
+    After: return the trusted sidecar or explicit fail-closed reasons.
+    """
+    state_path_value = state.get("state_path")
+    pipeline_id = state.get("pipeline_id")
+    if not isinstance(state_path_value, str) or not state_path_value:
+        return None, ["ps-sidecar-path-unreadable"]
+    path = Path(state_path_value).resolve().parent / "presuite" / "ps-result-v1.json"
+    try:
+        sidecar = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None, ["ps-sidecar-missing-or-corrupt"]
+    if not isinstance(sidecar, dict):
+        return None, ["ps-sidecar-corrupt"]
+    reasons: list[str] = []
+    if sidecar.get("repo") != repo:
+        reasons.append("ps-sidecar-repo-mismatch")
+    if sidecar.get("pipeline_id") != pipeline_id:
+        reasons.append("ps-sidecar-pipeline-mismatch")
+    if sidecar.get("tested_sha") != sha:
+        reasons.append("ps-sidecar-sha-mismatch")
+    verdict = sidecar.get("verdict")
+    rc = sidecar.get("rc")
+    if (rc == 0) != (verdict == "GREEN"):
+        reasons.append("ps-sidecar-verdict-rc-incoherent")
+    if not isinstance(sidecar.get("started_at"), str) or not isinstance(
+        sidecar.get("finished_at"), str
+    ):
+        reasons.append("ps-sidecar-timestamps-invalid")
+    steps = sidecar.get("steps")
+    evidence = sidecar.get("evidence_sha256")
+    if not isinstance(steps, list) or not isinstance(evidence, dict):
+        reasons.append("ps-sidecar-steps-invalid")
+    else:
+        expected_names = list(STEP_NAMES)
+        actual_names = [step.get("name") for step in steps if isinstance(step, dict)]
+        if actual_names != expected_names:
+            reasons.append("ps-sidecar-step-list-invalid")
+        evidence_dir = path.parent
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            name = step.get("name")
+            digest = step.get("evidence_sha256")
+            if name not in evidence or evidence.get(name) != digest:
+                reasons.append(f"ps-sidecar-evidence-index-mismatch:{name}")
+                continue
+            log_path = evidence_dir / f"{name}.log"
+            try:
+                actual_digest = hashlib.sha256(log_path.read_bytes()).hexdigest()
+            except OSError:
+                reasons.append(f"ps-sidecar-evidence-missing:{name}")
+                continue
+            if actual_digest != digest:
+                reasons.append(f"ps-sidecar-evidence-hash-mismatch:{name}")
+    return (sidecar if not reasons else None), reasons
 
 
 def _ps6b_observation(  # noqa: C901
@@ -996,20 +1108,25 @@ def _receipt_phase(  # noqa: C901
             entry["sha256"] = None
             missing["sha256"] = "no-registrado-en-state.json"
     elif phase == "PS":
-        output = item.get("output")
-        entry["sha256"] = (
-            hashlib.sha256(output.encode("utf-8")).hexdigest()
-            if isinstance(output, str)
-            else None
-        )
-        if "output" not in item:
-            missing["sha256"] = "no-registrado-en-state.json"
+        sidecar, sidecar_reasons = _read_ps_sidecar(state, repo, sha)
+        if sidecar is None:
+            entry["sha256"] = None
+            missing["sidecar"] = ",".join(sidecar_reasons)
+        else:
+            entry["sha256"] = hashlib.sha256(
+                json.dumps(sidecar, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            entry["verdict"] = sidecar["verdict"]
+            entry["rc"] = sidecar["rc"]
+            entry["started_at"] = sidecar["started_at"]
+            entry["finished_at"] = sidecar["finished_at"]
     else:
         entry["sha256"] = item.get("sha256")
     if phase in {"K", "L1"}:
         entry["tested_sha"] = sha
     elif phase == "PS":
-        entry["tested_sha"] = item.get("sha", sha) if item else None
+        sidecar, _ = _read_ps_sidecar(state, repo, sha)
+        entry["tested_sha"] = sidecar.get("tested_sha") if sidecar else None
     elif phase == "S":
         entry["tested_sha"] = item.get("tested_sha")
         entry["started_at"] = suite_started
