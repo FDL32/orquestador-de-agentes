@@ -424,6 +424,7 @@ def test_real_end_to_end_ensayo_receipt_then_blocking_push(
     monkeypatch.setattr(
         check_presuite, "_step_commands", lambda *args: green_observations
     )
+    monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:02:00+00:00")
     assert (
         check_presuite.run_ps(
             "motor",
