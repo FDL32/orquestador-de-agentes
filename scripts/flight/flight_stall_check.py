@@ -264,6 +264,7 @@ OWNED_PREFIXES = (
     "gasto-",
     "co-sin-asentar",
     "im-sin-asentar",
+    "dependiente-elegible-",
     "hueco-puestos",
     "hueco-ocioso-",
     "obligaciones-",
@@ -4711,7 +4712,7 @@ def _generalized_project_root():
     flight_dir = _hueco_flight_dir()
     if flight_dir is not None:
         try:
-            return flight_dir.resolve().parents[2]
+            return flight_dir.resolve().parents[3]
         except (IndexError, OSError, ValueError):
             return None
     return None
@@ -4956,29 +4957,22 @@ def check_dependientes_elegibles(out, st):  # noqa: C901 - cruza tres superficie
                 closing.append({"dependent": dependent, "blocker": blocker})
     out["dependiente_elegible"] = starting
     out["dependiente_elegible_cierre"] = closing
-    found = []
-    if starting:
-        found.append(
-            (
-                "dependiente-elegible",
-                "AVISO",
-                "Dependiente elegible: "
-                + ", ".join(
-                    f"{item['dependent']}<-{item['blocker']}" for item in starting
-                ),
-            )
+    found = [
+        (
+            f"dependiente-elegible-{item['dependent']}-{item['blocker']}",
+            "AVISO",
+            f"Dependiente elegible: {item['dependent']}<-{item['blocker']}",
         )
-    if closing:
-        found.append(
-            (
-                "dependiente-elegible-cierre",
-                "AVISO",
-                "Dependiente elegible por cierre: "
-                + ", ".join(
-                    f"{item['dependent']}<-{item['blocker']}" for item in closing
-                ),
-            )
+        for item in starting
+    ]
+    found.extend(
+        (
+            f"dependiente-elegible-{item['dependent']}-{item['blocker']}-cierre",
+            "AVISO",
+            f"Dependiente elegible por cierre: {item['dependent']}<-{item['blocker']}",
         )
+        for item in closing
+    )
     return found
 
 

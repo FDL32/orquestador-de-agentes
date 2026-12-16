@@ -11126,7 +11126,10 @@ def test_wot146v_v05_disparo_al_arrancar_solo_bloqueante_en_curso(box, monkeypat
         ],
     )
     found = box.m.check_dependientes_elegibles({}, {})
-    assert found[0][:2] == ("dependiente-elegible", "AVISO")
+    assert found[0][:2] == (
+        "dependiente-elegible-WOT-2026-011a-WOT-2026-012a",
+        "AVISO",
+    )
     _wot146v_registry(box, [{"ticket": "WOT-2026-011a", "status": "EN_CURSO"}])
     assert box.m.check_dependientes_elegibles({}, {}) == []
 
@@ -11145,7 +11148,87 @@ def test_wot146v_v06_disparo_al_cerrar_archivo(box, monkeypatch):
     archive.write_text("| WOT-2026-014a | completed | cierre |\n", encoding="utf-8")
     _wot146v_registry(box, [{"ticket": "WOT-2026-013a", "status": "EN_CURSO"}])
     found = box.m.check_dependientes_elegibles({}, {})
-    assert found[0][:2] == ("dependiente-elegible-cierre", "AVISO")
+    assert found[0][:2] == (
+        "dependiente-elegible-WOT-2026-013a-WOT-2026-014a-cierre",
+        "AVISO",
+    )
+
+
+def test_wot146v_f1_fallback_real_encuentra_backlog_y_dependiente(box, monkeypatch):
+    """F1: la raiz derivada de una flight_dir real no duplica ``.agent``."""
+    import scripts.check_backlog_contract as backlog_contract
+
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    destino = box.root / "destino-real"
+    flight_dir = destino / ".agent" / "runtime" / "flight" / "vuelo-real"
+    backlog_dir = destino / ".agent" / "collaboration"
+    backlog_dir.mkdir(parents=True)
+    flight_dir.mkdir(parents=True)
+    backlog = (
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| Alta | WOT-2026-101a | dependiente | code | pending | WOT-2026-102a | test | condition:run |\n"
+    )
+    (backlog_dir / "backlog.md").write_text(backlog, encoding="utf-8")
+    registry = flight_dir / "session_registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {"ticket": "WOT-2026-101a", "status": "EN_CURSO"},
+                    {"ticket": "WOT-2026-102a", "status": "EN_CURSO"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    cola = flight_dir / "diseno" / "COLA_PARA_USUARIO.md"
+    cola.parent.mkdir()
+    cola.write_text("# cola\n", encoding="utf-8")
+    backlog_contract.bind_ticket_prefix("WOT")
+    box.m.CFG = types.SimpleNamespace(cola=cola, registry=registry)
+
+    root = box.m._generalized_project_root()
+    assert root == destino.resolve()
+    assert box.m._generalized_backlog_rows(root)[0]["ticket"] == "WOT-2026-101a"
+    found = box.m.check_dependientes_elegibles({}, {})
+    assert found[0][0] == "dependiente-elegible-WOT-2026-101a-WOT-2026-102a"
+
+
+def test_wot146v_f2_claves_por_par_y_reconcile_limpia_recaida(box, monkeypatch):
+    """F2: cada par tiene una clave propia y la reconciliacion la resuelve."""
+    destino = _wot146v_bind(box, monkeypatch)
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-103a | dependiente-1 | code | pending | WOT-2026-104a | test | condition:run |",
+            "| Alta | WOT-2026-105a | dependiente-2 | code | pending | WOT-2026-106a | test | condition:run |",
+        ],
+    )
+    _wot146v_registry(
+        box,
+        [
+            {"ticket": "WOT-2026-103a", "status": "EN_CURSO"},
+            {"ticket": "WOT-2026-104a", "status": "EN_CURSO"},
+            {"ticket": "WOT-2026-105a", "status": "EN_CURSO"},
+            {"ticket": "WOT-2026-106a", "status": "EN_CURSO"},
+        ],
+    )
+    found = box.m.check_dependientes_elegibles({}, {})
+    keys = {item[0] for item in found}
+    assert keys == {
+        "dependiente-elegible-WOT-2026-103a-WOT-2026-104a",
+        "dependiente-elegible-WOT-2026-105a-WOT-2026-106a",
+    }
+    first_key = "dependiente-elegible-WOT-2026-103a-WOT-2026-104a"
+    box.ca.event(first_key, "AVISO", None, "test", False, False, owner="stall")
+    box.m._reconcile(
+        box.ca,
+        {},
+        [item for item in found if item[0] != first_key],
+        types.SimpleNamespace(dry_run=False),
+    )
+    assert f"event:{first_key}" not in box.ca_state()
 
 
 @pytest.mark.parametrize(
