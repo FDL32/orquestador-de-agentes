@@ -42,6 +42,7 @@ manda el manifiesto.
 | IM | `python scripts/memory_context.py --recall --query "implantacion y contrato del Builder"` |
 
 ## F) Paquetes por rol
+no pasar runtimeMode a delegate_task/t3_thread_launch/create_threads al lanzar lentes o subagentes; el material de las lentes vive dentro del worktree propio de la sesion, en ruta relativa
 
 ### CO
 
@@ -67,6 +68,7 @@ triage y usa esta tabla como inventario mínimo del paquete TR.
 | artefacto | ruta | nota |
 |---|---|---|
 | brief TR | `<flight>/diseno/BRIEF_TR_<detalle>_<fecha>.md` | Existe; ejemplos `BRIEF_TR_MEMORIA_20261120.md` y `BRIEF_triaje_TR25_TR26_pasada2_20261109.md`. |
+| plantilla de brief TR | `<motor>/prompts/vuelo_pilares_templates/BRIEF_TR_PLANTILLA.md` | Existe; contrato de marcadores `{{BASE_MEDIDA}}`/`{{ID_LIBRE}}` y resto, distinta de `BRIEF_TR_DOC_PLANTILLA.md` (alineacion documental de cierre de vuelo, otro contrato). |
 | carril de la ficha | <motor>/prompts/vuelo_pilares_views/vista_TR.md | Pilar del carril (P42): toda ficha nueva o revalidada declara carril (L, E, E-r o D) con la tabla L1-L10 medida; se comprueba con python <motor>/scripts/check_backlog_admission.py --check-ficha <ficha> (rc 0). |
 | backlog vivo | `<flight>/../../../collaboration/backlog.md` | Existe; resuelve al backlog del workspace. |
 | prompt de triaje | `<motor>/prompts/backlog_triage.md` | Existe. |
@@ -82,7 +84,7 @@ implantar y usa esta tabla como inventario mínimo del paquete IM.
 
 | artefacto | ruta | nota |
 |---|---|---|
-| brief IM | `<flight>/diseno/BRIEF_IM_<TICKET>_<fecha>.md` | Existe; ejemplo `BRIEF_IM_212a_20261121.md`. |
+| brief IM | `<flight>/diseno/BRIEF_IM_<TICKET>_<fecha>.md` | Plantilla canónica: `prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md`; existe una instancia por vuelo. |
 | contrato de lanzamiento Builder | `<motor>/prompts/orchestrator_launch_builder.md` | Existe; contrato de invocación y entrega del Builder. |
 | relevo de sesión | `<motor>/prompts/t3_role_session_relief.md` | Existe; alivio y relevo de sesión. |
 | jerarquía de memoria | `<motor>/.agent/rules/common/memory_hierarchy.md` | Existe; arquitectura de memoria para expansión. |
@@ -155,3 +157,9 @@ Nota: la tabla de celdas por puesto (bloque I de la fuente de diseno) no se sube
 Ejecutar `python scripts/flight/measure_startup_context.py` con las fuentes disponibles.
 El informe agregado se conserva en `docs/audit/wot-2026-088u-arranque-ligero.md`.
 La medicion describe el arranque por componente y no promete ahorro.
+
+## I) Clave de roster `ancestro_directo`
+Lector canonico: `scripts/flight/flight_roles.py` (no se redefine la
+semantica de `active_roles.ancestro_directo` aqui). `flight_stall_check.py`
+y `post_relevo_check.py` son consumidores de la clave, no fuentes
+adicionales. No aparece `FUNCION_ancestro.md` como artefacto implementado.

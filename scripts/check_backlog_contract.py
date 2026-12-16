@@ -2445,6 +2445,25 @@ def _resolve_merge_base(base_ref: str, head_ref: str, cwd: Path) -> str | None:
         return None
 
 
+def _resolve_parent(head_ref: str, cwd: Path) -> str | None:
+    """Resolve the first parent of head_ref read-only, returning SHA or None."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", f"{head_ref}^"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired, subprocess.SubprocessError):
+        return None
+
+
 def _get_head_ids_from_git(root: Path, base_ref: str) -> tuple[set[str], int, int]:
     """Get row IDs from backlog + archive at a git revision via _git_show_ref.
 
@@ -2510,52 +2529,68 @@ def _get_head_ids_from_disk(root: Path) -> tuple[set[str], int, int]:
 
 
 def validate_lost_ids(root: Path, base_ref: str | None = None) -> list[str]:
-    """Return violations for ticket IDs lost between base revision and HEAD.
+    """Return violations for ticket IDs lost between baselines and HEAD.
 
     Compares the census of row IDs (Prioridad-led, using _ticket_row_ids) of the
-    UNION of backlog.md + _archive/backlog_done.md between a base revision and
-    the working tree HEAD. Any ID present at base but absent from BOTH surfaces
-    at HEAD is a violation.
+    UNION of backlog.md + _archive/backlog_done.md between the merge-base and
+    first parent revisions and the working tree HEAD. Any ID present at either
+    baseline but absent from BOTH surfaces at HEAD is a violation.
 
     If base_ref is None, resolve it as merge-base(origin/main, HEAD).
-    If the merge-base cannot be resolved -> SKIP (return [], never fabricate).
-    If git is unavailable -> SKIP (return [], never fabricate).
+    Independently resolve the first parent of HEAD. If either revision cannot
+    be resolved, only that comparison is skipped; if neither can be resolved,
+    return [] without fabricating a failure.
 
     FAIL, not WARN: state loss is irreversible (WOT-2026-090r).
     """
-    # Resolve base_ref.
+    base_ids: set[str] = set()
+    base_bl = base_ar = 0
+    base_resolved = base_ref is not None
     if base_ref is None:
         base_ref = _resolve_merge_base("origin/main", "HEAD", root)
-        if base_ref is None:
-            # SKIP: cannot resolve base, never fabricate a failure.
-            return []
+        base_resolved = base_ref is not None
+    if base_resolved:
+        base_ids, base_bl, base_ar = _get_head_ids_from_git(root, base_ref)
 
-    # Get IDs from base revision via git.
-    base_ids, base_bl, base_ar = _get_head_ids_from_git(root, base_ref)
+    parent_ref = _resolve_parent("HEAD", root)
+    parent_ids: set[str] = set()
+    parent_bl = parent_ar = 0
+    if parent_ref is not None:
+        parent_ids, parent_bl, parent_ar = _get_head_ids_from_git(root, parent_ref)
 
     # Get IDs from current working tree.
     head_ids, head_bl, head_ar = _get_head_ids_from_disk(root)
 
-    # Compute lost IDs (present at base, absent from HEAD).
-    lost = sorted(base_ids - head_ids)
+    lost_from_base = base_ids - head_ids if base_resolved else set()
+    lost_from_parent = parent_ids - head_ids if parent_ref is not None else set()
+    all_lost = sorted(lost_from_base | lost_from_parent)
 
     # Publish denominator for transparency (prevents the "comodo census" trap).
     print(
         f"[backlog-contract] lost-id census (WOT-2026-090r): "
-        f"base=backlog={base_bl} archive={base_ar} ids={len(base_ids)} | "
+        f"base={base_ref[:12] if base_resolved else 'SKIP'} "
+        f"backlog={base_bl} archive={base_ar} ids={len(base_ids)} | "
+        f"padre={parent_ref[:12] if parent_ref else 'SKIP'} "
+        f"backlog={parent_bl} archive={parent_ar} ids={len(parent_ids)} | "
         f"head=backlog={head_bl} archive={head_ar} ids={len(head_ids)}"
     )
 
-    if not lost:
+    if not all_lost:
         return []
 
-    # Each lost ID is a violation.
-    return [
-        f"[backlog-contract] id PERDIDO: {tid} presente en "
-        f"base={base_ref[:12]} y ausente de AMBAS superficies en HEAD "
-        f"(WOT-2026-090r)"
-        for tid in lost
-    ]
+    violations = []
+    for tid in all_lost:
+        origins = []
+        if tid in lost_from_base:
+            origins.append(f"base={base_ref[:12]}")
+        if tid in lost_from_parent:
+            origins.append(f"padre={parent_ref[:12]}")
+        violations.append(
+            f"[backlog-contract] id PERDIDO: {tid} presente en "
+            f"{' y '.join(origins)} y ausente de AMBAS superficies en HEAD "
+            f"(WOT-2026-090r)"
+        )
+    return violations
 
 
 def validate_archive_volume(root: Path) -> list[str]:

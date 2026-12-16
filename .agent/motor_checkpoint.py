@@ -311,6 +311,53 @@ def resolve_motor_checkpoint_files(
         return False, set(), f"Git operation failed: {e}"
 
 
+def resolve_motor_checkpoint_target(
+    motor_root: Path, ticket_id: str
+) -> tuple[bool, str, str]:
+    """Find the newest first-parent commit whose subject names ``ticket_id``.
+
+    Before: ``motor_root`` is a git repository and ``ticket_id`` identifies the
+        delivery whose M3 checkpoint must be created.
+    During: walks ``HEAD`` in first-parent order and inspects each commit
+        subject without changing refs or the working tree.
+    After: returns ``(True, sha, '')`` for the newest matching commit; returns
+        ``(False, '', 'checkpoint_target_not_found: ...')`` when no candidate
+        exists, or a distinct git diagnostic when history cannot be read.
+    """
+    head_ok, head_sha = resolve_git_head_sha(motor_root)
+    if not head_ok:
+        return False, "", head_sha
+
+    try:
+        history_proc = subprocess.run(
+            ["git", "log", "--first-parent", "--format=%H%x00%s", head_sha],
+            capture_output=True,
+            text=True,
+            cwd=motor_root,
+            timeout=30,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        return (
+            False,
+            "",
+            f"Git operation failed while resolving checkpoint target: {exc}",
+        )
+
+    if history_proc.returncode != 0:
+        return False, "", "git history failed while resolving checkpoint target"
+
+    for line in history_proc.stdout.splitlines():
+        commit_sha, separator, subject = line.partition("\0")
+        if separator and ticket_id in subject:
+            return True, commit_sha, ""
+
+    return (
+        False,
+        "",
+        f"checkpoint_target_not_found: no first-parent commit from HEAD names {ticket_id}",
+    )
+
+
 def contiguous_ticket_commits(
     motor_root: Path, checkpoint_sha: str, ticket_id: str
 ) -> tuple[list[str], str]:
@@ -618,12 +665,20 @@ def try_motor_tag(
     """Create or refresh checkpoint/review-<ticket> tag in motor_root.
 
     Before: motor_root is a git repo.
-    During: If tag exists, deletes it first. Creates annotated tag at HEAD.
+    During: Resolves the newest first-parent commit whose subject names the
+        ticket, then replaces the tag with an annotated tag at that commit.
+        The existing tag is not deleted when no valid target exists.
     After: Returns (True, '') on success, (False, error_message) on failure.
     """
     tag_name = f"checkpoint/review-{plan_id}"
 
     try:
+        target_ok, target_sha, target_error = resolve_motor_checkpoint_target(
+            motor_root, plan_id
+        )
+        if not target_ok:
+            return False, f"[ERROR] {target_error}"
+
         check_proc = subprocess.run(
             ["git", "rev-parse", f"{tag_name}^{{}}"],
             capture_output=True,
@@ -645,7 +700,7 @@ def try_motor_tag(
 
         tag_msg = f"Checkpoint M3 for {plan_id}"
         tag_proc = subprocess.run(
-            ["git", "tag", "-a", tag_name, "-m", tag_msg],
+            ["git", "tag", "-a", tag_name, target_sha, "-m", tag_msg],
             capture_output=True,
             text=True,
             cwd=motor_root,

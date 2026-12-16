@@ -47,6 +47,7 @@ import copy
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime
@@ -143,6 +144,10 @@ TRANSICIONES_VALIDAS: frozenset[tuple[str, str]] = frozenset(
 )
 
 ESTADO_IMPLICITO_SIN_CAMPO = "ACTIVO"
+_MESSAGE_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 # Valid keys for an active_roles entry.  Any key outside this set is
 # RosterUnknownField.  "estado" is the NEW field; existing entries may not
@@ -731,6 +736,7 @@ def write_supervisor(  # noqa: C901
     actor: str,
     reason: str,
     excepcion: str | None = None,
+    excepcion_message_id: str | None = None,
     ts: str | None = None,
 ) -> dict[str, Any]:
     """Rotate supervisor to a new identity, moving old supervisor to cascada.
@@ -766,13 +772,24 @@ def write_supervisor(  # noqa: C901
             "ts por argumento no es valido; el ts se estampa siempre con el reloj"
         )
 
-    current: dict[str, Any] = _read_roster(roster_path)
-
     # Normalize excepcion: empty/whitespace -> absent.
     if excepcion is not None:
         excepcion = excepcion.strip()
         if not excepcion:
             excepcion = None
+
+    if excepcion is None:
+        if excepcion_message_id is not None:
+            raise RosterInvalidSupervisor(
+                "excepcion_message_id solo es valido con excepcion"
+            )
+    elif (
+        not isinstance(excepcion_message_id, str)
+        or _MESSAGE_ID_RE.fullmatch(excepcion_message_id) is None
+    ):
+        raise RosterInvalidSupervisor("excepcion requiere un messageId UUID36 valido")
+
+    current: dict[str, Any] = _read_roster(roster_path)
 
     # Fail fast on the first read; the same validation reruns on every CAS
     # attempt over the freshly read state (see the loop below).
@@ -904,6 +921,7 @@ def write_supervisor(  # noqa: C901
                 "supervisor_threadId": supervisor_thread_id,
                 "motivo": excepcion,
                 "desde": _now_iso(),
+                "messageId": excepcion_message_id,
             }
         else:
             new_roster.pop("excepcion_supervisor", None)
@@ -1059,6 +1077,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Exception reason (rotation mode, optional)",
     )
+    parser.add_argument(
+        "--excepcion-message-id",
+        default=None,
+        help="UUID36 user messageId authorizing the exception",
+    )
     return parser
 
 
@@ -1105,6 +1128,9 @@ def _validate_flags(args: argparse.Namespace) -> str | None:
     if args.excepcion is not None and not has_rotation_mode:
         return "--excepcion solo es valido en modo rotacion (--supervisor-thread/--supervisor-code)"
 
+    if args.excepcion_message_id is not None and args.excepcion is None:
+        return "--excepcion-message-id requiere --excepcion"
+
     if has_role_mode:
         # Role mode: estado must be provided.
         if not has_estado:
@@ -1143,6 +1169,7 @@ def cmd_main(args: argparse.Namespace) -> int:
                 actor=args.actor,
                 reason=args.reason,
                 excepcion=args.excepcion,
+                excepcion_message_id=args.excepcion_message_id,
             )
         else:
             # Role mode (WOT-2026-136b).

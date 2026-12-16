@@ -166,12 +166,12 @@ _WIRING_CUTOFF_DATE = datetime.date(2026, 10, 24)
 GUARD_PREFIXES = ("check_", "validate_", "guard_")
 GUARD_DIRS = ("scripts", ".agent/hooks", "skills", "tools", "bus", "runtime")
 
-_TICKET = re.compile(r"^WOT-\d{4}-\d{3}[a-z]$")
+_TICKET = re.compile(r"^WOT-\d{4}-\d{3}[a-z]{0,2}$")
 # Gemelo NO anclado de _TICKET: _TICKET valida la FORMA de un owner (string
 # completo); este scrapea IDs incrustados en la prosa del backlog. Misma
 # gramatica a proposito -- si una diverge, un owner valido dejaria de casar
 # con su propia fila viva y se reportaria huerfano en falso.
-_TICKET_ANYWHERE = re.compile(r"WOT-\d{4}-\d{3}[a-z]")
+_TICKET_ANYWHERE = re.compile(r"WOT-\d{4}-\d{3}[a-z]{0,2}(?![a-z0-9])")
 _BY_DESIGN = "BY-DESIGN:"
 
 # Separadores de token, FUENTE UNICA. El gate de _sink_arg_tokens y el tokenizador

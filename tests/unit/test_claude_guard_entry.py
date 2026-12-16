@@ -293,7 +293,38 @@ class TestCanonicalSessionStartCommand:
         hso = payload["hookSpecificOutput"]
         assert hso["hookEventName"] == "SessionStart"
         assert "session_start_hook.py" in hso["additionalContext"]
+        assert (
+            "python scripts/memory_context.py --bootstrap"
+            not in hso["additionalContext"]
+        )
         assert "systemMessage" in payload
+
+    def test_missing_target_with_motor_link_mentions_absolute_memory_script(
+        self, tmp_path: Path
+    ):
+        """A resolved motor link provides the executable manual bootstrap path."""
+        import json
+
+        destino = tmp_path / "destino"
+        motor = tmp_path / "motor"
+        (destino / ".claude").mkdir(parents=True)
+        (destino / ".agent" / "hooks").mkdir(parents=True)
+        (destino / ".agent" / "config").mkdir(parents=True)
+        (motor / ".agent" / "hooks").mkdir(parents=True)
+        memory_script = motor / "scripts" / "memory_context.py"
+        memory_script.parent.mkdir(parents=True)
+        memory_script.write_text("", encoding="utf-8")
+        (destino / ".agent" / "config" / "motor_destination_link.json").write_text(
+            json.dumps({"motor_root": str(motor)}), encoding="utf-8"
+        )
+
+        cmd = entry.canonical_session_start_command()
+        result = self._run(cmd, destino)
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        payload = json.loads(result.stdout.decode())
+        context = payload["hookSpecificOutput"]["additionalContext"]
+        assert str(memory_script) in context
+        assert "--bootstrap" in context
 
     def test_present_target_delegates_and_forwards_returncode(self, tmp_path: Path):
         """With the target PRESENT, the launcher must still delegate (not
@@ -311,6 +342,26 @@ class TestCanonicalSessionStartCommand:
         result = self._run(cmd, tmp_path)
         assert result.returncode == 0, result.stderr.decode(errors="replace")
         # The REAL hook ran (stub prints nothing), not the fallback warning.
+        assert result.stdout == b""
+
+    def test_present_target_ignores_corrupt_motor_link(self, tmp_path: Path):
+        """A local hook must run even when the optional motor link is corrupt."""
+        (tmp_path / ".claude").mkdir()
+        hooks = tmp_path / ".agent" / "hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "session_start_hook.py").write_text(
+            "import sys; sys.stdin.buffer.read(); sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        config = tmp_path / ".agent" / "config"
+        config.mkdir(parents=True)
+        (config / "motor_destination_link.json").write_text(
+            "{not json", encoding="utf-8"
+        )
+
+        cmd = entry.canonical_session_start_command()
+        result = self._run(cmd, tmp_path)
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
         assert result.stdout == b""
 
     def test_resolves_via_motor_link_when_no_local_copy(self, tmp_path: Path):

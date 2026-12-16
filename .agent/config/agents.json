@@ -1081,17 +1081,17 @@
         "family": "glm",
         "tier": "flash",
         "generation": 1,
-        "nivel": "alto",
+        "nivel": "medio",
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
-        "uso_maximo": "alto",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio",
         "niveles": [
-          "alto"
+          "medio"
         ],
-        "nivel_max": "alto"
+        "nivel_max": "medio"
       },
       "BA04": {
         "backend": "kilo",
@@ -1104,7 +1104,7 @@
         "tier": "flash",
         "generation": 1,
         "nivel": "medio",
-        "esfuerzo": "alto",
+        "esfuerzo": "maximo",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
@@ -1260,17 +1260,17 @@
         "family": "glm",
         "tier": "flash",
         "generation": 1,
-        "nivel": "alto",
+        "nivel": "medio",
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
-        "uso_maximo": "alto",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio",
         "niveles": [
-          "alto"
+          "medio"
         ],
-        "nivel_max": "alto"
+        "nivel_max": "medio"
       },
       "BA14": {
         "backend": "nan_api",
@@ -2169,7 +2169,7 @@
         "tier": "flash",
         "generation": 1,
         "nivel": "medio",
-        "esfuerzo": "alto",
+        "esfuerzo": "maximo",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
@@ -2394,17 +2394,17 @@
         "family": "glm",
         "tier": "flash",
         "generation": 1,
-        "nivel": "alto",
+        "nivel": "medio",
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
-        "uso_maximo": "alto",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio",
         "niveles": [
-          "alto"
+          "medio"
         ],
-        "nivel_max": "alto"
+        "nivel_max": "medio"
       },
       "BA268": {
         "backend": "opencode",
@@ -2564,6 +2564,94 @@
         "limite": null,
         "uso_maximo": "medio",
         "nivel_decidido_por": "WOT-2026-088i: decision de registro v2 (Regla B, nivel medio propuesto por lentes P34)",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
+      },
+      "BA276": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "backend_version": null,
+        "status": "active",
+        "lab": "DeepSeek",
+        "family": "deepseek",
+        "tier": "flash",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario, messageId 6bb22250-c025-42ae-88ea-006ee290d22b (2026-12-14)",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
+      },
+      "BA277": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "opencode-go/minimax-m3.1-flash",
+        "backend_version": null,
+        "status": "active",
+        "lab": "MiniMax",
+        "family": "minimax",
+        "tier": "flash",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario, messageId 6bb22250-c025-42ae-88ea-006ee290d22b (2026-12-14)",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
+      },
+      "BA278": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "opencode-go/qwen3.8-flash",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Alibaba",
+        "family": "qwen",
+        "tier": "flash",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario, messageId 6bb22250-c025-42ae-88ea-006ee290d22b (2026-12-14)",
+        "niveles": [
+          "medio"
+        ],
+        "nivel_max": "medio"
+      },
+      "BA279": {
+        "backend": "opencode",
+        "lens_class": "verificadora",
+        "model": "opencode-go/mimo-v2.6-flash",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Xiaomi",
+        "family": "mimo",
+        "tier": "flash",
+        "generation": 1,
+        "nivel": "medio",
+        "esfuerzo": "alto",
+        "acceso": "cuenta_propia",
+        "presupuesto": "nan_creditos",
+        "limite": 14000,
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario, messageId 6bb22250-c025-42ae-88ea-006ee290d22b (2026-12-14)",
         "niveles": [
           "medio"
         ],
@@ -2754,13 +2842,14 @@
         "backend_keys": [
           "BA256",
           "BA257",
+          "BA267",
           "BA273",
           "BA259",
           "BA150",
           "BA151",
           "BA261",
           "BA268",
-          "BA258"
+          "BA06"
         ],
         "min_distinct": 2,
         "policy": "declared",
@@ -2798,7 +2887,7 @@
       "BA03": {
         "procedencia": "medido 2026-11-15 (DISENO_NIVELES s.0: regresion de coste por mensaje)",
         "fecha": "2026-11-15",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio",
         "precio_por_m_creditos": {
           "entrada_sin_cache": 5.25,
           "cache": 1.05,
@@ -2843,7 +2932,7 @@
       "BA06": {
         "procedencia": "registro v2; informativo",
         "fecha": "2026-11-22",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)"
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio"
       },
       "BA20": {
         "procedencia": "registro v2; informativo",
@@ -3083,7 +3172,7 @@
       "BA267": {
         "procedencia": "medido 2026-11-15 (DISENO_NIVELES s.0: regresion de coste por mensaje)",
         "fecha": "2026-11-15",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio",
         "precio_por_m_creditos": {
           "entrada_sin_cache": 5.25,
           "cache": 1.05,
@@ -3481,9 +3570,6 @@
           "orden": {
             "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
           }
-        },
-        {
-          "backend_key": "BA258"
         }
       ],
       "nivel": "medio",
@@ -3675,12 +3761,6 @@
           "orden": {
             "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
           }
-        },
-        {
-          "backend_key": "BA258",
-          "orden": {
-            "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
-          }
         }
       ],
       "nivel": "alto",
@@ -3708,9 +3788,6 @@
           "orden": {
             "messageId": "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
           }
-        },
-        {
-          "backend_key": "BA258"
         }
       ],
       "nivel": "base",
@@ -3797,9 +3874,13 @@
           }
         },
         {
-          "backend_key": "BA258",
+          "backend_key": "BA06",
+          "auto_select": false,
+          "cuenta_como_lente": {
+            "messageId": "dd80b3fc-537d-4857-a5ee-f30c06513973"
+          },
           "orden": {
-            "messageId": "0ab5373a-0d35-49e7-af4f-e3e7c38d8c15"
+            "messageId": "dd80b3fc-537d-4857-a5ee-f30c06513973"
           }
         }
       ],
@@ -3861,12 +3942,6 @@
           "orden": {
             "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
           }
-        },
-        {
-          "backend_key": "BA258",
-          "orden": {
-            "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
-          }
         }
       ],
       "nivel": "medio",
@@ -3903,12 +3978,6 @@
         },
         {
           "backend_key": "BA261",
-          "orden": {
-            "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
-          }
-        },
-        {
-          "backend_key": "BA258",
           "orden": {
             "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
           }

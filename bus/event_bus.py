@@ -1,15 +1,158 @@
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
+import os
 import sys
+import tempfile
+import threading
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - only available on Windows
+    msvcrt = None
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - unavailable on Windows
+    fcntl = None
+
 from bus.redact import redact_payload
 from bus.state_machine import TicketState
 from bus.ticket_id import is_valid_ticket_id
+
+
+_EVENT_LOCK_TIMEOUT_S = 10.0
+_EVENT_LOCK_RETRY_S = 0.05
+
+
+def _try_event_file_lock(handle) -> None:
+    """Try to acquire the event lock without waiting.
+
+    Before: handle is an open binary lock file positioned at byte zero.
+    During: the platform-specific non-blocking file-lock primitive is invoked.
+    After: the lock is held, or the platform raises OSError on contention/failure.
+    """
+    handle.seek(0)
+    if msvcrt is not None:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    elif fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        raise OSError(errno.ENOSYS, "no hay backend de lock disponible")
+
+
+def _release_event_file_lock(handle) -> None:
+    """Release the event lock held by _try_event_file_lock.
+
+    Before: handle remains open and owns the byte-zero OS lock.
+    During: the platform-specific unlock primitive is invoked.
+    After: the OS lock is released, or the platform propagates OSError.
+    """
+    handle.seek(0)
+    if msvcrt is not None:
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    elif fcntl is not None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+class _EventBusLock:
+    """Combine per-instance thread exclusion with a fail-closed process lock.
+
+    Before: multiple EventBus threads or processes may target one runtime directory.
+    During: an RLock is acquired first, then a separate lock file is retried.
+    After: both locks are released in reverse order; timeout never degrades silently.
+
+    Known limits (WOT-2026-264a):
+    - The RLock is per-instance, not per-path: two separate EventBus instances
+      pointing at the same runtime_dir from the SAME process rely only on the
+      OS file lock for exclusion, not on this RLock. The file lock still fails
+      closed (TimeoutError) in that case, so correctness holds, but contention
+      between same-process instances is not covered by a dedicated test.
+    - Unlike filelock.FileLock, a nested `with` on the SAME instance within the
+      SAME thread is not reentrant at the file-lock layer: the RLock would let
+      the second entry through, but the OS lock retry would then time out
+      against itself. No code path nests today (emit and
+      archive_ticket_events are the only two call sites and do not call each
+      other), so this is a latent constraint, not an active bug.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        timeout: float = _EVENT_LOCK_TIMEOUT_S,
+        retry_interval: float = _EVENT_LOCK_RETRY_S,
+    ) -> None:
+        """Initialize the two-layer event lock.
+
+        Before: path identifies a lock file under an existing runtime directory.
+        During: stores timing configuration and creates the per-instance RLock.
+        After: the lock is ready to be acquired by a with statement.
+        """
+        self.path = path
+        self.timeout = timeout
+        self.retry_interval = retry_interval
+        self._thread_lock = threading.RLock()
+        self._handle = None
+
+    def __enter__(self) -> _EventBusLock:
+        """Acquire the thread and process locks, failing explicitly on timeout.
+
+        Before: this instance is not holding the event lock.
+        During: the RLock is acquired, then the OS lock is retried until timeout.
+        After: both layers are held by the current execution context.
+        """
+        self._thread_lock.acquire()
+        try:
+            self._handle = self.path.open("a+b")
+            self._handle.seek(0, os.SEEK_END)
+            if self._handle.tell() == 0:
+                self._handle.write(b"0")
+                self._handle.flush()
+            deadline = time.monotonic() + self.timeout
+            while True:
+                try:
+                    _try_event_file_lock(self._handle)
+                    return self
+                except OSError as exc:  # noqa: PERF203 - retry loop is the lock contract
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"no se pudo adquirir el lock del bus en {self.path} "
+                            f"dentro de {self.timeout:g} s"
+                        ) from exc
+                    time.sleep(self.retry_interval)
+        except Exception:
+            if self._handle is not None:
+                with contextlib.suppress(OSError):
+                    self._handle.close()
+                self._handle = None
+            self._thread_lock.release()
+            raise
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        """Release the process lock, file handle, and per-instance RLock.
+
+        Before: both lock layers are held and the lock file is open.
+        During: the OS lock is released, then the handle and RLock are released.
+        After: no lock state or descriptor remains held by this context.
+        """
+        try:
+            if self._handle is not None:
+                _release_event_file_lock(self._handle)
+        finally:
+            if self._handle is not None:
+                with contextlib.suppress(OSError):
+                    self._handle.close()
+                self._handle = None
+            self._thread_lock.release()
 
 
 @dataclass(slots=True)
@@ -75,6 +218,7 @@ class EventBus:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.events_path = self.runtime_dir / "events.jsonl"
         self.schema_path = self.runtime_dir / "events.schema.json"
+        self._event_lock = _EventBusLock(self.runtime_dir / "events.lock")
         # max_duplicates and max_consecutive_duplicates are aliases for the same
         # threshold (count of identical events in the recent window). max_duplicates
         # wins if both are passed; legacy parameter kept for backward compatibility.
@@ -158,48 +302,49 @@ class EventBus:
         state (READY_TO_CLOSE, COMPLETED) to a work state, unless allow_reentry=True
         is passed explicitly by a human-controlled recovery path.
         """
-        records = self._read_raw_events()
+        with self._event_lock:
+            records = self._read_raw_events()
 
-        # Redact before dedupe so the comparison key matches what is persisted
-        # (stored payloads are redacted; raw incoming payload with a secret would
-        # otherwise never match the stored redacted history, defeating dedupe).
-        redacted_payload = redact_payload(payload or {})
+            # Redact before dedupe so the comparison key matches what is persisted
+            # (stored payloads are redacted; raw incoming payload with a secret would
+            # otherwise never match the stored redacted history, defeating dedupe).
+            redacted_payload = redact_payload(payload or {})
 
-        # WP-2026-116: Ready-to-close reentry guard.
-        # Block any event whose RESULTING state would reopen a ticket from an
-        # approved/terminal state into a work state. The guard reasons about the
-        # derived target state, not the event_type: both a direct STATE_CHANGED
-        # and an indirect REVIEW_DECISION (decision=changes -> IN_PROGRESS, etc.)
-        # can reopen a ticket, so both routes must be checked.
-        reentry_target = self._reentry_target_state(event_type, payload)
-        if (
-            not allow_reentry
-            and reentry_target
-            and self._is_reentry_blocked(ticket_id, reentry_target)
-        ):
-            self._record_blocked_reentry(ticket_id, reentry_target.value)
-            return None
+            # WP-2026-116: Ready-to-close reentry guard.
+            # Block any event whose RESULTING state would reopen a ticket from an
+            # approved/terminal state into a work state. The guard reasons about the
+            # derived target state, not the event_type: both a direct STATE_CHANGED
+            # and an indirect REVIEW_DECISION (decision=changes -> IN_PROGRESS, etc.)
+            # can reopen a ticket, so both routes must be checked.
+            reentry_target = self._reentry_target_state(event_type, payload)
+            if (
+                not allow_reentry
+                and reentry_target
+                and self._is_reentry_blocked(ticket_id, reentry_target)
+            ):
+                self._record_blocked_reentry(ticket_id, reentry_target.value)
+                return None
 
-        dup_count = self._count_recent_duplicates(
-            records, event_type, ticket_id, actor, redacted_payload
-        )
-        if dup_count >= self.max_duplicates:
-            self._record_blocked_emit(event_type, ticket_id, actor, dup_count)
-            return None
+            dup_count = self._count_recent_duplicates(
+                records, event_type, ticket_id, actor, redacted_payload
+            )
+            if dup_count >= self.max_duplicates:
+                self._record_blocked_emit(event_type, ticket_id, actor, dup_count)
+                return None
 
-        record = EventRecord(
-            event_id=event_id or str(uuid4()),
-            event_type=event_type,
-            ticket_id=ticket_id,
-            actor=actor,
-            timestamp=timestamp or datetime.now(timezone.utc).isoformat(),
-            payload=redacted_payload,
-            sequence_number=(records[-1].sequence_number if records else 0) + 1,
-        )
+            record = EventRecord(
+                event_id=event_id or str(uuid4()),
+                event_type=event_type,
+                ticket_id=ticket_id,
+                actor=actor,
+                timestamp=timestamp or datetime.now(timezone.utc).isoformat(),
+                payload=redacted_payload,
+                sequence_number=(records[-1].sequence_number if records else 0) + 1,
+            )
 
-        with self.events_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
-        return record
+            with self.events_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+            return record
 
     @property
     def _block_log_path(self) -> Path:
@@ -536,6 +681,18 @@ class EventBus:
         )
 
     def archive_ticket_events(self, ticket_id: str) -> dict:
+        """Archive ticket events while serializing the complete move.
+
+        Before: the live event file may contain events for ticket_id and the archive
+            may already contain an earlier batch.
+        During: a common file lock covers every read and both atomic replacements.
+        After: the ticket's events are present in the archive once and absent from
+            the live file; unrelated live events are preserved.
+        """
+        with self._event_lock:
+            return self._archive_ticket_events_locked(ticket_id)
+
+    def _archive_ticket_events_locked(self, ticket_id: str) -> dict:
         """
         Archive all events for a closed ticket to historical storage.
 
@@ -556,10 +713,22 @@ class EventBus:
             - archived_count: number of events moved in THIS call
             - archive_path: path to archive file
             - kept_count: number of events remaining in active bus
-        """
-        import os
-        import tempfile
 
+        Known limits (WOT-2026-264a):
+        - A hard crash between the archive file's os.replace and the live
+          file's os.replace can leave an orphaned `events_*.jsonl.tmp` file in
+          runtime_dir (the live-file temp was created but never replaced nor
+          cleaned up by the except-handler, which a hard crash never runs).
+          This is disk litter, not data loss or corruption: the live file
+          still holds every event the archive now has too, and the dedupe
+          below makes a retry converge without duplicating them.
+        - archived_count and message still report len(ticket_events) (the
+          live events found for this ticket in THIS call), not the count
+          after the event_id dedupe against existing_archived. This matches
+          the pre-existing contract and the tests that assert on it; it can
+          read as "more than what was actually new" on a retry after a
+          partial failure.
+        """
         # Ensure archive directory exists
         archive_dir = self.runtime_dir / "archive"
         archive_dir.mkdir(parents=True, exist_ok=True)
@@ -584,10 +753,29 @@ class EventBus:
         # the newly-moved events, never just the new batch (WOT-2026-079e).
         archive_path = archive_dir / f"events.{ticket_id}.jsonl"
         existing_archived = self.read_archived_events(ticket_id)
-        union_events = existing_archived + ticket_events
-        with archive_path.open("w", encoding="utf-8") as f:
-            for record in union_events:
-                f.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+        archived_event_ids = {
+            record.event_id for record in existing_archived if record.event_id
+        }
+        union_events = existing_archived + [
+            record
+            for record in ticket_events
+            if not record.event_id or record.event_id not in archived_event_ids
+        ]
+
+        archive_fd, archive_temp_path = tempfile.mkstemp(
+            dir=str(archive_dir),
+            prefix=f"events.{ticket_id}.",
+            suffix=".jsonl.tmp",
+        )
+        try:
+            with os.fdopen(archive_fd, "w", encoding="utf-8") as f:
+                for record in union_events:
+                    f.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+            os.replace(archive_temp_path, str(archive_path))
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(archive_temp_path)
+            raise
 
         # Write remaining events atomically via temp file
         fd, temp_path = tempfile.mkstemp(
@@ -603,8 +791,6 @@ class EventBus:
             os.replace(temp_path, str(self.events_path))
         except Exception:
             # Clean up temp file on failure
-            import contextlib
-
             with contextlib.suppress(OSError):
                 os.unlink(temp_path)
             raise

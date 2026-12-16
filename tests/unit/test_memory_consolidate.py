@@ -161,6 +161,196 @@ def test_089e_una_entrada_con_id_nunca_es_ruido_descartable() -> None:
     assert is_droppable_noise({}) is True
 
 
+def test_168b_tool_usage_and_called_on_noise_are_narrowly_classified() -> None:
+    """WOT-2026-168b R-1: distingue telemetria de lecciones legitimas.
+
+    Before: una observacion sin ``id`` se clasifica solo por longitud y por el
+        sufijo ``called``.
+    During: ejerce los dos positivos nuevos y los controles negativos del
+        contrato, incluido el guard de ``id``.
+    After: solo la telemetria sin identidad o con la forma literal ``called on``
+        resulta descartable.
+
+    Mutation: quitar cualquiera de los predicados nuevos deja ROJO al menos un
+        control positivo o permite que una telemetria sobreviva.
+    """
+    assert is_droppable_noise({"topic": "tool_usage", "signal": "ok"}) is True
+    assert (
+        is_droppable_noise(
+            {
+                "topic": "tool_usage",
+                "signal": "Telemetry with enough length but no tool-shape marker",
+            }
+        )
+        is True
+    )
+    assert (
+        is_droppable_noise(
+            {"signal": "Tool Read called on fixture/path/file.py con relleno"}
+        )
+        is True
+    )
+
+    legit_prose = (
+        "Tool chain called a deprecated API in the legacy migration script and "
+        "broke the nightly build today"
+    )
+    assert is_droppable_noise({"topic": "lesson", "signal": legit_prose}) is False
+    assert (
+        is_droppable_noise(
+            {
+                "id": "obs-real",
+                "topic": "tool_usage",
+                "signal": "Tool Read called on fixture/path/file.py con relleno",
+            }
+        )
+        is False
+    )
+
+
+def test_168b_tool_usage_telemetry_is_not_archived_but_lesson_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WOT-2026-168b R-1: la ruta real de ``--apply`` filtra telemetria.
+
+    Before: una observacion ``tool_usage`` sin ``id`` con forma ``called on``
+        sobrevive hasta el archive junto a una leccion vieja.
+    During: ejecuta ``main --apply`` sobre un fixture relativo y lee las filas
+        realmente persistidas en el archive.
+    After: queda una sola leccion con ``id`` y cero telemetria.
+
+    Mutation: quitar el OR de ``is_droppable_noise`` o el match ``called on``
+        deja la telemetria en el archive y hace fallar este test.
+    """
+    import sys
+
+    import scripts.memory_consolidate as mc
+
+    old_timestamp = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    telemetry = {
+        "timestamp": old_timestamp,
+        "topic": "tool_usage",
+        "signal": "Tool Read called on fixture/path/file.py con relleno suficiente",
+        "source": "other_hook",
+    }
+    lesson = {
+        "timestamp": old_timestamp,
+        "id": "obs-168b-control-lesson",
+        "topic": "lesson",
+        "source_ticket": "WOT-2026-168b",
+        "signal": "Una leccion legitima debe viajar al archive y conservar su identidad",
+        "domain": "testing",
+    }
+    obs = tmp_path / "observations.jsonl"
+    obs.write_text(
+        "".join(json.dumps(item) + "\n" for item in (telemetry, lesson)),
+        encoding="utf-8",
+    )
+    archive = tmp_path / "archive"
+    monkeypatch.setattr(mc, "OBS", obs)
+    monkeypatch.setattr(mc, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(mc, "ARCHIVE_DIR", archive)
+    monkeypatch.setattr(mc, "MEMORY_MD", tmp_path / "MEMORY.md")
+    monkeypatch.setattr(mc, "MEMORY_RULES_MD", tmp_path / "memory_rules.md")
+    monkeypatch.setattr(mc, "MEMORY_PROFILE_MD", tmp_path / "memory_profile.md")
+    monkeypatch.setattr(mc, "REPORT", tmp_path / "CONSOLIDATION_REPORT.md")
+    monkeypatch.setattr(
+        mc, "TMP_REPORT", tmp_path / "runtime" / "tmp" / "CONSOLIDATION_REPORT.md"
+    )
+
+    monkeypatch.setattr(sys, "argv", ["memory_consolidate.py", "--apply"])
+    mc.main()
+
+    archived = [
+        entry
+        for path in archive.glob("observations.*.jsonl")
+        for entry in mc.parse_entries(path)
+    ]
+    assert [entry.get("topic") for entry in archived] == ["lesson"]
+    assert archived[0]["id"] == lesson["id"]
+
+
+def test_168b_apply_report_counts_real_archive_rows_and_dry_run_estimate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WOT-2026-168b P-2: reporta el valor escrito tras deduplicar.
+
+    Before: el informe de ``--apply`` usa la estimacion pre-apply aunque una
+        entrada ya exista en un mes anterior.
+    During: compara el dry-run (estimacion) y el apply (filas nuevas reales).
+    After: dry-run conserva 3 candidatas y apply reporta exactamente 2 filas
+        nuevas sobre la fila preexistente.
+
+    Mutation: escribir ``write_report`` antes de ``_apply_consolidation`` deja
+        el informe apply en 3 y el assert de igualdad cae.
+    """
+    import re
+    import sys
+
+    import scripts.memory_consolidate as mc
+
+    old_timestamp = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    duplicate = {
+        "timestamp": old_timestamp,
+        "topic": "already-archived",
+        "source_ticket": "WOT-2026-168b-dup",
+        "signal": "Esta leccion ya fue archivada en un mes anterior y no debe repetirse",
+        "domain": "testing",
+    }
+    new_entries = [
+        {
+            "timestamp": old_timestamp,
+            "topic": f"new-{index}",
+            "source_ticket": f"WOT-2026-168b-new-{index}",
+            "signal": f"Esta leccion nueva numero {index} debe viajar al archive",
+            "domain": "testing",
+        }
+        for index in (1, 2)
+    ]
+    obs = tmp_path / "observations.jsonl"
+    obs.write_text(
+        "".join(json.dumps(item) + "\n" for item in [duplicate, *new_entries]),
+        encoding="utf-8",
+    )
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "observations.2020-01.jsonl").write_text(
+        json.dumps(duplicate) + "\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(mc, "OBS", obs)
+    monkeypatch.setattr(mc, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(mc, "ARCHIVE_DIR", archive)
+    monkeypatch.setattr(mc, "MEMORY_MD", tmp_path / "MEMORY.md")
+    monkeypatch.setattr(mc, "MEMORY_RULES_MD", tmp_path / "memory_rules.md")
+    monkeypatch.setattr(mc, "MEMORY_PROFILE_MD", tmp_path / "memory_profile.md")
+    monkeypatch.setattr(mc, "REPORT", tmp_path / "CONSOLIDATION_REPORT.md")
+    monkeypatch.setattr(
+        mc, "TMP_REPORT", tmp_path / "runtime" / "tmp" / "CONSOLIDATION_REPORT.md"
+    )
+
+    def archive_row_count() -> int:
+        return sum(
+            len(mc.parse_entries(path)) for path in archive.glob("observations.*.jsonl")
+        )
+
+    before_count = archive_row_count()
+    monkeypatch.setattr(sys, "argv", ["memory_consolidate.py"])
+    mc.main()
+    dry_report = (tmp_path / "runtime" / "tmp" / "CONSOLIDATION_REPORT.md").read_text(
+        encoding="utf-8"
+    )
+    assert re.search(r"Entries archived \(>30d\): 3", dry_report)
+    assert archive_row_count() == before_count
+
+    monkeypatch.setattr(sys, "argv", ["memory_consolidate.py", "--apply"])
+    mc.main()
+    after_count = archive_row_count()
+    apply_report = (tmp_path / "CONSOLIDATION_REPORT.md").read_text(encoding="utf-8")
+    report_match = re.search(r"Entries archived \(>30d\): (\d+)", apply_report)
+    assert report_match is not None
+    assert int(report_match.group(1)) == after_count - before_count == 2
+
+
 def test_089e_la_rotacion_conserva_la_leccion_corta_con_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
@@ -1458,6 +1648,200 @@ def test_058b3_archive_corrupto_aborta_antes_de_escribir(
     assert not (tmp_path / "memory_profile.md").exists()
     # MEMORY.md tampoco.
     assert not test_memory_md.exists()
+
+
+def test_retirement_result_filters_l2_and_marks_memory() -> None:
+    """The same retirement result filters L2 and visibly annotates MEMORY.md."""
+    import scripts.memory_consolidate as mc
+    from bus.memory_retirement import RetirementResult
+
+    lesson = {
+        "id": "lesson-old",
+        "signal": "This retired lesson must not remain in the L2 projection.",
+        "topic": "memory",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    result = RetirementResult(
+        retired={"lesson-old": "superseded"},
+        by_id={"lesson-old": "lesson-new"},
+        overloaded=set(),
+        warnings=[],
+    )
+
+    projected = mc._project_l2_input([lesson], [], [], retirement_result=result)
+    content = mc.regen_memory_md(
+        [lesson],
+        {"kept": 1, "deduped": 0, "dropped": 0, "archived": 0},
+        retirement_result=result,
+    )
+
+    assert projected == []
+    assert "Retired lessons" in content
+    assert "lesson-old" in content
+
+
+def test_apply_derives_once_and_reuses_result_for_l2_and_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Apply passes one identical RetirementResult to both writers."""
+    import scripts.memory_consolidate as mc
+    from bus.memory_retirement import RetirementResult
+
+    observation = {
+        "id": "lesson-old",
+        "signal": "This lesson is superseded and must disappear from L2 permanently.",
+        "topic": "memory",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    result = RetirementResult(
+        retired={"lesson-old": "superseded"},
+        by_id={"lesson-old": "lesson-new"},
+        overloaded=set(),
+        warnings=[],
+    )
+    calls_derive: list[int] = []
+    calls: list[tuple[Path, str]] = []
+    seen: list[object] = []
+    monkeypatch.setattr(mc, "AGENT_DIR", tmp_path / ".agent")
+    monkeypatch.setattr(mc, "MEMORY_DIR", tmp_path)
+    monkeypatch.setattr(mc, "ARCHIVE_DIR", tmp_path / "archive")
+    monkeypatch.setattr(mc, "OBS", tmp_path / "observations.jsonl")
+    monkeypatch.setattr(mc, "MEMORY_MD", tmp_path / "MEMORY.md")
+    monkeypatch.setattr(mc, "MEMORY_RULES_MD", tmp_path / "memory_rules.md")
+    monkeypatch.setattr(mc, "MEMORY_PROFILE_MD", tmp_path / "memory_profile.md")
+    (tmp_path / "observations.jsonl").write_text(
+        json.dumps(observation) + "\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        mc,
+        "load_reference_universe",
+        lambda root, *, l1: calls.append((root, l1)) or [observation],
+    )
+    monkeypatch.setattr(
+        mc,
+        "derive_retirements",
+        lambda _entries: calls_derive.append(1) or result,
+    )
+    assert len(observation["signal"]) >= 60
+    original_project = mc._project_l2_input
+    original_regen = mc.regen_memory_md
+
+    def project_spy(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        seen.append(kwargs["retirement_result"])
+        return original_project(*args, **kwargs)
+
+    def regen_spy(*args: object, **kwargs: object) -> str:
+        seen.append(kwargs["retirement_result"])
+        return original_regen(*args, **kwargs)
+
+    monkeypatch.setattr(mc, "_project_l2_input", project_spy)
+    monkeypatch.setattr(mc, "regen_memory_md", regen_spy)
+
+    mc._apply_consolidation(
+        recent=[observation],
+        archivable=[],
+        stats={"kept": 1, "deduped": 0, "dropped": 0, "archived": 0},
+        verbose=False,
+    )
+
+    assert calls == [(tmp_path, "active")]
+    assert len(calls_derive) == 1
+    assert seen[0] is seen[1] is result
+    assert "lesson-old" in (tmp_path / "MEMORY.md").read_text(encoding="utf-8")
+    assert "This lesson is superseded" not in (tmp_path / "memory_rules.md").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_retirement_wiring_preserves_bytes_without_relations_and_changes_with_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No relations preserve projections byte-for-byte; one relation changes one."""
+    import scripts.memory_consolidate as mc
+    from bus.memory_retirement import RetirementResult
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 9, 12, 0, tzinfo=tz)
+
+    monkeypatch.setattr(mc, "datetime", FrozenDatetime)
+    lesson = {
+        "id": "lesson-old",
+        "signal": "A stable lesson signal long enough to become an L2 rule.",
+        "topic": "memory",
+        "domain": "testing",
+        "timestamp": "2026-12-09T10:00:00+00:00",
+    }
+    replacement = {
+        "id": "lesson-new",
+        "signal": "A replacement lesson signal that supersedes the old one.",
+        "topic": "memory",
+        "domain": "testing",
+        "timestamp": "2026-12-09T11:00:00+00:00",
+        "supersedes": ["lesson-old"],
+    }
+
+    def run_apply(
+        root: Path,
+        entries: list[dict[str, object]],
+        result: RetirementResult,
+    ) -> tuple[str, str, str]:
+        monkeypatch.setattr(mc, "AGENT_DIR", root / ".agent")
+        monkeypatch.setattr(mc, "MEMORY_DIR", root)
+        monkeypatch.setattr(mc, "ARCHIVE_DIR", root / "archive")
+        monkeypatch.setattr(mc, "OBS", root / "observations.jsonl")
+        monkeypatch.setattr(mc, "MEMORY_MD", root / "MEMORY.md")
+        monkeypatch.setattr(mc, "MEMORY_RULES_MD", root / "memory_rules.md")
+        monkeypatch.setattr(mc, "MEMORY_PROFILE_MD", root / "memory_profile.md")
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "observations.jsonl").write_text(
+            "\n".join(json.dumps(entry) for entry in entries) + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(mc, "load_reference_universe", lambda _root, *, l1: entries)
+        monkeypatch.setattr(mc, "derive_retirements", lambda _entries: result)
+        mc._apply_consolidation(
+            recent=entries,
+            archivable=[],
+            stats={
+                "kept": len(entries),
+                "deduped": 0,
+                "dropped": 0,
+                "archived": 0,
+            },
+            verbose=False,
+        )
+        return tuple(
+            path.read_text(encoding="utf-8")
+            for path in (mc.MEMORY_RULES_MD, mc.MEMORY_PROFILE_MD, mc.MEMORY_MD)
+        )
+
+    entries = [lesson, replacement]
+    empty_result = RetirementResult({}, {}, set(), [])
+    no_relation = run_apply(tmp_path / "plain", entries, empty_result)
+    expected_projected = mc._project_l2_input(entries, [], [], retirement_result=None)
+    expected_rules = mc.generate_memory_rules_md(expected_projected)
+    expected_profile = mc.generate_memory_profile_md(expected_projected)
+    expected_memory = mc.regen_memory_md(
+        entries,
+        {"kept": 2, "deduped": 0, "dropped": 0, "archived": 0},
+        retirement_result=None,
+    )
+
+    assert no_relation == (expected_rules, expected_profile, expected_memory)
+
+    related = run_apply(
+        tmp_path / "related",
+        entries,
+        RetirementResult(
+            {"lesson-old": "superseded"}, {"lesson-old": "lesson-new"}, set(), []
+        ),
+    )
+    assert any(
+        actual != baseline
+        for actual, baseline in zip(related, no_relation, strict=True)
+    )
 
 
 def test_058b3_tope_lleno_con_recent_no_deja_pasar_archivadas(

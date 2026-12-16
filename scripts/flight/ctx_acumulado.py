@@ -1,7 +1,8 @@
 """Mide el contexto acumulado de una coordinadora en transcripts JSONL.
 
 Before: se reciben uno o mas directorios de proyecto y marcadores que identifican
-    la sesion por su primer mensaje de usuario; los transcripts se leen solamente.
+    la sesion por su primer mensaje de usuario, o un transcript concreto por ruta;
+    los transcripts se leen solamente.
 During: se suman los tokens actuales y los tramos cerrados por compactacion, y se
     aplica el umbral de preparacion o de cierre.
 After: se imprime una medicion; rc 0 es OK, rc 3 PREPARA, rc 4 CERRAR_Y_SALTAR
@@ -21,6 +22,9 @@ from typing import Any
 
 class TranscriptUnreadableError(ValueError):
     """Indica JSON invalido no atribuible a una ultima linea truncada."""
+
+
+HITO = 500_000
 
 
 def _read_json_records(path: Path) -> list[dict[str, Any]]:
@@ -108,6 +112,13 @@ def _assistant_usage(record: dict[str, Any]) -> int | None:
     After: devuelve el total o None cuando el evento no aporta uso.
     """
     message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if (
+        record.get("isApiErrorMessage") is True
+        or content == "<synthetic>"
+        or record.get("type") == "synthetic"
+    ):
+        return None
     if record.get("type") != "assistant" and not (
         isinstance(message, dict) and message.get("role") == "assistant"
     ):
@@ -115,7 +126,7 @@ def _assistant_usage(record: dict[str, Any]) -> int | None:
     usage = message.get("usage") if isinstance(message, dict) else None
     if not isinstance(usage, dict):
         return None
-    return sum(
+    total = sum(
         _token_value(usage, key)
         for key in (
             "input_tokens",
@@ -123,6 +134,7 @@ def _assistant_usage(record: dict[str, Any]) -> int | None:
             "cache_creation_input_tokens",
         )
     )
+    return total if total > 0 else None
 
 
 def _compact_pre(record: dict[str, Any], default_pre: int) -> int | None:
@@ -246,13 +258,14 @@ def _parser() -> argparse.ArgumentParser:
     """Before: no se requiere estado externo.
 
     During: construye el parser del contrato CLI.
-    After: devuelve un parser con project-dir y marker repetibles y obligatorios.
+    After: devuelve un parser con project-dir/marker legacy opcionales y transcript.
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--project-dir", type=Path, action="append", required=True)
-    parser.add_argument("--marker", action="append", required=True)
-    parser.add_argument("--default-pre", type=int, default=550_000)
-    parser.add_argument("--hito", type=int, default=550_000)
+    parser.add_argument("--project-dir", type=Path, action="append", default=[])
+    parser.add_argument("--transcript", type=Path, default=None)
+    parser.add_argument("--marker", action="append", default=[])
+    parser.add_argument("--default-pre", type=int, default=HITO)
+    parser.add_argument("--hito", type=int, default=HITO)
     parser.add_argument("--prepare-at", type=int, default=None)
     parser.add_argument("--require-single", action="store_true", default=False)
     parser.add_argument("--marker-exact", action="store_true", default=False)
@@ -268,27 +281,37 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     After: devuelve 0/2/3/4/5/6/7 segun la lectura y la entrega del aviso.
     """
     args = _parser().parse_args(argv)
+    if args.transcript is None and not args.project_dir:
+        print("ERROR: se requiere --transcript o --project-dir", file=sys.stderr)
+        return 2
     if args.default_pre <= 0:
         print("ERROR: default-pre debe ser positivo", file=sys.stderr)
         return 2
-    if args.hito != 550_000:
-        print("ERROR: hito debe ser exactamente 550000", file=sys.stderr)
+    if args.hito <= 0:
+        print("ERROR: hito debe ser positivo", file=sys.stderr)
         return 2
     if args.prepare_at is not None and not 0 < args.prepare_at < args.hito:
-        print("ERROR: prepare-at debe estar entre 1 y 549999", file=sys.stderr)
+        print("ERROR: prepare-at debe estar entre 1 y hito-1", file=sys.stderr)
         return 2
     measurements: list[dict[str, Any]] = []
     unreadable: str | None = None
-    for path in _transcript_paths(args.project_dir):
+    marker_values = [marker for marker in args.marker if marker]
+    paths = (
+        [args.transcript]
+        if args.transcript is not None
+        else _transcript_paths(args.project_dir)
+    )
+    for path in paths:
         try:
             records = _json_records(path)
             text = _first_user_text(records)
-            if any(
+            matches = args.transcript is not None or any(
                 (re.search(re.escape(marker) + r"(?![\w])", text) is not None)
                 if args.marker_exact
                 else marker in text
-                for marker in args.marker
-            ):
+                for marker in marker_values
+            )
+            if matches:
                 measurements.append(_measure(path, args.default_pre))
         except (OSError, UnicodeDecodeError, ValueError) as exc:  # noqa: PERF203
             unreadable = str(exc)
@@ -306,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     accumulated_now = sum(item["now"] for item in measurements)
     accumulated = total_pre + accumulated_now
     compactations = sum(len(item["pre"]) for item in measurements)
-    live_now = measurements[-1]["now"]
+    live_now = max(item["now"] for item in measurements)
     print(
         f"{'sesion':8} {'msgs':>5} {'actual':>8} {'compact':>7} {'suma_pre':>9} {'estimadas':>9}"
     )
@@ -317,11 +340,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         )
     estimated = sum(item["estimated"] for item in measurements)
     print(
-        f"ACUMULADO = suma(pre)={total_pre} + suma(actual de cada tramo)="
-        f"{accumulated_now} = {accumulated} tokens (actual del tramo vivo={live_now}); "
+        f"ACUMULADO = tramo={live_now} + suma(pre y otros tramos)="
+        f"{accumulated_now + total_pre - live_now} = acumulado={accumulated} tokens; "
         f"compactaciones={compactations} (estimadas a {args.default_pre}: {estimated})"
     )
-    if compactations >= 1 or accumulated >= args.hito:
+    if compactations >= 1 or live_now >= args.hito:
         alert_rc = 0
         if args.alert_ops_dir is not None:
             alert_rc = _emit_alert(

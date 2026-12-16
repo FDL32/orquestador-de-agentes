@@ -40,3 +40,24 @@ es la mediana de TODO el historico finalizado (sin recencia) y subestima una ser
   locales) y con variables de entorno fijas: `PYTHONUTF8` cambio entre el 6 y el 7-dic y el runner
   documenta que altera resultados en Windows. El entorno del arranque queda en `run_history.jsonl`.
 - Un `-k` o una corrida parcial NO sustituye a la suite completa (ver `AGENTS.md`).
+
+## Normas operativas de cierre y lanzamiento
+
+Estas cinco normas implementan la ficha `FICHA_WOT-2026-393b` y sus lentes aprobadas;
+las fuentes de ejecucion se citan donde corresponde.
+
+1. La suite canonica solo se lanza cuando el cierre haya verificado L1 y PS en verde,
+   segun `scripts/flight/close_pipeline.py` y `AGENTS.md`. Una excepcion requiere una
+   autorizacion escrita del usuario (P3).
+2. Cualquier proceso largo cuyo ETA supere el limite de su mecanismo de ejecucion no
+   se lanza como tarea de fondo del arnes. El tope de 2 h y el patron de lanzamiento
+   de la seccion anterior se generalizan: lanzalo desprendido con una vigia externa y
+   conserva el comando de lanzamiento.
+3. Si un test pasa aislado y falla en la suite, tratalo como posible fuga de estado:
+   antes de relanzar la suite completa, biseca por pares formados por el test
+   sospechoso previo y el test afectado, y registra el resultado de cada par.
+4. Entre la congelacion del worktree de suite y la suite final no ejecutes ningun
+   focal, incluido un `-k`, porque pisa `last-run.json`; consulta
+   `scripts/pre_handoff_guard.py:1073` para la condicion de aceptacion.
+5. Si la evidencia no permite medir por que murio un proceso, declara la causa de
+   muerte como indeterminada y no inventes una causa.

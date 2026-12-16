@@ -1,0 +1,1224 @@
+"""Discover and optionally run a bounded suite preflight without touching seals."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import fnmatch
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+
+import yaml
+
+
+SCHEMA_VERSION = 1
+DEFAULT_HISTORY = Path(".agent/runtime/pytest-safe/run_history.jsonl")
+DEFAULT_OUTPUT = Path(".agent/runtime/pytest-safe/last-preflight.json")
+DEFAULT_LAST_RUN = Path(".agent/runtime/pytest-safe/last-run.json")
+EXCLUDED_TEST_DIRECTORIES = frozenset({"sandbox", "debug", "deprecated"})
+_PRODUCER_CITATION = re.compile(r"^(?P<path>.+):(?P<line>[1-9][0-9]*)$")
+
+
+def _normalise_path(value: str) -> str:
+    """Return a stable repository-relative spelling for a Git path.
+
+    Before: a path may use Windows or POSIX separators and an optional ``./``.
+    During: separators are normalised and the harmless prefix is removed.
+    After: return the path in the spelling used by pytest node-ids.
+    """
+    path = value.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def _run_git(project_root: Path, *args: str, raw: bool = False) -> str:
+    """Run a read-only Git command and return stdout or raise a clear error.
+
+    Before: ``project_root`` is a Git repository and ``args`` is a fixed
+        read-only query supplied by this module.
+    During: execute Git without a shell and capture its textual result.
+    After: return stdout, optionally preserving its delimiters and whitespace;
+        a non-zero command raises ``RuntimeError``.
+    """
+    result = subprocess.run(  # noqa: S603 - fixed read-only Git command
+        ["git", *args],  # noqa: S607
+        cwd=project_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"git fallo rc={result.returncode}: {detail}")
+    return result.stdout if raw else result.stdout.strip()
+
+
+def _working_tree_entries(project_root: Path) -> list[tuple[str, str]]:
+    """Return Git's staged, unstaged, deleted and untracked paths.
+
+    Before: ``project_root`` is the repository whose delivery tree is being
+        measured.
+    During: read porcelain status with NUL separators and retain the status
+        code plus the path, including untracked files.
+    After: return deterministic path entries suitable for selection and a
+        content fingerprint; Git failures remain explicit.
+    """
+    raw = _run_git(
+        project_root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        raw=True,
+    )
+    # Preserve spaces in the first status record: an unstaged-only entry starts
+    # with a literal space.  Only the NUL terminator of the complete output is
+    # discarded, never whitespace from a path or status code.
+    records = [record for record in raw.rstrip("\x00").split("\x00") if record]
+    entries: list[tuple[str, str]] = []
+    index = 0
+    while index < len(records):
+        record = records[index]
+        index += 1
+        if len(record) < 4:
+            continue
+        status = record[:2]
+        path = _normalise_path(record[3:])
+        entries.append((status, path))
+        if status[0] in {"R", "C"} and index < len(records):
+            # Porcelain v1 -z emits the rename/copy origin as a bare second
+            # token, without another XY status prefix.
+            index += 1
+    return sorted(set(entries))
+
+
+def _working_tree_files(project_root: Path) -> list[str]:
+    """Return all paths changed in the working tree, including new files."""
+    return sorted({path for _status, path in _working_tree_entries(project_root)})
+
+
+def capture_tree_fingerprint(project_root: Path) -> str:
+    """Hash staged, unstaged and untracked tree state for gate freshness.
+
+    Before: ``project_root`` is readable and is a Git repository.
+    During: hash status, normalized path names and current file bytes; deleted
+        paths contribute an explicit deletion marker.
+    After: return a SHA-256 digest that changes when any measured tree entry
+        or its content changes.
+    """
+    digest = hashlib.sha256()
+    for status, relative in _working_tree_entries(project_root):
+        path = project_root / Path(relative)
+        try:
+            content = path.read_bytes() if path.is_file() else b"<deleted>"
+        except OSError as exc:
+            raise RuntimeError(f"huella ilegible para {relative}: {exc}") from exc
+        digest.update(status.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(content).digest())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def evidence_is_current(project_root: Path, report: dict) -> tuple[bool, str]:
+    """Check that a gate report still describes the current delivery tree.
+
+    Before: ``report`` is a gate report containing a full ``head`` and tree
+        fingerprint.
+    During: resolve HEAD and recompute the fingerprint without mutating files.
+    After: return ``(True, reason)`` only when both values match; any read or
+        resolution failure is a blocking, explicit reason.
+    """
+    expected_head = report.get("head")
+    expected_fingerprint = report.get("tree_fingerprint")
+    if not isinstance(expected_head, str) or not expected_head:
+        return False, "evidencia sin SHA completo"
+    if not isinstance(expected_fingerprint, str) or not expected_fingerprint:
+        return False, "evidencia sin huella del arbol"
+    try:
+        actual_head = _run_git(project_root, "rev-parse", "HEAD")
+        actual_fingerprint = capture_tree_fingerprint(project_root)
+    except (OSError, RuntimeError) as exc:
+        return False, f"evidencia no evaluable al entrar: {exc}"
+    if actual_head != expected_head:
+        return False, f"SHA cambio: evidencia={expected_head}, actual={actual_head}"
+    if actual_fingerprint != expected_fingerprint:
+        return False, "la huella del arbol cambio desde la puerta"
+    return True, "SHA y huella siguen vigentes"
+
+
+def _is_test_file(path: str) -> bool:
+    """Return whether a relative path is a live pytest test file candidate.
+
+    Before: ``path`` is a repository-relative path from Git or a fixture.
+    During: require a ``tests/`` path named ``test_*.py`` and exclude pytest's
+        sandbox, debug and deprecated trees.
+    After: return a pure boolean without reading or writing the filesystem.
+    """
+    normalised = _normalise_path(path)
+    parts = normalised.split("/")
+    return (
+        normalised.startswith("tests/")
+        and normalised.endswith(".py")
+        and Path(normalised).name.startswith("test_")
+        and not EXCLUDED_TEST_DIRECTORIES.intersection(parts)
+    )
+
+
+def _test_files(project_root: Path) -> list[str]:
+    """Return tracked live test files in deterministic order.
+
+    Before: ``project_root`` may contain thousands of files but only tracked
+        pytest test files are part of the preflight universe.
+    During: ask Git for the test globs and filter the same excluded trees as the
+        suite census.
+    After: return unique sorted relative paths; a Git failure is explicit.
+    """
+    output = _run_git(
+        project_root,
+        "ls-files",
+        "--",
+        "tests/**/test_*.py",
+        "tests/test_*.py",
+    )
+    return sorted(
+        {_normalise_path(line) for line in output.splitlines() if _is_test_file(line)}
+    )
+
+
+def _nodeids_for_file(project_root: Path, relative_path: str) -> list[str]:
+    """Enumerate ordinary pytest function and class-method node-ids with AST.
+
+    Before: ``relative_path`` names a Python test file.
+    During: parse its AST and inspect only definitions beginning with ``test_``;
+        no regular-expression or free-text import heuristic is used.
+    After: return sorted node-ids, or the file path when no definition is found.
+    """
+    path = project_root / Path(relative_path)
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, UnicodeError, SyntaxError):
+        return [relative_path]
+
+    nodeids: list[str] = []
+    for node in tree.body:
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and node.name.startswith("test_"):
+            nodeids.append(f"{relative_path}::{node.name}")
+        elif isinstance(node, ast.ClassDef):
+            nodeids.extend(
+                f"{relative_path}::{node.name}::{child.name}"
+                for child in node.body
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and child.name.startswith("test_")
+            )
+    return sorted(nodeids) or [relative_path]
+
+
+def _module_variants(relative_path: str) -> set[str]:
+    """Return import names that can statically refer to one source file.
+
+    Before: ``relative_path`` is a Python source path from the Git diff.
+    During: derive package-qualified and script-directory-qualified names.
+    After: return a finite set used only for exact AST import-token matching.
+    """
+    path = _normalise_path(relative_path)
+    if not path.endswith(".py"):
+        return set()
+    parts = path[:-3].split("/")
+    variants = {".".join(parts)}
+    if parts and parts[0] == "scripts":
+        variants.add(".".join(parts[1:]))
+        variants.add(parts[-1])
+    return {variant for variant in variants if variant}
+
+
+def _ast_imports(tree: ast.AST) -> set[str]:
+    """Extract exact absolute import paths from an already parsed AST.
+
+    Before: ``tree`` is a syntactically valid Python module AST.
+    During: inspect ``Import`` and absolute ``ImportFrom`` nodes only.
+    After: return import paths without evaluating code or following subprocesses.
+    """
+    imports: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            imports.add(node.module)
+            imports.update(
+                f"{node.module}.{alias.name}"
+                for alias in node.names
+                if alias.name != "*"
+            )
+    return imports
+
+
+def find_static_importers(
+    project_root: Path,
+    changed_files: Sequence[str],
+) -> list[str]:
+    """Find test files that statically import changed Python sources.
+
+    Before: ``changed_files`` is the same normalized Git diff used by the
+        preflight; test files themselves are ignored as importer targets.
+    During: parse every live test AST and compare exact import paths against
+        module variants derived from changed source filenames.
+    After: return sorted unique importer test paths; subprocess-only reachability
+        is deliberately not treated as an import.
+    """
+    source_files = {
+        _normalise_path(path)
+        for path in changed_files
+        if path.endswith(".py") and not _is_test_file(path)
+    }
+    variants = set().union(*(_module_variants(path) for path in source_files))
+    if not variants:
+        return []
+
+    importers: set[str] = set()
+    for test_file in _test_files(project_root):
+        path = project_root / Path(test_file)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (OSError, UnicodeError, SyntaxError):
+            continue
+        if _ast_imports(tree) & variants:
+            importers.add(test_file)
+    return sorted(importers)
+
+
+def find_related_tests_for_barrier(
+    project_root: Path,
+    changed_files: Sequence[str],
+) -> list[str]:
+    """Find live tests that import or textually invoke changed scripts.
+
+    Before: ``changed_files`` contains repository-relative source paths and
+        ``project_root`` is the repository whose tracked tests are inspected.
+    During: union the existing AST importer selector with a plain-text scan
+        for each changed script filename, then remove ``tests/evals`` as an
+        explicit barrier-only post-filter.
+    After: return sorted, unique live test paths without changing the shared
+        ``_test_files`` or ``find_static_importers`` behaviour.
+
+    Known limits: dynamic imports by module name (``importlib.import_module``
+        or ``importlib.util.spec_from_file_location``) are outside this
+        selector; it sees static ``import``/``from`` edges or a literal ``.py``
+        filename only.
+    """
+    source_files = {
+        _normalise_path(path)
+        for path in changed_files
+        if _normalise_path(path).startswith("scripts/")
+        and _normalise_path(path).endswith(".py")
+        and not _is_test_file(path)
+    }
+    if not source_files:
+        return []
+
+    related = set(find_static_importers(project_root, sorted(source_files)))
+    script_names = {Path(path).name for path in source_files}
+    for test_file in _test_files(project_root):
+        path = project_root / Path(test_file)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        if any(script_name in text for script_name in script_names):
+            related.add(test_file)
+
+    return sorted(
+        test_file
+        for test_file in related
+        if "evals" not in _normalise_path(test_file).split("/")
+    )
+
+
+NON_PY_RUNTIME_SUFFIXES = frozenset({".md", ".yaml", ".yml", ".json"})
+
+
+def find_runtime_text_consumers(
+    project_root: Path,
+    changed_files: Sequence[str],
+) -> list[str]:
+    """Find live tests that open a changed non-Python ``.agent/`` file by name.
+
+    Before: ``changed_files`` is the same normalized Git diff used by the
+        preflight; only ``.md``/``.yaml``/``.yml``/``.json`` paths under
+        ``.agent/`` are candidates, since those files have no AST to import.
+    During: scan every live test file's text for the changed path or its bare
+        file name as a literal substring; no YAML/Markdown parser is used.
+    After: return sorted unique test paths. A changed path referenced only via
+        a runtime-built variable (not a literal) is a declared limit, not a
+        bug: this mirrors the known textual-scan limit already declared for
+        ``find_related_tests_for_barrier``.
+
+    Known limits: matching a bare file name can over-include a test that only
+        builds an unrelated LOCAL fixture sharing that same generic name (for
+        example a test writing its own throwaway ``agents.json``). This is
+        the accepted direction for a non-gating discovery signal: an extra
+        candidate costs one additional focal run, while a missed real
+        importer (the defect WOT-2026-370d corrects) costs a late red in the
+        canonical suite.
+    """
+    source_files = {
+        _normalise_path(path)
+        for path in changed_files
+        if _normalise_path(path).startswith(".agent/")
+        and Path(_normalise_path(path)).suffix in NON_PY_RUNTIME_SUFFIXES
+    }
+    if not source_files:
+        return []
+
+    needles = source_files | {Path(path).name for path in source_files}
+    consumers: set[str] = set()
+    for test_file in _test_files(project_root):
+        path = project_root / Path(test_file)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        if any(needle in text for needle in needles):
+            consumers.add(test_file)
+    return sorted(consumers)
+
+
+def _source_non_py_consumers(changed_files: list[str], project_root: Path) -> dict:
+    """Build the non-Python ``.agent/`` runtime-text source and its fallback.
+
+    Additive to ``find_static_importers`` (WOT-2026-370d item 3): its result
+    is unioned into the final candidates, never replacing the AST importer
+    source.
+    """
+    consumer_files = find_runtime_text_consumers(project_root, changed_files)
+    tests = sorted(
+        {
+            nodeid
+            for path in consumer_files
+            for nodeid in _nodeids_for_file(project_root, path)
+        }
+    )
+    if tests:
+        return {
+            "status": "included",
+            "tests": tests,
+            "files": consumer_files,
+            "cause": "consumo textual de fichero no-.py bajo .agent/ detectado",
+        }
+    return {
+        "status": "partial",
+        "tests": [],
+        "files": [],
+        "cause": (
+            "ningún test abre por ruta literal un fichero no-.py bajo .agent/ del diff"
+        ),
+    }
+
+
+def _latest_failure_source(history_path: Path) -> dict:
+    """Read the newest finished full-suite failure source by ``finished_at``.
+
+    Before: ``history_path`` may be absent, malformed, unordered, aborted or
+        missing failed ids.
+    During: select only ``status=finished`` and ``level=all`` rows, then choose
+        the greatest timestamp rather than the last physical JSONL line.
+    After: return ``status=included`` with failed ids or ``status=partial`` with
+        a textual cause; missing evidence never becomes green.
+    """
+    if not history_path.exists():
+        return {
+            "status": "partial",
+            "reason": "history_missing",
+            "tests": [],
+            "cause": f"fuente de fallos previos ausente: {history_path}",
+        }
+    try:
+        lines = history_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        return {
+            "status": "partial",
+            "reason": "history_unreadable",
+            "tests": [],
+            "cause": f"fuente de fallos previos ilegible: {exc}",
+        }
+
+    full_runs: list[dict] = []
+    aborted_seen = False
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("status") in {"aborted", "timeout"}:
+            aborted_seen = True
+        if row.get("status") == "finished" and row.get("level") == "all":
+            full_runs.append(row)
+    if not full_runs:
+        cause = (
+            "última corrida completa aborted/no finished"
+            if aborted_seen
+            else "fuente de fallos previos sin corrida finished level=all"
+        )
+        reason = "history_aborted_only" if aborted_seen else "history_without_full_run"
+        return {"status": "partial", "reason": reason, "tests": [], "cause": cause}
+
+    latest = max(full_runs, key=lambda row: str(row.get("finished_at") or ""))
+    failed = sorted(
+        {
+            _normalise_path(value)
+            for value in (latest.get("failed_test_ids") or [])
+            if isinstance(value, str) and value
+        }
+    )
+    if not failed:
+        return {
+            "status": "partial",
+            "reason": "history_present_without_ids",
+            "tests": [],
+            "cause": "última corrida completa sin fallos registrados",
+        }
+    return {
+        "status": "included",
+        "reason": "included",
+        "tests": failed,
+        "cause": f"última corrida completa elegida por finished_at={latest.get('finished_at')!r}",
+    }
+
+
+def _load_producer_registry(path: Path) -> tuple[list | None, str | None]:
+    """Load the producer registry and return entries or a descriptive gap.
+
+    Before: ``path`` names the versioned producer registry of a project.
+    During: read UTF-8 YAML and require a mapping with a list-valued
+        ``productores`` field.
+    After: return ``(entries, None)`` on valid structure, or ``(None, cause)``
+        when the file is absent, unreadable or structurally invalid.
+    """
+    try:
+        value = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
+        return None, f"registro de productores ilegible: {path}: {exc}"
+    if not isinstance(value, dict):
+        return None, "registro de productores debe ser un objeto YAML"
+    entries = value.get("productores")
+    if not isinstance(entries, list):
+        return None, "registro de productores: productores debe ser una lista"
+    return entries, None
+
+
+def _producer_citation_path(value: object) -> str | None:
+    """Return the normalized path component of a valid producer citation.
+
+    Before: ``value`` may be any YAML value from a registry citation field.
+    During: match the local ``path:positive-line`` citation contract.
+    After: return the normalized path, or ``None`` for an invalid value.
+    """
+    if not isinstance(value, str):
+        return None
+    match = _PRODUCER_CITATION.fullmatch(value)
+    if match is None:
+        return None
+    return _normalise_path(match.group("path"))
+
+
+def _parse_producer_citations(entries: list) -> tuple[set[str], list[str]] | None:
+    """Parse all producer citations and split patterns into glob alternatives.
+
+    Before: ``entries`` is the list returned by ``_load_producer_registry``.
+    During: validate every entry and every ``path:line`` citation with the
+        local producer-registry citation contract.
+    After: return literal cited paths and all non-empty glob alternatives, or
+        ``None`` when any entry/citation cannot be parsed safely.
+    """
+    literal_paths: set[str] = set()
+    glob_alternatives: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        pattern = entry.get("ruta_o_patron")
+        if not isinstance(pattern, str) or not pattern.strip():
+            return None
+        alternatives = [alternative.strip() for alternative in pattern.split("|")]
+        if any(not alternative for alternative in alternatives):
+            return None
+        glob_alternatives.extend(
+            _normalise_path(alternative) for alternative in alternatives
+        )
+
+        citation_values = [entry.get("script_linea")]
+        rotation = entry.get("rotacion")
+        if rotation is not None:
+            if not isinstance(rotation, dict):
+                return None
+            if "herramienta_linea" in rotation:
+                citation_values.append(rotation.get("herramienta_linea"))
+        for citation in citation_values:
+            citation_path = _producer_citation_path(citation)
+            if citation_path is None:
+                return None
+            literal_paths.add(citation_path)
+    return literal_paths, glob_alternatives
+
+
+def _source_producer_citations(
+    changed_files: list[str], deleted_files: list[str], project_root: Path
+) -> dict:
+    """Select the registry guard when a cited producer changed or was deleted.
+
+    Before: ``changed_files`` and ``deleted_files`` are repository-relative
+        paths from the preflight diff; the registry is under ``project_root``.
+    During: load and validate every registry citation, then match exact cited
+        paths and ``fnmatchcase`` glob alternatives against the union of both
+        diff sets.
+    After: return an informational source with stable status/tests/files/cause
+        keys; this source never becomes a gate by itself.
+    Known limits: ``fnmatch.fnmatchcase`` requires an intermediate directory
+        for the literal ``.../flight/**/LATIDO*`` shape; it misses direct children.
+    """
+    registry_path = project_root / ".agent" / "config" / "producer_registry.yaml"
+    entries, load_cause = _load_producer_registry(registry_path)
+    if load_cause is not None or entries is None:
+        return {
+            "status": "partial",
+            "tests": [],
+            "files": [],
+            "cause": load_cause or "registro de productores no cargado",
+        }
+    parsed = _parse_producer_citations(entries)
+    if parsed is None:
+        return {
+            "status": "partial",
+            "tests": [],
+            "files": [],
+            "cause": "registro de productores con una cita no parseable",
+        }
+
+    literal_paths, glob_alternatives = parsed
+    all_changed = {
+        _normalise_path(path) for path in set(changed_files) | set(deleted_files)
+    }
+    literal_matches = sorted(literal_paths & all_changed)
+    glob_matches = sorted(
+        (alternative, path)
+        for alternative in glob_alternatives
+        for path in all_changed
+        if fnmatch.fnmatchcase(path, alternative)
+    )
+    if not literal_matches and not glob_matches:
+        return {
+            "status": "empty",
+            "tests": [],
+            "files": [],
+            "cause": "ningún patrón ni cita del registro de productores coincide con el diff",
+        }
+
+    reasons = [f"cita literal {path}" for path in literal_matches]
+    reasons.extend(
+        f"patrón {alternative} -> {path}" for alternative, path in glob_matches
+    )
+    test_file = "tests/unit/test_check_producer_registry.py"
+    return {
+        "status": "included",
+        "tests": _nodeids_for_file(project_root, test_file),
+        "files": [test_file],
+        "cause": "coincidencia del registro de productores: " + "; ".join(reasons),
+    }
+
+
+def _diff_files(
+    project_root: Path, base: str, head_ref: str, *, diff_filter: str = "ACMR"
+) -> list[str]:
+    """Return changed paths in the explicit ``base..head`` range.
+
+    Before: ``base`` and ``head_ref`` are Git revisions in the same repository.
+    During: query names only with a read-only diff and normalize paths.
+    After: return sorted unique changed paths selected by ``diff_filter``.
+    """
+    output = _run_git(
+        project_root,
+        "diff",
+        "--name-only",
+        f"--diff-filter={diff_filter}",
+        base,
+        head_ref,
+    )
+    return sorted({_normalise_path(line) for line in output.splitlines() if line})
+
+
+def _resolve_default_base(project_root: Path, head_ref: str) -> str | None:
+    """Resolve the requested default merge-base without fabricating a SHA."""
+    try:
+        return _run_git(project_root, "merge-base", "origin/main", head_ref) or None
+    except RuntimeError:
+        return None
+
+
+def _source_diff(changed_files: list[str], project_root: Path) -> dict:
+    """Build the diff source result and enumerate changed test node-ids."""
+    test_files = sorted(path for path in changed_files if _is_test_file(path))
+    tests = sorted(
+        {
+            nodeid
+            for path in test_files
+            for nodeid in _nodeids_for_file(project_root, path)
+        }
+    )
+    if tests:
+        return {
+            "status": "included",
+            "tests": tests,
+            "files": test_files,
+            "cause": "ficheros de test presentes en el diff",
+        }
+    return {
+        "status": "partial",
+        "tests": [],
+        "files": test_files,
+        "cause": "diff sin ficheros de test modificados",
+    }
+
+
+def _source_importers(changed_files: list[str], project_root: Path) -> dict:
+    """Build the AST importer source and its explicit partial fallback."""
+    import_files = find_static_importers(project_root, changed_files)
+    tests = sorted(
+        {
+            nodeid
+            for path in import_files
+            for nodeid in _nodeids_for_file(project_root, path)
+        }
+    )
+    if tests:
+        return {
+            "status": "included",
+            "tests": tests,
+            "files": import_files,
+            "cause": "importación estática AST detectada",
+        }
+    return {
+        "status": "partial",
+        "tests": [],
+        "files": [],
+        "cause": (
+            "no se detectó importación estática AST; la alcanzabilidad puede ser "
+            "solo por invocación por subprocess"
+        ),
+    }
+
+
+def _group_candidates_by_file(candidates: list[str]) -> dict[str, list[str]]:
+    """Group candidate node-ids by their file, keeping first-seen file order.
+
+    Before: ``candidates`` are pytest node-ids or bare file paths.
+    During: split each candidate on its first ``::`` to recover the file.
+    After: return an ordered mapping of file path to its candidate node-ids.
+    """
+    groups: dict[str, list[str]] = {}
+    for candidate in candidates:
+        file_path = candidate.split("::", 1)[0]
+        groups.setdefault(file_path, []).append(candidate)
+    return groups
+
+
+def _run_candidates(
+    project_root: Path,
+    candidates: list[str],
+    *,
+    budget_seconds: float | None = None,
+) -> dict:
+    """Run candidates grouped by file, one pytest process per unique file.
+
+    Before: ``candidates`` may repeat a file across several node-ids.
+    During: invoke pytest once per unique file with all of that file's
+        candidate node-ids, stopping at the first file whose run is red or
+        when the optional wall-clock budget is exhausted.
+    After: return a red, green or distinct timeout result without raising for
+        a budget expiry; the default ``None`` budget preserves the standalone
+        CLI's previous unbounded execution behavior.
+    """
+    started = time.monotonic()
+    executed_files: list[str] = []
+    for file_path, nodeids in _group_candidates_by_file(candidates).items():
+        run_kwargs: dict[str, object] = {
+            "cwd": project_root,
+            "capture_output": True,
+            "text": True,
+            "check": False,
+        }
+        if budget_seconds is not None:
+            remaining = budget_seconds - (time.monotonic() - started)
+            if remaining <= 0:
+                return {
+                    "status": "timeout",
+                    "first_red": None,
+                    "budget_exceeded_after": executed_files,
+                }
+            run_kwargs["timeout"] = remaining
+        executed_files.append(file_path)
+        try:
+            result = subprocess.run(  # noqa: S603 - fixed pytest invocation
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-p",
+                    "no:cacheprovider",
+                    "--maxfail=1",
+                    *nodeids,
+                ],
+                **run_kwargs,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"[suite-preflight] TIMEOUT: {file_path}")
+            return {
+                "status": "timeout",
+                "first_red": None,
+                "budget_exceeded_after": executed_files,
+            }
+        if result.returncode:
+            first_red = {
+                "candidate": file_path,
+                "exit_code": result.returncode,
+                "output_tail": result.stdout.splitlines()[-10:]
+                + result.stderr.splitlines()[-10:],
+            }
+            print(f"[suite-preflight] PRIMER ROJO: {file_path}")
+            return {"status": "red", "first_red": first_red}
+    return {"status": "green", "first_red": None}
+
+
+def _write_report(report: dict, output_path: Path) -> None:
+    """Write only the preflight artifact in canonical JSON form."""
+    resolved_output = output_path.resolve()
+    if resolved_output.name in {"last-run.json", "last-run.log", "run_history.jsonl"}:
+        raise ValueError(
+            f"preflight output forbidden: canonical runner artifact {resolved_output.name}"
+        )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _is_ancestor(project_root: Path, candidate: str, ref: str) -> bool | None:
+    """Return True/False for Git ancestry, or None when a SHA does not resolve."""
+    result = subprocess.run(  # noqa: S603 - fixed read-only Git command
+        ["git", "merge-base", "--is-ancestor", candidate, ref],  # noqa: S607
+        cwd=project_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode in (0, 1):
+        return result.returncode == 0
+    return None
+
+
+def _latest_green_commit(  # noqa: C901
+    last_run_path: Path, history_path: Path
+) -> tuple[str | None, str]:
+    """Resolve the newest full-suite green ``tested_commit_sha``.
+
+    Deuda declarada (WOT-2026-393n): replica a mano el predicado de verde de
+    ``check_suite_freshness.py`` (inline en su ``main()``, no importable sin
+    efectos laterales). Si ese predicado cambia alli, sincronizar aqui.
+    """
+
+    def _is_green_row(row: dict) -> bool:
+        if row.get("status") != "finished" or row.get("exit_code") != 0:
+            return False
+        if row.get("level") != "all" or row.get("args_mode") != "default_discovery":
+            return False
+        return bool(row.get("tested_commit_sha"))
+
+    try:
+        data = json.loads(last_run_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict) and _is_green_row(data):
+        return str(data["tested_commit_sha"]), f"verde en {last_run_path}"
+
+    if not history_path.exists():
+        return (
+            None,
+            f"sin verde: {last_run_path} ausente/no verde y {history_path} ausente",
+        )
+    try:
+        lines = history_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None, f"sin verde: {history_path} ilegible"
+    green_rows = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(row, dict) and _is_green_row(row):
+            green_rows.append(row)
+    if not green_rows:
+        return (
+            None,
+            f"sin verde: ninguna fila finished/exit0/level=all/default_discovery con sha en {history_path}",
+        )
+    latest = max(green_rows, key=lambda row: str(row.get("finished_at") or ""))
+    return str(
+        latest["tested_commit_sha"]
+    ), f"verde en {history_path} (fallback de run_history)"
+
+
+def _source_tests_since_green(
+    project_root: Path,
+    head_ref: str,
+    history_path: Path,
+    last_run_path: Path,
+    working_tree_files: Sequence[str] | None = None,
+) -> dict:
+    """Report test files touched since the latest green ``tested_commit_sha``."""
+    green_sha, cause = _latest_green_commit(last_run_path, history_path)
+    if green_sha is None:
+        return {
+            "status": "partial",
+            "tests": [],
+            "files": [],
+            "cause": cause,
+            "sha": None,
+        }
+    ancestor = _is_ancestor(project_root, green_sha, head_ref)
+    if ancestor is not True:
+        return {
+            "status": "partial",
+            "tests": [],
+            "files": [],
+            "sha": None,
+            "cause": f"sha verde {green_sha} no resuelve o no es ancestro de {head_ref}",
+        }
+    head_sha = _run_git(project_root, "rev-parse", head_ref)
+    working_files = {_normalise_path(path) for path in (working_tree_files or ())}
+    if green_sha == head_sha and not working_files:
+        return {
+            "status": "empty",
+            "tests": [],
+            "files": [],
+            "sha": green_sha,
+            "cause": "verde == HEAD: sin tests cambiados",
+        }
+    changed = set(_diff_files(project_root, green_sha, head_ref)) | working_files
+    test_files = sorted(path for path in changed if _is_test_file(path))
+    if not test_files:
+        return {
+            "status": "empty",
+            "tests": [],
+            "files": test_files,
+            "sha": green_sha,
+            "cause": "verde existe; diff sin ficheros de test modificados",
+        }
+    tests = sorted(
+        {
+            nodeid
+            for path in test_files
+            for nodeid in _nodeids_for_file(project_root, path)
+        }
+    )
+    return {
+        "status": "included",
+        "tests": tests,
+        "files": test_files,
+        "sha": green_sha,
+        "cause": "ficheros de test modificados desde el ultimo verde",
+    }
+
+
+def _gate_source_metadata(source: dict, *, mandatory_partial: bool) -> dict:
+    """Add gate applicability metadata without changing legacy source fields."""
+    enriched = dict(source)
+    status = source.get("status")
+    if status == "included":
+        applicability = "applicable"
+        mandatory = True
+    elif status == "empty":
+        applicability = "not_applicable"
+        mandatory = False
+    else:
+        applicability = "partial"
+        mandatory = mandatory_partial
+    enriched["applicability"] = applicability
+    enriched["mandatory"] = mandatory
+    return enriched
+
+
+def _gate_blocking_reasons(_sources: dict[str, dict], execution: dict) -> list[str]:
+    """Return stable reasons that prevent the canonical suite from starting."""
+    reasons: list[str] = []
+    execution_status = execution.get("status")
+    if execution_status == "red":
+        first_red = execution.get("first_red") or {}
+        reasons.append(
+            "consumidor rojo: "
+            f"{first_red.get('candidate', 'desconocido')} "
+            f"rc={first_red.get('exit_code', 'desconocido')}"
+        )
+    elif execution_status == "tree_changed":
+        reasons.append(
+            str(execution.get("cause") or "el arbol cambio durante la puerta")
+        )
+    return reasons
+
+
+def run_preflight(  # noqa: C901
+    project_root: Path,
+    *,
+    base: str | None = None,
+    head_ref: str | None = None,
+    history_path: Path | None = None,
+    last_run_path: Path | None = None,
+    output_path: Path | None = None,
+    changed_files: Sequence[str] | None = None,
+    execute: bool = True,
+    budget_seconds: float | None = None,
+    gate: bool = False,
+) -> dict:
+    """Build and persist a preflight report, optionally as a suite gate.
+
+    Before: ``project_root`` identifies the repository; optional paths and
+        ``changed_files`` provide hermetic fixtures. Canonical runner seals are
+        never opened for writing and are not dependencies of this function.
+    During: union previous failures, changed-test node-ids and AST importers;
+        optionally run candidates with ``--maxfail=1`` and the supplied
+        execution budget.
+    After: write only ``last-preflight.json`` (or ``output_path``) and return
+        the report. The legacy default remains informative; ``gate=True`` adds
+        applicability, SHA/fingerprint freshness and blocking verdict fields.
+    """
+    root = project_root.resolve()
+    gate_started = time.monotonic() if gate else None
+    head = head_ref or "HEAD"
+    history = history_path or root / DEFAULT_HISTORY
+    last_run = last_run_path if last_run_path is not None else root / DEFAULT_LAST_RUN
+    output = output_path or root / DEFAULT_OUTPUT
+    working_tree_files: list[str] = []
+    tree_fingerprint: str | None = None
+    gate_setup_cause: str | None = None
+    if gate:
+        try:
+            head = _run_git(root, "rev-parse", head)
+            tree_fingerprint = capture_tree_fingerprint(root)
+            working_tree_files = _working_tree_files(root)
+        except (OSError, RuntimeError) as exc:
+            gate_setup_cause = f"puerta no evaluable al iniciar: {exc}"
+
+    def _budget_expired() -> bool:
+        return bool(
+            gate
+            and budget_seconds is not None
+            and gate_started is not None
+            and time.monotonic() - gate_started >= budget_seconds
+        )
+
+    if changed_files is None:
+        resolved_base = base or _resolve_default_base(root, head)
+        if resolved_base is None:
+            changed = []
+            deleted = []
+            diff_cause = "base no resolvible: merge-base(origin/main, HEAD)"
+        else:
+            changed = _diff_files(root, resolved_base, head)
+            deleted = _diff_files(root, resolved_base, head, diff_filter="D")
+            diff_cause = None
+        if gate and gate_setup_cause is not None:
+            diff_cause = gate_setup_cause
+        if gate and _budget_expired() and diff_cause is None:
+            diff_cause = "presupuesto agotado durante resolucion de base/huella"
+    else:
+        resolved_base = base
+        changed = sorted({_normalise_path(path) for path in changed_files})
+        deleted = []
+        diff_cause = None
+    if gate and gate_setup_cause is not None and diff_cause is None:
+        diff_cause = gate_setup_cause
+    if gate:
+        changed = sorted(set(changed) | set(working_tree_files))
+        if _budget_expired() and diff_cause is None:
+            diff_cause = "presupuesto agotado durante seleccion"
+
+    previous = _latest_failure_source(history)
+    diff_source = _source_diff(changed, root)
+    if diff_cause is not None:
+        diff_source = {
+            "status": "partial",
+            "tests": [],
+            "files": [],
+            "cause": diff_cause,
+        }
+    importers = _source_importers(changed, root)
+    non_py_consumers = _source_non_py_consumers(changed, root)
+    producer_citations = _source_producer_citations(changed, deleted, root)
+    tests_since_green = _source_tests_since_green(
+        root, head, history, last_run, working_tree_files
+    )
+    candidates = sorted(
+        set(previous["tests"])
+        | set(diff_source["tests"])
+        | set(importers["tests"])
+        | set(non_py_consumers["tests"])
+        | set(producer_citations["tests"])
+        | set(tests_since_green["tests"])
+    )
+    if gate and _budget_expired():
+        execution = {
+            "status": "selection_timeout",
+            "first_red": None,
+            "cause": "presupuesto agotado durante resolucion de base/huella/seleccion",
+        }
+    elif execute and candidates:
+        remaining_budget = budget_seconds
+        if gate and budget_seconds is not None and gate_started is not None:
+            remaining_budget = max(
+                0.0, budget_seconds - (time.monotonic() - gate_started)
+            )
+        execution = _run_candidates(root, candidates, budget_seconds=remaining_budget)
+    else:
+        execution = {"status": "not_run", "first_red": None}
+    partial = execution.get("status") in {"timeout", "selection_timeout"} or any(
+        source["status"] == "partial"
+        for source in (
+            previous,
+            diff_source,
+            importers,
+            non_py_consumers,
+            producer_citations,
+            tests_since_green,
+        )
+    )
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "is_gate": gate,
+        "verdict": "PARCIAL" if partial else "VERDE",
+        "base": resolved_base,
+        "head": head,
+        "sources": {
+            "previous_failures": previous,
+            "diff": diff_source,
+            "importers": importers,
+            "non_py_consumers": non_py_consumers,
+            "producer_citations": producer_citations,
+            "tests_since_green": tests_since_green,
+        },
+        "candidates": candidates,
+        "execution": execution,
+    }
+    if gate:
+        gate_sources = {
+            "previous_failures": _gate_source_metadata(
+                previous, mandatory_partial=False
+            ),
+            "diff": _gate_source_metadata(
+                diff_source, mandatory_partial=diff_cause is not None
+            ),
+            "importers": _gate_source_metadata(importers, mandatory_partial=False),
+            "non_py_consumers": _gate_source_metadata(
+                non_py_consumers, mandatory_partial=False
+            ),
+            "producer_citations": _gate_source_metadata(
+                producer_citations, mandatory_partial=True
+            ),
+            "tests_since_green": _gate_source_metadata(
+                tests_since_green, mandatory_partial=True
+            ),
+        }
+        report["sources"] = gate_sources
+        if tree_fingerprint is not None:
+            report["tree_fingerprint"] = tree_fingerprint
+        report["selection_started_at_monotonic"] = gate_started
+        report["selection_elapsed_s"] = (
+            time.monotonic() - gate_started if gate_started is not None else None
+        )
+        report["head_ref"] = head_ref or "HEAD"
+        report["blocking_reasons"] = _gate_blocking_reasons(gate_sources, execution)
+        if tree_fingerprint is not None:
+            try:
+                current_head = _run_git(root, "rev-parse", "HEAD")
+                current_fingerprint = capture_tree_fingerprint(root)
+            except (OSError, RuntimeError) as exc:
+                execution["status"] = "tree_changed"
+                execution["cause"] = f"evidencia final no evaluable: {exc}"
+                report["blocking_reasons"] = _gate_blocking_reasons(
+                    gate_sources, execution
+                )
+            else:
+                if current_head != head:
+                    execution["status"] = "tree_changed"
+                    execution["cause"] = (
+                        f"SHA cambio durante la puerta: evidencia={head}, "
+                        f"actual={current_head}"
+                    )
+                    report["blocking_reasons"] = _gate_blocking_reasons(
+                        gate_sources, execution
+                    )
+                elif current_fingerprint != tree_fingerprint:
+                    execution["status"] = "tree_changed"
+                    execution["cause"] = "el arbol cambio durante la puerta"
+                    report["blocking_reasons"] = _gate_blocking_reasons(
+                        gate_sources, execution
+                    )
+        report["blocked"] = bool(report["blocking_reasons"])
+        report["verdict"] = "PARCIAL" if partial or report["blocked"] else "VERDE"
+    _write_report(report, output)
+    return report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the explicit ``--preflight`` CLI and print its non-gating verdict."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preflight", action="store_true", required=True)
+    parser.add_argument("--project-root", type=Path, default=Path.cwd())
+    parser.add_argument("--base", type=str)
+    parser.add_argument("--history", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--no-run",
+        action="store_true",
+        help="solo descubre candidatos; no ejecuta pytest",
+    )
+    args = parser.parse_args(argv)
+    root = args.project_root.resolve()
+    history = args.history
+    output = args.output
+    if history is not None and not history.is_absolute():
+        history = root / history
+    if output is not None and not output.is_absolute():
+        output = root / output
+    report = run_preflight(
+        root,
+        base=args.base,
+        history_path=history,
+        output_path=output,
+        execute=not args.no_run,
+    )
+    print("[suite-preflight] NO ES GATE: no sustituye la suite canonica")
+    print(f"[suite-preflight] VEREDICTO: {report['verdict']}")
+    for name, source in report["sources"].items():
+        print(
+            f"[suite-preflight] {name}: {source['status'].upper()} - {source['cause']}"
+        )
+    if report["execution"]["first_red"] is None:
+        print(f"[suite-preflight] candidatos: {len(report['candidates'])}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

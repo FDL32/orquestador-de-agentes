@@ -66,7 +66,8 @@ ZONA PROHIBIDA (ESCRIBIR): la escribe la sesion de desarrollo; escribir ahi = ca
 
 ZONA PROPIA (lo uNICO que ESCRIBES -- todo en el workspace, rutas absolutas):
 - <workspace>/orchestrator_pipeline/flight_plans/queued/     -> planes de vuelo LISTOS (json+md).
-- <workspace>/orchestrator_pipeline/flight_plans/INDEX.md    -> indice (append-only; no dupliques id).
+- <workspace>/orchestrator_pipeline/flight_plans/INDEX.md    -> REGISTRO (no snapshot informal; append-only; no dupliques id).
+  Cada fila solo puede estar en uno de estos cinco estados: VIVO (ticket y plan siguen activos), FLOWN (el vuelo se ejecuto), SUPERSEDED (reemplazado por otro plan), MUERTO (cancelado o archivado) o NO_EJECUTABLE (no puede ejecutarse con la evidencia disponible). Una fila VIVO solo es valida si todos los tickets que referencia siguen vivos en backlog.md (no archivados) Y su plan existe en flight_plans/queued/ o flight_plans/in_flight/. Si falla cualquiera de las dos condiciones, se declara INDEX_STALE y la fila debe reclasificarse.
 - <workspace>/.agent/collaboration/backlog_inbox/            -> fichas de tickets nuevas.
 - <workspace>/orchestrator_pipeline/reports/                 -> bundles de gov, triajes, borradores.
 
@@ -97,7 +98,7 @@ QUE PRODUCES:
           plan -> WARN "el triaje pudo cambiar, considera re-triage". NO para el vuelo por tickets ortogonales.
       Causa de congelar = "el probe no se reproduce", NUNCA "el SHA difiere" (evita el auto-bloqueo que
       023t evito: el HEAD avanza con cada cierre).
-  - Anade una fila a flight_plans/INDEX.md (append; verifica que el id no exista ya). La fila declara
+  - Anade una fila a flight_plans/INDEX.md (append; verifica que el id no exista ya). INDEX.md es un REGISTRO, no un snapshot informal. La fila declara
     "disenado a motor <SHA>/<fecha>; valido mientras sus design_premises se reproduzcan (Paso 0)".
 
 (2) TICKET NUEVO (que no existe como fila en backlog) -> backlog_inbox/<FP-...>.tickets.md:
@@ -120,7 +121,8 @@ vuelo" de abajo es MaS estricta que `APTO_AUTONOMO` del triaje a proposito (exig
 es que el vuelo pide mas evidencia que la agrupacion.
 1. SNAPSHOT DE ESTADO (linea base): git worktree list; git -C <motor> rev-parse HEAD (+ rama);
    git -C <motor> status --porcelain (arbol sucio = superficie que desarrollo toca AHORA);
-   ls flight_plans/in_flight/ y queued/; python <motor>/scripts/check_backlog_contract.py --project-root <workspace> (exit 0).
+   ls flight_plans/queued/; ls flight_plans/in_flight/; python <motor>/scripts/check_backlog_contract.py --project-root <workspace> (exit 0).
+   Para cada fila VIVO de INDEX.md, verifica que el plan exista en queued/ o in_flight/ y ejecuta `python <motor>/scripts/validate_batch_dag.py <plan>.json --live-backlog <backlog.md> --head-sha <motor HEAD>`. Un plan AUSENTE de queued/ o in_flight/, o un rc != 0 de ese comando, convierte la fila en INDEX_STALE y debe reportarse antes de triar.
 2. DETECTAR SESIoN DE DESARROLLO ACTIVA (para no pisar): hay vuelo en curso si CUALQUIERA de:
    flight_plans/in_flight/ no vacio; arbol del motor sucio; STATE.md/work_plan.md del workspace
    declaran un ticket ACTIVE/IN_PROGRESS (leelos read-only -- el ticket activo vive en work_plan.md).

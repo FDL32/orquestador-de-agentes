@@ -34,6 +34,17 @@ FICHA_CONTRACT_PATH = (
     / "common"
     / "backlog_ficha_contract.md"
 )
+RELIEF_PATH = Path(__file__).parents[2] / "prompts" / "t3_role_session_relief.md"
+LATIDO_PATH = (
+    Path(__file__).parents[2]
+    / "prompts"
+    / "vuelo_pilares_templates"
+    / "LATIDO_PLANTILLA.md"
+)
+FASE0_NORMA_PHRASE = (
+    "no uses AskUserQuestion; anota la pregunta en PREGUNTAS PARA EL USUARIO "
+    "y sigue con trabajo independiente"
+)
 ALLOWED_STATES = {"RATIFICADA", "PILOTO", "NO RATIFICADA", "SUPERADA"}
 UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
@@ -1233,3 +1244,86 @@ def test_mutation_m09_broken_ticket_fails() -> None:
     ).stdout.splitlines()
     with pytest.raises(AssertionError):
         assert any("WOT-2026-999z" in s for s in subjects)
+
+
+def assert_fase0_norma_present(text: str, path_label: str) -> None:
+    """Require the Fase 0 question-handling norm exactly once.
+
+    Before: ``text`` is a complete template/module body.
+    During: count exact occurrences of the literal Fase 0 norm phrase.
+    After: return silently on exactly one match; raise ``ValueError`` naming
+        ``path_label`` when it is missing or duplicated.
+    """
+    count = text.count(FASE0_NORMA_PHRASE)
+    if count == 0:
+        raise ValueError(f"{path_label}: Fase 0 norm phrase is missing")
+    if count > 1:
+        raise ValueError(f"{path_label}: Fase 0 norm phrase appears more than once")
+
+
+def test_real_relief_module_has_fase0_norma_once() -> None:
+    """WOT-2026-141b n-01: t3_role_session_relief.md carries the norm once."""
+    assert_fase0_norma_present(
+        RELIEF_PATH.read_text(encoding="utf-8"), "t3_role_session_relief.md"
+    )
+
+
+def test_real_latido_plantilla_has_fase0_norma_once() -> None:
+    """WOT-2026-141b n-01: LATIDO_PLANTILLA.md carries the norm once."""
+    assert_fase0_norma_present(
+        LATIDO_PATH.read_text(encoding="utf-8"), "LATIDO_PLANTILLA.md"
+    )
+
+
+def test_mutation_fase0_norma_removed_from_relief_fails_explicitly() -> None:
+    """A mutant removing the phrase from ONLY the relief module must fail
+    that module's assertion while the LATIDO assertion stays unaffected."""
+    text = RELIEF_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(text, FASE0_NORMA_PHRASE, "")
+    with pytest.raises(ValueError, match=re.escape("t3_role_session_relief.md")):
+        assert_fase0_norma_present(candidate, "t3_role_session_relief.md")
+    assert_fase0_norma_present(
+        LATIDO_PATH.read_text(encoding="utf-8"), "LATIDO_PLANTILLA.md"
+    )
+
+
+def test_mutation_fase0_norma_removed_from_latido_fails_explicitly() -> None:
+    """A mutant removing the phrase from ONLY LATIDO_PLANTILLA.md must fail
+    that template's assertion while the relief module stays unaffected."""
+    text = LATIDO_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(text, FASE0_NORMA_PHRASE, "")
+    with pytest.raises(ValueError, match=re.escape("LATIDO_PLANTILLA.md")):
+        assert_fase0_norma_present(candidate, "LATIDO_PLANTILLA.md")
+    assert_fase0_norma_present(
+        RELIEF_PATH.read_text(encoding="utf-8"), "t3_role_session_relief.md"
+    )
+
+
+def test_real_relief_module_escalera_has_no_schedule_task() -> None:
+    """WOT-2026-141b n-02: the Fase 0 escalera never invokes schedule_task."""
+    text = RELIEF_PATH.read_text(encoding="utf-8")
+    assert "schedule_task" not in text
+
+
+def test_mutation_relief_module_schedule_task_introduced_fails_explicitly() -> None:
+    """A mutant introducing schedule_task into the escalera must be caught."""
+    text = RELIEF_PATH.read_text(encoding="utf-8")
+    candidate = text + "\nschedule_task\n"
+    with pytest.raises(AssertionError):
+        assert "schedule_task" not in candidate
+
+
+def test_real_relief_module_preguntas_usuario_format_has_four_fields() -> None:
+    """WOT-2026-141b n-03: the copiable example names the four required fields."""
+    text = RELIEF_PATH.read_text(encoding="utf-8")
+    for field in ("clase:", "defecto:", "premisas:", "hora/estado:"):
+        assert text.count(field) == 1, f"missing or duplicated field: {field}"
+
+
+@pytest.mark.parametrize("field", ["clase:", "defecto:", "premisas:", "hora/estado:"])
+def test_mutation_relief_module_missing_field_fails_explicitly(field: str) -> None:
+    """Removing any one of the four fields must fail the format assertion."""
+    text = RELIEF_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(text, field, "")
+    with pytest.raises(AssertionError):
+        assert candidate.count(field) == 1

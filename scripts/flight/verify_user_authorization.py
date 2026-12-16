@@ -1380,6 +1380,47 @@ class PushContext:
     expected: ExpectedAuthorization
 
 
+def _push_argv(context: PushContext, *, dry_run: bool) -> list[str]:
+    """Construye el argv de push con lease y refspec explicitos.
+
+    Before: recibe un `PushContext` validado desde Git y la modalidad de
+        ejecucion solicitada.
+    During: conserva exactamente el push productivo y, si procede, inserta
+        `--dry-run` inmediatamente despues de `push`.
+    After: devuelve un argv reproducible sin mutar el contexto ni ejecutar Git.
+    """
+    argv = [
+        "-c",
+        "push.followTags=false",
+        "push",
+        f"--force-with-lease=refs/heads/{context.branch}:{context.remote_sha}",
+        context.remote,
+        f"{context.full_sha}:refs/heads/{context.branch}",
+    ]
+    if dry_run:
+        argv.insert(3, "--dry-run")
+    return argv
+
+
+@dataclass(frozen=True)
+class PushDryRunResult:
+    """Resultado de verificar y ejecutar el push real en modo dry-run.
+
+    Before: recibe un `PushContext` cuyo HEAD y referencia remota deben seguir
+        siendo los observados durante la recopilacion.
+    During: relee HEAD y `ls-remote`, y ejecuta el argv de push con
+        `--dry-run` sin tocar el ledger.
+    After: devuelve el resultado, la causa estable, la salida truncada y el
+        argv reproducible del intento.
+    """
+
+    ok: bool
+    reason: str | None
+    rc: int
+    output: str
+    argv: list[str]
+
+
 @dataclass(frozen=True)
 class ExecutionResult:
     """Resultado de verificar y (si procede) ejecutar el push."""
@@ -2579,6 +2620,11 @@ def _verify_suite_seal(  # noqa: C901
     return True, None
 
 
+# Public cross-module aliases: the pre-push guard loads this module lazily.
+is_motor_push = _is_motor_push
+verify_suite_seal = _verify_suite_seal
+
+
 def _pp_receipt_path(project_root: str | Path, repo: str, sha: str) -> Path:
     """Return the canonical pre-push receipt path for a repo/SHA pair."""
     return _suite_runtime_root(project_root) / f"receipt_{repo}_{sha}.json"
@@ -2763,6 +2809,58 @@ def execute_authorized_push(
     return _push_and_verify(context, decision, git_runner, ledger=ledger, record=record)
 
 
+def run_push_dry_run(
+    context: PushContext,
+    git_runner: Callable[[Sequence[str]], tuple[int, str, str]] | None = None,
+) -> PushDryRunResult:
+    """Verifica el estado y ejecuta el push real con `--dry-run`.
+
+    Before: recibe un `PushContext` recopilado desde Git y, opcionalmente, un
+        runner compatible para pruebas o integración.
+    During: relee HEAD y la referencia remota antes de invocar el push; nunca
+        consume ni modifica el ledger.
+    After: devuelve un `PushDryRunResult` fail-closed con salida truncada a
+        4000 caracteres y el argv exacto del dry-run.
+    """
+    run = git_runner or _default_git_runner(context.project_root)
+    argv = _push_argv(context, dry_run=True)
+    output_parts: list[str] = []
+    last_rc = 0
+
+    def result(ok: bool, reason: str | None, rc: int) -> PushDryRunResult:
+        output = "".join(output_parts).strip()[:4000]
+        return PushDryRunResult(ok, reason, rc, output, argv)
+
+    try:
+        last_rc, out, err = run(["rev-parse", "HEAD"])
+        output_parts.extend((out, err))
+        if last_rc != 0:
+            return result(False, "push-dry-run-not-verifiable:head-unreadable", last_rc)
+        if out.strip().lower() != context.full_sha:
+            return result(False, "push-dry-run-not-verifiable:head-moved", last_rc)
+
+        last_rc, out, err = run(
+            ["ls-remote", context.remote, f"refs/heads/{context.branch}"]
+        )
+        output_parts.extend((out, err))
+        if last_rc != 0:
+            return result(
+                False, "push-dry-run-not-verifiable:ls-remote-unreadable", last_rc
+            )
+        fields = out.split()
+        current_remote = fields[0].strip().lower() if fields else ""
+        if current_remote != context.remote_sha:
+            return result(False, "push-dry-run-not-verifiable:remote-moved", last_rc)
+
+        last_rc, out, err = run(argv)
+        output_parts.extend((out, err))
+        if last_rc != 0:
+            return result(False, "push-dry-run-failed", last_rc)
+        return result(True, None, last_rc)
+    except InfraError as exc:
+        return result(False, f"push-dry-run-not-verifiable:{exc.cause}", last_rc)
+
+
 def _push_and_verify(  # noqa: C901
     context: PushContext,
     decision: Decision,
@@ -2817,16 +2915,7 @@ def _push_and_verify(  # noqa: C901
             Decision(False, "remote-moved"),
             detail=current_remote[:64],
         )
-    rc, _out, err = run(
-        [
-            "-c",
-            "push.followTags=false",
-            "push",
-            f"--force-with-lease=refs/heads/{context.branch}:{context.remote_sha}",
-            context.remote,
-            f"{context.full_sha}:refs/heads/{context.branch}",
-        ]
-    )
+    rc, _out, err = run(_push_argv(context, dry_run=False))
     if rc != 0:
         if ledger is not None and record is not None:
             rc_after, out_after, _err_after = run(
@@ -2912,6 +3001,20 @@ def _run_print_phrase(args) -> int:
     )
     if context is None:
         print(f"NO DISPONIBLE ({reason}): no se puede generar la frase.")
+        return EXIT_REJECTED
+    dry_run_result = run_push_dry_run(context)
+    if not dry_run_result.ok:
+        print(
+            f"NO DISPONIBLE ({dry_run_result.reason}): el push --dry-run real "
+            "no confirma la publicacion."
+        )
+        print("Comando para reproducir:")
+        print("```")
+        print("git " + " ".join(dry_run_result.argv))
+        print("```")
+        if dry_run_result.output:
+            print("Salida (truncada):")
+            print(dry_run_result.output)
         return EXIT_REJECTED
     thread_id = _read_anchor_thread(args.db, args.anchor_message_id)
     link = build_prompt_link(

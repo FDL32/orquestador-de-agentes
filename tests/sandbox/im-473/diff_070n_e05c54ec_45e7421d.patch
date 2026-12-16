@@ -1,0 +1,195 @@
+diff --git a/scripts/check_distribution_agnostic.py b/scripts/check_distribution_agnostic.py
+index d065498f..6b38151c 100644
+--- a/scripts/check_distribution_agnostic.py
++++ b/scripts/check_distribution_agnostic.py
+@@ -169,6 +169,26 @@ def build_denominator(root: Path) -> tuple[int, list[str], str | None]:
+     return len(entries), sorted(files), None
+ 
+ 
++def build_tests_denominator(root: Path) -> tuple[list[str], str | None]:
++    """Return tracked tests/ paths and an execution error, if any.
++
++    Before: ``root`` identifies the motor repository whose tracked tests are
++        part of the agnosticism scope.
++    During: query ``git ls-files -- tests`` independently of MANIFEST.distribute.
++        An empty result is valid for synthetic repositories; a failed git query
++        is an audit error.
++    After: return sorted tracked paths and ``None`` on success, or an error
++        message when git cannot execute the query.
++    """
++    rc, files = _git_ls_files(root, "tests")
++    if rc != 0:
++        return (
++            [],
++            f"`git ls-files -- tests` failed (rc={rc}; is git on PATH and is {root} a repo?)",
++        )
++    return sorted(set(files)), None
++
++
+ # --------------------------------------------------------------------- needles
+ def format_skip_reason(generic: list[str], too_short: list[str]) -> str:
+     """Mensaje de SKIP que nombra CADA causa con los tokens que descarto.
+@@ -258,22 +278,57 @@ def resolve_username_needle() -> tuple[re.Pattern | None, str]:
+     return re.compile(r"\b(?:" + pat + r")\b", re.IGNORECASE), f"activa para {users}"
+ 
+ 
++def _read_one_file_lines(root: Path, file_path: str) -> list[str] | None:
++    """Read one tracked file or return ``None`` when it cannot be read.
++
++    Before: ``root`` and ``file_path`` identify one tracked denominator file.
++    During: read bytes and decode invalid UTF-8 with replacement.
++    After: return split lines, or ``None`` so the audit can report the file.
++    """
++    try:
++        txt = (root / file_path).read_bytes().decode("utf-8", errors="replace")
++    except OSError:
++        return None
++    return txt.splitlines()
++
++
++def _read_file_lines(root: Path, files: list[str]) -> dict[str, list[str] | None]:
++    """Read each denominator file once for reuse across all needles.
++
++    Before: ``root`` and ``files`` identify the tracked denominator to audit.
++    During: read bytes and decode with replacement, retaining ``None`` for an
++        unreadable tracked file so the caller can report it as a hit.
++    After: return one split-lines value per tracked path, including unreadable
++        paths, without silently dropping any file.
++    """
++    lines_by_file: dict[str, list[str] | None] = {}
++    for f in files:
++        lines_by_file[f] = _read_one_file_lines(root, f)
++    return lines_by_file
++
++
+ def scan_needle(
+-    root: Path, files: list[str], rx: re.Pattern
++    root: Path,
++    files: list[str],
++    rx: re.Pattern,
++    file_lines: dict[str, list[str] | None] | None = None,
+ ) -> list[tuple[str, int, str]]:
+-    """(file, 1-based line, line text) for every match. Lectura robusta: bytes +
+-    decode(errors='replace') -- un fichero no-utf8 se audita degradado, NUNCA se
+-    salta en silencio (eso seria el defecto 024c otra vez)."""
++    """(file, 1-based line, line text) for every match.
++
++    Reading is robust: bytes + decode(errors='replace') means a non-UTF-8 file
++    is audited degraded, never skipped. ``file_lines`` lets ``audit`` reuse one
++    read cache across every needle without changing the three-argument API.
++    """
+     hits: list[tuple[str, int, str]] = []
++    file_lines = file_lines or _read_file_lines(root, files)
+     for f in files:
+-        try:
+-            txt = (root / f).read_bytes().decode("utf-8", errors="replace")
+-        except OSError:
++        lines = file_lines[f]
++        if lines is None:
+             # Un fichero tracked que no se puede leer es en si mismo un problema:
+             # lo reportamos como una "linea" para que no desaparezca en silencio.
+             hits.append((f, 0, "<no se pudo leer el fichero>"))
+             continue
+-        for i, line in enumerate(txt.splitlines(), 1):
++        for i, line in enumerate(lines, 1):
+             if rx.search(line):
+                 # WOT-2026-026r: el hit conserva la linea ENTERA. El `[:100]` que
+                 # habia aqui era solo para IMPRIMIR; desde que el texto es tambien
+@@ -394,13 +449,25 @@ def audit(root: Path, policy: dict | None = None) -> tuple[int, list[str]]:
+         )
+         return 1, out
+ 
++    tests_files, tests_err = build_tests_denominator(root)
++    out.append(
++        f"[dist-agnostic] tests/: {len(tests_files)} ficheros versionados auditados "
++        "(alcance ampliado WOT-2026-070n)"
++    )
++    if tests_err is not None:
++        out.append(f"[dist-agnostic] ERROR: {tests_err}")
++        return 1, out
++
+     out.append(
+         f"[dist-agnostic] {n_entries} entradas -> {len(files)} ficheros versionados "
+         "auditados"
+     )
+ 
++    files = sorted(set(files).union(tests_files))
++
+     # username needle: resolved at runtime, never from the versioned policy.
+     uname_rx, uname_msg = resolve_username_needle()
++    file_lines = _read_file_lines(root, files)
+ 
+     all_fired: set[int] = set()
+     total_unexempt = 0
+@@ -415,7 +482,7 @@ def audit(root: Path, policy: dict | None = None) -> tuple[int, list[str]]:
+             rx = uname_rx
+         else:
+             rx = re.compile(spec["pattern"], re.IGNORECASE)
+-        hits = scan_needle(root, files, rx)
++        hits = scan_needle(root, files, rx, file_lines)
+         not_exempt, fired = partition_hits(name, hits, allowlist)
+         all_fired |= fired
+         total_unexempt += len(not_exempt)
+diff --git a/tests/unit/test_check_distribution_agnostic.py b/tests/unit/test_check_distribution_agnostic.py
+index 26f42ce5..b15d0a5d 100644
+--- a/tests/unit/test_check_distribution_agnostic.py
++++ b/tests/unit/test_check_distribution_agnostic.py
+@@ -100,11 +100,17 @@ def _write_real_allowlist_fixtures(fake_motor: Path) -> None:
+     """Keep real-policy allowlist entries live in a synthetic denominator."""
+     policy = cda.load_policy()
+     entries = ["scripts/flight/"]
++    matches: dict[str, dict[str, int]] = {}
+     for entry in policy["allowlist"]:
+         file_path = entry["file"]
+         if file_path not in entries:
+             entries.append(file_path)
+-        _wb(fake_motor / file_path, entry["match"] + "\n")
++        count = int(entry.get("count", 1) or 0)
++        per_file = matches.setdefault(file_path, {})
++        per_file[entry["match"]] = max(per_file.get(entry["match"], 0), count)
++    for file_path, per_file in matches.items():
++        lines = [match for match, count in per_file.items() for _ in range(count)]
++        _wb(fake_motor / file_path, "\n".join(lines) + "\n")
+     _wb(fake_motor / "MANIFEST.distribute", "\n".join(entries) + "\n")
+ 
+ 
+@@ -128,6 +134,39 @@ def test_denominator_expands_directory_and_skips_untracked(fake_motor: Path):
+     assert "pkg/untracked.py" not in files  # untracked never travels
+ 
+ 
++def test_tracked_tests_file_is_audited(fake_motor: Path):
++    """Tracked files below tests/ belong to the agnosticism denominator."""
++    _wb(fake_motor / "MANIFEST.distribute", "AGENTS.md\n")
++    _wb(fake_motor / "AGENTS.md", "clean\n")
++    _wb(fake_motor / "tests" / "test_machine_path.py", "path C:\\Users\\fixture\n")
++    _commit_all(fake_motor)
++
++    code, lines = cda.audit(
++        fake_motor,
++        _policy({"user_profile_root": {"pattern": r"C:[\\/]Users"}}),
++    )
++
++    assert code == 1, lines
++    assert any("tests/test_machine_path.py" in line for line in lines), lines
++
++
++def test_publishes_tests_denominator(fake_motor: Path):
++    """The expanded tests/ denominator is visible in the audit receipt."""
++    _wb(fake_motor / "MANIFEST.distribute", "AGENTS.md\n")
++    _wb(fake_motor / "AGENTS.md", "clean\n")
++    _wb(fake_motor / "tests" / "test_clean.py", "clean\n")
++    _commit_all(fake_motor)
++
++    code, lines = cda.audit(fake_motor, _policy({}))
++
++    assert code == 0, lines
++    assert any(
++        "[dist-agnostic] tests/: 1 ficheros versionados auditados "
++        "(alcance ampliado WOT-2026-070n)" in line
++        for line in lines
++    ), lines
++
++
+ def test_real_denominator_includes_tracked_flight_python_files():
+     """Anchors tracked flight .py scripts only; the sibling .ps1 test covers PowerShell.
+     Igualdad de CONJUNTOS (no any()): git ls-files es la verdad, build_denominator()

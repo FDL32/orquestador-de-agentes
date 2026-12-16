@@ -30,7 +30,7 @@ from typing import Any
 
 TRACE_NAME = "tick_trace.jsonl"
 TRACE_SCHEMA = 2
-QUEUE_MOTIVES = (
+LEGACY_QUEUE_MOTIVES = (
     "NO_DECLARADO",
     "CADUCADO",
     "CERO",
@@ -42,6 +42,21 @@ QUEUE_MOTIVES = (
     "CUPO",
     "OTRO",
 )
+# This table is the only queue-motive vocabulary.  ``args`` is the number of
+# grammar arguments; ``PREPARACION_DELEGADA`` is handled specially because its
+# second argument is a path and may contain spaces.
+QUEUE_MOTIVE_TABLE = {
+    "IM_LANZADO": {"args": 1},
+    "TR_LANZADO": {"args": 1},
+    "SATURADO": {"args": 0},
+    "PREPARACION_DELEGADA": {"args": 2},
+    "BLOQUEO_USUARIO": {"args": 1},
+    "CONGELACION": {"args": 0},
+    "COLA_VACIA": {"args": 0},
+    "NO_MEDIDO": {"args": 1},
+}
+EAP_QUEUE_MOTIVES = frozenset(QUEUE_MOTIVE_TABLE)
+QUEUE_MOTIVES = LEGACY_QUEUE_MOTIVES
 FIELDS = (
     "coordinator",
     "roster_sha12",
@@ -64,6 +79,49 @@ _TS_WITH_OFFSET = re.compile(
 
 class UsageError(ValueError):
     """Raised when a command-line value violates the trace contract."""
+
+
+def parse_queue_motive(raw: object) -> dict[str, object] | None:  # noqa: C901
+    """Parse one legacy or EAP queue motive without conflating projections.
+
+    Before: ``raw`` is an untrusted ``--cola-motivo`` value.
+    During: match the ten bare legacy values first, then apply the canonical
+        eight-action grammar and its required argument counts.
+    After: return a projection/action/arguments mapping or ``None`` for every
+        unknown, legacy-as-EAP, missing-argument, or surplus-argument form.
+    """
+    if not isinstance(raw, str):
+        return None
+    if raw in QUEUE_MOTIVES:
+        return {"projection": "legacy", "action": raw, "arguments": ()}
+    if not raw or raw != raw.strip():
+        return None
+    action, separator, remainder = raw.partition(" ")
+    if action not in QUEUE_MOTIVE_TABLE:
+        return None
+    expected = QUEUE_MOTIVE_TABLE[action]["args"]
+    if expected == 0:
+        if separator:
+            return None
+        arguments: tuple[str, ...] = ()
+    elif action == "PREPARACION_DELEGADA":
+        if not separator:
+            return None
+        launch_id, path_separator, path = remainder.partition(" ")
+        if (
+            not launch_id
+            or not path_separator
+            or not path
+            or path != path.strip()
+            or any(char.isspace() for char in launch_id)
+        ):
+            return None
+        arguments = (launch_id, path)
+    else:
+        if not separator or not remainder or any(char.isspace() for char in remainder):
+            return None
+        arguments = (remainder,)
+    return {"projection": "eap", "action": action, "arguments": arguments}
 
 
 def _safe_error_text(exc: BaseException) -> str:
@@ -145,7 +203,7 @@ def _parse_queue(args: argparse.Namespace) -> dict[str, Any]:  # noqa: C901
     if queue is not None and queue < 0:
         raise UsageError("cola-despachable must be >= 0")
     motive = args.cola_motivo
-    if motive is not None and motive not in QUEUE_MOTIVES:
+    if motive is not None and parse_queue_motive(motive) is None:
         raise UsageError("cola-motivo invalido")
     gate_rc = _parse_rc(args.gate_rc, "gate-rc")
     summary = None

@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=3dca3929c7716b31 -->
+<!-- ASIGNACIONES:BEGIN sha=576466d3fa273328 -->
 **Asignaciones del vuelo**:
 refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - co[alto]:claude:claudeAgent/claude-sonnet-5-5
@@ -49,15 +49,15 @@ refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - supervisora[alto]:claude:claudeAgent/claude-sonnet-5-5
 - im.builder[alto]:codex gpt-5.6-luna
 - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>deepseek nan/deepseek-v4-flash
-- im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
+- im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 - tr.triador[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 - tr.escritor[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
-- tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
-- tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6 PENDIENTE
-- lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>glm nan/glm5.3-flash>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>qwen nan/qwen3.6
-- lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
-- bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
+- tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+- tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b
+- lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>glm nan/glm5.3-flash>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>glm opencode-go/glm-5.3-flash
+- lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+- bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 cambio:edita candidatos;render_asignaciones.py --apply.
 no derivados:role_models/role_assignments reservados.
 <!-- ASIGNACIONES:END -->
@@ -94,6 +94,10 @@ fichero antes de cerrar la sesión. Tras cada lente, la IM registra el resultado
 con:
 
     python scripts/flight/record_t3_lens.py record --project-root <destino> --ticket <ticket> --commit-sha <sha> --loop-id UNI-2 --nonce <nonce> --candidato <clave-del-panel> --veredicto <APPROVE|CHANGES|BLOQUEA> --salida <fichero-salida> --thread-id <hilo-T3>
+
+En `lentes_p34`, `<clave-del-panel>` es el `backend_key` literal (por ejemplo,
+`BA273`). `registro_backend_key` se usa en otro bloque de `.agent/config/agents.json`,
+el de candidatos con `"tipo": "t3_session"`, fuera de `lentes_p34`.
 
 El registrador ata la fila del scorecard al commit, al nonce, a la identidad
 del panel y al hilo T3; la independencia es operacional, no criptográfica. La
@@ -145,31 +149,41 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 - `d786167c-cc24-41a6-9b14-64aee366068d`: razonamiento medio y registro de consumo por proveedor.
 - `195d31d3-902b-417c-afba-42618754c8e2`: reparto de cuentas.
 - `a33de189-46d8-4ac9-8403-7c2ead5fcb3e`: "Me parece bien tu propuesta de antigravity".
-- Orden vigente de composicion: TR = triador DeepSeek V4-Flash, escritor hijo
-  Codex gpt-5.6-luna y revisor Claude Sonnet; IM conserva su celda vigente.
-  P34 mantiene dos lentes separadas de los tres puestos TR. El verificador TR
-  sigue MiMo, con Hydrogen y GLM 5.3 Flash como reservas declaradas.
+- Orden vigente de composicion (actualizada el 2026-12-08 por orden del usuario
+  para reflejar el panel real): celda del TR INVERTIDA (ordenes
+  `295188af-7a79-4f50-bfaf-642e82e90468`, `98c758b5-9bcd-4a57-81f5-edf892657789` y
+  `40fd6774-5549-43d8-ac8c-f888f40be2ba`): dirige y revisa Codex gpt-5.6-luna (el
+  hilo madre) y un hijo DeepSeek V4-Flash a medio tria y escribe. IM: dirige y
+  revisa Claude Sonnet 5 y escribe Codex gpt-5.6-luna. P34 mantiene dos lentes
+  separadas de los puestos de la celda. La lente de la familia qwen es SIEMPRE
+  qwen4-35b-a3b: qwen3.6 queda fuera de las listas de lentes (orden del usuario
+  2026-12-07, hilo de CO-283).
 
 ### 8.1 Composicion de las celdas TR e IM
 
 | Puesto | TR | IM |
 |---|---|---|
-| Dirige la celda | `tr.triador` = DeepSeek V4-Flash (nan) | `im.revisor` = DeepSeek V4-Flash (nan), high (no cuenta como lente) |
-| Escribe | hijo Codex del triador (puesto nuevo) | `im.builder` = Codex |
-| Revisor de la celda, dueno unico de la matriz (P28) | `tr.revisor` = Claude Sonnet en hilo propio | el propio `im.revisor` |
-| P34 revision 1, lector, con shell | qwen4-35b-a3b, reservas gemma4 y qwen3.6 | qwen4-35b-a3b, reservas gemma4 y qwen3.6 (es `im.v1`) |
-| P34 revision 2, verificador, con shell | MiMo V2.6 Flash; reservas Antigravity Gemini 4 Hydrogen y despues GLM 5.3 Flash | GLM 5.3 completo (premium por orden expresa); reserva MiMo V2.6 Flash |
+| Dirige la celda | Codex gpt-5.6-luna (hilo madre; dirige y revisa) | `im.revisor` = Claude Sonnet 5, high (cuenta alvarovans primero y brabander si esta agotada, P41; no cuenta como lente) |
+| Tria y escribe | hijo DeepSeek V4-Flash (nan) a medio, en el mismo puesto | `im.builder` = Codex gpt-5.6-luna |
+| Revisor de la celda, dueno unico de la matriz (P28) | la propia madre Codex gpt-5.6-luna | el propio `im.revisor` |
+| P34 revision 1, lector, con shell | qwen4-35b-a3b (BA273), reserva gemma4 (BA259) | qwen4-35b-a3b (BA273), reserva gemma4 (BA259) (es `im.v1`) |
+| P34 revision 2, verificador, con shell | MiMo V2.6 Flash (BA257); reservas Antigravity Gemini 4 Hydrogen (BA271) y despues GLM 5.3 Flash (BA267) | DeepSeek V4-Flash (BA256); reserva MiMo V2.6 Flash (BA257) |
 | Pasada de paquete, no cuenta para P34 | no hay | MiMo, si no actua ya de verificador |
-| Solo si el cambio es arriesgado, manual, una pasada | Antigravity Gemini 4 Hydrogen y detras GLM 5.3 completo | Antigravity Gemini 4 Hydrogen y detras GLM 5.3 completo |
+| Solo si el cambio es arriesgado, manual, una pasada | Antigravity Gemini 4 Hydrogen (BA271) y detras GLM 5.3 completo (BA268, premium: solo por peticion expresa del usuario) | Antigravity Gemini 4 Hydrogen (BA271) y detras GLM 5.3 completo (BA268, premium: solo por peticion expresa del usuario) |
 
 - Las revisiones y la pasada de paquete se lanzan a la vez sobre el MISMO commit y nonce; se corrige una vez; si hay
   cambios, ronda nueva completa. El tope de 3 rondas con CHANGES (P38) es por ticket.
 - No se repite familia en una entrega (P33).
-- BA268 (GLM 5.3 completo) cuenta en la cobertura declarada del IM por orden expresa
-  (messageId `0574d35f-e884-4f69-9ced-ee44bc0a9e35`), pero sigue siendo manual y no se selecciona automaticamente.
-- Celda IM vigente desde 2026-12-05 (usuario `48b44271`, `ef0b212e`, `b908cc8a`, `4fe2816c`): sustituye en el IM a la
-  composicion de D1. Donde GLM 5.3 completo ya es verificador, la pasada manual por riesgo no lo repite.
-- Qwen 3.8 Flash deja de ser reserva (D3).
+- BA268 (GLM 5.3 completo) YA NO es verificador de la celda IM: es solo reserva manual de riesgo
+  (`auto_select: false`, premium, solo por peticion expresa del usuario). La orden `0574d35f-e884-4f69-9ced-ee44bc0a9e35`
+  que lo puso como verificador del IM (celda vigente desde 2026-12-05, usuario `48b44271`, `ef0b212e`, `b908cc8a`,
+  `4fe2816c`) queda sustituida por el panel vigente: el verificador del IM lo fija la orden de lentes del panel
+  (`cd332b51-64f7-4a79-92c5-2b88a4e8c623`, DeepSeek V4-Flash con reserva MiMo V2.6 Flash).
+- El panel (`scripts/flight/resolver_asignacion.py` y la tabla derivada de este documento) manda sobre esta prosa en
+  cualquier discrepancia futura.
+- Qwen 3.8 Flash deja de ser reserva (D3). Qwen 3.6 (BA258) NO se usa como lente ni como reserva (orden del usuario
+  2026-12-07). Pendiente de codigo: el resolvedor y `agents.json` aun lo listan como ultima reserva (medido el
+  2026-12-08); quitarlo de la declaracion y de los tests que lo fijan es un ticket aparte.
 
 ### 8.2 Decisiones D1 a D7
 

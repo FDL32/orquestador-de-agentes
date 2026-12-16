@@ -89,7 +89,14 @@ def _record_candidate(
         nonce=f"nonce-{candidate.lower()}",
     )[0]
     output = tmp_path / "lens.txt"
-    output.write_text(nonce, encoding="utf-8")
+    output.write_text(
+        f"Confirmado: la resolucion de nivel aplica segun el registro.\n\n"
+        f"{nonce}\n\n"
+        "```cite\npath: scripts/filter_lens_output.py\nline: 1\n"
+        'quote: """Filtro de RUIDO sobre la SALIDA de una lente del ensemble (WOT-2026-027o).\n'
+        "```",
+        encoding="utf-8",
+    )
     previous = rtl._load_config
     rtl._load_config = lambda: config
     try:
@@ -161,10 +168,18 @@ def test_q03_tr_revisor_es_codex_con_dos_cuentas():
     assert all(c.get("backend_key") != "BA256" for c in candidates)
 
 
+def _ba267_en_alto(backend_keys):
+    """Before: BA267 es `medio` en el registro real. During: lo sube a `alto` en
+    una copia. After: el mecanismo de excepcion de nivel sigue ejercitado."""
+    raised = copy.deepcopy(backend_keys)
+    raised["BA267"].update(nivel="alto", niveles=["alto"], nivel_max="alto")
+    return raised
+
+
 def test_q04_excepcion_de_nivel_y_panel_por_celda():
     """q-04: solo la autorizacion propia permite superar el techo medio."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
-    backend_keys = document["ensemble_registry"]["backend_keys"]
+    backend_keys = _ba267_en_alto(document["ensemble_registry"]["backend_keys"])
     no_exception = copy.deepcopy(assignments)
     no_exception["lentes_p34"]["candidatos"] = [
         {"backend_key": "BA267", "orden": {"messageId": UUID_D2}}
@@ -207,6 +222,8 @@ def test_q04_excepcion_de_nivel_y_panel_por_celda():
 def test_q05_record_acepta_excepcion_y_rechaza_alto_no_autorizado(tmp_path):
     """q-05: record acepta BA267 autorizado y rechaza el alto no autorizado."""
     config = _config()
+    registry = config["ensemble_registry"]
+    registry["backend_keys"] = _ba267_en_alto(registry["backend_keys"])
     rc, rows = _record_candidate(tmp_path / "accepted", config, "BA267")
     assert rc == 0
     assert rows[0]["backend_key"] == "BA267"
@@ -232,6 +249,8 @@ def test_q06_ba268_manual_inalterado_y_sin_rama_sigue_rechazado(tmp_path):
     assert rows[0]["peticion"] == "dfb52e0e-a467-438e-a5ce-800a07e358ed"
 
     rejected = copy.deepcopy(config)
+    registry = rejected["ensemble_registry"]
+    registry["backend_keys"] = _ba267_en_alto(registry["backend_keys"])
     candidate = next(
         item
         for item in rejected["asignaciones"]["lentes_p34"]["candidatos"]
@@ -449,20 +468,15 @@ def test_q17_reserva_asistida_escribe_una_linea_y_no_repite_fallidos(tmp_path):
     [
         ("im", (), ("BA273", "BA256")),
         ("im", ("BA273",), ("BA259", "BA256")),
-        ("im", ("BA273", "BA259"), ("BA258", "BA256")),
-        ("im", ("BA258",), ("BA273", "BA256")),
+        ("im", ("BA273", "BA259"), None),
         ("im", ("BA256",), ("BA273", "BA257")),
         ("im", ("BA256", "BA257"), None),
-        ("im", ("BA273", "BA258", "BA259"), None),
         ("tr", (), ("BA273", "BA257")),
         ("tr", ("BA273",), ("BA259", "BA257")),
-        ("tr", ("BA273", "BA259"), ("BA258", "BA257")),
-        ("tr", ("BA258",), ("BA273", "BA257")),
-        ("tr", ("BA273", "BA258"), ("BA259", "BA257")),
+        ("tr", ("BA273", "BA259"), None),
         ("tr", ("BA257",), ("BA273", "BA271")),
         ("tr", ("BA257", "BA271"), ("BA273", "BA267")),
         ("tr", ("BA257", "BA271", "BA267"), None),
-        ("tr", ("BA273", "BA258", "BA259"), None),
     ],
 )
 def test_orden_exacto_del_panel_por_papel_y_celda(celda, caidas, esperado):
@@ -486,6 +500,20 @@ def test_orden_exacto_del_panel_por_papel_y_celda(celda, caidas, esperado):
     ) == esperado
 
 
+def test_ba258_is_absent_from_both_cell_candidate_chains():
+    """Before: las celdas compartian la reserva qwen3.6.
+    During: inspecciona las listas reales de candidatos de IM y TR.
+    After: BA258 no puede entrar en ninguna cadena de composicion.
+    """
+    _document, assignments = resolver.load_declaration(CONFIG_PATH)
+    for post in ("im.v1", "tr.revisor", "tr.subagentes", "lentes_p34"):
+        keys = [
+            candidate.get("backend_key")
+            for candidate in assignments[post]["candidatos"]
+        ]
+        assert "BA258" not in keys
+
+
 @pytest.mark.parametrize(
     ("started", "puestos"),
     [
@@ -507,7 +535,10 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
         *("--thread-id", "mcp:launch:tr900", "--started", started),
         *("--status", "PENDIENTE_ACK", "--celda-de", "tr"),
         *("--orden-message-id", UUID_D2, "--motivo", "prueba"),
-        *("--lentes-previstas", '["lente-a", "lente-b"]'),
+        *(
+            "--lentes-previstas",
+            '["opencode|nan/mimo-v2.6-flash", "opencode|nan/glm5.3-flash"]',
+        ),
     ]
     assert registry_ops.main(argv) == 0
     item = json.loads(capsys.readouterr().out)

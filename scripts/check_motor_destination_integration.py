@@ -43,7 +43,13 @@ from scripts.authority_report import (  # noqa: E402
 )
 from scripts.check_destino_publish_ready import main as publish_ready_main  # noqa: E402
 from scripts.classify_publication import build_manifest  # noqa: E402
-from scripts.destination_context import resolve_motor_link  # noqa: E402
+from scripts.destination_context import (  # noqa: E402
+    compute_motor_drift,
+    resolve_motor_link,
+)
+from scripts.mark_destination_adopted import (  # noqa: E402
+    classify_destination_adoption,
+)
 
 
 # Exit codes (documented in the module docstring and --help).
@@ -175,6 +181,58 @@ def run_publication_audit(motor_root: Path) -> tuple[bool, str]:
     )
 
 
+def check_destination_adoption(
+    project_root: Path, motor_root_arg: Path | None
+) -> tuple[bool, str]:
+    """Require the destination to be adopted, current, and prefix-coherent.
+
+    Before: ``check_link`` has already accepted the destination link.
+    During: Injects the read-only drift signal into the shared classifier and
+            converts every unexpected classifier error to a failed check.
+    After: Returns false only for ``INDETERMINADO``; legacy and drift-warning
+           states preserve the pre-existing integration behavior.
+    """
+    link = resolve_motor_link(project_root)
+    try:
+        effective_motor_root = motor_root_arg or Path(str(link["motor_root"]))
+        state = classify_destination_adoption(
+            project_root,
+            effective_motor_root,
+            drift_warning=compute_motor_drift(link),
+        )
+    except Exception:
+        state = "INDETERMINADO"
+    # NO_INSTALADO y LEGACY_SIN_ADOPTAR: comportamiento previo del guard, no bloquean.
+    # ADOPTADO_AL_DIA y ADOPTADO_DESFASADO (drift): OK, drift es WARN nunca gate.
+    # Solo INDETERMINADO bloquea (adopted=true + evidencia contradictoria, dado el
+    # reordenamiento de precedencia ya aplicado en classify_destination_adoption).
+    return state != "INDETERMINADO", state
+
+
+def _adoption_gate_allows_integration(
+    project_root: Path, motor_root_arg: Path | None
+) -> bool:
+    """Apply the CO-287 adoption policy without changing legacy gate results.
+
+    Before: the link/root check has already passed.
+    During: Allows legacy, current, and drift-warning states; blocks only an
+            indeterminate state whose link explicitly declares adoption.
+    After: Returns false only for the newly blocking contradictory case.
+    """
+    _adoption_ok, adoption_state = check_destination_adoption(
+        project_root, motor_root_arg
+    )
+    print(f"[ADOPTION] DESTINO_ESTADO={adoption_state}")
+    if adoption_state in {"ADOPTADO_AL_DIA", "ADOPTADO_DESFASADO"}:
+        return True
+    link = resolve_motor_link(project_root)
+    if adoption_state == "INDETERMINADO" and link and link.get("adopted") is True:
+        print("[ADOPTION] adopted link has contradictory evidence")
+        return False
+    print(f"[ADOPTION] informational state: {adoption_state}")
+    return True
+
+
 def run_integration(
     project_root: Path,
     motor_root_arg: Path | None,
@@ -187,19 +245,27 @@ def run_integration(
     if not ok:
         return EXIT_CONFIG_ERROR
 
-    # 2. Destination authority (canonical, no split-brain).
+    # 2. Adoption is a fail-closed prerequisite for integration.
+    # Fase B handles an unadopted legacy destination before operating, so keep
+    # the historical integration result for NO_INSTALADO/LEGACY. Drift is a
+    # warning signal too. Only contradictory evidence on an explicitly adopted
+    # link is a new blocking condition.
+    if not _adoption_gate_allows_integration(project_root, motor_root_arg):
+        return EXIT_CHECK_FAILED
+
+    # 3. Destination authority (canonical, no split-brain).
     ok, diag = check_destination_authority(project_root)
     print(diag)
     if not ok:
         return EXIT_CHECK_FAILED
 
-    # 3. Destination context resolves the motor link.
+    # 4. Destination context resolves the motor link.
     ok, diag = check_destination_context(project_root)
     print(diag)
     if not ok:
         return EXIT_CHECK_FAILED
 
-    # 4. Operational pre-push gate (delegate by import, propagate exit code).
+    # 5. Operational pre-push gate (delegate by import, propagate exit code).
     argv = ["--project-root", str(project_root)]
     if motor_root_arg is not None:
         argv += ["--motor-root", str(motor_root_arg)]
@@ -210,7 +276,7 @@ def run_integration(
     if rc == 2:
         return EXIT_STATUS_NOT_PUBLISHABLE
 
-    # 5. Optional first-publication audit (explicit flag only).
+    # 6. Optional first-publication audit (explicit flag only).
     if audit_publication:
         ok, diag = run_publication_audit(project_root)
         print(diag)

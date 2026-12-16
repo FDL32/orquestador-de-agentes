@@ -1,10 +1,13 @@
-"""WOT-2026-074c: la superficie .claude no cita rutas muertas y cleanup_legacy no contradice guias.
+"""WOT-2026-074c/WOT-2026-275: la superficie .claude no cita rutas muertas, cleanup_legacy no contradice guias y agent_controller.py siempre lleva --project-root.
 
-Dos contratos:
+Tres contratos:
 1. Los slash commands/agents/README de .claude no citan reglas legacy inexistentes
    ni rutas `.agent/**/*.md` que no existan en el arbol.
 2. Ningun nombre de LegacyCleanup.OLD_SCRIPT_NAMES / OLD_CONFIG_FILES es un fichero
    que UPGRADE_CLEANUP_GUIDE.md ordena conservar (``Keep `X```).
+3. Toda invocacion a `agent_controller.py` en `.claude/commands/*.md` y
+   `.claude/agents/*.md` lleva `--project-root <valor-real>` (nunca vacio ni
+   `.`) o un aviso explicito `code-only` (WOT-2026-275).
 """
 
 from __future__ import annotations
@@ -33,6 +36,66 @@ LEGACY_RULE_NAMES = re.compile(
 # Rutas .md citadas en backticks bajo .agent/.
 AGENT_MD_CITATION = re.compile(r"`(\.agent/[^`\s]+\.md)`")
 KEEP_DIRECTIVE = re.compile(r"Keep `([^`]+)`")
+
+# WOT-2026-275: ambito dinamico (matriz P29 fila a) -- cualquier .md nuevo en
+# estos dos directorios que invoque agent_controller.py cae bajo el mismo
+# contrato, no solo los 8 nombrados en la ficha.
+AGENT_CONTROLLER_SURFACES = sorted(
+    str(p.relative_to(REPO_ROOT)).replace("\\", "/")
+    for pattern in (".claude/commands/*.md", ".claude/agents/*.md")
+    for p in REPO_ROOT.glob(pattern)
+)
+
+# Solo cuenta como invocacion si "python" precede a la ruta del script en la
+# misma linea; una mencion suelta del fichero (p. ej. en una lista de
+# "Archivos Criticos") no es una invocacion y no debe disparar el detector.
+AGENT_CONTROLLER_INVOCATION = re.compile(r"python\s+\S*agent_controller\.py")
+
+# DoD (a) admite dos salidas: --project-root <marcador-no-literal> o un aviso
+# explicito code-only (cwd=motor). "." y un flag sin valor cuentan como
+# default silencioso (incidente WOT-2026-022c: en cwd=motor "." resuelve el
+# motor igual que el fallback que el ticket quiere eliminar).
+PROJECT_ROOT_VALUE = re.compile(r"--project-root(?:\s+(\S+))?")
+CODE_ONLY_AVISO = re.compile(r"code-only", re.IGNORECASE)
+
+
+def _project_root_value(line: str) -> str | None:
+    """Valor literal pasado a --project-root en ``line``, o None si falta.
+
+    Before: ``line`` es una linea de texto que puede contener ``--project-root``.
+    During: toma el primer token tras el flag y recorta comillas/backticks/
+        puntuacion de los extremos (los .md citan el comando entre backticks).
+    After: devuelve el valor recortado (cadena vacia si el flag no llevaba
+        valor real) o None si el flag no aparece en la linea.
+    """
+    match = PROJECT_ROOT_VALUE.search(line)
+    if match is None:
+        return None
+    raw = match.group(1) or ""
+    return raw.strip("`.,()\"'")
+
+
+def find_agent_controller_invocations_without_project_root(text: str) -> list[str]:
+    """Lineas que invocan agent_controller.py sin --project-root real ni aviso.
+
+    Before: ``text`` es el contenido completo de un fichero de superficie .claude.
+    During: por cada linea que invoca ``agent_controller.py`` (precedida de
+        ``python``), salta las que llevan un
+        aviso ``code-only`` explicito; de las demas, exige un valor de
+        ``--project-root`` distinto de vacio, de ``.`` y que no sea otro flag
+        (DoD a).
+    After: lista (puede ser vacia) de las lineas ofensoras; solo lectura.
+    """
+    offenders: list[str] = []
+    for line in text.splitlines():
+        if not AGENT_CONTROLLER_INVOCATION.search(line):
+            continue
+        if CODE_ONLY_AVISO.search(line):
+            continue
+        value = _project_root_value(line)
+        if value is None or value in {"", "."} or value.startswith("-"):
+            offenders.append(line.strip())
+    return offenders
 
 
 def find_dead_refs(root: Path, surface: Path) -> list[str]:
@@ -131,3 +194,56 @@ def test_keep_contradiction_detector_bites() -> None:
     )
     assert found == ["UPGRADE_GUIDE.md", "foo.py"]
     assert find_kept_files_listed_for_removal(guide, ["other.txt"]) == []
+
+
+@pytest.mark.parametrize("rel", AGENT_CONTROLLER_SURFACES)
+def test_claude_surface_agent_controller_invocation_has_project_root(rel: str) -> None:
+    """Before: arbol real del motor. After: cada invocacion declara --project-root real o aviso code-only (DoD a)."""
+    surface = REPO_ROOT / rel
+    assert surface.is_file(), f"superficie ausente: {rel}"
+    text = surface.read_text(encoding="utf-8")
+    offenders = find_agent_controller_invocations_without_project_root(text)
+    assert offenders == [], (
+        f"{rel}: invocacion a agent_controller.py sin --project-root real ni "
+        f"aviso code-only: {offenders}"
+    )
+
+
+def test_agent_controller_detector_bites_on_missing_dot_and_empty_project_root() -> (
+    None
+):
+    """Caso negativo (DoD b): bare, '.', flag sin valor caen; marcador y aviso code-only pasan."""
+    bare = "1. Ejecuta `python .agent/agent_controller.py`.\n"
+    dot = "1. Ejecuta `python .agent/agent_controller.py --project-root .`.\n"
+    flag_then_another_flag = (
+        "1. Ejecuta `python .agent/agent_controller.py --project-root --json`.\n"
+    )
+    trailing_flag_only = (
+        "1. Ejecuta `python .agent/agent_controller.py --project-root`.\n"
+    )
+    marker = (
+        "1. Ejecuta `python .agent/agent_controller.py --project-root "
+        "<workspace>` (sustituye `<workspace>` por el workspace activo).\n"
+    )
+    aviso = (
+        "1. Ejecuta `python .agent/agent_controller.py` (solo valido en "
+        "code-only mode, cwd=motor).\n"
+    )
+    for offender_text in (bare, dot, flag_then_another_flag, trailing_flag_only):
+        assert (
+            find_agent_controller_invocations_without_project_root(offender_text) != []
+        )
+    assert find_agent_controller_invocations_without_project_root(marker) == []
+    assert find_agent_controller_invocations_without_project_root(aviso) == []
+
+
+def test_agent_build_mutant_without_project_root_is_caught() -> None:
+    """Mutante DoD (c): quitar o degradar --project-root en agent-build.md real enciende el detector."""
+    real = (REPO_ROOT / ".claude" / "commands" / "agent-build.md").read_text(
+        encoding="utf-8"
+    )
+    assert find_agent_controller_invocations_without_project_root(real) == []
+    mutated_removed = real.replace(" --project-root <workspace>", "")
+    assert find_agent_controller_invocations_without_project_root(mutated_removed) != []
+    mutated_dot = real.replace("--project-root <workspace>", "--project-root .")
+    assert find_agent_controller_invocations_without_project_root(mutated_dot) != []

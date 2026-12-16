@@ -118,3 +118,36 @@ def test_rc2_names_unreadable_store(tmp_path: Path, capsys) -> None:
     assert rc == 2
     assert "no se pudo abrir o leer el almacen" in output.err
     assert "store-missing" in output.err
+
+
+def test_validate_user_message_id_returns_typed_real_store_decisions(
+    tmp_path: Path,
+) -> None:
+    """The read-only message validator distinguishes format, missing, and sender.
+
+    Before: a real projection database contains one user and one assistant row.
+    During: validate four IDs through the shared verifier schema and SQL helper.
+    After: typed decisions identify valid, not-user, missing, and bad-format cases
+        without changing the SQLite bytes.
+    """
+    database = tmp_path / "statev2.sqlite"
+    _create_store(database)
+    before = database.read_bytes()
+
+    valid = user_msgs.validate_user_message_id(
+        "11111111-2222-3333-4444-555555555555", database
+    )
+    assistant = user_msgs.validate_user_message_id(
+        "22222222-2222-2222-2222-222222222222", database
+    )
+    missing = user_msgs.validate_user_message_id(
+        "33333333-3333-3333-3333-333333333333", database
+    )
+    malformed = user_msgs.validate_user_message_id("not-a-uuid", database)
+
+    assert valid.code == "valid"
+    assert valid.message_id == "11111111-2222-3333-4444-555555555555"
+    assert assistant.code == "not-user"
+    assert missing.code == "message-missing"
+    assert malformed.code == "bad-format"
+    assert database.read_bytes() == before

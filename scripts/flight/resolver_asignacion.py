@@ -5,6 +5,7 @@ compatibilidad historica; ambos nombres se resuelven desde la entrada canonica.
 """
 
 import argparse
+import datetime
 import hashlib
 import json
 import re
@@ -27,10 +28,9 @@ UUID_RE = re.compile(
 # historico como alias de compatibilidad para recibos y celdas ya emitidos.
 PUESTO_ALIASES = {"tr.escritor": "tr.triador"}
 # Orden fijo del papel lector de ``resolve_panel_lentes_p34``. DUPLICA el orden
-# relativo que el panel ya declara en ``im.v1``, ``lentes_p34`` y ``tr.revisor``
-# (BA258/qwen3.6 al final, orden del usuario 2026-12-07: inventa citas); un
-# test de regresion ata ambas fuentes para que no diverjan en silencio.
-LECTOR_ORDEN_FIJO = ("BA273", "BA259", "BA258")
+# relativo que el panel ya declara en ``im.v1``, ``lentes_p34`` y ``tr.revisor``.
+# BA258/qwen3.6 conserva su identidad, pero queda fuera de la cadena ejecutable.
+LECTOR_ORDEN_FIJO = ("BA273", "BA259")
 PUESTOS = (
     "co",
     "co_subagentes",
@@ -62,6 +62,16 @@ RESERVE_CHAINS = {
     "im": ("BA256", "BA257"),
     "riesgo": ("BA271", "BA268"),
 }
+MODEL_LAUNCH_OPTIONS_PATH = (
+    Path(__file__).resolve().parents[2]
+    / ".agent"
+    / "config"
+    / "model_launch_options.json"
+)
+# Orden de esfuerzo medido por los proveedores (WOT-2026-390a); el registro
+# traduce a este vocabulario via REGISTRO_A_TOPE antes de buscar en el snapshot.
+EFFORT_RANK = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+REGISTRO_A_TOPE = {"bajo": "low", "medio": "medium", "alto": "high", "maximo": "max"}
 
 
 def normalize_effort(value):
@@ -69,6 +79,78 @@ def normalize_effort(value):
     if not isinstance(value, str):
         return value
     return EFFORT_NORMALIZADO.get(value.casefold(), value)
+
+
+def _load_model_launch_options(path=MODEL_LAUNCH_OPTIONS_PATH):
+    """Before: path apunta al snapshot offline de opciones de esfuerzo. During: lo carga sin tocar red. After: devuelve dict o None si falta o es ilegible."""
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _snapshot_is_stale(measured_at, stale_after_days, now=None):
+    """Before: measured_at y stale_after_days vienen del snapshot. During: compara contra la fecha actual. After: True si caduco o los datos son invalidos."""
+    if not isinstance(measured_at, str) or not isinstance(
+        stale_after_days, (int, float)
+    ):
+        return True
+    try:
+        measured = datetime.datetime.fromisoformat(measured_at.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    reference = now or datetime.datetime.now(datetime.timezone.utc)
+    if measured.tzinfo is None:
+        measured = measured.replace(tzinfo=datetime.timezone.utc)
+    return (reference - measured) > datetime.timedelta(days=stale_after_days)
+
+
+def derive_effort_option(effort_registro, backend, model, snapshot=None, now=None):
+    """Before: un candidato backend_key declara esfuerzo de registro, backend y model. During: busca la entrada del snapshot offline y deriva la opcion efectiva sin superar el esfuerzo pedido. After: devuelve {'estado': 'fijable', 'id':.., 'value':..} o {'estado': 'esfuerzo_no_fijable'|'esfuerzo_no_medido', 'motivo':..}."""
+    if snapshot is None:
+        snapshot = _load_model_launch_options()
+    if not isinstance(snapshot, dict):
+        return {"estado": "esfuerzo_no_medido", "motivo": "snapshot_ilegible"}
+    if _snapshot_is_stale(
+        snapshot.get("measured_at"), snapshot.get("stale_after_days"), now
+    ):
+        return {"estado": "esfuerzo_no_medido", "motivo": "snapshot_caducado"}
+    entries = snapshot.get("entries")
+    entry = (
+        entries.get(backend, {}).get(model)
+        if isinstance(entries, dict) and isinstance(entries.get(backend), dict)
+        else None
+    )
+    if not isinstance(entry, dict):
+        return {"estado": "esfuerzo_no_medido", "motivo": "modelo_ausente_del_snapshot"}
+    option_id = entry.get("option_id")
+    values = entry.get("values")
+    if not option_id or not isinstance(values, list) or not values:
+        return {
+            "estado": "esfuerzo_no_fijable",
+            "motivo": "proveedor_sin_opcion_de_esfuerzo",
+        }
+    tope = REGISTRO_A_TOPE.get(effort_registro)
+    if tope is None or tope not in EFFORT_RANK:
+        return {
+            "estado": "esfuerzo_no_fijable",
+            "motivo": f"esfuerzo_de_registro_desconocido:{effort_registro}",
+        }
+    tope_rank = EFFORT_RANK.index(tope)
+    candidatos = [
+        valor
+        for valor in values
+        if valor in EFFORT_RANK and EFFORT_RANK.index(valor) <= tope_rank
+    ]
+    if not candidatos:
+        return {
+            "estado": "esfuerzo_no_fijable",
+            "motivo": "ningun_valor_medido_por_debajo_del_tope",
+        }
+    mejor = max(candidatos, key=EFFORT_RANK.index)
+    return {"estado": "fijable", "id": option_id, "value": mejor}
 
 
 class AsignacionError(ValueError):
@@ -259,6 +341,11 @@ def candidate_info(candidate, backend_keys):
                 "backend": entry["backend"],
                 "model": model,
             },
+            # Hermano de "lanzamiento", NUNCA anidado dentro: check_cell_conformance.py
+            # compara "lanzamiento" por igualdad EXACTA contra recibos ya emitidos
+            # (WOT-2026-390a); anidar aqui rompe esa comparacion para todo recibo
+            # anterior a este ticket. Ver derive_effort_option().
+            "esfuerzo_efectivo": derive_effort_option(effort, entry["backend"], model),
         }
     _require(candidate.get("tipo") == "t3_session", "tipo de candidato invalido")
     family = _nonempty_string(candidate.get("familia"), "familia")
@@ -570,9 +657,8 @@ def resolve_panel_lentes_p34(
 
     Before: ``asignaciones`` declara ``lentes_p34`` y ``backend_keys`` contiene
         el registro de identidad; las familias de autor y revisor son texto.
-    During: intenta BA273, BA259 y, la ultima, BA258 (qwen3.6, al final por orden del
-        usuario 2026-12-07: inventa citas) para el lector, y BA256/BA257 para el
-        verificador, reutilizando los filtros y la forma de ``resolve``.
+    During: intenta BA273 y BA259 para el lector, y BA256/BA257 para el verificador,
+        reutilizando los filtros y la forma de ``resolve``.
     After: devuelve dos resoluciones con las claves ``revision_1`` y
         ``revision_2`` o lanza ``SinCandidatoError`` sin cruzar papeles.
     """

@@ -690,6 +690,25 @@ class TestEsperaChecklistBranch:
         assert records[0]["session_id"] == "s-espera"
         assert records[0]["message_len"] == len("Sigo esperando.")
 
+    @pytest.mark.parametrize(
+        ("marker", "expected"),
+        [
+            ("[ESPERA:NADA: no habia trabajo avanzable]", "NADA"),
+            ("[ESPERA:HECHO: avance realizado]", "HECHO"),
+        ],
+    )
+    def test_observe_persiste_tipo_de_marcador(self, tmp_path, marker, expected):
+        """El JSONL existente conserva el tipo del marcador ESPERA."""
+        root = make_root(tmp_path)
+        _arm_espera(root)
+        message = f"{marker}\nSigo esperando."
+        _, result, _ = run_hook(json.dumps(_espera_payload(root, message)), root)
+        assert result == {"continue": True}
+        record = json.loads(
+            (root / hook.ESPERA_OBSERVATIONS_RELPATH).read_text().splitlines()[-1]
+        )
+        assert record["marker_type"] == expected
+
     def test_block_sin_marcador_bloquea(self, tmp_path):
         root = make_root(tmp_path)
         _arm_espera(root, "block")

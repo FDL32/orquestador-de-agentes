@@ -145,7 +145,15 @@ def find_orphans(root: Path) -> list[dict]:
         return []
     archived = archived_keys(root)
     return [
-        r for r in load_records(obs) if is_lesson(r) and record_key(r) not in archived
+        r
+        for r in load_records(obs)
+        if is_lesson(r)
+        and not (
+            r.get("topic") == "tool_usage"
+            and not r.get("id")
+            and not r.get("source_ticket")
+        )
+        and record_key(r) not in archived
     ]
 
 

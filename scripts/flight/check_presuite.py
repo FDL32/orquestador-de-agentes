@@ -19,10 +19,26 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import suppress
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+try:
+    from . import declared_phase
+except ImportError:
+    _declared_path = Path(__file__).resolve().with_name("declared_phase.py")
+    _declared_spec = importlib.util.spec_from_file_location(
+        "_presuite_declared_phase", _declared_path
+    )
+    if _declared_spec is None or _declared_spec.loader is None:
+        raise ImportError("no se pudo cargar declared_phase.py") from None
+    declared_phase = importlib.util.module_from_spec(_declared_spec)
+    sys.modules[_declared_spec.name] = declared_phase
+    _declared_spec.loader.exec_module(declared_phase)
 
 
 STEP_NAMES = (
@@ -144,6 +160,29 @@ def _write_evidence(directory: Path, name: str, text: str) -> str:
     data = text.encode("utf-8", errors="replace")
     path.write_bytes(data)
     return hashlib.sha256(data).hexdigest()
+
+
+def _write_ps_sidecar(path: Path, payload: dict[str, Any]) -> None:
+    """Before: ``payload`` is the complete PS result and evidence index.
+    During: publish it through a sibling temporary file, flush, fsync, and replace.
+    After: readers see either a complete previous sidecar or the complete new one.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(payload, handle, ensure_ascii=False, sort_keys=True, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def _load_script(root: Path, relative: str, name: str) -> Any:
@@ -608,6 +647,65 @@ def _ps3_observation(root: Path, motor_root: Path) -> tuple[int, str, float]:
     )
 
 
+def _ps6a_ticket_observation(root: Path) -> tuple[int, str, float]:
+    """Before: ``root`` is the motor checkout checked by PS.
+    During: read commit hashes and exact ``Ticket`` trailers from PS's range.
+    After: return a non-blocking summary, warnings, or ``NO_VERIFICABLE``.
+    """
+    started = time.monotonic()
+    try:
+        range_spec = _range_spec(root)
+        rc, output, _ = _git(
+            root,
+            "log",
+            "--format=%H%x00%(trailers:key=Ticket,only,unfold)%x00",
+            range_spec,
+        )
+        if rc != 0:
+            detail = output.strip() or f"rc={rc}"
+            return (
+                0,
+                f"PS6a NO_VERIFICABLE: lectura de Git fallida: {detail}",
+                time.monotonic() - started,
+            )
+
+        commits: list[tuple[str, str]] = []
+        for record in output.split("\x00\n"):
+            fields = record.split("\x00", 1)
+            commit = fields[0].strip()
+            if not commit:
+                continue
+            trailer = fields[1].strip() if len(fields) == 2 else ""
+            commits.append((commit, trailer))
+
+        missing = [commit for commit, trailer in commits if not trailer]
+        warnings = [
+            f"WARN PS6a: commit {commit} sin trailer exacto Ticket:"
+            for commit in missing
+        ]
+        summary = (
+            f"PS6a: {len(commits)} commits inspeccionados; "
+            f"{len(missing)} commits sin trailer Ticket"
+        )
+        return 0, "\n".join([*warnings, summary]), time.monotonic() - started
+    except Exception as exc:  # PS6a is strictly fail-open by contract.
+        return (
+            0,
+            f"PS6a NO_VERIFICABLE: lectura o parseo de Git: {exc}",
+            time.monotonic() - started,
+        )
+
+
+def _ps6a_observation(repo: str, root: Path) -> tuple[int, str, float]:
+    """Before: PS has identified the repository under inspection.
+    During: select the motor-only trailer audit.
+    After: return the audit or an explicit destination no-op.
+    """
+    if repo == "motor":
+        return _ps6a_ticket_observation(root)
+    return 0, "INFORMATIVO: no aplica al repo destino", 0.0
+
+
 def _step_commands(
     repo: str,
     root: Path,
@@ -684,7 +782,7 @@ def _step_commands(
         result["PS5"] = (max(old[0], rc2), old[1] + out2, old[2] + d2)
     else:
         result["PS5"] = (0, "not-applicable", 0.0)
-    result["PS6a"] = (0, "INFORMATIVO: focal por rango disponible", 0.0)
+    result["PS6a"] = _ps6a_observation(repo, root)
     result["PS6b"] = _ps6b_observation(state, repo=repo)
     result["PS6c"] = (
         1 if result["PS6b"][0] == 1 else 0,
@@ -717,8 +815,12 @@ def run_ps(
     During: measure every named step and write complete evidence files.
     After: print exactly one aggregate verdict and all sixteen STEP lines.
     """
+    started_at = _now()
+    started_monotonic = time.monotonic()
     observations = _step_commands(repo, root, motor_root, sha, state)
     failures = []
+    steps: list[dict[str, Any]] = []
+    evidence_sha256: dict[str, str] = {}
     for name in STEP_NAMES:
         rc, text, duration = observations.get(name, (127, "missing step", 0.0))
         digest = _write_evidence(evidence_dir, name, text)
@@ -728,10 +830,33 @@ def run_ps(
             verdict = "GREEN" if rc == 0 else ("NO_VERIFICABLE" if rc == 3 else "FAIL")
         if name in BLOCKING_STEPS and verdict != "GREEN":
             failures.append(name)
+        steps.append(
+            {
+                "name": name,
+                "verdict": verdict,
+                "duration_s": duration,
+                "evidence_sha256": digest,
+            }
+        )
+        evidence_sha256[name] = digest
         print(
             f"STEP {name}: {verdict} duration_s={duration:.2f} evidence_sha256={digest}"
         )
     aggregate = "GREEN" if not failures else "FAIL"
+    finished_at = _now()
+    sidecar = {
+        "pipeline_id": state.get("pipeline_id") if isinstance(state, dict) else None,
+        "repo": repo,
+        "tested_sha": sha,
+        "verdict": aggregate,
+        "rc": 0 if aggregate == "GREEN" else 1,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "duration_s": time.monotonic() - started_monotonic,
+        "steps": steps,
+        "evidence_sha256": evidence_sha256,
+    }
+    _write_ps_sidecar(evidence_dir / "ps-result-v1.json", sidecar)
     print(f"VERDICT: {aggregate}")
     return 0 if aggregate == "GREEN" else 1
 
@@ -746,6 +871,90 @@ def _phase_entry(
     if phase == "PS":
         return state.get(f"ps.{repo}.{sha}", {})
     return state.get("phases", {}).get(phase, {})
+
+
+def _read_ps_sidecar(  # noqa: C901
+    state: dict[str, Any], repo: str, sha: str
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Before: a PS receipt identity and its pipeline state are available.
+    During: read the canonical sidecar and verify its structure, identity, and log hashes.
+    After: return the trusted sidecar or explicit fail-closed reasons.
+    """
+    state_path_value = state.get("state_path")
+    pipeline_id = state.get("pipeline_id")
+    if not isinstance(state_path_value, str) or not state_path_value:
+        return None, ["ps-sidecar-path-unreadable"]
+    path = (
+        Path(state_path_value).resolve().parent
+        / "presuite"
+        / repo
+        / "ps-result-v1.json"
+    )
+    try:
+        sidecar = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None, ["ps-sidecar-missing-or-corrupt"]
+    if not isinstance(sidecar, dict):
+        return None, ["ps-sidecar-corrupt"]
+    reasons: list[str] = []
+    if sidecar.get("repo") != repo:
+        reasons.append("ps-sidecar-repo-mismatch")
+    if sidecar.get("pipeline_id") != pipeline_id:
+        reasons.append("ps-sidecar-pipeline-mismatch")
+    if sidecar.get("tested_sha") != sha:
+        reasons.append("ps-sidecar-sha-mismatch")
+    verdict = sidecar.get("verdict")
+    if "verdict" not in sidecar:
+        reasons.append("ps-sidecar-verdict-missing")
+    elif not isinstance(verdict, str) or not verdict:
+        reasons.append("ps-sidecar-verdict-invalid")
+    rc = sidecar.get("rc")
+    if "rc" not in sidecar:
+        reasons.append("ps-sidecar-rc-missing")
+    elif isinstance(rc, bool) or not isinstance(rc, int):
+        reasons.append("ps-sidecar-rc-invalid")
+    if (
+        isinstance(verdict, str)
+        and bool(verdict)
+        and isinstance(rc, int)
+        and not isinstance(rc, bool)
+        and ((rc == 0) != (verdict == "GREEN"))
+    ):
+        reasons.append("ps-sidecar-verdict-rc-incoherent")
+    duration_s = sidecar.get("duration_s")
+    if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+        reasons.append("ps-sidecar-duration-invalid")
+    if not isinstance(sidecar.get("started_at"), str) or not isinstance(
+        sidecar.get("finished_at"), str
+    ):
+        reasons.append("ps-sidecar-timestamps-invalid")
+    steps = sidecar.get("steps")
+    evidence = sidecar.get("evidence_sha256")
+    if not isinstance(steps, list) or not isinstance(evidence, dict):
+        reasons.append("ps-sidecar-steps-invalid")
+    else:
+        expected_names = list(STEP_NAMES)
+        actual_names = [step.get("name") for step in steps if isinstance(step, dict)]
+        if actual_names != expected_names:
+            reasons.append("ps-sidecar-step-list-invalid")
+        evidence_dir = path.parent
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            name = step.get("name")
+            digest = step.get("evidence_sha256")
+            if name not in evidence or evidence.get(name) != digest:
+                reasons.append(f"ps-sidecar-evidence-index-mismatch:{name}")
+                continue
+            log_path = evidence_dir / f"{name}.log"
+            try:
+                actual_digest = hashlib.sha256(log_path.read_bytes()).hexdigest()
+            except OSError:
+                reasons.append(f"ps-sidecar-evidence-missing:{name}")
+                continue
+            if actual_digest != digest:
+                reasons.append(f"ps-sidecar-evidence-hash-mismatch:{name}")
+    return (sidecar if not reasons else None), reasons
 
 
 def _ps6b_observation(  # noqa: C901
@@ -904,8 +1113,9 @@ def _receipt_phase(  # noqa: C901
             missing[key] = "no-registrado-en-state.json"
 
     for key in ("verdict", "rc", "started_at", "finished_at"):
-        copy_state_field(key)
-    if phase in {"K", "L1", "PS"}:
+        if phase != "PS":
+            copy_state_field(key)
+    if phase in {"K", "L1"}:
         copy_state_field("duration_s")
     elif phase == "S":
         entry["duration_s"] = suite_duration
@@ -923,20 +1133,26 @@ def _receipt_phase(  # noqa: C901
             entry["sha256"] = None
             missing["sha256"] = "no-registrado-en-state.json"
     elif phase == "PS":
-        output = item.get("output")
-        entry["sha256"] = (
-            hashlib.sha256(output.encode("utf-8")).hexdigest()
-            if isinstance(output, str)
-            else None
-        )
-        if "output" not in item:
-            missing["sha256"] = "no-registrado-en-state.json"
+        sidecar, sidecar_reasons = _read_ps_sidecar(state, repo, sha)
+        if sidecar is None:
+            entry["sha256"] = None
+            missing["sidecar"] = ",".join(sidecar_reasons)
+        else:
+            entry["sha256"] = hashlib.sha256(
+                json.dumps(sidecar, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            entry["verdict"] = sidecar["verdict"]
+            entry["rc"] = sidecar["rc"]
+            entry["started_at"] = sidecar["started_at"]
+            entry["finished_at"] = sidecar["finished_at"]
+            entry["duration_s"] = sidecar["duration_s"]
     else:
         entry["sha256"] = item.get("sha256")
     if phase in {"K", "L1"}:
         entry["tested_sha"] = sha
     elif phase == "PS":
-        entry["tested_sha"] = item.get("sha", sha) if item else None
+        sidecar, _ = _read_ps_sidecar(state, repo, sha)
+        entry["tested_sha"] = sidecar.get("tested_sha") if sidecar else None
     elif phase == "S":
         entry["tested_sha"] = item.get("tested_sha")
         entry["started_at"] = suite_started
@@ -945,7 +1161,37 @@ def _receipt_phase(  # noqa: C901
         entry["tested_sha"] = sha
     if missing:
         entry["missing_reasons"] = missing
+    if phase in {"K", "L2"} and item.get("verdict") == "DECLARADO":
+        entry["declaration"] = item.get("declaration")
     return entry
+
+
+def _state_declaration_error(
+    state: dict[str, Any], project_root: Path, phase: str
+) -> str | None:
+    """Validate state-carried declaration metadata through the shared helper."""
+
+    item = state.get("phases", {}).get(phase)
+    if not isinstance(item, dict) or item.get("verdict") != "DECLARADO":
+        return None
+    declaration = item.get("declaration")
+    target_sha = state.get("sha_by_repo", {}).get("motor")
+    if not isinstance(declaration, dict) or not isinstance(target_sha, str):
+        return f"declaration {phase} incompleta"
+    result = declared_phase.load_and_validate(
+        project_root,
+        state.get("pipeline_id", ""),
+        phase,
+        target_sha,
+        artifact_path=declaration.get("artifact_path"),
+    )
+    if not result.ok:
+        return f"declaration {phase}: {result.reason}"
+    expected = result.metadata or {}
+    for field in ("artifact_path", "sha256", "user_message_id", "expires_at"):
+        if declaration.get(field) != expected.get(field):
+            return f"declaration {phase}.{field} no coincide con artefacto"
+    return None
 
 
 def _remote_verdict(
@@ -1021,6 +1267,13 @@ def _receipt(  # noqa: C901
             "reason": "remote-unreadable",
         }, 1
     derived_repo = auth._repo_from_url(url)
+    receipt_path = (
+        root
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / f"receipt_{derived_repo}_{sha}.json"
+    )
     reasons: list[str] = []
     baselines = state.get("remote_sha_by_repo")
     baseline = baselines.get(repo) if isinstance(baselines, dict) else None
@@ -1030,6 +1283,9 @@ def _receipt(  # noqa: C901
     suite_started = suite_record.get("started_at")
     suite_finished = suite_record.get("finished_at")
     suite_duration = suite_record.get("duration_s")
+    phase_names = ["K", "L1", "PS", "S", "PP"]
+    if isinstance(state.get("phases", {}).get("L2"), dict):
+        phase_names.append("L2")
     phases = {
         phase: _receipt_phase(
             state,
@@ -1041,7 +1297,7 @@ def _receipt(  # noqa: C901
             suite_duration,
             time.monotonic() - pp_started if pp_started is not None else None,
         )
-        for phase in ("K", "L1", "PS", "S", "PP")
+        for phase in phase_names
     }
     phases["PP"] = {
         "verdict": "PASS" if pp_ok else "FAIL",
@@ -1057,6 +1313,19 @@ def _receipt(  # noqa: C901
         ).hexdigest(),
         "tested_sha": sha,
     }
+    previous: dict[str, Any] = {}
+    try:
+        previous = json.loads(receipt_path.read_text(encoding="utf-8"))
+        previous_pp = previous.get("phases", {}).get("PP")
+    except (OSError, UnicodeError, json.JSONDecodeError, AttributeError):
+        previous_pp = None
+    if (
+        isinstance(previous_pp, dict)
+        and previous.get("sha40") == sha
+        and previous_pp.get("verdict") == ("PASS" if pp_ok else "FAIL")
+        and previous_pp.get("rc") == (0 if pp_ok else 1)
+    ):
+        phases["PP"] = previous_pp
     phrase_collector = getattr(auth, "collect_push_context", None)
     if callable(phrase_collector):
         try:
@@ -1081,8 +1350,18 @@ def _receipt(  # noqa: C901
         reasons.append("motor-sha-unreadable")
     if suite_started is None or suite_finished is None:
         reasons.append("suite-window-unreadable")
+    project_root = Path(state.get("project_root", root)).resolve()
+    for phase in ("K", "L2"):
+        declaration_error = _state_declaration_error(state, project_root, phase)
+        if declaration_error:
+            reasons.append(declaration_error)
     if not all(
-        item.get("verdict") in {"GREEN", "PASS"} and item.get("rc", 0) == 0
+        (item.get("verdict") in {"GREEN", "PASS"} and item.get("rc", 0) == 0)
+        or (
+            item.get("verdict") == "DECLARADO"
+            and item.get("rc", 0) == 0
+            and "declaration" in item
+        )
         for item in phases.values()
     ):
         reasons.append("phase-failed")
@@ -1092,18 +1371,15 @@ def _receipt(  # noqa: C901
         "repo": derived_repo,
         "sha40": sha,
         "remote_sha": remote_sha,
+        "motor_sha": motor_sha,
+        "project_root": str(project_root),
+        "pipeline_complete": state.get("status") == "CERRADO" and "L2" in phases,
         "verdict": verdict,
         "phases": phases,
     }
     if reasons:
         payload["reason"] = "; ".join(reasons)
-    path = (
-        root
-        / ".agent"
-        / "runtime"
-        / "pipeline_close"
-        / f"receipt_{derived_repo}_{sha}.json"
-    )
+    path = receipt_path
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         _backup_receipt(path)
@@ -1178,7 +1454,7 @@ def main(argv: list[str] | None = None) -> int:
             root,
             motor_root,
             args.sha,
-            args.state_json.parent / "presuite",
+            args.state_json.parent / "presuite" / args.repo,
             state,
         )
     return run_pp(args.repo, root, motor_root, args.sha, args.state_json)

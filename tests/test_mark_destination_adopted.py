@@ -4,7 +4,12 @@ import json
 import subprocess
 from pathlib import Path
 
-from scripts.mark_destination_adopted import mark_adopted
+from scripts.mark_destination_adopted import (
+    AdoptionReport,
+    Check,
+    _classification_prefixes_are_coherent,
+    mark_adopted,
+)
 
 
 def _write(path: Path, text: str) -> None:
@@ -49,6 +54,20 @@ def _valid_destination(project: Path, motor: Path) -> None:
     )
     _write(project / "PROJECT.md", "Ticket prefix: TST\n")
     _init_git(project)
+
+
+def test_classification_prefixes_are_coherent_with_project_md_bom(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "PROJECT.md").write_bytes("\ufeffTicket prefix: TST\n".encode())
+    report = AdoptionReport(project_root=project, motor_root=tmp_path / "motor")
+    report.checks.append(Check("motor_destination_link", True, {}))
+    report.checks.append(Check("project_ticket_prefix", True, {}))
+    link_data = {"ticket_prefix": "TST"}
+
+    assert _classification_prefixes_are_coherent(project, link_data, report) is True
 
 
 def test_mark_adopted_apply_writes_flag_after_all_gates_pass(tmp_path: Path) -> None:

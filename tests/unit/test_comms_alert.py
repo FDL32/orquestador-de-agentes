@@ -5209,3 +5209,8 @@ def test_wot146n_hueco_puestos_es_alerta_de_integridad(ca):
 def test_wot146n_claves_reales_hueco_puestos_son_integridad(ca, key):
     """C1: las claves concretas emitidas por el detector llegan como integridad."""
     assert ca.m.presentation_category(key) == "integridad"
+
+
+def test_wot146k_clave_hueco_ocioso_es_integridad(ca):
+    """D: las alertas por sesión ociosa usan la presentación de integridad."""
+    assert ca.m.presentation_category("hueco-ocioso-IM-1") == "integridad"

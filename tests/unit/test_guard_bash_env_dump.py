@@ -105,6 +105,172 @@ def test_os_environ_directed_access_and_complete_materialization():
     assert _run("env --null").returncode != 0
 
 
+def test_a5_01_python_aliases_and_formats():
+    blocked = [
+        'python -c "import os; e = os.environ; print(e)"',
+        'python -c "import os; a = os.environ; b = os.environ; print(b)"',
+        "python -c \"import os; print(f'{os.environ}')\"",
+        "python -c \"import os; print('%s' % os.environ)\"",
+        "python -c \"import os; print('{}'.format(os.environ))\"",
+    ]
+    assert all(_run(command).returncode == 2 for command in blocked)
+    allowed = [
+        "env | cut -d= -f1",
+        "python -c \"import os; e = os.environ.get('HOME'); print(e)\"",
+        "python -c \"import os; e = os.environ['HOME']; print(e)\"",
+        "python -c \"import os; print('%s' % os.environ.get('HOME'))\"",
+        "python -c \"import os; print('%s' % os.environ['HOME'])\"",
+        "python -c \"import os; print(f'{os.environ['HOME']}')\"",
+        "python -c \"import os; print(f'{os.environ.get('HOME')}')\"",
+    ]
+    assert all(_run(command).returncode == 0 for command in allowed)
+
+
+def test_a5_02_interpreters_and_wrappers():
+    blocked = [
+        "perl -e 'print %ENV'",
+        "perl -e 'use Data::Dumper; print Dumper(\\%ENV)'",
+        "ruby -e 'puts ENV'",
+        "ruby -e 'p ENV.to_h'",
+        'node -e "console.log(process.env)"',
+        'node -e "console.log(JSON.stringify(process.env))"',
+        "sudo -u runner printenv",
+        "xargs printenv",
+        "/usr/bin/printenv",
+        "/bin/printenv",
+    ]
+    assert all(_run(command).returncode == 2 for command in blocked)
+    allowed = [
+        "perl -e 'print keys %ENV'",
+        "ruby -e 'puts ENV.keys'",
+        "ruby -e \"puts ENV['HOME']\"",
+        "ruby -e \"p ENV['HOME']\"",
+        "ruby -e \"puts ENV.fetch('HOME')\"",
+        'node -e "console.log(Object.keys(process.env))"',
+        "sudo -u runner printenv | cut -d= -f1",
+    ]
+    assert all(_run(command).returncode == 0 for command in allowed)
+
+
+def test_a5_06_perl_ruby_node_per_statement():
+    blocked = [
+        "ruby -e 'x=ENV.keys; puts ENV'",
+        'node -e "x=Object.keys(process.env); console.log(process.env)"',
+        "perl -e 'print keys %ENV; print %ENV'",
+    ]
+    assert all(_run(command).returncode == 2 for command in blocked)
+    allowed = [
+        "ruby -e 'puts ENV.keys'",
+        'node -e "console.log(Object.keys(process.env))"',
+        "perl -e 'print keys %ENV'",
+    ]
+    assert all(_run(command).returncode == 0 for command in allowed)
+
+
+def test_a5_06b_newline_and_same_statement_adversarial():
+    blocked = [
+        "ruby -e 'x=ENV.keys\nputs ENV'",
+        'node -e "x=Object.keys(process.env)\nconsole.log(process.env)"',
+        "perl -e 'print keys %ENV\nprint %ENV'",
+        "ruby -e 'puts ENV unless ENV.keys.empty?'",
+        'node -e "x = Object.keys(process.env), console.log(process.env)"',
+    ]
+    assert all(_run(command).returncode == 2 for command in blocked)
+    allowed = [
+        "ruby -e 'puts ENV.keys'",
+        'node -e "console.log(Object.keys(process.env))"',
+        "perl -e 'print keys %ENV'",
+    ]
+    assert all(_run(command).returncode == 0 for command in allowed)
+
+
+def test_a5_03_mutations_prove_each_new_mechanism_has_teeth(tmp_path):
+    source = _HOOK.read_text(encoding="utf-8")
+    cases = {
+        "alias": 'python -c "import os; e = os.environ; print(e)"',
+        "fstring": "python -c \"import os; print(f'{os.environ}')\"",
+        "percent": "python -c \"import os; print('%s' % os.environ)\"",
+        "format": "python -c \"import os; print('{}'.format(os.environ))\"",
+        "perl": "perl -e 'print %ENV'",
+        "ruby": "ruby -e 'puts ENV'",
+        "node": 'node -e "console.log(process.env)"',
+        "newline": "ruby -e 'x=ENV.keys\nputs ENV'",
+        "same_statement": "ruby -e 'puts ENV unless ENV.keys.empty?'",
+        "sudo": "sudo -u runner printenv",
+        "xargs": "xargs printenv",
+        "absolute": "/usr/bin/printenv",
+    }
+    mutations = {
+        "alias": source.replace(
+            "expanded = _expand_python_aliases(code)", "expanded = code"
+        ),
+        "fstring": source.replace('re.compile(r"\\{\\s*os\\.environ\\s*\\}"),', ""),
+        "percent": source.replace(
+            're.compile(r"%\\s*os\\.environ(?!\\s*[.\\[])\\b"),', ""
+        ),
+        "format": source.replace(
+            're.compile(r"\\.format\\s*\\(\\s*os\\.environ\\s*\\)"),', ""
+        ),
+        "perl": source.replace("and _perl_dump(perl_code):", "and False:"),
+        "ruby": source.replace("and _ruby_dump(ruby_code):", "and False:"),
+        "node": source.replace("and _node_dump(node_code):", "and False:"),
+        "newline": source.replace("re.IGNORECASE | re.DOTALL,", "re.IGNORECASE,"),
+        "same_statement": source.replace(
+            """        re.search(r"\\b(?:puts|p|pp)\\s+ENV(?!\\s*[.\\[])\\b", statement)
+        or re.search(r"\\bENV\\.to_h\\b", statement)
+""",
+            """        not re.search(r"\\bENV\\.keys\\b", statement)
+        and (
+            re.search(r"\\b(?:puts|p|pp)\\s+ENV(?!\\s*[.\\[])\\b", statement)
+            or re.search(r"\\bENV\\.to_h\\b", statement)
+        )
+""",
+        ),
+        "sudo": source.replace(
+            'if wrapper in {"sudo", "xargs"}:',
+            "if False:",
+        ),
+        "xargs": source.replace(
+            "payload = _unwrap_wrapper_command(payload, wrapper)",
+            "payload = None",
+        ),
+        "absolute": source.replace(
+            "text = _normalize_command_path(text)", "text = text"
+        ),
+    }
+    for name, command in cases.items():
+        mutant_path = tmp_path / f"guard_{name}_mutant.py"
+        mutant_path.write_text(mutations[name], encoding="utf-8")
+        assert _run(command, mutant_path).returncode == 0, name
+        assert _run(command).returncode == 2, name
+
+
+def test_a5_04_new_payloads_never_emit_values(monkeypatch, capsys):
+    hook = _load(_HOOK, "guard_env_new_payloads_no_leaks")
+    payloads = [
+        'python -c "import os; e = os.environ; print(e)" # X=SECRET',
+        "python -c \"import os; print(f'{os.environ}')\" # SNTL_XYZ_9",
+        "perl -e 'print %ENV' # X=SECRET",
+        "ruby -e 'puts ENV' # SNTL_XYZ_9",
+        'node -e "console.log(process.env)" # X=SECRET',
+        "sudo -u runner printenv # SNTL_XYZ_9",
+        "xargs printenv # X=SECRET",
+        "/usr/bin/printenv # SNTL_XYZ_9",
+    ]
+    for command in payloads:
+        monkeypatch.setattr(
+            sys,
+            "stdin",
+            io.StringIO(
+                json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+            ),
+        )
+        with pytest.raises(SystemExit) as raised:
+            hook.main()
+        assert raised.value.code == 2
+        _assert_no_leak(capsys.readouterr().err)
+
+
 def test_c_05_diagnostic_does_not_echo_command_and_mutant_proves_it(tmp_path):
     command = "env | grep SNTL_XYZ_9"
     result = _run(command)

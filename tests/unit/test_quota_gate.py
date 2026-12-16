@@ -855,7 +855,12 @@ def _alta_args(rc, *, role="implantacion", code="IM-1"):
         generation=None,
         launched_by=None,
         worktree=None,
-        lentes_previstas=json.dumps(["lente-a", "lente-b"]),
+        lentes_previstas=json.dumps(
+            [
+                "opencode|nan/deepseek-v4-flash",
+                "opencode|nan/mimo-v2.6-flash",
+            ]
+        ),
         quota_gate_rc=rc,
         quota_gate_waiver=None,
     )

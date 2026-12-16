@@ -36,10 +36,10 @@ El contrato del auditor lo gobierna integramente `prompts/audit_agent_output.md`
 prompt NO lo reproduce, solo lo aplica al cierre de sesion. MODO read-only por
 defecto: audita y propone el cambio minimo; no parchea salvo instruccion explicita.
 
-### Dos modos: cierre FINAL vs mid-flight (WOT-2026-029c)
+### Tres modos: cierre FINAL, cierre FINAL-diferido por causa ajena y mid-flight (WOT-2026-029c)
 
 Este prompt esta escrito para el cierre FINAL de una sesion. Antes de correrlo,
-DECIDE en cual de los dos modos estas -- porque el Bloque 3 (cierre canonico) es
+DECIDE en cual de los tres modos estas -- porque el Bloque 3 (cierre canonico) es
 DESTRUCTIVO del estado de continuacion y no debe ejecutarse a mitad de vuelo:
 
 - **Cierre FINAL** (modo por defecto de este prompt): la sesion TERMINO, no queda
@@ -78,6 +78,24 @@ DESTRUCTIVO del estado de continuacion y no debe ejecutarse a mitad de vuelo:
   por definicion -> Bloques 1/2/2.5 SI, Bloque 3 NO. La seccion "Cuando NO usarlo"
   de abajo (ticket `IN_PROGRESS`) se refiere al Bloque 3, no a la auditoria.
 
+- **Cierre FINAL-diferido por causa ajena**: la sesion TERMINO y no queda trabajo
+  propio abierto, pero el Bloque 3 esta bloqueado por un gate en rojo cuya
+  propiedad es ajena y cuyo defecto ya esta fichado en OTRO ticket. cita por comando la
+  ficha viva del gate ajeno (ruta, id y salida verificable), registra
+  esa citacion en el parte de parada y deja constancia de que el Bloque 3 queda
+  diferido. Este modo no permite declarar un falso verde ni dejar la sesion abierta indefinidamente:
+  la sesion queda cerrada con el diferimiento explicito
+  y el seguimiento queda en la ficha ajena.
+
+  `--skip-gates` (WOT-2026-020i) no convierte este modo en un waiver. Degrada los
+  fallos bloqueantes de `prepush_check` a `rc=0`, como muestra
+  `.agent/agent_controller.py:7364` al reenviar el flag,
+  `scripts/session_closeout.py:3309` al pasarlo a prepush y
+  `scripts/prepush_check.py:5469` al devolver `0`. Pero NO cubre pasos bloqueantes
+  posteriores de `session_closeout` (roster, latido e hilo fallido), ni sustituye
+  la cita verificable de una ficha ajena. La ficha viva sigue siendo necesaria;
+  un waiver libre no es valido.
+
 Distincion con skills hermanas:
 - `system-health-audit` = salud de las 3 capas (es el Bloque 1 de esta pasada).
 - `audit-pipeline` = meta-auditoria post-pipeline TRANSVERSAL del backlog completo (TODOS los tickets cerrados, no uno solo).
@@ -94,7 +112,7 @@ Auditas el cierre de esta sesion como AUDITOR adversarial, no como narrador.
 
 CONTRATO: rige `prompts/audit_agent_output.md` (CEM v0) en su totalidad; no se reproduce aqui. En una frase operativa: rige `prompts/_shared/evidence_contract.md` (criterio y etiquetas de hallazgo), y responde con conclusiones + evidencia citada, no con volcados de archivos. Para los detalles del contrato (frontera del auditor, verificacion topologica, checklist esceptico, clasificacion CEM) lee el prompt fuente; no los repitas en tu reporte.
 
-REGLA DE PARADA (especifica de esta pasada de cierre): si cualquier gate sale en rojo, o si un hallazgo contradice una afirmacion previa del Builder/Manager, DETENTE. No avances a la promocion de memoria. Surfacea la contradiccion explicitamente (claim original vs evidencia real) en vez de taparla. La memoria solo se promociona sobre una sesion verde y reconciliada.
+REGLA DE PARADA (especifica de esta pasada de cierre): si cualquier gate sale en rojo, o si un hallazgo contradice una afirmacion previa del Builder/Manager, DETENTE. Si es rojo-propio, DETENTE y volver al Builder: no lo conviertas en un diferimiento. Si es rojo-ajeno ya fichado en una ficha viva y verificable, usa el tercer modo, cierre FINAL-diferido por causa ajena, con la cita por comando y el registro en el parte de parada. No avances a la promocion de memoria. Surfacea la contradiccion explicitamente (claim original vs evidencia real) en vez de taparla. La memoria solo se promociona sobre una sesion verde y reconciliada.
 
 Ejecuta en este orden y reporta por bloque:
 
@@ -594,9 +612,11 @@ PROPIEDAD DE ARTEFACTOS (quien escribe que, para evitar triple-write ciego):
 
 8.ter CIERRE DEL ESTADO DE LOS TICKETS TRABAJADOS (WOT-2026-026t). Los pasos 8 y 8.bis solo AÑADEN filas (follow-ups nuevos, fichas del inbox); ninguno cierra el estado de lo que ESTA sesion entrego. Ese hueco es el que produjo la fuga medida, asi que el cierre de estado es un paso PROPIO, no un efecto colateral de los anteriores.
    - **Cerrar un ticket es un TRASPASO, no un cambio de etiqueta.** Un estado terminal NO vive en la cola viva: la fila se MUEVE de `backlog.md` a `.agent/collaboration/_archive/backlog_done.md` con un estado terminal (`completed`/`done`/`closed`/`absorbed`/`superseded`/`blocked-final`/`not-pursued`) y su EVIDENCIA de aterrizaje en la celda `Reactivation` (`commit:<sha>`, o el ticket que lo absorbe). Escribir `completed` en la cola viva es la violacion que el gate bloquea.
+   - **Despues de mover la fila, ordena terminalizar SOLO el bloque del ticket archivado** en `.agent/planning/ticket_contracts.md`: usa un estado terminal del vocabulario canonico y anade una linea `closed:` o `Evidence:` con la misma evidencia de aterrizaje ya exigida. No inventes un commit ni toques bloques de otros tickets. Si el ticket no tiene bloque, registra literalmente `[8.ter contrato: <id> sin bloque]` y no lo pases al guard.
    - **El fallo SILENCIOSO es el inverso, y es el que se midio:** una fila archivada que conserva un estado VIVO es trabajo pendiente guardado como historia -- la cola no lo lista y el archivo lo declara pendiente, asi que queda invisible en LAS DOS superficies. Medido 2026-08-04: 18 filas asi (9 de 8 celdas y 9 mas rotas por un pipe, que ni el primer guard veia). Ninguna era trabajo perdido, pero todas llevaban semanas fuera de la vista. **Si el ticket NO esta entregado del todo, NO se archiva:** se queda en la cola viva con un estado vivo (`ready-for-review`, `completed-partial`, ...). Archivar "para dejarlo limpio" es justamente lo que crea la fuga.
    - **Sin evidencia de aterrizaje no se archiva.** Mismo umbral que el paso 8: el `commit:<sha>` debe ser ANCESTRO de HEAD, no un sha suelto. Comando exacto, con el repo explicito (un sha del motor NO se comprueba contra el destino): `git -C <repo_donde_vive_el_commit> merge-base --is-ancestor <sha> HEAD` -> `rc=0` significa que aterrizo. Para verificar la COLUMNA entera de una tacada existe `scripts/check_backlog_commits_landed.py`, que ademas conoce su propio denominador. Si el trabajo se hizo sin citar el id, dilo en `Reactivation` con un trigger estructurado (`condition:<slug>`) y su verificacion, en vez de inventar un commit.
    - **Verifica por comando, nunca de memoria:** `python <MOTOR_ROOT>/scripts/check_backlog_contract.py --project-root <repo_destino>` -> exit 0 obligatorio. El gate audita AMBAS superficies: rechaza terminal-en-cola-viva, estado-vivo-en-archivo y una etiqueta desconocida colandose como cierre (una errata como `competed` NO pasa por no ser un estado vivo).
+   - **Verifica tambien los contratos archivados por comando:** invoca exactamente `python <MOTOR_ROOT>/scripts/check_contract_backlog_reconcile.py --project-root <repo_destino> --require-terminal-for <id>...`, pasando SOLO los ids EXACTAMENTE archivados en este cierre, nunca ids de otro cierre. Exige `rc=0` y reporta el `rc` literal.
    - NO commitees (misma regla que 8 y 8.bis): lo commitea el humano/Manager.
 
 VALIDACION FINAL: `python .agent/agent_controller.py --validate --json --project-root <repo_destino>` -> exige `0 errors`. Reporta exit code real.

@@ -9,12 +9,14 @@ After: el modulo debe poder satisfacer la matriz sin modificar consumidores.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import shutil
 import subprocess
 import sys
 import textwrap
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -22,6 +24,50 @@ from scripts.flight import close_pipeline as cp
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _write_phase_declaration(
+    project_root: Path,
+    pipeline_id: str,
+    phase: str,
+    target_sha: str,
+    *,
+    user_message_id: str = "4d00825b-04bb-41b1-a450-50f428d579e2",
+    expires_at: str | None = None,
+) -> Path:
+    expires_at = (
+        expires_at or (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    )
+    payload = {
+        "schema": "pipeline-phase-declaration-v1",
+        "pipeline_id": pipeline_id,
+        "phase": phase,
+        "verdict": "DECLARADO",
+        "target_guard": {
+            "K": "check_retro_p13.py",
+            "L2": "check_pipeline_residues.py",
+        }[phase],
+        "target_sha": target_sha,
+        "reason": "decision humana trazable",
+        "user_message_id": user_message_id,
+        "expires_at": expires_at,
+    }
+    canonical = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    payload["sha256"] = hashlib.sha256(canonical).hexdigest()
+    path = (
+        project_root
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / pipeline_id
+        / "declarations"
+        / f"{phase}.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
 
 
 def _git(root: Path, *args: str) -> str:
@@ -184,6 +230,275 @@ def test_m04_unverifiable_phase_is_never_green(tmp_path, outcome):
     assert result.rc != 0
     data = json.loads(result.state_path.read_text(encoding="utf-8"))
     assert data["status"] != "CERRADO"
+
+
+def test_declared_phase_validates_canonical_artifact_and_rejects_each_boundary(
+    tmp_path,
+):
+    from scripts.flight import declared_phase
+
+    sha = "a" * 40
+    path = _write_phase_declaration(tmp_path, "p398b", "K", sha)
+    valid = declared_phase.load_and_validate(tmp_path, "p398b", "K", sha)
+    assert valid.ok
+    assert valid.path == path.resolve()
+
+    mutations = {
+        "hash": lambda data: data.__setitem__("sha256", "b" * 64),
+        "phase": lambda data: data.__setitem__("phase", "L2"),
+        "guard": lambda data: data.__setitem__("target_guard", "wrong.py"),
+        "sha": lambda data: data.__setitem__("target_sha", "c" * 40),
+        "uuid": lambda data: data.__setitem__("user_message_id", "TBD"),
+        "expiry": lambda data: data.__setitem__(
+            "expires_at", "2000-01-01T00:00:00+00:00"
+        ),
+    }
+    for label, mutate in mutations.items():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        mutate(data)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        result = declared_phase.load_and_validate(tmp_path, "p398b", "K", sha)
+        assert not result.ok, label
+        assert label in result.reason
+        _write_phase_declaration(tmp_path, "p398b", "K", sha)
+
+
+def test_default_phase_uses_declared_only_for_absent_guard_and_keeps_resume_order(
+    tmp_path,
+):
+    motor, destino = _context(tmp_path)
+    state_path = (
+        destino / ".agent" / "runtime" / "pipeline_close" / "p398b" / "state.json"
+    )
+    state = cp._new_state(destino, motor, "p398b", state_path)
+    sha = state["sha_by_repo"]["motor"]
+    _write_phase_declaration(destino, "p398b", "K", sha)
+    context = cp._make_context(destino, motor, "p398b", state_path)
+
+    result = cp._default_phase("K", context, state)
+
+    assert result["verdict"] == "DECLARADO"
+    assert result["rc"] == 0
+    assert result["declaration"]["artifact_path"] == str(
+        destino
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / "p398b"
+        / "declarations"
+        / "K.json"
+    )
+
+    declaration_path = (
+        destino
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / "p398b"
+        / "declarations"
+        / "K.json"
+    )
+    declaration_path.unlink()
+    blocked = cp._default_phase("K", context, state)
+    assert blocked["verdict"] == "NO_VERIFICABLE"
+    assert blocked["rc"] != 0
+    assert "declaration" in blocked["reason"]
+
+
+def test_is_satisfied_rejects_incomplete_declared_results():
+    """Before: DECLARADO results omit one required satisfaction invariant.
+    During: evaluate the predicate directly for invalid rc and declaration cases.
+    After: DECLARADO is not satisfied unless rc is zero and metadata is present.
+    """
+    assert not cp._is_satisfied(
+        {"verdict": "DECLARADO", "rc": 1, "declaration": {}}, "K"
+    )
+    assert not cp._is_satisfied({"verdict": "DECLARADO", "rc": 0}, "L2")
+
+
+def test_resume_pipeline_builds_l1_ps_s_plan_with_valid_declared_boundaries(
+    tmp_path, monkeypatch
+):
+    """Before: K and L2 have valid declarations in an interrupted pipeline.
+    During: invoke the production resume planner and intercept execution.
+    After: the real resume plan starts L1, then PS and S, without rerunning K.
+    """
+    motor, destino = _context(tmp_path)
+    pipeline_id = "resume-declared-order"
+    state_path = _state(destino, pipeline_id)
+    state = cp._new_state(destino, motor, pipeline_id, state_path)
+    context = cp._make_context(destino, motor, pipeline_id, state_path)
+    motor_sha = state["sha_by_repo"]["motor"]
+    _write_phase_declaration(destino, pipeline_id, "K", motor_sha)
+    _write_phase_declaration(destino, pipeline_id, "L2", motor_sha)
+    state["phases"]["K"] = cp._default_phase("K", context, state)
+    state["phases"]["L2"] = cp._default_phase("L2", context, state)
+    state["status"] = "BLOCKED"
+    state["current_phase"] = "L1"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    captured = {}
+
+    def capture_plan(current_state, current_context, plan, phase_runner):
+        del current_context, phase_runner
+        captured["plan"] = list(plan)
+        return cp.PipelineResult(1, state_path, current_state)
+
+    monkeypatch.setattr(cp, "_execute_plan", capture_plan)
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline_id,
+        phase_runner=_green_runner,
+    )
+
+    assert resumed.rc == 1
+    assert captured["plan"][:3] == ["L1", "PS", "S"]
+    assert "K" not in captured["plan"]
+
+
+def test_declared_finalization_writes_destination_only_and_keeps_motor_clean(tmp_path):
+    motor, destino, _ = _remote_repositories(tmp_path)
+    auth_path = motor / "scripts" / "flight" / "verify_user_authorization.py"
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "scripts" / "flight" / auth_path.name, auth_path)
+    (motor / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _git(motor, "add", str(auth_path.relative_to(motor)))
+    _git(motor, "add", ".gitignore")
+    _git(
+        motor,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "fixture authorization",
+    )
+    pipeline_id = "declared-receipt"
+    state_path = _state(destino, pipeline_id)
+    seed = cp._new_state(destino, motor, pipeline_id, state_path)
+    motor_sha = seed["sha_by_repo"]["motor"]
+    _write_phase_declaration(destino, pipeline_id, "K", motor_sha)
+    _write_phase_declaration(destino, pipeline_id, "L2", motor_sha)
+    stamp = destino / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(
+        json.dumps(
+            {
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "finished_at": "2026-01-01T00:01:00+00:00",
+                "duration_s": 60.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def runner(phase, context, state):
+        if phase in {"K", "L2"}:
+            return cp._default_phase(phase, context, state)
+        return _green_runner(phase, context, state)
+
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline_id,
+        phase_runner=runner,
+    )
+    assert result.rc == 0
+    receipts = list(
+        (destino / ".agent" / "runtime" / "pipeline_close").glob("receipt_*.json")
+    )
+    assert receipts
+    assert not list(
+        (motor / ".agent" / "runtime" / "pipeline_close").glob("receipt_*.json")
+    )
+    assert _git(motor, "status", "--porcelain") == ""
+
+
+def test_green_l2_finalization_writes_destination_receipt_with_l2(tmp_path):
+    motor, destino, _ = _remote_repositories(tmp_path)
+    auth_path = motor / "scripts" / "flight" / "verify_user_authorization.py"
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "scripts" / "flight" / auth_path.name, auth_path)
+    (motor / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _git(motor, "add", str(auth_path.relative_to(motor)))
+    _git(motor, "add", ".gitignore")
+    _git(
+        motor,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "fixture authorization",
+    )
+    stamp = destino / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(
+        json.dumps(
+            {
+                "started_at": "2026-01-01T00:00:00+00:00",
+                "finished_at": "2026-01-01T00:01:00+00:00",
+                "duration_s": 60.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="green-receipt",
+        phase_runner=_green_runner,
+    )
+    assert result.rc == 0
+    receipts = list(
+        (destino / ".agent" / "runtime" / "pipeline_close").glob("receipt_*.json")
+    )
+    assert receipts
+    receipt_data = json.loads(receipts[0].read_text(encoding="utf-8"))
+    assert receipt_data["phases"]["L2"]["verdict"] == "GREEN"
+
+
+def test_resume_revalidates_declared_artifact_before_satisfying_phase(tmp_path):
+    motor, destino = _context(tmp_path)
+    pipeline_id = "resume-declared"
+    state_path = _state(destino, pipeline_id)
+    seed = cp._new_state(destino, motor, pipeline_id, state_path)
+    motor_sha = seed["sha_by_repo"]["motor"]
+    _write_phase_declaration(destino, pipeline_id, "K", motor_sha)
+    _write_phase_declaration(destino, pipeline_id, "L2", motor_sha)
+
+    def runner(phase, context, state):
+        if phase in {"K", "L2"}:
+            return cp._default_phase(phase, context, state)
+        return _green_runner(phase, context, state)
+
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline_id,
+        phase_runner=runner,
+    )
+    assert initial.rc == 0
+    (
+        destino
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / pipeline_id
+        / "declarations"
+        / "K.json"
+    ).unlink()
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline_id,
+        phase_runner=runner,
+    )
+    assert resumed.rc == 1
+    assert resumed.state["status"] == "BLOCKED"
 
 
 def test_m05_destination_commit_returns_only_destination_to_ps(tmp_path):

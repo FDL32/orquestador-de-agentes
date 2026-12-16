@@ -23,6 +23,7 @@ produccion que ejecutar.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 
@@ -40,6 +41,10 @@ _DESIGN = _MOTOR_ROOT / "prompts" / "orchestrator_session_bootstrap_design.md"
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
+
+
+def _normal(text: str) -> str:
+    return " ".join(text.split())
 
 
 def test_agents_md_declares_flight_level_push() -> None:
@@ -113,3 +118,238 @@ def test_memory_upload_points_to_flight_push_policy_memory_contract() -> None:
     text = _read(_MEMORY_UPLOAD)
     assert ".agent/rules/common/flight_push_policy.md" in text
     assert "90b32f19-5a31-4673-99ec-a983d9d2905d" in text
+
+
+_PP_SECTION_START = "#### Procedimiento minimo de cierre manual y recibo PP"
+_PP_SECTION_END = "#### Extension: push a una rama con trafico concurrente"
+
+
+def _pp_section() -> str:
+    text = _read(_FLIGHT_PUSH_POLICY)
+    start = text.index(_PP_SECTION_START)
+    end = text.index(_PP_SECTION_END, start)
+    return text[start:end]
+
+
+def _pp_section_normal() -> str:
+    return _normal(_pp_section())
+
+
+def test_a01_pp_section_is_unique_with_seven_ordered_steps() -> None:
+    text = _read(_FLIGHT_PUSH_POLICY)
+    assert text.count(_PP_SECTION_START) == 1
+    section = _pp_section()
+    steps = re.findall(r"(?m)^(\d)\.\s", section)
+    assert steps == [str(n) for n in range(1, 8)]
+
+
+def test_a02_pp_section_keeps_order_and_names_k_l2_without_green() -> None:
+    section = _pp_section_normal()
+    idx_k = section.index("Si K o L2 no son verificables")
+    idx_l1 = section.index("L1, PS, S y PP")
+    assert idx_k < idx_l1
+    assert "nunca se presenta como cierre automatico GREEN" in section
+
+
+def test_a03_pp_section_receipt_root_and_handwritten_mark() -> None:
+    section = _pp_section_normal()
+    assert ".agent/runtime/pipeline_close/receipt_{derived_repo}_{sha}.json" in section
+    assert "escrito a mano" in section
+
+
+def test_a04_pp_section_requires_messageid_and_phrase_per_head() -> None:
+    section = _pp_section_normal()
+    assert "messageId" in section
+    assert "frase nueva" in section
+    assert "no se reutiliza" in section
+
+
+def test_a05_pp_section_declares_withdrawal_condition() -> None:
+    section = _pp_section_normal()
+    assert "WOT-2026-398b" in section
+    assert "WOT-2026-398c" in section
+    assert "integradas y verdes" in section
+    assert "no se decide por un messageId aislado" in section
+
+
+def test_a06_pp_section_has_no_placeholders_and_no_affirmative_green() -> None:
+    section = _pp_section_normal()
+    for marker in ("<", ">", "TODO", "POR_FIJAR", "MESSAGEID_USUARIO_PENDIENTE"):
+        assert marker not in section
+    negation_phrases = (
+        "no convierte el cierre manual en GREEN",
+        "nunca se presenta como cierre automatico GREEN",
+    )
+    for phrase in negation_phrases:
+        assert phrase in section
+    stripped = section
+    for phrase in negation_phrases:
+        stripped = stripped.replace(phrase, "")
+    assert "GREEN" not in stripped
+
+
+def test_u01_declaration_route_keeps_exactly_seven_steps() -> None:
+    section = _pp_section_normal()
+    route = ".agent/runtime/pipeline_close/{pipeline_id}/declarations/{phase}.json"
+    assert route in section
+    for segment in ("pipeline_close", "{pipeline_id}", "declarations", "{phase}.json"):
+        assert segment in section
+    steps = re.findall(r"(?m)^(\d)\.\s", _pp_section())
+    assert steps == [str(n) for n in range(1, 8)]
+
+
+def test_u02_policy_schema_matches_declared_phase() -> None:
+    from scripts.flight import declared_phase
+
+    section = _pp_section_normal()
+    assert "declared_phase.SCHEMA" in section
+    assert declared_phase.SCHEMA == "pipeline-phase-declaration-v1"
+    assert declared_phase.SCHEMA in section
+
+
+def test_u03_declarations_are_only_for_guard_absent_k_or_l2() -> None:
+    section = _pp_section_normal()
+    assert "lector canonico valida K/L2 como `DECLARADO`" in section
+    assert 'reason == "guard-absent"' in section
+    assert "guard automatico esta ausente" in section
+    assert "si el guard automatico existe y falla, no lo sustituye" in section
+
+
+def test_u04_authority_fields_match_declared_phase_source() -> None:
+    from scripts.flight import declared_phase
+
+    section = _pp_section_normal()
+    anchor = "los diez campos de autoridad que load_and_validate exige al cierre:"
+    start = section.index(anchor)
+    authority_sentence = section[start : section.index(".", start) + 1]
+    fields = (
+        "schema",
+        "pipeline_id",
+        "phase",
+        "verdict",
+        "target_guard",
+        "target_sha",
+        "reason",
+        "user_message_id",
+        "expires_at",
+        "sha256",
+    )
+    assert "`verdict` (`DECLARADO`)" in authority_sentence
+    source = Path(declared_phase.__file__).read_text(encoding="utf-8")
+    for field in fields:
+        assert f"`{field}`" in authority_sentence
+        assert f'"{field}"' in source
+
+
+def test_u05_withdrawal_waits_for_both_follow_ups_without_obsolete_claim() -> None:
+    section = _pp_section_normal()
+    assert (
+        "unicamente cuando WOT-2026-398b y WOT-2026-398c esten integradas y verdes"
+        in section
+    )
+    assert "recibo reproducible deje de requerir escritura manual" in section
+    assert "la retirada no se decide por un messageId aislado" in section
+    assert "WOT-2026-398b no esta integrada" not in section
+
+
+def test_u06_new_policy_text_keeps_negative_green_and_placeholder_controls() -> None:
+    section = _pp_section_normal()
+    for marker in ("<", ">", "TODO", "POR_FIJAR", "MESSAGEID_USUARIO_PENDIENTE"):
+        assert marker not in section
+    allowed_negations = (
+        "no convierte el cierre manual en GREEN",
+        "nunca se presenta como cierre automatico GREEN",
+    )
+    stripped = section
+    for phrase in allowed_negations:
+        assert phrase in section
+        stripped = stripped.replace(phrase, "")
+    assert "GREEN" not in stripped
+
+
+_TBETA_SECTION_START = "#### Política operativa de 24 h post-push (WOT-2026-369e)"
+_MEMORY_SECTION_START = "#### Memoria del cierre de pipeline"
+
+
+def _tbeta_section() -> str:
+    text = _read(_FLIGHT_PUSH_POLICY)
+    start = text.index(_TBETA_SECTION_START)
+    return text[start:]
+
+
+def _tbeta_section_normal() -> str:
+    return _normal(_tbeta_section())
+
+
+def test_b01_tbeta_section_is_unique_with_eight_ordered_steps_distinct_from_239z() -> (
+    None
+):
+    text = _read(_FLIGHT_PUSH_POLICY)
+    assert text.count(_TBETA_SECTION_START) == 1
+    section = _tbeta_section()
+    steps = re.findall(r"(?m)^(\d)\.\s", section)
+    assert steps == [str(n) for n in range(1, 9)]
+    assert text.index(_TBETA_SECTION_START) > text.index(_PP_SECTION_START)
+
+
+def test_b02_tbeta_requires_one_phrase_per_repo_for_exact_head() -> None:
+    section = _tbeta_section_normal()
+    assert (
+        "una frase literal por repositorio: una para el motor y otra para el destino,"
+        " ambas vinculadas al HEAD exacto"
+    ) in section
+
+
+def test_b03_tbeta_remote_advance_requires_new_phrase() -> None:
+    section = _tbeta_section_normal()
+    assert "remoto avanzó" in section
+    assert "non-fast-forward" in section
+    assert "non-fast-forward, se exige una frase nueva" in section
+    assert "no se reutiliza" in section
+
+
+def test_b04_tbeta_suite_watchdog_no_false_green() -> None:
+    section = _tbeta_section_normal()
+    for marker in ("<", ">", "TODO", "POR_FIJAR", "MESSAGEID_USUARIO_PENDIENTE"):
+        assert marker not in section
+    negation_phrases = (
+        "no se presenta como GREEN",
+        "nunca se declara GREEN afirmativo",
+    )
+    for phrase in negation_phrases:
+        assert phrase in section
+    stripped = section
+    for phrase in negation_phrases:
+        stripped = stripped.replace(phrase, "")
+    assert "GREEN" not in stripped
+
+
+def test_b05_tbeta_remits_to_t_alfa_and_127g_without_new_guard() -> None:
+    section = _tbeta_section_normal()
+    assert "WOT-2026-369d" in section
+    assert "WOT-2026-127g" in section
+    assert "remite" in section
+    assert "scripts/" not in section
+
+
+def test_b06_tbeta_memory_and_grouped_push_tied_to_authorization() -> None:
+    section = _tbeta_section_normal()
+    assert "memoria consolidada" in section
+    assert "sin autorizacion de push vigente hoy" in section
+    assert "se autoriza el push" not in section
+    assert "push realizado" not in section
+    assert "push en curso" not in section
+    assert "push único y agrupado" in section
+    assert "autorización humana explícita" in section
+
+
+def test_tbeta_section_outside_memory_block_has_no_messageid_placeholder() -> None:
+    text = _read(_FLIGHT_PUSH_POLICY)
+    memory_start = text.index(_MEMORY_SECTION_START)
+    pp_start = text.index(_PP_SECTION_START)
+    tbeta_start = text.index(_TBETA_SECTION_START)
+    tbeta_end = tbeta_start + len(_tbeta_section())
+    assert memory_start < pp_start < tbeta_start
+    assert tbeta_start >= pp_start or tbeta_end <= memory_start
+    assert "\n" + _MEMORY_SECTION_START not in _tbeta_section()
+    assert "MESSAGEID_USUARIO_PENDIENTE" not in _tbeta_section()

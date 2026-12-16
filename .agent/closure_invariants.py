@@ -160,6 +160,53 @@ def _latest_real_builder_exit(event_bus, plan_id: str):
     return None
 
 
+def _has_worked_ticket_events(event_bus, plan_id: str) -> BusTicketEventState:
+    """Return whether the ticket has bus evidence beyond bootstrap.
+
+    Before: ``event_bus`` may contain no events, only the supervisor's
+        mechanical bootstrap event, real work events, or unreadable history.
+    During: reads the ticket history once and treats only a dictionary payload
+        whose ``source`` is exactly ``"bootstrap"`` as mechanical evidence.
+        Malformed/non-dictionary payloads count as real evidence when readable.
+    After: returns ``WITHOUT_EVENTS`` for no events or bootstrap-only history,
+        ``WITH_EVENTS`` when any other event exists, and ``READ_FAILED`` when
+        the history cannot be read.
+    """
+    try:
+        events = event_bus.read_events(ticket_id=plan_id)
+    except Exception:
+        return BusTicketEventState.READ_FAILED
+    if any(
+        not (
+            isinstance(event.payload, dict)
+            and event.payload.get("source") == "bootstrap"
+        )
+        for event in events
+    ):
+        return BusTicketEventState.WITH_EVENTS
+    return BusTicketEventState.WITHOUT_EVENTS
+
+
+def _has_only_bootstrap_evidence(event_bus, plan_id: str) -> bool:
+    """Return whether readable ticket history contains bootstrap evidence only.
+
+    Before: the caller has already established that the worked-evidence
+        predicate returned ``WITHOUT_EVENTS``.
+    During: reads the same ticket history for warning classification and
+        requires at least one event, all with the exact bootstrap source.
+    After: returns ``True`` only for bootstrap-only history; read failures and
+        malformed payloads return ``False`` so they cannot downgrade errors.
+    """
+    try:
+        events = event_bus.read_events(ticket_id=plan_id)
+    except Exception:
+        return False
+    return bool(events) and all(
+        isinstance(event.payload, dict) and event.payload.get("source") == "bootstrap"
+        for event in events
+    )
+
+
 def check_post_closure_built_exit(
     event_bus, plan_id: str, log_status: str
 ) -> tuple[list[str], list[str]]:
@@ -174,7 +221,7 @@ def check_post_closure_built_exit(
     warnings: list[str] = []
     builder_exit = _latest_real_builder_exit(event_bus, plan_id)
     if not builder_exit:
-        state = bus_has_ticket_events(event_bus, plan_id)
+        state = _has_worked_ticket_events(event_bus, plan_id)
         if state is BusTicketEventState.READ_FAILED:
             errors.append(
                 f"INVARIANT: bus read FAILED while checking BUILDER_EXIT for "
@@ -184,6 +231,11 @@ def check_post_closure_built_exit(
         elif state is BusTicketEventState.WITH_EVENTS:
             errors.append(
                 f"INVARIANT: Missing BUILDER_EXIT event for ticket {plan_id} in state {log_status}"
+            )
+        elif _has_only_bootstrap_evidence(event_bus, plan_id):
+            warnings.append(
+                f"Ticket {plan_id} has only bootstrap evidence in the bus; "
+                "cannot verify BUILDER_EXIT"
             )
         else:
             warnings.append(
@@ -235,7 +287,7 @@ def check_post_closure_state_changed(
     warnings: list[str] = []
     state_event = event_bus.latest_event(ticket_id=plan_id, event_type="STATE_CHANGED")
     if not state_event:
-        state = bus_has_ticket_events(event_bus, plan_id)
+        state = _has_worked_ticket_events(event_bus, plan_id)
         if state is BusTicketEventState.READ_FAILED:
             errors.append(
                 f"INVARIANT: bus read FAILED while checking STATE_CHANGED for "
@@ -245,6 +297,11 @@ def check_post_closure_state_changed(
         elif state is BusTicketEventState.WITH_EVENTS:
             errors.append(
                 f"INVARIANT: Missing STATE_CHANGED event for ticket {plan_id}"
+            )
+        elif _has_only_bootstrap_evidence(event_bus, plan_id):
+            warnings.append(
+                f"Ticket {plan_id} has only bootstrap evidence in the bus; "
+                "cannot verify STATE_CHANGED"
             )
         else:
             warnings.append(

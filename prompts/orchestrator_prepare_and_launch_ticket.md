@@ -78,6 +78,7 @@ Objetivo: `ticket_contract` congelable + `work_plan.md` + turno regenerado.
    con rc=0.
 3. Congela (`status: frozen`) solo si el audit anterior no dejo BLOCKER vivo.
 4. Escribe `work_plan.md` a partir del contrato congelado.
+   Obligatorio: incluye `.agent/planning/ticket_contracts.md` -- y `CIERRE_PARCIAL_<ticket>.md` si este ticket lo produce en su propio directorio de trabajo -- en los Files Likely Touched del `work_plan.md`, con la ruta como primer token entre backticks de su propio bullet (ej.: una linea que empieza, sin prefijo, por la ruta entre backticks: `.agent/planning/ticket_contracts.md`); si falta, `--mark-ready` bloqueara con `[ERROR] ... checkpoint has files outside Files Likely Touched: .agent/planning/ticket_contracts.md`.
 5. Audita el `work_plan.md` ya escrito con **`prompts/audit_ticket_contract.md`**
    (es el HERMANO del paso 2, NO el mismo prompt — audita madurez operativa,
    no intencion; ver cabecera de `audit_cf_ticket_contract.md:8-20`).

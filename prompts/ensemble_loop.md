@@ -389,8 +389,9 @@ el bucle `INSUFICIENTE` y no vale como gobierno.
 
 Para cada lente pedida: `backend_key`, proveedor, resultado (`util`, `mudo`, `transport-failed`,
 `sin-cuota`, `bloqueada-privacidad`, `sustituida-por-<bk>`, `sustituida-por-BA01`) y si cuenta como
-independiente. Al final: lentes independientes conseguidas frente al minimo exigido, y el veredicto de cada
-una.
+independiente. Por cada nonce, declara `pedidas`, `vivas` y `perdidas`; no presentes la rama como
+completa cuando `completa=false`. Al final: lentes independientes conseguidas frente al minimo exigido,
+y el veredicto de cada una.
 
 ## 7. Uso minimo
 

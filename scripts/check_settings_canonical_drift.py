@@ -25,11 +25,13 @@ The destination is never asked to execute a command or resync itself.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 
 try:
@@ -268,3 +270,104 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+class ProjectSettingsEvaluation(NamedTuple):
+    """Resultado del gate de settings del proyecto activo.
+
+    Before: `project_root` y `motor_root` apuntan a raices de filesystem
+        resolubles; el proyecto puede o no declarar `.claude/settings.json`.
+    During: se clasifica la presencia y legibilidad del settings y, cuando es
+        posible, se ejecuta el gate de portabilidad del motor.
+    After: devuelve un estado explicito para que el adaptador pueda distinguir
+        PASS, FAIL, NO_VERIFICABLE y SKIP sin inferirlo desde texto.
+    """
+
+    status: str
+    passed: bool
+    is_blocking: bool
+    skipped: bool
+    output: str
+
+
+def evaluate_project_settings(
+    project_root: Path, motor_root: Path
+) -> ProjectSettingsEvaluation:
+    """Evaluate the active project's canonical Claude settings file.
+
+    Before: `project_root` is the project under prepush evaluation and
+        `motor_root` contains the reusable portability gate.
+    During: read and parse the project's settings before invoking the gate,
+        then run that gate with the current Python interpreter.
+    After: return a blocking result for every present-file failure or unknown,
+        an explicit PASS for canonical settings, or a non-blocking SKIP when
+        the project has no settings file.
+    """
+    settings_path = project_root / ".claude" / "settings.json"
+    if not settings_path.exists():
+        return ProjectSettingsEvaluation(
+            status="SKIP",
+            passed=True,
+            is_blocking=False,
+            skipped=True,
+            output=f"SKIP: sin .claude/settings.json en {settings_path}",
+        )
+
+    try:
+        json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return ProjectSettingsEvaluation(
+            status="NO_VERIFICABLE",
+            passed=False,
+            is_blocking=True,
+            skipped=False,
+            output=f"NO_VERIFICABLE: settings ilegible al parsear {settings_path}: {exc}",
+        )
+
+    gate_script = motor_root / "scripts" / "check_claude_settings_portability.py"
+    if not gate_script.exists():
+        return ProjectSettingsEvaluation(
+            status="NO_VERIFICABLE",
+            passed=False,
+            is_blocking=True,
+            skipped=False,
+            output=f"NO_VERIFICABLE: gate script ausente: {gate_script}",
+        )
+
+    try:
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, str(gate_script), str(settings_path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return ProjectSettingsEvaluation(
+            status="NO_VERIFICABLE",
+            passed=False,
+            is_blocking=True,
+            skipped=False,
+            output=f"NO_VERIFICABLE: gate NO EJECUTABLE ({exc})",
+        )
+
+    if result.returncode == 0:
+        return ProjectSettingsEvaluation(
+            status="PASS",
+            passed=True,
+            is_blocking=True,
+            skipped=False,
+            output=f"PASS: settings canonicos verificados en {settings_path}",
+        )
+
+    command = f"python {gate_script} {settings_path}"
+    return ProjectSettingsEvaluation(
+        status="FAIL",
+        passed=False,
+        is_blocking=True,
+        skipped=False,
+        output=(
+            f"FAIL: gate rc={result.returncode} para {settings_path}\n"
+            f"stdout:\n{result.stdout or ''}\n"
+            f"comando reproducible: {command}"
+        ),
+    )

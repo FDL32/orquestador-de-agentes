@@ -645,7 +645,7 @@ def test_alta_dry_run_prints_session_without_writing(tmp_path):
         "--started",
         "now",
         "--status",
-        "ACTIVE",
+        "ACTIVA",
         "--nota",
         "hello",
         "--by",
@@ -726,6 +726,319 @@ def test_alta_rejects_duplicate_code(tmp_path):
     assert "sesion duplicada" in result.stderr
 
 
+def test_alta_claim_persists_identity_and_repeated_consumption_is_explicit(
+    tmp_path,
+):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(registry)
+    args = [
+        "alta",
+        "--code",
+        "IM-CLAIM-1",
+        "--role",
+        "orquestadora",
+        "--slot",
+        "slot-claim",
+        "--thread-id",
+        "thread-claim-1",
+        "--started",
+        "2026-12-16T10:00:00+00:00",
+        "--status",
+        "ACTIVA",
+        "--ticket",
+        "WOT-2026-387c",
+        "--generation",
+        "7",
+        "--by",
+        "test",
+        "--reason",
+        "claim",
+        "--apply",
+    ]
+
+    first = run_cli(registry, *args, ledger=ledger)
+    second = run_cli(registry, *args, ledger=ledger)
+
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 4
+    assert "claim ya consumido" in second.stderr
+    sessions = json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+    assert len(sessions) == 1
+    assert {
+        key: sessions[0][key] for key in ("ticket", "role", "threadId", "generation")
+    } == {
+        "ticket": "WOT-2026-387c",
+        "role": "orquestadora",
+        "threadId": "thread-claim-1",
+        "generation": "7",
+    }
+
+
+def test_alta_rejects_repeated_thread_id_with_distinct_claim_identity(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(registry)
+    common = [
+        "alta",
+        "--role",
+        "orquestadora",
+        "--slot",
+        "slot-thread-claim",
+        "--thread-id",
+        "thread-reused-claim",
+        "--started",
+        "2026-12-16T10:00:00+00:00",
+        "--status",
+        "ACTIVA",
+        "--generation",
+        "1",
+        "--by",
+        "test",
+        "--reason",
+        "thread-claim",
+        "--apply",
+    ]
+
+    first = run_cli(
+        registry,
+        *common,
+        "--code",
+        "IM-THREAD-CLAIM-A",
+        "--ticket",
+        "WOT-2026-387c",
+        ledger=ledger,
+    )
+    second = run_cli(
+        registry,
+        *common,
+        "--code",
+        "IM-THREAD-CLAIM-B",
+        "--ticket",
+        "WOT-2026-388c",
+        ledger=ledger,
+    )
+
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 4
+    assert "claim ya consumido" in second.stderr
+    assert "threadId=thread-reused-claim" in second.stderr
+
+
+def test_alta_rejects_incompatible_active_ticket_role_claim(tmp_path):
+    registry = tmp_path / "registry.json"
+    write_registry(
+        registry,
+        [
+            {
+                **session("IM-CLAIM-OLD"),
+                "role": "orquestadora",
+                "ticket": "WOT-2026-387c",
+                "generation": "1",
+                "status": "ACTIVA",
+            }
+        ],
+    )
+    result = run_cli(
+        registry,
+        "alta",
+        "--code",
+        "IM-CLAIM-NEW",
+        "--role",
+        "orquestadora",
+        "--slot",
+        "slot-claim-new",
+        "--thread-id",
+        "thread-claim-new",
+        "--started",
+        "2026-12-16T10:00:00+00:00",
+        "--status",
+        "ACTIVA",
+        "--ticket",
+        "WOT-2026-387c",
+        "--generation",
+        "2",
+        "--by",
+        "test",
+        "--reason",
+        "claim-conflict",
+    )
+
+    assert result.returncode == 4
+    assert "claim activo incompatible" in result.stderr
+    assert len(json.loads(registry.read_text(encoding="utf-8"))["sessions"]) == 1
+
+
+def test_alta_expired_claim_releases_at_exact_clock_boundary_without_erasing_evidence(
+    tmp_path, monkeypatch
+):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(
+        registry,
+        [
+            {
+                **session("IM-CLAIM-EXPIRED"),
+                "role": "orquestadora",
+                "ticket": "WOT-2026-387c",
+                "generation": "1",
+                "claim_expires_at": "2026-12-16T10:00:00+00:00",
+                "status": "ACTIVA",
+            }
+        ],
+    )
+    roster = tmp_path / "roster.json"
+    write_roster(roster)
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE,
+        "_now",
+        lambda: "2026-12-16T10:00:00+00:00",
+    )
+    result = _REGISTRY_OPS_MODULE.main(
+        [
+            "alta",
+            "--code",
+            "IM-CLAIM-NEW",
+            "--role",
+            "orquestadora",
+            "--slot",
+            "slot-claim-new",
+            "--thread-id",
+            "thread-claim-new",
+            "--started",
+            "2026-12-16T10:00:00+00:00",
+            "--status",
+            "ACTIVA",
+            "--ticket",
+            "WOT-2026-387c",
+            "--generation",
+            "2",
+            "--by",
+            "test",
+            "--reason",
+            "claim-expired",
+            "--apply",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--roster",
+            str(roster),
+        ]
+    )
+
+    assert result == 0
+    sessions = json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+    assert [item["code"] for item in sessions] == [
+        "IM-CLAIM-EXPIRED",
+        "IM-CLAIM-NEW",
+    ]
+    assert sessions[0]["claim_expires_at"] == "2026-12-16T10:00:00+00:00"
+
+
+def test_registry_rejects_duplicate_active_ticket_role_claim_clearly(tmp_path):
+    registry = tmp_path / "registry.json"
+    write_registry(
+        registry,
+        [
+            {
+                **session("IM-CLAIM-1"),
+                "role": "orquestadora",
+                "ticket": "WOT-2026-387c",
+                "generation": "1",
+                "status": "ACTIVA",
+            },
+            {
+                **session("IM-CLAIM-2"),
+                "role": "orquestadora",
+                "threadId": "thread-claim-2",
+                "ticket": "WOT-2026-387c",
+                "generation": "2",
+                "status": "ACTIVA",
+            },
+        ],
+    )
+    result = run_cli(
+        registry,
+        "nota",
+        "--code",
+        "IM-CLAIM-1",
+        "--nota",
+        "no debe escribir",
+        "--by",
+        "test",
+        "--reason",
+        "duplicate-claim",
+    )
+
+    assert result.returncode == 2
+    assert "ticket/rol duplicado" in result.stderr
+
+
+def test_alta_roster_gate_runs_inside_registry_lock(tmp_path, monkeypatch):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry)
+    write_roster(roster)
+    events = []
+
+    class TrackingLock:
+        def __init__(self, path):
+            self.path = path
+            self.committed = False
+
+        def __enter__(self):
+            events.append("lock-enter")
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            events.append("lock-exit")
+            return None
+
+    def gate(_roster):
+        assert events == ["lock-enter"]
+        events.append("gate")
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_RegistryLock", TrackingLock)
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_check_roster_gate", gate)
+    result = _REGISTRY_OPS_MODULE.main(
+        [
+            "alta",
+            "--code",
+            "IM-CLAIM-LOCK",
+            "--role",
+            "orquestadora",
+            "--slot",
+            "slot-claim-lock",
+            "--thread-id",
+            "thread-claim-lock",
+            "--started",
+            "2026-12-16T10:00:00+00:00",
+            "--status",
+            "ACTIVA",
+            "--ticket",
+            "WOT-2026-387c",
+            "--generation",
+            "1",
+            "--by",
+            "test",
+            "--reason",
+            "lock-order",
+            "--apply",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--roster",
+            str(roster),
+        ]
+    )
+
+    assert result == 0
+    assert events == ["lock-enter", "gate", "lock-exit"]
+
+
 def test_asiento_dry_run_changes_only_transition_fields(tmp_path):
     registry = tmp_path / "registry.json"
     write_registry(registry, [session()])
@@ -768,6 +1081,134 @@ def test_asiento_apply_preserves_brief_and_updates_fields(tmp_path):
     assert updated["status"] == "SETTLED"
     assert updated["worktree"] == "tree-2"
     assert updated["brief"] == "preserve me"
+
+
+_EVIDENCIA_OCIOSO_FIELDS = (
+    "listo_at",
+    "p28_closed_at",
+    "j5_drained_at",
+    "disparador_integracion",
+    "disparador_cumplido_at",
+)
+
+
+@pytest.mark.parametrize("field", _EVIDENCIA_OCIOSO_FIELDS)
+def test_asiento_evidencia_fecha_no_iso_rechaza_sin_mutar_registry(tmp_path, field):
+    """h-01: una fecha no ISO se rechaza antes de escribir el registry."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [session()])
+    before = registry.read_bytes()
+    payload = json.dumps({"date": "ayer", "fuente": "builder"})
+
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-1",
+        "--" + field.replace("_", "-"),
+        payload,
+        "--by",
+        "b",
+        "--reason",
+        "r",
+        "--apply",
+        cwd=ROOT,
+    )
+
+    assert result.returncode == _REGISTRY_OPS_MODULE.RC_INVALID
+    assert ".date" in result.stderr
+    assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize("field", _EVIDENCIA_OCIOSO_FIELDS)
+def test_asiento_evidencia_fecha_offset_no_utc_rechaza_sin_mutar_registry(
+    tmp_path, field
+):
+    """O1 (lentes BA256/BA273): el consumidor (_hueco_ocioso_clock) solo
+    acepta offset UTC; el escritor debe rechazar cualquier otro offset en
+    vez de persistir una evidencia que el detector descartaria en silencio.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [session()])
+    before = registry.read_bytes()
+    payload = json.dumps({"date": "2026-12-15T10:00:00+02:00", "fuente": "builder"})
+
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-1",
+        "--" + field.replace("_", "-"),
+        payload,
+        "--by",
+        "b",
+        "--reason",
+        "r",
+        "--apply",
+        cwd=ROOT,
+    )
+
+    assert result.returncode == _REGISTRY_OPS_MODULE.RC_INVALID
+    assert ".date" in result.stderr
+    assert registry.read_bytes() == before
+
+
+@pytest.mark.parametrize("field", _EVIDENCIA_OCIOSO_FIELDS)
+def test_asiento_evidencia_fuente_faltante_rc2_sin_mutar_registry(tmp_path, field):
+    """h-09: una fuente ausente se rechaza con rc 2 sin escribir el registry."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [session()])
+    before = registry.read_bytes()
+    payload = json.dumps({"date": "2026-12-15T10:00:00+00:00"})
+
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-1",
+        "--" + field.replace("_", "-"),
+        payload,
+        "--by",
+        "b",
+        "--reason",
+        "r",
+        "--apply",
+        cwd=ROOT,
+    )
+
+    assert result.returncode == _REGISTRY_OPS_MODULE.RC_INVALID
+    assert registry.read_bytes() == before
+
+
+def test_asiento_j5_drained_at_es_independiente(tmp_path):
+    """h-06 parcial: j5_drained_at puede asentarse sin las otras evidencias."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [session()])
+    payload = {
+        "date": "2026-12-15T10:00:00+00:00",
+        "fuente": "builder",
+    }
+
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-1",
+        "--j5-drained-at",
+        json.dumps(payload),
+        "--by",
+        "b",
+        "--reason",
+        "r",
+        "--apply",
+        cwd=ROOT,
+    )
+
+    assert result.returncode == 0
+    updated = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert updated["j5_drained_at"] == payload
+    assert "listo_at" not in updated
+    assert "p28_closed_at" not in updated
 
 
 @pytest.mark.parametrize("command", ["asiento", "nota"])
@@ -4849,14 +5290,14 @@ def test_triaje_cell_requirements_reuse_checker_regexes_and_keep_cell_immutable(
 
 
 _WOT_183C_LENSES = [
-    "antigravity|gemini-3.8-flash-high",
-    "opencode|deepseek-v4.1-flash-free",
+    "opencode|nan/deepseek-v4-flash",
+    "opencode|nan/mimo-v2.6-flash",
 ]
 _WOT_183C_LENSES_JSON = json.dumps(_WOT_183C_LENSES)
 _WOT_183C_EXAMPLE = (
     "--lentes-previstas "
-    '\'["antigravity|gemini-3.8-flash-high",'
-    '"opencode|deepseek-v4.1-flash-free"]\''
+    '\'["opencode|nan/deepseek-v4-flash",'
+    '"opencode|nan/mimo-v2.6-flash"]\''
 )
 
 
@@ -5060,6 +5501,347 @@ def test_wot_2026_183c_m06_celda_rechaza_antes_que_lentes(tmp_path, apply):
     _assert_wot_183c_rejected_without_writes(result, registry, ledger, before)
     assert "alta de IM/TR exige celda" in result.stderr
     assert "--lentes-previstas" not in result.stderr
+
+
+def test_wot_2026_183j_rechaza_lentes_de_escalera_no_primeras(tmp_path):
+    """Reject copied lenses that are eligible but not the first two."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    write_registry(registry)
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/qwen4-35b-a3b",
+                "opencode|nan/deepseek-v4-flash",
+            ]
+        ),
+        ledger=ledger,
+    )
+    assert result.returncode == 2
+    assert "dos primeras elegibles" in result.stderr
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+
+
+def test_wot_2026_183j_m102_mutated_staircase_accepts_new_rejects_old(tmp_path):
+    """Before: the real agents.json defines the current lens staircase.
+
+    During: clone the real fixture, move two eligible backend keys to the
+        front of ``asignaciones.lentes_p34.candidatos``, and run the same alta
+        twice with that mutated file: once with its new first pair and once
+        with the old pair.
+    After: the dynamic assignment accepts the new pair (rc 0) and rejects the
+        stale pair (rc 2, ``dos primeras elegibles``); a hardcoded staircase
+        would fail this mutant-control test.
+    """
+    registry = tmp_path / "registry.json"
+    agents = tmp_path / "agents-mutated.json"
+    write_registry(registry)
+    source = Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
+    document = json.loads(source.read_text(encoding="utf-8"))
+    candidates = document["asignaciones"]["lentes_p34"]["candidatos"]
+    moved = {"BA267", "BA273"}
+    document["asignaciones"]["lentes_p34"]["candidatos"] = [
+        *[candidate for candidate in candidates if candidate["backend_key"] in moved],
+        *[
+            candidate
+            for candidate in candidates
+            if candidate["backend_key"] not in moved
+        ],
+    ]
+    agents.write_text(json.dumps(document), encoding="utf-8")
+    common = [
+        *_wot_183c_alta_args(),
+        "--agents-json",
+        str(agents),
+    ]
+    new_pair = json.dumps(
+        [
+            "opencode|nan/glm5.3-flash",
+            "opencode|nan/qwen4-35b-a3b",
+        ]
+    )
+    accepted = run_cli(
+        registry,
+        *common,
+        "--lentes-previstas",
+        new_pair,
+        ledger=tmp_path / "accepted.jsonl",
+    )
+    assert accepted.returncode == 0
+
+    rejected = run_cli(
+        registry,
+        *common,
+        "--lentes-previstas",
+        _WOT_183C_LENSES_JSON,
+        ledger=tmp_path / "rejected.jsonl",
+    )
+    assert rejected.returncode == 2
+    assert "dos primeras elegibles" in rejected.stderr
+
+
+def test_wot_2026_183j_m102_skips_repeated_family_from_mutated_fixture(tmp_path):
+    """Before: the staircase must count at most one candidate per family.
+
+    During: clone the real agents fixture, add a second GLM backend key after
+        BA267, and move that family plus Qwen to the front of the staircase.
+    After: the expected GLM/Qwen pair is accepted because the duplicate GLM
+        is skipped; removing the family de-duplication makes this test fail.
+    """
+    registry = tmp_path / "registry.json"
+    agents = tmp_path / "agents-repeated-family.json"
+    write_registry(registry)
+    source = Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
+    document = json.loads(source.read_text(encoding="utf-8"))
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    candidates = document["asignaciones"]["lentes_p34"]["candidatos"]
+    original = next(
+        candidate for candidate in candidates if candidate["backend_key"] == "BA267"
+    )
+    duplicate_key = "BA267_DUPLICATE"
+    duplicate_backend = json.loads(json.dumps(backend_keys["BA267"]))
+    backend_keys[duplicate_key] = duplicate_backend
+    duplicate_profile = json.loads(
+        json.dumps(
+            next(
+                profile
+                for profile in document["ensemble_profiles"].values()
+                if profile.get("backend_key") == "BA267"
+            )
+        )
+    )
+    duplicate_profile["backend_key"] = duplicate_key
+    document["ensemble_profiles"]["challenger_opencode_glm_flash_nan_duplicate"] = (
+        duplicate_profile
+    )
+    duplicate_candidate = json.loads(json.dumps(original))
+    duplicate_candidate["backend_key"] = duplicate_key
+    ba267 = next(
+        candidate for candidate in candidates if candidate["backend_key"] == "BA267"
+    )
+    ba273 = next(
+        candidate for candidate in candidates if candidate["backend_key"] == "BA273"
+    )
+    document["asignaciones"]["lentes_p34"]["candidatos"] = [
+        ba267,
+        duplicate_candidate,
+        ba273,
+        *[
+            candidate
+            for candidate in candidates
+            if candidate["backend_key"] not in {"BA267", "BA273"}
+        ],
+    ]
+    agents.write_text(json.dumps(document), encoding="utf-8")
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--agents-json",
+        str(agents),
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/glm5.3-flash",
+                "opencode|nan/qwen4-35b-a3b",
+            ]
+        ),
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 0
+
+
+def test_wot_2026_183j_rechaza_lente_de_la_familia_autor(tmp_path):
+    """Before: a TR author resolves to DeepSeek in the frozen assignment.
+
+    During: create the hashed TR cell and request DeepSeek/MiMo as the two
+        planned lenses.
+    After: rc 2 rejects the author family directly because DeepSeek is not an
+        eligible reviewer lens for that cell.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    args = _wot_183c_alta_args(role="triaje")
+    cell_index = args.index("--celda")
+    del args[cell_index : cell_index + 2]
+    args.extend(
+        [
+            "--celda-de",
+            "tr",
+            "--orden-message-id",
+            "9c01c011-e0c0-414e-87a7-df5b5c02f32c",
+            "--motivo",
+            "celda TR canonica",
+            "--lentes-previstas",
+            _WOT_183C_LENSES_JSON,
+        ]
+    )
+    result = run_cli(registry, *args, ledger=tmp_path / "ledger.jsonl")
+    assert result.returncode == 2
+    assert "dos primeras elegibles" in result.stderr
+
+
+def test_wot_2026_183j_rechaza_motivo_de_salto_fuera_del_enum(tmp_path):
+    """Before: skip reasons are a closed contract.
+
+    During: pass a non-enumerated reason to the alta parser.
+    After: rc 2 rejects the value before accepting the planned lenses.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        _WOT_183C_LENSES_JSON,
+        "--lentes-previstas-motivo",
+        "orden_usuario",
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 2
+    assert "invalid choice" in result.stderr
+
+
+def test_wot_2026_183j_rechaza_salto_ordenado_sin_motivo(tmp_path):
+    """Before: a later pair can be in staircase order yet still need a reason.
+
+    During: request MiMo/GLM in their real staircase order without a skip
+        reason.
+    After: rc 2 reports ``dos primeras elegibles`` rather than an order error.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/mimo-v2.6-flash",
+                "opencode|nan/glm5.3-flash",
+            ]
+        ),
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 2
+    assert "dos primeras elegibles" in result.stderr
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_alta_excepcion_por_orden_m8(tmp_path, apply):
+    """Reject any order message used as a ladder exception until M8 exists."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    write_registry(registry)
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--orden-message-id",
+        "cualquier-message-id",
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/mimo-v2.6-flash",
+                "opencode|nan/glm5.3-flash",
+            ]
+        ),
+        "--lentes-previstas-motivo",
+        "gate",
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert result.returncode == 2
+    assert (
+        "excepcion M8 no disponible: el registro de ordenes del usuario "
+        "(WOT-2026-369g) aun no existe"
+    ) in result.stderr
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+
+
+def test_wot_2026_183j_acepta_salto_con_motivo_valido(tmp_path):
+    """Accept an eligible later pair when the declared skip reason is valid."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/mimo-v2.6-flash",
+                "opencode|nan/glm5.3-flash",
+            ]
+        ),
+        "--lentes-previstas-motivo",
+        "gate",
+        "--apply",
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 0
+    stored = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert stored["lentes_previstas"] == [
+        "opencode|nan/mimo-v2.6-flash",
+        "opencode|nan/glm5.3-flash",
+    ]
+
+
+def test_wot_2026_183j_legacy_cell_records_author_family_unverifiable(tmp_path):
+    """A deprecated cell warns and records unknown author family, still enforcing order."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/mimo-v2.6-flash",
+                "opencode|nan/glm5.3-flash",
+            ]
+        ),
+        "--lentes-previstas-motivo",
+        "gate",
+        "--apply",
+    )
+    assert result.returncode == 0
+    assert "familia_autor NO VERIFICABLE" in result.stderr
+    stored = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert stored["familia_autor"] == "NO VERIFICABLE"
+
+
+def test_wot_2026_183j_hashed_cell_excludes_author_family(tmp_path):
+    """The author family comes from the frozen assignment, never the reviewer."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    args = _wot_183c_alta_args()
+    cell_index = args.index("--celda")
+    del args[cell_index : cell_index + 2]
+    args.extend(
+        [
+            "--celda-de",
+            "im",
+            "--orden-message-id",
+            "9c01c011-e0c0-414e-87a7-df5b5c02f32c",
+            "--motivo",
+            "celda canonica",
+            "--lentes-previstas",
+            json.dumps(
+                [
+                    "opencode|nan/deepseek-v4-flash",
+                    "opencode|nan/mimo-v2.6-flash",
+                ]
+            ),
+        ]
+    )
+    result = run_cli(registry, *args, ledger=tmp_path / "ledger.jsonl")
+    assert result.returncode == 0
+    assert "familia_autor NO VERIFICABLE" not in result.stderr
 
 
 @pytest.mark.parametrize("apply", [False, True])
@@ -5575,7 +6357,7 @@ def test_wot146n_alta_rechaza_ticket_distinto_del_brief_real(tmp_path):
     write_registry(registry)
     before = registry.read_bytes()
     args = _wot_183c_alta_args(role="implantacion", with_cell=True)
-    args += ["--lentes-previstas", json.dumps(["lente-a", "lente-b"])]
+    args += ["--lentes-previstas", _WOT_183C_LENSES_JSON]
     args += ["--brief", "diseno/im1/BRIEF_IM1_200a_revision_v1.md", "--apply"]
     result = run_cli(
         registry, *args, ledger=tmp_path / "l.jsonl", roster=tmp_path / "r.json"
@@ -5592,7 +6374,7 @@ def test_wot146n_alta_acepta_ticket_sin_letra(tmp_path, brief_ticket, rc_ok):
     write_registry(registry)
     args = _wot_183c_alta_args(role="implantacion", with_cell=True)
     args[args.index("--ticket") + 1] = "WOT-2026-256"
-    args += ["--lentes-previstas", json.dumps(["lente-a", "lente-b"])]
+    args += ["--lentes-previstas", _WOT_183C_LENSES_JSON]
     args += ["--brief", f"diseno/im/BRIEF_IM417_{brief_ticket}_v1.md"]  # dry-run
     result = run_cli(
         registry, *args, ledger=tmp_path / "l.jsonl", roster=tmp_path / "r.json"

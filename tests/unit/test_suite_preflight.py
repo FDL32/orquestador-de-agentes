@@ -1,0 +1,1600 @@
+"""Acceptance tests for WOT-2026-370a preflight candidate discovery."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+import scripts.flight.suite_preflight as sp  # noqa: E402
+
+
+def _git(repo: Path, *args: str) -> str:
+    """Run a deterministic Git fixture command and return stdout."""
+    result = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def _write_history(path: Path, rows: list[dict]) -> None:
+    """Write JSONL history rows exactly as the production reader consumes them."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+
+
+def _write_producer_registry(repo: Path, content: str) -> None:
+    """Create the producer-registry fixture consumed by preflight tests."""
+    registry = repo / ".agent" / "config" / "producer_registry.yaml"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(content, encoding="utf-8")
+
+
+def _write_registry_guard_test(repo: Path) -> str:
+    """Create the node-id selected by producer-registry citations."""
+    test_file = repo / "tests" / "unit" / "test_check_producer_registry.py"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text(
+        "def test_registry_guard():\n    assert True\n", encoding="utf-8"
+    )
+    return "tests/unit/test_check_producer_registry.py::test_registry_guard"
+
+
+def _init_fixture_git(repo: Path, *paths: str) -> None:
+    """Initialize Git so production test census sees the fixture tests."""
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    if paths:
+        _git(repo, "add", *paths)
+        _git(repo, "commit", "-q", "-m", "initial")
+
+
+def _green_row(sha: str, *, finished_at: str = "2026-12-12T10:00:00+00:00") -> dict:
+    """Build the canonical full-suite green row used by fixture tests.
+
+    Before: ``sha`` identifies the commit tested by a successful full suite.
+    During: populate the exact fields consumed by the preflight green predicate.
+    After: return a serializable row suitable for ``last-run.json`` or JSONL.
+    """
+    return {
+        "status": "finished",
+        "exit_code": 0,
+        "level": "all",
+        "args_mode": "default_discovery",
+        "tested_commit_sha": sha,
+        "finished_at": finished_at,
+    }
+
+
+def test_b01_tests_since_green_includes_changed_and_added_test_files(
+    tmp_path: Path,
+) -> None:
+    """Discover changed and added test files from the last green commit.
+
+    Before: a fixture repository has a green base commit and two later test-file changes.
+    During: run preflight with the ordinary diff source empty to isolate the new source.
+    After: both file paths and their node-ids are included from ``tests_since_green``.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    existing = repo / "tests" / "test_existing.py"
+    existing.parent.mkdir(parents=True)
+    existing.write_text("def test_existing():\n    assert True\n", encoding="utf-8")
+    _init_fixture_git(repo, "tests/test_existing.py")
+    green_sha = _git(repo, "rev-parse", "HEAD")
+
+    existing.write_text(
+        "def test_existing():\n    assert True\n\n\ndef test_changed():\n    assert True\n",
+        encoding="utf-8",
+    )
+    added = repo / "tests" / "test_added.py"
+    added.write_text("def test_added():\n    assert True\n", encoding="utf-8")
+    _git(repo, "add", "tests/test_existing.py", "tests/test_added.py")
+    _git(repo, "commit", "-q", "-m", "change tests")
+
+    last_run = tmp_path / "last-run.json"
+    last_run.write_text(json.dumps(_green_row(green_sha)) + "\n", encoding="utf-8")
+    report = sp.run_preflight(
+        repo,
+        base=green_sha,
+        history_path=tmp_path / "run_history.jsonl",
+        last_run_path=last_run,
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+
+    source = report["sources"]["tests_since_green"]
+    assert source["status"] == "included"
+    assert source["sha"] == green_sha
+    assert source["files"] == ["tests/test_added.py", "tests/test_existing.py"]
+    assert "tests/test_existing.py::test_changed" in report["candidates"]
+    assert "tests/test_added.py::test_added" in report["candidates"]
+
+
+def test_b01b_tests_since_green_is_empty_when_green_equals_head_or_has_no_test_diff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keep valid empty green-baseline evidence from forcing a partial verdict.
+
+    Before: one fixture has ``verde == HEAD`` and another has only a non-test
+        commit after the green baseline.
+    During: isolate the new source by making the other five sources included
+        with no tests, then run preflight for both repository states.
+    After: both reports preserve the green SHA, expose an empty source, and
+        remain ``VERDE`` rather than treating the empty diff as an evidence gap.
+    """
+    included = {
+        "status": "included",
+        "tests": [],
+        "files": [],
+        "cause": "stub",
+    }
+    monkeypatch.setattr(
+        sp,
+        "_latest_failure_source",
+        lambda *args, **kwargs: included.copy(),
+    )
+    monkeypatch.setattr(sp, "_source_diff", lambda *args, **kwargs: included.copy())
+    monkeypatch.setattr(
+        sp, "_source_importers", lambda *args, **kwargs: included.copy()
+    )
+    monkeypatch.setattr(
+        sp, "_source_non_py_consumers", lambda *args, **kwargs: included.copy()
+    )
+    monkeypatch.setattr(
+        sp, "_source_producer_citations", lambda *args, **kwargs: included.copy()
+    )
+
+    same_head_repo = tmp_path / "same-head"
+    same_head_repo.mkdir()
+    (same_head_repo / "source.txt").write_text("base\n", encoding="utf-8")
+    _init_fixture_git(same_head_repo, "source.txt")
+    same_head_green_sha = _git(same_head_repo, "rev-parse", "HEAD")
+    same_head_last_run = tmp_path / "same-head-last-run.json"
+    same_head_last_run.write_text(
+        json.dumps(_green_row(same_head_green_sha)) + "\n", encoding="utf-8"
+    )
+    same_head_report = sp.run_preflight(
+        same_head_repo,
+        history_path=tmp_path / "same-head-history.jsonl",
+        last_run_path=same_head_last_run,
+        output_path=tmp_path / "same-head-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+
+    same_head_source = same_head_report["sources"]["tests_since_green"]
+    assert same_head_source["status"] == "empty"
+    assert "sha" in same_head_source
+    assert same_head_source["sha"] == same_head_green_sha
+    assert same_head_source["tests"] == []
+    assert same_head_source["files"] == []
+    assert same_head_report["verdict"] == "VERDE"
+
+    non_test_repo = tmp_path / "non-test-diff"
+    non_test_repo.mkdir()
+    (non_test_repo / "source.txt").write_text("base\n", encoding="utf-8")
+    _init_fixture_git(non_test_repo, "source.txt")
+    non_test_green_sha = _git(non_test_repo, "rev-parse", "HEAD")
+    (non_test_repo / "source.txt").write_text("changed\n", encoding="utf-8")
+    _git(non_test_repo, "add", "source.txt")
+    _git(non_test_repo, "commit", "-q", "-m", "change non-test file")
+    non_test_last_run = tmp_path / "non-test-last-run.json"
+    non_test_last_run.write_text(
+        json.dumps(_green_row(non_test_green_sha)) + "\n", encoding="utf-8"
+    )
+    non_test_report = sp.run_preflight(
+        non_test_repo,
+        history_path=tmp_path / "non-test-history.jsonl",
+        last_run_path=non_test_last_run,
+        output_path=tmp_path / "non-test-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+
+    non_test_source = non_test_report["sources"]["tests_since_green"]
+    assert non_test_source["status"] == "empty"
+    assert "sha" in non_test_source
+    assert non_test_source["sha"] == non_test_green_sha
+    assert non_test_source["tests"] == []
+    assert non_test_source["files"] == []
+    assert non_test_report["verdict"] == "VERDE"
+
+
+def test_b02_tests_since_green_is_partial_without_any_green_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Treat absent or non-green history as an explicit evidence gap.
+
+    Before: no last-run artifact exists and history contains no qualifying green row.
+    During: build a discovery-only report with no changed-file override.
+    After: the new source is partial, contributes no tests, and makes the verdict partial.
+    """
+    history = tmp_path / "run_history.jsonl"
+    _write_history(history, [{"status": "started", "level": "all"}])
+    report = sp.run_preflight(
+        tmp_path,
+        history_path=history,
+        last_run_path=tmp_path / "missing-last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+
+    source = report["sources"]["tests_since_green"]
+    assert source["status"] == "partial"
+    assert source["tests"] == []
+    assert source["sha"] is None
+    assert report["verdict"] == "PARCIAL"
+    assert "sin verde" in source["cause"]
+
+    included = {
+        "status": "included",
+        "tests": [],
+        "files": [],
+        "cause": "stub",
+    }
+    monkeypatch.setattr(
+        sp,
+        "_latest_failure_source",
+        lambda *args, **kwargs: included.copy(),
+    )
+    monkeypatch.setattr(sp, "_source_diff", lambda *args, **kwargs: included.copy())
+    monkeypatch.setattr(
+        sp, "_source_importers", lambda *args, **kwargs: included.copy()
+    )
+    monkeypatch.setattr(
+        sp, "_source_non_py_consumers", lambda *args, **kwargs: included.copy()
+    )
+    monkeypatch.setattr(
+        sp,
+        "_source_producer_citations",
+        lambda *args, **kwargs: included.copy(),
+    )
+    isolated_report = sp.run_preflight(
+        tmp_path,
+        history_path=history,
+        last_run_path=tmp_path / "missing-last-run-isolated.json",
+        output_path=tmp_path / "last-preflight-isolated.json",
+        changed_files=[],
+        execute=False,
+    )
+
+    assert isolated_report["sources"]["tests_since_green"]["status"] == "partial"
+    assert isolated_report["verdict"] == "PARCIAL"
+
+
+def test_b03_only_default_discovery_full_suite_rows_are_green(tmp_path: Path) -> None:
+    """Apply every field of the canonical green-row predicate.
+
+    Before: history has focal, explicit-args, and fully qualifying rows.
+    During: resolve the newest acceptable row through the fallback history reader.
+    After: the two non-green rows are rejected and the qualifying row is selected.
+    """
+    history = tmp_path / "run_history.jsonl"
+    rows = [
+        _green_row("focal-sha", finished_at="2026-12-12T08:00:00+00:00")
+        | {"level": "focal"},
+        _green_row("explicit-sha", finished_at="2026-12-12T09:00:00+00:00")
+        | {"args_mode": "explicit_args"},
+        _green_row("failed-sha", finished_at="2026-12-12T11:00:00+00:00")
+        | {"exit_code": 5},
+        _green_row("default-sha", finished_at="2026-12-12T07:00:00+00:00"),
+    ]
+    _write_history(history, rows)
+
+    sha, cause = sp._latest_green_commit(tmp_path / "missing-last-run.json", history)
+
+    assert sha == "default-sha"
+    assert "fallback de run_history" in cause
+
+
+def test_b04_unresolvable_and_non_ancestor_green_commits_are_partial(
+    tmp_path: Path,
+) -> None:
+    """Report unresolved and valid-but-unrelated green SHAs without raising.
+
+    Before: one last-run row names a missing SHA and another names a commit on a sibling branch.
+    During: evaluate both rows against the fixture repository HEAD.
+    After: each result is partial and clears ``sha`` because ancestry is unproven.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    source = repo / "source.txt"
+    source.write_text("base\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.txt")
+    main_branch = _git(repo, "branch", "--show-current")
+    _git(repo, "checkout", "-q", "-b", "sibling")
+    sibling = repo / "sibling.txt"
+    sibling.write_text("sibling\n", encoding="utf-8")
+    _git(repo, "add", "sibling.txt")
+    _git(repo, "commit", "-q", "-m", "sibling commit")
+    sibling_sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", main_branch)
+
+    history = tmp_path / "run_history.jsonl"
+    missing_last_run = tmp_path / "missing-sha.json"
+    missing_last_run.write_text(
+        json.dumps(_green_row("does-not-exist")) + "\n", encoding="utf-8"
+    )
+    missing = sp._source_tests_since_green(repo, "HEAD", history, missing_last_run)
+    assert missing["status"] == "partial"
+    assert missing["sha"] is None
+
+    non_ancestor_last_run = tmp_path / "non-ancestor.json"
+    non_ancestor_last_run.write_text(
+        json.dumps(_green_row(sibling_sha)) + "\n", encoding="utf-8"
+    )
+    non_ancestor = sp._source_tests_since_green(
+        repo, "HEAD", history, non_ancestor_last_run
+    )
+    assert non_ancestor["status"] == "partial"
+    assert non_ancestor["sha"] is None
+
+
+def test_b05_candidates_are_exactly_the_other_five_sources_without_green(
+    tmp_path: Path,
+) -> None:
+    """Keep the candidate set exact when the new source has no green baseline.
+
+    Before: a source module and its importing test are committed, with no green artifact.
+    During: compare candidates against the union of the five pre-existing sources.
+    After: tests_since_green contributes only partial status and no node-ids. This is the
+        set-exact control that ``test_a05_real_ancestor_cases_are_included_or_explicitly_partial``
+        does not cover because that test checks membership only.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "calc.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_calc.py").write_text(
+        "from src import calc\n\n\ndef test_add():\n    assert calc.add(1, 1) == 2\n",
+        encoding="utf-8",
+    )
+    _init_fixture_git(repo, "src/calc.py", "tests/test_calc.py")
+
+    report = sp.run_preflight(
+        repo,
+        history_path=tmp_path / "run_history.jsonl",
+        last_run_path=tmp_path / "missing-last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=["src/calc.py"],
+        execute=False,
+    )
+    other_sources = (
+        "previous_failures",
+        "diff",
+        "importers",
+        "non_py_consumers",
+        "producer_citations",
+    )
+    expected = {
+        test for name in other_sources for test in report["sources"][name]["tests"]
+    }
+    assert set(report["candidates"]) == expected
+    assert report["sources"]["tests_since_green"]["tests"] == []
+
+
+def test_b06_execute_false_does_not_invoke_candidate_runner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Preserve discovery-only execution semantics with the new source present.
+
+    Before: a changed test file would produce a candidate and the green baseline is absent.
+    During: replace the candidate runner and call preflight with ``execute=False``.
+    After: no candidate runner invocation occurs, so pytest cannot be launched.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    test_file = repo / "tests" / "test_candidate.py"
+    test_file.parent.mkdir()
+    test_file.write_text("def test_candidate():\n    assert True\n", encoding="utf-8")
+    calls: list[object] = []
+
+    def _unexpected_runner(*args: object, **kwargs: object) -> dict:
+        calls.append((args, kwargs))
+        return {"status": "green", "first_red": None}
+
+    monkeypatch.setattr(sp, "_run_candidates", _unexpected_runner)
+    sp.run_preflight(
+        repo,
+        history_path=tmp_path / "run_history.jsonl",
+        last_run_path=tmp_path / "missing-last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=["tests/test_candidate.py"],
+        execute=False,
+    )
+
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("label", "rows", "expected_status", "cause_fragment"),
+    [
+        (
+            "unordered_finished",
+            [
+                {
+                    "status": "finished",
+                    "level": "all",
+                    "finished_at": "2026-12-08T10:00:00+00:00",
+                    "failed_test_ids": ["tests/new.py::test_new"],
+                },
+                {
+                    "status": "finished",
+                    "level": "all",
+                    "finished_at": "2026-12-08T09:00:00+00:00",
+                    "failed_test_ids": ["tests/old.py::test_old"],
+                },
+            ],
+            "included",
+            "",
+        ),
+        (
+            "aborted",
+            [
+                {
+                    "status": "aborted",
+                    "level": "all",
+                    "finished_at": "2026-12-08T10:00:00+00:00",
+                    "failed_test_ids": ["tests/old.py::test_old"],
+                }
+            ],
+            "partial",
+            "aborted",
+        ),
+        ("absent", None, "partial", "ausente"),
+        (
+            "without_failures",
+            [
+                {
+                    "status": "finished",
+                    "level": "all",
+                    "finished_at": "2026-12-08T10:00:00+00:00",
+                    "failed_test_ids": [],
+                }
+            ],
+            "partial",
+            "fallos registrados",
+        ),
+    ],
+)
+def test_previous_failures_are_latest_by_finished_at_or_partial(
+    tmp_path: Path,
+    label: str,
+    rows: list[dict] | None,
+    expected_status: str,
+    cause_fragment: str,
+) -> None:
+    """Select the newest full-suite history row and never infer green from gaps."""
+    history = tmp_path / label / "run_history.jsonl"
+    if rows is not None:
+        _write_history(history, rows)
+
+    report = sp.run_preflight(
+        tmp_path,
+        history_path=history,
+        output_path=tmp_path / label / "last-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+    source = report["sources"]["previous_failures"]
+    assert source["status"] == expected_status
+    if label == "unordered_finished":
+        assert source["tests"] == ["tests/new.py::test_new"]
+        assert "tests/old.py::test_old" not in report["candidates"]
+    else:
+        assert cause_fragment in source["cause"]
+        assert report["verdict"] == "PARCIAL"
+
+
+def test_preflight_unions_failures_diff_tests_and_ast_importers(tmp_path: Path) -> None:
+    """The final list contains previous failures, changed tests and importers."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "changed.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "tests" / "test_changed.py").write_text(
+        "from src import changed\n\ndef test_changed():\n    assert changed.VALUE == 1\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_importer.py").write_text(
+        "from src import changed\n\ndef test_importer():\n    assert changed.VALUE == 1\n",
+        encoding="utf-8",
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    _git(
+        repo, "add", "src/changed.py", "tests/test_changed.py", "tests/test_importer.py"
+    )
+    _git(repo, "commit", "-q", "-m", "initial")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "src" / "changed.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _git(repo, "add", "src/changed.py")
+    _git(repo, "commit", "-q", "-m", "change")
+
+    last_run = repo / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    last_run.parent.mkdir(parents=True)
+    last_run.write_text(
+        json.dumps({"status": "finished", "exit_code": 0}), encoding="utf-8"
+    )
+    history = repo / "run_history.jsonl"
+    _write_history(
+        history,
+        [
+            {
+                "status": "finished",
+                "level": "all",
+                "finished_at": "2026-12-08T10:00:00+00:00",
+                "failed_test_ids": ["tests/test_previous.py::test_old"],
+            }
+        ],
+    )
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        history_path=history,
+        output_path=repo / "last-preflight.json",
+        execute=False,
+    )
+    assert "tests/test_previous.py::test_old" in report["candidates"]
+    assert "tests/test_changed.py::test_changed" in report["candidates"]
+    assert "tests/test_importer.py::test_importer" in report["candidates"]
+    assert report["sources"]["importers"]["status"] == "included"
+
+
+A05_CASES = (
+    # Included since WOT-2026-370d's non-py basename source: this diff
+    # changes .agent/config/agents.json, and test_guard_paths.py's own
+    # fixture helper (_make_agents_json) writes a throwaway local file with
+    # that same generic basename, which the textual scan cannot distinguish
+    # from a real reference (declared over-inclusion limit, see
+    # find_runtime_text_consumers docstring). Not a static import of
+    # encoding_guard either way.
+    (
+        "e0cd26a2",
+        "tests/test_guard_paths.py::TestWot2026052c::test_versioned_tree_has_no_protected_path_matches",
+        "included",
+    ),
+    # Included: this test file is in the current diff from the causal ancestor.
+    (
+        "83deebe6",
+        "tests/unit/test_152b2_link_readers_bom.py::test_no_strict_utf8_read_of_the_link_remains_in_scripts",
+        "included",
+    ),
+    # Included: AST imports scripts.backlog_db_compare/check_backlog_admission.
+    (
+        "dccf4d3a",
+        "tests/unit/test_backlog_db_compare_emit_recibo.py::test_m04_out_falla_cerrado_sin_tocar_corpus_ni_ficha",
+        "included",
+    ),
+    # Included since WOT-2026-370d's non-py basename source: this diff
+    # changes .agent/rules/common/flight_push_policy.md, and this node-id's
+    # OWN FILE (test_doc_arranque_frio_consistencia.py) contains a genuine
+    # literal reference to "flight_push_policy.md" in two sibling tests
+    # (test_bootstrap_ciclo_sin_push_por_ticket:93 and
+    # test_quickstart_push_policy_remission:118) -- a real textual
+    # dependency the AST importer source cannot see (path built by joining
+    # string components, never a single ".py"-importable module name). File
+    # granularity sweeps in every node-id of that file, same as the
+    # pre-existing AST importer source; this node-id has no static import of
+    # the changed flight scripts either way.
+    (
+        "9a467d51",
+        "tests/unit/test_doc_arranque_frio_consistencia.py::test_flight_supervision_unique_threshold_block",
+        "included",
+    ),
+    # Included: this test file is in the current diff from the causal ancestor.
+    (
+        "8cf82977",
+        "tests/unit/test_ensemble_dispatch.py::test_058y_ratio_is_the_adjudicated_option_b",
+        "included",
+    ),
+    # Included: this test file is in the current diff from the causal ancestor.
+    (
+        "5c3e678d",
+        "tests/unit/test_flight_stall_check.py::test_nan_m08_ritmo_24h_separado_del_periodo",
+        "included",
+    ),
+    # Included: this test file is in the current diff from the causal ancestor.
+    (
+        "48cc4660",
+        "tests/unit/test_memory_pyramid_reachability.py::test_d10_docs_name_both_family_commands_without_always_loaded_growth",
+        "included",
+    ),
+    # Included: AST imports run_pytest_safe through its test module path.
+    (
+        "76c44587",
+        "tests/unit/test_run_pytest_safe_251a.py::test_dry_run_writes_explanation_to_seal_and_history",
+        "included",
+    ),
+    # Included: this test file is in the current diff from the causal ancestor.
+    (
+        "9a467d51",
+        "tests/unit/test_session_close_roster_adoption.py::test_hermetic_close_passes_roster_and_latido_gates",
+        "included",
+    ),
+)
+
+
+def test_a05_real_ancestor_cases_are_included_or_explicitly_partial(
+    tmp_path: Path,
+) -> None:
+    """Exercise every causal commit case and document its static reachability."""
+    root = Path(__file__).resolve().parents[2]
+    for sha, nodeid, expected in A05_CASES:
+        assert _git(root, "cat-file", "-t", sha) == "commit"
+        report = sp.run_preflight(
+            root,
+            base=sha,
+            history_path=tmp_path / f"{sha}.jsonl",
+            last_run_path=tmp_path / "no-green-last-run.json",
+            output_path=tmp_path / f"{sha}.last-preflight.json",
+            execute=False,
+        )
+        if expected == "included":
+            assert nodeid in report["candidates"], (sha, report)
+        else:
+            assert nodeid not in report["candidates"], (sha, report)
+            assert report["verdict"] == "PARCIAL"
+            assert report["sources"]["previous_failures"]["status"] == "partial"
+
+
+def test_preflight_only_writes_last_preflight_and_preserves_three_seals(
+    tmp_path: Path,
+) -> None:
+    """A preflight report cannot mutate the canonical runner artifacts."""
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    last_run = runtime / "last-run.json"
+    last_log = runtime / "last-run.log"
+    history = runtime / "run_history.jsonl"
+    last_run.write_text('{"status":"finished","exit_code":0}\n', encoding="utf-8")
+    last_log.write_text("known log\n", encoding="utf-8")
+    history.write_text('{"status":"finished","level":"all"}\n', encoding="utf-8")
+    before = {path: path.read_bytes() for path in (last_run, last_log, history)}
+
+    output = runtime / "last-preflight.json"
+    report = sp.run_preflight(
+        tmp_path,
+        history_path=history,
+        output_path=output,
+        changed_files=[],
+        execute=False,
+    )
+    assert report["is_gate"] is False
+    assert output.exists()
+    assert {path: path.read_bytes() for path in before} == before
+
+    candidate = tmp_path / "tests" / "test_preflight_candidate.py"
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text(
+        "def test_preflight_candidate():\n    assert True\n", encoding="utf-8"
+    )
+    execute_before = {path: path.read_bytes() for path in before}
+    execute_output = runtime / "last-preflight-execute.json"
+    executed = sp.run_preflight(
+        tmp_path,
+        history_path=history,
+        output_path=execute_output,
+        changed_files=["tests/test_preflight_candidate.py"],
+        execute=True,
+    )
+    assert executed["execution"]["status"] == "green"
+    assert executed["execution"]["first_red"] is None
+    assert execute_output.exists()
+    assert {path: path.read_bytes() for path in before} == execute_before
+
+
+def test_preflight_default_output_preserves_three_seals(tmp_path: Path) -> None:
+    """The default report path is separate from all canonical runner seals."""
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    last_run = runtime / "last-run.json"
+    last_log = runtime / "last-run.log"
+    history = runtime / "run_history.jsonl"
+    last_run.write_text('{"status":"finished","exit_code":0}\n', encoding="utf-8")
+    last_log.write_text("known log\n", encoding="utf-8")
+    history.write_text('{"status":"finished","level":"all"}\n', encoding="utf-8")
+    seals = (last_run, last_log, history)
+    before = {path: path.read_bytes() for path in seals}
+
+    report = sp.run_preflight(
+        tmp_path,
+        history_path=history,
+        changed_files=[],
+        execute=False,
+    )
+
+    default_output = runtime / "last-preflight.json"
+    assert report["is_gate"] is False
+    assert default_output.exists()
+    assert {path: path.read_bytes() for path in seals} == before
+
+
+def test_preflight_rejects_canonical_runner_output_path(tmp_path: Path) -> None:
+    """A preflight report must never overwrite a canonical runner seal."""
+    runtime = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True)
+    last_run = runtime / "last-run.json"
+    history = runtime / "run_history.jsonl"
+    last_run.write_text('{"status":"finished","exit_code":0}\n', encoding="utf-8")
+    history.write_text('{"status":"finished","level":"all"}\n', encoding="utf-8")
+    before = last_run.read_bytes()
+
+    with pytest.raises(ValueError, match=r"last-run\.json"):
+        sp.run_preflight(
+            tmp_path,
+            history_path=history,
+            output_path=last_run,
+            changed_files=[],
+            execute=False,
+        )
+
+    assert last_run.read_bytes() == before
+
+
+def test_d01_history_missing_and_history_present_without_ids_are_distinguishable(
+    tmp_path: Path,
+) -> None:
+    """A pure call distinguishes an absent history from one without failed ids.
+
+    WOT-2026-370d d-01: a consumer must be able to branch on a structured
+    ``reason`` field without parsing the free-text ``cause`` string.
+    """
+    missing = sp._latest_failure_source(tmp_path / "does-not-exist.jsonl")
+    assert missing["status"] == "partial"
+    assert missing["reason"] == "history_missing"
+
+    present_without_ids = tmp_path / "present.jsonl"
+    _write_history(
+        present_without_ids,
+        [
+            {
+                "status": "finished",
+                "level": "all",
+                "finished_at": "2026-12-08T10:00:00+00:00",
+                "failed_test_ids": [],
+            }
+        ],
+    )
+    without_ids = sp._latest_failure_source(present_without_ids)
+    assert without_ids["status"] == "partial"
+    assert without_ids["reason"] == "history_present_without_ids"
+
+    assert missing["reason"] != without_ids["reason"]
+
+
+def test_d02_run_candidates_invokes_one_process_per_unique_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """M unique files cap the pytest invocations at M, never at N node-ids."""
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp.subprocess, "run", _fake_run)
+    candidates = [
+        "tests/test_a.py::test_one",
+        "tests/test_a.py::test_two",
+        "tests/test_a.py::test_three",
+        "tests/test_b.py::test_four",
+        "tests/test_b.py::test_five",
+        "tests/test_b.py::test_six",
+    ]
+    execution = sp._run_candidates(tmp_path, candidates)
+    assert execution["status"] == "green"
+    assert len(calls) == 2
+
+
+def test_d03_grouped_red_stops_before_the_next_file(tmp_path: Path) -> None:
+    """A red result in the first file's grouped run prevents the next file."""
+    repo = tmp_path
+    tests_dir = repo / "tests"
+    tests_dir.mkdir()
+    sentinel = repo / "file2_ran.txt"
+    (tests_dir / "test_file1.py").write_text(
+        "def test_red():\n    assert False\n\n\ndef test_green():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_file2.py").write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_marks_execution():\n"
+        f"    Path({sentinel.as_posix()!r}).write_text('ran')\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    candidates = [
+        "tests/test_file1.py::test_red",
+        "tests/test_file1.py::test_green",
+        "tests/test_file2.py::test_marks_execution",
+    ]
+    execution = sp._run_candidates(repo, candidates)
+    assert execution["status"] == "red"
+    assert execution["first_red"]["candidate"] == "tests/test_file1.py"
+    assert not sentinel.exists()
+
+
+def test_d07_run_candidates_timeout_is_fail_open_and_reports_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An expired candidate process returns a distinct non-raising timeout."""
+    calls: list[dict] = []
+
+    def _timeout_run(
+        command: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess:
+        calls.append(kwargs)
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(sp.subprocess, "run", _timeout_run)
+
+    execution = sp._run_candidates(
+        tmp_path,
+        ["tests/test_timeout.py::test_candidate"],
+        budget_seconds=0.001,
+    )
+
+    assert execution == {
+        "status": "timeout",
+        "first_red": None,
+        "budget_exceeded_after": ["tests/test_timeout.py"],
+    }
+    assert len(calls) == 1
+
+
+def test_d04_find_runtime_text_consumers_detects_non_py_literal_reference(
+    tmp_path: Path,
+) -> None:
+    """A changed .agent/ yaml with no .py diff still surfaces its reader test."""
+    repo = tmp_path
+    (repo / ".agent" / "config").mkdir(parents=True)
+    yaml_path = repo / ".agent" / "config" / "guard_wiring_policy.yaml"
+    yaml_path.write_text("rules: []\n", encoding="utf-8")
+    tests_dir = repo / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_reads_yaml.py").write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_reads_yaml():\n"
+        "    content = Path('.agent/config/guard_wiring_policy.yaml').read_text()\n"
+        "    assert content\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_unrelated.py").write_text(
+        "def test_unrelated():\n    assert True\n", encoding="utf-8"
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    _git(
+        repo,
+        "add",
+        ".agent/config/guard_wiring_policy.yaml",
+        "tests/test_reads_yaml.py",
+        "tests/test_unrelated.py",
+    )
+    _git(repo, "commit", "-q", "-m", "initial")
+
+    consumers = sp.find_runtime_text_consumers(
+        repo, [".agent/config/guard_wiring_policy.yaml"]
+    )
+    assert consumers == ["tests/test_reads_yaml.py"]
+
+
+def test_d04_and_d05_preflight_includes_non_py_consumer_without_any_python_diff(
+    tmp_path: Path,
+) -> None:
+    """Mirrors the f898f512 case: a non-.py diff still surfaces its reader test.
+
+    Also covers d-05 on the mechanism that just fired: the report stays
+    ``is_gate=False`` and writes no canonical runner seal.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".agent" / "rules" / "common").mkdir(parents=True)
+    policy = repo / ".agent" / "rules" / "common" / "vuelo_pilares.md"
+    policy.write_text("# pilares\n", encoding="utf-8")
+    tests_dir = repo / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_pilares_fresh.py").write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_pilares_fresh():\n"
+        "    Path('.agent/rules/common/vuelo_pilares.md').read_text()\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    _git(
+        repo,
+        "add",
+        ".agent/rules/common/vuelo_pilares.md",
+        "tests/test_pilares_fresh.py",
+    )
+    _git(repo, "commit", "-q", "-m", "initial")
+    base = _git(repo, "rev-parse", "HEAD")
+    policy.write_text("# pilares actualizado\n", encoding="utf-8")
+    _git(repo, "add", ".agent/rules/common/vuelo_pilares.md")
+    _git(repo, "commit", "-q", "-m", "update policy")
+
+    seals_dir = repo / ".agent" / "runtime" / "pytest-safe"
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        history_path=seals_dir / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        execute=False,
+    )
+    assert "tests/test_pilares_fresh.py::test_pilares_fresh" in report["candidates"]
+    assert report["is_gate"] is False
+    assert not (seals_dir / "last-run.json").exists()
+    assert not (seals_dir / "last-run.log").exists()
+    assert not (seals_dir / "run_history.jsonl").exists()
+
+
+def test_d04_removing_the_new_source_drops_the_non_py_candidate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Control positivo: without the new source, the non-.py candidate is gone."""
+    repo = tmp_path
+    (repo / ".agent" / "config").mkdir(parents=True)
+    (repo / ".agent" / "config" / "guard_wiring_policy.yaml").write_text(
+        "rules: []\n", encoding="utf-8"
+    )
+    tests_dir = repo / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_reads_yaml.py").write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_reads_yaml():\n"
+        "    content = Path('.agent/config/guard_wiring_policy.yaml').read_text()\n"
+        "    assert content\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
+    report = sp.run_preflight(
+        repo,
+        history_path=tmp_path / "run_history.jsonl",
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=[".agent/config/guard_wiring_policy.yaml"],
+        execute=False,
+    )
+    assert "tests/test_reads_yaml.py::test_reads_yaml" not in report["candidates"]
+
+
+def test_a05_9a467d51_included_case_depends_on_the_new_non_py_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Control positivo (CO-288 2026-12-09): 9a467d51 es un hallazgo REAL, no un floor assertion.
+
+    Sin ``find_runtime_text_consumers``, este SHA real ya NO debe incluir el
+    node-id: eso demuestra que el cambio de A05_CASES de ``partial`` a
+    ``included`` depende GENUINAMENTE de la fuente nueva de WOT-2026-370d, no
+    de un comportamiento que el AST importer ya daba antes de este ticket.
+    """
+    root = Path(__file__).resolve().parents[2]
+    sha = "9a467d51"
+    nodeid = (
+        "tests/unit/test_doc_arranque_frio_consistencia.py::"
+        "test_flight_supervision_unique_threshold_block"
+    )
+    assert _git(root, "cat-file", "-t", sha) == "commit"
+
+    monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
+    report = sp.run_preflight(
+        root,
+        base=sha,
+        history_path=tmp_path / f"{sha}.jsonl",
+        last_run_path=tmp_path / "no-green-last-run.json",
+        output_path=tmp_path / f"{sha}.last-preflight.json",
+        execute=False,
+    )
+    assert nodeid not in report["candidates"]
+
+
+def test_a05_e0cd26a2_included_case_depends_on_the_new_non_py_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Control positivo (CO-288 2026-12-09): e0cd26a2 tambien depende de la fuente nueva.
+
+    Sobre-inclusion declarada (colision con el fixture generico ``agents.json``
+    de ``test_guard_paths.py``), pero igualmente depende del mecanismo nuevo,
+    no de comportamiento preexistente: sin la fuente nueva, el node-id
+    desaparece.
+    """
+    root = Path(__file__).resolve().parents[2]
+    sha = "e0cd26a2"
+    nodeid = (
+        "tests/test_guard_paths.py::TestWot2026052c::"
+        "test_versioned_tree_has_no_protected_path_matches"
+    )
+    assert _git(root, "cat-file", "-t", sha) == "commit"
+
+    monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
+    report = sp.run_preflight(
+        root,
+        base=sha,
+        history_path=tmp_path / f"{sha}.jsonl",
+        last_run_path=tmp_path / "no-green-last-run.json",
+        output_path=tmp_path / f"{sha}.last-preflight.json",
+        execute=False,
+    )
+    assert nodeid not in report["candidates"]
+
+
+def test_d06_execute_true_detects_a_seeded_mutant_before_any_canonical_suite_invocation(
+    tmp_path: Path,
+) -> None:
+    """A mutant committed to an imported module is caught by execution alone.
+
+    WOT-2026-370d d-06 (HERMETIC per CO-288 2026-12-09 decision, NOT wired to
+    any automated path -- see module docstring / Non-goals: real wiring into
+    ``run_pytest_safe.py`` is deferred debt for WOT-2026-370e). This exercises
+    the preflight mechanism end-to-end as a plain function call: a mutant
+    seeded in a disposable fixture repo's imported module is detected by
+    ``run_preflight(execute=True)`` with zero invocation of the canonical
+    ``--level all`` suite anywhere in this test.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "calc.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
+    (repo / "tests" / "test_calc.py").write_text(
+        "from src import calc\n\n\ndef test_add():\n    assert calc.add(2, 2) == 4\n",
+        encoding="utf-8",
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    _git(repo, "add", "src/calc.py", "tests/test_calc.py")
+    _git(repo, "commit", "-q", "-m", "initial")
+    base = _git(repo, "rev-parse", "HEAD")
+
+    # Siembra el mutante en el modulo importado (copia desechable de tmp_path).
+    (repo / "src" / "calc.py").write_text(
+        "def add(a, b):\n    return a - b\n", encoding="utf-8"
+    )
+    _git(repo, "add", "src/calc.py")
+    _git(repo, "commit", "-q", "-m", "mutante: resta en vez de suma")
+
+    discovery_only = sp.run_preflight(
+        repo,
+        base=base,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight-discovery.json",
+        execute=False,
+    )
+    assert "tests/test_calc.py::test_add" in discovery_only["candidates"]
+    assert discovery_only["execution"]["status"] == "not_run"
+
+    executed = sp.run_preflight(
+        repo,
+        base=base,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight-executed.json",
+        execute=True,
+    )
+    assert "tests/test_calc.py::test_add" in executed["candidates"]
+    assert executed["execution"]["status"] == "red"
+    assert executed["execution"]["first_red"]["candidate"] == "tests/test_calc.py"
+
+
+def test_t3_a_literal_producer_citation_includes_registry_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A changed cited producer selects the registry guard, and only the new source does."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    nodeid = _write_registry_guard_test(repo)
+    _write_producer_registry(
+        repo,
+        "productores:\n"
+        "  - ruta_o_patron: scripts/flight/ctx_tick.py\n"
+        "    script_linea: 'scripts/flight/ctx_tick.py:235'\n",
+    )
+    _init_fixture_git(
+        repo,
+        ".agent/config/producer_registry.yaml",
+        "tests/unit/test_check_producer_registry.py",
+    )
+
+    report = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        changed_files=["scripts/flight/ctx_tick.py"],
+        execute=False,
+    )
+    assert nodeid in report["candidates"]
+    assert report["sources"]["producer_citations"]["status"] == "included"
+
+    monkeypatch.setattr(
+        sp,
+        "_source_producer_citations",
+        lambda *args, **kwargs: {
+            "status": "empty",
+            "tests": [],
+            "files": [],
+            "cause": "x",
+        },
+    )
+    mutant = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history-mutant.jsonl",
+        output_path=repo / "last-preflight-mutant.json",
+        changed_files=["scripts/flight/ctx_tick.py"],
+        execute=False,
+    )
+    assert nodeid not in mutant["candidates"]
+
+
+def test_t3_b_deleted_cited_producer_is_discovered_with_explicit_deleted_filter(
+    tmp_path: Path,
+) -> None:
+    """A deleted cited producer selects the guard even though ACMR omits deletions."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    nodeid = _write_registry_guard_test(repo)
+    producer = repo / "scripts" / "flight" / "ctx_tick.py"
+    producer.parent.mkdir(parents=True, exist_ok=True)
+    producer.write_text("def tick():\n    return True\n", encoding="utf-8")
+    _write_producer_registry(
+        repo,
+        "productores:\n"
+        "  - ruta_o_patron: scripts/flight/ctx_tick.py\n"
+        "    script_linea: 'scripts/flight/ctx_tick.py:1'\n",
+    )
+    _init_fixture_git(
+        repo,
+        "scripts/flight/ctx_tick.py",
+        ".agent/config/producer_registry.yaml",
+        "tests/unit/test_check_producer_registry.py",
+    )
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "rm", "-q", "scripts/flight/ctx_tick.py")
+    _git(repo, "commit", "-q", "-m", "delete cited producer")
+
+    assert "scripts/flight/ctx_tick.py" not in sp._diff_files(repo, base, "HEAD")
+    assert sp._diff_files(repo, base, "HEAD", diff_filter="D") == [
+        "scripts/flight/ctx_tick.py"
+    ]
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        execute=False,
+    )
+    assert nodeid in report["candidates"]
+    assert report["sources"]["producer_citations"]["status"] == "included"
+
+
+def test_t3_c_registry_yaml_text_consumer_remains_selected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The existing textual source still selects a test that reads changed YAML."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_producer_registry(
+        repo,
+        "productores:\n"
+        "  - ruta_o_patron: scripts/flight/other.py\n"
+        "    script_linea: 'scripts/flight/other.py:1'\n",
+    )
+    test_file = repo / "tests" / "test_reads_producer_registry.py"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text(
+        "from pathlib import Path\n\n\n"
+        "def test_reads_producer_registry():\n"
+        "    assert Path('.agent/config/producer_registry.yaml').read_text()\n",
+        encoding="utf-8",
+    )
+    nodeid = "tests/test_reads_producer_registry.py::test_reads_producer_registry"
+    _init_fixture_git(
+        repo,
+        ".agent/config/producer_registry.yaml",
+        "tests/test_reads_producer_registry.py",
+    )
+
+    report = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        changed_files=[".agent/config/producer_registry.yaml"],
+        execute=False,
+    )
+    assert nodeid in report["candidates"]
+
+    monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
+    mutant = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history-mutant.jsonl",
+        output_path=repo / "last-preflight-mutant.json",
+        changed_files=[".agent/config/producer_registry.yaml"],
+        execute=False,
+    )
+    assert nodeid not in mutant["candidates"]
+
+
+def test_t3_d_unreadable_producer_registry_is_partial_not_green(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An invalid registry is an evidence gap, never a valid empty registry."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_producer_registry(repo, "productores: [\n")
+    _init_fixture_git(repo, ".agent/config/producer_registry.yaml")
+
+    report = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        changed_files=["scripts/flight/ctx_tick.py"],
+        execute=False,
+    )
+    source = report["sources"]["producer_citations"]
+    assert source["status"] == "partial"
+    assert set(source) == {"status", "tests", "files", "cause"}
+
+    included = {"status": "included", "tests": [], "files": [], "cause": "stub"}
+    monkeypatch.setattr(
+        sp,
+        "_latest_failure_source",
+        lambda *args, **kwargs: {"status": "included", "tests": [], "cause": "stub"},
+    )
+    monkeypatch.setattr(sp, "_source_diff", lambda *args, **kwargs: included)
+    monkeypatch.setattr(sp, "_source_importers", lambda *args, **kwargs: included)
+    monkeypatch.setattr(
+        sp, "_source_non_py_consumers", lambda *args, **kwargs: included
+    )
+    isolated = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight-isolated.json",
+        changed_files=["scripts/flight/ctx_tick.py"],
+        execute=False,
+    )
+    assert isolated["verdict"] == "PARCIAL"
+
+    monkeypatch.setattr(sp, "_load_producer_registry", lambda path: ([], None))
+    monkeypatch.setattr(sp, "_source_tests_since_green", lambda *a, **k: included)
+    mutant = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight-mutant.json",
+        changed_files=["scripts/flight/ctx_tick.py"],
+        execute=False,
+    )
+    assert mutant["verdict"] == "VERDE"
+
+
+def test_t3_e_pipe_glob_in_ruta_o_patron_selects_registry_guard(tmp_path: Path) -> None:
+    """Pipe-separated fnmatch alternatives select a matching runtime path."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    nodeid = _write_registry_guard_test(repo)
+    pattern = ".agent/runtime/flight/**/LATIDO*|.agent/runtime/flight/**/ARRANQUE*"
+    _write_producer_registry(
+        repo,
+        "productores:\n"
+        f"  - ruta_o_patron: '{pattern}'\n"
+        "    script_linea: 'scripts/flight/other.py:1'\n",
+    )
+    changed = ".agent/runtime/flight/vuelo-x/LATIDO_FOO.md"
+    assert changed != pattern.split("|")[0]
+    _init_fixture_git(
+        repo,
+        ".agent/config/producer_registry.yaml",
+        "tests/unit/test_check_producer_registry.py",
+    )
+
+    report = sp.run_preflight(
+        repo,
+        history_path=repo / "run_history.jsonl",
+        output_path=repo / "last-preflight.json",
+        changed_files=[changed],
+        execute=False,
+    )
+    assert nodeid in report["candidates"]
+    assert report["sources"]["producer_citations"]["status"] == "included"
+
+
+def test_diff_files_three_positional_args_preserve_acmr_compatibility(
+    tmp_path: Path,
+) -> None:
+    """The legacy three-positional call keeps ACMR and excludes deletions."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "old.txt").write_text("old\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "WOT test")
+    _git(repo, "add", "old.txt")
+    _git(repo, "commit", "-q", "-m", "initial")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "added.txt").write_text("added\n", encoding="utf-8")
+    _git(repo, "rm", "-q", "old.txt")
+    _git(repo, "add", "added.txt")
+    _git(repo, "commit", "-q", "-m", "replace old")
+
+    assert sp._diff_files(repo, base, "HEAD") == ["added.txt"]
+    assert sp._diff_files(repo, base, "HEAD", diff_filter="D") == ["old.txt"]
+
+
+def test_preflight_always_reports_producer_citations_with_stable_shape(
+    tmp_path: Path,
+) -> None:
+    """Every report exposes the producer-citation source contract."""
+    report = sp.run_preflight(
+        tmp_path,
+        history_path=tmp_path / "run_history.jsonl",
+        output_path=tmp_path / "last-preflight.json",
+        changed_files=[],
+        execute=False,
+    )
+    source = report["sources"]["producer_citations"]
+    assert set(source) == {"status", "tests", "files", "cause"}
+    assert source["status"] in {"partial", "empty", "included"}
+
+
+def _gate_included(*tests: str) -> dict:
+    """Return a source fixture with the legacy and gate fields separated."""
+    return {
+        "status": "included",
+        "tests": list(tests),
+        "files": [test.split("::", 1)[0] for test in tests],
+        "cause": "fixture incluido",
+    }
+
+
+def test_gate_agents_json_selects_record_t3_lens_text_consumer() -> None:
+    """A literal agents.json reader remains in the mandatory consumer census."""
+    root = Path(__file__).resolve().parents[2]
+    consumers = sp.find_runtime_text_consumers(root, [".agent/config/agents.json"])
+    assert "tests/unit/test_record_t3_lens.py" in consumers
+
+
+def test_gate_partial_optional_and_mandatory_partial_continue(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Partial evidence remains visible but does not block the canonical suite."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.py")
+    base = _git(repo, "rev-parse", "HEAD")
+    included = _gate_included()
+    optional_partial = {
+        "status": "partial",
+        "tests": [],
+        "files": [],
+        "cause": "opcional incompleto",
+    }
+    mandatory_partial = {
+        "status": "partial",
+        "tests": [],
+        "files": [],
+        "cause": "obligatorio incompleto",
+    }
+    calls: list[str] = []
+    monkeypatch.setattr(sp, "_latest_failure_source", lambda *a, **k: included)
+    monkeypatch.setattr(sp, "_source_diff", lambda *a, **k: included)
+    monkeypatch.setattr(sp, "_source_importers", lambda *a, **k: optional_partial)
+    monkeypatch.setattr(
+        sp,
+        "_source_non_py_consumers",
+        lambda *a, **k: calls.append("consumers") or included,
+    )
+    monkeypatch.setattr(
+        sp,
+        "_source_producer_citations",
+        lambda *a, **k: calls.append("producers") or included,
+    )
+    monkeypatch.setattr(
+        sp,
+        "_source_tests_since_green",
+        lambda *a, **k: calls.append("green") or mandatory_partial,
+    )
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        changed_files=["source.py"],
+        history_path=tmp_path / "history.jsonl",
+        last_run_path=tmp_path / "last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        execute=False,
+        gate=True,
+    )
+    assert calls == ["consumers", "producers", "green"]
+    assert report["sources"]["importers"]["applicability"] == "partial"
+    assert report["sources"]["importers"]["mandatory"] is False
+    assert report["sources"]["tests_since_green"]["mandatory"] is True
+    assert report["blocked"] is False
+    assert report["blocking_reasons"] == []
+
+
+def test_gate_red_consumer_blocks_and_persists_cause(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A consumer failure blocks independently of the canonical suite."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.py")
+    base = _git(repo, "rev-parse", "HEAD")
+    included = _gate_included("tests/test_consumer.py::test_consumer")
+    monkeypatch.setattr(sp, "_latest_failure_source", lambda *a, **k: included)
+    for name in (
+        "_source_diff",
+        "_source_importers",
+        "_source_non_py_consumers",
+        "_source_producer_citations",
+        "_source_tests_since_green",
+    ):
+        monkeypatch.setattr(sp, name, lambda *a, **k: included)
+    monkeypatch.setattr(
+        sp,
+        "_run_candidates",
+        lambda *a, **k: {
+            "status": "red",
+            "first_red": {
+                "candidate": "tests/test_consumer.py",
+                "exit_code": 1,
+                "output_tail": ["assertion failed"],
+            },
+        },
+    )
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        changed_files=["source.py"],
+        history_path=tmp_path / "history.jsonl",
+        last_run_path=tmp_path / "last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        execute=True,
+        gate=True,
+    )
+    assert report["execution"]["status"] == "red"
+    assert report["blocked"] is True
+    assert "tests/test_consumer.py" in " ".join(report["blocking_reasons"])
+    persisted = json.loads((tmp_path / "last-preflight.json").read_text())
+    assert persisted["execution"]["first_red"]["output_tail"] == ["assertion failed"]
+
+
+def test_gate_budget_starts_before_selection_and_times_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An exhausted selection budget is partial but does not block the suite."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.py")
+    base = _git(repo, "rev-parse", "HEAD")
+    included = _gate_included()
+    for name in (
+        "_latest_failure_source",
+        "_source_diff",
+        "_source_importers",
+        "_source_non_py_consumers",
+        "_source_producer_citations",
+        "_source_tests_since_green",
+    ):
+        monkeypatch.setattr(sp, name, lambda *a, **k: included)
+    run_calls: list[object] = []
+    monkeypatch.setattr(sp, "_run_candidates", lambda *a, **k: run_calls.append(True))
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        changed_files=["source.py"],
+        history_path=tmp_path / "history.jsonl",
+        last_run_path=tmp_path / "last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        execute=True,
+        budget_seconds=0,
+        gate=True,
+    )
+    assert report["execution"]["status"] == "selection_timeout"
+    assert report["blocked"] is False
+    assert report["blocking_reasons"] == []
+    assert report["verdict"] == "PARCIAL"
+    assert run_calls == []
+
+
+def test_gate_fingerprint_invalidates_new_untracked_file(tmp_path: Path) -> None:
+    """Adding an untracked file invalidates otherwise complete gate evidence."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.py")
+    base = _git(repo, "rev-parse", "HEAD")
+    included = _gate_included()
+    original = {
+        name: getattr(sp, name)
+        for name in (
+            "_latest_failure_source",
+            "_source_diff",
+            "_source_importers",
+            "_source_non_py_consumers",
+            "_source_producer_citations",
+            "_source_tests_since_green",
+        )
+    }
+    try:
+        for name in original:
+            setattr(sp, name, lambda *a, **k: included)
+        report = sp.run_preflight(
+            repo,
+            base=base,
+            changed_files=[],
+            history_path=tmp_path / "history.jsonl",
+            last_run_path=tmp_path / "last-run.json",
+            output_path=tmp_path / "last-preflight.json",
+            execute=False,
+            gate=True,
+        )
+    finally:
+        for name, value in original.items():
+            setattr(sp, name, value)
+    assert report["blocked"] is False
+    (repo / "new.txt").write_text("new\n", encoding="utf-8")
+    current, reason = sp.evidence_is_current(repo, report)
+    assert current is False
+    assert "huella" in reason
+
+
+def test_working_tree_parsing_preserves_unstaged_path_and_rename_tokens(
+    tmp_path: Path,
+) -> None:
+    """Preserve the first unstaged path and consume rename origins correctly.
+
+    Before: a tracked file is modified only in the working tree and a second
+        tracked file is renamed in a real Git fixture.
+    During: read the changed paths and fingerprints through the production
+        porcelain-status parser.
+    After: the full unstaged path is selected, its content changes the
+        fingerprint, and the rename origin does not become a truncated path.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a_file.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "old_file.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _init_fixture_git(repo, "a_file.py", "old_file.py")
+
+    before = sp.capture_tree_fingerprint(repo)
+    (repo / "a_file.py").write_text("VALUE = 3\n", encoding="utf-8")
+    assert "a_file.py" in sp._working_tree_files(repo)
+    assert "_file.py" not in sp._working_tree_files(repo)
+    assert sp.capture_tree_fingerprint(repo) != before
+
+    _git(repo, "restore", "a_file.py")
+    _git(repo, "mv", "old_file.py", "new_file.py")
+    _git(repo, "add", "-A")
+    rename_paths = sp._working_tree_files(repo)
+    assert "new_file.py" in rename_paths
+    assert "_file.py" not in rename_paths

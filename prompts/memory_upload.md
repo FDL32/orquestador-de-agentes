@@ -266,7 +266,7 @@ Antes de escribir nada, dame una propuesta con estos campos:
 
 ### Canonical schema for `observations.jsonl`
 
-The schema (mandatory fields, enums, ranges, ordering rules) lives ONCE in
+The schema (mandatory fields, enums, ranges, ordering rules; canonical `refutes` relation) lives ONCE in
 `skills/_shared/ap-schema.md` -- do NOT re-declare it here (that duplicated
 surface drifts; WOT-2026-014r). If you propose an entry, validate it against
 `skills/_shared/ap-schema.md` AND with the executable validator

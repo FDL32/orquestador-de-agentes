@@ -4,9 +4,9 @@
 Before: ``--registry`` apunta a un JSON legible con ``sessions`` como lista de
     diccionarios, y los subcomandos de escritura reciben ``--by`` y ``--reason``.
 During: valida altas, asientos y notas en modo dry-run o, con ``--apply``, toma
-    el lock del sistema, abre/normaliza el ledger, lee y muta, estampa
-    ``actualizado``, escribe el ledger con flush pero sin fsync, rota backups y
-    escribe el registry via temporal con fsync del fichero antes del replace,
+    el lock del sistema, comprueba el roster dentro de la seccion critica,
+    abre/normaliza el ledger, lee y muta, estampa ``actualizado``, escribe el
+    ledger con flush pero sin fsync, rota backups y escribe el registry via temporal con fsync del fichero antes del replace,
     todo antes de liberar el lock. Ningun fsync cubre el directorio contenedor.
     Los locks usan ``msvcrt`` en
     Windows y ``fcntl`` en POSIX.
@@ -39,7 +39,7 @@ import re
 import sqlite3
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 
@@ -77,8 +77,11 @@ def _load_coordination_module():
         from scripts import run_pytest_safe
 
         return run_pytest_safe
-    except ModuleNotFoundError:
+    except (ImportError, ModuleNotFoundError):
         path = Path(__file__).resolve().parents[1] / "run_pytest_safe.py"
+        project_root = Path(__file__).resolve().parents[2]
+        if str(project_root) not in sys.path:
+            sys.path.insert(0, str(project_root))
         spec = importlib.util.spec_from_file_location(
             "_registry_coordination_run_pytest_safe", path
         )
@@ -101,9 +104,9 @@ RC_LOCK = 5
 RC_LOCK_RELEASE = 6
 CUTOFF_DATE = "2026-11-10"  # espejo de check_cell_conformance.CUTOFF_DATE
 CANONICAL_ROLES = ("implantacion", "triaje", "orquestadora", "supervisora")
-TICKET_RE = re.compile(r"(?:WOT|WT)-\d{4}-\d+[a-z]?", re.IGNORECASE)
+TICKET_RE = re.compile(r"(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}", re.IGNORECASE)
 BRIEF_TICKET_RE = re.compile(
-    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z]?)_", re.IGNORECASE
+    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z]{0,2})_", re.IGNORECASE
 )
 NON_CANONICAL_CLOSURE_PREFIXES = ("settled", "completed", "completada")
 _CELL_CHECKER = None
@@ -119,6 +122,18 @@ MUTABLE_FIELDS = (
     "worktree",
     "generation",
     "lentes",
+    "listo_at",
+    "p28_closed_at",
+    "j5_drained_at",
+    "disparador_integracion",
+    "disparador_cumplido_at",
+)
+EVIDENCIA_OCIOSO_FIELDS = (
+    "listo_at",
+    "p28_closed_at",
+    "j5_drained_at",
+    "disparador_integracion",
+    "disparador_cumplido_at",
 )
 SNAPSHOT_FIELDS = ("threadId", "settled", "status", "updatedAt", "modelo", "cuenta")
 RECONCILE_FIELDS = ("settled", "status", "updatedAt", "modelo", "cuenta")
@@ -153,6 +168,7 @@ OPTIONAL_FIELDS = (
     "brief",
     "ticket",
     "generation",
+    "claim_expires_at",
     "launched_by",
     "worktree",
     "celda",
@@ -391,6 +407,154 @@ def _now():
     return datetime.now().astimezone().isoformat()
 
 
+def _parse_claim_expires_at(value):
+    """Parsea la frontera de expiracion opcional de un claim de alta.
+
+    Before: ``value`` es ``None`` o una fecha ISO-8601 con zona horaria.
+    During: normaliza ``Z`` a ``+00:00`` y rechaza fechas ambiguas o ilegibles.
+    After: retorna un ``datetime`` aware o ``None``; los errores son rc 2 y no
+        permiten que un claim con expiracion indeterminada bloquee o se consuma.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise RegistryError(
+            "claim_expires_at debe ser una fecha ISO8601 timezone-aware",
+            RC_INVALID,
+        )
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise RegistryError(
+            "claim_expires_at debe ser una fecha ISO8601 timezone-aware",
+            RC_INVALID,
+        ) from exc
+    if parsed.tzinfo is None:
+        raise RegistryError(
+            "claim_expires_at debe ser una fecha ISO8601 timezone-aware",
+            RC_INVALID,
+        )
+    return parsed
+
+
+def _claim_now():
+    """Obtiene el instante de evaluacion del claim desde el reloj central.
+
+    Before: ``_now`` devuelve el timestamp productivo o un reloj de fixture.
+    During: parsea el timestamp con zona horaria para compararlo con la
+        expiracion del claim.
+    After: retorna un ``datetime`` aware sin dormir ni mutar estado.
+    """
+    try:
+        parsed = datetime.fromisoformat(_now().replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise RegistryError("reloj invalido para evaluar claim", RC_INVALID) from exc
+    if parsed.tzinfo is None:
+        raise RegistryError("reloj invalido para evaluar claim", RC_INVALID)
+    return parsed
+
+
+def _claim_is_active(item, now=None):
+    """Decide si una fila conserva el bloqueo de su claim de alta.
+
+    Before: ``item`` es una sesion y ``now`` es opcionalmente el instante ya
+        medido para una validacion completa del registry.
+    During: aplica el predicado canonico de activa y libera el claim en la
+        frontera inclusiva ``now >= claim_expires_at``.
+    After: retorna ``True`` solo si la fila bloquea una nueva alta; nunca
+        elimina ni modifica la evidencia historica.
+    """
+    if not _IS_ACTIVA(item.get("status")):
+        return False
+    expiry = _parse_claim_expires_at(item.get("claim_expires_at"))
+    if expiry is None:
+        return True
+    return (now or _claim_now()) < expiry
+
+
+def _claim_key(item):
+    """Construye la identidad minima declarada de un claim de alta."""
+    ticket = item.get("ticket")
+    return (
+        ticket.casefold() if isinstance(ticket, str) else ticket,
+        item.get("role"),
+        item.get("threadId"),
+        item.get("generation"),
+    )
+
+
+def _validate_active_claims(data):
+    """Rechaza duplicados activos de ticket/rol en el registry existente.
+
+    Before: ``data`` tiene ``sessions`` y cada fila ya paso la forma comun.
+    During: cuenta solo filas con ticket, rol valido y claim no expirado.
+    After: retorna ``None`` si cada ticket/rol activo es unico; un duplicado
+        visible produce rc 2 con un mensaje claro y conserva el fichero intacto.
+    """
+    now = _claim_now()
+    seen = {}
+    for item in data["sessions"]:
+        ticket = item.get("ticket")
+        role = item.get("role")
+        if not isinstance(ticket, str) or not ticket.strip() or not role:
+            continue
+        if not _claim_is_active(item, now):
+            continue
+        key = (ticket.casefold(), role)
+        previous = seen.get(key)
+        if previous is not None:
+            raise RegistryError(
+                "registry invalido: ticket/rol duplicado="
+                f"{ticket}/{role} (codes={previous['code']},{item['code']})",
+                RC_INVALID,
+            )
+        seen[key] = item
+
+
+def _validate_alta_claim(data, item):
+    """Reserva la identidad de una alta contra el snapshot leido bajo lock.
+
+    Before: ``data`` es el registry que se va a escribir y ``item`` ya tiene
+        ticket, rol, threadId y generacion normalizados.
+    During: rechaza threadId repetido y cualquier ticket/rol activo incompatible;
+        la identidad completa se mantiene en los campos existentes, sin crear
+        un segundo identificador de sesion.
+    After: retorna ``None`` cuando la reserva es valida; un rechazo no muta
+        ``data`` y deja observable si el claim ya fue consumido o esta ocupado.
+    """
+    claim = _claim_key(item)
+    thread_id = claim[2]
+    for existing in data["sessions"]:
+        if existing.get("threadId") == thread_id:
+            raise RegistryError(
+                "claim ya consumido: "
+                f"ticket={claim[0]} role={claim[1]} threadId={claim[2]} "
+                f"generation={claim[3]}",
+                RC_CONFLICT,
+            )
+
+    ticket, role = claim[:2]
+    if not isinstance(ticket, str) or not ticket.strip():
+        return
+    now = _claim_now()
+    for existing in data["sessions"]:
+        existing_ticket = existing.get("ticket")
+        if (
+            not isinstance(existing_ticket, str)
+            or existing_ticket.casefold() != ticket.casefold()
+            or existing.get("role") != role
+            or not _claim_is_active(existing, now)
+        ):
+            continue
+        raise RegistryError(
+            "claim activo incompatible: "
+            f"ticket={ticket} role={role} "
+            f"threadId={existing.get('threadId')} "
+            f"generation={existing.get('generation')}",
+            RC_CONFLICT,
+        )
+
+
 def _lock_try(handle):
     """Intenta bloquear el byte cero sin bloquear el proceso.
 
@@ -483,8 +647,9 @@ def _read_registry(path):
     """Lee y valida la estructura comun del registry.
 
     Before: ``path`` debe ser un fichero JSON candidato.
-    During: lee UTF-8, parsea JSON y comprueba que ``sessions`` sea lista y que
-        cada entrada sea diccionario con ``code``.
+    During: lee UTF-8, parsea JSON y comprueba que ``sessions`` sea lista, que
+        cada entrada sea diccionario con ``code``, y que los claims activos no
+        dupliquen threadId o el par ticket/rol.
     After: retorna el diccionario validado; cualquier fallo se convierte en rc 2.
     """
     try:
@@ -515,6 +680,7 @@ def _read_registry(path):
                     f"registry invalido: threadId duplicado={thread_id}", RC_INVALID
                 )
             seen_threads.add(thread_id)
+    _validate_active_claims(data)
     return data
 
 
@@ -699,12 +865,14 @@ def _apply_change(
 ):
     """Ejecuta una mutacion bajo lock, backup, escritura y ledger.
 
-    Before: ``path`` existe, ``roster`` pasa el gate y ``mutate`` puede modificar
-        un registry validado; ``change/detail`` describen la fila de ledger.
-    During: aplica el gate antes del lock, abre/normaliza el ledger dentro del
-        lock, lee+valida+muta, estampa ``actualizado``, escribe la fila real del
-        ledger con flush, rota backups y despues escribe atomicamente el registry,
-        manteniendo el mismo handle hasta liberar el lock.
+    Before: ``path`` existe, ``roster`` identifica el gate y ``mutate`` puede
+        modificar un registry validado; ``change/detail`` describen la fila de
+        ledger.
+    During: adquiere primero el lock y aplica el gate dentro de esa seccion,
+        abre/normaliza el ledger, lee+valida+muta, estampa ``actualizado``,
+        escribe la fila real del ledger con flush, rota backups y despues escribe
+        atomicamente el registry, manteniendo el mismo handle hasta liberar el
+        lock.
     After: el registry se escribe via temporal con fsync del fichero antes del
         replace; el ledger queda enviado al sistema operativo con flush, pero
         sin fsync. Ningun fsync cubre el directorio contenedor. Esto garantiza
@@ -720,9 +888,9 @@ def _apply_change(
         la mutacion SI se aplico. Los fallos anteriores al commit conservan su
         codigo propio. Los errores de adquisicion del lock retornan rc 5.
     """
-    _check_roster_gate(roster)
     lock_path = path.with_name(path.name + ".lock")
     with _RegistryLock(lock_path) as lock:
+        _check_roster_gate(roster)
         ledger_handle = _open_ledger(ledger)
         try:
             data = _read_registry(path)
@@ -755,15 +923,17 @@ def _session_for_alta(args, data):  # noqa: C901
     """Construye y valida la nueva sesion de alta.
 
     Before: ``args`` contiene los seis campos obligatorios y ``data`` es valido.
-    During: rechaza code duplicado, conserva opcionales explicitamente dados y
-        aplica el recibo detectivo de quota_gate; IM y TR bloquean rc no cero sin waiver.
+    During: rechaza code/threadId y claims activos duplicados, conserva opcionales
+        explicitamente dados y aplica el recibo detectivo de quota_gate; IM y TR
+        bloquean rc no cero sin waiver.
     After: retorna el diccionario listo para anadir o lanza rc 2/4. Dry-run y
         apply comparten esta validacion; el campo es opcional para otros roles.
     """
     _validate_role(args.role)
     if _find_session(data, args.code) is not None:
         raise RegistryError(
-            f"sesion duplicada: code={args.code} ya existe", RC_CONFLICT
+            f"claim ya consumido: sesion duplicada: code={args.code} ya existe",
+            RC_CONFLICT,
         )
     item = {
         "code": args.code,
@@ -775,7 +945,7 @@ def _session_for_alta(args, data):  # noqa: C901
     }
     _check_cierre_no_canonico(item["role"], item["status"], item["started"])
     for field in OPTIONAL_FIELDS:
-        value = getattr(args, field)
+        value = getattr(args, field, None)
         if value is not None:
             if field == "celda":
                 value = _parse_json_field(value, field, dict)
@@ -796,14 +966,18 @@ def _session_for_alta(args, data):  # noqa: C901
             raise RegistryError(
                 "--ticket no coincide con el ticket declarado en --brief", RC_INVALID
             )
+    _parse_claim_expires_at(item.get("claim_expires_at"))
+    _validate_alta_claim(data, item)
     celda_de = getattr(args, "celda_de", None)
     if celda_de is not None and args.celda is not None:
         raise RegistryError(
             "--celda y --celda-de son mutuamente excluyentes", RC_INVALID
         )
+    order_id = getattr(args, "orden_message_id", None)
+    if order_id is not None and celda_de is None:
+        raise RegistryError(_M8_ORDER_EXCEPTION_UNAVAILABLE, RC_INVALID)
     if celda_de is not None:
         agents_json = getattr(args, "agents_json", None)
-        order_id = getattr(args, "orden_message_id", None)
         motivo = getattr(args, "motivo", None)
         builder_thread = getattr(args, "builder_thread_id", None)
         resolver = _load_assignment_resolver()
@@ -859,6 +1033,9 @@ def _session_for_alta(args, data):  # noqa: C901
         args.role,
         args.started,
         getattr(args, "lentes_previstas", None),
+        item=item,
+        agents_json=getattr(args, "agents_json", None),
+        skip_reason=getattr(args, "lentes_previstas_motivo", None),
     )
     if lentes_previstas is not None:
         item["lentes_previstas"] = lentes_previstas
@@ -881,16 +1058,221 @@ def _parse_json_field(value, field, expected):
     return parsed
 
 
+def _validate_evidencia_ocioso(field, payload):
+    """Valida la fecha y la fuente de una evidencia de hueco ocioso.
+
+    Before: ``payload`` es el objeto JSON de una de las cinco evidencias
+        mutables de ``asiento``.
+    During: exige una fecha ISO8601 timezone-aware y una fuente textual no vacia.
+    After: retorna el payload original o lanza ``RegistryError`` rc 2 sin I/O.
+    """
+    date_value = payload.get("date")
+    if not isinstance(date_value, str) or not date_value.strip():
+        raise RegistryError(
+            f"{field}.date debe ser una fecha ISO8601 timezone-aware",
+            RC_INVALID,
+        )
+    try:
+        parsed = datetime.fromisoformat(date_value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise RegistryError(
+            f"{field}.date debe ser una fecha ISO8601 en UTC (offset +00:00 o 'Z')",
+            RC_INVALID,
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise RegistryError(
+            f"{field}.date debe ser una fecha ISO8601 en UTC (offset +00:00 o 'Z')",
+            RC_INVALID,
+        )
+    source = payload.get("fuente")
+    if not isinstance(source, str) or not source.strip():
+        raise RegistryError(
+            f"{field}.fuente debe ser texto no vacio",
+            RC_INVALID,
+        )
+    return payload
+
+
 _LENTES_PREVISTAS_ERROR = (
     "alta de IM/TR exige --lentes-previstas con al menos dos textos no vacios "
     "y distintos tras strip().casefold(); una tarea sin lentes va a un "
     "subagente por delegate_task y no entra en el registry. Ejemplo valido: "
-    '--lentes-previstas \'["antigravity|gemini-3.8-flash-high",'
-    '"opencode|deepseek-v4.1-flash-free"]\''
+    '--lentes-previstas \'["opencode|nan/deepseek-v4-flash",'
+    '"opencode|nan/mimo-v2.6-flash"]\''
+)
+_LENTES_PREVISTAS_SKIP_REASONS = frozenset(
+    {"sin_cupo", "caida", "gate", "familia_autor"}
+)
+_M8_ORDER_EXCEPTION_UNAVAILABLE = (
+    "excepcion M8 no disponible: el registro de ordenes del usuario "
+    "(WOT-2026-369g) aun no existe"
 )
 
 
-def _validate_lentes_previstas(role, started, raw_value):
+def _familia_autor(item, role):
+    """Resuelve la familia del autor desde el recibo de celda congelado.
+
+    Before: ``item`` es una alta IM/TR ya validada y puede tener una celda
+        legacy sin ``celda_asignacion``.
+    During: lee solo el puesto autor de la resolucion persistida; TR usa
+        ``tr.escritor`` cuando existe y ``tr.triador`` en caso contrario.
+    After: devuelve ``(familia, None)`` o ``(None, motivo_no_verificable)``.
+    """
+    resolution = item.get("celda_asignacion", {}).get("resolucion", {})
+    posts = resolution.get("puestos", {})
+    if role == "implantacion":
+        post = "im.builder"
+    elif role == "triaje":
+        post = "tr.escritor" if "tr.escritor" in posts else "tr.triador"
+    else:
+        return None, "rol sin familia de autor"
+    family = posts.get(post, {}).get("familia")
+    if isinstance(family, str) and family.strip():
+        return family.strip(), None
+    return None, "celda legacy o ausencia de resolucion canonica"
+
+
+def _eligible_lens_specs(agents_json, author_family):
+    """Deriva la escalera de lentes y sus familias desde la config vigente.
+
+    Before: ``agents_json`` identifica un agents.json valido y ``author_family``
+        es la familia del autor o ``None`` cuando no es verificable.
+    During: usa ``derive_eligible`` y ``candidate_info`` en modo solo lectura,
+        y resuelve cada familia con ``model_family``.
+    After: devuelve los candidatos seleccionables en orden de escalera.
+    """
+    resolver = _load_assignment_resolver()
+    document, assignments = resolver.load_declaration(agents_json)
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    from scripts.check_loop_execution import model_family
+
+    all_specs = []
+    seen_keys = set()
+    for key in resolver.derive_eligible(assignments, document):
+        if key in seen_keys:
+            continue
+        info = resolver.candidate_info({"backend_key": key}, backend_keys)
+        family = model_family(info["backend"], info["model"])
+        all_specs.append(
+            {
+                "backend_key": key,
+                "backend": info["backend"],
+                "model": info["model"],
+                "family": family,
+                "label": f"{info['backend']}|{info['model']}",
+            }
+        )
+        seen_keys.add(key)
+
+    selected = []
+    seen_families = set()
+    author_key = author_family.casefold() if author_family else None
+    for spec in all_specs:
+        family_key = spec["family"].casefold()
+        if author_key is not None and family_key == author_key:
+            continue
+        if family_key in seen_families:
+            continue
+        selected.append(spec)
+        seen_families.add(family_key)
+    return selected
+
+
+def _validate_lentes_against_assignment(
+    planned, *, role, item, agents_json, skip_reason
+):
+    """Comprueba la lista prevista contra la escalera y la familia autora.
+
+    Before: ``planned`` tiene la forma basica valida y la alta es IM/TR
+        post-corte.
+    During: deriva candidatos y familias sin escribir la configuracion; permite
+        saltos solo con el motivo cerrado.
+    After: retorna ``None`` o lanza ``RegistryError`` antes de cualquier I/O.
+    """
+    if skip_reason is not None and skip_reason not in _LENTES_PREVISTAS_SKIP_REASONS:
+        raise RegistryError(
+            "--lentes-previstas-motivo debe ser uno de: "
+            + ", ".join(sorted(_LENTES_PREVISTAS_SKIP_REASONS)),
+            RC_INVALID,
+        )
+    author_family, author_reason = _familia_autor(item or {}, role)
+    if author_reason is not None:
+        if item is not None:
+            item["familia_autor"] = "NO VERIFICABLE"
+        print(
+            "registry_ops: familia_autor NO VERIFICABLE (" + author_reason + ")",
+            file=sys.stderr,
+        )
+    try:
+        selectable = _eligible_lens_specs(
+            agents_json or _load_assignment_resolver().DEFAULT_AGENTS_JSON,
+            author_family,
+        )
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError) as exc:
+        raise RegistryError(
+            f"no se pudo verificar --lentes-previstas contra la asignacion: {exc}",
+            RC_INVALID,
+        ) from exc
+    _validate_lentes_selection(planned, selectable, skip_reason)
+
+
+def _validate_lentes_selection(planned, selectable, skip_reason):
+    """Valida posiciones, orden y motivo de los candidatos declarados.
+
+    Before: ``selectable`` es la escalera ya resuelta sin la familia del autor.
+    During: compara dos etiquetas normalizadas y exige motivo para saltos.
+    After: retorna ``None`` o lanza ``RegistryError`` sin mutar entradas.
+    """
+    if len(selectable) < 2:
+        raise RegistryError(
+            "--lentes-previstas no tiene dos elegibles verificables en la escalera",
+            RC_INVALID,
+        )
+    expected = [spec["label"].casefold() for spec in selectable[:2]]
+    normalized_planned = [lens.strip().casefold() for lens in planned]
+    selectable_labels = [spec["label"].casefold() for spec in selectable]
+    if len(planned) != 2 or any(
+        label not in selectable_labels for label in normalized_planned
+    ):
+        raise RegistryError(
+            "--lentes-previstas debe declarar las dos primeras elegibles: "
+            + json.dumps([spec["label"] for spec in selectable[:2]], ensure_ascii=True),
+            RC_INVALID,
+        )
+    if normalized_planned != expected and skip_reason is None:
+        raise RegistryError(
+            "--lentes-previstas debe declarar las dos primeras elegibles: "
+            + json.dumps([spec["label"] for spec in selectable[:2]], ensure_ascii=True),
+            RC_INVALID,
+        )
+    positions = [selectable_labels.index(label) for label in normalized_planned]
+    if positions != sorted(positions) or len(set(positions)) != 2:
+        raise RegistryError(
+            "--lentes-previstas debe conservar el orden de la escalera",
+            RC_INVALID,
+        )
+    skipped_prior = positions[0] > 0 or positions[1] > 1
+    if normalized_planned == expected and skip_reason is not None:
+        raise RegistryError(
+            "--lentes-previstas-motivo solo aplica al saltar una elegible anterior",
+            RC_INVALID,
+        )
+    if not skipped_prior and normalized_planned != expected:
+        raise RegistryError(
+            "--lentes-previstas no coincide con la escalera vigente",
+            RC_INVALID,
+        )
+
+
+def _validate_lentes_previstas(
+    role,
+    started,
+    raw_value,
+    *,
+    item=None,
+    agents_json=None,
+    skip_reason=None,
+):
     """Parsea y valida la declaracion de lentes prevista del alta.
 
     Before: ``raw_value`` es el JSON opcional recibido por ``alta`` y ``role``
@@ -898,6 +1280,8 @@ def _validate_lentes_previstas(role, started, raw_value):
     During: usa ``_before_cutoff`` como unica fuente de la exencion; exige para
         IM/TR post-corte dos textos no vacios y distintos tras normalizarlos.
     After: retorna la lista original decodificada o lanza rc 2 sin mutaciones.
+        Para IM/TR post-corte compara la lista con las dos primeras elegibles
+        de la escalera y exige motivo cerrado cuando se salta una anterior.
     """
     if raw_value is None:
         planned = None
@@ -928,6 +1312,13 @@ def _validate_lentes_previstas(role, started, raw_value):
             or len(set(normalized)) != len(normalized)
         ):
             raise RegistryError(_LENTES_PREVISTAS_ERROR, RC_INVALID)
+        _validate_lentes_against_assignment(
+            planned,
+            role=role,
+            item=item,
+            agents_json=agents_json,
+            skip_reason=skip_reason,
+        )
     return planned
 
 
@@ -1222,6 +1613,9 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
         for field, value in changes.items():
             if field == "lentes":
                 value = _parse_json_field(value, field, list)
+            elif field in EVIDENCIA_OCIOSO_FIELDS:
+                value = _parse_json_field(value, field, dict)
+                _validate_evidencia_ocioso(field, value)
             projected[field] = value
         if "status" in changes:
             _check_cierre_no_canonico(
@@ -1247,6 +1641,9 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
     for field, value in changes.items():
         if field == "lentes":
             value = _parse_json_field(value, field, list)
+        elif field in EVIDENCIA_OCIOSO_FIELDS:
+            value = _parse_json_field(value, field, dict)
+            _validate_evidencia_ocioso(field, value)
         projected[field] = value
     if "status" in changes:
         _check_cierre_no_canonico(
@@ -1265,6 +1662,9 @@ def _handle_asiento(args):  # noqa: C901 - valida la proyeccion dry-run y apply
         for field, value in changes.items():
             if field == "lentes":
                 value = _parse_json_field(value, field, list)
+            elif field in EVIDENCIA_OCIOSO_FIELDS:
+                value = _parse_json_field(value, field, dict)
+                _validate_evidencia_ocioso(field, value)
             projected[field] = value
         if "status" in changes:
             _check_cierre_no_canonico(
@@ -1734,6 +2134,12 @@ def _parser():
     alta.add_argument("--motivo", default=None)
     alta.add_argument("--builder-thread-id", dest="builder_thread_id", default=None)
     alta.add_argument("--lentes-previstas", dest="lentes_previstas", default=None)
+    alta.add_argument(
+        "--lentes-previstas-motivo",
+        dest="lentes_previstas_motivo",
+        choices=tuple(sorted(_LENTES_PREVISTAS_SKIP_REASONS)),
+        default=None,
+    )
     alta.add_argument(
         "--quota-gate-rc",
         dest="quota_gate_rc",

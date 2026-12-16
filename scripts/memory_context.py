@@ -779,6 +779,33 @@ def _parse_iso_date(s: str) -> datetime | None:  # noqa: F821
     return parsed
 
 
+def _valid_recall_record_timestamp(record: object) -> str | None:
+    """Return a recall record timestamp when its shared schema is valid.
+
+    Before: ``record`` may be any JSON-decoded value from the recall log.
+    During: validates the version, timestamp, caller, and session fields.
+    After: returns the timestamp text for a valid record, otherwise ``None``;
+        timestamp parsing remains the responsibility of each caller.
+    """
+    if not isinstance(record, dict):
+        return None
+    v = record.get("v")
+    if type(v) is not int or v not in (1, 2):
+        return None
+
+    timestamp = record.get("timestamp")
+    caller = record.get("caller", "unknown")
+    session_val = record.get("session")
+    if (
+        not isinstance(timestamp, str)
+        or not timestamp
+        or not isinstance(caller, str)
+        or not (session_val is None or isinstance(session_val, str))
+    ):
+        return None
+    return timestamp
+
+
 def _usage_report(  # noqa: C901
     root: Path,
     since_str: str | None,
@@ -850,25 +877,12 @@ def _usage_report(  # noqa: C901
             # Valid JSON is not a valid record: a list/null/string line, or a
             # non-text timestamp/caller/session, is counted as invalid instead
             # of raising (codex review of ae04a8fe, MAJOR 1).
-            if not isinstance(rec, dict):
+            ts_str = _valid_recall_record_timestamp(rec)
+            if ts_str is None:
                 lineas_invalidas += 1
                 continue
-            v = rec.get("v")
-            if type(v) is not int or v not in (1, 2):
-                lineas_invalidas += 1
-                continue
-
-            ts_str = rec.get("timestamp")
             caller = rec.get("caller", "unknown")
             session_val = rec.get("session")
-            if (
-                not isinstance(ts_str, str)
-                or not ts_str
-                or not isinstance(caller, str)
-                or not (session_val is None or isinstance(session_val, str))
-            ):
-                lineas_invalidas += 1
-                continue
 
             try:
                 ts = dt.fromisoformat(ts_str)
@@ -930,6 +944,140 @@ def _usage_report(  # noqa: C901
     }
 
     print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _rotate_recall_log(root: Path, keep_since_str: str | None) -> int:  # noqa: C901
+    """Rotate old recall telemetry into date-partitioned sibling files.
+
+    WOT-2026-124g. Lines at or after ``keep_since_str`` remain in the
+    principal log; older valid records move to ``recall_log.YYYY-MM.jsonl``.
+    Invalid lines are retained in the principal log, matching the tolerant
+    reader used by :func:`_usage_report`.
+
+    Before: ``root`` identifies the project and ``keep_since_str`` is an
+        ISO-8601 cutoff.
+    During: reads all affected files, stages every new file in the same
+        directory, then replaces real files and rolls back replacements if a
+        later replacement fails.
+    After: returns 0 after a successful or empty rotation, 2 for an invalid
+        cutoff, or 1 for an I/O/atomic replacement failure.
+    """
+    import json
+    import tempfile
+    from contextlib import suppress
+
+    if not keep_since_str:
+        print("--keep-since is required with --rotate-recall-log", file=sys.stderr)
+        return 2
+    keep_since = _parse_iso_date(keep_since_str)
+    if keep_since is None:
+        print(
+            f"Error: invalid --keep-since value: {keep_since_str!r}",
+            file=sys.stderr,
+        )
+        return 2
+
+    log_dir = root / ".agent" / "runtime" / "memory"
+    log_file = log_dir / "recall_log.jsonl"
+    try:
+        log_lines = (
+            log_file.read_text(encoding="utf-8", errors="replace").splitlines(
+                keepends=True
+            )
+            if log_file.is_file()
+            else []
+        )
+    except OSError as exc:
+        print(f"Error: cannot read {log_file}: {exc}", file=sys.stderr)
+        return 1
+
+    retained: list[str] = []
+    moved: dict[Path, list[str]] = {}
+    for line in log_lines:
+        try:
+            record = json.loads(line)
+            timestamp = _valid_recall_record_timestamp(record)
+            parsed = _parse_iso_date(timestamp) if timestamp is not None else None
+        except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
+            parsed = None
+        if parsed is None or parsed >= keep_since:
+            retained.append(line)
+            continue
+        sibling = log_dir / f"recall_log.{parsed.strftime('%Y-%m')}.jsonl"
+        moved.setdefault(sibling, []).append(line)
+
+    if not moved:
+        print("Rotacion de recall_log: 0 lineas movidas (sin cambios).")
+        return 0
+
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        contents: dict[Path, str] = {log_file: "".join(retained)}
+        for sibling, new_lines in moved.items():
+            existing = (
+                sibling.read_text(encoding="utf-8", errors="replace")
+                if sibling.is_file()
+                else ""
+            )
+            if existing and not existing.endswith(("\n", "\r")):
+                existing += "\n"
+            contents[sibling] = existing + "".join(new_lines)
+    except OSError as exc:
+        print(f"Error: cannot prepare recall-log rotation: {exc}", file=sys.stderr)
+        return 1
+
+    staged: dict[Path, Path] = {}
+    backups: dict[Path, Path | None] = {}
+    replaced: list[Path] = []
+    try:
+        for destination, content in contents.items():
+            fd, temporary = tempfile.mkstemp(
+                prefix=".recall_log.", suffix=".tmp", dir=log_dir
+            )
+            temporary_path = Path(temporary)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(content)
+            staged[destination] = temporary_path
+
+            if destination.exists():
+                fd, backup = tempfile.mkstemp(
+                    prefix=".recall_log.backup.", suffix=".tmp", dir=log_dir
+                )
+                backup_path = Path(backup)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(destination.read_bytes())
+                backups[destination] = backup_path
+            else:
+                backups[destination] = None
+
+        for destination, temporary_path in staged.items():
+            os.replace(temporary_path, destination)
+            replaced.append(destination)
+    except (OSError, ValueError) as exc:
+        for destination in reversed(replaced):
+            backup = backups.get(destination)
+            try:
+                if backup is None:
+                    destination.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, destination)
+            except OSError:
+                pass
+        print(f"Error: cannot atomically rotate recall log: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        for temporary_path in (*staged.values(), *backups.values()):
+            if temporary_path is not None:
+                with suppress(OSError):
+                    temporary_path.unlink(missing_ok=True)
+
+    summary = ", ".join(
+        f"{path.name} ({len(lines)})" for path, lines in sorted(moved.items())
+    )
+    print(
+        f"Rotacion de recall_log: {sum(map(len, moved.values()))} lineas movidas a {summary}."
+    )
     return 0
 
 
@@ -1041,7 +1189,7 @@ def _run_family(family: str, page: int) -> list[dict] | None:
     return rendered["entries"]
 
 
-# ASIGNACIONES:BEGIN sha=3dca3929c7716b31
+# ASIGNACIONES:BEGIN sha=576466d3fa273328
 # **Asignaciones del vuelo**:
 # refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 # - co[alto]:claude:claudeAgent/claude-sonnet-5-5
@@ -1049,15 +1197,15 @@ def _run_family(family: str, page: int) -> list[dict] | None:
 # - supervisora[alto]:claude:claudeAgent/claude-sonnet-5-5
 # - im.builder[alto]:codex gpt-5.6-luna
 # - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>deepseek nan/deepseek-v4-flash
-# - im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
+# - im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 # - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 # - tr.triador[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 # - tr.escritor[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
-# - tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
-# - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b>qwen nan/qwen3.6 PENDIENTE
-# - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>glm nan/glm5.3-flash>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>qwen nan/qwen3.6
-# - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
-# - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free>qwen nan/qwen3.6
+# - tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+# - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b
+# - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>glm nan/glm5.3-flash>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>glm opencode-go/glm-5.3-flash
+# - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+# - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 # cambio:edita candidatos;render_asignaciones.py --apply.
 # no derivados:role_models/role_assignments reservados.
 # ASIGNACIONES:END
@@ -1275,6 +1423,17 @@ def main() -> int:
         default=30,
         help=("Window in days for --usage-report verdict (default: 30)."),
     )
+    parser.add_argument(
+        "--rotate-recall-log",
+        action="store_true",
+        help="Rotate old recall telemetry into monthly sibling logs.",
+    )
+    parser.add_argument(
+        "--keep-since",
+        type=str,
+        default=None,
+        help="Keep recall-log records at/after this ISO-8601 timestamp.",
+    )
 
     args = parser.parse_args()
 
@@ -1336,6 +1495,12 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
             print("Error: Use only one mode flag at a time", file=sys.stderr)
             return 1
         mode = "usage_report"
+
+    if getattr(args, "rotate_recall_log", False):
+        if mode:
+            print("Error: Use only one mode flag at a time", file=sys.stderr)
+            return 1
+        mode = "rotate_recall_log"
 
     # Default mode
     if not mode:
@@ -1565,6 +1730,12 @@ def _run(args: argparse.Namespace) -> int:  # noqa: C901
             Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
             args.since,
             args.window_days,
+        )
+
+    elif mode == "rotate_recall_log":
+        return _rotate_recall_log(
+            Path(os.environ.get("AGENT_PROJECT_ROOT") or _PROJECT_ROOT),
+            getattr(args, "keep_since", None),
         )
 
     return 0

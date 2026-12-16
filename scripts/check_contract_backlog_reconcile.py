@@ -35,6 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from bus.state_machine import terminal_state_strings
 from scripts.check_backlog_contract import _ticket_has_row, resolve_destino_root
 
 
@@ -45,6 +46,7 @@ _GENERIC_TICKET_ID_RE = re.compile(
     r"ticket_id:\s*\**\s*([A-Z]{2,5}-\d{4}-\w+)", re.IGNORECASE
 )
 _GENERIC_TICKET_RE = re.compile(r"[A-Z]{2,5}-\d{4}-\w+")
+_STATUS_RE = re.compile(r"\*\*status:?\*\*:?\s*([A-Za-z_-]+)", re.IGNORECASE)
 
 
 # WOT-2026-058p: AGENTS.md declara `WP-`/`WT-` como `legacy-compat` y dice que
@@ -207,6 +209,72 @@ def find_orphans(root: Path) -> list[str]:
     ]
 
 
+def _collect_contract_blocks(
+    blocks_by_id: dict[str, str],
+    contracts_text: str,
+    allowed_ids: set[str] | None = None,
+) -> None:
+    """Collect aggregate or loose contract blocks without overwriting existing ids.
+
+    Before: ``blocks_by_id`` contains higher-precedence blocks and ``contracts_text``
+    is one contract surface; ``allowed_ids`` optionally scopes loose ids.
+    During: split ``## `` blocks and resolve ``ticket_id:`` before header fallback.
+    After: mutate only the supplied map, preserving its existing entries.
+    """
+    for block in re.split(r"(?m)^## ", contracts_text):
+        ticket_id = _extract_ticket_id(block, _GENERIC_TICKET_ID_RE, _GENERIC_TICKET_RE)
+        if (
+            ticket_id
+            and ticket_id not in blocks_by_id
+            and (allowed_ids is None or ticket_id in allowed_ids)
+        ):
+            blocks_by_id[ticket_id] = block
+
+
+def find_required_terminal_errors(root: Path, ticket_ids: list[str]) -> list[str]:
+    """Return named failures for requested contract blocks lacking terminal closure.
+
+    Before: ``root`` identifies a destination and ``ticket_ids`` are explicitly
+    archived ticket ids; missing contract files are treated as failures.
+    During: read aggregate ``## `` blocks, resolve ``ticket_id:`` before header
+    fallback, and require a canonical terminal status plus closure evidence.
+    After: return deterministic per-ticket errors without writing any file.
+    """
+    contracts = root / ".agent" / "planning" / "ticket_contracts.md"
+    blocks_by_id: dict[str, str] = {}
+    if contracts.exists():
+        _collect_contract_blocks(
+            blocks_by_id, contracts.read_text(encoding="utf-8-sig")
+        )
+    for loose_contract in _loose_contract_files(root):
+        loose_text = loose_contract.read_text(encoding="utf-8-sig")
+        _collect_contract_blocks(
+            blocks_by_id, loose_text, set(_loose_contract_ids(loose_text, None))
+        )
+
+    terminal_values = {
+        normalized
+        for value in terminal_state_strings(include_legacy=True)
+        for normalized in (value.lower(), value.lower().replace("_", "-"))
+    }
+    errors: list[str] = []
+    for ticket_id in ticket_ids:
+        block = blocks_by_id.get(ticket_id)
+        if block is None:
+            errors.append(f"{ticket_id}: sin bloque de contrato")
+            continue
+        status_match = _STATUS_RE.search(block)
+        status = status_match.group(1).lower() if status_match else None
+        reasons: list[str] = []
+        if status not in terminal_values:
+            reasons.append(f"estado no-terminal ({status or 'ausente'})")
+        if "closed:" not in block.lower() and "evidence:" not in block.lower():
+            reasons.append("sin traza closed:/Evidence:")
+        if reasons:
+            errors.append(f"{ticket_id}: " + "; ".join(reasons))
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fail-closed gate for orphan frozen contracts (WOT-2026-024e)."
@@ -215,6 +283,13 @@ def main(argv: list[str] | None = None) -> int:
         "--project-root",
         default=None,
         help="repo_destino root (or set AGENT_PROJECT_ROOT). No cwd fallback.",
+    )
+    parser.add_argument(
+        "--require-terminal-for",
+        action="append",
+        default=None,
+        metavar="ID",
+        help="require a terminal contract block and closed:/Evidence: trace for ID (repeatable)",
     )
     args = parser.parse_args(argv)
 
@@ -237,6 +312,22 @@ def main(argv: list[str] | None = None) -> int:
             "auto-writes the backlog).",
             file=sys.stderr,
         )
+        orphan_failed = True
+    else:
+        orphan_failed = False
+
+    required_errors = find_required_terminal_errors(
+        root, args.require_terminal_for or []
+    )
+    if required_errors:
+        print(
+            "[contract-reconcile] required terminal contract check failed:",
+            file=sys.stderr,
+        )
+        for error in required_errors:
+            print(f"  - {error}", file=sys.stderr)
+
+    if orphan_failed or required_errors:
         return 1
 
     print(

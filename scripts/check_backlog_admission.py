@@ -91,6 +91,7 @@ import argparse
 import difflib
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -244,12 +245,13 @@ CAUSA_FICHA_NO_PRESENTE = "ficha_no_presente_en_commit_de_alta"
 CARRIL_KEY = "carril"
 CARRIL_VALUES = ("L", "E", "E-r", "D")
 CARRIL_PILAR = "P42"
+RESERVA_ACTIVA_KEY = "reserva_activa"
 CAUSA_CARRIL_AUSENTE = "carril_ausente_o_mal_escrito"
 CAUSA_CARRIL_DUPLICADO = "carril_duplicado"
 CAUSA_CARRIL_FUERA_VOCAB = "carril_fuera_de_vocabulario"
 CAUSA_TABLA_L1_L10_INCOMPLETA = "tabla_l1_l10_incompleta"
 # Forma canonica de id del contrato (requisito F2.1): acepta legacy WP-/WT-.
-ID_RE = re.compile(r"\b[A-Z]{2,6}-\d{4}-\d{2,3}[a-z]?\b")
+ID_RE = re.compile(r"\b[A-Z]{2,6}-\d{4}-\d{2,3}[a-z]{0,2}\b")
 
 VER_SIN_RECIBO = "SIN_RECIBO"
 VER_WARN_GRANDFATHERED = "WARN_GRANDFATHERED"
@@ -280,6 +282,15 @@ PRIMARY_SOURCE_RETROACTIVE_EXEMPT = frozenset(
         "WOT-2026-266d",
         "WOT-2026-281a",
         "WOT-2026-283a",
+        # DEC 2026-12-11T23:20:17Z, messageId 9556aa2d-9b76-4f53-85fc-4110e633daf5
+        # (usuario): exencion retroactiva NOMINAL de 5 altas. Lista cerrada: nunca
+        # por fecha ni corte. Se retira cuando las 5 queden regularizadas con
+        # fichas y recibos historicos conformes. WOT-2026-397a.
+        "WOT-2026-369b",
+        "WOT-2026-146x",
+        "WOT-2026-387j",
+        "WOT-2026-232j",
+        "WOT-2026-390a",
     }
 )  # DEC 2026-11-27, messageId ee81f56e-9921-46df-af71-e2e01b6030fd (usuario, '1', opcion 1): exencion retroactiva nombrada, nunca por fecha/corte. WOT-2026-231f.
 PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909 = frozenset(
@@ -291,6 +302,15 @@ PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909 = frozenset(
         "WOT-2026-283a",
     }
 )  # subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por DEC e0f1a909.
+PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D = frozenset(
+    {
+        "WOT-2026-369b",
+        "WOT-2026-146x",
+        "WOT-2026-387j",
+        "WOT-2026-232j",
+        "WOT-2026-390a",
+    }
+)  # subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por DEC 9556aa2d (WOT-2026-397a).
 VER_PRIMARY_SOURCE_WARN_RETROACTIVE = "PRIMARY_SOURCE_CHECK_WARN_RETROACTIVE"
 # DEC 2026-11-27, messageId 5ed73b6a-0792-4ec3-82db-614355d13ac5 (usuario): exencion
 # retroactiva del gate 6p (admision) para los 11 hallazgos medidos. Arreglo de fondo:
@@ -309,6 +329,8 @@ ADMISSION_6P_RETROACTIVE_EXEMPT = frozenset(
         ("WOT-2026-232b", "e27d130640ee", "LENTES_TR_NO_CONFORME"),
         ("WOT-2026-231f", "397be8a9e923", "LENTES_TR_NO_CONFORME"),
         ("WOT-2026-175d", "b0bd43aa083a", "LENTES_TR_NO_CONFORME"),
+        # DEC 2026-12-10T23:28:22Z, messageId e867021f-15f1-4dbd-a473-9b8670dbbd78 (usuario): "1. hacemos excencion". WOT-2026-392a.
+        ("WOT-2026-127i", "ff49ab446381", "ID_EN_OTRA_RAMA"),
         # Ampliacion DEC 2026-11-27, messageId bc710729-b42c-470a-94ab-7baf8ef2f2db
         # (usuario): los 2 hallazgos del commit de alta de 231e. El RECIBO_INCOHERENTE
         # no lleva candidato_id porque su recibo no parsea como JSON: su clave real
@@ -324,6 +346,9 @@ ADMISSION_6P_RETROACTIVE_EXEMPT = frozenset(
         ("WOT-2026-109f", "060b4ded923c", "LENTES_TR_NO_CONFORME"),
         ("WOT-2026-088x", "9c0162d835c2", "LENTES_TR_NO_CONFORME"),
         ("WOT-2026-088y", "1b2f6c39d2f6", "LENTES_TR_NO_CONFORME"),
+        # DEC 2026-12-11T23:20:17Z, messageId 9556aa2d-9b76-4f53-85fc-4110e633daf5
+        # (usuario): c-14 de 369b, exencion retroactiva nominal. WOT-2026-397a.
+        ("WOT-2026-369b", "585234b6ff33", "LENTES_TR_NO_CONFORME"),
     }
 )
 VER_ADMISSION_WARN_RETROACTIVE = "ADMISSION_6P_WARN_RETROACTIVE"
@@ -803,6 +828,325 @@ def _primary_source_trigger(ficha_text: str) -> str | None:
     return None
 
 
+def check_flt_scripts_counter(ficha_text: str, root: Path) -> list[str]:
+    """Detecta scripts nuevos declarados en FLT sin su contador de pruebas.
+
+    Before: ``ficha_text`` contiene una ficha y ``root`` es la raíz del árbol
+        donde debe comprobarse la existencia de las rutas declaradas.
+    During: recorre únicamente la sección ``Files Likely Touched`` y recoge
+        bullets de ``scripts/*.py`` inexistentes, junto con el contador exacto.
+    After: devuelve avisos informativos para candidatos sin contador, sin
+        producir nunca un código de salida ni validar otras secciones.
+    """
+    in_flt = False
+    flt_paths: list[str] = []
+    for line in ficha_text.splitlines():
+        if re.fullmatch(
+            r"\s*##\s+(?:\d+[.)]?\s+)?Files Likely Touched\s*",
+            line,
+            re.IGNORECASE,
+        ):
+            in_flt = True
+            continue
+        if in_flt and re.match(r"\s*##\s+", line):
+            break
+        if in_flt and line.lstrip().startswith(("-", "*")):
+            bullet = line.lstrip()[1:].strip()
+            path = bullet.split()[0] if bullet else ""
+            normalized = path.strip().strip("`*-").rstrip(".,;:)")
+            flt_paths.append(normalized)
+
+    counter_path = "tests/unit/test_152b2_link_readers_bom.py"
+    if counter_path in flt_paths:
+        return []
+    return [
+        f"AVISO: flt_scripts_sin_contador: {path} declarado en FLT sin {counter_path}"
+        for path in flt_paths
+        if path.startswith("scripts/")
+        and path.endswith(".py")
+        and not (root / path).exists()
+    ]
+
+
+def _ficha_id_from_name(name: str) -> str | None:
+    """Extrae un ID solo si el nombre completo es una ficha canónica.
+
+    Before: ``name`` es el nombre de una entrada encontrada en un worktree.
+    During: aplica ``fullmatch`` a ``FICHA_<ID>.md`` y vuelve a validar el ID
+        con ``ID_RE`` para conservar la frontera exacta de sufijo.
+    After: devuelve el ID completo o ``None`` para cualquier prefijo parcial.
+    """
+    match = re.fullmatch(r"FICHA_(?P<ticket>.+)\.md", name)
+    if match is None:
+        return None
+    ticket = match.group("ticket")
+    return ticket if ID_RE.fullmatch(ticket) is not None else None
+
+
+def _same_canonical_path(left: Path, right: Path) -> bool:
+    """Compara dos rutas con ``samefile`` y un fallback para entradas nuevas.
+
+    Before: ambas rutas representan artefactos que pueden estar en worktrees
+        distintos o uno de ellos puede carecer todavía de inode estable.
+    During: resuelve ambas rutas y usa ``samefile`` cuando el sistema puede
+        medirlo; si no, compara las rutas canónicas.
+    After: devuelve ``True`` solo cuando ambas rutas identifican el mismo
+        artefacto medible.
+    """
+    left_resolved = left.resolve()
+    right_resolved = right.resolve()
+    try:
+        return left_resolved.samefile(right_resolved)
+    except (FileNotFoundError, OSError):
+        return left_resolved == right_resolved
+
+
+def _path_is_inside(path: Path, directory: Path) -> bool:
+    """Indica si ``path`` pertenece al worktree ``directory``.
+
+    Before: ``path`` y ``directory`` son rutas del mismo sistema de archivos.
+    During: resuelve ambas rutas y prueba la relación de descendencia sin
+        depender de prefijos textuales.
+    After: devuelve ``True`` para el propio directorio o un descendiente.
+    """
+    try:
+        path.resolve().relative_to(directory.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _git_worktree_entries(root: Path) -> list[tuple[Path, str | None]]:
+    """Lista worktrees y sus ramas con la salida porcelain de Git.
+
+    Before: ``root`` es el repo motor que debe revelar los worktrees vivos.
+    During: ejecuta ``git worktree list --porcelain`` y asocia cada entrada
+        ``worktree`` con su línea ``branch`` inmediata.
+    After: devuelve rutas canónicas y referencias de rama; propaga el fallo
+        de medición para que el caller emita un aviso fail-open.
+    """
+    output = git(root, "worktree", "list", "--porcelain")
+    entries: list[tuple[Path, str | None]] = []
+    current_path: Path | None = None
+    current_branch: str | None = None
+    for line in output.splitlines():
+        if line.startswith("worktree "):
+            if current_path is not None:
+                entries.append((current_path.resolve(), current_branch))
+            current_path = Path(line[len("worktree ") :].strip())
+            current_branch = None
+        elif line.startswith("branch ") and current_path is not None:
+            current_branch = line[len("branch ") :].strip()
+    if current_path is not None:
+        entries.append((current_path.resolve(), current_branch))
+    return entries
+
+
+def _header_values(text: str) -> dict[str, list[str]]:
+    """Devuelve claves planas de la cabecera anterior al primer encabezado.
+
+    Before: ``text`` es el contenido UTF-8 de una ficha candidata.
+    During: reconoce líneas ``clave: valor`` sin interpretar el cuerpo de la
+        ficha como cabecera.
+    After: devuelve todos los valores por clave normalizada, preservando el
+        valor textual para que los guards puedan exigir terminales exactos.
+    """
+    values: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        if line.lstrip().startswith("##"):
+            break
+        key, separator, raw_value = line.partition(":")
+        if not separator:
+            continue
+        values.setdefault(key.strip().casefold(), []).append(raw_value.strip())
+    return values
+
+
+def _has_two_terminal_approves(text: str) -> bool:
+    """Comprueba los dos terminales RAW ``APPROVE`` de una ficha histórica.
+
+    Before: ``text`` puede contener cero, una o varias líneas de lentes.
+    During: exige exactamente ``lente_1`` y ``lente_2`` con tres campos y el
+        tercer campo textual ``APPROVE``.
+    After: devuelve ``True`` solo si las dos lentes requeridas están presentes
+        y ambas tienen el veredicto terminal aprobado.
+    """
+    values = _header_values(text)
+    verdicts: dict[str, str] = {}
+    for key in ("lente_1", "lente_2"):
+        declared = values.get(key, [])
+        if len(declared) != 1:
+            return False
+        parts = [part.strip() for part in declared[0].split("|")]
+        if len(parts) != 3 or any(not part for part in parts):
+            return False
+        verdicts[key] = parts[2]
+    return verdicts == {"lente_1": "APPROVE", "lente_2": "APPROVE"}
+
+
+def _has_active_reservation(text: str) -> bool:
+    """Detecta la marca de reserva activa en la cabecera de una ficha.
+
+    Before: ``text`` es una ficha candidata o una copia encontrada.
+    During: consulta únicamente ``reserva_activa: si`` en la cabecera y no
+        trata valores desconocidos como una reserva válida.
+    After: devuelve ``True`` solo para la marca afirmativa exacta.
+    """
+    return _header_values(text).get(RESERVA_ACTIVA_KEY, []) == ["si"]
+
+
+def _destination_admits_id(destination: Path, ticket: str) -> tuple[bool, list[str]]:
+    """Busca el ID como evidencia de admisión en la cola y el archive de D.
+
+    Before: ``destination`` es un directorio D alcanzable y ``ticket`` es un
+        ID canónico completo.
+    During: lee las dos superficies de backlog existentes y busca el ticket
+        con límites de token, sin convertir una mención de prefijo en admisión.
+    After: devuelve ``(admitido, avisos)``; un archivo ausente significa que
+        no hay evidencia, mientras que un archivo ilegible es no medible.
+    """
+    pattern = re.compile(rf"(?<![A-Za-z0-9-]){re.escape(ticket)}(?![A-Za-z0-9-])")
+    warnings: list[str] = []
+    for relative in (DEFAULT_BACKLOG, *DEFAULT_ARCHIVES):
+        path = destination / relative
+        if not path.exists():
+            continue
+        try:
+            if pattern.search(path.read_text(encoding="utf-8")):
+                return True, warnings
+        except (OSError, UnicodeDecodeError) as exc:
+            warnings.append(
+                f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo leer D {path}: {exc}"
+            )
+    return False, warnings
+
+
+def _historical_copy_is_excludable(
+    text: str, ticket: str, destination: Path | None
+) -> tuple[bool, list[str]]:
+    """Aplica las tres condiciones AND para excluir una copia histórica.
+
+    Before: ``text`` es una copia del mismo ID y ``destination`` es D si se
+        pudo localizar.
+    During: exige APPROVE/APPROVE, ausencia de reserva activa y admisión
+        verificable del ID en backlog/archive de D.
+    After: devuelve ``True`` únicamente cuando las tres condiciones son ciertas;
+        cualquier medición incompleta conserva la colisión.
+    """
+    if destination is None or not _has_two_terminal_approves(text):
+        return False, []
+    if _has_active_reservation(text):
+        return False, []
+    return _destination_admits_id(destination, ticket)
+
+
+def _check_ficha_id_collisions(  # noqa: C901
+    ficha: Path, root: Path
+) -> tuple[int, list[str]]:
+    """Detecta copias activas del mismo ID en worktrees hermanos o en D.
+
+    Before: ``ficha`` es la ficha evaluada, ``root`` es el repo motor y D se
+        localiza mediante ``AGENT_PROJECT_ROOT`` cuando está disponible.
+    During: excluye la ficha evaluada por ruta canónica, escanea solo ramas
+        ``triaje/*``/``implantador/*`` y aplica la exclusión histórica estricta.
+    After: devuelve rc 1 con veredictos mecánicos y rutas para colisiones; los
+        fallos de medición producen avisos fail-open sin borrar colisiones.
+    """
+    ticket = _ficha_id_from_name(ficha.name)
+    if ticket is None:
+        return 0, []
+
+    warnings: list[str] = []
+    collisions: list[Path] = []
+    destination: Path | None = None
+    raw_destination = os.environ.get("AGENT_PROJECT_ROOT")
+    if not raw_destination:
+        warnings.append(
+            "AVISO: FICHA_ID_SCAN_NO_MEDIBLE: D inalcanzable; "
+            "AGENT_PROJECT_ROOT no esta definido"
+        )
+    else:
+        candidate_destination = Path(raw_destination).resolve()
+        try:
+            if not candidate_destination.is_dir():
+                raise OSError("la ruta no es un directorio existente")
+        except OSError as exc:
+            warnings.append(
+                f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: D inalcanzable en "
+                f"{candidate_destination}: {exc}"
+            )
+        else:
+            destination = candidate_destination
+            destination_ficha = destination / ".agent" / "collaboration" / ficha.name
+            try:
+                if destination_ficha.is_file() and not _same_canonical_path(
+                    ficha, destination_ficha
+                ):
+                    text = destination_ficha.read_text(encoding="utf-8")
+                    excluded, history_warnings = _historical_copy_is_excludable(
+                        text, ticket, destination
+                    )
+                    warnings.extend(history_warnings)
+                    if not excluded:
+                        collisions.append(destination_ficha.resolve())
+            except (OSError, UnicodeDecodeError) as exc:
+                warnings.append(
+                    f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo leer "
+                    f"{destination_ficha}: {exc}"
+                )
+
+    try:
+        entries = _git_worktree_entries(root)
+    except (MeasurementError, OSError, UnicodeDecodeError) as exc:
+        warnings.append(
+            f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudieron listar "
+            f"worktrees desde {root}: {exc}"
+        )
+        entries = []
+
+    for worktree, branch in entries:
+        if branch is None or not branch.startswith(
+            ("refs/heads/triaje/", "refs/heads/implantador/")
+        ):
+            continue
+        if _path_is_inside(ficha, worktree):
+            continue
+        try:
+            paths = sorted(worktree.rglob("FICHA_*.md"))
+        except OSError as exc:
+            warnings.append(
+                f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo recorrer "
+                f"{worktree}: {exc}"
+            )
+            continue
+        for candidate in paths:
+            if _ficha_id_from_name(candidate.name) != ticket:
+                continue
+            if _same_canonical_path(ficha, candidate):
+                continue
+            try:
+                text = candidate.read_text(encoding="utf-8")
+                excluded, history_warnings = _historical_copy_is_excludable(
+                    text, ticket, destination
+                )
+                warnings.extend(history_warnings)
+            except (OSError, UnicodeDecodeError) as exc:
+                warnings.append(
+                    f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo leer "
+                    f"{candidate}: {exc}"
+                )
+                excluded = False
+            if not excluded:
+                collisions.append(candidate.resolve())
+
+    unique_collisions = sorted({path for path in collisions})
+    collision_lines = [
+        f"VEREDICTO: FICHA_ID_COLISION: {ticket} aparece en {path}"
+        for path in unique_collisions
+    ]
+    return (1 if unique_collisions else 0), [*warnings, *collision_lines]
+
+
 def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | None:
     """Aplica PRIMARY_SOURCE_CHECK a una alta posterior al cutoff.
 
@@ -845,7 +1189,11 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
                 else (
                     "DEC e0f1a909 (CO-284 2026-12-08)"
                     if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909
-                    else "DEC ee81f56e (WOT-2026-231f)"
+                    else (
+                        "DEC 9556aa2d (WOT-2026-397a)"
+                        if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
+                        else "DEC ee81f56e (WOT-2026-231f)"
+                    )
                 )
             )
         else:
@@ -963,7 +1311,9 @@ def _run_tr_lenses_cli(parser: argparse.ArgumentParser, ficha: Path | None) -> i
     return code
 
 
-def _run_ficha_contract_cli(parser: argparse.ArgumentParser, ficha: Path | None) -> int:
+def _run_ficha_contract_cli(
+    parser: argparse.ArgumentParser, ficha: Path | None, root: Path
+) -> int:
     """Ejecuta el modo CLI del contrato estructural de la ficha.
 
     Before: ``ficha`` es la ruta pasada con ``--check-ficha``.
@@ -976,6 +1326,7 @@ def _run_ficha_contract_cli(parser: argparse.ArgumentParser, ficha: Path | None)
         parser.error("--check-ficha exige una ruta")
     try:
         text = ficha.read_text(encoding="utf-8")
+        aviso_lines = check_flt_scripts_counter(text, root)
         code, contract_lines, marker, _cause = check_ficha_contract(text)
         carril_code, carril_lines, _carril, _carril_cause = check_ficha_carril(text)
         lens_code = 0
@@ -998,11 +1349,23 @@ def _run_ficha_contract_cli(parser: argparse.ArgumentParser, ficha: Path | None)
             for path in sorted(ficha.parent.glob("FICHA_*.md"))
         }
         family_code, family_lines = check_family_numbering(family_fichas)
+        collision_code, collision_lines = _check_ficha_id_collisions(ficha, root)
     except (OSError, UnicodeDecodeError) as exc:
         print(f"MEDICION_FALLIDA: {exc}")
         return 2
-    print("\n".join([*contract_lines, *carril_lines, *lens_lines, *family_lines]))
-    return max(code, carril_code, lens_code, family_code)
+    print(
+        "\n".join(
+            [
+                *aviso_lines,
+                *contract_lines,
+                *carril_lines,
+                *lens_lines,
+                *family_lines,
+                *collision_lines,
+            ]
+        )
+    )
+    return max(code, carril_code, lens_code, family_code, collision_code)
 
 
 def git(repo: Path, *args: str) -> str:
@@ -1498,6 +1861,18 @@ def _veredicto_con_recibo(
 
     Contraste fail-closed (D3): campos, re-conteo externo en la revision padre,
     corpus_sha re-derivado, sha de la fila y concurrencia determinista (D6).
+    Para un merge, deriva el corpus contra TODOS los padres, ordenados por SHA,
+    y acepta el recibo solo si entradas y `corpus_sha` coinciden conjuntamente
+    con el estado pre-alta de ALGUNO de ellos. No depende del orden de padres,
+    de una heuristica sobre ids ni de `PYTHONHASHSEED`; `_parent_row_ids` usa
+    exactamente el mismo conjunto determinista de revisiones, por lo que la
+    deteccion de reintroducciones y la del baseline no pueden divergir.
+    El re-conteo y el `corpus_sha` se diagnostican por SEPARADO (cada issue
+    solo se anade si SU propia condicion falla en TODOS los padres); si cada
+    uno coincide pero con un padre DISTINTO, se anade un tercer issue propio
+    en vez de reutilizar el mensaje de `corpus_sha`, que seria falso en ese
+    caso. La aceptacion del recibo sigue exigiendo que AMBAS condiciones
+    coincidan contra el MISMO padre (`receipt_matches`).
     """
     candidate_line = next((r for r in added if raw_id in row_line_ids(r)), "")
     content_sha = _sha(candidate_line.rstrip("\r\n").encode("utf-8"))
@@ -1505,17 +1880,38 @@ def _veredicto_con_recibo(
     sin_pin: list[str] = []
     if not issues:
         declared = [s for s in recibo.get("corpus", []) if isinstance(s, dict)]
-        corpus_sha, sin_pin, reconto = derive_corpus_sha(
-            repo, declared, f"{sha}^", repo
+        parent_revisions = _parent_revisions(repo, sha)
+        baselines = [
+            derive_corpus_sha(repo, declared, parent, repo)
+            for parent in parent_revisions
+        ]
+        sin_pin = sorted(
+            {path for _corpus, paths, _count in baselines for path in paths}
         )
         alta_entradas = _alta_entradas_declaradas(declared)
-        if reconto != alta_entradas:
+        count_ok_any = any(
+            reconto == alta_entradas for _corpus, _paths, reconto in baselines
+        )
+        sha_ok_any = any(
+            corpus_sha == recibo.get("corpus_sha")
+            for corpus_sha, _paths, _reconto in baselines
+        )
+        receipt_matches = any(
+            reconto == alta_entradas and corpus_sha == recibo.get("corpus_sha")
+            for corpus_sha, _paths, reconto in baselines
+        )
+        if not count_ok_any:
             issues.append(
-                f"re-conteo en la revision padre ({reconto}) != entradas "
+                f"re-conteo en la revision padre ({baselines[0][2]}) != entradas "
                 f"declaradas del repo del alta ({alta_entradas})"
             )
-        if corpus_sha != recibo.get("corpus_sha"):
+        if not sha_ok_any:
             issues.append("corpus_sha no re-deriva en la revision padre del alta")
+        if count_ok_any and sha_ok_any and not receipt_matches:
+            issues.append(
+                "re-conteo y corpus_sha coinciden cada uno con un padre distinto: "
+                "el recibo no re-deriva conjuntamente contra NINGUN padre"
+            )
         if recibo.get("candidato_contenido_sha") != content_sha:
             issues.append("candidato_contenido_sha no coincide con la fila anadida")
         concurrente, issues = _concurrencia_de(
@@ -1560,6 +1956,19 @@ def _commit_parents(repo: Path, sha: str) -> list[str]:
     return out.split() if out else []
 
 
+def _parent_revisions(repo: Path, sha: str) -> tuple[str, ...]:
+    """Revisions pre-alta completas y ordenadas de forma determinista.
+
+    Before: ``sha`` identifica un commit auditable y ``repo`` es su Git.
+    During: recoge todos los padres reales; si el commit no los expone, usa el
+        fallback historico ``sha^`` y ordena lexicograficamente las revisiones.
+    After: devuelve el mismo conjunto estable para el baseline del corpus y
+        para la union de ids, sin depender del orden de Git ni de hashes Python.
+    """
+    parents = _commit_parents(repo, sha) or [f"{sha}^"]
+    return tuple(sorted(parents))
+
+
 def _parent_row_ids(repo: Path, sha: str, surfaces: list[str]) -> set[str]:
     """Ids presentes en la UNION de superficies en los padres del sha.
 
@@ -1580,7 +1989,7 @@ def _parent_row_ids(repo: Path, sha: str, surfaces: list[str]) -> set[str]:
     resultado es identico al anterior (no hay regresion).
     """
     ids: set[str] = set()
-    for parent in _commit_parents(repo, sha) or [f"{sha}^"]:
+    for parent in _parent_revisions(repo, sha):
         for surface in surfaces:
             content = rev_content(repo, parent, surface)
             if content is not None:
@@ -2337,6 +2746,10 @@ def _exemption_dec(candidate_id: str | None) -> str:
         return "DEC bd521da6 (WOT-2026-262a)"
     if candidate_id in {"WOT-2026-088p", "WOT-2026-141b"}:
         return "DEC 5be64f90 (WOT-2026-231r)"
+    if candidate_id == "WOT-2026-127i":
+        return "DEC e867021f (WOT-2026-392a)"
+    if candidate_id == "WOT-2026-369b":
+        return "DEC 9556aa2d (WOT-2026-397a)"
     return "DEC 5ed73b6a (WOT-2026-161c)"
 
 
@@ -2528,8 +2941,7 @@ def _audit_closeout(
     elif cutoff_sha == "":
         cutoff_sha = None
     try:
-        base = git(repo, "merge-base", "origin/main", "HEAD").strip()
-        head = git(repo, "rev-parse", "HEAD").strip()
+        base, head = resolve_default_range(repo)
     except MeasurementError as exc:
         return (
             0,
@@ -2558,6 +2970,23 @@ def _audit_closeout(
         repo, head, altas, lines, findings, code
     )
     return code, lines, False, findings
+
+
+def resolve_default_range(repo: Path) -> tuple[str, str]:
+    """Resuelve el rango canonico implicito del gate de admision.
+
+    Before: ``repo`` es un repositorio git con ``origin/main`` y un ``HEAD``
+        resolubles.
+    During: calcula una sola vez la base ``merge-base(origin/main, HEAD)`` y
+        el extremo ``HEAD`` que usan los caminos de rango por defecto.
+    After: devuelve ``(base, head)`` como punto unico de verdad; los callers
+        con ``--base`` y ``--head`` explicitos siguen pudiendo sobrescribir
+        cada extremo de forma independiente.
+    """
+    return (
+        git(repo, "merge-base", "origin/main", "HEAD").strip(),
+        git(repo, "rev-parse", "HEAD").strip(),
+    )
 
 
 def _apply_lens_and_primary_checks(
@@ -2737,7 +3166,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     if args.check_tr_lenses:
         return _run_tr_lenses_cli(parser, args.ficha)
     if args.check_ficha is not None:
-        return _run_ficha_contract_cli(parser, args.check_ficha)
+        return _run_ficha_contract_cli(
+            parser, args.check_ficha, root=args.git_root or Path.cwd()
+        )
 
     repo = (args.git_root or Path.cwd()).resolve()
     surfaces = [args.backlog_file] + (args.archive_file or list(DEFAULT_ARCHIVES))
@@ -2768,10 +3199,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             )
         elif args.base or args.head:
             altas = []
-            resolved_base = (
-                args.base or git(repo, "merge-base", "origin/main", "HEAD").strip()
-            )
-            resolved_head = args.head or git(repo, "rev-parse", "HEAD").strip()
+            default_base, default_head = resolve_default_range(repo)
+            resolved_base = args.base or default_base
+            resolved_head = args.head or default_head
             code, lines, findings = audit_range(
                 repo,
                 resolved_base,

@@ -10,6 +10,8 @@ import pytest
 import scripts.flight.render_latido as render_latido_module
 from scripts.flight.render_latido import (
     _main,
+    _template_reset_block,
+    _validate_reset_blocks,
     check_post_derivacion,
     predecessor_sha12,
     reduce_roster,
@@ -27,6 +29,47 @@ REAL_CO_143 = Path(
     ".agent/runtime/flight/vuelo-20261026b/diseno/"
     "LATIDO_CO-143_v7.1_20261120.md"
 )
+
+
+def test_reset_recipe_has_one_versioned_block_per_role_and_two_code_orders() -> None:
+    """WOT-2026-394b: both role recipes are executable and distinct."""
+
+    template = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    assert _validate_reset_blocks(template) == []
+    coordinator = _template_reset_block("coordinadora")
+    supervisor = _template_reset_block("supervisora")
+    assert coordinator != supervisor
+    assert coordinator.count("next_reset_runat.py") == 2
+    assert supervisor.count("next_reset_runat.py") == 2
+    assert template.count("<!-- LATIDO_RESET_BLOCK_VERSION: 1 -->") == 1
+    assert template.count("<!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->") == 1
+
+
+def test_reset_recipe_mutant_without_code_order_is_rejected() -> None:
+    """WOT-2026-394b: prose mentioning reset does not satisfy the recipe."""
+
+    template = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    order = "    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py"
+    mutated = template.replace(order + " --account", " --account", 1)
+    mutated = mutated.replace(
+        "    <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
+        "    reset producer next_reset_runat.py\n"
+        "    <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
+        1,
+    )
+    assert _validate_reset_blocks(mutated)
+
+
+def test_reset_recipe_mutant_with_renamed_contract_key_is_rejected() -> None:
+    """WOT-2026-394b a-02: renombrar una clave JSON rompe la receta."""
+
+    template = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    mutated = template.replace(
+        "reset_fuente, proxima_comprobacion.",
+        "reset_fuente, proxima_revisada.",
+        1,
+    )
+    assert _validate_reset_blocks(mutated)
 
 
 def _from_template_roster(tmp_path: Path, *, role_key: str = "orquestador") -> Path:
@@ -175,6 +218,118 @@ def test_from_template_d01_renders_both_roles_and_roster_keys(
     assert hashlib.sha256(roster.read_bytes()).hexdigest()[:12] in rendered
     assert "{{" not in rendered
     assert "}}" not in rendered
+
+
+def test_tick_order_missing_required_flag_is_marked_instead_of_emitted(
+    tmp_path: Path,
+) -> None:
+    """WOT-2026-399a h-01: mark a tick order missing a required flag."""
+
+    roster = _from_template_roster(tmp_path)
+    template = tmp_path / "missing-flag-template.md"
+    source = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    template.write_text(
+        source.replace(
+            "flight_stall_check.py --ops-dir {{OPS_DIR}} --flight-dir {{FLIGHT_DIR}}",
+            "flight_stall_check.py --ops-dir {{OPS_DIR}}",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "latido.md"
+
+    result = _run_from_template(tmp_path, roster, out, template=template)
+
+    rendered = out.read_text(encoding="utf-8")
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    assert "ORDEN NO VALIDADA: falta --flight-dir" in rendered
+    assert not any(
+        "flight_stall_check.py --ops-dir " in line
+        and not line.lstrip().startswith("ORDEN NO VALIDADA:")
+        for line in rendered.splitlines()
+    )
+
+
+def test_tick_order_self_check_missing_flight_dir_is_marked(
+    tmp_path: Path,
+) -> None:
+    """WOT-2026-399a: the real self-check order carries ``--flight-dir``."""
+
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "latido.md"
+
+    result = _run_from_template(tmp_path, roster, out)
+
+    rendered = out.read_text(encoding="utf-8")
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    assert "ORDEN NO VALIDADA: falta --flight-dir" not in rendered
+    tick_block = rendered.split("<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->", 1)[1].split(
+        "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->", 1
+    )[0]
+    assert not any(
+        "flight_stall_check.py --self-check" in line and "--flight-dir" not in line
+        for line in tick_block.splitlines()
+    )
+    assert any(
+        "flight_stall_check.py --self-check --flight-dir " in line
+        for line in tick_block.splitlines()
+    )
+
+
+def test_real_flight_start_date_does_not_reject_current_heartbeat_path(
+    tmp_path: Path,
+) -> None:
+    """WOT-2026-399a P38: flight start date is not the heartbeat date."""
+
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "latido.md"
+
+    args = _from_template_args(tmp_path, roster, out)
+    args[args.index("--flight-dir") + 1] = str(tmp_path / "flight" / "vuelo-20261026b")
+    args[args.index("--latido-coordinadora") + 1] = str(
+        tmp_path / "LATIDO_CO-343_v1_20261216.md"
+    )
+    command = [sys.executable, str(ROOT / "scripts/flight/render_latido.py"), *args]
+    result = subprocess.run(command, capture_output=True, check=False)
+
+    rendered = out.read_text(encoding="utf-8")
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    assert "ORDEN NO VALIDADA" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("script", "selector", "required_flag"),
+    [
+        ("flight_stall_check.py", "--self-check", "--flight-dir"),
+        ("check_latido_alert_wiring.py", "--alert", "--roster-path"),
+        ("ctx_tick.py", "", "--thread-id"),
+    ],
+)
+def test_k222_required_flags_match_literal_rendered_template_orders(
+    tmp_path: Path,
+    script: str,
+    selector: str,
+    required_flag: str,
+) -> None:
+    """WOT-2026-399a: K-222 items 1-3 stay aligned with the real template."""
+
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "latido.md"
+    result = _run_from_template(tmp_path, roster, out)
+
+    rendered = out.read_text(encoding="utf-8")
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    tick_block = rendered.split("<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->", 1)[1].split(
+        "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->", 1
+    )[0]
+    orders = [
+        line.strip()
+        for line in tick_block.splitlines()
+        if script in line and selector in line
+    ]
+    assert required_flag in render_latido_module._TICK_ORDER_REQUIRED_FLAGS[script]
+    assert orders
+    assert all(required_flag in line for line in orders)
 
 
 def test_from_template_d02_missing_marker_value_is_fail_closed(

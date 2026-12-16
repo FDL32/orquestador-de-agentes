@@ -7649,27 +7649,42 @@ Example:
 """
 
 
-def main():  # noqa: C901 - CLI dispatch intentionally centralizes flag handling
-    """Funcion principal del controller."""
+def main():
+    """Set the temporary destination root around one public dispatch call.
+
+    Before: ``AGENT_PROJECT_ROOT`` may be absent or owned by the caller.
+    During: the requested project root is exported and the resolver cache is
+    invalidated before dispatching the CLI.
+    After: the caller's environment and resolver cache are restored, including
+    when dispatch raises or exits.
+    """
     if "--help" in sys.argv or "-h" in sys.argv:
         print(HELP_TEXT)
         return 0
 
-    # WP-2026-122: Parse --project-root FIRST and export to environment
-    # This must happen before any imports that depend on project_root
     if "--project-root" in sys.argv:
         idx = sys.argv.index("--project-root")
         if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("--"):
             project_root_value = sys.argv[idx + 1]
+            _prev_project_root = os.environ.get("AGENT_PROJECT_ROOT")
             os.environ["AGENT_PROJECT_ROOT"] = str(Path(project_root_value).resolve())
-            # Invalidate lru_cache on resolve_project_root: the cache may have
-            # been populated during module import (before argv parsing) using the
-            # motor path. Clearing it ensures all subsequent calls return the
-            # workspace path set above.
             from runtime.project_root import clear_cache as _clear_project_root_cache
 
             _clear_project_root_cache()
+            try:
+                return _main_dispatch()
+            finally:
+                if _prev_project_root is None:
+                    os.environ.pop("AGENT_PROJECT_ROOT", None)
+                else:
+                    os.environ["AGENT_PROJECT_ROOT"] = _prev_project_root
+                _clear_project_root_cache()
 
+    return _main_dispatch()
+
+
+def _main_dispatch():  # noqa: C901 - CLI dispatch intentionally centralizes flag handling
+    """Funcion principal del controller."""
     # WP-2026-176: Motor code-only guard. Block write operations when no
     # external workspace is configured (no AGENT_PROJECT_ROOT / --project-root).
     # Read-only operations (--validate, --json, --archive, etc.) are NOT blocked.

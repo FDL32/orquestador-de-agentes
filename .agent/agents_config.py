@@ -1231,9 +1231,14 @@ def migrate_agents_config(
 
 
 # CLI interface for PowerShell consumption
-if __name__ == "__main__":
-    import sys
+def _cli_main():
+    """Run the CLI while restoring a temporary project-root override.
 
+    Before: the caller's environment and project-root cache may already be
+    populated.
+    During: ``--project-root`` temporarily selects the requested destination.
+    After: the exact prior environment value and cache state are restored.
+    """
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--migrate", action="store_true", help="Apply pending migrations"
@@ -1260,9 +1265,23 @@ if __name__ == "__main__":
         if not _root.is_dir():
             print(f"Error: project root does not exist: {_root}", file=sys.stderr)
             sys.exit(1)
+        _prev_project_root = os.environ.get("AGENT_PROJECT_ROOT")
         os.environ["AGENT_PROJECT_ROOT"] = str(_root)
         clear_cache()
+        try:
+            return _cli_dispatch(args)
+        finally:
+            if _prev_project_root is None:
+                os.environ.pop("AGENT_PROJECT_ROOT", None)
+            else:
+                os.environ["AGENT_PROJECT_ROOT"] = _prev_project_root
+            clear_cache()
 
+    return _cli_dispatch(args)
+
+
+def _cli_dispatch(args):  # noqa: C901 - legacy CLI dispatch preserves commands
+    """Execute migration and legacy commands after argument parsing."""
     # Handle --migrate flag
     if args.migrate:
         report = migrate_agents_config(dry_run=args.dry_run)
@@ -1352,3 +1371,7 @@ if __name__ == "__main__":
     except AgentsConfigError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    sys.exit(_cli_main())

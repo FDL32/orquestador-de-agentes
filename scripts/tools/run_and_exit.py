@@ -29,8 +29,39 @@ command whose output you also want to skim.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import subprocess
 import sys
+
+
+def _emit_line(stream, text):
+    """Write one line, degrading unrepresentable characters if needed.
+
+    Before:
+        A captured output line may contain characters that the destination
+        stream cannot encode.
+
+    During:
+        Write normally, then retry with ``backslashreplace`` through the
+        stream's byte buffer or its text interface.
+
+    After:
+        Exactly one line is emitted without allowing an encoding failure to
+        interrupt the caller's exit-code reporting.
+    """
+    line = text + "\n"
+    try:
+        stream.write(line)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        encoded = line.encode(encoding, errors="backslashreplace")
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            with contextlib.suppress(Exception):
+                stream.flush()
+            buffer.write(encoded)
+        else:
+            stream.write(encoded.decode(encoding))
 
 
 def run_and_exit(cmd: list[str], tail: int = 20) -> int:
@@ -56,10 +87,12 @@ def run_and_exit(cmd: list[str], tail: int = 20) -> int:
 
     combined = (proc.stdout or "") + (proc.stderr or "")
     lines = combined.splitlines()
-    for line in lines[-tail:] if tail > 0 else lines:
-        print(line)
-    # The REAL exit code of the command, never the consumer's.
-    print(f"[run-and-exit] exit_code: {proc.returncode}")
+    try:
+        for line in lines[-tail:] if tail > 0 else lines:
+            _emit_line(sys.stdout, line)
+    finally:
+        # The REAL exit code of the command, never the consumer's.
+        print(f"[run-and-exit] exit_code: {proc.returncode}")
     return proc.returncode
 
 

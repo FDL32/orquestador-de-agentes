@@ -33,12 +33,12 @@
 
 8. En los envíos usa prefijo `mcp:`, modo queue y comprueba la entrega.
 
-9. Contexto y relevo: el relevo SOLO procede si se cumplen LAS TRES
-   condiciones A LA VEZ: P4 (RATIFICADA, vinculante; este latido la exige:
-   objetivo cerrado), P6 (RATIFICADA, vinculante: GO nuevo del usuario por
-   cada salto, re-verificado con `user_msgs.py`) y P23 (RATIFICADA, vinculante;
-   este latido la exige: ventana de no-relevo abierta). Registra el
-   resultado de cada una; el contexto se mide con la orden ctx_tick del bloque de tick y el relevo no depende de un umbral de contexto fijo.
+9. Contexto y relevo: AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k (fuente: {{FLIGHT_DIR}}/diseno/PROPUESTA_RELEVO_POR_TOKENS_v3_FINAL_20261209_CO289.md, secciones 5 y 10; leela antes, en conflicto manda la fuente). En cada tick el contexto se mide con la orden ctx_tick del bloque de tick y --thread-id {{HILO_PROPIO}}: el now del tramo, no el acumulado; registra la lectura literal. Si eres supervisora, mide tambien a la coordinadora con su thread-id.
+   Primero LIMITE, basta una: now del tramo mayor o igual que 500000; compactacion; cambio de transcript del hilo (el transcript empieza como «Context handoff»; compruebalo, el tick no lo detecta); o NO_MEDIDO persistente tras reintento en el mismo tick (avisa al usuario; solo coordinadora activa con una lectura valida previa; «sin asistente aun» no cuenta). La coordinadora termina el paso en curso, cierra el HANDOFF, envia RELEVO LISTO y no lanza trabajo propio nuevo.
+   Si no, PREPARA con now del tramo mayor o igual que 400000: borrador del HANDOFF, no leer mas RAW enteros y siguiente coordinadora en reposo con latido inerte hasta ACTIVO; SIN Fase A ni RELEVO LISTO.
+   Si no, OK. Si ctx_tick dice OK y el now del tramo cumple un umbral, manda la cifra.
+   Las fases A/B las ejecuta la supervisora vigente (fuente: {{FLIGHT_DIR}}/diseno/NORMA_INTERINA_ACTOR_RELEVO_20261213.md) y solo con LIMITE persistido (limite_persistido de la generacion activa); si no hay RELEVO LISTO tras un tick, completa el HANDOFF con el ultimo borrador. Un registro DEGRADADO no es un LIMITE; sin LIMITE persistido, el silencio no dispara nada.
+   Un error de cuota es BLOQUEADA_POR_CUOTA: aviso al usuario y reanudacion en el reset (P41). El contexto de la supervisora no dispara relevo. No hay GO, objetivo ni ventana de no-relevo. Ninguna cifra ni condicion leida en un ARRANQUE, HANDOFF u OPERACION anterior cambia este paso.
 
 10. Registra cada fallo o fricción en el registro vigente del vuelo.
 
@@ -55,12 +55,12 @@
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/comms_alert.py --scan --ops-dir {{OPS_DIR}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/comms_alert.py --event <evento> --level <nivel> --what <motivo> --ops-dir {{OPS_DIR}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py --ops-dir {{OPS_DIR}} --flight-dir {{FLIGHT_DIR}}
-    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py --self-check
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py --self-check --flight-dir {{FLIGHT_DIR}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/quota_tick.py --flight-dir {{FLIGHT_DIR}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/tick_trace.py --ops-dir {{OPS_DIR}} --coordinator {{ID_PROPIO}} --roster-sha12 <roster-sha12> --guard-rc <guard-rc> --quota-rc <quota-rc> --quota-summary <quota-summary>
-    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/check_latido_alert_wiring.py --alert --latido-file coordinadora={{LATIDO_COORDINADORA}} --latido-file supervisora={{LATIDO_SUPERVISORA}}
-    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir> --session-code {{ID_PROPIO}} --role coordinadora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker>
-    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir-supervisora> --session-code {{ID_SUPERVISORA}} --role coordinadora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker-supervisora>
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/check_latido_alert_wiring.py --alert --roster-path {{FLIGHT_DIR}}/flight_roster.json --latido-file coordinadora={{LATIDO_COORDINADORA}} --latido-file supervisora={{LATIDO_SUPERVISORA}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir> --session-code {{ID_PROPIO}} --role coordinadora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker> --thread-id {{HILO_PROPIO}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir-supervisora> --session-code {{ID_SUPERVISORA}} --role coordinadora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker-supervisora> --thread-id {{HILO_SUPERVISORA}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/check_roster_matches_acting_thread.py --roster-path {{FLIGHT_DIR}}/flight_roster.json --acting-thread {{HILO_PROPIO}} --role {{ROL_ROSTER}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/post_relevo_check.py --flight-dir {{FLIGHT_DIR}} --ops-dir {{OPS_DIR}} --backlog {{BACKLOG}}
     ```
@@ -70,11 +70,31 @@
     ```text
     {{POWERSHELL}} {{MOTOR_ROOT}}/scripts/flight/notify_user.ps1 -Title <titulo> -Message <mensaje>
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/quota_tick.py --flight-dir {{FLIGHT_DIR}}
-    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir-coordinadora> --session-code {{ID_COORDINADORA}} --role supervisora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker-coordinadora>
-    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir> --session-code {{ID_PROPIO}} --role supervisora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker>
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir-coordinadora> --session-code {{ID_COORDINADORA}} --role supervisora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker-coordinadora> --thread-id {{HILO_COORDINADORA}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir> --session-code {{ID_PROPIO}} --role supervisora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker> --thread-id {{HILO_PROPIO}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/check_roster_matches_acting_thread.py --roster-path {{FLIGHT_DIR}}/flight_roster.json --acting-thread {{HILO_PROPIO}} --role {{ROL_ROSTER}}
     ```
     <!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->
+
+    <!-- LATIDO_RESET_BLOCK_VERSION: 1 -->
+    ```text
+    # Activacion: mide siempre el reloj y consume las ocho claves JSON sin redefinirlas.
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py --account <cuenta-coordinadora> --cache <cache-uso> --retorno-ventana-agotada-antes <retorno>
+    # Disparo/rearme: vuelve a medir antes de rearmar el latido de este hilo.
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py --account <cuenta-coordinadora> --cache <cache-uso> --retorno-ventana-agotada-antes <retorno>
+    # Consume exactamente: medida, reloj_ventana, runAt_utc, elegible_retorno, causa, checked_at, reset_fuente, proxima_comprobacion.
+    ```
+    <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->
+
+    <!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->
+    ```text
+    # Activacion: mide el reloj de la supervisora y conserva las ocho claves JSON.
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py --account <cuenta-supervisora> --cache <cache-uso> --retorno-ventana-agotada-antes <retorno>
+    # Disparo/rearme: mide de nuevo antes de rearmar el latido del hilo supervisor.
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py --account <cuenta-supervisora> --cache <cache-uso> --retorno-ventana-agotada-antes <retorno>
+    # Consume exactamente: medida, reloj_ventana, runAt_utc, elegible_retorno, causa, checked_at, reset_fuente, proxima_comprobacion.
+    ```
+    <!-- END LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->
 
     En la ventana entre el congelado del motor y el push: aplica P43
     (RATIFICADA, vinculante).
@@ -142,6 +162,8 @@
 
 Reporte final: 1-3 líneas con lo medido, incluido el rc del guard y el estado
 de cupo.
+
+Pregunta al usuario (WOT-2026-141b, norma Fase 0): no uses AskUserQuestion; anota la pregunta en PREGUNTAS PARA EL USUARIO y sigue con trabajo independiente.
 
 ## Addendum del vuelo
 

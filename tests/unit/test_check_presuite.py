@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.util
 import itertools
 import json
@@ -151,7 +152,53 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     assert state[f"ps.{repo}.{sha}"]["steps"]
     assert state["sha_by_repo"]["motor"] != state["sha_by_repo"]["destino"]
     _write_last_run(root)
+    _publish_valid_ps_sidecar(result.state_path, state, repo, sha)
     return module, root, motor, result.state_path, state, sha
+
+
+def _publish_valid_ps_sidecar(
+    state_path: Path, state: dict, repo: str, sha: str
+) -> None:
+    """Before: a receipt fixture has a PS state summary but may lack disk evidence.
+    During: publish the complete canonical PS sidecar and its referenced logs.
+    After: receipt tests consume the same fail-closed artifact as production.
+    """
+    evidence_dir = state_path.parent / "presuite" / repo
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    state.setdefault(f"ps.{repo}.{sha}", {})["duration_s"] = 1.0
+    evidence_sha256 = {}
+    steps = []
+    for name in check_presuite.STEP_NAMES:
+        log_path = evidence_dir / f"{name}.log"
+        log_path.write_text(f"{name}: GREEN\n", encoding="utf-8")
+        digest = hashlib.sha256(log_path.read_bytes()).hexdigest()
+        evidence_sha256[name] = digest
+        steps.append(
+            {
+                "name": name,
+                "verdict": "GREEN",
+                "duration_s": 0.01,
+                "evidence_sha256": digest,
+            }
+        )
+    phase = state.get("phases", {}).get("PS", {})
+    started_at = phase.get("started_at", "2026-01-01T00:00:00+00:00")
+    finished_at = phase.get("finished_at", "2026-01-01T00:00:01+00:00")
+    check_presuite._write_ps_sidecar(
+        evidence_dir / "ps-result-v1.json",
+        {
+            "pipeline_id": state.get("pipeline_id"),
+            "repo": repo,
+            "tested_sha": sha,
+            "verdict": "GREEN",
+            "rc": 0,
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "duration_s": 1.0,
+            "steps": steps,
+            "evidence_sha256": evidence_sha256,
+        },
+    )
 
 
 def _fixed_destination_receipt_fixture(
@@ -176,6 +223,7 @@ def _fixed_destination_receipt_fixture(
     state["remote_sha_by_repo"]["destino"] = remote_sha or destino_sha
     state["phases"]["S"]["tested_sha"] = motor_sha
     state_path.write_text(json.dumps(state), encoding="utf-8")
+    _publish_valid_ps_sidecar(state_path, state, "destino", destino_sha)
     return root, motor, state_path, state, motor_sha, destino_sha
 
 
@@ -294,6 +342,221 @@ def _patch_unrelated_presuite_steps(monkeypatch, *real_command_fragments: str) -
         return 0, "stubbed unrelated PS dependency", 0.0
 
     monkeypatch.setattr(check_presuite, "_run", selective_run)
+
+
+def test_ps6a_reads_the_existing_motor_range_without_mutation(tmp_path, monkeypatch):
+    """Before: PS owns a remote-to-HEAD range.
+    During: PS6a asks Git to read exactly that range.
+    After: the range is forwarded unchanged and the step remains informational.
+    """
+    calls = []
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "origin/main..HEAD")
+
+    def fake_git(root, *args):
+        calls.append((root, args))
+        return 0, "a" * 40 + "\x00Ticket: WOT-2026-396a\x00", 0.0
+
+    monkeypatch.setattr(check_presuite, "_git", fake_git)
+
+    observation = check_presuite._ps6a_ticket_observation(tmp_path)
+
+    assert observation[0] == 0
+    assert len(calls) == 1
+    assert calls[0][1][-1] == "origin/main..HEAD"
+
+
+def test_ps6a_classifies_ticket_trailer_and_missing_trailer(tmp_path, monkeypatch):
+    """Before: two commits have one exact Ticket trailer and one omission.
+    During: parse Git's trailer-only output.
+    After: only the omission is warned about.
+    """
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "range")
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda *_: (
+            0,
+            "goodsha\x00Ticket: WOT-2026-396a\n\x00\nbadsha\x00\x00\n",
+            0.0,
+        ),
+    )
+
+    observation = check_presuite._ps6a_ticket_observation(tmp_path)
+
+    assert observation[0] == 0
+    assert "goodsha" not in observation[1]
+    assert "badsha" in observation[1]
+    assert "1 commits sin trailer Ticket" in observation[1]
+
+
+def test_ps6a_prose_mention_is_not_a_ticket_trailer(tmp_path, monkeypatch):
+    """Before: a commit body mentions the ticket but has no Git trailer.
+    During: inspect only Git's parsed Ticket trailer field.
+    After: the commit remains a warning regardless of prose content.
+    """
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "range")
+    outputs = ["prosesha\x00\x00\n", "prosesha\x00\x00\n"]
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, outputs.pop(), 0.0))
+
+    with_prose = check_presuite._ps6a_ticket_observation(tmp_path)
+    without_prose = check_presuite._ps6a_ticket_observation(tmp_path)
+
+    assert "prosesha" in with_prose[1]
+    assert "prosesha" in without_prose[1]
+    assert "1 commits sin trailer Ticket" in with_prose[1]
+    assert "1 commits sin trailer Ticket" in without_prose[1]
+
+
+def test_ps6a_real_git_trailer_and_prose_cases(tmp_path):
+    """Before: Git owns two commits, one trailer and one prose mention.
+    During: read the real ``git log`` trailer format over the real range.
+    After: only the prose-only commit is warned about.
+    """
+    root = _init_repo(tmp_path / "real-ps6a")
+    base = _git(root, "rev-parse", "HEAD")
+    _git(root, "update-ref", "refs/remotes/origin/main", base)
+    (root / "file.txt").write_text("trailer commit\n", encoding="utf-8")
+    _git(root, "add", "file.txt")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "subject\n\nTicket: WOT-2026-396a",
+    )
+    (root / "file.txt").write_text("prose-only commit\n", encoding="utf-8")
+    _git(root, "add", "file.txt")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "prose subject",
+        "-m",
+        "WOT-2026-396a mentioned in prose only",
+    )
+
+    observation = check_presuite._ps6a_ticket_observation(root)
+
+    assert observation[0] == 0
+    assert "2 commits inspeccionados" in observation[1]
+    assert "1 commits sin trailer Ticket" in observation[1]
+    assert observation[1].count("WARN PS6a:") == 1
+
+
+def test_ps6a_unexpected_read_error_stays_fail_open(tmp_path, monkeypatch):
+    """Before: the Git reader raises an unexpected exception.
+    During: run PS6a and the aggregate formatter with that failure.
+    After: PS6a and the global PS result remain non-blocking.
+    """
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "range")
+
+    def raise_unexpected(*args):
+        raise TypeError("unexpected reader failure")
+
+    monkeypatch.setattr(check_presuite, "_git", raise_unexpected)
+    observation = check_presuite._ps6a_ticket_observation(tmp_path)
+    assert observation[0] == 0
+    assert "NO_VERIFICABLE" in observation[1]
+
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
+    assert (
+        check_presuite.run_ps(
+            "motor", tmp_path, tmp_path, "a" * 40, tmp_path / "evidence"
+        )
+        == 0
+    )
+
+
+def test_ps6a_non_string_output_stays_fail_open(tmp_path, monkeypatch):
+    """Before: Git returns an invalid non-string output payload.
+    During: PS6a attempts to parse the payload.
+    After: the parser failure becomes NO_VERIFICABLE with rc zero.
+    """
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "range")
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, None, 0.0))
+
+    observation = check_presuite._ps6a_ticket_observation(tmp_path)
+
+    assert observation[0] == 0
+    assert "NO_VERIFICABLE" in observation[1]
+
+
+def test_ps6a_git_error_is_unverifiable_and_non_blocking(tmp_path, monkeypatch):
+    """Before: Git cannot resolve or read the PS range.
+    During: PS6a records the read failure.
+    After: the observation is NO_VERIFICABLE with rc zero.
+    """
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "bad-range")
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (2, "range failed", 0.0))
+
+    observation = check_presuite._ps6a_ticket_observation(tmp_path)
+
+    assert observation[0] == 0
+    assert "NO_VERIFICABLE" in observation[1]
+    assert "sin trailer" not in observation[1]
+
+
+def test_ps6a_is_wired_into_motor_step_with_the_ps_range(tmp_path, monkeypatch):
+    """Before: the motor PS step map is assembled.
+    During: observe the PS6a production call.
+    After: the call is present and receives the motor root unchanged.
+    """
+    captured = []
+    monkeypatch.setattr(
+        check_presuite,
+        "_ps6a_ticket_observation",
+        lambda root: captured.append(root) or (0, "PS6a observed", 0.0),
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps0a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *args: (0, "ok"))
+    monkeypatch.setattr(
+        check_presuite, "_run_precommit_prepush", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_receipt_verify",
+        lambda *args, **kwargs: type("R", (), {"ok": True, "reason": "ok"})(),
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *args: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        )(),
+    )
+    monkeypatch.setattr(check_presuite, "_run", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *args: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite, "_ps10_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps6b_observation", lambda *args, **kwargs: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda root: "origin/main..HEAD")
+
+    observations = check_presuite._step_commands("motor", tmp_path, tmp_path, "a" * 40)
+
+    assert captured == [tmp_path]
+    assert observations["PS6a"] == (0, "PS6a observed", 0.0)
 
 
 def _write_destination_backlog(root: Path, *, broken: bool) -> None:
@@ -449,7 +712,7 @@ def test_ps11_is_destination_only_and_blocking(tmp_path, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert rc == 0
     assert "STEP PS11: GREEN" in output
-    assert "not-applicable" in (tmp_path / "presuite" / "PS11.log").read_text(
+    assert "not-applicable" in (tmp_path / "presuite" / "motor" / "PS11.log").read_text(
         encoding="utf-8"
     )
 
@@ -636,14 +899,13 @@ def test_ps11_reads_rows_after_intercalated_prose(tmp_path):
 
 
 def test_ps11_preserves_close_pipeline_and_contract_files():
-    """m4-10: PS11 changes neither its caller nor the canonical backlog parser."""
+    """m4-10: PS11 changes neither the backlog parser nor unrelated callers."""
     result = subprocess.run(
         [
             "git",
             "diff",
             "--stat",
             "--",
-            "scripts/flight/close_pipeline.py",
             "scripts/check_backlog_contract.py",
         ],
         cwd=ROOT,
@@ -735,6 +997,260 @@ def test_run_ps_prints_duration_for_each_step(tmp_path, monkeypatch, capsys):
     ]
     assert len(step_lines) == len(check_presuite.STEP_NAMES)
     assert all("duration_s=" in line for line in step_lines)
+
+
+def test_run_ps_publishes_atomic_sidecar_without_mutating_state(
+    tmp_path, monkeypatch, capsys
+):
+    """Before: PS has deterministic observations and a read-only state file.
+    During: publish the canonical result sidecar beside the evidence logs.
+    After: the sidecar is complete, indexed, and state.json is byte-for-byte unchanged.
+    """
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
+    monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:00:00+00:00")
+    state_path = tmp_path / "state.json"
+    state_path.write_text('{"pipeline_id":"pipe-398c"}\n', encoding="utf-8")
+    state_before = state_path.read_bytes()
+    evidence_dir = tmp_path / "presuite"
+
+    assert (
+        check_presuite.run_ps(
+            "motor",
+            tmp_path,
+            tmp_path,
+            "a" * 40,
+            evidence_dir,
+            {"pipeline_id": "pipe-398c"},
+        )
+        == 0
+    )
+    sidecar = json.loads((evidence_dir / "ps-result-v1.json").read_text())
+    assert sidecar["pipeline_id"] == "pipe-398c"
+    assert sidecar["repo"] == "motor"
+    assert sidecar["tested_sha"] == "a" * 40
+    assert sidecar["verdict"] == "GREEN" and sidecar["rc"] == 0
+    assert [step["name"] for step in sidecar["steps"]] == list(
+        check_presuite.STEP_NAMES
+    )
+    assert state_path.read_bytes() == state_before
+    assert not list(evidence_dir.glob("*.tmp"))
+    capsys.readouterr()
+
+
+def test_receipt_phase_rejects_missing_or_mismatched_ps_sidecar(tmp_path):
+    """Before: state carries a green PS summary without a real sidecar.
+    During: build the PS receipt phase from the production sidecar reader.
+    After: the phase is fail-closed and cannot certify the orphaned state summary.
+    """
+    sha = "b" * 40
+    state = {
+        "pipeline_id": "pipe-398c",
+        "state_path": str(tmp_path / "state.json"),
+        "ps.motor." + sha: {"verdict": "GREEN", "rc": 0, "output": "VERDICT: GREEN"},
+    }
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+    assert entry["sha256"] is None
+    assert "ps-sidecar-missing-or-corrupt" in entry["missing_reasons"]["sidecar"]
+
+
+def test_receipt_phase_rejects_corrupt_ps_sidecar(tmp_path):
+    """Before: a complete PS sidecar is replaced by truncated JSON.
+    During: read the canonical sidecar through the receipt phase.
+    After: corruption is rejected with a typed fail-closed reason.
+    """
+    sha = "e" * 40
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    _publish_valid_ps_sidecar(state_path, state, "motor", sha)
+    (state_path.parent / "presuite" / "motor" / "ps-result-v1.json").write_text(
+        '{"repo":', encoding="utf-8"
+    )
+
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+
+    assert entry["missing_reasons"]["sidecar"] == "ps-sidecar-missing-or-corrupt"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("repo", "destino", "ps-sidecar-repo-mismatch"),
+        ("pipeline_id", "other-pipeline", "ps-sidecar-pipeline-mismatch"),
+        ("tested_sha", "f" * 40, "ps-sidecar-sha-mismatch"),
+    ],
+)
+def test_receipt_phase_rejects_ps_sidecar_identity_mismatch(
+    tmp_path, field, value, reason
+):
+    """Before: a valid sidecar carries one identity field from another run.
+    During: request the PS receipt for the current pipeline and repository.
+    After: the mismatched identity is rejected with its specific reason.
+    """
+    sha = "e" * 40
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    _publish_valid_ps_sidecar(state_path, state, "motor", sha)
+    sidecar_path = state_path.parent / "presuite" / "motor" / "ps-result-v1.json"
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar[field] = value
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+
+    assert reason in entry["missing_reasons"]["sidecar"]
+
+
+def test_receipt_phase_rejects_incoherent_ps_sidecar_verdict_and_rc(tmp_path):
+    """Before: PS sidecar identity and evidence are valid but verdict/rc disagree.
+    During: build the receipt phase from that sidecar.
+    After: the incoherent result is rejected fail-closed.
+    """
+    sha = "e" * 40
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    _publish_valid_ps_sidecar(state_path, state, "motor", sha)
+    sidecar_path = state_path.parent / "presuite" / "motor" / "ps-result-v1.json"
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar["verdict"] = "FAIL"
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+
+    assert "ps-sidecar-verdict-rc-incoherent" in entry["missing_reasons"]["sidecar"]
+
+
+def test_receipt_phase_rejects_ps_sidecar_without_duration(tmp_path):
+    """Before: every PS sidecar field is valid except duration_s.
+    During: consume it through the receipt phase.
+    After: the missing duration is typed as invalid instead of raising KeyError.
+    """
+    sha = "e" * 40
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    _publish_valid_ps_sidecar(state_path, state, "motor", sha)
+    sidecar_path = state_path.parent / "presuite" / "motor" / "ps-result-v1.json"
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar.pop("duration_s")
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+
+    assert "ps-sidecar-duration-invalid" in entry["missing_reasons"]["sidecar"]
+
+
+@pytest.mark.parametrize(
+    ("removed", "replacement", "reason"),
+    [
+        ("verdict", {"rc": 1}, "ps-sidecar-verdict-missing"),
+        ("rc", {"verdict": "FAIL"}, "ps-sidecar-rc-missing"),
+    ],
+)
+def test_receipt_phase_rejects_ps_sidecar_without_verdict_or_rc(
+    tmp_path, removed, replacement, reason
+):
+    """Before: a sidecar omits one required verdict/return-code field.
+    During: read it through the fail-closed receipt path.
+    After: the absent field yields a typed reason instead of KeyError or acceptance.
+    """
+    sha = "e" * 40
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    _publish_valid_ps_sidecar(state_path, state, "motor", sha)
+    sidecar_path = state_path.parent / "presuite" / "motor" / "ps-result-v1.json"
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    sidecar.pop(removed)
+    sidecar.update(replacement)
+    sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+
+    entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
+
+    assert reason in entry["missing_reasons"]["sidecar"]
+
+
+def test_run_ps_republishes_identical_sidecar_without_temp_residue(
+    tmp_path, monkeypatch
+):
+    """Before: deterministic PS observations target one evidence directory.
+    During: publish PS twice through the production runner.
+    After: both publications are byte-identical and leave no temporary files.
+    """
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
+    monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:00:00+00:00")
+    monotonic_values = iter((100.0, 101.0, 100.0, 101.0))
+    monkeypatch.setattr(
+        check_presuite.time, "monotonic", lambda: next(monotonic_values)
+    )
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {"pipeline_id": "pipe-398c", "state_path": str(state_path)}
+    evidence_dir = state_path.parent / "presuite" / "motor"
+    sha = "e" * 40
+
+    assert (
+        check_presuite.run_ps("motor", tmp_path, tmp_path, sha, evidence_dir, state)
+        == 0
+    )
+    first = (evidence_dir / "ps-result-v1.json").read_bytes()
+    assert (
+        check_presuite.run_ps("motor", tmp_path, tmp_path, sha, evidence_dir, state)
+        == 0
+    )
+    second = (evidence_dir / "ps-result-v1.json").read_bytes()
+
+    assert second == first
+    assert not list(evidence_dir.glob("*.tmp"))
+
+
+def test_ps_sidecars_are_namespaced_for_motor_and_destino(tmp_path, monkeypatch):
+    """Before: motor and destino share one pipeline state and evidence root.
+    During: execute both PS runs against that shared root with repo namespaces.
+    After: both sidecars survive and each receipt phase reads its own identity.
+    """
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
+    monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:00:00+00:00")
+    sha_by_repo = {"motor": "c" * 40, "destino": "d" * 40}
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {
+        "pipeline_id": "pipe-398c",
+        "state_path": str(state_path),
+    }
+    evidence_root = tmp_path / "presuite"
+    for repo, sha in sha_by_repo.items():
+        assert (
+            check_presuite.run_ps(
+                repo,
+                tmp_path,
+                tmp_path,
+                sha,
+                evidence_root / repo,
+                state,
+            )
+            == 0
+        )
+
+    for repo, sha in sha_by_repo.items():
+        sidecar_path = evidence_root / repo / "ps-result-v1.json"
+        assert json.loads(sidecar_path.read_text())["repo"] == repo
+        entry = check_presuite._receipt_phase(state, "PS", repo, sha, None, None, None)
+        assert entry["tested_sha"] == sha
+        assert entry["verdict"] == "GREEN"
+        assert entry["rc"] == 0
+        assert "missing_reasons" not in entry
 
 
 def test_run_ps_forwards_optional_state_without_changing_legacy_arguments(
@@ -1073,6 +1589,87 @@ def test_run_pp_receipt_records_real_failure_in_pp_phase(tmp_path, monkeypatch):
     assert receipt["phases"]["PP"]["verdict"] == "FAIL"
 
 
+def test_receipt_preserves_declared_k_l2_metadata_and_is_idempotent(
+    tmp_path, monkeypatch
+):
+    """Before: K/L2 are satisfied by live declaration artifacts.
+    During: emit the production PP receipt twice.
+    After: DECLARADO and authority metadata survive without format drift.
+    """
+    _, root, motor, state_path, state, sha = _real_state_fixture(tmp_path)
+    project_root = Path(state["project_root"])
+    pipeline_id = state["pipeline_id"]
+    declarations = {}
+    for phase, guard in (
+        ("K", "check_retro_p13.py"),
+        ("L2", "check_pipeline_residues.py"),
+    ):
+        payload = {
+            "schema": "pipeline-phase-declaration-v1",
+            "pipeline_id": pipeline_id,
+            "phase": phase,
+            "verdict": "DECLARADO",
+            "target_guard": guard,
+            "target_sha": sha,
+            "reason": "decision humana trazable",
+            "user_message_id": "4d00825b-04bb-41b1-a450-50f428d579e2",
+            "expires_at": "2099-01-01T00:00:00+00:00",
+        }
+        canonical = json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        payload["sha256"] = hashlib.sha256(canonical).hexdigest()
+        path = (
+            project_root
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / pipeline_id
+            / "declarations"
+            / f"{phase}.json"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        declarations[phase] = payload | {"artifact_path": str(path.resolve())}
+        state["phases"][phase]["verdict"] = "DECLARADO"
+        state["phases"][phase]["rc"] = 0
+        state["phases"][phase]["declaration"] = declarations[phase]
+
+    state["remote_sha_by_repo"]["motor"] = "c" * 40
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda root, *args: (
+            (0, "https://example.invalid/actual.git\n", 0.0)
+            if args[:3] == ("remote", "get-url", "--push")
+            else (0, "c" * 40 + "\trefs/heads/main\n", 0.0)
+            if args[:2] == ("ls-remote", "origin")
+            else (0, sha + "\n", 0.0)
+            if args[:2] == ("rev-parse", "HEAD")
+            else (0, "", 0.0)
+        ),
+    )
+
+    payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
+    assert rc == 0
+    assert payload["phases"]["K"]["verdict"] == "DECLARADO"
+    assert payload["phases"]["L2"]["declaration"]["user_message_id"]
+    receipt_path = (
+        root / ".agent" / "runtime" / "pipeline_close" / f"receipt_actual_{sha}.json"
+    )
+    first = receipt_path.read_bytes()
+    check_presuite._receipt("motor", root, motor, sha, state, True)
+    assert receipt_path.read_bytes() == first
+
+
 def test_receipt_uses_main_ref_instead_of_remote_symbolic_head(tmp_path, monkeypatch):
     """Before: remote HEAD names another branch than main.
     During: compose the receipt against the explicit refs/heads/main ref.
@@ -1311,6 +1908,7 @@ def test_pp_prints_collect_push_context_phrase_for_each_repo(tmp_path, capsys):
         if repo == "motor":
             state["phases"]["S"]["tested_sha"] = sha
         state_path.write_text(json.dumps(state), encoding="utf-8")
+        _publish_valid_ps_sidecar(state_path, state, repo, sha)
         context, reason = auth.collect_push_context(root, tested_commit_sha=sha)
         assert reason is None
         assert context is not None

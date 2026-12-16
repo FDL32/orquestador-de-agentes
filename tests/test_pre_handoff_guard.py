@@ -1155,6 +1155,179 @@ class TestWorkPlanCommitGuard:
         )
 
 
+class TestCrossRootGuardFailClosedWOT2026264b:
+    """WOT-2026-264b: barrier 6 must fail closed on guard exceptions.
+
+    Before: destination and motor are separate real git repositories with a
+        committed plan and all handoff prerequisites prepared.
+    During: inject an exception in either barrier-6 dependency, or exercise
+        the healthy and contamination paths.
+    After: dependency failures block with ``cross_root_guard_error`` while
+        healthy results preserve the existing contamination contract.
+    """
+
+    TICKET = "WOT-2026-TEST"
+
+    @staticmethod
+    def _import_guard():
+        """Before: the guard script is not necessarily on ``sys.path``.
+
+        During: add the script directory and import the production module.
+        After: return the module used by ``run_guard`` tests.
+        """
+        sys.path.insert(0, str(SCRIPT_PATH.parent))
+        import pre_handoff_guard
+
+        return pre_handoff_guard
+
+    def _repos(self, tmp_path: Path) -> tuple[Path, Path]:
+        """Before: receive an empty temporary directory.
+
+        During: create two git repos and commit a destination work plan that
+        declares ``repo_destino`` as delivery authority.
+        After: return ``(project_root, motor_root)`` ready for ``run_guard``.
+        """
+        project_root = tmp_path / "destino"
+        motor_root = tmp_path / "motor"
+        init_git_repo(project_root)
+        init_git_repo(motor_root)
+
+        collab = project_root / ".agent" / "collaboration"
+        collab.mkdir(parents=True, exist_ok=True)
+        (collab / "work_plan.md").write_text(
+            "# Work Plan\n\n## Metadata\n"
+            "- **delivery_authority:** repo_destino\n"
+            "- **deliverable_type:** documentation\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["git", "add", "."], cwd=project_root, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "Add work plan"],
+            cwd=project_root,
+            check=True,
+            capture_output=True,
+        )
+        write_green_last_run(project_root, ticket_id=self.TICKET)
+        create_checkpoint_tag(project_root, f"checkpoint/review-{self.TICKET}")
+        return project_root, motor_root
+
+    def test_import_scope_gate_exception_is_fail_closed(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: ``_import_scope_gate`` raises during barrier 6.
+
+        During: isolate earlier scope consumers and run the real reciprocal
+        isolation branch.
+        After: the guard is invalid and records the fail-closed diagnostic.
+        """
+        pre_handoff_guard = self._import_guard()
+        project_root, motor_root = self._repos(tmp_path)
+
+        monkeypatch.setattr(
+            pre_handoff_guard,
+            "parse_files_likely_touched",
+            lambda *_args, **_kwargs: set(),
+        )
+        monkeypatch.setattr(
+            pre_handoff_guard,
+            "check_forbidden_surfaces",
+            lambda **_kwargs: [],
+        )
+
+        def raise_import_error():
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(pre_handoff_guard, "_import_scope_gate", raise_import_error)
+
+        result = pre_handoff_guard.run_guard(
+            project_root, self.TICKET, motor_root=motor_root
+        )
+
+        assert result["valid"] is False
+        assert "Barrera fail-closed" in result["cross_root_guard_error"]
+
+    def test_cross_root_contamination_exception_is_fail_closed(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: ``check_cross_root_contamination`` raises in barrier 6.
+
+        During: patch only the production scope-gate contamination check and
+        invoke the guard with distinct repository roots.
+        After: the guard is invalid and records the fail-closed diagnostic.
+        """
+        pre_handoff_guard = self._import_guard()
+        project_root, motor_root = self._repos(tmp_path)
+        scope_gate = pre_handoff_guard._import_scope_gate()
+
+        def raise_contamination(**_kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(
+            scope_gate, "check_cross_root_contamination", raise_contamination
+        )
+
+        result = pre_handoff_guard.run_guard(
+            project_root, self.TICKET, motor_root=motor_root
+        )
+
+        assert result["valid"] is False
+        assert "Barrera fail-closed" in result["cross_root_guard_error"]
+
+    def test_cross_root_guard_healthy_path_remains_valid(self, tmp_path: Path) -> None:
+        """Before: the non-authority repo has no productive contamination.
+
+        During: run the unpatched production guard.
+        After: the handoff remains valid with an empty contamination report.
+        """
+        pre_handoff_guard = self._import_guard()
+        project_root, motor_root = self._repos(tmp_path)
+
+        result = pre_handoff_guard.run_guard(
+            project_root, self.TICKET, motor_root=motor_root
+        )
+
+        assert result["valid"] is True
+        assert result["cross_root_contamination"] == []
+        assert "cross_root_guard_error" not in result
+
+    def test_cross_root_guard_reports_real_contamination(self, tmp_path: Path) -> None:
+        """Before: the motor contains an untracked productive file.
+
+        During: run the production cross-root scan without injecting errors.
+        After: contamination blocks handoff without using the error key.
+        """
+        pre_handoff_guard = self._import_guard()
+        project_root, motor_root = self._repos(tmp_path)
+        (motor_root / "foreign_productive.py").write_text(
+            "value = 1\n", encoding="utf-8"
+        )
+
+        result = pre_handoff_guard.run_guard(
+            project_root, self.TICKET, motor_root=motor_root
+        )
+
+        assert result["valid"] is False
+        assert any(
+            "foreign_productive.py" in entry
+            for entry in result["cross_root_contamination"]
+        )
+        assert "cross_root_guard_error" not in result
+
+    def test_redundant_import_error_except_pattern_is_removed(self) -> None:
+        """Before: the old redundant exception tuple is present in source.
+
+        During: inspect the production guard text.
+        After: the fail-open pattern is absent.
+        """
+        source = (SCRIPT_PATH.parent / "pre_handoff_guard.py").read_text(
+            encoding="utf-8"
+        )
+
+        assert "except (ImportError, Exception):" not in source
+
+
 class TestCanonicalSuiteGreenGate:
     """WOT-2026-010c: handoff requires a fresh green run_pytest_safe.
 
@@ -2804,6 +2977,12 @@ class TestCheckpointAncestorTagWOT2026067c:
 
         return pre_handoff_guard
 
+    def _import_motor_checkpoint(self):
+        sys.path.insert(0, str(SCRIPT_PATH.parent.parent / ".agent"))
+        import motor_checkpoint
+
+        return motor_checkpoint
+
     @staticmethod
     def _run_git(repo: Path, *args: str) -> str:
         r = subprocess.run(
@@ -2920,6 +3099,52 @@ class TestCheckpointAncestorTagWOT2026067c:
         # the pair: every other barrier is green, the subject gate is what bit
         assert output["dirty_tree"] is False
         assert (output["canonical_suite"] or {}).get("reason") == "fresh_green"
+
+    def test_try_motor_tag_selects_latest_ticket_ancestor(self, tmp_path: Path) -> None:
+        """M3 must target the latest first-parent commit naming the ticket."""
+        repo, delivery_sha, _ = self._buried_delivery_repo(tmp_path)
+        motor_checkpoint = self._import_motor_checkpoint()
+
+        ok, error = motor_checkpoint.try_motor_tag(repo, self.TICKET, json_output=True)
+
+        assert ok is True, error
+        tagged_sha = self._run_git(
+            repo, "rev-parse", f"checkpoint/review-{self.TICKET}^{{}}"
+        )
+        assert tagged_sha == delivery_sha
+        resolved, files, error = motor_checkpoint.resolve_motor_checkpoint_files(
+            repo, self.TICKET
+        )
+        assert resolved is True, error
+        assert "ticket_marker" in " ".join(files)
+
+    def test_try_motor_tag_fails_without_ticket_candidate(self, tmp_path: Path) -> None:
+        """No candidate commit must fail and leave the checkpoint tag absent."""
+        repo = tmp_path / "repo"
+        init_git_repo(repo)
+        (repo / "foreign.txt").write_text("foreign\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "add", "foreign.txt"], cwd=repo, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "unrelated work"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        motor_checkpoint = self._import_motor_checkpoint()
+
+        ok, error = motor_checkpoint.try_motor_tag(repo, self.TICKET, json_output=True)
+
+        assert ok is False
+        assert "checkpoint_target_not_found" in error
+        tag_probe = subprocess.run(
+            ["git", "rev-parse", f"checkpoint/review-{self.TICKET}^{{}}"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+        )
+        assert tag_probe.returncode != 0
 
     def test_unit_tag_equal_head_stays_aligned_legacy(self, tmp_path: Path) -> None:
         """tag == HEAD keeps passing without a subject check (zero-regression).
@@ -3152,6 +3377,29 @@ class TestCheckpointResolvesDeliveryAuthorityWOT2026098a:
         assert result["missing_checkpoint"] is False
         assert result["checkpoint_misaligned"] is False
         assert result["checkpoint_tag"] == f"checkpoint/review-{self.TICKET}"
+
+    def test_repo_motor_head_tag_without_subject_is_misaligned(
+        self, tmp_path: Path
+    ) -> None:
+        """External motor topology must enforce the ticket subject at HEAD."""
+        destino, motor = self._repos(tmp_path, "repo_motor")
+        (motor / "foreign.txt").write_text("foreign\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "add", "foreign.txt"], cwd=motor, check=True, capture_output=True
+        )
+        subprocess.run(
+            ["git", "commit", "-m", "unrelated work"],
+            cwd=motor,
+            check=True,
+            capture_output=True,
+        )
+        create_checkpoint_tag(motor, f"checkpoint/review-{self.TICKET}")
+
+        result = self._guard(destino, motor)
+
+        assert result["valid"] is False
+        assert result["missing_checkpoint"] is False
+        assert result["checkpoint_misaligned"] is True
 
     def test_repo_motor_tag_only_in_destino_is_not_consulted(
         self, tmp_path: Path

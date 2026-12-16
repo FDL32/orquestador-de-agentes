@@ -1,6 +1,12 @@
 """Tests for bus integrity features: anti-duplicate emit and per-ticket archive."""
 
 import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -320,6 +326,217 @@ class TestArchiveTicketEvents:
         assert bus.events_path.exists()
         remaining = bus.read_events()
         assert len(remaining) == 1
+
+    def test_concurrent_emit_assigns_unique_consecutive_sequences(
+        self, tmp_path: Path
+    ) -> None:
+        """Before: concurrent emitters share one empty event bus.
+
+        During: real threads emit distinct payloads after a common barrier.
+        After: every accepted event has one consecutive sequence number.
+        """
+        bus = EventBus(tmp_path, max_duplicates=100)
+        emit_count = 24
+        barrier = threading.Barrier(emit_count)
+
+        def emit_from_thread(index: int):
+            barrier.wait()
+            return bus.emit(
+                event_type="CONCURRENT_EVENT",
+                ticket_id=f"WP-CONCURRENT-{index:03d}",
+                actor="BUILDER",
+                payload={"index": index},
+            )
+
+        with ThreadPoolExecutor(max_workers=emit_count) as executor:
+            records = list(executor.map(emit_from_thread, range(emit_count)))
+
+        accepted = [record for record in records if record is not None]
+        sequence_numbers = sorted(record.sequence_number for record in accepted)
+        assert len(accepted) == emit_count
+        assert len({record.sequence_number for record in accepted}) == emit_count
+        assert sequence_numbers == list(range(1, emit_count + 1))
+
+    def test_event_lock_excludes_a_real_second_process(self, tmp_path: Path) -> None:
+        """Before: one process owns the event lock for a shared runtime directory.
+
+        During: a real Python child reaches emit and must wait for that lock.
+        After: releasing the parent lock lets the child emit sequence two safely.
+        """
+        bus = EventBus(tmp_path)
+        first = bus.emit(
+            event_type="PROCESS_EVENT_A",
+            ticket_id="WP-PROCESS",
+            actor="BUILDER",
+            payload={"source": "parent"},
+        )
+        assert first is not None
+
+        started_path = tmp_path / "child-started"
+        finished_path = tmp_path / "child-finished"
+        child_code = (
+            "from pathlib import Path; import sys; import time; "
+            "from bus.event_bus import EventBus; "
+            "Path(sys.argv[2]).write_text(f'{time.time():.9f}', encoding='ascii'); "
+            "record = EventBus(Path(sys.argv[1])).emit("
+            "'PROCESS_EVENT_B', ticket_id='WP-PROCESS', actor='CHILD', payload={}); "
+            "Path(sys.argv[3]).write_text(f'{time.time():.9f}', encoding='ascii'); "
+            "print(record.sequence_number if record else 'NONE', flush=True)"
+        )
+        child = None
+        release_time = 0.0
+        try:
+            with bus._event_lock:
+                child = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        child_code,
+                        str(tmp_path),
+                        str(started_path),
+                        str(finished_path),
+                    ],
+                    cwd=str(Path(__file__).resolve().parents[2]),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + 5
+                while not started_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                time.sleep(1.0)
+            release_time = time.time()
+
+            stdout, stderr = child.communicate(timeout=5)
+        finally:
+            if child is not None and child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5)
+
+        started_time = float(started_path.read_text(encoding="ascii"))
+        finished_time = float(finished_path.read_text(encoding="ascii"))
+        assert started_time < release_time
+        assert finished_time + 0.01 >= release_time
+        assert child.returncode == 0, stderr
+        assert stdout.strip() == "2"
+
+    def test_archive_lock_preserves_emit_during_replace_window(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Before: one event is ready to archive and replacement is paused.
+
+        During: a same-ticket emit races with the paused archive replacement.
+        After: the emit waits for the common lock and remains in live/archive.
+        """
+        bus = EventBus(tmp_path)
+        bus.emit(
+            event_type="EVENT_OLD", ticket_id="WP-001", actor="BUILDER", payload={}
+        )
+        replace_started = threading.Event()
+        release_replace = threading.Event()
+        emit_finished = threading.Event()
+        original_replace = os.replace
+
+        def blocking_replace(source: str, destination: str) -> None:
+            replace_started.set()
+            assert release_replace.wait(timeout=2)
+            original_replace(source, destination)
+
+        monkeypatch.setattr(os, "replace", blocking_replace)
+
+        archive_thread = threading.Thread(
+            target=bus.archive_ticket_events, args=("WP-001",)
+        )
+        archive_thread.start()
+        assert replace_started.wait(timeout=2)
+
+        def emit_during_archive() -> None:
+            bus.emit(
+                event_type="EVENT_NEW",
+                ticket_id="WP-001",
+                actor="MANAGER",
+                payload={},
+            )
+            emit_finished.set()
+
+        emit_thread = threading.Thread(target=emit_during_archive)
+        emit_thread.start()
+        assert not emit_finished.wait(timeout=0.2)
+
+        release_replace.set()
+        archive_thread.join(timeout=2)
+        emit_thread.join(timeout=2)
+        assert not archive_thread.is_alive()
+        assert not emit_thread.is_alive()
+        assert [
+            event.event_type for event in bus.read_events_live_and_archived("WP-001")
+        ] == [
+            "EVENT_OLD",
+            "EVENT_NEW",
+        ]
+
+    def test_archive_replace_failure_keeps_existing_archive_intact(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Before: an archive file already contains an earlier event.
+
+        During: the temporary archive replacement fails before reaching the final path.
+        After: the pre-existing archive bytes remain unchanged.
+        """
+        bus = EventBus(tmp_path)
+        bus.emit(event_type="EVENT_A", ticket_id="WP-001", actor="BUILDER", payload={})
+        first = bus.archive_ticket_events("WP-001")
+        archive_path = Path(first["archive_path"])
+        original_contents = archive_path.read_text(encoding="utf-8")
+        bus.emit(event_type="EVENT_B", ticket_id="WP-001", actor="MANAGER", payload={})
+
+        original_replace = os.replace
+
+        def fail_archive_replace(source: str, destination: str) -> None:
+            if Path(destination) == archive_path:
+                raise OSError("simulated archive replace failure")
+            original_replace(source, destination)
+
+        monkeypatch.setattr(os, "replace", fail_archive_replace)
+        with pytest.raises(OSError, match="simulated archive replace failure"):
+            bus.archive_ticket_events("WP-001")
+
+        assert archive_path.read_text(encoding="utf-8") == original_contents
+
+    def test_archive_retry_after_replace_failure_converges_without_duplicates(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Before: a first archive pass has completed and a second event is live.
+
+        During: the first attempt fails at archive replacement, then the operation retries.
+        After: the retry archives the union exactly once and leaves no live duplicate.
+        """
+        bus = EventBus(tmp_path)
+        bus.emit(event_type="EVENT_A", ticket_id="WP-001", actor="BUILDER", payload={})
+        first = bus.archive_ticket_events("WP-001")
+        archive_path = Path(first["archive_path"])
+        bus.emit(event_type="EVENT_B", ticket_id="WP-001", actor="MANAGER", payload={})
+
+        original_replace = os.replace
+        failed = False
+
+        def fail_once(source: str, destination: str) -> None:
+            nonlocal failed
+            if Path(destination) == archive_path and not failed:
+                failed = True
+                raise OSError("simulated one-time archive replace failure")
+            original_replace(source, destination)
+
+        monkeypatch.setattr(os, "replace", fail_once)
+        with pytest.raises(OSError, match="simulated one-time archive replace failure"):
+            bus.archive_ticket_events("WP-001")
+        monkeypatch.setattr(os, "replace", original_replace)
+
+        retry = bus.archive_ticket_events("WP-001")
+        assert retry["archived_count"] == 1
+        archived = bus.read_archived_events("WP-001")
+        assert [event.event_type for event in archived] == ["EVENT_A", "EVENT_B"]
+        assert bus.read_events(ticket_id="WP-001") == []
 
     def test_archive_preserves_event_order(self, tmp_path: Path) -> None:
         """Archive preserves sequence order in archive file."""

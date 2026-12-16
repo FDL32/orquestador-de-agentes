@@ -102,6 +102,7 @@ from ensemble_dispatch import (  # noqa: E402
     load_motor_config,
     read_emitted_nonces,
     resolve_governed_commit_sha,
+    selectable_profiles,
 )
 from scripts.flight.verify_user_authorization import (  # noqa: E402
     INTEGRATION_CUTOFF,
@@ -1120,6 +1121,50 @@ def structurally_valid_rounds(
     return rounds
 
 
+def has_substantive_destination_lens(
+    scorecard_rows: list[dict],
+    emitted: list[dict],
+    *,
+    commit_sha: str,
+    loop_id: str | None = None,
+) -> bool:
+    """Indica si un commit tiene al menos una lente sustantiva de destino.
+
+    Before: ``scorecard_rows`` y ``emitted`` son las lecturas del scorecard y del
+        ledger; ``commit_sha`` identifica el commit auditado y ``loop_id`` limita
+        opcionalmente la ronda acreditable.
+    During: conserva solo rondas estructuralmente validas, exige exactamente
+        ``lens_scope == "destino"``, un ``backend_key`` real, outcome distinto de
+        ``no-aportacion``/``usage-error`` y evidencia u output positivo.
+    After: devuelve ``True`` solo si existe una fila que satisface todo el
+        contrato; ambito ausente o desconocido no cuenta. No escribe.
+    """
+    for row in structurally_valid_rounds(
+        scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+    ):
+        if row.get("lens_scope") != "destino":
+            continue
+        if row.get("outcome") in {"no-aportacion", "usage-error"}:
+            continue
+        if not is_substantive(row):
+            continue
+        output_chars = row.get("output_chars")
+        has_output = (
+            isinstance(output_chars, (int, float))
+            and not isinstance(output_chars, bool)
+            and output_chars > 0
+        )
+        evidencia = row.get("evidencia")
+        has_evidence = (
+            isinstance(evidencia, str)
+            and bool(evidencia.strip())
+            and evidencia.strip() != EMPTY_EVIDENCIA_MARKER
+        )
+        if has_output or has_evidence:
+            return True
+    return False
+
+
 # WOT-2026-044l: el join commit+nonce+backend_key (arriba) prueba EJECUCION,
 # no que la ronda auditara el bundle correcto -- un commit citado por bucles
 # sobre OTRA cosa (medido 2026-08-11: 17 citas, 0 legitimas) pasaba esa barrera
@@ -1339,6 +1384,85 @@ def nonce_fanouts(
         # structurally_valid_rounds ya exige nonce y backend_key no vacios
         fanouts.setdefault(row["challenge_nonce"], set()).add(row["backend_key"])
     return fanouts
+
+
+def fanout_composition(
+    scorecard_rows: list[dict],
+    emitted: list[dict],
+    *,
+    commit_sha: str,
+    loop_id: str | None = None,
+    fallback_events: list[dict] | None = None,
+    config: dict | None = None,
+) -> dict[str, dict]:
+    """Describe requested, live, and lost lenses for each valid nonce.
+
+    Before: ``scorecard_rows`` and ``emitted`` are the same inputs used by the
+        execution guard; optional fallback events are the append-only H3 source.
+    During: ``pedidas`` includes every structurally valid backend, while
+        ``vivas`` reuses ``nonce_fanouts``. A lost backend receives a sealed
+        ``failure_class`` only when its nonce and resolved profile match an H3
+        fallback event exactly. ``selectable_profiles`` may fail while loading
+        or filtering the configuration; that case falls back to ``{}`` and
+        leaves all failure classes unresolved.
+    After: returns deterministic nonce-keyed composition data without changing
+        the execution verdict or any existing aggregate.
+    """
+    valid_rounds = structurally_valid_rounds(
+        scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+    )
+    live = nonce_fanouts(
+        scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+    )
+    rows_by_nonce: dict[str, dict[str, dict]] = {}
+    for row in valid_rounds:
+        nonce = row["challenge_nonce"]
+        rows_by_nonce.setdefault(nonce, {}).setdefault(row["backend_key"], row)
+
+    try:
+        profiles = selectable_profiles(
+            config if config is not None else load_motor_config()
+        )
+    except Exception:
+        profiles = {}
+    profile_by_backend = {
+        profile.get("backend_key"): name
+        for name, profile in profiles.items()
+        if isinstance(name, str)
+        and isinstance(profile, dict)
+        and isinstance(profile.get("backend_key"), str)
+    }
+    sealed_classes = {
+        (event.get("challenge_nonce"), event.get("failed_profile")): event.get(
+            "failure_class"
+        )
+        for event in (fallback_events or [])
+        if isinstance(event, dict) and event.get("failed_profile") is not None
+    }
+
+    report: dict[str, dict] = {}
+    for nonce in sorted(rows_by_nonce):
+        requested = set(rows_by_nonce[nonce])
+        alive = live.get(nonce, set())
+        lost = sorted(requested - alive)
+        report[nonce] = {
+            "pedidas": sorted(requested),
+            "vivas": sorted(alive),
+            "perdidas": [
+                {
+                    "backend_key": backend_key,
+                    "failure_mode": _failure_mode_text(
+                        rows_by_nonce[nonce][backend_key]
+                    ),
+                    "failure_class": sealed_classes.get(
+                        (nonce, profile_by_backend.get(backend_key))
+                    ),
+                }
+                for backend_key in lost
+            ],
+            "completa": alive == requested,
+        }
+    return report
 
 
 def backend_labs_from_config(config: dict | None = None) -> dict[str, str]:
@@ -1849,6 +1973,8 @@ def audit_commit(
     min_distinct: int,
     loop_id: str | None = None,
     backend_labs: dict[str, str] | None = None,
+    fallback_events: list[dict] | None = None,
+    config: dict | None = None,
 ) -> dict:
     """Veredicto para UN commit: {commit_sha, distinct_backends, min_distinct, ok}.
 
@@ -1928,6 +2054,14 @@ def audit_commit(
         "silent_rounds": silent_rounds(
             scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
         ),
+        "composicion": fanout_composition(
+            scorecard_rows,
+            emitted,
+            commit_sha=commit_sha,
+            loop_id=loop_id,
+            fallback_events=fallback_events,
+            config=config,
+        ),
         # WOT-2026-044p (b): nonces emitidos sin rondas (bucle declarado pero
         # no acreditado). Se reportan SIEMPRE: es la peor senal porque el
         # trabajo se perdio sin deteccion.
@@ -1982,7 +2116,7 @@ def summarize_loop_groups(
     return groups
 
 
-def audit(
+def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un auditor ya en el umbral
     project_root: Path,
     *,
     commit_shas: list[str],
@@ -1992,6 +2126,7 @@ def audit(
     phase: str | None = None,
     delivery_authority: str | None = None,
     config: dict | None = None,
+    require_destino_lens: bool = False,
 ) -> list[dict]:
     """Veredicto por cada commit del vuelo, leyendo scorecard + emitted del destino.
 
@@ -2001,6 +2136,8 @@ def audit(
         cobertura declarada NO puede bajar del minimo derivado (WOT-2026-129y D5).
         `phase`+`delivery_authority` JUNTOS activan la cobertura elegible
         declarada; sin ambos, el camino es byte-legacy (prepush/cierre no cambian).
+        `require_destino_lens` activa explícitamente el gate de ámbito de destino;
+        su default False conserva el veredicto heredado.
     During: lee scorecard y emitted_nonces (ambos estrictos-UTF8); por commit
         resuelve el minimo (cobertura/declared/strict/exento, D4-D6), cuenta con
         `audit_commit` y, si hay cobertura valida, filtra a las claves elegibles
@@ -2033,6 +2170,12 @@ def audit(
             for r in scorecard_rows
             if isinstance(r, dict) and r.get("commit_sha") == sha
         ]
+        destination_lens_ok = has_substantive_destination_lens(
+            rows_for_sha,
+            emitted,
+            commit_sha=sha,
+            loop_id=loop_id,
+        )
         tickets = sorted(
             {
                 t
@@ -2088,6 +2231,8 @@ def audit(
         if plan["block_reason"] is not None:
             verdict["ok"] = False
             verdict["coverage_error"] = plan["block_reason"]
+        if require_destino_lens and not destination_lens_ok:
+            verdict["ok"] = False
         verdict.update(
             {
                 "loop_id": loop_id,
@@ -2165,6 +2310,7 @@ def _receipt_view(v: dict) -> dict:
         "override": v.get("override"),
         "exempt": v.get("exempt"),
         "debt": v.get("debt"),
+        "composicion": v.get("composicion"),
         "ok": v.get("ok"),
     }
     if v.get("reserve_policy") is not None:
@@ -2339,6 +2485,30 @@ def _print_lab_warnings(v: dict) -> None:
         )
 
 
+def _print_composition_warnings(v: dict) -> None:
+    """Imprime las composiciones incompletas por nonce.
+
+    Before: ``v`` es un veredicto que puede contener ``composicion``.
+    During: recorre solo nonces con ``completa`` falsa y nombra las lentes
+        perdidas, incluyendo su modo de fallo.
+    After: deja una linea ``INCOMPLETA`` por nonce afectado, sin alterar el
+        veredicto ni su codigo de salida.
+    """
+    for nonce, composition in (v.get("composicion") or {}).items():
+        if composition.get("completa"):
+            continue
+        lost = [
+            f"{item.get('backend_key')}:{item.get('failure_mode') or 'sin modo'}"
+            for item in composition.get("perdidas") or []
+        ]
+        print(
+            f"[loop-exec]   INCOMPLETA {nonce[:12]}...: "
+            f"{len(composition.get('vivas') or [])}/"
+            f"{len(composition.get('pedidas') or [])} lentes vivas; "
+            f"perdidas={lost}"
+        )
+
+
 def _print_verdict(v: dict) -> None:
     """Imprime UN veredicto por-commit y sus senales, todas NOMBRADAS.
 
@@ -2353,6 +2523,7 @@ def _print_verdict(v: dict) -> None:
         f"{v['distinct_backends']}"
     )
     _print_lab_warnings(v)
+    _print_composition_warnings(v)
     # WOT-2026-129y: bloqueos de cobertura NOMBRADOS (DoD 2) antes de senales.
     if v.get("coverage_error"):
         print(f"[loop-exec]   COBERTURA {v.get('coverage_key')}: {v['coverage_error']}")
@@ -2501,6 +2672,14 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     ap.add_argument(
+        "--require-destino-lens",
+        action="store_true",
+        help=(
+            "exige una ronda valida y sustantiva con lens_scope=destino "
+            "(WOT-2026-055l); por defecto conserva la conducta heredada"
+        ),
+    )
+    ap.add_argument(
         "--lens-reliability",
         action="store_true",
         help=(
@@ -2551,6 +2730,7 @@ def main(argv: list[str] | None = None) -> int:
         loop_id=args.loop_id,
         phase=args.phase,
         delivery_authority=args.delivery_authority,
+        require_destino_lens=args.require_destino_lens,
     )
     failures = [v for v in verdicts if not v["ok"]]
     for v in verdicts:

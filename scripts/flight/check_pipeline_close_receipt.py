@@ -16,16 +16,33 @@ owns that policy while this module remains a pure, fast verifier.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 
+try:
+    from . import declared_phase
+except ImportError:
+    _declared_path = Path(__file__).resolve().with_name("declared_phase.py")
+    _declared_spec = importlib.util.spec_from_file_location(
+        "_receipt_declared_phase", _declared_path
+    )
+    if _declared_spec is None or _declared_spec.loader is None:
+        raise ImportError("no se pudo cargar declared_phase.py") from None
+    declared_phase = importlib.util.module_from_spec(_declared_spec)
+    sys.modules[_declared_spec.name] = declared_phase
+    _declared_spec.loader.exec_module(declared_phase)
+
+
 PIPELINE_CLOSE = Path(".agent") / "runtime" / "pipeline_close"
 LINK_PATH = Path(".agent") / "config" / "motor_destination_link.json"
 PHASES = ("K", "L1", "PS", "S", "PP")
+DECLARABLE_PHASES = ("K", "L2")
 ZERO_SHA = "0" * 40
 
 
@@ -88,24 +105,37 @@ def _phase_map(data: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _validate_phases(data: dict[str, Any], sha: str) -> list[str]:  # noqa: C901
+def _validate_phases(  # noqa: C901
+    data: dict[str, Any], sha: str, *, is_motor_repo: bool
+) -> list[str]:
     phases = _phase_map(data)
     if phases is None:
         return ["recibo invalido: faltan las fases K/L1/PS/S/PP"]
     errors: list[str] = []
+    expected_tested_sha = {
+        "PS": sha,
+        "S": sha if is_motor_repo else data.get("motor_sha"),
+        "PP": sha,
+    }
     if data.get("verdict") != "PASS":
         if "verdict" not in data:
             errors.append("veredicto global ausente")
         else:
             errors.append(f"veredicto global invalido: {data.get('verdict')!r}")
     parsed: dict[str, dict[str, datetime]] = {}
-    for name in PHASES:
+    phase_names = (*PHASES, "L2") if isinstance(phases.get("L2"), dict) else PHASES
+    for name in phase_names:
         entry = phases.get(name)
         if not isinstance(entry, dict):
             errors.append(f"veredicto ausente para {name}")
             continue
         phase_verdict = entry.get("verdict")
-        if phase_verdict not in {"GREEN", "PASS"}:
+        allowed_verdicts = {"GREEN"}
+        if name in DECLARABLE_PHASES:
+            allowed_verdicts.add("DECLARADO")
+        else:
+            allowed_verdicts.add("PASS")
+        if phase_verdict not in allowed_verdicts:
             if not str(phase_verdict or "").strip():
                 errors.append(f"veredicto ausente para {name}")
             else:
@@ -123,10 +153,14 @@ def _validate_phases(data: dict[str, Any], sha: str) -> list[str]:  # noqa: C901
             elif stamp is not None:
                 parsed.setdefault(name, {})[field] = stamp
         tested = entry.get("tested_sha", entry.get("sha"))
-        if name in {"PS", "S", "PP"} and tested != sha:
-            errors.append(
-                f"SHA no coincide en {name}: esperado {sha}, recibido {tested}"
-            )
+        if name in {"PS", "S", "PP"}:
+            expected = expected_tested_sha[name]
+            if not expected:
+                errors.append(f"motor_sha ausente en el recibo para {name}")
+            elif tested != expected:
+                errors.append(
+                    f"SHA no coincide en {name}: esperado {expected}, recibido {tested}"
+                )
 
     chain = (
         ("K", "finished_at", "PS", "finished_at"),
@@ -144,27 +178,146 @@ def _validate_phases(data: dict[str, Any], sha: str) -> list[str]:  # noqa: C901
     return errors
 
 
-def _destination_link_matches(
-    repo: Path, motor_root: Path, data: dict[str, Any]
-) -> str | None:
+def _validate_declarations(  # noqa: C901
+    data: dict[str, Any], repo: Path, sha: str
+) -> list[str]:
+    """Validate receipt metadata through the single declaration helper."""
+
+    phases = _phase_map(data) or {}
+    has_l2 = "L2" in phases
+    has_declared = any(
+        isinstance(phases.get(phase), dict)
+        and (
+            phases[phase].get("verdict") == "DECLARADO"
+            or "declaration" in phases[phase]
+        )
+        for phase in DECLARABLE_PHASES
+    )
+    if not has_l2 and not has_declared and not data.get("pipeline_complete"):
+        return []
+    errors: list[str] = []
+    if not has_l2:
+        errors.append("L2 ausente en recibo final")
+    motor_sha = data.get("motor_sha") or (phases.get("S") or {}).get("tested_sha")
+    pipeline_id = data.get("pipeline_id")
+    if not isinstance(pipeline_id, str) or not pipeline_id:
+        errors.append("pipeline_id ausente para declaracion")
+        return errors
+    project_value = data.get("project_root", str(repo))
+    project_root = (
+        Path(project_value).resolve() if isinstance(project_value, str) else repo
+    )
+    for phase in DECLARABLE_PHASES:
+        entry = phases.get(phase)
+        if not isinstance(entry, dict):
+            continue
+        declaration = entry.get("declaration")
+        if entry.get("verdict") == "DECLARADO":
+            if not isinstance(declaration, dict):
+                errors.append(f"declaration ausente para {phase}")
+                continue
+            artifact_path = declaration.get("artifact_path")
+            if not isinstance(motor_sha, str):
+                errors.append(f"SHA motor ausente para {phase}")
+                continue
+            result = declared_phase.load_and_validate(
+                project_root,
+                pipeline_id,
+                phase,
+                motor_sha,
+                artifact_path=artifact_path,
+            )
+            if not result.ok:
+                errors.append(f"declaration {phase}: {result.reason}")
+                continue
+            expected = result.metadata or {}
+            errors.extend(
+                f"declaration {phase}.{field} no coincide con artefacto"
+                for field in (
+                    "artifact_path",
+                    "sha256",
+                    "user_message_id",
+                    "expires_at",
+                )
+                if declaration.get(field) != expected.get(field)
+            )
+        elif "declaration" in entry:
+            errors.append(f"DECLARADO sustituido por {entry.get('verdict')} en {phase}")
+    return errors
+
+
+def _git_common_dir(path: Path) -> Path | None:
+    """Resolve a checkout's common ``.git`` directory without a subprocess.
+
+    Before: ``path`` is a non-bare Git checkout, directly cloned or a
+    ``git worktree`` of some repository.  During: read ``.git`` as either the
+    directory itself (direct checkout) or the ``gitdir:`` pointer file a
+    worktree leaves behind, then follow its ``commondir`` file -- the same
+    record ``git worktree`` itself writes and trusts -- back to the shared
+    directory every worktree of that repository has in common.  After:
+    return that shared directory, or ``None`` when ``path`` is not a
+    readable Git checkout at all.
+    """
+    dot_git = path / ".git"
+    try:
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        if not dot_git.is_file():
+            return None
+        text = dot_git.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    gitdir_line = next(
+        (line for line in text.splitlines() if line.startswith("gitdir:")), None
+    )
+    if gitdir_line is None:
+        return None
+    gitdir = Path(gitdir_line.split(":", 1)[1].strip())
+    if not gitdir.is_absolute():
+        gitdir = path / gitdir
+    gitdir = gitdir.resolve()
+    try:
+        common_rel = (gitdir / "commondir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return gitdir
+    common = Path(common_rel)
+    if not common.is_absolute():
+        common = gitdir / common
+    return common.resolve()
+
+
+def _destination_link_matches(repo: Path, motor_root: Path) -> str | None:
+    """Before: ``motor_root`` is the motor checkout verify() was given, and
+    the destination's link records ``motor_checkout`` from its own
+    install/sync.  During: the two paths legitimately differ when the motor
+    is used through ``git worktree`` -- same repository, different
+    directory (measured on the real flight link: ``motor_root`` and
+    ``motor_checkout`` are distinct worktrees sharing one commondir) -- so
+    compare the repository identity via its common ``.git`` directory, not
+    the checkout path itself.  After: return a reason naming the actual
+    mismatch, or ``None`` when both checkouts share one repository.
+    """
     if repo.resolve() == motor_root.resolve():
         return None
     link_path = repo / LINK_PATH
     link, error = _read_json(link_path)
     if error or link is None:
         return error or "link motor-destino ausente"
-    checkout = link.get("motor_checkout", link.get("motor_sha"))
-    phases = _phase_map(data) or {}
-    receipt_motor_sha = data.get(
-        "motor_sha",
-        data.get("motor_receipt_sha", (phases.get("S") or {}).get("tested_sha")),
-    )
+    checkout = link.get("motor_checkout")
     if not isinstance(checkout, str) or not checkout.strip():
         return "motor_checkout ausente en el link del destino"
-    if not isinstance(receipt_motor_sha, str) or not receipt_motor_sha.strip():
-        return "SHA del recibo del motor ausente en el recibo del destino"
-    if checkout != receipt_motor_sha:
-        return f"motor_checkout no coincide: esperado {receipt_motor_sha}, recibido {checkout}"
+    checkout_common = _git_common_dir(Path(checkout))
+    motor_common = _git_common_dir(motor_root)
+    if (
+        checkout_common is None
+        or motor_common is None
+        or checkout_common != motor_common
+    ):
+        return (
+            f"motor_checkout no coincide: el link del destino apunta a "
+            f"{checkout!r} y el motor usado es {str(motor_root.resolve())!r} "
+            "(no comparten el mismo repositorio Git)"
+        )
     return None
 
 
@@ -192,8 +345,9 @@ def verify(
         )
     if not str(data.get("remote_sha", "")).strip():
         return _failure("remote_sha ausente en recibo")
-    errors = _validate_phases(data, sha)
-    link_error = _destination_link_matches(root, motor, data)
+    errors = _validate_phases(data, sha, is_motor_repo=root == motor)
+    errors.extend(_validate_declarations(data, root, sha))
+    link_error = _destination_link_matches(root, motor)
     if link_error:
         errors.append(link_error)
     if errors:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -418,6 +419,83 @@ def test_tick_trace_schema_v2_cola_despachable(tmp_path: Path) -> None:
     assert record["cola_despachable"] == 2 and record["cola_motivo"] == "SIN_GO"
     assert record["gate_rc"] == 0 and record["destino"] == "IM-42"
     assert record["unmeasured"] == {}
+
+
+def test_wot184i_m01_canonical_queue_motive_projections_and_grammar(
+    tmp_path: Path,
+) -> None:
+    """m-01: one canonical table exposes eight EAP forms and ten legacy values."""
+    spec = importlib.util.spec_from_file_location("tick_trace_184i", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert len(module.LEGACY_QUEUE_MOTIVES) == 10
+    assert set(module.EAP_QUEUE_MOTIVES) == {
+        "IM_LANZADO",
+        "TR_LANZADO",
+        "SATURADO",
+        "PREPARACION_DELEGADA",
+        "BLOQUEO_USUARIO",
+        "CONGELACION",
+        "COLA_VACIA",
+        "NO_MEDIDO",
+    }
+    valid = {
+        "IM_LANZADO IM-1",
+        "TR_LANZADO TR-1",
+        "SATURADO",
+        "PREPARACION_DELEGADA IM-1 C:/tmp/preparacion.md",
+        "BLOQUEO_USUARIO 830f9401",
+        "CONGELACION",
+        "COLA_VACIA",
+        "NO_MEDIDO fuente_ausente",
+    }
+    assert all(module.parse_queue_motive(value) is not None for value in valid)
+    assert module.parse_queue_motive("SIN_GO")["projection"] == "legacy"
+    for invalid in (
+        "SIN_FICHA",
+        "DESCONOCIDO",
+        "IM_LANZADO",
+        "TR_LANZADO TR-1 extra",
+        "PREPARACION_DELEGADA IM-1",
+        "NO_MEDIDO causa con espacios",
+        "BLOQUEO_USUARIO",
+    ):
+        assert module.parse_queue_motive(invalid) is None
+
+
+def test_wot184i_eap_queue_motives_are_accepted_by_the_production_cli(
+    tmp_path: Path,
+) -> None:
+    """The CLI accepts the eight argument-aware EAP forms without changing legacy writes."""
+    delegated = tmp_path / "delegated.md"
+    delegated.write_text("ready\n", encoding="utf-8")
+    motives = (
+        "IM_LANZADO IM-1",
+        "TR_LANZADO TR-1",
+        "SATURADO",
+        f"PREPARACION_DELEGADA IM-1 {delegated}",
+        "BLOQUEO_USUARIO 830f9401",
+        "CONGELACION",
+        "COLA_VACIA",
+        "NO_MEDIDO fuente_ausente",
+    )
+    for index, motive in enumerate(motives):
+        result = run_trace(
+            tmp_path,
+            *measured_args(f"2026-11-06T12:30:{index + 1:02d}+01:00"),
+            "--cola-despachable",
+            "0",
+            "--cola-motivo",
+            motive,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    assert (
+        run_trace(tmp_path, *measured_args(), "--cola-motivo", "SIN_FICHA").returncode
+        == 2
+    )
 
 
 def test_tick_trace_v1_is_read_as_queue_not_declared(tmp_path: Path) -> None:

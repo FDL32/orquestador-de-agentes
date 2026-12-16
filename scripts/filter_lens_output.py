@@ -137,15 +137,16 @@ _NEGATOR_FALSE_FRIENDS = ("sin embargo",)
 # se pierde.
 _NEGATION_WINDOW = 12
 
-# Schema lens-answer/v1: bloque ```cite con path/line/quote. NO admite
-# command/exit_code -- un receipt de EJECUCION emitido por una lente sin
-# filesystem es fabricacion estructural (H9 cerrado por construccion en esta
-# ruta: el call-site del ensemble es CITE-ONLY).
+# Schema lens-answer/v1: bloque ```cite con path/line/quote. Acepta las claves
+# en forma plana o como elementos de lista Markdown. NO admite command/exit_code
+# -- un receipt de EJECUCION emitido por una lente sin filesystem es fabricacion
+# estructural (H9 cerrado por construccion en esta ruta: el call-site del
+# ensemble es CITE-ONLY).
 _RECEIPT_PRESENT_RE = re.compile(r"```receipt\s*\n", re.DOTALL)
 _CITE_FENCE_RE = re.compile(r"```cite\s*\n(.*?)```", re.DOTALL)
-_CITE_PATH_RE = re.compile(r"^path:\s*(.+)$", re.MULTILINE)
-_CITE_LINE_RE = re.compile(r"^line:\s*(.+)$", re.MULTILINE)
-_CITE_QUOTE_RE = re.compile(r"^quote:\s*(.+)$", re.MULTILINE)
+_CITE_PATH_RE = re.compile(r"^(?:[-*+]\s+)?path:\s*(.+)$", re.MULTILINE)
+_CITE_LINE_RE = re.compile(r"^(?:[-*+]\s+)?line:\s*(.+)$", re.MULTILINE)
+_CITE_QUOTE_RE = re.compile(r"^(?:[-*+]\s+)?quote:\s*(.+)$", re.MULTILINE)
 
 # Longitud minima de `quote`. Un quote de 1-2 caracteres casaria con cualquier
 # linea y convertiria la verificacion en un sello de goma (hueco cazado por
@@ -218,6 +219,51 @@ def classify_verdict(text: str) -> str:
     return "neutral"
 
 
+_SELF_DECLARED_UTC_RE = re.compile(
+    r"^\s*(?:[-*>#\s]*)?(Inicio UTC|Fin UTC)\s*:",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def detect_self_declared_utc(text: str) -> list[str]:
+    """Detecta marcas UTC que una lente se atribuye a sí misma.
+
+    Before: `text` es la salida cruda de una lente.
+    During: busca únicamente los encabezados de Inicio/Fin UTC al comienzo de línea.
+    After: devuelve los nombres de las marcas encontradas, o una lista vacía.
+    """
+    return _SELF_DECLARED_UTC_RE.findall(text)
+
+
+_CITE_BLOCK_RE = re.compile(r"```cite.*?```", re.DOTALL | re.IGNORECASE)
+_BARE_VERDICT_LINE_RE = re.compile(
+    r"^\s*[*#>\-\s]*(?:APPROVE|CHANGES|BLOQUEA)[*#\s]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_MIN_SUBSTANTIVE_CHARS = 20
+
+
+def has_substantive_remainder(text: str, nonce: str) -> bool:
+    """Mide si queda prosa real tras quitar la estructura obligatoria.
+
+    Before: `classify_verdict(text)` ya dio 'neutral' (ni objecion ni
+        confirmacion reconocida); `text` contiene `nonce` literal.
+    During: quita SOLO estructura reconocida -- el bloque ```cite```, una
+        linea que es unicamente el veredicto desnudo (APPROVE/CHANGES/
+        BLOQUEA, con o sin decoracion markdown) y el nonce literal -- sin
+        tocar el resto del texto.
+    After: True si lo que sobra supera un umbral minimo de caracteres (hay
+        prosa mas alla de la estructura obligatoria); False si la lente solo
+        repitio nonce+cite o un veredicto desnudo sin razonamiento (ese caso
+        base DEBE seguir dando False: no es un piso que el valor base ya
+        satisfaga).
+    """
+    remainder = _CITE_BLOCK_RE.sub(" ", text)
+    remainder = _BARE_VERDICT_LINE_RE.sub(" ", remainder)
+    remainder = remainder.replace(nonce, " ")
+    return len(remainder.strip()) >= _MIN_SUBSTANTIVE_CHARS
+
+
 def _candidate_roots(root: Path, extra_roots: Sequence[Path] | None) -> list[Path]:
     """Roots contra los que se intenta resolver una cita, en orden y sin duplicar.
 
@@ -281,10 +327,12 @@ def validate_lens_cites(
         lentes auditan artefactos del MOTOR mientras el runtime vive en el
         DESTINO, y con un solo root toda cita legitima al motor se descartaba
         como `fabricated_citation`.
-    During: por cada bloque ```cite exige `path:` relativo, resoluble DENTRO de
-        alguno de los roots candidatos, `line:` entero existente en el fichero,
-        y `quote:` de al menos `_MIN_QUOTE_LEN` caracteres que APAREZCA en esa
-        linea. La cita se acepta si verifica COMPLETA contra AL MENOS UN root;
+    During: por cada bloque ```cite acepta claves `path:`, `line:` y `quote:`
+        en forma plana o como elementos de lista Markdown, y exige que `path:`
+        sea relativo, resoluble DENTRO de alguno de los roots candidatos,
+        `line:` entero existente en el fichero, y `quote:` de al menos
+        `_MIN_QUOTE_LEN` caracteres que APAREZCA en esa linea. La cita se acepta
+        si verifica COMPLETA contra AL MENOS UN root;
         el invariante anti-fabricacion no se relaja: un path que no resuelve en
         NINGUN root, que escapa de TODOS, o cuyo quote no esta en la linea
         citada, sigue siendo fabricacion. Todo read-only: abrir, leer, comparar

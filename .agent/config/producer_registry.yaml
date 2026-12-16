@@ -28,7 +28,7 @@ productores:
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; herramienta de archivado 158c PENDIENTE, sin alta de backlog"
 
   - ruta_o_patron: ".agent/runtime/flight/**/LATIDO*|.agent/runtime/flight/**/ARRANQUE*"
-    script_linea: "scripts/flight/render_latido.py:1375"
+    script_linea: "scripts/flight/render_latido.py:1471"
     script_contiene: "args.out.write_text"
     dueno: "render_latido.py"
     clase: efimero
@@ -51,27 +51,36 @@ productores:
     dueno: "start_ticket.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:1331"
+      herramienta_linea: "scripts/flight/close_pipeline.py:1467"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
-      parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:75)"
+      parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:74)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
-    script_linea: "scripts/run_pytest_safe.py:2735"
+    script_linea: "scripts/run_pytest_safe.py:3221"
     script_contiene: "path.write_text"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:2734"
+      herramienta_linea: "scripts/run_pytest_safe.py:3220"
       herramienta_contiene: "RUN_HISTORY_MAX"
       parametro: "RUN_HISTORY_MAX=500 (tail-cap)"
 
+  - ruta_o_patron: ".agent/runtime/pytest-safe/telemetry/<sha>/<run_id>/**"
+    script_linea: "scripts/run_pytest_safe.py:3018"
+    script_contiene: "artifact_dir.mkdir"
+    dueno: "run_pytest_safe.py (WOT-2026-370i)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "WOT-2026-370i"
+      criterio_salida: "telemetria saneada ligada a SHA/run_id; la retencion y rotacion posterior quedan pendientes de un ticket especifico"
+
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-run.*"
-    script_linea: "scripts/run_pytest_safe.py:3610"
+    script_linea: "scripts/run_pytest_safe.py:5589"
     script_contiene: "write_json(LAST_RUN_JSON"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:1530"
+      herramienta_linea: "scripts/run_pytest_safe.py:1802"
       herramienta_contiene: "path.write_text"
       parametro: "sobrescritura completa por ejecucion (write_text sin append; 1 fichero vigente, sin acumulacion)"
 
@@ -85,14 +94,14 @@ productores:
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e, sin alta de backlog"
 
   - ruta_o_patron: ".agent/runtime/pipeline_close/**"
-    script_linea: "scripts/flight/close_pipeline.py:308"
+    script_linea: "scripts/flight/close_pipeline.py:307"
     script_contiene: "_atomic_write_json"
     dueno: "close_pipeline.py / PIPE-B"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:1331"
+      herramienta_linea: "scripts/flight/close_pipeline.py:1467"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
-      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :75-79)"
+      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :74-78)"
 
   - ruta_o_patron: ".agent/runtime/flight/**/OBLIGACIONES_DIFERIDAS_*.jsonl"
     script_linea: "scripts/flight/registrar_od.py:114"
@@ -104,7 +113,7 @@ productores:
       criterio_salida: "registro de obligaciones diferidas cubierto por el ciclo de vuelo"
 
   - ruta_o_patron: "<ops_dir>/delivery_inbox.jsonl|<ops_dir>/webhook_rotation.json|<ops_dir>/delivery_alarm_state.json"
-    script_linea: 'scripts/flight/t3_delivery.py:111'
+    script_linea: 'scripts/flight/t3_delivery.py:126'
     script_contiene: 'path.open("a"'
     dueno: "t3_delivery.py (WOT-2026-141d)"
     clase: efimero
@@ -149,11 +158,41 @@ productores:
       criterio_salida: "archivado por la rotacion de artefactos ensemble del vuelo; sin alta de backlog"
 
   - ruta_o_patron: "<ops_dir>/ctx_tick_state.json"
-    script_linea: "scripts/flight/ctx_tick.py:125"
+    script_linea: "scripts/flight/ctx_tick.py:235"
     script_contiene: "temporary.write_text("
     dueno: "ctx_tick.py (WOT-2026-226e)"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/ctx_tick.py:128"
+      herramienta_linea: "scripts/flight/ctx_tick.py:238"
       herramienta_contiene: "os.replace(temporary, path)"
       parametro: "sobrescritura atomica completa por ejecucion (temporal + os.replace; 1 fichero vigente, sin acumulacion)"
+
+  - ruta_o_patron: ".agent/runtime/pytest-safe/last-preflight.json"
+    script_linea: "scripts/flight/suite_preflight.py:812"
+    script_contiene: "output_path.write_text("
+    dueno: "suite_preflight.py (WOT-2026-370e)"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/flight/suite_preflight.py:807"
+      herramienta_contiene: "last-run.json"
+      parametro: "sobrescritura completa por ejecucion (1 fichero vigente, sin acumulacion; el guard impide escribir los artefactos canonicos del runner)"
+
+  - ruta_o_patron: ".agent/runtime/pytest-safe/tests_manifest.json"
+    script_linea: "scripts/suite_classify.py:336"
+    script_contiene: "output_path.write_text("
+    dueno: "suite_classify.py (WOT-2026-370e)"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/suite_classify.py:336"
+      herramienta_contiene: "output_path.write_text("
+      parametro: "sobrescritura completa por ejecucion (1 fichero tests_manifest.json vigente, sin acumulacion)"
+
+  - ruta_o_patron: "scripts/flight/flight_roles.py"
+    tipo_productor: script
+    script_linea: "scripts/flight/flight_roles.py:520"
+    script_contiene: ".write_text("
+    dueno: "flight_roles.py (WOT-2026-234c)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "las copias de rehearsal se escriben solo en work_dir efimero; pendiente del mapa de duenos de CO-189 y herramienta de archivado 158c"

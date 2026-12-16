@@ -356,12 +356,17 @@ def _check_wot_topology(
                 f"el vuelo esperaria la rama flight/{flight_suffix}. Vuelo/ticket "
                 "CRUZADO (WOT-2026-040q).",
             )
-        return (
-            1,
+        # WOT-2026-126c: una rama de sesion T3 (ni main, ni flight/<suffix>)
+        # NO es topologia WOT valida; el rechazo nombra AMBAS alternativas
+        # canonicas, no solo _dev, para orientar tambien a quien trabaja
+        # dentro de un vuelo con worktree flight/<suffix>.
+        mensaje = (
             "Ticket WOT escribe en el MOTOR: usa la worktree _dev (rama "
-            "main), no el checkout principal (detached=consumo). Ver "
-            "scripts/setup_dev_worktree.ps1.",
+            "main, scripts/setup_dev_worktree.ps1)"
         )
+        if flight_suffix is not None:
+            mensaje += f" o, en tu vuelo, la rama flight/{flight_suffix}"
+        return (1, mensaje + ".")
 
     return _verify_wot_workspace(motor_root, project_root)
 

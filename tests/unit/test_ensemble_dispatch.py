@@ -4129,6 +4129,40 @@ def test_055m_profile_without_repo_scope_forces_explicit_motor_cwd(monkeypatch):
     assert (cwd, scope) == (str(ed.MOTOR_ROOT), "motor")
 
 
+def test_055l_repo_scope_override_none_preserves_legacy_resolution(monkeypatch):
+    """Sin override, un perfil sin ``repo_scope`` conserva el ambito motor."""
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(Path.cwd()))
+    cwd, scope = ed.resolve_lens_repo_root(
+        {"channel": "agent"}, {}, None, override_scope=None
+    )
+    assert (cwd, scope) == (str(ed.MOTOR_ROOT), "motor")
+
+
+def test_055l_repo_scope_override_destino_forces_destination_without_profile_scope(
+    tmp_path,
+):
+    """El override destino activa la rama de destino aunque falte en el perfil."""
+    destino = tmp_path / "repo_destino"
+    destino.mkdir()
+    cwd, scope = ed.resolve_lens_repo_root(
+        {"channel": "agent"}, {}, destino, override_scope="destino"
+    )
+    assert (cwd, scope) == (str(destino.resolve()), "destino")
+
+
+def test_055l_declared_backend_repo_root_wins_over_repo_scope_override(tmp_path):
+    """El ``repo_root`` del backend sigue ganando al override aditivo."""
+    declarado = tmp_path / "declarado"
+    declarado.mkdir()
+    cwd, scope = ed.resolve_lens_repo_root(
+        {"channel": "agent", "repo_scope": "destino"},
+        {"repo_root": str(declarado)},
+        tmp_path / "destino_ignorado",
+        override_scope="motor",
+    )
+    assert (cwd, scope) == (str(declarado), "declarado")
+
+
 def test_055m_mutation_dispatch_from_destino_cwd_no_longer_mislabels_motor(
     monkeypatch, tmp_path
 ):
@@ -5507,14 +5541,20 @@ def test_fallback_events_chain_same_nonce_distinguished_by_pair(tmp_path, monkey
 # ---------------------------------------------------------------------------
 
 
-def _write_quarantine(tmp_path, *, by_backend=None, by_profile=None):
+def _write_quarantine(
+    tmp_path, *, by_backend=None, by_profile=None, fallback_events_sha256=None
+):
+    if fallback_events_sha256 is None:
+        events_path = tmp_path / ed.FALLBACK_EVENTS_REL
+        raw_events = events_path.read_bytes() if events_path.exists() else b""
+        fallback_events_sha256 = hashlib.sha256(raw_events).hexdigest()
     path = tmp_path / ed.QUARANTINE_REL
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(
             {
                 "generated_at": "2026-09-29T00:00:00+00:00",
-                "fallback_events_sha256": "deadbeef",
+                "fallback_events_sha256": fallback_events_sha256,
                 "by_backend": by_backend or {},
                 "by_profile": by_profile or {},
             }
@@ -6141,6 +6181,7 @@ def test_086u_extremo_a_extremo_unknown_a_cuarentena(tmp_path):
 def test_read_quarantine_drops_expired_and_unreadable(tmp_path):
     """Lectura: vencidas y `expires_at` ilegible NO bloquean (fail-open
     declarado); vigentes si. Ausente o JSON corrupto -> dos tablas vacias."""
+    config = _config()
     _write_quarantine(
         tmp_path,
         by_backend={
@@ -6155,20 +6196,91 @@ def test_read_quarantine_drops_expired_and_unreadable(tmp_path):
             "bad_api": {"reason_class": "quota_exhausted", "expires_at": "no-date"},
         },
     )
-    q = ed.read_quarantine(tmp_path)
+    q = ed.read_quarantine(tmp_path, config=config)
     assert sorted(q["by_backend"]) == ["nan_api"], (
         "solo la entrada vigente debe sobrevivir el filtro de lectura"
     )
     assert q["by_profile"] == {}
 
     # ausente
-    empty = ed.read_quarantine(tmp_path / "no-existe")
+    empty = ed.read_quarantine(tmp_path / "no-existe", config=config)
     assert empty == {"by_backend": {}, "by_profile": {}}
 
     # corrupto
     path = tmp_path / ed.QUARANTINE_REL
     path.write_text("{esto no es json", encoding="utf-8")
-    assert ed.read_quarantine(tmp_path) == {"by_backend": {}, "by_profile": {}}
+    assert ed.read_quarantine(tmp_path, config=config) == {
+        "by_backend": {},
+        "by_profile": {},
+    }
+
+
+def test_read_quarantine_rederives_stale_hash_and_preserves_matching_or_absent(
+    tmp_path,
+):
+    """WOT-2026-267: la cuarentena desfasada se deriva desde eventos reales.
+
+    Mutation: si `read_quarantine` vuelve a usar directamente las tablas del
+    artefacto cuando el hash difiere, el caso desfasado deja de reflejar
+    `fallback_events.jsonl` y este test cae.
+    """
+    config = _config()
+    stale_root = tmp_path / "stale"
+    events = [_quota_event("p_chal", "fake")]
+    _write_fallback_events(stale_root, events)
+    _write_quarantine(
+        stale_root,
+        by_profile={
+            "p_prop": {
+                "backend": "fake",
+                "reason_class": "network_timeout",
+                "expires_at": _future_iso(),
+            }
+        },
+        fallback_events_sha256="stale-hash",
+    )
+    stale = ed.read_quarantine(stale_root, config=config)
+    assert list(stale["by_profile"]) == ["p_chal"]
+    assert stale["by_profile"]["p_chal"]["reason_class"] == "quota_exhausted"
+
+    matching_root = tmp_path / "matching"
+    _write_fallback_events(matching_root, events)
+    artifact = ed.regenerate_quarantine(matching_root, config=config)
+    expected = json.loads(artifact.read_text(encoding="utf-8"))
+    matching = ed.read_quarantine(matching_root, config=config)
+    assert matching == {
+        "by_backend": expected["by_backend"],
+        "by_profile": expected["by_profile"],
+    }
+
+    absent = ed.read_quarantine(tmp_path / "absent", config=config)
+    assert absent == {"by_backend": {}, "by_profile": {}}
+
+
+def test_read_quarantine_preserves_legacy_artifact_without_hash(tmp_path):
+    """Un artefacto legacy sin la clave hash conserva sus tablas vigentes."""
+    config = _config()
+    root = tmp_path / "legacy"
+    artifact = _write_quarantine(
+        root,
+        by_profile={
+            "p_chal": {
+                "backend": "fake",
+                "reason_class": "network_timeout",
+                "expires_at": _future_iso(),
+            }
+        },
+        fallback_events_sha256="legacy-hash",
+    )
+    data = json.loads(artifact.read_text(encoding="utf-8"))
+    assert "fallback_events_sha256" in data
+    del data["fallback_events_sha256"]
+    artifact.write_text(json.dumps(data), encoding="utf-8")
+
+    quarantine = ed.read_quarantine(root, config=config)
+
+    assert list(quarantine["by_profile"]) == ["p_chal"]
+    assert quarantine["by_profile"]["p_chal"]["reason_class"] == "network_timeout"
 
 
 def test_resolve_similar_fallback_quarantine_beats_ranking_order(tmp_path, monkeypatch):
@@ -6396,7 +6508,7 @@ def test_086c_quota_is_per_model_by_default(tmp_path):
     assert entry["reason_class"] == "quota_exhausted"
     assert entry["backend"] == "fake"
 
-    quarantine = ed.read_quarantine(tmp_path)
+    quarantine = ed.read_quarantine(tmp_path, config=config)
     assert ed.quarantine_reason("p_cupo", config=config, quarantine=quarantine)
     assert (
         ed.quarantine_reason("p_prop", config=config, quarantine=quarantine) is None
@@ -6415,7 +6527,7 @@ def test_086c_quota_scope_cuenta_quarantines_the_whole_provider(tmp_path):
     )
     assert list(data["by_backend"]) == ["fake"]
     assert data["by_profile"] == {}
-    quarantine = ed.read_quarantine(tmp_path)
+    quarantine = ed.read_quarantine(tmp_path, config=config)
     assert ed.quarantine_reason("p_prop", config=config, quarantine=quarantine)
 
 

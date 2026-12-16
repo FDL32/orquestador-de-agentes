@@ -204,7 +204,7 @@ def test_reentry_guard_allows_explicit_terminal_reopen_override(tmp_path):
 
 
 def test_reentry_guard_allows_changes_on_ready_to_close(tmp_path):
-    """WP-2026-116: READY_TO_CLOSE is NOT terminal — a changes can still revert it.
+    """WP-2026-116: READY_TO_CLOSE is NOT terminal - a changes can still revert it.
 
     Before the final close, an approved ticket may legitimately go back to
     work. READY_TO_CLOSE must not be guarded as irreversible.

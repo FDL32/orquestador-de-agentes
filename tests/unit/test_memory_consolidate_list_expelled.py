@@ -297,6 +297,7 @@ def test_127f_list_expelled_equiv_with_apply(  # noqa: C901
             ts = (now - timedelta(days=5 + i)).isoformat()
         entries.append(
             {
+                "id": f"obs-127f-{i}",
                 "signal": sig,
                 "domain": "testing",
                 "source_ticket": f"WOT-2026-{i:03d}a",
@@ -304,6 +305,27 @@ def test_127f_list_expelled_equiv_with_apply(  # noqa: C901
                 "timestamp": ts,
             }
         )
+
+    # OBS: todas las entradas (recent + archivable), incluyendo los dos casos
+    # con dientes de WOT-2026-168b: telemetria sin identidad y leccion vieja.
+    entries.extend(
+        [
+            {
+                "signal": "Tool Read called on fixture/path/file.py con relleno suficiente para superar el cap",
+                "topic": "tool_usage",
+                "source": "other_hook",
+                "timestamp": (now - timedelta(days=60)).isoformat(),
+            },
+            {
+                "id": "obs-168b-expelled-control",
+                "signal": "Esta leccion vieja de control debe ser candidata pero no telemetria",
+                "domain": "testing",
+                "source_ticket": "WOT-2026-168b-control",
+                "topic": "control-old",
+                "timestamp": (now - timedelta(days=61)).isoformat(),
+            },
+        ]
+    )
 
     # OBS: todas las entradas (recent + archivable)
     test_obs = tmp_path / "observations.jsonl"
@@ -395,6 +417,11 @@ def test_127f_list_expelled_equiv_with_apply(  # noqa: C901
     assert "publicado" in probe_result
     assert "proxima_consolidacion" in probe_result
     upcoming = probe_result["proxima_consolidacion"]
+    probe_expelled_ids = {entry["id"] for entry in upcoming["expelled"]}
+    assert "obs-168b-expelled-control" in probe_expelled_ids
+    assert all(entry["topic"] != "tool_usage" for entry in upcoming["expelled"]), [
+        entry for entry in upcoming["expelled"] if entry["topic"] == "tool_usage"
+    ]
 
     # Ahora copiar a segunda ruta y correr --apply (c)
     dest_path = tmp_path / "copy"
@@ -490,6 +517,10 @@ def test_127f_list_expelled_equiv_with_apply(  # noqa: C901
     )["rules"]
     expected_signals = {r["signal"] for r in expected_extracted}
     written_signals = set(rules_with_signal.values())
+
+    applied_upcoming = mc._compute_upcoming(*mc._compute_inputs(dest_obs, 30))
+    applied_expelled_ids = {entry["id"] for entry in applied_upcoming["expelled"]}
+    assert applied_expelled_ids == probe_expelled_ids
 
     assert written_signals == expected_signals, (
         f"Conjuntos no iguales. Solo en escritas: {written_signals - expected_signals}. "
@@ -743,6 +774,50 @@ def test_127f_r5_since_invalid_parser_error(
 # =============================================================================
 # Test R5-3: total = len(projected) > candidates
 # =============================================================================
+
+
+def test_list_expelled_excludes_derived_retirement_before_extraction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The read-only probe must use the same retirement filter as apply."""
+    import scripts.memory_consolidate as mc
+    from bus.memory_retirement import RetirementResult
+
+    lesson = {
+        "id": "lesson-old",
+        "signal": "A retired lesson that should not be a future L2 candidate ever.",
+        "topic": "memory",
+        "timestamp": "2026-12-09T10:00:00+00:00",
+    }
+    result = RetirementResult(
+        retired={"lesson-old": "superseded"},
+        by_id={"lesson-old": "lesson-new"},
+        overloaded=set(),
+        warnings=[],
+    )
+    calls: list[list[dict[str, object]]] = []
+    universe_calls: list[tuple[Path, str]] = []
+    monkeypatch.setattr(
+        mc,
+        "load_reference_universe",
+        lambda root, *, l1: universe_calls.append((root, l1)) or [lesson],
+        raising=False,
+    )
+    monkeypatch.setattr(
+        mc,
+        "derive_retirements",
+        lambda entries: calls.append(list(entries)) or result,
+        raising=False,
+    )
+
+    assert len(lesson["signal"]) >= 60
+    assert mc._extract_rules_from_entries([lesson])["candidates"] == 1
+    upcoming = mc._compute_upcoming([lesson], [], [])
+
+    assert upcoming["candidates"] == 0
+    assert upcoming["expelled"] == []
+    assert len(calls) == 1
+    assert universe_calls == [(mc.AGENT_DIR.parent, "active")]
 
 
 def test_127f_r5_total_gt_candidates() -> None:

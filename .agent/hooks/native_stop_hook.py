@@ -514,14 +514,20 @@ def declares_wait(message: str) -> bool:
     return bool(_A_ESTRECHO_RE.search(_last_sentence(message)))
 
 
-def espera_classifies(message: str) -> bool:
-    """Before: mensaje final; During: ignora fences ``` y ~~~ y valida motivo;
-    After: indica marcador DC valido."""
+def espera_marker_type(message: str) -> str | None:
+    """Before: mensaje final; During: ignora fences y valida el marcador ESPERA;
+    After: devuelve ``HECHO``, ``NADA`` o ``None`` sin duplicar el regex canonico."""
     for line in _lines_outside_fences(message, fence_markers=("```", "~~~")):
         match = ESPERA_MARKER_RE.match(line)
         if match and match.group(2).strip():
-            return True
-    return False
+            return match.group(1)
+    return None
+
+
+def espera_classifies(message: str) -> bool:
+    """Before: mensaje final; During: delega en ``espera_marker_type``;
+    After: mantiene el contrato booleano historico de marcador valido."""
+    return espera_marker_type(message) is not None
 
 
 def read_espera_sentinel(root: Path) -> dict | None:
@@ -595,7 +601,12 @@ def _rotate_espera_observations(target: Path) -> None:
 
 
 def _record_espera_observation(
-    root: Path, payload: dict, trigger_a: bool, ya_clasificado: bool, message: str
+    root: Path,
+    payload: dict,
+    trigger_a: bool,
+    ya_clasificado: bool,
+    message: str,
+    marker_type: str | None = None,
 ) -> None:
     """Before: datos no sensibles; During: anade JSONL y aplica el tope; After:
     falla abierto si no escribe (el veredicto nunca depende de la telemetria)."""
@@ -605,6 +616,7 @@ def _record_espera_observation(
             "session_id": payload.get("session_id"),
             "trigger_a": trigger_a,
             "ya_clasificado": ya_clasificado,
+            "marker_type": marker_type,
             "background_tasks_nonempty": bool(payload.get("background_tasks")),
             "session_crons_nonempty": bool(payload.get("session_crons")),
             "message_len": len(message),
@@ -641,9 +653,12 @@ def _decide_espera(root: Path, payload: dict) -> dict:
     if not isinstance(message, str) or not message.strip():
         return {"continue": True}
     trigger_a = declares_wait(message)
-    ya_clasificado = espera_classifies(message)
+    marker_type = espera_marker_type(message)
+    ya_clasificado = marker_type is not None
     if sentinel["mode"] == "observe":
-        _record_espera_observation(root, payload, trigger_a, ya_clasificado, message)
+        _record_espera_observation(
+            root, payload, trigger_a, ya_clasificado, message, marker_type
+        )
         return {"continue": True}
     if trigger_a and not ya_clasificado:
         return {"decision": "block", "reason": _ESPERA_REASON[:REASON_MAX_LEN]}

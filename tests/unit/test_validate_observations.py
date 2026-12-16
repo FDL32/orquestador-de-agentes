@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -358,6 +359,224 @@ class TestValidateIdRefArray:
 
     def test_invalid_element_empty_string(self):
         assert validate_id_ref_array(["obs-a", ""], "related") is not None
+
+    def test_refutes_uses_the_same_id_shape_as_supersedes(self):
+        """refutes acepta ids canonicos y rechaza ids con forma invalida."""
+        assert validate_id_ref_array(["obs-a"], "refutes") is None
+        assert validate_id_ref_array(["missing-prefix"], "refutes") is not None
+
+    def test_legacy_relation_arrays_keep_non_obs_ids_valid(self):
+        """Las relaciones legacy conservan la forma historica no vacia."""
+        assert validate_id_ref_array(["WOT-2026-123a"], "supersedes") is None
+        assert validate_id_ref_array(["WOT-2026-123a"], "related") is None
+
+    @pytest.mark.parametrize("value", ["not-an-array", [123], ["obs-"]])
+    def test_refutes_malformed_values_are_explicit_errors(self, value):
+        """Las tres formas invalidas no pasan silenciosamente."""
+        error = validate_id_ref_array(value, "refutes")
+        assert error is not None
+        assert "refutes" in error
+
+
+def test_validate_observation_accepts_valid_refutes():
+    """Una relacion refutes bien formada se acepta como supersedes."""
+    record = {
+        "timestamp": "2026-05-27T12:00:00Z",
+        "topic": "mi-patron",
+        "signal": "Descripcion del problema",
+        "source": "manual",
+        "applies_to": "code",
+        "confidence": 0.95,
+        "domain": "testing",
+        "source_ticket": "WP-2026-177",
+        "refutes": ["obs-antigua"],
+    }
+    assert validate_observation(record, line_num=1) == []
+
+
+def test_validate_observation_rejects_malformed_refutes_end_to_end():
+    """La ruta completa rechaza refutes con id de forma invalida."""
+    record = {
+        "timestamp": "2026-05-27T12:00:00Z",
+        "topic": "mi-patron",
+        "signal": "Descripcion del problema",
+        "source": "manual",
+        "applies_to": "code",
+        "confidence": 0.95,
+        "domain": "testing",
+        "source_ticket": "WP-2026-177",
+        "refutes": ["missing-prefix"],
+    }
+
+    errors = validate_observation(record, line_num=1)
+
+    assert errors
+    assert any("refutes" in error for error in errors)
+
+
+def test_refutes_documentation_is_canonical_and_prompt_is_pointer():
+    """La documentacion canonica existe y memory_upload no duplica el schema."""
+    root = Path(__file__).parents[2]
+    schema = (root / "skills" / "_shared" / "ap-schema.md").read_text(encoding="utf-8")
+    prompt = (root / "prompts" / "memory_upload.md").read_text(encoding="utf-8")
+    assert "`supersedes` / `refutes` / `refines` / `related`" in schema
+    assert "canonical `refutes` relation" in prompt
+    assert prompt.count("canonical `refutes` relation") == 1
+
+
+def test_strict_dangling_relation_is_error_with_resolvable_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Con una admision pareada, una referencia ausente es ERROR."""
+    import validate_observations
+
+    destination = tmp_path / "destination"
+    (destination / ".agent").mkdir(parents=True)
+    monkeypatch.setattr(
+        validate_observations, "resolve_paired_destination", lambda _: destination
+    )
+    path = tmp_path / "observations.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "obs-new",
+                "timestamp": "2026-05-27T12:00:00Z",
+                "topic": "mi-patron",
+                "signal": "Descripcion del problema",
+                "source": "manual",
+                "applies_to": "code",
+                "confidence": 0.95,
+                "domain": "testing",
+                "source_ticket": "WP-2026-177",
+                "refutes": ["obs-missing"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    success, errors = validate_observations.validate_file(path, strict=True)
+    assert not success
+    assert any(
+        "obs-missing" in error and "universo" in error.lower() for error in errors
+    )
+
+
+def test_strict_dangling_relation_without_admission_is_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Sin admision resoluble, el colgante degrada a warning y no a ERROR."""
+    import validate_observations
+
+    monkeypatch.setattr(
+        validate_observations, "resolve_paired_destination", lambda _: None
+    )
+    path = tmp_path / "observations.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "id": "obs-new",
+                "timestamp": "2026-05-27T12:00:00Z",
+                "topic": "mi-patron",
+                "signal": "Descripcion del problema",
+                "source": "manual",
+                "applies_to": "code",
+                "confidence": 0.95,
+                "domain": "testing",
+                "source_ticket": "WP-2026-177",
+                "supersedes": ["obs-missing"],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.warns(UserWarning, match="colgante"):
+        success, errors = validate_observations.validate_file(path, strict=True)
+    assert success
+    assert errors == []
+
+
+def test_strict_dangling_relation_outside_motor_uses_paired_admission(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Un archivo fuera del motor usa el destino pareado para admitir ERROR."""
+    import validate_observations
+
+    with tempfile.TemporaryDirectory(prefix="memory-retirement-admission-") as raw_root:
+        external_root = Path(raw_root)
+        destination = external_root / "destination"
+        (destination / ".agent").mkdir(parents=True)
+        monkeypatch.setattr(
+            validate_observations,
+            "resolve_paired_destination",
+            lambda _: destination,
+        )
+        path = external_root / "observations.jsonl"
+        path.write_text(
+            json.dumps(
+                {
+                    "id": "obs-new",
+                    "timestamp": "2026-05-27T12:00:00Z",
+                    "topic": "mi-patron",
+                    "signal": "Descripcion del problema",
+                    "source": "manual",
+                    "applies_to": "code",
+                    "confidence": 0.95,
+                    "domain": "testing",
+                    "source_ticket": "WP-2026-177",
+                    "supersedes": ["obs-missing"],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        success, errors = validate_observations.validate_file(path, strict=True)
+    assert not success
+    assert any(
+        "obs-missing" in error and "universo" in error.lower() for error in errors
+    )
+
+
+def test_strict_rejects_relation_that_closes_cycle(tmp_path: Path):
+    """strict rechaza el alta que cierra un ciclo de retirada."""
+    import validate_observations
+
+    path = tmp_path / "observations.jsonl"
+    records = [
+        {
+            "id": "obs-a",
+            "timestamp": "2026-05-27T12:00:00Z",
+            "topic": "a",
+            "signal": "A",
+            "source": "manual",
+            "applies_to": "code",
+            "confidence": 0.95,
+            "domain": "testing",
+            "source_ticket": "WP-2026-177",
+            "supersedes": ["obs-b"],
+        },
+        {
+            "id": "obs-b",
+            "timestamp": "2026-05-28T12:00:00Z",
+            "topic": "b",
+            "signal": "B",
+            "source": "manual",
+            "applies_to": "code",
+            "confidence": 0.95,
+            "domain": "testing",
+            "source_ticket": "WP-2026-177",
+            "refutes": ["obs-a"],
+        },
+    ]
+    path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+
+    success, errors = validate_observations.validate_file(path, strict=True)
+    assert not success
+    assert any("ciclo" in error.lower() for error in errors)
 
 
 class TestValidateObservation:

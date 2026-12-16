@@ -20,6 +20,7 @@ import argparse
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import json
 import os
 import re
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,6 +62,15 @@ from scripts.pre_handoff_guard import (  # noqa: E402
 # identity; this helper intentionally does not alter locale or numbered config.
 from scripts.prefix_resolver import (  # noqa: E402
     _git_env_without_repo_identity,
+)
+
+# WOT-2026-370b: the planner is deliberately separate from this coordinator;
+# this import exposes only the stable collection identity primitive here.
+from scripts.suite_shard_plan import (  # noqa: E402
+    CaptureError as _ShardCaptureError,
+    capture as _capture_shard_collection,
+    collection_hash as _shard_collection_hash,
+    plan_shards as _plan_shards,
 )
 
 # WOT-2026-040t (Pieza 4): pre/post invariant over the audit window. Static
@@ -106,6 +117,242 @@ RUNTIME_DIR = _LazyPath(lambda: AGENT_DIR.resolve() / "runtime" / "pytest-safe")
 LOCK_FILE = _LazyPath(lambda: RUNTIME_DIR.resolve() / "pytest.lock")
 LAST_RUN_LOG = _LazyPath(lambda: RUNTIME_DIR.resolve() / "last-run.log")
 LAST_RUN_JSON = _LazyPath(lambda: RUNTIME_DIR.resolve() / "last-run.json")
+TELEMETRY_DIR = _LazyPath(lambda: RUNTIME_DIR.resolve() / "telemetry")
+
+
+@dataclasses.dataclass(frozen=True)
+class ShardAcceptanceRegistry:
+    """Validated WOT-2026-393k acceptance data.
+
+    Before: a JSON object has been loaded from the configured registry path.
+    During: the schema, all six guarantees, and the deterministic lane are
+        validated before this value is created.
+    After: callers can use ``parallel_files`` as the only accepted parallel
+        lane; invalid or absent registries never produce this object.
+    """
+
+    path: Path
+    schema_version: int
+    protocol: str
+    parallel_files: tuple[str, ...]
+    guarantees: frozenset[str]
+
+
+def shard_acceptance_registry_path(path: str | Path | None = None) -> Path:
+    """Resolve the acceptance registry from CLI, environment, or default.
+
+    Before: ``path`` is an optional explicit registry location.
+    During: explicit path wins, then ``PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY``,
+        then the absent-by-default project config path.
+    After: returns an absolute path without performing I/O.
+    """
+    candidate = path
+    if candidate is None:
+        candidate = os.environ.get(SHARD_ACCEPTANCE_REGISTRY_ENV)
+    if not candidate:
+        candidate = Path(PROJECT_ROOT) / DEFAULT_SHARD_ACCEPTANCE_REGISTRY
+    return Path(candidate).expanduser().resolve()
+
+
+def _normalise_test_file(value: object) -> str | None:
+    """Return a safe repository-relative test file path, or ``None``."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip().replace("\\", "/")
+    if raw.startswith("/") or re.match(r"^[A-Za-z]:/", raw):
+        return None
+    parts = raw.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _validate_acceptance_guarantees(payload: dict) -> tuple[bool, str]:
+    """Validate all six mandatory acceptance guarantees.
+
+    Before: ``payload`` is a decoded registry object.
+    During: checks each named guarantee and the required two parallel runs.
+    After: returns a stable failure reason or ``(True, "ok")``.
+    """
+    guarantees = payload.get("guarantees")
+    if not isinstance(guarantees, dict):
+        return False, "falta guarantees"
+    for key in SHARD_ACCEPTANCE_GUARANTEES:
+        value = guarantees.get(key)
+        if not isinstance(value, dict) or value.get("passed") is not True:
+            return False, f"falta garantia {key}"
+        if key == "parallel_pass_repeated" and value.get("runs") != 2:
+            return False, "parallel_pass_repeated requiere runs=2"
+    return True, "ok"
+
+
+def _validate_acceptance_lane(payload: dict) -> tuple[bool, str]:
+    """Validate the non-empty relative deterministic parallel lane.
+
+    Before: ``payload`` is a decoded registry object.
+    During: normalizes paths and rejects absolute, duplicate, or empty entries.
+    After: returns a stable failure reason or ``(True, "ok")``.
+    """
+    lane = payload.get("parallel_lane")
+    if not isinstance(lane, list) or not lane:
+        return False, "parallel_lane vacio o ausente"
+    normalised = [_normalise_test_file(item) for item in lane]
+    if any(item is None for item in normalised):
+        return False, "parallel_lane contiene una ruta no relativa"
+    if len(set(normalised)) != len(normalised):
+        return False, "parallel_lane contiene duplicados"
+    return True, "ok"
+
+
+def validate_shard_acceptance_registry(payload: object) -> tuple[bool, str]:
+    """Validate the versioned six-guarantee acceptance schema.
+
+    Before: ``payload`` is decoded JSON, possibly malformed or incomplete.
+    During: requires schema version 1, the aligerado protocol, accepted status,
+        all six passed guarantees, and a non-empty relative parallel lane.
+    After: returns ``(True, "ok")`` only for a registry safe to consume.
+    """
+    if not isinstance(payload, dict):
+        return False, "el JSON no contiene un objeto"
+    if payload.get("schema_version") != SHARD_ACCEPTANCE_SCHEMA_VERSION:
+        return False, "schema_version no soportada"
+    if payload.get("protocol") != "aligerado":
+        return False, "protocol no es aligerado"
+    if payload.get("status") not in {"accepted", "vigente"}:
+        return False, "status no es accepted/vigente"
+
+    valid, reason = _validate_acceptance_guarantees(payload)
+    if not valid:
+        return False, reason
+    return _validate_acceptance_lane(payload)
+
+
+def _load_shard_acceptance_registry(
+    path: str | Path | None = None,
+) -> tuple[ShardAcceptanceRegistry | None, str, Path]:
+    """Load and validate the configured acceptance registry fail-closed."""
+    registry_path = shard_acceptance_registry_path(path)
+    try:
+        raw = json.loads(registry_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, "ausente", registry_path
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        return None, f"ilegible ({exc})", registry_path
+
+    valid, reason = validate_shard_acceptance_registry(raw)
+    if not valid:
+        return None, f"invalido ({reason})", registry_path
+    lane = tuple(_normalise_test_file(item) for item in raw["parallel_lane"])
+    return (
+        ShardAcceptanceRegistry(
+            path=registry_path,
+            schema_version=raw["schema_version"],
+            protocol=raw["protocol"],
+            parallel_files=lane,
+            guarantees=frozenset(raw["guarantees"]),
+        ),
+        "ok",
+        registry_path,
+    )
+
+
+def load_shard_acceptance_registry(
+    path: str | Path | None = None,
+) -> ShardAcceptanceRegistry | None:
+    """Return the validated acceptance registry, or ``None`` fail-closed."""
+    registry, _, _ = _load_shard_acceptance_registry(path)
+    return registry
+
+
+def validate_shard_lane_payload(payload: object) -> tuple[bool, str]:
+    """Validate the standalone versioned lane used by calibration.
+
+    Before: ``payload`` is decoded JSON from a calibration lane declaration.
+    During: require the lane schema/version and the same safe relative-path
+        rules as the fail-closed acceptance registry, without requiring any
+        acceptance guarantees.
+    After: return ``(True, "ok")`` only for one non-empty deterministic lane.
+    """
+    if not isinstance(payload, dict):
+        return False, "el JSON de lane no contiene un objeto"
+    if payload.get("schema_version") != SHARD_LANE_SCHEMA_VERSION:
+        return False, "schema_version de lane no soportada"
+    lane_version = payload.get("lane_version")
+    if not isinstance(lane_version, str) or not lane_version.strip():
+        return False, "lane_version ausente"
+    return _validate_acceptance_lane(payload)
+
+
+def load_shard_lane(path: str | Path) -> tuple[str, ...]:
+    """Load a versioned calibration lane without consulting acceptance state.
+
+    Before: ``path`` names a JSON lane declaration.
+    During: decode and validate the declaration using
+        :func:`validate_shard_lane_payload`.
+    After: return normalized relative test-file paths, or raise ``ValueError``
+        with a fail-closed diagnostic; filesystem/JSON errors are explicit.
+    """
+    lane_path = Path(path).expanduser().resolve()
+    try:
+        payload = json.loads(lane_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ValueError(f"lane ausente: {lane_path}") from exc
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"lane ilegible: {lane_path}: {exc}") from exc
+    valid, reason = validate_shard_lane_payload(payload)
+    if not valid:
+        raise ValueError(f"lane invalida: {reason}")
+    return tuple(_normalise_test_file(item) for item in payload["parallel_lane"])
+
+
+def shard_lane_fingerprint(lane: Iterable[str]) -> str:
+    """Return a deterministic digest for one normalized calibration lane."""
+    values = sorted({_normalise_test_file(item) for item in lane if item})
+    if any(value is None for value in values):
+        raise ValueError("lane contiene una ruta no relativa")
+    payload = json.dumps(values, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def select_parallel_lane(
+    nodeids: Iterable[str], declared_files: Iterable[str]
+) -> tuple[list[str], list[str]]:
+    """Split nodeids deterministically into declared parallel and serial lanes.
+
+    Before: ``nodeids`` is a collected test set and ``declared_files`` is the
+        versioned heavy-file allowlist.
+    During: compares normalized file portions and sorts both lanes by nodeid.
+    After: no nodeid outside the allowlist can appear in the parallel lane.
+    """
+    declared = {_normalise_test_file(item) for item in declared_files}
+    if None in declared:
+        raise ValueError("parallel lane contiene una ruta no relativa")
+    parallel: list[str] = []
+    serial: list[str] = []
+    for nodeid in nodeids:
+        file_name = _normalise_test_file(str(nodeid).split("::", 1)[0])
+        if file_name in declared:
+            parallel.append(nodeid)
+        else:
+            serial.append(nodeid)
+    return sorted(parallel), sorted(serial)
+
+
+def validate_parallel_lane(
+    nodeids: Iterable[str],
+    declared_files: Iterable[str],
+    *,
+    parallel_nodeids: Iterable[str],
+) -> None:
+    """Reject any proposed parallel nodeid outside the declared file lane."""
+    declared = {_normalise_test_file(item) for item in declared_files}
+    known = set(nodeids)
+    for nodeid in parallel_nodeids:
+        if nodeid not in known:
+            raise ValueError(f"nodeid no colectado: {nodeid}")
+        file_name = _normalise_test_file(str(nodeid).split("::", 1)[0])
+        if file_name not in declared:
+            raise ValueError(f"fichero no declarado en carril paralelo: {file_name}")
 
 
 @functools.lru_cache(maxsize=1)
@@ -224,17 +471,40 @@ EX_PRE_SUITE_BLOCKED = 78
 # unused by this runner and stays distinct from the existing suite conflict
 # (75), role (77), and pre-suite configuration (78) exits.
 EX_RELEVO_IN_PROGRESS = 76
+# WOT-2026-370b: shard concurrency is intentionally fail-closed until the two
+# WOT-2026-069h acceptance passes are complete.
+EX_SHARDS_BLOCKED = 79
+SHARD_ACCEPTANCE_REGISTRY_ENV = "PYTEST_SAFE_SHARD_ACCEPTANCE_REGISTRY"
+DEFAULT_SHARD_ACCEPTANCE_REGISTRY = ".agent/config/shard_acceptance_registry.json"
+SHARD_ACCEPTANCE_SCHEMA_VERSION = 1
+SHARD_LANE_SCHEMA_VERSION = 1
+SHARD_ACCEPTANCE_GUARANTEES = (
+    "parallel_pass_repeated",
+    "serial_closing_suite",
+    "collection_hash_matches_serial",
+    "per_test_comparison",
+    "worker_state_leak_detector",
+    "worker_session_tmp_isolation",
+)
+SHARDS_BLOCKED_MESSAGE = (
+    "WOT-2026-069h: la concurrencia real de shards queda bloqueada hasta "
+    "que exista un registro de aceptacion aligerada vigente."
+)
 # WOT-2026-021w: append-only run-history (one JSON line per run). Lives under the
 # already-gitignored RUNTIME_DIR (.gitignore .agent/runtime/pytest-safe/), so it
 # NEVER enters git (defense-in-depth). The record schema itself is deliberately
-# PII-scrubbed: append_run_history whitelists only counts/duration/sha/nodeids
-# and OMITS lock (pid/cwd), run_dir, command and pytest_args -- so even outside
-# git the file carries no pid/cwd/absolute paths, only relative test nodeids.
+# PII-scrubbed: append_run_history whitelists only counts/duration/sha, relative
+# nodeids, per-test states and the effective xdist regime. It OMITS lock
+# (pid/cwd), run_dir, command, pytest_args and parallel file lists -- so even
+# outside git the file carries no pid/cwd/absolute paths.
 # Tail-capped to the last RUN_HISTORY_MAX lines to bound growth. This is the
 # recolector (evidence) that WOT-2026-021x's optimizer reads; the writer is
 # fail-open (a tracker failure never aborts a pytest run).
 RUN_HISTORY_JSONL = _LazyPath(lambda: RUNTIME_DIR.resolve() / "run_history.jsonl")
 RUN_HISTORY_MAX = 500
+SUITE_ETA_RECENT_RUNS = 3
+SUITE_ETA_DEADLINE_MINUTES = 120.0
+SUITE_ETA_DEADLINE_ENV = "PYTEST_SAFE_ETA_DEADLINE_MINUTES"
 
 # Umbral medido como 30 s = 182x el sobrepaso maximo medido del tick (0.1643 s
 # con la maquina cargada); el incidente fue 3641 s.
@@ -934,13 +1204,15 @@ class _ClockGapMonitor:
 
 
 def _start_clock_gap_monitor(level: str):
-    """Start the clock-gap monitor only for ``--level all``.
+    """Start the clock-gap monitor for every measured suite level.
 
     Before: *level* is the parsed runner level.
-    During: constructs the monitor with the call-time ``perf_counter`` seam.
-    After: returns a started monitor for ``all`` or None otherwise, fail-open.
+    During: constructs the monitor with the call-time ``perf_counter`` seam;
+        ``level`` is retained in the signature for the stable caller contract.
+    After: returns a started monitor for ``all``, ``unit`` or ``integration``;
+        monitor construction remains fail-open for unknown levels.
     """
-    if level != "all":
+    if level not in {"all", "unit", "integration"}:
         return None
     try:
         return _ClockGapMonitor(clock=time.perf_counter).start()
@@ -2561,14 +2833,16 @@ def _durations_hidden_count(log_text: str) -> int | None:
 
 
 def aggregate_durations_by_file(
-    rows: list[dict], top_n: int = DURATIONS_TOP_N
+    rows: list[dict], top_n: int | None = None
 ) -> list[dict]:
-    """WOT-2026-109a: sum durations per test FILE and keep the top ``top_n``.
+    """WOT-2026-109a: sum durations per test FILE.
 
     Pure. The key is the nodeid up to the first ``::`` (the whole nodeid when it
     has none). Every phase row counts (setup + call + teardown), so a file's
     figure is the time pytest attributed to it, fixtures included. Ties keep
-    path order so the output is deterministic.
+    path order so the output is deterministic. ``top_n`` is an explicit,
+    optional presentation limit; the default keeps every file from the
+    durations table for complete run-history telemetry.
     """
     totals: dict[str, list] = {}
     for row in rows:
@@ -2577,10 +2851,11 @@ def aggregate_durations_by_file(
         acc[0] += float(row.get("seconds", 0.0))
         acc[1] += 1
     ranked = sorted(totals.items(), key=lambda kv: (-kv[1][0], kv[0]))
-    return [
+    result = [
         {"file": file, "seconds": round(acc[0], 2), "rows": acc[1]}
-        for file, acc in ranked[:top_n]
+        for file, acc in ranked
     ]
+    return result if top_n is None else result[:top_n]
 
 
 def parse_run_metrics(log_text: str) -> dict:
@@ -2594,8 +2869,8 @@ def parse_run_metrics(log_text: str) -> dict:
     malformed/partial log never raises.
 
     WOT-2026-109a: ``top_slowest`` keeps the DURATIONS_TOP_N slowest rows even
-    though the log now carries the whole table; ``top_files`` aggregates EVERY
-    row per file, and ``durations_rows`` / ``durations_covered_s`` /
+    though the log now carries the whole table; ``top_files`` aggregates every
+    row and file, and ``durations_rows`` / ``durations_covered_s`` /
     ``durations_hidden`` declare how much of the wall the table explains (rows
     under pytest's 5 ms threshold are hidden, so per-file sums are a lower
     bound, never a total).
@@ -2615,27 +2890,212 @@ def parse_run_metrics(log_text: str) -> dict:
     return metrics
 
 
-def suite_eta_note(path: Path, level: str, args_mode: str) -> str:
-    """WOT-2026-069g (I1): ETA de la corrida, mediana del historico comparable.
+def _xdist_signature(value: object) -> tuple[bool, str, int | None, str | None]:
+    """Return the PII-free requested/effective xdist identity.
+
+    Before: *value* is an xdist metadata mapping or ``None``.
+    During: keeps only booleans, the worker count, and the known distribution
+        enum; file lists and fallback prose never enter the signature.
+    After: returns ``(requested, dist, workers, requested_value)`` with serial
+        as the conservative default for legacy history rows.
+    """
+    if not isinstance(value, dict):
+        return False, "serial", None, None
+    requested = bool(value.get("requested"))
+    enabled = bool(value.get("enabled"))
+    workers = value.get("workers") if isinstance(value.get("workers"), int) else None
+    if isinstance(workers, bool):
+        workers = None
+    dist = value.get("dist") if isinstance(value.get("dist"), str) else None
+    if dist not in {"serial", "loadfile"}:
+        dist = "loadfile" if enabled else "serial"
+    requested_value = value.get("requested_value")
+    if not isinstance(requested_value, (str, type(None))):
+        requested_value = None
+    return requested, dist, workers, requested_value
+
+
+def _sanitized_xdist(value: object) -> dict[str, object] | None:
+    """Project xdist metadata to a stable, path-free history schema."""
+    if not isinstance(value, dict):
+        return None
+    requested, dist, workers, requested_value = _xdist_signature(value)
+    return {
+        "requested": requested,
+        "requested_value": requested_value,
+        "enabled": bool(value.get("enabled")),
+        "workers": workers,
+        "dist": dist,
+    }
+
+
+def _safe_telemetry_component(value: object, fallback: str) -> str:
+    """Convert a SHA or run identifier into one safe, non-traversing path part."""
+    text = str(value or "").strip()
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", text).strip("._")
+    return safe or fallback
+
+
+def _telemetry_node_id(testcase: ElementTree.Element, project_root: Path) -> str:
+    """Reconstruct one relative node-id without carrying absolute XML paths."""
+    node_id = _junit_node_id(
+        testcase.get("classname", ""), testcase.get("name", ""), project_root
+    ).replace("\\", "/")
+    root_text = str(project_root.resolve()).replace("\\", "/").rstrip("/")
+    if node_id.startswith(root_text + "/"):
+        node_id = node_id[len(root_text) + 1 :]
+    if re.match(r"^[A-Za-z]:/", node_id) or node_id.startswith("/"):
+        marker = node_id.find("tests/")
+        node_id = node_id[marker:] if marker >= 0 else Path(node_id).name
+    return node_id
+
+
+def _sanitized_junit_payload(
+    report_path: Path, project_root: Path
+) -> tuple[bytes | None, list[str], dict[str, str]]:
+    """Extract safe JUnit state and emit a minimal sanitized XML document.
+
+    Before: *report_path* is this run's JUnit file and *project_root* is the
+        runner root.
+    During: drops properties, hostnames, timestamps, failure messages and
+        traceback text; retains only relative node-id and result state.
+    After: returns ``(xml_bytes, nodeids, statuses)``; unreadable XML returns
+        ``(None, [], {})`` without raising.
+    """
+    try:
+        root = ElementTree.parse(report_path).getroot()  # noqa: S314 - sanitized XML input
+    except (ElementTree.ParseError, OSError, ValueError):
+        return None, [], {}
+
+    statuses: dict[str, str] = {}
+    for testcase in root.iter("testcase"):
+        node_id = _telemetry_node_id(testcase, project_root)
+        if testcase.find("error") is not None:
+            state = "error"
+        elif testcase.find("failure") is not None:
+            state = "failed"
+        elif testcase.find("skipped") is not None:
+            state = "skipped"
+        else:
+            state = "passed"
+        statuses[node_id] = state
+
+    safe_root = ElementTree.Element("testsuites")
+    safe_suite = ElementTree.SubElement(safe_root, "testsuite")
+    for node_id in sorted(statuses):
+        ElementTree.SubElement(
+            safe_suite,
+            "testcase",
+            {"nodeid": node_id, "status": statuses[node_id]},
+        )
+    safe_xml = ElementTree.tostring(safe_root, encoding="utf-8", xml_declaration=True)
+    return safe_xml, sorted(statuses), statuses
+
+
+def persist_run_telemetry(
+    summary: dict, run_dir: Path, telemetry_root: Path | None = None
+) -> dict[str, object]:
+    """Persist JUnit, collection and per-test states under SHA/run-id.
+
+    Before: *summary* has a tested SHA and run id; *run_dir* may contain the
+        ephemeral JUnit report.
+    During: writes only sanitized XML and JSON metadata to the runtime telemetry
+        tree, never the original command, environment or absolute run path.
+    After: returns the persisted safe metadata plus its local artifact directory;
+        any I/O failure is represented by an empty telemetry payload.
+    """
+    try:
+        tested_sha = summary.get("tested_commit_sha")
+        if not isinstance(tested_sha, str) or not tested_sha.strip():
+            return {"telemetry_status": "unavailable"}
+        run_id = _safe_telemetry_component(summary.get("run_id"), uuid.uuid4().hex)
+        root = (
+            Path(telemetry_root) if telemetry_root is not None else Path(TELEMETRY_DIR)
+        )
+        artifact_dir = (
+            root / _safe_telemetry_component(tested_sha, "unknown-sha") / run_id
+        )
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        safe_xml, nodeids, statuses = _sanitized_junit_payload(
+            Path(run_dir) / "junit.xml", Path(PROJECT_ROOT)
+        )
+        junit_sha256 = None
+        if safe_xml is not None:
+            (artifact_dir / "junit.xml").write_bytes(safe_xml)
+            junit_sha256 = hashlib.sha256(safe_xml).hexdigest()
+        payload: dict[str, object] = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "tested_commit_sha": tested_sha,
+            "collection_hash": collection_hash(nodeids),
+            "nodeids": nodeids,
+            "test_statuses": statuses,
+            "junit_sha256": junit_sha256,
+            # WOT-2026-370i: without these, compare_suite_measurements.py's
+            # telemetry-directory mode (its documented second input form)
+            # can never match on xdist/result fields: _xdist_regime() and
+            # _compare_result_fields() read the same sanitized keys the
+            # run_history row already carries (see append_run_history).
+            "status": summary.get("status"),
+            "exit_code": summary.get("exit_code"),
+            "passed": summary.get("passed"),
+            "skipped": summary.get("skipped"),
+            "failed_count": summary.get("failed_count"),
+            "errors": summary.get("errors"),
+            "xdist": _sanitized_xdist(summary.get("xdist")),
+        }
+        (artifact_dir / "telemetry.json").write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        payload["artifact_dir"] = str(artifact_dir)
+        return payload
+    except (OSError, TypeError, ValueError):
+        return {"telemetry_status": "unavailable"}
+
+
+def suite_eta_note(
+    path: Path,
+    level: str,
+    args_mode: str,
+    xdist: dict[str, object] | None = None,
+) -> str:
+    """WOT-2026-069g (I1): ETA con techo de la ventana reciente comparable.
 
     Funcion PURA de lectura (sin subsistema): antes de lanzar la suite el
     operador ve cuantos minutos le esperan, derivados de DURACIONES YA
     MEDIDAS (``duration_s``) -- no de una pasada de coleccion (coste extra,
     descartado por el bucle de lentes).
 
+    La ventana usa ``SUITE_ETA_RECENT_RUNS`` corridas terminadas porque limita
+    la estimacion a la tendencia operativa actual sin dejar que un historico
+    antiguo domine el resultado. Se usa el MAXIMO como techo reciente, en vez
+    de un percentil, para que una serie creciente no subestime el plazo que el
+    mecanismo de lanzamiento debe reservar.
+    El valor exacto N=3 ancla la practica documentada en
+    ``.agent/rules/common/comandos_tests_runner_detail.md:34`` (``max(ultimas
+    3 corridas) x 1,25 como aviso``): N=2 seria ruidoso ante un outlier, y N=5/10
+    volveria a arrastrar el historico antiguo que este ajuste evita.
+
     Before: `path` apunta a run_history.jsonl (puede no existir); `level` y
-        `args_mode` definen comparabilidad.
+        `args_mode` definen comparabilidad. El plazo por defecto es
+        ``SUITE_ETA_DEADLINE_MINUTES`` (120 minutos, tarea en segundo plano de
+        2 horas) y puede configurarse con ``SUITE_ETA_DEADLINE_ENV``.
     During: lee lineas JSON, conserva las terminadas (status=="finished") de
-        mismo level+args_mode con ``duration_s`` numerico; mediana por
-        ordenacion. CUALQUIER error de lectura/count/parsing cae al mensaje
-        sin-historico (fail-open: la ETA es diagnostico, nunca gate).
-    After: devuelve una nota legible con mediana en minutos y n de corridas,
-        o "sin historico comparable (primera corrida de este nivel)".
-        No lanza nunca. No escribe.
+        mismo level+args_mode y regimen xdist efectivo con ``duration_s``
+        numerico; toma las ultimas N y su maximo. Un plazo invalido vuelve al
+        valor por defecto. CUALQUIER
+        error de lectura/count/parsing cae al mensaje sin-historico (fail-open:
+        la ETA y su aviso son diagnostico, nunca gate).
+    After: devuelve una nota legible con el techo reciente en minutos, n de
+        corridas y, si corresponde, un aviso explicito para lanzar desprendido,
+        o "sin historico comparable (primera corrida de este nivel)". No lanza
+        nunca. No escribe ni modifica el exit_code de la corrida.
     """
     fallback = "sin historico comparable (primera corrida de este nivel)"
     try:
         durations: list[float] = []
+        expected_xdist = _xdist_signature(xdist) if xdist is not None else None
         for raw in Path(path).read_text(encoding="utf-8").splitlines():
             if not raw.strip():
                 continue
@@ -2650,20 +3110,38 @@ def suite_eta_note(path: Path, level: str, args_mode: str) -> str:
                 and row.get("args_mode") == args_mode
                 and isinstance(row.get("duration_s"), (int, float))
                 and not isinstance(row.get("duration_s"), bool)
+                and (
+                    expected_xdist is None
+                    or _xdist_signature(row.get("xdist")) == expected_xdist
+                )
             ):
                 durations.append(float(row["duration_s"]))
         if not durations:
             return fallback
-        durations.sort()
-        mid = len(durations) // 2
-        if len(durations) % 2:
-            median = durations[mid]
-        else:
-            median = (durations[mid - 1] + durations[mid]) / 2
-        return (
-            f"ETA estimada ~{median / 60:.1f} min "
-            f"(mediana duration_s, {len(durations)} corrida(s) comparable(s))"
+        recent_durations = durations[-SUITE_ETA_RECENT_RUNS:]
+        eta_seconds = max(recent_durations)
+        deadline_raw = os.environ.get(SUITE_ETA_DEADLINE_ENV)
+        try:
+            deadline_minutes = (
+                SUITE_ETA_DEADLINE_MINUTES
+                if deadline_raw is None
+                else float(deadline_raw)
+            )
+            if deadline_minutes < 0:
+                deadline_minutes = SUITE_ETA_DEADLINE_MINUTES
+        except (TypeError, ValueError):
+            deadline_minutes = SUITE_ETA_DEADLINE_MINUTES
+        note = (
+            f"ETA estimada ~{eta_seconds / 60:.1f} min "
+            f"(techo duration_s, {len(recent_durations)} corrida(s) "
+            f"comparable(s) en ventana reciente)"
         )
+        if eta_seconds > deadline_minutes * 60:
+            note += (
+                f" AVISO: ETA supera el plazo configurado de "
+                f"{deadline_minutes:.1f} min; lanzar el proceso desprendido."
+            )
+        return note
     except Exception:
         return fallback
 
@@ -2698,6 +3176,10 @@ def append_run_history(summary: dict) -> None:
             "errors": summary.get("errors"),
             "duration_s": summary.get("duration_s"),
             "top_slowest": summary.get("top_slowest") or [],
+            "failed_test_ids": summary.get("failed_test_ids") or [],
+            "run_id": summary.get("run_id"),
+            "xdist": _sanitized_xdist(summary.get("xdist")),
+            "runner": summary.get("runner"),
             # WOT-2026-109a: time per FILE (relative paths only, PII-safe), how
             # much of the wall the durations table explains, and the machine
             # load / foreign pytest sessions AROUND the run. Without these a
@@ -2711,6 +3193,10 @@ def append_run_history(summary: dict) -> None:
             "foreign_pytest_at_end": summary.get("foreign_pytest_at_end"),
             "tested_commit_sha": summary.get("tested_commit_sha"),
             "interpreter_kind": summary.get("interpreter_kind"),
+            "collection_hash": summary.get("collection_hash"),
+            "nodeids": summary.get("nodeids") or [],
+            "test_statuses": summary.get("test_statuses") or {},
+            "junit_sha256": summary.get("junit_sha256"),
             # WOT-2026-062e (Pieza A): environment snapshot at run start.
             # Included so run_history.jsonl entries are self-contained:
             # every row allows diagnosing slow runs without measuring the machine.
@@ -2737,7 +3223,7 @@ def append_run_history(summary: dict) -> None:
         pass
 
 
-def emit_suite_regression_report() -> None:
+def emit_suite_regression_report() -> dict[str, object]:
     """WOT-2026-031a: invoke the suite performance regression REPORT (INFORMATIVE).
 
     Before: ``append_run_history`` has just written this run to
@@ -2749,12 +3235,22 @@ def emit_suite_regression_report() -> None:
         and call ``analyze`` over the SAME ``RUN_HISTORY_JSONL`` this runner
         appends to, so a test that isolates ``RUN_HISTORY_JSONL`` also isolates
         the report. Prints an ``[suite-regression]`` info line plus any WARN lines.
-    After: returns None. This is STRICTLY INFORMATIVE and FAIL-OPEN: it NEVER
-        touches ``exit_code`` and ANY error (missing history, import failure,
-        reporter bug) is swallowed. A performance-report failure must NEVER break
-        or fail a pytest run (pattern WOT-2026-022e / append_run_history). It is
-        NOT a blocking gate.
+    After: returns the additive ``suite_regression`` payload for
+        ``last-run.json``. This is STRICTLY INFORMATIVE and FAIL-OPEN: it
+        NEVER touches ``exit_code`` and any error becomes an ``OK`` payload
+        with an explanatory ``info`` string. A performance-report failure must
+        NEVER break or fail a pytest run (pattern WOT-2026-022e /
+        append_run_history). It is NOT a blocking gate.
     """
+
+    def _payload(warnings: list[str], info: str) -> dict[str, object]:
+        return {
+            "present": bool(warnings),
+            "info": info,
+            "warnings": warnings,
+            "verdict": "WARN" if warnings else "OK",
+        }
+
     try:
         scripts_dir = str(Path(__file__).resolve().parent)
         if scripts_dir not in sys.path:
@@ -2763,25 +3259,27 @@ def emit_suite_regression_report() -> None:
 
         history = Path(RUN_HISTORY_JSONL)
         if not history.exists():
-            return
+            return _payload([], "run_history ausente -> nada que comparar")
         records = srr._iter_records(history)
         if not records:
-            return
+            return _payload([], "run_history vacio o ilegible -> nada que comparar")
         warns, info = srr.analyze(
             records, srr.DEFAULT_WINDOW, srr.DEFAULT_THRESHOLD_PCT
         )
         print(f"[suite-regression] {info}")
         for w in warns:
             print(f"[suite-regression] {w}")
-    except Exception:  # noqa: S110 - fail-open reporter, never affect the run rc
-        pass
+        return _payload(warns, info)
+    except Exception:  # fail-open reporter, never affect the run rc
+        return _payload([], "suite regression no verificable -> reporte omitido")
 
 
-def emit_failure_footer(summary: dict) -> None:
+def emit_failure_footer(summary: dict, *, artifact_path: Path | None = None) -> None:
     """Emit the final red-run footer without affecting execution.
 
     Before: ``summary`` contains the persisted metrics and result enumeration
-        for the just-completed run.
+        for the just-completed run; ``artifact_path`` optionally identifies a
+        private non-canonical summary.
     During: read the failure counts and, when complete, the first ten real
         failure/error node-ids; print nothing for non-red runs.
     After: returns ``None`` in every circumstance, including malformed summary
@@ -2800,14 +3298,16 @@ def emit_failure_footer(summary: dict) -> None:
                 *list(summary.get("error_test_ids") or []),
             ][:10]
             if ids:
+                location = artifact_path or LAST_RUN_JSON
                 print(
                     f"[pytest-safe] FALLO: {failed_count} fallidos, {errors} errores: "
-                    f"{', '.join(ids)} (lista completa en {LAST_RUN_JSON})"
+                    f"{', '.join(ids)} (lista completa en {location})"
                 )
                 return
+        location = artifact_path or LAST_RUN_JSON
         print(
             f"[pytest-safe] FALLO: {failed_count} fallidos, {errors} errores "
-            f"(enumeracion incompleta) -> lista completa en {LAST_RUN_JSON}"
+            f"(enumeracion incompleta) -> lista completa en {location}"
         )
     except Exception:  # noqa: S110 - fail-open footer, never abort the run
         pass
@@ -2899,9 +3399,51 @@ def parse_args() -> argparse.Namespace:
         metavar="N|auto",
         help=(
             "WOT-2026-011e: opt-in local de paralelizacion con pytest-xdist. "
-            "Solo se habilita para subset unitario explicito (--level unit + "
-            "descubrimiento por defecto). Fuera de ese contrato cae a serial con "
-            "razon auditable. NO cambia el camino canonico de cierre (--level all)."
+            "Con --level unit solo aplica al descubrimiento por defecto. Con "
+            "--level all exige un registro de aceptacion valido (WOT-2026-069h; "
+            "sin el, falla) y solo paraleliza ficheros explicitos de su lista. "
+            "Fuera de ese contrato cae a serial con razon auditable."
+        ),
+    )
+    parser.add_argument(
+        "--shards",
+        type=int,
+        default=1,
+        metavar="N",
+        help=(
+            "WOT-2026-370b: solicita N shards. El valor por defecto es 1; "
+            "la concurrencia real N>1 requiere el registro de aceptacion "
+            "aligerada de WOT-2026-393k."
+        ),
+    )
+    parser.add_argument(
+        "--shard-acceptance-registry",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Ruta al registro versionado de aceptacion aligerada. Si se omite, "
+            f"usa {SHARD_ACCEPTANCE_REGISTRY_ENV} o "
+            f"{DEFAULT_SHARD_ACCEPTANCE_REGISTRY}."
+        ),
+    )
+    parser.add_argument(
+        "--shard-lane",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Declaracion JSON versionada de lane para --shards-calibration; "
+            "no es un registro de aceptacion."
+        ),
+    )
+    parser.add_argument(
+        "--shards-calibration",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="LANE_PATH",
+        help=(
+            "Ejecuta dos pasadas de calibracion acotada sin tocar los tres "
+            "artefactos canonicos; puede recibir directamente la ruta de lane."
         ),
     )
     parser.add_argument(
@@ -2924,7 +3466,144 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.force_relevo is not None and not args.force_relevo.strip():
         parser.error("--force-relevo requiere un motivo no vacio")
+    if args.shards < 1:
+        parser.error("--shards requiere un entero positivo")
     return args
+
+
+SUITE_PREFLIGHT_BUDGET_SECONDS = 5.0
+
+# WOT-2026-370h: harness-only override for the fixed informative-preflight
+# budget above. Production invocations never set this env var, so the
+# default stays 5.0s unchanged; it exists so a timing-sensitive test (the
+# informative preflight's candidate execution window) can decouple from
+# machine-load variance without touching the productive constant.
+_PREFLIGHT_BUDGET_OVERRIDE_ENV = "PYTEST_SAFE_PREFLIGHT_BUDGET_S_TEST_OVERRIDE"
+
+
+def _informative_preflight_budget_seconds() -> float:
+    """Return the informative preflight's execution budget in seconds."""
+    override = os.environ.get(_PREFLIGHT_BUDGET_OVERRIDE_ENV)
+    if override:
+        try:
+            return float(override)
+        except ValueError:
+            pass
+    return SUITE_PREFLIGHT_BUDGET_SECONDS
+
+
+def _canonical_suite_gate_applies(args) -> bool:
+    """Return whether the mandatory consumer gate applies to this invocation."""
+    return bool(
+        args.level == "all"
+        and pytest_args_mode(list(args.pytest_args)) == DEFAULT_ARGS_MODE
+        and not args.dry_run
+        and not args.status
+        and not args.cleanup_only
+    )
+
+
+def _write_pre_suite_consumer_block(args, report: dict) -> int:
+    """Persist a no-execution sentinel for a blocked consumer gate."""
+    stamp = {
+        "status": "pre_suite_blocked",
+        "exit_code": EX_PRE_SUITE_BLOCKED,
+        "level": args.level,
+        "started_at": iso_now(),
+        "finished_at": iso_now(),
+        "pre_suite": {
+            "blocked": True,
+            "reason": "suite_preflight: "
+            + "; ".join(report.get("blocking_reasons") or ["no verificable"]),
+            "allow_env": True,
+        },
+        "suite_preflight": report,
+    }
+    try:
+        write_json(LAST_RUN_JSON, stamp, fsync=True)
+    except OSError as exc:
+        print(f"[pytest-safe] AVISO: no se pudo escribir el bloqueo: {exc}")
+    return EX_PRE_SUITE_BLOCKED
+
+
+def run_suite_preflight_gate() -> dict[str, object]:
+    """Run the mandatory consumer gate before the canonical pytest suite.
+
+    Before: the caller has identified the canonical default-discovery lane and
+        no canonical pytest process has started.
+    During: invoke preflight in gate mode with a wall-clock budget and re-check
+        its SHA/fingerprint evidence before returning.
+    After: return structured evidence; failures are blocking, never fail-open.
+    """
+    try:
+        from scripts.flight import suite_preflight
+
+        report = suite_preflight.run_preflight(
+            Path(PROJECT_ROOT),
+            execute=True,
+            budget_seconds=SUITE_PREFLIGHT_BUDGET_SECONDS,
+            gate=True,
+        )
+        payload = dict(report)
+        current, reason = suite_preflight.evidence_is_current(
+            Path(PROJECT_ROOT), payload
+        )
+        if not current:
+            payload["blocked"] = True
+            payload.setdefault("blocking_reasons", []).append(reason)
+            payload.setdefault("execution", {})["status"] = "tree_changed"
+            payload["execution"]["cause"] = reason
+        payload["present"] = True
+        payload["info"] = "suite preflight gate ejecutado"
+        return payload
+    except Exception as exc:
+        return {
+            "schema_version": 1,
+            "is_gate": True,
+            "verdict": "PARCIAL",
+            "blocked": True,
+            "blocking_reasons": [f"puerta no evaluable: {exc}"],
+            "execution": {"status": "selection_timeout", "first_red": None},
+            "present": False,
+            "info": f"suite preflight no verificable: {exc}",
+        }
+
+
+def suite_preflight_evidence_current(report: dict[str, object]) -> tuple[bool, str]:
+    """Re-check the gate's SHA and working-tree fingerprint at suite entry."""
+    if report.get("blocked"):
+        return False, "; ".join(report.get("blocking_reasons") or ["puerta bloqueada"])
+    try:
+        from scripts.flight import suite_preflight
+
+        return suite_preflight.evidence_is_current(Path(PROJECT_ROOT), report)
+    except Exception as exc:
+        return False, f"evidencia de puerta no evaluable: {exc}"
+
+
+def emit_suite_preflight_report(
+    gate_report: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Persist gate evidence or retain the legacy informative report."""
+    if gate_report is not None:
+        payload = dict(gate_report)
+        payload["present"] = True
+        payload["info"] = "suite preflight gate ejecutado"
+        return payload
+    try:
+        from scripts.flight import suite_preflight
+
+        report = suite_preflight.run_preflight(
+            Path(PROJECT_ROOT),
+            execute=True,
+            budget_seconds=_informative_preflight_budget_seconds(),
+        )
+        payload = dict(report)
+        payload["present"] = True
+        payload["info"] = "suite preflight ejecutado"
+        return payload
+    except Exception as exc:
+        return {"present": False, "info": f"suite preflight no verificable: {exc}"}
 
 
 def resolve_focal_args(raw_args: list[str]) -> tuple[list[str], str | None]:
@@ -3058,6 +3737,24 @@ def pytest_args_mode(raw_args: list[str]) -> str:
     return EXPLICIT_ARGS_MODE if strip_pytest_separator(raw_args) else DEFAULT_ARGS_MODE
 
 
+def explicit_test_files(raw_args: list[str]) -> list[str] | None:
+    """Extract explicit test-file/nodeid targets from pytest remainder args.
+
+    Before: ``raw_args`` contains the user's pytest arguments, optionally after
+        the ``--`` separator.
+    During: keeps only file/nodeid targets and ignores pytest option values.
+    After: returns normalized file targets, or ``None`` for discovery/options.
+    """
+    targets: list[str] = []
+    for argument in strip_pytest_separator(raw_args):
+        if argument.startswith("-"):
+            continue
+        file_name = argument.split("::", 1)[0].replace("\\", "/")
+        if file_name.endswith(".py"):
+            targets.append(file_name)
+    return targets or None
+
+
 def default_test_target() -> str:
     return "tests/"
 
@@ -3072,16 +3769,109 @@ def print_default_discovery_notice(args_mode: str) -> None:
     )
 
 
+def canonical_suite_warning(level: str, args_mode: str) -> str | None:
+    """Build the manual-suite warning only for canonical default discovery.
+
+    Before: ``level`` and ``args_mode`` describe the already-resolved runner
+        selection.
+    During: returns one informative line for the canonical all-level lane.
+    After: returns ``None`` for unit, focal, or explicit-argument lanes and
+        performs no I/O or state mutation.
+    """
+    if level != "all" or args_mode != DEFAULT_ARGS_MODE:
+        return None
+    return (
+        "[pytest-safe] AVISO: la invocación manual no acredita por sí sola "
+        "el orden K -> L1 -> PS -> S; consulta scripts/flight/close_pipeline.py "
+        "para el cierre canónico. Si un test pasa aislado y falla en suite, "
+        "biseca la fuga de estado con la pareja sospechoso-previo + afectado "
+        "antes de relanzar."
+    )
+
+
+def _resolve_all_level_lane(
+    args_mode: str,
+    registry_lane: tuple[str, ...],
+    requested_files: Iterable[str] | None,
+    meta: dict,
+) -> list[str] | None:
+    """Validate and select the explicit all-level lane before enabling xdist.
+
+    Before: the acceptance lane, pytest argument mode, and explicit targets
+        have been resolved by the caller.
+    During: invokes both lane guards and records a serial fallback reason for
+        discovery, missing targets, or mixed/out-of-lane selections.
+    After: returns only the selected parallel files, or ``None`` for serial.
+    """
+    if not registry_lane:
+        meta["fallback_reason"] = (
+            "xdist only for level=unit unless level=all has a current acceptance lane"
+        )
+        return None
+    if args_mode == DEFAULT_ARGS_MODE:
+        meta["fallback_reason"] = (
+            "level=all default_discovery remains serial, even with "
+            "an acceptance registry"
+        )
+        return None
+    candidates = list(requested_files or [])
+    if not candidates:
+        meta["fallback_reason"] = (
+            "level=all requires explicit test files in the declared parallel lane"
+        )
+        return None
+    selected_lane, serial_lane = select_parallel_lane(candidates, registry_lane)
+    try:
+        validate_parallel_lane(
+            candidates,
+            registry_lane,
+            parallel_nodeids=selected_lane,
+        )
+    except ValueError as exc:
+        meta["fallback_reason"] = str(exc)
+        return None
+    if serial_lane:
+        meta["fallback_reason"] = (
+            "level=all explicit targets include files outside the declared "
+            f"parallel lane: {serial_lane}"
+        )
+        return None
+    return selected_lane
+
+
+def _parse_xdist_workers(requested: str, meta: dict) -> int | None:
+    """Parse a requested worker count and record invalid values."""
+    raw = requested.strip().lower()
+    if raw == "auto":
+        cpu = os.cpu_count() or 2
+        return min(8, max(2, cpu // 2))
+    try:
+        workers = int(raw)
+    except ValueError:
+        meta["fallback_reason"] = f"invalid --xdist-workers value {requested!r}"
+        return None
+    if workers < 2:
+        meta["fallback_reason"] = f"xdist needs >=2 workers (got {workers})"
+        return None
+    return workers
+
+
 def resolve_xdist(
-    requested: str | None, level: str, args_mode: str
+    requested: str | None,
+    level: str,
+    args_mode: str,
+    *,
+    acceptance: ShardAcceptanceRegistry | None = None,
+    requested_files: Iterable[str] | None = None,
 ) -> tuple[int | None, dict]:
     """Decide whether xdist runs, with an auditable fallback (WOT-2026-011e).
 
     Before: ``requested`` is the raw --xdist-workers value (None == not asked).
-    During: xdist is enabled ONLY for an explicit unit subset
-        (level == "unit" AND args_mode == default discovery). Any other scope
-        (integration/all, explicit/focal args, bad value) falls back to serial
-        with a stable reason. "auto" maps to min(8, max(2, cpu//2)).
+    During: xdist is enabled for the historic unit/default-discovery contract,
+        or for level=all only when a validated aligerado registry declares a
+        non-empty lane and the explicit requested files are contained in it.
+        The all-level registry path selects loadfile only for that subset;
+        default discovery and mixed/out-of-lane targets stay serial.
     After: returns (workers or None, metadata dict). workers is None == serial.
         Never silently pass-opens: the metadata always carries why.
     """
@@ -3090,36 +3880,46 @@ def resolve_xdist(
         "requested_value": requested,
         "enabled": False,
         "workers": None,
+        "dist": "serial",
         "fallback_reason": None,
     }
     if requested is None:
         meta["fallback_reason"] = "not_requested"
         return None, meta
-    if level != "unit":
-        meta["fallback_reason"] = f"xdist only for level=unit (got level={level!r})"
+    registry_lane: tuple[str, ...] = ()
+    if acceptance is not None:
+        registry_lane = acceptance.parallel_files
+    selected_lane: list[str] | None = None
+    if level == "all":
+        selected_lane = _resolve_all_level_lane(
+            args_mode,
+            registry_lane,
+            requested_files,
+            meta,
+        )
+        if selected_lane is None:
+            return None, meta
+    elif level != "unit":
+        meta["fallback_reason"] = (
+            "xdist only for level=unit unless level=all has a current "
+            f"acceptance lane (got level={level!r})"
+        )
         return None, meta
-    if args_mode != DEFAULT_ARGS_MODE:
+    if level == "unit" and args_mode != DEFAULT_ARGS_MODE:
         meta["fallback_reason"] = (
             f"xdist only for default-discovery subset (got args_mode={args_mode!r})"
         )
         return None, meta
 
-    raw = requested.strip().lower()
-    if raw == "auto":
-        cpu = os.cpu_count() or 2
-        workers = min(8, max(2, cpu // 2))
-    else:
-        try:
-            workers = int(raw)
-        except ValueError:
-            meta["fallback_reason"] = f"invalid --xdist-workers value {requested!r}"
-            return None, meta
-        if workers < 2:
-            meta["fallback_reason"] = f"xdist needs >=2 workers (got {workers})"
-            return None, meta
+    workers = _parse_xdist_workers(requested, meta)
+    if workers is None:
+        return None, meta
 
     meta["enabled"] = True
     meta["workers"] = workers
+    if level in {"unit", "all"}:
+        meta["dist"] = "loadfile"
+        meta["parallel_files"] = selected_lane or []
     return workers, meta
 
 
@@ -3138,7 +3938,837 @@ def normalize_pytest_args(raw_args: list[str], level: str) -> list[str]:
     return args
 
 
+def collection_hash(nodeids: Iterable[str]) -> str:
+    """Return the canonical collection identity used by shard seals.
+
+    Before: ``nodeids`` is a collect-only census or a shard result identity.
+    During: delegate to the planner's pure canonical hash helper.
+    After: return one deterministic hexadecimal digest without I/O.
+    """
+    return _shard_collection_hash(list(nodeids))
+
+
+def shard_artifact_paths(run_dir: Path, shard_index: int) -> dict[str, Path]:
+    """Return private child-artifact paths for one shard.
+
+    Before: ``run_dir`` is the coordinator-owned session directory and
+        ``shard_index`` identifies a positive child slot.
+    During: derive a private directory and all child-only artifacts.
+    After: return paths that never overlap the coordinator's last-run or
+        run-history files; no directories are created.
+    """
+    if shard_index < 0:
+        raise ValueError("shard_index must be non-negative")
+    directory = Path(run_dir) / f"shard-{shard_index}"
+    return {
+        "directory": directory,
+        "coverage": directory / ".coverage",
+        "tmp": directory / "tmp",
+        "basetemp": directory / "basetemp",
+        "junit": directory / "junit.xml",
+        "log": directory / "pytest.log",
+        "state": directory / "worker-state.json",
+        "session": directory / "session.json",
+    }
+
+
+def shard_child_environment(
+    paths: dict[str, Path], project_root: Path | None = None
+) -> dict[str, str]:
+    """Build the isolated environment variables assigned to one child.
+
+    Before: ``paths`` is one private worker artifact mapping.
+    During: assign private temporary, coverage, detector-report, and import
+        roots without inheriting repository identity variables.
+    After: return only child overrides; the caller merges them over a scrubbed
+        parent environment.
+    """
+    environment = {
+        "COVERAGE_FILE": str(paths["coverage"]),
+        "TMP": str(paths["tmp"]),
+        "TEMP": str(paths["tmp"]),
+        "TMPDIR": str(paths["tmp"]),
+        "PYTEST_SAFE_STATE_REPORT": str(paths["state"]),
+    }
+    if project_root is not None:
+        environment["PYTEST_SAFE_PROJECT_ROOT"] = str(Path(project_root).resolve())
+        environment["PYTHONPATH"] = str(Path(project_root).resolve())
+    return environment
+
+
+def build_shard_command(
+    interpreter: str,
+    pytest_args: list[str],
+    paths: dict[str, Path],
+    project_root: Path | None = None,
+) -> list[str]:
+    """Build a direct pytest child command, never a recursive runner command.
+
+    ``project_root`` is optional for compatibility with the WOT-2026-370b
+    helper contract. Coordinator children pass it so their cwd can be private
+    while pytest still resolves the repository root deterministically.
+    """
+    command = [
+        interpreter,
+        "-m",
+        "pytest",
+        "--basetemp",
+        str(paths["basetemp"]),
+        "--junitxml",
+        str(paths["junit"]),
+        *pytest_args,
+    ]
+    if project_root is not None:
+        command[3:3] = ["--rootdir", str(Path(project_root).resolve())]
+    return command
+
+
+def _validate_shard_results(  # noqa: C901
+    expected: set[str],
+    captured_head: str,
+    collection_hash_value: str,
+    results: list[dict],
+) -> tuple[str | None, set[str], set[str], list[int]]:
+    """Validate child identities and collect their failures for the coordinator."""
+    if not results:
+        return "no shard results available", set(), set(), []
+    seen: set[str] = set()
+    failed: set[str] = set()
+    exit_codes: list[int] = []
+    for result in results:
+        if result.get("state_report_missing"):
+            return (
+                "worker state report ausente o ilegible",
+                seen,
+                failed,
+                exit_codes,
+            )
+        if result.get("state_leaks"):
+            return (
+                "worker state leak detectado",
+                seen,
+                failed,
+                exit_codes,
+            )
+        nodeids = {
+            value for value in result.get("nodeids", []) if isinstance(value, str)
+        }
+        collected = result.get("collected")
+        if not nodeids or not isinstance(collected, int) or collected <= 0:
+            return (
+                "a shard collected zero tests and cannot accredit a seal",
+                seen,
+                failed,
+                exit_codes,
+            )
+        if collected != len(nodeids) or seen.intersection(nodeids):
+            return (
+                "shard nodeids are duplicated or count does not match",
+                seen,
+                failed,
+                exit_codes,
+            )
+        if result.get("head_sha") != captured_head:
+            return "a shard reported a different HEAD", seen, failed, exit_codes
+        if result.get("collection_hash") != collection_hash_value:
+            return (
+                "a shard reported a different collection hash",
+                seen,
+                failed,
+                exit_codes,
+            )
+        reported_outcomes = {
+            value
+            for value in [
+                *result.get("failed_test_ids", []),
+                *result.get("error_test_ids", []),
+            ]
+            if isinstance(value, str)
+        }
+        if not reported_outcomes.issubset(nodeids):
+            return (
+                "shard reported a failure outside its collected nodeids",
+                seen,
+                failed,
+                exit_codes,
+            )
+        seen.update(nodeids)
+        failed.update(
+            value
+            for value in result.get("failed_test_ids", [])
+            if isinstance(value, str)
+        )
+        try:
+            exit_codes.append(int(result.get("exit_code", 1)))
+        except (TypeError, ValueError):
+            return "a shard reported an invalid exit code", seen, failed, exit_codes
+    if seen != expected:
+        return (
+            "union of shard nodeids differs from collect-only collection",
+            seen,
+            failed,
+            exit_codes,
+        )
+    return None, seen, failed, exit_codes
+
+
+def compose_shard_summary(
+    base_summary: dict,
+    *,
+    collection: Iterable[str],
+    captured_head: str,
+    collection_hash: str,
+    shard_results: Iterable[dict],
+    interrupted: bool = False,
+) -> dict:
+    """Compose a coordinator-owned seal from complete child results.
+
+    Before: ``base_summary`` carries the serial runner's normal seal fields;
+        ``collection`` and ``collection_hash`` come from one collect-only
+        capture; each child result reports its nodeids, count, HEAD, hash,
+        exit code and failed ids.
+    During: require exact membership, non-empty children, and matching HEAD /
+        collection hash. A failure is still a valid red seal; an incomplete or
+        interrupted run is explicitly not finished.
+    After: return a serial-format summary with the composite metadata, or an
+        aborted summary with ``shard_seal`` absent and an actionable error.
+    """
+    expected = {_value for _value in collection if _value}
+    results = [dict(result) for result in shard_results]
+    summary = dict(base_summary)
+    summary["tested_commit_sha"] = captured_head
+    summary["collection"] = sorted(expected)
+    summary["collection_hash"] = collection_hash
+    summary["shard_results"] = results
+
+    def abort(reason: str) -> dict:
+        summary["status"] = "aborted"
+        summary["exit_code"] = 1
+        summary["seal_error"] = reason
+        summary.pop("shard_seal", None)
+        return summary
+
+    if interrupted:
+        return abort("shard run interrupted before all shards completed")
+    if not expected:
+        return abort("collect-only returned no nodeids")
+    if collection_hash != _shard_collection_hash(sorted(expected)):
+        return abort("collection hash does not match collect-only nodeids")
+    reason, _, failed, exit_codes = _validate_shard_results(
+        expected, captured_head, collection_hash, results
+    )
+    if reason is not None:
+        return abort(reason)
+
+    summary["status"] = "finished"
+    summary["exit_code"] = next((code for code in exit_codes if code != 0), 0)
+    summary["failed_test_ids"] = sorted(failed)
+    error_ids = sorted(
+        {
+            value
+            for result in results
+            for value in result.get("error_test_ids", [])
+            if isinstance(value, str)
+        }
+    )
+    failure_details: dict[str, object] = {}
+    for result in results:
+        details = result.get("failure_details", {})
+        if isinstance(details, dict):
+            failure_details.update(
+                {key: value for key, value in details.items() if isinstance(key, str)}
+            )
+    summary["error_test_ids"] = error_ids
+    summary["failure_details"] = failure_details
+    summary["errors"] = len(error_ids)
+    summary["shard_seal"] = {
+        "head_sha": captured_head,
+        "collection_hash": collection_hash,
+        "collected": len(expected),
+        "shard_count": len(results),
+    }
+    return summary
+
+
+def _calibration_result_signature(result: dict) -> dict[str, object]:
+    """Normalize one calibration pass for per-test comparison."""
+    raw_nodeids = result.get("nodeids", [])
+    if not isinstance(raw_nodeids, (list, tuple, set)):
+        raw_nodeids = []
+    nodeids = sorted(str(value) for value in raw_nodeids if value)
+    failed = sorted(str(value) for value in result.get("failed_test_ids", []) if value)
+    errors = sorted(str(value) for value in result.get("error_test_ids", []) if value)
+    return {
+        "complete": result.get("complete", True) is True,
+        "head_sha": result.get("head_sha"),
+        "collection_hash": result.get("collection_hash"),
+        "pytest_args": list(result.get("pytest_args", [])),
+        "nodeids": nodeids,
+        "failed_test_ids": failed,
+        "error_test_ids": errors,
+        "failure_details": result.get("failure_details", {}),
+    }
+
+
+def compare_calibration_passes(  # noqa: C901
+    passes: Iterable[dict], reference: dict | None = None
+) -> dict[str, object]:
+    """Compare exactly two calibration passes against one serial contract.
+
+    Before: ``passes`` contains child/coordinator evidence for the same lane.
+    During: require two records and compare HEAD, arguments, collection and
+        every per-test failure/error/detail outcome. When ``reference`` is
+        supplied, each pass must also match its serial collection identity.
+    After: return an auditable accepted/rejected verdict; no file is written.
+    """
+    records = [dict(item) for item in passes]
+    if len(records) != 2:
+        return {"accepted": False, "reason": "se requieren exactamente dos pasadas"}
+    first = _calibration_result_signature(records[0])
+    second = _calibration_result_signature(records[1])
+    if not first["complete"] or not second["complete"]:
+        return {"accepted": False, "reason": "una pasada no produjo sello completo"}
+    if first["head_sha"] != second["head_sha"]:
+        return {"accepted": False, "reason": "SHA divergente entre pasadas"}
+    if first["pytest_args"] != second["pytest_args"]:
+        return {"accepted": False, "reason": "argumentos divergentes entre pasadas"}
+    if reference is not None:
+        reference_signature = _calibration_result_signature(reference)
+        if not reference_signature["complete"]:
+            return {
+                "accepted": False,
+                "reason": "la referencia serial no produjo sello completo",
+            }
+        if (
+            first["head_sha"] != reference_signature["head_sha"]
+            or first["pytest_args"] != reference_signature["pytest_args"]
+            or first["collection_hash"] != reference_signature["collection_hash"]
+            or first["nodeids"] != reference_signature["nodeids"]
+        ):
+            return {
+                "accepted": False,
+                "reason": "divergencia frente a referencia serial",
+            }
+        if (
+            first["failed_test_ids"] != reference_signature["failed_test_ids"]
+            or first["error_test_ids"] != reference_signature["error_test_ids"]
+            or first["failure_details"] != reference_signature["failure_details"]
+        ):
+            return {
+                "accepted": False,
+                "reason": "resultado por test divergente frente a referencia serial",
+            }
+    if (
+        first["collection_hash"] != second["collection_hash"]
+        or first["nodeids"] != second["nodeids"]
+    ):
+        return {"accepted": False, "reason": "coleccion divergente entre pasadas"}
+    if (
+        first["failed_test_ids"] != second["failed_test_ids"]
+        or first["error_test_ids"] != second["error_test_ids"]
+        or first["failure_details"] != second["failure_details"]
+    ):
+        return {"accepted": False, "reason": "resultado por test divergente"}
+    return {
+        "accepted": True,
+        "reason": "dos pasadas identicas frente al contrato serial",
+        "head_sha": first["head_sha"],
+        "collection_hash": first["collection_hash"],
+        "nodeids": first["nodeids"],
+    }
+
+
+def _shard_nodeid_for_private_cwd(nodeid: str, project_root: Path) -> str:
+    """Make a collected nodeid executable from a private worker cwd."""
+    file_name, separator, suffix = str(nodeid).partition("::")
+    absolute = (Path(project_root) / file_name).resolve()
+    return f"{absolute}{separator}{suffix}" if separator else str(absolute)
+
+
+def _normalise_child_nodeid(nodeid: str, project_root: Path) -> str:
+    """Normalize a child report nodeid back to the collect-only spelling."""
+    file_name, separator, suffix = str(nodeid).partition("::")
+    candidate = Path(file_name)
+    try:
+        if candidate.is_absolute():
+            file_name = (
+                candidate.resolve().relative_to(project_root.resolve()).as_posix()
+            )
+    except (OSError, ValueError):
+        file_name = candidate.as_posix()
+    else:
+        file_name = file_name.replace("\\", "/")
+    return f"{file_name}{separator}{suffix}" if separator else file_name
+
+
+def _pytest_args_for_shard(
+    pytest_args: list[str], nodeids: Iterable[str], project_root: Path
+) -> list[str]:
+    """Replace collection targets with one exact private shard membership."""
+    targets = set(explicit_test_files(pytest_args) or [])
+    default_option_values = {
+        DEFAULT_PYTEST_ARGS[index + 1]
+        for index, argument in enumerate(DEFAULT_PYTEST_ARGS[:-1])
+        if argument in {"-p"}
+    }
+    default_targets = {
+        argument.replace("\\", "/")
+        for argument in DEFAULT_PYTEST_ARGS
+        if not argument.startswith("-") and argument not in default_option_values
+    }
+    retained: list[str] = []
+    for argument in strip_pytest_separator(pytest_args):
+        normalized = argument.replace("\\", "/").split("::", 1)[0]
+        if normalized in default_targets or (
+            normalized in targets and normalized.endswith(".py")
+        ):
+            continue
+        retained.append(argument)
+    retained.extend(
+        _shard_nodeid_for_private_cwd(nodeid, project_root)
+        for nodeid in sorted(nodeids)
+    )
+    return retained
+
+
+def _worker_state_report(path: Path) -> tuple[list[str], list[dict], str | None]:
+    """Read and validate the child detector report, fail-closed."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError) as exc:
+        return [], [], f"worker state report ausente o ilegible: {exc}"
+    if not isinstance(payload, dict) or not isinstance(payload.get("tests"), list):
+        return [], [], "worker state report sin lista tests"
+    nodeids: list[str] = []
+    leaks: list[dict] = []
+    for record in payload["tests"]:
+        if not isinstance(record, dict) or not isinstance(record.get("nodeid"), str):
+            return [], [], "worker state report contiene un registro invalido"
+        if (
+            not isinstance(record.get("baseline"), dict)
+            or not isinstance(record.get("observed"), dict)
+            or not isinstance(record.get("leaks"), list)
+        ):
+            return [], [], "worker state report sin baseline/observed/leaks"
+        nodeids.append(record["nodeid"])
+        leaks.extend(item for item in record["leaks"] if isinstance(item, dict))
+    if len(nodeids) != len(set(nodeids)):
+        return [], [], "worker state report contiene nodeids duplicados"
+    return nodeids, leaks, None
+
+
+def _run_shard_child(
+    interpreter: str,
+    pytest_args: list[str],
+    paths: dict[str, Path],
+    *,
+    project_root: Path,
+    captured_head: str,
+    captured_hash: str,
+) -> dict[str, object]:
+    """Execute one direct pytest child and collect private evidence."""
+    directory = paths["directory"]
+    directory.mkdir(parents=True, exist_ok=True)
+    paths["tmp"].mkdir(parents=True, exist_ok=True)
+    paths["basetemp"].mkdir(parents=True, exist_ok=True)
+    command = build_shard_command(
+        interpreter,
+        pytest_args,
+        paths,
+        project_root=project_root,
+    )
+    environment = _git_env_without_repo_identity()
+    environment.update(shard_child_environment(paths, project_root))
+    inherited_pythonpath = os.environ.get("PYTHONPATH")
+    if inherited_pythonpath:
+        environment["PYTHONPATH"] = (
+            str(project_root) + os.pathsep + inherited_pythonpath
+        )
+    timeout: float | None
+    try:
+        timeout = float(os.environ.get("MAX_RUNTIME_SECONDS", "14400"))
+    except (TypeError, ValueError):
+        timeout = 14400.0
+    output = ""
+    try:
+        completed = subprocess.run(  # noqa: S603 - command is coordinator-built
+            command,
+            cwd=directory,
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        exit_code = int(completed.returncode)
+        output = (completed.stdout or "") + (completed.stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        exit_code = 124
+        output = (exc.stdout or "") + (exc.stderr or "")
+    except OSError as exc:
+        exit_code = 1
+        output = f"worker launch failed: {exc}\n"
+    with contextlib.suppress(OSError):
+        paths["log"].write_text(output, encoding="utf-8")
+
+    nodeids, leaks, report_error = _worker_state_report(paths["state"])
+    nodeids = [_normalise_child_nodeid(nodeid, project_root) for nodeid in nodeids]
+    result: dict[str, object] = {
+        "nodeids": nodeids,
+        "head_sha": captured_head,
+        "collection_hash": captured_hash,
+        "collected": len(nodeids),
+        "exit_code": exit_code,
+        "failed_test_ids": [],
+        "error_test_ids": [],
+        "failure_details": {},
+        "command": command,
+        "worker_cwd": str(directory),
+        "worker_tmp": str(paths["tmp"]),
+    }
+    if report_error:
+        result["state_report_missing"] = report_error
+    if leaks:
+        result["state_leaks"] = leaks
+    metrics = parse_run_metrics(output)
+    junit = _parse_junit_report(
+        paths["junit"],
+        project_root=project_root,
+        failed_count=metrics.get("failed_count"),
+        errors=metrics.get("errors"),
+    )
+    result.update(junit)
+    if junit.get("enumeration_status") != "complete" and output:
+        result["failed_test_ids"] = sorted(
+            re.findall(r"^FAILED\s+(\S+)", output, flags=re.MULTILINE)
+        )
+        result["error_test_ids"] = sorted(
+            re.findall(r"^ERROR\s+(\S+)", output, flags=re.MULTILINE)
+        )
+    return result
+
+
+def _shard_lane_manifest(lane: Iterable[str]) -> dict[str, dict[str, object]]:
+    """Mark only the declared lane as measured/hermetic for the planner."""
+    return {
+        file_name: {"duration_s": 1.0, "hermetico": "declarado"}
+        for file_name in sorted(lane)
+    }
+
+
+def _prepare_shard_inputs(args) -> tuple[list[str], str | None, str, str]:
+    """Resolve the same normalized pytest arguments used by capture/children."""
+    raw_args, focal_reason = apply_focal_selection(
+        list(args.pytest_args), select_from_diff=args.select_from_diff
+    )
+    if args.focal_range:
+        focal_extra, focal_reason = resolve_focal_args_from_range(args.focal_range)
+        if focal_extra:
+            raw_args = ["--", *strip_pytest_separator(raw_args), *focal_extra]
+    normalized = normalize_pytest_args(raw_args, args.level)
+    return normalized, focal_reason, pytest_args_mode(raw_args), str(PROJECT_ROOT)
+
+
+def _build_shard_plans(
+    collection: dict[str, object], lane: tuple[str, ...], shard_count: int
+) -> list[dict[str, object]]:
+    """Build and validate a deterministic plan whose parallel files are allowlisted."""
+    nodeids = list(collection.get("nodeids", []))
+    parallel, _serial = select_parallel_lane(nodeids, lane)
+    validate_parallel_lane(nodeids, lane, parallel_nodeids=parallel)
+    plans = _plan_shards(nodeids, _shard_lane_manifest(lane), shard_count)
+    declared = set(lane)
+    for plan in plans:
+        if plan.get("mode") != "paralelo":
+            continue
+        for file_name in plan.get("files", []):
+            if file_name not in declared:
+                raise ValueError(
+                    f"fichero no declarado en carril paralelo: {file_name}"
+                )
+    return plans
+
+
+def _execute_shard_pass(
+    *,
+    interpreter: str,
+    pytest_args: list[str],
+    collection: dict[str, object],
+    plans: list[dict[str, object]],
+    run_dir: Path,
+) -> dict[str, object]:
+    """Execute every planned shard and reduce its private evidence."""
+    project_root = Path(PROJECT_ROOT).resolve()
+    captured_head = str(collection["head_sha"])
+    captured_hash = str(collection["collection_hash"])
+    results: list[dict[str, object]] = []
+    for plan in plans:
+        index = int(plan["index"])
+        paths = shard_artifact_paths(run_dir, index)
+        child_args = _pytest_args_for_shard(
+            pytest_args, plan.get("nodeids", []), project_root
+        )
+        results.append(
+            _run_shard_child(
+                interpreter,
+                child_args,
+                paths,
+                project_root=project_root,
+                captured_head=captured_head,
+                captured_hash=captured_hash,
+            )
+        )
+    base = {
+        "status": "started",
+        "exit_code": 1,
+        "level": "unit",
+        "args_mode": pytest_args_mode(pytest_args),
+        "pytest_args": list(pytest_args),
+    }
+    return compose_shard_summary(
+        base,
+        collection=collection["nodeids"],
+        captured_head=captured_head,
+        collection_hash=captured_hash,
+        shard_results=results,
+    )
+
+
+def _calibration_lane_path(args) -> Path | None:
+    """Resolve an explicit calibration lane, never defaulting to acceptance."""
+    value = (
+        getattr(args, "shards_calibration", False)
+        if isinstance(getattr(args, "shards_calibration", False), str)
+        else None
+    )
+    value = value or args.shard_lane
+    return Path(value).expanduser().resolve() if value else None
+
+
+def _calibration_artifact_dir() -> Path:
+    """Return a durable ignored directory outside canonical last-run artifacts."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    directory = Path(RUNTIME_DIR) / "calibration" / f"run-{stamp}-{os.getpid()}"
+    directory.mkdir(parents=True, exist_ok=False)
+    return directory
+
+
+def _shard_artifact_dir() -> Path:
+    """Create the durable private directory for one ordinary shard run.
+
+    Before: the ordinary coordinator is about to execute one accepted shard
+        plan and has not reserved a private summary directory.
+    During: create a unique directory below ``RUNTIME_DIR / "shards"`` using
+        the UTC timestamp and process id, without touching canonical seals.
+    After: return an existing directory reserved exclusively for this run.
+    """
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    directory = Path(RUNTIME_DIR) / "shards" / f"run-{stamp}-{os.getpid()}"
+    directory.mkdir(parents=True, exist_ok=False)
+    return directory
+
+
+def _run_shards_calibration(args) -> int:
+    """Run two bounded shard passes without canonical runner reconciliation."""
+    if args.level == "all" or args.xdist_workers is not None:
+        print(
+            "[pytest-safe] BLOQUEADO: --shards-calibration solo admite "
+            "--level unit y no se combina con --xdist-workers.",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
+    lane_path = _calibration_lane_path(args)
+    if lane_path is None:
+        print(
+            "[pytest-safe] BLOQUEADO: calibracion requiere --shard-lane "
+            "(lane JSON versionada).",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
+    try:
+        lane = load_shard_lane(lane_path)
+        pytest_args, focal_reason, args_mode, project_root = _prepare_shard_inputs(args)
+        interpreter = resolve_test_interpreter()
+        collection = _capture_shard_collection(
+            Path(project_root), pytest_args, interpreter=interpreter
+        )
+        plans = _build_shard_plans(collection, lane, max(args.shards, 2))
+        if not any(
+            file_name in set(lane)
+            for plan in plans
+            for file_name in plan.get("files", [])
+            if plan.get("mode") == "paralelo"
+        ):
+            raise ValueError("lane no aparece en la coleccion capturada")
+        artifact_dir = _calibration_artifact_dir()
+        serial_summary = _execute_shard_pass(
+            interpreter=interpreter,
+            pytest_args=pytest_args,
+            collection=collection,
+            plans=[
+                {
+                    "index": 0,
+                    "mode": "serie",
+                    "files": sorted(
+                        {
+                            str(nodeid).split("::", 1)[0]
+                            for nodeid in collection["nodeids"]
+                        }
+                    ),
+                    "nodeids": list(collection["nodeids"]),
+                }
+            ],
+            run_dir=artifact_dir / "serial-reference",
+        )
+
+        def calibration_record(summary: dict[str, object]) -> dict[str, object]:
+            """Convert one executed summary into comparable calibration evidence."""
+            seal = summary.get("shard_seal")
+            return {
+                "head_sha": collection["head_sha"],
+                "collection_hash": collection["collection_hash"],
+                "pytest_args": pytest_args,
+                "nodeids": collection["nodeids"] if isinstance(seal, dict) else [],
+                "failed_test_ids": summary.get("failed_test_ids", []),
+                "error_test_ids": summary.get("error_test_ids", []),
+                "failure_details": summary.get("failure_details", {}),
+                "complete": summary.get("status") == "finished"
+                and isinstance(seal, dict),
+                "summary": summary,
+            }
+
+        serial_reference = calibration_record(serial_summary)
+        pass_records: list[dict[str, object]] = []
+        for pass_number in (1, 2):
+            summary = _execute_shard_pass(
+                interpreter=interpreter,
+                pytest_args=pytest_args,
+                collection=collection,
+                plans=plans,
+                run_dir=artifact_dir / f"pass-{pass_number}",
+            )
+            pass_records.append(calibration_record(summary))
+        comparison = compare_calibration_passes(pass_records, serial_reference)
+        evidence = {
+            "schema_version": SHARD_LANE_SCHEMA_VERSION,
+            "mode": "shards-calibration",
+            "accepted": bool(comparison.get("accepted")),
+            "lane_path": str(lane_path),
+            "lane_fingerprint": shard_lane_fingerprint(lane),
+            "lane": list(lane),
+            "head_sha": collection["head_sha"],
+            "pytest_args": pytest_args,
+            "focal_reason": focal_reason,
+            "args_mode": args_mode,
+            "collection_hash": collection["collection_hash"],
+            "collection": collection["nodeids"],
+            "serial_reference": serial_reference,
+            "plans": plans,
+            "comparison": comparison,
+            "passes": pass_records,
+            "canonical_artifacts_touched": False,
+        }
+        evidence_path = artifact_dir / "calibration.json"
+        write_json(evidence_path, evidence, fsync=True)
+        print(f"[pytest-safe] calibracion: evidencia en {evidence_path}")
+        return 0 if comparison.get("accepted") else 1
+    except (_ShardCaptureError, OSError, ValueError) as exc:
+        print(
+            f"[pytest-safe] BLOQUEADO: calibracion no verificable: {exc}",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
+
+
+def _run_shard_coordinator(args, acceptance: ShardAcceptanceRegistry) -> int:
+    """Run the accepted ordinary coordinator and persist private evidence."""
+    pytest_args, focal_reason, args_mode, project_root = _prepare_shard_inputs(args)
+    interpreter = resolve_test_interpreter()
+    run_dir = make_run_dir()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cross_exit, _cross_result = ensure_cross_worktree_slot(
+        force_parallel=args.force_parallel,
+        wait_lock=args.wait_lock,
+        level=args.level,
+        force_relevo=args.force_relevo,
+    )
+    if cross_exit is not None:
+        return cross_exit
+    lock = acquire_lock(force_unlock=args.force_unlock)
+    artifact_dir: Path | None = None
+    try:
+        artifact_dir = _shard_artifact_dir()
+        collection = _capture_shard_collection(
+            Path(project_root), pytest_args, interpreter=interpreter
+        )
+        plans = _build_shard_plans(collection, acceptance.parallel_files, args.shards)
+        summary = _execute_shard_pass(
+            interpreter=interpreter,
+            pytest_args=pytest_args,
+            collection=collection,
+            plans=plans,
+            run_dir=run_dir,
+        )
+        summary.update(
+            {
+                "started_at": iso_now(),
+                "finished_at": iso_now(),
+                "level": args.level,
+                "args_mode": args_mode,
+                "pytest_args": pytest_args,
+                "focal_selection": (
+                    {"requested": True, "reason": focal_reason}
+                    if args.select_from_diff
+                    else None
+                ),
+                "run_dir": str(run_dir),
+                "lock": lock,
+                "acceptance_registry": str(acceptance.path),
+                "shard_plan": plans,
+                "environment_at_start": _collect_environment(),
+            }
+        )
+        write_json(artifact_dir / "shard_summary.json", summary, fsync=True)
+        emit_failure_footer(summary, artifact_path=artifact_dir / "shard_summary.json")
+        return int(summary.get("exit_code", 1))
+    except (_ShardCaptureError, OSError, ValueError) as exc:
+        summary = {
+            "status": "aborted",
+            "exit_code": 1,
+            "tested_commit_sha": _delivery_head_sha(),
+            "level": args.level,
+            "args_mode": args_mode,
+            "pytest_args": pytest_args,
+            "seal_error": str(exc),
+        }
+        if artifact_dir is None:
+            with contextlib.suppress(OSError):
+                artifact_dir = _shard_artifact_dir()
+        if artifact_dir is not None:
+            with contextlib.suppress(OSError):
+                write_json(artifact_dir / "shard_summary.json", summary, fsync=True)
+        return 1
+    finally:
+        remove_tree(run_dir)
+        release_lock()
+        release_cross_worktree_lock()
+
+
 _RUNTIME_SNAPSHOT_EXCLUDED_DIRS: frozenset[str] = frozenset({"pytest-safe"})
+# Live-session files written by .agent/hooks/native_stop_hook.py:
+# verification_mode.json, espera_checklist_mode.json, espera_observations.json,
+# and verification_observations.json. They are first-level runtime sentinels,
+# not test-owned canonical state.
+_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES: frozenset[str] = frozenset(
+    {
+        "verification_mode.json",
+        "espera_checklist_mode.json",
+        "espera_observations.json",
+        "verification_observations.json",
+    }
+)
 
 
 def snapshot_canonical_state() -> dict[str, str]:
@@ -3157,7 +4787,9 @@ def snapshot_canonical_state() -> dict[str, str]:
     tests into the motor's real .agent/runtime/ (e.g. builder_session.json,
     circuit_breaker.json) are also detected. Excludes directories listed in
     ``_RUNTIME_SNAPSHOT_EXCLUDED_DIRS`` (currently only "pytest-safe", which
-    holds the runner's own artefacts).
+    holds the runner's own artefacts) and
+    ``_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES`` (the four live-session hook
+    sentinels written at runtime top-level).
 
     CTL-2026-012j: WOT files are keyed by their path RELATIVE to the collab dir
     (e.g. ``_archive/plan_audit/AUDIT_WOT-2026-015l.md``), not by basename. The
@@ -3212,17 +4844,23 @@ def _snapshot_runtime_top_level() -> dict[str, str]:
     WOT-2026-091a: non-recursive by design -- directories are always skipped
     and entries whose name is in ``_RUNTIME_SNAPSHOT_EXCLUDED_DIRS`` are
     skipped too (currently only "pytest-safe", which holds the runner's own
-    artefacts).  Entries are excluded by name, not by full path: a future
-    runner artefact landing at the top-level must be added there explicitly
-    so the barrier keeps ignoring it.
+    artefacts).  WOT-2026-091h: entries whose name is in
+    ``_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES`` (the four live-session hook
+    sentinels) are skipped as well.  Entries are excluded by name, not by
+    full path: a future runner artefact landing at the top-level must be
+    added there explicitly so the barrier keeps ignoring it.
     """
     snapshot: dict[str, str] = {}
     runtime_dir = _AGENT_DIR / "runtime"
     if not runtime_dir.is_dir():
         return snapshot
     for entry in sorted(runtime_dir.iterdir()):
-        if entry.is_dir() or entry.name in _RUNTIME_SNAPSHOT_EXCLUDED_DIRS:
-            continue  # non-recursive by design; excluded dirs/files by _RUNTIME_SNAPSHOT_EXCLUDED_DIRS
+        if (
+            entry.is_dir()
+            or entry.name in _RUNTIME_SNAPSHOT_EXCLUDED_DIRS
+            or entry.name in _RUNTIME_SNAPSHOT_SESSION_HOOK_FILES
+        ):
+            continue  # non-recursive; exclude runner artefacts and hook sentinels
         try:
             snapshot[f"runtime/{entry.name}"] = entry.read_text(
                 encoding="utf-8", errors="replace"
@@ -3239,7 +4877,9 @@ def check_canonical_state_leak(snapshot: dict[str, str]) -> list[str]:  # noqa: 
     ``collab``), so both ``collaboration/...`` and ``runtime/...`` keys
     resolve correctly.  Detects file deletion (None sentinel) and new files
     (key not in snapshot).  Runtime entries are always excluded if their name
-    is in ``_RUNTIME_SNAPSHOT_EXCLUDED_DIRS`` (currently only "pytest-safe").
+    is in ``_RUNTIME_SNAPSHOT_EXCLUDED_DIRS`` (the runner's ``pytest-safe``
+    directory) or ``_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES`` (the four exact
+    live-session hook sentinels).
 
     Returns a list of leaked file keys (content changed, newly created, or
     deleted during the run).
@@ -3259,8 +4899,12 @@ def check_canonical_state_leak(snapshot: dict[str, str]) -> list[str]:  # noqa: 
     runtime_dir = _AGENT_DIR / "runtime"
     if runtime_dir.is_dir():
         for entry in runtime_dir.iterdir():
-            if entry.is_dir() or entry.name in _RUNTIME_SNAPSHOT_EXCLUDED_DIRS:
-                continue  # dirs excluded; _RUNTIME_SNAPSHOT_EXCLUDED_DIRS entries also excluded
+            if (
+                entry.is_dir()
+                or entry.name in _RUNTIME_SNAPSHOT_EXCLUDED_DIRS
+                or entry.name in _RUNTIME_SNAPSHOT_SESSION_HOOK_FILES
+            ):
+                continue  # exclude runner artefacts and exact hook sentinels
             rkey = f"runtime/{entry.name}"
             if rkey not in snapshot:
                 # New file in runtime/ is always a leak (even 0-byte: key not
@@ -3283,6 +4927,40 @@ def check_canonical_state_leak(snapshot: dict[str, str]) -> list[str]:  # noqa: 
 
 def main() -> int:  # noqa: C901
     args = parse_args()
+    # Calibration is a separate pilot path. It must not load/reconcile the
+    # canonical run state before deciding whether its bounded invocation is
+    # legal, and it never emits a closing seal.
+    if getattr(args, "shards_calibration", False):
+        return _run_shards_calibration(args)
+    suite_preflight_gate: dict[str, object] | None = None
+    acceptance, acceptance_reason, acceptance_path = _load_shard_acceptance_registry(
+        args.shard_acceptance_registry
+    )
+    if args.shards > 1 and acceptance is None:
+        print(
+            f"[pytest-safe] BLOQUEADO (exit {EX_SHARDS_BLOCKED}): "
+            f"{SHARDS_BLOCKED_MESSAGE} Registro de aceptacion ausente o "
+            f"invalido en {acceptance_path} ({acceptance_reason}).",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
+    if args.level == "all" and args.shards > 1:
+        print(
+            f"[pytest-safe] BLOQUEADO (exit {EX_SHARDS_BLOCKED}): "
+            "--level all debe ejecutarse exclusivamente en serie; "
+            "--shards > 1 no puede producir un sello canonico.",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
+    if args.level == "all" and args.xdist_workers is not None and acceptance is None:
+        print(
+            f"[pytest-safe] BLOQUEADO (exit {EX_SHARDS_BLOCKED}): "
+            f"{SHARDS_BLOCKED_MESSAGE} La opcion --xdist-workers con "
+            f"--level all requiere un registro de aceptacion aligerada "
+            f"valido en {acceptance_path} ({acceptance_reason}).",
+            file=sys.stderr,
+        )
+        return EX_SHARDS_BLOCKED
     if args.level == "all":
         role_allowed, role_reason = _evaluate_role_gate(Path(PROJECT_ROOT.resolve()))
         print(f"[role-gate] {role_reason}")
@@ -3294,6 +4972,20 @@ def main() -> int:  # noqa: C901
         pre_suite_exit = _pre_suite_env_gate(args)
         if pre_suite_exit is not None:
             return pre_suite_exit
+    if _canonical_suite_gate_applies(args):
+        suite_preflight_gate = run_suite_preflight_gate()
+        if suite_preflight_gate.get("blocked"):
+            print(
+                "[pytest-safe] PRE-SUITE BLOQUEADO (exit 78): puerta de "
+                "consumidores no satisfactoria. "
+                + "; ".join(
+                    str(reason)
+                    for reason in suite_preflight_gate.get("blocking_reasons")
+                    or ["evidencia no verificable"]
+                ),
+                file=sys.stderr,
+            )
+            return _write_pre_suite_consumer_block(args, suite_preflight_gate)
     if args.status:
         print_status(build_status_payload())
         return 0
@@ -3310,6 +5002,11 @@ def main() -> int:  # noqa: C901
             print("Consulta el estado con --status antes de relanzar pytest.")
             return 1
         return 0
+
+    if args.shards > 1:
+        # Ordinary shard execution has private evidence only; canonical state
+        # belongs exclusively to the serial closing path.
+        return _run_shard_coordinator(args, acceptance)
 
     # WOT-2026-062e (Pieza B): reconcile dead runs BEFORE acquiring a new lock.
     # If last-run.json shows status=started with a dead PID, mark it aborted
@@ -3344,11 +5041,31 @@ def main() -> int:  # noqa: C901
             )
 
     args_mode = pytest_args_mode(raw_pytest_args)
+    try:
+        suite_warning = canonical_suite_warning(args.level, args_mode)
+    except Exception as exc:
+        print(
+            "[pytest-safe] AVISO NO_VERIFICABLE: no se pudo construir el aviso "
+            f"de suite ({exc}); la corrida continúa sin cambios.",
+            file=sys.stderr,
+        )
+    else:
+        if suite_warning:
+            print(suite_warning, file=sys.stderr)
+    requested_files = explicit_test_files(raw_pytest_args)
     pytest_args = normalize_pytest_args(raw_pytest_args, args.level)
     # WOT-2026-011e: opt-in xdist for an explicit unit subset only; auditable
     # fallback to serial otherwise. Never touches the canonical close path.
-    xdist_workers, xdist_meta = resolve_xdist(args.xdist_workers, args.level, args_mode)
+    xdist_workers, xdist_meta = resolve_xdist(
+        args.xdist_workers,
+        args.level,
+        args_mode,
+        acceptance=acceptance,
+        requested_files=requested_files,
+    )
     xdist_flags = ["-n", str(xdist_workers)] if xdist_workers else []
+    if xdist_workers and xdist_meta.get("dist") == "loadfile":
+        xdist_flags.extend(["--dist", "loadfile"])
     # CTL-2026-007b (Fase 2.4): run the suite with the delivery repo's
     # interpreter so the destination's deps are present. Falls back to
     # sys.executable for the motor/single-repo case.
@@ -3503,10 +5220,10 @@ def main() -> int:  # noqa: C901
             file=sys.stderr,
         )
     # WOT-2026-069g (I1): la ETA se deriva de duraciones YA medidas en el
-    # historico comparable (mediana de duration_s). Se imprime antes de
+    # historico comparable (techo de una ventana reciente de duration_s). Se imprime antes de
     # lanzar el hijo para que el primer receptor sea el operador en vivo.
     print(
-        f"[pytest-safe] {suite_eta_note(RUN_HISTORY_JSONL, args.level, args_mode)}",
+        f"[pytest-safe] {suite_eta_note(RUN_HISTORY_JSONL, args.level, args_mode, xdist_meta)}",
         file=sys.stderr,
     )
     env_at_start = _collect_environment()
@@ -3568,7 +5285,7 @@ def main() -> int:  # noqa: C901
         "xdist": xdist_meta,
         "command": command,
         "cleanup_before": cleanup,
-        "run_dir": str(run_dir),
+        "run_id": uuid.uuid4().hex,
         # WOT-2026-010c: record the motor HEAD this run tested, so the
         # canonical-suite handoff gate can verify freshness by SHA (not by
         # timestamp). Provisional at run start; the tree must not change DURING
@@ -3629,6 +5346,18 @@ def main() -> int:  # noqa: C901
         print_default_discovery_notice(args_mode)
         print(f"[pytest-safe] Ejecutando: {' '.join(command)}")
         espera_state = _espera_disarm(_AGENT_DIR.parent) if _runs_suite(args) else None
+        if suite_preflight_gate is not None:
+            current, reason = suite_preflight_evidence_current(suite_preflight_gate)
+            if not current:
+                suite_preflight_gate["blocked"] = True
+                suite_preflight_gate.setdefault("blocking_reasons", []).append(reason)
+                summary["suite_preflight"] = suite_preflight_gate
+                print(
+                    "[pytest-safe] PRE-SUITE BLOQUEADO (exit 78): la evidencia "
+                    f"de consumidores quedo obsoleta: {reason}",
+                    file=sys.stderr,
+                )
+                return EX_PRE_SUITE_BLOCKED
         state_snapshot = snapshot_canonical_state()
         try:
             _cpu_counters_start = _read_cpu_counters()
@@ -3832,11 +5561,23 @@ def main() -> int:  # noqa: C901
             _espera_restore(espera_state)
         cleanup_after = {"removed": [], "failed": []}
         if run_dir.exists():
+            summary["run_dir"] = str(run_dir)
+            telemetry = persist_run_telemetry(summary, run_dir)
+            if telemetry.get("telemetry_status") != "unavailable":
+                for key in (
+                    "collection_hash",
+                    "nodeids",
+                    "test_statuses",
+                    "junit_sha256",
+                ):
+                    summary[key] = telemetry.get(key)
             ok, error = remove_tree(run_dir)
             if ok:
                 cleanup_after["removed"].append(str(run_dir))
             else:
                 cleanup_after["failed"].append({"path": str(run_dir), "error": error})
+        else:
+            summary.pop("run_dir", None)
         summary["finished_at"] = iso_now()
         summary["cleanup_after"] = cleanup_after
         try:
@@ -3853,7 +5594,19 @@ def main() -> int:  # noqa: C901
         # WOT-2026-031a: emit the suite performance regression REPORT (INFORMATIVE,
         # fail-open, never affects exit_code). Placed AFTER append_run_history so
         # it reads a history that already includes this run. NOT a blocking gate.
-        emit_suite_regression_report()
+        suite_regression = emit_suite_regression_report()
+        if isinstance(suite_regression, dict):
+            summary["suite_regression"] = suite_regression
+            # Keep the existing write and stdout order; this second additive
+            # write persists the report after it has been calculated.
+            write_json(LAST_RUN_JSON, summary)
+        if suite_preflight_gate is not None:
+            suite_preflight = emit_suite_preflight_report(suite_preflight_gate)
+        else:
+            suite_preflight = emit_suite_preflight_report()
+        if isinstance(suite_preflight, dict):
+            summary["suite_preflight"] = suite_preflight
+            write_json(LAST_RUN_JSON, summary)
         emit_failure_footer(summary)
         release_lock()
         release_cross_worktree_lock()

@@ -17,6 +17,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
+from typing import NamedTuple
 
 
 DB_ENV = "T3_STATE_DB"
@@ -68,6 +69,74 @@ def _database_path(argument: Path | None) -> Path:
     if configured:
         return Path(configured)
     return Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+
+
+class UserMessageDecision(NamedTuple):
+    """Typed read-only decision for one UUID36 message identity.
+
+    Before: ``message_id`` is the candidate UUID36 identity and ``database``
+        optionally points to a real projection store.
+    During: compose the verifier's format, schema, SQL, row conversion, and
+        ``created_by`` primitives without opening a writable connection.
+    After: return one stable machine-readable code and never mutate the store.
+    """
+
+    code: str
+    message_id: str
+    detail: str = ""
+
+    @property
+    def valid(self) -> bool:
+        """Return whether the candidate is an existing user-created message."""
+        return self.code == "valid"
+
+
+def validate_user_message_id(
+    message_id: str, database: Path | None = None
+) -> UserMessageDecision:
+    """Validate one messageId through the canonical read-only projection.
+
+    Before: ``message_id`` is an untrusted string and ``database`` is either a
+        temporary test store or the configured T3 state store.
+    During: load ``verify_user_authorization.py``, require its UUID36 regex,
+        open the store with ``open_store_ro``, validate its schema, fetch the
+        exact row using ``_SQL_BY_MESSAGE_ID``, convert it with ``_row_to_record``,
+        and require ``created_by == "user"``.
+    After: return ``valid``, ``message-missing``, ``not-user``, ``bad-format``,
+        or ``store-error`` without writing to SQLite.
+    """
+    verifier: ModuleType | None = None
+    connection: sqlite3.Connection | None = None
+    candidate = message_id if isinstance(message_id, str) else ""
+    try:
+        verifier = _load_verifier()
+        if verifier._UUID36_RE.fullmatch(candidate) is None:
+            return UserMessageDecision("bad-format", candidate)
+        connection = verifier.open_store_ro(_database_path(database))
+        verifier.check_schema(connection)
+        row = verifier._fetch_one(connection, verifier._SQL_BY_MESSAGE_ID, (candidate,))
+        if row is None:
+            return UserMessageDecision("message-missing", candidate)
+        try:
+            record = verifier._row_to_record(row)
+        except (AttributeError, TypeError, ValueError, KeyError) as exc:
+            return UserMessageDecision("bad-format", candidate, type(exc).__name__)
+        if record.created_by != "user":
+            return UserMessageDecision("not-user", candidate)
+        return UserMessageDecision("valid", candidate)
+    except (
+        AttributeError,
+        ImportError,
+        OSError,
+        TypeError,
+        ValueError,
+        sqlite3.Error,
+        RuntimeError,
+    ) as exc:
+        return UserMessageDecision("store-error", candidate, type(exc).__name__)
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:

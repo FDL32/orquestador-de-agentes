@@ -20,12 +20,22 @@ if str(_AGENT_DIR) not in sys.path:
     sys.path.append(str(_AGENT_DIR))
 
 from agents_config import AgentsConfigError  # noqa: E402
-from scripts.check_loop_execution import LEVEL_GATE_VERSION  # noqa: E402
+from scripts.check_loop_execution import (  # noqa: E402
+    LEVEL_GATE_VERSION,
+    effective_eligible,
+    load_eligible_coverage,
+)
+from scripts.encoding_guard import find_mojibake  # noqa: E402
 from scripts.ensemble_dispatch import (  # noqa: E402
     append_scorecard,
     derive_usage,
     load_motor_config,
     read_emitted_nonces,
+)
+from scripts.filter_lens_output import (  # noqa: E402
+    classify_verdict,
+    detect_self_declared_utc,
+    has_substantive_remainder,
 )
 from scripts.flight import resolver_asignacion  # noqa: E402
 
@@ -65,6 +75,10 @@ def _parser() -> argparse.ArgumentParser:
     record.add_argument("--veredicto", required=True)
     record.add_argument("--salida", type=Path, required=True)
     record.add_argument("--thread-id", required=True)
+    check_eligible_parser = commands.add_parser("check-eligible")
+    check_eligible_parser.add_argument("--candidato", required=True)
+    check_eligible_parser.add_argument("--loop-id", required=True)
+    check_eligible_parser.add_argument("--delivery-authority", default="repo_motor")
     return parser
 
 
@@ -80,6 +94,31 @@ def _read_output(path: Path) -> str:
     if not content:
         raise RecordError("salida vacía")
     return content
+
+
+def _validate_output_content(content: str, nonce: str) -> list[str]:
+    """Valida aportación y devuelve las marcas UTC autodeclaradas.
+
+    Before: `content` contiene una salida UTF-8 no vacía con `nonce` literal.
+    During: rechaza mojibake. Si `classify_verdict` da 'neutral' (ni objecion
+        ni confirmacion reconocida -- p.ej. un veredicto desnudo "APPROVE"
+        sin razonamiento, en castellano o en el vocabulario de veredicto),
+        solo se salva si queda prosa sustantiva mas alla del nonce, el
+        veredicto desnudo y el bloque cite (WOT-2026-372a ronda 3: un
+        APPROVE legitimo con razonamiento real no debe caer en no_contribution
+        solo porque su prosa no dispara un marcador de objecion en castellano).
+    After: devuelve marcas UTC para emitir un aviso no bloqueante.
+    """
+    mojibake = find_mojibake(content)
+    if mojibake:
+        raise RecordError(f"mojibake detectado en la salida: {mojibake[0]!r}")
+    if classify_verdict(content) == "neutral" and not has_substantive_remainder(
+        content, nonce
+    ):
+        raise RecordError(
+            "no_contribution: la salida no aporta prosa sustantiva (solo nonce/cite)"
+        )
+    return detect_self_declared_utc(content)
 
 
 def _read_nonces(project_root: Path) -> list[dict]:
@@ -137,7 +176,7 @@ def _load_config() -> dict:
 
 def _find_candidate(config: dict, requested_key: str) -> tuple[dict, dict]:
     """Before: requested_key identifica una lente del panel.
-    During: resuelve de forma única por backend_key o registro_backend_key.
+    During: resuelve de forma única por backend_key exacto.
     After: devuelve candidato e identidad derivada del registro.
     """
     assignments = config.get("asignaciones")
@@ -147,13 +186,12 @@ def _find_candidate(config: dict, requested_key: str) -> tuple[dict, dict]:
         candidate
         for candidate in candidates
         if candidate.get("backend_key") == requested_key
-        or (
-            candidate.get("tipo") == "t3_session"
-            and candidate.get("registro_backend_key") == requested_key
-        )
     ]
     if len(matches) != 1:
-        raise RecordError(f"candidato fuera de lentes_p34 o no único: {requested_key}")
+        raise RecordError(
+            "candidato invalido para lentes_p34: se esperaba un backend_key "
+            f"(ej. BA273), recibido {requested_key!r}"
+        )
     try:
         info = resolver_asignacion.candidate_info(matches[0], registry["backend_keys"])
     except (KeyError, TypeError, ValueError) as exc:
@@ -249,6 +287,9 @@ def record(args: argparse.Namespace) -> int:
         content = _read_output(args.salida)
         if args.nonce not in content:
             raise RecordError("la salida no contiene el nonce literal")
+        utc_markers = _validate_output_content(content, args.nonce)
+        if utc_markers:
+            print(f"AVISO: UTC autodeclarado por la lente: {utc_markers}")
         if args.veredicto not in VERDICTS:
             raise RecordError(f"veredicto inválido: {args.veredicto}")
 
@@ -290,13 +331,63 @@ def record(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_eligible(args: argparse.Namespace) -> int:
+    """Before: args identifica un candidato y un loop activo.
+    During: consulta la cobertura elegible declarada sin leer ni escribir artefactos de ronda.
+    After: imprime el veredicto de cobertura y devuelve rc 0, o rc 1/2 ante rechazo o ilegibilidad.
+    """
+    try:
+        config = _load_config()
+        shape = config["ensemble_registry"]["loop_shapes"].get(args.loop_id)
+        if not isinstance(shape, dict) or shape.get("status") != "active":
+            raise RecordError(f"loop_id no activo: {args.loop_id}")
+        _candidate, info = _find_candidate(config, args.candidato)
+        backend_key = info["backend_key"]
+        if not backend_key:
+            raise RecordError("el candidato no tiene backend_key de registro")
+
+        phase = "MANAGER_REVIEW"
+        entry, reason, key = load_eligible_coverage(
+            config, phase, args.delivery_authority
+        )
+        if entry is None and reason is None:
+            print(
+                "SIN_COBERTURA_DECLARADA "
+                f"backend_key={backend_key} "
+                f"clave=MANAGER_REVIEW:{args.delivery_authority}"
+            )
+            return 0
+        if entry is None and reason is not None:
+            raise RecordError(f"eligible_coverage invalida para {key}: {reason}")
+
+        eligible, _removed = effective_eligible(entry, config)
+        if backend_key in eligible:
+            print(f"ELEGIBLE backend_key={backend_key} clave={key}")
+            return 0
+        print(
+            f"NO_ELEGIBLE backend_key={backend_key} clave={key} "
+            f"acredita={','.join(sorted(eligible))}"
+        )
+        return 0
+    except UnreadableError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (RecordError, KeyError, TypeError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Before: argv es la línea de comandos del registrador.
-    During: argparse valida la forma y ejecuta record.
+    During: argparse valida la forma y ejecuta el subcomando solicitado.
     After: devuelve el código operativo; errores de argparse quedan en rc 2.
     """
     args = _parser().parse_args(argv)
-    return record(args)
+    if args.command == "record":
+        return record(args)
+    if args.command == "check-eligible":
+        return check_eligible(args)
+    raise RecordError(f"comando no soportado: {args.command}")
 
 
 if __name__ == "__main__":

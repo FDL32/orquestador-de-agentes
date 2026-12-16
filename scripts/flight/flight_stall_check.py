@@ -53,6 +53,102 @@ except ImportError:
         raise ImportError("no se pudo cargar check_obligaciones_diferidas.py") from None
 
 
+_tick_trace_load_error: Exception | None = None
+try:
+    from . import tick_trace
+except Exception as _tick_trace_exc:
+    _tick_trace_load_error = _tick_trace_exc
+    _tick_trace_path = Path(__file__).resolve().with_name("tick_trace.py")
+    _tick_trace_spec = importlib.util.spec_from_file_location(
+        "_flight_tick_trace", _tick_trace_path
+    )
+    if (
+        _tick_trace_path.is_file()
+        and _tick_trace_spec is not None
+        and _tick_trace_spec.loader is not None
+    ):
+        try:
+            tick_trace = importlib.util.module_from_spec(_tick_trace_spec)
+            _tick_trace_spec.loader.exec_module(tick_trace)
+        except Exception as _tick_trace_exc:
+            _tick_trace_load_error = _tick_trace_exc
+            tick_trace = None
+    else:
+        tick_trace = None
+
+
+if tick_trace is not None:
+    QUEUE_MOTIVES = tick_trace.QUEUE_MOTIVES
+    LEGACY_QUEUE_MOTIVES = tick_trace.LEGACY_QUEUE_MOTIVES
+    EAP_QUEUE_MOTIVES = tick_trace.EAP_QUEUE_MOTIVES
+    QUEUE_MOTIVE_TABLE = tick_trace.QUEUE_MOTIVE_TABLE
+    parse_queue_motive = tick_trace.parse_queue_motive
+else:
+    QUEUE_MOTIVES = frozenset()
+    LEGACY_QUEUE_MOTIVES = frozenset()
+    EAP_QUEUE_MOTIVES = frozenset()
+    QUEUE_MOTIVE_TABLE = {}
+
+    def parse_queue_motive(_raw):
+        """Return no projection when the optional sibling trace module is unavailable."""
+        return None
+
+
+try:
+    import scripts.check_backlog_contract as _backlog_contract
+    from scripts.check_backlog_contract import (
+        _DEPENDS_ON_ID_RE,
+        _require,
+        _terminal_ticket_states,
+        _validate_reactivation,
+        ensure_bound,
+    )
+except ImportError:
+    _backlog_contract_path = (
+        Path(__file__).resolve().parents[1] / "check_backlog_contract.py"
+    )
+    _backlog_contract_spec = importlib.util.spec_from_file_location(
+        "_flight_backlog_contract", _backlog_contract_path
+    )
+    if (
+        _backlog_contract_path.is_file()
+        and _backlog_contract_spec is not None
+        and _backlog_contract_spec.loader is not None
+    ):
+        _backlog_contract = importlib.util.module_from_spec(_backlog_contract_spec)
+        _backlog_contract_spec.loader.exec_module(_backlog_contract)
+        _DEPENDS_ON_ID_RE = _backlog_contract._DEPENDS_ON_ID_RE
+        _require = _backlog_contract._require
+        _terminal_ticket_states = _backlog_contract._terminal_ticket_states
+        _validate_reactivation = _backlog_contract._validate_reactivation
+        ensure_bound = _backlog_contract.ensure_bound
+    else:
+        _backlog_contract = None
+        _DEPENDS_ON_ID_RE = None
+
+        def _require(_pattern):
+            raise RuntimeError("check_backlog_contract.py no disponible")
+
+        def _terminal_ticket_states(_archive):
+            return {}
+
+        def _validate_reactivation(_status, _reactivation):
+            return "check_backlog_contract.py no disponible"
+
+        def ensure_bound(_root):
+            return False, "check_backlog_contract.py no disponible"
+
+
+def _bound_dependency_pattern():
+    """Before: el modulo de contrato puede haber enlazado el prefijo;
+    During: refleja ese patron y pasa por ``_require``; After: regex enlazada."""
+    global _DEPENDS_ON_ID_RE
+    _DEPENDS_ON_ID_RE = getattr(
+        _backlog_contract, "_DEPENDS_ON_ID_RE", _DEPENDS_ON_ID_RE
+    )
+    return _require(_DEPENDS_ON_ID_RE)
+
+
 _role_key_load_error: Exception | None = None
 try:
     _role_key_path = (
@@ -120,7 +216,6 @@ TICK_GAP_MAX_MIN = 30
 COLA_TICK_MIN_SEPARATION_S = 60
 VIGILANCE_PERIOD_S = 10 * 60
 WATCHDOG_STATE_NAME = "watchdog_state.json"
-OCIO_TICKS_MIN = 2
 OCIO_IM_MIN = 2
 HUECO_MOTIVO_NAME = "HUECO_MOTIVO.json"
 HUECO_FIRST_TICK_KEY = "hueco_puestos_first_tick"
@@ -152,18 +247,6 @@ _SUPERVISORA_ORDER_UUID_RE = re.compile(
 CO_TERMINAL_RUNS = frozenset(
     {"completed", "failed", "interrupted", "cancelled", "canceled"}
 )
-QUEUE_MOTIVES = {
-    "NO_DECLARADO",
-    "CADUCADO",
-    "CERO",
-    "SIN_BRIEF",
-    "FLT_NO_DISJUNTO",
-    "TOPE_ALCANZADO",
-    "SIN_GO",
-    "BUILDER_O_LENTE_VIVO",
-    "CUPO",
-    "OTRO",
-}
 FLIGHT_ROSTER_NAME = "flight_roster.json"
 ENCARGOS_TR_NAME = "ENCARGOS_TR.json"
 STATE_NAME = "stall_state.json"
@@ -181,9 +264,12 @@ OWNED_PREFIXES = (
     "gasto-",
     "co-sin-asentar",
     "im-sin-asentar",
+    "dependiente-elegible-",
     "hueco-puestos",
+    "hueco-ocioso-",
     "obligaciones-",
     "l6-",
+    "im-tr-parado-",
 )
 GIT_MARKERS = ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD")
 
@@ -207,8 +293,26 @@ DETECTOR_NAMES += ("im-sin-asentar",)
 DETECTOR_NAMES += ("l6",)
 DETECTOR_NAMES += ("indexador",)
 DETECTOR_NAMES += ("obligaciones-citadas",)
+DETECTOR_NAMES += ("im-tr-parado",)
+DETECTOR_NAMES += ("dependientes-elegibles",)
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
+ESPERA_WAIT_THRESHOLD_S = 2 * 60 * 60
+ESPERA_OBSERVATIONS_RELPATH = Path(".agent") / "runtime" / "espera_observations.json"
+ESPERA_OBSERVATIONS_ARCHIVE_RELPATH = (
+    Path(".agent") / "runtime" / "archive" / "espera_observations.json"
+)
+GENERALIZED_SEAT_LIVE_STATES = frozenset(
+    {
+        "pending",
+        "blocked",
+        "deferred",
+        "ready-for-review",
+        "awaiting-manager",
+        "completed-partial",
+    }
+)
+GENERALIZED_SEAT_ACTIVE_STATES = frozenset({"en_curso", "en curso", "activa"})
 
 
 def _search_threshold(raw):
@@ -800,7 +904,7 @@ def _p8_gap_report():
                 kind, launch_id, sessions, settled, connection, claimed
             ):
                 claimed.add(launch_id)
-                actions.append(f"{kind}_LANZADO")
+                actions.append(f"{kind}_LANZADO {launch_id}")
         action = (
             actions[0]
             if actions
@@ -810,16 +914,11 @@ def _p8_gap_report():
                 else None
             )
         )
-        if action is not None and action not in {
-            "IM_LANZADO",
-            "TR_LANZADO",
-            "SATURADO",
-            "PREPARACION_DELEGADA",
-            "BLOQUEO_USUARIO",
-            "CONGELACION",
-            "COLA_VACIA",
-            "NO_MEDIDO",
-        }:
+        if (
+            action is not None
+            and action not in {"NO_MEDIDO", "COLA_VACIA"}
+            and parse_queue_motive(action) is None
+        ):
             action = None
         tr_target = TR_TOPE if CFG.c1_approved else 1
         if (dispatchable_im is not None and dispatchable_im > 0) or (
@@ -1382,28 +1481,24 @@ def check_l6(out):
 
 
 def _reset_ocio_con_cola(st):
-    """Reset the persisted ocio-con-cola streak and identity.
+    """Reset the persisted ocio-con-cola event timing.
 
     Before: ``st`` is the mutable heartbeat state.
-    During: clear both the consecutive-tick counter and its identity snapshot.
-    After: the next qualifying tick starts a fresh streak.
+    During: remove the qualifying plaza event timestamp and legacy tick counter.
+    After: the next qualifying tick must create a fresh timestamp.
     """
-    st["ocio_con_cola_ticks"] = 0
+    st.pop("ocio_con_cola_evento_ts", None)
+    st.pop("ocio_con_cola_ticks", None)
 
 
 def _is_im_ready(row):
-    """Return whether one cola_apta row is an IM-READY work item.
+    """Return whether one cola_apta row is an IM-launchable work item.
 
     Before: ``row`` is a dictionary returned by the sibling queue module.
-    During: apply the five fixed IM-READY fields without considering TR state.
-    After: return a boolean eligibility decision.
+    During: consume the queue's canonical ``lanzable`` predicate.
+    After: return its boolean launchability decision without consulting briefs.
     """
-    return (
-        row.get("apta")
-        and row.get("tiene_brief")
-        and row.get("flt_conocido")
-        and not row.get("flt_conflicto")
-    )
+    return bool(row.get("lanzable"))
 
 
 def _hueco_flight_dir():
@@ -1430,17 +1525,18 @@ def _hueco_queue_detail(sessions):
     Before: ``CFG.cola`` and the registry are the routes selected for this tick.
     During: ask the sibling queue checker for eligible rows and retain at most
         three ticket identifiers; malformed or missing queue data is named.
-    After: return ``(candidate_text, cause)`` with exactly one non-empty member.
+    After: return ``(candidate_text, cause)``; causes begin with ``NO_MEDIDO``
+        for failed reads and ``COLA_VACIA`` for valid empty measurements.
     """
     flight_dir = _hueco_flight_dir()
     if flight_dir is None:
-        return None, "cola NO_MEDIDA: flight-dir no medido"
+        return None, "NO_MEDIDO: flight-dir no medido"
     backlog = flight_dir.parents[2] / "collaboration" / "backlog.md"
     try:
         queue_checker = _load_queue_checker()
         rows = queue_checker.cola_apta(backlog, CFG.registry, backlog.parent)
     except Exception as exc:  # la cola es informativa: su fallo no ciega el hueco
-        return None, f"cola NO_MEDIDA: {type(exc).__name__}: {exc}"
+        return None, f"NO_MEDIDO: {type(exc).__name__}: {exc}"
     candidates = [
         str(row.get("ticket"))
         for row in rows
@@ -1454,10 +1550,10 @@ def _hueco_queue_detail(sessions):
         if session.get("role") == "implantacion" and not _im_tr_ticket(session)
     ]
     if missing:
-        return None, "cola NO_MEDIDA: sesiones sin ticket derivable: " + ", ".join(
+        return None, "NO_MEDIDO: sesiones sin ticket derivable: " + ", ".join(
             missing[:3]
         )
-    return None, "cola medida: sin candidato IM-ready"
+    return None, "COLA_VACIA: cola medida: sin candidato lanzable"
 
 
 def _hueco_motive_path():
@@ -1490,6 +1586,42 @@ def _parse_utc_timestamp(raw):
     if value.tzinfo is None or value.utcoffset() != dt.timedelta(0):
         return None
     return value.astimezone(dt.timezone.utc)
+
+
+def _hueco_ocioso_clock(session):
+    """Return the latest complete evidence timestamp for an idle IM session.
+
+    Before: ``session`` is an untrusted registry row that may omit or corrupt
+        any of the three lane-B evidence objects.
+    During: parse each evidence ``date`` through the shared UTC parser and
+        reject the whole set when one field is absent or invalid.
+    After: return the maximum aware UTC timestamp, or ``None`` without raising.
+    """
+    if not isinstance(session, dict):
+        return None
+    timestamps = []
+    for field in ("listo_at", "p28_closed_at", "j5_drained_at"):
+        evidence = session.get(field)
+        if not isinstance(evidence, dict):
+            return None
+        timestamp = _parse_utc_timestamp(evidence.get("date"))
+        if timestamp is None:
+            return None
+        timestamps.append(timestamp)
+    return max(timestamps)
+
+
+def _es_hueco_ocioso(session):
+    """Return whether a coordinator IM has the complete idle evidence set.
+
+    Before: ``session`` is a registry row.
+    During: require parseable ``listo_at``, ``p28_closed_at`` and
+        ``j5_drained_at`` evidence; liveness/settlement is already filtered by
+        ``_live_im_tr_split`` before this predicate is used.
+    After: return ``True`` only for three complete evidence timestamps; malformed
+        or incomplete rows return ``False`` without raising.
+    """
+    return _hueco_ocioso_clock(session) is not None
 
 
 def _hueco_motive_timing(payload, path, now):
@@ -1543,22 +1675,43 @@ def _read_hueco_motive(kind):
         return None, "JSON corrupto"
     if not isinstance(payload, dict):
         return None, "JSON no es objeto"
-    if payload.get("tipo") != kind:
-        return None, "tipo distinto"
+    if "tipo" in payload:
+        if payload.get("tipo") != kind:
+            return None, "tipo distinto"
+        motive = payload
+    else:
+        motive = payload.get(kind)
+        if motive is None:
+            return None, "ausente"
+    if not isinstance(motive, dict):
+        return None, "motivo no es objeto"
+    now = dt.datetime.fromtimestamp(time.time(), tz=dt.timezone.utc)
+    validation_error = _validate_hueco_motive(motive, path, now)
+    if validation_error is not None:
+        return None, validation_error
+    return motive, None
+
+
+def _validate_hueco_motive(payload, path, now):
+    """Validate fields and timing shared by legacy and per-type motives.
+
+    Before: ``payload`` is one motive object and ``now`` is an aware UTC datetime.
+    During: validate the allowed motive, non-empty text/author, expiry and duration.
+    After: return ``None`` for a current bounded motive or its rejection cause.
+    """
     if payload.get("motivo") not in HUECO_MOTIVES:
-        return None, "motivo invalido"
+        return "motivo invalido"
     if not isinstance(payload.get("texto"), str) or not payload["texto"].strip():
-        return None, "texto vacio"
+        return "texto vacio"
     if (
         not isinstance(payload.get("declarado_por"), str)
         or not payload["declarado_por"].strip()
     ):
-        return None, "declarado_por vacio"
-    now = dt.datetime.fromtimestamp(time.time(), tz=dt.timezone.utc)
+        return "declarado_por vacio"
     timing_error = _hueco_motive_timing(payload, path, now)
     if timing_error is not None:
-        return None, timing_error
-    return payload, None
+        return timing_error
+    return None
 
 
 def _hueco_transition(st, kind, has_gap, now):
@@ -1890,18 +2043,39 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
     ]
     sup_ims = [session for session in sup_ims if session.get("threadId") in confirmed]
     sup_trs = [session for session in sup_trs if session.get("threadId") in confirmed]
-    counts = {"IM": len(coord_ims), "TR": len(coord_trs)}
+    now = time.time()
+    im_trabajando = [s for s in coord_ims if not _es_hueco_ocioso(s)]
+    counts = {"IM": len(im_trabajando), "TR": len(coord_trs)}
     gaps = {
         kind: max((IM_TOPE if kind == "IM" else TR_TOPE) - count, 0)
         for kind, count in counts.items()
     }
     out["hueco_puestos"] = {kind: gaps[kind] for kind in HUECO_TYPES}
     out["puesto_supervisora"] = {"IM": len(sup_ims), "TR": len(sup_trs)}
-    now = time.time()
     receipt, receipt_cause = _read_rs3_receipt(now)
     if receipt is None and receipt_cause is not None:
         out["rs3_recibo_causa"] = receipt_cause
     found = []
+    for session in coord_ims:
+        clock = _hueco_ocioso_clock(session)
+        if clock is None:
+            continue
+        elapsed_min = max(now - clock.timestamp(), 0) / 60
+        if elapsed_min >= 240:
+            level = "URGENTE"
+        elif elapsed_min >= 60:
+            level = "AVISO"
+        else:
+            continue
+        code = session.get("code")
+        if isinstance(code, str) and code:
+            found.append(
+                (
+                    f"hueco-ocioso-{code}",
+                    level,
+                    f"hueco ocioso {code}: {int(elapsed_min)} min desde evidencias completas",
+                )
+            )
     # Solo las sesiones vivas pueden cegar la cola: las filas historicas no.
     candidates, queue_cause = _hueco_queue_detail(unconfirmed_ims)
     if len(sup_ims) > 1 or len(sup_trs) > 1:
@@ -1989,15 +2163,16 @@ def _runtime_requests_schema(connection):
 
 
 def check_ocio_con_cola(out, st):  # noqa: C901 - source gates stay explicit
-    """Detect queued IM-ready work with fewer than two stable live IMs.
+    """Detect queued launchable work with fewer than two stable live IMs.
 
     Before: ``CFG`` resolves flight, registry, store, and quota paths; ``out`` contains
         the results of the preceding queue and git detectors.
     During: measure live IMs through the shared checker/store, apply the started grace,
         inspect the sibling queue module, and reject measurable approval, queue, quota,
         or git explanations.
-    After: return the ``ocio-con-cola`` AVISO only after two qualifying ticks; persist
-        the identity and streak, or reset them whenever any gate is false.
+    After: return the ``ocio-con-cola`` AVISO only after 10 minutes from a
+        persisted qualifying-plaza event; persist its identity and timestamp,
+        or reset them whenever any gate is false.
     """
     if (
         CFG.registry is None
@@ -2083,11 +2258,15 @@ def check_ocio_con_cola(out, st):  # noqa: C901 - source gates stay explicit
         _reset_ocio_con_cola(st)
         st["ocio_con_cola_ids"] = sorted(live_ids)
         return []
-    ticks = _count(st.get("ocio_con_cola_ticks")) + 1
-    st.update({"ocio_con_cola_ticks": ticks, "ocio_con_cola_ids": sorted(live_ids)})
-    if ticks < OCIO_TICKS_MIN:
+    st["ocio_con_cola_ids"] = sorted(live_ids)
+    if "ocio_con_cola_evento_ts" not in st:
+        st["ocio_con_cola_evento_ts"] = time.time()
         return []
-    return [("ocio-con-cola", "AVISO", "Hay trabajo IM-READY y menos de dos IM vivos")]
+    if time.time() - st["ocio_con_cola_evento_ts"] < VIGILANCE_PERIOD_S:
+        return []
+    return [
+        ("ocio-con-cola", "AVISO", "Hay trabajo IM lanzable y menos de dos IM vivos")
+    ]
 
 
 def check_disk(out):
@@ -2512,13 +2691,211 @@ def _trace_ts(record):
         return None
 
 
-def _queue_reason(record):
-    """Validate the CUPO motive against the same tick's destination summary."""
-    motive = record.get("cola_motivo")
-    if motive != "CUPO":
-        return motive if motive in QUEUE_MOTIVES else "OTRO", "motivo " + str(
-            motive or "NO_DECLARADO"
+def _queue_missing_evidence(raw, cause):
+    """Build the observable fail-closed result for an EAP motive.
+
+    Before: ``raw`` is a parsed EAP declaration and ``cause`` describes the
+        unavailable or contradictory same-tick source.
+    During: preserve the declared action in a bounded diagnostic string.
+    After: return ``OTRO`` and a detail that names why the declaration did not
+        validate; no EAP action is silently accepted.
+    """
+    return "OTRO", f"motivo {raw} NO_MEDIDO: {cause}"
+
+
+def _queue_launch_evidence(raw, action, launch_id):
+    """Contrast an IM/TR launch motive with registry liveness and a confirmed run.
+
+    Before: ``CFG`` may point to a readable registry and projection store.
+    During: reuse ``is_declared_launch`` with the exact id from this tick.
+    After: return the raw EAP action only when all launch gates pass, otherwise
+        return a named fail-closed result and close the read-only connection.
+    """
+    registry = getattr(CFG, "registry", None)
+    store = getattr(CFG, "store", None)
+    if (
+        registry is None
+        or not registry.is_file()
+        or store is None
+        or not store.is_file()
+    ):
+        return _queue_missing_evidence(raw, "registry/store ausente")
+    connection = None
+    try:
+        checker = _load_cell_checker()
+        sessions = checker._registry(registry)
+        connection, _, settled = checker._store_lookup(store)
+        valid = is_declared_launch(
+            "IM" if action == "IM_LANZADO" else "TR",
+            launch_id,
+            sessions,
+            settled,
+            connection,
+            set(),
         )
+    except Exception as exc:
+        return _queue_missing_evidence(
+            raw, f"lanzamiento no medido: {type(exc).__name__}"
+        )
+    finally:
+        if connection is not None:
+            connection.close()
+    if not valid:
+        return _queue_missing_evidence(raw, "lanzamiento no confirmado o no vivo")
+    return raw, f"motivo {raw}: lanzamiento confirmado"
+
+
+def _queue_delegated_evidence(raw, launch_id, route):
+    """Contrast a delegated-preparation motive with its readable artifact.
+
+    Before: ``route`` is the path declared in the same tick as ``raw``.
+    During: open the exact file in binary mode without creating or changing it.
+    After: return the EAP motive only for a readable regular file, otherwise a
+        named fail-closed result.
+    """
+    del launch_id
+    path = Path(route)
+    try:
+        if not path.is_file():
+            raise OSError("fichero ausente")
+        with path.open("rb") as stream:
+            stream.read(1)
+    except (OSError, ValueError) as exc:
+        return _queue_missing_evidence(raw, f"PREPARACION_DELEGADA no legible: {exc}")
+    return raw, f"motivo {raw}: fichero legible"
+
+
+def _queue_registry_message_evidence(raw, message_id):
+    """Contrast a user-block motive with each session's ordered message id.
+
+    Before: ``CFG.registry`` points to the flight-owned registry JSON.
+    During: inspect only ``celda_asignacion.orden.messageId`` on each session.
+    After: return the motive only for an exact non-empty match, otherwise a
+        named fail-closed result without accepting alternate message fields.
+    """
+    path = getattr(CFG, "registry", None)
+    if path is None or not path.is_file():
+        return _queue_missing_evidence(raw, "registry ausente")
+    payload = _load_json_dict(path)
+    sessions = payload.get("sessions")
+    if not isinstance(sessions, list):
+        return _queue_missing_evidence(raw, "registry ilegible")
+    for session in sessions:
+        if not isinstance(session, dict):
+            continue
+        try:
+            current = session["celda_asignacion"]["orden"]["messageId"]
+        except (KeyError, TypeError):
+            continue
+        if isinstance(current, str) and current and current == message_id:
+            return raw, f"motivo {raw}: messageId vigente"
+    return _queue_missing_evidence(raw, "messageId no encontrado en celda_asignacion")
+
+
+def _queue_freeze_evidence(raw):
+    """Contrast CONGELACION against the current validated HUECO_MOTIVO object.
+
+    Before: the flight may contain a current per-type or legacy motive object.
+    During: reuse the existing validator, including non-empty text and author.
+    After: return the EAP motive only for a current CONGELACION declaration;
+        missing, invalid, or differently typed objects remain named blindness.
+    """
+    causes = []
+    for kind in HUECO_TYPES:
+        motive, cause = _read_hueco_motive(kind)
+        if motive is not None and motive.get("motivo") == "CONGELACION":
+            return raw, f"motivo {raw}: HUECO_MOTIVO vigente"
+        if cause:
+            causes.append(f"{kind}: {cause}")
+    return _queue_missing_evidence(
+        raw, "HUECO_MOTIVO no vigente (" + "; ".join(causes) + ")"
+    )
+
+
+def _queue_saturated_evidence(raw):
+    """Contrast SATURADO with the P8 TR progress fields.
+
+    Before: the P8 report is the current flight measurement or fails closed.
+    During: require numeric dispatchable TR work and a full live TR target.
+    After: return SATURADO only when both fields demonstrate a saturated TR
+        lane; a missing field is named as NO_MEDIDO.
+    """
+    try:
+        report, _ = _p8_gap_report()
+    except Exception as exc:
+        return _queue_missing_evidence(
+            raw, f"p8_gap_report no medido: {type(exc).__name__}"
+        )
+    if not isinstance(report, dict):
+        return _queue_missing_evidence(raw, "p8_gap_report no es un objeto")
+    dispatchable = report.get("despachables_tr")
+    tr_vivos = report.get("tr_vivos")
+    if (
+        isinstance(dispatchable, int)
+        and not isinstance(dispatchable, bool)
+        and dispatchable > 0
+        and isinstance(tr_vivos, int)
+        and not isinstance(tr_vivos, bool)
+        and tr_vivos >= TR_TOPE
+    ):
+        return raw, f"motivo {raw}: TR vivos={tr_vivos}, despachables_tr={dispatchable}"
+    return _queue_missing_evidence(
+        raw, "p8_gap_report.despachables_tr/tr_vivos ausentes o sin progreso"
+    )
+
+
+def _queue_eap_reason(record, parsed):
+    """Validate one parsed EAP action against its required same-tick source.
+
+    Before: ``record`` contains a syntactically valid EAP ``cola_motivo`` and
+        ``parsed`` is the canonical projection returned by ``parse_queue_motive``.
+    During: dispatch to exactly one of the seven source-specific contrasts.
+    After: return the accepted raw action or ``OTRO`` with a named evidence gap.
+    """
+    raw = record.get("cola_motivo")
+    action = parsed["action"]
+    arguments = parsed["arguments"]
+    if action in {"IM_LANZADO", "TR_LANZADO"}:
+        return _queue_launch_evidence(raw, action, arguments[0])
+    if action == "PREPARACION_DELEGADA":
+        return _queue_delegated_evidence(raw, arguments[0], arguments[1])
+    if action in {"COLA_VACIA", "NO_MEDIDO"}:
+        queue = _read_encargos_tr(
+            getattr(CFG, "encargos_tr", None), getattr(CFG, "t3_n", None)
+        )
+        if queue.get("estado") == action:
+            return raw, f"motivo {raw}: queue.estado={action} ({queue.get('motivo')})"
+        return _queue_missing_evidence(
+            raw, f"queue.estado={queue.get('estado')}: {queue.get('motivo')}"
+        )
+    if action == "CONGELACION":
+        return _queue_freeze_evidence(raw)
+    if action == "SATURADO":
+        return _queue_saturated_evidence(raw)
+    if action == "BLOQUEO_USUARIO":
+        return _queue_registry_message_evidence(raw, arguments[0])
+    return _queue_missing_evidence(raw, "accion EAP no soportada")
+
+
+def _queue_reason(record):
+    """Validate CUPO or an EAP motive against same-tick evidence.
+
+    Before: ``record`` is one trace record, possibly legacy, CUPO, or EAP.
+    During: preserve the legacy projection byte-for-byte; route only valid EAP
+        forms through their named source contrast.
+    After: return the canonical motive/detail pair, with unsupported or blind
+        EAP declarations downgraded to an observable ``OTRO`` result.
+    """
+    motive = record.get("cola_motivo")
+    parsed = parse_queue_motive(motive)
+    if parsed is not None and parsed["projection"] == "eap":
+        return _queue_eap_reason(record, parsed)
+    if isinstance(motive, str) and motive.partition(" ")[0] in EAP_QUEUE_MOTIVES:
+        return _queue_missing_evidence(motive, "forma EAP invalida")
+    if motive != "CUPO":
+        return (
+            motive if isinstance(motive, str) and motive in QUEUE_MOTIVES else "OTRO"
+        ), "motivo " + str(motive or "NO_DECLARADO")
     destination = record.get("destino")
     accounts = record.get("quota_accounts")
     if (
@@ -4135,7 +4512,7 @@ def _im_tr_ticket(session):
     slot = session.get("slot")
     if not isinstance(slot, str):
         return None
-    match = re.search(r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])", slot)
+    match = re.search(r"(?<!\d)(\d{3}[a-z]{1,2})(?![a-z0-9])", slot)
     return f"WOT-2026-{match.group(1)}" if match else None
 
 
@@ -4162,6 +4539,446 @@ def _im_tr_started(value):
     return started_at if started_at.tzinfo is not None else None
 
 
+def _parse_generalized_epoch(value):
+    """Before: valor de reloj no confiable; During: acepta epoch o ISO aware;
+    After: devuelve segundos UTC o ``None`` sin lanzar excepciones."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(dt.timezone.utc).timestamp()
+
+
+def _espera_observation_paths(root):
+    """Before: root de destino; During: enumera vivo y archive de ESPERA;
+    After: devuelve rutas regulares, sin crear ningun store."""
+    root = Path(root)
+    runtime = root / ".agent" / "runtime"
+    candidates = [
+        root / ESPERA_OBSERVATIONS_ARCHIVE_RELPATH,
+        runtime / "archive" / "espera_observations.jsonl",
+        root / ESPERA_OBSERVATIONS_RELPATH,
+    ]
+    with contextlib.suppress(OSError):
+        candidates.extend(
+            sorted((runtime / "archive").glob("espera_observations*.json"))
+        )
+    return [path for path in dict.fromkeys(candidates) if path.is_file()]
+
+
+def read_espera_observations(root):
+    """Before: root de destino con telemetria opcional; During: lee JSONL vivo y
+    archive, ordenando por ``ts``; After: devuelve registros validos sin mutar."""
+    records = []
+    sequence = 0
+    for path in _espera_observation_paths(root):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(record, dict):
+                records.append(
+                    (record, _parse_generalized_epoch(record.get("ts")), sequence)
+                )
+            sequence += 1
+    records.sort(key=lambda item: (item[1] is not None, item[1] or 0, item[2]))
+    return [record for record, _timestamp, _sequence in records]
+
+
+def _thread_observation_id(session):
+    """Before: fila de registry; During: resuelve su identidad estable;
+    After: devuelve un identificador o ``None``."""
+    if not isinstance(session, dict):
+        return None
+    for key in ("threadId", "thread_id", "session_id", "code", "id"):
+        value = session.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _has_active_execution(session):
+    """Before: fila de registry; During: revisa turnos y tool-calls en vuelo;
+    After: ``True`` si alguno sigue activo, sin inferir actividad externa."""
+    if not isinstance(session, dict):
+        return True
+    keys = (
+        "active_turn",
+        "turn_active",
+        "turn_in_progress",
+        "activeTurn",
+        "active_tool_call",
+        "tool_call_in_progress",
+        "toolCallInProgress",
+        "in_flight_tool_call",
+    )
+    for key in keys:
+        value = session.get(key)
+        if value is True:
+            return True
+        if isinstance(value, str) and value.casefold() in {
+            "active",
+            "running",
+            "in_progress",
+        }:
+            return True
+    for key in ("tool_call", "tool_calls", "active_tool_calls"):
+        value = session.get(key)
+        if isinstance(value, (list, tuple, set, dict)) and value:
+            return True
+        if isinstance(value, str) and value.strip():
+            return True
+    return False
+
+
+def _next_external_wait_epoch(session, now):
+    """Before: fila y reloj actual; During: lee la proxima espera externa;
+    After: devuelve su epoch absoluto o ``None``."""
+    if not isinstance(session, dict):
+        return None
+    for key in ("next_external_wait_seconds", "next_external_wait_s"):
+        value = session.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        ):
+            return now + float(value)
+    for key in (
+        "next_external_wait_at",
+        "next_external_wait_until",
+        "nextExternalWaitAt",
+    ):
+        epoch = _parse_generalized_epoch(session.get(key))
+        if epoch is not None:
+            return epoch
+    return None
+
+
+def is_sin_trabajo_avanzable(session, observations, now=None):
+    """Before: registry row, observaciones JSONL y reloj inyectable; During:
+    aplica las tres condiciones AND de P10; After: ``True`` solo si las tres
+    condiciones son medibles y verdaderas."""
+    if now is None:
+        now = time.time()
+    if (
+        not isinstance(now, (int, float))
+        or isinstance(now, bool)
+        or not math.isfinite(now)
+    ):
+        return False
+    if _has_active_execution(session):
+        return False
+    identity = _thread_observation_id(session)
+    if not identity or not isinstance(observations, list):
+        return False
+    matching = [
+        record
+        for record in observations
+        if isinstance(record, dict)
+        and record.get("session_id")
+        in {identity, session.get("session_id"), session.get("threadId")}
+    ]
+    if not matching or matching[-1].get("marker_type") != "NADA":
+        return False
+    next_wait = _next_external_wait_epoch(session, float(now))
+    return next_wait is not None and next_wait - float(now) > ESPERA_WAIT_THRESHOLD_S
+
+
+def _generalized_project_root():
+    """Before: CFG/env pueden declarar el destino; During: resuelve su root;
+    After: devuelve una ruta candidata sin leer ni escribir artefactos."""
+    configured = getattr(CFG, "project_root", None) or os.environ.get(
+        "AGENT_PROJECT_ROOT"
+    )
+    if configured:
+        return Path(configured).resolve()
+    flight_dir = _hueco_flight_dir()
+    if flight_dir is not None:
+        try:
+            return flight_dir.resolve().parents[3]
+        except (IndexError, OSError, ValueError):
+            return None
+    return None
+
+
+def _generalized_backlog_rows(root):
+    """Before: root destino; During: censa filas Prioridad-led vivas;
+    After: devuelve filas normalizadas y nunca modifica backlog."""
+    backlog = Path(root) / ".agent" / "collaboration" / "backlog.md"
+    try:
+        lines = backlog.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    rows = []
+    for line in lines:
+        if not line.strip().startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 8 or cells[0] not in {"Alta", "Media", "Baja"}:
+            continue
+        ticket, status, dependency, reactivation = (
+            cells[1],
+            cells[4],
+            cells[5],
+            cells[7],
+        )
+        if status not in GENERALIZED_SEAT_LIVE_STATES:
+            continue
+        rows.append(
+            {
+                "ticket": ticket,
+                "title": cells[2],
+                "status": status,
+                "dependency": dependency,
+                "reactivation": reactivation,
+                "raw": line,
+            }
+        )
+    return rows
+
+
+def _residue_element_name(element):
+    """Before: elemento declarado en cualquier forma soportada; During: extrae
+    su identificador visible; After: devuelve texto estable para diagnósticos."""
+    if isinstance(element, dict):
+        for key in ("ticket", "id", "element", "name", "title"):
+            value = element.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return "<elemento ilegible>"
+    return str(element).strip()
+
+
+def _row_has_structured_reactivation(row):
+    """Before: fila viva ya parseada y patrones enlazados; During: combina el
+    helper canonico con la forma estructurada; After: devuelve un bool."""
+    status = row["status"]
+    reactivation = row["reactivation"]
+    if _validate_reactivation(status, reactivation) is not None:
+        return False
+    if reactivation.startswith(("condition:", "commit:", "external:")):
+        return True
+    return _bound_dependency_pattern().fullmatch(reactivation) is not None
+
+
+def validate_generalized_residue(root, elements):
+    """Before: root destino y elementos no hechos declarados por el hilo; During:
+    enlaza el prefijo, exige fila viva, dependencia y Reactivation estructurada;
+    After: devuelve ``(0, [])`` o ``(2, elementos_bloqueantes)`` sin mutar."""
+    root = Path(root).resolve()
+    if not isinstance(elements, (list, tuple, set)) or not elements:
+        return 2, ["residuo no declarado"]
+    bound, error = ensure_bound(root)
+    if not bound:
+        return 2, [f"ticket_prefix no resoluble: {error}"]
+    try:
+        dependency_pattern = _bound_dependency_pattern()
+    except RuntimeError as exc:
+        return 2, [str(exc)]
+    rows = _generalized_backlog_rows(root)
+    missing = []
+    for element in elements:
+        name = _residue_element_name(element)
+        matches = [row for row in rows if row["ticket"] == name or row["title"] == name]
+        if not matches:
+            missing.append(name)
+            continue
+        row = matches[0]
+        if (
+            not row["dependency"].strip()
+            or not dependency_pattern.findall(row["dependency"])
+            or not _row_has_structured_reactivation(row)
+        ):
+            missing.append(name)
+    return (2, missing) if missing else (0, [])
+
+
+def _generalized_preconditions(session):
+    """Before: fila de registry; During: comprueba J5, custodia y disparador;
+    After: devuelve nombres de precondiciones ausentes, sin mutar."""
+    if not isinstance(session, dict):
+        return ["sesion ilegible"]
+    j5 = (
+        session.get("j5_drained")
+        or session.get("j5_drenado")
+        or session.get("j5_drained_at")
+    )
+    custody = session.get("worktree_in_custody")
+    if custody is None:
+        custody = session.get("worktree_custody", session.get("custodia_worktree"))
+    trigger = session.get("trigger_written")
+    if trigger is None:
+        trigger = session.get(
+            "seating_trigger_written", session.get("disparador_escrito")
+        )
+    missing = []
+    if not j5:
+        missing.append("J5 drenado")
+    if custody is not True:
+        missing.append("worktree en custodia")
+    if not trigger:
+        missing.append("disparador escrito")
+    return missing
+
+
+def generalized_seat_decision(root, session, elements, now=None):
+    """Before: sesión candidata y residuo declarado; During: aplica P10, las
+    precondiciones vigentes y el gate de residuo; After: devuelve una decisión
+    auditable, permitiendo ``ASENTADA`` sin ``LISTO`` y sin escribir estado."""
+    observations = read_espera_observations(root)
+    if not is_sin_trabajo_avanzable(session, observations, now):
+        return {"rc": 0, "status": "NO_ASENTADA", "reason": "predicado P10 falso"}
+    missing_preconditions = _generalized_preconditions(session)
+    if missing_preconditions:
+        return {
+            "rc": 2,
+            "status": "BLOQUEADA",
+            "reason": "precondiciones ausentes",
+            "missing": missing_preconditions,
+        }
+    residue_rc, missing = validate_generalized_residue(root, elements)
+    if residue_rc != 0:
+        return {
+            "rc": 2,
+            "status": "BLOQUEADA",
+            "reason": "residuo incompleto",
+            "missing": missing,
+        }
+    return {"rc": 0, "status": "ASENTADA", "listo_required": False, "missing": []}
+
+
+def _generalized_registry_sessions():
+    """Before: CFG.registry apunta al registry del vuelo; During: valida JSON;
+    After: devuelve sesiones o ``None`` sin tocar el fichero."""
+    registry = getattr(CFG, "registry", None)
+    if registry is None or not Path(registry).is_file():
+        return None
+    try:
+        payload = json.loads(Path(registry).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    sessions = payload.get("sessions") if isinstance(payload, dict) else None
+    return (
+        sessions
+        if isinstance(sessions, list)
+        and all(isinstance(item, dict) for item in sessions)
+        else None
+    )
+
+
+def _generalized_session_is_live(session):
+    """Before: registry row; During: usa ``check_cell_conformance.is_activa``
+    para estados ACTIVA y acepta EN_CURSO; After: devuelve vivacidad canónica."""
+    status = str(session.get("status") or "").strip()
+    if status.casefold() in GENERALIZED_SEAT_ACTIVE_STATES:
+        return True
+    try:
+        checker = _load_cell_checker()
+        return checker.is_activa(status)
+    except (AttributeError, ImportError, OSError, RuntimeError):
+        return False
+
+
+def _generalized_session_ticket(session):
+    """Before: fila de registry; During: prioriza ticket y usa code heredado;
+    After: devuelve la identidad que puede resolver una fila de backlog."""
+    for key in ("ticket", "code"):
+        value = session.get(key) if isinstance(session, dict) else None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def check_dependientes_elegibles(out, st):  # noqa: C901 - cruza tres superficies de solo lectura
+    """Before: backlog, archive y registry del vuelo son legibles; During:
+    cruza dependencias con bloqueantes EN_CURSO o terminales archivados; After:
+    emite AVISOs por ``out`` sin mutar ninguna superficie."""
+    del st
+    root = _generalized_project_root()
+    if root is None:
+        out["dependientes_elegibles_ciego"] = "root no resoluble"
+        return []
+    bound, error = ensure_bound(root)
+    if not bound:
+        out["dependientes_elegibles_ciego"] = error or "ticket_prefix no enlazado"
+        return []
+    rows = _generalized_backlog_rows(root)
+    sessions = _generalized_registry_sessions()
+    if sessions is None:
+        out["dependientes_elegibles_ciego"] = "registry no medido"
+        return []
+    live = {
+        _generalized_session_ticket(session): session
+        for session in sessions
+        if _generalized_session_is_live(session)
+        and _generalized_session_ticket(session)
+    }
+    terminal = {}
+    archive = root / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
+    if archive.is_file():
+        try:
+            terminal = _terminal_ticket_states(archive)
+        except (OSError, UnicodeDecodeError, RuntimeError, ValueError):
+            terminal = {}
+    dependency_pattern = _bound_dependency_pattern()
+    starting, closing = [], []
+    for row in rows:
+        dependent = row["ticket"]
+        dependent_session = next(
+            (
+                session
+                for session in sessions
+                if _generalized_session_ticket(session) == dependent
+            ),
+            None,
+        )
+        if dependent_session is None or not _generalized_session_is_live(
+            dependent_session
+        ):
+            continue
+        for blocker in dict.fromkeys(dependency_pattern.findall(row["dependency"])):
+            if blocker in live:
+                starting.append({"dependent": dependent, "blocker": blocker})
+            elif blocker in terminal:
+                closing.append({"dependent": dependent, "blocker": blocker})
+    out["dependiente_elegible"] = starting
+    out["dependiente_elegible_cierre"] = closing
+    found = [
+        (
+            f"dependiente-elegible-{item['dependent']}-{item['blocker']}",
+            "AVISO",
+            f"Dependiente elegible: {item['dependent']}<-{item['blocker']}",
+        )
+        for item in starting
+    ]
+    found.extend(
+        (
+            f"dependiente-elegible-{item['dependent']}-{item['blocker']}-cierre",
+            "AVISO",
+            f"Dependiente elegible por cierre: {item['dependent']}<-{item['blocker']}",
+        )
+        for item in closing
+    )
+    return found
+
+
 def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrato
     """Detect active IM/TR sessions whose integration is not settled.
 
@@ -4174,6 +4991,7 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
     """
     del st
     out["im_sin_asentar_omitidas"] = []
+    out["im_sin_asentar_terminales"] = []
 
     def blind(cause):
         """Return the fixed-key finding for an unreadable measurement.
@@ -4279,6 +5097,16 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
             continue
         if not isinstance(code, str) or not isinstance(status, str):
             return blind("registry no medido")
+        status_folded = status.casefold()
+        if status_folded in {"cancelada", "parada", "fallida"}:
+            out["im_sin_asentar_terminales"].append(
+                {
+                    "code": code,
+                    "status": status_folded,
+                    "threadId": _im_tr_thread_id(session),
+                }
+            )
+            continue
         if status.startswith("ASENTADA"):
             continue
         thread_id = _im_tr_thread_id(session)
@@ -4341,6 +5169,197 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
                 f"TR sin asentar supera tope {TR_TOPE}: {total_tr}",
             )
         )
+    return found
+
+
+def check_im_tr_parado(out, st):  # noqa: C901
+    """Detect active IM/TR threads whose latest turn ended without live work.
+
+    Before: ``CFG.registry`` and ``CFG.store`` identify the flight registry and
+        read-only projection store; ``st`` contains per-thread heartbeat state.
+    During: validate the registry/store schemas, cross latest runs with pending
+        requests and subagent latest runs, then apply contiguous tick thresholds.
+    After: return one finding per stalled thread, or one observable fail-closed
+        finding when an active IM/TR cannot be measured.
+    """
+
+    def blind(cause):
+        out["im_tr_parado_ciego"] = cause
+        return [("im-tr-parado-ciego", "AVISO", f"IM/TR parado ciego: {cause}")]
+
+    if CFG.registry is None or not CFG.registry.is_file():
+        return blind("registry no medido")
+    if CFG.store is None or not CFG.store.is_file():
+        return blind("store no medido")
+    try:
+        registry = json.loads(CFG.registry.read_text(encoding="utf-8"))
+        sessions = registry.get("sessions") if isinstance(registry, dict) else None
+        if not isinstance(sessions, list) or not all(
+            isinstance(item, dict) for item in sessions
+        ):
+            raise ValueError("registry ilegitimo")
+        active = []
+        for session in sessions:
+            code, role, status = (
+                session.get("code"),
+                session.get("role"),
+                session.get("status"),
+            )
+            if not (
+                role in ("implantacion", "triaje")
+                or (isinstance(code, str) and code.startswith(("IM-", "TR-")))
+            ):
+                continue
+            if not isinstance(code, str) or not isinstance(status, str):
+                raise ValueError("registry ilegitimo")
+            if status.startswith("ACTIVA"):
+                thread_id = _im_tr_thread_id(session)
+                if thread_id is None:
+                    raise ValueError("registry thread_id ilegible")
+                active.append((code, thread_id))
+        if not active:
+            return []
+    except (
+        OSError,
+        UnicodeError,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+        RecursionError,
+    ):
+        return blind("registry no medido")
+
+    connection = None
+    try:
+        connection = sqlite3.connect(f"file:{CFG.store}?mode=ro", uri=True, timeout=5.0)
+        connection.row_factory = sqlite3.Row
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        required = {
+            "orchestration_v2_projection_threads": {
+                "thread_id",
+                "deleted_at",
+                "payload_json",
+            },
+            "orchestration_v2_projection_runs": {"thread_id", "status", "ordinal"},
+            "orchestration_v2_projection_subagents": {
+                "thread_id",
+                "child_thread_id",
+                "origin",
+                "status",
+                "completion_delivery_state",
+            },
+            "orchestration_v2_projection_runtime_requests": {
+                "thread_id",
+                "status",
+                "resolved_at",
+            },
+        }
+        for table, wanted in required.items():
+            if table not in tables:
+                raise ValueError(f"store-schema-missing-table:{table}")
+            actual = {
+                row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')
+            }
+            missing = wanted - actual
+            if missing:
+                raise ValueError(
+                    f"store-schema-missing-column:{table}:{sorted(missing)[0]}"
+                )
+        latest = {}
+        for row in connection.execute(
+            "SELECT thread_id, status, ordinal FROM orchestration_v2_projection_runs"
+        ):
+            thread_id, status, ordinal = row
+            if (
+                not isinstance(thread_id, str)
+                or not isinstance(status, str)
+                or isinstance(ordinal, bool)
+                or not isinstance(ordinal, (int, float))
+            ):
+                raise ValueError("run ilegible")
+            if isinstance(ordinal, float) and not ordinal.is_integer():
+                raise ValueError("ordinal de run ilegible")
+            ordinal = int(ordinal)
+            if thread_id not in latest or ordinal > latest[thread_id][0]:
+                latest[thread_id] = (ordinal, status.casefold())
+        pending = {
+            row[0]
+            for row in connection.execute(
+                "SELECT thread_id FROM orchestration_v2_projection_runtime_requests WHERE resolved_at IS NULL AND status = 'pending'"
+            )
+            if isinstance(row[0], str)
+        }
+        children = {thread_id: set() for _, thread_id in active}
+        child_statuses = {}
+        for row in connection.execute(
+            "SELECT thread_id, child_thread_id, origin, status "
+            "FROM orchestration_v2_projection_subagents "
+            "WHERE origin = 'app_owned'"
+        ):
+            parent, child, origin, status = row
+            if not isinstance(parent, str) or not isinstance(child, str):
+                raise ValueError("subagent id ilegible")
+            if not isinstance(origin, str) or not isinstance(status, str):
+                raise ValueError("subagent status ilegible")
+            if origin != "app_owned":
+                continue
+            child_statuses[child] = status.casefold()
+            if parent in children:
+                children[parent].add(child)
+    except (
+        OSError,
+        sqlite3.Error,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+        RecursionError,
+    ):
+        return blind("store no medido")
+    finally:
+        if connection is not None:
+            connection.close()
+
+    found = []
+    now = time.time()
+    for code, thread_id in active:
+        run_status = latest.get(thread_id, (None, ""))[1]
+        child_in_flight = any(
+            latest.get(child, (None, child_statuses.get(child, "")))[1]
+            not in CO_TERMINAL_RUNS
+            for child in children[thread_id]
+        )
+        if (
+            run_status not in CO_TERMINAL_RUNS
+            or thread_id in pending
+            or child_in_flight
+        ):
+            st[f"im_tr_parado_ticks_{thread_id}"] = 0
+            st.pop(f"im_tr_parado_last_ts_{thread_id}", None)
+            continue
+        last_key = f"im_tr_parado_last_ts_{thread_id}"
+        tick_key = f"im_tr_parado_ticks_{thread_id}"
+        previous = st.get(last_key)
+        if isinstance(previous, (int, float)) and not isinstance(previous, bool):
+            elapsed = now - previous
+            ticks = 1 if elapsed > TICK_GAP_MAX_MIN * 60 else st.get(tick_key, 0) + 1
+        else:
+            ticks = 1
+        st[tick_key] = ticks
+        st[last_key] = now
+        if run_status == "failed" or ticks >= DIAG_TICKS:
+            level = "URGENTE" if ticks >= URGENTE_TICKS else "AVISO"
+            found.append(
+                (
+                    f"im-tr-parado-{code}",
+                    level,
+                    f"IM/TR parado: {code} ({thread_id}), ultima run {run_status}",
+                )
+            )
     return found
 
 
@@ -4454,6 +5473,8 @@ def _detect(out, st, only=None):
         "presupuesto-nan": lambda: check_nan_budget(out, st),
         "co-sin-asentar": lambda: check_co_sin_asentar(out, st),
         "im-sin-asentar": lambda: check_im_sin_asentar(out, st),
+        "im-tr-parado": lambda: check_im_tr_parado(out, st),
+        "dependientes-elegibles": lambda: check_dependientes_elegibles(out, st),
         "l6": lambda: check_l6(out),
         "p8-sin-tr": lambda: check_p8_sin_tr(out, st),
         "obligaciones-citadas": lambda: check_obligaciones_citadas(out, st),
@@ -4542,8 +5563,11 @@ def _reconcile(ca, out, found, a):
         or bool(out.get("nan_sources_unconfigured")),
         "co-sin-asentar": out.get("co_sin_asentar_ciego"),
         "im-sin-asentar": out.get("im_sin_asentar_ciego"),
+        "im-tr-parado-": out.get("im_tr_parado_ciego"),
         "hueco-puestos": out.get("hueco_puestos_ciego"),
+        "hueco-ocioso-": out.get("hueco_puestos_ciego"),
         "obligaciones-": out.get("obligaciones_ciego"),
+        "dependiente-elegible-": out.get("dependientes_elegibles_ciego"),
     }
     if out.get("ocio_con_cola_ciego"):
         blind["ocio-con-cola"] = True

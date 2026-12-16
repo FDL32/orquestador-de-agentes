@@ -2722,6 +2722,7 @@ BASE_DETECTOR_NAMES = {
     "presupuesto-nan",
     "co-sin-asentar",
     "obligaciones-citadas",
+    "im-tr-parado",
 }
 
 
@@ -2763,9 +2764,10 @@ def test_m03_resto_de_detectores_sigue_registrado_igual(box):
         "busqueda-huerfana",
         "l6",
         "indexador",
+        "dependientes-elegibles",
     }
     assert set(box.m.DETECTOR_NAMES) == expected
-    assert len(box.m.DETECTOR_NAMES) == len(expected) == 16
+    assert len(box.m.DETECTOR_NAMES) == len(expected) == 18
 
 
 def test_m04_estado_con_eventos_abiertos_retirados_se_resuelven_y_otros_siguen_abiertos(
@@ -3116,6 +3118,274 @@ def test_cola_despachable_cupo_contraste_cuenta(box, monkeypatch):
     assert "OTRO" in found[0][2] and "NO_MEDIDO" in found[0][2]
 
 
+def test_wot184i_m01_flight_imports_the_single_queue_motive_projection(box):
+    """m-01: flight_stall_check consumes tick_trace's canonical projections."""
+    tick_trace = _load(FSC_PATH.parent / "tick_trace.py", "tick_trace_184i_identity")
+    assert box.m.QUEUE_MOTIVES is tick_trace.QUEUE_MOTIVES or set(
+        box.m.QUEUE_MOTIVES
+    ) == set(tick_trace.QUEUE_MOTIVES)
+    assert set(box.m.EAP_QUEUE_MOTIVES) == set(tick_trace.EAP_QUEUE_MOTIVES)
+    assert box.m.parse_queue_motive("SIN_GO")["projection"] == "legacy"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("PREPARACION_DELEGADA IM-1", "OTRO"),
+        ("CONGELACION", "OTRO"),
+        ("COLA_VACIA", "OTRO"),
+    ],
+)
+def test_wot184i_m02_eap_reasons_without_evidence_are_named(box, raw, expected):
+    """m-02/m-03: EAP reasons fail closed and retain the missing source cause."""
+    box.m.CFG = types.SimpleNamespace(
+        ops=box.ops,
+        flight=box.flight,
+        cola=box.cola,
+        encargos_tr=box.flight / "missing-ENCARGOS_TR.json",
+        t3_n=1,
+        registry=box.flight / "missing-registry.json",
+        store=box.root / "missing.sqlite",
+        tick_trace=None,
+    )
+    motive, detail = box.m._queue_reason({"cola_motivo": raw})
+    assert motive == expected
+    assert "NO_MEDIDO" in detail or "ausente" in detail
+
+
+def test_wot184i_m02_eap_sources_are_contrasted(box, monkeypatch):
+    """m-02: each EAP source is required before its same-tick motive is accepted."""
+    delegated = box.root / "delegated.md"
+    delegated.write_text("ok\n", encoding="utf-8")
+    box.m.CFG = types.SimpleNamespace(
+        ops=box.ops,
+        flight=box.flight,
+        cola=box.cola,
+        encargos_tr=box.flight / "ENCARGOS_TR.json",
+        t3_n=1,
+        registry=box.flight / "session_registry.json",
+        store=box.harness_store,
+        tick_trace=None,
+    )
+    (box.m.CFG.encargos_tr).write_text(json.dumps({"encargos": []}), encoding="utf-8")
+    until = dt.datetime.fromtimestamp(
+        box.clock.now + 600, tz=dt.timezone.utc
+    ).isoformat()
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps(
+            {
+                "tipo": "TR",
+                "motivo": "CONGELACION",
+                "texto": "espera declarada",
+                "declarado_por": "CO-1",
+                "declarado_en": dt.datetime.fromtimestamp(
+                    box.clock.now, tz=dt.timezone.utc
+                ).isoformat(),
+                "hasta": until,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    assert box.m._queue_reason(
+        {"cola_motivo": "PREPARACION_DELEGADA IM-1 " + str(delegated)}
+    )[0].startswith("PREPARACION_DELEGADA")
+    assert box.m._queue_reason({"cola_motivo": "COLA_VACIA"})[0] == "COLA_VACIA"
+    freeze = box.m._queue_reason({"cola_motivo": "CONGELACION"})
+    assert freeze[0] == "CONGELACION", freeze
+    monkeypatch.setattr(
+        box.m, "_p8_gap_report", lambda: ({"despachables_tr": 2, "tr_vivos": 2}, [])
+    )
+    assert box.m._queue_reason({"cola_motivo": "SATURADO"})[0] == "SATURADO"
+
+
+def test_wot184i_m02_launch_and_user_block_sources_are_exact(box):
+    """m-02: launch declarations and user blocks use their exact registry sources."""
+    im = _im_tr_session("IM-184I", "im-184i")
+    im["celda_asignacion"] = {
+        "orden": {"messageId": "830f9401-0000-4000-8000-000000000001"}
+    }
+    tr = _im_tr_session("TR-184I", "tr-184i")
+    _p8_registry_and_store(
+        box,
+        [im, tr],
+        [("im-184i", "running", 1), ("tr-184i", "running", 1)],
+    )
+    _im_tr_cfg(box)
+    assert box.m._queue_reason({"cola_motivo": "IM_LANZADO IM-184I"})[0] == (
+        "IM_LANZADO IM-184I"
+    )
+    assert box.m._queue_reason({"cola_motivo": "TR_LANZADO TR-184I"})[0] == (
+        "TR_LANZADO TR-184I"
+    )
+    assert box.m._queue_reason(
+        {"cola_motivo": "BLOQUEO_USUARIO 830f9401-0000-4000-8000-000000000001"}
+    )[0].startswith("BLOQUEO_USUARIO")
+
+
+def test_wot184i_m03_no_medido_is_not_cola_vacia(box):
+    """m-03: NO_MEDIDO <causa> remains its own evidence-backed segment."""
+    path = box.flight / "ENCARGOS_TR.json"
+    box.m.CFG = types.SimpleNamespace(
+        ops=box.ops,
+        flight=box.flight,
+        cola=box.cola,
+        encargos_tr=path,
+        t3_n=1,
+        registry=None,
+        store=None,
+        tick_trace=None,
+    )
+    motive, detail = box.m._queue_reason({"cola_motivo": "NO_MEDIDO fuente_ausente"})
+    assert motive == "NO_MEDIDO fuente_ausente"
+    assert "fuente_ausente" in detail and "NO_MEDIDO" in detail
+    path.write_text(json.dumps({"encargos": []}), encoding="utf-8")
+    motive, detail = box.m._queue_reason({"cola_motivo": "NO_MEDIDO fuente_ausente"})
+    assert motive == "OTRO" and "COLA_VACIA" in detail
+
+
+def test_wot184i_m04_im_streak_and_tr_lane_are_independent(box, monkeypatch):
+    """m-04: IM streak thresholds stay tick-based and TR remains outside the IM detector."""
+    _write_cell_fixtures(box, 1)
+    box.m.CFG.ops = box.ops
+    now = [0.0]
+    monkeypatch.setattr(box.m.time, "time", lambda: now[0])
+    monkeypatch.setattr(box.m, "_rs1_im_dispatchables", lambda: 1)
+    monkeypatch.setattr(box.m, "_rs1_tr_dispatchables", lambda: 99)
+    state = {}
+    assert box.m.check_cola_despachable({}, state) == []
+    now[0] = 600
+    assert box.m.check_cola_despachable({}, state)[0][1] == "AVISO"
+    now[0] = 3600
+    assert box.m.check_cola_despachable({}, state) == []
+    now[0] = 4200
+    assert box.m.check_cola_despachable({}, state)[0][1] == "AVISO"
+
+
+def test_wot184i_m05_legacy_queue_reason_and_v1_behavior_are_preserved(box):
+    """m-05: legacy reasons remain unchanged and v1 trace records stay readable."""
+    box.m.CFG = types.SimpleNamespace(ops=box.ops, tick_trace=None, quota_soft=90)
+    assert box.m._queue_reason({"cola_motivo": "SIN_GO"}) == (
+        "SIN_GO",
+        "motivo SIN_GO",
+    )
+    trace = box.ops / "tick_trace.jsonl"
+    trace.write_text(
+        json.dumps({"v": 1, "ts": "2026-12-09T10:00:00+00:00"}) + "\n", encoding="utf-8"
+    )
+    assert box.m._trace_records()[0]["v"] == 1
+
+
+@pytest.mark.parametrize(
+    ("mutation", "target", "original", "replacement", "assertion"),
+    [
+        (
+            "accepts_sin_ficha",
+            "tick",
+            "if action not in QUEUE_MOTIVE_TABLE:",
+            "if False:",
+            "assert module.parse_queue_motive('SIN_FICHA') is None",
+        ),
+        (
+            "accepts_missing_launch_id",
+            "tick",
+            "if not separator or not remainder or any(char.isspace() for char in remainder):",
+            "if False:",
+            "assert module.parse_queue_motive('IM_LANZADO') is None",
+        ),
+        (
+            "accepts_without_evidence",
+            "flight",
+            'return "OTRO", f"motivo {raw} NO_MEDIDO: {cause}"',
+            'return raw, f"motivo {raw} NO_MEDIDO: {cause}"',
+            "assert module._queue_reason({'cola_motivo': 'PREPARACION_DELEGADA IM-1 C:/missing'})[0] == 'OTRO'",
+        ),
+        (
+            "maps_no_medido_to_cola_vacia",
+            "flight",
+            'if queue.get("estado") == action:',
+            'if queue.get("estado") == "COLA_VACIA":',
+            "assert module._queue_reason({'cola_motivo': 'NO_MEDIDO causa'})[0] == 'OTRO'",
+        ),
+        (
+            "counts_noncontiguous_tick",
+            "flight",
+            "and 0 <= now - previous <= TICK_GAP_MAX_MIN * 60",
+            "and 0 <= now - previous",
+            "st = {}; assert module._hueco_transition(st, 'IM', True, 0) == 'AVISO'; assert module._hueco_transition(st, 'IM', True, 1861) == 'AVISO'",
+        ),
+        (
+            "fails_to_reset_after_gap",
+            "flight",
+            "firsts[kind] = now",
+            "firsts[kind] = firsts.get(kind, now)",
+            "st = {}; module._hueco_transition(st, 'IM', True, 0); module._hueco_transition(st, 'IM', True, 1861); assert st['hueco_puestos_first_tick']['IM'] == 1861",
+        ),
+        (
+            "uses_divergent_vocab_copy",
+            "flight",
+            "QUEUE_MOTIVES = tick_trace.QUEUE_MOTIVES",
+            'QUEUE_MOTIVES = (*tick_trace.QUEUE_MOTIVES, "DIVERGENTE")',
+            "assert set(module.QUEUE_MOTIVES) == set(module.tick_trace.QUEUE_MOTIVES)",
+        ),
+    ],
+)
+def test_wot184i_m06_mutation_controls_are_named_and_discriminating(
+    tmp_path, mutation, target, original, replacement, assertion
+):
+    """m-06: every mutation is red and its restored disposable copy is green."""
+    source_path = FSC_PATH.parent / (
+        "tick_trace.py" if target == "tick" else "flight_stall_check.py"
+    )
+    source = source_path.read_text(encoding="utf-8")
+    assert original in source, mutation
+    mutated_dir = tmp_path / ("mutant_" + mutation)
+    mutated_dir.mkdir()
+    mutated_path = mutated_dir / source_path.name
+    mutated_path.write_text(source.replace(original, replacement, 1), encoding="utf-8")
+    if target == "flight":
+        for sibling in ("check_obligaciones_diferidas.py", "tick_trace.py"):
+            shutil.copy(FSC_PATH.parent / sibling, mutated_dir / sibling)
+    else:
+        shutil.copy(FSC_PATH.parent / "tick_trace.py", mutated_path)
+        mutated_path.write_text(
+            source.replace(original, replacement, 1), encoding="utf-8"
+        )
+    loader = (
+        "import importlib.util, sys, types\n"
+        "from pathlib import Path\n"
+        "path = Path(sys.argv[1])\n"
+        "spec = importlib.util.spec_from_file_location('module', path)\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "sys.modules[spec.name] = module\n"
+        "spec.loader.exec_module(module)\n"
+        + (
+            "module.CFG = types.SimpleNamespace(encargos_tr=Path(sys.argv[2]))\n"
+            if mutation == "maps_no_medido_to_cola_vacia"
+            else ""
+        )
+        + assertion
+    )
+    queue_path = tmp_path / (mutation + "-ENCARGOS_TR.json")
+    queue_path.write_text(json.dumps({"encargos": []}), encoding="utf-8")
+    args = [sys.executable, "-c", loader, str(mutated_path)]
+    if mutation == "maps_no_medido_to_cola_vacia":
+        args.append(str(queue_path))
+    mutant = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert mutant.returncode != 0, mutation
+
+    restored_dir = tmp_path / ("restored_" + mutation)
+    restored_dir.mkdir()
+    restored_path = restored_dir / source_path.name
+    restored_path.write_text(source, encoding="utf-8")
+    if target == "flight":
+        for sibling in ("check_obligaciones_diferidas.py", "tick_trace.py"):
+            shutil.copy(FSC_PATH.parent / sibling, restored_dir / sibling)
+    args[args.index(str(mutated_path))] = str(restored_path)
+    restored = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert restored.returncode == 0, f"{mutation}: {restored.stderr}"
+
+
 def _ocio_fixture(
     box, count=1, ready=True, quota=40, markers=None, pending=False, quota_missing=False
 ):
@@ -3358,12 +3628,14 @@ def test_ocio_con_cola_aviso(box, case):  # noqa: C901 - source cases remain exp
     first = box.m.check_ocio_con_cola(out, st)
     if case == "dos_ticks_im_ready_sin_eventos_emite":
         assert box.tick("--test-detector", "ocio-con-cola").rc == 0
+        box.clock.now += 600
     if case == "solo_un_tick_no_emite":
         assert first == []
         return
     if case == "reinicio_tras_gate_falso":
         out["cola_abiertas"] = 0
         assert box.m.check_ocio_con_cola(dict(out), st) == []
+        box.clock.now += 600
         assert box.m.check_ocio_con_cola(dict(out), st)
         out["cola_abiertas"] = 1
         assert box.m.check_ocio_con_cola(dict(out), st) == []
@@ -3398,6 +3670,83 @@ def test_ocio_con_cola_aviso(box, case):  # noqa: C901 - source cases remain exp
         assert second == []
     if case == "cambio_im_entre_ticks_no_emite":
         assert box.m.check_ocio_con_cola(dict(out), st) == []
+
+
+def test_wot389a_detector_selecciona_lanzable_sin_brief(box, monkeypatch):
+    """a-03: el detector ignora ready_con_brief y consume lanzable."""
+    rows = [
+        {"ticket": "WOT-2026-389a", "lanzable": True, "ready_con_brief": False},
+        {"ticket": "WOT-2026-389b", "lanzable": False, "ready_con_brief": True},
+    ]
+    monkeypatch.setattr(box.m, "_hueco_flight_dir", lambda: box.flight)
+    box.m.CFG = types.SimpleNamespace(
+        cola=box.cola, registry=box.flight / "session_registry.json"
+    )
+    monkeypatch.setattr(
+        box.m,
+        "_load_queue_checker",
+        lambda: types.SimpleNamespace(cola_apta=lambda *_args: rows),
+    )
+
+    candidates, cause = box.m._hueco_queue_detail([])
+
+    assert candidates == "WOT-2026-389a"
+    assert cause is None
+
+
+@pytest.mark.parametrize(
+    ("queue_result", "expected_state"),
+    [
+        ([], "COLA_VACIA"),
+        (OSError("ruta ilegible"), "NO_MEDIDO"),
+        (ValueError("esquema invalido"), "NO_MEDIDO"),
+    ],
+    ids=["cola-vacia", "ruta-ilegible", "excepcion-cargador"],
+)
+def test_wot389a_cola_vacia_y_fallo_son_estados_distintos(
+    box, monkeypatch, queue_result, expected_state
+):
+    """a-06: una medición válida vacía no se confunde con un fallo fail-closed."""
+    monkeypatch.setattr(box.m, "_hueco_flight_dir", lambda: box.flight)
+    box.m.CFG = types.SimpleNamespace(
+        cola=box.cola, registry=box.flight / "session_registry.json"
+    )
+    if isinstance(queue_result, Exception):
+        monkeypatch.setattr(
+            box.m,
+            "_load_queue_checker",
+            lambda: (_ for _ in ()).throw(queue_result),
+        )
+    else:
+        monkeypatch.setattr(
+            box.m,
+            "_load_queue_checker",
+            lambda: types.SimpleNamespace(cola_apta=lambda *_args: queue_result),
+        )
+
+    candidates, cause = box.m._hueco_queue_detail([])
+
+    assert candidates is None
+    assert cause.startswith(expected_state + ":")
+
+
+def test_wot389a_evento_de_plaza_mide_diez_minutos(box, monkeypatch):
+    """a-04/a-05: el aviso depende del timestamp persistido, nunca de ticks."""
+    out, state = _ocio_fixture(box)
+    now = [1000.0]
+    monkeypatch.setattr(box.m.time, "time", lambda: now[0])
+
+    assert box.m.check_ocio_con_cola(out, state) == []
+    assert state["ocio_con_cola_evento_ts"] == 1000.0
+    now[0] = 1599.0
+    assert box.m.check_ocio_con_cola(dict(out), state) == []
+    now[0] = 1600.0
+    assert box.m.check_ocio_con_cola(dict(out), state)
+
+    state_without_event = {"ocio_con_cola_ids": state["ocio_con_cola_ids"]}
+    now[0] = 2600.0
+    assert box.m.check_ocio_con_cola(dict(out), state_without_event) == []
+    assert "ocio_con_cola_evento_ts" in state_without_event
 
 
 def test_ocio_con_cola_filtra_status_y_resolved_at(box):
@@ -3575,11 +3924,13 @@ def test_ocio_con_cola_reconciliacion(box, case):
     if case == "aparicion_desaparicion_recaida":
         measured, state = _ocio_fixture(box)
         assert box.m.check_ocio_con_cola(measured, state) == []
+        box.clock.now += 600
         assert box.m.check_ocio_con_cola(dict(measured), state)
         measured["cola_abiertas"] = 1
         assert box.m.check_ocio_con_cola(dict(measured), state) == []
         measured["cola_abiertas"] = 0
         assert box.m.check_ocio_con_cola(dict(measured), state) == []
+        box.clock.now += 600
         assert box.m.check_ocio_con_cola(dict(measured), state)
     out = (
         {"ocio_con_cola_ciego": "cuota-desconocida"}
@@ -4009,6 +4360,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
         "busqueda-huerfana",
         "l6",
         "indexador",
+        "dependientes-elegibles",
     }
     cases = [
         ("ACTIVO", {"enabled": True, "chat_ids": [111]}, None, []),
@@ -4046,7 +4398,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
             == 0
         )
         assert [call[0][0] for call in calls] == expected_keys
-        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 16
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 18
 
 
 def test_wot248a_tick_sin_marcador_es_identico_a_base_real(
@@ -5873,7 +6225,7 @@ def test_nan_pool_techo_14000_cubre_todas_las_declaraciones_y_frontera(box):
             and isinstance(item.get("limite"), (int, float))
         )
     ]
-    assert len(limites) == 16
+    assert len(limites) == 20
     assert limites == [14000] * len(limites)
     assert config["ensemble_registry"]["uso_maximo_por_tipo"] == {
         "base": 14000,
@@ -6532,6 +6884,25 @@ def test_wot184h_fix5_invalid_launches_type_is_no_medido_not_broken(box):
     assert '"cola_motivo": "NO_MEDIDO"' in result.out
 
 
+def test_wot184i_co292_p8_action_preserves_queue_reader_states(box):
+    """CO-292: bare queue states remain actions, independently of EAP grammar."""
+    sessions = [_im_tr_session("IM-184I-STATE", "im-184i-state")]
+    _p8_registry_and_store(box, sessions)
+    _im_tr_cfg(box)
+    box.m.CFG.t3_n = 1
+    box.monkeypatch.setattr(box.m, "_rs1_measure", lambda: (0, 0))
+    encargos = box.flight / "ENCARGOS_TR.json"
+    for payload, expected in (
+        ("{", "NO_MEDIDO"),
+        (json.dumps({"encargos": []}), "COLA_VACIA"),
+    ):
+        encargos.write_text(payload, encoding="utf-8")
+        box.m.CFG.encargos_tr = encargos
+        report, _found = box.m._p8_gap_report()
+        assert report["cola_motivo"] == expected
+        assert report["accion"] == expected
+
+
 def test_wot184h_m04_t3_n_is_configured_and_rejects_absent_or_non_integer():
     """m-04: T3 N is finite non-negative integer configuration, never editorial."""
     mod = _load()
@@ -6892,6 +7263,122 @@ def test_im_sin_asentar_146f_m04_recibo_profundidad_real(box, tmp_path):
     assert out["im_sin_asentar"] == []
 
 
+@pytest.mark.parametrize("status", ["cancelada", "parada", "fallida"])
+@pytest.mark.parametrize("trigger", ["receipt", "run"])
+def test_im_sin_asentar_146aa_terminales_excluye_recibo_y_run(box, status, trigger):
+    """WOT-2026-146aa: terminales no generan hallazgo con ningún disparador real."""
+    session = _im_tr_session(
+        f"IM-146aa-{status}-{trigger}",
+        f"thread-146aa-{status}-{trigger}",
+        ticket=f"WOT-2026-146aa-{status}-{trigger}",
+        status=status,
+    )
+    run_status = "completed" if trigger == "run" else "running"
+    _im_tr_store(
+        box, [_im_tr_row(session["threadId"])], [(session["threadId"], run_status, 1)]
+    )
+    _im_tr_registry(box, [session])
+    if trigger == "receipt":
+        _im_tr_receipts(box, [session["ticket"]])
+    _im_tr_cfg(box)
+    out = {}
+
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert found == []
+    assert out["im_sin_asentar"] == []
+    assert out["im_sin_asentar_terminales"] == [
+        {"code": session["code"], "status": status, "threadId": session["threadId"]}
+    ]
+
+
+def test_im_sin_asentar_146aa_terminales_casefold_y_status_exacto(box):
+    """WOT-2026-146aa: casefold excluye caja distinta, pero no estados con sufijo."""
+    sessions = [
+        _im_tr_session("IM-146aa-PARADA", "thread-parada", status="PARADA"),
+        _im_tr_session("IM-146aa-CANCELADA", "thread-cancelada", status="Cancelada"),
+        _im_tr_session("IM-146aa-extra", "thread-extra", status="fallida-extra"),
+    ]
+    _im_tr_store(
+        box,
+        [_im_tr_row(session["threadId"]) for session in sessions],
+        [(session["threadId"], "completed", 1) for session in sessions],
+    )
+    _im_tr_registry(box, sessions)
+    _im_tr_cfg(box)
+    out = {}
+
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert {item["code"] for item in out["im_sin_asentar"]} == {"IM-146aa-extra"}
+    assert {
+        item["code"]: item["status"] for item in out["im_sin_asentar_terminales"]
+    } == {
+        "IM-146aa-PARADA": "parada",
+        "IM-146aa-CANCELADA": "cancelada",
+    }
+    assert {item[0] for item in found} == {"im-sin-asentar-IM-146aa-extra"}
+
+
+def test_im_sin_asentar_146aa_activa_sigue_en_sin_asentar(box):
+    """WOT-2026-146aa: ACTIVA con run completada conserva el hallazgo."""
+    session = _im_tr_session("IM-146aa-activa", "thread-activa", status="ACTIVA")
+    _im_tr_store(
+        box, [_im_tr_row(session["threadId"])], [(session["threadId"], "completed", 1)]
+    )
+    _im_tr_registry(box, [session])
+    _im_tr_cfg(box)
+    out = {}
+
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert out["im_sin_asentar"] == [
+        {"code": session["code"], "threadId": session["threadId"], "ticket": None}
+    ]
+    assert out["im_sin_asentar_terminales"] == []
+    assert found[0][0] == "im-sin-asentar-IM-146aa-activa"
+
+
+def test_im_sin_asentar_146aa_terminal_sin_thread_no_es_omitida(box):
+    """WOT-2026-146aa: una terminal sin hilo registra ``None`` y no se omite."""
+    session = _im_tr_session("IM-146aa-sin-thread", None, status="fallida")
+    _im_tr_store(box, [])
+    _im_tr_registry(box, [session])
+    _im_tr_cfg(box)
+    out = {}
+
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert found == []
+    assert out["im_sin_asentar"] == []
+    assert out["im_sin_asentar_omitidas"] == []
+    assert out["im_sin_asentar_terminales"] == [
+        {"code": session["code"], "status": "fallida", "threadId": None}
+    ]
+
+
+def test_im_sin_asentar_146aa_terminales_no_cuentan_para_topes(box):
+    """WOT-2026-146aa: varias terminales no disparan el tope IM/TR."""
+    sessions = [
+        _im_tr_session(f"IM-146aa-cap-{index}", f"thread-cap-{index}", status="fallida")
+        for index in range(3)
+    ]
+    _im_tr_store(
+        box,
+        [_im_tr_row(session["threadId"]) for session in sessions],
+        [(session["threadId"], "completed", 1) for session in sessions],
+    )
+    _im_tr_registry(box, sessions)
+    _im_tr_cfg(box)
+    out = {}
+
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert found == []
+    assert out["im_sin_asentar"] == []
+    assert len(out["im_sin_asentar_terminales"]) == 3
+
+
 def test_im_sin_asentar_146f_m05_ticket_slot_y_frontera(box):
     """m-05: solo el slot posterior a la frontera dispara por el recibo sintetico."""
     sessions = [
@@ -7039,6 +7526,7 @@ def test_im_sin_asentar_146f_omitidas_existe_tambien_en_rutas_ciegas(box):
     out = {}
     found = box.m.check_im_sin_asentar(out, {})
     assert out["im_sin_asentar_omitidas"] == []
+    assert out["im_sin_asentar_terminales"] == []
     assert out["im_sin_asentar_ciego"] == "store no medido"
     assert found[0][:2] == ("im-sin-asentar", "AVISO")
 
@@ -9222,6 +9710,150 @@ def _wot146n_hueco_fixture(box, im_count, tr_count, confirmed=None):
     return sessions
 
 
+def _wot146k_set_evidence(box, session_indexes, *, minutes_ago=0, dates=None):
+    """Add the three lane-B evidence timestamps to selected registry rows."""
+    registry_path = box.flight / "session_registry.json"
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    now = dt.datetime.fromtimestamp(math.floor(box.clock.now), tz=dt.timezone.utc)
+    for session_index in session_indexes:
+        if dates is None:
+            timestamp = (now - dt.timedelta(minutes=minutes_ago)).isoformat()
+            values = {
+                field: {"date": timestamp}
+                for field in ("listo_at", "p28_closed_at", "j5_drained_at")
+            }
+        else:
+            values = {
+                field: {"date": value.isoformat()} for field, value in dates.items()
+            }
+        registry["sessions"][session_index].update(values)
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "missing", [None, "listo_at", "p28_closed_at", "j5_drained_at"]
+)
+def test_wot146k_h02_hueco_ocioso_exige_las_tres_evidencias(box, missing):
+    """h-02: solo las tres evidencias completas declaran hueco ocioso."""
+    timestamp = "2026-12-15T10:00:00+00:00"
+    session = {
+        "code": "IM-0",
+        "listo_at": {"date": timestamp},
+        "p28_closed_at": {"date": timestamp},
+        "j5_drained_at": {"date": timestamp},
+    }
+    if missing is not None:
+        session.pop(missing)
+
+    assert box.m._es_hueco_ocioso(session) is (missing is None)
+
+
+def test_wot146k_h03_reloj_hueco_ocioso_es_la_fecha_maxima(box):
+    """h-03: el reloj ocioso usa la fecha más tardía de las tres."""
+    now = dt.datetime.fromtimestamp(box.clock.now, tz=dt.timezone.utc)
+    dates = {
+        "listo_at": now - dt.timedelta(minutes=120),
+        "p28_closed_at": now - dt.timedelta(minutes=60),
+        "j5_drained_at": now - dt.timedelta(minutes=90),
+    }
+    session = {
+        "code": "IM-0",
+        **{field: {"date": value.isoformat()} for field, value in dates.items()},
+    }
+
+    assert box.m._hueco_ocioso_clock(session) == dates["p28_closed_at"]
+
+
+@pytest.mark.parametrize(
+    ("minutes_ago", "expected_level"),
+    [(59, None), (60, "AVISO"), (239, "AVISO"), (240, "URGENTE")],
+)
+def test_wot146k_h04_alerta_hueco_ocioso_por_umbral(box, minutes_ago, expected_level):
+    """h-04: hueco ocioso avisa a 60 minutos y escala a cuatro horas."""
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+    _wot146k_set_evidence(box, [0], minutes_ago=minutes_ago)
+
+    found = box.m.check_hueco_puestos({}, {})
+    alerts = [item for item in found if item[0] == "hueco-ocioso-IM-0"]
+
+    assert [(item[0], item[1]) for item in alerts] == (
+        [] if expected_level is None else [("hueco-ocioso-IM-0", expected_level)]
+    )
+
+
+def test_wot146k_h05_alerta_hueco_ocioso_escala_en_ticks(box):
+    """h-05: la misma sesión cambia de AVISO a URGENTE al avanzar el reloj."""
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+    _wot146k_set_evidence(box, [0], minutes_ago=60)
+    first = box.m.check_hueco_puestos({}, {})
+    box.clock.now += 180 * 60
+    second = box.m.check_hueco_puestos({}, {})
+
+    assert next(item[1] for item in first if item[0] == "hueco-ocioso-IM-0") == "AVISO"
+    assert (
+        next(item[1] for item in second if item[0] == "hueco-ocioso-IM-0") == "URGENTE"
+    )
+
+
+def test_wot146k_h06_sin_j5_no_excluye_ni_alerta(box):
+    """h-06: sin drenaje J5 la IM sigue trabajando y no tiene alerta propia."""
+    _wot146n_hueco_fixture(box, 1, 2, {"IM-0", "TR-0", "TR-1"})
+    registry_path = box.flight / "session_registry.json"
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    timestamp = dt.datetime.fromtimestamp(box.clock.now, tz=dt.timezone.utc).isoformat()
+    registry["sessions"][0].update(
+        {
+            "listo_at": {"date": timestamp},
+            "p28_closed_at": {"date": timestamp},
+        }
+    )
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+
+    out = {"cola_abiertas": 0}
+    found = box.m.check_hueco_puestos(out, {})
+
+    assert out["hueco_puestos"]["IM"] == 1
+    assert not any(item[0] == "hueco-ocioso-IM-0" for item in found)
+
+
+def test_wot146k_h08_hueco_puestos_im_nace_sin_gate_de_cola(box):
+    """h-08: dos IM ociosas abren el hueco real aunque la cola esté vacía."""
+    _wot146n_hueco_fixture(box, 2, 2, {"IM-0", "IM-1", "TR-0", "TR-1"})
+    _wot146k_set_evidence(box, [0, 1], minutes_ago=0)
+    out = {"cola_abiertas": 0}
+
+    found = box.m.check_hueco_puestos(out, {})
+
+    assert [item[0] for item in found] == ["hueco-puestos-im"]
+    assert out["hueco_puestos"] == {"IM": 2, "TR": 0}
+
+    _wot146n_hueco_fixture(box, 2, 2, {"IM-0", "IM-1", "TR-0", "TR-1"})
+    normal = box.m.check_hueco_puestos({"cola_abiertas": 0}, {})
+    assert not any(item[0] == "hueco-puestos-im" for item in normal)
+
+
+def test_wot146k_h12_reconcile_hueco_ocioso_respeta_ceguera(box):
+    """h-12: la alerta ociosa se limpia al medir y sobrevive si el detector está ciego."""
+    key = "hueco-ocioso-IM-0"
+    box.ca.event(key, "AVISO", None, "hueco", False, False, owner="stall")
+    box.m._reconcile(
+        box.ca,
+        {},
+        [],
+        types.SimpleNamespace(dry_run=False),
+    )
+    assert f"event:{key}" not in box.ca_state()
+
+    box.ca.event(key, "AVISO", None, "hueco", False, False, owner="stall")
+    box.m._reconcile(
+        box.ca,
+        {"hueco_puestos_ciego": "store no medido"},
+        [],
+        types.SimpleNamespace(dry_run=False),
+    )
+    assert f"event:{key}" in box.ca_state()
+
+
 def test_wot146n_b1_hueco_tr_no_depende_de_cola_y_escala(box):
     """B1/R2: un hueco TR avisa, persiste en el siguiente tick y desaparece al cubrirse."""
     _wot146n_hueco_fixture(box, 2, 1, {"IM-0", "IM-1", "TR-0"})
@@ -9251,6 +9883,7 @@ def test_wot146n_b2_candidato_y_cola_no_medida(box, monkeypatch):
                     "ticket": "WOT-2026-146n",
                     "apta": True,
                     "tiene_brief": True,
+                    "lanzable": True,
                     "flt_conocido": True,
                     "flt_conflicto": False,
                 }
@@ -9266,7 +9899,7 @@ def test_wot146n_b2_candidato_y_cola_no_medida(box, monkeypatch):
 
     monkeypatch.setattr(box.m, "_load_queue_checker", lambda: QueueEmpty())
     found = box.m.check_hueco_puestos({}, {})
-    assert "cola medida: sin candidato IM-ready" in found[0][2]
+    assert "cola medida: sin candidato lanzable" in found[0][2]
 
     monkeypatch.setattr(
         box.m,
@@ -9274,7 +9907,7 @@ def test_wot146n_b2_candidato_y_cola_no_medida(box, monkeypatch):
         lambda: (_ for _ in ()).throw(ValueError("cola rota")),
     )
     found = box.m.check_hueco_puestos({}, {})
-    assert "NO_MEDIDA" in found[0][2] and "cola rota" in found[0][2]
+    assert "NO_MEDIDO" in found[0][2] and "cola rota" in found[0][2]
 
 
 def test_wot146n_c6_cola_no_medida_nombra_im_sin_ticket(box, monkeypatch):
@@ -9294,7 +9927,7 @@ def test_wot146n_c6_cola_no_medida_nombra_im_sin_ticket(box, monkeypatch):
 
     monkeypatch.setattr(box.m, "_load_queue_checker", lambda: QueueEmpty())
     found = box.m.check_hueco_puestos({}, {})
-    assert "NO_MEDIDA" in found[0][2] and "IM-0" in found[0][2]
+    assert "NO_MEDIDO" in found[0][2] and "IM-0" in found[0][2]
 
 
 @pytest.mark.parametrize(
@@ -9380,6 +10013,119 @@ def test_wot146n_b3_motivo_vigente_silencia_y_se_imprime(box, capsys):
     )
     assert box.m.check_hueco_puestos({}, {}) == []
     assert "COLA_VACIA" in capsys.readouterr().out
+
+
+def _wot146o_motive(box, kind, *, until=None, declarado_en=None, **changes):
+    """Build one new-form HUECO_MOTIVO entry anchored to the box clock."""
+    now = dt.datetime.fromtimestamp(box.clock.now, tz=dt.timezone.utc)
+    payload = {
+        "motivo": "COLA_VACIA",
+        "texto": f"sin {kind.casefold()}",
+        "declarado_por": "CO-1",
+        "hasta": (now + dt.timedelta(minutes=30)).isoformat(),
+        "declarado_en": now.isoformat(),
+    }
+    if until is not None:
+        payload["hasta"] = until
+    if declarado_en is not None:
+        payload["declarado_en"] = declarado_en
+    payload.update(changes)
+    return payload
+
+
+def test_wot146o_o01_motivos_nuevos_silencian_im_y_tr_y_se_imprimen(
+    box, capsys, monkeypatch
+):
+    """o-01/o-04: la forma nueva silencia ambos tipos y deja una linea por tipo."""
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0", "TR-0"})
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps(
+            {
+                "IM": _wot146o_motive(box, "IM"),
+                "TR": _wot146o_motive(box, "TR"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert box.m.check_hueco_puestos({}, {}) == []
+    lines = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("HUECO_MOTIVO ")
+    ]
+    assert len(lines) == 2
+    assert {line.split()[1] for line in lines} == {"IM", "TR"}
+
+
+@pytest.mark.parametrize(
+    "changes, expected_cause",
+    [
+        ({"hasta": "2020-01-01T00:00:00+00:00"}, "caducado"),
+        ({"motivo": "NOPE"}, "motivo invalido"),
+        ({"texto": "   "}, "texto vacio"),
+        (
+            {
+                "hasta": "2026-12-08T11:01:00+00:00",
+                "declarado_en": "2026-12-08T10:00:00+00:00",
+            },
+            "plazo",
+        ),
+    ],
+)
+def test_wot146o_o02_rechaza_motivo_nuevo_por_tipo(
+    box, monkeypatch, changes, expected_cause
+):
+    """o-02: una declaracion nueva invalida solo deja sin silenciar su tipo."""
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    box.clock.now = dt.datetime(2026, 12, 8, 10, 0, tzinfo=dt.timezone.utc).timestamp()
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0", "TR-0"})
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps(
+            {
+                "IM": _wot146o_motive(box, "IM", **changes),
+                "TR": _wot146o_motive(box, "TR"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = box.m.check_hueco_puestos({}, {})
+    assert [item[0] for item in result] == ["hueco-puestos-im"]
+    assert expected_cause in result[0][2]
+
+
+def test_wot146o_o03_motivo_legado_conserva_su_tipo(box, monkeypatch):
+    """o-03: la forma legada sigue silenciando exclusivamente el tipo declarado."""
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0", "TR-0"})
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps({"tipo": "TR", **_wot146o_motive(box, "TR")}),
+        encoding="utf-8",
+    )
+
+    result = box.m.check_hueco_puestos({}, {})
+    assert [item[0] for item in result] == ["hueco-puestos-im"]
+
+
+@pytest.mark.parametrize(
+    "declared_kind, expected_gap",
+    [("IM", "hueco-puestos-tr"), ("TR", "hueco-puestos-im")],
+)
+def test_wot146o_co283_clave_ausente_no_silencia_otro_tipo(
+    box, monkeypatch, declared_kind, expected_gap
+):
+    """CO-283: una clave nueva ausente se comporta como motivo ausente."""
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    _wot146n_hueco_fixture(box, 1, 1, {"IM-0", "TR-0"})
+    (box.flight / "HUECO_MOTIVO.json").write_text(
+        json.dumps({declared_kind: _wot146o_motive(box, declared_kind)}),
+        encoding="utf-8",
+    )
+
+    result = box.m.check_hueco_puestos({}, {})
+    assert [item[0] for item in result] == [expected_gap]
 
 
 def test_wot146n_b4_detector_normal_y_self_check(box):
@@ -9578,7 +10324,7 @@ def test_wot146n_fila_historica_sin_ticket_no_declara_no_medida(box, monkeypatch
 
     monkeypatch.setattr(box.m, "_load_queue_checker", lambda: Queue())
     detail = box.m.check_hueco_puestos({}, {})[0][2]
-    assert "cola medida: sin candidato IM-ready" in detail
+    assert "cola medida: sin candidato lanzable" in detail
     assert "IM-VIEJA" not in detail
 
 
@@ -9994,4 +10740,573 @@ def test_wot146n_cola_con_error_inesperado_es_no_medida(box, monkeypatch):
 
     monkeypatch.setattr(box.m, "_load_queue_checker", boom)
     found = box.m.check_hueco_puestos({}, {})
-    assert "NO_MEDIDA" in found[0][2] and "cargador roto" in found[0][2]
+    assert "NO_MEDIDO" in found[0][2] and "cargador roto" in found[0][2]
+
+
+def _im_tr_parado_fixture(
+    box,
+    *,
+    run_status="completed",
+    child_status=None,
+    child_run_status=None,
+    pending=False,
+):
+    """Before: ``box`` supplies a flight clock and temporary paths.
+    During: create a real projection store with the detector's required schema.
+    After: return the configured module and store for direct detector assertions.
+    """
+    db = box.root / "im-tr-parado.sqlite"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, deleted_at TEXT, payload_json TEXT);"
+        "CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, status TEXT, ordinal INTEGER);"
+        "CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT, origin TEXT, status TEXT, completion_delivery_state TEXT);"
+        "CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, status TEXT, resolved_at TEXT);"
+    )
+    payload = json.dumps({"lineage": {"parentThreadId": "im:184"}})
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?)",
+        ("im:184", payload),
+    )
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)",
+        ("im:184", run_status),
+    )
+    if child_status is not None:
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES (?, NULL, ?)",
+            ("child:184", json.dumps({"lineage": {"parentThreadId": "im:184"}})),
+        )
+        if child_run_status is not None:
+            connection.execute(
+                "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)",
+                ("child:184", child_run_status),
+            )
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, NULL)",
+            ("im:184", "child:184", "app_owned", child_status),
+        )
+    if pending:
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('im:184', 'pending', NULL)"
+        )
+    connection.commit()
+    connection.close()
+    registry = box.flight / "session_registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {
+                        "code": "IM-184",
+                        "role": "implantacion",
+                        "status": "ACTIVA",
+                        "threadId": "im:184",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    box.m.CFG = types.SimpleNamespace(store=db, registry=registry)
+    return db
+
+
+def test_im_tr_parado_detecta_ultima_run_terminal_sin_hijo(box, monkeypatch):
+    """DoD (a): una IM activa sin trabajo en vuelo aparece tras dos ticks."""
+    _im_tr_parado_fixture(box)
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    state, out = {}, {}
+    assert box.m.check_im_tr_parado(out, state) == []
+    box.clock.now += 61
+    found = box.m.check_im_tr_parado(out, state)
+    assert found[0][0] == "im-tr-parado-IM-184"
+
+
+def test_im_tr_parado_escalera_y_reinicio_por_brecha(box, monkeypatch):
+    """DoD (b): AVISO/URGENTE y reinicio después de una brecha."""
+    _im_tr_parado_fixture(box)
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    state, out = {}, {}
+    for _ in range(2):
+        box.m.check_im_tr_parado(out, state)
+        box.clock.now += 61
+    assert state["im_tr_parado_ticks_im:184"] == 2
+    box.m.check_im_tr_parado(out, state)
+    box.clock.now += 61
+    box.m.check_im_tr_parado(out, state)
+    box.clock.now += 61
+    found = box.m.check_im_tr_parado(out, state)
+    assert found[0][1] == "URGENTE"
+    box.clock.now += box.m.TICK_GAP_MAX_MIN * 60 + 1
+    box.m.check_im_tr_parado(out, state)
+    assert state["im_tr_parado_ticks_im:184"] == 1
+
+
+def test_im_tr_parado_failed_avisa_en_primera_lectura(box, monkeypatch):
+    """DoD (c): ``failed`` no espera la escalera."""
+    _im_tr_parado_fixture(box, run_status="failed")
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    assert box.m.check_im_tr_parado({}, {})[0][1] == "AVISO"
+
+
+def test_im_tr_parado_no_marca_con_hijo_en_vuelo(box, monkeypatch):
+    """CO-293/IM-478: hijo running impide el falso positivo."""
+    _im_tr_parado_fixture(box, child_status="running", child_run_status="running")
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    assert box.m.check_im_tr_parado({}, {}) == []
+
+
+def test_im_tr_parado_hijo_sin_run_usa_status_proyectado(box, monkeypatch):
+    """Un hijo sin fila en runs usa el status real de subagents, no queda colgado."""
+    _im_tr_parado_fixture(box, child_status="completed")
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    state, out = {}, {}
+    assert box.m.check_im_tr_parado(out, state) == []
+    box.clock.now += 61
+    assert box.m.check_im_tr_parado(out, state)[0][0] == "im-tr-parado-IM-184"
+
+
+def test_im_tr_parado_ignora_ruido_provider_native_ilegible(box, monkeypatch):
+    """Una fila provider_native con hijo NULL no ciega las filas app_owned."""
+    db = _im_tr_parado_fixture(box)
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_subagents "
+        "(thread_id, child_thread_id, origin, status, completion_delivery_state) "
+        "VALUES ('provider-parent', NULL, 'provider_native', NULL, NULL)"
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setattr(box.m.time, "time", lambda: box.clock.now)
+    out, state = {}, {}
+    assert box.m.check_im_tr_parado(out, state) == []
+    assert "im_tr_parado_ciego" not in out
+    box.clock.now += 61
+    assert box.m.check_im_tr_parado(out, state)[0][0] == "im-tr-parado-IM-184"
+
+
+@pytest.mark.parametrize("kind", ["missing-store", "missing-subagents", "bad-registry"])
+def test_im_tr_parado_fail_closed_observable(box, kind):
+    """DoD (e): ausencia o ilegibilidad no produce silencio."""
+    db = _im_tr_parado_fixture(box)
+    if kind == "missing-store":
+        box.m.CFG.store = box.root / "missing.sqlite"
+    elif kind == "missing-subagents":
+        connection = sqlite3.connect(db)
+        connection.execute("DROP TABLE orchestration_v2_projection_subagents")
+        connection.commit()
+        connection.close()
+    else:
+        box.m.CFG.registry.write_text("{", encoding="utf-8")
+    out = {}
+    found = box.m.check_im_tr_parado(out, {})
+    assert found[0][0] == "im-tr-parado-ciego" and out["im_tr_parado_ciego"]
+
+
+def test_im_tr_parado_sano_no_cambia_y_self_check(box, monkeypatch):
+    """DoD (f): sin IM/TR activas no hay salida adicional y self-check sigue verde."""
+    box.m.CFG = types.SimpleNamespace(
+        store=box.harness_store, registry=box.flight / "session_registry.json"
+    )
+    assert box.m.check_im_tr_parado({}, {}) == []
+    assert "im-tr-parado" in box.m.DETECTOR_NAMES
+    assert box.tick("--self-check", ops=False).rc == 0
+
+
+def _wot146v_bind(box, monkeypatch):
+    """Prepare a destino hermeticamente y enlaza el contrato de backlog real."""
+    import scripts.check_backlog_contract as backlog_contract
+
+    destino = box.root / "destino-146v"
+    (destino / ".agent" / "runtime" / "archive").mkdir(parents=True)
+    (destino / ".agent" / "collaboration").mkdir(parents=True)
+    backlog_contract.bind_ticket_prefix("WOT")
+    monkeypatch.setattr(box.m, "ensure_bound", lambda _root: (True, None))
+    monkeypatch.setattr(box.m, "_generalized_project_root", lambda: destino)
+    return destino
+
+
+def _wot146v_session(now, *, session_id="thread-146v", **overrides):
+    session = {
+        "threadId": session_id,
+        "active_turn": False,
+        "tool_call_in_progress": False,
+        "next_external_wait_at": dt.datetime.fromtimestamp(
+            now + 2 * 60 * 60 + 1, tz=dt.timezone.utc
+        ).isoformat(),
+        "j5_drained_at": {"date": "2026-12-16T10:00:00+00:00"},
+        "worktree_in_custody": True,
+        "trigger_written": True,
+    }
+    session.update(overrides)
+    return session
+
+
+def _wot146v_write_backlog(destino, rows):
+    header = (
+        "## Vista rapida\n\n"
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+    )
+    (destino / ".agent" / "collaboration" / "backlog.md").write_text(
+        header + "\n".join(rows) + "\n", encoding="utf-8"
+    )
+
+
+def test_wot146v_v01_predicado_tres_condiciones_y_umbral(box, monkeypatch):
+    """v-01: 1h59 no entra, 2h01 entra y cada condición corta por separado."""
+    destino = _wot146v_bind(box, monkeypatch)
+    now = 1_000_000.0
+    observations = [{"session_id": "thread-146v", "marker_type": "NADA"}]
+    base = _wot146v_session(now)
+    assert box.m.is_sin_trabajo_avanzable(base, observations, now) is True
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            _wot146v_session(now, next_external_wait_seconds=2 * 60 * 60 - 60),
+            observations,
+            now,
+        )
+        is False
+    )
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            _wot146v_session(now, next_external_wait_seconds=2 * 60 * 60 + 60),
+            observations,
+            now,
+        )
+        is True
+    )
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            _wot146v_session(now, active_turn=True), observations, now
+        )
+        is False
+    )
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            base, [{"session_id": "thread-146v", "marker_type": "HECHO"}], now
+        )
+        is False
+    )
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            _wot146v_session(now, next_external_wait_at=None), observations, now
+        )
+        is False
+    )
+    assert not (destino / ".agent" / "runtime" / "espera_observations.json").exists()
+
+
+def test_wot146v_v01_lee_ultimo_marker_entre_archive_y_vivo(box, monkeypatch):
+    """v-01: el registro vivo prevalece sobre el histórico rotado por timestamp."""
+    destino = _wot146v_bind(box, monkeypatch)
+    archive = destino / ".agent" / "runtime" / "archive" / "espera_observations.json"
+    live = destino / ".agent" / "runtime" / "espera_observations.json"
+    archive.write_text(
+        json.dumps(
+            {
+                "session_id": "thread-146v",
+                "marker_type": "HECHO",
+                "ts": "2026-12-16T09:00:00+00:00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    live.write_text(
+        json.dumps(
+            {
+                "session_id": "thread-146v",
+                "marker_type": "NADA",
+                "ts": "2026-12-16T10:00:00+00:00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    now = dt.datetime.fromisoformat("2026-12-16T10:00:00+00:00").timestamp()
+    assert box.m.read_espera_observations(destino)[-1]["marker_type"] == "NADA"
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            _wot146v_session(now), box.m.read_espera_observations(destino), now
+        )
+        is True
+    )
+
+
+def test_wot146v_v02_residuo_obligatorio_y_asiento_sin_listo(box, monkeypatch):
+    """v-02: no residuo bloquea; residuo completo permite ASENTADA sin LISTO."""
+    destino = _wot146v_bind(box, monkeypatch)
+    now = 1_000_000.0
+    observations = [{"session_id": "thread-146v", "marker_type": "NADA"}]
+    session = _wot146v_session(now)
+    observation_path = destino / ".agent" / "runtime" / "espera_observations.json"
+    observation_path.write_text(json.dumps(observations[0]) + "\n", encoding="utf-8")
+    blocked = box.m.generalized_seat_decision(destino, session, [], now)
+    assert blocked["rc"] == 2
+    assert blocked["status"] == "BLOQUEADA"
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-001a | elemento-1 | code | pending | WOT-2026-002a | test | condition:liberado |"
+        ],
+    )
+    accepted = box.m.generalized_seat_decision(destino, session, ["WOT-2026-001a"], now)
+    assert accepted == {
+        "rc": 0,
+        "status": "ASENTADA",
+        "listo_required": False,
+        "missing": [],
+    }
+
+
+def test_wot146v_v03_residuo_nombra_elemento_sin_fila(box, monkeypatch):
+    """v-03: una de dos declaraciones sin fila viva se nombra explícitamente."""
+    destino = _wot146v_bind(box, monkeypatch)
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-003a | elemento-1 | code | pending | WOT-2026-004a | test | condition:liberado |"
+        ],
+    )
+    rc, missing = box.m.validate_generalized_residue(
+        destino, ["WOT-2026-003a", "WOT-2026-005a"]
+    )
+    assert rc == 2
+    assert missing == ["WOT-2026-005a"]
+
+
+@pytest.mark.parametrize(
+    "dependency,reactivation,expected",
+    [
+        ("", "", False),
+        ("WOT-2026-010a", "pendiente", False),
+        ("WOT-2026-010a", "condition:desbloqueo", True),
+    ],
+)
+def test_wot146v_v04_vinculo_al_motivo(
+    box, monkeypatch, dependency, reactivation, expected
+):
+    """v-04: solo dependencia + Reactivation estructurada admiten el residuo."""
+    destino = _wot146v_bind(box, monkeypatch)
+    _wot146v_write_backlog(
+        destino,
+        [
+            f"| Alta | WOT-2026-006a | elemento | code | pending | {dependency} | test | {reactivation} |"
+        ],
+    )
+    rc, missing = box.m.validate_generalized_residue(destino, ["WOT-2026-006a"])
+    assert (rc == 0) is expected
+    assert bool(missing) is (not expected)
+
+
+def _wot146v_registry(box, sessions):
+    registry = box.flight / "session_registry.json"
+    registry.write_text(json.dumps({"sessions": sessions}), encoding="utf-8")
+    box.m.CFG = types.SimpleNamespace(
+        registry=registry, cola=box.cola, store=box.harness_store
+    )
+
+
+def test_wot146v_v05_disparo_al_arrancar_solo_bloqueante_en_curso(box, monkeypatch):
+    """v-05: bloqueante EN_CURSO emite AVISO; pending sin sesión no emite."""
+    destino = _wot146v_bind(box, monkeypatch)
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-011a | dependiente | code | pending | WOT-2026-012a | test | condition:run |"
+        ],
+    )
+    _wot146v_registry(
+        box,
+        [
+            {"ticket": "WOT-2026-011a", "status": "EN_CURSO"},
+            {"ticket": "WOT-2026-012a", "status": "EN_CURSO"},
+        ],
+    )
+    found = box.m.check_dependientes_elegibles({}, {})
+    assert found[0][:2] == (
+        "dependiente-elegible-WOT-2026-011a-WOT-2026-012a",
+        "AVISO",
+    )
+    _wot146v_registry(box, [{"ticket": "WOT-2026-011a", "status": "EN_CURSO"}])
+    assert box.m.check_dependientes_elegibles({}, {}) == []
+
+
+def test_wot146v_v06_disparo_al_cerrar_archivo(box, monkeypatch):
+    """v-06: bloqueante terminal en archive avisa al dependiente vivo."""
+    destino = _wot146v_bind(box, monkeypatch)
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-013a | dependiente | code | pending | WOT-2026-014a | test | condition:closed |"
+        ],
+    )
+    archive = destino / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_text("| WOT-2026-014a | completed | cierre |\n", encoding="utf-8")
+    _wot146v_registry(box, [{"ticket": "WOT-2026-013a", "status": "EN_CURSO"}])
+    found = box.m.check_dependientes_elegibles({}, {})
+    assert found[0][:2] == (
+        "dependiente-elegible-WOT-2026-013a-WOT-2026-014a-cierre",
+        "AVISO",
+    )
+
+
+def test_wot146v_f1_fallback_real_encuentra_backlog_y_dependiente(box, monkeypatch):
+    """F1: la raiz derivada de una flight_dir real no duplica ``.agent``."""
+    import scripts.check_backlog_contract as backlog_contract
+
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    destino = box.root / "destino-real"
+    flight_dir = destino / ".agent" / "runtime" / "flight" / "vuelo-real"
+    backlog_dir = destino / ".agent" / "collaboration"
+    backlog_dir.mkdir(parents=True)
+    flight_dir.mkdir(parents=True)
+    backlog = (
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| Alta | WOT-2026-101a | dependiente | code | pending | WOT-2026-102a | test | condition:run |\n"
+    )
+    (backlog_dir / "backlog.md").write_text(backlog, encoding="utf-8")
+    registry = flight_dir / "session_registry.json"
+    registry.write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {"ticket": "WOT-2026-101a", "status": "EN_CURSO"},
+                    {"ticket": "WOT-2026-102a", "status": "EN_CURSO"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    cola = flight_dir / "diseno" / "COLA_PARA_USUARIO.md"
+    cola.parent.mkdir()
+    cola.write_text("# cola\n", encoding="utf-8")
+    backlog_contract.bind_ticket_prefix("WOT")
+    box.m.CFG = types.SimpleNamespace(cola=cola, registry=registry)
+
+    root = box.m._generalized_project_root()
+    assert root == destino.resolve()
+    assert box.m._generalized_backlog_rows(root)[0]["ticket"] == "WOT-2026-101a"
+    found = box.m.check_dependientes_elegibles({}, {})
+    assert found[0][0] == "dependiente-elegible-WOT-2026-101a-WOT-2026-102a"
+
+
+def test_wot146v_f2_claves_por_par_y_reconcile_limpia_recaida(box, monkeypatch):
+    """F2: cada par tiene una clave propia y la reconciliacion la resuelve."""
+    destino = _wot146v_bind(box, monkeypatch)
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-103a | dependiente-1 | code | pending | WOT-2026-104a | test | condition:run |",
+            "| Alta | WOT-2026-105a | dependiente-2 | code | pending | WOT-2026-106a | test | condition:run |",
+        ],
+    )
+    _wot146v_registry(
+        box,
+        [
+            {"ticket": "WOT-2026-103a", "status": "EN_CURSO"},
+            {"ticket": "WOT-2026-104a", "status": "EN_CURSO"},
+            {"ticket": "WOT-2026-105a", "status": "EN_CURSO"},
+            {"ticket": "WOT-2026-106a", "status": "EN_CURSO"},
+        ],
+    )
+    found = box.m.check_dependientes_elegibles({}, {})
+    keys = {item[0] for item in found}
+    assert keys == {
+        "dependiente-elegible-WOT-2026-103a-WOT-2026-104a",
+        "dependiente-elegible-WOT-2026-105a-WOT-2026-106a",
+    }
+    first_key = "dependiente-elegible-WOT-2026-103a-WOT-2026-104a"
+    box.ca.event(first_key, "AVISO", None, "test", False, False, owner="stall")
+    box.m._reconcile(
+        box.ca,
+        {},
+        [item for item in found if item[0] != first_key],
+        types.SimpleNamespace(dry_run=False),
+    )
+    assert f"event:{first_key}" not in box.ca_state()
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["j5_drained_at", "worktree_in_custody", "trigger_written"],
+)
+def test_wot146v_v07_precondiciones_vigentes(box, monkeypatch, field):
+    """v-07: cada precondición ausente bloquea un asiento que sí cumple P10."""
+    destino = _wot146v_bind(box, monkeypatch)
+    now = 1_000_000.0
+    (destino / ".agent" / "runtime" / "espera_observations.json").write_text(
+        json.dumps({"session_id": "thread-146v", "marker_type": "NADA"}) + "\n",
+        encoding="utf-8",
+    )
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-015a | elemento | code | pending | WOT-2026-016a | test | condition:run |"
+        ],
+    )
+    session = _wot146v_session(now, **{field: False})
+    decision = box.m.generalized_seat_decision(destino, session, ["WOT-2026-015a"], now)
+    assert decision["rc"] == 2
+    assert decision["status"] == "BLOQUEADA"
+
+
+def test_wot146v_v08_asentada_no_viva_reactivada_si_viva(box, monkeypatch):
+    """v-08: el predicado de vivacidad canonico excluye ASENTADA y recupera ACTIVA."""
+    _wot146v_bind(box, monkeypatch)
+    assert box.m._generalized_session_is_live({"status": "ASENTADA"}) is False
+    assert box.m._generalized_session_is_live({"status": "ACTIVA"}) is True
+    assert box.m._generalized_session_is_live({"status": "EN_CURSO"}) is True
+
+
+def test_wot146v_v09_reutiliza_helpers_y_no_duplica_regex(box):
+    """v-09: el módulo importa helpers y no contiene otra regex de dependencia."""
+    import inspect
+
+    source = inspect.getsource(box.m)
+    assert "check_backlog_contract" in source
+    assert "ensure_bound" in source
+    assert "_validate_reactivation" in source
+    assert "_require(_DEPENDS_ON_ID_RE)" in source
+    assert 're.compile(rf"(?<![\\w-])' not in source
+
+
+def test_wot146v_cableado_en_detect_y_test_detector(box):
+    """El detector nuevo esta en DETECTOR_NAMES, igual que sus hermanos
+    (hueco-puestos, co-sin-asentar, im-sin-asentar): accesible por
+    --test-detector y por el tick normal (--self-check), sin una segunda
+    ruta de invocacion paralela al ciclo ya cableado de ``_detect``."""
+    assert "dependientes-elegibles" in box.m.DETECTOR_NAMES
+    result = box.tick("--test-detector", "dependientes-elegibles")
+    assert result.rc == 0
+    assert "test-detector: dependientes-elegibles" in result.out
+    assert box.tick("--self-check", ops=False).rc == 0
+
+
+def test_wot146v_f4_ciego_no_reconcilia_aviso_previo(box, monkeypatch):
+    """F4 (lente deepseek, ronda 2): un tick sin registry/root medibles marca
+    ciego y NO borra un AVISO dependiente-elegible previo, igual que
+    busqueda-huerfana/im-sin-asentar con sus propios *_ciego."""
+    monkeypatch.setattr(box.m, "_generalized_registry_sessions", lambda: None)
+    monkeypatch.setattr(
+        box.m, "_generalized_project_root", lambda: box.root / "destino-ciego"
+    )
+    box.ca.event(
+        "dependiente-elegible-WOT-2026-201a-WOT-2026-202a",
+        "AVISO",
+        None,
+        "active",
+        False,
+        False,
+        owner="stall",
+    )
+    out = {}
+    found = box.m.check_dependientes_elegibles(out, {})
+    assert found == []
+    assert out["dependientes_elegibles_ciego"] == "registry no medido"
+    box.m._reconcile(box.ca, out, found, types.SimpleNamespace(dry_run=False))
+    assert "event:dependiente-elegible-WOT-2026-201a-WOT-2026-202a" in box.ca_state()

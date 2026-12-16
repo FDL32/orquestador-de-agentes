@@ -35,6 +35,16 @@ def _load_filter():
 flo = _load_filter()
 
 
+def test_detect_self_declared_utc_finds_start_and_end_markers():
+    assert flo.detect_self_declared_utc("Inicio UTC: 2026-12-09T10:00Z\nFin UTC: ahora")
+
+
+def test_detect_self_declared_utc_ignores_unrelated_text():
+    assert (
+        flo.detect_self_declared_utc("La lente comenzó y terminó correctamente.") == []
+    )
+
+
 def _receipt(path: str, *, verdict: str) -> str:
     """Salida de lente con bloque ```receipt (el schema que valida el reuso)."""
     return (
@@ -147,6 +157,17 @@ def _cite(path: str, line: int, quote: str, *, verdict: str) -> str:
     return f"{verdict}\n\n```cite\npath: {path}\nline: {line}\nquote: {quote}\n```\n"
 
 
+def _cite_list(
+    path: str, line: int, quote: str, *, verdict: str, marker: str = "-"
+) -> str:
+    """Salida de lente con claves del bloque cite como lista Markdown."""
+    return (
+        f"{verdict}\n\n```cite\n"
+        f"{marker} path: {path}\n{marker} line: {line}\n{marker} quote: {quote}\n"
+        "```\n"
+    )
+
+
 @pytest.fixture
 def cite_repo(tmp_path: Path) -> Path:
     """Arbol con un fichero de contenido conocido para verificar quotes."""
@@ -156,6 +177,84 @@ def cite_repo(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     return tmp_path
+
+
+@pytest.mark.parametrize("marker", ["-", "*", "+"])
+def test_266d_markdown_list_cite_with_verified_quote_is_accepted(
+    cite_repo: Path, marker: str
+):
+    """WOT-2026-266d: las tres listas Markdown validas siguen siendo evidencia."""
+    text = _cite_list(
+        "scripts/real_module.py",
+        2,
+        "DEFAULT_ENCODING",
+        verdict="Incorrecto: la premisa es falsa y falla el encoding.",
+        marker=marker,
+    )
+
+    accepted, reason, problems = flo.filter_lens_output(text, cite_repo, cite_only=True)
+
+    assert accepted is True, (reason, problems)
+    assert reason == "accepted"
+
+
+@pytest.mark.parametrize(
+    ("path", "line", "quote", "problem"),
+    [
+        (
+            "scripts/no_existe.py",
+            2,
+            "DEFAULT_ENCODING",
+            "does not resolve",
+        ),
+        (
+            "scripts/real_module.py",
+            99,
+            "DEFAULT_ENCODING",
+            "out of range",
+        ),
+        (
+            "scripts/real_module.py",
+            2,
+            "mock_subprocess",
+            "quote not found",
+        ),
+    ],
+)
+def test_266d_markdown_list_fabricated_cite_is_discarded(
+    cite_repo: Path, path: str, line: int, quote: str, problem: str
+):
+    """WOT-2026-266d: la forma de lista no relaja ninguna validacion."""
+    text = _cite_list(
+        path,
+        line,
+        quote,
+        verdict="Incorrecto: la premisa es falsa y falla el modulo.",
+    )
+
+    accepted, reason, problems = flo.filter_lens_output(text, cite_repo, cite_only=True)
+
+    assert accepted is False
+    assert reason == "fabricated_citation"
+    assert any(problem in item for item in problems), problems
+
+
+def test_266d_markdown_list_verified_cite_is_not_no_contribution(
+    cite_repo: Path,
+):
+    """Una cita de lista verificable no fuerza relanzamiento por falta de aporte."""
+    text = _cite_list(
+        "scripts/real_module.py",
+        2,
+        "DEFAULT_ENCODING",
+        verdict="Incorrecto: la premisa es falsa.",
+    )
+
+    _accepted, reason, _problems = flo.filter_lens_output(
+        text, cite_repo, cite_only=True
+    )
+
+    assert reason != "no_contribution"
 
 
 def test_039c_missing_cite_block_is_no_contribution(cite_repo: Path):

@@ -103,6 +103,10 @@ Y como cualquier `status` distinto de `active` puede sacar al backend de los buc
 | BA271 | antigravity | gemini-4-hydrogen-medium | active |
 | BA273 | opencode | nan/qwen4-35b-a3b | active |
 | BA274 | codex | gpt-6.2-sol | active |
+| BA276 | opencode | opencode-go/deepseek-v4.1-flash | active |
+| BA277 | opencode | opencode-go/minimax-m3.1-flash | active |
+| BA278 | opencode | opencode-go/qwen3.8-flash | active |
+| BA279 | opencode | opencode-go/mimo-v2.6-flash | active |
 | BA28 | nan_api | hy4 | deprecated |
 | BA29 | nan_api | qwen3.8-max | deprecated |
 | BA30 | groq_api | qwen/qwen3.8-27b | active |

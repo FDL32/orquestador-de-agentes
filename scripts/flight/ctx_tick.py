@@ -16,12 +16,16 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
-HITO = 550_000
+HITO = 500_000
+RETRY_DELAY_S = 5.0
+CACHE_TTL_S = 30 * 60
+_sleep = time.sleep
 
 
 def _load_sibling(name: str) -> Any:
@@ -69,7 +73,14 @@ def _threshold(roster: Any) -> tuple[int | None, str | None]:
     return value["prepare_at"], None
 
 
-def _bound_projects(registry: Any, code: str, declared: list[Path]) -> list[Path]:
+def _bound_projects(  # noqa: C901
+    registry: Any,
+    code: str,
+    declared: list[Path],
+    now: datetime | None = None,
+    window_minutes: int = 30,
+    markers: list[str] | None = None,
+) -> list[Path]:
     """Before: `registry` contiene opcionalmente enlaces de sesion.
 
     During: aplica project-dir explicitos del binding cuando existe.
@@ -79,14 +90,113 @@ def _bound_projects(registry: Any, code: str, declared: list[Path]) -> list[Path
     if isinstance(binding, dict) and code in binding:
         selected = binding[code]
         if isinstance(selected, dict):
-            selected = selected.get("project_dir", selected.get("project_dirs"))
+            transcript = selected.get("transcript_path")
+            timestamp = selected.get("ts")
+            valid = (
+                isinstance(transcript, (str, Path))
+                and selected.get("session_id") == code
+                and isinstance(selected.get("hilo"), str)
+                and isinstance(timestamp, str)
+            )
+            try:
+                moment = datetime.fromisoformat(timestamp) if valid else None
+                valid = valid and moment is not None and Path(transcript).is_file()
+                if valid and now is not None:
+                    valid = (
+                        Path(transcript).stat().st_mtime
+                        >= now.timestamp() - window_minutes * 60
+                    )
+            except (OSError, TypeError, ValueError):
+                valid = False
+            if valid:
+                # The validated transcript is authoritative; do not rediscover a
+                # newer sibling merely because it shares the marker.
+                return [Path(transcript).parent]
+            selected = None
         if isinstance(selected, (str, Path)):
-            return [Path(selected)]
+            selected = [selected]
         if isinstance(selected, list) and all(
             isinstance(item, (str, Path)) for item in selected
         ):
-            return [Path(item) for item in selected]
-    return declared
+            declared = [Path(item) for item in selected]
+    candidates = [path for path in declared if path.is_dir()]
+    if markers:
+        for marker in reversed(markers):
+            matching = []
+            for path in candidates:
+                for transcript in path.glob("*.jsonl"):
+                    try:
+                        if marker in transcript.read_text(encoding="utf-8"):
+                            matching.append(path)
+                            break
+                    except (OSError, UnicodeDecodeError):
+                        continue
+            if matching:
+                candidates = matching
+                break
+    return (
+        sorted(
+            candidates,
+            key=lambda path: max(
+                (item.stat().st_mtime for item in path.glob("*.jsonl")), default=0
+            ),
+            reverse=True,
+        )[:1]
+        or declared
+    )
+
+
+def _co_is_active(roster: Any, session_code: str) -> bool:
+    """Before: roster is decoded and session_code identifies the caller.
+
+    During: compares the caller with the active coordinator when the roster exposes it.
+    After: returns a pure decision without touching transcripts.
+    """
+    active_roles = roster.get("active_roles") if isinstance(roster, dict) else None
+    if not isinstance(active_roles, dict) or "orquestador" not in active_roles:
+        return True
+    active = active_roles["orquestador"]
+    return (
+        isinstance(active, dict)
+        and active.get("session_code", active.get("code")) == session_code
+    )
+
+
+def _binding_is_valid(
+    registry: Any, code: str, now: datetime, window_minutes: int
+) -> bool:
+    """Before: registry is decoded and now is the tick clock.
+
+    During: verifies every identity field and transcript freshness in ctx_binding.
+    After: returns whether the binding can be trusted without marker discovery.
+    """
+    bindings = registry.get("ctx_binding") if isinstance(registry, dict) else None
+    selected = bindings.get(code) if isinstance(bindings, dict) else None
+    if not isinstance(selected, dict):
+        return False
+    transcript = selected.get("transcript_path")
+    timestamp = selected.get("ts")
+    if not (
+        isinstance(transcript, (str, Path))
+        and selected.get("session_id") == code
+        and isinstance(selected.get("hilo"), str)
+        and isinstance(timestamp, str)
+    ):
+        return False
+    try:
+        datetime.fromisoformat(timestamp)
+        return Path(transcript).is_file() and Path(transcript).stat().st_mtime >= (
+            now.timestamp() - window_minutes * 60
+        )
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _binding_failure_reason(registry: Any, code: str) -> str:
+    """Distingue binding ausente de binding presente pero caducado/incorrecto."""
+    bindings = registry.get("ctx_binding") if isinstance(registry, dict) else None
+    selected = bindings.get(code) if isinstance(bindings, dict) else None
+    return "binding_obsoleto" if selected is not None else "sin_binding"
 
 
 def _state_path(args: argparse.Namespace) -> Path:
@@ -174,7 +284,7 @@ def _notify_user(args: argparse.Namespace, message: str) -> None:
         )
 
 
-def _parse_measurement(output: str) -> tuple[int, int]:
+def _parse_measurement(output: str) -> tuple[int, int, int]:
     """Before: `output` es la salida tradicional de ctx_acumulado.
 
     During: extrae acumulado y compactaciones de la linea ACUMULADO.
@@ -182,8 +292,12 @@ def _parse_measurement(output: str) -> tuple[int, int]:
     """
     import re
 
-    match = re.search(r"= (\d+) tokens .*?compactaciones=(\d+)", output)
-    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+    match = re.search(r"tramo=(\d+).*?acumulado=(\d+).*?compactaciones=(\d+)", output)
+    return (
+        (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        if match
+        else (0, 0, 0)
+    )
 
 
 def _has_live_transcript(
@@ -215,15 +329,172 @@ def _has_live_transcript(
     return False
 
 
+def _default_store_path() -> Path:
+    """Devuelve la ruta T3 por defecto sin escribir ni crear directorios."""
+    configured = os.environ.get("T3_STATE_DB")
+    return (
+        Path(configured).expanduser()
+        if configured
+        else Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+    )
+
+
+def _default_claude_home() -> Path:
+    """Devuelve el home Claude suministrado por entorno o el home del usuario."""
+    configured = os.environ.get("CLAUDE_HOME")
+    return Path(configured).expanduser() if configured else Path.home() / ".claude"
+
+
+def _thread_id_from_sources(
+    args: argparse.Namespace, roster: Any, registry: Any
+) -> str | None:
+    """Resuelve un thread id explícito o una forma declarada en roster/registro."""
+    if isinstance(args.thread_id, str) and args.thread_id:
+        return args.thread_id
+    for source in (registry, roster):
+        if not isinstance(source, dict):
+            continue
+        for key in ("thread_ids", "t3_thread_ids"):
+            values = source.get(key)
+            if isinstance(values, dict) and isinstance(
+                values.get(args.session_code), str
+            ):
+                return values[args.session_code]
+        binding = source.get("ctx_binding")
+        selected = binding.get(args.session_code) if isinstance(binding, dict) else None
+        if isinstance(selected, dict):
+            for key in ("thread_id", "t3_thread_id"):
+                if isinstance(selected.get(key), str):
+                    return selected[key]
+    return None
+
+
+def _resolve_identity(
+    thread_id: str | None, store_path: Path, claude_home: Path
+) -> dict[str, Any] | None:
+    """Carga ctx_identity y convierte cualquier fallo de infraestructura en ``None``."""
+    if not thread_id:
+        return None
+    try:
+        module = _load_sibling("ctx_identity.py")
+        result = module.resolve(thread_id, store_path, claude_home)
+    except Exception:
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def _parse_timestamp(value: object) -> datetime | None:
+    """Analiza timestamps ISO con ``Z`` y devuelve ``None`` para valores ilegibles."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _age_seconds(moment: datetime | None, now: datetime) -> int | None:
+    """Calcula una edad no negativa usando el reloj del tick."""
+    if moment is None:
+        return None
+    return max(0, int((now - moment).total_seconds()))
+
+
+def _last_usage_age(ctx: Any, transcript: Path, now: datetime) -> int | None:
+    """Obtiene la edad del último uso assistant sin imprimir registros privados."""
+    try:
+        records = ctx._json_records(transcript)
+    except (OSError, UnicodeDecodeError, ValueError, AttributeError):
+        records = []
+    latest: datetime | None = None
+    for record in records:
+        if ctx._assistant_usage(record) is None:
+            continue
+        candidate = _parse_timestamp(
+            record.get("timestamp") or record.get("created_at")
+        )
+        if candidate is not None and (latest is None or candidate > latest):
+            latest = candidate
+    if latest is None:
+        try:
+            latest = datetime.fromtimestamp(transcript.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            return None
+    return _age_seconds(latest, now)
+
+
+def _identity_cache_entry(
+    state_path: Path, session_code: str, now: datetime
+) -> dict[str, Any] | None:
+    """Lee una entrada de cache vigente desde ``ctx_tick_state.json``."""
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    cache = data.get("identity_cache") if isinstance(data, dict) else None
+    entry = cache.get(session_code) if isinstance(cache, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    verified = _parse_timestamp(entry.get("verified_at"))
+    if verified is None or _age_seconds(verified, now) > CACHE_TTL_S:
+        return None
+    transcript = entry.get("transcript_path")
+    native_id = entry.get("native_id")
+    if not isinstance(transcript, str) or not isinstance(native_id, str):
+        return None
+    path = Path(transcript)
+    if not path.is_file():
+        return None
+    return entry
+
+
+def _persist_identity_cache(
+    state_path: Path, session_code: str, identity: dict[str, Any], now: datetime
+) -> None:
+    """Persiste la identidad T3 solo en el estado atomico del tick."""
+    try:
+        data = (
+            json.loads(state_path.read_text(encoding="utf-8"))
+            if state_path.exists()
+            else {"sessions": {}}
+        )
+    except (OSError, ValueError, json.JSONDecodeError):
+        data = {"sessions": {}}
+    cache = data.setdefault("identity_cache", {})
+    cache[session_code] = {
+        "native_id": identity.get("native_id"),
+        "transcript_path": identity.get("transcript_path"),
+        "project_dir": identity.get("project_dir"),
+        "verified_at": now.isoformat(),
+    }
+    _atomic_state(state_path, data)
+
+
 def _line(
-    code: str, state: str, accumulated: int, compactations: int, reason: str, alert: str
+    code: str,
+    state: str,
+    segment: int,
+    accumulated: int,
+    compactations: int,
+    reason: str,
+    alert: str,
+    source: str = "marker",
+    native_id: str = "",
+    age_verification: str = "desconocida",
+    age_last_usage: str = "desconocida",
 ) -> str:
     """Before: todos los campos son valores ya normalizados.
 
     During: compone el formato estable de una medicion.
     After: devuelve una linea sin espacios dentro del motivo.
     """
-    return f"CTX_LECTURA code={code} estado={state} acumulado={accumulated} compactaciones={compactations} motivo={reason} aviso={alert}"
+    return (
+        f"CTX_LECTURA code={code} estado={state} tramo={segment} "
+        f"acumulado={accumulated} compactaciones={compactations} motivo={reason} "
+        f"aviso={alert} fuente={source} native_id={native_id} "
+        f"edad_verificacion={age_verification} edad_ultimo_usage={age_last_usage}"
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -233,7 +504,7 @@ def _parser() -> argparse.ArgumentParser:
     After: devuelve el parser argparse del script.
     """
     parser = argparse.ArgumentParser()
-    parser.add_argument("--project-dir", type=Path, action="append", required=True)
+    parser.add_argument("--project-dir", type=Path, action="append", default=[])
     parser.add_argument("--session-code", required=True)
     parser.add_argument(
         "--role", choices=("coordinadora", "supervisora"), required=True
@@ -244,7 +515,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--window-minutes", type=int, default=30)
     parser.add_argument("--state-file", type=Path, default=None)
     parser.add_argument("--now", default=None)
-    parser.add_argument("--marker", action="append", required=True)
+    parser.add_argument("--marker", action="append", default=[])
+    parser.add_argument("--thread-id", default=None)
+    parser.add_argument("--store-path", type=Path, default=None)
+    parser.add_argument("--claude-home", type=Path, default=None)
     return parser
 
 
@@ -262,16 +536,87 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
         print(
             _line(
-                args.session_code, "FALLO", 0, 0, "configuracion_ilegible", "no_aplica"
+                args.session_code,
+                "FALLO",
+                0,
+                0,
+                0,
+                "configuracion_ilegible",
+                "no_aplica",
             )
         )
         print(f"ERROR: configuracion ilegible: {exc}", file=sys.stderr)
         return 1
     prepare_at, threshold_error = _threshold(roster)
     if threshold_error:
-        print(_line(args.session_code, "FALLO", 0, 0, threshold_error, "no_aplica"))
+        print(_line(args.session_code, "FALLO", 0, 0, 0, threshold_error, "no_aplica"))
         return 1
-    project_dirs = _bound_projects(registry, args.session_code, args.project_dir)
+    if not _co_is_active(roster, args.session_code) and args.role == "coordinadora":
+        print(
+            _line(
+                args.session_code,
+                "NO_MEDIDO",
+                0,
+                0,
+                0,
+                "coordinadora_no_activa",
+                "no_aplica",
+            )
+        )
+        return 0
+    try:
+        now = (
+            datetime.fromisoformat(args.now) if args.now else datetime.now(timezone.utc)
+        ).astimezone(timezone.utc)
+    except ValueError:
+        print(_line(args.session_code, "FALLO", 0, 0, 0, "reloj_invalido", "no_aplica"))
+        return 1
+    thread_id = _thread_id_from_sources(args, roster, registry)
+    store_path = args.store_path or _default_store_path()
+    claude_home = args.claude_home or _default_claude_home()
+    identity_result = _resolve_identity(thread_id, store_path, claude_home)
+    identity_source = "marker"
+    identity_reason = None
+    native_id = ""
+    transcript_path: Path | None = None
+    project_dirs: list[Path]
+    if identity_result and identity_result.get("motivo") is None:
+        identity_source = "identidad"
+        native_id = str(identity_result.get("native_id") or "")
+        transcript_value = identity_result.get("transcript_path")
+        transcript_path = Path(transcript_value)
+        project_dirs = [transcript_path.parent]
+        identity_for_cache = identity_result
+    else:
+        identity_for_cache = None
+        if identity_result:
+            identity_reason = identity_result.get("motivo")
+            native_id = str(identity_result.get("native_id") or "")
+        cached = _identity_cache_entry(state_path, args.session_code, now)
+        if cached is not None and (
+            not native_id or native_id == cached.get("native_id")
+        ):
+            identity_source = "cache"
+            native_id = str(cached["native_id"])
+            transcript_path = Path(cached["transcript_path"])
+            project_dirs = [transcript_path.parent]
+            identity_for_cache = {
+                "native_id": native_id,
+                "transcript_path": str(transcript_path),
+                "project_dir": str(transcript_path.parent),
+            }
+        else:
+            project_dirs = _bound_projects(
+                registry,
+                args.session_code,
+                args.project_dir,
+                now,
+                args.window_minutes,
+                [marker for marker in args.marker if marker],
+            )
+    binding_obsolete = identity_source == "marker" and not _binding_is_valid(
+        registry, args.session_code, now, args.window_minutes
+    )
     if not project_dirs:
         print(
             _line(
@@ -279,17 +624,24 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 "NO_MEDIDO",
                 0,
                 0,
-                "identidad_sin_project_dir",
+                0,
+                identity_reason or "identidad_sin_project_dir",
                 "no_aplica",
+                identity_source,
+                native_id,
             )
         )
         return 0
     ctx = _load_sibling("ctx_acumulado.py")
     call = []
-    for project in project_dirs:
-        call.extend(("--project-dir", str(project)))
-    for marker in args.marker:
-        call.extend(("--marker", marker))
+    if identity_source in {"identidad", "cache"} and transcript_path is not None:
+        call.extend(("--transcript", str(transcript_path)))
+    else:
+        for project in project_dirs:
+            call.extend(("--project-dir", str(project)))
+        for marker in args.marker:
+            if marker:
+                call.extend(("--marker", marker))
     call.extend(("--require-single", "--marker-exact"))
     if prepare_at is not None:
         call.extend(("--prepare-at", str(prepare_at)))
@@ -297,17 +649,32 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     stderr = io.StringIO()
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         rc = int(ctx.main(call))
-    accumulated, compactations = _parse_measurement(stdout.getvalue())
+    if rc in {2, 5, 7}:
+        _sleep(RETRY_DELAY_S)
+        retry_stdout = io.StringIO()
+        retry_stderr = io.StringIO()
+        with (
+            contextlib.redirect_stdout(retry_stdout),
+            contextlib.redirect_stderr(retry_stderr),
+        ):
+            retry_rc = int(ctx.main(call))
+        if retry_rc != rc or retry_stdout.getvalue():
+            stdout = retry_stdout
+            stderr = retry_stderr
+            rc = retry_rc
+    segment, accumulated, compactations = _parse_measurement(stdout.getvalue())
     states = {
         0: ("OK", "lectura_valida"),
         3: ("PREPARA", "umbral_prepare"),
         4: ("HITO", "umbral_hito"),
         2: ("NO_MEDIDO", "sin_transcript"),
-        5: ("NO_MEDIDO", "lectura_vacia"),
+        5: ("NO_MEDIDO", "sin_asistente_aun"),
         7: ("NO_MEDIDO", "lectura_ambigua"),
         6: ("FALLO", "transcript_ilegible"),
     }
     state, reason = states.get(rc, ("FALLO", "lectura_desconocida"))
+    if "quota" in stderr.getvalue().lower() or "cuota" in stderr.getvalue().lower():
+        state, reason = "BLOQUEADA_POR_CUOTA", "cuota"
     try:
         _roster_after, roster_after = _read_json(args.roster_path)
         _registry_after, registry_after = _read_json(args.session_registry)
@@ -315,26 +682,70 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         roster_after, registry_after = "", ""
     relevo = roster_after != roster_snapshot or registry_after != registry_snapshot
     if relevo:
-        state, reason, accumulated, compactations = (
+        state, reason, segment, accumulated, compactations = (
             "NO_MEDIDO",
-            "transcript_no_vivo_no_coincide_sesion_activa",
+            "relevo_en_curso",
+            0,
             0,
             0,
         )
-    try:
-        now = datetime.fromisoformat(args.now) if args.now else datetime.now()
-    except ValueError:
-        print(_line(args.session_code, "FALLO", 0, 0, "reloj_invalido", "no_aplica"))
-        return 1
-    if state in {"OK", "PREPARA", "HITO"} and not _has_live_transcript(
-        ctx, project_dirs, args.marker, now, args.window_minutes
+    age_verification: int | None = None
+    age_last_usage = (
+        _last_usage_age(ctx, transcript_path, now) if transcript_path else None
+    )
+    if identity_source == "cache":
+        try:
+            cached_data = _identity_cache_entry(state_path, args.session_code, now)
+            age_verification = _age_seconds(
+                _parse_timestamp(cached_data.get("verified_at"))
+                if cached_data
+                else None,
+                now,
+            )
+        except AttributeError:
+            age_verification = None
+    elif identity_source == "identidad":
+        age_verification = 0
+    marker_discrepancy = False
+    markers = [marker for marker in args.marker if marker]
+    if identity_source == "identidad" and markers and transcript_path is not None:
+        try:
+            transcript_text = transcript_path.read_text(encoding="utf-8")
+            marker_discrepancy = not any(
+                marker in transcript_text for marker in markers
+            )
+        except (OSError, UnicodeDecodeError):
+            marker_discrepancy = True
+    if (
+        identity_source == "marker"
+        and state in {"OK", "PREPARA", "HITO"}
+        and not _has_live_transcript(
+            ctx, project_dirs, markers, now, args.window_minutes
+        )
     ):
-        state, reason, accumulated, compactations = (
+        state, reason, segment, accumulated, compactations = (
             "NO_MEDIDO",
             "transcript_no_vivo_no_coincide_sesion_activa",
             0,
             0,
+            0,
         )
+    if (
+        state == "NO_MEDIDO"
+        and reason == "sin_transcript"
+        and binding_obsolete
+        and not relevo
+    ):
+        reason = _binding_failure_reason(registry, args.session_code)
+    if (
+        identity_source == "identidad"
+        and state in {"OK", "PREPARA", "HITO"}
+        and age_last_usage is not None
+        and age_last_usage > args.window_minutes * 60
+    ):
+        reason = "identidad_obsoleta"
+    elif marker_discrepancy and state in {"OK", "PREPARA", "HITO"}:
+        reason = "marker_discrepa"
     alert_status = "no_aplica"
     if state in {"OK", "PREPARA", "HITO"}:
         alert_rc = _alert(
@@ -347,6 +758,16 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         if alert_rc == 2:
             state, reason = "FALLO", "entrega_aviso_fallida"
             _notify_user(args, "No se pudo entregar el aviso de contexto")
+    if state in {"OK", "PREPARA", "HITO"} and identity_source == "marker":
+        state, reason = "DEGRADADO", "marker_degradado"
+    elif (
+        state in {"OK", "PREPARA", "HITO"}
+        and identity_source == "identidad"
+        and reason == "identidad_obsoleta"
+    ):
+        state = "DEGRADADO"
+    elif state in {"OK", "PREPARA", "HITO"} and identity_source == "cache":
+        state, reason = "DEGRADADO", "cache_degradada"
     if relevo:
         try:
             state_data = (
@@ -356,11 +777,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             )
         except (OSError, ValueError):
             state_data = {"sessions": {}}
-        state_data.setdefault("sessions", {}).pop(
-            f"{args.role}:{args.session_code}", None
-        )
+        state_data.setdefault("sessions", {}).pop(args.session_code, None)
         _atomic_state(state_path, state_data)
-    elif state == "NO_MEDIDO":
+    elif state in {"NO_MEDIDO", "DEGRADADO"}:
         try:
             state_data = (
                 json.loads(state_path.read_text(encoding="utf-8"))
@@ -370,8 +789,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         except (OSError, ValueError):
             state_data = {"sessions": {}}
         sessions = state_data.setdefault("sessions", {})
-        key = f"{args.role}:{args.session_code}"
+        key = args.session_code
         entry = sessions.get(key, {})
+        entry.setdefault("session_id", args.session_code)
+        entry.setdefault("pico", 0)
+        entry["pico"] = max(entry["pico"], segment)
+        entry.setdefault("compactaciones_vistas", compactations)
+        entry.setdefault("entrega_confirmada", False)
         bucket = _now_bucket(args.now)
         if entry.get("bucket") != bucket:
             entry["count"] = int(entry.get("count", 0)) + 1
@@ -383,6 +807,17 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 f"CONSULTA URGENTE {args.session_code}",
             )
             entry["count"] = 0
+        previous_limit = entry.get("limite_persistido", {})
+        generation = (
+            previous_limit.get("generacion", bucket)
+            if isinstance(previous_limit, dict)
+            else bucket
+        )
+        entry["limite_persistido"] = {
+            "generacion": generation,
+            "ts": now.isoformat(),
+            "motivo": reason,
+        }
         sessions[key] = entry
         _atomic_state(state_path, state_data)
     elif state in {"OK", "PREPARA", "HITO"}:
@@ -394,13 +829,47 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             )
         except (OSError, ValueError):
             state_data = {"sessions": {}}
-        state_data.setdefault("sessions", {}).pop(
-            f"{args.role}:{args.session_code}", None
-        )
+        if state != "HITO":
+            state_data.setdefault("sessions", {}).pop(args.session_code, None)
+        else:
+            sessions = state_data.setdefault("sessions", {})
+            entry = sessions.get(args.session_code, {})
+            entry.update(
+                {
+                    "session_id": args.session_code,
+                    "pico": max(int(entry.get("pico", 0)), segment),
+                    "compactaciones_vistas": compactations,
+                    "limite_persistido": {
+                        "generacion": (
+                            entry.get("limite_persistido", {}).get(
+                                "generacion", _now_bucket(args.now)
+                            )
+                            if isinstance(entry.get("limite_persistido", {}), dict)
+                            else _now_bucket(args.now)
+                        ),
+                        "ts": now.isoformat(),
+                        "motivo": reason,
+                    },
+                    "entrega_confirmada": alert_status in {"ok", "limitado"},
+                }
+            )
+            sessions[args.session_code] = entry
         _atomic_state(state_path, state_data)
+    if identity_source == "identidad" and identity_for_cache is not None:
+        _persist_identity_cache(state_path, args.session_code, identity_for_cache, now)
     print(
         _line(
-            args.session_code, state, accumulated, compactations, reason, alert_status
+            args.session_code,
+            state,
+            segment,
+            accumulated,
+            compactations,
+            reason,
+            alert_status,
+            identity_source,
+            native_id,
+            str(age_verification) if age_verification is not None else "desconocida",
+            str(age_last_usage) if age_last_usage is not None else "desconocida",
         )
     )
     return 0

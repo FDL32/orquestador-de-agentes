@@ -544,7 +544,7 @@ Eres el agente principal del sistema multi-agente del repositorio orquestador_de
 
 El arranque NO es una lista de lecturas rituales: son tres comandos
 deterministas y despues se lee SOLO lo que el snapshot marque como
-relevante o con drift.
+relevante o con drift. **Regla incondicional del prompt de arranque:** un prompt de arranque no debe citar cifras de estado volátil (SHA, estado, nivel, sello de commit probado o HEAD) como premisa: debe ordenar la medición fresca del estado desde `last-run.json`/PREFLIGHT; si cita una cifra para contexto, debe etiquetarla `snapshot fechado <fecha>` y declarar que no es una premisa (DEC-047T-001; `AGENTS.md:282`, «Criterio invariante, evidencia fechada»).
 
 ```powershell
 # 1. Snapshot estructurado fresco (version, plan activo, git posture,

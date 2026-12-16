@@ -25,10 +25,30 @@ import json
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from scripts import backlog_db_compare as bdc, check_backlog_admission as cba
+from scripts import (
+    backlog_db_compare as bdc,
+    census_dogfooding_narrative,
+    check_backlog_admission as cba,
+    check_distributable_planning_clean,
+    check_guard_wiring,
+    prefix_resolver,
+    session_closeout,
+    validate_batch_dag,
+)
+from scripts.flight import (
+    build_ticket,
+    check_latido_alert_wiring,
+    check_pilares_views_fresh,
+    close_pipeline,
+    cola_apta,
+    flight_stall_check,
+    registry_ops,
+    verify_delivery,
+)
 from scripts.prepush_check import run_backlog_admission_check
 
 
@@ -38,6 +58,581 @@ FICHA_CARRIL_CONFORME = (
     "| Clausula | Estado | Evidencia |\n"
     "|---|---|---|\n" + "".join(f"| L{i} | cumple | medida |\n" for i in range(1, 11))
 )
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REASON_277D = (
+    "FLT ya en tope L2 (8); se abre ficha hija WOT-2026-277d "
+    "dependiente de WOT-2026-277b"
+)
+_REASON_058N = "WOT-2026-058n (deuda ya declarada, no 277c)"
+
+# Matriz unica de consumidores estrictos censados por WOT-2026-277b. Los
+# consumidores inline usan ``attribute`` para nombrar el call-site real y
+# ``legacy_patterns``/``current_patterns`` para comprobar que la ampliacion
+# llego al codigo productivo. Las entradas fuera de alcance se mantienen aqui
+# para que b-06 falle ante una divergencia silenciosa, sin importar sus modulos.
+STRICT_ID_CONSUMERS = (
+    {
+        "module": "scripts.check_backlog_admission",
+        "attribute": "ID_RE",
+        "regex": cba.ID_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/check_backlog_admission.py",
+        "legacy_patterns": (r"\d{2,3}[a-z]?\b",),
+        "current_patterns": (r"\d{2,3}[a-z]{0,2}\b",),
+    },
+    {
+        "module": "scripts.prefix_resolver",
+        "attribute": "TICKET_ID_RE",
+        "regex": prefix_resolver.TICKET_ID_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-275", "WOT-2026-089zab"),
+        "source": _REPO_ROOT / "scripts/prefix_resolver.py",
+        "legacy_patterns": (r"\d{3}[a-z]$",),
+        "current_patterns": (r"\d{3}[a-z]{1,2}$",),
+    },
+    {
+        "module": "scripts.flight.cola_apta",
+        "attribute": "DEPENDENCY_RE",
+        "regex": cola_apta.DEPENDENCY_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/cola_apta.py",
+        "legacy_patterns": (r"\d+[a-z]?",),
+        "current_patterns": (r"\d+[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.cola_apta",
+        "attribute": "SLOT_TICKET_RE",
+        "regex": cola_apta.SLOT_TICKET_RE,
+        "match": "fullmatch",
+        "accepted": ("275", "089z", "089za"),
+        "rejected": ("089zab",),
+        "source": _REPO_ROOT / "scripts/flight/cola_apta.py",
+        "legacy_patterns": (r"\d{3}[a-z]",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.cola_apta",
+        "attribute": "BRIEF_TICKET_RE",
+        "regex": cola_apta.BRIEF_TICKET_RE,
+        "match": "search",
+        "accepted": (
+            "BRIEF_IM453_WOT-2026-275_",
+            "BRIEF_IM453_WOT-2026-089z_",
+            "BRIEF_IM453_WOT-2026-089za_",
+        ),
+        "rejected": ("BRIEF_IM453_WOT-2026-089zab_",),
+        "source": _REPO_ROOT / "scripts/flight/cola_apta.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.close_pipeline",
+        "attribute": "_run_obligations_barrier.backlog_ref fullmatch",
+        "regex": None,
+        "match": "production-call",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/close_pipeline.py",
+        "legacy_patterns": (r"-[0-9]+[a-z]?",),
+        "current_patterns": (r"-[0-9]+[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.check_guard_wiring",
+        "attribute": "_TICKET",
+        "regex": check_guard_wiring._TICKET,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/check_guard_wiring.py",
+        "legacy_patterns": (r"\d{3}[a-z]",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.check_guard_wiring",
+        "attribute": "_TICKET_ANYWHERE",
+        "regex": check_guard_wiring._TICKET_ANYWHERE,
+        "match": "search",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/check_guard_wiring.py",
+        "legacy_patterns": (r"\d{3}[a-z]",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.check_latido_alert_wiring",
+        "attribute": "_parity_fields_valid.expiry fullmatch",
+        "regex": None,
+        "match": "production-call",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/check_latido_alert_wiring.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.build_ticket",
+        "attribute": "CURRENT_TICKET_RE",
+        "regex": build_ticket.CURRENT_TICKET_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/build_ticket.py",
+        "legacy_patterns": (r"\d+[a-z](?:-[0-9]+)?",),
+        "current_patterns": (r"\d+[a-z]{0,2}(?:-[0-9]+)?",),
+    },
+    {
+        "module": "scripts.flight.build_ticket",
+        "attribute": "FOREIGN_TICKET_RE",
+        "regex": build_ticket.FOREIGN_TICKET_RE,
+        "match": "search",
+        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/build_ticket.py",
+        "legacy_patterns": (r"\d+[a-z](?:-[0-9]+)?",),
+        "current_patterns": (r"\d+[a-z]{0,2}(?:-[0-9]+)?",),
+    },
+    {
+        "module": "scripts.flight.build_ticket",
+        "attribute": "build_bundle.ticket fullmatch inline",
+        "regex": None,
+        "match": "source-call-site",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/build_ticket.py",
+        "legacy_patterns": (r"\d+[a-z](?:-[0-9]+)?",),
+        "current_patterns": (r"\d+[a-z]{0,2}(?:-[0-9]+)?",),
+    },
+    {
+        "module": "scripts.preflight_flight",
+        "attribute": "_find_ticket_row.ticket_re",
+        "regex": None,
+        "match": "source-call-site",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/preflight_flight.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"[A-Z]{2,4}-\d{4}-\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.registry_ops",
+        "attribute": "TICKET_RE",
+        "regex": registry_ops.TICKET_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/registry_ops.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.flight.registry_ops",
+        "attribute": "BRIEF_TICKET_RE",
+        "regex": registry_ops.BRIEF_TICKET_RE,
+        "match": "search",
+        "accepted": ("BRIEF_IM453_WOT-2026-089za_",),
+        "rejected": ("BRIEF_IM453_WOT-2026-089zab_",),
+        "source": _REPO_ROOT / "scripts/flight/registry_ops.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z]{0,2})_",),
+    },
+    {
+        "module": "scripts.census_dogfooding_narrative",
+        "attribute": "TICKET_RE",
+        "regex": census_dogfooding_narrative.TICKET_RE,
+        "match": "search",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/census_dogfooding_narrative.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"\b(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]{0,2}\b",),
+    },
+    {
+        "module": "scripts.census_dogfooding_narrative",
+        "attribute": "CODE_COMMENT_ANCHOR_RE",
+        "regex": census_dogfooding_narrative.CODE_COMMENT_ANCHOR_RE,
+        "match": "search",
+        "accepted": ("# WOT-2026-089za:",),
+        "rejected": ("# WOT-2026-089zab:",),
+        "source": _REPO_ROOT / "scripts/census_dogfooding_narrative.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"^\s*#\s*(?:[A-Z]{2,3})-\d{4}-\d{3}[a-z]{0,2}\s*:",),
+    },
+    {
+        "module": "scripts.session_closeout",
+        "attribute": "TICKET_ID_FILENAME_RE",
+        "regex": re.compile(r"(?i)(?:[A-Z]{2,3}|PLAN)[_-]\d{4}[_-]\d{3}[a-z]?"),
+        "scope": "lax-no-change",
+        "match": "search",
+        "accepted": ("WOT_2026_089za", "WOT_2026_089zab"),
+        "rejected": (),
+        "source": Path(session_closeout.__file__),
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+    },
+    {
+        "module": "scripts.validate_batch_dag",
+        "attribute": "_TICKET_CELL_RE",
+        "regex": validate_batch_dag._TICKET_CELL_RE,
+        "match": "fullmatch",
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/validate_batch_dag.py",
+        "legacy_patterns": (r"\d{3}[a-z]?",),
+        "current_patterns": (r"[A-Z]{2,4}-\d{4}-\d{3}[a-z]{0,2}",),
+    },
+    {
+        "module": "scripts.check_distributable_planning_clean",
+        "attribute": "REAL_CONTRACT_RE",
+        "regex": check_distributable_planning_clean.REAL_CONTRACT_RE,
+        "match": "search",
+        "accepted": ("# WOT-2026-089za titulo",),
+        "rejected": ("# WOT-2026-089zab titulo",),
+        "source": _REPO_ROOT / "scripts/check_distributable_planning_clean.py",
+        "legacy_patterns": (r"\d+[a-z]?",),
+        "current_patterns": (r"^#{1,6}\s+([A-Z]{2,4}-\d{4}-\d+[a-z]{0,2})\b",),
+    },
+    {
+        "module": "scripts.check_ghost_ticket_ids",
+        "attribute": "_TICKET_RE / _ROW_RE",
+        "regex": None,
+        "scope": "out-of-scope",
+        "reason": _REASON_058N,
+        "source": _REPO_ROOT / "scripts/check_ghost_ticket_ids.py",
+        "legacy_patterns": (r"\b(WOT-\d{4}-\d{3}[a-z])\b",),
+    },
+    {
+        "module": "tests.unit.test_install_agent_system",
+        "attribute": "leaked WOT contract scan",
+        "regex": re.compile(r"^##\s+WOT-\d{4}-\d+[a-z]?", re.MULTILINE),
+        "match": "search",
+        "scope": "lax-no-change",
+        "accepted": (
+            "## WOT-2026-275 titulo",
+            "## WOT-2026-089z titulo",
+            "## WOT-2026-089za titulo",
+            "## WOT-2026-089zab titulo",
+        ),
+        "rejected": (),
+        "source": _REPO_ROOT / "tests/unit/test_install_agent_system.py",
+        "legacy_patterns": (r"WOT-\d{4}-\d+[a-z]?",),
+    },
+    {
+        "module": "scripts.flight.check_pilares_views_fresh",
+        "attribute": "deuda WOT fullmatch",
+        "regex": None,
+        "match": "production-call",
+        "current_patterns": (r"WOT-\d{4}-\d{3}[a-z]{1,2}",),
+        "accepted": ("WOT-2026-089za",),
+        "rejected": ("WOT-2026-089zab",),
+        "source": _REPO_ROOT / "scripts/flight/check_pilares_views_fresh.py",
+        "legacy_patterns": (r"WOT-\d{4}-\d{3}[a-z]",),
+    },
+    {
+        "module": "scripts.flight.flight_stall_check",
+        "attribute": "_im_tr_ticket.slot search",
+        "regex": None,
+        "match": "production-call",
+        "current_patterns": (r"(?<!\d)(\d{3}[a-z]{1,2})(?![a-z0-9])",),
+        "accepted": ("089za",),
+        "rejected": ("089zab",),
+        "source": _REPO_ROOT / "scripts/flight/flight_stall_check.py",
+        "legacy_patterns": (r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])",),
+    },
+    {
+        "module": "scripts.flight.verify_delivery",
+        "attribute": "backlog row end match",
+        "regex": None,
+        "match": "production-call",
+        "current_patterns": (r"WOT-\d{4}-\d+[a-z]{1,2}",),
+        "accepted": ("| x | WOT-2026-089za |",),
+        "rejected": ("| x | WOT-2026-089zab |",),
+        "source": _REPO_ROOT / "scripts/flight/verify_delivery.py",
+        "legacy_patterns": (r"WOT-\d{4}-\d+[a-z]",),
+    },
+)
+
+
+def _ob_backlog_ref_is_valid(monkeypatch, reference: str) -> bool:
+    """Exercise the production OB barrier with one candidate backlog reference."""
+    rows = [{"id": "OB-1", "backlog_ref": reference}]
+    monkeypatch.setattr(close_pipeline.od, "resolve_registro", lambda _root: "record")
+    monkeypatch.setattr(close_pipeline.od, "read_rows", lambda _record: rows)
+    monkeypatch.setattr(close_pipeline.od, "validate_rows", lambda _rows: [])
+    monkeypatch.setattr(
+        close_pipeline.od,
+        "normalized_state",
+        lambda _row: "PENDIENTE",
+    )
+    monkeypatch.setattr(
+        close_pipeline.od,
+        "measure_conditions",
+        lambda *_args: (set(), set()),
+    )
+    context = close_pipeline.PhaseContext(
+        project_root=Path("."),
+        motor_root=Path("."),
+        pipeline_id="WOT-2026-277b",
+        state_path=Path("state.json"),
+        repo_roots={},
+    )
+    result = close_pipeline._run_obligations_barrier(
+        context,
+        {"cierre_vuelo": True},
+    )
+    return result["verdict"] == "GREEN"
+
+
+def _d01_d02_activity_tree(tmp_path: Path, debt: str, *, with_followup: bool) -> Path:
+    docs = tmp_path / ".agent" / "rules" / "common"
+    docs.mkdir(parents=True)
+    target = docs / "activity.md"
+    lines = [
+        "<"
+        + "!-- ACTIVIDAD: "
+        + f"A-01 | derivar el latido | PARCIAL | dueno=aqui | deuda={debt} -->"
+    ]
+    if with_followup:
+        lines.append("procedimiento real tras el ancla")
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return tmp_path
+
+
+def test_277d_d01_debt_fullmatch_accepts_two_letters(tmp_path: Path) -> None:
+    """d-01: ampliado, fullmatch acepta sufijo de dos letras en PARCIAL."""
+    root = _d01_d02_activity_tree(tmp_path, "WOT-2026-089za", with_followup=True)
+    result = check_pilares_views_fresh.activity_anchor_index(root)
+    assert result["A-01"]["deuda"] == "WOT-2026-089za"
+
+
+@pytest.mark.parametrize("debt", ("WOT-2026-089zab", "WOT-2026-275"))
+def test_277d_d02_debt_fullmatch_rejects_three_and_zero_letters(
+    tmp_path: Path, debt: str
+) -> None:
+    """d-02: fail-closed ante 3+ letras; sin regresion de dominio en 0 letras."""
+    root = _d01_d02_activity_tree(tmp_path, debt, with_followup=False)
+    with pytest.raises(ValueError, match=r"R4.*activity\.md:1"):
+        check_pilares_views_fresh.activity_anchor_index(root)
+
+
+def test_277d_d03_im_tr_ticket_accepts_two_letter_slot() -> None:
+    """d-03: ampliado, _im_tr_ticket deriva un slot de dos letras."""
+    assert flight_stall_check._im_tr_ticket({"slot": "089za"}) == "WOT-2026-089za"
+
+
+@pytest.mark.parametrize("slot", ("089zab", "275"))
+def test_277d_d04_im_tr_ticket_rejects_three_and_zero_letters(slot: str) -> None:
+    """d-04: fail-closed ante 3+ letras; sin regresion de dominio en 0 letras."""
+    assert flight_stall_check._im_tr_ticket({"slot": slot}) is None
+
+
+def test_277d_d05_backlog_row_boundary_recognizes_two_letter_next_ticket(
+    tmp_path: Path,
+) -> None:
+    """d-05: ampliado, el limite de fila reconoce un siguiente ticket de dos letras."""
+    backlog = tmp_path / "backlog.md"
+    backlog.write_text(
+        "| x | WOT-2026-100a | Files Likely Touched: - foo.py |\n"
+        "| x | WOT-2026-089za | FUGA_NO_DEBE_APARECER |\n",
+        encoding="utf-8",
+    )
+    result = verify_delivery._backlog_row(backlog, "WOT-2026-100a")
+    assert "FUGA_NO_DEBE_APARECER" not in result
+
+
+@pytest.mark.parametrize(
+    "next_row",
+    (
+        "| x | WOT-2026-089zab | FUGA_RESIDUO_DECLARADO |",
+        "| x | WOT-2026-275 | FUGA_RESIDUO_DECLARADO |",
+    ),
+)
+def test_277d_d06_backlog_row_boundary_still_misses_three_and_zero_letter_next_ticket(
+    tmp_path: Path, next_row: str
+) -> None:
+    """d-06: gap preexistente de 3 y 0 letras, declarado como residuo, no se corrige."""
+    backlog = tmp_path / "backlog.md"
+    backlog.write_text(
+        f"| x | WOT-2026-100a | Files Likely Touched: - foo.py |\n{next_row}\n",
+        encoding="utf-8",
+    )
+    result = verify_delivery._backlog_row(backlog, "WOT-2026-100a")
+    assert "FUGA_RESIDUO_DECLARADO" in result
+
+
+def _consumer_match(entry: dict, value: str):
+    """Apply the declared matcher shape for a named regex consumer."""
+    regex = entry["regex"]
+    if entry["match"] == "fullmatch":
+        return regex.fullmatch(value)
+    return regex.search(value)
+
+
+def test_277b_b01_id_re_accepts_two_letters():
+    """b-01: ID_RE accepts a two-letter suffix."""
+    assert cba.ID_RE.fullmatch("WOT-2026-089za")
+
+
+def test_277b_b02_id_re_rejects_three_letters():
+    """b-02: ID_RE rejects a three-letter suffix fail-closed."""
+    assert cba.ID_RE.fullmatch("WOT-2026-089zab") is None
+
+
+def test_277b_b03_id_re_keeps_suffixless_ids():
+    """b-03: ID_RE keeps accepting a suffixless current ticket."""
+    assert cba.ID_RE.fullmatch("WOT-2026-275")
+
+
+def test_277b_b04_prefix_resolver_accepts_one_two_and_rejects_zero_and_three():
+    """b-04: prefix_resolver keeps its deliberate one/two-letter contract."""
+    assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-275") is None
+    assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-089z")
+    assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-089za")
+    assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-089zab") is None
+
+
+@pytest.mark.parametrize(
+    ("reference", "expected"),
+    (("WOT-2026-089za", True), ("WOT-2026-089zab", False)),
+)
+def test_277b_b05_close_pipeline_ob_backlog_ref(
+    monkeypatch, reference: str, expected: bool
+):
+    """b-05: the production OB backlog_ref matcher has the same boundary."""
+    assert _ob_backlog_ref_is_valid(monkeypatch, reference) is expected
+
+
+def _assert_legacy_pattern_gone(
+    entry: dict, source: str, source_without_current: str
+) -> None:
+    """legacy_patterns must vanish once amplified, or stay put when deferred."""
+    deferred = entry.get("scope") in ("out-of-scope", "lax-no-change")
+    for pattern in entry["legacy_patterns"]:
+        if deferred:
+            assert pattern in source, f"censo fuera de alcance perdido: {entry}"
+        else:
+            assert pattern not in source_without_current, (
+                f"consumidor estricto legacy sin ampliar: "
+                f"{entry['module']}:{entry['attribute']}"
+            )
+
+
+def _assert_lax_no_change(entry: dict) -> None:
+    """A lax detector must still recognize every accepted suffix length."""
+    for value in entry["accepted"]:
+        assert _consumer_match(entry, value), (
+            f"detector lax deja de reconocer {value}: "
+            f"{entry['module']}:{entry['attribute']}"
+        )
+
+
+def _assert_amplified_consumer(entry: dict, source: str) -> None:
+    """An in-scope consumer must carry the widened pattern and behave accordingly."""
+    for pattern in entry["current_patterns"]:
+        assert pattern in source, (
+            f"consumidor sin patron ampliado: {entry['module']}:{entry['attribute']}"
+        )
+    if entry["regex"] is None:
+        return
+    for value in entry["accepted"]:
+        assert _consumer_match(entry, value), (
+            f"no acepta {value}: {entry['module']}:{entry['attribute']}"
+        )
+    for value in entry["rejected"]:
+        assert _consumer_match(entry, value) is None, (
+            f"acepta 3+ letras {value}: {entry['module']}:{entry['attribute']}"
+        )
+
+
+def _assert_consumer_entry(entry: dict) -> None:
+    """Check one STRICT_ID_CONSUMERS row against its declared scope."""
+    source = entry["source"].read_text(encoding="utf-8")
+    source_without_current = source
+    for pattern in entry.get("current_patterns", ()):
+        source_without_current = source_without_current.replace(pattern, "")
+    _assert_legacy_pattern_gone(entry, source, source_without_current)
+    scope = entry.get("scope")
+    if scope == "out-of-scope":
+        assert entry["reason"] in (_REASON_277D, _REASON_058N)
+        return
+    if scope == "lax-no-change":
+        _assert_lax_no_change(entry)
+        return
+    _assert_amplified_consumer(entry, source)
+
+
+def test_277b_b06_consumer_matrix_has_no_silent_divergence(monkeypatch):
+    """b-06: every censused consumer is widened, deferred with cause, or lax-no-change."""
+    in_scope = [
+        entry
+        for entry in STRICT_ID_CONSUMERS
+        if entry.get("scope") not in ("out-of-scope", "lax-no-change")
+    ]
+    out_of_scope = [
+        entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") == "out-of-scope"
+    ]
+    lax_no_change = [
+        entry for entry in STRICT_ID_CONSUMERS if entry.get("scope") == "lax-no-change"
+    ]
+    assert len(in_scope) == 22
+    assert len(out_of_scope) == 1
+    assert len(lax_no_change) == 2
+    for entry in STRICT_ID_CONSUMERS:
+        _assert_consumer_entry(entry)
+    assert _ob_backlog_ref_is_valid(monkeypatch, "WOT-2026-089za")
+    assert not _ob_backlog_ref_is_valid(monkeypatch, "WOT-2026-089zab")
+    fields = [
+        "fuente: check_latido_alert_wiring.py:659",
+        "dueno: WOT-2026-277b",
+        "fecha de alta: 2026-12-08",
+        "caducidad o ticket de promocion: WOT-2026-089za",
+    ]
+    assert check_latido_alert_wiring._parity_fields_valid(fields)
+    fields[-1] = "caducidad o ticket de promocion: WOT-2026-089zab"
+    assert not check_latido_alert_wiring._parity_fields_valid(fields)
+
+
+@pytest.mark.parametrize(
+    "candidate_id",
+    ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+)
+def test_277b_b07_admission_accepts_zero_one_two_letters(candidate_id: str):
+    """b-07 positive cases: the real receipt identity check accepts 0/1/2."""
+    issues = cba._check_recibo_identity(
+        {
+            "recibo_version": cba.RECIBO_VERSION,
+            "candidato_id": candidate_id,
+            "candidato_contenido_sha": "sha256",
+        }
+    )
+    assert "candidato_id no canonico" not in issues
+
+
+def test_277b_b07_admission_rejects_three_letters():
+    """b-07 negative case: the real receipt identity check rejects 3 letters."""
+    issues = cba._check_recibo_identity(
+        {
+            "recibo_version": cba.RECIBO_VERSION,
+            "candidato_id": "WOT-2026-089zab",
+            "candidato_contenido_sha": "sha256",
+        }
+    )
+    assert "candidato_id no canonico" in issues
+
+
+@pytest.mark.parametrize(
+    "candidate_id",
+    ("W-2026-275za", "WOT-26-275za", "WOT_2026-275za"),
+)
+def test_277b_negative_control_keeps_other_invalid_ids_rejected(candidate_id: str):
+    """CO-285: suffix widening does not loosen unrelated invalid forms."""
+    assert cba.ID_RE.fullmatch(candidate_id) is None
+    assert prefix_resolver.TICKET_ID_RE.fullmatch(candidate_id) is None
 
 
 def test_146s_p01_persiste_veredicto_rc_huella(tmp_path):
@@ -369,6 +964,162 @@ def _write_ficha(repo: Path, ticket: str, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
+@contextmanager
+def _temporary_ticket_worktree(repo: Path, parent: Path, branch: str):
+    """Create and remove one real temporary triaje/implantador worktree."""
+    worktree = parent / branch.replace("/", "-")
+    git(repo, "worktree", "add", "-b", branch, str(worktree), "main")
+    try:
+        yield worktree
+    finally:
+        git(repo, "worktree", "remove", "--force", str(worktree))
+
+
+def _approved_history_ficha() -> str:
+    return (
+        FICHA_CARRIL_CONFORME
+        + "lente_1: nan_api|deepseek-v4-flash|APPROVE\n"
+        + "lente_2: kilo|nan/glm5.3-flash|APPROVE\n"
+    )
+
+
+def test_f01_check_ficha_rejects_same_id_in_real_sibling_worktree(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """f-01: an exact duplicate in a real sibling names its collision path."""
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    repo = init_repo(tmp_path / "motor")
+    ticket = "WOT-2026-266c"
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+
+    with _temporary_ticket_worktree(repo, tmp_path, "triaje/f01") as sibling:
+        sibling_ficha = sibling / ".agent" / "collaboration" / ficha.name
+        sibling_ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+        rc = cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)])
+
+    output = capsys.readouterr().out
+    assert rc == 1
+    assert "VEREDICTO: FICHA_ID_COLISION" in output
+    assert str(sibling_ficha) in output
+
+
+def test_f02_check_ficha_uses_exact_id_suffix_boundary(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """f-02: 266, 266a and 266c coexist without prefix collisions."""
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    repo = init_repo(tmp_path / "motor")
+    ticket = "WOT-2026-266c"
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+
+    with _temporary_ticket_worktree(repo, tmp_path, "implantador/f02") as sibling:
+        for other_ticket in ("WOT-2026-266", "WOT-2026-266a"):
+            _write_ficha(sibling, other_ticket, FICHA_CARRIL_CONFORME)
+        rc = cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)])
+
+    output = capsys.readouterr().out
+    assert rc == 0
+    assert "VEREDICTO: FICHA_ID_COLISION" not in output
+
+
+def test_f03_check_ficha_excludes_only_fully_admitted_historical_copy(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """f-03: APPROVE/APPROVE + no reservation + D admission is excludable."""
+    repo = init_repo(tmp_path / "motor")
+    ticket = "WOT-2026-266c"
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    destination = init_repo(tmp_path / "destination", backlog_extra=row(ticket))
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(destination))
+
+    with _temporary_ticket_worktree(repo, tmp_path, "triaje/f03") as sibling:
+        _write_ficha(sibling, ticket, _approved_history_ficha())
+        rc = cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)])
+
+    output = capsys.readouterr().out
+    assert rc == 0
+    assert "VEREDICTO: FICHA_ID_COLISION" not in output
+
+
+def test_f03_additional_provisional_copy_without_d_admission_fails_closed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Two APPROVE lenses do not exclude an id that D has not admitted."""
+    repo = init_repo(tmp_path / "motor")
+    ticket = "WOT-2026-266c"
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    destination = init_repo(tmp_path / "destination")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(destination))
+
+    with _temporary_ticket_worktree(
+        repo, tmp_path, "triaje/f03-provisional"
+    ) as sibling:
+        sibling_ficha = sibling / ".agent" / "collaboration" / ficha.name
+        sibling_ficha.write_text(_approved_history_ficha(), encoding="utf-8")
+        rc = cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)])
+
+    output = capsys.readouterr().out
+    assert rc == 1
+    assert str(sibling_ficha) in output
+
+
+def test_f04_check_ficha_cli_is_wired_to_collision_scan(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """f-04: the collision is enforced through the real --check-ficha CLI."""
+    repo = init_repo(tmp_path / "motor")
+    destination = init_repo(tmp_path / "destination")
+    ticket = "WOT-2026-266c"
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    destination_ficha = destination / ".agent" / "collaboration" / ficha.name
+    destination_ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(destination))
+
+    assert cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)]) == 1
+    output = capsys.readouterr().out
+    assert "VEREDICTO: FICHA_ID_COLISION" in output
+    assert str(destination_ficha) in output
+
+    destination_ficha.unlink()
+    assert cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)]) == 0
+    assert "VEREDICTO: FICHA_ID_COLISION" not in capsys.readouterr().out
+
+
+def test_f05_measurement_warning_does_not_hide_seen_collision(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """f-05: an unreadable worktree scan warns; a D collision still fails."""
+    candidate_root = tmp_path / "candidate"
+    candidate_root.mkdir()
+    ficha = candidate_root / "FICHA_WOT-2026-266c.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+
+    assert (
+        cba.main(["--git-root", str(candidate_root), "--check-ficha", str(ficha)]) == 0
+    )
+    warning = capsys.readouterr().out
+    assert "AVISO: FICHA_ID_SCAN_NO_MEDIBLE" in warning
+
+    destination = tmp_path / "destination"
+    (destination / ".agent" / "collaboration").mkdir(parents=True)
+    destination_ficha = destination / ".agent" / "collaboration" / ficha.name
+    destination_ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(destination))
+
+    assert (
+        cba.main(["--git-root", str(candidate_root), "--check-ficha", str(ficha)]) == 1
+    )
+    output = capsys.readouterr().out
+    assert "AVISO: FICHA_ID_SCAN_NO_MEDIBLE" in output
+    assert "VEREDICTO: FICHA_ID_COLISION" in output
+    assert str(destination_ficha) in output
+
+
 def _primary_trigger_ficha(receipt: str = "") -> str:
     return (
         "redactada_por: co\n"
@@ -379,6 +1130,80 @@ def _primary_trigger_ficha(receipt: str = "") -> str:
         "- AGENTS.md\n"
         f"{receipt}"
     )
+
+
+def _flt_script_ficha(*paths: str) -> str:
+    """Build a conforming ficha with the requested FLT bullets."""
+    return (
+        FICHA_CARRIL_CONFORME
+        + "## Files Likely Touched\n"
+        + "".join(f"- {path}\n" for path in paths)
+    )
+
+
+def test_check_ficha_warns_flt_new_script_without_counter(
+    tmp_path: Path, capsys
+) -> None:
+    """An absent scripts/*.py FLT path emits a non-blocking warning."""
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(_flt_script_ficha("scripts/zz_tmp_nuevo.py"), encoding="utf-8")
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    assert (
+        "AVISO: flt_scripts_sin_contador: scripts/zz_tmp_nuevo.py declarado en FLT "
+        "sin tests/unit/test_152b2_link_readers_bom.py"
+    ) in capsys.readouterr().out
+
+
+def test_check_ficha_no_warning_when_counter_present(tmp_path: Path, capsys) -> None:
+    """The exact counter bullet suppresses the warning for absent scripts."""
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(
+        _flt_script_ficha(
+            "scripts/zz_tmp_nuevo.py", "tests/unit/test_152b2_link_readers_bom.py"
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    assert "flt_scripts_sin_contador" not in capsys.readouterr().out
+
+
+def test_check_ficha_no_warning_for_existing_scripts(tmp_path: Path, capsys) -> None:
+    """An existing scripts/*.py FLT path is not a new-script candidate."""
+    script = tmp_path / "scripts" / "check_loop_execution.py"
+    script.parent.mkdir()
+    script.write_text("# existing\n", encoding="utf-8")
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(
+        _flt_script_ficha("scripts/check_loop_execution.py"), encoding="utf-8"
+    )
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    assert "flt_scripts_sin_contador" not in capsys.readouterr().out
+
+
+def test_check_ficha_disk_check_uses_real_tree(tmp_path: Path, capsys) -> None:
+    """The warning changes when the candidate is created in the checked root."""
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(_flt_script_ficha("scripts/zz_tmp_nuevo.py"), encoding="utf-8")
+    args = ["--git-root", str(tmp_path), "--check-ficha", str(ficha)]
+
+    assert cba.main(args) == 0
+    assert "flt_scripts_sin_contador" in capsys.readouterr().out
+
+    candidate = tmp_path / "scripts" / "zz_tmp_nuevo.py"
+    candidate.parent.mkdir()
+    candidate.write_text("# now exists\n", encoding="utf-8")
+
+    assert cba.main(args) == 0
+    assert "flt_scripts_sin_contador" not in capsys.readouterr().out
 
 
 def test_wot_2026_231f_explicit_range_applies_primary_source(
@@ -458,6 +1283,61 @@ def test_wot_2026_231f_partial_head_uses_merge_base_and_stops_at_head(
     assert cba.VER_PRIMARY_SOURCE_NO_CONFORME in output
     assert any(
         finding["veredicto"] == cba.LENTES_TR_CONFORME for finding in report["findings"]
+    )
+
+
+def test_default_range_is_single_source_for_closeout_and_partial_cli(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    """El rango implicito se resuelve en una unica fuente mutable.
+
+    Before: el repositorio sintetico tiene una alta post-base y el contrato
+        documentado se calcula de forma independiente con git.
+    During: se comprueba el rango productivo por closeout y por CLI parcial,
+        y despues se muta el unico resolver a ``HEAD..HEAD``.
+    After: ambos caminos dejan de auditar la alta cuando cambia esa fuente.
+    """
+    repo = init_repo(tmp_path)
+    commit_alta(repo, row("WOT-2026-161c"), "alta sin recibo")
+    expected_base = git(repo, "merge-base", "origin/main", "HEAD").strip()
+    expected_head = git(repo, "rev-parse", "HEAD").strip()
+    expected = (expected_base, expected_head)
+
+    assert cba.resolve_default_range(repo) == expected
+
+    close_code, close_lines, skipped, _findings = cba._audit_closeout(
+        repo, cutoff_sha=""
+    )
+    close_output = "\n".join(close_lines)
+    assert not skipped
+    assert close_code == 1, close_output
+    assert f"rango auditado: {expected_base[:12]}..{expected_head[:12]}" in close_output
+
+    cli_code = cba.main(["--git-root", str(repo), "--head", expected_head])
+    cli_output = capsys.readouterr().out
+    assert cli_code == 1
+    assert f"rango auditado: {expected_base[:12]}..{expected_head[:12]}" in cli_output
+
+    monkeypatch.setattr(
+        cba, "resolve_default_range", lambda _repo: (expected_head, expected_head)
+    )
+
+    mutated_close_code, mutated_close_lines, skipped, _findings = cba._audit_closeout(
+        repo, cutoff_sha=""
+    )
+    mutated_close_output = "\n".join(mutated_close_lines)
+    assert not skipped
+    assert mutated_close_code == 0, mutated_close_output
+    assert f"0 commits en el rango {expected_head[:12]}..{expected_head[:12]}" in (
+        mutated_close_output
+    )
+
+    mutated_cli_code = cba.main(["--git-root", str(repo), "--head", expected_head])
+    mutated_cli_output = capsys.readouterr().out
+    assert mutated_cli_code == 0
+    assert (
+        f"rango auditado: {expected_head[:12]}..{expected_head[:12]} (0 commit(s))"
+        in (mutated_cli_output)
     )
 
 
@@ -583,6 +1463,123 @@ def test_dec_e0f1a909_exempts_five_altas_with_their_own_label(
     assert finding2["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
 
 
+_WOT_2026_397A_PRIMARY_CASES = (
+    ("WOT-2026-369b", "585234b6ff33", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+    ("WOT-2026-146x", "7880ea8fe4c2", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+    ("WOT-2026-387j", "15dac8f4f284", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+    ("WOT-2026-232j", "f17805345a79", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+    ("WOT-2026-390a", "fb944d9090ba", cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+)
+
+_WOT_2026_397A_FICHA_HISTORICAL_SHAS = {
+    "WOT-2026-369b": "585234b6ff33",
+    "WOT-2026-146x": "7880ea8fe4c2",
+    "WOT-2026-387j": "15dac8f4f284",
+    "WOT-2026-232j": "f17805345a79",
+    "WOT-2026-390a": "fb944d9090ba",
+}
+
+
+@pytest.mark.parametrize(
+    "ticket, historical_sha12, expected_verdict", _WOT_2026_397A_PRIMARY_CASES
+)
+def test_dec_9556aa2d_exempts_five_altas_with_their_own_label(
+    monkeypatch, tmp_path, ticket, historical_sha12, expected_verdict
+):
+    """Las cinco altas nominales conservan su tabla id/commit/veredicto y DEC."""
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    commit = commit_alta_with_ficha(
+        repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
+    )
+    lines: list[str] = []
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, lines)
+    assert finding is not None
+    assert _WOT_2026_397A_FICHA_HISTORICAL_SHAS[ticket] == historical_sha12
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
+    assert "DEC 9556aa2d (WOT-2026-397a)" in lines[-1]
+    assert "WOT-2026-397a" in lines[-1]
+    assert "DEC ee81f56e" not in lines[-1]
+
+
+def test_dec_9556aa2d_closed_sets_reject_synthetic_sixth_id():
+    """Un sexto id no entra en ninguna de las dos listas nominales."""
+    assert (
+        frozenset(
+            {
+                "WOT-2026-369b",
+                "WOT-2026-146x",
+                "WOT-2026-387j",
+                "WOT-2026-232j",
+                "WOT-2026-390a",
+            }
+        )
+        == cba.PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
+    )
+    synthetic = "WOT-2026-999z"
+    assert synthetic not in cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT
+    assert synthetic not in cba.PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
+
+
+def test_dec_9556aa2d_global_positive_and_sixth_negative(monkeypatch, tmp_path):
+    """Las cinco pasan globalmente; un sexto defecto conserva el fallo."""
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    monkeypatch.setattr(cba, "LENSES_CUTOFF_SHA", "unresolvable-lenses-cutoff")
+    altas: list[dict] = []
+    for ticket, _historical_sha12, _expected_verdict in _WOT_2026_397A_PRIMARY_CASES:
+        commit = commit_alta_with_ficha(
+            repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
+        )
+        altas.append({"id": ticket, "commit": commit})
+
+    code, lines, findings = cba._apply_lens_and_primary_checks(
+        repo, altas[-1]["commit"], altas, ["VEREDICTO GLOBAL: RECIBO_COHERENTE"], [], 0
+    )
+    assert code == 0
+    assert "VEREDICTO GLOBAL: FALLO" not in "\n".join(lines)
+    assert {finding["candidato_id"] for finding in findings} == {
+        ticket for ticket, _sha12, _verdict in _WOT_2026_397A_PRIMARY_CASES
+    }
+    assert all(
+        finding["veredicto"] == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
+        for finding in findings
+    )
+    assert all("9556aa2d" in finding["motivos"][0] for finding in findings)
+    assert all("WOT-2026-397a" in finding["motivos"][0] for finding in findings)
+
+    synthetic = "WOT-2026-999z"
+    synthetic_commit = commit_alta_with_ficha(
+        repo, row(synthetic), "alta no exenta", synthetic, _primary_trigger_ficha()
+    )
+    code2, lines2, findings2 = cba._apply_lens_and_primary_checks(
+        repo,
+        synthetic_commit,
+        [{"id": synthetic, "commit": synthetic_commit}],
+        ["VEREDICTO GLOBAL: RECIBO_COHERENTE"],
+        [],
+        0,
+    )
+    assert code2 == 1
+    assert any(
+        finding["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+        for finding in findings2
+    )
+    assert "VEREDICTO GLOBAL: FALLO" in "\n".join(lines2)
+
+
+def test_dec_9556aa2d_decision_and_withdrawal_are_traceable():
+    """El codigo conserva el messageId y la condicion de retirada nominal."""
+    source = (
+        Path(__file__).resolve().parents[2] / "scripts" / "check_backlog_admission.py"
+    ).read_text(encoding="utf-8")
+    assert "9556aa2d-9b76-4f53-85fc-4110e633daf5" in source
+    assert "Se retira cuando las 5 queden regularizadas con" in source
+    assert "fichas y recibos historicos conformes" in source
+
+
 def test_wot_2026_231f_exemption_does_not_skip_c14(monkeypatch, tmp_path):
     """La exención de PRIMARY_SOURCE no altera el control c-14."""
     repo = init_repo(tmp_path)
@@ -618,6 +1615,11 @@ def test_wot_2026_231f_exempt_conforming_primary_stays_conforme(monkeypatch, tmp
             "WOT-2026-266d",
             "WOT-2026-281a",
             "WOT-2026-283a",
+            "WOT-2026-369b",
+            "WOT-2026-146x",
+            "WOT-2026-387j",
+            "WOT-2026-232j",
+            "WOT-2026-390a",
         }
     )
     assert isinstance(cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT, frozenset)
@@ -2421,6 +3423,105 @@ def test_merge_commit_no_marca_sin_recibo_un_id_ya_admitido_en_el_otro_padre(
     assert "RECIBO_COHERENTE" in out
 
 
+def test_merge_corpus_baseline_and_parent_ids_use_same_parent_revisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """111a: ambos caminos deben consultar todos los padres de un merge.
+
+    El espia distingue el defecto incluso con un merge limpio: el baseline del
+    corpus y `_parent_row_ids` tienen que observar exactamente las mismas dos
+    revisiones, sin inferirlas desde los ids ni desde `git show --cc`.
+    """
+    repo = init_repo(tmp_path)
+    sha = "merge-sha"
+    parents = ["parent-a", "parent-b"]
+    corpus_revisions: list[str | None] = []
+    row_id_revisions: list[str] = []
+    candidate = row("WOT-2026-111a")
+    recibo = {
+        "corpus": [{"path": "surface.md", "repo": "alta", "entradas": 1}],
+        "corpus_sha": "corpus-sha",
+        "candidato_contenido_sha": cba._sha(candidate.rstrip("\n").encode("utf-8")),
+    }
+
+    monkeypatch.setattr(cba, "_commit_parents", lambda _repo, _sha: parents)
+    monkeypatch.setattr(cba, "_check_recibo_fields", lambda _recibo: [])
+
+    def spy_derive(_repo, _surfaces, revision, _root):
+        corpus_revisions.append(revision)
+        return "corpus-sha", [], 1
+
+    def spy_rev_content(_repo, revision, _relpath):
+        row_id_revisions.append(revision)
+        return b""
+
+    monkeypatch.setattr(cba, "derive_corpus_sha", spy_derive)
+    monkeypatch.setattr(cba, "rev_content", spy_rev_content)
+
+    lines, _finding, _registro = cba._veredicto_con_recibo(
+        repo,
+        sha,
+        "WOT-2026-111a",
+        [candidate],
+        "merge with receipt",
+        recibo,
+        [],
+    )
+    cba._parent_row_ids(repo, sha, ["surface.md"])
+
+    assert "RECIBO_COHERENTE" in lines[0]
+    assert set(corpus_revisions) == set(parents)
+    assert set(row_id_revisions) == set(parents)
+    assert set(corpus_revisions) == set(row_id_revisions)
+
+
+def test_single_parent_count_mismatch_does_not_fabricate_corpus_sha_issue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """111a (correccion P38 1/3): el conteo y el corpus_sha se diagnostican
+    por separado en un commit de un solo padre.
+
+    Si solo el re-conteo falla pero `corpus_sha` SI coincide con el unico
+    padre, debe aparecer UNICAMENTE el issue de re-conteo. El issue
+    "corpus_sha no re-deriva" seria FALSO en este caso (MiMo/gemma4,
+    2026-12-09): antes de este fix, `receipt_matches` exigia la conjuncion
+    incluso para el mensaje de diagnostico, asi que un conteo erroneo
+    "contaminaba" el mensaje del sha aunque este fuera correcto.
+    """
+    repo = init_repo(tmp_path)
+    sha = "single-parent-sha"
+    candidate = row("WOT-2026-111a")
+    recibo = {
+        "corpus": [{"path": "surface.md", "repo": "alta", "entradas": 1}],
+        "corpus_sha": "corpus-sha-correcto",
+        "candidato_contenido_sha": cba._sha(candidate.rstrip("\n").encode("utf-8")),
+    }
+
+    monkeypatch.setattr(cba, "_commit_parents", lambda _repo, _sha: [])
+    monkeypatch.setattr(cba, "_check_recibo_fields", lambda _recibo: [])
+
+    def spy_derive(_repo, _surfaces, _revision, _root):
+        # conteo distinto de lo declarado (1), pero corpus_sha SI coincide.
+        return "corpus-sha-correcto", [], 99
+
+    monkeypatch.setattr(cba, "derive_corpus_sha", spy_derive)
+
+    _lines, finding, _registro = cba._veredicto_con_recibo(
+        repo,
+        sha,
+        "WOT-2026-111a",
+        [candidate],
+        "single parent con conteo erroneo",
+        recibo,
+        [],
+    )
+
+    assert finding["veredicto"] == cba.VER_INCOHERENTE
+    motivos = finding["motivos"]
+    assert any("re-conteo" in m for m in motivos)
+    assert not any("corpus_sha no re-deriva" in m for m in motivos)
+
+
 # Seccion DoD c: contraste del recibo, nunca confianza.
 
 
@@ -3748,6 +4849,12 @@ _WOT_2026_262A_EXEMPTIONS = (
     ("WOT-2026-088y", "1b2f6c39d2f6", cba.LENTES_TR_NO_CONFORME),
 )
 
+_WOT_2026_397A_6P_EXEMPTION = (
+    "WOT-2026-369b",
+    "585234b6ff33",
+    cba.LENTES_TR_NO_CONFORME,
+)
+
 
 def _exempt(monkeypatch, *tuples: tuple[str, str, str]) -> None:
     monkeypatch.setattr(cba, "ADMISSION_6P_RETROACTIVE_EXEMPT", frozenset(tuples))
@@ -3807,6 +4914,135 @@ def test_6p_262a_same_id_other_sha_still_fails():
     assert lines == []
 
 
+def test_6p_392a_exact_tuple_degrades_to_warn():
+    """La tupla exacta de 392a degrada ID_EN_OTRA_RAMA a WARN retroactivo."""
+    finding = {
+        "candidato_id": "WOT-2026-127i",
+        "commit": "ff49ab446381deadbeef",
+        "veredicto": cba.VER_OTRA_RAMA,
+        "motivos": [],
+    }
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption([finding], lines) == 1
+    assert finding["veredicto"] == cba.VER_ADMISSION_WARN_RETROACTIVE
+    assert finding["veredicto_original"] == cba.VER_OTRA_RAMA
+    assert lines == [
+        "ALTA WOT-2026-127i en ff49ab446381 -> VEREDICTO: "
+        "ADMISSION_6P_WARN_RETROACTIVE: ID_EN_OTRA_RAMA; "
+        "exencion retroactiva DEC e867021f (WOT-2026-392a)"
+    ]
+
+
+def test_6p_392a_same_id_other_sha_or_verdict_still_fails():
+    """La exencion de 392a no casa si cambia el sha o el veredicto."""
+    findings = [
+        {
+            "candidato_id": "WOT-2026-127i",
+            "commit": "0" * 12,
+            "veredicto": cba.VER_OTRA_RAMA,
+            "motivos": [],
+        },
+        {
+            "candidato_id": "WOT-2026-127i",
+            "commit": "ff49ab446381deadbeef",
+            "veredicto": cba.VER_SIN_RECIBO,
+            "motivos": [],
+        },
+    ]
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption(findings, lines) == 0
+    assert [finding["veredicto"] for finding in findings] == [
+        cba.VER_OTRA_RAMA,
+        cba.VER_SIN_RECIBO,
+    ]
+    assert all("veredicto_original" not in finding for finding in findings)
+    assert lines == []
+
+
+def test_6p_392a_sibling_candidate_same_sha_still_fails():
+    """La exencion de 392a no se propaga al candidato hermano 127j."""
+    finding = {
+        "candidato_id": "WOT-2026-127j",
+        "commit": "ff49ab446381deadbeef",
+        "veredicto": cba.VER_OTRA_RAMA,
+        "motivos": [],
+    }
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption([finding], lines) == 0
+    assert finding["veredicto"] == cba.VER_OTRA_RAMA
+    assert "veredicto_original" not in finding
+    assert lines == []
+
+
+def test_6p_397a_exact_tuple_degrades_to_warn():
+    """La tupla exacta de 369b degrada c-14 a WARN retroactivo."""
+    candidate_id, sha12, verdict = _WOT_2026_397A_6P_EXEMPTION
+    finding = {
+        "candidato_id": candidate_id,
+        "commit": f"{sha12}deadbeef",
+        "veredicto": verdict,
+        "motivos": [],
+    }
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption([finding], lines) == 1
+    assert finding["veredicto"] == cba.VER_ADMISSION_WARN_RETROACTIVE
+    assert finding["veredicto_original"] == verdict
+    assert lines == [
+        "ALTA WOT-2026-369b en 585234b6ff33 -> VEREDICTO: "
+        "ADMISSION_6P_WARN_RETROACTIVE: LENTES_TR_NO_CONFORME; "
+        "exencion retroactiva DEC 9556aa2d (WOT-2026-397a)"
+    ]
+
+
+def test_6p_397a_same_id_other_sha_or_verdict_still_fails():
+    """La exencion de 369b no casa si cambia el sha o el veredicto."""
+    candidate_id, sha12, verdict = _WOT_2026_397A_6P_EXEMPTION
+    findings = [
+        {
+            "candidato_id": candidate_id,
+            "commit": "0" * 12,
+            "veredicto": verdict,
+            "motivos": [],
+        },
+        {
+            "candidato_id": candidate_id,
+            "commit": f"{sha12}deadbeef",
+            "veredicto": cba.VER_SIN_RECIBO,
+            "motivos": [],
+        },
+    ]
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption(findings, lines) == 0
+    assert [finding["veredicto"] for finding in findings] == [
+        cba.LENTES_TR_NO_CONFORME,
+        cba.VER_SIN_RECIBO,
+    ]
+    assert all("veredicto_original" not in finding for finding in findings)
+    assert lines == []
+
+
+def test_6p_397a_sibling_candidate_same_sha_still_fails():
+    """La exencion de 369b no se propaga a otro candidato con el mismo sha."""
+    _candidate_id, sha12, verdict = _WOT_2026_397A_6P_EXEMPTION
+    finding = {
+        "candidato_id": "WOT-2026-369c",
+        "commit": f"{sha12}deadbeef",
+        "veredicto": verdict,
+        "motivos": [],
+    }
+    lines: list[str] = []
+
+    assert cba._apply_admission_6p_exemption([finding], lines) == 0
+    assert finding["veredicto"] == verdict
+    assert "veredicto_original" not in finding
+    assert lines == []
+
+
 @pytest.mark.parametrize(
     "candidate_id, expected",
     [
@@ -3817,6 +5053,8 @@ def test_6p_262a_same_id_other_sha_still_fails():
         ("WOT-2026-088p", "DEC 5be64f90 (WOT-2026-231r)"),
         ("WOT-2026-141b", "DEC 5be64f90 (WOT-2026-231r)"),
         ("WOT-2026-232b", "DEC 5ed73b6a (WOT-2026-161c)"),
+        ("WOT-2026-127i", "DEC e867021f (WOT-2026-392a)"),
+        ("WOT-2026-369b", "DEC 9556aa2d (WOT-2026-397a)"),
     ],
 )
 def test_6p_exemption_dec_preserves_named_decisions(candidate_id, expected):
@@ -3921,11 +5159,11 @@ def test_6p_exempt_other_verdict_same_id_and_commit_not_degraded(tmp_path, monke
     assert cba.VER_SIN_RECIBO in _verdicts(findings2, ticket)
 
 
-def test_6p_exempt_list_contract_is_the_closed_18():
-    """(d) la lista es cerrada: 18 tuplas bien formadas, incluidas las cuatro
+def test_6p_exempt_list_contract_is_the_closed_19():
+    """(d) la lista es cerrada: 20 tuplas bien formadas, incluidas las cuatro
     de 262a y la tupla sin id de RECIBO_INCOHERENTE."""
     exempt = cba.ADMISSION_6P_RETROACTIVE_EXEMPT
-    assert len(exempt) == 18
+    assert len(exempt) == 20
     for candidate_id, sha12, verdict in exempt:
         if candidate_id is None:
             assert (sha12, verdict) == ("2ef767a50dcb", cba.VER_INCOHERENTE)
@@ -3936,12 +5174,14 @@ def test_6p_exempt_list_contract_is_the_closed_18():
     assert cba.VER_ADMISSION_WARN_RETROACTIVE not in cba.FAIL_VERDICTS
     assert sum(1 for entry in exempt if entry[0] is None) == 1
     assert ("WOT-2026-231e", "2ef767a50dcb", "SIN_RECIBO") in exempt
+    assert ("WOT-2026-127i", "ff49ab446381", cba.VER_OTRA_RAMA) in exempt
     # WOT-2026-231r: solo el commit de alta exacto de 141b, y solo c-14.
     assert [entry for entry in exempt if entry[0] == "WOT-2026-141b"] == [
         ("WOT-2026-141b", "b54bf8cb23db", "LENTES_TR_NO_CONFORME")
     ]
     assert all(entry[0] != "WOT-2026-088p" for entry in exempt)
     assert set(_WOT_2026_262A_EXEMPTIONS) <= exempt
+    assert _WOT_2026_397A_6P_EXEMPTION in exempt
 
 
 def test_6p_new_alta_without_receipt_not_in_list_still_fails(tmp_path):

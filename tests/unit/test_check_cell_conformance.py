@@ -1578,7 +1578,17 @@ def _r3_hashed_session(tmp_path, kind, agents):
         "--celda-de",
         kind,
         "--lentes-previstas",
-        json.dumps(["lente-a", "lente-b"]),
+        json.dumps(
+            [
+                "opencode|nan/deepseek-v4-flash",
+                "opencode|nan/mimo-v2.6-flash",
+            ]
+            if kind == "im"
+            else [
+                "opencode|nan/mimo-v2.6-flash",
+                "opencode|nan/glm5.3-flash",
+            ]
+        ),
         "--apply",
     ]
     assert registry_ops.main(args) == 0

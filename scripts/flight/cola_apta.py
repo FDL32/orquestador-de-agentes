@@ -16,14 +16,14 @@ import sys
 from pathlib import Path
 
 
-DEPENDENCY_RE = re.compile(r"(?<![A-Za-z-])(?:WOT|WT)-\d{4}-\d+[a-z]?")
+DEPENDENCY_RE = re.compile(r"(?<![A-Za-z-])(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}(?![a-z0-9])")
 FLT_HEADER_RE = re.compile(
     r"^#+\s*(?:\d+(?:\.\d+)*\.?\s+)?Files Likely Touched\b", re.IGNORECASE
 )
 ACTIVE_CHECKER_NAME = "check_cell_conformance"
-SLOT_TICKET_RE = re.compile(r"(?<!\d)(\d{3}[a-z])(?![a-z0-9])")
+SLOT_TICKET_RE = re.compile(r"(?<!\d)(\d{3}[a-z]{0,2})(?![a-z0-9])")
 BRIEF_TICKET_RE = re.compile(
-    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d{3}[a-z]?)_", re.IGNORECASE
+    r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d{3}[a-z]{0,2})_", re.IGNORECASE
 )
 _IM_MEASURE_CACHE = {}
 
@@ -226,6 +226,16 @@ def _decision(row, sessions, open_tickets, fichas_dir, live_info):
         _session_ticket(session) == _short_ticket(ticket) and bool(session.get("brief"))
         for session in sessions
     )
+    ready_con_brief = any(
+        _session_ticket(session) == _short_ticket(ticket)
+        and bool(session.get("brief"))
+        and session.get("role") == "implantacion"
+        for session in sessions
+    )
+    flt_conflicto = "flt_conflicto" in reasons
+    flt_conflicto = flt_conflicto or "flt_im_desconocido" in reasons
+    flt_conflicto = flt_conflicto or "ficha_im_no_encontrada" in reasons
+    apta = not reasons
     result = {
         "ticket": ticket,
         "estado": state,
@@ -234,12 +244,12 @@ def _decision(row, sessions, open_tickets, fichas_dir, live_info):
         "diseno_primero": diseno_primero,
         "dependencias": dependencies,
         "dependencias_abiertas": open_dependencies,
-        "flt_conflicto": "flt_conflicto" in reasons
-        or "flt_im_desconocido" in reasons
-        or "ficha_im_no_encontrada" in reasons,
+        "flt_conflicto": flt_conflicto,
         "im_vivos": live_info["names"],
         "tiene_brief": brief,
-        "apta": not reasons,
+        "ready_con_brief": ready_con_brief,
+        "lanzable": apta and flt_known and not flt_conflicto,
+        "apta": apta,
         "motivos_no_apta": reasons,
         "flt_conocido": flt_known,
         "avisos": notices,

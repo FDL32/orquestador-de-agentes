@@ -73,6 +73,131 @@ INVENTORY_FLOOR = {
 }
 
 
+def test_reset_wiring_positive_has_two_role_blocks() -> None:
+    """WOT-2026-394b control positivo: ambos bloques versionados pasan."""
+
+    template = (
+        _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    assert chk._reset_recipe_diagnostics("coordinadora", template) == []
+    assert chk._reset_recipe_diagnostics("supervisora", template) == []
+
+
+def test_reset_wiring_rejects_legacy_phrase() -> None:
+    """WOT-2026-394b c1: la receta obsoleta tiene control negativo."""
+
+    template = (
+        _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    diagnostics = chk._reset_recipe_diagnostics(
+        "coordinadora", template + "ultimo reset + 5 h"
+    )
+    assert any("ultimo reset + 5 h" in item for item in diagnostics)
+
+
+def test_reset_wiring_rejects_prose_only_order() -> None:
+    """WOT-2026-394b c2: prosa fuera del fence no es cableado."""
+
+    template = (
+        _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    order = "    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/next_reset_runat.py"
+    mutated = template.replace(order + " --account", " --account", 1)
+    mutated = mutated.replace(
+        "    <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
+        "    La prosa cita next_reset_runat.py\n"
+        "    <!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
+        1,
+    )
+    assert chk._reset_recipe_diagnostics("coordinadora", mutated)
+
+
+def test_reset_wiring_rejects_activation_order_duplicated_for_dispatch() -> None:
+    """WOT-2026-394b: dos órdenes no cubren activación y disparo sin sus etiquetas."""
+
+    template = (
+        _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    mutated = template.replace(
+        "# Disparo/rearme: vuelve a medir antes de rearmar el latido de este hilo.",
+        "# Activacion: vuelve a medir antes de rearmar el latido de este hilo.",
+        1,
+    )
+    diagnostics = chk._reset_recipe_diagnostics("coordinadora", mutated)
+    assert any("Disparo/rearme" in item for item in diagnostics)
+
+
+def test_reset_wiring_rejects_missing_or_duplicate_role_block() -> None:
+    """WOT-2026-394b c3/c4: cada rol tiene un bloque único."""
+
+    template = (
+        _ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    opening = "<!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->"
+    closing = "<!-- END LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->"
+    start, end = template.index(opening), template.index(closing) + len(closing)
+    missing = template[:start] + template[end:]
+    assert chk._reset_recipe_diagnostics("supervisora", missing)
+    block = template[start:end]
+    duplicate = template + "\n" + block
+    assert chk._reset_recipe_diagnostics("supervisora", duplicate)
+
+
+def test_reset_wiring_total_absence_remains_declared_limit(tmp_path) -> None:
+    """Ausencia total permanece rc OK como límite declarado.
+
+    Limite declarado pendiente de WOT-2026-394d (ID reservado por CO-315,
+    pendiente de admision); no pertenece a WOT-2026-394c.
+    """
+
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    reset_blocks = (
+        (
+            "<!-- LATIDO_RESET_BLOCK_VERSION: 1 -->",
+            "<!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
+        ),
+        (
+            "<!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->",
+            "<!-- END LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->",
+        ),
+    )
+    for path in (coordinator, supervisor):
+        text = path.read_text(encoding="utf-8")
+        for opening, closing in reset_blocks:
+            start = text.index(opening)
+            end = text.index(closing, start) + len(closing)
+            text = text[:start] + text[end:]
+        path.write_text(text, encoding="utf-8")
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_latido_coordinadora_reset_labels_are_end_to_end_violacion_rc1(
+    tmp_path,
+) -> None:
+    """WOT-2026-394b: duplicar Activacion deja el gate en rc 1."""
+
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    label = "# Disparo/rearme: vuelve a medir antes de rearmar el latido de este hilo."
+    text = coordinator.read_text(encoding="utf-8")
+    assert text.count(label) == 1
+    coordinator.write_text(
+        text.replace(
+            label,
+            "# Activacion: vuelve a medir antes de rearmar el latido de este hilo.",
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Disparo/rearme" in result.stdout
+
+
 def _powershell_path() -> str:
     """Before: SYSTEMROOT puede faltar. During: elige una raiz real o falsa absoluta.
     After: devuelve la ruta completa a powershell.exe. Mutant: quitar el fallback produce una ruta relativa.
@@ -698,6 +823,26 @@ def test_real_template_both_roles_pass_gate_with_roster_keys(tmp_path):
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "latido-check: OK" in result.stdout
+
+
+def test_latido_ctx_tick_without_thread_id_is_named_and_rc1(tmp_path):
+    """m3-05: the real rendered fixture rejects a ctx_tick without thread-id."""
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    text = coordinator.read_text(encoding="utf-8")
+    needle = " --thread-id mcp:thread-prueba"
+    ctx_orders = [line for line in text.splitlines() if "ctx_tick.py" in line]
+    assert sum(needle in line for line in ctx_orders) >= 1
+    mutated_lines = [
+        line.replace(needle, "") if "ctx_tick.py" in line else line
+        for line in text.splitlines()
+    ]
+    coordinator.write_text("\n".join(mutated_lines) + "\n", encoding="utf-8")
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "ctx_tick.py" in result.stdout
+    assert "thread-id" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -5431,3 +5576,29 @@ def test_latido_coordinadora_sin_ctx_tick_en_su_bloque_es_violacion_rc1(
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "falta una orden VALIDA de ctx_tick.py" in result.stdout
+
+
+def test_latido_coordinadora_sin_reset_en_su_bloque_es_violacion_rc1(
+    tmp_path,
+) -> None:
+    """WOT-2026-394b a-03: el gate real traduce reset ausente a rc 1."""
+
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    text = coordinator.read_text(encoding="utf-8")
+    opening = "<!-- LATIDO_RESET_BLOCK_VERSION: 1 -->"
+    closing = "<!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->"
+    start = text.index(opening)
+    end = text.index(closing, start)
+    block = text[start:end]
+    kept = "".join(
+        line
+        for line in block.splitlines(keepends=True)
+        if "next_reset_runat.py" not in line
+    )
+    assert block.count("next_reset_runat.py") == 2
+    coordinator.write_text(text[:start] + kept + text[end:], encoding="utf-8")
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "exactamente dos ordenes" in result.stdout

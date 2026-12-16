@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from scripts import check_loop_execution as cle, ensemble_dispatch as ed
+from scripts.filter_lens_output import has_substantive_remainder
 from scripts.flight import record_t3_lens as rtl, resolver_asignacion
 
 
@@ -22,7 +24,7 @@ LOOP_ID = "UNI-2"
 INTEGRATE = ROOT / "scripts" / "flight" / "integrate_ticket.py"
 
 
-def _distinct_registered_lens_key(config: dict, anchor_key: str = "BA258") -> str:
+def _distinct_registered_lens_key(config: dict, anchor_key: str = "BA273") -> str:
     """Before: el panel declara candidatos y el registro sus familias.
     During: deriva las claves elegibles y escoge la primera de familia distinta.
     After: devuelve una identidad determinista o falla ruidosamente.
@@ -64,7 +66,7 @@ def _record_command(
     *,
     commit: str = COMMIT,
     nonce: str = "nonce-143e",
-    candidato: str = "BA258",
+    candidato: str = "BA273",
     veredicto: str = "APPROVE",
     extra: tuple[str, ...] = (),
 ) -> list[str]:
@@ -122,7 +124,7 @@ def _run(
     *,
     commit: str = COMMIT,
     nonce: str = "nonce-143e",
-    candidato: str = "BA258",
+    candidato: str = "BA273",
     veredicto: str = "APPROVE",
     extra: tuple[str, ...] = (),
     cwd: Path = ROOT,
@@ -157,6 +159,11 @@ def _scorecard_bytes(project_root: Path) -> bytes | None:
     """
     path = project_root / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
     return path.read_bytes() if path.exists() else None
+
+
+def _substantive_output(nonce: str) -> str:
+    """Construye una salida mínima que aporta prosa y conserva el nonce."""
+    return f"Incorrecto: hallazgo sustantivo para {nonce}."
 
 
 def _read_rows(project_root: Path) -> list[dict]:
@@ -287,7 +294,10 @@ def test_record_registers_panel_identity_and_level_receipt(tmp_path):
     """m-01/m-13: una ronda conforme deja una fila auditable y autorizada."""
     nonce = _emit(tmp_path)
     output = tmp_path / "lente.txt"
-    content = f"Informe completo para {nonce}: APPROVE"
+    content = (
+        f"Incorrecto: la salida aporta una objecion sustantiva para {nonce}.\n\n"
+        "```cite\npath: scripts/real_module.py\nline: 1\nquote: import os\n```"
+    )
     output.write_text(content, encoding="utf-8")
 
     result = _run(tmp_path, output, nonce=nonce)
@@ -300,9 +310,9 @@ def test_record_registers_panel_identity_and_level_receipt(tmp_path):
     assert row["phase"] == "MANAGER_REVIEW"
     assert row["task_type"] == "code-review"
     assert row["rol"] == "challenger"
-    assert row["backend_key"] == "BA258"
+    assert row["backend_key"] == "BA273"
     assert row["backend"] == "opencode"
-    assert row["model"] == "nan/qwen3.6"
+    assert row["model"] == "nan/qwen4-35b-a3b"
     assert row["commit_sha"] == COMMIT
     assert row["challenge_nonce"] == nonce
     assert row["output_chars"] == len(content)
@@ -315,6 +325,124 @@ def test_record_registers_panel_identity_and_level_receipt(tmp_path):
     assert cle.validate_level_receipt(row) == {"ok": True, "reason": "nivel-gate"}
 
 
+def test_record_rejects_non_backend_key_with_explicit_message(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-invalid-backend-key")
+    output = tmp_path / "lente.txt"
+    output.write_text(f"Incorrecto: hallazgo para {nonce}.", encoding="utf-8")
+
+    result = _run(tmp_path, output, nonce=nonce, candidato="nan/qwen4-35b-a3b")
+
+    assert result.returncode == 1
+    assert "backend_key" in result.stderr
+    assert "lentes_p34" in result.stderr
+
+
+def test_record_rejects_mojibake_before_scorecard_append(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-mojibake")
+    output = tmp_path / "lente.txt"
+    output.write_text(
+        f"Incorrecto: texto corrupto {chr(0x00C3)}{chr(0x00A9)} para {nonce}.",
+        encoding="utf-8",
+    )
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 1
+    assert "mojibake" in result.stderr
+    assert _scorecard_bytes(tmp_path) == before
+
+
+def test_record_rejects_nonce_and_cite_without_substantive_prose(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-neutral")
+    output = tmp_path / "lente.txt"
+    output.write_text(
+        f"{nonce}\n\n```cite\npath: scripts/real_module.py\nline: 1\nquote: import os\n```",
+        encoding="utf-8",
+    )
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 1
+    assert "no_contribution" in result.stderr
+
+
+def test_record_accepts_approve_with_real_reasoning_and_no_objection_marker(tmp_path):
+    """WOT-2026-372a ronda 3: un APPROVE real (caso de produccion) no debe
+    clasificarse como no_contribution solo porque su prosa no dispara ningun
+    marcador de objecion en castellano (`pero`, `bug`, `riesgo`, ...) ni abre
+    con una confirmacion reconocida (`confirmado`, `de acuerdo`, ...). El
+    vocabulario de veredicto (APPROVE/CHANGES/BLOQUEA) es el que este propio
+    CLI exige via --veredicto; `classify_verdict` solo lo clasificaria como
+    'neutral' sin el fix de `has_substantive_remainder`."""
+    nonce = _emit(tmp_path, nonce="nonce-approve-sin-gatillo")
+    output = tmp_path / "lente.txt"
+    output.write_text(
+        "APPROVE\n\n"
+        f"git show confirma un unico cambio de 1 linea en el docstring de "
+        f"_find_candidate; el mutante revertido pone la suite en rojo y "
+        f"restaurado vuelve a verde. Nonce: {nonce}.",
+        encoding="utf-8",
+    )
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 0
+    assert "ronda registrada" in result.stdout
+
+
+def test_record_still_rejects_bare_approve_with_only_nonce_and_cite(tmp_path):
+    """El invariante que la ronda 3 NO relaja: un veredicto desnudo
+    (APPROVE/CHANGES/BLOQUEA) seguido solo de nonce y bloque cite -- sin
+    ninguna frase de razonamiento -- sigue siendo no_contribution. Si el fix
+    de la ronda 3 se relajara a "basta con que la lente diga APPROVE", este
+    caso base pasaria indebidamente (floor assertion)."""
+    nonce = _emit(tmp_path, nonce="nonce-approve-desnudo")
+    output = tmp_path / "lente.txt"
+    output.write_text(
+        f"APPROVE\n\n{nonce}\n\n"
+        "```cite\npath: scripts/real_module.py\nline: 1\nquote: import os\n```",
+        encoding="utf-8",
+    )
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 1
+    assert "no_contribution" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("padding_len", "expected"),
+    [(19, False), (21, True)],
+)
+def test_has_substantive_remainder_threshold_boundary(padding_len, expected):
+    """WOT-2026-372a ronda 3: test de LIMITE del umbral `_MIN_SUBSTANTIVE_CHARS`
+    (20). Un remanente de 19 caracteres tras quitar veredicto desnudo, nonce
+    y cite NO debe aportar; uno de 21 SI. Si el umbral estuviera mal puesto
+    (p.ej. en 0, o en un valor que el caso base ya satisface), este test lo
+    delata en cualquiera de las dos direcciones."""
+    nonce = "nonce-threshold-boundary"
+    padding = "x" * padding_len
+    content = f"APPROVE\n\n{nonce}\n\n{padding}"
+
+    assert has_substantive_remainder(content, nonce) is expected
+
+
+def test_record_warns_on_self_declared_utc_but_registers(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-utc-warning")
+    output = tmp_path / "lente.txt"
+    output.write_text(
+        f"Inicio UTC: 2026-12-09T10:00Z\nIncorrecto: hallazgo sustantivo para {nonce}.\n\n"
+        "```cite\npath: scripts/real_module.py\nline: 1\nquote: import os\n```",
+        encoding="utf-8",
+    )
+
+    result = _run(tmp_path, output, nonce=nonce)
+
+    assert result.returncode == 0, result.stderr
+    assert "UTC autodeclarado" in result.stdout
+
+
 def test_ba268_orden_explicita_registra_premium_con_peticion(tmp_path):
     """Before: BA268 es premium y supera el techo medio del MANAGER_REVIEW.
     During: registra el candidato explícito cuya orden aporta autoridad UUID.
@@ -322,7 +450,7 @@ def test_ba268_orden_explicita_registra_premium_con_peticion(tmp_path):
     """
     nonce = _emit(tmp_path, nonce="nonce-ba268")
     output = tmp_path / "ba268.txt"
-    output.write_text(nonce, encoding="utf-8")
+    output.write_text(_substantive_output(nonce), encoding="utf-8")
     result = rtl.record(_record_args(tmp_path, output, nonce, "BA268"))
 
     assert result == 0
@@ -393,7 +521,7 @@ def test_cli_bootstraps_from_cold_start_outside_repo(tmp_path):
 
     nonce = _emit(tmp_path, nonce="nonce-cold-start")
     output = tmp_path / "cold-start.txt"
-    output.write_text(f"Informe completo para {nonce}: APPROVE", encoding="utf-8")
+    output.write_text(_substantive_output(nonce), encoding="utf-8")
     record_result = _run(
         tmp_path,
         output,
@@ -428,7 +556,7 @@ def test_rejections_leave_scorecard_unchanged(tmp_path, case, kwargs):
         output,
         commit=kwargs.get("commit", COMMIT),
         nonce=kwargs.get("nonce", emitted_nonce),
-        candidato=kwargs.get("candidato", "BA258"),
+        candidato=kwargs.get("candidato", "BA273"),
         veredicto=kwargs.get("veredicto", "APPROVE"),
     )
     after = _scorecard_bytes(tmp_path)
@@ -455,7 +583,7 @@ def test_unreadable_runtime_ledger_is_rc2_without_append(tmp_path, artifact):
     """m-02: scorecard y nonces ilegibles son no medibles y no se anexan."""
     nonce = _emit(tmp_path)
     output = tmp_path / "lente.txt"
-    output.write_text(nonce, encoding="utf-8")
+    output.write_text(_substantive_output(nonce), encoding="utf-8")
     if artifact == "scorecard":
         ledger = tmp_path / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
         ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -512,7 +640,7 @@ def test_backend_identity_comes_from_registry(tmp_path):
     key = _distinct_registered_lens_key(config)
     nonce = _emit(tmp_path, nonce="nonce-gemini")
     output = tmp_path / "gemini.txt"
-    output.write_text(nonce, encoding="utf-8")
+    output.write_text(_substantive_output(nonce), encoding="utf-8")
 
     result = _run(tmp_path, output, nonce=nonce, candidato=key)
 
@@ -531,16 +659,16 @@ def test_issuer_backend_key_is_not_counted_but_other_candidate_is(tmp_path):
         commit_sha=COMMIT,
         loop_id=LOOP_ID,
         issuer_role="orchestrator",
-        issuer_backend_key="BA258",
+        issuer_backend_key="BA273",
         nonce="nonce-issuer",
     )
     issuer_output = tmp_path / "issuer.txt"
-    issuer_output.write_text(nonce, encoding="utf-8")
-    assert _run(tmp_path, issuer_output, nonce=nonce, candidato="BA258").returncode == 0
+    issuer_output.write_text(_substantive_output(nonce), encoding="utf-8")
+    assert _run(tmp_path, issuer_output, nonce=nonce, candidato="BA273").returncode == 0
 
     gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
     other_output = tmp_path / "other.txt"
-    other_output.write_text(nonce, encoding="utf-8")
+    other_output.write_text(_substantive_output(nonce), encoding="utf-8")
     assert (
         _run(tmp_path, other_output, nonce=nonce, candidato=gemini_key).returncode == 0
     )
@@ -553,9 +681,9 @@ def test_two_registered_lenses_pass_audit_commit_and_missing_receipt_fails(tmp_p
     """m-13: dos filas válidas acreditan; quitar el recibo bloquea el audit."""
     nonce = _emit(tmp_path, nonce="nonce-audit")
     gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
-    for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
+    for name, key in (("qwen", "BA273"), ("gemini", gemini_key)):
         output = tmp_path / f"{name}.txt"
-        output.write_text(nonce, encoding="utf-8")
+        output.write_text(_substantive_output(nonce), encoding="utf-8")
         result = _run(tmp_path, output, nonce=nonce, candidato=key)
         assert result.returncode == 0, result.stderr
 
@@ -598,9 +726,9 @@ def test_m07_check_family_subprocess_counts_registered_t3_lenses(tmp_path):
 
     nonce = _emit(destination, commit=tip, nonce="nonce-m07")
     gemini_key = _distinct_registered_lens_key(ed.load_motor_config())
-    for name, key in (("qwen", "BA258"), ("gemini", gemini_key)):
+    for name, key in (("qwen", "BA273"), ("gemini", gemini_key)):
         output = destination / f"{name}.txt"
-        output.write_text(nonce, encoding="utf-8")
+        output.write_text(_substantive_output(nonce), encoding="utf-8")
         result = _run(destination, output, commit=tip, nonce=nonce, candidato=key)
         assert result.returncode == 0, result.stderr
 
@@ -638,3 +766,183 @@ def test_m07_check_family_subprocess_counts_registered_t3_lenses(tmp_path):
     )
     assert audited.returncode == 0, audited.stdout + audited.stderr
     assert audited.stdout.startswith("OK attest")
+
+
+def test_check_eligible_reports_not_eligible_for_ba267(capsys):
+    """Before: BA267 está registrado pero no acredita MANAGER_REVIEW del motor.
+    During: consulta el subcomando de elegibilidad con la autoridad explícita.
+    After: informa NO_ELEGIBLE y conserva rc 0.
+    """
+    result = rtl.main(
+        [
+            "check-eligible",
+            "--candidato",
+            "BA267",
+            "--loop-id",
+            "UNI-2",
+            "--delivery-authority",
+            "repo_motor",
+        ]
+    )
+
+    assert result == 0
+    output = capsys.readouterr().out
+    assert "NO_ELEGIBLE" in output
+    assert "backend_key=BA267" in output
+
+
+def test_check_eligible_reports_eligible_for_ba273(capsys):
+    """Before: BA273 figura en la cobertura declarada del motor.
+    During: ejecuta check-eligible contra UNI-2.
+    After: informa ELEGIBLE con rc 0.
+    """
+    result = rtl.main(
+        [
+            "check-eligible",
+            "--candidato",
+            "BA273",
+            "--loop-id",
+            "UNI-2",
+            "--delivery-authority",
+            "repo_motor",
+        ]
+    )
+
+    assert result == 0
+    output = capsys.readouterr().out
+    assert output.split()[0] == "ELEGIBLE"
+
+
+def test_check_eligible_reports_no_coverage_declared(capsys):
+    """Before: repo_destino no tiene entrada de cobertura declarada.
+    During: consulta la autoridad alternativa sin modificar configuración.
+    After: informa ausencia declarada y devuelve rc 0.
+    """
+    result = rtl.main(
+        [
+            "check-eligible",
+            "--candidato",
+            "BA273",
+            "--loop-id",
+            "UNI-2",
+            "--delivery-authority",
+            "repo_destino",
+        ]
+    )
+
+    assert result == 0
+    assert "SIN_COBERTURA_DECLARADA" in capsys.readouterr().out
+
+
+def test_check_eligible_default_delivery_authority_is_repo_motor(capsys):
+    """Before: la autoridad omitida debe ser repo_motor.
+    During: ejecuta la misma consulta sin el flag opcional.
+    After: BA273 conserva el veredicto ELEGIBLE.
+    """
+    result = rtl.main(["check-eligible", "--candidato", "BA273", "--loop-id", "UNI-2"])
+
+    assert result == 0
+    output = capsys.readouterr().out
+    assert output.split()[0] == "ELEGIBLE"
+
+
+def test_check_eligible_does_not_write_scorecard(monkeypatch, capsys):
+    """Before: el scorecard es un artefacto append-only potencialmente existente.
+    During: bloquea cualquier append y ejecuta la ruta de solo lectura.
+    After: no se llama append_scorecard y el artefacto permanece idéntico.
+    """
+    scorecard = ROOT / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    before = scorecard.read_bytes() if scorecard.exists() else None
+    calls = []
+
+    def fail_append(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("check-eligible no debe escribir el scorecard")
+
+    monkeypatch.setattr(rtl, "append_scorecard", fail_append)
+    assert (
+        rtl.main(["check-eligible", "--candidato", "BA273", "--loop-id", "UNI-2"]) == 0
+    )
+    capsys.readouterr()
+
+    after = scorecard.read_bytes() if scorecard.exists() else None
+    assert calls == []
+    assert after == before
+
+
+def test_check_eligible_imports_not_reimplements():
+    """Before: la lógica de cobertura es compartida por el guard canónico.
+    During: inspecciona el módulo productivo con AST.
+    After: exige importación y ausencia de reimplementación local.
+    """
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    function_names = {
+        node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+    }
+    imports = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and node.module
+        and node.module.endswith("check_loop_execution")
+    ]
+
+    assert not {"load_eligible_coverage", "effective_eligible"} & function_names
+    imported_names = {alias.name for node in imports for alias in node.names}
+    assert {"load_eligible_coverage", "effective_eligible"} <= imported_names
+
+
+def test_check_eligible_rc_matrix(capsys):
+    """Before: la CLI debe distinguir veredictos válidos de errores de entrada.
+    During: recorre candidatos y loop_id válidos e inválidos.
+    After: devuelve 0 para ambos veredictos y 1 para cada rechazo.
+    """
+    cases = [
+        (["BA273", "UNI-2"], 0),
+        (["BA267", "UNI-2"], 0),
+        (["NOPE", "UNI-2"], 1),
+        (["BA273", "NOPE-LOOP"], 1),
+    ]
+
+    for (candidate, loop_id), expected in cases:
+        result = rtl.main(
+            [
+                "check-eligible",
+                "--candidato",
+                candidate,
+                "--loop-id",
+                loop_id,
+            ]
+        )
+        assert result == expected
+        capsys.readouterr()
+
+
+def test_check_eligible_mutant_inverts_verdict(tmp_path, monkeypatch, capsys):
+    """Before: BA273 es elegible según el agents.json versionado.
+    During: muta solo una copia temporal de la configuración y repite la consulta.
+    After: el veredicto se invierte y el fichero original queda intacto.
+    """
+    source = ROOT / ".agent" / "config" / "agents.json"
+    original = source.read_bytes()
+    copied = tmp_path / "agents.json"
+    shutil.copy2(source, copied)
+    config_mutated = json.loads(copied.read_text(encoding="utf-8"))
+    eligible = config_mutated["ensemble_registry"]["eligible_coverage"][
+        "MANAGER_REVIEW:repo_motor"
+    ]["backend_keys"]
+    eligible.remove("BA273")
+
+    baseline = rtl.main(
+        ["check-eligible", "--candidato", "BA273", "--loop-id", "UNI-2"]
+    )
+    baseline_output = capsys.readouterr().out
+    monkeypatch.setattr(rtl, "_load_config", lambda: config_mutated)
+    mutated = rtl.main(["check-eligible", "--candidato", "BA273", "--loop-id", "UNI-2"])
+    mutated_output = capsys.readouterr().out
+
+    assert baseline == 0
+    assert baseline_output.split()[0] == "ELEGIBLE"
+    assert mutated == 0
+    assert mutated_output.split()[0] == "NO_ELEGIBLE"
+    assert source.read_bytes() == original

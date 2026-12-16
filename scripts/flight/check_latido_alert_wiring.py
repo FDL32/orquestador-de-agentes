@@ -116,12 +116,14 @@ _SCRIPTS = (
     "post_relevo_check.py",
     "stop_consult_mode.py",
     "ctx_tick.py",
+    "next_reset_runat.py",
 )
 _CANONICAL_SCRIPT_PATHS = {
     "check_roster_matches_acting_thread.py": Path("scripts")
     / "check_roster_matches_acting_thread.py",
     "post_relevo_check.py": Path("scripts") / "flight" / "post_relevo_check.py",
     "stop_consult_mode.py": Path("scripts") / "flight" / "stop_consult_mode.py",
+    "next_reset_runat.py": Path("scripts") / "flight" / "next_reset_runat.py",
 }
 _TICK_BLOCK_MARKERS = {
     "coordinadora": (
@@ -133,6 +135,26 @@ _TICK_BLOCK_MARKERS = {
         "<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->",
     ),
 }
+_RESET_BLOCK_MARKERS = {
+    "coordinadora": (
+        "<!-- LATIDO_RESET_BLOCK_VERSION: 1 -->",
+        "<!-- END LATIDO_RESET_BLOCK_VERSION: 1 -->",
+    ),
+    "supervisora": (
+        "<!-- LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->",
+        "<!-- END LATIDO_RESET_BLOCK_SUPERVISORA_VERSION: 1 -->",
+    ),
+}
+_RESET_CONTRACT_KEYS = (
+    "medida",
+    "reloj_ventana",
+    "runAt_utc",
+    "elegible_retorno",
+    "causa",
+    "checked_at",
+    "reset_fuente",
+    "proxima_comprobacion",
+)
 _PARITY_MARKER_RE = re.compile(r"\{\{[^{}\r\n]+\}\}|<[A-Za-z][A-Za-z0-9_.:-]*>")
 _PARITY_STEP_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:paso\s+)?(?P<step>\d+[a-z]?)(?=\s|[.):\-])",
@@ -440,6 +462,95 @@ def _template_tick_block(text: str, role: str) -> str:
     return text[start:end]
 
 
+def _template_reset_block(text: str, role: str) -> str:
+    """Extrae el bloque de reset versionado y cerrado de un rol.
+
+    Before: ``text`` es un latido UTF-8 y ``role`` es uno de los roles del vuelo.
+    During: exige una pareja unica de marcadores y corta solo ese bloque.
+    After: devuelve el contenido delimitado; los marcadores ausentes, duplicados
+    o invertidos levantan ``Unreadable`` para impedir cobertura cruzada.
+    """
+    try:
+        opening, closing = _RESET_BLOCK_MARKERS[role]
+    except KeyError as exc:
+        raise Unreadable(f"rol sin bloque de reset: {role}") from exc
+    if text.count(opening) != 1 or text.count(closing) != 1:
+        raise Unreadable(f"bloque de reset ausente o duplicado para {role}")
+    start = text.index(opening) + len(opening)
+    end = text.index(closing)
+    if end <= start:
+        raise Unreadable(f"bloque de reset invalido para {role}")
+    return text[start:end]
+
+
+def _reset_block_orders(
+    role: str, text: str, checker: _Checker
+) -> tuple[list[_Order], list[str]]:
+    """Evalua las ordenes de reset exclusivamente dentro de su bloque de codigo.
+
+    Before: ``text`` contiene el latido de un rol y ``checker`` conoce el motor.
+    During: extrae el bloque versionado, usa ``extract_orders`` y conserva solo
+    las ordenes de ``next_reset_runat.py``; la prosa queda fuera del resultado.
+    After: devuelve ordenes evaluadas y diagnósticos estructurales.
+    """
+    try:
+        block = _template_reset_block(text, role)
+    except Unreadable as exc:
+        return [], [str(exc)]
+    orders, problems = extract_orders(block)
+    evaluated = [
+        checker.evaluate(line, order)
+        for line, order in orders
+        if "next_reset_runat.py" in order
+    ]
+    return evaluated, problems
+
+
+def _reset_recipe_diagnostics(role: str, text: str) -> list[str]:
+    """Detect the four structural reset-wiring defects without executing orders.
+
+    Before: ``text`` is one role heartbeat, possibly mutated by a test or a
+    stale producer. During: inspect the literal legacy phrase and the exact
+    versioned block using ``extract_orders``. After: return one diagnostic per
+    structural defect; prose-only mentions never count as orders.
+    """
+    diagnostics: list[str] = []
+    if "ultimo reset + 5 h" in text.lower():
+        diagnostics.append(
+            'receta de reset obsoleta: no uses la frase literal "ultimo reset + 5 h"'
+        )
+    if not any(
+        marker in text for pair in _RESET_BLOCK_MARKERS.values() for marker in pair
+    ):
+        return diagnostics
+    try:
+        block = _template_reset_block(text, role)
+    except Unreadable as exc:
+        diagnostics.append(str(exc))
+        return diagnostics
+    orders, problems = extract_orders(block)
+    diagnostics.extend(problems)
+    activation_comments = re.findall(r"(?im)^\s*#.*activacion", block)
+    dispatch_comments = re.findall(r"(?im)^\s*#.*(?:disparo|rearme)", block)
+    if len(activation_comments) != 1:
+        diagnostics.append(
+            "el bloque de reset debe contener exactamente un comentario de Activacion"
+        )
+    if len(dispatch_comments) != 1:
+        diagnostics.append(
+            "el bloque de reset debe contener exactamente un comentario de Disparo/rearme"
+        )
+    reset_orders = [order for _, order in orders if "next_reset_runat.py" in order]
+    if len(reset_orders) != 2:
+        diagnostics.append(
+            "el bloque de reset debe contener exactamente dos ordenes VALIDA de next_reset_runat.py"
+        )
+    missing = [key for key in _RESET_CONTRACT_KEYS if key not in block]
+    if missing:
+        diagnostics.append(f"bloque de reset sin claves JSON: {', '.join(missing)}")
+    return diagnostics
+
+
 def _read_parity_file(raw: str, motor_root: Path, what: str) -> tuple[Path, str]:
     """Lee una entrada de paridad con la misma base de rutas que el check heredado.
 
@@ -656,7 +767,7 @@ def _parity_fields_valid(fields: list[str]) -> bool:
     date_ok = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", parsed.get("fecha de alta", "")))
     expiry_ok = bool(
         re.fullmatch(r"\d{4}-\d{2}-\d{2}", expiry)
-        or re.fullmatch(r"(?:WOT|WP)-\d{4}-\d{3}[a-z]?", expiry, re.I)
+        or re.fullmatch(r"(?:WOT|WP)-\d{4}-\d{3}[a-z]{0,2}", expiry, re.I)
     )
     return bool(parsed.get("dueno")) and source_ok and date_ok and expiry_ok
 
@@ -1726,7 +1837,7 @@ def _role_block_coverage(
 
 
 # ----------------------------------------------------------------------------- informe
-def evaluate_latido(
+def evaluate_latido(  # noqa: C901
     role: str,
     text: str,
     checker: _Checker,
@@ -1740,6 +1851,29 @@ def evaluate_latido(
     el latido cumple).
     """
     findings: list[_Finding] = []
+    reset_diagnostics = _reset_recipe_diagnostics(role, text)
+    findings.extend(_Finding("V", role, "", problem) for problem in reset_diagnostics)
+    if any(marker in text for pair in _RESET_BLOCK_MARKERS.values() for marker in pair):
+        reset_orders, reset_problems = _reset_block_orders(role, text, checker)
+        findings.extend(_Finding("V", role, "", problem) for problem in reset_problems)
+        if len(reset_orders) != 2:
+            findings.append(
+                _Finding(
+                    "V",
+                    role,
+                    "",
+                    "el bloque de reset debe contener exactamente dos ordenes VALIDA de next_reset_runat.py",
+                )
+            )
+        elif any(not order.valid for order in reset_orders):
+            findings.append(
+                _Finding(
+                    "V",
+                    role,
+                    "",
+                    "orden de reset invalida dentro del bloque versionado",
+                )
+            )
     go_section = bool(re.search(r"GO AL USUARIO|ABIERTA BLOQUEA", text, re.IGNORECASE))
     if go_section and re.search(
         r"--event\s+go-\S+|ABIERTA BLOQUEA", text, re.IGNORECASE

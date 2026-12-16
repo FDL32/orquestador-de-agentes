@@ -11,6 +11,7 @@ raises ``ValueError`` with an actionable reason.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -35,9 +36,9 @@ REQUIRED_MARKERS_BY_TEMPLATE: dict[Path, frozenset[str]] = {
 ABSOLUTE_ROUTE_RE = re.compile(
     r"(?:[A-Za-z]:[\\/]|/home/|/Users/|\\\\[^\\/\s]+[\\/][^\\/\s]+)"
 )
-UPPER_TOKEN_RE = re.compile(r"\{\{[A-Z_]+\}\}")
+UPPER_TOKEN_RE = re.compile(r"\{\{[A-Z0-9_]+\}\}")
 ANY_TOKEN_RE = re.compile(r"\{\{[^{}]*\}\}")
-VALID_TOKEN_RE = re.compile(r"\{\{[A-Za-z_]*\}\}")
+VALID_TOKEN_RE = re.compile(r"\{\{[A-Za-z0-9_]*\}\}")
 HEADER_RE = re.compile(r"\A<!-- Marcadores declarados: (.*?) -->")
 KNOWN_CRITERION_FRAGMENTS = (
     "IM fresco por ticket",
@@ -84,7 +85,7 @@ def parse_template(text: str) -> tuple[set[str], set[str]]:
     header = HEADER_RE.search(text)
     if header is None:
         raise ValueError("template is missing marker header")
-    declared = {token.strip("{}") for token in header.group(1).split()}
+    declared = {token.strip("{}<>") for token in header.group(1).split()}
     if not declared:
         raise ValueError("template declares no markers")
     body_text = text[header.end() :]
@@ -210,48 +211,204 @@ def extract_relevo_block(text: str) -> str:
     return text[start:] if end < 0 else text[start:end]
 
 
-def assert_relevo_requires_three_conditions(text: str) -> None:
-    """Require the operational conjunction in LATIDO step 9.
+# Frases que niegan expresamente las condiciones retiradas: se admite una vez cada una.
+RETIRED_CONDITION_NEGATIONS = (
+    "No hay GO, objetivo ni ventana de no-relevo.",
+    "Sin GO, sin ventana de no-relevo y sin objetivo:",
+    "no se exige GO ni objetivo (paso 3a).",
+)
+RETIRED_ANYWHERE_RE = re.compile(
+    r"\bGO\b|GO_MENSAJE|\bP(?:4|6|23)\b|350(?:[ .]?000|k\b)"
+)
+RETIRED_IN_RELEVO_RE = re.compile(r"ventana|objetivo", re.IGNORECASE)
+LATIDO_RELEVO_BLOCKS = (("9. Contexto y relevo:", "\n\n10."),)
+ARRANQUE_RELEVO_BLOCKS = (
+    ("3a. Relevo por medicion", "\n3b."),
+    ("5. PRIMEROS PASOS", "\n5b."),
+)
+LATIDO_RELEVO_REQUIRED = (
+    "now del tramo mayor o igual que 500000",
+    "compactacion",
+    "cambio de transcript del hilo",
+    "NO_MEDIDO persistente",
+    "PREPARA con now del tramo mayor o igual que 400000",
+    "SIN Fase A ni RELEVO LISTO",
+    "las ejecuta la supervisora vigente",
+    "solo con LIMITE persistido",
+    "No hay GO, objetivo ni ventana de no-relevo.",
+)
+ARRANQUE_RELEVO_REQUIRED = (
+    "Sin GO, sin ventana de no-relevo y sin objetivo:",
+    "now mayor o igual que 500000",
+    "compactacion",
+    "cambio de transcript del hilo",
+    "NO_MEDIDO persistente",
+    "now mayor o igual que 400000",
+    "NO hay Fase A ni RELEVO LISTO",
+    "las ejecuta la supervisora vigente",
+    "solo con LIMITE persistido",
+)
 
-    Before: ``text`` is a complete LATIDO template.
-    During: inspect the body for all three pillar citations and an explicit
-    conjunction, preserving the separate-result requirement.
-    After: return silently only for the corrected relevo step; otherwise raise
-    ``ValueError`` naming the missing operational invariant.
+
+def extract_block(text: str, start_marker: str, end_marker: str) -> str:
+    """Return one step, whitespace-normalized, or an empty string if absent."""
+    start = text.find(start_marker)
+    end = text.find(end_marker, start)
+    if start < 0 or end < 0:
+        return ""
+    return " ".join(text[start:end].split())
+
+
+def assert_no_retired_relevo_conditions(
+    text: str, relevo_blocks: tuple[tuple[str, str], ...] = ()
+) -> None:
+    """Reject the retired GO, objective, window and 350000 relevo conditions.
+
+    Before: ``text`` is a complete template with its marker header.
+    During: drop each explicit negation once, scan the whole body for GO, the
+    retired pillars and 350000, and the relevo blocks for window/objective.
+    After: return silently when none reappears; otherwise raise ``ValueError``.
     """
     header = HEADER_RE.search(text)
     if header is None:
         raise ValueError("template is missing marker header")
-    block = extract_relevo_block(text[header.end() :])
-    if not all(pillar in block for pillar in ("P4", "P6", "P23")):
-        raise ValueError("relevo must cite P4, P6 and P23")
-    if not re.search(r"LAS TRES.*A LA VEZ", block, re.DOTALL):
-        raise ValueError("relevo must require all three conditions together")
-    if "resultado de cada una" not in block:
-        raise ValueError("relevo must record each condition result")
-    if not re.search(r"GO nuevo.*cada salto", block, re.DOTALL):
-        raise ValueError("relevo must require GO per jump (P6 semantics)")
+    body = text[header.end() :]
+    scanned = [(RETIRED_ANYWHERE_RE, " ".join(body.split()))]
+    for start_marker, end_marker in relevo_blocks:
+        block = extract_block(body, start_marker, end_marker)
+        if not block:
+            raise ValueError(f"relevo block is missing: {start_marker}")
+        scanned.append((RETIRED_IN_RELEVO_RE, block))
+    for pattern, fragment in scanned:
+        for negation in RETIRED_CONDITION_NEGATIONS:
+            fragment = fragment.replace(negation, "", 1)
+        match = pattern.search(fragment)
+        if match:
+            raise ValueError(f"retired relevo condition: {match.group(0)}")
 
 
-def test_real_latido_relevo_requires_three_conditions() -> None:
-    assert_relevo_requires_three_conditions(
-        TEMPLATE_PATHS[0].read_text(encoding="utf-8")
+def assert_relevo_is_by_measurement(
+    text: str,
+    relevo_blocks: tuple[tuple[str, str], ...],
+    required: tuple[str, ...],
+) -> None:
+    """Require the current relevo rule inside its step and no retired condition.
+
+    Before: ``text`` is a complete LATIDO or ARRANQUE template.
+    During: check the required literals inside the first relevo block only, then
+    run :func:`assert_no_retired_relevo_conditions`.
+    After: return silently or raise ``ValueError`` naming the invariant.
+    """
+    block = extract_block(text, *relevo_blocks[0])
+    for literal in required:
+        if literal not in block:
+            raise ValueError(f"relevo rule is missing: {literal}")
+    assert_no_retired_relevo_conditions(text, relevo_blocks)
+
+
+RELEVO_RULES = {
+    "latido": (TEMPLATE_PATHS[0], LATIDO_RELEVO_BLOCKS, LATIDO_RELEVO_REQUIRED),
+    "arranque": (TEMPLATE_PATHS[1], ARRANQUE_RELEVO_BLOCKS, ARRANQUE_RELEVO_REQUIRED),
+}
+
+
+@pytest.mark.parametrize("name", RELEVO_RULES)
+def test_real_template_relevo_is_by_measurement(name: str) -> None:
+    path, blocks, required = RELEVO_RULES[name]
+    assert_relevo_is_by_measurement(path.read_text(encoding="utf-8"), blocks, required)
+
+
+def test_real_handoff_has_no_retired_relevo_conditions() -> None:
+    assert_no_retired_relevo_conditions(
+        (TEMPLATES_DIR / "HANDOFF_PLANTILLA.md").read_text(encoding="utf-8")
     )
+
+
+@pytest.mark.parametrize(
+    "reintroduced",
+    [
+        "Exige GO nuevo del usuario.",
+        "Cita {{GO_MENSAJE_ID}}.",
+        "Exige P6.",
+        "Exige el objetivo cerrado.",
+        "Exige la ventana de no-relevo abierta.",
+        "Pide relevo a 350000.",
+        "Pide relevo a ~350k.",
+        "No hay GO, objetivo ni ventana de no-relevo. Sin GO no hay relevo.",
+    ],
+)
+@pytest.mark.parametrize(
+    ("name", "anchor"),
+    [
+        ("latido", "Si no, OK."),
+        ("arranque", "OK, el resto: no prepares relevo."),
+        ("arranque", "y despues el latido propio."),
+    ],
+)
+def test_reintroduced_retired_condition_fails_on_real_template(
+    name: str, anchor: str, reintroduced: str
+) -> None:
+    path, blocks, required = RELEVO_RULES[name]
+    candidate = mutate_once(
+        path.read_text(encoding="utf-8"), anchor, f"{anchor} {reintroduced}"
+    )
+    with pytest.raises(ValueError, match="retired relevo condition"):
+        assert_relevo_is_by_measurement(candidate, blocks, required)
+
+
+def test_reintroduced_350000_fails_on_real_handoff() -> None:
+    text = (TEMPLATES_DIR / "HANDOFF_PLANTILLA.md").read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="retired relevo condition: 350000"):
+        assert_no_retired_relevo_conditions(text + "\nPide relevo a 350000.\n")
+
+
+def test_relevo_rule_outside_step_nine_fails_on_real_template() -> None:
+    path, blocks, required = RELEVO_RULES["latido"]
+    literal = "SIN Fase A ni RELEVO LISTO"
+    candidate = mutate_once(path.read_text(encoding="utf-8"), literal, "")
+    candidate = mutate_once(candidate, "\n\n10.", f"\n\n10. {literal}.")
+    with pytest.raises(ValueError, match=f"relevo rule is missing: {literal}"):
+        assert_relevo_is_by_measurement(candidate, blocks, required)
 
 
 def test_arranque_missing_head_sha_marker_fails_explicitly() -> None:
     text = TEMPLATE_PATHS[1].read_text(encoding="utf-8")
-    assert text.count("{{HEAD_SHA}}") == 2
-    candidate = text.replace("{{HEAD_SHA}}", "")
+    assert text.count("{{HEAD_SHA}}") == 1
+    candidate = text.replace("{{HEAD_SHA}}", "").replace("<HEAD_SHA>", "")
     declared, _used = parse_template(candidate)
     with pytest.raises(ValueError, match="missing required marker: HEAD_SHA"):
         assert_required_markers(TEMPLATE_PATHS[1], declared)
 
 
+def test_arranque_header_substitution_does_not_duplicate_objetivo() -> None:
+    """h-04/h-05: direct substitution replaces the objective exactly once.
+
+    Before: the real ARRANQUE template declares and uses its markers.
+    During: render every declared marker, then mutate only the in-memory header
+    to restore the objective's double-brace declaration and count both forms.
+    After: the real template renders one objective, while the header mutant
+    reproduces the historical duplication with two.
+    """
+    text = TEMPLATE_PATHS[1].read_text(encoding="utf-8")
+    declared, _used = parse_template(text)
+    values = {name: f"VALOR_{name}" for name in declared}
+
+    rendered = text
+    for name, value in values.items():
+        rendered = rendered.replace("{{" + name + "}}", value)
+    assert rendered.count("VALOR_OBJETIVO_TEXTO") == 1
+
+    mutated = text.replace("<OBJETIVO_TEXTO>", "{{OBJETIVO_TEXTO}}", 1)
+    mutated_rendered = mutated
+    for name, value in values.items():
+        mutated_rendered = mutated_rendered.replace("{{" + name + "}}", value)
+    assert mutated_rendered.count("VALOR_OBJETIVO_TEXTO") == 2
+
+
 def test_latido_missing_motor_root_marker_fails_explicitly() -> None:
     text = TEMPLATE_PATHS[0].read_text(encoding="utf-8")
     # D2: cada orden del bloque de tick usa ahora la ruta absoluta del motor.
-    assert text.count("{{MOTOR_ROOT}}") == 18
+    assert text.count("{{MOTOR_ROOT}}") == 22
     candidate = text.replace("{{MOTOR_ROOT}}", "")
     declared, _used = parse_template(candidate)
     with pytest.raises(ValueError, match="missing required marker: MOTOR_ROOT"):
@@ -366,24 +523,6 @@ def fixture_template() -> str:
 # Plantilla
 
 Identidad: {{ROL}} / {{ID_PROPIO}}
-"""
-
-
-@pytest.fixture
-def fixture_relevo_template() -> str:
-    return """<!-- Marcadores declarados: {{ROL}} {{ID_PROPIO}} -->
-# Plantilla
-
-8. Envíos: comprueba la entrega.
-
-9. Contexto y relevo: el relevo SOLO procede si se cumplen LAS TRES
-   condiciones A LA VEZ: P4 (NO RATIFICADA en el canon; objetivo cerrado),
-   P6 (RATIFICADA, vinculante: GO nuevo, re-verificado con `user_msgs.py` por
-   cada salto) y
-   P23 (NO RATIFICADA en el canon; ventana de no-relevo abierta). Registra el
-   resultado de cada una.
-
-10. Registra el estado.
 """
 
 
@@ -542,71 +681,6 @@ def test_arranque_missing_p29_citation_fails_on_real_template() -> None:
         assert_pillar_cited_with_state(candidate, "P29", "RATIFICADA")
 
 
-def test_relevo_fixture_without_three_conditions_fails_explicitly(
-    fixture_template: str,
-) -> None:
-    candidate = mutate_once(
-        fixture_template,
-        "# Plantilla",
-        "# Plantilla\n\n9. P6 (RATIFICADA): aplica.",
-    )
-    with pytest.raises(ValueError, match="P4, P6 and P23"):
-        assert_relevo_requires_three_conditions(candidate)
-
-
-def test_relevo_fixture_with_three_conditions_is_positive(
-    fixture_relevo_template: str,
-) -> None:
-    assert_relevo_requires_three_conditions(fixture_relevo_template)
-
-
-def test_relevo_conjunction_outside_step_nine_fails(
-    fixture_relevo_template: str,
-) -> None:
-    candidate = mutate_once(
-        fixture_relevo_template,
-        "9. Contexto y relevo:",
-        "8. Contexto previo: LAS TRES condiciones A LA VEZ.\n\n9. Contexto y relevo:",
-    )
-    candidate = mutate_once(
-        candidate,
-        "LAS TRES\n   condiciones A LA VEZ: ",
-        "se cumplen: ",
-    )
-    with pytest.raises(ValueError, match="all three conditions together"):
-        assert_relevo_requires_three_conditions(candidate)
-
-
-def test_relevo_without_go_per_jump_fails(fixture_relevo_template: str) -> None:
-    candidate = mutate_once(
-        fixture_relevo_template,
-        "GO nuevo, re-verificado con `user_msgs.py`",
-        "no se requiere GO",
-    )
-    with pytest.raises(ValueError, match="GO per jump"):
-        assert_relevo_requires_three_conditions(candidate)
-
-
-@pytest.mark.parametrize(
-    ("old", "new", "reason"),
-    [
-        ("P23", "", "P4, P6 and P23"),
-        (
-            "LAS TRES\n   condiciones A LA VEZ",
-            "",
-            "all three conditions together",
-        ),
-        ("resultado de cada una", "", "record each condition result"),
-    ],
-)
-def test_relevo_block_negative_mutates_one_unique_fragment(
-    fixture_relevo_template: str, old: str, new: str, reason: str
-) -> None:
-    candidate = mutate_once(fixture_relevo_template, old, new)
-    with pytest.raises(ValueError, match=reason):
-        assert_relevo_requires_three_conditions(candidate)
-
-
 @pytest.mark.parametrize(
     "fragment",
     ["puedes lanzar el rotador", "lo lanza la supervisora"],
@@ -673,35 +747,184 @@ def test_real_arranque_primera_accion_before_latido() -> None:
     assert_primera_accion_before_latido(TEMPLATE_PATHS[1].read_text(encoding="utf-8"))
 
 
-def assert_first_steps_order_objetivo_accion_latido(text: str) -> None:
-    """Require the declared first-steps order in ARRANQUE step 5.
+def assert_first_steps_order_medicion_accion_latido(text: str) -> None:
+    """Require the current first-steps order in ARRANQUE step 5.
 
     Before: ``text`` is a complete ARRANQUE template with its marker header.
-    During: normalize the body by whitespace and look for the declared order
-    literal, keeping the P24, P6 and go-message requirements of the step.
-    After: return silently when the order and every preserved element appear;
-    otherwise raise ``ValueError`` naming the missing element.
+    During: isolate step 5, check the order literal and the P24 citation, then
+    reject any retired GO/objective/window condition.
+    After: return silently when all hold; otherwise raise ``ValueError``.
+    """
+    block = extract_block(text, *ARRANQUE_RELEVO_BLOCKS[1])
+    required = (
+        "medir el estado y tu contexto, primera accion, y despues el latido propio",
+        "P24 (RATIFICADA, vinculante)",
+    )
+    for fragment in required:
+        if fragment not in block:
+            raise ValueError(f"step 5 is missing element: {fragment}")
+    assert_no_retired_relevo_conditions(text, ARRANQUE_RELEVO_BLOCKS)
+
+
+def test_real_arranque_first_steps_order_medicion_accion_latido() -> None:
+    """Pin the declared medicion/accion/latido order in ARRANQUE step 5."""
+    assert_first_steps_order_medicion_accion_latido(
+        TEMPLATE_PATHS[1].read_text(encoding="utf-8")
+    )
+
+
+ARRANQUE_CANON_PATH = (
+    Path(__file__).parents[2]
+    / ".agent"
+    / "rules"
+    / "common"
+    / "arranque_coordinadora_agnostica.md"
+)
+THIRD_LATIDO_CREATION_PROHIBITION = (
+    "No se admite una tercera via para crear el latido: queda prohibido copiarlo, "
+    "sustituir sus marcadores o ejecutar un guion propio a partir del latido de "
+    "otra coordinadora."
+)
+ARRANQUE_ADDENDUM_FIELDS = (
+    "- fuente:",
+    "- dueno:",
+    "- fecha de alta:",
+    "- caducidad o ticket de promocion:",
+)
+
+
+def assert_arranque_canon_latido_protocol(text: str) -> None:
+    """Require the canonical predecessor and template-only creation flags.
+
+    Before: ``text`` is the complete ARRANQUE coordinator canon.
+    During: count the real renderer flags and require the explicit third-way
+    prohibition in the Step 2 protocol.
+    After: return silently only when the protocol is mechanically pinned.
+    """
+    if text.count("render_latido.py --from-template") != 1:
+        raise ValueError("canon must cite --from-template exactly once")
+    if text.count("--parity --latido-file") != 1:
+        raise ValueError("canon must cite parity validation exactly once")
+    if text.count(THIRD_LATIDO_CREATION_PROHIBITION) != 1:
+        raise ValueError("canon is missing the third-way latido prohibition")
+
+
+def test_arranque_canon_pins_predecessor_and_template_flags() -> None:
+    """d-01 positive: the canon names each real creation/validation flag once."""
+    assert_arranque_canon_latido_protocol(
+        ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
+    )
+
+
+def test_arranque_canon_does_not_use_arranque_validation_for_predecessor() -> None:
+    """d-01 negative: ARRANQUE validation is not predecessor LATIDO parity."""
+    text = ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
+    predecessor_start = text.index("1. Si existe un predecesor valido")
+    predecessor_end = text.index("\n  2. Si no existe", predecessor_start)
+    predecessor_block = text[predecessor_start:predecessor_end]
+    assert "--arranque-file" not in predecessor_block
+    assert "--arranque-file" in text
+    assert "ARRANQUE_PLANTILLA.md" in text
+
+
+def test_arranque_canon_third_way_prohibition_fails_when_mutated() -> None:
+    """d-01 mutant A3: removing the real prohibition must fail its assertion."""
+    text = ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(text, THIRD_LATIDO_CREATION_PROHIBITION, "")
+    with pytest.raises(ValueError, match="third-way latido prohibition"):
+        assert_arranque_canon_latido_protocol(candidate)
+
+
+def assert_arranque_has_single_empty_addendum(text: str) -> None:
+    """Require the versioned empty ARRANQUE addendum block.
+
+    Before: ``text`` is the complete ARRANQUE template.
+    During: count the addendum heading and its four schema fields.
+    After: return silently only for one empty-by-default addendum schema.
+    """
+    assert re.findall(
+        r"^[ \t]*##\s+.*addendum.*$", text, re.IGNORECASE | re.MULTILINE
+    ) == ["## Addendum del vuelo"]
+    for field in ARRANQUE_ADDENDUM_FIELDS:
+        assert text.count(field) == 1
+
+
+def test_real_arranque_has_single_empty_addendum_schema() -> None:
+    """d-03 positive: ARRANQUE carries the four-field addendum schema once."""
+    assert_arranque_has_single_empty_addendum(
+        TEMPLATE_PATHS[1].read_text(encoding="utf-8")
+    )
+
+
+def assert_arranque_step_6b_remits_to_canon(text: str) -> None:
+    """Require step 6b to remit without copying LATIDO creation mechanics.
+
+    Before: ``text`` is the complete ARRANQUE template with its marker header.
+    During: isolate step 6b and check the canonical Step 2 citation while
+    rejecting the renderer and parity flags in the template body.
+    After: return silently only when the template delegates the protocol.
     """
     header = HEADER_RE.search(text)
     if header is None:
         raise ValueError("template is missing marker header")
-    normalized = " ".join(text[header.end() :].split())
-    required = (
-        "objetivo con C0 y P medidos, primera accion, y despues el latido propio",
-        "P24 (RATIFICADA, vinculante)",
-        "P6 (RATIFICADA, vinculante)",
-        "{{GO_MENSAJE_ID}}",
-    )
-    for fragment in required:
-        if fragment not in normalized:
-            raise ValueError(f"step 5 is missing element: {fragment}")
+    body = text[header.end() :]
+    start = body.find("6b.")
+    end = body.find("\n7.", start)
+    if start < 0 or end < 0:
+        raise ValueError("ARRANQUE step 6b boundaries are missing")
+    step = body[start:end]
+    for literal in (
+        "Sigue ENTERO",
+        "Paso 2",
+        ".agent/rules/common/arranque_coordinadora_agnostica.md",
+        "predecesor valido",
+        "via prohibida",
+    ):
+        if literal not in step:
+            raise ValueError(f"step 6b is missing remittance: {literal}")
+    if "render_latido.py --from-template" in body:
+        raise ValueError("ARRANQUE body copies the template creation flag")
+    if "--parity --latido-file" in body:
+        raise ValueError("ARRANQUE body copies LATIDO parity validation")
 
 
-def test_real_arranque_first_steps_order_objetivo_accion_latido() -> None:
-    """Pin the declared objetivo/accion/latido order in ARRANQUE step 5."""
-    assert_first_steps_order_objetivo_accion_latido(
+def test_real_arranque_step_6b_remits_to_canon_without_copying_flags() -> None:
+    """d-03 remittance: step 6b cites Step 2 and keeps its mechanics canonical."""
+    assert_arranque_step_6b_remits_to_canon(
         TEMPLATE_PATHS[1].read_text(encoding="utf-8")
     )
+
+
+def test_arranque_step_6b_undeclared_marker_mutant_fails() -> None:
+    """d-03 mutant: an undeclared marker in step 6b is rejected by the parser."""
+    text = TEMPLATE_PATHS[1].read_text(encoding="utf-8")
+    candidate = mutate_once(text, "via prohibida", "via prohibida {{FANTASMA}}")
+    with pytest.raises(ValueError, match="body marker is undeclared"):
+        parse_template(candidate)
+
+
+def test_arranque_step_6b_absolute_route_mutant_fails() -> None:
+    """d-03 mutant: an absolute route in step 6b is rejected by the parser."""
+    text = TEMPLATE_PATHS[1].read_text(encoding="utf-8")
+    candidate = mutate_once(
+        text, "Sigue ENTERO", r"Sigue ENTERO C:\workspace\latido.md"
+    )
+    with pytest.raises(ValueError, match="absolute route"):
+        parse_template(candidate)
+
+
+def test_arranque_canon_declares_validation_boundary_in_prose() -> None:
+    """d-04 documentary assertion: ARRANQUE and LATIDO checks are separate."""
+    text = ARRANQUE_CANON_PATH.read_text(encoding="utf-8")
+    phrase = "La validacion del ARRANQUE es separada de la del LATIDO"
+    assert text.count(phrase) == 1
+    semantic_boundary_phrase = (
+        "`--parity` valida solo la forma del documento: pasos, marcadores, esqueleto y addendum; "
+        "no su semántica ni su wiring vivo: sin `--roster-path`, parity-only ejecuta únicamente "
+        "`run_parity` y no `run_check`; el wiring vivo comprueba scripts tracked, igualdad con "
+        "`HEAD` e intérprete fijado."
+    )
+    assert text.count(semantic_boundary_phrase) == 1
 
 
 @pytest.mark.parametrize("pillar", ["P8", "P9"])
@@ -1103,3 +1326,388 @@ def test_mutation_m07_reintroducing_canon_citation_fails() -> None:
     )
     with pytest.raises(AssertionError):
         assert ".agent/rules/common/vuelo_pilares.md" not in mutated
+
+
+# WOT-2026-283a: versioned TR brief template (BRIEF_TR_PLANTILLA.md).
+#
+# This template is validated with the shared ``parse_template`` marker
+# contract (same syntax as HANDOFF_PLANTILLA.md), but it is deliberately kept
+# OUT of ``TEMPLATE_PATHS``: that tuple drives the LATIDO/ARRANQUE-specific
+# pillar-citation and relevo invariants (P8/P9/P28/P29, "LAS TRES condiciones"
+# relevo block), which do not apply to a TR dispatch brief. Its own
+# invariants live below, on their own path constant.
+
+BRIEF_TR_TEMPLATE_PATH = TEMPLATES_DIR / "BRIEF_TR_PLANTILLA.md"
+BRIEF_TR_DOC_TEMPLATE_PATH = TEMPLATES_DIR / "BRIEF_TR_DOC_PLANTILLA.md"
+BRIEF_TR_REQUIRED_MARKERS: frozenset[str] = frozenset({"BASE_MEDIDA", "ID_LIBRE"})
+FROZEN_BASE_HASH_RE = re.compile(r"`[0-9a-f]{7,40}`")
+FROZEN_TICKET_ID_RE = re.compile(r"WOT-2026-\d{3}")
+BRIEF_TR_SAMPLE_VALUES: dict[str, str] = {
+    "VUELO_ID": "vuelo-00000000z",
+    "TR_CODIGO": "999",
+    "TR_TITULO": "ejemplo de instancia",
+    "CO_CODIGO": "CO-999",
+    "CO_THREAD_ID": "mcp:launch:deadbeef",
+    "MOTOR_ROOT": "<motor>",
+    "DESTINO_ROOT": "<destino>",
+    "FLIGHT_DIR": "<flight>",
+    "PYTHON": "<python>",
+    "FECHA_EMISION": "2026-12-10",
+    "RAMA_TR": "triaje/tr999-20261210",
+    "BASE_MEDIDA": "abc12345",
+    "CORTE_MINUTOS": "90",
+    "ID_LIBRE": "WOT-2026-999",
+    "IDS_OCUPADOS": "990-998",
+    "DATOS_DE_PARTIDA": "ejemplo de dato medido hoy",
+    "INSTRUCCION_ENTREGA": "ejemplo de instruccion de entrega",
+}
+
+
+def assert_no_frozen_id_or_base_literal(body: str) -> None:
+    """a8-02: reject a committed git-sha or ticket-id literal outside markers.
+
+    Before: ``body`` is a BRIEF_TR_PLANTILLA.md body, after its marker header.
+    During: scan for a backtick-wrapped hex token (a frozen BASE sha, the
+    ``**BASE**: `92defacd` `` shape real briefs repeat) and for a literal
+    ``WOT-2026-NNN`` ticket id (a frozen free-id range, the
+    "a partir de WOT-2026-276" shape real briefs repeat) -- the two literals
+    that caused the drift this template fixes (FICHA WOT-2026-283a s.1).
+    After: return silently when neither literal is present; otherwise raise
+    ``ValueError`` naming the violated invariant.
+    """
+    if FROZEN_BASE_HASH_RE.search(body):
+        raise ValueError("template contains a frozen BASE hash literal")
+    if FROZEN_TICKET_ID_RE.search(body):
+        raise ValueError("template contains a frozen ticket-id literal")
+
+
+def render_brief_tr_plantilla(text: str, values: dict[str, str]) -> str:
+    """Substitute every ``{{MARKER}}`` in ``text`` with its value from ``values``.
+
+    Before: ``text`` is the complete BRIEF_TR_PLANTILLA.md content and
+    ``values`` maps marker name to replacement string.
+    During: replace each ``{{marker}}`` occurrence literally, one marker at a
+    time.
+    After: return the rendered text; any marker absent from ``values`` is left
+    unsubstituted, so an incomplete mapping is visible in the result.
+    """
+    rendered = text
+    for marker, value in values.items():
+        rendered = rendered.replace("{{" + marker + "}}", value)
+    return rendered
+
+
+def test_brief_tr_plantilla_exists_with_complete_marker_contract() -> None:
+    """a8-01/a8-02: the template exists and declares>=3 markers, used=declared."""
+    text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    declared, used = parse_template(text)
+    assert declared == used
+    assert len(declared) >= 3
+    assert declared >= BRIEF_TR_REQUIRED_MARKERS
+
+
+def test_brief_tr_plantilla_is_not_confused_with_brief_tr_doc_plantilla() -> None:
+    """a8-01 control positivo: BRIEF_TR_DOC_PLANTILLA.md uses a distinct contract.
+
+    TR-DOC uses a frontmatter (``role``/``route_kind``) header, not the
+    ``<!-- Marcadores declarados -->`` marker header BRIEF_TR_PLANTILLA.md
+    uses; the two templates cannot be mistaken for one another by shape.
+    """
+    doc_text = BRIEF_TR_DOC_TEMPLATE_PATH.read_text(encoding="utf-8")
+    brief_text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    assert HEADER_RE.search(brief_text) is not None
+    assert HEADER_RE.search(doc_text) is None
+
+
+def test_brief_tr_plantilla_has_no_frozen_id_or_base_literal() -> None:
+    """a8-02: the real template declares BASE/id by marker, never frozen."""
+    text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    header = HEADER_RE.search(text)
+    assert header is not None
+    assert_no_frozen_id_or_base_literal(text[header.end() :])
+
+
+@pytest.mark.parametrize(
+    ("fragment", "reason"),
+    [
+        ("**BASE**: `76c44587`", "frozen BASE hash"),
+        ("IDs nuevos: libres a partir de WOT-2026-276", "frozen ticket-id"),
+    ],
+)
+def test_mutation_brief_tr_plantilla_frozen_literal_is_caught(
+    fragment: str, reason: str
+) -> None:
+    """a8-02 control positivo: re-introducing either frozen literal fails."""
+    text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    header = HEADER_RE.search(text)
+    assert header is not None
+    mutated = text[header.end() :] + "\n" + fragment
+    with pytest.raises(ValueError, match=reason):
+        assert_no_frozen_id_or_base_literal(mutated)
+
+
+def test_brief_tr_plantilla_rendered_with_concrete_values_keeps_format() -> None:
+    """a8-02 control positivo: a brief generated with concrete values keeps format."""
+    text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    declared, _used = parse_template(text)
+    assert set(BRIEF_TR_SAMPLE_VALUES) == declared
+    rendered = render_brief_tr_plantilla(text, BRIEF_TR_SAMPLE_VALUES)
+    assert "{{" not in rendered and "}}" not in rendered
+    assert "# BRIEF TR-999 - ejemplo de instancia" in rendered
+    assert "**Vuelo**: vuelo-00000000z." in rendered
+    assert "**BASE**: `abc12345`" in rendered
+    assert "IDs nuevos: libres a partir de WOT-2026-999" in rendered
+
+
+def test_mutation_brief_tr_plantilla_incomplete_render_is_caught() -> None:
+    """Mutant: omitting one marker value leaves it unrendered, and that is visible."""
+    text = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    partial_values = dict(BRIEF_TR_SAMPLE_VALUES)
+    del partial_values["BASE_MEDIDA"]
+    rendered = render_brief_tr_plantilla(text, partial_values)
+    with pytest.raises(AssertionError):
+        assert "{{" not in rendered
+
+
+def test_manifiesto_references_brief_tr_plantilla_distinct_from_tr_doc() -> None:
+    """a8-03: the manifiesto references the canonical template, separate from TR-DOC."""
+    manifiesto = MANIFIESTO_ROLES_PATH.read_text(encoding="utf-8")
+    assert "prompts/vuelo_pilares_templates/BRIEF_TR_PLANTILLA.md" in manifiesto
+    assert "distinta de `BRIEF_TR_DOC_PLANTILLA.md`" in manifiesto
+
+
+def test_mutation_manifiesto_dropping_brief_tr_plantilla_distinction_fails() -> None:
+    """a8-03 control positivo: dropping the TR-DOC distinction note fails."""
+    manifiesto = MANIFIESTO_ROLES_PATH.read_text(encoding="utf-8")
+    mutated = manifiesto.replace("distinta de `BRIEF_TR_DOC_PLANTILLA.md`", "")
+    with pytest.raises(AssertionError):
+        assert "distinta de `BRIEF_TR_DOC_PLANTILLA.md`" in mutated
+
+
+def find_flight_instance_briefs(root: Path) -> list[Path]:
+    """a8-04: locate any dated, per-flight TR brief instance under ``root``.
+
+    Before: ``root`` is a directory tree to scan.
+    During: match the filename shape real flight instances use
+    (``BRIEF_TR<...>_<8-digit-date>.md``, e.g. ``BRIEF_TR352_..._20261207.md``),
+    excluding the versioned template directory itself.
+    After: return every match; an empty list proves the tree holds no
+    historical per-flight instance that a repo_motor-only change could
+    regenerate or edit (FICHA WOT-2026-283a s.3 "No regenerar entregas
+    pasadas").
+    """
+    pattern = re.compile(r"^BRIEF_TR.*_\d{8}\.md$")
+    # Prune ephemeral, untracked trees: the per-session pytest sandbox (it can
+    # hold dangling junctions that make ``rglob`` raise FileNotFoundError) and
+    # the gitignored runtime scratch. ``onerror`` keeps a vanished dir from
+    # aborting the scan.
+    pruned = {
+        ".git",
+        ".venv",
+        "__pycache__",
+        ("tests", "sandbox"),
+        (".agent", "runtime"),
+    }
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _exc: None):
+        here = Path(dirpath)
+        rel = here.relative_to(root).parts
+        dirnames[:] = [
+            d for d in dirnames if d not in pruned and (*rel, d)[-2:] not in pruned
+        ]
+        if "vuelo_pilares_templates" in here.parts:
+            continue
+        found.extend(here / f for f in filenames if pattern.match(f))
+    return found
+
+
+def test_repo_motor_holds_no_historical_flight_brief_instance() -> None:
+    """a8-04: repo_motor never holds a past per-flight TR brief instance."""
+    motor_root = Path(__file__).parents[2]
+    assert find_flight_instance_briefs(motor_root) == []
+
+
+def test_mutation_a_landed_flight_brief_instance_is_caught(tmp_path: Path) -> None:
+    """a8-04 control positivo: a historical instance landing here is detected."""
+    (tmp_path / "BRIEF_TR999_ejemplo_20261210.md").write_text("x", encoding="utf-8")
+    assert find_flight_instance_briefs(tmp_path) != []
+
+
+# WOT-2026-232j: versioned IM dispatch brief template.
+BRIEF_IM_TEMPLATE_PATH = TEMPLATES_DIR / "BRIEF_IM_PLANTILLA.md"
+BRIEF_IM_REQUIRED_MARKERS: frozenset[str] = frozenset(
+    {"TICKET", "BASE_MOTOR", "FLT", "LENTES", "FICHA_SHA12", "CO"}
+)
+BRIEF_IM_SAMPLE_VALUES: dict[str, str] = {
+    "TICKET": "ticket-ejemplo",
+    "BASE_MOTOR": "base-ejemplo",
+    "FLT": "- prompts/ejemplo.md",
+    "LENTES": "qwen4 y deepseek",
+    "FICHA_SHA12": "ficha-ejemplo",
+    "CO": "CO-ejemplo (mcp:ejemplo, queue)",
+}
+
+
+def test_brief_im_plantilla_exists_with_complete_marker_contract() -> None:
+    """a-01/a-02: the IM template declares and uses exactly six markers."""
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    declared, used = parse_template(text)
+    assert declared == used == BRIEF_IM_REQUIRED_MARKERS
+    assert text.startswith(
+        "<!-- Marcadores declarados: {{TICKET}} {{BASE_MOTOR}} {{FLT}} "
+        "{{LENTES}} {{FICHA_SHA12}} {{CO}} -->"
+    )
+
+
+def test_brief_im_plantilla_is_portable_and_remits_to_x09() -> None:
+    """a-02/a-04: the IM template stays portable and delegates protocol rules."""
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    header = HEADER_RE.search(text)
+    assert header is not None
+    body = text[header.end() :]
+    assert "X-09" in body
+    assert ".agent/rules/common/vuelo_pilares.md" not in body
+    assert_no_frozen_id_or_base_literal(body)
+
+
+def test_brief_im_plantilla_rendered_with_concrete_values_keeps_format() -> None:
+    """a-03: a complete value map renders every IM marker."""
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    rendered = render_brief_tr_plantilla(text, BRIEF_IM_SAMPLE_VALUES)
+    assert "{{" not in rendered and "}}" not in rendered
+    assert "# Brief IM - ticket-ejemplo" in rendered
+    assert "base-ejemplo" in rendered
+    assert "- prompts/ejemplo.md" in rendered
+
+
+def test_mutation_brief_im_plantilla_incomplete_render_is_visible() -> None:
+    """a-03 control positive: an incomplete map leaves its marker visible."""
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    partial_values = dict(BRIEF_IM_SAMPLE_VALUES)
+    del partial_values["FICHA_SHA12"]
+    rendered = render_brief_tr_plantilla(text, partial_values)
+    assert "{{FICHA_SHA12}}" in rendered
+
+
+@pytest.mark.parametrize("mutation", ["remove_body_marker", "add_orphan_marker"])
+def test_mutation_brief_im_plantilla_marker_contract_fails(mutation: str) -> None:
+    """a-01 control positive: missing or undeclared markers are rejected."""
+    text = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    if mutation == "remove_body_marker":
+        header, body = text.split("\n\n", 1)
+        mutated = header + "\n\n" + body.replace("{{CO}}", "CO")
+    else:
+        mutated = text.replace("{{CO}}", "{{OTRO}}", 1)
+    with pytest.raises(ValueError):
+        parse_template(mutated)
+
+
+def test_manifiesto_references_brief_im_plantilla() -> None:
+    """a-05: the role manifest points to the canonical IM template."""
+    manifiesto = MANIFIESTO_ROLES_PATH.read_text(encoding="utf-8")
+    assert "prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md" in manifiesto
+
+
+def test_mutation_manifiesto_dropping_brief_im_reference_fails() -> None:
+    """a-05 control positive: removing the IM reference is observable."""
+    manifiesto = MANIFIESTO_ROLES_PATH.read_text(encoding="utf-8")
+    mutated = manifiesto.replace(
+        "prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md", ""
+    )
+    with pytest.raises(AssertionError):
+        assert "prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md" in mutated
+
+
+def _assert_cell_roles_and_canon(text: str, roles: tuple[str, ...]) -> None:
+    """Validate the role declaration and its single source of truth citation."""
+    for role in roles:
+        assert role in text
+    assert "docs/protocol/sistema_agnostico_celdas_y_lentes.md" in text
+    assert "sección 8.1" in text
+    assert "modelo" in text and "fuente única" in text
+
+
+def test_brief_im_y_tr_declaran_roles() -> None:
+    """m3-01: each cell brief declares posts without freezing a model."""
+    im = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    tr = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    _assert_cell_roles_and_canon(im, ("quien escribe", "quien revisa", "quien dirige"))
+    _assert_cell_roles_and_canon(tr, ("triador", "escritor", "revisor"))
+    assert "no congela ningún nombre de modelo" in im
+    assert "no congela ningún nombre de modelo" in tr
+
+    mutated = im.replace("quien escribe (Builder)", "quien ocupa el puesto", 1)
+    with pytest.raises(AssertionError):
+        _assert_cell_roles_and_canon(
+            mutated, ("quien escribe", "quien revisa", "quien dirige")
+        )
+
+
+def _assert_template_rules_cite_canon_and_scope(text: str, view: str) -> None:
+    """Validate only the two m3-02 rules absorbed into a brief template."""
+    assert "scripts/run_pytest_safe.py --level unit" in text
+    assert "AGENTS.md`" in text
+    assert '"Comandos principales", bullet Tests' in text
+    assert ".agent/rules/common/comandos_tests_runner_detail.md" in text
+    assert "no se usa\n`python -m pytest` directo" in text
+    assert "P18 (RATIFICADA)" in text
+    assert f"prompts/vuelo_pilares_views/{view}" in text
+    assert "NUNCA --level all" not in text
+
+
+def test_reglas_de_plantilla_citan_canon_y_ambito() -> None:
+    """m3-02: absorbed execution rules retain citations and bounded scope."""
+    im = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    tr = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    _assert_template_rules_cite_canon_and_scope(im, "vista_IM.md")
+    _assert_template_rules_cite_canon_and_scope(tr, "vista_TR.md")
+
+    mutated = im.replace("P18 (RATIFICADA)", "P18", 1)
+    with pytest.raises(AssertionError):
+        _assert_template_rules_cite_canon_and_scope(mutated, "vista_IM.md")
+
+
+def test_encargos_hijos_remiten_al_contrato() -> None:
+    """m3-03: short child assignments delegate Builder/Revisor rules."""
+    path = (
+        Path(__file__).parents[2] / "prompts" / "_shared" / "encargo_corto_template.md"
+    )
+    text = path.read_text(encoding="utf-8")
+    assert "ROL DESTINATARIO:" in text
+    assert "prompts/builder_invocation_contract.md" in text
+    assert "sin duplicar aquí su prosa normativa" in text
+
+    mutated = text.replace(
+        "prompts/builder_invocation_contract.md", "contrato-hijo.md", 1
+    )
+    with pytest.raises(AssertionError):
+        assert "prompts/builder_invocation_contract.md" in mutated
+
+
+def _assert_ctx_tick_thread_ids(text: str) -> None:
+    """Require the four role-block context measurements to identify their thread."""
+    orders = [line for line in text.splitlines() if "ctx_tick.py" in line]
+    assert len(orders) == 4
+    expected = (
+        "--thread-id {{HILO_PROPIO}}",
+        "--thread-id {{HILO_SUPERVISORA}}",
+        "--thread-id {{HILO_COORDINADORA}}",
+        "--thread-id {{HILO_PROPIO}}",
+    )
+    actual = tuple(
+        match.group(0) if match else None
+        for order in orders
+        for match in [re.search(r"--thread-id \S+", order)]
+    )
+    assert actual == expected
+
+
+def test_latido_ordenes_ctx_tick_pasan_thread_id() -> None:
+    """m3-04: every ctx_tick command uses the measured actor's thread marker."""
+    path = TEMPLATES_DIR / "LATIDO_PLANTILLA.md"
+    text = path.read_text(encoding="utf-8")
+    _assert_ctx_tick_thread_ids(text)
+
+    mutated = text.replace(" --thread-id {{HILO_SUPERVISORA}}", "", 1)
+    with pytest.raises(AssertionError):
+        _assert_ctx_tick_thread_ids(mutated)

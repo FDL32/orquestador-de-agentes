@@ -194,6 +194,232 @@ def test_real_flight_with_emitted_receipts_passes():
     v = cle.audit_commit(sc, emitted, commit_sha="abc", min_distinct=4)
     assert v["ok"] is True
     assert set(v["distinct_backends"]) == {"BA10", "BA11", "BA12", "BA13"}
+    assert {
+        key: v[key]
+        for key in (
+            "ok",
+            "min_distinct",
+            "distinct_backends",
+            "per_nonce",
+            "silent_rounds",
+        )
+    } == {
+        "ok": True,
+        "min_distinct": 4,
+        "distinct_backends": ["BA10", "BA11", "BA12", "BA13"],
+        "per_nonce": [
+            {
+                "nonce": "N1",
+                "backends": ["BA10", "BA11", "BA12", "BA13"],
+                "distinct": 4,
+                "ok": True,
+            }
+        ],
+        "silent_rounds": [],
+    }
+
+
+def _composition_fixture(*, substantive_lost=False):
+    emitted = [_emitted()]
+    rows = [_ronda(f"BA{number}") for number in range(10, 18)]
+    lost = rows[-1]
+    lost.update(
+        {
+            "outcome": "transport_failed",
+            "failure_mode": "quota exhausted by provider",
+            "output_chars": 0,
+            "evidencia": "" if not substantive_lost else "fallback text",
+        }
+    )
+    if substantive_lost:
+        lost.pop("outcome")
+        lost.pop("failure_mode")
+        lost["output_chars"] = 12
+        lost["evidencia"] = "respuesta"
+    return rows, emitted
+
+
+def _composition_config():
+    return {
+        "ensemble_profiles": {
+            f"profile_{number}": {"backend_key": f"BA{number}"}
+            for number in range(10, 18)
+        }
+    }
+
+
+def test_fanout_composition_reports_requested_and_live_sets():
+    rows, emitted = _composition_fixture()
+    report = cle.fanout_composition(rows, emitted, commit_sha="abc")
+
+    assert report["N1"]["pedidas"] == [f"BA{number}" for number in range(10, 18)]
+    assert report["N1"]["vivas"] == [f"BA{number}" for number in range(10, 17)]
+    assert report["N1"]["perdidas"] == [
+        {
+            "backend_key": "BA17",
+            "failure_mode": "quota exhausted by provider",
+            "failure_class": None,
+        }
+    ]
+    assert report["N1"]["completa"] is False
+
+
+def test_fanout_composition_correlates_only_sealed_fallback_classes():
+    rows, emitted = _composition_fixture()
+    rows[-1]["failure_mode"] = "privacy_preflight_blocked"
+    fallback_events = [
+        {
+            "challenge_nonce": "N1",
+            "failed_profile": "profile_16",
+            "failure_class": "network_timeout",
+        },
+    ]
+    report = cle.fanout_composition(
+        rows,
+        emitted,
+        commit_sha="abc",
+        fallback_events=fallback_events,
+        config=_composition_config(),
+    )
+    assert report["N1"]["perdidas"] == [
+        {
+            "backend_key": "BA17",
+            "failure_mode": "privacy_preflight_blocked",
+            "failure_class": None,
+        }
+    ]
+    fallback_events.insert(
+        0,
+        {
+            "challenge_nonce": "N1",
+            "failed_profile": "profile_17",
+            "failure_class": "quota_exhausted",
+        },
+    )
+    report = cle.fanout_composition(
+        rows,
+        emitted,
+        commit_sha="abc",
+        fallback_events=fallback_events,
+        config=_composition_config(),
+    )
+    assert report["N1"]["perdidas"][0]["failure_class"] == "quota_exhausted"
+    fallback_events[0]["failure_class"] = "unknown"
+    changed = cle.fanout_composition(
+        rows,
+        emitted,
+        commit_sha="abc",
+        fallback_events=fallback_events,
+        config=_composition_config(),
+    )
+    assert changed["N1"]["perdidas"][0]["failure_class"] == "unknown"
+    rows[-2]["outcome"] = "transport_failed"
+    rows[-2]["failure_mode"] = "network timeout"
+    rows[-2]["output_chars"] = 0
+    rows[-2]["evidencia"] = ""
+    report = cle.fanout_composition(
+        rows,
+        emitted,
+        commit_sha="abc",
+        fallback_events=fallback_events,
+        config=_composition_config(),
+    )
+    assert report["N1"]["perdidas"][-2:] == [
+        {
+            "backend_key": "BA16",
+            "failure_mode": "network timeout",
+            "failure_class": "network_timeout",
+        },
+        {
+            "backend_key": "BA17",
+            "failure_mode": "privacy_preflight_blocked",
+            "failure_class": "unknown",
+        },
+    ]
+
+
+def test_fanout_composition_is_complete_when_all_requested_lenses_live():
+    rows, emitted = _composition_fixture(substantive_lost=True)
+    report = cle.fanout_composition(rows, emitted, commit_sha="abc")
+    assert report["N1"]["completa"] is True
+    assert report["N1"]["perdidas"] == []
+
+
+def test_audit_commit_exposes_additive_composition_without_changing_verdict_fields():
+    rows, emitted = _composition_fixture()
+    verdict = cle.audit_commit(rows, emitted, commit_sha="abc", min_distinct=4)
+    assert {
+        key: verdict[key]
+        for key in (
+            "ok",
+            "min_distinct",
+            "distinct_backends",
+            "per_nonce",
+            "silent_rounds",
+        )
+    } == {
+        "ok": True,
+        "min_distinct": 4,
+        "distinct_backends": [f"BA{number}" for number in range(10, 17)],
+        "per_nonce": [
+            {
+                "nonce": "N1",
+                "backends": [f"BA{number}" for number in range(10, 17)],
+                "distinct": 7,
+                "ok": True,
+            }
+        ],
+        "silent_rounds": [
+            {
+                "backend_key": "BA17",
+                "diagnosis": "respuesta descartada por la adjudicacion: quota exhausted by provider",
+                "outcome": "transport_failed",
+                "failure_mode": "quota exhausted by provider",
+                "output_chars": 0,
+            }
+        ],
+    }
+
+
+def test_receipt_view_includes_composition_additively():
+    rows, emitted = _composition_fixture()
+    verdict = cle.audit_commit(rows, emitted, commit_sha="abc", min_distinct=4)
+    receipt = cle._receipt_view(verdict)
+    assert receipt["composicion"] == verdict["composicion"]
+
+
+def test_print_verdict_names_incomplete_composition(capsys):
+    rows, emitted = _composition_fixture()
+    verdict = cle.audit_commit(rows, emitted, commit_sha="abc", min_distinct=4)
+    cle._print_verdict(verdict)
+    output = capsys.readouterr().out
+    assert "INCOMPLETA N1...: 7/8 lentes vivas" in output
+    assert "BA17:quota exhausted by provider" in output
+
+
+def test_fallback_event_without_profile_never_matches_unresolved_backend():
+    rows, emitted = _composition_fixture()
+    rows[-1]["failure_mode"] = "privacy_preflight_blocked"
+    report = cle.fanout_composition(
+        rows,
+        emitted,
+        commit_sha="abc",
+        fallback_events=[
+            {
+                "challenge_nonce": "N1",
+                "failed_profile": None,
+                "failure_class": "quota_exhausted",
+            }
+        ],
+        config={"ensemble_profiles": {}},
+    )
+    assert report["N1"]["perdidas"] == [
+        {
+            "backend_key": "BA17",
+            "failure_mode": "privacy_preflight_blocked",
+            "failure_class": None,
+        }
+    ]
 
 
 # --------------------------------------------------------------------- ataques
@@ -751,6 +977,7 @@ def test_end_to_end_substantive_fanout_passes_through_run_loop_round(
         },
     }
     monkeypatch.setattr(ed, "_backend_version", lambda *a, **k: "v0")
+
     monkeypatch.setattr(ed, "send_to_profile", lambda *a, **k: "REFUTA: " + "x" * 900)
     for i, bk in enumerate(("BA10", "BA11", "BA12", "BA13")):
         ed.run_loop_round(
@@ -2779,7 +3006,16 @@ def _rs_entry(**over):
     return entry
 
 
-def _rs_audit(monkeypatch, rows, *, entry=None, statuses=None, emitted=None, keys=None):
+def _rs_audit(
+    monkeypatch,
+    rows,
+    *,
+    entry=None,
+    statuses=None,
+    emitted=None,
+    keys=None,
+    require_destino_lens=False,
+):
     config = _cov_config(
         keys=keys or ("BA03", "BA07", "BA254", "BA11"),
         entry=entry or _rs_entry(),
@@ -2791,7 +3027,94 @@ def _rs_audit(monkeypatch, rows, *, entry=None, statuses=None, emitted=None, key
         emitted or [_emitted()],
         deliverable_type="code",
         config=config,
+        require_destino_lens=require_destino_lens,
     )
+
+
+def test_055l_destination_lens_scope_valid_substantive_round_counts(monkeypatch):
+    """Una ronda valida, sustantiva y de destino satisface el filtro nuevo."""
+    row = _rs_row("BA03")
+    row["lens_scope"] = "destino"
+    assert (
+        cle.has_substantive_destination_lens(
+            [row], [_emitted(loop="UNI-X")], commit_sha="abc", loop_id="UNI-X"
+        )
+        is True
+    )
+    v = _rs_audit(
+        monkeypatch,
+        [row, _rs_row("BA07")],
+        require_destino_lens=True,
+    )
+    assert v["ok"] is True
+
+
+def test_055l_missing_lens_scope_does_not_count(monkeypatch):
+    """La ausencia de ``lens_scope`` no puede convertirse en destino por defecto."""
+    row = _rs_row("BA03")
+    row.pop("lens_scope")
+    assert (
+        cle.has_substantive_destination_lens(
+            [row], [_emitted(loop="UNI-X")], commit_sha="abc", loop_id="UNI-X"
+        )
+        is False
+    )
+    second = _rs_row("BA07")
+    second.pop("lens_scope")
+    legacy = _rs_audit(monkeypatch, [row, second])
+    assert legacy["ok"] is True
+    v = _rs_audit(
+        monkeypatch,
+        [row, second],
+        require_destino_lens=True,
+    )
+    assert v["ok"] is False
+
+
+def test_055l_motor_lens_scope_does_not_count(monkeypatch):
+    """Una ronda valida del motor no acredita la lente de destino."""
+    row = _rs_row("BA03")
+    row["lens_scope"] = "motor"
+    assert (
+        cle.has_substantive_destination_lens(
+            [row], [_emitted(loop="UNI-X")], commit_sha="abc", loop_id="UNI-X"
+        )
+        is False
+    )
+    second = _rs_row("BA07")
+    second["lens_scope"] = "motor"
+    legacy = _rs_audit(monkeypatch, [row, second])
+    assert legacy["ok"] is True
+    v = _rs_audit(
+        monkeypatch,
+        [row, second],
+        require_destino_lens=True,
+    )
+    assert v["ok"] is False
+
+
+def test_055l_mutation_verify_lens_scope_count_protects_blinded_lens(monkeypatch):
+    """Clausula (d), mutation-verify: el bucle base (conteo real) cae por
+    suelo de ambito ante una lente cegada a motor por el override; el
+    mutante que elimina el conteo por ``lens_scope`` (sustituye
+    ``has_substantive_destination_lens`` por un ``True`` fijo, como si la
+    lente cegada pasara desapercibida) deja pasar esa misma ronda. Restaurar
+    el conteo real (deshacer el monkeypatch) vuelve a bloquearla."""
+    row = _rs_row("BA03")
+    row["lens_scope"] = "motor"  # cegada por override: debia ser destino
+    second = _rs_row("BA07")
+    second["lens_scope"] = "motor"
+
+    base = _rs_audit(monkeypatch, [row, second], require_destino_lens=True)
+    assert base["ok"] is False
+
+    monkeypatch.setattr(cle, "has_substantive_destination_lens", lambda *a, **k: True)
+    mutado = _rs_audit(monkeypatch, [row, second], require_destino_lens=True)
+    assert mutado["ok"] is True
+
+    monkeypatch.undo()
+    restaurado = _rs_audit(monkeypatch, [row, second], require_destino_lens=True)
+    assert restaurado["ok"] is False
 
 
 def _rs_not_eligible(v):
@@ -3227,8 +3550,14 @@ def _rs_legacy_capture(monkeypatch, name, capsys):
     }[name]
     v = _rs_audit(monkeypatch, rows, entry=entry, keys=tuple(entry["backend_keys"]))
     capsys.readouterr()
-    cle._print_verdict(v)
-    return v, cle._receipt_view(v), capsys.readouterr().out
+    legacy_v = {key: value for key, value in v.items() if key != "composicion"}
+    cle._print_verdict(legacy_v)
+    receipt = {
+        key: value
+        for key, value in cle._receipt_view(legacy_v).items()
+        if key != "composicion"
+    }
+    return v, receipt, capsys.readouterr().out
 
 
 @pytest.mark.parametrize("name", sorted(_LEGACY_GOLDEN))
@@ -3241,7 +3570,9 @@ def test_entry_without_reserve_matches_the_pre_152t_verdict_receipt_and_output(
     temporal, fuera del repo)."""
     v, receipt, printed = _rs_legacy_capture(monkeypatch, name, capsys)
     golden = _LEGACY_GOLDEN[name]
-    assert v == golden["verdict"]
+    assert {key: value for key, value in v.items() if key != "composicion"} == golden[
+        "verdict"
+    ]
     assert receipt == golden["receipt"]
     assert printed == golden["printed"]
 

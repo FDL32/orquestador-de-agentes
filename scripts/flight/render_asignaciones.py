@@ -74,6 +74,38 @@ def render_block(asignaciones, backend_keys):
     return "\n".join(lines)
 
 
+def _effort_label(efectivo):
+    """Before: efectivo es el dict que devuelve resolver.derive_effort_option. During: lo traduce a texto corto. After: devuelve variant=/effort=/no_fijable/no_medido/sin_dato."""
+    if not isinstance(efectivo, dict):
+        return "sin_dato"
+    estado = efectivo.get("estado")
+    if estado == "fijable":
+        return f"{efectivo['id']}={efectivo['value']}"
+    if estado == "esfuerzo_no_fijable":
+        return "no_fijable"
+    if estado == "esfuerzo_no_medido":
+        return "no_medido"
+    return "sin_dato"
+
+
+def render_effort_view(asignaciones, backend_keys, resolver=None):
+    """Before: asignaciones y backend_keys cumplen el contrato; resolver es opcional (pruebas inyectan uno con snapshot controlado). During: recorre cada puesto y candidato backend_key y pide al resolvedor su estado efectivo (nunca candidate.get('variant') ni otra tabla). After: devuelve la vista opt-in del esfuerzo efectivo; no se incrusta en ninguna superficie ni participa de --check."""
+    resolver = resolver or _resolver()
+    lines = ["**Esfuerzo efectivo por candidato (vista opt-in, WOT-2026-390a)**:"]
+    for post in resolver.PUESTOS:
+        data = asignaciones[post]
+        for candidate in data["candidatos"]:
+            if "backend_key" not in candidate:
+                continue
+            info = resolver.candidate_info(candidate, backend_keys)
+            efectivo = info.get("esfuerzo_efectivo")
+            lines.append(
+                f"{post}:{info['familia']} {info['model']} "
+                f"({candidate['backend_key']}) {_effort_label(efectivo)}"
+            )
+    return "\n".join(lines)
+
+
 def _marker_bounds(raw, path):
     """Before: raw contiene bytes de un destino. During: localiza un unico par de marcadores. After: devuelve limites o falla rc 3."""
     begins = list(_BEGIN_RE.finditer(raw))
@@ -188,6 +220,7 @@ def _parser():
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--print", dest="print_mode", action="store_true")
+    mode.add_argument("--esfuerzo", action="store_true")
     parser.add_argument(
         "--agents-json", type=Path, default=ROOT / ".agent" / "config" / "agents.json"
     )
@@ -206,6 +239,13 @@ def main(argv=None):
             document, assignments
         )
         paths = (args.doc, args.hook, args.memory_context)
+        if args.esfuerzo:
+            print(
+                render_effort_view(
+                    assignments, document["ensemble_registry"]["backend_keys"]
+                )
+            )
+            return 0
         if args.print_mode:
             print(block)
             return 0

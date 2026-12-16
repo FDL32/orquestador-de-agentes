@@ -121,6 +121,17 @@ def load_runner_module():
     module._probe_cpu_load = lambda window_s=0.3: (None, [])
     module._probe_foreign_pytest = lambda: (None, [])
     module._probe_sleep_ac = lambda: (0, [])
+    # Existing main() harnesses exercise post-suite bookkeeping with synthetic
+    # non-Git roots. The mandatory gate has dedicated tests below; keep these
+    # legacy harnesses focused by disabling only the lane predicate here.
+    module._canonical_suite_gate_applies = lambda args: False
+    # Legacy main() harnesses must not execute the informative preflight's
+    # nested pytest discovery. Dedicated preflight tests override this seam
+    # explicitly when they exercise the report itself.
+    module.emit_suite_preflight_report = lambda *_a, **_k: {
+        "present": False,
+        "info": "preflight informativo desactivado en el harness de main() (WOT-2026-370h)",
+    }
     # WOT-2026-022g: structural anti-contamination. If the autouse fixture has
     # installed a redirect, EVERY freshly loaded runner points its run-history /
     # last-run write paths at the per-test tmp. A new harness that calls main()
@@ -142,6 +153,13 @@ def load_runner_module():
         module.CROSS_WORKTREE_LOCK_FILE = _RUN_HISTORY_REDIRECT["cross_lock_file"]
         module.RELEVO_LOCK_FILE = _RUN_HISTORY_REDIRECT["relevo_lock_file"]
         module.RELEVO_SUITE_MUTEX = _RUN_HISTORY_REDIRECT["relevo_suite_mutex"]
+        # WOT-2026-370i: same structural barrier for the new telemetry tree
+        # (persist_run_telemetry writes junit.xml/telemetry.json under
+        # TELEMETRY_DIR from main()'s finally block). Without this, a
+        # harness that runs a real pytest subprocess with run_dir populated
+        # persists telemetry under the REAL repo runtime even though the
+        # other write paths above are already isolated.
+        module.TELEMETRY_DIR = _RUN_HISTORY_REDIRECT["telemetry_dir"]
     _LOADED_RUNNERS.append(module)
     return module
 
@@ -172,6 +190,9 @@ def _isolate_run_history(tmp_path):
             "cross_lock_file": base / "agent-runtime" / "pytest-canonical.lock",
             "relevo_lock_file": base / "agent-runtime" / "relevo.lock",
             "relevo_suite_mutex": base / "agent-runtime" / "relevo_suite.mutex",
+            # WOT-2026-370i: isolate the telemetry tree persist_run_telemetry
+            # writes to from main()'s finally block (see load_runner_module).
+            "telemetry_dir": base / "telemetry",
         }
     )
     # Redirect any runner already loaded during THIS test (rare: load happens in
@@ -184,6 +205,7 @@ def _isolate_run_history(tmp_path):
         mod.CROSS_WORKTREE_LOCK_FILE = _RUN_HISTORY_REDIRECT["cross_lock_file"]
         mod.RELEVO_LOCK_FILE = _RUN_HISTORY_REDIRECT["relevo_lock_file"]
         mod.RELEVO_SUITE_MUTEX = _RUN_HISTORY_REDIRECT["relevo_suite_mutex"]
+        mod.TELEMETRY_DIR = _RUN_HISTORY_REDIRECT["telemetry_dir"]
     yield
     _LOADED_RUNNERS.clear()
     _RUN_HISTORY_REDIRECT.clear()
@@ -220,6 +242,96 @@ def test_explicit_args_are_not_reported_as_default_discovery() -> None:
 
     assert runner.pytest_args_mode(["--", "tests"]) == runner.EXPLICIT_ARGS_MODE
     assert runner.pytest_args_mode(["tests/unit"]) == runner.EXPLICIT_ARGS_MODE
+
+
+def test_canonical_suite_warning_covers_close_order_and_state_leak_triage() -> None:
+    runner = load_runner_module()
+
+    warning = runner.canonical_suite_warning("all", runner.DEFAULT_ARGS_MODE)
+
+    assert warning is not None
+    assert warning.count("AVISO") == 1
+    assert "K -> L1 -> PS -> S" in warning
+    assert "close_pipeline.py" in warning
+    assert "bisec" in warning.lower()
+    assert "sospechoso-previo + afectado" in warning
+    assert "antes de relanzar" in warning
+    assert all(
+        term not in warning.lower() for term in ("carga", "cpu", "antivirus", "memoria")
+    )
+
+
+@pytest.mark.parametrize(
+    ("level", "args_mode"),
+    [("unit", "default_discovery"), ("all", "explicit_args")],
+)
+def test_noncanonical_lanes_receive_no_suite_warning(
+    level: str, args_mode: str
+) -> None:
+    runner = load_runner_module()
+
+    assert runner.canonical_suite_warning(level, args_mode) is None
+
+
+def test_main_keeps_real_pytest_rc_when_warning_helper_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = load_runner_module()
+
+    def fail_while_building_warning(level: str, args_mode: str) -> str:
+        raise RuntimeError("synthetic warning construction failure")
+
+    monkeypatch.setattr(runner, "canonical_suite_warning", fail_while_building_warning)
+    harness = TestFailedTestIdsInSummary()
+    data = harness._stub_main(
+        runner,
+        tmp_path,
+        monkeypatch,
+        stream_return=(1, ["tests/test_red.py::test_red"], [], False),
+    )
+
+    captured = capsys.readouterr()
+    assert data["exit_code"] == 1
+    assert "NO_VERIFICABLE" in captured.err
+
+
+def test_canonical_suite_warning_does_not_change_success_stamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runner = load_runner_module()
+    harness = TestFailedTestIdsInSummary()
+
+    data = harness._stub_main(
+        runner,
+        tmp_path,
+        monkeypatch,
+        stream_return=(0, [], [], False),
+    )
+
+    capsys.readouterr()
+    assert data["exit_code"] == 0
+    assert data["status"] == "finished"
+    assert data["tested_commit_sha"] == "abc123"
+
+
+def test_main_prints_canonical_suite_warning_on_default_discovery_all_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A mutant that silences the print call must fail this test (b-05)."""
+    runner = load_runner_module()
+    harness = TestFailedTestIdsInSummary()
+
+    harness._stub_main(
+        runner,
+        tmp_path,
+        monkeypatch,
+        stream_return=(0, [], [], False),
+        argv=["run_pytest_safe.py", "--level", "all"],
+    )
+
+    captured = capsys.readouterr()
+    assert "K -> L1 -> PS -> S" in captured.err
+    assert "[pytest-safe] AVISO" in captured.err
 
 
 def _write_junit_xml(path: Path, cases: str, *, failures: int, errors: int) -> None:
@@ -826,6 +938,91 @@ def test_xdist_falls_back_to_serial_on_level_all() -> None:
     """The canonical close path (level=all) must NEVER parallelize."""
     mod = load_runner_module()
     workers, meta = mod.resolve_xdist("auto", "all", mod.DEFAULT_ARGS_MODE)
+    assert workers is None
+    assert meta["enabled"] is False
+    assert "level=unit" in meta["fallback_reason"]
+
+
+def test_xdist_loadfile_is_enabled_for_all_only_with_current_lane(
+    tmp_path: Path,
+) -> None:
+    """k-d: explicit all-level files inside the lane enable loadfile."""
+    mod = load_runner_module()
+    path = tmp_path / "acceptance.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "protocol": "aligerado",
+                "status": "accepted",
+                "guarantees": {
+                    "parallel_pass_repeated": {"passed": True, "runs": 2},
+                    "serial_closing_suite": {"passed": True},
+                    "collection_hash_matches_serial": {"passed": True},
+                    "per_test_comparison": {"passed": True},
+                    "worker_state_leak_detector": {"passed": True},
+                    "worker_session_tmp_isolation": {"passed": True},
+                },
+                "parallel_lane": ["tests/unit/test_heavy.py"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry = mod.load_shard_acceptance_registry(path)
+    workers, meta = mod.resolve_xdist(
+        "2",
+        "all",
+        mod.EXPLICIT_ARGS_MODE,
+        acceptance=registry,
+        requested_files=["tests/unit/test_heavy.py"],
+    )
+    assert workers == 2
+    assert meta["enabled"] is True
+    assert meta["dist"] == "loadfile"
+    assert meta["parallel_files"] == ["tests/unit/test_heavy.py"]
+
+
+def test_xdist_loadfile_registered_default_discovery_stays_serial(
+    tmp_path: Path,
+) -> None:
+    """k-f: all-level default discovery is always the serial close path."""
+    mod = load_runner_module()
+    path = tmp_path / "acceptance.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "protocol": "aligerado",
+                "status": "accepted",
+                "guarantees": {
+                    "parallel_pass_repeated": {"passed": True, "runs": 2},
+                    "serial_closing_suite": {"passed": True},
+                    "collection_hash_matches_serial": {"passed": True},
+                    "per_test_comparison": {"passed": True},
+                    "worker_state_leak_detector": {"passed": True},
+                    "worker_session_tmp_isolation": {"passed": True},
+                },
+                "parallel_lane": ["tests/unit/test_heavy.py"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry = mod.load_shard_acceptance_registry(path)
+    workers, meta = mod.resolve_xdist(
+        "2",
+        "all",
+        mod.DEFAULT_ARGS_MODE,
+        acceptance=registry,
+    )
+    assert workers is None
+    assert meta["enabled"] is False
+    assert "default_discovery" in meta["fallback_reason"]
+
+
+def test_xdist_loadfile_without_acceptance_registry_stays_serial() -> None:
+    """k-f/d: the canonical all-level path remains serial by default."""
+    mod = load_runner_module()
+    workers, meta = mod.resolve_xdist("2", "all", mod.DEFAULT_ARGS_MODE)
     assert workers is None
     assert meta["enabled"] is False
     assert "level=unit" in meta["fallback_reason"]
@@ -2058,6 +2255,80 @@ class TestStateLeakRuntimeFiles:
         assert leaked == []
 
 
+class TestStateLeakSessionHookFiles:
+    """WOT-2026-091h: live session hook sentinels are not suite leaks."""
+
+    _HOOK_FILES = (
+        "verification_mode.json",
+        "espera_checklist_mode.json",
+        "espera_observations.json",
+        "verification_observations.json",
+    )
+
+    def test_existing_hook_files_can_change_without_leak(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        agent_dir = tmp_path / ".agent"
+        runtime_dir = agent_dir / "runtime"
+        runtime_dir.mkdir(parents=True)
+        for name in self._HOOK_FILES:
+            (runtime_dir / name).write_text("before", encoding="utf-8")
+
+        monkeypatch.setattr(mod, "_AGENT_DIR", agent_dir)
+        snapshot = mod.snapshot_canonical_state()
+        for name in self._HOOK_FILES:
+            (runtime_dir / name).write_text("after", encoding="utf-8")
+
+        leaked = mod.check_canonical_state_leak(snapshot)
+        assert not any(f"runtime/{name}" in leaked for name in self._HOOK_FILES)
+
+    def test_new_hook_files_are_not_reported_as_leaks(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        agent_dir = tmp_path / ".agent"
+        runtime_dir = agent_dir / "runtime"
+        runtime_dir.mkdir(parents=True)
+        monkeypatch.setattr(mod, "_AGENT_DIR", agent_dir)
+        snapshot = mod.snapshot_canonical_state()
+
+        for name in self._HOOK_FILES:
+            (runtime_dir / name).write_text("created by stop hook", encoding="utf-8")
+
+        leaked = mod.check_canonical_state_leak(snapshot)
+        assert not any(f"runtime/{name}" in leaked for name in self._HOOK_FILES)
+
+    def test_non_hook_runtime_file_remains_a_positive_control(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        agent_dir = tmp_path / ".agent"
+        runtime_dir = agent_dir / "runtime"
+        runtime_dir.mkdir(parents=True)
+        fixture = runtime_dir / "builder_session.json"
+        fixture.write_text("before", encoding="utf-8")
+        monkeypatch.setattr(mod, "_AGENT_DIR", agent_dir)
+        snapshot = mod.snapshot_canonical_state()
+
+        fixture.write_text("after", encoding="utf-8")
+        leaked = mod.check_canonical_state_leak(snapshot)
+        assert "runtime/builder_session.json" in leaked
+
+    def test_session_hook_file_constant_is_unique_and_complete(self) -> None:
+        """WOT-2026-091h: assert the evaluated constant, not a substring of the
+        comment above it (a substring check on source text is satisfied by the
+        comment even if a name is dropped from the actual frozenset)."""
+        mod = load_runner_module()
+        assert frozenset(self._HOOK_FILES) == mod._RUNTIME_SNAPSHOT_SESSION_HOOK_FILES
+
+        constant_name = "_RUNTIME_SNAPSHOT_SESSION_HOOK_FILES"
+        lines = RUNNER_PATH.read_text(encoding="utf-8").splitlines()
+        definitions = [ln for ln in lines if ln.startswith(constant_name)]
+        assert len(definitions) == 1
+        assert ".agent/hooks/native_stop_hook.py" in "\n".join(lines)
+
+
 class TestStateLeakWotFiles:
     """WOT-2026-020f: check_canonical_state_leak must detect deletion of
     *_WOT-*.md files (AUDIT_WOT-*, PLAN_WOT-*), not just the 4 canonical files."""
@@ -2591,7 +2862,12 @@ class TestRunHistoryInSummary:
     run_history line, using the _stub_main harness."""
 
     def _stub_main_with_log(
-        self, mod, tmp_path: Path, monkeypatch, log_text: str
+        self,
+        mod,
+        tmp_path: Path,
+        monkeypatch,
+        log_text: str,
+        history_records: list[dict] | None = None,
     ) -> tuple:
         """Wire a tmp_path env; stub stream_pytest to WRITE the log then return
         (0, [], []) so main()'s parse-enrich path reads real metrics."""
@@ -2608,6 +2884,11 @@ class TestRunHistoryInSummary:
         monkeypatch.setattr(mod, "LAST_RUN_JSON", last_run_json)
         monkeypatch.setattr(mod, "LAST_RUN_LOG", last_run_log)
         monkeypatch.setattr(mod, "RUN_HISTORY_JSONL", history)
+        if history_records is not None:
+            history.write_text(
+                "".join(json.dumps(record) + "\n" for record in history_records),
+                encoding="utf-8",
+            )
 
         def _fake_stream(cmd):
             last_run_log.write_text(log_text, encoding="utf-8")
@@ -2647,6 +2928,158 @@ class TestRunHistoryInSummary:
         assert summary["skipped"] == 47
         assert summary["duration_s"] == 219.73
         assert len(summary["top_slowest"]) == 3
+
+    def test_run_dir_absent_from_summary_when_directory_never_materialized(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """i-10: ``run_dir`` must never enter the summary as a phantom path.
+
+        The stubbed harness never runs real pytest, so the ``run_dir``
+        ``make_run_dir()`` returns is never created on disk -- exactly the
+        real-world case of a run that dies before writing to its basetemp.
+        """
+        mod = load_runner_module()
+        summary, _ = self._stub_main_with_log(
+            mod, tmp_path, monkeypatch, _REAL_SUMMARY_LOG
+        )
+        assert "run_dir" not in summary
+
+    def test_run_dir_published_and_cleaned_up_when_directory_exists(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """i-10: an existing ``run_dir`` is published in the summary, then
+        removed (never left behind as leaked state)."""
+        mod = load_runner_module()
+        existing_run_dir = tmp_path / "existing-run"
+        existing_run_dir.mkdir(parents=True)
+        monkeypatch.setattr(mod, "make_run_dir", lambda: existing_run_dir)
+        summary, _ = self._stub_main_with_log(
+            mod, tmp_path, monkeypatch, _REAL_SUMMARY_LOG
+        )
+        assert summary.get("run_dir") == str(existing_run_dir)
+        assert not existing_run_dir.exists()
+
+    @staticmethod
+    def _regression_history(durations: list[float]) -> list[dict]:
+        return [
+            {
+                "level": "all",
+                "args_mode": "default_discovery",
+                "status": "finished",
+                "failed_count": 0,
+                "errors": 0,
+                "duration_s": duration,
+                "top_slowest": [],
+                "tested_commit_sha": f"baseline-{index}",
+            }
+            for index, duration in enumerate(durations)
+        ]
+
+    def test_suite_regression_warn_is_persisted_by_real_run_path(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """m-01: a real history fixture leaves the WARN in last-run.json."""
+        mod = load_runner_module()
+        summary, _ = self._stub_main_with_log(
+            mod,
+            tmp_path,
+            monkeypatch,
+            "===== 5 passed in 30.00s =====\n",
+            history_records=self._regression_history([10.0, 10.0, 10.0]),
+        )
+
+        regression = summary["suite_regression"]
+        assert regression["present"] is True
+        assert regression["verdict"] == "WARN"
+        assert regression["warnings"]
+        assert "regresion" in regression["info"]
+
+    def test_suite_regression_clean_run_is_persisted_as_ok(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """m-01: a current run without regression persists an OK verdict."""
+        mod = load_runner_module()
+        summary, _ = self._stub_main_with_log(
+            mod,
+            tmp_path,
+            monkeypatch,
+            "===== 5 passed in 11.00s =====\n",
+            history_records=self._regression_history([10.0, 10.0, 10.0]),
+        )
+
+        regression = summary["suite_regression"]
+        assert regression["present"] is False
+        assert regression["warnings"] == []
+        assert regression["verdict"] == "OK"
+        assert "sin regresion" in regression["info"]
+
+    def test_suite_regression_field_is_additive_to_existing_summary_keys(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """m-02: the new field does not rename or remove legacy keys.
+
+        WOT-2026-370e: ``suite_preflight`` is a second additive key wired
+        the same way (``emit_suite_preflight_report`` -> unconditional
+        ``summary["suite_preflight"] = ...`` once it is a dict); it lands
+        in every real run alongside ``suite_regression`` and must be
+        excluded here too, or this closed-set assertion breaks for any
+        future additive key.
+        """
+        mod = load_runner_module()
+        summary, _ = self._stub_main_with_log(
+            mod, tmp_path, monkeypatch, _REAL_SUMMARY_LOG
+        )
+
+        assert "suite_regression" in summary
+        assert "suite_preflight" in summary
+        existing_keys = set(summary) - {"suite_regression", "suite_preflight"}
+        assert existing_keys == {
+            "started_at",
+            "interpreter_kind",
+            "delivery_authority",
+            "delivery_authority_reason",
+            "lock",
+            "cross_worktree",
+            "relevo_lock",
+            "level",
+            "args_mode",
+            "default_discovery_target",
+            "pytest_args",
+            "focal_selection",
+            "xdist",
+            "command",
+            "cleanup_before",
+            "run_id",
+            "tested_commit_sha",
+            "stamp_scope",
+            "audit_state_pre",
+            "runner",
+            "status",
+            "environment_at_start",
+            "finished_at",
+            "exit_code",
+            "cpu_load_run_avg_pct",
+            "foreign_pytest_at_end",
+            "passed",
+            "skipped",
+            "failed_count",
+            "errors",
+            "duration_s",
+            "top_slowest",
+            "top_files",
+            "durations_rows",
+            "durations_covered_s",
+            "durations_hidden",
+            "failed_test_ids",
+            "error_test_ids",
+            "failure_details",
+            "enumeration_status",
+            "baseline_failed_test_ids",
+            "baseline_commit",
+            "baseline_declared",
+            "cleanup_after",
+            "clock_gap",
+        }
 
     def test_history_line_written_on_run(self, tmp_path: Path, monkeypatch) -> None:
         import json as _json
@@ -5992,3 +6425,110 @@ def test_resolve_focal_args_from_range_uses_explicit_git_range(tmp_path, monkeyp
 
     assert selected == []
     assert reason == "range_no_safe_mapping: no consumer test resolved"
+
+
+def test_370f_gate_runs_before_canonical_pytest_and_keeps_gate_evidence(
+    tmp_path, monkeypatch, capsys
+):
+    """The productive canonical lane invokes the consumer gate first."""
+    calls = []
+    mod, _ = _harness_191a(tmp_path, monkeypatch, capsys, ["--level", "all"])
+    monkeypatch.setattr(mod, "_canonical_suite_gate_applies", lambda args: True)
+    monkeypatch.setattr(
+        mod,
+        "run_suite_preflight_gate",
+        lambda: (
+            calls.append("gate")
+            or {
+                "is_gate": True,
+                "blocked": False,
+                "head": "sha191a",
+                "tree_fingerprint": "fingerprint",
+                "blocking_reasons": [],
+                "execution": {"status": "green", "first_red": None},
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        mod,
+        "suite_preflight_evidence_current",
+        lambda report: calls.append("entry-check") or (True, "fresh"),
+    )
+    monkeypatch.setattr(
+        mod,
+        "stream_pytest",
+        lambda command: calls.append("suite") or (0, [], [], False),
+    )
+    assert mod.main() == 0
+    assert calls.index("gate") < calls.index("entry-check") < calls.index("suite")
+
+
+def test_370f_blocked_gate_writes_no_execution_sentinel(tmp_path, monkeypatch, capsys):
+    """A red gate preserves its cause and prevents any canonical invocation."""
+    calls = []
+    mod, base = _harness_191a(tmp_path, monkeypatch, capsys, ["--level", "all"])
+    monkeypatch.setattr(mod, "_canonical_suite_gate_applies", lambda args: True)
+    monkeypatch.setattr(
+        mod,
+        "run_suite_preflight_gate",
+        lambda: {
+            "is_gate": True,
+            "blocked": True,
+            "blocking_reasons": ["consumidor rojo: tests/unit/test_record.py rc=1"],
+            "execution": {
+                "status": "red",
+                "first_red": {"candidate": "tests/unit/test_record.py", "exit_code": 1},
+            },
+        },
+    )
+    monkeypatch.setattr(
+        mod,
+        "stream_pytest",
+        lambda command: calls.append("suite") or (0, [], [], False),
+    )
+    assert mod.main() == mod.EX_PRE_SUITE_BLOCKED
+    assert calls == []
+    stamp = json.loads((base / "last-run.json").read_text(encoding="utf-8"))
+    assert stamp["status"] == "pre_suite_blocked"
+    assert "consumidor rojo" in stamp["pre_suite"]["reason"]
+
+
+def test_370f_green_gate_without_serial_seal_does_not_close(tmp_path: Path):
+    """The real handoff consumer rejects a gate report without last-run seal."""
+    from scripts.pre_handoff_guard import assert_canonical_suite_green
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+
+    def git(*args: str) -> str:
+        """Run one isolated Git fixture command and return its stdout."""
+        result = subprocess.run(
+            ["git", *args], cwd=repo, check=True, capture_output=True, text=True
+        )
+        return result.stdout.strip()
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.invalid")
+    git("config", "user.name", "WOT test")
+    git("add", "source.py")
+    git("commit", "-q", "-m", "initial")
+    head = git("rev-parse", "HEAD")
+    seal = repo / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    seal.parent.mkdir(parents=True)
+    seal.write_text(
+        json.dumps(
+            {
+                "suite_preflight": {
+                    "is_gate": True,
+                    "verdict": "VERDE",
+                    "head": head,
+                    "tree_fingerprint": "fingerprint",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    accepted, diagnosis = assert_canonical_suite_green(repo, "code")
+    assert accepted is False
+    assert diagnosis["reason"] == "status_not_finished (None)"

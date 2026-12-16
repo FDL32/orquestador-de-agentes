@@ -101,6 +101,55 @@ def test_determinismo_and_row_order(tmp_path):
     assert [item["ticket"] for item in first] == ["WOT-2026-100b", "WOT-2026-100a"]
 
 
+def test_wot389a_fila_sin_brief_es_lanzable(tmp_path):
+    """a-01: una fila apta con FLT conocido no necesita brief para lanzarse."""
+    module = _load_cola()
+    backlog, registry, fichas = _fixture(
+        tmp_path,
+        sessions=[],
+        ficha_paths={"100a": ["scripts/flight/cola_apta.py"]},
+    )
+
+    item = module.cola_apta(backlog, registry, fichas)[0]
+
+    assert item["apta"] is True
+    assert item["tiene_brief"] is False
+    assert item["ready_con_brief"] is False
+    assert item["lanzable"] is True
+
+
+def test_wot389a_ready_con_brief_solo_cuenta_implantacion(tmp_path):
+    """a-02: solo un brief IM, no TR/CO ni histórico, activa el dato informativo."""
+    module = _load_cola()
+    sessions = [
+        {"ticket": "WOT-2026-100a", "role": "triaje", "brief": "TR brief"},
+        {"ticket": "WOT-2026-100a", "role": "coordinacion", "brief": "CO brief"},
+        {"ticket": "WOT-2026-100a", "role": "historica", "brief": "old brief"},
+        {
+            "ticket": "WOT-2026-100a",
+            "role": "implantacion",
+            "brief": "IM brief",
+        },
+    ]
+    backlog, registry, fichas = _fixture(
+        tmp_path,
+        sessions=sessions,
+        ficha_paths={"100a": ["scripts/flight/cola_apta.py"]},
+    )
+
+    item = module.cola_apta(backlog, registry, fichas)[0]
+
+    assert item["tiene_brief"] is True
+    assert item["ready_con_brief"] is True
+    assert item["lanzable"] is True
+
+    sessions.pop()
+    registry.write_text(json.dumps({"sessions": sessions}), encoding="utf-8")
+    item_without_im = module.cola_apta(backlog, registry, fichas)[0]
+    assert item_without_im["tiene_brief"] is True
+    assert item_without_im["ready_con_brief"] is False
+
+
 def test_exclusion_retenida(tmp_path):
     """Before: the state is deferred.
 

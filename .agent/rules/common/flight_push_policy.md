@@ -38,7 +38,10 @@ su PR sin frase. Condiciones, todas:
 
 - Solo la rama `ci/prueba-vuelo-20261026b` del motor: nunca `main` ni el destino.
 - Solo con la suite completa verde sobre ese mismo commit y gitleaks verde
-  (`verify_user_authorization.py --check-gates`).
+  (`verify_user_authorization.py --check-gates`). La barrera de pre-push de
+  `check_push_authority.py` queda cableada para `refs/heads/ci/prueba-*` del
+  motor: exige el sello `fresh_green` del SHA local y gitleaks sobre su ventana
+  de commits antes de dejar pasar el push crudo.
 - Sin `--no-verify` ni push forzado.
 - La PR se titula siempre con `[prueba CI, no fusionar]`.
 - Si algo no sale verde no se publica y se avisa al usuario por Telegram.
@@ -46,7 +49,9 @@ su PR sin frase. Condiciones, todas:
 El push a `main` y al destino SIGUE exigiendo frase. Horario de referencia (messageId
 `623b792e-e2f9-4ced-a14e-425dc4c14a36`): congelar a las 04:00 locales, rama de prueba hacia
 las 06:00 y frases de `main` y destino a las 09:30. La premisa viva es `push_rama_prueba` en
-`PREMISAS_VUELO.json` del vuelo. NORMA SIN CABLEAR.
+`PREMISAS_VUELO.json` del vuelo. La vía B queda cableada en el hook cliente; sus límites son
+`--no-verify`, la ausencia del hook nativo en un checkout y que el refspec explícito con
+`--force-with-lease` continúa siendo exclusivo del wrapper con frase.
 
 #### Memoria del cierre de pipeline: se presenta con el push (WOT-2026-239q)
 
@@ -56,6 +61,58 @@ la APRUEBA el usuario. Se le presenta en el MISMO momento en que se le presenta 
 que es el momento en que se interactua con el usuario. Si la aprueba, primero se hace el
 push y despues, al INICIO del pipeline siguiente, se incorporan la memoria y las demas
 optimizaciones de proceso. (CAMBIO 2026-11-28; id 90b32f19-5a31-4673-99ec-a983d9d2905d)
+
+#### Procedimiento minimo de cierre manual y recibo PP (WOT-2026-239z)
+
+La seccion agrega unicamente este procedimiento descriptivo; no convierte el cierre
+manual en GREEN, no edita `state.json` para simular una fase y no duplica las reglas
+de push, autorizacion ni memoria de las secciones de arriba. Invariante: si K o L2 no
+son verificables, el cierre queda DECLARADO/BLOQUEADO, con evidencia, motivo y
+messageId del usuario; nunca se presenta como cierre automatico GREEN.
+
+Cuando el remoto avanzo (push no-fast-forward), el Gate 2 ya fijado arriba (seccion
+"Extension: push a una rama con trafico concurrente") sigue aplicando sin excepcion ni
+duplicado aqui; toda frase consumida sobre un HEAD que cambio exige una frase nueva
+sobre el HEAD vigente, igual que fija la regla de arriba.
+
+El procedimiento manual vigente contiene estos pasos, en este orden:
+
+1. Medir y anunciar los HEAD y el estado de M y D antes de comenzar; si el estado no
+   cumple las precondiciones del cierre, detenerse y dejar la evidencia.
+2. Ejecutar el intento normal de `close_pipeline resume --cierre-vuelo` y conservar su
+   rc y salida. Si K o L2 no son verificables, nombrar esa condicion explicitamente;
+   no escribir un veredicto verde ni mutar el estado para ocultar la condicion
+   declarada.
+3. Ejecutar las comprobaciones restantes que correspondan al cierre (L1, PS, S y PP)
+   por sus vias productivas, conservando el rc real y la salida de cada una. Un fallo
+   sigue siendo fallo.
+4. Declarar en el informe que fases no quedaron verificadas automaticamente y que
+   evidencia permite continuar; la declaracion cita literalmente el messageId del
+   usuario de la desviacion -- sin ese messageId no hay declaracion valida.
+5. Escribir el recibo manual unicamente en
+   `.agent/runtime/pipeline_close/receipt_{derived_repo}_{sha}.json`, con la marca de
+   `escrito a mano`, la declaracion de K/L2 y la evidencia de las fases ejecutadas. El
+   lector canonico valida K/L2 como `DECLARADO` mediante el artefacto
+   `.agent/runtime/pipeline_close/{pipeline_id}/declarations/{phase}.json`, cuyo schema
+   real es `pipeline-phase-declaration-v1`, leido de `declared_phase.SCHEMA`. Esta via
+   queda limitada a las fases K y L2 cuando el guard automatico esta ausente; si el guard
+   automatico existe y falla, no lo sustituye. Solo opera cuando `reason == "guard-absent"`;
+   aqui `reason` describe el resultado del guard ausente, no el campo libre de la
+   declaracion. `declared_phase.py` y `check_pipeline_close_receipt.py` remiten a la
+   validacion canonica. La cita de autoridad nombra, sin reimplementar sus reglas, los diez
+   campos de autoridad que load_and_validate exige al cierre: `schema`, `pipeline_id`,
+   `phase`, `verdict` (`DECLARADO`), `target_guard`, `target_sha` del motor, `reason`,
+   `user_message_id`, `expires_at` y `sha256`.
+6. Solicitar y verificar la frase literal del usuario para el HEAD exacto que se va a
+   publicar. No hay push sin esa frase, y una frase ya consumida no se reutiliza; si el
+   HEAD cambia tras la verificacion (Gate 2, rechazo non-fast-forward o cualquier otra
+   causa) se exige una frase nueva sobre el HEAD nuevo.
+7. El unico refresco del estado es `close_pipeline resume`; las comprobaciones
+   standalone no autorizan editar `state.json` a mano.
+
+Esta seccion se retira o pasa a historico unicamente cuando WOT-2026-398b y WOT-2026-398c
+esten integradas y verdes y el recibo reproducible deje de requerir escritura manual. la
+retirada no se decide por un messageId aislado.
 
 #### Extension: push a una rama con trafico concurrente de otras sesiones (2026-10-14)
 
@@ -109,3 +166,14 @@ automatico TERCERO sobre el HEAD integrado), aqui no existe ningun verificador a
 equivalente -- el riesgo es MAYOR que en un equipo con CI, no igual. `check_suite_freshness.py`
 no es comparable: es local y depende de que `pre_handoff_guard` corra aguas abajo, lo cual no
 ocurre en un push de vuelo sin ticket formal.
+
+#### Política operativa de 24 h post-push (WOT-2026-369e)
+
+1. Antes de abrir una ola, se declaran sus IM y TR, las cuentas y modelos que intervienen, el ticket, el FLT y sus dependencias. La ola no puede superar el tope vivo de 2 IM y 2 TR, ni combinar FLT que colisionen.
+2. Las sesiones usan el marcador de contexto de la barrera de lecturas completas, con remisión por ID a WOT-2026-369d, y el principio de no-crecer, con remisión por ID a WOT-2026-127g; no se leen completos los paquetes, briefs ni listados T3, sino solo sus títulos y la Section 1 mediante lectura local acotada.
+3. El congelado vigente conserva literalmente este horario: congelar a las 04:00 locales, rama de prueba hacia las 06:00 y frases de main y destino a las 09:30. Cualquier cambio de horario exige una orden del usuario y una resolución explícita del mensaje del usuario pendiente de resolución; cualquier otra propuesta queda pendiente de decisión del usuario.
+4. Solo una orden del usuario permite congelar motor y destino y ejecutar la receta de suite final. Esa receta exige cero builders y cero lentes vivos; un ensayo corto solo comprueba la secuencia y nunca declara la suite verde.
+5. Se mide y conserva la duración real. Un intento abortado o una espera superior al límite operativo deja estado bloqueado y evidencia, nunca un verde por timeout; el límite se fija en la receta ratificada y no se deduce de un único snapshot.
+6. Se exige una frase literal por repositorio: una para el motor y otra para el destino, ambas vinculadas al HEAD exacto. Si el remoto avanzó o aparece un rechazo non-fast-forward, se exige una frase nueva; una frase consumida no se reutiliza.
+7. La memoria consolidada se presenta con el push; el push único y agrupado solo se realiza tras autorización humana explícita y, hoy, queda sin autorizacion de push vigente hoy porque faltan el ejecutor y una frase nueva del usuario.
+8. Para K/L2, esta sección remite por ID a WOT-2026-239z y no repite sus reglas. El cierre manual no se presenta como GREEN y nunca se declara GREEN afirmativo.

@@ -1508,6 +1508,156 @@ def test_057b_review_context_has_a_declared_budget(
     )
 
 
+def test_391a_a01_format_archive_without_cap_is_newest_first() -> None:
+    """WOT-2026-391a a-01: el formateador ordena por recencia sin cap."""
+    old = _observation("WOT-2026-391A-OLD")
+    old["timestamp"] = "2026-01-01T00:00:00+00:00"
+    old["signal"] = "old " * 100
+    new = _observation("WOT-2026-391A-NEW")
+    new["timestamp"] = "2026-12-01T00:00:00+00:00"
+    new["signal"] = "new " * 100
+
+    formatted = memory_loader._format_archive_as_text([old, new])
+    entry_lines = [line for line in formatted.splitlines() if line.startswith("- [")]
+
+    assert entry_lines[0].endswith(f"id: {new['id']})")
+    assert entry_lines[1].endswith(f"id: {old['id']})")
+
+
+def test_391a_a05_format_archive_places_missing_timestamp_last() -> None:
+    """WOT-2026-391a a-05: una entrada sin fecha queda al final."""
+    dated = _observation("WOT-2026-391A-DATED")
+    dated["timestamp"] = "2026-01-01T00:00:00+00:00"
+    dated["signal"] = "dated " * 100
+    undated = _observation("WOT-2026-391A-UNDATED")
+    undated.pop("timestamp")
+    undated["signal"] = "undated " * 100
+
+    formatted = memory_loader._format_archive_as_text([undated, dated])
+    entry_lines = [line for line in formatted.splitlines() if line.startswith("- [")]
+
+    assert entry_lines[0].endswith(f"id: {dated['id']})")
+    assert entry_lines[1].endswith(f"id: {undated['id']})")
+
+
+def test_391a_a02_review_context_budget_keeps_newest_not_oldest(wired: Path) -> None:
+    """WOT-2026-391a a-02: el presupuesto conserva el extremo reciente."""
+    entries = []
+    for i in range(15):
+        entry_id = f"WOT-2026-391A-{i:02d}"
+        entry = _observation(entry_id)
+        entry["domain"] = "review-quality"
+        entry["timestamp"] = f"2026-01-{i + 1:02d}T00:00:00+00:00"
+        entry["topic"] = f"{'t' * 5000}-{i}"
+        entry["signal"] = f"{entry_id} " + "R" * 2000
+        entries.append(entry)
+    _write_jsonl(_archive(wired), entries)
+
+    review = memory_loader.get_review_context(domain="review-quality")
+
+    assert entries[-1]["id"] in review
+    assert entries[0]["id"] not in review
+    assert "por presupuesto de review" in review
+
+
+def test_058b_protected_review_preserves_lessons_and_legacy_domains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """WOT-2026-058b: protege curadas y conserva el corte ordinario del resto."""
+    root = tmp_path / "repo"
+    archive = root / ".agent/runtime/memory/archive/observations.2026-07.jsonl"
+
+    legacy = []
+    for i in range(2):
+        entry = _observation(f"LEGACY-{i}", topic=f"legacy-{i}")
+        entry["domain"] = "legacy-domain"
+        legacy.append(entry)
+
+    rest = []
+    for i in range(15):
+        entry = _observation(f"REST-{i:03d}", topic=f"recent-{i}")
+        entry["domain"] = "review-quality"
+        entry["topic"] = f"{'t' * 5000}-{i}"
+        entry["signal"] = "R" * 2000
+        entry["timestamp"] = f"2026-09-{i + 1:02d}T00:00:00+00:00"
+        rest.append(entry)
+
+    protected = _observation("PROTECTED-OLD", topic="old-protected")
+    protected["domain"] = "review-quality"
+    protected["memory_class"] = "contrato-operativo"
+    protected["signal"] = "P" * 2000
+    protected["timestamp"] = "2020-01-01T00:00:00+00:00"
+    protected_wide = _observation("PROTECTED-WIDE", topic="w" * 5000)
+    protected_wide["domain"] = "review-quality"
+    protected_wide["memory_class"] = "arquitectura-estable"
+    protected_wide["signal"] = "Q" * 2000
+    protected_entries = [protected, protected_wide]
+    _write_jsonl(archive, [*legacy, *rest, *protected_entries])
+    monkeypatch.setattr(memory_loader, "get_agent_dir", lambda: root / ".agent")
+
+    legacy_expected = memory_loader._format_archive_as_text(legacy)
+    assert memory_loader.get_review_context("legacy-domain") == legacy_expected
+
+    review = memory_loader.get_review_context("review-quality")
+    assert "id: PROTECTED-OLD" in review
+    assert review.count("# Portable Memory (tracked archive)") == 2
+    shown_rest = {
+        line.split("id: ", 1)[1].rstrip(")")
+        for line in review.splitlines()
+        if "id: REST-" in line
+    }
+
+    texto_protegidas = memory_loader._format_archive_as_text(protected_entries)
+    texto_resto = memory_loader._format_archive_as_text(rest)
+
+    def surviving_rest_ids(budget: int) -> set[str]:
+        used = 0
+        shown = set()
+        for line in texto_resto.split("\n"):
+            if line.startswith("- [") and used + len(line) + 1 > budget:
+                continue
+            if "id: REST-" in line:
+                shown.add(line.split("id: ", 1)[1].rstrip(")"))
+            used += len(line) + 1
+        return shown
+
+    full_budget_ids = surviving_rest_ids(memory_loader._REVIEW_BYTE_BUDGET)
+    reduced_budget_ids = surviving_rest_ids(
+        memory_loader._REVIEW_BYTE_BUDGET - len(texto_protegidas)
+    )
+
+    assert full_budget_ids != reduced_budget_ids
+    assert shown_rest == reduced_budget_ids and shown_rest != full_budget_ids
+    assert len(reduced_budget_ids) < len(rest)
+    assert memory_loader._REVIEW_BYTE_BUDGET == 40000
+
+
+def test_058b_overflowing_protected_review_uses_distinct_footer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """WOT-2026-058b: el desborde curado declara un footer distinguible."""
+    root = tmp_path / "repo"
+    entries = []
+    for i in range(120):
+        entry = _observation(f"STABLE-{i:03d}", topic=f"stable-{i}")
+        entry["domain"] = "review-quality"
+        entry["memory_class"] = "arquitectura-estable"
+        entry["signal"] = "S" * 2000
+        entry["timestamp"] = f"2026-10-{i + 1:02d}T00:00:00+00:00"
+        entries.append(entry)
+    _write_jsonl(
+        root / ".agent/runtime/memory/archive/observations.2026-10.jsonl", entries
+    )
+    monkeypatch.setattr(memory_loader, "get_agent_dir", lambda: root / ".agent")
+
+    assert len(memory_loader._format_archive_as_text(entries)) > 40000
+    review = memory_loader.get_review_context("review-quality")
+
+    marker = "ESTABLE(S) no mostrada(s) por presupuesto de review"
+    assert marker in review
+    assert "leccion(es) mas no mostrada(s) por presupuesto" not in review
+
+
 def test_generate_stable_id_is_idempotent_on_existing_id() -> None:
     """WOT-2026-045e: un record que YA tiene `id` lo conserva TAL CUAL (no se
     reemplaza). Es el requisito de identidad: una vez asignado, no cambia.

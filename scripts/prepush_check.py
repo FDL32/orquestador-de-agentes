@@ -1046,44 +1046,67 @@ def run_hook_delivery_check(project_root: Path) -> CheckResult:
 
 
 def run_settings_canonical_drift_check(project_root: Path) -> CheckResult:
-    """WOT-2026-166a: WARN y censo de settings en cada ejecucion de prepush.
+    """WOT-2026-166b: gate del proyecto y censo informativo de settings.
 
-    Before: ``project_root`` resoluble (checkout del motor); el modulo del guard
-        vive en ``scripts/check_settings_canonical_drift.py``.
-    During: import ESTATICO del modulo e invocacion de ``main()``. El guard
-        censa en cada ejecucion los destinos con ``.claude/settings.json``,
-        informa denominador, numero de problemas y si cada fallo tiene el gate
-        en ``.github/workflows``. La salida es WARN y conserva
-        ``is_blocking=False``.
-    After: el resultado queda ``passed=True`` e ``is_blocking=False`` aunque el
-        censo encuentre drift, porque hacerlo bloqueante queda fuera de este
-        ticket. Las excepciones se convierten en WARN no bloqueante.
-
-    En topologia de worktrees el remedio para un destino fuera del default es
-    ``--destino-root`` o la variable ``AGENT_DESTINOS_ROOT``.
+    Before: ``project_root`` es la raiz activa y ``_MOTOR_ROOT`` es el fallback
+        del motor; el gate reutilizable vive en el motor.
+    During: resuelve el motor enlazado, evalua el settings del proyecto y corre
+        por separado el censo informativo contra esa raiz del motor.
+    After: el veredicto del proyecto conserva su clasificacion y bloqueo; una
+        incidencia del censo solo queda anotada en la salida.
     """
-    name = "Settings Canonical Drift Check (WOT-2026-129l, WARN)"
+    name = "Settings Canonical Drift Check (WOT-2026-166b, project gate + fleet census)"
+
+    motor_root = _MOTOR_ROOT
+    try:
+        from runtime.motor_link import resolve_motor_root
+    except ImportError:
+        resolve_motor_root = None  # type: ignore[assignment]
+    if resolve_motor_root is not None:
+        try:
+            resolved_motor_root = resolve_motor_root(project_root)
+        except Exception:
+            resolved_motor_root = None
+        if resolved_motor_root is not None:
+            motor_root = resolved_motor_root
 
     try:
-        from scripts.check_settings_canonical_drift import main as drift_main
+        from scripts.check_settings_canonical_drift import (
+            ProjectSettingsEvaluation,
+            evaluate_project_settings,
+            main as drift_main,
+        )
 
-        drift_main(["--project-root", str(project_root.resolve())])
-        # stdout_result is always 0 (main always returns 0); captured output
-        # was already printed by the module.
-        output = "drift check completed (WOT-2026-129l, rc=0)"
+        try:
+            evaluation = evaluate_project_settings(project_root, motor_root)
+        except Exception as exc:
+            evaluation = ProjectSettingsEvaluation(
+                status="NO_VERIFICABLE",
+                passed=False,
+                is_blocking=True,
+                skipped=False,
+                output=f"NO_VERIFICABLE: error interno al evaluar settings: {exc}",
+            )
+
+        try:
+            drift_main(["--project-root", str(motor_root)])
+        except Exception as exc:
+            print(f"WARN: censo de flota no ejecutable: {exc}")
+
+        output = evaluation.output
         return CheckResult(
             name=name,
-            passed=True,
+            passed=evaluation.passed,
             output=output,
-            is_blocking=False,
+            is_blocking=evaluation.is_blocking,
+            skipped=evaluation.skipped,
         )
     except Exception as exc:
-        # R-A: nunca propaga excepcion; convierte cualquier fallo en WARN.
         return CheckResult(
             name=name,
             passed=False,
-            output=f"WARN: settings canonical drift check error interno: {exc}",
-            is_blocking=False,
+            output=f"NO_VERIFICABLE: error interno del adaptador: {exc}",
+            is_blocking=True,
         )
 
 
@@ -1150,6 +1173,43 @@ def run_arranque_budget_check(project_root: Path) -> CheckResult:
         name=name,
         passed=True,
         output="arranque budget within limits",
+        is_blocking=False,
+    )
+
+
+def run_suite_regression_check(project_root: Path) -> CheckResult:
+    """WOT-2026-062f: surface a persisted suite-regression WARN on every push.
+
+    Before: ``project_root`` may or may not contain the runner's
+        ``last-run.json`` artifact.
+    During: read the additive ``suite_regression`` payload without checking
+        freshness; only an explicit boolean ``present=true`` is a signal.
+        Missing, malformed, or clean payloads pass silently.
+    After: returns ``passed=False`` and ``is_blocking=False`` with the stored
+        detail for a present regression, otherwise a quiet non-blocking pass.
+        This signal never changes the preflight exit code.
+    """
+    name = "Suite Regression Check (WOT-2026-062f, WARN)"
+    artifact = project_root / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+    try:
+        payload = json.loads(artifact.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, TypeError, ValueError):
+        return CheckResult(name=name, passed=True, output="", is_blocking=False)
+    if not isinstance(payload, dict):
+        return CheckResult(name=name, passed=True, output="", is_blocking=False)
+    regression = payload.get("suite_regression")
+    if not isinstance(regression, dict) or regression.get("present") is not True:
+        return CheckResult(name=name, passed=True, output="", is_blocking=False)
+
+    info = regression.get("info")
+    warnings = regression.get("warnings")
+    details = [str(info)] if isinstance(info, str) and info else []
+    if isinstance(warnings, list):
+        details.extend(str(item) for item in warnings if isinstance(item, str))
+    return CheckResult(
+        name=name,
+        passed=False,
+        output="WARN: " + ("\n".join(details) or "suite regression present"),
         is_blocking=False,
     )
 
@@ -1251,6 +1311,215 @@ def run_batch_run_accounting_check(project_root: Path) -> CheckResult:
             "every claimed flight plan is persisted"
         ),
         is_blocking=False,
+    )
+
+
+def _read_gov_scorecard(scorecard: Path) -> tuple[str, list[dict]]:
+    """Lee el scorecard y clasifica su estado de legibilidad.
+
+    Before: `scorecard` identifica el JSONL de rondas de gobierno.
+    During: distingue ausencia, fichero vacio, lectura ilegible y contenido
+    corrupto; omite lineas no JSON y conserva solo objetos dict.
+    After: retorna `(estado, filas)`, donde `estado` es `missing`, `empty`,
+    `unreadable`, `corrupt` o `ok`; nunca propaga errores de I/O o JSON.
+    """
+    try:
+        scorecard_text = scorecard.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return "missing", []
+    except (OSError, UnicodeError):
+        return "unreadable", []
+
+    rows: list[dict] = []
+    saw_bad = False
+    for line in scorecard_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            saw_bad = True
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+        else:
+            saw_bad = True
+    if saw_bad:
+        return "corrupt", rows
+    if not scorecard_text.strip():
+        return "empty", []
+    return "ok", rows
+
+
+def _gov_text_chars(value: object) -> int:
+    """Normaliza `output_chars` para el filtro de texto de una ronda.
+
+    Before: `value` procede de una fila JSONL y puede tener tipos mixtos.
+    During: convierte enteros, floats y strings numericos; ignora booleanos y
+    valores no numericos sin propagar excepciones.
+    After: retorna un entero apto para comparar con cero.
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            return 0
+    if isinstance(value, str):
+        try:
+            return int(float(value.strip()))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+    return 0
+
+
+def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
+    """WOT-2026-048v: bloquea rondas de gobierno con texto sin adjudicar.
+
+    Before: `project_root` puede no contener un scorecard legible y la sesion
+    viva puede no estar resuelta desde scratch.
+    During: lee el scorecard JSONL de la sesion viva, cruza rondas de
+    `CONTRACT_AUDIT`/`MANAGER_REVIEW` con sus adjudicaciones y solo considera
+    rondas que contienen texto. Una adjudicacion/supersede SOLO cuenta si su
+    propio `session_id` coincide con la sesion EN CURSO (L10): adjudicar en
+    OTRA sesion no satisface una ronda de esta sesion, para no mezclar
+    gobierno historico con el cierre actual.
+    After: retorna un check bloqueante verde cuando no hay rondas, la sesion no
+    se puede resolver o todas las rondas estan adjudicadas (en la MISMA
+    sesion); en caso contrario lista cada ronda de gobierno sin adjudicar.
+    """
+    from scripts.ensemble_dispatch import _adjudicated_cells
+    from scripts.init_session_scratch import resolve_current_session_id
+
+    name = "Government Rounds Adjudication Check (WOT-2026-048v, closeout)"
+    sid = resolve_current_session_id(project_root)
+    if sid is None:
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=(
+                "SKIP: sesion viva no resuelta (scratch); no se evalua "
+                "adjudicacion de rondas de gobierno"
+            ),
+            is_blocking=True,
+        )
+
+    scorecard = project_root / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    scorecard_state, rows = _read_gov_scorecard(scorecard)
+    if scorecard_state == "missing":
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=(
+                f"no hay scorecard en la sesion {sid}: no hubo rondas de gobierno "
+                "(no ensembles)"
+            ),
+            is_blocking=True,
+        )
+    if scorecard_state == "unreadable":
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=(
+                "SKIP: scorecard ilegible; no se puede evaluar adjudicacion "
+                "(NO se afirma ausencia de rondas)"
+            ),
+            is_blocking=True,
+        )
+    if scorecard_state == "empty":
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=f"no hubo rondas de gobierno en la sesion {sid} (no ensembles)",
+            is_blocking=True,
+        )
+    if scorecard_state == "corrupt":
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=(
+                "SKIP: scorecard corrupto/ilegible; no se puede evaluar "
+                "adjudicacion (NO se afirma ausencia de rondas)"
+            ),
+            is_blocking=True,
+        )
+
+    # _adjudicated_cells auto-resuelve las filas ronda con outcome=="no-aportacion"
+    # (la lente no aporto hallazgo), SALVO las non-sample
+    # (transport_failed/quota/missing-nonce) que _is_non_sample_round descarta
+    # de la auto-resolucion y por tanto SI cuentan como sin adjudicar. Declarado
+    # en WOT-2026-048v.
+    #
+    # WOT-2026-048v (L10, CHANGES ronda 1 lente qwen4 BA273): la exencion
+    # `event == "ronda"` reabria el falso VERDE que L10 prohibe. La clave de
+    # `_adjudicated_cells` es (ticket, ronda, rol) SIN session_id, asi que una
+    # ronda MUDA (no-aportacion) de OTRA sesion con la MISMA clave tapaba en
+    # silencio una ronda CON TEXTO de la sesion en curso. El filtro correcto
+    # exige session_id == sid para TODA celda retenida, sin excepcion: la
+    # leniencia same-session de no-aportacion se conserva igual, porque esas
+    # filas llevan su PROPIO session_id == sid (poblado por `_record_round`
+    # via `resolve_default_session_id`), y la fuga cross-session cierra.
+    all_adjudicated = _adjudicated_cells(rows)
+    adjudicated = {
+        key for key, row in all_adjudicated.items() if row.get("session_id") == sid
+    }
+
+    universe = [
+        row
+        for row in rows
+        if row.get("event") == "ronda"
+        and row.get("session_id") == sid
+        and str(row.get("phase")).upper().replace("-", "_")
+        in {"CONTRACT_AUDIT", "MANAGER_REVIEW"}
+    ]
+    if not universe:
+        return CheckResult(
+            name=name,
+            passed=True,
+            output=f"no hubo rondas de gobierno en la sesion {sid} (no ensembles)",
+            is_blocking=True,
+        )
+
+    unadj = [
+        row
+        for row in universe
+        if (
+            row.get("ticket"),
+            row.get("ronda"),
+            row.get("rol"),
+        )
+        not in adjudicated
+        and _gov_text_chars(row.get("output_chars")) > 0
+    ]
+    if unadj:
+        lines = [
+            "FAIL: rondas de gobierno con texto sin adjudicar en la sesion "
+            f"{sid} (WOT-2026-048v):"
+        ]
+        lines.extend(
+            f"{row.get('ticket')}/ronda {row.get('ronda')}/{row.get('rol')}"
+            for row in unadj
+        )
+        return CheckResult(
+            name=name,
+            passed=False,
+            output="\n".join(lines),
+            is_blocking=True,
+        )
+    exigidas = [row for row in universe if _gov_text_chars(row.get("output_chars")) > 0]
+    return CheckResult(
+        name=name,
+        passed=True,
+        output=(
+            f"todas las rondas de gobierno con texto de la sesion {sid} estan "
+            f"adjudicadas ({len(exigidas)} con texto; "
+            f"{len(universe) - len(exigidas)} mudas sin adjudicacion requerida)"
+        ),
+        is_blocking=True,
     )
 
 
@@ -5193,15 +5462,17 @@ def run_preflight_check(
     # destinos sin scripts/check_arranque_budget.py)
     results.append(run_arranque_budget_check(project_root))
 
+    # 5-bis-b. Suite Regression Check (WOT-2026-062f; WARN, corre en TODO push,
+    # no solo en cierre; ausente/ilegible/limpio es silencioso y nunca bloquea).
+    results.append(run_suite_regression_check(project_root))
+
     # 5-ter. Hook Delivery Check (diseno v6, 2026-10-23; WARN, Claude-only):
     # la memoria del hook SessionStart LLEGA al modelo, medido en el lado del
     # consumidor (transcripts). SKIP sin coste si no hay transcripts.
     results.append(run_hook_delivery_check(project_root))
 
-    # 5-cuatro. Settings Canonical Drift Check (WOT-2026-129l; WARN, corre en
-    # TODO push, no solo en cierre -- is_blocking=False siempre, skip sin coste
-    # si diff no toca triggers canonicos). FUERA de closeout_mode: corre en todo
-    # push para capturar la ventana de fallo (DoD 3).
+    # 5-cuatro. Settings Canonical Drift Check (WOT-2026-166b; gate del proyecto
+    # y censo de flota informativo, corre en TODO push).
     results.append(run_settings_canonical_drift_check(project_root))
     # 5-quinquies. Asignaciones derivadas (WOT-2026-229a; bloqueante solo en
     # el motor, WARN visible cuando este preflight audita un destino externo).
@@ -5269,6 +5540,8 @@ def run_preflight_check(
         results.append(run_workspace_contract_formation_check(project_root))
         # 6i. Batch Run Accounting Check (WOT-2026-025k; GSR-subset, WARN)
         results.append(run_batch_run_accounting_check(project_root))
+        # 6i-bis0. Government Rounds Adjudication (WOT-2026-048v; BLOQUEANTE solo en closeout)
+        results.append(run_gov_rounds_adjudication_check(project_root))
         # 6i-bis. Seal-Staleness Check (WOT-2026-055c; WARN -- reconcilia
         # recibos start_context_isolation ya en disco, nunca bloquea por si
         # solo; cableado aqui porque este es el unico punto que corre solo Y
