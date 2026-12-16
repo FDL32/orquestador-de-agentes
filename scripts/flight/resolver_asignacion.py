@@ -72,6 +72,8 @@ MODEL_LAUNCH_OPTIONS_PATH = (
 # traduce a este vocabulario via REGISTRO_A_TOPE antes de buscar en el snapshot.
 EFFORT_RANK = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 REGISTRO_A_TOPE = {"bajo": "low", "medio": "medium", "alto": "high", "maximo": "max"}
+CADUCIDAD_RECIBO_S = 7200
+MOTIVOS_RECIBO = frozenset({"sin_cupo", "caida", "gate", "familia_autor"})
 
 
 def normalize_effort(value):
@@ -778,18 +780,33 @@ def next_reserve(
     raise SinCandidatoError(f"sin reserva elegible para {cadena}: {motivos}", skipped)
 
 
-def append_reserve_receipt(path, result):
+def append_reserve_receipt(path, result, motivo, puesto=None, fallido=None):
     """Before: ``path`` es el ledger indicado y ``result`` una sugerencia.
     During: anade exactamente un objeto JSON serializado en una linea.
     After: la constancia queda persistida y devuelve su objeto serializado.
     """
+    if motivo not in MOTIVOS_RECIBO:
+        raise AsignacionError(
+            "motivo de recibo invalido: " + ", ".join(sorted(MOTIVOS_RECIBO))
+        )
+    failed = fallido if fallido is not None else result.get("fallidos", [])
+    if isinstance(failed, str):
+        failed = [failed]
     receipt = {
         "evento": "sugerencia_reserva",
         "cadena": result["cadena"],
+        "puesto": puesto or result.get("puesto") or result["cadena"],
         "backend_key": result["candidato"]["backend_key"],
         "fallidos": result["fallidos"],
+        "fallido": list(failed),
+        "modelo_fallido": result.get("modelo_fallido"),
         "manual": result["manual"],
         "orden": result["orden"],
+        "motivo": motivo,
+        "rc": 0,
+        "hora": datetime.datetime.now(datetime.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z"),
     }
     line = json.dumps(receipt, ensure_ascii=True, sort_keys=True)
     try:
@@ -805,6 +822,72 @@ def append_reserve_receipt(path, result):
     except OSError as exc:
         raise AsignacionError(f"no se pudo escribir constancia: {path}") from exc
     return receipt
+
+
+def append_probe_receipt(path, puesto, candidate, motivo, probe_rc, evidence_path):
+    """Registra el resultado declarado de una sonda con digest de evidencia.
+
+    Before: ``candidate`` pertenece a la escalera declarada de ``puesto`` y
+    ``evidence_path`` apunta a un fichero existente. During: calcula SHA-256 y
+    escribe una linea JSONL compatible con ``guard_model_level``. After: el
+    recibo queda persistido. El digest acredita el fichero registrado, no que
+    la sonda se ejecutara realmente; esa es una limitacion conocida.
+    """
+    try:
+        evidence = Path(evidence_path)
+        digest = hashlib.sha256(evidence.read_bytes()).hexdigest()
+    except (OSError, TypeError, ValueError) as exc:
+        raise AsignacionError("la evidencia no existe o no se puede leer") from exc
+    receipt = {
+        "evento": "sonda_celda",
+        "puesto": puesto,
+        "candidato": candidate,
+        "fallido": [candidate["selector"]],
+        "modelo_fallido": [candidate["model"]],
+        "backend_key": candidate.get("backend_key"),
+        "instanceId": candidate.get("instanceId"),
+        "motivo": motivo,
+        "rc": probe_rc,
+        "hora": datetime.datetime.now(datetime.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z"),
+        "evidencia": {"ruta": str(evidence), "sha256": digest},
+    }
+    try:
+        needs_separator = path.exists() and path.stat().st_size > 0
+        with path.open("a", encoding="utf-8", newline="\n") as stream:
+            if needs_separator:
+                stream.write("\n")
+            stream.write(json.dumps(receipt, ensure_ascii=True, sort_keys=True) + "\n")
+    except OSError as exc:
+        raise AsignacionError(f"no se pudo escribir constancia: {path}") from exc
+    return receipt
+
+
+def _probe_candidate(assignments, backend_keys, puesto, selector):
+    """Resolve a skipped candidate by backend key, model, or instanceId."""
+    if puesto not in PUESTOS or puesto not in assignments:
+        raise AsignacionError(f"puesto desconocido: {puesto}")
+    for candidate in assignments[_canonical_post(puesto)]["candidatos"]:
+        info = candidate_info(candidate, backend_keys)
+        values = {
+            candidate.get("backend_key"),
+            candidate.get("model"),
+            candidate.get("instanceId"),
+            info.get("backend_key"),
+            info.get("model"),
+            info.get("instanceId"),
+        }
+        if selector in values:
+            return {
+                "selector": selector,
+                "backend_key": info.get("backend_key"),
+                "model": info["model"],
+                "instanceId": info.get("instanceId"),
+            }
+    raise AsignacionError(
+        f"candidato no pertenece a la escalera de {puesto}: {selector}"
+    )
 
 
 def derive_role_models_builder(asignaciones, backend_keys):
@@ -840,14 +923,60 @@ def _parser():
     parser.add_argument("--cuentas-agotadas", default="")
     parser.add_argument("--fallido", "--fallidos", action="append", default=[])
     parser.add_argument("--constancia", type=Path)
+    parser.add_argument("--puesto")
+    parser.add_argument("--motivo", choices=tuple(sorted(MOTIVOS_RECIBO)))
     parser.add_argument("--agents-json", type=Path, default=DEFAULT_AGENTS_JSON)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--pool", action="store_true")
     return parser
 
 
-def main(argv=None):
+def _probe_receipt_parser():
+    """Parser aislado del subcomando ``recibo``; no comparte destinos."""
+    parser = argparse.ArgumentParser(prog="resolver_asignacion.py recibo")
+    parser.add_argument("--puesto", required=True)
+    parser.add_argument("--candidato", required=True)
+    parser.add_argument(
+        "--motivo", required=True, choices=tuple(sorted(MOTIVOS_RECIBO))
+    )
+    parser.add_argument(
+        "--rc",
+        required=True,
+        type=int,
+        help="rc de la verificacion del candidato que autorizas, no del candidato que fallo",
+    )
+    parser.add_argument("--evidencia", required=True, type=Path)
+    parser.add_argument("--constancia", required=True, type=Path)
+    parser.add_argument("--agents-json", type=Path, default=DEFAULT_AGENTS_JSON)
+    parser.add_argument("--json", action="store_true")
+    return parser
+
+
+def main(argv=None):  # noqa: C901
     """Before: recibe argumentos de resolucion. During: carga, resuelve y presenta el resultado. After: devuelve el codigo CLI."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "recibo":
+        args = _probe_receipt_parser().parse_args(argv[1:])
+        try:
+            document, assignments = load_declaration(args.agents_json)
+            backend_keys = document["ensemble_registry"]["backend_keys"]
+            candidate = _probe_candidate(
+                assignments, backend_keys, args.puesto, args.candidato
+            )
+            receipt = append_probe_receipt(
+                args.constancia,
+                args.puesto,
+                candidate,
+                args.motivo,
+                args.rc,
+                args.evidencia,
+            )
+        except (AsignacionError, KeyError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(receipt, ensure_ascii=True, sort_keys=True))
+        return 0
     args = _parser().parse_args(argv)
     try:
         document, assignments = load_declaration(args.agents_json)
@@ -855,6 +984,9 @@ def main(argv=None):
         if args.cadena_reserva is not None:
             if args.constancia is None:
                 print("--constancia es obligatoria para una reserva", file=sys.stderr)
+                return 2
+            if args.motivo is None:
+                print("--motivo es obligatorio para una reserva", file=sys.stderr)
                 return 2
             result = next_reserve(
                 assignments,
@@ -864,7 +996,18 @@ def main(argv=None):
                 args.excluir_familia,
                 args.nivel,
             )
-            receipt = append_reserve_receipt(args.constancia, result)
+            result["modelo_fallido"] = [
+                backend_keys[key]["model"]
+                for key in args.fallido
+                if key in backend_keys and isinstance(backend_keys[key], dict)
+            ]
+            receipt = append_reserve_receipt(
+                args.constancia,
+                result,
+                args.motivo,
+                puesto=args.puesto,
+                fallido=args.fallido,
+            )
             output = {
                 "cadena": result["cadena"],
                 "candidato": result["candidato"],

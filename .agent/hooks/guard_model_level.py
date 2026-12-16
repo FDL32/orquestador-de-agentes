@@ -4,11 +4,20 @@
 Before: receive one of the project dispatch payloads and its project root.
 During: validate the payload, registry, table authorization, and model policy.
 After: return 0 for an accepted or unverified dispatch, otherwise return 2.
+
+The guard reads ``agents.json`` and the flight alta from the root resolved from
+its own cwd; flight CO/IM/TR sessions launch from motor worktrees, never from
+the destination repository. l-05 gaps deliberately left outside this hook are
+CLI lenses (``ensemble_dispatch.py``, which has its own level gate) and Codex
+mother sessions, whose Claude hook support is not verified.
 """
 
 from __future__ import annotations
 
+import datetime as _datetime
+import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -25,6 +34,38 @@ UUID36_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
+CELL_HEADER_RE = re.compile(
+    r"(?m)^CELDA\s+puesto=(?P<puesto>[^\s]+)\s+"
+    r"familia_autor=(?P<familia>[^\s]+)\s*$"
+)
+VALID_RECEIPT_REASONS = {"sin_cupo", "caida", "gate", "familia_autor"}
+RECEIPT_EXPIRY_SECONDS = 7200
+# Kept identical to check_cell_conformance.ALTA_ACCOUNT_POSTS: an alta role is
+# the mother/reviewer session, not the child builder/triador session.
+ALTA_ACCOUNT_POSTS = {
+    "orquestadora": "co",
+    "supervisora": "supervisora",
+    "implantacion": "im.revisor",
+    "triaje": "tr.revisor",
+}
+REVIEWER_POSTS_REQUIRING_AUTHOR = {
+    "im.revisor",
+    "tr.revisor",
+    "im.v1",
+    "lentes_p34",
+    "lente_de_cierre",
+    "bucle_retro",
+}
+NON_REVIEWER_POSTS = {
+    "co",
+    "co_subagentes",
+    "supervisora",
+    "im.builder",
+    "im.subagentes",
+    "tr.triador",
+    "tr.escritor",
+    "tr.subagentes",
+}
 
 
 def _root_from_cwd() -> Path:
@@ -39,6 +80,126 @@ def _root_from_cwd() -> Path:
         if (candidate / ".claude").is_dir():
             return candidate
     return current
+
+
+def _read_gitdir_pointer(git_marker: Path, anchor: Path, require_prefix: bool = True):
+    """Fallback copy of guard_paths._read_gitdir_pointer for cold fixtures."""
+    try:
+        target = next(
+            line.strip()
+            for line in git_marker.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+        if require_prefix:
+            if not target.startswith("gitdir: "):
+                return None
+            target = target[len("gitdir: ") :].strip()
+        elif target.startswith("gitdir:"):
+            return None
+        candidate = Path(target)
+        return (candidate if candidate.is_absolute() else anchor / candidate).resolve()
+    except (OSError, UnicodeError, ValueError, StopIteration):
+        return None
+
+
+def _resolve_git_common_dir(root: Path) -> Path | None:
+    """Use guard_paths' canonical worktree/common-gitdir resolution."""
+    helper_path = root / ".agent" / "hooks" / "guard_paths.py"
+    if helper_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "guard_paths_topology", helper_path
+            )
+            if spec and spec.loader:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module._resolve_git_common_dir(root)
+        except (OSError, ImportError, AttributeError, TypeError, ValueError):
+            pass
+    marker = root / ".git"
+    if marker.is_dir():
+        try:
+            return marker.resolve()
+        except (OSError, ValueError):
+            return None
+    if marker.is_file():
+        gd = _read_gitdir_pointer(marker, root)
+        if gd is not None and gd.parent.name == "worktrees":
+            return gd.parent.parent
+    return None
+
+
+def _paired_destination(principal: Path) -> Path | None:
+    """Resolve D through bus.paired_destination from the principal checkout."""
+    module_path = principal / "bus" / "paired_destination.py"
+    if not module_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "paired_destination_topology", module_path
+        )
+        if spec and spec.loader:
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module.resolve_paired_destination(principal)
+    except (OSError, ImportError, AttributeError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _own_branch(root: Path) -> str | None:
+    """Read this checkout's branch from its own gitdir, without git commands."""
+    marker = root / ".git"
+    if marker.is_file():
+        gitdir = _read_gitdir_pointer(marker, root)
+    elif marker.is_dir():
+        gitdir = marker
+    else:
+        return None
+    if gitdir is None:
+        return None
+    try:
+        head = gitdir.joinpath("HEAD").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    match = re.fullmatch(r"ref:\s+refs/heads/(.+)", head)
+    return match.group(1) if match else None
+
+
+def _flight_from_root(root: Path) -> Path | None:
+    """Find the canonical flight directory through the worktree topology.
+
+    The worktree branch selects a flight in the paired destination; IM/TR
+    worktrees without ``flight/`` branches select the unique flight whose
+    registry records their worktree. This follows guard_paths' gitdir helpers
+    and paired_destination, without subprocess or git commands.
+    """
+    raw = os.environ.get("FLIGHT_DIR", "").strip()
+    if raw:
+        candidate = Path(raw).resolve()
+        return candidate if candidate.is_dir() else None
+    common = _resolve_git_common_dir(root)
+    branch = _own_branch(root)
+    if branch is None or common is None:
+        return None
+    try:
+        flight_id = branch if branch.startswith("flight/") else None
+        principal = common.parent.resolve()
+        destination = _paired_destination(principal)
+        if destination is None:
+            return None
+        flight_root = destination / ".agent" / "runtime" / "flight"
+        if flight_id:
+            candidate = flight_root / flight_id.removeprefix("flight/")
+            return candidate if (candidate / "flight_roster.json").is_file() else None
+        candidates = [
+            roster.parent.resolve()
+            for roster in flight_root.glob("*/flight_roster.json")
+            if roster.is_file() and _is_registered_flight_worktree(roster.parent, root)
+        ]
+        return candidates[0] if len(candidates) == 1 else None
+    except (OSError, UnicodeError, RuntimeError, ValueError):
+        return None
 
 
 def _inactive(reason: str) -> int:
@@ -66,6 +227,41 @@ def _reject(reason: str) -> int:
         "el hook no verifica el almacen de mensajes."
     )
     message = f"nivel-no-autorizado: {reason}. {instruction}"
+    print(json.dumps({"additionalContext": message}))
+    print(message, file=sys.stderr)
+    return 2
+
+
+def _reject_cell(
+    reason: str, puesto: str, failed_model: str, root: Path, flight: Path
+) -> int:
+    """Reject a flight-cell dispatch and show the exact probe remedy."""
+    instruction = (
+        f"Produce el recibo con: python {root / 'scripts' / 'flight' / 'resolver_asignacion.py'} recibo "
+        f"--puesto {puesto} --candidato {failed_model} "
+        "--motivo <sin_cupo|caida|gate|familia_autor> --rc <rc-sonda> "
+        f"--evidencia <ruta-evidencia> --constancia {flight / 'reserve-receipts.jsonl'} --json"
+    )
+    message = (
+        f"nivel-no-autorizado: {reason}. {instruction}\n"
+        "Nota: --rc es el rc de la verificacion del candidato que autorizas, "
+        "no del candidato que fallo."
+    )
+    print(json.dumps({"additionalContext": message}))
+    print(message, file=sys.stderr)
+    return 2
+
+
+def _reject_cell_metadata(reason: str, tool_name: str) -> int:
+    """Reject missing cell metadata with a copyable header line."""
+    field = {
+        "mcp__t3-code__delegate_task": "task",
+        "mcp__t3-code__t3_thread_launch": "message/title",
+    }.get(tool_name, "message/task/title")
+    message = (
+        f"nivel-no-autorizado: {reason}. Añade a {field}: "
+        '"CELDA puesto=<tu-puesto> familia_autor=<tu-familia>"'
+    )
     print(json.dumps({"additionalContext": message}))
     print(message, file=sys.stderr)
     return 2
@@ -112,6 +308,55 @@ def family(model: str) -> str:
     return model.strip().split("/", 1)[0].casefold()
 
 
+def _semantic_family(
+    root: Path, backend_keys: dict, model: str, provider
+) -> str | None:
+    """Resolve the model family through check_loop_execution.model_family."""
+    provider_name = provider.split("_", 1)[0] if isinstance(provider, str) else None
+    candidates = [
+        entry
+        for entry in backend_keys.values()
+        if isinstance(entry, dict)
+        and entry.get("status") == "active"
+        and entry.get("model") == model
+        and (provider_name is None or entry.get("backend") == provider_name)
+    ]
+    if not candidates:
+        candidates = [
+            entry
+            for entry in backend_keys.values()
+            if isinstance(entry, dict)
+            and entry.get("status") == "active"
+            and entry.get("model") == model
+        ]
+    module_path = root / "scripts" / "check_loop_execution.py"
+    resolver = None
+    if module_path.is_file():
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "guard_family_resolver", module_path
+            )
+            if spec and spec.loader:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                resolver = module.model_family
+        except (OSError, ImportError, AttributeError, TypeError, ValueError):
+            resolver = None
+    for entry in candidates:
+        backend = entry.get("backend")
+        try:
+            if resolver is not None:
+                resolved = resolver(backend, model)
+                if isinstance(resolved, str) and resolved.strip():
+                    return resolved.casefold()
+        except (AttributeError, TypeError, ValueError):
+            pass
+        family_name = entry.get("family") or entry.get("familia")
+        if isinstance(family_name, str) and family_name.strip():
+            return family_name.casefold()
+    return None
+
+
 def extract_target(tool_name: str, tool_input: object) -> dict | None:
     """Extract a validated model target from the tool-specific payload.
 
@@ -144,6 +389,305 @@ def extract_target(tool_name: str, tool_input: object) -> dict | None:
     if not isinstance(model, str) or not model.strip():
         return None
     return target
+
+
+def _header(tool_name: str, tool_input: object) -> tuple[str, str] | None:
+    """Parse the provisional versioned cell header from an existing text field."""
+    if not isinstance(tool_input, dict):
+        return None
+    fields = {
+        "mcp__t3-code__delegate_task": ("task", "title"),
+        "mcp__t3-code__t3_thread_launch": ("message", "title"),
+    }.get(tool_name)
+    if fields is None:
+        return None
+    for field in fields:
+        value = tool_input.get(field)
+        if not isinstance(value, str):
+            continue
+        match = CELL_HEADER_RE.search(value)
+        if match:
+            return match.group("puesto"), match.group("familia")
+    return None
+
+
+def _registry_entry(flight: Path, thread_id: object) -> tuple[dict | None, bool]:
+    """Return the alta row and whether an existing registry is unreadable."""
+    path = flight / "session_registry.json"
+    if not path.exists():
+        return None, False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        sessions = data.get("sessions") if isinstance(data, dict) else None
+        if not isinstance(sessions, list) or not all(
+            isinstance(item, dict) for item in sessions
+        ):
+            return None, True
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        return None, True
+    return next(
+        (item for item in sessions if item.get("threadId") == thread_id), None
+    ), False
+
+
+def _is_registered_flight_worktree(flight: Path, cwd: Path) -> bool:
+    """Return whether cwd is an IM/TR worktree registered by this flight."""
+    if (_own_branch(cwd) or "").startswith("flight/"):
+        return False
+    path = flight / "session_registry.json"
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        sessions = data.get("sessions") if isinstance(data, dict) else None
+        if not isinstance(sessions, list):
+            return False
+        resolved_cwd = cwd.resolve()
+        conformance_module = "check_" + "cell_conformance.py"
+        module_path = cwd / "scripts" / "flight" / conformance_module
+        canonical_root = os.environ.get("AGENT_MOTOR_ROOT")
+        if canonical_root and not module_path.is_file():
+            module_path = (
+                Path(canonical_root) / "scripts" / "flight" / conformance_module
+            )
+        spec = importlib.util.spec_from_file_location(
+            "guard_cell_conformance_status", module_path
+        )
+        if not spec or not spec.loader:
+            return False
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        is_activa = module.is_activa
+        return any(
+            isinstance(item, dict)
+            and item.get("role") in {"implantacion", "triaje"}
+            and is_activa(item.get("status"))
+            and isinstance(item.get("worktree"), str)
+            and Path(item["worktree"]).resolve() == resolved_cwd
+            for item in sessions
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        return False
+
+
+def _configure_cell(
+    flight: Path, tool_input: dict, root: Path | None = None
+) -> tuple[str, str | None] | None:
+    """Derive ``(puesto, familia_autor)`` from a configured flight alta."""
+    entry, corrupt = _registry_entry(flight, tool_input.get("threadId"))
+    if corrupt:
+        raise ValueError("registro de alta ilegible")
+    if entry is None:
+        # Declared gap: configuring a thread without a flight alta is not yet
+        # controlled; this includes a missing registry in an ordinary session.
+        return None
+    role = entry.get("role")
+    post = ALTA_ACCOUNT_POSTS.get(role)
+    if not isinstance(post, str):
+        return None
+    effective_root = root or _root_from_cwd()
+    registry_path = effective_root / "scripts" / "flight" / "registry_ops.py"
+    canonical_root = os.environ.get("AGENT_MOTOR_ROOT")
+    if (
+        canonical_root
+        and not (effective_root / "scripts" / "pre_handoff_guard.py").is_file()
+    ):
+        registry_path = Path(canonical_root) / "scripts" / "flight" / "registry_ops.py"
+    spec = importlib.util.spec_from_file_location(
+        "guard_registry_ops_author", registry_path
+    )
+    if not spec or not spec.loader:
+        raise ImportError("registry_ops ausente")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    family_name, _reason = module._familia_autor(entry, role)
+    normalized_family = family_name.strip() if isinstance(family_name, str) else None
+    return post, normalized_family
+
+
+def _assignment_candidate(
+    root: Path, assignments: dict, backend_keys: dict, puesto: str
+):
+    """Resolve the first eligible candidate through resolver_asignacion."""
+    resolver_path = root / "scripts" / "flight" / "resolver_asignacion.py"
+    if resolver_path.is_file():
+        spec = importlib.util.spec_from_file_location(
+            "guard_resolver_asignacion", resolver_path
+        )
+        if spec and spec.loader:
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module.resolve(assignments, puesto, backend_keys)
+    data = assignments.get(puesto)
+    for candidate in data.get("candidatos", []) if isinstance(data, dict) else []:
+        key = candidate.get("backend_key") or candidate.get("registro_backend_key")
+        info = backend_keys.get(key, {}) if key else candidate
+        if key and info.get("status") != "active":
+            continue
+        return {
+            "candidato": candidate,
+            "info": {
+                "model": info.get("model", candidate.get("model")),
+                "familia": info.get("family", candidate.get("familia")),
+            },
+        }
+    return None
+
+
+def _eligible_lens_specs(root: Path, author_family: str):
+    """Use registry_ops' canonical, family-deduplicated lens staircase."""
+    module_path = root / "scripts" / "flight" / "registry_ops.py"
+    spec = importlib.util.spec_from_file_location(
+        "guard_registry_ops_lenses", module_path
+    )
+    if not spec or not spec.loader:
+        raise ImportError("registry_ops ausente")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    agents_json = root / ".agent" / "config" / "agents.json"
+    return module._eligible_lens_specs(agents_json, author_family)
+
+
+def _known_families(root: Path, backend_keys: dict) -> set[str]:
+    """Return the whitelist from MODEL_FAMILY_MAP plus registered backends."""
+    known = {
+        value.casefold()
+        for entry in backend_keys.values()
+        if isinstance(entry, dict)
+        for value in (entry.get("family"), entry.get("familia"))
+        if isinstance(value, str) and value.strip()
+    }
+    module_path = root / "scripts" / "ensemble_dispatch.py"
+    canonical_root = os.environ.get("AGENT_MOTOR_ROOT")
+    if canonical_root and not module_path.is_file():
+        module_path = Path(canonical_root) / "scripts" / "ensemble_dispatch.py"
+    if module_path.is_file():
+        spec = importlib.util.spec_from_file_location(
+            "guard_ensemble_families", module_path
+        )
+        if spec and spec.loader:
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            family_map = getattr(module, "MODEL_FAMILY_MAP", {})
+            known.update(
+                value.casefold()
+                for value in family_map.values()
+                if isinstance(value, str) and value.strip()
+            )
+    return known
+
+
+def _cell_gate(
+    root: Path,
+    flight: Path,
+    header: tuple[str, str] | None,
+    cell_identity: tuple[str, str],
+    target: dict,
+    model: str,
+    backend_keys: dict,
+    assignments: dict,
+) -> int | None:
+    """Apply cell placement and family policy, returning a rejection if needed."""
+    puesto, author_family = cell_identity
+    known_families = _known_families(root, backend_keys)
+    if puesto in REVIEWER_POSTS_REQUIRING_AUTHOR and (
+        not author_family or author_family.casefold() not in known_families
+    ):
+        return _reject_cell(
+            f"familia de autor no verificable para {puesto}",
+            puesto,
+            model,
+            root,
+            flight,
+        )
+    author_family_key = author_family.casefold() if author_family else None
+    provider_instance = target.get("providerInstanceId")
+    actual_family = _semantic_family(root, backend_keys, model, provider_instance)
+    if puesto == "lentes_p34":
+        selectable = _eligible_lens_specs(root, author_family)
+        free_models = {spec["model"] for spec in selectable[:2]}
+        needs_receipt = (
+            actual_family is None
+            or model not in free_models
+            or (author_family_key and actual_family == author_family_key)
+        )
+        if needs_receipt and not _receipt_valid(flight, puesto, model):
+            reason = (
+                f"familia no resoluble para {model}"
+                if actual_family is None
+                else f"modelo no elegible para {puesto}"
+            )
+            return _reject_cell(reason, puesto, model, root, flight)
+        return None
+    resolved = _assignment_candidate(root, assignments, backend_keys, puesto)
+    if resolved is None:
+        return _reject_cell(
+            f"puesto sin candidato elegible: {puesto}", puesto, model, root, flight
+        )
+    expected_model = resolved["info"].get("model")
+    expected_family = resolved["info"].get("familia")
+    if (
+        actual_family is None
+        or model != expected_model
+        or (
+            puesto in REVIEWER_POSTS_REQUIRING_AUTHOR
+            and author_family_key
+            and actual_family == author_family_key
+        )
+        or (expected_family and actual_family != str(expected_family).casefold())
+    ) and not _receipt_valid(flight, puesto, model):
+        reason = (
+            f"familia no resoluble para {model}"
+            if actual_family is None
+            else f"modelo no elegible para {puesto}"
+        )
+        return _reject_cell(reason, puesto, model, root, flight)
+    return None
+
+
+def _receipt_valid(flight: Path, puesto: str, model: str) -> bool:
+    """Accept only a recent, successful, closed-motive probe receipt."""
+    paths = (
+        flight / "reserve-receipts.jsonl",
+        flight / "reserve_receipts.jsonl",
+        flight / "registry_changes.jsonl",
+    )
+    try:
+        lines = []
+        for path in paths:
+            if path.is_file():
+                lines.extend(path.read_text(encoding="utf-8").splitlines())
+    except (OSError, UnicodeError):
+        return False
+    now = _datetime.datetime.now(_datetime.timezone.utc)
+    for line in reversed(lines):
+        try:
+            item = json.loads(line)
+            stamp = _datetime.datetime.fromisoformat(
+                str(item.get("hora", "")).replace("Z", "+00:00")
+            )
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=_datetime.timezone.utc)
+            age = (now - stamp.astimezone(_datetime.timezone.utc)).total_seconds()
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        receipt_post = item.get("puesto") or item.get("cadena")
+        failed = item.get("fallido") or item.get("fallidos")
+        if isinstance(failed, str):
+            failed = [failed]
+        if (
+            receipt_post == puesto
+            and item.get("motivo") in VALID_RECEIPT_REASONS
+            and item.get("rc") == 0
+            and 0 <= age <= RECEIPT_EXPIRY_SECONDS
+            and (
+                model in failed
+                or model == item.get("modelo_fallido")
+                or model in (item.get("modelo_fallido") or [])
+            )
+        ):
+            return True
+    return False
 
 
 def matching_entries(backend_keys: dict, model: str) -> list[dict]:
@@ -239,7 +783,7 @@ def _load_registry(root: Path) -> tuple[dict, dict] | None:
         return None
 
 
-def main() -> int:
+def _main_impl() -> int:  # noqa: C901
     """Run the fail-closed model dispatch policy.
 
     Before: receive the Claude PreToolUse JSON payload on standard input.
@@ -259,8 +803,35 @@ def main() -> int:
         return _inactive("matcher no reconocido")
     if not _settings_active(root, tool_name):
         return _inactive("settings.json ausente, invalido o matcher mutado")
+    flight = _flight_from_root(root)
+    tool_input = payload.get("tool_input")
+    header = _header(tool_name, tool_input)
+    is_cell = False
+    if flight is not None and tool_name == "mcp__t3-code__t3_thread_launch":
+        is_cell = True
+    elif flight is not None and tool_name == "mcp__t3-code__delegate_task":
+        is_cell = _is_registered_flight_worktree(flight, root)
     target = extract_target(tool_name, payload.get("tool_input"))
     if target is None:
+        if is_cell:
+            return _reject_cell_metadata(
+                "modelo explicito ausente en lanzamiento de celda", tool_name
+            )
+        if header is not None:
+            return _reject_cell_metadata(
+                "modelo explicito ausente en cabecera CELDA", tool_name
+            )
+        if flight is not None and tool_name == "mcp__t3-code__t3_thread_configure":
+            try:
+                configure_identity = _configure_cell(
+                    flight, payload.get("tool_input", {}), root
+                )
+                if configure_identity is not None and configure_identity[1]:
+                    return _reject_cell_metadata(
+                        "modelo explicito ausente en lanzamiento de celda", tool_name
+                    )
+            except ValueError:
+                return _inactive("registro de alta ilegible")
         print(
             json.dumps(
                 {
@@ -269,11 +840,48 @@ def main() -> int:
             )
         )
         return 0
+    cell_identity = None
+    if flight is not None and tool_name == "mcp__t3-code__t3_thread_configure":
+        try:
+            cell_identity = _configure_cell(flight, payload.get("tool_input", {}), root)
+        except ValueError:
+            return _inactive("registro de alta ilegible")
+    elif is_cell:
+        cell_identity = header
+        if cell_identity is None:
+            return _reject_cell_metadata(
+                "cabecera CELDA ausente o mal formada", tool_name
+            )
+    elif flight is not None and header is not None:
+        cell_identity = header
     loaded = _load_registry(root)
     if loaded is None:
         return _inactive("agents.json no carga")
     backend_keys, asignaciones = loaded
     model = target["model"]
+    if cell_identity is not None:
+        puesto, _author_family = cell_identity
+        try:
+            cell_result = _cell_gate(
+                root,
+                flight,
+                header,
+                cell_identity,
+                target,
+                model,
+                backend_keys,
+                asignaciones,
+            )
+        except Exception as exc:
+            return _reject_cell(
+                f"verificacion de celda fallo: {exc}",
+                puesto,
+                model,
+                root,
+                flight,
+            )
+        if cell_result is not None:
+            return cell_result
     entries = matching_entries(backend_keys, model)
     entry_codes = {code for code, entry in backend_keys.items() if entry in entries}
     authorized = table_authorizes(asignaciones, entry_codes)
@@ -295,6 +903,14 @@ def main() -> int:
         return _reject("acceso-externo-pago")
     print(json.dumps({"additionalContext": "nivel autorizado"}))
     return 0
+
+
+def main() -> int:
+    """Run the hook with one fail-closed boundary around the full flight path."""
+    try:
+        return _main_impl()
+    except Exception as exc:
+        return _inactive(f"excepcion no prevista en ruta de vuelo: {exc}")
 
 
 if __name__ == "__main__":

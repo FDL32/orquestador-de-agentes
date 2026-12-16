@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -39,6 +40,7 @@ def _tree(
                     "status": "active",
                     "niveles": levels,
                     "acceso": access,
+                    "familia": "codex" if backend == "codex" else backend,
                 }
             },
         },
@@ -62,12 +64,22 @@ def _shim_command(tool_name: str = "mcp__t3-code__delegate_task") -> str:
 
 
 def _run(payload: dict, cwd: Path):
+    env = None
+    marker = cwd / ".test_flight_dir"
+    if marker.is_file():
+        env = {
+            **os.environ,
+            "FLIGHT_DIR": marker.read_text(encoding="utf-8"),
+            "AGENT_MOTOR_ROOT": str(ROOT),
+            "PYTHONPATH": str(ROOT),
+        }
     return subprocess.run(  # noqa: S602
         _shim_command(),
         input=json.dumps(payload),
         text=True,
         capture_output=True,
         cwd=cwd,
+        env=env,
         shell=True,
     )
 
@@ -77,6 +89,28 @@ def _payload(*, model="gpt-5.6-luna", provider="codex_x", request=None):
     if request is not None:
         tool_input["peticion_usuario"] = request
     return {"tool_name": "mcp__t3-code__delegate_task", "tool_input": tool_input}
+
+
+def _flight(tree: Path, *, registered: bool = False) -> None:
+    flight = tree / ".agent" / "runtime" / "flight" / "f1"
+    flight.mkdir(parents=True)
+    (flight / "flight_roster.json").write_text("{}", encoding="utf-8")
+    if registered:
+        (flight / "session_registry.json").write_text(
+            json.dumps(
+                {
+                    "sessions": [
+                        {
+                            "role": "implantacion",
+                            "status": "ACTIVA",
+                            "worktree": str(tree.resolve()),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+    (tree / ".test_flight_dir").write_text(str(flight), encoding="utf-8")
 
 
 def test_hook_d3_ba05_passes_with_an_eligible_declared_level(tmp_path):
@@ -207,5 +241,29 @@ def test_delegate_does_not_require_roles_or_usage_limits(tmp_path):
     config["ensemble_registry"].pop("roles")
     config["ensemble_registry"].pop("uso_maximo_por_tipo")
     (tree / ".agent" / "config" / "agents.json").write_text(json.dumps(config))
+    result = _run(_payload(), tree)
+    assert result.returncode == 0, result.stderr
+
+
+def test_delegate_reads_cell_header_from_task_inside_flight(tmp_path):
+    model = "gpt-5.6-luna"
+    tree = _tree(
+        tmp_path,
+        levels=["base"],
+        model=model,
+        assignments={"im.revisor": {"candidatos": [{"backend_key": "BA05"}]}},
+    )
+    _flight(tree, registered=True)
+    without_header = _run(_payload(model=model), tree)
+    assert without_header.returncode == 2
+    with_header = _payload(model=model)
+    with_header["tool_input"]["task"] = "CELDA puesto=im.revisor familia_autor=claude"
+    accepted = _run(with_header, tree)
+    assert accepted.returncode == 0, accepted.stderr
+
+
+def test_delegate_from_unregistered_flight_session_keeps_legacy_gap(tmp_path):
+    tree = _tree(tmp_path, levels=["base"])
+    _flight(tree)
     result = _run(_payload(), tree)
     assert result.returncode == 0, result.stderr

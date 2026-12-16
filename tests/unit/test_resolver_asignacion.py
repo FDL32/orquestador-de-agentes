@@ -40,6 +40,117 @@ def _valid_uuid(number="f130d0e9-6480-4a2c-adb0-b68fd31b9fc0"):
     return {"messageId": number}
 
 
+def test_reserve_receipt_has_closed_motive_rc_and_utc_expiry_metadata(tmp_path):
+    module = _load_module()
+    result = {
+        "cadena": "tr",
+        "candidato": {"backend_key": "BA257"},
+        "fallidos": ["BA256"],
+        "manual": False,
+        "orden": _valid_uuid(),
+    }
+    receipt = module.append_reserve_receipt(
+        tmp_path / "receipts.jsonl", result, "gate", puesto="tr.revisor"
+    )
+    assert receipt["motivo"] == "gate"
+    assert receipt["rc"] == 0
+    assert receipt["puesto"] == "tr.revisor"
+    assert datetime.datetime.fromisoformat(receipt["hora"].replace("Z", "+00:00"))
+
+
+def test_reserve_receipt_rejects_unknown_motive(tmp_path):
+    module = _load_module()
+    with pytest.raises(module.AsignacionError):
+        module.append_reserve_receipt(
+            tmp_path / "receipts.jsonl",
+            {
+                "cadena": "tr",
+                "candidato": {"backend_key": "BA257"},
+                "fallidos": [],
+                "manual": False,
+                "orden": None,
+            },
+            "texto_libre",
+        )
+
+
+def test_probe_receipt_subcommand_records_evidence_and_validates_ladder(
+    tmp_path, capsys
+):
+    module = _load_module()
+    evidence = tmp_path / "probe.json"
+    evidence.write_text('{"rc": 0}', encoding="utf-8")
+    constancia = tmp_path / "receipts.jsonl"
+    assert (
+        module.main(
+            [
+                "recibo",
+                "--puesto",
+                "im.revisor",
+                "--candidato",
+                "nan/deepseek-v4-flash",
+                "--motivo",
+                "caida",
+                "--rc",
+                "0",
+                "--evidencia",
+                str(evidence),
+                "--constancia",
+                str(constancia),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["rc"] == 0
+    assert (
+        receipt["evidencia"]["sha256"]
+        == module.hashlib.sha256(evidence.read_bytes()).hexdigest()
+    )
+    assert (
+        module.main(
+            [
+                "recibo",
+                "--puesto",
+                "im.revisor",
+                "--candidato",
+                "not-a-real-candidate",
+                "--motivo",
+                "caida",
+                "--rc",
+                "0",
+                "--evidencia",
+                str(evidence),
+                "--constancia",
+                str(constancia),
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
+    assert (
+        module.main(
+            [
+                "recibo",
+                "--puesto",
+                "im.revisor",
+                "--candidato",
+                "nan/deepseek-v4-flash",
+                "--motivo",
+                "caida",
+                "--rc",
+                "0",
+                "--evidencia",
+                str(tmp_path / "missing.json"),
+                "--constancia",
+                str(constancia),
+            ]
+        )
+        == 2
+    )
+
+
 def _three_candidate_fixture():
     """Before: no hay fixture de seleccion. During: crea tres candidatos y sus backends. After: devuelve ambos objetos."""
     module = _load_module()
