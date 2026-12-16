@@ -5537,15 +5537,22 @@ def _stage_local_admission(
 
 
 def _local_receipt_message(ticket: str) -> str:
-    """Return the smallest receipt payload accepted by the local subset."""
+    """Return the minimal malformed receipt used by local rejection tests."""
     payload = json.dumps({"candidato_id": ticket}, separators=(",", ":"))
     return f"alta local\n\nBACKLOG-ADMISSION-RECIBO: {payload}\n"
+
+
+def _local_valid_receipt_message(repo: Path, ticket: str) -> str:
+    """Return a field-complete receipt for a staged local-admission fixture."""
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    return msg_with_recibo("alta local valida", receipt)
 
 
 def test_421a_a01_local_hook_does_not_run_historical_audit(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """a-01: staged admission is local and never invokes the range sweep."""
+    """a-01: staged admission validates receipt fields locally, without a sweep."""
     repo = init_repo(tmp_path / "a01")
     ticket = "WOT-2026-421a"
     message_file = _stage_local_admission(repo, ticket, _local_receipt_message(ticket))
@@ -5555,8 +5562,10 @@ def test_421a_a01_local_hook_does_not_run_historical_audit(
         lambda *_args, **_kwargs: pytest.fail("the local hook must not sweep history"),
     )
 
-    assert cba.check_commit_local(repo, message_file) == 0
-    assert "RECIBO_COHERENTE" in capsys.readouterr().out
+    assert cba.check_commit_local(repo, message_file) == 1
+    output = capsys.readouterr().out
+    assert "RECIBO_INCOHERENTE" in output
+    assert "corpus_sha ausente" in output
 
 
 def test_421a_a02_missing_message_receipt_is_sin_recibo(tmp_path: Path, capsys) -> None:
@@ -5570,6 +5579,58 @@ def test_421a_a02_missing_message_receipt_is_sin_recibo(tmp_path: Path, capsys) 
     assert "SIN_RECIBO" in output
     assert "backlog_db_compare.py --emit-recibo" in output
     assert ticket in output
+
+
+def test_421a_a02_receipt_hint_emits_a_valid_receipt_with_real_row_text(
+    tmp_path: Path, capsys
+) -> None:
+    """The remediation command includes the real row and emits a valid receipt."""
+    repo = init_repo(tmp_path / "a02-hint")
+    ticket = "WOT-2026-421ba"
+    candidate = row(ticket)
+    message_file = _stage_local_admission(repo, ticket, "alta sin recibo\n")
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8", newline="\n")
+    git(repo, "add", str(ficha.relative_to(repo)))
+
+    assert cba.check_commit_local(repo, message_file) == 1
+    output = capsys.readouterr().out
+    hint = next(
+        line
+        for line in output.splitlines()
+        if "backlog_db_compare.py --emit-recibo" in line
+    )
+    assert "--row-text" in hint
+    assert candidate.strip() in hint
+
+    receipt_path = repo / "receipt.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(_REPO_ROOT / "scripts" / "backlog_db_compare.py"),
+            "--emit-recibo",
+            "--candidato-id",
+            ticket,
+            "--row-text",
+            candidate,
+            "--veredicto",
+            "NUEVA",
+            "--ficha",
+            f".agent/collaboration/FICHA_{ticket}.md",
+            "--git-root",
+            str(repo),
+            "--out",
+            str(receipt_path),
+        ],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    emitted = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert cba._check_recibo_fields(emitted) == []
 
 
 def test_421a_a03_unrelated_staged_commit_skips_before_message_or_ficha_io(
@@ -5603,8 +5664,11 @@ def test_421a_a03_backlog_plus_other_file_still_runs_local_subset(
     message_file = _stage_local_admission(
         repo,
         ticket,
-        _local_receipt_message(ticket),
+        "alta local pendiente\n",
         with_other_file=True,
+    )
+    message_file.write_text(
+        _local_valid_receipt_message(repo, ticket), encoding="utf-8", newline="\n"
     )
 
     assert cba.check_commit_local(repo, message_file) == 0
@@ -5637,11 +5701,14 @@ def test_421a_a04_local_and_historical_paths_share_receipt_helpers(
     invalid_repo = init_repo(tmp_path / "a04-negative")
     invalid_ticket = "WOT-2026-421e"
     invalid_message_file = _stage_local_admission(
-        invalid_repo, invalid_ticket, "alta local sin recibo\n"
+        invalid_repo, invalid_ticket, "alta local pendiente\n"
+    )
+    invalid_message_file.write_text(
+        _local_receipt_message(invalid_ticket), encoding="utf-8", newline="\n"
     )
     invalid_local_code = cba.check_commit_local(invalid_repo, invalid_message_file)
     assert invalid_local_code == 1
-    git(invalid_repo, "commit", "-m", "alta historica sin recibo")
+    git(invalid_repo, "commit", "-F", str(invalid_message_file))
     invalid_historical_code, _lines, _findings = cba.audit_range(
         invalid_repo,
         "HEAD^",
@@ -5684,7 +5751,10 @@ def test_421a_missing_ficha_is_rejected_after_valid_receipt(
     repo = init_repo(tmp_path / "missing-ficha")
     ticket = "WOT-2026-421g"
     message_file = _stage_local_admission(
-        repo, ticket, _local_receipt_message(ticket), with_ficha=False
+        repo, ticket, "alta local pendiente\n", with_ficha=False
+    )
+    message_file.write_text(
+        _local_valid_receipt_message(repo, ticket), encoding="utf-8", newline="\n"
     )
 
     assert cba.check_commit_local(repo, message_file) == 1
@@ -5699,7 +5769,10 @@ def test_421a_invalid_ficha_contract_is_rejected_with_real_cause(
     """A malformed ficha reports the cause returned by its contract checker."""
     repo = init_repo(tmp_path / "invalid-ficha")
     ticket = "WOT-2026-421h"
-    message_file = _stage_local_admission(repo, ticket, _local_receipt_message(ticket))
+    message_file = _stage_local_admission(repo, ticket, "alta local pendiente\n")
+    message_file.write_text(
+        _local_valid_receipt_message(repo, ticket), encoding="utf-8", newline="\n"
+    )
     ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
     ficha.write_text("redactada_por: codex\n", encoding="utf-8", newline="\n")
     git(repo, "add", str(ficha.relative_to(repo)))
@@ -5707,6 +5780,37 @@ def test_421a_invalid_ficha_contract_is_rejected_with_real_cause(
     assert cba.check_commit_local(repo, message_file) == 1
     output = capsys.readouterr().out
     assert cba.CAUSA_VALOR_FUERA_VOCAB in output
+
+
+def test_421a_local_ficha_is_read_from_index_not_working_tree(
+    tmp_path: Path,
+) -> None:
+    """A post-stage working-tree edit cannot change the local verdict."""
+    repo = init_repo(tmp_path / "staged-ficha")
+    ticket = "WOT-2026-421i"
+    message_file = _stage_local_admission(repo, ticket, "alta local pendiente\n")
+    message_file.write_text(
+        _local_valid_receipt_message(repo, ticket), encoding="utf-8", newline="\n"
+    )
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text("redactada_por: codex\n", encoding="utf-8", newline="\n")
+
+    assert cba.check_commit_local(repo, message_file) == 0
+
+
+def test_421a_local_measurement_error_returns_two(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """A staged-surface measurement failure follows the documented rc=2 path."""
+    repo = init_repo(tmp_path / "measurement-error")
+
+    def fail(_repo: Path) -> bool:
+        raise cba.MeasurementError("git staged probe failed")
+
+    monkeypatch.setattr(cba, "_staged_backlog_touched", fail)
+
+    assert cba.check_commit_local(repo, repo / "missing-message") == 2
+    assert "MEDICION_FALLIDA" in capsys.readouterr().out
 
 
 def test_421a_cola_apta_keeps_admision_recibo_conforme_signature(
@@ -5739,6 +5843,19 @@ def test_421a_commit_admission_installer_preserves_foreign_legacy_node(
     installed = foreign.read_text(encoding="utf-8")
     assert cpa.COMMIT_ADMISSION_SENTINEL in installed
     assert "--native-commit-msg" in installed
+
+
+def test_421a_commit_admission_installer_reports_install_command(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """A missing managed hook reports the complete admission install command."""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "commit-msg").write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(cpa, "effective_hooks_dir", lambda _root: hooks)
+
+    assert cpa.install_commit_admission_hook(tmp_path) == 1
+    assert cpa.COMMIT_ADMISSION_INSTALL_COMMAND in capsys.readouterr().err
 
 
 def test_421a_native_commit_admission_delegates_to_local_function(

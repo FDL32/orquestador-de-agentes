@@ -954,7 +954,8 @@ def install_commit_admission_hook(project_root: Path) -> int:
         if not managed:
             print(
                 f"[push-authority] ERROR: falta el commit-msg de pre-commit en {hooks}; "
-                "ejecuta antes `pre-commit install -t commit-msg`",
+                "ejecuta antes `pre-commit install -t commit-msg` y despues "
+                f"`{COMMIT_ADMISSION_INSTALL_COMMAND}`",
                 file=sys.stderr,
             )
             return 1

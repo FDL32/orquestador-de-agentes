@@ -1651,13 +1651,41 @@ def _added_rows_of_staged_backlog(repo: Path) -> list[str]:
     return added
 
 
-def _recibo_generation_hint(candidate_id: str) -> str:
-    """Construye el comando soportado para regenerar un recibo de admision."""
+def _recibo_generation_hint(candidate_id: str, row_text: str = "") -> str:
+    """Construye el comando soportado para regenerar un recibo de admision.
+
+    Before: ``candidate_id`` identifica una fila nueva y ``row_text`` puede ser
+        la fila exacta extraida del indice staged.
+    During: incluye el texto de fila para que el generador pueda calcular la
+        huella del candidato; deja el veredicto como decision del autor.
+    After: devuelve un comando accionable y explica las formas validas del
+        ``--veredicto`` que el autor debe escoger.
+    """
+    row_value = row_text.rstrip("\r\n")
+    row_argument = (
+        f" --row-text {json.dumps(row_value, ensure_ascii=False)}" if row_value else ""
+    )
     return (
         "python scripts/backlog_db_compare.py --emit-recibo "
-        f"--candidato-id {candidate_id} --veredicto NUEVA "
-        f"--ficha .agent/collaboration/FICHA_{candidate_id}.md"
+        f"--candidato-id {candidate_id} --veredicto <VEREDICTO>{row_argument} "
+        f"--ficha .agent/collaboration/FICHA_{candidate_id}.md "
+        "(sustituye <VEREDICTO> por NUEVA, DUPLICADO_DE:<ID>, "
+        "ABSORBE_A:<ID> o VINCULADA_A:<ID>)"
     )
+
+
+def _read_staged_ficha(repo: Path, ficha_relpath: str) -> tuple[str | None, str | None]:
+    """Lee una ficha desde el indice, devolviendo un error legible si falta.
+
+    Before: ``ficha_relpath`` es una ruta relativa versionada del checkout.
+    During: usa ``git show :<ruta>`` y captura el fallo de blob ausente.
+    After: devuelve ``(texto, None)`` si la ficha esta staged o
+        ``(None, motivo)`` si no puede leerse desde el indice.
+    """
+    try:
+        return git(repo, "show", f":{ficha_relpath}"), None
+    except (OSError, MeasurementError, UnicodeDecodeError) as exc:
+        return None, str(exc)
 
 
 def check_commit_local(
@@ -1671,21 +1699,24 @@ def check_commit_local(
     Before: ``repo`` es un checkout Git y ``message_file`` es el fichero que
         Git entrega al hook ``commit-msg``; el commit aun no tiene SHA.
     During: sale pronto si el indice no toca ``backlog.md``; si lo toca,
-        parsea solo filas staged, casa cada id con un recibo del mensaje y
-        valida la ficha del working tree mediante ``check_ficha_contract``.
+        parsea solo filas staged, casa cada id con un recibo del mensaje,
+        valida sus campos y contrasta la ficha staged mediante
+        ``check_ficha_contract``.
     After: imprime un veredicto accionable y devuelve 0 si todas las filas
         pasan, 1 por rechazo mecanico o 2 por fallo de medicion/lectura.
         Nunca ejecuta ``audit_range`` ni barre commits anteriores.
     """
-    if not _staged_backlog_touched(repo):
-        print("SKIP: el commit staged no toca .agent/collaboration/backlog.md")
-        return 0
-
     try:
+        if not _staged_backlog_touched(repo):
+            print("SKIP: el commit staged no toca .agent/collaboration/backlog.md")
+            return 0
         added_rows = _added_rows_of_staged_backlog(repo)
-        candidate_ids = {
-            candidate_id for row in added_rows for candidate_id in row_line_ids(row)
+        candidate_rows = {
+            candidate_id: row
+            for row in added_rows
+            for candidate_id in row_line_ids(row)
         }
+        candidate_ids = set(candidate_rows)
         head_content = rev_content(repo, "HEAD", DEFAULT_BACKLOG)
         existing_ids = (
             _row_ids_of_content(head_content) if head_content is not None else set()
@@ -1702,28 +1733,35 @@ def check_commit_local(
         return 2
 
     parsed_receipts = parse_recibos_from_message(commit_message)
-    receipts_by_id = {
-        str(receipt.get("candidato_id")): receipt
-        for receipt, _raw in parsed_receipts
-        if isinstance(receipt, dict) and isinstance(receipt.get("candidato_id"), str)
-    }
     failures: list[str] = []
     for candidate_id in candidate_ids:
-        if candidate_id not in receipts_by_id:
+        recibo = _recibo_de_candidato(candidate_id, {}, parsed_receipts)
+        if recibo is None:
             failures.append(
                 f"VEREDICTO: {VER_SIN_RECIBO} para {candidate_id}: "
                 "falta BACKLOG-ADMISSION-RECIBO en el mensaje del commit. "
-                f"Genera el recibo con: {_recibo_generation_hint(candidate_id)}"
+                "Genera el recibo con: "
+                f"{_recibo_generation_hint(candidate_id, candidate_rows[candidate_id])}"
             )
             continue
 
-        ficha_path = repo / ".agent" / "collaboration" / f"FICHA_{candidate_id}.md"
-        try:
-            ficha_text = ficha_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+        recibo_issues = _check_recibo_fields(recibo)
+        if recibo_issues:
+            detail = "; ".join(recibo_issues)
             failures.append(
-                f"VEREDICTO: FICHA_NO_PRESENTE para {candidate_id}: {ficha_path} "
-                f"({exc}). Genera el recibo con: {_recibo_generation_hint(candidate_id)}"
+                f"VEREDICTO: {VER_INCOHERENTE} para {candidate_id}: {detail}. "
+                "Genera el recibo con: "
+                f"{_recibo_generation_hint(candidate_id, candidate_rows[candidate_id])}"
+            )
+            continue
+
+        ficha_relpath = f".agent/collaboration/FICHA_{candidate_id}.md"
+        ficha_text, ficha_error = _read_staged_ficha(repo, ficha_relpath)
+        if ficha_error is not None or ficha_text is None:
+            failures.append(
+                f"VEREDICTO: FICHA_NO_PRESENTE para {candidate_id}: {ficha_relpath} "
+                f"({ficha_error or 'blob staged vacio'}). Genera el recibo con: "
+                f"{_recibo_generation_hint(candidate_id, candidate_rows[candidate_id])}"
             )
             continue
         ficha_rc, ficha_lines, _marker, causa = check_ficha_contract(ficha_text)
@@ -1732,7 +1770,7 @@ def check_commit_local(
             failures.append(
                 f"VEREDICTO: {causa or 'FICHA_CONTRATO_NO_CONFORME'} para "
                 f"{candidate_id}: {detail}. Genera el recibo con: "
-                f"{_recibo_generation_hint(candidate_id)}"
+                f"{_recibo_generation_hint(candidate_id, candidate_rows[candidate_id])}"
             )
             continue
         print(f"VEREDICTO: {VER_COHERENTE} (commit-local) para {candidate_id}")
