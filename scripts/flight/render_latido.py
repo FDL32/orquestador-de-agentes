@@ -1317,8 +1317,8 @@ def _validate_rendered_tick_orders(text: str) -> str:
 
     Before: ``text`` is a fully interpolated heartbeat containing the two
     versioned tick blocks.
-    During: inspect each executable line for required flags and reject dates
-    embedded in routes that disagree with the current ``--flight-dir`` date.
+    During: inspect each executable line for required flags and mark orders
+    whose mandatory flags are absent.
     After: return the same document with invalid order lines replaced by an
     explicit diagnostic, leaving narrative text and valid orders unchanged.
     """
