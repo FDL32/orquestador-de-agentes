@@ -105,11 +105,18 @@ def _phase_map(data: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _validate_phases(data: dict[str, Any], sha: str) -> list[str]:  # noqa: C901
+def _validate_phases(  # noqa: C901
+    data: dict[str, Any], sha: str, *, is_motor_repo: bool
+) -> list[str]:
     phases = _phase_map(data)
     if phases is None:
         return ["recibo invalido: faltan las fases K/L1/PS/S/PP"]
     errors: list[str] = []
+    expected_tested_sha = {
+        "PS": sha,
+        "S": sha if is_motor_repo else data.get("motor_sha"),
+        "PP": sha,
+    }
     if data.get("verdict") != "PASS":
         if "verdict" not in data:
             errors.append("veredicto global ausente")
@@ -146,10 +153,14 @@ def _validate_phases(data: dict[str, Any], sha: str) -> list[str]:  # noqa: C901
             elif stamp is not None:
                 parsed.setdefault(name, {})[field] = stamp
         tested = entry.get("tested_sha", entry.get("sha"))
-        if name in {"PS", "S", "PP"} and tested != sha:
-            errors.append(
-                f"SHA no coincide en {name}: esperado {sha}, recibido {tested}"
-            )
+        if name in {"PS", "S", "PP"}:
+            expected = expected_tested_sha[name]
+            if not expected:
+                errors.append(f"motor_sha ausente en el recibo para {name}")
+            elif tested != expected:
+                errors.append(
+                    f"SHA no coincide en {name}: esperado {expected}, recibido {tested}"
+                )
 
     chain = (
         ("K", "finished_at", "PS", "finished_at"),
@@ -235,27 +246,78 @@ def _validate_declarations(  # noqa: C901
     return errors
 
 
-def _destination_link_matches(
-    repo: Path, motor_root: Path, data: dict[str, Any]
-) -> str | None:
+def _git_common_dir(path: Path) -> Path | None:
+    """Resolve a checkout's common ``.git`` directory without a subprocess.
+
+    Before: ``path`` is a non-bare Git checkout, directly cloned or a
+    ``git worktree`` of some repository.  During: read ``.git`` as either the
+    directory itself (direct checkout) or the ``gitdir:`` pointer file a
+    worktree leaves behind, then follow its ``commondir`` file -- the same
+    record ``git worktree`` itself writes and trusts -- back to the shared
+    directory every worktree of that repository has in common.  After:
+    return that shared directory, or ``None`` when ``path`` is not a
+    readable Git checkout at all.
+    """
+    dot_git = path / ".git"
+    try:
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        if not dot_git.is_file():
+            return None
+        text = dot_git.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    gitdir_line = next(
+        (line for line in text.splitlines() if line.startswith("gitdir:")), None
+    )
+    if gitdir_line is None:
+        return None
+    gitdir = Path(gitdir_line.split(":", 1)[1].strip())
+    if not gitdir.is_absolute():
+        gitdir = path / gitdir
+    gitdir = gitdir.resolve()
+    try:
+        common_rel = (gitdir / "commondir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return gitdir
+    common = Path(common_rel)
+    if not common.is_absolute():
+        common = gitdir / common
+    return common.resolve()
+
+
+def _destination_link_matches(repo: Path, motor_root: Path) -> str | None:
+    """Before: ``motor_root`` is the motor checkout verify() was given, and
+    the destination's link records ``motor_checkout`` from its own
+    install/sync.  During: the two paths legitimately differ when the motor
+    is used through ``git worktree`` -- same repository, different
+    directory (measured on the real flight link: ``motor_root`` and
+    ``motor_checkout`` are distinct worktrees sharing one commondir) -- so
+    compare the repository identity via its common ``.git`` directory, not
+    the checkout path itself.  After: return a reason naming the actual
+    mismatch, or ``None`` when both checkouts share one repository.
+    """
     if repo.resolve() == motor_root.resolve():
         return None
     link_path = repo / LINK_PATH
     link, error = _read_json(link_path)
     if error or link is None:
         return error or "link motor-destino ausente"
-    checkout = link.get("motor_checkout", link.get("motor_sha"))
-    phases = _phase_map(data) or {}
-    receipt_motor_sha = data.get(
-        "motor_sha",
-        data.get("motor_receipt_sha", (phases.get("S") or {}).get("tested_sha")),
-    )
+    checkout = link.get("motor_checkout")
     if not isinstance(checkout, str) or not checkout.strip():
         return "motor_checkout ausente en el link del destino"
-    if not isinstance(receipt_motor_sha, str) or not receipt_motor_sha.strip():
-        return "SHA del recibo del motor ausente en el recibo del destino"
-    if checkout != receipt_motor_sha:
-        return f"motor_checkout no coincide: esperado {receipt_motor_sha}, recibido {checkout}"
+    checkout_common = _git_common_dir(Path(checkout))
+    motor_common = _git_common_dir(motor_root)
+    if (
+        checkout_common is None
+        or motor_common is None
+        or checkout_common != motor_common
+    ):
+        return (
+            f"motor_checkout no coincide: el link del destino apunta a "
+            f"{checkout!r} y el motor usado es {str(motor_root.resolve())!r} "
+            "(no comparten el mismo repositorio Git)"
+        )
     return None
 
 
@@ -283,9 +345,9 @@ def verify(
         )
     if not str(data.get("remote_sha", "")).strip():
         return _failure("remote_sha ausente en recibo")
-    errors = _validate_phases(data, sha)
+    errors = _validate_phases(data, sha, is_motor_repo=root == motor)
     errors.extend(_validate_declarations(data, root, sha))
-    link_error = _destination_link_matches(root, motor, data)
+    link_error = _destination_link_matches(root, motor)
     if link_error:
         errors.append(link_error)
     if errors:
