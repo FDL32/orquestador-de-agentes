@@ -1185,6 +1185,28 @@ _TEMPLATE_FLAG_MARKERS = {
     "CADENCIA_MIN": "cadencia_min",
     "COMANDO_CUPO_OPCIONAL": "comando_cupo_opcional",
 }
+_TICK_ORDER_REQUIRED_FLAGS = {
+    "flight_stall_check.py": ("--ops-dir", "--flight-dir"),
+    "quota_tick.py": ("--flight-dir",),
+    "tick_trace.py": ("--ops-dir", "--coordinator"),
+    "check_latido_alert_wiring.py": ("--alert", "--latido-file"),
+    "ctx_tick.py": (
+        "--project-dir",
+        "--session-code",
+        "--role",
+        "--roster-path",
+        "--session-registry",
+        "--ops-dir",
+        "--marker",
+        "--thread-id",
+    ),
+    "check_roster_matches_acting_thread.py": (
+        "--roster-path",
+        "--acting-thread",
+        "--role",
+    ),
+    "post_relevo_check.py": ("--flight-dir", "--ops-dir", "--backlog"),
+}
 
 
 def _template_roster_values(  # noqa: C901
@@ -1290,6 +1312,72 @@ def _read_template_source(template: Path) -> tuple[str, str, list[str]]:
     return text, hashlib.sha256(raw).hexdigest()[:12], markers
 
 
+def _validate_rendered_tick_orders(text: str) -> str:  # noqa: C901
+    """Mark tick commands that cannot be copied and executed safely.
+
+    Before: ``text`` is a fully interpolated heartbeat containing the two
+    versioned tick blocks.
+    During: inspect each executable line for required flags and reject dates
+    embedded in routes that disagree with the current ``--flight-dir`` date.
+    After: return the same document with invalid order lines replaced by an
+    explicit diagnostic, leaving narrative text and valid orders unchanged.
+    """
+
+    date_pattern = re.compile(r"(?<!\d)(\d{8})(?!\d)")
+    order_pattern = re.compile(r"(?<!\S)--[a-z0-9-]+(?:=|\s|$)")
+    lines = text.splitlines(keepends=True)
+    in_tick = False
+    current_date: str | None = None
+    for line in lines:
+        if "--flight-dir" in line:
+            match = re.search(r"--flight-dir(?:=|\s+)(\S+)", line)
+            if match:
+                dates = date_pattern.findall(match.group(1))
+                if dates:
+                    current_date = dates[-1]
+                    break
+    output: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_tick = not in_tick
+            output.append(line)
+            continue
+        if not in_tick or not stripped or stripped.startswith("#"):
+            output.append(line)
+            continue
+        problems: list[str] = []
+        for script, required_flags in _TICK_ORDER_REQUIRED_FLAGS.items():
+            if script not in stripped:
+                continue
+            present_flags = {
+                match.group(0).strip("= ") for match in order_pattern.finditer(stripped)
+            }
+            missing = [flag for flag in required_flags if flag not in present_flags]
+            if script == "flight_stall_check.py" and "--self-check" in present_flags:
+                missing = []
+            if missing:
+                problems.append(f"falta {missing[0]}")
+            if current_date:
+                route_dates = date_pattern.findall(stripped)
+                stale = [value for value in route_dates if value != current_date]
+                if stale:
+                    problems.append(
+                        f"ruta de fecha {stale[0]} no corresponde al tick {current_date}"
+                    )
+            break
+        if problems:
+            ending = (
+                "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+            )
+            output.append(
+                f"ORDEN NO VALIDADA: {'; '.join(problems)} | {stripped}{ending}"
+            )
+        else:
+            output.append(line)
+    return "".join(output)
+
+
 def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
     """Render a heartbeat by substituting the canonical template markers.
 
@@ -1344,6 +1432,7 @@ def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
     if "{{" in rendered or "}}" in rendered:
         problems.append("quedan marcadores sin sustituir en la plantilla")
         return 2, _failure("", problems)
+    rendered = _validate_rendered_tick_orders(rendered)
     roster_sha12 = hashlib.sha256(args.roster.read_bytes()).hexdigest()[:12]
     source = (
         f"Fuente: plantilla={template} sha12={template_sha12}; "

@@ -220,6 +220,61 @@ def test_from_template_d01_renders_both_roles_and_roster_keys(
     assert "}}" not in rendered
 
 
+def test_tick_order_missing_required_flag_is_marked_instead_of_emitted(
+    tmp_path: Path,
+) -> None:
+    """WOT-2026-399a h-01: mark a tick order missing a required flag."""
+
+    roster = _from_template_roster(tmp_path)
+    template = tmp_path / "missing-flag-template.md"
+    source = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    template.write_text(
+        source.replace(
+            "flight_stall_check.py --ops-dir {{OPS_DIR}} --flight-dir {{FLIGHT_DIR}}",
+            "flight_stall_check.py --ops-dir {{OPS_DIR}}",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "latido.md"
+
+    result = _run_from_template(tmp_path, roster, out, template=template)
+
+    rendered = out.read_text(encoding="utf-8")
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    assert "ORDEN NO VALIDADA: falta --flight-dir" in rendered
+    assert not any(
+        line.startswith("C:") and "flight_stall_check.py --ops-dir " in line
+        for line in rendered.splitlines()
+    )
+
+
+def test_tick_order_stale_date_path_is_marked_instead_of_emitted(
+    tmp_path: Path,
+) -> None:
+    """WOT-2026-399a h-02: mark a path from the previous tick date."""
+
+    roster = _from_template_roster(tmp_path)
+    template = tmp_path / "stale-date-template.md"
+    source = LATIDO_TEMPLATE.read_text(encoding="utf-8")
+    template.write_text(source, encoding="utf-8")
+    out = tmp_path / "latido.md"
+    stale = tmp_path / "LATIDO_CO-99_20261215.md"
+
+    args = _from_template_args(tmp_path, roster, out, template=template)
+    args[args.index("--flight-dir") + 1] = str(tmp_path / "flight-20261216")
+    args[args.index("--latido-coordinadora") + 1] = str(stale)
+    command = [sys.executable, str(ROOT / "scripts/flight/render_latido.py"), *args]
+    result = subprocess.run(command, capture_output=True, check=False)
+
+    rendered = out.read_text(encoding="utf-8")
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    assert "ORDEN NO VALIDADA: ruta de fecha 20261215" in rendered
+    assert not any(
+        line.startswith("C:") and str(stale) in line for line in rendered.splitlines()
+    )
+
+
 def test_from_template_d02_missing_marker_value_is_fail_closed(
     tmp_path: Path,
 ) -> None:
