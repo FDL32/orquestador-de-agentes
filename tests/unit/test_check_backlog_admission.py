@@ -5612,25 +5612,101 @@ def test_421a_a03_backlog_plus_other_file_still_runs_local_subset(
 
 
 def test_421a_a04_local_and_historical_paths_share_receipt_helpers(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
-    """a-04: local validation uses the canonical parser and ficha contract."""
-    repo = init_repo(tmp_path / "a04")
+    """a-04: local and historical hooks give the same real verdicts."""
+    repo = init_repo(tmp_path / "a04-positive")
     ticket = "WOT-2026-421d"
-    parser_calls: list[str] = []
-    original_parser = cba.parse_recibos_from_message
-    monkeypatch.setattr(
-        cba,
-        "parse_recibos_from_message",
-        lambda text: (parser_calls.append(text), original_parser(text))[1],
-    )
-    message_file = _stage_local_admission(repo, ticket, _local_receipt_message(ticket))
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    message = msg_with_recibo("alta local valida", receipt)
+    message_file = _stage_local_admission(repo, ticket, message)
 
-    assert cba.check_commit_local(repo, message_file) == 0
-    assert len(parser_calls) == 1
+    local_code = cba.check_commit_local(repo, message_file)
+    assert local_code == 0
+    git(repo, "commit", "-m", message)
+    historical_code, _lines, _findings = cba.audit_range(
+        repo,
+        "HEAD^",
+        "HEAD",
+        [cba.DEFAULT_BACKLOG, *cba.DEFAULT_ARCHIVES],
+    )
+    assert historical_code == 0
+    assert local_code == historical_code
+
+    invalid_repo = init_repo(tmp_path / "a04-negative")
+    invalid_ticket = "WOT-2026-421e"
+    invalid_message_file = _stage_local_admission(
+        invalid_repo, invalid_ticket, "alta local sin recibo\n"
+    )
+    invalid_local_code = cba.check_commit_local(invalid_repo, invalid_message_file)
+    assert invalid_local_code == 1
+    git(invalid_repo, "commit", "-m", "alta historica sin recibo")
+    invalid_historical_code, _lines, _findings = cba.audit_range(
+        invalid_repo,
+        "HEAD^",
+        "HEAD",
+        [cba.DEFAULT_BACKLOG, *cba.DEFAULT_ARCHIVES],
+    )
+    assert invalid_historical_code == 1
+    assert invalid_local_code == invalid_historical_code
+
     assert "parse_recibos_from_message" in inspect.getsource(cba._audit_commit)
     assert "check_ficha_contract" in inspect.getsource(cba._c14_finding)
     assert "_audit_closeout" in inspect.getsource(run_backlog_admission_check)
+
+
+def test_421a_editing_existing_row_does_not_require_receipt(
+    tmp_path: Path,
+) -> None:
+    """Editing an admitted row is not a new local admission."""
+    ticket = "WOT-2026-421f"
+    repo = init_repo(tmp_path / "edit", backlog_extra=row(ticket))
+    backlog = repo / BACKLOG_REL
+    backlog.write_text(
+        backlog.read_text(encoding="utf-8").replace(
+            "ficha de prueba", "titulo editado", 1
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    git(repo, "add", BACKLOG_REL)
+    message_file = repo / "COMMIT_MSG"
+    message_file.write_text("edicion sin recibo\n", encoding="utf-8", newline="\n")
+
+    assert cba.check_commit_local(repo, message_file) == 0
+
+
+def test_421a_missing_ficha_is_rejected_after_valid_receipt(
+    tmp_path: Path, capsys
+) -> None:
+    """A new row with a receipt but no ficha hits FICHA_NO_PRESENTE."""
+    repo = init_repo(tmp_path / "missing-ficha")
+    ticket = "WOT-2026-421g"
+    message_file = _stage_local_admission(
+        repo, ticket, _local_receipt_message(ticket), with_ficha=False
+    )
+
+    assert cba.check_commit_local(repo, message_file) == 1
+    output = capsys.readouterr().out
+    assert "FICHA_NO_PRESENTE" in output
+    assert ticket in output
+
+
+def test_421a_invalid_ficha_contract_is_rejected_with_real_cause(
+    tmp_path: Path, capsys
+) -> None:
+    """A malformed ficha reports the cause returned by its contract checker."""
+    repo = init_repo(tmp_path / "invalid-ficha")
+    ticket = "WOT-2026-421h"
+    message_file = _stage_local_admission(repo, ticket, _local_receipt_message(ticket))
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text("redactada_por: codex\n", encoding="utf-8", newline="\n")
+    git(repo, "add", str(ficha.relative_to(repo)))
+
+    assert cba.check_commit_local(repo, message_file) == 1
+    output = capsys.readouterr().out
+    assert cba.CAUSA_VALOR_FUERA_VOCAB in output
 
 
 def test_421a_cola_apta_keeps_admision_recibo_conforme_signature(

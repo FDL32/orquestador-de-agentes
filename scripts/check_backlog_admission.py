@@ -1683,9 +1683,14 @@ def check_commit_local(
 
     try:
         added_rows = _added_rows_of_staged_backlog(repo)
-        candidate_ids = sorted(
-            {candidate_id for row in added_rows for candidate_id in row_line_ids(row)}
+        candidate_ids = {
+            candidate_id for row in added_rows for candidate_id in row_line_ids(row)
+        }
+        head_content = rev_content(repo, "HEAD", DEFAULT_BACKLOG)
+        existing_ids = (
+            _row_ids_of_content(head_content) if head_content is not None else set()
         )
+        candidate_ids = sorted(candidate_ids - existing_ids)
         if not candidate_ids:
             print("RECIBO_COHERENTE: no hay filas de backlog con id canonico anadidas")
             return 0
