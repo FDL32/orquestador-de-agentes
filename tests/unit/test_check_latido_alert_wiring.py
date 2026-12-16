@@ -825,6 +825,26 @@ def test_real_template_both_roles_pass_gate_with_roster_keys(tmp_path):
     assert "latido-check: OK" in result.stdout
 
 
+def test_latido_ctx_tick_without_thread_id_is_named_and_rc1(tmp_path):
+    """m3-05: the real rendered fixture rejects a ctx_tick without thread-id."""
+    coordinator, supervisor, roster = _real_template_latidos(tmp_path)
+    text = coordinator.read_text(encoding="utf-8")
+    needle = " --thread-id mcp:thread-prueba"
+    ctx_orders = [line for line in text.splitlines() if "ctx_tick.py" in line]
+    assert sum(needle in line for line in ctx_orders) >= 1
+    mutated_lines = [
+        line.replace(needle, "") if "ctx_tick.py" in line else line
+        for line in text.splitlines()
+    ]
+    coordinator.write_text("\n".join(mutated_lines) + "\n", encoding="utf-8")
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "ctx_tick.py" in result.stdout
+    assert "thread-id" in result.stdout
+
+
 @pytest.mark.parametrize(
     ("needle", "replacement", "expected"),
     [

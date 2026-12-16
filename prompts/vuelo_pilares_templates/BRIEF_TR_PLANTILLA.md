@@ -17,6 +17,13 @@ Python: `{{PYTHON}}`.
 SIN alta y SIN encolar: las altas SIN encolar las aplica la coordinadora y el usuario decide que se encola.
 Protocolo: V/diseno/PROTOCOLO_ROL_OPTIMIZADO_v2_20261204.md; sus bloques van LITERALES abajo.
 
+## Celda y roles
+
+La celda TR declara triador, escritor y revisor. La composición vigente y la
+asignación concreta se consultan en
+`docs/protocol/sistema_agnostico_celdas_y_lentes.md`, sección 8.1; esta remisión
+es la fuente única y no congela ningún nombre de modelo.
+
 CORTE del LISTO: {{CORTE_MINUTOS}} minutos desde tu arranque.
 **Worktree**: tu directorio de trabajo (rama `{{RAMA_TR}}`). **BASE**: `{{BASE_MEDIDA}}` (verifica `git rev-parse --short HEAD` antes de escribir, nunca heredes el valor de un brief anterior).
 A {{CO_CODIGO}} (o a quien releve) solo le mandas LISTO o BLOQUEO.
@@ -44,6 +51,13 @@ revisor y lentes. Maximo 2 hijos a la vez; 20 min sin actividad = `task_cancel`.
 
 {{INSTRUCCION_ENTREGA}}
 TU NO editas el destino. No ejecutes pytest. Escribe SOLO bajo la ruta absoluta de tu worktree.
+
+Las pruebas focales, cuando correspondan al puesto escritor/revisor, se ejecutan
+con `scripts/run_pytest_safe.py --level unit` (y `--wait-lock` si hay otra
+corrida), conforme a `AGENTS.md`, sección "Comandos principales", bullet Tests,
+y `.agent/rules/common/comandos_tests_runner_detail.md`; no se usa
+`python -m pytest` directo. Sin push, conforme a P18 (RATIFICADA) en
+`prompts/vuelo_pilares_views/vista_TR.md`.
 
 ## Avisos de la coordinadora (fallos de las tandas anteriores)
 

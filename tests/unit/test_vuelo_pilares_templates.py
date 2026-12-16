@@ -1616,3 +1616,98 @@ def test_mutation_manifiesto_dropping_brief_im_reference_fails() -> None:
     )
     with pytest.raises(AssertionError):
         assert "prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md" in mutated
+
+
+def _assert_cell_roles_and_canon(text: str, roles: tuple[str, ...]) -> None:
+    """Validate the role declaration and its single source of truth citation."""
+    for role in roles:
+        assert role in text
+    assert "docs/protocol/sistema_agnostico_celdas_y_lentes.md" in text
+    assert "sección 8.1" in text
+    assert "modelo" in text and "fuente única" in text
+
+
+def test_brief_im_y_tr_declaran_roles() -> None:
+    """m3-01: each cell brief declares posts without freezing a model."""
+    im = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    tr = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    _assert_cell_roles_and_canon(im, ("quien escribe", "quien revisa", "quien dirige"))
+    _assert_cell_roles_and_canon(tr, ("triador", "escritor", "revisor"))
+    assert "no congela ningún nombre de modelo" in im
+    assert "no congela ningún nombre de modelo" in tr
+
+    mutated = im.replace("quien escribe (Builder)", "quien ocupa el puesto", 1)
+    with pytest.raises(AssertionError):
+        _assert_cell_roles_and_canon(
+            mutated, ("quien escribe", "quien revisa", "quien dirige")
+        )
+
+
+def _assert_template_rules_cite_canon_and_scope(text: str, view: str) -> None:
+    """Validate only the two m3-02 rules absorbed into a brief template."""
+    assert "scripts/run_pytest_safe.py --level unit" in text
+    assert "AGENTS.md`" in text
+    assert '"Comandos principales", bullet Tests' in text
+    assert ".agent/rules/common/comandos_tests_runner_detail.md" in text
+    assert "no se usa\n`python -m pytest` directo" in text
+    assert "P18 (RATIFICADA)" in text
+    assert f"prompts/vuelo_pilares_views/{view}" in text
+    assert "NUNCA --level all" not in text
+
+
+def test_reglas_de_plantilla_citan_canon_y_ambito() -> None:
+    """m3-02: absorbed execution rules retain citations and bounded scope."""
+    im = BRIEF_IM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    tr = BRIEF_TR_TEMPLATE_PATH.read_text(encoding="utf-8")
+    _assert_template_rules_cite_canon_and_scope(im, "vista_IM.md")
+    _assert_template_rules_cite_canon_and_scope(tr, "vista_TR.md")
+
+    mutated = im.replace("P18 (RATIFICADA)", "P18", 1)
+    with pytest.raises(AssertionError):
+        _assert_template_rules_cite_canon_and_scope(mutated, "vista_IM.md")
+
+
+def test_encargos_hijos_remiten_al_contrato() -> None:
+    """m3-03: short child assignments delegate Builder/Revisor rules."""
+    path = (
+        Path(__file__).parents[2] / "prompts" / "_shared" / "encargo_corto_template.md"
+    )
+    text = path.read_text(encoding="utf-8")
+    assert "ROL DESTINATARIO:" in text
+    assert "prompts/builder_invocation_contract.md" in text
+    assert "sin duplicar aquí su prosa normativa" in text
+
+    mutated = text.replace(
+        "prompts/builder_invocation_contract.md", "contrato-hijo.md", 1
+    )
+    with pytest.raises(AssertionError):
+        assert "prompts/builder_invocation_contract.md" in mutated
+
+
+def _assert_ctx_tick_thread_ids(text: str) -> None:
+    """Require the four role-block context measurements to identify their thread."""
+    orders = [line for line in text.splitlines() if "ctx_tick.py" in line]
+    assert len(orders) == 4
+    expected = (
+        "--thread-id {{HILO_PROPIO}}",
+        "--thread-id {{HILO_SUPERVISORA}}",
+        "--thread-id {{HILO_COORDINADORA}}",
+        "--thread-id {{HILO_PROPIO}}",
+    )
+    actual = tuple(
+        match.group(0) if match else None
+        for order in orders
+        for match in [re.search(r"--thread-id \S+", order)]
+    )
+    assert actual == expected
+
+
+def test_latido_ordenes_ctx_tick_pasan_thread_id() -> None:
+    """m3-04: every ctx_tick command uses the measured actor's thread marker."""
+    path = TEMPLATES_DIR / "LATIDO_PLANTILLA.md"
+    text = path.read_text(encoding="utf-8")
+    _assert_ctx_tick_thread_ids(text)
+
+    mutated = text.replace(" --thread-id {{HILO_SUPERVISORA}}", "", 1)
+    with pytest.raises(AssertionError):
+        _assert_ctx_tick_thread_ids(mutated)

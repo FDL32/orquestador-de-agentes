@@ -1,5 +1,9 @@
 # Encargo corto a lentes/V1
 
+ROL DESTINATARIO: <rol destinatario>
+Para un encargo a Builder o Revisor, remite a `prompts/builder_invocation_contract.md`;
+ese contrato gobierna la invocación y el cierre, sin duplicar aquí su prosa normativa.
+
 FICHEROS A LEER: Lista exacta de rutas (absolutas o relativas al root que declara esta plantilla); nunca "la carpeta X" sin enumerar los ficheros uno a uno.
 ACCESO AL BACKLOG: Responde `si` + ruta exacta al backlog, o `no`.
 TAREA: Una frase que describa una tarea concreta, sin ambigüedad de alcance.
