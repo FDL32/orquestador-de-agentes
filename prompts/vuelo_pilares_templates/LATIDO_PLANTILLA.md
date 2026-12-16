@@ -55,7 +55,7 @@
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/comms_alert.py --scan --ops-dir {{OPS_DIR}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/comms_alert.py --event <evento> --level <nivel> --what <motivo> --ops-dir {{OPS_DIR}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py --ops-dir {{OPS_DIR}} --flight-dir {{FLIGHT_DIR}}
-    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py --self-check
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py --self-check --flight-dir {{FLIGHT_DIR}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/quota_tick.py --flight-dir {{FLIGHT_DIR}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/tick_trace.py --ops-dir {{OPS_DIR}} --coordinator {{ID_PROPIO}} --roster-sha12 <roster-sha12> --guard-rc <guard-rc> --quota-rc <quota-rc> --quota-summary <quota-summary>
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/check_latido_alert_wiring.py --alert --latido-file coordinadora={{LATIDO_COORDINADORA}} --latido-file supervisora={{LATIDO_SUPERVISORA}}

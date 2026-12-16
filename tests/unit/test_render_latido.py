@@ -261,10 +261,17 @@ def test_tick_order_self_check_missing_flight_dir_is_marked(
 
     rendered = out.read_text(encoding="utf-8")
     assert result.returncode == 0, result.stdout.decode("utf-8")
-    assert "ORDEN NO VALIDADA: falta --flight-dir" in rendered
+    assert "ORDEN NO VALIDADA: falta --flight-dir" not in rendered
+    tick_block = rendered.split("<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->", 1)[1].split(
+        "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->", 1
+    )[0]
     assert not any(
-        line.startswith("C:") and "flight_stall_check.py --self-check" in line
-        for line in rendered.splitlines()
+        "flight_stall_check.py --self-check" in line and "--flight-dir" not in line
+        for line in tick_block.splitlines()
+    )
+    assert any(
+        "flight_stall_check.py --self-check --flight-dir " in line
+        for line in tick_block.splitlines()
     )
 
 
