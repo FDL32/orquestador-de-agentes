@@ -9745,7 +9745,7 @@ def test_wot146k_h02_hueco_ocioso_exige_las_tres_evidencias(box, missing):
     if missing is not None:
         session.pop(missing)
 
-    assert box.m._es_hueco_ocioso(session, box.clock.now) is (missing is None)
+    assert box.m._es_hueco_ocioso(session) is (missing is None)
 
 
 def test_wot146k_h03_reloj_hueco_ocioso_es_la_fecha_maxima(box):

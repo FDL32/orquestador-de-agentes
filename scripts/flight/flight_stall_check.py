@@ -1611,10 +1611,10 @@ def _hueco_ocioso_clock(session):
     return max(timestamps)
 
 
-def _es_hueco_ocioso(session, now):
+def _es_hueco_ocioso(session):
     """Return whether a coordinator IM has the complete idle evidence set.
 
-    Before: ``session`` is a registry row and ``now`` is the detector epoch.
+    Before: ``session`` is a registry row.
     During: require parseable ``listo_at``, ``p28_closed_at`` and
         ``j5_drained_at`` evidence; liveness/settlement is already filtered by
         ``_live_im_tr_split`` before this predicate is used.
@@ -2044,7 +2044,7 @@ def check_hueco_puestos(out, st):  # noqa: C901 - measurement and fail-closed pa
     sup_ims = [session for session in sup_ims if session.get("threadId") in confirmed]
     sup_trs = [session for session in sup_trs if session.get("threadId") in confirmed]
     now = time.time()
-    im_trabajando = [s for s in coord_ims if not _es_hueco_ocioso(s, now)]
+    im_trabajando = [s for s in coord_ims if not _es_hueco_ocioso(s)]
     counts = {"IM": len(im_trabajando), "TR": len(coord_trs)}
     gaps = {
         kind: max((IM_TOPE if kind == "IM" else TR_TOPE) - count, 0)
