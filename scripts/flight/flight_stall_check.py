@@ -94,6 +94,61 @@ else:
         return None
 
 
+try:
+    import scripts.check_backlog_contract as _backlog_contract
+    from scripts.check_backlog_contract import (
+        _DEPENDS_ON_ID_RE,
+        _require,
+        _terminal_ticket_states,
+        _validate_reactivation,
+        ensure_bound,
+    )
+except ImportError:
+    _backlog_contract_path = (
+        Path(__file__).resolve().parents[1] / "check_backlog_contract.py"
+    )
+    _backlog_contract_spec = importlib.util.spec_from_file_location(
+        "_flight_backlog_contract", _backlog_contract_path
+    )
+    if (
+        _backlog_contract_path.is_file()
+        and _backlog_contract_spec is not None
+        and _backlog_contract_spec.loader is not None
+    ):
+        _backlog_contract = importlib.util.module_from_spec(_backlog_contract_spec)
+        _backlog_contract_spec.loader.exec_module(_backlog_contract)
+        _DEPENDS_ON_ID_RE = _backlog_contract._DEPENDS_ON_ID_RE
+        _require = _backlog_contract._require
+        _terminal_ticket_states = _backlog_contract._terminal_ticket_states
+        _validate_reactivation = _backlog_contract._validate_reactivation
+        ensure_bound = _backlog_contract.ensure_bound
+    else:
+        _backlog_contract = None
+        _DEPENDS_ON_ID_RE = None
+
+        def _require(_pattern):
+            raise RuntimeError("check_backlog_contract.py no disponible")
+
+        def _terminal_ticket_states(_archive):
+            return {}
+
+        def _validate_reactivation(_status, _reactivation):
+            return "check_backlog_contract.py no disponible"
+
+        def ensure_bound(_root):
+            return False, "check_backlog_contract.py no disponible"
+
+
+def _bound_dependency_pattern():
+    """Before: el modulo de contrato puede haber enlazado el prefijo;
+    During: refleja ese patron y pasa por ``_require``; After: regex enlazada."""
+    global _DEPENDS_ON_ID_RE
+    _DEPENDS_ON_ID_RE = getattr(
+        _backlog_contract, "_DEPENDS_ON_ID_RE", _DEPENDS_ON_ID_RE
+    )
+    return _require(_DEPENDS_ON_ID_RE)
+
+
 _role_key_load_error: Exception | None = None
 try:
     _role_key_path = (
@@ -240,6 +295,22 @@ DETECTOR_NAMES += ("obligaciones-citadas",)
 DETECTOR_NAMES += ("im-tr-parado",)
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
+ESPERA_WAIT_THRESHOLD_S = 2 * 60 * 60
+ESPERA_OBSERVATIONS_RELPATH = Path(".agent") / "runtime" / "espera_observations.json"
+ESPERA_OBSERVATIONS_ARCHIVE_RELPATH = (
+    Path(".agent") / "runtime" / "archive" / "espera_observations.json"
+)
+GENERALIZED_SEAT_LIVE_STATES = frozenset(
+    {
+        "pending",
+        "blocked",
+        "deferred",
+        "ready-for-review",
+        "awaiting-manager",
+        "completed-partial",
+    }
+)
+GENERALIZED_SEAT_ACTIVE_STATES = frozenset({"en_curso", "en curso", "activa"})
 
 
 def _search_threshold(raw):
@@ -4466,6 +4537,450 @@ def _im_tr_started(value):
     return started_at if started_at.tzinfo is not None else None
 
 
+def _parse_generalized_epoch(value):
+    """Before: valor de reloj no confiable; During: acepta epoch o ISO aware;
+    After: devuelve segundos UTC o ``None`` sin lanzar excepciones."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(dt.timezone.utc).timestamp()
+
+
+def _espera_observation_paths(root):
+    """Before: root de destino; During: enumera vivo y archive de ESPERA;
+    After: devuelve rutas regulares, sin crear ningun store."""
+    root = Path(root)
+    runtime = root / ".agent" / "runtime"
+    candidates = [
+        root / ESPERA_OBSERVATIONS_ARCHIVE_RELPATH,
+        runtime / "archive" / "espera_observations.jsonl",
+        root / ESPERA_OBSERVATIONS_RELPATH,
+    ]
+    with contextlib.suppress(OSError):
+        candidates.extend(
+            sorted((runtime / "archive").glob("espera_observations*.json"))
+        )
+    return [path for path in dict.fromkeys(candidates) if path.is_file()]
+
+
+def read_espera_observations(root):
+    """Before: root de destino con telemetria opcional; During: lee JSONL vivo y
+    archive, ordenando por ``ts``; After: devuelve registros validos sin mutar."""
+    records = []
+    sequence = 0
+    for path in _espera_observation_paths(root):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(record, dict):
+                records.append(
+                    (record, _parse_generalized_epoch(record.get("ts")), sequence)
+                )
+            sequence += 1
+    records.sort(key=lambda item: (item[1] is not None, item[1] or 0, item[2]))
+    return [record for record, _timestamp, _sequence in records]
+
+
+def _thread_observation_id(session):
+    """Before: fila de registry; During: resuelve su identidad estable;
+    After: devuelve un identificador o ``None``."""
+    if not isinstance(session, dict):
+        return None
+    for key in ("threadId", "thread_id", "session_id", "code", "id"):
+        value = session.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def _has_active_execution(session):
+    """Before: fila de registry; During: revisa turnos y tool-calls en vuelo;
+    After: ``True`` si alguno sigue activo, sin inferir actividad externa."""
+    if not isinstance(session, dict):
+        return True
+    keys = (
+        "active_turn",
+        "turn_active",
+        "turn_in_progress",
+        "activeTurn",
+        "active_tool_call",
+        "tool_call_in_progress",
+        "toolCallInProgress",
+        "in_flight_tool_call",
+    )
+    for key in keys:
+        value = session.get(key)
+        if value is True:
+            return True
+        if isinstance(value, str) and value.casefold() in {
+            "active",
+            "running",
+            "in_progress",
+        }:
+            return True
+    for key in ("tool_call", "tool_calls", "active_tool_calls"):
+        value = session.get(key)
+        if isinstance(value, (list, tuple, set, dict)) and value:
+            return True
+        if isinstance(value, str) and value.strip():
+            return True
+    return False
+
+
+def _next_external_wait_epoch(session, now):
+    """Before: fila y reloj actual; During: lee la proxima espera externa;
+    After: devuelve su epoch absoluto o ``None``."""
+    if not isinstance(session, dict):
+        return None
+    for key in ("next_external_wait_seconds", "next_external_wait_s"):
+        value = session.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        ):
+            return now + float(value)
+    for key in (
+        "next_external_wait_at",
+        "next_external_wait_until",
+        "nextExternalWaitAt",
+    ):
+        epoch = _parse_generalized_epoch(session.get(key))
+        if epoch is not None:
+            return epoch
+    return None
+
+
+def is_sin_trabajo_avanzable(session, observations, now=None):
+    """Before: registry row, observaciones JSONL y reloj inyectable; During:
+    aplica las tres condiciones AND de P10; After: ``True`` solo si las tres
+    condiciones son medibles y verdaderas."""
+    if now is None:
+        now = time.time()
+    if (
+        not isinstance(now, (int, float))
+        or isinstance(now, bool)
+        or not math.isfinite(now)
+    ):
+        return False
+    if _has_active_execution(session):
+        return False
+    identity = _thread_observation_id(session)
+    if not identity or not isinstance(observations, list):
+        return False
+    matching = [
+        record
+        for record in observations
+        if isinstance(record, dict)
+        and record.get("session_id")
+        in {identity, session.get("session_id"), session.get("threadId")}
+    ]
+    if not matching or matching[-1].get("marker_type") != "NADA":
+        return False
+    next_wait = _next_external_wait_epoch(session, float(now))
+    return next_wait is not None and next_wait - float(now) > ESPERA_WAIT_THRESHOLD_S
+
+
+def _generalized_project_root():
+    """Before: CFG/env pueden declarar el destino; During: resuelve su root;
+    After: devuelve una ruta candidata sin leer ni escribir artefactos."""
+    configured = getattr(CFG, "project_root", None) or os.environ.get(
+        "AGENT_PROJECT_ROOT"
+    )
+    if configured:
+        return Path(configured).resolve()
+    flight_dir = _hueco_flight_dir()
+    if flight_dir is not None:
+        try:
+            return flight_dir.resolve().parents[2]
+        except (IndexError, OSError, ValueError):
+            return None
+    return None
+
+
+def _generalized_backlog_rows(root):
+    """Before: root destino; During: censa filas Prioridad-led vivas;
+    After: devuelve filas normalizadas y nunca modifica backlog."""
+    backlog = Path(root) / ".agent" / "collaboration" / "backlog.md"
+    try:
+        lines = backlog.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    rows = []
+    for line in lines:
+        if not line.strip().startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 8 or cells[0] not in {"Alta", "Media", "Baja"}:
+            continue
+        ticket, status, dependency, reactivation = (
+            cells[1],
+            cells[4],
+            cells[5],
+            cells[7],
+        )
+        if status not in GENERALIZED_SEAT_LIVE_STATES:
+            continue
+        rows.append(
+            {
+                "ticket": ticket,
+                "title": cells[2],
+                "status": status,
+                "dependency": dependency,
+                "reactivation": reactivation,
+                "raw": line,
+            }
+        )
+    return rows
+
+
+def _residue_element_name(element):
+    """Before: elemento declarado en cualquier forma soportada; During: extrae
+    su identificador visible; After: devuelve texto estable para diagnósticos."""
+    if isinstance(element, dict):
+        for key in ("ticket", "id", "element", "name", "title"):
+            value = element.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return "<elemento ilegible>"
+    return str(element).strip()
+
+
+def _row_has_structured_reactivation(row):
+    """Before: fila viva ya parseada y patrones enlazados; During: combina el
+    helper canonico con la forma estructurada; After: devuelve un bool."""
+    status = row["status"]
+    reactivation = row["reactivation"]
+    if _validate_reactivation(status, reactivation) is not None:
+        return False
+    if reactivation.startswith(("condition:", "commit:", "external:")):
+        return True
+    return _bound_dependency_pattern().fullmatch(reactivation) is not None
+
+
+def validate_generalized_residue(root, elements):
+    """Before: root destino y elementos no hechos declarados por el hilo; During:
+    enlaza el prefijo, exige fila viva, dependencia y Reactivation estructurada;
+    After: devuelve ``(0, [])`` o ``(2, elementos_bloqueantes)`` sin mutar."""
+    root = Path(root).resolve()
+    if not isinstance(elements, (list, tuple, set)) or not elements:
+        return 2, ["residuo no declarado"]
+    bound, error = ensure_bound(root)
+    if not bound:
+        return 2, [f"ticket_prefix no resoluble: {error}"]
+    try:
+        dependency_pattern = _bound_dependency_pattern()
+    except RuntimeError as exc:
+        return 2, [str(exc)]
+    rows = _generalized_backlog_rows(root)
+    missing = []
+    for element in elements:
+        name = _residue_element_name(element)
+        matches = [row for row in rows if row["ticket"] == name or row["title"] == name]
+        if not matches:
+            missing.append(name)
+            continue
+        row = matches[0]
+        if (
+            not row["dependency"].strip()
+            or not dependency_pattern.findall(row["dependency"])
+            or not _row_has_structured_reactivation(row)
+        ):
+            missing.append(name)
+    return (2, missing) if missing else (0, [])
+
+
+def _generalized_preconditions(session):
+    """Before: fila de registry; During: comprueba J5, custodia y disparador;
+    After: devuelve nombres de precondiciones ausentes, sin mutar."""
+    if not isinstance(session, dict):
+        return ["sesion ilegible"]
+    j5 = (
+        session.get("j5_drained")
+        or session.get("j5_drenado")
+        or session.get("j5_drained_at")
+    )
+    custody = session.get("worktree_in_custody")
+    if custody is None:
+        custody = session.get("worktree_custody", session.get("custodia_worktree"))
+    trigger = session.get("trigger_written")
+    if trigger is None:
+        trigger = session.get(
+            "seating_trigger_written", session.get("disparador_escrito")
+        )
+    missing = []
+    if not j5:
+        missing.append("J5 drenado")
+    if custody is not True:
+        missing.append("worktree en custodia")
+    if not trigger:
+        missing.append("disparador escrito")
+    return missing
+
+
+def generalized_seat_decision(root, session, elements, now=None):
+    """Before: sesión candidata y residuo declarado; During: aplica P10, las
+    precondiciones vigentes y el gate de residuo; After: devuelve una decisión
+    auditable, permitiendo ``ASENTADA`` sin ``LISTO`` y sin escribir estado."""
+    observations = read_espera_observations(root)
+    if not is_sin_trabajo_avanzable(session, observations, now):
+        return {"rc": 0, "status": "NO_ASENTADA", "reason": "predicado P10 falso"}
+    missing_preconditions = _generalized_preconditions(session)
+    if missing_preconditions:
+        return {
+            "rc": 2,
+            "status": "BLOQUEADA",
+            "reason": "precondiciones ausentes",
+            "missing": missing_preconditions,
+        }
+    residue_rc, missing = validate_generalized_residue(root, elements)
+    if residue_rc != 0:
+        return {
+            "rc": 2,
+            "status": "BLOQUEADA",
+            "reason": "residuo incompleto",
+            "missing": missing,
+        }
+    return {"rc": 0, "status": "ASENTADA", "listo_required": False, "missing": []}
+
+
+def _generalized_registry_sessions():
+    """Before: CFG.registry apunta al registry del vuelo; During: valida JSON;
+    After: devuelve sesiones o ``None`` sin tocar el fichero."""
+    registry = getattr(CFG, "registry", None)
+    if registry is None or not Path(registry).is_file():
+        return None
+    try:
+        payload = json.loads(Path(registry).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    sessions = payload.get("sessions") if isinstance(payload, dict) else None
+    return (
+        sessions
+        if isinstance(sessions, list)
+        and all(isinstance(item, dict) for item in sessions)
+        else None
+    )
+
+
+def _generalized_session_is_live(session):
+    """Before: registry row; During: usa ``check_cell_conformance.is_activa``
+    para estados ACTIVA y acepta EN_CURSO; After: devuelve vivacidad canónica."""
+    status = str(session.get("status") or "").strip()
+    if status.casefold() in GENERALIZED_SEAT_ACTIVE_STATES:
+        return True
+    try:
+        checker = _load_cell_checker()
+        return checker.is_activa(status)
+    except (AttributeError, ImportError, OSError, RuntimeError):
+        return False
+
+
+def _generalized_session_ticket(session):
+    """Before: fila de registry; During: prioriza ticket y usa code heredado;
+    After: devuelve la identidad que puede resolver una fila de backlog."""
+    for key in ("ticket", "code"):
+        value = session.get(key) if isinstance(session, dict) else None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def check_dependientes_elegibles(out, st):  # noqa: C901 - cruza tres superficies de solo lectura
+    """Before: backlog, archive y registry del vuelo son legibles; During:
+    cruza dependencias con bloqueantes EN_CURSO o terminales archivados; After:
+    emite AVISOs por ``out`` sin mutar ninguna superficie."""
+    del st
+    root = _generalized_project_root()
+    if root is None:
+        return []
+    bound, _error = ensure_bound(root)
+    if not bound:
+        return []
+    rows = _generalized_backlog_rows(root)
+    sessions = _generalized_registry_sessions()
+    if sessions is None:
+        return []
+    live = {
+        _generalized_session_ticket(session): session
+        for session in sessions
+        if _generalized_session_is_live(session)
+        and _generalized_session_ticket(session)
+    }
+    terminal = {}
+    archive = root / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
+    if archive.is_file():
+        try:
+            terminal = _terminal_ticket_states(archive)
+        except (OSError, UnicodeDecodeError, RuntimeError, ValueError):
+            terminal = {}
+    dependency_pattern = _bound_dependency_pattern()
+    starting, closing = [], []
+    for row in rows:
+        dependent = row["ticket"]
+        dependent_session = next(
+            (
+                session
+                for session in sessions
+                if _generalized_session_ticket(session) == dependent
+            ),
+            None,
+        )
+        if dependent_session is None or not _generalized_session_is_live(
+            dependent_session
+        ):
+            continue
+        for blocker in dict.fromkeys(dependency_pattern.findall(row["dependency"])):
+            if blocker in live:
+                starting.append({"dependent": dependent, "blocker": blocker})
+            elif blocker in terminal:
+                closing.append({"dependent": dependent, "blocker": blocker})
+    out["dependiente_elegible"] = starting
+    out["dependiente_elegible_cierre"] = closing
+    found = []
+    if starting:
+        found.append(
+            (
+                "dependiente-elegible",
+                "AVISO",
+                "Dependiente elegible: "
+                + ", ".join(
+                    f"{item['dependent']}<-{item['blocker']}" for item in starting
+                ),
+            )
+        )
+    if closing:
+        found.append(
+            (
+                "dependiente-elegible-cierre",
+                "AVISO",
+                "Dependiente elegible por cierre: "
+                + ", ".join(
+                    f"{item['dependent']}<-{item['blocker']}" for item in closing
+                ),
+            )
+        )
+    return found
+
+
 def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrato
     """Detect active IM/TR sessions whose integration is not settled.
 
@@ -4961,6 +5476,7 @@ def _detect(out, st, only=None):
         "co-sin-asentar": lambda: check_co_sin_asentar(out, st),
         "im-sin-asentar": lambda: check_im_sin_asentar(out, st),
         "im-tr-parado": lambda: check_im_tr_parado(out, st),
+        "dependientes-elegibles": lambda: check_dependientes_elegibles(out, st),
         "l6": lambda: check_l6(out),
         "p8-sin-tr": lambda: check_p8_sin_tr(out, st),
         "obligaciones-citadas": lambda: check_obligaciones_citadas(out, st),
@@ -4970,6 +5486,18 @@ def _detect(out, st, only=None):
         fn = detectors[name]
         try:
             found += fn()
+        except Exception as exc:
+            broke = True
+            found.append(
+                (
+                    "detector-roto",
+                    "AVISO",
+                    f"Un detector de paradas fallo: {str(exc)[:80]}",
+                )
+            )
+    if only is None:
+        try:
+            found += check_dependientes_elegibles(out, st)
         except Exception as exc:
             broke = True
             found.append(

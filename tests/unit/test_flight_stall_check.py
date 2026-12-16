@@ -10910,3 +10910,281 @@ def test_im_tr_parado_sano_no_cambia_y_self_check(box, monkeypatch):
     assert box.m.check_im_tr_parado({}, {}) == []
     assert "im-tr-parado" in box.m.DETECTOR_NAMES
     assert box.tick("--self-check", ops=False).rc == 0
+
+
+def _wot146v_bind(box, monkeypatch):
+    """Prepare a destino hermeticamente y enlaza el contrato de backlog real."""
+    import scripts.check_backlog_contract as backlog_contract
+
+    destino = box.root / "destino-146v"
+    (destino / ".agent" / "runtime" / "archive").mkdir(parents=True)
+    (destino / ".agent" / "collaboration").mkdir(parents=True)
+    backlog_contract.bind_ticket_prefix("WOT")
+    monkeypatch.setattr(box.m, "ensure_bound", lambda _root: (True, None))
+    monkeypatch.setattr(box.m, "_generalized_project_root", lambda: destino)
+    return destino
+
+
+def _wot146v_session(now, *, session_id="thread-146v", **overrides):
+    session = {
+        "threadId": session_id,
+        "active_turn": False,
+        "tool_call_in_progress": False,
+        "next_external_wait_at": dt.datetime.fromtimestamp(
+            now + 2 * 60 * 60 + 1, tz=dt.timezone.utc
+        ).isoformat(),
+        "j5_drained_at": {"date": "2026-12-16T10:00:00+00:00"},
+        "worktree_in_custody": True,
+        "trigger_written": True,
+    }
+    session.update(overrides)
+    return session
+
+
+def _wot146v_write_backlog(destino, rows):
+    header = (
+        "## Vista rapida\n\n"
+        "| Prioridad | Ticket | Titulo | Scope | Estado | Depende de | Origen | Reactivation |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+    )
+    (destino / ".agent" / "collaboration" / "backlog.md").write_text(
+        header + "\n".join(rows) + "\n", encoding="utf-8"
+    )
+
+
+def test_wot146v_v01_predicado_tres_condiciones_y_umbral(box, monkeypatch):
+    """v-01: 1h59 no entra, 2h01 entra y cada condición corta por separado."""
+    destino = _wot146v_bind(box, monkeypatch)
+    now = 1_000_000.0
+    observations = [{"session_id": "thread-146v", "marker_type": "NADA"}]
+    base = _wot146v_session(now)
+    assert box.m.is_sin_trabajo_avanzable(base, observations, now) is True
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            _wot146v_session(now, next_external_wait_seconds=2 * 60 * 60 - 60),
+            observations,
+            now,
+        )
+        is False
+    )
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            _wot146v_session(now, next_external_wait_seconds=2 * 60 * 60 + 60),
+            observations,
+            now,
+        )
+        is True
+    )
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            _wot146v_session(now, active_turn=True), observations, now
+        )
+        is False
+    )
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            base, [{"session_id": "thread-146v", "marker_type": "HECHO"}], now
+        )
+        is False
+    )
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            _wot146v_session(now, next_external_wait_at=None), observations, now
+        )
+        is False
+    )
+    assert not (destino / ".agent" / "runtime" / "espera_observations.json").exists()
+
+
+def test_wot146v_v01_lee_ultimo_marker_entre_archive_y_vivo(box, monkeypatch):
+    """v-01: el registro vivo prevalece sobre el histórico rotado por timestamp."""
+    destino = _wot146v_bind(box, monkeypatch)
+    archive = destino / ".agent" / "runtime" / "archive" / "espera_observations.json"
+    live = destino / ".agent" / "runtime" / "espera_observations.json"
+    archive.write_text(
+        json.dumps(
+            {
+                "session_id": "thread-146v",
+                "marker_type": "HECHO",
+                "ts": "2026-12-16T09:00:00+00:00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    live.write_text(
+        json.dumps(
+            {
+                "session_id": "thread-146v",
+                "marker_type": "NADA",
+                "ts": "2026-12-16T10:00:00+00:00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    now = dt.datetime.fromisoformat("2026-12-16T10:00:00+00:00").timestamp()
+    assert box.m.read_espera_observations(destino)[-1]["marker_type"] == "NADA"
+    assert (
+        box.m.is_sin_trabajo_avanzable(
+            _wot146v_session(now), box.m.read_espera_observations(destino), now
+        )
+        is True
+    )
+
+
+def test_wot146v_v02_residuo_obligatorio_y_asiento_sin_listo(box, monkeypatch):
+    """v-02: no residuo bloquea; residuo completo permite ASENTADA sin LISTO."""
+    destino = _wot146v_bind(box, monkeypatch)
+    now = 1_000_000.0
+    observations = [{"session_id": "thread-146v", "marker_type": "NADA"}]
+    session = _wot146v_session(now)
+    observation_path = destino / ".agent" / "runtime" / "espera_observations.json"
+    observation_path.write_text(json.dumps(observations[0]) + "\n", encoding="utf-8")
+    blocked = box.m.generalized_seat_decision(destino, session, [], now)
+    assert blocked["rc"] == 2
+    assert blocked["status"] == "BLOQUEADA"
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-001a | elemento-1 | code | pending | WOT-2026-002a | test | condition:liberado |"
+        ],
+    )
+    accepted = box.m.generalized_seat_decision(destino, session, ["WOT-2026-001a"], now)
+    assert accepted == {
+        "rc": 0,
+        "status": "ASENTADA",
+        "listo_required": False,
+        "missing": [],
+    }
+
+
+def test_wot146v_v03_residuo_nombra_elemento_sin_fila(box, monkeypatch):
+    """v-03: una de dos declaraciones sin fila viva se nombra explícitamente."""
+    destino = _wot146v_bind(box, monkeypatch)
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-003a | elemento-1 | code | pending | WOT-2026-004a | test | condition:liberado |"
+        ],
+    )
+    rc, missing = box.m.validate_generalized_residue(
+        destino, ["WOT-2026-003a", "WOT-2026-005a"]
+    )
+    assert rc == 2
+    assert missing == ["WOT-2026-005a"]
+
+
+@pytest.mark.parametrize(
+    "dependency,reactivation,expected",
+    [
+        ("", "", False),
+        ("WOT-2026-010a", "pendiente", False),
+        ("WOT-2026-010a", "condition:desbloqueo", True),
+    ],
+)
+def test_wot146v_v04_vinculo_al_motivo(
+    box, monkeypatch, dependency, reactivation, expected
+):
+    """v-04: solo dependencia + Reactivation estructurada admiten el residuo."""
+    destino = _wot146v_bind(box, monkeypatch)
+    _wot146v_write_backlog(
+        destino,
+        [
+            f"| Alta | WOT-2026-006a | elemento | code | pending | {dependency} | test | {reactivation} |"
+        ],
+    )
+    rc, missing = box.m.validate_generalized_residue(destino, ["WOT-2026-006a"])
+    assert (rc == 0) is expected
+    assert bool(missing) is (not expected)
+
+
+def _wot146v_registry(box, sessions):
+    registry = box.flight / "session_registry.json"
+    registry.write_text(json.dumps({"sessions": sessions}), encoding="utf-8")
+    box.m.CFG = types.SimpleNamespace(
+        registry=registry, cola=box.cola, store=box.harness_store
+    )
+
+
+def test_wot146v_v05_disparo_al_arrancar_solo_bloqueante_en_curso(box, monkeypatch):
+    """v-05: bloqueante EN_CURSO emite AVISO; pending sin sesión no emite."""
+    destino = _wot146v_bind(box, monkeypatch)
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-011a | dependiente | code | pending | WOT-2026-012a | test | condition:run |"
+        ],
+    )
+    _wot146v_registry(
+        box,
+        [
+            {"ticket": "WOT-2026-011a", "status": "EN_CURSO"},
+            {"ticket": "WOT-2026-012a", "status": "EN_CURSO"},
+        ],
+    )
+    found = box.m.check_dependientes_elegibles({}, {})
+    assert found[0][:2] == ("dependiente-elegible", "AVISO")
+    _wot146v_registry(box, [{"ticket": "WOT-2026-011a", "status": "EN_CURSO"}])
+    assert box.m.check_dependientes_elegibles({}, {}) == []
+
+
+def test_wot146v_v06_disparo_al_cerrar_archivo(box, monkeypatch):
+    """v-06: bloqueante terminal en archive avisa al dependiente vivo."""
+    destino = _wot146v_bind(box, monkeypatch)
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-013a | dependiente | code | pending | WOT-2026-014a | test | condition:closed |"
+        ],
+    )
+    archive = destino / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_text("| WOT-2026-014a | completed | cierre |\n", encoding="utf-8")
+    _wot146v_registry(box, [{"ticket": "WOT-2026-013a", "status": "EN_CURSO"}])
+    found = box.m.check_dependientes_elegibles({}, {})
+    assert found[0][:2] == ("dependiente-elegible-cierre", "AVISO")
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["j5_drained_at", "worktree_in_custody", "trigger_written"],
+)
+def test_wot146v_v07_precondiciones_vigentes(box, monkeypatch, field):
+    """v-07: cada precondición ausente bloquea un asiento que sí cumple P10."""
+    destino = _wot146v_bind(box, monkeypatch)
+    now = 1_000_000.0
+    (destino / ".agent" / "runtime" / "espera_observations.json").write_text(
+        json.dumps({"session_id": "thread-146v", "marker_type": "NADA"}) + "\n",
+        encoding="utf-8",
+    )
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-015a | elemento | code | pending | WOT-2026-016a | test | condition:run |"
+        ],
+    )
+    session = _wot146v_session(now, **{field: False})
+    decision = box.m.generalized_seat_decision(destino, session, ["WOT-2026-015a"], now)
+    assert decision["rc"] == 2
+    assert decision["status"] == "BLOQUEADA"
+
+
+def test_wot146v_v08_asentada_no_viva_reactivada_si_viva(box, monkeypatch):
+    """v-08: el predicado de vivacidad canonico excluye ASENTADA y recupera ACTIVA."""
+    _wot146v_bind(box, monkeypatch)
+    assert box.m._generalized_session_is_live({"status": "ASENTADA"}) is False
+    assert box.m._generalized_session_is_live({"status": "ACTIVA"}) is True
+    assert box.m._generalized_session_is_live({"status": "EN_CURSO"}) is True
+
+
+def test_wot146v_v09_reutiliza_helpers_y_no_duplica_regex(box):
+    """v-09: el módulo importa helpers y no contiene otra regex de dependencia."""
+    import inspect
+
+    source = inspect.getsource(box.m)
+    assert "check_backlog_contract" in source
+    assert "ensure_bound" in source
+    assert "_validate_reactivation" in source
+    assert "_require(_DEPENDS_ON_ID_RE)" in source
+    assert 're.compile(rf"(?<![\\w-])' not in source
