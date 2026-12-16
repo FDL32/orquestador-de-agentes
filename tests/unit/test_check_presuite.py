@@ -152,7 +152,50 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     assert state[f"ps.{repo}.{sha}"]["steps"]
     assert state["sha_by_repo"]["motor"] != state["sha_by_repo"]["destino"]
     _write_last_run(root)
+    _publish_valid_ps_sidecar(result.state_path, state, repo, sha)
     return module, root, motor, result.state_path, state, sha
+
+
+def _publish_valid_ps_sidecar(
+    state_path: Path, state: dict, repo: str, sha: str
+) -> None:
+    """Before: a receipt fixture has a PS state summary but may lack disk evidence.
+    During: publish the complete canonical PS sidecar and its referenced logs.
+    After: receipt tests consume the same fail-closed artifact as production.
+    """
+    evidence_dir = state_path.parent / "presuite" / repo
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    state.setdefault(f"ps.{repo}.{sha}", {})["duration_s"] = 1.0
+    evidence_sha256 = {}
+    steps = []
+    for name in check_presuite.STEP_NAMES:
+        log_path = evidence_dir / f"{name}.log"
+        log_path.write_text(f"{name}: GREEN\n", encoding="utf-8")
+        digest = hashlib.sha256(log_path.read_bytes()).hexdigest()
+        evidence_sha256[name] = digest
+        steps.append(
+            {
+                "name": name,
+                "verdict": "GREEN",
+                "duration_s": 0.01,
+                "evidence_sha256": digest,
+            }
+        )
+    check_presuite._write_ps_sidecar(
+        evidence_dir / "ps-result-v1.json",
+        {
+            "pipeline_id": state.get("pipeline_id"),
+            "repo": repo,
+            "tested_sha": sha,
+            "verdict": "GREEN",
+            "rc": 0,
+            "started_at": "2026-01-01T00:00:00+00:00",
+            "finished_at": "2026-01-01T00:00:01+00:00",
+            "duration_s": 1.0,
+            "steps": steps,
+            "evidence_sha256": evidence_sha256,
+        },
+    )
 
 
 def _fixed_destination_receipt_fixture(
@@ -177,6 +220,7 @@ def _fixed_destination_receipt_fixture(
     state["remote_sha_by_repo"]["destino"] = remote_sha or destino_sha
     state["phases"]["S"]["tested_sha"] = motor_sha
     state_path.write_text(json.dumps(state), encoding="utf-8")
+    _publish_valid_ps_sidecar(state_path, state, "destino", destino_sha)
     return root, motor, state_path, state, motor_sha, destino_sha
 
 
@@ -1705,6 +1749,7 @@ def test_pp_prints_collect_push_context_phrase_for_each_repo(tmp_path, capsys):
         if repo == "motor":
             state["phases"]["S"]["tested_sha"] = sha
         state_path.write_text(json.dumps(state), encoding="utf-8")
+        _publish_valid_ps_sidecar(state_path, state, repo, sha)
         context, reason = auth.collect_push_context(root, tested_commit_sha=sha)
         assert reason is None
         assert context is not None
