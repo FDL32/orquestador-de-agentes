@@ -249,6 +249,25 @@ def test_tick_order_missing_required_flag_is_marked_instead_of_emitted(
     )
 
 
+def test_tick_order_self_check_missing_flight_dir_is_marked(
+    tmp_path: Path,
+) -> None:
+    """WOT-2026-399a h-01: self-check still needs ``--flight-dir``."""
+
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "latido.md"
+
+    result = _run_from_template(tmp_path, roster, out)
+
+    rendered = out.read_text(encoding="utf-8")
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    assert "ORDEN NO VALIDADA: falta --flight-dir" in rendered
+    assert not any(
+        line.startswith("C:") and "flight_stall_check.py --self-check" in line
+        for line in rendered.splitlines()
+    )
+
+
 def test_tick_order_stale_date_path_is_marked_instead_of_emitted(
     tmp_path: Path,
 ) -> None:

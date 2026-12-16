@@ -1353,9 +1353,9 @@ def _validate_rendered_tick_orders(text: str) -> str:  # noqa: C901
             present_flags = {
                 match.group(0).strip("= ") for match in order_pattern.finditer(stripped)
             }
-            missing = [flag for flag in required_flags if flag not in present_flags]
             if script == "flight_stall_check.py" and "--self-check" in present_flags:
-                missing = []
+                required_flags = ("--flight-dir",)
+            missing = [flag for flag in required_flags if flag not in present_flags]
             if missing:
                 problems.append(f"falta {missing[0]}")
             if current_date:
