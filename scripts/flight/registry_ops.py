@@ -973,9 +973,11 @@ def _session_for_alta(args, data):  # noqa: C901
         raise RegistryError(
             "--celda y --celda-de son mutuamente excluyentes", RC_INVALID
         )
+    order_id = getattr(args, "orden_message_id", None)
+    if order_id is not None and celda_de is None:
+        raise RegistryError(_M8_ORDER_EXCEPTION_UNAVAILABLE, RC_INVALID)
     if celda_de is not None:
         agents_json = getattr(args, "agents_json", None)
-        order_id = getattr(args, "orden_message_id", None)
         motivo = getattr(args, "motivo", None)
         builder_thread = getattr(args, "builder_thread_id", None)
         resolver = _load_assignment_resolver()
@@ -1031,6 +1033,9 @@ def _session_for_alta(args, data):  # noqa: C901
         args.role,
         args.started,
         getattr(args, "lentes_previstas", None),
+        item=item,
+        agents_json=getattr(args, "agents_json", None),
+        skip_reason=getattr(args, "lentes_previstas_motivo", None),
     )
     if lentes_previstas is not None:
         item["lentes_previstas"] = lentes_previstas
@@ -1092,12 +1097,182 @@ _LENTES_PREVISTAS_ERROR = (
     "alta de IM/TR exige --lentes-previstas con al menos dos textos no vacios "
     "y distintos tras strip().casefold(); una tarea sin lentes va a un "
     "subagente por delegate_task y no entra en el registry. Ejemplo valido: "
-    '--lentes-previstas \'["antigravity|gemini-3.8-flash-high",'
-    '"opencode|deepseek-v4.1-flash-free"]\''
+    '--lentes-previstas \'["opencode|nan/deepseek-v4-flash",'
+    '"opencode|nan/mimo-v2.6-flash"]\''
+)
+_LENTES_PREVISTAS_SKIP_REASONS = frozenset(
+    {"sin_cupo", "caida", "gate", "familia_autor"}
+)
+_M8_ORDER_EXCEPTION_UNAVAILABLE = (
+    "excepcion M8 no disponible: el registro de ordenes del usuario "
+    "(WOT-2026-369g) aun no existe"
 )
 
 
-def _validate_lentes_previstas(role, started, raw_value):
+def _familia_autor(item, role):
+    """Resuelve la familia del autor desde el recibo de celda congelado.
+
+    Before: ``item`` es una alta IM/TR ya validada y puede tener una celda
+        legacy sin ``celda_asignacion``.
+    During: lee solo el puesto autor de la resolucion persistida; TR usa
+        ``tr.escritor`` cuando existe y ``tr.triador`` en caso contrario.
+    After: devuelve ``(familia, None)`` o ``(None, motivo_no_verificable)``.
+    """
+    resolution = item.get("celda_asignacion", {}).get("resolucion", {})
+    posts = resolution.get("puestos", {})
+    if role == "implantacion":
+        post = "im.builder"
+    elif role == "triaje":
+        post = "tr.escritor" if "tr.escritor" in posts else "tr.triador"
+    else:
+        return None, "rol sin familia de autor"
+    family = posts.get(post, {}).get("familia")
+    if isinstance(family, str) and family.strip():
+        return family.strip(), None
+    return None, "celda legacy o ausencia de resolucion canonica"
+
+
+def _eligible_lens_specs(agents_json, author_family):
+    """Deriva la escalera de lentes y sus familias desde la config vigente.
+
+    Before: ``agents_json`` identifica un agents.json valido y ``author_family``
+        es la familia del autor o ``None`` cuando no es verificable.
+    During: usa ``derive_eligible`` y ``candidate_info`` en modo solo lectura,
+        y resuelve cada familia con ``model_family``.
+    After: devuelve los candidatos seleccionables en orden de escalera.
+    """
+    resolver = _load_assignment_resolver()
+    document, assignments = resolver.load_declaration(agents_json)
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    from scripts.check_loop_execution import model_family
+
+    all_specs = []
+    seen_keys = set()
+    for key in resolver.derive_eligible(assignments, document):
+        if key in seen_keys:
+            continue
+        info = resolver.candidate_info({"backend_key": key}, backend_keys)
+        family = model_family(info["backend"], info["model"])
+        all_specs.append(
+            {
+                "backend_key": key,
+                "backend": info["backend"],
+                "model": info["model"],
+                "family": family,
+                "label": f"{info['backend']}|{info['model']}",
+            }
+        )
+        seen_keys.add(key)
+
+    selected = []
+    seen_families = set()
+    author_key = author_family.casefold() if author_family else None
+    for spec in all_specs:
+        family_key = spec["family"].casefold()
+        if author_key is not None and family_key == author_key:
+            continue
+        if family_key in seen_families:
+            continue
+        selected.append(spec)
+        seen_families.add(family_key)
+    return selected
+
+
+def _validate_lentes_against_assignment(
+    planned, *, role, item, agents_json, skip_reason
+):
+    """Comprueba la lista prevista contra la escalera y la familia autora.
+
+    Before: ``planned`` tiene la forma basica valida y la alta es IM/TR
+        post-corte.
+    During: deriva candidatos y familias sin escribir la configuracion; permite
+        saltos solo con el motivo cerrado.
+    After: retorna ``None`` o lanza ``RegistryError`` antes de cualquier I/O.
+    """
+    if skip_reason is not None and skip_reason not in _LENTES_PREVISTAS_SKIP_REASONS:
+        raise RegistryError(
+            "--lentes-previstas-motivo debe ser uno de: "
+            + ", ".join(sorted(_LENTES_PREVISTAS_SKIP_REASONS)),
+            RC_INVALID,
+        )
+    author_family, author_reason = _familia_autor(item or {}, role)
+    if author_reason is not None:
+        if item is not None:
+            item["familia_autor"] = "NO VERIFICABLE"
+        print(
+            "registry_ops: familia_autor NO VERIFICABLE (" + author_reason + ")",
+            file=sys.stderr,
+        )
+    try:
+        selectable = _eligible_lens_specs(
+            agents_json or _load_assignment_resolver().DEFAULT_AGENTS_JSON,
+            author_family,
+        )
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError) as exc:
+        raise RegistryError(
+            f"no se pudo verificar --lentes-previstas contra la asignacion: {exc}",
+            RC_INVALID,
+        ) from exc
+    _validate_lentes_selection(planned, selectable, skip_reason)
+
+
+def _validate_lentes_selection(planned, selectable, skip_reason):
+    """Valida posiciones, orden y motivo de los candidatos declarados.
+
+    Before: ``selectable`` es la escalera ya resuelta sin la familia del autor.
+    During: compara dos etiquetas normalizadas y exige motivo para saltos.
+    After: retorna ``None`` o lanza ``RegistryError`` sin mutar entradas.
+    """
+    if len(selectable) < 2:
+        raise RegistryError(
+            "--lentes-previstas no tiene dos elegibles verificables en la escalera",
+            RC_INVALID,
+        )
+    expected = [spec["label"].casefold() for spec in selectable[:2]]
+    normalized_planned = [lens.strip().casefold() for lens in planned]
+    selectable_labels = [spec["label"].casefold() for spec in selectable]
+    if len(planned) != 2 or any(
+        label not in selectable_labels for label in normalized_planned
+    ):
+        raise RegistryError(
+            "--lentes-previstas debe declarar las dos primeras elegibles: "
+            + json.dumps([spec["label"] for spec in selectable[:2]], ensure_ascii=True),
+            RC_INVALID,
+        )
+    if normalized_planned != expected and skip_reason is None:
+        raise RegistryError(
+            "--lentes-previstas debe declarar las dos primeras elegibles: "
+            + json.dumps([spec["label"] for spec in selectable[:2]], ensure_ascii=True),
+            RC_INVALID,
+        )
+    positions = [selectable_labels.index(label) for label in normalized_planned]
+    if positions != sorted(positions) or len(set(positions)) != 2:
+        raise RegistryError(
+            "--lentes-previstas debe conservar el orden de la escalera",
+            RC_INVALID,
+        )
+    skipped_prior = positions[0] > 0 or positions[1] > 1
+    if normalized_planned == expected and skip_reason is not None:
+        raise RegistryError(
+            "--lentes-previstas-motivo solo aplica al saltar una elegible anterior",
+            RC_INVALID,
+        )
+    if not skipped_prior and normalized_planned != expected:
+        raise RegistryError(
+            "--lentes-previstas no coincide con la escalera vigente",
+            RC_INVALID,
+        )
+
+
+def _validate_lentes_previstas(
+    role,
+    started,
+    raw_value,
+    *,
+    item=None,
+    agents_json=None,
+    skip_reason=None,
+):
     """Parsea y valida la declaracion de lentes prevista del alta.
 
     Before: ``raw_value`` es el JSON opcional recibido por ``alta`` y ``role``
@@ -1105,6 +1280,8 @@ def _validate_lentes_previstas(role, started, raw_value):
     During: usa ``_before_cutoff`` como unica fuente de la exencion; exige para
         IM/TR post-corte dos textos no vacios y distintos tras normalizarlos.
     After: retorna la lista original decodificada o lanza rc 2 sin mutaciones.
+        Para IM/TR post-corte compara la lista con las dos primeras elegibles
+        de la escalera y exige motivo cerrado cuando se salta una anterior.
     """
     if raw_value is None:
         planned = None
@@ -1135,6 +1312,13 @@ def _validate_lentes_previstas(role, started, raw_value):
             or len(set(normalized)) != len(normalized)
         ):
             raise RegistryError(_LENTES_PREVISTAS_ERROR, RC_INVALID)
+        _validate_lentes_against_assignment(
+            planned,
+            role=role,
+            item=item,
+            agents_json=agents_json,
+            skip_reason=skip_reason,
+        )
     return planned
 
 
@@ -1950,6 +2134,12 @@ def _parser():
     alta.add_argument("--motivo", default=None)
     alta.add_argument("--builder-thread-id", dest="builder_thread_id", default=None)
     alta.add_argument("--lentes-previstas", dest="lentes_previstas", default=None)
+    alta.add_argument(
+        "--lentes-previstas-motivo",
+        dest="lentes_previstas_motivo",
+        choices=tuple(sorted(_LENTES_PREVISTAS_SKIP_REASONS)),
+        default=None,
+    )
     alta.add_argument(
         "--quota-gate-rc",
         dest="quota_gate_rc",

@@ -1110,7 +1110,17 @@ def _alta_args(
         "--celda-de",
         kind,
         "--lentes-previstas",
-        json.dumps(["lente-a", "lente-b"]),
+        json.dumps(
+            [
+                "opencode|nan/deepseek-v4-flash",
+                "opencode|nan/mimo-v2.6-flash",
+            ]
+            if kind == "im"
+            else [
+                "opencode|nan/mimo-v2.6-flash",
+                "opencode|nan/glm5.3-flash",
+            ]
+        ),
     ]
     if kind == "im":
         args.extend(["--ticket", "WOT-2026-111a"])
@@ -1366,6 +1376,9 @@ def test_mutation_manual_celda_accepted_without_warning(tmp_path, capsys):
             encoding="utf-8"
         ),
         encoding="utf-8",
+    )
+    (tmp_path / "resolver_asignacion.py").write_text(
+        MODULE_PATH.read_text(encoding="utf-8"), encoding="utf-8"
     )
     mutant = _load_module_from(mutant_path, "registry_ops_manual_mutant")
     agents, registry, _roster = _round3_fixture(tmp_path / "manual")

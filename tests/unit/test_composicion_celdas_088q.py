@@ -535,7 +535,10 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
         *("--thread-id", "mcp:launch:tr900", "--started", started),
         *("--status", "PENDIENTE_ACK", "--celda-de", "tr"),
         *("--orden-message-id", UUID_D2, "--motivo", "prueba"),
-        *("--lentes-previstas", '["lente-a", "lente-b"]'),
+        *(
+            "--lentes-previstas",
+            '["opencode|nan/mimo-v2.6-flash", "opencode|nan/glm5.3-flash"]',
+        ),
     ]
     assert registry_ops.main(argv) == 0
     item = json.loads(capsys.readouterr().out)

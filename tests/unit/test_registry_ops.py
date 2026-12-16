@@ -5290,14 +5290,14 @@ def test_triaje_cell_requirements_reuse_checker_regexes_and_keep_cell_immutable(
 
 
 _WOT_183C_LENSES = [
-    "antigravity|gemini-3.8-flash-high",
-    "opencode|deepseek-v4.1-flash-free",
+    "opencode|nan/deepseek-v4-flash",
+    "opencode|nan/mimo-v2.6-flash",
 ]
 _WOT_183C_LENSES_JSON = json.dumps(_WOT_183C_LENSES)
 _WOT_183C_EXAMPLE = (
     "--lentes-previstas "
-    '\'["antigravity|gemini-3.8-flash-high",'
-    '"opencode|deepseek-v4.1-flash-free"]\''
+    '\'["opencode|nan/deepseek-v4-flash",'
+    '"opencode|nan/mimo-v2.6-flash"]\''
 )
 
 
@@ -5501,6 +5501,201 @@ def test_wot_2026_183c_m06_celda_rechaza_antes_que_lentes(tmp_path, apply):
     _assert_wot_183c_rejected_without_writes(result, registry, ledger, before)
     assert "alta de IM/TR exige celda" in result.stderr
     assert "--lentes-previstas" not in result.stderr
+
+
+def test_wot_2026_183j_rechaza_lentes_de_escalera_no_primeras(tmp_path):
+    """Reject copied lenses that are eligible but not the first two."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    write_registry(registry)
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/qwen4-35b-a3b",
+                "opencode|nan/deepseek-v4-flash",
+            ]
+        ),
+        ledger=ledger,
+    )
+    assert result.returncode == 2
+    assert "dos primeras elegibles" in result.stderr
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+
+
+def test_wot_2026_183j_m102_mutated_staircase_accepts_new_rejects_old(tmp_path):
+    """Before: the real agents.json defines the current lens staircase.
+
+    During: clone the real fixture, move two eligible backend keys to the
+        front of ``asignaciones.lentes_p34.candidatos``, and run the same alta
+        twice with that mutated file: once with its new first pair and once
+        with the old pair.
+    After: the dynamic assignment accepts the new pair (rc 0) and rejects the
+        stale pair (rc 2, ``dos primeras elegibles``); a hardcoded staircase
+        would fail this mutant-control test.
+    """
+    registry = tmp_path / "registry.json"
+    agents = tmp_path / "agents-mutated.json"
+    write_registry(registry)
+    source = Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
+    document = json.loads(source.read_text(encoding="utf-8"))
+    candidates = document["asignaciones"]["lentes_p34"]["candidatos"]
+    moved = {"BA267", "BA273"}
+    document["asignaciones"]["lentes_p34"]["candidatos"] = [
+        *[candidate for candidate in candidates if candidate["backend_key"] in moved],
+        *[
+            candidate
+            for candidate in candidates
+            if candidate["backend_key"] not in moved
+        ],
+    ]
+    agents.write_text(json.dumps(document), encoding="utf-8")
+    common = [
+        *_wot_183c_alta_args(),
+        "--agents-json",
+        str(agents),
+    ]
+    new_pair = json.dumps(
+        [
+            "opencode|nan/glm5.3-flash",
+            "opencode|nan/qwen4-35b-a3b",
+        ]
+    )
+    accepted = run_cli(
+        registry,
+        *common,
+        "--lentes-previstas",
+        new_pair,
+        ledger=tmp_path / "accepted.jsonl",
+    )
+    assert accepted.returncode == 0
+
+    rejected = run_cli(
+        registry,
+        *common,
+        "--lentes-previstas",
+        _WOT_183C_LENSES_JSON,
+        ledger=tmp_path / "rejected.jsonl",
+    )
+    assert rejected.returncode == 2
+    assert "dos primeras elegibles" in rejected.stderr
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_alta_excepcion_por_orden_m8(tmp_path, apply):
+    """Reject any order message used as a ladder exception until M8 exists."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    write_registry(registry)
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--orden-message-id",
+        "cualquier-message-id",
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/mimo-v2.6-flash",
+                "opencode|nan/glm5.3-flash",
+            ]
+        ),
+        "--lentes-previstas-motivo",
+        "gate",
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert result.returncode == 2
+    assert (
+        "excepcion M8 no disponible: el registro de ordenes del usuario "
+        "(WOT-2026-369g) aun no existe"
+    ) in result.stderr
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+
+
+def test_wot_2026_183j_acepta_salto_con_motivo_valido(tmp_path):
+    """Accept an eligible later pair when the declared skip reason is valid."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/mimo-v2.6-flash",
+                "opencode|nan/glm5.3-flash",
+            ]
+        ),
+        "--lentes-previstas-motivo",
+        "gate",
+        "--apply",
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 0
+    stored = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert stored["lentes_previstas"] == [
+        "opencode|nan/mimo-v2.6-flash",
+        "opencode|nan/glm5.3-flash",
+    ]
+
+
+def test_wot_2026_183j_legacy_cell_records_author_family_unverifiable(tmp_path):
+    """A deprecated cell warns and records unknown author family, still enforcing order."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/mimo-v2.6-flash",
+                "opencode|nan/glm5.3-flash",
+            ]
+        ),
+        "--lentes-previstas-motivo",
+        "gate",
+        "--apply",
+    )
+    assert result.returncode == 0
+    assert "familia_autor NO VERIFICABLE" in result.stderr
+    stored = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    assert stored["familia_autor"] == "NO VERIFICABLE"
+
+
+def test_wot_2026_183j_hashed_cell_excludes_author_family(tmp_path):
+    """The author family comes from the frozen assignment, never the reviewer."""
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    args = _wot_183c_alta_args()
+    cell_index = args.index("--celda")
+    del args[cell_index : cell_index + 2]
+    args.extend(
+        [
+            "--celda-de",
+            "im",
+            "--orden-message-id",
+            "9c01c011-e0c0-414e-87a7-df5b5c02f32c",
+            "--motivo",
+            "celda canonica",
+            "--lentes-previstas",
+            json.dumps(
+                [
+                    "opencode|nan/deepseek-v4-flash",
+                    "opencode|nan/mimo-v2.6-flash",
+                ]
+            ),
+        ]
+    )
+    result = run_cli(registry, *args, ledger=tmp_path / "ledger.jsonl")
+    assert result.returncode == 0
+    assert "familia_autor NO VERIFICABLE" not in result.stderr
 
 
 @pytest.mark.parametrize("apply", [False, True])
@@ -6016,7 +6211,7 @@ def test_wot146n_alta_rechaza_ticket_distinto_del_brief_real(tmp_path):
     write_registry(registry)
     before = registry.read_bytes()
     args = _wot_183c_alta_args(role="implantacion", with_cell=True)
-    args += ["--lentes-previstas", json.dumps(["lente-a", "lente-b"])]
+    args += ["--lentes-previstas", _WOT_183C_LENSES_JSON]
     args += ["--brief", "diseno/im1/BRIEF_IM1_200a_revision_v1.md", "--apply"]
     result = run_cli(
         registry, *args, ledger=tmp_path / "l.jsonl", roster=tmp_path / "r.json"
@@ -6033,7 +6228,7 @@ def test_wot146n_alta_acepta_ticket_sin_letra(tmp_path, brief_ticket, rc_ok):
     write_registry(registry)
     args = _wot_183c_alta_args(role="implantacion", with_cell=True)
     args[args.index("--ticket") + 1] = "WOT-2026-256"
-    args += ["--lentes-previstas", json.dumps(["lente-a", "lente-b"])]
+    args += ["--lentes-previstas", _WOT_183C_LENSES_JSON]
     args += ["--brief", f"diseno/im/BRIEF_IM417_{brief_ticket}_v1.md"]  # dry-run
     result = run_cli(
         registry, *args, ledger=tmp_path / "l.jsonl", roster=tmp_path / "r.json"
