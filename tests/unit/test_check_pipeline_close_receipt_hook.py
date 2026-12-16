@@ -424,6 +424,7 @@ def test_real_end_to_end_ensayo_receipt_then_blocking_push(
     monkeypatch.setattr(
         check_presuite, "_step_commands", lambda *args: green_observations
     )
+    original_now = check_presuite._now
     monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:02:00+00:00")
     assert (
         check_presuite.run_ps(
@@ -436,6 +437,7 @@ def test_real_end_to_end_ensayo_receipt_then_blocking_push(
         )
         == 0
     )
+    monkeypatch.setattr(check_presuite, "_now", original_now)
 
     suite_record = work / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
     suite_record.parent.mkdir(parents=True, exist_ok=True)
