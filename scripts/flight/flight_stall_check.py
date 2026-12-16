@@ -265,6 +265,7 @@ OWNED_PREFIXES = (
     "co-sin-asentar",
     "im-sin-asentar",
     "dependiente-elegible-",
+    "asiento-generalizado-",
     "hueco-puestos",
     "hueco-ocioso-",
     "obligaciones-",
@@ -295,6 +296,7 @@ DETECTOR_NAMES += ("indexador",)
 DETECTOR_NAMES += ("obligaciones-citadas",)
 DETECTOR_NAMES += ("im-tr-parado",)
 DETECTOR_NAMES += ("dependientes-elegibles",)
+DETECTOR_NAMES += ("asiento-generalizado-ciego",)
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
 ESPERA_WAIT_THRESHOLD_S = 2 * 60 * 60
@@ -4979,6 +4981,73 @@ def check_dependientes_elegibles(out, st):  # noqa: C901 - cruza tres superficie
     return found
 
 
+def _generalized_declared_residue(session):
+    """Before: fila de registry; During: lee el residuo que el propio hilo
+    declaro antes de intentar asentarse (mismas claves tolerantes que
+    _generalized_preconditions ya usa para sus propios campos); After:
+    devuelve la lista de elementos declarados o ``[]`` sin inventar ninguno."""
+    if not isinstance(session, dict):
+        return []
+    for key in ("residuo", "residuo_fichado", "elementos_residuo"):
+        value = session.get(key)
+        if isinstance(value, (list, tuple, set)):
+            return list(value)
+    return []
+
+
+def check_asiento_generalizado(out, st):  # noqa: C901 - cruza registry, espera y backlog en solo lectura
+    """Before: registry y backlog son legibles; During: para cada sesion viva
+    que cumple P10 (sin trabajo avanzable), aplica el gate de residuo de
+    WOT-2026-146v via generalized_seat_decision; After: devuelve hallazgos
+    AVISO/URGENTE (la clausula v-02, antes invisible, pasa a observable) sin
+    mutar ninguna superficie."""
+    del st
+    root = _generalized_project_root()
+    if root is None:
+        out["asiento_generalizado_ciego"] = "root no resoluble"
+        return []
+    bound, error = ensure_bound(root)
+    if not bound:
+        out["asiento_generalizado_ciego"] = error or "ticket_prefix no enlazado"
+        return []
+    sessions = _generalized_registry_sessions()
+    if sessions is None:
+        out["asiento_generalizado_ciego"] = "registry no medido"
+        return []
+    observations = read_espera_observations(root)
+    found = []
+    for session in sessions:
+        if not _generalized_session_is_live(session):
+            continue
+        if not is_sin_trabajo_avanzable(session, observations):
+            continue
+        ticket = _generalized_session_ticket(session)
+        if not ticket:
+            continue
+        elements = _generalized_declared_residue(session)
+        decision = generalized_seat_decision(root, session, elements)
+        if (
+            decision["status"] == "BLOQUEADA"
+            and decision.get("reason") == "residuo incompleto"
+        ):
+            found.append(
+                (
+                    f"asiento-generalizado-bloqueado-residuo-{ticket}",
+                    "URGENTE",
+                    f"Asiento generalizado bloqueado por residuo incompleto: {ticket}",
+                )
+            )
+        elif decision["status"] == "ASENTADA":
+            found.append(
+                (
+                    f"asiento-generalizado-elegible-{ticket}",
+                    "AVISO",
+                    f"Asiento generalizado elegible sin LISTO: {ticket}",
+                )
+            )
+    return found
+
+
 def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrato
     """Detect active IM/TR sessions whose integration is not settled.
 
@@ -5475,6 +5544,7 @@ def _detect(out, st, only=None):
         "im-sin-asentar": lambda: check_im_sin_asentar(out, st),
         "im-tr-parado": lambda: check_im_tr_parado(out, st),
         "dependientes-elegibles": lambda: check_dependientes_elegibles(out, st),
+        "asiento-generalizado-ciego": lambda: check_asiento_generalizado(out, st),
         "l6": lambda: check_l6(out),
         "p8-sin-tr": lambda: check_p8_sin_tr(out, st),
         "obligaciones-citadas": lambda: check_obligaciones_citadas(out, st),
@@ -5568,6 +5638,7 @@ def _reconcile(ca, out, found, a):
         "hueco-ocioso-": out.get("hueco_puestos_ciego"),
         "obligaciones-": out.get("obligaciones_ciego"),
         "dependiente-elegible-": out.get("dependientes_elegibles_ciego"),
+        "asiento-generalizado-": out.get("asiento_generalizado_ciego"),
     }
     if out.get("ocio_con_cola_ciego"):
         blind["ocio-con-cola"] = True

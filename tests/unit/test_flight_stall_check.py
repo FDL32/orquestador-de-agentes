@@ -2765,9 +2765,10 @@ def test_m03_resto_de_detectores_sigue_registrado_igual(box):
         "l6",
         "indexador",
         "dependientes-elegibles",
+        "asiento-generalizado-ciego",
     }
     assert set(box.m.DETECTOR_NAMES) == expected
-    assert len(box.m.DETECTOR_NAMES) == len(expected) == 18
+    assert len(box.m.DETECTOR_NAMES) == len(expected) == 19
 
 
 def test_m04_estado_con_eventos_abiertos_retirados_se_resuelven_y_otros_siguen_abiertos(
@@ -4361,6 +4362,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
         "l6",
         "indexador",
         "dependientes-elegibles",
+        "asiento-generalizado-ciego",
     }
     cases = [
         ("ACTIVO", {"enabled": True, "chat_ids": [111]}, None, []),
@@ -4398,7 +4400,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
             == 0
         )
         assert [call[0][0] for call in calls] == expected_keys
-        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 18
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 19
 
 
 def test_wot248a_tick_sin_marcador_es_identico_a_base_real(
@@ -11310,3 +11312,176 @@ def test_wot146v_f4_ciego_no_reconcilia_aviso_previo(box, monkeypatch):
     assert out["dependientes_elegibles_ciego"] == "registry no medido"
     box.m._reconcile(box.ca, out, found, types.SimpleNamespace(dry_run=False))
     assert "event:dependiente-elegible-WOT-2026-201a-WOT-2026-202a" in box.ca_state()
+
+
+def test_wot420a_f01_cableado_en_detect_test_detector_y_reconcile(box):
+    """Before: el tick conoce el detector generalizado; During: lo prueba y valida;
+    After: las tres superficies del detector siguen accesibles y autoconsistentes."""
+    assert "asiento-generalizado-ciego" in box.m.DETECTOR_NAMES
+    assert "asiento-generalizado-" in box.m.OWNED_PREFIXES
+    result = box.tick("--test-detector", "asiento-generalizado-ciego")
+    assert result.rc == 0
+    assert "test-detector: asiento-generalizado-ciego" in result.out
+    assert box.tick("--self-check", ops=False).rc == 0
+
+
+def test_wot420a_f02_llamador_real_distingue_dos_residuos(box, monkeypatch):
+    """Before: dos sesiones P10 llegan desde el registry; During: se evalúan con
+    residuos distintos; After: solo la incompleta produce URGENTE y ambas quedan nombradas."""
+    destino = _wot146v_bind(box, monkeypatch)
+    now = time.time()
+    sessions = [
+        _wot146v_session(
+            now,
+            session_id="thread-420a-xxx",
+            ticket="WOT-2026-XXXa",
+            residuo=["WOT-2026-XXXa"],
+            status="EN_CURSO",
+        ),
+        _wot146v_session(
+            now,
+            session_id="thread-420a-yyy",
+            ticket="WOT-2026-YYYa",
+            residuo=["WOT-2026-YYYa"],
+            status="EN_CURSO",
+        ),
+    ]
+    _wot146v_registry(box, sessions)
+    (destino / ".agent" / "runtime" / "espera_observations.json").write_text(
+        "\n".join(
+            json.dumps({"session_id": session["threadId"], "marker_type": "NADA"})
+            for session in sessions
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _wot146v_write_backlog(
+        destino,
+        [
+            "| Alta | WOT-2026-XXXa | elemento-xxx | code | pending | WOT-2026-900a | test | condition:liberado |"
+        ],
+    )
+
+    found = box.m.check_asiento_generalizado({}, {})
+
+    assert {item[0] for item in found} == {
+        "asiento-generalizado-elegible-WOT-2026-XXXa",
+        "asiento-generalizado-bloqueado-residuo-WOT-2026-YYYa",
+    }
+    assert (
+        "asiento-generalizado-elegible-WOT-2026-XXXa",
+        "AVISO",
+        "Asiento generalizado elegible sin LISTO: WOT-2026-XXXa",
+    ) in found
+    assert any(
+        key == "asiento-generalizado-bloqueado-residuo-WOT-2026-YYYa"
+        and level == "URGENTE"
+        and "YYYa" in message
+        for key, level, message in found
+    )
+
+
+@pytest.mark.parametrize(
+    "residue,expected_urgent",
+    [
+        (["WOT-2026-430a"], False),
+        ([], True),
+    ],
+)
+def test_wot420a_f03_v02_observable_en_detect(
+    box, monkeypatch, residue, expected_urgent
+):
+    """Before: el detector recibe una sesión P10; During: corre el camino de
+    ``_detect``; After: solo el caso sin residuo emite URGENTE con el ticket exacto."""
+    destino = _wot146v_bind(box, monkeypatch)
+    now = time.time()
+    ticket = "WOT-2026-430a"
+    session = _wot146v_session(
+        now,
+        session_id="thread-420a-f03",
+        ticket=ticket,
+        residuo=residue,
+        status="EN_CURSO",
+    )
+    _wot146v_registry(box, [session])
+    (destino / ".agent" / "runtime" / "espera_observations.json").write_text(
+        json.dumps({"session_id": session["threadId"], "marker_type": "NADA"}) + "\n",
+        encoding="utf-8",
+    )
+    if residue:
+        _wot146v_write_backlog(
+            destino,
+            [
+                f"| Alta | {ticket} | elemento | code | pending | WOT-2026-900a | test | condition:liberado |"
+            ],
+        )
+
+    found, broken = box.m._detect({}, {}, only="asiento-generalizado-ciego")
+
+    assert broken is False
+    urgent = [item for item in found if item[1] == "URGENTE"]
+    assert bool(urgent) is expected_urgent
+    if expected_urgent:
+        assert urgent[0][0] == "asiento-generalizado-bloqueado-residuo-WOT-2026-430a"
+
+
+@pytest.mark.parametrize("blind_case", ["registry", "root"])
+def test_wot420a_f04_ciego_no_reconcilia_aviso_previo(box, monkeypatch, blind_case):
+    """Before: existe un AVISO previo; During: registry o root queda ilegible;
+    After: el detector falla cerrado y la reconciliación conserva el AVISO."""
+    _wot146v_bind(box, monkeypatch)
+    key = "asiento-generalizado-bloqueado-residuo-WOT-2026-440a"
+    box.ca.event(key, "URGENTE", None, "active", False, False, owner="stall")
+    if blind_case == "registry":
+        monkeypatch.setattr(box.m, "_generalized_registry_sessions", lambda: None)
+        expected_cause = "registry no medido"
+    else:
+        monkeypatch.setattr(box.m, "_generalized_project_root", lambda: None)
+        expected_cause = "root no resoluble"
+
+    out = {}
+    found = box.m.check_asiento_generalizado(out, {})
+
+    assert found == []
+    assert out["asiento_generalizado_ciego"] == expected_cause
+    box.m._reconcile(box.ca, out, found, types.SimpleNamespace(dry_run=False))
+    assert f"event:{key}" in box.ca_state()
+
+
+def test_wot420a_f05_detector_solo_lectura(box, monkeypatch):
+    """Before: registry y backlog están preparados; During: se espían sus
+    escrituras reales y el canal de alertas; After: el detector no invoca ninguna."""
+    destino = _wot146v_bind(box, monkeypatch)
+    now = time.time()
+    ticket = "WOT-2026-450a"
+    session = _wot146v_session(
+        now,
+        session_id="thread-420a-f05",
+        ticket=ticket,
+        residuo=[],
+        status="EN_CURSO",
+    )
+    _wot146v_registry(box, [session])
+    (destino / ".agent" / "runtime" / "espera_observations.json").write_text(
+        json.dumps({"session_id": session["threadId"], "marker_type": "NADA"}) + "\n",
+        encoding="utf-8",
+    )
+    _wot146v_write_backlog(destino, [])
+    registry = box.m.CFG.registry.resolve()
+    backlog = (destino / ".agent" / "collaboration" / "backlog.md").resolve()
+    writes = []
+    real_write_text = Path.write_text
+
+    def spy_write_text(path, *args, **kwargs):
+        if path.resolve() in {registry, backlog}:
+            writes.append(path.resolve())
+        return real_write_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", spy_write_text)
+    events = []
+    monkeypatch.setattr(box.ca, "event", lambda *args, **kwargs: events.append(args))
+
+    box.m.check_asiento_generalizado({}, {})
+
+    assert writes == []
+    assert events == []
