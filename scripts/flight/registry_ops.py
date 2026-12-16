@@ -4,9 +4,9 @@
 Before: ``--registry`` apunta a un JSON legible con ``sessions`` como lista de
     diccionarios, y los subcomandos de escritura reciben ``--by`` y ``--reason``.
 During: valida altas, asientos y notas en modo dry-run o, con ``--apply``, toma
-    el lock del sistema, abre/normaliza el ledger, lee y muta, estampa
-    ``actualizado``, escribe el ledger con flush pero sin fsync, rota backups y
-    escribe el registry via temporal con fsync del fichero antes del replace,
+    el lock del sistema, comprueba el roster dentro de la seccion critica,
+    abre/normaliza el ledger, lee y muta, estampa ``actualizado``, escribe el
+    ledger con flush pero sin fsync, rota backups y escribe el registry via temporal con fsync del fichero antes del replace,
     todo antes de liberar el lock. Ningun fsync cubre el directorio contenedor.
     Los locks usan ``msvcrt`` en
     Windows y ``fcntl`` en POSIX.
@@ -77,8 +77,11 @@ def _load_coordination_module():
         from scripts import run_pytest_safe
 
         return run_pytest_safe
-    except ModuleNotFoundError:
+    except (ImportError, ModuleNotFoundError):
         path = Path(__file__).resolve().parents[1] / "run_pytest_safe.py"
+        project_root = Path(__file__).resolve().parents[2]
+        if str(project_root) not in sys.path:
+            sys.path.insert(0, str(project_root))
         spec = importlib.util.spec_from_file_location(
             "_registry_coordination_run_pytest_safe", path
         )
@@ -165,6 +168,7 @@ OPTIONAL_FIELDS = (
     "brief",
     "ticket",
     "generation",
+    "claim_expires_at",
     "launched_by",
     "worktree",
     "celda",
@@ -403,6 +407,154 @@ def _now():
     return datetime.now().astimezone().isoformat()
 
 
+def _parse_claim_expires_at(value):
+    """Parsea la frontera de expiracion opcional de un claim de alta.
+
+    Before: ``value`` es ``None`` o una fecha ISO-8601 con zona horaria.
+    During: normaliza ``Z`` a ``+00:00`` y rechaza fechas ambiguas o ilegibles.
+    After: retorna un ``datetime`` aware o ``None``; los errores son rc 2 y no
+        permiten que un claim con expiracion indeterminada bloquee o se consuma.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise RegistryError(
+            "claim_expires_at debe ser una fecha ISO8601 timezone-aware",
+            RC_INVALID,
+        )
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise RegistryError(
+            "claim_expires_at debe ser una fecha ISO8601 timezone-aware",
+            RC_INVALID,
+        ) from exc
+    if parsed.tzinfo is None:
+        raise RegistryError(
+            "claim_expires_at debe ser una fecha ISO8601 timezone-aware",
+            RC_INVALID,
+        )
+    return parsed
+
+
+def _claim_now():
+    """Obtiene el instante de evaluacion del claim desde el reloj central.
+
+    Before: ``_now`` devuelve el timestamp productivo o un reloj de fixture.
+    During: parsea el timestamp con zona horaria para compararlo con la
+        expiracion del claim.
+    After: retorna un ``datetime`` aware sin dormir ni mutar estado.
+    """
+    try:
+        parsed = datetime.fromisoformat(_now().replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise RegistryError("reloj invalido para evaluar claim", RC_INVALID) from exc
+    if parsed.tzinfo is None:
+        raise RegistryError("reloj invalido para evaluar claim", RC_INVALID)
+    return parsed
+
+
+def _claim_is_active(item, now=None):
+    """Decide si una fila conserva el bloqueo de su claim de alta.
+
+    Before: ``item`` es una sesion y ``now`` es opcionalmente el instante ya
+        medido para una validacion completa del registry.
+    During: aplica el predicado canonico de activa y libera el claim en la
+        frontera inclusiva ``now >= claim_expires_at``.
+    After: retorna ``True`` solo si la fila bloquea una nueva alta; nunca
+        elimina ni modifica la evidencia historica.
+    """
+    if not _IS_ACTIVA(item.get("status")):
+        return False
+    expiry = _parse_claim_expires_at(item.get("claim_expires_at"))
+    if expiry is None:
+        return True
+    return (now or _claim_now()) < expiry
+
+
+def _claim_key(item):
+    """Construye la identidad minima declarada de un claim de alta."""
+    ticket = item.get("ticket")
+    return (
+        ticket.casefold() if isinstance(ticket, str) else ticket,
+        item.get("role"),
+        item.get("threadId"),
+        item.get("generation"),
+    )
+
+
+def _validate_active_claims(data):
+    """Rechaza duplicados activos de ticket/rol en el registry existente.
+
+    Before: ``data`` tiene ``sessions`` y cada fila ya paso la forma comun.
+    During: cuenta solo filas con ticket, rol valido y claim no expirado.
+    After: retorna ``None`` si cada ticket/rol activo es unico; un duplicado
+        visible produce rc 2 con un mensaje claro y conserva el fichero intacto.
+    """
+    now = _claim_now()
+    seen = {}
+    for item in data["sessions"]:
+        ticket = item.get("ticket")
+        role = item.get("role")
+        if not isinstance(ticket, str) or not ticket.strip() or not role:
+            continue
+        if not _claim_is_active(item, now):
+            continue
+        key = (ticket.casefold(), role)
+        previous = seen.get(key)
+        if previous is not None:
+            raise RegistryError(
+                "registry invalido: ticket/rol duplicado="
+                f"{ticket}/{role} (codes={previous['code']},{item['code']})",
+                RC_INVALID,
+            )
+        seen[key] = item
+
+
+def _validate_alta_claim(data, item):
+    """Reserva la identidad de una alta contra el snapshot leido bajo lock.
+
+    Before: ``data`` es el registry que se va a escribir y ``item`` ya tiene
+        ticket, rol, threadId y generacion normalizados.
+    During: rechaza threadId repetido y cualquier ticket/rol activo incompatible;
+        la identidad completa se mantiene en los campos existentes, sin crear
+        un segundo identificador de sesion.
+    After: retorna ``None`` cuando la reserva es valida; un rechazo no muta
+        ``data`` y deja observable si el claim ya fue consumido o esta ocupado.
+    """
+    claim = _claim_key(item)
+    thread_id = claim[2]
+    for existing in data["sessions"]:
+        if existing.get("threadId") == thread_id:
+            raise RegistryError(
+                "claim ya consumido: "
+                f"ticket={claim[0]} role={claim[1]} threadId={claim[2]} "
+                f"generation={claim[3]}",
+                RC_CONFLICT,
+            )
+
+    ticket, role = claim[:2]
+    if not isinstance(ticket, str) or not ticket.strip():
+        return
+    now = _claim_now()
+    for existing in data["sessions"]:
+        existing_ticket = existing.get("ticket")
+        if (
+            not isinstance(existing_ticket, str)
+            or existing_ticket.casefold() != ticket.casefold()
+            or existing.get("role") != role
+            or not _claim_is_active(existing, now)
+        ):
+            continue
+        raise RegistryError(
+            "claim activo incompatible: "
+            f"ticket={ticket} role={role} "
+            f"threadId={existing.get('threadId')} "
+            f"generation={existing.get('generation')}",
+            RC_CONFLICT,
+        )
+
+
 def _lock_try(handle):
     """Intenta bloquear el byte cero sin bloquear el proceso.
 
@@ -495,8 +647,9 @@ def _read_registry(path):
     """Lee y valida la estructura comun del registry.
 
     Before: ``path`` debe ser un fichero JSON candidato.
-    During: lee UTF-8, parsea JSON y comprueba que ``sessions`` sea lista y que
-        cada entrada sea diccionario con ``code``.
+    During: lee UTF-8, parsea JSON y comprueba que ``sessions`` sea lista, que
+        cada entrada sea diccionario con ``code``, y que los claims activos no
+        dupliquen threadId o el par ticket/rol.
     After: retorna el diccionario validado; cualquier fallo se convierte en rc 2.
     """
     try:
@@ -527,6 +680,7 @@ def _read_registry(path):
                     f"registry invalido: threadId duplicado={thread_id}", RC_INVALID
                 )
             seen_threads.add(thread_id)
+    _validate_active_claims(data)
     return data
 
 
@@ -711,12 +865,14 @@ def _apply_change(
 ):
     """Ejecuta una mutacion bajo lock, backup, escritura y ledger.
 
-    Before: ``path`` existe, ``roster`` pasa el gate y ``mutate`` puede modificar
-        un registry validado; ``change/detail`` describen la fila de ledger.
-    During: aplica el gate antes del lock, abre/normaliza el ledger dentro del
-        lock, lee+valida+muta, estampa ``actualizado``, escribe la fila real del
-        ledger con flush, rota backups y despues escribe atomicamente el registry,
-        manteniendo el mismo handle hasta liberar el lock.
+    Before: ``path`` existe, ``roster`` identifica el gate y ``mutate`` puede
+        modificar un registry validado; ``change/detail`` describen la fila de
+        ledger.
+    During: adquiere primero el lock y aplica el gate dentro de esa seccion,
+        abre/normaliza el ledger, lee+valida+muta, estampa ``actualizado``,
+        escribe la fila real del ledger con flush, rota backups y despues escribe
+        atomicamente el registry, manteniendo el mismo handle hasta liberar el
+        lock.
     After: el registry se escribe via temporal con fsync del fichero antes del
         replace; el ledger queda enviado al sistema operativo con flush, pero
         sin fsync. Ningun fsync cubre el directorio contenedor. Esto garantiza
@@ -732,9 +888,9 @@ def _apply_change(
         la mutacion SI se aplico. Los fallos anteriores al commit conservan su
         codigo propio. Los errores de adquisicion del lock retornan rc 5.
     """
-    _check_roster_gate(roster)
     lock_path = path.with_name(path.name + ".lock")
     with _RegistryLock(lock_path) as lock:
+        _check_roster_gate(roster)
         ledger_handle = _open_ledger(ledger)
         try:
             data = _read_registry(path)
@@ -767,15 +923,17 @@ def _session_for_alta(args, data):  # noqa: C901
     """Construye y valida la nueva sesion de alta.
 
     Before: ``args`` contiene los seis campos obligatorios y ``data`` es valido.
-    During: rechaza code duplicado, conserva opcionales explicitamente dados y
-        aplica el recibo detectivo de quota_gate; IM y TR bloquean rc no cero sin waiver.
+    During: rechaza code/threadId y claims activos duplicados, conserva opcionales
+        explicitamente dados y aplica el recibo detectivo de quota_gate; IM y TR
+        bloquean rc no cero sin waiver.
     After: retorna el diccionario listo para anadir o lanza rc 2/4. Dry-run y
         apply comparten esta validacion; el campo es opcional para otros roles.
     """
     _validate_role(args.role)
     if _find_session(data, args.code) is not None:
         raise RegistryError(
-            f"sesion duplicada: code={args.code} ya existe", RC_CONFLICT
+            f"claim ya consumido: sesion duplicada: code={args.code} ya existe",
+            RC_CONFLICT,
         )
     item = {
         "code": args.code,
@@ -787,7 +945,7 @@ def _session_for_alta(args, data):  # noqa: C901
     }
     _check_cierre_no_canonico(item["role"], item["status"], item["started"])
     for field in OPTIONAL_FIELDS:
-        value = getattr(args, field)
+        value = getattr(args, field, None)
         if value is not None:
             if field == "celda":
                 value = _parse_json_field(value, field, dict)
@@ -808,6 +966,8 @@ def _session_for_alta(args, data):  # noqa: C901
             raise RegistryError(
                 "--ticket no coincide con el ticket declarado en --brief", RC_INVALID
             )
+    _parse_claim_expires_at(item.get("claim_expires_at"))
+    _validate_alta_claim(data, item)
     celda_de = getattr(args, "celda_de", None)
     if celda_de is not None and args.celda is not None:
         raise RegistryError(

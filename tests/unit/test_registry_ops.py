@@ -645,7 +645,7 @@ def test_alta_dry_run_prints_session_without_writing(tmp_path):
         "--started",
         "now",
         "--status",
-        "ACTIVE",
+        "ACTIVA",
         "--nota",
         "hello",
         "--by",
@@ -724,6 +724,269 @@ def test_alta_rejects_duplicate_code(tmp_path):
     )
     assert result.returncode == 4
     assert "sesion duplicada" in result.stderr
+
+
+def test_alta_claim_persists_identity_and_repeated_consumption_is_explicit(
+    tmp_path,
+):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(registry)
+    args = [
+        "alta",
+        "--code",
+        "IM-CLAIM-1",
+        "--role",
+        "orquestadora",
+        "--slot",
+        "slot-claim",
+        "--thread-id",
+        "thread-claim-1",
+        "--started",
+        "2026-12-16T10:00:00+00:00",
+        "--status",
+        "ACTIVA",
+        "--ticket",
+        "WOT-2026-387c",
+        "--generation",
+        "7",
+        "--by",
+        "test",
+        "--reason",
+        "claim",
+        "--apply",
+    ]
+
+    first = run_cli(registry, *args, ledger=ledger)
+    second = run_cli(registry, *args, ledger=ledger)
+
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 4
+    assert "claim ya consumido" in second.stderr
+    sessions = json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+    assert len(sessions) == 1
+    assert {
+        key: sessions[0][key] for key in ("ticket", "role", "threadId", "generation")
+    } == {
+        "ticket": "WOT-2026-387c",
+        "role": "orquestadora",
+        "threadId": "thread-claim-1",
+        "generation": "7",
+    }
+
+
+def test_alta_rejects_incompatible_active_ticket_role_claim(tmp_path):
+    registry = tmp_path / "registry.json"
+    write_registry(
+        registry,
+        [
+            {
+                **session("IM-CLAIM-OLD"),
+                "role": "orquestadora",
+                "ticket": "WOT-2026-387c",
+                "generation": "1",
+                "status": "ACTIVA",
+            }
+        ],
+    )
+    result = run_cli(
+        registry,
+        "alta",
+        "--code",
+        "IM-CLAIM-NEW",
+        "--role",
+        "orquestadora",
+        "--slot",
+        "slot-claim-new",
+        "--thread-id",
+        "thread-claim-new",
+        "--started",
+        "2026-12-16T10:00:00+00:00",
+        "--status",
+        "ACTIVA",
+        "--ticket",
+        "WOT-2026-387c",
+        "--generation",
+        "2",
+        "--by",
+        "test",
+        "--reason",
+        "claim-conflict",
+    )
+
+    assert result.returncode == 4
+    assert "claim activo incompatible" in result.stderr
+    assert len(json.loads(registry.read_text(encoding="utf-8"))["sessions"]) == 1
+
+
+def test_alta_expired_claim_releases_at_exact_clock_boundary_without_erasing_evidence(
+    tmp_path, monkeypatch
+):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    write_registry(
+        registry,
+        [
+            {
+                **session("IM-CLAIM-EXPIRED"),
+                "role": "orquestadora",
+                "ticket": "WOT-2026-387c",
+                "generation": "1",
+                "claim_expires_at": "2026-12-16T10:00:00+00:00",
+                "status": "ACTIVA",
+            }
+        ],
+    )
+    roster = tmp_path / "roster.json"
+    write_roster(roster)
+    monkeypatch.setattr(
+        _REGISTRY_OPS_MODULE,
+        "_now",
+        lambda: "2026-12-16T10:00:00+00:00",
+    )
+    result = _REGISTRY_OPS_MODULE.main(
+        [
+            "alta",
+            "--code",
+            "IM-CLAIM-NEW",
+            "--role",
+            "orquestadora",
+            "--slot",
+            "slot-claim-new",
+            "--thread-id",
+            "thread-claim-new",
+            "--started",
+            "2026-12-16T10:00:00+00:00",
+            "--status",
+            "ACTIVA",
+            "--ticket",
+            "WOT-2026-387c",
+            "--generation",
+            "2",
+            "--by",
+            "test",
+            "--reason",
+            "claim-expired",
+            "--apply",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--roster",
+            str(roster),
+        ]
+    )
+
+    assert result == 0
+    sessions = json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+    assert [item["code"] for item in sessions] == [
+        "IM-CLAIM-EXPIRED",
+        "IM-CLAIM-NEW",
+    ]
+    assert sessions[0]["claim_expires_at"] == "2026-12-16T10:00:00+00:00"
+
+
+def test_registry_rejects_duplicate_active_ticket_role_claim_clearly(tmp_path):
+    registry = tmp_path / "registry.json"
+    write_registry(
+        registry,
+        [
+            {
+                **session("IM-CLAIM-1"),
+                "role": "orquestadora",
+                "ticket": "WOT-2026-387c",
+                "generation": "1",
+                "status": "ACTIVA",
+            },
+            {
+                **session("IM-CLAIM-2"),
+                "role": "orquestadora",
+                "threadId": "thread-claim-2",
+                "ticket": "WOT-2026-387c",
+                "generation": "2",
+                "status": "ACTIVA",
+            },
+        ],
+    )
+    result = run_cli(
+        registry,
+        "nota",
+        "--code",
+        "IM-CLAIM-1",
+        "--nota",
+        "no debe escribir",
+        "--by",
+        "test",
+        "--reason",
+        "duplicate-claim",
+    )
+
+    assert result.returncode == 2
+    assert "ticket/rol duplicado" in result.stderr
+
+
+def test_alta_roster_gate_runs_inside_registry_lock(tmp_path, monkeypatch):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry)
+    write_roster(roster)
+    events = []
+
+    class TrackingLock:
+        def __init__(self, path):
+            self.path = path
+            self.committed = False
+
+        def __enter__(self):
+            events.append("lock-enter")
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            events.append("lock-exit")
+            return None
+
+    def gate(_roster):
+        assert events == ["lock-enter"]
+        events.append("gate")
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_RegistryLock", TrackingLock)
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_check_roster_gate", gate)
+    result = _REGISTRY_OPS_MODULE.main(
+        [
+            "alta",
+            "--code",
+            "IM-CLAIM-LOCK",
+            "--role",
+            "orquestadora",
+            "--slot",
+            "slot-claim-lock",
+            "--thread-id",
+            "thread-claim-lock",
+            "--started",
+            "2026-12-16T10:00:00+00:00",
+            "--status",
+            "ACTIVA",
+            "--ticket",
+            "WOT-2026-387c",
+            "--generation",
+            "1",
+            "--by",
+            "test",
+            "--reason",
+            "lock-order",
+            "--apply",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--roster",
+            str(roster),
+        ]
+    )
+
+    assert result == 0
+    assert events == ["lock-enter", "gate", "lock-exit"]
 
 
 def test_asiento_dry_run_changes_only_transition_fields(tmp_path):
