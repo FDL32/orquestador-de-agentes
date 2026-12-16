@@ -2764,9 +2764,10 @@ def test_m03_resto_de_detectores_sigue_registrado_igual(box):
         "busqueda-huerfana",
         "l6",
         "indexador",
+        "dependientes-elegibles",
     }
     assert set(box.m.DETECTOR_NAMES) == expected
-    assert len(box.m.DETECTOR_NAMES) == len(expected) == 17
+    assert len(box.m.DETECTOR_NAMES) == len(expected) == 18
 
 
 def test_m04_estado_con_eventos_abiertos_retirados_se_resuelven_y_otros_siguen_abiertos(
@@ -4359,6 +4360,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
         "busqueda-huerfana",
         "l6",
         "indexador",
+        "dependientes-elegibles",
     }
     cases = [
         ("ACTIVO", {"enabled": True, "chat_ids": [111]}, None, []),
@@ -4396,7 +4398,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
             == 0
         )
         assert [call[0][0] for call in calls] == expected_keys
-        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 17
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 18
 
 
 def test_wot248a_tick_sin_marcador_es_identico_a_base_real(
@@ -11188,3 +11190,15 @@ def test_wot146v_v09_reutiliza_helpers_y_no_duplica_regex(box):
     assert "_validate_reactivation" in source
     assert "_require(_DEPENDS_ON_ID_RE)" in source
     assert 're.compile(rf"(?<![\\w-])' not in source
+
+
+def test_wot146v_cableado_en_detect_y_test_detector(box):
+    """El detector nuevo esta en DETECTOR_NAMES, igual que sus hermanos
+    (hueco-puestos, co-sin-asentar, im-sin-asentar): accesible por
+    --test-detector y por el tick normal (--self-check), sin una segunda
+    ruta de invocacion paralela al ciclo ya cableado de ``_detect``."""
+    assert "dependientes-elegibles" in box.m.DETECTOR_NAMES
+    result = box.tick("--test-detector", "dependientes-elegibles")
+    assert result.rc == 0
+    assert "test-detector: dependientes-elegibles" in result.out
+    assert box.tick("--self-check", ops=False).rc == 0

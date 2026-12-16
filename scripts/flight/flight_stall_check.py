@@ -293,6 +293,7 @@ DETECTOR_NAMES += ("l6",)
 DETECTOR_NAMES += ("indexador",)
 DETECTOR_NAMES += ("obligaciones-citadas",)
 DETECTOR_NAMES += ("im-tr-parado",)
+DETECTOR_NAMES += ("dependientes-elegibles",)
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
 ESPERA_WAIT_THRESHOLD_S = 2 * 60 * 60
@@ -5486,18 +5487,6 @@ def _detect(out, st, only=None):
         fn = detectors[name]
         try:
             found += fn()
-        except Exception as exc:
-            broke = True
-            found.append(
-                (
-                    "detector-roto",
-                    "AVISO",
-                    f"Un detector de paradas fallo: {str(exc)[:80]}",
-                )
-            )
-    if only is None:
-        try:
-            found += check_dependientes_elegibles(out, st)
         except Exception as exc:
             broke = True
             found.append(
