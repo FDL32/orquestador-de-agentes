@@ -275,30 +275,25 @@ def test_tick_order_self_check_missing_flight_dir_is_marked(
     )
 
 
-def test_tick_order_stale_date_path_is_marked_instead_of_emitted(
+def test_real_flight_start_date_does_not_reject_current_heartbeat_path(
     tmp_path: Path,
 ) -> None:
-    """WOT-2026-399a h-02: mark a path from the previous tick date."""
+    """WOT-2026-399a P38: flight start date is not the heartbeat date."""
 
     roster = _from_template_roster(tmp_path)
-    template = tmp_path / "stale-date-template.md"
-    source = LATIDO_TEMPLATE.read_text(encoding="utf-8")
-    template.write_text(source, encoding="utf-8")
     out = tmp_path / "latido.md"
-    stale = tmp_path / "LATIDO_CO-99_20261215.md"
 
-    args = _from_template_args(tmp_path, roster, out, template=template)
-    args[args.index("--flight-dir") + 1] = str(tmp_path / "flight-20261216")
-    args[args.index("--latido-coordinadora") + 1] = str(stale)
+    args = _from_template_args(tmp_path, roster, out)
+    args[args.index("--flight-dir") + 1] = str(tmp_path / "flight" / "vuelo-20261026b")
+    args[args.index("--latido-coordinadora") + 1] = str(
+        tmp_path / "LATIDO_CO-343_v1_20261216.md"
+    )
     command = [sys.executable, str(ROOT / "scripts/flight/render_latido.py"), *args]
     result = subprocess.run(command, capture_output=True, check=False)
 
     rendered = out.read_text(encoding="utf-8")
     assert result.returncode == 0, result.stdout.decode("utf-8")
-    assert "ORDEN NO VALIDADA: ruta de fecha 20261215" in rendered
-    assert not any(
-        line.startswith("C:") and str(stale) in line for line in rendered.splitlines()
-    )
+    assert "ORDEN NO VALIDADA" not in rendered
 
 
 def test_from_template_d02_missing_marker_value_is_fail_closed(

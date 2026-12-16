@@ -1312,7 +1312,7 @@ def _read_template_source(template: Path) -> tuple[str, str, list[str]]:
     return text, hashlib.sha256(raw).hexdigest()[:12], markers
 
 
-def _validate_rendered_tick_orders(text: str) -> str:  # noqa: C901
+def _validate_rendered_tick_orders(text: str) -> str:
     """Mark tick commands that cannot be copied and executed safely.
 
     Before: ``text`` is a fully interpolated heartbeat containing the two
@@ -1323,19 +1323,9 @@ def _validate_rendered_tick_orders(text: str) -> str:  # noqa: C901
     explicit diagnostic, leaving narrative text and valid orders unchanged.
     """
 
-    date_pattern = re.compile(r"(?<!\d)(\d{8})(?!\d)")
     order_pattern = re.compile(r"(?<!\S)--[a-z0-9-]+(?:=|\s|$)")
     lines = text.splitlines(keepends=True)
     in_tick = False
-    current_date: str | None = None
-    for line in lines:
-        if "--flight-dir" in line:
-            match = re.search(r"--flight-dir(?:=|\s+)(\S+)", line)
-            if match:
-                dates = date_pattern.findall(match.group(1))
-                if dates:
-                    current_date = dates[-1]
-                    break
     output: list[str] = []
     for line in lines:
         stripped = line.strip()
@@ -1358,13 +1348,6 @@ def _validate_rendered_tick_orders(text: str) -> str:  # noqa: C901
             missing = [flag for flag in required_flags if flag not in present_flags]
             if missing:
                 problems.append(f"falta {missing[0]}")
-            if current_date:
-                route_dates = date_pattern.findall(stripped)
-                stale = [value for value in route_dates if value != current_date]
-                if stale:
-                    problems.append(
-                        f"ruta de fecha {stale[0]} no corresponde al tick {current_date}"
-                    )
             break
         if problems:
             ending = (
