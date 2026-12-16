@@ -58,7 +58,7 @@
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/flight_stall_check.py --self-check --flight-dir {{FLIGHT_DIR}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/quota_tick.py --flight-dir {{FLIGHT_DIR}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/tick_trace.py --ops-dir {{OPS_DIR}} --coordinator {{ID_PROPIO}} --roster-sha12 <roster-sha12> --guard-rc <guard-rc> --quota-rc <quota-rc> --quota-summary <quota-summary>
-    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/check_latido_alert_wiring.py --alert --latido-file coordinadora={{LATIDO_COORDINADORA}} --latido-file supervisora={{LATIDO_SUPERVISORA}}
+    {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/check_latido_alert_wiring.py --alert --roster-path {{FLIGHT_DIR}}/flight_roster.json --latido-file coordinadora={{LATIDO_COORDINADORA}} --latido-file supervisora={{LATIDO_SUPERVISORA}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir> --session-code {{ID_PROPIO}} --role coordinadora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker> --thread-id {{HILO_PROPIO}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/flight/ctx_tick.py --project-dir <project-dir-supervisora> --session-code {{ID_SUPERVISORA}} --role coordinadora --roster-path {{FLIGHT_DIR}}/flight_roster.json --session-registry {{FLIGHT_DIR}}/session_registry.json --ops-dir {{OPS_DIR}} --marker <marker-supervisora> --thread-id {{HILO_SUPERVISORA}}
     {{PYTHON}} {{MOTOR_ROOT}}/scripts/check_roster_matches_acting_thread.py --roster-path {{FLIGHT_DIR}}/flight_roster.json --acting-thread {{HILO_PROPIO}} --role {{ROL_ROSTER}}

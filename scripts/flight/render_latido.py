@@ -1189,7 +1189,11 @@ _TICK_ORDER_REQUIRED_FLAGS = {
     "flight_stall_check.py": ("--ops-dir", "--flight-dir"),
     "quota_tick.py": ("--flight-dir",),
     "tick_trace.py": ("--ops-dir", "--coordinator"),
-    "check_latido_alert_wiring.py": ("--alert", "--latido-file"),
+    "check_latido_alert_wiring.py": (
+        "--alert",
+        "--latido-file",
+        "--roster-path",
+    ),
     "ctx_tick.py": (
         "--project-dir",
         "--session-code",

@@ -244,7 +244,8 @@ def test_tick_order_missing_required_flag_is_marked_instead_of_emitted(
     assert result.returncode == 0, result.stdout.decode("utf-8")
     assert "ORDEN NO VALIDADA: falta --flight-dir" in rendered
     assert not any(
-        line.startswith("C:") and "flight_stall_check.py --ops-dir " in line
+        "flight_stall_check.py --ops-dir " in line
+        and not line.lstrip().startswith("ORDEN NO VALIDADA:")
         for line in rendered.splitlines()
     )
 
@@ -252,7 +253,7 @@ def test_tick_order_missing_required_flag_is_marked_instead_of_emitted(
 def test_tick_order_self_check_missing_flight_dir_is_marked(
     tmp_path: Path,
 ) -> None:
-    """WOT-2026-399a h-01: self-check still needs ``--flight-dir``."""
+    """WOT-2026-399a: the real self-check order carries ``--flight-dir``."""
 
     roster = _from_template_roster(tmp_path)
     out = tmp_path / "latido.md"
@@ -294,6 +295,41 @@ def test_real_flight_start_date_does_not_reject_current_heartbeat_path(
     rendered = out.read_text(encoding="utf-8")
     assert result.returncode == 0, result.stdout.decode("utf-8")
     assert "ORDEN NO VALIDADA" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("script", "selector", "required_flag"),
+    [
+        ("flight_stall_check.py", "--self-check", "--flight-dir"),
+        ("check_latido_alert_wiring.py", "--alert", "--roster-path"),
+        ("ctx_tick.py", "", "--thread-id"),
+    ],
+)
+def test_k222_required_flags_match_literal_rendered_template_orders(
+    tmp_path: Path,
+    script: str,
+    selector: str,
+    required_flag: str,
+) -> None:
+    """WOT-2026-399a: K-222 items 1-3 stay aligned with the real template."""
+
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "latido.md"
+    result = _run_from_template(tmp_path, roster, out)
+
+    rendered = out.read_text(encoding="utf-8")
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    tick_block = rendered.split("<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->", 1)[1].split(
+        "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->", 1
+    )[0]
+    orders = [
+        line.strip()
+        for line in tick_block.splitlines()
+        if script in line and selector in line
+    ]
+    assert required_flag in render_latido_module._TICK_ORDER_REQUIRED_FLAGS[script]
+    assert orders
+    assert all(required_flag in line for line in orders)
 
 
 def test_from_template_d02_missing_marker_value_is_fail_closed(
