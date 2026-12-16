@@ -5585,6 +5585,152 @@ def test_wot_2026_183j_m102_mutated_staircase_accepts_new_rejects_old(tmp_path):
     assert "dos primeras elegibles" in rejected.stderr
 
 
+def test_wot_2026_183j_m102_skips_repeated_family_from_mutated_fixture(tmp_path):
+    """Before: the staircase must count at most one candidate per family.
+
+    During: clone the real agents fixture, add a second GLM backend key after
+        BA267, and move that family plus Qwen to the front of the staircase.
+    After: the expected GLM/Qwen pair is accepted because the duplicate GLM
+        is skipped; removing the family de-duplication makes this test fail.
+    """
+    registry = tmp_path / "registry.json"
+    agents = tmp_path / "agents-repeated-family.json"
+    write_registry(registry)
+    source = Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
+    document = json.loads(source.read_text(encoding="utf-8"))
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    candidates = document["asignaciones"]["lentes_p34"]["candidatos"]
+    original = next(
+        candidate for candidate in candidates if candidate["backend_key"] == "BA267"
+    )
+    duplicate_key = "BA267_DUPLICATE"
+    duplicate_backend = json.loads(json.dumps(backend_keys["BA267"]))
+    backend_keys[duplicate_key] = duplicate_backend
+    duplicate_profile = json.loads(
+        json.dumps(
+            next(
+                profile
+                for profile in document["ensemble_profiles"].values()
+                if profile.get("backend_key") == "BA267"
+            )
+        )
+    )
+    duplicate_profile["backend_key"] = duplicate_key
+    document["ensemble_profiles"]["challenger_opencode_glm_flash_nan_duplicate"] = (
+        duplicate_profile
+    )
+    duplicate_candidate = json.loads(json.dumps(original))
+    duplicate_candidate["backend_key"] = duplicate_key
+    ba267 = next(
+        candidate for candidate in candidates if candidate["backend_key"] == "BA267"
+    )
+    ba273 = next(
+        candidate for candidate in candidates if candidate["backend_key"] == "BA273"
+    )
+    document["asignaciones"]["lentes_p34"]["candidatos"] = [
+        ba267,
+        duplicate_candidate,
+        ba273,
+        *[
+            candidate
+            for candidate in candidates
+            if candidate["backend_key"] not in {"BA267", "BA273"}
+        ],
+    ]
+    agents.write_text(json.dumps(document), encoding="utf-8")
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--agents-json",
+        str(agents),
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/glm5.3-flash",
+                "opencode|nan/qwen4-35b-a3b",
+            ]
+        ),
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 0
+
+
+def test_wot_2026_183j_rechaza_lente_de_la_familia_autor(tmp_path):
+    """Before: a TR author resolves to DeepSeek in the frozen assignment.
+
+    During: create the hashed TR cell and request DeepSeek/MiMo as the two
+        planned lenses.
+    After: rc 2 rejects the author family directly because DeepSeek is not an
+        eligible reviewer lens for that cell.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    args = _wot_183c_alta_args(role="triaje")
+    cell_index = args.index("--celda")
+    del args[cell_index : cell_index + 2]
+    args.extend(
+        [
+            "--celda-de",
+            "tr",
+            "--orden-message-id",
+            "9c01c011-e0c0-414e-87a7-df5b5c02f32c",
+            "--motivo",
+            "celda TR canonica",
+            "--lentes-previstas",
+            _WOT_183C_LENSES_JSON,
+        ]
+    )
+    result = run_cli(registry, *args, ledger=tmp_path / "ledger.jsonl")
+    assert result.returncode == 2
+    assert "dos primeras elegibles" in result.stderr
+
+
+def test_wot_2026_183j_rechaza_motivo_de_salto_fuera_del_enum(tmp_path):
+    """Before: skip reasons are a closed contract.
+
+    During: pass a non-enumerated reason to the alta parser.
+    After: rc 2 rejects the value before accepting the planned lenses.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        _WOT_183C_LENSES_JSON,
+        "--lentes-previstas-motivo",
+        "orden_usuario",
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 2
+    assert "invalid choice" in result.stderr
+
+
+def test_wot_2026_183j_rechaza_salto_ordenado_sin_motivo(tmp_path):
+    """Before: a later pair can be in staircase order yet still need a reason.
+
+    During: request MiMo/GLM in their real staircase order without a skip
+        reason.
+    After: rc 2 reports ``dos primeras elegibles`` rather than an order error.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry)
+    result = run_cli(
+        registry,
+        *_wot_183c_alta_args(),
+        "--lentes-previstas",
+        json.dumps(
+            [
+                "opencode|nan/mimo-v2.6-flash",
+                "opencode|nan/glm5.3-flash",
+            ]
+        ),
+        ledger=tmp_path / "ledger.jsonl",
+    )
+    assert result.returncode == 2
+    assert "dos primeras elegibles" in result.stderr
+
+
 @pytest.mark.parametrize("apply", [False, True])
 def test_alta_excepcion_por_orden_m8(tmp_path, apply):
     """Reject any order message used as a ladder exception until M8 exists."""

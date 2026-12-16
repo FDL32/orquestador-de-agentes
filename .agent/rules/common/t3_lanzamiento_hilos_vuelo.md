@@ -29,11 +29,15 @@ El alta de un IM o un TR exige `--lentes-previstas` con una lista JSON de al
 menos dos lentes distintas en forma `backend|modelo`; una tarea sin lentes se
 lanza como subagente por `delegate_task` y no se da de alta en el registry.
 
-    registry_ops.py alta --code <CODE> --role implantacion --slot <SLOT> --thread-id <THREAD> --started <ISO> --status ACTIVA --ticket <WOT-YYYY-NNNx> --celda-de im --orden-message-id <UUID> --motivo <TEXTO> --lentes-previstas '["antigravity|gemini-3.8-flash-high","opencode|nan/gemma4"]' --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
+    registry_ops.py alta --code <CODE> --role implantacion --slot <SLOT> --thread-id <THREAD> --started <ISO> --status ACTIVA --ticket <WOT-YYYY-NNNx> --celda-de im --orden-message-id <UUID> --motivo <TEXTO> --lentes-previstas '["<primera elegible>","<segunda elegible>"]' --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
+
+Los marcadores de primera y segunda elegible se resuelven desde
+``resolver_asignacion.py::derive_eligible`` y la configuración vigente; no son
+nombres literales de modelo.
 
 El asiento a `ASENTADA` exige `--lentes` con cada veredicto en forma canonica
 (`lente`, `veredicto` y `fuente`), nunca otra clave de identidad:
 
-    registry_ops.py asiento --code <CODE> --status ASENTADA --lentes '[{"lente": "antigravity|gemini-3.8-flash-high", "veredicto": "APPROVE", "fuente": "ruta/al/veredicto.md"}, {"lente": "opencode|nan/gemma4", "veredicto": "APPROVE", "fuente": "ruta/al/veredicto2.md"}]' --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
+    registry_ops.py asiento --code <CODE> --status ASENTADA --lentes '[{"lente": "<primera elegible>", "veredicto": "APPROVE", "fuente": "ruta/al/veredicto.md"}, {"lente": "<segunda elegible>", "veredicto": "APPROVE", "fuente": "ruta/al/veredicto2.md"}]' --by <QUIEN> --reason <MOTIVO> --registry <REGISTRY> --roster <ROSTER> --apply
 
 El detalle (formas invalidas, dos lentes distintas, fecha de corte) vive en los mensajes de rc 2 de `registry_ops.py`; esta regla no los redeclara.
