@@ -21,6 +21,7 @@ tests/test_pre_handoff_guard.py); subprocess de git NUNCA mockeado (D8).
 from __future__ import annotations
 
 import ast
+import inspect
 import json
 import re
 import subprocess
@@ -35,6 +36,7 @@ from scripts import (
     check_backlog_admission as cba,
     check_distributable_planning_clean,
     check_guard_wiring,
+    check_push_authority as cpa,
     prefix_resolver,
     session_closeout,
     validate_batch_dag,
@@ -5502,3 +5504,182 @@ def test_contract_delta_names_skip_for_unrelated_or_custom_surfaces(
     )
     assert custom_code == 0
     assert "SKIP" in custom_output and "superficies por defecto" in custom_output
+
+
+def _stage_local_admission(
+    repo: Path,
+    ticket: str,
+    message: str,
+    *,
+    with_ficha: bool = True,
+    with_other_file: bool = False,
+) -> Path:
+    """Stage a commit-msg admission fixture without creating its commit."""
+    candidate = row(ticket)
+    backlog = repo / BACKLOG_REL
+    backlog.write_text(
+        backlog.read_text(encoding="utf-8") + candidate,
+        encoding="utf-8",
+        newline="\n",
+    )
+    paths = [BACKLOG_REL]
+    if with_ficha:
+        ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+        ficha.write_text("redactada_por: co\n", encoding="utf-8", newline="\n")
+        paths.append(str(ficha.relative_to(repo)))
+    if with_other_file:
+        (repo / "README.md").write_text("changed\n", encoding="utf-8", newline="\n")
+        paths.append("README.md")
+    git(repo, "add", *paths)
+    message_file = repo / "COMMIT_MSG"
+    message_file.write_text(message, encoding="utf-8", newline="\n")
+    return message_file
+
+
+def _local_receipt_message(ticket: str) -> str:
+    """Return the smallest receipt payload accepted by the local subset."""
+    payload = json.dumps({"candidato_id": ticket}, separators=(",", ":"))
+    return f"alta local\n\nBACKLOG-ADMISSION-RECIBO: {payload}\n"
+
+
+def test_421a_a01_local_hook_does_not_run_historical_audit(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """a-01: staged admission is local and never invokes the range sweep."""
+    repo = init_repo(tmp_path / "a01")
+    ticket = "WOT-2026-421a"
+    message_file = _stage_local_admission(repo, ticket, _local_receipt_message(ticket))
+    monkeypatch.setattr(
+        cba,
+        "audit_range",
+        lambda *_args, **_kwargs: pytest.fail("the local hook must not sweep history"),
+    )
+
+    assert cba.check_commit_local(repo, message_file) == 0
+    assert "RECIBO_COHERENTE" in capsys.readouterr().out
+
+
+def test_421a_a02_missing_message_receipt_is_sin_recibo(tmp_path: Path, capsys) -> None:
+    """a-02: no matching candidate receipt rejects the staged admission."""
+    repo = init_repo(tmp_path / "a02")
+    ticket = "WOT-2026-421b"
+    message_file = _stage_local_admission(repo, ticket, "alta sin recibo\n")
+
+    assert cba.check_commit_local(repo, message_file) == 1
+    output = capsys.readouterr().out
+    assert "SIN_RECIBO" in output
+    assert "backlog_db_compare.py --emit-recibo" in output
+    assert ticket in output
+
+
+def test_421a_a03_unrelated_staged_commit_skips_before_message_or_ficha_io(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """a-03: a staged non-backlog commit pays no local admission cost."""
+    repo = init_repo(tmp_path / "a03")
+    (repo / "README.md").write_text("unrelated\n", encoding="utf-8", newline="\n")
+    git(repo, "add", "README.md")
+    monkeypatch.setattr(
+        cba,
+        "_added_rows_of_staged_backlog",
+        lambda _repo: pytest.fail("the staged backlog diff must not be read"),
+    )
+    monkeypatch.setattr(
+        cba,
+        "check_ficha_contract",
+        lambda _text: pytest.fail("no ficha may be read"),
+    )
+
+    assert cba.check_commit_local(repo, repo / "missing-message") == 0
+    assert "SKIP" in capsys.readouterr().out
+
+
+def test_421a_a03_backlog_plus_other_file_still_runs_local_subset(
+    tmp_path: Path, capsys
+) -> None:
+    """a-03 negative control: a mixed staged commit still triggers admission."""
+    repo = init_repo(tmp_path / "a03-mixed")
+    ticket = "WOT-2026-421c"
+    message_file = _stage_local_admission(
+        repo,
+        ticket,
+        _local_receipt_message(ticket),
+        with_other_file=True,
+    )
+
+    assert cba.check_commit_local(repo, message_file) == 0
+    assert "RECIBO_COHERENTE" in capsys.readouterr().out
+
+
+def test_421a_a04_local_and_historical_paths_share_receipt_helpers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """a-04: local validation uses the canonical parser and ficha contract."""
+    repo = init_repo(tmp_path / "a04")
+    ticket = "WOT-2026-421d"
+    parser_calls: list[str] = []
+    original_parser = cba.parse_recibos_from_message
+    monkeypatch.setattr(
+        cba,
+        "parse_recibos_from_message",
+        lambda text: (parser_calls.append(text), original_parser(text))[1],
+    )
+    message_file = _stage_local_admission(repo, ticket, _local_receipt_message(ticket))
+
+    assert cba.check_commit_local(repo, message_file) == 0
+    assert len(parser_calls) == 1
+    assert "parse_recibos_from_message" in inspect.getsource(cba._audit_commit)
+    assert "check_ficha_contract" in inspect.getsource(cba._c14_finding)
+    assert "_audit_closeout" in inspect.getsource(run_backlog_admission_check)
+
+
+def test_421a_cola_apta_keeps_admision_recibo_conforme_signature(
+    tmp_path: Path,
+) -> None:
+    """The independent ficha loader still calls the unchanged helper API."""
+    ficha = tmp_path / "FICHA_WOT-2026-421e.md"
+    ficha.write_text("redactada_por: co\n", encoding="utf-8", newline="\n")
+    cba.persistir_admision_recibo(ficha, "conforme", 0)
+
+    assert cola_apta._ficha_admission_conforme(ficha) is True
+
+
+def test_421a_commit_admission_installer_preserves_foreign_legacy_node(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The optional installer follows the native-hook no-clobber contract."""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "commit-msg").write_text("#!/bin/sh\n# pre-commit\n", encoding="utf-8")
+    foreign = hooks / "commit-msg.legacy"
+    foreign.write_text("foreign\n", encoding="utf-8")
+    monkeypatch.setattr(cpa, "effective_hooks_dir", lambda _root: hooks)
+
+    assert cpa.install_commit_admission_hook(tmp_path) == 1
+    assert foreign.read_text(encoding="utf-8") == "foreign\n"
+
+    foreign.unlink()
+    assert cpa.install_commit_admission_hook(tmp_path) == 0
+    installed = foreign.read_text(encoding="utf-8")
+    assert cpa.COMMIT_ADMISSION_SENTINEL in installed
+    assert "--native-commit-msg" in installed
+
+
+def test_421a_native_commit_admission_delegates_to_local_function(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The native mode calls the shared local checker instead of duplicating it."""
+    message_file = tmp_path / "COMMIT_MSG"
+    message_file.write_text("message\n", encoding="utf-8")
+    calls: list[tuple[Path, Path]] = []
+
+    class FakeAdmission:
+        @staticmethod
+        def check_commit_local(root: Path, message: Path) -> int:
+            calls.append((root, message))
+            return 7
+
+    monkeypatch.setattr(cpa, "_load_backlog_admission_module", lambda: FakeAdmission)
+
+    assert cpa.native_commit_admission(tmp_path, message_file) == 7
+    assert calls == [(tmp_path, message_file)]

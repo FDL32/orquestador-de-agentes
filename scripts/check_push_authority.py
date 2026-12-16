@@ -195,6 +195,10 @@ MANIFEST_DIRNAME = "push_authority"
 MANIFEST_MAX_AGE_S = 120.0
 NATIVE_SENTINEL = "WOT-2026-152k native pre-push shim"
 INSTALL_COMMAND = "python scripts/check_push_authority.py --install-native-hook"
+COMMIT_ADMISSION_SENTINEL = "WOT-2026-421a native commit-msg admission shim"
+COMMIT_ADMISSION_INSTALL_COMMAND = (
+    "python scripts/check_push_authority.py --install-commit-admission-hook"
+)
 
 NATIVE_SHIM = f"""#!/usr/bin/env python
 # {NATIVE_SENTINEL} (instalado por scripts/check_push_authority.py)
@@ -206,6 +210,21 @@ script = os.path.join("scripts", "check_push_authority.py")
 if not os.path.isfile(script):
     sys.exit(0)
 sys.exit(subprocess.run([sys.executable, script, "--native", *sys.argv[1:]]).returncode)
+"""
+
+COMMIT_ADMISSION_SHIM = f"""#!/usr/bin/env python
+# {COMMIT_ADMISSION_SENTINEL} (instalado por scripts/check_push_authority.py)
+import os
+import subprocess
+import sys
+
+script = os.path.join("scripts", "check_push_authority.py")
+if not os.path.isfile(script):
+    sys.exit(0)
+sys.exit(subprocess.run(
+    [sys.executable, script, "--native-commit-msg", *sys.argv[1:]],
+    cwd=os.getcwd(),
+).returncode)
 """
 
 
@@ -850,6 +869,118 @@ def install_native_hook(project_root: Path) -> int:
     return 0
 
 
+def _load_backlog_admission_module():
+    """Carga el guard de admision para el modo nativo de ``commit-msg``.
+
+    Before: este script puede ejecutarse como modulo del motor o como copia
+        aislada desde un hook Git.
+    During: resuelve ``check_backlog_admission.py`` por paquete o por ruta.
+    After: devuelve el modulo cargado o eleva ``OSError`` con una causa util.
+    """
+    if __package__:
+        try:
+            from scripts import check_backlog_admission as module
+        except ImportError as exc:
+            raise OSError(
+                f"no se pudo cargar scripts.check_backlog_admission: {exc}"
+            ) from exc
+        return module
+    admission_path = Path(__file__).with_name("check_backlog_admission.py")
+    spec = importlib.util.spec_from_file_location(
+        "check_backlog_admission_native", admission_path
+    )
+    if spec is None or spec.loader is None:
+        raise OSError(f"no se pudo cargar {admission_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except OSError:
+        raise
+    except Exception as exc:  # pragma: no cover - defensivo del shim
+        raise OSError(f"no se pudo cargar {admission_path}: {exc}") from exc
+    return module
+
+
+def native_commit_admission(project_root: Path, message_file: Path) -> int:
+    """Ejecuta el subconjunto local desde el shim nativo ``commit-msg``.
+
+    Before: Git ha entregado ``message_file`` y el indice staged pertenece a
+        ``project_root``; todavia no existe el SHA del commit.
+    During: carga el modulo compartido y delega en ``check_commit_local``.
+    After: devuelve su rc; un guard no disponible devuelve 2 y bloquea.
+    """
+    try:
+        module = _load_backlog_admission_module()
+        return int(module.check_commit_local(project_root, message_file))
+    except (OSError, AttributeError, TypeError) as exc:
+        print(
+            f"[push-authority] ERROR: guard de admision no disponible: {exc}",
+            file=sys.stderr,
+        )
+        return 2
+
+
+def install_commit_admission_hook(project_root: Path) -> int:
+    """Instala ``commit-msg.legacy`` junto al hook gestionado por pre-commit.
+
+    Before: el repo ya tiene ``commit-msg`` instalado por
+        ``pre-commit install -t commit-msg``.
+    During: resuelve el directorio efectivo de hooks y escribe solo el shim
+        gestionado; no pisa ficheros, directorios ni symlinks ajenos.
+    After: devuelve 0 si se instala/reinstala el shim, 1 si falta el hook
+        gestionado o hay colision, y 2 ante un fallo de infraestructura.
+        Esta funcion solo queda disponible para una activacion explicita.
+    """
+    hooks = effective_hooks_dir(project_root)
+    if hooks is None:
+        print(
+            "[push-authority] ERROR: no se pudo resolver el dir de hooks de git",
+            file=sys.stderr,
+        )
+        return 2
+    if not hooks.is_dir():
+        print(
+            f"[push-authority] ERROR: el dir de hooks efectivo no existe: {hooks}",
+            file=sys.stderr,
+        )
+        return 2
+    commit_msg = hooks / "commit-msg"
+    legacy = hooks / "commit-msg.legacy"
+    try:
+        managed = commit_msg.is_file() and "pre-commit" in commit_msg.read_text(
+            encoding="utf-8", errors="replace"
+        )
+        if not managed:
+            print(
+                f"[push-authority] ERROR: falta el commit-msg de pre-commit en {hooks}; "
+                "ejecuta antes `pre-commit install -t commit-msg`",
+                file=sys.stderr,
+            )
+            return 1
+        if os.path.lexists(legacy):
+            is_shim = (
+                not legacy.is_symlink()
+                and legacy.is_file()
+                and COMMIT_ADMISSION_SENTINEL
+                in legacy.read_text(encoding="utf-8", errors="replace")
+            )
+            if not is_shim:
+                print(
+                    f"[push-authority] ERROR: ya existe {legacy} y no es el shim; "
+                    "no se pisa",
+                    file=sys.stderr,
+                )
+                return 1
+        legacy.write_text(COMMIT_ADMISSION_SHIM, encoding="utf-8", newline="\n")
+        legacy.chmod(legacy.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    except OSError as exc:
+        print(f"[push-authority] ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(f"[push-authority] hook nativo de admision instalado: {legacy}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -864,19 +995,39 @@ def main(argv: list[str] | None = None) -> int:
         help="Instala el shim pre-push.legacy en el repo (una vez por repo).",
     )
     parser.add_argument(
+        "--install-commit-admission-hook",
+        action="store_true",
+        help="Instala el shim commit-msg.legacy de admision (activacion explicita).",
+    )
+    parser.add_argument(
         "--native",
         action="store_true",
         help="Modo del hook nativo: lee el stdin de git; args: <remote> <url>.",
+    )
+    parser.add_argument(
+        "--native-commit-msg",
+        action="store_true",
+        help="Modo nativo del hook commit-msg: args: <message-file>.",
     )
     parser.add_argument("remote_args", nargs="*", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     root = args.project_root.resolve()
     if args.install_native_hook:
         return install_native_hook(root)
+    if args.install_commit_admission_hook:
+        return install_commit_admission_hook(root)
     if args.native:
         remote_name = args.remote_args[0] if args.remote_args else ""
         remote_url = args.remote_args[1] if len(args.remote_args) > 1 else ""
         return native_gate(root, remote_name, remote_url, sys.stdin.read())
+    if args.native_commit_msg:
+        if not args.remote_args:
+            print(
+                "[push-authority] ERROR: --native-commit-msg exige <message-file>",
+                file=sys.stderr,
+            )
+            return 2
+        return native_commit_admission(root, Path(args.remote_args[0]))
     return run(root)
 
 
