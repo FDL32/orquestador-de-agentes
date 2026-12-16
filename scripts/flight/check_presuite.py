@@ -816,6 +816,7 @@ def run_ps(
     After: print exactly one aggregate verdict and all sixteen STEP lines.
     """
     started_at = _now()
+    started_monotonic = time.monotonic()
     observations = _step_commands(repo, root, motor_root, sha, state)
     failures = []
     steps: list[dict[str, Any]] = []
@@ -851,6 +852,7 @@ def run_ps(
         "rc": 0 if aggregate == "GREEN" else 1,
         "started_at": started_at,
         "finished_at": finished_at,
+        "duration_s": time.monotonic() - started_monotonic,
         "steps": steps,
         "evidence_sha256": evidence_sha256,
     }
@@ -1094,8 +1096,9 @@ def _receipt_phase(  # noqa: C901
             missing[key] = "no-registrado-en-state.json"
 
     for key in ("verdict", "rc", "started_at", "finished_at"):
-        copy_state_field(key)
-    if phase in {"K", "L1", "PS"}:
+        if phase != "PS":
+            copy_state_field(key)
+    if phase in {"K", "L1"}:
         copy_state_field("duration_s")
     elif phase == "S":
         entry["duration_s"] = suite_duration
@@ -1125,6 +1128,7 @@ def _receipt_phase(  # noqa: C901
             entry["rc"] = sidecar["rc"]
             entry["started_at"] = sidecar["started_at"]
             entry["finished_at"] = sidecar["finished_at"]
+            entry["duration_s"] = sidecar["duration_s"]
     else:
         entry["sha256"] = item.get("sha256")
     if phase in {"K", "L1"}:

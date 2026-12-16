@@ -342,6 +342,7 @@ def test_real_end_to_end_ensayo_receipt_then_blocking_push(
 
     state = {
         "pipeline_id": "WOT-2026-239d-test",
+        "state_path": str(tmp_path / "state.json"),
         "sha_by_repo": {"motor": sha},
         "remote_sha_by_repo": {"motor": remote_sha},
         "phases": {
@@ -375,7 +376,12 @@ def test_real_end_to_end_ensayo_receipt_then_blocking_push(
     )
 
     ps_rc = check_presuite.run_ps(
-        "motor", work, MOTOR_ROOT, sha, tmp_path / "ps-evidence", state=state
+        "motor",
+        work,
+        MOTOR_ROOT,
+        sha,
+        state_path.parent / "presuite" / "motor",
+        state=state,
     )
     ps_output = capsys.readouterr().out
     assert ps_rc != 0  # Other sandbox-only PS checks are intentionally visible.
@@ -393,7 +399,12 @@ def test_real_end_to_end_ensayo_receipt_then_blocking_push(
 
     monkeypatch.setattr(check_presuite, "_receipt_verify", force_real_receipt)
     mutant_rc = check_presuite.run_ps(
-        "motor", work, MOTOR_ROOT, sha, tmp_path / "mutant-evidence", state=state
+        "motor",
+        work,
+        MOTOR_ROOT,
+        sha,
+        tmp_path / "mutant-evidence",
+        state=state,
     )
     assert mutant_rc != 0
     mutant_output = capsys.readouterr().out
