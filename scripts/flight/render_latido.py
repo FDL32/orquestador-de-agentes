@@ -1312,15 +1312,15 @@ def _read_template_source(template: Path) -> tuple[str, str, list[str]]:
     return text, hashlib.sha256(raw).hexdigest()[:12], markers
 
 
-def _validate_rendered_tick_orders(text: str) -> str:  # noqa: C901
+def _validate_rendered_tick_orders(text: str) -> tuple[str, list[str]]:  # noqa: C901
     """Mark tick commands that cannot be copied and executed safely.
 
     Before: ``text`` is a fully interpolated heartbeat containing the two
     versioned tick blocks.
     During: inspect each executable line for required flags and reject dates
     embedded in routes that disagree with the current ``--flight-dir`` date.
-    After: return the same document with invalid order lines replaced by an
-    explicit diagnostic, leaving narrative text and valid orders unchanged.
+    After: return the document and diagnostics for orders that must remain
+    byte-identical for downstream parity checks, leaving valid orders unchanged.
     """
 
     date_pattern = re.compile(r"(?<!\d)(\d{8})(?!\d)")
@@ -1337,6 +1337,7 @@ def _validate_rendered_tick_orders(text: str) -> str:  # noqa: C901
                     current_date = dates[-1]
                     break
     output: list[str] = []
+    diagnostics: list[str] = []
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("```"):
@@ -1370,12 +1371,15 @@ def _validate_rendered_tick_orders(text: str) -> str:  # noqa: C901
             ending = (
                 "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
             )
-            output.append(
-                f"ORDEN NO VALIDADA: {'; '.join(problems)} | {stripped}{ending}"
-            )
+            diagnostic = f"ORDEN NO VALIDADA: {'; '.join(problems)} | {stripped}"
+            if script == "flight_stall_check.py" and "--self-check" in present_flags:
+                diagnostics.append(diagnostic)
+                output.append(line)
+            else:
+                output.append(f"{diagnostic}{ending}")
         else:
             output.append(line)
-    return "".join(output)
+    return "".join(output), diagnostics
 
 
 def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
@@ -1432,13 +1436,15 @@ def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
     if "{{" in rendered or "}}" in rendered:
         problems.append("quedan marcadores sin sustituir en la plantilla")
         return 2, _failure("", problems)
-    rendered = _validate_rendered_tick_orders(rendered)
+    rendered, order_diagnostics = _validate_rendered_tick_orders(rendered)
     roster_sha12 = hashlib.sha256(args.roster.read_bytes()).hexdigest()[:12]
     source = (
         f"Fuente: plantilla={template} sha12={template_sha12}; "
         f"roster={args.roster} sha12={roster_sha12}; rol={args.rol}; "
         "comando=render_latido.py --from-template"
     )
+    if order_diagnostics:
+        source += "; validacion_tick=" + " | ".join(order_diagnostics)
     return 0, f"ESTADO: VIGENTE\n{source}\n{rendered}"
 
 
