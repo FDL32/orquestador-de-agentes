@@ -882,7 +882,12 @@ def _read_ps_sidecar(  # noqa: C901
     pipeline_id = state.get("pipeline_id")
     if not isinstance(state_path_value, str) or not state_path_value:
         return None, ["ps-sidecar-path-unreadable"]
-    path = Path(state_path_value).resolve().parent / "presuite" / "ps-result-v1.json"
+    path = (
+        Path(state_path_value).resolve().parent
+        / "presuite"
+        / repo
+        / "ps-result-v1.json"
+    )
     try:
         sidecar = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
@@ -1428,7 +1433,7 @@ def main(argv: list[str] | None = None) -> int:
             root,
             motor_root,
             args.sha,
-            args.state_json.parent / "presuite",
+            args.state_json.parent / "presuite" / args.repo,
             state,
         )
     return run_pp(args.repo, root, motor_root, args.sha, args.state_json)

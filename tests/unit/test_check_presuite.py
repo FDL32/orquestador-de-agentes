@@ -665,7 +665,7 @@ def test_ps11_is_destination_only_and_blocking(tmp_path, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert rc == 0
     assert "STEP PS11: GREEN" in output
-    assert "not-applicable" in (tmp_path / "presuite" / "PS11.log").read_text(
+    assert "not-applicable" in (tmp_path / "presuite" / "motor" / "PS11.log").read_text(
         encoding="utf-8"
     )
 
@@ -1007,6 +1007,47 @@ def test_receipt_phase_rejects_missing_or_mismatched_ps_sidecar(tmp_path):
     entry = check_presuite._receipt_phase(state, "PS", "motor", sha, None, None, None)
     assert entry["sha256"] is None
     assert "ps-sidecar-missing-or-corrupt" in entry["missing_reasons"]["sidecar"]
+
+
+def test_ps_sidecars_are_namespaced_for_motor_and_destino(tmp_path, monkeypatch):
+    """Before: motor and destino share one pipeline state and evidence root.
+    During: execute both PS runs against that shared root with repo namespaces.
+    After: both sidecars survive and each receipt phase reads its own identity.
+    """
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    monkeypatch.setattr(check_presuite, "_step_commands", lambda *args: observations)
+    monkeypatch.setattr(check_presuite, "_now", lambda: "2026-01-01T00:00:00+00:00")
+    sha_by_repo = {"motor": "c" * 40, "destino": "d" * 40}
+    state_path = tmp_path / "state.json"
+    state_path.write_text("{}\n", encoding="utf-8")
+    state = {
+        "pipeline_id": "pipe-398c",
+        "state_path": str(state_path),
+    }
+    evidence_root = tmp_path / "presuite"
+    for repo, sha in sha_by_repo.items():
+        assert (
+            check_presuite.run_ps(
+                repo,
+                tmp_path,
+                tmp_path,
+                sha,
+                evidence_root / repo,
+                state,
+            )
+            == 0
+        )
+
+    for repo, sha in sha_by_repo.items():
+        sidecar_path = evidence_root / repo / "ps-result-v1.json"
+        assert json.loads(sidecar_path.read_text())["repo"] == repo
+        entry = check_presuite._receipt_phase(state, "PS", repo, sha, None, None, None)
+        assert entry["tested_sha"] == sha
+        assert entry["verdict"] == "GREEN"
+        assert entry["rc"] == 0
+        assert "missing_reasons" not in entry
 
 
 def test_run_ps_forwards_optional_state_without_changing_legacy_arguments(
