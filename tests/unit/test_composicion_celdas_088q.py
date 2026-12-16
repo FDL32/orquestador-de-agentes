@@ -168,10 +168,18 @@ def test_q03_tr_revisor_es_codex_con_dos_cuentas():
     assert all(c.get("backend_key") != "BA256" for c in candidates)
 
 
+def _ba267_en_alto(backend_keys):
+    """Before: BA267 es `medio` en el registro real. During: lo sube a `alto` en
+    una copia. After: el mecanismo de excepcion de nivel sigue ejercitado."""
+    raised = copy.deepcopy(backend_keys)
+    raised["BA267"].update(nivel="alto", niveles=["alto"], nivel_max="alto")
+    return raised
+
+
 def test_q04_excepcion_de_nivel_y_panel_por_celda():
     """q-04: solo la autorizacion propia permite superar el techo medio."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
-    backend_keys = document["ensemble_registry"]["backend_keys"]
+    backend_keys = _ba267_en_alto(document["ensemble_registry"]["backend_keys"])
     no_exception = copy.deepcopy(assignments)
     no_exception["lentes_p34"]["candidatos"] = [
         {"backend_key": "BA267", "orden": {"messageId": UUID_D2}}
@@ -214,6 +222,8 @@ def test_q04_excepcion_de_nivel_y_panel_por_celda():
 def test_q05_record_acepta_excepcion_y_rechaza_alto_no_autorizado(tmp_path):
     """q-05: record acepta BA267 autorizado y rechaza el alto no autorizado."""
     config = _config()
+    registry = config["ensemble_registry"]
+    registry["backend_keys"] = _ba267_en_alto(registry["backend_keys"])
     rc, rows = _record_candidate(tmp_path / "accepted", config, "BA267")
     assert rc == 0
     assert rows[0]["backend_key"] == "BA267"
@@ -239,6 +249,8 @@ def test_q06_ba268_manual_inalterado_y_sin_rama_sigue_rechazado(tmp_path):
     assert rows[0]["peticion"] == "dfb52e0e-a467-438e-a5ce-800a07e358ed"
 
     rejected = copy.deepcopy(config)
+    registry = rejected["ensemble_registry"]
+    registry["backend_keys"] = _ba267_en_alto(registry["backend_keys"])
     candidate = next(
         item
         for item in rejected["asignaciones"]["lentes_p34"]["candidatos"]

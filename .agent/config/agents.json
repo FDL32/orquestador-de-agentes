@@ -1081,17 +1081,17 @@
         "family": "glm",
         "tier": "flash",
         "generation": 1,
-        "nivel": "alto",
+        "nivel": "medio",
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
-        "uso_maximo": "alto",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio",
         "niveles": [
-          "alto"
+          "medio"
         ],
-        "nivel_max": "alto"
+        "nivel_max": "medio"
       },
       "BA04": {
         "backend": "kilo",
@@ -1260,17 +1260,17 @@
         "family": "glm",
         "tier": "flash",
         "generation": 1,
-        "nivel": "alto",
+        "nivel": "medio",
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
-        "uso_maximo": "alto",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio",
         "niveles": [
-          "alto"
+          "medio"
         ],
-        "nivel_max": "alto"
+        "nivel_max": "medio"
       },
       "BA14": {
         "backend": "nan_api",
@@ -2394,17 +2394,17 @@
         "family": "glm",
         "tier": "flash",
         "generation": 1,
-        "nivel": "alto",
+        "nivel": "medio",
         "esfuerzo": "alto",
         "acceso": "cuenta_propia",
         "presupuesto": "nan_creditos",
         "limite": 14000,
-        "uso_maximo": "alto",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio",
         "niveles": [
-          "alto"
+          "medio"
         ],
-        "nivel_max": "alto"
+        "nivel_max": "medio"
       },
       "BA268": {
         "backend": "opencode",
@@ -2842,6 +2842,7 @@
         "backend_keys": [
           "BA256",
           "BA257",
+          "BA267",
           "BA273",
           "BA259",
           "BA150",
@@ -2886,7 +2887,7 @@
       "BA03": {
         "procedencia": "medido 2026-11-15 (DISENO_NIVELES s.0: regresion de coste por mensaje)",
         "fecha": "2026-11-15",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio",
         "precio_por_m_creditos": {
           "entrada_sin_cache": 5.25,
           "cache": 1.05,
@@ -2931,7 +2932,7 @@
       "BA06": {
         "procedencia": "registro v2; informativo",
         "fecha": "2026-11-22",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)"
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio"
       },
       "BA20": {
         "procedencia": "registro v2; informativo",
@@ -3171,7 +3172,7 @@
       "BA267": {
         "procedencia": "medido 2026-11-15 (DISENO_NIVELES s.0: regresion de coste por mensaje)",
         "fecha": "2026-11-15",
-        "nivel_decidido_por": "decision del usuario 2026-11-15 (DISENO s.1: glm5.3-flash alto)",
+        "nivel_decidido_por": "decision del usuario 2026-12-16 messageId eab3c265-23e1-4e64-ad8d-e7f6a891471d: glm5.3-flash medio",
         "precio_por_m_creditos": {
           "entrada_sin_cache": 5.25,
           "cache": 1.05,

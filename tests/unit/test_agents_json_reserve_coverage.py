@@ -330,7 +330,7 @@ def test_real_ba268_round_is_counted_by_check_loop_execution(monkeypatch):
     derived = _derived_view(config)
     assert "BA268" in derived
     assert "BA271" not in derived
-    assert "BA267" not in derived
+    assert "BA267" in derived
     verdict = audit_real(monkeypatch, [_rs_row("BA268")], config)
 
     assert "BA268" in verdict["eligible_effective"]

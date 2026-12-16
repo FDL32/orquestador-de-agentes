@@ -61,7 +61,7 @@ def test_schema_v2_has_complete_active_classification_and_flat_usage_table():
     ("model", "backend", "nivel", "acceso"),
     [
         ("nan/glm5.3", None, "premium", "cuenta_propia"),
-        ("nan/glm5.3-flash", None, "alto", "cuenta_propia"),
+        ("nan/glm5.3-flash", None, "medio", "cuenta_propia"),
         ("claude-haiku-5-5", "anthropic_api", "medio", "externo_pago"),
         ("claude-sonnet-5-5", "anthropic_api", "alto", "externo_pago"),
         ("claude-sonnet-5", "claude", "medio", "cuenta_propia"),
