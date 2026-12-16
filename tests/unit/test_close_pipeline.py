@@ -305,6 +305,17 @@ def test_default_phase_uses_declared_only_for_absent_guard_and_keeps_resume_orde
     assert "declaration" in blocked["reason"]
 
 
+def test_is_satisfied_rejects_incomplete_declared_results():
+    """Before: DECLARADO results omit one required satisfaction invariant.
+    During: evaluate the predicate directly for invalid rc and declaration cases.
+    After: DECLARADO is not satisfied unless rc is zero and metadata is present.
+    """
+    assert not cp._is_satisfied(
+        {"verdict": "DECLARADO", "rc": 1, "declaration": {}}, "K"
+    )
+    assert not cp._is_satisfied({"verdict": "DECLARADO", "rc": 0}, "L2")
+
+
 def test_resume_pipeline_builds_l1_ps_s_plan_with_valid_declared_boundaries(
     tmp_path, monkeypatch
 ):
