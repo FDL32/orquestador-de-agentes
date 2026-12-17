@@ -8,6 +8,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -34,6 +35,16 @@ NEW_FIELDS = tuple(
 )
 STATES = od.CANONICAL_ESTADOS
 STALE_LOCK_SECONDS = 60
+BACKLOG_REF_RE = re.compile(r"[A-Z][A-Za-z0-9]*(?:-[0-9]{4})?-[0-9]+[a-z]{0,2}")
+BACKLOG_REF_FORMAT = BACKLOG_REF_RE.pattern
+
+
+def _is_valid_backlog_ref(value: Any) -> bool:
+    """Before: ``value`` puede ser una referencia ausente o arbitraria.
+    During: normaliza espacios exteriores y aplica el formato del gate OB.
+    After: devuelve si ``value`` cumple exactamente el contrato de ``backlog_ref``.
+    """
+    return bool(BACKLOG_REF_RE.fullmatch(str(value or "").strip()))
 
 
 def _atomic(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -47,6 +58,32 @@ def _atomic(path: Path, rows: list[dict[str, Any]]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             for row in rows:
                 handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    except Exception:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_append(path: Path, existing: bytes, row: dict[str, Any]) -> None:
+    """Before: ``existing`` es el contenido validado actual del registro.
+    During: añade una única fila en un temporal y reemplaza el registro atómicamente.
+    After: conserva byte a byte ``existing`` y deja la fila nueva al final.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    separator = b"" if not existing or existing.endswith(b"\n") else b"\n"
+    serialized = json.dumps(row, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(existing)
+            handle.write(separator)
+            handle.write(serialized)
+            handle.write(b"\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(name, path)
@@ -81,22 +118,35 @@ def add(path: Path, values: dict[str, Any]) -> int:
     During: reserva lock, asigna el siguiente OD-NN y reemplaza atómicamente.
     After: añade una entrada esquema 2 o devuelve rc no cero sin escribir.
     """
+    state = str(values.get("estado", "")).upper()
+    backlog_ref = str(values.get("backlog_ref") or "").strip()
+    invalid_backlog_ref = bool(backlog_ref) and not _is_valid_backlog_ref(backlog_ref)
+    missing_open_backlog_ref = state in {
+        "PENDIENTE",
+        "EN_CURSO",
+    } and not _is_valid_backlog_ref(backlog_ref)
     if (
         any(
             values.get(field) is None or not str(values.get(field)).strip()
             for field in NEW_FIELDS
         )
-        or str(values.get("estado", "")).upper() not in STATES
-        or (
-            str(values.get("estado", "")).upper() == "DESCARTADA"
-            and not str(values.get("motivo", "")).strip()
-        )
+        or state not in STATES
+        or (state == "DESCARTADA" and not str(values.get("motivo", "")).strip())
+        or invalid_backlog_ref
+        or missing_open_backlog_ref
     ):
+        if invalid_backlog_ref or missing_open_backlog_ref:
+            print(
+                "backlog_ref ausente o invalido; formato esperado: "
+                f"{BACKLOG_REF_FORMAT}",
+                file=sys.stderr,
+            )
         return 1
     lock = None
     try:
         lock, fd = _locked(path)
         os.close(fd)
+        existing = path.read_bytes() if path.exists() else b""
         rows = od.read_rows(path) if path.exists() else []
         used = {str(row.get("id")) for row in rows}
         number = 1
@@ -111,7 +161,11 @@ def add(path: Path, values: dict[str, Any]) -> int:
                 or dt.date.today().isoformat(),
             }
         )
-        _atomic(path, [*rows, row])
+        if backlog_ref:
+            row["backlog_ref"] = backlog_ref
+        else:
+            row.pop("backlog_ref", None)
+        _atomic_append(path, existing, row)
         return 0
     except (OSError, od.ODReadError, TimeoutError):
         return 2
@@ -211,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     add_parser.add_argument("--registro", type=Path, required=True)
     for field in NEW_FIELDS:
         add_parser.add_argument("--" + field.replace("_", "-"), dest=field)
+    add_parser.add_argument("--backlog-ref", dest="backlog_ref")
     add_parser.add_argument("--fecha")
     state_parser = sub.add_parser("set-state")
     state_parser.add_argument("--registro", type=Path, required=True)
@@ -225,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "add":
         values = {field: getattr(args, field) for field in NEW_FIELDS}
+        values["backlog_ref"] = args.backlog_ref
         values["fecha"] = args.fecha
         return add(args.registro, values)
     if args.command == "set-state":

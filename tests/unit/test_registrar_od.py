@@ -5,10 +5,12 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
 from scripts.flight import registrar_od
 
 
@@ -16,6 +18,26 @@ def _record(tmp_path: Path) -> Path:
     path = tmp_path / "OBLIGACIONES_DIFERIDAS_test.jsonl"
     path.write_text("", encoding="utf-8")
     return path
+
+
+def _close_pipeline_backlog_ref_pattern() -> str:
+    """Before: el gate OB declara su regex en ``close_pipeline.py``.
+    During: lee la fuente y extrae el literal usado con ``reference``.
+    After: devuelve el patrón productivo para una comparación exacta.
+    """
+    source_path = (
+        Path(__file__).resolve().parents[2] / "scripts" / "flight" / "close_pipeline.py"
+    )
+    try:
+        source = source_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        pytest.fail(f"no se pudo leer el gate OB: {exc}")
+    match = re.search(
+        r"re\.fullmatch\(\s*r(?P<quote>['\"])(?P<pattern>.*?)(?P=quote)\s*,\s*reference",
+        source,
+    )
+    assert match is not None, "no se encontró el patrón backlog_ref del gate OB"
+    return match.group("pattern")
 
 
 def _args(**changes):
@@ -28,6 +50,7 @@ def _args(**changes):
         "estado": "PENDIENTE",
         "registrada_por": "test",
         "condicion_medible": "usuario",
+        "backlog_ref": "WOT-2026-427a",
     }
     values.update(changes)
     return values
@@ -63,6 +86,37 @@ def test_add_asigna_id_y_set_state_es_atomico(tmp_path: Path):
     )
 
 
+def test_set_state_devuelve_error_si_atomic_replace_falla(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    record = _record(tmp_path)
+    assert registrar_od.add(record, _args()) == 0
+    before = record.read_bytes()
+
+    def fail_replace(_source, _destination):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(registrar_od.os, "replace", fail_replace)
+    assert registrar_od.set_state(record, "OD-01", "HECHA") == 2
+    assert record.read_bytes() == before
+
+
+def test_migrate_devuelve_error_si_atomic_replace_falla(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    record = _record(tmp_path)
+    legacy = {"id": "OD-01", "fecha": "2026-12-06", **_args()}
+    record.write_text(json.dumps(legacy) + "\n", encoding="utf-8")
+    before = record.read_bytes()
+
+    def fail_replace(_source, _destination):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(registrar_od.os, "replace", fail_replace)
+    assert registrar_od.migrate(record, tmp_path, tmp_path, {}) == 2
+    assert record.read_bytes() == before
+
+
 def test_set_state_rechaza_id_duplicado_sin_escribir(tmp_path: Path):
     record = _record(tmp_path)
     rows = [
@@ -93,6 +147,7 @@ def test_cli_add_escribe_solo_campos_de_usuario(tmp_path: Path):
     assert registrar_od.main(argv) == 0
     row = json.loads(record.read_text(encoding="utf-8"))
     assert row["id"] == "OD-01" and row["esquema"] == 2
+    assert row["backlog_ref"] == "WOT-2026-427a"
     assert "command" not in row and "registro" not in row
 
 
@@ -127,6 +182,104 @@ def test_add_reclama_lock_obsoleto(tmp_path: Path):
     assert registrar_od.add(record, _args()) == 0
     assert json.loads(record.read_text(encoding="utf-8"))["id"] == "OD-01"
     assert not lock.exists()
+
+
+@pytest.mark.parametrize("estado", ["PENDIENTE", "EN_CURSO"])
+def test_add_rechaza_abierta_sin_backlog_ref_sin_escribir(
+    tmp_path: Path, estado: str, capsys: pytest.CaptureFixture[str]
+):
+    record = _record(tmp_path)
+    values = _args(estado=estado)
+    values.pop("backlog_ref")
+    assert registrar_od.add(record, values) != 0
+    assert record.read_bytes() == b""
+    error = capsys.readouterr().err
+    assert "backlog_ref" in error
+    assert registrar_od.BACKLOG_REF_FORMAT in error
+
+
+@pytest.mark.parametrize("backlog_ref", ["WOT-2026-427abc", "sin-id", ""])
+def test_add_rechaza_backlog_ref_invalido_sin_escribir(
+    tmp_path: Path, backlog_ref: str, capsys: pytest.CaptureFixture[str]
+):
+    record = _record(tmp_path)
+    assert registrar_od.add(record, _args(backlog_ref=backlog_ref)) != 0
+    assert record.read_bytes() == b""
+    assert "backlog_ref" in capsys.readouterr().err
+
+
+def test_add_descartada_con_motivo_no_exige_backlog_ref(tmp_path: Path):
+    record = _record(tmp_path)
+    values = _args(estado="DESCARTADA", motivo="decision")
+    values.pop("backlog_ref")
+    assert registrar_od.add(record, values) == 0
+    row = json.loads(record.read_text(encoding="utf-8"))
+    assert row["estado"] == "DESCARTADA"
+    assert row["motivo"] == "decision"
+    assert "backlog_ref" not in row
+
+
+def test_add_hecha_no_exige_backlog_ref_pero_valida_formato_si_se_da(
+    tmp_path: Path,
+):
+    record = _record(tmp_path)
+    values = _args(estado="HECHA")
+    values.pop("backlog_ref")
+    assert registrar_od.add(record, values) == 0
+    assert json.loads(record.read_text(encoding="utf-8"))["estado"] == "HECHA"
+
+    invalid_record = tmp_path / "OBLIGACIONES_DIFERIDAS_invalid.jsonl"
+    invalid_record.write_text("", encoding="utf-8")
+    assert (
+        registrar_od.add(
+            invalid_record,
+            _args(estado="HECHA", backlog_ref="WOT-2026-427abc"),
+        )
+        != 0
+    )
+    assert invalid_record.read_bytes() == b""
+
+
+def test_add_conserva_bytes_legacy_y_anade_alta_valida(tmp_path: Path):
+    record = _record(tmp_path)
+    legacy = b'{"id":"OD-legacy","estado":"PENDIENTE","que":"legacy"}\r\n'
+    record.write_bytes(legacy)
+    assert registrar_od.add(record, _args()) == 0
+    updated = record.read_bytes()
+    assert updated.startswith(legacy)
+    assert json.loads(updated[len(legacy) :].decode("utf-8"))["backlog_ref"] == (
+        "WOT-2026-427a"
+    )
+
+
+def test_cli_add_rechaza_backlog_ref_invalido_sin_escribir(tmp_path: Path):
+    record = _record(tmp_path)
+    argv = ["add", "--registro", str(record)]
+    for key, value in _args(backlog_ref="WOT-2026-427abc").items():
+        argv.extend(["--" + key.replace("_", "-"), value])
+    assert registrar_od.main(argv) != 0
+    assert record.read_bytes() == b""
+
+
+def test_backlog_ref_parity_with_close_pipeline_gate():
+    gate_pattern = _close_pipeline_backlog_ref_pattern()
+    assert registrar_od.BACKLOG_REF_RE.pattern == gate_pattern
+    gate_re = re.compile(gate_pattern)
+    cases = {
+        "WOT-2026-427a": True,
+        "WOT-2026-025w": True,
+        "WOT-2026-408": True,
+        "WOT-2026-427ab": True,
+        "WOT-2026-427abc": False,
+        "sin-id": False,
+        "": False,
+    }
+    assert all(
+        registrar_od._is_valid_backlog_ref(value)
+        == bool(gate_re.fullmatch(value))
+        == expected
+        for value, expected in cases.items()
+    )
 
 
 def test_add_rechaza_descartada_sin_motivo(tmp_path: Path):
