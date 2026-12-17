@@ -420,7 +420,7 @@ class TestVerdictEnv:
         env = rps._collect_verdict_env()
         assert env["PYTHONUTF8"] == "1"
         assert env["PYTHONIOENCODING"] is None
-        assert set(env) == set(rps._VERDICT_ENV_VARS)
+        assert set(env) == set(rps._VERDICT_ENV_VARS) | {"core_longpaths"}
         assert "must-not-appear" not in repr(env)
 
     def test_project_root_is_recorded_as_presence_never_as_a_path(
