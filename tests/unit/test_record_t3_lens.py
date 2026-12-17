@@ -768,8 +768,8 @@ def test_m07_check_family_subprocess_counts_registered_t3_lenses(tmp_path):
     assert audited.stdout.startswith("OK attest")
 
 
-def test_check_eligible_reports_not_eligible_for_ba267(capsys):
-    """Before: BA267 está registrado pero no acredita MANAGER_REVIEW del motor.
+def test_check_eligible_reports_not_eligible_for_ba271(capsys):
+    """Before: BA271 está registrado pero no acredita MANAGER_REVIEW del motor.
     During: consulta el subcomando de elegibilidad con la autoridad explícita.
     After: informa NO_ELEGIBLE y conserva rc 0.
     """
@@ -777,7 +777,7 @@ def test_check_eligible_reports_not_eligible_for_ba267(capsys):
         [
             "check-eligible",
             "--candidato",
-            "BA267",
+            "BA271",
             "--loop-id",
             "UNI-2",
             "--delivery-authority",
@@ -788,7 +788,7 @@ def test_check_eligible_reports_not_eligible_for_ba267(capsys):
     assert result == 0
     output = capsys.readouterr().out
     assert "NO_ELEGIBLE" in output
-    assert "backend_key=BA267" in output
+    assert "backend_key=BA271" in output
 
 
 def test_check_eligible_reports_eligible_for_ba273(capsys):
