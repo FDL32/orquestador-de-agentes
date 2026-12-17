@@ -227,7 +227,8 @@ La herramienta calcula la siguiente reserva declarada, pero no la ejecuta:
 
 ```text
 python scripts/flight/resolver_asignacion.py --siguiente-reserva tr|im|riesgo \
-  --fallido BAxxx --constancia ruta/reservas.jsonl --json
+  --fallido BAxxx --constancia ruta/reservas.jsonl \
+  --motivo sin_cupo|caida|gate|familia_autor --json
 ```
 
 `tr` e `im` recorren sus candidatos P34; `riesgo` recorre

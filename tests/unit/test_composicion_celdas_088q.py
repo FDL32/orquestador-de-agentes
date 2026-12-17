@@ -407,6 +407,8 @@ def test_q17_reserva_asistida_escribe_una_linea_y_no_repite_fallidos(tmp_path):
         "riesgo",
         "--constancia",
         str(ledger),
+        "--motivo",
+        "caida",
         "--json",
     ]
     first = subprocess.run(
