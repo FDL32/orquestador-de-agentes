@@ -196,3 +196,14 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "las copias de rehearsal se escriben solo en work_dir efimero; pendiente del mapa de duenos de CO-189 y herramienta de archivado 158c"
+
+  - ruta_o_patron: "D:/flight_archive/worktrees/**"
+    tipo_productor: script
+    script_linea: "scripts/flight/retire_worktree.py:839"
+    script_contiene: "p7_common.write_jsonl_index_atomic(index, rows)"
+    dueno: "retire_worktree.py (WOT-2026-480a)"
+    clase: rotacion
+    rotacion:
+      herramienta_linea: "scripts/flight/close_pipeline.py:1467"
+      herramienta_contiene: "ROTATION_KEEP_COUNT"
+      parametro: "retencion por rotacion P7; un registro JSONL y evidencia por worktree"

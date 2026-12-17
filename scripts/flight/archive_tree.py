@@ -509,6 +509,80 @@ def _verify_zip(zip_path: Path, manifest: list[dict[str, Any]]) -> None:
                     raise ArchiveTreeError(f"zip hash differs: {row['rel']}")
 
 
+def create_verified_zip(
+    zip_path: Path, origin: Path, manifest: list[dict[str, Any]]
+) -> None:
+    """Create and verify an archive from an already approved manifest.
+
+    Before: ``origin`` and ``manifest`` describe immutable regular files; rows
+        marked ``link`` or ``dir`` are evidence-only metadata and are not ZIP
+        members.
+    During: write a sibling temporary ZIP, reuse the archive-tree verifier, and
+        publish it atomically only after the member set and hashes agree.
+    After: return with a verified ZIP at ``zip_path`` or raise without leaving
+        the temporary artifact behind.
+    """
+    zip_path = Path(zip_path)
+    origin = Path(origin)
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_zip = zip_path.with_name(f".{zip_path.name}.tmp")
+    temp_zip.unlink(missing_ok=True)
+    try:
+        with zipfile.ZipFile(
+            temp_zip, "x", compression=zipfile.ZIP_DEFLATED
+        ) as archive:
+            for row in manifest:
+                if row.get("dir") or row.get("link"):
+                    continue
+                archive.write(origin / str(row["rel"]), str(row["rel"]))
+        _verify_zip(temp_zip, manifest)
+        os.replace(temp_zip, zip_path)
+    except (OSError, zipfile.BadZipFile, ArchiveTreeError) as exc:
+        temp_zip.unlink(missing_ok=True)
+        if isinstance(exc, ArchiveTreeError):
+            raise
+        raise ArchiveTreeError(
+            f"no se pudo publicar ZIP verificado: {zip_path}"
+        ) from exc
+
+
+def extract_verified_zip(
+    zip_path: Path, destination: Path, manifest: list[dict[str, Any]]
+) -> None:
+    """Restore evidence files after independently verifying an archive.
+
+    Before: ``zip_path`` is an archive created by :func:`create_verified_zip`.
+    During: verify its exact members and extract only regular-file rows below
+        ``destination``; links remain metadata and are recreated by the caller.
+    After: every extracted file has the manifest digest, or no partial restore
+        is silently accepted.
+    """
+    zip_path = Path(zip_path)
+    destination = Path(destination)
+    _verify_zip(zip_path, manifest)
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            for row in manifest:
+                if row.get("dir") or row.get("link"):
+                    continue
+                relative = Path(str(row["rel"]))
+                if relative.is_absolute() or ".." in relative.parts:
+                    raise ArchiveTreeError(f"ruta de ZIP invalida: {relative}")
+                target = destination / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(str(row["rel"])) as source, target.open("wb") as out:
+                    shutil.copyfileobj(source, out)
+                os.utime(target, (float(row["mtime"]), float(row["mtime"])))
+        p7_common.verify_manifest_entries(
+            destination,
+            [row for row in manifest if not row.get("dir") and not row.get("link")],
+        )
+    except (OSError, zipfile.BadZipFile, p7_common.ArchiveError) as exc:
+        if isinstance(exc, ArchiveTreeError):
+            raise
+        raise ArchiveTreeError(f"no se pudo restaurar ZIP: {zip_path}") from exc
+
+
 def _manifest_for_entries(
     origin: Path, entries: list[dict[str, Any]], *, tree: bool = False
 ) -> list[dict[str, Any]]:

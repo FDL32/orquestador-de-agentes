@@ -1,0 +1,1273 @@
+"""Fail-closed, reversible retirement of settled T3 worktrees.
+
+Before: a motor repository, its T3 worktree root and a read-only T3 state
+    database are available; the command is dry-run unless ``--apply`` is given.
+During: enumerate only linked ``implantador-*``, ``triaje-*`` and ``t3-*``
+    worktrees, evaluate c1-c5, publish verified evidence, re-check T3 after the
+    staging move, and remove only unchanged non-versioned entries.
+After: dry-run changes nothing; an applied retirement leaves a ZIP, manifest,
+    JSONL record and a reproducible branch/SHA restoration command, or a named
+    CONSERVADO/PARCIAL record.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+MOTOR_ROOT = Path(__file__).resolve().parents[2]
+if str(MOTOR_ROOT) not in sys.path:
+    sys.path.insert(0, str(MOTOR_ROOT))
+
+from scripts.flight import archive_tree, p7_common  # noqa: E402
+
+
+ALLOWED_PREFIXES = ("implantador-", "triaje-", "t3-")
+MAX_ARCHIVE_BYTES = 200 * 1024 * 1024
+ACTIVE_STATUSES = {"running", "starting", "queued", "pending", "active", "started"}
+TERMINAL_TASK_STATUSES = {"completed", "cancelled", "canceled", "disabled", "failed"}
+TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:auth|token|tokens|credential|credentials)(?![A-Za-z0-9])", re.I
+)
+REGENERABLE_ROOTS = (
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+)
+
+
+class RetirementError(RuntimeError):
+    """A fail-closed retirement precondition or evidence operation failed."""
+
+
+@dataclass(frozen=True)
+class Worktree:
+    """A linked worktree row parsed from Git's porcelain output."""
+
+    path: Path
+    head: str
+    branch: str | None
+    detached: bool
+
+
+@dataclass(frozen=True)
+class T3Decision:
+    """Read-only ownership verdict with no message content."""
+
+    ok: bool
+    reason: str
+    thread_ids: tuple[str, ...] = ()
+    oldest_settled: float | None = None
+
+
+def _canonical(path: Path | str) -> str:
+    """Before: ``path`` may use different separators or case.
+    During: resolve it without requiring the final path to exist.
+    After: return the comparison key used on both Git and T3 sides.
+    """
+    try:
+        return os.path.normcase(os.path.realpath(os.fspath(path)))
+    except (OSError, TypeError):
+        return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _run_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Before: ``root`` is a Git checkout and args are fixed Git arguments.
+    During: run Git with captured text output and no shell.
+    After: return the real process result for explicit fail-closed handling.
+    """
+    try:
+        return subprocess.run(  # noqa: S603
+            ["git", "-C", str(root), *args],  # noqa: S607
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        raise RetirementError(f"git no ejecutable: {exc}") from exc
+
+
+def _git_output(root: Path, *args: str) -> str:
+    """Before: Git command is expected to succeed.
+    During: execute it through :func:`_run_git`.
+    After: return stripped stdout or raise with stderr and rc.
+    """
+    result = _run_git(root, *args)
+    if result.returncode:
+        raise RetirementError(
+            f"git {' '.join(args)} fallo rc={result.returncode}: {result.stderr.strip()}"
+        )
+    return result.stdout.strip()
+
+
+def parse_worktree_porcelain(text: str) -> list[Worktree]:
+    """Before: ``text`` is Git's ``worktree list --porcelain`` output.
+    During: parse path, HEAD, optional branch and detached markers only.
+    After: return deterministic linked-worktree rows without inspecting files.
+    """
+    rows: list[Worktree] = []
+    current: dict[str, Any] = {}
+    for raw in [*text.splitlines(), ""]:
+        line = raw.rstrip("\r")
+        if not line:
+            if current.get("path") and current.get("head"):
+                rows.append(
+                    Worktree(
+                        Path(str(current["path"])),
+                        str(current["head"]),
+                        current.get("branch"),
+                        bool(current.get("detached")),
+                    )
+                )
+            current = {}
+            continue
+        key, _, value = line.partition(" ")
+        if key == "worktree":
+            current["path"] = value
+        elif key == "HEAD":
+            current["head"] = value
+        elif key == "branch":
+            current["branch"] = value.removeprefix("refs/heads/")
+        elif key == "detached":
+            current["detached"] = True
+    return rows
+
+
+def list_worktrees(motor_root: Path) -> list[Worktree]:
+    """Before: ``motor_root`` is the authoritative Git checkout.
+    During: ask Git for linked worktrees in porcelain mode.
+    After: return parsed rows or fail closed when Git cannot enumerate them.
+    """
+    return parse_worktree_porcelain(
+        _git_output(motor_root, "worktree", "list", "--porcelain")
+    )
+
+
+def check_scope(
+    candidate: Worktree, *, t3_root: Path, linked_rows: Iterable[Worktree] | None = None
+) -> tuple[bool, str]:
+    """Before: ``candidate`` is a Git worktree row and ``t3_root`` is explicit.
+    During: enforce allowed name, real-path containment and linked-row identity.
+    After: return an actionable c1/E2 verdict without changing state.
+    """
+    name = candidate.path.name.lower()
+    if not any(name.startswith(prefix) for prefix in ALLOWED_PREFIXES):
+        return False, "c1: prefijo de worktree no permitido"
+    root_key = _canonical(t3_root)
+    path_key = _canonical(candidate.path)
+    if path_key == root_key or not path_key.startswith(root_key + os.sep):
+        return False, "c1: worktree fuera de la raiz T3"
+    if linked_rows is not None and not any(
+        _canonical(row.path) == path_key for row in linked_rows
+    ):
+        return False, "c1: worktree no figura enlazado en Git"
+    return True, "c1: conforme"
+
+
+def _parse_timestamp(value: object) -> float | None:
+    """Before: ``value`` is a T3 timestamp or null.
+    During: parse ISO-8601 UTC and numeric epoch forms without guessing local time.
+    After: return UTC epoch seconds, or ``None`` for invalid/missing values.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    """Before: ``table`` came from SQLite's own table-name query.
+    During: inspect only schema metadata through PRAGMA.
+    After: return lowercase column names, or raise on an unusable schema.
+    """
+    try:
+        rows = connection.execute(
+            f'PRAGMA table_info("{table.replace(chr(34), chr(34) * 2)}")'
+        )
+    except sqlite3.DatabaseError as exc:
+        raise RetirementError(f"esquema T3 ilegible: {table}") from exc
+    columns = {str(row[1]).lower() for row in rows.fetchall()}
+    if not columns:
+        raise RetirementError(f"tabla T3 vacia o ausente: {table}")
+    return columns
+
+
+def _table_names(connection: sqlite3.Connection) -> set[str]:
+    """Before: a read-only SQLite connection is open.
+    During: query SQLite metadata, never message payloads.
+    After: return the available table names.
+    """
+    try:
+        return {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+    except sqlite3.DatabaseError as exc:
+        raise RetirementError(f"base T3 ilegible: {exc}") from exc
+
+
+def _active_value(status: object) -> bool:
+    """Before: ``status`` is a run/subagent/task status value.
+    During: normalize the finite active-state vocabulary.
+    After: return whether the owner remains active.
+    """
+    return str(status or "").strip().lower() in ACTIVE_STATUSES
+
+
+def read_t3_owners(  # noqa: C901
+    db_path: Path, worktree_path: Path, *, now: float | None = None
+) -> T3Decision:
+    """Before: ``db_path`` names the T3 state store and no write is allowed.
+    During: open SQLite with ``mode=ro``, read only ownership/status columns,
+        parse ``payload_json`` fields and apply the two-hour/reopen rules.
+    After: return a c2 verdict without exposing or reading message content.
+    """
+    now = time.time() if now is None else float(now)
+    db_path = Path(db_path).expanduser().resolve()
+    if not db_path.is_file():
+        return T3Decision(False, "c2: base T3 ausente o ilegible")
+    uri = f"file:{db_path.as_posix()}?mode=ro"
+    try:
+        connection = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error as exc:
+        return T3Decision(False, f"c2: base T3 ilegible: {exc}")
+    try:
+        names = _table_names(connection)
+        thread_table = "orchestration_v2_projection_threads"
+        run_table = "orchestration_v2_projection_runs"
+        task_table = "scheduled_tasks"
+        if not {thread_table, run_table, task_table} <= names:
+            missing = sorted({thread_table, run_table, task_table} - names)
+            return T3Decision(
+                False, f"c2: esquema T3 distinto; faltan {','.join(missing)}"
+            )
+        thread_columns = _table_columns(connection, thread_table)
+        run_columns = _table_columns(connection, run_table)
+        task_columns = _table_columns(connection, task_table)
+        if not {"thread_id", "payload_json"} <= thread_columns:
+            return T3Decision(
+                False, "c2: esquema de threads sin thread_id/payload_json"
+            )
+        if not {"thread_id", "status"} <= run_columns:
+            return T3Decision(False, "c2: esquema de runs sin thread_id/status")
+        if "thread_id" not in task_columns:
+            return T3Decision(False, "c2: esquema de scheduled_tasks sin thread_id")
+        target = _canonical(worktree_path)
+        matched: list[tuple[str, dict[str, Any]]] = []
+        for thread_id, raw_payload in connection.execute(
+            f'SELECT thread_id, payload_json FROM "{thread_table}"'  # noqa: S608
+        ).fetchall():
+            try:
+                payload = json.loads(raw_payload or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return T3Decision(False, "c2: payload_json de thread ilegible")
+            if not isinstance(payload, dict):
+                return T3Decision(False, "c2: payload_json de thread no es objeto")
+            value = payload.get("worktreePath")
+            if value and _canonical(str(value)) == target:
+                matched.append((str(thread_id), payload))
+        if not matched:
+            return T3Decision(False, "c2: sin hilo dueño del worktree")
+        oldest: float | None = None
+        for _thread_id, payload in matched:
+            settled = _parse_timestamp(payload.get("settledAt"))
+            unsettled = _parse_timestamp(payload.get("unsettledAt"))
+            override = payload.get("settledOverride")
+            if override not in (None, "settled"):
+                return T3Decision(False, "c2: hilo reabierto por settledOverride")
+            if settled is None:
+                return T3Decision(False, "c2: hilo sin settledAt")
+            if unsettled is not None and unsettled > settled:
+                return T3Decision(False, "c2: hilo reabierto por unsettledAt")
+            if now - settled <= 2 * 3600:
+                return T3Decision(False, "c2: hilo asentado hace menos de 2 horas")
+            oldest = settled if oldest is None else min(oldest, settled)
+        thread_ids = tuple(item[0] for item in matched)
+        placeholders = ",".join("?" for _ in thread_ids)
+        rows = connection.execute(
+            f'SELECT thread_id, status FROM "{run_table}" WHERE thread_id IN ({placeholders})',  # noqa: S608
+            thread_ids,
+        ).fetchall()
+        if any(_active_value(row[1]) for row in rows):
+            return T3Decision(False, "c2: run activo del worktree", thread_ids, oldest)
+        subagent_tables = {
+            name
+            for name in names
+            if "subagent" in name.lower() or "sub_agent" in name.lower()
+        }
+        for table in sorted(subagent_tables):
+            columns = _table_columns(connection, table)
+            if not {"thread_id", "status"} <= columns:
+                return T3Decision(False, f"c2: esquema de subagentes invalido: {table}")
+            rows = connection.execute(
+                f'SELECT thread_id, status FROM "{table}" WHERE thread_id IN ({placeholders})',  # noqa: S608
+                thread_ids,
+            ).fetchall()
+            if any(_active_value(row[1]) for row in rows):
+                return T3Decision(
+                    False, "c2: subagente vivo del worktree", thread_ids, oldest
+                )
+        task_select = "thread_id"
+        if "enabled" in task_columns:
+            task_select += ", enabled"
+        if "status" in task_columns:
+            task_select += ", status"
+        for row in connection.execute(
+            f'SELECT {task_select} FROM "{task_table}" WHERE thread_id IN ({placeholders})',  # noqa: S608
+            thread_ids,
+        ).fetchall():
+            values = list(row)[1:]
+            enabled = True if "enabled" not in task_columns else bool(values.pop(0))
+            status = values[0] if values else None
+            if enabled and (
+                status is None or str(status).lower() not in TERMINAL_TASK_STATUSES
+            ):
+                return T3Decision(
+                    False,
+                    "c2: tarea programada activa del worktree",
+                    thread_ids,
+                    oldest,
+                )
+        return T3Decision(True, "c2: conforme", thread_ids, oldest)
+    except (sqlite3.Error, OSError, RetirementError) as exc:
+        return T3Decision(False, f"c2: base T3 no verificable: {exc}")
+    finally:
+        connection.close()
+
+
+def _pid_running(pid: object) -> bool:
+    """Before: ``pid`` is an untrusted lock owner value.
+    During: use the same live-PID semantics as the shared P7 helper.
+    After: return false only for an invalid/dead PID, never raise.
+    """
+    try:
+        value = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if value <= 0:
+        return False
+    try:
+        return bool(p7_common._pid_alive(value))
+    except (AttributeError, OSError, ValueError, TypeError):
+        return False
+
+
+def _live_lock_for_worktree(path: Path, lock: Path) -> bool:
+    """Before: ``lock`` may contain JSON lock metadata.
+    During: require a live PID whose recorded cwd belongs to ``path``.
+    After: return whether this lock blocks c3.
+    """
+    try:
+        data = json.loads(lock.read_text(encoding="utf-8"))
+        owner = data.get("cwd") or data.get("worktree")
+        owner_key = _canonical(owner) if owner else ""
+        path_key = _canonical(path)
+        belongs = bool(owner_key == path_key or owner_key.startswith(path_key + os.sep))
+        return belongs and _pid_running(data.get("pid"))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
+
+
+def check_activity(candidate: Path, motor_root: Path) -> tuple[bool, str]:
+    """Before: ``candidate`` is a linked worktree under review.
+    During: inspect Git operation markers, live pytest locks and archive-tree
+        process detection without mutating any marker or lock.
+    After: return c3's fail-closed verdict and reason.
+    """
+    git_dir_text = _git_output(candidate, "rev-parse", "--git-dir")
+    git_dir = Path(git_dir_text)
+    if not git_dir.is_absolute():
+        git_dir = candidate / git_dir
+    for marker in ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"):
+        if (git_dir / marker).exists():
+            return False, f"c3: marca Git activa {marker}"
+    lock_candidates = [
+        candidate / ".agent" / "runtime" / "pytest-safe" / "pytest.lock",
+        candidate / ".agent" / "runtime" / "pytest-safe" / "pytest-canonical.lock",
+        motor_root / ".agent" / "runtime" / "pytest-safe" / "pytest.lock",
+        motor_root / ".agent" / "runtime" / "pytest-safe" / "pytest-canonical.lock",
+        git_dir / "agent-runtime" / "pytest-canonical.lock",
+        git_dir / "agent-runtime" / "relevo_suite.mutex",
+    ]
+    if any(
+        lock.is_file() and _live_lock_for_worktree(candidate, lock)
+        for lock in lock_candidates
+    ):
+        return False, "c3: lock pytest vivo del worktree"
+    try:
+        processes = archive_tree.active_processes(candidate)
+    except (OSError, archive_tree.ArchiveTreeError) as exc:
+        return False, f"c3: procesos no verificables: {exc}"
+    if processes:
+        return False, "c3: proceso vivo con cwd o comando dentro del worktree"
+    return True, "c3: conforme"
+
+
+def _status_entries(root: Path) -> list[tuple[str, str]]:
+    """Before: ``root`` is a cleanly discoverable Git worktree.
+    During: read porcelain status with ignored and individual untracked entries.
+    After: return status code and path pairs without modifying Git.
+    """
+    output = _git_output(root, "status", "--porcelain=v1", "-uall", "--ignored")
+    entries = []
+    for line in output.splitlines():
+        if len(line) < 3:
+            continue
+        entries.append((line[:2], line[3:].strip().strip('"')))
+    return entries
+
+
+def _local_branch_contains(root: Path, head: str) -> bool:
+    """Before: ``head`` is a resolved Git commit SHA.
+    During: ask local refs whether they contain the detached commit.
+    After: return true only for a local branch containment result.
+    """
+    result = _run_git(
+        root, "for-each-ref", "--contains", head, "--format=%(refname)", "refs/heads"
+    )
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def _retired_ref(root: Path, name: str, head: str) -> str:
+    """Before: detached HEAD and a valid worktree name are available.
+    During: create the next durable ``refs/retired`` anchor with Git.
+    After: return the created ref name, or raise before any deletion.
+    """
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
+    existing = _git_output(
+        root, "for-each-ref", "--format=%(refname)", f"refs/retired/{safe}"
+    )
+    numbers = [
+        int(item.rsplit("/", 1)[-1])
+        for item in existing.splitlines()
+        if item.rsplit("/", 1)[-1].isdigit()
+    ]
+    ref = f"refs/retired/{safe}/{max(numbers, default=0) + 1}"
+    if _run_git(root, "update-ref", ref, head).returncode:
+        raise RetirementError(f"c4: no se pudo anclar {ref}")
+    return ref
+
+
+def check_versioned_work(
+    candidate: Worktree, *, allow_reflog_anchor: bool = True
+) -> tuple[bool, str, str | None]:
+    """Before: ``candidate`` is a linked Git worktree.
+    During: check branch/detached reachability, tracked status and index flags.
+    After: return c4 verdict, reason and an optional detached-anchor hint.
+    """
+    entries = _status_entries(candidate.path)
+    tracked_dirty = [
+        code for code, _ in entries if code not in {"??", "!!"} and code.strip()
+    ]
+    if tracked_dirty:
+        if any(code.strip() == "A" for code in tracked_dirty):
+            return False, "c4: fichero anadido en el indice", None
+        return False, "c4: cambios versionados modificados/staged", None
+    flags = _git_output(candidate.path, "ls-files", "-v").splitlines()
+    if any(line[:1] in {"h", "S"} for line in flags):
+        return False, "c4: assume-unchanged o skip-worktree activo", None
+    if candidate.branch:
+        return True, "c4: punta de rama local", None
+    if _local_branch_contains(candidate.path, candidate.head):
+        return True, "c4: detached contenido en rama local", None
+    if allow_reflog_anchor:
+        reflog = _run_git(candidate.path, "reflog", "show", "--format=%H", "HEAD")
+        if reflog.returncode == 0 and candidate.head in reflog.stdout.splitlines():
+            return True, "c4: detached con ancla de reflog pendiente", candidate.head
+    return False, "c4: detached fuera de ramas locales", None
+
+
+def _relative_key(path: Path, root: Path) -> str:
+    """Before: ``path`` is inside ``root``.
+    During: derive a portable slash-separated relative path.
+    After: return the stable manifest/status key.
+    """
+    return path.relative_to(root).as_posix()
+
+
+def _regenerable_root(relative: str) -> str | None:
+    """Before: ``relative`` is a worktree-relative path.
+    During: apply the c5 regenerable precedence before any forbidden-name test.
+    After: return the removable root key or ``None``.
+    """
+    parts = relative.replace("\\", "/").split("/")
+    lower = [part.lower() for part in parts]
+    if any(part in REGENERABLE_ROOTS for part in lower):
+        index = next(i for i, part in enumerate(lower) if part in REGENERABLE_ROOTS)
+        return "/".join(parts[: index + 1])
+    if (
+        len(parts) >= 3
+        and lower[0] == ".agent"
+        and lower[1] == "runtime"
+        and lower[2] == "uv-cache"
+    ):
+        return ".agent/runtime/uv-cache"
+    if (
+        len(parts) >= 2
+        and lower[0] == ".opencode"
+        and lower[1]
+        in {"node_modules", "package.json", "package-lock.json", ".gitignore"}
+    ):
+        return "/".join(parts[:2])
+    if any(part.lower().endswith(".egg-info") for part in parts):
+        index = next(i for i, part in enumerate(lower) if part.endswith(".egg-info"))
+        return "/".join(parts[: index + 1])
+    return None
+
+
+def _forbidden_path(relative: str) -> bool:
+    """Before: ``relative`` is not regenerable under c5 precedence.
+    During: match private/env and delimited auth/token/credential words.
+    After: return true only for a literal prohibited archive path.
+    """
+    parts = relative.replace("\\", "/").split("/")
+    for part in parts:
+        lower = part.lower()
+        if lower == "privada" or lower.startswith(".env") or TOKEN_RE.search(part):
+            return True
+    return False
+
+
+def _iter_nonversioned(root: Path, tracked: set[str]) -> list[Path]:
+    """Before: ``root`` is a worktree and ``tracked`` is Git's path set.
+    During: walk without following links and omit Git metadata/tracked paths.
+    After: return actual non-versioned files and links, deterministically.
+    """
+    found: list[Path] = []
+    try:
+        for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+            current_path = Path(current)
+            original_dirs = list(dirs)
+            for name in original_dirs:
+                path = current_path / name
+                rel = _relative_key(path, root)
+                if (
+                    name != ".git"
+                    and rel not in tracked
+                    and p7_common.is_reparse_or_link(path)
+                ):
+                    found.append(path)
+            dirs[:] = [
+                name
+                for name in original_dirs
+                if name != ".git"
+                and not p7_common.is_reparse_or_link(current_path / name)
+            ]
+            for name in files:
+                if name == ".git":
+                    continue
+                path = current_path / name
+                rel = _relative_key(path, root)
+                if rel not in tracked:
+                    found.append(path)
+    except OSError as exc:
+        raise RetirementError(f"c5: no se pudo listar no-versionados: {exc}") from exc
+    return sorted(found, key=lambda item: _relative_key(item, root))
+
+
+def _link_type(path: Path) -> str:
+    """Before: ``path`` is a detected non-versioned link/reparse point.
+    During: distinguish a symbolic link from a Windows junction without resolving it.
+    After: return the manifest link type used by restoration evidence.
+    """
+    return "symlink" if path.is_symlink() else "junction"
+
+
+def classify_unversioned(root: Path) -> dict[str, Any]:
+    """Before: ``root`` is a Git worktree with no c1-c4 mutation underway.
+    During: classify each non-versioned entry, with regenerable precedence and
+        delimited forbidden-word matching; calculate the evidence byte total.
+    After: return immutable-style rows and a fail-closed c5 verdict.
+    """
+    tracked = p7_common.git_tracked_files_or_empty_if_no_repo(root)
+    paths = _iter_nonversioned(root, {item.replace("\\", "/") for item in tracked})
+    rows: list[dict[str, Any]] = []
+    selected_roots: set[str] = set()
+    evidence_bytes = 0
+    for path in paths:
+        rel = _relative_key(path, root)
+        regenerable = _regenerable_root(rel)
+        if regenerable:
+            if regenerable in selected_roots or any(
+                rel.startswith(item + "/") for item in selected_roots
+            ):
+                continue
+            selected_roots.add(regenerable)
+            rows.append(
+                {
+                    "rel": regenerable,
+                    "disposition": "regenerable",
+                    "path": root / regenerable,
+                }
+            )
+            continue
+        if _forbidden_path(rel):
+            rows.append({"rel": rel, "disposition": "forbidden", "path": path})
+            continue
+        if p7_common.is_reparse_or_link(path):
+            try:
+                target = os.readlink(path)
+            except OSError as exc:
+                raise RetirementError(f"c5: enlace ilegible: {rel}") from exc
+            rows.append(
+                {
+                    "rel": rel,
+                    "disposition": "evidence",
+                    "link": True,
+                    "link_type": _link_type(path),
+                    "target": target,
+                    "path": path,
+                }
+            )
+            continue
+        try:
+            info = path.stat()
+        except OSError as exc:
+            raise RetirementError(f"c5: fichero ilegible: {rel}") from exc
+        evidence_bytes += info.st_size
+        rows.append({"rel": rel, "disposition": "evidence", "path": path})
+    if any(row["disposition"] == "forbidden" for row in rows):
+        return {
+            "ok": False,
+            "reason": "c5: fichero prohibido para archivar",
+            "rows": rows,
+            "evidence_bytes": evidence_bytes,
+        }
+    if evidence_bytes > MAX_ARCHIVE_BYTES:
+        return {
+            "ok": False,
+            "reason": "c5: evidencia supera 200 MB",
+            "rows": rows,
+            "evidence_bytes": evidence_bytes,
+        }
+    return {
+        "ok": True,
+        "reason": "c5: conforme",
+        "rows": rows,
+        "evidence_bytes": evidence_bytes,
+    }
+
+
+def _manifest_for_rows(
+    root: Path, rows: Iterable[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Before: c5 rows are classified and their paths are unchanged.
+    During: reuse P7 link detection and SHA-256 metadata for every removable or
+        evidentiary file, recording links without traversing their targets.
+    After: return a deterministic manifest suitable for ZIP and deletion checks.
+    """
+    manifest: list[dict[str, Any]] = []
+    for row in rows:
+        path = Path(row["path"])
+        rel = str(row["rel"])
+        if row.get("link"):
+            manifest.append(
+                {
+                    "rel": rel,
+                    "link": True,
+                    "link_type": row.get("link_type", "symlink"),
+                    "target": row.get("target", ""),
+                }
+            )
+            continue
+        if path.is_dir():
+            for child in p7_common.walk_files_no_links(path):
+                info = child.stat()
+                manifest.append(
+                    {
+                        "rel": _relative_key(child, root),
+                        "size": info.st_size,
+                        "mtime": info.st_mtime,
+                        "sha256": p7_common.sha256_file(child),
+                        "disposition": row["disposition"],
+                    }
+                )
+        elif path.is_file() and not p7_common.is_reparse_or_link(path):
+            info = path.stat()
+            manifest.append(
+                {
+                    "rel": rel,
+                    "size": info.st_size,
+                    "mtime": info.st_mtime,
+                    "sha256": p7_common.sha256_file(path),
+                    "disposition": row["disposition"],
+                }
+            )
+    return sorted(manifest, key=lambda item: item["rel"])
+
+
+def _extended(path: Path) -> Path:
+    """Before: ``path`` is a validated deletion target.
+    During: add the Windows extended-length prefix only on Windows.
+    After: return the OS-specific path used for deletion.
+    """
+    if os.name != "nt":
+        return path
+    absolute = str(path.resolve())
+    return (
+        Path("\\\\?\\" + absolute)
+        if not absolute.startswith("\\\\?\\")
+        else Path(absolute)
+    )
+
+
+def _delete_target(path: Path) -> None:  # noqa: C901
+    """Before: ``path`` passed manifest identity and is not a link target.
+    During: remove one file/link or a regenerable directory without following
+        nested reparse points, using P7's link-safe file walker.
+    After: the selected target is absent or an exception leaves it intact.
+    """
+    target = _extended(path)
+    if p7_common.is_reparse_or_link(path):
+        path.unlink()
+        return
+    if not path.is_dir():
+        target.unlink()
+        return
+    files = p7_common.walk_files_no_links(path)
+    links: list[Path] = []
+    directories: list[Path] = []
+    for current, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+        current_path = Path(current)
+        safe_dirs: list[str] = []
+        for name in dirnames:
+            entry = current_path / name
+            if p7_common.is_reparse_or_link(entry):
+                links.append(entry)
+            else:
+                safe_dirs.append(name)
+                directories.append(entry)
+        dirnames[:] = safe_dirs
+        for name in filenames:
+            entry = current_path / name
+            if p7_common.is_reparse_or_link(entry):
+                links.append(entry)
+    for file_path in files:
+        if p7_common.is_reparse_or_link(file_path):
+            file_path.unlink()
+        else:
+            _extended(file_path).unlink()
+    for link in sorted(links, key=lambda item: len(item.parts), reverse=True):
+        if link.exists() or link.is_symlink():
+            link.unlink()
+    for directory in sorted(
+        directories, key=lambda item: len(item.parts), reverse=True
+    ):
+        if not p7_common.is_reparse_or_link(directory):
+            directory.rmdir()
+    path.rmdir()
+
+
+def _remove_directory_if_empty(path: Path) -> None:
+    """Before: ``path`` is a non-link directory after planned deletions.
+    During: remove it only when empty, leaving tracked or unexpected contents
+        untouched for the caller's fail-closed continuation.
+    After: an empty directory is absent; a non-empty or inaccessible one stays.
+    """
+    try:
+        path.rmdir()
+    except OSError:
+        return
+
+
+def _same_manifest(root: Path, manifest: list[dict[str, Any]]) -> None:
+    """Before: ``manifest`` is the pre-mutation snapshot.
+    During: verify all regular files using the shared P7 verifier.
+    After: return only when every file remains byte-identical.
+    """
+    p7_common.verify_manifest_entries(
+        root,
+        [row for row in manifest if not row.get("link")],
+    )
+
+
+def _atomic_json(path: Path, value: Any) -> None:
+    """Before: ``value`` is JSON serializable and parent is local archive disk.
+    During: write a UTF-8 temporary file and replace it atomically.
+    After: ``path`` contains the complete JSON value.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(value, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.replace(temporary, path)
+    except OSError as exc:
+        temporary.unlink(missing_ok=True)
+        raise RetirementError(f"no se pudo escribir evidencia {path}: {exc}") from exc
+
+
+def _record(archive_root: Path, row: dict[str, Any]) -> None:
+    """Before: ``row`` is a serializable lifecycle record.
+    During: append it through P7's atomic JSONL index primitive.
+    After: the archive register contains the new row.
+    """
+    index = archive_root / "index.jsonl"
+    rows = p7_common.load_jsonl_index(index)
+    rows.append(row)
+    p7_common.write_jsonl_index_atomic(index, rows)
+
+
+def restore_from_archive(record: dict[str, Any], destination: Path) -> None:
+    """Before: ``record`` names a verified manifest/ZIP pair and destination.
+    During: verify and extract evidence through ``archive_tree`` and recreate
+        recorded links without following or deleting their targets.
+    After: evidence and links are restored, or the operation fails closed.
+    """
+    try:
+        payload = json.loads(Path(str(record["manifest"])).read_text(encoding="utf-8"))
+        manifest = list(payload["files"])
+        archive_tree.extract_verified_zip(
+            Path(str(record["zip"])),
+            Path(destination),
+            [row for row in manifest if row.get("disposition") == "evidence"],
+        )
+        for row in manifest:
+            if not row.get("link"):
+                continue
+            link = Path(destination) / str(row["rel"])
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if link.exists() or link.is_symlink():
+                _delete_target(link)
+            if row.get("link_type") == "junction" and os.name == "nt":
+                result = subprocess.run(  # noqa: S603
+                    [  # noqa: S607
+                        "cmd",
+                        "/c",
+                        "mklink",
+                        "/J",
+                        str(link),
+                        str(row["target"]),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if result.returncode:
+                    raise RetirementError(
+                        f"no se pudo recrear junction {link}: {result.stderr.strip()}"
+                    )
+            else:
+                os.symlink(str(row["target"]), link)
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise RetirementError(f"restauracion no verificable: {exc}") from exc
+
+
+def resume_partial(archive_root: Path, state_db: Path) -> dict[str, Any]:
+    """Before: ``archive_root`` may contain a PARCIAL lifecycle row.
+    During: re-consult c2 and restore evidence only when the owner remains safe.
+    After: return a named restoration result; no partial row is silently deleted.
+    """
+    rows = p7_common.load_jsonl_index(Path(archive_root) / "index.jsonl")
+    partial = next(
+        (row for row in reversed(rows) if row.get("status") == "PARCIAL"), None
+    )
+    if partial is None:
+        return {"status": "SIN_PARCIAL"}
+    owner = read_t3_owners(state_db, Path(str(partial["worktree"])))
+    destination = Path(str(partial["worktree"]))
+    staging = destination.with_name(destination.name + ".retiring")
+    target = staging if staging.exists() else destination
+    if not owner.ok:
+        restore_from_archive(partial, target)
+        result = {
+            **partial,
+            "status": "RESTAURADO",
+            "reason": f"E1: c2 ya no cumple; restaurado desde ZIP: {owner.reason}",
+            "restored_to": str(target),
+        }
+        _record(Path(archive_root), result)
+        return result
+    restore_from_archive(partial, target)
+    result = {**partial, "status": "RESTAURADO", "restored_to": str(target)}
+    _record(Path(archive_root), result)
+    return result
+
+
+def _now_stamp(now: float | None = None) -> str:
+    """Before: optional epoch is supplied for deterministic tests.
+    During: format UTC with second precision.
+    After: return a filesystem-safe timestamp.
+    """
+    value = dt.datetime.fromtimestamp(
+        time.time() if now is None else now, dt.timezone.utc
+    )
+    return value.strftime("%Y%m%dT%H%M%SZ")
+
+
+def _recreation_command(candidate: Worktree, zip_path: Path) -> str:
+    """Before: candidate branch/HEAD and evidence ZIP are known.
+    During: choose branch or detached SHA restoration syntax.
+    After: return a shell-readable reconstruction command.
+    """
+    extract = f"powershell -NoProfile -Command \"Expand-Archive -LiteralPath '{zip_path}' -DestinationPath '{candidate.path}' -Force\""
+    if candidate.branch:
+        return f'git worktree add "{candidate.path}" "{candidate.branch}" && {extract}'
+    return f'git worktree add --detach "{candidate.path}" {candidate.head} && {extract}'
+
+
+def _archive_candidate(  # noqa: C901
+    candidate: Worktree,
+    *,
+    motor_root: Path,
+    archive_root: Path,
+    state_db: Path,
+    apply: bool,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Before: c1-c5 passed and archive disk is available for this candidate.
+    During: create evidence, stage with ``git worktree move``, re-consult T3,
+        delete unchanged selected entries, and remove the staged worktree without
+        ``--force`` or global prune.
+    After: return a lifecycle row; any mutation failure is recorded as PARCIAL.
+    """
+    c5 = classify_unversioned(candidate.path)
+    if not c5["ok"]:
+        return {
+            "status": "CONSERVADO",
+            "worktree": str(candidate.path),
+            "reason": c5["reason"],
+            "age_hours": None,
+        }
+    rows = c5["rows"]
+    manifest = _manifest_for_rows(candidate.path, rows)
+    family = f"{candidate.path.name}_{_now_stamp(now)}"
+    if not apply:
+        return {
+            "status": "DRY_RUN",
+            "worktree": str(candidate.path),
+            "head": candidate.head,
+            "branch": candidate.branch,
+            "reason": "c1-c5 conformes; no se escribio evidencia en dry-run",
+            "would_archive": [
+                row["rel"] for row in manifest if row.get("disposition") == "evidence"
+            ],
+        }
+    retired_ref = None
+    if candidate.detached:
+        retired_ref = _retired_ref(motor_root, candidate.path.name, candidate.head)
+    family_dir = archive_root / family
+    family_dir.mkdir(parents=True, exist_ok=False)
+    zip_path = family_dir / f"{family}.zip"
+    manifest_path = family_dir / f"{family}.manifest.json"
+    manifest_payload = {
+        "worktree": str(candidate.path),
+        "head": candidate.head,
+        "branch": candidate.branch,
+        "files": manifest,
+    }
+    archive_tree.create_verified_zip(
+        zip_path,
+        candidate.path,
+        [row for row in manifest if row.get("disposition") == "evidence"],
+    )
+    _atomic_json(manifest_path, manifest_payload)
+    record = {
+        "status": "EN CURSO",
+        "family": family,
+        "worktree": str(candidate.path),
+        "head": candidate.head,
+        "branch": candidate.branch,
+        "zip": str(zip_path),
+        "manifest": str(manifest_path),
+        "recreate": _recreation_command(candidate, zip_path),
+        "recreate_links": [
+            {"rel": row["rel"], "target": row.get("target", "")}
+            for row in manifest
+            if row.get("link")
+        ],
+        "retired_ref": retired_ref,
+        "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    _record(archive_root, record)
+    retiring = candidate.path.with_name(candidate.path.name + ".retiring")
+    moved = False
+    try:
+        moved_result = _run_git(
+            motor_root, "worktree", "move", str(candidate.path), str(retiring)
+        )
+        if moved_result.returncode:
+            raise RetirementError(
+                f"E1: git worktree move fallo: {moved_result.stderr.strip()}"
+            )
+        moved = True
+        renewed = read_t3_owners(state_db, candidate.path)
+        if not renewed.ok:
+            back = _run_git(
+                motor_root, "worktree", "move", str(retiring), str(candidate.path)
+            )
+            status = "CONSERVADO: reactivado" if back.returncode == 0 else "PARCIAL"
+            reason = f"E1: reconsulta T3 bloqueo: {renewed.reason}"
+            _record(archive_root, {**record, "status": status, "reason": reason})
+            return {**record, "status": status, "reason": reason}
+        _same_manifest(retiring, manifest)
+        for row in sorted(
+            manifest, key=lambda item: len(str(item["rel"]).split("/")), reverse=True
+        ):
+            path = retiring / str(row["rel"])
+            if row.get("link"):
+                if path.exists() or path.is_symlink():
+                    _delete_target(path)
+            elif path.exists():
+                _delete_target(path)
+        for row in rows:
+            if row.get("disposition") != "regenerable":
+                continue
+            path = retiring / str(row["rel"])
+            if path.exists():
+                _delete_target(path)
+        directories: list[Path] = []
+        for current, dirnames, _filenames in os.walk(
+            retiring, topdown=True, followlinks=False
+        ):
+            current_path = Path(current)
+            safe_dirs: list[str] = []
+            for name in dirnames:
+                directory = current_path / name
+                if not p7_common.is_reparse_or_link(directory):
+                    safe_dirs.append(name)
+                    directories.append(directory)
+            dirnames[:] = safe_dirs
+        for directory in sorted(
+            directories, key=lambda item: len(item.parts), reverse=True
+        ):
+            _remove_directory_if_empty(directory)
+        removed = _run_git(motor_root, "worktree", "remove", str(retiring))
+        if removed.returncode:
+            raise RetirementError(
+                f"E1: git worktree remove fallo: {removed.stderr.strip()}"
+            )
+        _record(
+            archive_root,
+            {
+                **record,
+                "status": "RETIRADO",
+                "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            },
+        )
+        return {**record, "status": "RETIRADO"}
+    except (
+        OSError,
+        RetirementError,
+        p7_common.ArchiveError,
+        archive_tree.ArchiveTreeError,
+    ) as exc:
+        if moved and retiring.exists() and not candidate.path.exists():
+            _record(archive_root, {**record, "status": "PARCIAL", "reason": str(exc)})
+        else:
+            _record(archive_root, {**record, "status": "PARCIAL", "reason": str(exc)})
+        return {**record, "status": "PARCIAL", "reason": str(exc)}
+
+
+def evaluate_candidate(
+    candidate: Worktree,
+    *,
+    motor_root: Path,
+    t3_root: Path,
+    state_db: Path,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """Before: candidate is parsed from the motor's linked-worktree list.
+    During: evaluate c1, c2, c3, c4 and c5 in order without mutations.
+    After: return eligibility and the first named blocking reason.
+    """
+    linked = list_worktrees(motor_root)
+    ok, reason = check_scope(candidate, t3_root=t3_root, linked_rows=linked)
+    if not ok:
+        return False, reason
+    c2 = read_t3_owners(state_db, candidate.path, now=now)
+    if not c2.ok:
+        return False, c2.reason
+    ok, reason = check_activity(candidate.path, motor_root)
+    if not ok:
+        return False, reason
+    ok, reason, _ = check_versioned_work(candidate)
+    if not ok:
+        return False, reason
+    c5 = classify_unversioned(candidate.path)
+    return bool(c5["ok"]), str(c5["reason"])
+
+
+def sweep(
+    *,
+    motor_root: Path,
+    t3_root: Path,
+    state_db: Path,
+    archive_root: Path,
+    apply: bool = False,
+    maximum: int = 10,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Before: roots are explicit and ``maximum`` is a positive tick limit.
+    During: hold one shared P7 lock, evaluate candidates, and optionally retire
+        no more than ten eligible worktrees; print conserved reasons and >24h warnings.
+    After: return one result per considered candidate and release the lock.
+    """
+    if maximum <= 0:
+        raise RetirementError("--max debe ser positivo")
+    candidates = list_worktrees(motor_root)
+    selected = [
+        candidate
+        for candidate in candidates
+        if any(
+            candidate.path.name.lower().startswith(prefix)
+            for prefix in ALLOWED_PREFIXES
+        )
+    ][:maximum]
+    if not archive_root.exists():
+        print(f"CONSERVADO: archivo ausente {archive_root}")
+        return [{"status": "CONSERVADO", "reason": "D: ausente; no se retira"}]
+    lock = archive_root / ".p7.lock"
+    p7_common.acquire_lock(lock, pid=os.getpid(), cwd=str(Path.cwd()))
+    results: list[dict[str, Any]] = []
+    try:
+        for candidate in selected:
+            eligible, reason = evaluate_candidate(
+                candidate,
+                motor_root=motor_root,
+                t3_root=t3_root,
+                state_db=state_db,
+                now=now,
+            )
+            owner = read_t3_owners(state_db, candidate.path, now=now)
+            age_hours = (
+                None
+                if owner.oldest_settled is None
+                else max(
+                    0.0,
+                    (time.time() if now is None else now) - owner.oldest_settled,
+                )
+                / 3600
+            )
+            if not eligible:
+                result = {
+                    "status": "CONSERVADO",
+                    "worktree": str(candidate.path),
+                    "reason": reason,
+                    "age_hours": age_hours,
+                }
+                print(f"CONSERVADO {candidate.path}: {reason}")
+                results.append(result)
+                continue
+            result = _archive_candidate(
+                candidate,
+                motor_root=motor_root,
+                archive_root=archive_root,
+                state_db=state_db,
+                apply=apply,
+                now=now,
+            )
+            result["age_hours"] = age_hours
+            results.append(result)
+            if result.get("status") == "DRY_RUN":
+                print(f"ELEGIBLE DRY_RUN {candidate.path}: {reason}")
+            elif result.get("status") != "RETIRADO":
+                print(f"CONSERVADO {candidate.path}: {result.get('reason', reason)}")
+        for result in results:
+            age = result.get("age_hours")
+            if age is not None and age > 24:
+                print(f"AVISO: {result.get('worktree')} lleva asentado {age:.1f} horas")
+        return results
+    finally:
+        p7_common.release_lock(lock)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Before: no command-line state exists.
+    During: define the dry-run-by-default sweep contract and isolated test roots.
+    After: return the parser used by :func:`main`.
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--sweep", action="store_true", help="evaluar worktrees enlazados"
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="restaurar la retirada PARCIAL mas reciente",
+    )
+    parser.add_argument(
+        "--apply", action="store_true", help="aplicar despues de reconsultar T3"
+    )
+    parser.add_argument("--max", type=int, default=10, dest="maximum")
+    parser.add_argument("--motor-root", type=Path, default=MOTOR_ROOT)
+    parser.add_argument(
+        "--t3-root", type=Path, default=Path.home() / ".t3" / "worktrees"
+    )
+    parser.add_argument(
+        "--state-db",
+        type=Path,
+        default=Path.home() / ".t3" / "userdata" / "statev2.sqlite",
+    )
+    parser.add_argument(
+        "--archive-root", type=Path, default=Path("D:/flight_archive/worktrees")
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Before: argv is absent or contains a sweep invocation.
+    During: parse, execute the read-only/default dry-run sweep and print evidence.
+    After: return zero on a completed sweep, one on a fail-closed operational error.
+    """
+    args = build_parser().parse_args(argv)
+    if not args.sweep and not args.resume:
+        build_parser().print_help()
+        return 2
+    try:
+        if args.resume:
+            result = resume_partial(args.archive_root, args.state_db)
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0
+        sweep(
+            motor_root=args.motor_root.resolve(),
+            t3_root=args.t3_root,
+            state_db=args.state_db,
+            archive_root=args.archive_root,
+            apply=args.apply,
+            maximum=args.maximum,
+        )
+    except (
+        OSError,
+        RetirementError,
+        p7_common.ArchiveError,
+        archive_tree.ArchiveTreeError,
+    ) as exc:
+        print(f"CONSERVADO: {exc}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

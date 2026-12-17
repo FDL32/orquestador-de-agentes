@@ -59,13 +59,24 @@ proveedores.
 
 Borrado de worktrees (R1, ratificada por el usuario el 2026-11-18: mensaje web
 `814399ba-6138-4fad-9a49-1edb1d231d63`, createdBy=user, verificado con la sonda
-de procedencia; sustituye la linea anterior que lo trataba como clase A):
-SIEMPRE clase B, salvo la clase automatica que el usuario ratifica (P12), que
-exige ticket cerrado, integracion ff-only verificada,
-`git status --porcelain -uall --ignored` vacio, sesion duena asentada, sin
-gc/prune pendiente, retirada individual y por P7 (`rotacion_disco_vuelo.md`
-m-06). Mientras la puerta de worktrees no verifique la frase del usuario, el
-borrado exige la lista final con hash y la frase literal del usuario (R-a).
+de procedencia; y clase automatica ratificada por el usuario el 2026-12-17:
+mensaje web `0e57ef64-1e89-4f75-a9cc-c608daa4eccd`, 2026-12-17T16:09:45Z;
+sustituye la linea anterior que lo trataba como clase A):
+SIEMPRE clase B, salvo la clase automatica P12, limitada estrictamente a c1-c5:
+(c1) nombre `implantador-*`, `triaje-*` o `t3-*`, worktree enlazado y bajo la
+raiz T3; (c2) todos sus hilos asentados mas de 2 h, sin runs, subagentes ni
+tareas programadas activas, con T3 legible en solo lectura; (c3) sin marcas,
+locks pytest ni procesos vivos; (c4) punta de rama o detached contenido/anclado,
+sin cambios versionados ni flags de indice; y (c5) regenerables eliminables,
+evidencia archivada y nombres/volumen prohibidos conservados. Las enmiendas
+E1-E6 exigen reconsulta T3 despues de `git worktree move`, ZIP y manifiesto
+verificados, registro EN CURSO antes de mutar, retiro sin `--force` ni prune
+global y recreacion documentada. Fuera de c1-c5 sigue siendo clase B: mientras
+la puerta de worktrees no verifique la frase del usuario, ESE borrado (fuera de
+c1-c5) exige la lista final con hash y la frase literal del usuario (R-a); la
+clase automatica c1-c5+E1-E6 NO requiere esa lista ni esa frase por lote -- su
+propio manifiesto con hash (seccion 3 'Mecanica' de la ficha) es el registro que
+la sustituye.
 
 El dispatch a proveedores es clase A por autorizacion permanente acotada:
 solo proveedores del roster, `data_sensitivity=public` declarada, sin secretos

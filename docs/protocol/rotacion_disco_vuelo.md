@@ -138,11 +138,17 @@ Frase literal de la clausula: P6, statev2 y kilo.db. El diseno especifica: state
 
 ### m-06 P4, worktrees
 
-La candidata de worktree solo aparece al cerrar el ticket, despues de integracion ff-only,
-fila cerrada, push cuando corresponda, comprobacion de git status --ignored y ausencia de gc o
-prune pendiente. La operacion no es masiva y siempre queda bajo P7.
-
-Frase literal de la clausula: P4, worktrees. El diseno especifica retirada SOLO al cerrar el ticket, con integracion verificada (ff-only), fila cerrada, push si hay clase B, git status --ignored sin ignorados notables (o archivados), sin gc/prune pendiente, nunca masivo, y SIEMPRE via P7.
+La retirada automatica se limita estrictamente a c1-c5: (c1) nombre permitido,
+worktree enlazado y ruta bajo la raiz T3; (c2) hilos T3 asentados mas de 2 h,
+sin runs, subagentes ni tareas programadas activas; (c3) sin operacion Git,
+lock pytest ni proceso vivo; (c4) trabajo versionado limpio, punta de rama o
+detached contenido/anclado; (c5) regenerables eliminables y evidencia no
+prohibida archivada. E1-E6 obligan reconsulta T3 tras el `git worktree move`,
+ZIP/manifiesto verificados, registro EN CURSO antes de mutar, retirada sin
+`--force` ni prune global, restauracion/recreacion documentada, dry-run por
+defecto y tope de 10 por tick. Fuera de c1-c5 sigue siendo clase B y queda bajo
+P7. Esta remision no edita las ANCLAS (incluida `P4.worktrees=solo_al_cerrar_ticket`);
+esta clausula m-06 es la especificacion vigente para la clase automatica ratificada.
 
 ### m-07 P5, sesiones (TEXTO LITERAL OBLIGATORIO, N3)
 
