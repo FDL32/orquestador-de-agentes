@@ -87,6 +87,32 @@ P29_FIXTURE_ROW = (
     "| P29 | Regla de prueba P29 | RATIFICADA | "
     f"{P28_MESSAGE_ID} | fuente.md | mecanismo | coordinadora activa |"
 )
+GO_GATE_SUBSTRING = "exige GO explícito y nuevo del usuario"
+OBJECTIVE_CLOSURE_GATE_SUBSTRING = "se releva SIEMPRE al cerrar el objetivo"
+PUSH_SUITE_IMTR_GATE_SUBSTRING = "el relevo va ligado a cerrar un IM o un TR"
+FORBIDDEN_RELIEF_GATE_SUBSTRINGS = (
+    GO_GATE_SUBSTRING,
+    OBJECTIVE_CLOSURE_GATE_SUBSTRING,
+    PUSH_SUITE_IMTR_GATE_SUBSTRING,
+)
+
+
+def assert_no_ratified_row_gates_relief(rows: list[dict[str, str]]) -> None:
+    """DoD (a)/(f) of FICHA_WOT-2026-387d.md, matrix c-01: no RATIFICADA
+    row re-gates relief on a retired condition.
+
+    Before: ``rows`` are parsed rows from the canonical index.
+    During: scan every RATIFICADA row's phrase for the retired GO,
+    objective-closure and push/suite-tied-to-IM/TR gate substrings.
+    After: return silently when none match; raise ``ValueError`` naming
+    the offending pillar and substring otherwise.
+    """
+    for row in rows:
+        if row["state"] != "RATIFICADA":
+            continue
+        for gate in FORBIDDEN_RELIEF_GATE_SUBSTRINGS:
+            if gate in row["phrase"]:
+                raise ValueError(f"pillar {row['pillar']} gates relief on: {gate}")
 
 
 def _validate_ambito(state: str, ambito: str) -> None:
@@ -614,13 +640,115 @@ def test_m01_real_canon_has_43_rows_with_eight_columns() -> None:
 
 
 def test_m10_ratified_rows_have_nonempty_operational_ambito() -> None:
-    """m-10: all 40 RATIFICADA rows use only operational ambito tokens."""
+    """m-10: all 37 RATIFICADA rows use only operational ambito tokens."""
     _assert_operational_ambito(load_canon(_real_canon_text()))
 
 
 def test_m11_superseded_rows_have_exact_historic_ambito() -> None:
-    """m-11: P5, P14, and P16 are the only SUPERADA rows and are HISTORICO."""
+    """m-11: P4, P5, P6, P14, P16, and P39 are the only SUPERADA rows and are HISTORICO."""
     _assert_historic_ambito(load_canon(_real_canon_text()))
+
+
+def test_real_canon_no_ratified_row_gates_relief_on_retired_conditions() -> None:
+    assert_no_ratified_row_gates_relief(list(_real_rows().values()))
+
+
+def test_mutation_p6_restored_ratified_go_gate_fails_explicitly() -> None:
+    """c-01 mutant: reverting P6 to RATIFICADA with its GO gate must fail."""
+    rows = _real_rows()
+    mutated = dict(rows["P6"])
+    mutated["state"] = "RATIFICADA"
+    mutated["phrase"] = (
+        "Un salto de coordinadora al cerrar el objetivo en curso exige GO "
+        "explícito y nuevo del usuario, verificado con user_msgs.py; relevo "
+        "sin GO >60 min es parada."
+    )
+    candidate_rows = [
+        mutated if row["pillar"] == "P6" else row for row in rows.values()
+    ]
+    with pytest.raises(ValueError, match="P6"):
+        assert_no_ratified_row_gates_relief(candidate_rows)
+
+
+P4_P39_RETIREMENT_REQUIRED_TERMS = ("relevo por tokens", "medición de tokens")
+FORBIDDEN_VAGUE_RETIREMENT_REASON = "pierde sentido"
+
+
+def test_real_canon_p4_retirement_reason_is_concrete() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    assert_pillar_contains_terms(text, "P4", P4_P39_RETIREMENT_REQUIRED_TERMS)
+    assert_pillar_phrase_excludes_term(text, "P4", FORBIDDEN_VAGUE_RETIREMENT_REASON)
+
+
+def test_real_canon_p39_retirement_reason_is_concrete() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    assert_pillar_contains_terms(text, "P39", P4_P39_RETIREMENT_REQUIRED_TERMS)
+    assert_pillar_phrase_excludes_term(text, "P39", FORBIDDEN_VAGUE_RETIREMENT_REASON)
+
+
+def test_mutation_p4_vague_retirement_reason_fails_explicitly() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(
+        text,
+        "el relevo por tokens (R-T1/R-T6) contradice el relevo atado al cierre del objetivo",
+        "pierde sentido",
+    )
+    with pytest.raises(ValueError, match="phrase contains forbidden term"):
+        assert_pillar_phrase_excludes_term(
+            candidate, "P4", FORBIDDEN_VAGUE_RETIREMENT_REASON
+        )
+
+
+def test_mutation_p39_vague_retirement_reason_fails_explicitly() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(
+        text,
+        "contradicen el relevo por tokens (R-T1/R-T6)",
+        "pierde sentido",
+    )
+    with pytest.raises(ValueError, match="phrase contains forbidden term"):
+        assert_pillar_phrase_excludes_term(
+            candidate, "P39", FORBIDDEN_VAGUE_RETIREMENT_REASON
+        )
+
+
+P40_REQUIRED_TERMS = (
+    "retira R1",
+    "R1b",
+    "retira R7",
+    "R8",
+    "F14",
+    "R4",
+    "R5",
+    "R6",
+)
+
+
+def test_real_canon_p40_amendment_has_required_terms() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    assert_pillar_contains_terms(text, "P40", P40_REQUIRED_TERMS)
+
+
+def test_mutation_p40_missing_r4_fails_explicitly() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(
+        text,
+        "conserva R4, R5 y R6): retira R1 (relevo al cerrar el objetivo marcado CERRADO) y R1b (asociación al primer cierre completo de otro IM/TR posterior al marcado) por contradecir el relevo por tokens, que ya no ata el salto al cierre de un objetivo; retira R7 (ni el push ni la suite eran objetivo de relevo) y R8 (ataba el relevo al cierre de un IM o un TR) con la razón de F14: R8 ataba el relevo al cierre de un IM o un TR, que es justo lo que contradice el relevo por tokens. Conserva R4",
+        "conserva R5 y R6): retira R1 (relevo al cerrar el objetivo marcado CERRADO) y R1b (asociación al primer cierre completo de otro IM/TR posterior al marcado) por contradecir el relevo por tokens, que ya no ata el salto al cierre de un objetivo; retira R7 (ni el push ni la suite eran objetivo de relevo) y R8 (ataba el relevo al cierre de un IM o un TR) con la razón de F14: R8 ataba el relevo al cierre de un IM o un TR, que es justo lo que contradice el relevo por tokens. Conserva",
+    )
+    with pytest.raises(ValueError, match="phrase missing term: R4"):
+        assert_pillar_contains_terms(candidate, "P40", P40_REQUIRED_TERMS)
+
+
+def test_mutation_p40_missing_r8_reason_fails_explicitly() -> None:
+    text = CANON_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(
+        text,
+        "con la razón de F14: R8 ataba el relevo al cierre de un IM o un TR, que es justo lo que contradice el relevo por tokens.",
+        "sin mas razon.",
+    )
+    with pytest.raises(ValueError, match="phrase missing term: F14"):
+        assert_pillar_contains_terms(candidate, "P40", P40_REQUIRED_TERMS)
 
 
 def test_m13_p9_and_p38_have_valid_sin_fichero_sources() -> None:
@@ -1015,7 +1143,7 @@ def _assert_operational_ambito(rows: list[dict[str, str]]) -> None:
     After: return only when all ratified rows satisfy the DoD invariant.
     """
     ratified = [row for row in rows if row["state"] == "RATIFICADA"]
-    assert len(ratified) == 40
+    assert len(ratified) == 37
     for row in ratified:
         assert row["ambito"]
         assert {
@@ -1024,15 +1152,22 @@ def _assert_operational_ambito(rows: list[dict[str, str]]) -> None:
 
 
 def _assert_historic_ambito(rows: list[dict[str, str]]) -> None:
-    """Require the three superseded pillars to be marked historical.
+    """Require the six superseded pillars to be marked historical.
 
     Before: ``rows`` are parsed rows from the canonical index.
     During: select superseded rows and compare both their identity and scope.
-    After: return only when P5, P14, and P16 are exactly historical.
+    After: return only when P4, P5, P6, P14, P16, and P39 are exactly historical.
     """
     superseded = [row for row in rows if row["state"] == "SUPERADA"]
-    assert len(superseded) == 3
-    assert {row["pillar"] for row in superseded} == {"P5", "P14", "P16"}
+    assert len(superseded) == 6
+    assert {row["pillar"] for row in superseded} == {
+        "P4",
+        "P5",
+        "P6",
+        "P14",
+        "P16",
+        "P39",
+    }
     assert all(row["ambito"] == "HISTORICO" for row in superseded)
 
 
