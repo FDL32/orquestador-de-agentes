@@ -5600,6 +5600,10 @@ def test_421a_a02_receipt_hint_emits_a_valid_receipt_with_real_row_text(
         for line in output.splitlines()
         if "backlog_db_compare.py --emit-recibo" in line
     )
+    executable_hint, _note = hint[hint.index("python ") :].split(" (", maxsplit=1)
+    assert "<" not in executable_hint
+    assert ">" not in executable_hint
+    assert "--veredicto NUEVA" in executable_hint
     assert "--row-text" in hint
     assert candidate.strip() in hint
 

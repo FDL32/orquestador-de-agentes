@@ -1667,10 +1667,11 @@ def _recibo_generation_hint(candidate_id: str, row_text: str = "") -> str:
     )
     return (
         "python scripts/backlog_db_compare.py --emit-recibo "
-        f"--candidato-id {candidate_id} --veredicto <VEREDICTO>{row_argument} "
+        f"--candidato-id {candidate_id} --veredicto NUEVA{row_argument} "
         f"--ficha .agent/collaboration/FICHA_{candidate_id}.md "
-        "(sustituye <VEREDICTO> por NUEVA, DUPLICADO_DE:<ID>, "
-        "ABSORBE_A:<ID> o VINCULADA_A:<ID>)"
+        "(si no es un alta nueva, cambia --veredicto NUEVA por "
+        "DUPLICADO_DE:ID, ABSORBE_A:ID o VINCULADA_A:ID, SIN los simbolos "
+        "< >, que un shell interpretaria como redireccion)"
     )
 
 
