@@ -240,7 +240,9 @@ tests contra `ensemble_dispatch`):
    en los commits del ticket), `python scripts/check_process_decision_search.py <artefacto>`
    (si el artefacto se autodeclara `DECISION DE PROCESO:`) y
    `python scripts/filter_lens_output.py --lens-output <salida de cada lente> --root <root>`
-   (ruido y citas de la SALIDA de cada lente). **Declarado: estas tres comprobaciones NO detectan el caso de anclaje** -- una
+   (ruido y citas de la SALIDA de cada lente). La restriccion de rol de qwen3.6/gemma4 en el panel P34/P35 vive en
+   `docs/protocol/sistema_agnostico_celdas_y_lentes.md`, seccion 8.1 (X-09).
+   **Declarado: estas tres comprobaciones NO detectan el caso de anclaje** -- una
    lente que cita `fichero:linea` REAL y aun asi afirma una premisa FALSA sobre esa cita -- porque
    el puntero es real y ningun filtro de "exige fichero:linea" lo atrapa (NON-GOAL declarado en el
    docstring del filtro de salida de lentes citado arriba). Ese caso sigue exigiendo lectura humana/Manager de la

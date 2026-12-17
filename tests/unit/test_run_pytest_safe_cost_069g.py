@@ -18,6 +18,7 @@ No cubre (fuera de contrato, admitido por consenso de lentes): paralelizar
 
 from __future__ import annotations
 
+import importlib
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import run_pytest_safe as rps
+from runtime import project_root as project_root_runtime
 
 
 # Sello de contrato: estos tests son ROJOS antes de tocar produccion (D2 del
@@ -100,6 +102,81 @@ def test_i1_eta_techo_reciente_corridas_comparables(tmp_path):
     note = rps.suite_eta_note(hist, level="all", args_mode="default_discovery")
     assert "ETA estimada ~5.0 min" in note  # techo reciente (300s), no mediana total
     assert "3 corrida" in note  # denominador: ventana reciente
+
+
+def test_i1_eta_filters_mixed_interpreters_when_kind_is_known(tmp_path):
+    hist = tmp_path / "run_history.jsonl"
+    rows = [
+        *[
+            '{"level": "all", "args_mode": "default_discovery", '
+            '"status": "finished", "duration_s": 60.0, '
+            '"interpreter_kind": "venv-local"}'
+        ]
+        * 3,
+        *[
+            '{"level": "all", "args_mode": "default_discovery", '
+            '"status": "finished", "duration_s": 300.0, '
+            '"interpreter_kind": "system-python"}'
+        ]
+        * 3,
+    ]
+    hist.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    note = rps.suite_eta_note(
+        hist,
+        level="all",
+        args_mode="default_discovery",
+        interpreter_kind="venv-local",
+    )
+
+    assert "ETA estimada ~1.0 min" in note
+    assert "3 corrida" in note
+
+
+def test_i1_eta_declares_resolved_root_and_denominator(tmp_path):
+    hist = tmp_path / "run_history.jsonl"
+    rows = [
+        '{"level": "all", "args_mode": "default_discovery", '
+        '"status": "finished", "duration_s": 60.0}'
+    ]
+    hist.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    note = rps.suite_eta_note(hist, level="all", args_mode="default_discovery")
+
+    assert f"RAIZ RESUELTA: {tmp_path.resolve()}" in note
+    assert "1 corrida(s) comparable(s)" in note
+
+
+def test_i1_lazy_history_uses_agent_project_root(tmp_path, monkeypatch):
+    root = tmp_path / "project-root"
+    history = root / ".agent" / "runtime" / "pytest-safe" / "run_history.jsonl"
+    history.parent.mkdir(parents=True)
+    history.write_text(
+        '{"level": "all", "args_mode": "default_discovery", '
+        '"status": "finished", "duration_s": 60.0}\n',
+        encoding="utf-8",
+    )
+    original_root = rps.os.environ.get("AGENT_PROJECT_ROOT")
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    try:
+        importlib.reload(rps)
+        assert Path(rps.RUN_HISTORY_JSONL.resolve()) == history.resolve()
+        note = rps.suite_eta_note(
+            rps.RUN_HISTORY_JSONL,
+            level="all",
+            args_mode="default_discovery",
+        )
+        assert f"RAIZ RESUELTA: {root.resolve()}" in note
+        assert "1 corrida(s) comparable(s)" in note
+    finally:
+        project_root_runtime.clear_cache()
+        if original_root is None:
+            monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+        else:
+            monkeypatch.setenv("AGENT_PROJECT_ROOT", original_root)
+        importlib.reload(rps)
+
+    assert rps._PROJECT_ROOT.resolve() == rps._PROJECT_ROOT_BOOTSTRAP.resolve()
 
 
 def test_i1_eta_aviso_plazo_configurable_y_fail_open(tmp_path, monkeypatch):

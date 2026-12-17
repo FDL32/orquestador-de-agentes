@@ -3003,6 +3003,59 @@ def _sanitized_xdist(value: object) -> dict[str, object] | None:
     }
 
 
+def _eta_row_matches(
+    row: object,
+    level: str,
+    args_mode: str,
+    expected_xdist: tuple[bool, str, int | None, str | None] | None,
+    interpreter_kind: str | None,
+) -> bool:
+    """Return whether one history row belongs to the ETA comparison window."""
+    if not isinstance(row, dict):
+        return False
+    duration = row.get("duration_s")
+    if (
+        row.get("status") != "finished"
+        or row.get("level") != level
+        or row.get("args_mode") != args_mode
+        or not isinstance(duration, (int, float))
+        or isinstance(duration, bool)
+        or row.get("failed_count")
+        or row.get("errors")
+        or row.get("exit_code", 0) != 0
+    ):
+        return False
+    if interpreter_kind is not None and (
+        "interpreter_kind" in row and row.get("interpreter_kind") != interpreter_kind
+    ):
+        return False
+    return (
+        expected_xdist is None or _xdist_signature(row.get("xdist")) == expected_xdist
+    )
+
+
+def _read_eta_durations(
+    path: Path,
+    level: str,
+    args_mode: str,
+    xdist: dict[str, object] | None,
+    interpreter_kind: str | None,
+) -> list[float]:
+    """Read comparable ETA durations, degrading to an empty window on errors."""
+    expected_xdist = _xdist_signature(xdist) if xdist is not None else None
+    durations: list[float] = []
+    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if _eta_row_matches(row, level, args_mode, expected_xdist, interpreter_kind):
+            durations.append(float(row["duration_s"]))
+    return durations
+
+
 def _safe_telemetry_component(value: object, fallback: str) -> str:
     """Convert a SHA or run identifier into one safe, non-traversing path part."""
     text = str(value or "").strip()
@@ -3133,6 +3186,7 @@ def suite_eta_note(
     level: str,
     args_mode: str,
     xdist: dict[str, object] | None = None,
+    interpreter_kind: str | None = None,
 ) -> str:
     """WOT-2026-069g (I1): ETA con techo de la ventana reciente comparable.
 
@@ -3151,13 +3205,13 @@ def suite_eta_note(
     3 corridas) x 1,25 como aviso``): N=2 seria ruidoso ante un outlier, y N=5/10
     volveria a arrastrar el historico antiguo que este ajuste evita.
 
-    Before: `path` apunta a run_history.jsonl (puede no existir); `level` y
-        `args_mode` definen comparabilidad. El plazo por defecto es
+    Before: `path` apunta a run_history.jsonl (puede no existir); `level`,
+        `args_mode` and ``interpreter_kind`` definen comparabilidad. El plazo por defecto es
         ``SUITE_ETA_DEADLINE_MINUTES`` (120 minutos, tarea en segundo plano de
         2 horas) y puede configurarse con ``SUITE_ETA_DEADLINE_ENV``.
-    During: lee lineas JSON, conserva las terminadas (status=="finished") de
-        mismo level+args_mode y regimen xdist efectivo con ``duration_s``
-        numerico; toma las ultimas N y su maximo. Un plazo invalido vuelve al
+    During: lee lineas JSON, conserva las terminadas (status=="finished") verdes de
+        mismo level+args_mode, ``interpreter_kind`` cuando existe en ambos lados,
+        y regimen xdist efectivo con ``duration_s`` numerico; toma las ultimas N y su maximo. Un plazo invalido vuelve al
         valor por defecto. CUALQUIER
         error de lectura/count/parsing cae al mensaje sin-historico (fail-open:
         la ETA y su aviso son diagnostico, nunca gate).
@@ -3166,30 +3220,27 @@ def suite_eta_note(
         o "sin historico comparable (primera corrida de este nivel)". No lanza
         nunca. No escribe ni modifica el exit_code de la corrida.
     """
-    fallback = "sin historico comparable (primera corrida de este nivel)"
     try:
-        durations: list[float] = []
-        expected_xdist = _xdist_signature(xdist) if xdist is not None else None
-        for raw in Path(path).read_text(encoding="utf-8").splitlines():
-            if not raw.strip():
-                continue
-            try:
-                row = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if (
-                isinstance(row, dict)
-                and row.get("status") == "finished"
-                and row.get("level") == level
-                and row.get("args_mode") == args_mode
-                and isinstance(row.get("duration_s"), (int, float))
-                and not isinstance(row.get("duration_s"), bool)
-                and (
-                    expected_xdist is None
-                    or _xdist_signature(row.get("xdist")) == expected_xdist
-                )
-            ):
-                durations.append(float(row["duration_s"]))
+        history_path = Path(path).resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        history_path = Path.cwd()
+    if history_path.parts[-4:] == (
+        ".agent",
+        "runtime",
+        "pytest-safe",
+        "run_history.jsonl",
+    ):
+        resolved_root = history_path.parents[3]
+    else:
+        resolved_root = history_path.parent
+    root_prefix = f"RAIZ RESUELTA: {resolved_root}; "
+    fallback = (
+        root_prefix
+        + "denominador=0 corridas comparadas; "
+        + "sin historico comparable (primera corrida de este nivel)"
+    )
+    try:
+        durations = _read_eta_durations(path, level, args_mode, xdist, interpreter_kind)
         if not durations:
             return fallback
         recent_durations = durations[-SUITE_ETA_RECENT_RUNS:]
@@ -3206,8 +3257,8 @@ def suite_eta_note(
         except (TypeError, ValueError):
             deadline_minutes = SUITE_ETA_DEADLINE_MINUTES
         note = (
-            f"ETA estimada ~{eta_seconds / 60:.1f} min "
-            f"(techo duration_s, {len(recent_durations)} corrida(s) "
+            f"{root_prefix}ETA estimada ~{eta_seconds / 60:.1f} min "
+            f"(techo duration_s, denominador={len(recent_durations)} corrida(s) "
             f"comparable(s) en ventana reciente)"
         )
         if eta_seconds > deadline_minutes * 60:
@@ -5303,7 +5354,7 @@ def main() -> int:  # noqa: C901
     # historico comparable (techo de una ventana reciente de duration_s). Se imprime antes de
     # lanzar el hijo para que el primer receptor sea el operador en vivo.
     print(
-        f"[pytest-safe] {suite_eta_note(RUN_HISTORY_JSONL, args.level, args_mode, xdist_meta)}",
+        f"[pytest-safe] {suite_eta_note(RUN_HISTORY_JSONL, args.level, args_mode, xdist_meta, classify_interpreter_kind(_chosen_interpreter, _PROJECT_ROOT))}",
         file=sys.stderr,
     )
     env_at_start = _collect_environment()

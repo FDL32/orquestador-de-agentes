@@ -10,8 +10,16 @@ obligatorios y la expansión de memoria de cada paquete.
 
 - `<motor>` = ruta de la worktree activa del motor (p.ej. `<raiz_worktrees>/orquestador_de_agentes/<worktree-del-rol>`)
 - `<flight>` = ruta del vuelo activo dentro del workspace destino (p.ej. `<workspace_destino>/.agent/runtime/flight/<vuelo-id>`)
-- `<fecha>` = `YYYYMMDD` del día de generación, obtenido con `Get-Date -Format yyyyMMdd` en el momento de generar; no es el nombre del vuelo ni del ticket.
+- `<fecha>` = `YYYYMMDD` del día UTC de generación, obtenido en UTC en el momento de generar; no es el nombre del vuelo ni del ticket.
 - Ejemplo de instancia: `<flight>/diseno/MANIFIESTO_ARRANQUE_ROLES_<fecha>.md`
+
+- La ruta de referencia es determinista por dia UTC y usa exactamente el patron
+  de instancia indicado arriba.
+- El `sha256` de referencia se recomputa siempre a partir del fichero
+  materializado; nunca se copia desde una plantilla, un paquete o una instancia
+  anterior.
+- Solo puede existir una instancia a la vez; esta restriccion remite a la
+  decision D-1 de `FICHA_WOT-2026-369b.md` y no fija aqui su DoD.
 
 Todas las rutas citadas llevan prefijo `<motor>/` o `<flight>/` y son absolutas
 tras expandir el placeholder.
