@@ -291,6 +291,14 @@ PRIMARY_SOURCE_RETROACTIVE_EXEMPT = frozenset(
         "WOT-2026-387j",
         "WOT-2026-232j",
         "WOT-2026-390a",
+        # DEC 2026-12-17T14:20:45Z, messageId e3d47c4b-df56-4bee-b85a-74f202241449
+        # (usuario): exencion retroactiva nominal de 232q y 402a por hallazgo
+        # PRIMARY_SOURCE_CHECK_NO_CONFORME en sus commits de alta.
+        # Commits de alta: bc575aa54a9a (232q) y c0144d8dbdf0 (402a).
+        # Lista cerrada: nunca por fecha ni corte. Se retira al regularizar las
+        # 5 altas amparadas con fichas y recibos historicos conformes. WOT-2026-397b.
+        "WOT-2026-232q",
+        "WOT-2026-402a",
     }
 )  # DEC 2026-11-27, messageId ee81f56e-9921-46df-af71-e2e01b6030fd (usuario, '1', opcion 1): exencion retroactiva nombrada, nunca por fecha/corte. WOT-2026-231f.
 PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909 = frozenset(
@@ -311,6 +319,12 @@ PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D = frozenset(
         "WOT-2026-390a",
     }
 )  # subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por DEC 9556aa2d (WOT-2026-397a).
+PRIMARY_SOURCE_EXEMPT_DEC_E3D47C4B = frozenset(
+    {
+        "WOT-2026-232q",
+        "WOT-2026-402a",
+    }
+)  # subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por DEC e3d47c4b (WOT-2026-397b).
 VER_PRIMARY_SOURCE_WARN_RETROACTIVE = "PRIMARY_SOURCE_CHECK_WARN_RETROACTIVE"
 # DEC 2026-11-27, messageId 5ed73b6a-0792-4ec3-82db-614355d13ac5 (usuario): exencion
 # retroactiva del gate 6p (admision) para los 11 hallazgos medidos. Arreglo de fondo:
@@ -349,6 +363,13 @@ ADMISSION_6P_RETROACTIVE_EXEMPT = frozenset(
         # DEC 2026-12-11T23:20:17Z, messageId 9556aa2d-9b76-4f53-85fc-4110e633daf5
         # (usuario): c-14 de 369b, exencion retroactiva nominal. WOT-2026-397a.
         ("WOT-2026-369b", "585234b6ff33", "LENTES_TR_NO_CONFORME"),
+        # DEC 2026-12-17T14:20:45Z, messageId e3d47c4b-df56-4bee-b85a-74f202241449
+        # (usuario): c-14 de 146j y 276d. Lista cerrada: nunca por fecha ni
+        # corte. Se retira al regularizar las 5 altas amparadas con fichas y
+        # recibos historicos conformes. WOT-2026-397b.
+        ("WOT-2026-146j", "6c99d97b3875", "SIN_RECIBO"),
+        ("WOT-2026-146j", "6c99d97b3875", "LENTES_TR_NO_CONFORME"),
+        ("WOT-2026-276d", "9d54e3654ee3", "LENTES_TR_NO_CONFORME"),
     }
 )
 VER_ADMISSION_WARN_RETROACTIVE = "ADMISSION_6P_WARN_RETROACTIVE"
@@ -1192,7 +1213,11 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
                     else (
                         "DEC 9556aa2d (WOT-2026-397a)"
                         if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
-                        else "DEC ee81f56e (WOT-2026-231f)"
+                        else (
+                            "DEC e3d47c4b (WOT-2026-397b)"
+                            if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_E3D47C4B
+                            else "DEC ee81f56e (WOT-2026-231f)"
+                        )
                     )
                 )
             )
@@ -2913,6 +2938,8 @@ def _exemption_dec(candidate_id: str | None) -> str:
         return "DEC e867021f (WOT-2026-392a)"
     if candidate_id == "WOT-2026-369b":
         return "DEC 9556aa2d (WOT-2026-397a)"
+    if candidate_id in {"WOT-2026-146j", "WOT-2026-276d"}:
+        return "DEC e3d47c4b (WOT-2026-397b)"
     return "DEC 5ed73b6a (WOT-2026-161c)"
 
 
