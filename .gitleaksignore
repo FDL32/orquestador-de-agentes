@@ -83,3 +83,8 @@ d74fa2e9cfa3302c6a4353a8739664be10bbaa55:tests/unit/test_comms_alert.py:generic-
 # hilo de CO-247, "A."; confirmada por Telegram 2026-12-02T20:09:34Z, "Las dos."; segunda huella
 # autorizada tambien por el usuario, ver mensaje 252a-huella2 de CO-248).
 32273ba139ca3f2532a1d597f4a3cb85048d02a4:tests/unit/test_flight_stall_check.py:generic-api-key:7152
+# Dos falsos positivos de generic-api-key en fixtures de test (identificadores sinteticos de
+# diccionario y de evento, no credenciales), introducidos por WOT-2026-183j y WOT-2026-146v.
+# Autorizacion del usuario: registrada en OPERACION_EN_CURSO_CO-345.md (vuelo-20261026b).
+150a8ec06b27ca1ac5834ab6f30c2432f1e0e920:tests/unit/test_registry_ops.py:generic-api-key:5606
+a35c876e71e328be25444612f2326126f6247f73:tests/unit/test_flight_stall_check.py:generic-api-key:11223
