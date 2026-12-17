@@ -90,10 +90,12 @@ P29_FIXTURE_ROW = (
 GO_GATE_SUBSTRING = "exige GO explícito y nuevo del usuario"
 OBJECTIVE_CLOSURE_GATE_SUBSTRING = "se releva SIEMPRE al cerrar el objetivo"
 PUSH_SUITE_IMTR_GATE_SUBSTRING = "el relevo va ligado a cerrar un IM o un TR"
+PUSH_TIMING_GATE_SUBSTRING = "se consiga DESPUES del push"
 FORBIDDEN_RELIEF_GATE_SUBSTRINGS = (
     GO_GATE_SUBSTRING,
     OBJECTIVE_CLOSURE_GATE_SUBSTRING,
     PUSH_SUITE_IMTR_GATE_SUBSTRING,
+    PUSH_TIMING_GATE_SUBSTRING,
 )
 
 
@@ -667,6 +669,23 @@ def test_mutation_p6_restored_ratified_go_gate_fails_explicitly() -> None:
         mutated if row["pillar"] == "P6" else row for row in rows.values()
     ]
     with pytest.raises(ValueError, match="P6"):
+        assert_no_ratified_row_gates_relief(candidate_rows)
+
+
+def test_mutation_p40_reintroduced_push_timing_gate_fails_explicitly() -> None:
+    """c-01 mutant (push/suite): reintroducing the push-timing relief gate
+    into a RATIFICADA P40 must fail."""
+    rows = _real_rows()
+    mutated = dict(rows["P40"])
+    mutated["phrase"] = (
+        mutated["phrase"]
+        + " El salto se produce con el primer objetivo que se consiga "
+        "DESPUES del push."
+    )
+    candidate_rows = [
+        mutated if row["pillar"] == "P40" else row for row in rows.values()
+    ]
+    with pytest.raises(ValueError, match="P40"):
         assert_no_ratified_row_gates_relief(candidate_rows)
 
 
