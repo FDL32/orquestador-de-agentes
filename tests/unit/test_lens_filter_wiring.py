@@ -130,7 +130,7 @@ def test_flag_absent_keeps_legacy_behaviour(tmp_path: Path):
 
 
 def test_challenger_output_without_cite_is_discarded(tmp_path: Path):
-    """Con el flag ON, la salida sin schema se marca y no alimenta el prior."""
+    """Con el flag ON, la cita ausente se marca como fabricada y no alimenta el prior."""
     transcript = _run(
         tmp_path,
         [
@@ -148,7 +148,7 @@ def test_challenger_output_without_cite_is_discarded(tmp_path: Path):
     assert challenger_r1, transcript
     entry = challenger_r1[0]
     assert "discarded_reason" in entry, entry
-    assert "no_contribution" in entry["discarded_reason"]
+    assert "fabricated_citation" in entry["discarded_reason"]
     # La salida se CONSERVA integra (auditabilidad): no se omite ni se vacia.
     assert entry["reply"] == "Hay un bug, creeme."
 

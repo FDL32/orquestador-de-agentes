@@ -139,16 +139,15 @@ def test_027o_objection_after_polite_opening_is_still_an_objection(repo: Path):
 def test_027o_output_without_receipt_is_discarded(repo: Path):
     """Una afirmacion SIN recibo NI cita no es un probe: no puede verificarse.
 
-    WOT-2026-039c afina la RAZON: prosa sin ningun bloque verificable ya no es
-    'fabricated_citation' (no hay cita que fabricar) sino 'no_contribution'
-    con el problema 'missing_cite_block'. Es el H10 medido: las lentes
-    responden prosa y el diagnostico antiguo confundia "no cumple el schema"
-    con "minti sobre una cita".
+    WOT-2026-039c distinguia "no cumple el schema" de "minti sobre una cita",
+    pero WOT-2026-266b supera explicitamente esa distincion: la ausencia total
+    de evidencia verificable tambien es fabricacion y conserva el problema
+    'missing_cite_block'.
     """
     accepted, reason, problems = flo.filter_lens_output("Hay un bug, creeme.", repo)
 
     assert accepted is False
-    assert reason == "no_contribution"
+    assert reason == "fabricated_citation"
     assert any(p.startswith("missing_cite_block") for p in problems), problems
 
 
@@ -257,18 +256,19 @@ def test_266d_markdown_list_verified_cite_is_not_no_contribution(
     assert reason != "no_contribution"
 
 
-def test_039c_missing_cite_block_is_no_contribution(cite_repo: Path):
-    """DoD (b): salida sin bloque cite -> no_contribution/missing_cite_block.
+def test_266b_missing_cite_block_is_fabricated_citation(cite_repo: Path):
+    """DoD (b): salida sin bloque cite -> fabricated_citation.
 
-    Es H10 medido: las 6 salidas del bucle de cierre eran prosa sin schema.
-    Sin contrato de salida DEFINIDO el filtro no tiene sobre que morder.
+    WOT-2026-266b supera declaradamente a WOT-2026-039c: las salidas sin
+    schema siguen exponiendo 'missing_cite_block', pero la razon uniforme es
+    'fabricated_citation'.
     """
     accepted, reason, problems = flo.filter_lens_output(
         "La funcion falla porque no valida el encoding.", cite_repo, cite_only=True
     )
 
     assert accepted is False
-    assert reason == "no_contribution"
+    assert reason == "fabricated_citation"
     assert any(p.startswith("missing_cite_block") for p in problems), problems
 
 
@@ -423,16 +423,16 @@ def test_039h_item3_upper_bound_of_negation_window_is_pinned():
     )
 
 
-def test_039c_h9_fabricated_execution_receipt_is_not_a_cite(cite_repo: Path):
+def test_266b_h9_fabricated_execution_receipt_is_fabricated_citation(cite_repo: Path):
     """H9: un receipt de EJECUCION emitido por una lente SIN filesystem no
-    puede verificarse. En modo cite_only se IGNORA como prosa: la salida se
-    descarta por no traer cite, no se acepta por traer un receipt inventado.
+    puede verificarse. WOT-2026-266b lo alinea con lo que el propio modulo
+    (L140-144) ya declaraba: es "fabricacion estructural".
     """
     text = _receipt("scripts/real_module.py", verdict="Hay un bug incorrecto aqui.")
     accepted, reason, problems = flo.filter_lens_output(text, cite_repo, cite_only=True)
 
     assert accepted is False
-    assert reason == "no_contribution"
+    assert reason == "fabricated_citation"
     assert any(p.startswith("missing_cite_block") for p in problems), problems
 
 

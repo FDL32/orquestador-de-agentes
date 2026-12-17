@@ -438,19 +438,15 @@ def filter_lens_output(
         del root, o quote que no esta en la linea) descarta la salida;
         (2) clasifica la FORMA del veredicto. Ambos mecanismos son
         INDEPENDIENTES: quitar uno no enmascara al otro (DoD (d)).
-    After: retorna `(accepted, reason, problems)`. `reason` en
-        {'accepted', 'fabricated_citation', 'confirmation_no_objection',
-        'no_contribution'}.
+    After: retorna `(accepted, reason, problems)`. Toda cita no verificable,
+        incluida la ausencia total del bloque cite, usa
+        `reason='fabricated_citation'`; las demas razones son
+        {'accepted', 'confirmation_no_objection', 'no_contribution'}.
     """
     if cite_only or not _RECEIPT_PRESENT_RE.search(text):
         ok, problems = validate_lens_cites(text, root, extra_roots=extra_roots)
         if not ok:
-            missing = any(p.startswith("missing_cite_block") for p in problems)
-            return (
-                False,
-                ("no_contribution" if missing else "fabricated_citation"),
-                (problems),
-            )
+            return False, "fabricated_citation", problems
     else:
         validate_receipt = _load_receipt_validator()
         ok, problems = validate_receipt(text, root)
