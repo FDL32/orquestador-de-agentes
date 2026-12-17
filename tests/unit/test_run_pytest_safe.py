@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib.util
 import json
 import os
@@ -188,6 +189,7 @@ def load_runner_module():
         module.CROSS_WORKTREE_LOCK_FILE = _RUN_HISTORY_REDIRECT["cross_lock_file"]
         module.RELEVO_LOCK_FILE = _RUN_HISTORY_REDIRECT["relevo_lock_file"]
         module.RELEVO_SUITE_MUTEX = _RUN_HISTORY_REDIRECT["relevo_suite_mutex"]
+        module.CROSS_WORKTREE_ADMISSION_JSONL = _RUN_HISTORY_REDIRECT["cross_admission"]
         # WOT-2026-370i: same structural barrier for the new telemetry tree
         # (persist_run_telemetry writes junit.xml/telemetry.json under
         # TELEMETRY_DIR from main()'s finally block). Without this, a
@@ -225,6 +227,7 @@ def _isolate_run_history(tmp_path):
             "cross_lock_file": base / "agent-runtime" / "pytest-canonical.lock",
             "relevo_lock_file": base / "agent-runtime" / "relevo.lock",
             "relevo_suite_mutex": base / "agent-runtime" / "relevo_suite.mutex",
+            "cross_admission": base / "cross_worktree_admission.jsonl",
             # WOT-2026-370i: isolate the telemetry tree persist_run_telemetry
             # writes to from main()'s finally block (see load_runner_module).
             "telemetry_dir": base / "telemetry",
@@ -240,6 +243,7 @@ def _isolate_run_history(tmp_path):
         mod.CROSS_WORKTREE_LOCK_FILE = _RUN_HISTORY_REDIRECT["cross_lock_file"]
         mod.RELEVO_LOCK_FILE = _RUN_HISTORY_REDIRECT["relevo_lock_file"]
         mod.RELEVO_SUITE_MUTEX = _RUN_HISTORY_REDIRECT["relevo_suite_mutex"]
+        mod.CROSS_WORKTREE_ADMISSION_JSONL = _RUN_HISTORY_REDIRECT["cross_admission"]
         mod.TELEMETRY_DIR = _RUN_HISTORY_REDIRECT["telemetry_dir"]
     yield
     _LOADED_RUNNERS.clear()
@@ -5378,6 +5382,37 @@ class TestCrossWorktreeCoordination:
             json.loads(lock_file.read_text(encoding="utf-8"))["level"] == "integration"
         )
 
+    def test_holder_mode_records_effective_mode_and_old_payload_is_compatible(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        lock_file = _wire_cross_lock(mod, monkeypatch, tmp_path)
+
+        result = mod.acquire_cross_worktree_lock(level="unit")
+
+        assert result.mode == "focal"
+        payload = json.loads(lock_file.read_text(encoding="utf-8"))
+        assert payload["level"] == "unit"
+        assert payload["mode"] == "focal"
+
+        _write_lock(lock_file, os.getpid(), str(tmp_path / "old"), level="unit")
+        old_holder = mod._read_cross_worktree_holder(lock_file)
+        assert old_holder.level == "unit"
+        assert old_holder.mode is None
+
+    def test_conflicting_attempt_exposes_pending_mode(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        lock_file = _wire_cross_lock(mod, monkeypatch, tmp_path)
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+        _write_lock(lock_file, 424242, str(tmp_path / "other"), level="unit")
+
+        result = mod.acquire_cross_worktree_lock(level="unit")
+
+        assert result.acquired is False
+        assert result.mode == "pendiente"
+
     def test_relevo_suite_mutex_recovers_dead_owner(
         self, tmp_path: Path, monkeypatch
     ) -> None:
@@ -5678,6 +5713,141 @@ class TestCrossWorktreeCoordination:
 
         assert exit_code == mod.EX_TEMPFAIL
         assert len(calls) == 3  # poll cada <=10s hasta agotar los 15s
+
+    def test_conflict_message_names_pytest_run_and_holder_level(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        focal = mod.CrossWorktreeHolder(
+            pid=1, started_at="x", worktree="other", cwd="other", level="unit"
+        )
+        all_suite = dataclasses.replace(focal, level="all")
+
+        focal_message = mod._describe_cross_worktree_conflict(focal)
+        suite_message = mod._describe_cross_worktree_conflict(all_suite)
+
+        assert "corrida pytest" in focal_message
+        assert "unit" in focal_message
+        assert "Suite canonica" not in focal_message
+        assert "corrida pytest" in suite_message
+        assert "all" in suite_message
+        assert "Suite canonica" in suite_message
+        assert "--wait-lock" in focal_message
+        assert "--force-parallel" in focal_message
+
+    def test_admission_registry_records_acquired_override_and_timeout(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        mod = load_runner_module()
+        lock_file = _wire_cross_lock(mod, monkeypatch, tmp_path)
+
+        exit_code, result = mod.ensure_cross_worktree_slot(
+            force_parallel=False, wait_lock=None, level="unit"
+        )
+        assert exit_code is None and result.acquired is True
+
+        with _live_foreign_pid() as foreign_pid:
+            mod.release_cross_worktree_lock()
+            _write_lock(lock_file, foreign_pid, str(tmp_path / "other"), level="all")
+            exit_code, result = mod.ensure_cross_worktree_slot(
+                force_parallel=True, wait_lock=None, level="unit"
+            )
+            assert exit_code is None and result.acquired is False
+
+        holder = mod.CrossWorktreeHolder(
+            pid=9, started_at="x", worktree="other", cwd="other", level="all"
+        )
+        clock = {"now": 0.0}
+
+        class FakeTime:
+            @staticmethod
+            def monotonic() -> float:
+                return clock["now"]
+
+            @staticmethod
+            def sleep(seconds: float) -> None:
+                clock["now"] += seconds
+
+        monkeypatch.setattr(
+            mod,
+            "acquire_cross_worktree_lock",
+            lambda **_kwargs: mod.CrossWorktreeLockResult(
+                acquired=False, holder=holder
+            ),
+        )
+        monkeypatch.setattr(mod, "time", FakeTime)
+        exit_code, _ = mod.ensure_cross_worktree_slot(
+            force_parallel=False, wait_lock=1, level="unit"
+        )
+        assert exit_code == mod.EX_TEMPFAIL
+
+        rows = [
+            json.loads(line)
+            for line in mod.CROSS_WORKTREE_ADMISSION_JSONL.read_text(
+                encoding="utf-8"
+            ).splitlines()
+        ]
+        assert [row["outcome"] for row in rows] == [
+            "adquirido",
+            "override",
+            "timeout",
+        ]
+        assert all(isinstance(row["wait_s"], (int, float)) for row in rows)
+        assert all(row["force_parallel"] is False for row in rows[:1])
+        assert rows[1]["force_parallel"] is True
+        assert rows[1]["holder_level"] == "all"
+        assert rows[2]["holder_level"] == "all"
+        assert all(row["level"] == "unit" for row in rows)
+        assert all(row["mode"] in {"pendiente", "focal", "suite"} for row in rows)
+        assert not mod.RUN_HISTORY_JSONL.exists()
+
+        serialized = mod.CROSS_WORKTREE_ADMISSION_JSONL.read_text(encoding="utf-8")
+        assert str(tmp_path) not in serialized
+        assert "argv" not in serialized
+        assert "pytest" not in serialized
+
+    def test_foreign_pytest_states_are_separated_and_unmeasurable_is_none(
+        self,
+    ) -> None:
+        mod = load_runner_module()
+        rows = [
+            (10, 1, "python.exe runner.py"),
+            (20, 1, "python.exe scripts/run_pytest_safe.py --wait-lock 120"),
+            (21, 20, "python.exe -m pytest tests -q"),
+            (30, 1, "python.exe scripts/run_pytest_safe.py --cleanup-only"),
+        ]
+
+        counts = mod._count_foreign_pytest(rows, own_pid=10)
+
+        assert counts["sessions"] == 2
+        assert counts["matched_procs"] == 3
+        assert counts["wrapper_waiting_lock"] == 1
+        assert counts["pytest_child_active"] == 1
+        assert counts["cleanup_reconciliation"] == 1
+        assert mod._count_foreign_pytest(rows[1:], own_pid=10) is None
+
+    def test_isolated_pytest_child_exposes_all_foreign_state_counts(self) -> None:
+        mod = load_runner_module()
+        rows = [
+            (10, 1, "python.exe runner.py"),
+            (21, 1, "python.exe -m pytest tests -q"),
+        ]
+
+        counts = mod._count_foreign_pytest(rows, own_pid=10)
+
+        assert counts["pytest_child_active"] == 1
+        assert counts["wrapper_waiting_lock"] == 0
+        assert counts["cleanup_reconciliation"] == 0
+
+    def test_focal_and_canonical_levels_keep_existing_exclusion_semantics(
+        self,
+    ) -> None:
+        mod = load_runner_module()
+        focal = mod.CrossWorktreeHolder(1, "x", "other", "other", level="unit")
+        suite = dataclasses.replace(focal, level="all")
+
+        assert mod.is_suite_lock_blocking(focal) is False
+        assert mod.is_suite_lock_blocking(suite) is True
 
     def test_live_relevo_blocks_slot_with_dedicated_rc(
         self, tmp_path: Path, monkeypatch

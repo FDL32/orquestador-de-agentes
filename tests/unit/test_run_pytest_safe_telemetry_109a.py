@@ -128,7 +128,13 @@ class TestCountForeignPytest:
         # descendants (sessions would be 3 or 4); counting every matched process
         # instead of session roots (sessions would be 4).
         result = rps._count_foreign_pytest(self._table(), own_pid=10)
-        assert result == {"sessions": 2, "matched_procs": 4}
+        assert result == {
+            "sessions": 2,
+            "matched_procs": 4,
+            "wrapper_waiting_lock": 0,
+            "pytest_child_active": 3,
+            "cleanup_reconciliation": 0,
+        }
 
     def test_own_descendant_is_never_foreign_even_when_deep(self) -> None:
         table = [(10, 1, _RUNNER), (11, 10, "wrapper"), (12, 11, _PYTEST)]
@@ -143,6 +149,9 @@ class TestCountForeignPytest:
         assert rps._count_foreign_pytest(table, own_pid=10) == {
             "sessions": 1,
             "matched_procs": 1,
+            "wrapper_waiting_lock": 0,
+            "pytest_child_active": 1,
+            "cleanup_reconciliation": 0,
         }
 
     def test_table_that_cannot_see_us_is_not_evidence_of_zero(self) -> None:

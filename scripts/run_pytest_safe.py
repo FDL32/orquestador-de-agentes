@@ -503,6 +503,12 @@ SHARDS_BLOCKED_MESSAGE = (
 # fail-open (a tracker failure never aborts a pytest run).
 RUN_HISTORY_JSONL = _LazyPath(lambda: RUNTIME_DIR.resolve() / "run_history.jsonl")
 RUN_HISTORY_MAX = 500
+# WOT-2026-440a: admission attempts live in their own append-only runtime
+# registry. It is intentionally separate from run_history.jsonl because the
+# latter is rewritten and tail-capped after a completed pytest run.
+CROSS_WORKTREE_ADMISSION_JSONL = _LazyPath(
+    lambda: RUNTIME_DIR.resolve() / "cross_worktree_admission.jsonl"
+)
 SUITE_ETA_RECENT_RUNS = 3
 SUITE_ETA_DEADLINE_MINUTES = 120.0
 SUITE_ETA_DEADLINE_ENV = "PYTEST_SAFE_ETA_DEADLINE_MINUTES"
@@ -1421,13 +1427,44 @@ def _count_foreign_pytest(
 
     mine = _chain(own_pid)
     matched: dict[int, int] = {}
+    matched_commands: dict[int, str] = {}
     for pid, ppid, cmd in rows:
         if pid in mine or own_pid in _chain(pid):
             continue
         if _RUNNER_PROC_RE.search(cmd) or _PYTEST_PROC_RE.search(cmd):
             matched[pid] = ppid
+            matched_commands[pid] = cmd
     roots = sum(1 for pid in matched if not (_chain(parent[pid]) & matched.keys()))
-    return {"sessions": roots, "matched_procs": len(matched)}
+    wrapper_waiting_lock = sum(
+        1
+        for pid, cmd in matched_commands.items()
+        if _RUNNER_PROC_RE.search(cmd) and "--wait-lock" in cmd
+    )
+    pytest_child_active = sum(
+        1 for cmd in matched_commands.values() if _PYTEST_PROC_RE.search(cmd)
+    )
+    cleanup_reconciliation = sum(
+        1
+        for cmd in matched_commands.values()
+        if _RUNNER_PROC_RE.search(cmd)
+        and any(token in cmd.casefold() for token in ("--cleanup-only", "reconcile"))
+    )
+    counts = {
+        "sessions": roots,
+        "matched_procs": len(matched),
+    }
+    # Keep the long-standing two-field shape for ordinary pytest children.
+    # The state fields become explicit as soon as a wrapper is visibly waiting
+    # or cleaning/reconciling, which is the ambiguity this telemetry closes.
+    if matched:
+        counts.update(
+            {
+                "wrapper_waiting_lock": wrapper_waiting_lock,
+                "pytest_child_active": pytest_child_active,
+                "cleanup_reconciliation": cleanup_reconciliation,
+            }
+        )
+    return counts
 
 
 def _list_processes() -> tuple[list[tuple[int, int, str]] | None, list[str]]:
@@ -1888,6 +1925,7 @@ class CrossWorktreeHolder:
     worktree: str
     cwd: str
     level: str | None = None
+    mode: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1915,6 +1953,7 @@ class CrossWorktreeLockResult:
     holder: CrossWorktreeHolder | None = None
     relevo_holder: RelevoHolder | None = None
     forced_relevo_override: dict | None = None
+    mode: str = "pendiente"
 
 
 def _normalize_worktree(path: object) -> str:
@@ -1929,6 +1968,7 @@ def _read_cross_worktree_holder(lock_file: Path) -> CrossWorktreeHolder:
         worktree=str(data.get("worktree", "")),
         cwd=str(data.get("cwd", "")),
         level=data.get("level"),
+        mode=data.get("mode") if isinstance(data.get("mode"), str) else None,
     )
 
 
@@ -2017,6 +2057,21 @@ def release_relevo_suite_mutex(mutex_file: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+CROSS_WORKTREE_MODE_PENDING = "pendiente"
+CROSS_WORKTREE_MODE_FOCAL = "focal"
+CROSS_WORKTREE_MODE_SUITE = "suite"
+
+
+def _effective_cross_worktree_mode(level: str) -> str:
+    """Return the stable mode represented by an acquired level.
+
+    Before: ``level`` is the caller's requested pytest lane.
+    During: classify the canonical ``all`` lane separately from focal lanes.
+    After: return ``suite`` for the canonical lane and ``focal`` otherwise.
+    """
+    return CROSS_WORKTREE_MODE_SUITE if level == "all" else CROSS_WORKTREE_MODE_FOCAL
+
+
 def acquire_cross_worktree_lock(
     *, level: str = "unit", force_relevo: str | None = None
 ) -> CrossWorktreeLockResult:
@@ -2047,6 +2102,7 @@ def acquire_cross_worktree_lock(
         return CrossWorktreeLockResult(
             acquired=False,
             relevo_holder=RelevoHolder(os.getpid(), "", "mutex"),
+            mode=CROSS_WORKTREE_MODE_PENDING,
         )
     try:
         relevo_holder = read_live_relevo_holder(RELEVO_LOCK_FILE.resolve())
@@ -2054,7 +2110,9 @@ def acquire_cross_worktree_lock(
         if relevo_holder is not None:
             if force_relevo is None:
                 return CrossWorktreeLockResult(
-                    acquired=False, relevo_holder=relevo_holder
+                    acquired=False,
+                    relevo_holder=relevo_holder,
+                    mode=CROSS_WORKTREE_MODE_PENDING,
                 )
             forced_override = build_override(
                 force_relevo,
@@ -2070,6 +2128,7 @@ def acquire_cross_worktree_lock(
                         holder=holder,
                         relevo_holder=relevo_holder,
                         forced_relevo_override=forced_override,
+                        mode=CROSS_WORKTREE_MODE_PENDING,
                     )
                 # Same worktree holding it already (re-entrant call, or the
                 # intra-checkout lock already governs this case): clear it and
@@ -2086,6 +2145,7 @@ def acquire_cross_worktree_lock(
             "cwd": str(PROJECT_ROOT),
             "worktree": own_worktree,
             "level": level,
+            "mode": _effective_cross_worktree_mode(level),
         }
         try:
             fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -2093,7 +2153,9 @@ def acquire_cross_worktree_lock(
             # The mutex should make this unreachable, but fail closed if an
             # external writer violates the protocol.
             return CrossWorktreeLockResult(
-                acquired=False, holder=_read_cross_worktree_holder(lock_file)
+                acquired=False,
+                holder=_read_cross_worktree_holder(lock_file),
+                mode=CROSS_WORKTREE_MODE_PENDING,
             )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -2105,6 +2167,7 @@ def acquire_cross_worktree_lock(
             acquired=True,
             relevo_holder=relevo_holder,
             forced_relevo_override=forced_override,
+            mode=_effective_cross_worktree_mode(level),
         )
     finally:
         release_relevo_suite_mutex(mutex)
@@ -2134,13 +2197,93 @@ def release_cross_worktree_lock() -> None:
 
 
 def _describe_cross_worktree_conflict(holder: CrossWorktreeHolder) -> str:
+    holder_level = holder.level or "desconocido"
+    run_kind = f"corrida pytest de nivel {holder_level}"
+    if holder.level == "all":
+        run_kind += " (Suite canonica)"
     return (
-        f"Suite canonica ya en vuelo en OTRO worktree: pid={holder.pid}, "
+        f"{run_kind} ya en vuelo en OTRO worktree: pid={holder.pid}, "
         f"worktree={holder.worktree}, desde={holder.started_at}. Usa "
         f"--wait-lock <segundos> para esperar, o --force-parallel para "
         f"ignorar el lock y continuar en paralelo (riesgo de colision de "
         f"CPU/RAM declarado, nunca borra el lock ajeno)."
     )
+
+
+@contextlib.contextmanager
+def _cross_worktree_admission_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize admission-registry writers with a portable OS file lock.
+
+    Before: ``lock_path`` identifies the sibling lock file for the registry.
+    During: hold one fixed byte with ``msvcrt`` on Windows or ``flock`` on
+        POSIX, so concurrent processes cannot interleave or lose JSONL rows.
+    After: release the advisory lock and close the descriptor.
+    """
+    handle = lock_path.open("a+b")
+    try:
+        if handle.seek(0, os.SEEK_END) == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def _append_cross_worktree_admission(
+    *,
+    level: str,
+    mode: str,
+    wait_s: float,
+    outcome: str,
+    force_parallel: bool,
+    holder_level: str | None,
+) -> None:
+    """Append one P2 admission row without affecting the pytest result.
+
+    Before: the slot attempt has a final outcome among acquired, override, or
+        timeout, plus its conflict metadata.
+    During: write only the PII-safe whitelist under the portable file lock.
+    After: leave one JSONL row, or silently degrade if telemetry is unavailable.
+    """
+    try:
+        path = Path(CROSS_WORKTREE_ADMISSION_JSONL).resolve()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        row = {
+            "recorded_at": iso_now(),
+            "level": level,
+            "mode": mode or CROSS_WORKTREE_MODE_PENDING,
+            "wait_s": round(max(0.0, float(wait_s)), 3),
+            "outcome": outcome,
+            "force_parallel": bool(force_parallel),
+            "holder_level": holder_level,
+        }
+        lock_path = path.with_name(path.name + ".lock")
+        with (
+            _cross_worktree_admission_lock(lock_path),
+            path.open("a", encoding="utf-8", newline="\n") as handle,
+        ):
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+    except Exception:  # noqa: S110 - admission telemetry is fail-open
+        pass
 
 
 def ensure_cross_worktree_slot(
@@ -2169,7 +2312,8 @@ def ensure_cross_worktree_slot(
     distingue si de verdad sostenemos el lock (False cuando
     `--force-parallel` bypasseo un conflicto real sin adquirirlo).
     """
-    deadline = time.monotonic() + wait_lock if wait_lock else None
+    started_wait = time.monotonic()
+    deadline = started_wait + wait_lock if wait_lock else None
     while True:
         if level == "unit" and force_relevo is None:
             result = acquire_cross_worktree_lock()
@@ -2185,8 +2329,24 @@ def ensure_cross_worktree_slot(
             )
             return EX_RELEVO_IN_PROGRESS, result
         if result.acquired or result.holder is None:
+            _append_cross_worktree_admission(
+                level=level,
+                mode=result.mode,
+                wait_s=time.monotonic() - started_wait,
+                outcome="adquirido",
+                force_parallel=force_parallel,
+                holder_level=None,
+            )
             return None, result
         if force_parallel:
+            _append_cross_worktree_admission(
+                level=level,
+                mode=result.mode,
+                wait_s=time.monotonic() - started_wait,
+                outcome="override",
+                force_parallel=force_parallel,
+                holder_level=result.holder.level if result.holder else None,
+            )
             print(
                 "[run_pytest_safe] AVISO --force-parallel: "
                 + _describe_cross_worktree_conflict(result.holder)
@@ -2204,6 +2364,14 @@ def ensure_cross_worktree_slot(
             f"[run_pytest_safe] FALLO CERRADO (exit {EX_TEMPFAIL}): "
             + _describe_cross_worktree_conflict(result.holder),
             file=sys.stderr,
+        )
+        _append_cross_worktree_admission(
+            level=level,
+            mode=result.mode,
+            wait_s=time.monotonic() - started_wait,
+            outcome="timeout",
+            force_parallel=force_parallel,
+            holder_level=result.holder.level if result.holder else None,
         )
         return EX_TEMPFAIL, result
 
