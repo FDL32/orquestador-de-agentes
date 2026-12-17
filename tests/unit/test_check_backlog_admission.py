@@ -1672,14 +1672,19 @@ def _family_ficha(family: str, origin: str) -> str:
 
 
 def test_family_numbering_cli_rejects_divergent_nnn_and_names_both_fichas(
-    tmp_path, capsys
+    tmp_path, capsys, monkeypatch
 ):
     ficha_900 = tmp_path / "FICHA_WOT-2026-900.md"
     ficha_901 = tmp_path / "FICHA_WOT-2026-901.md"
     ficha_900.write_text(_family_ficha("Admission", "Vuelo 1"), encoding="utf-8")
     ficha_901.write_text(_family_ficha("admission", "  vuelo   1 "), encoding="utf-8")
 
-    assert cba.main(["--check-ficha", str(ficha_900)]) == 1
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    repo_aislado = init_repo(tmp_path / "repo_aislado")
+    assert (
+        cba.main(["--git-root", str(repo_aislado), "--check-ficha", str(ficha_900)])
+        == 1
+    )
     output = capsys.readouterr().out
     assert "FICHA_WOT-2026-900.md" in output
     assert "FICHA_WOT-2026-901.md" in output
@@ -1719,7 +1724,9 @@ def test_family_numbering_is_wired_into_cli_and_closeout(monkeypatch, tmp_path):
     monkeypatch.setattr(cba, "check_family_numbering", spy)
     ficha = tmp_path / "FICHA_WOT-2026-900.md"
     ficha.write_text(_family_ficha("Admission", "Vuelo 1"), encoding="utf-8")
-    assert cba.main(["--check-ficha", str(ficha)]) == 0
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    repo_aislado = init_repo(tmp_path / "repo_aislado")
+    assert cba.main(["--git-root", str(repo_aislado), "--check-ficha", str(ficha)]) == 0
 
     monkeypatch.setattr(cba, "_is_ancestor", lambda *args: False)
     monkeypatch.setattr(
