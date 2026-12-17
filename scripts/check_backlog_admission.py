@@ -124,6 +124,7 @@ except ImportError:  # pragma: no cover - ejecucion directa fuera del motor
 RECIBO_MARKER = "BACKLOG-ADMISSION-RECIBO:"
 ADMISION_RECIBO_KEY = "admision_recibo"
 ADMISION_VEREDICTOS = frozenset({"conforme", "no_conforme"})
+GIT_COMMAND_TIMEOUT_SECONDS = 30.0
 _ADMISION_RECIBO_RE = re.compile(
     r"^admision_recibo: veredicto=(conforme|no_conforme) rc=(-?\d+) huella=([0-9a-f]{12})$"
 )
@@ -400,6 +401,10 @@ _TIPO_RECOUNT = {
 
 class MeasurementError(RuntimeError):
     """Fallo de medicion (git/IO): rc=2, nunca un veredicto."""
+
+
+class GitTimeoutError(MeasurementError):
+    """Operacion Git excedio su limite y no permite emitir un veredicto."""
 
 
 def parse_ficha_lenses(text: str) -> dict:
@@ -1118,6 +1123,8 @@ def _check_ficha_id_collisions(  # noqa: C901
 
     try:
         entries = _git_worktree_entries(root)
+    except GitTimeoutError:
+        raise
     except (MeasurementError, OSError, UnicodeDecodeError) as exc:
         warnings.append(
             f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudieron listar "
@@ -1375,6 +1382,9 @@ def _run_ficha_contract_cli(
         }
         family_code, family_lines = check_family_numbering(family_fichas)
         collision_code, collision_lines = _check_ficha_id_collisions(ficha, root)
+    except MeasurementError as exc:
+        print(f"MEDICION_FALLIDA: {exc}")
+        return 2
     except (OSError, UnicodeDecodeError) as exc:
         print(f"MEDICION_FALLIDA: {exc}")
         return 2
@@ -1396,14 +1406,22 @@ def _run_ficha_contract_cli(
 def git(repo: Path, *args: str) -> str:
     """Ejecuta git en `repo` y devuelve stdout; MeasurementError si falla."""
 
-    proc = subprocess.run(  # noqa: S603
-        ["git", "-C", str(repo), *args],  # noqa: S607
-        capture_output=True,
-        text=True,
-        check=False,
-        encoding="utf-8",
-        errors="replace",
-    )
+    command = ["git", "-C", str(repo), *args]
+    try:
+        proc = subprocess.run(  # noqa: S603
+            command,
+            capture_output=True,
+            text=True,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitTimeoutError(
+            f"git {' '.join(args)} excedio el timeout de "
+            f"{GIT_COMMAND_TIMEOUT_SECONDS:g}s"
+        ) from exc
     if proc.returncode != 0:
         raise MeasurementError(
             f"git {' '.join(args)} rc={proc.returncode}: "
@@ -1415,11 +1433,19 @@ def git(repo: Path, *args: str) -> str:
 def git_bytes(repo: Path, *args: str) -> bytes:
     """Ejecuta git y devuelve stdout crudo en bytes."""
 
-    proc = subprocess.run(  # noqa: S603
-        ["git", "-C", str(repo), *args],  # noqa: S607
-        capture_output=True,
-        check=False,
-    )
+    command = ["git", "-C", str(repo), *args]
+    try:
+        proc = subprocess.run(  # noqa: S603
+            command,
+            capture_output=True,
+            check=False,
+            timeout=GIT_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitTimeoutError(
+            f"git {' '.join(args)} excedio el timeout de "
+            f"{GIT_COMMAND_TIMEOUT_SECONDS:g}s"
+        ) from exc
     if proc.returncode != 0:
         raise MeasurementError(
             f"git {' '.join(args)} rc={proc.returncode}: "
@@ -1485,11 +1511,19 @@ def _row_ids_of_content(content: bytes) -> set[str]:
 def rev_content(repo: Path, rev: str, relpath: str) -> bytes | None:
     """Contenido normalizado de `relpath` en `rev`, o None si no resuelve."""
 
-    proc = subprocess.run(  # noqa: S603
-        ["git", "-C", str(repo), "show", f"{rev}:{relpath}"],  # noqa: S607
-        capture_output=True,
-        check=False,
-    )
+    args = ["show", f"{rev}:{relpath}"]
+    try:
+        proc = subprocess.run(  # noqa: S603
+            ["git", "-C", str(repo), *args],  # noqa: S607
+            capture_output=True,
+            check=False,
+            timeout=GIT_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitTimeoutError(
+            f"git {' '.join(args)} excedio el timeout de "
+            f"{GIT_COMMAND_TIMEOUT_SECONDS:g}s"
+        ) from exc
     if proc.returncode != 0:
         return None
     return norm_newlines(proc.stdout)
@@ -2334,20 +2368,33 @@ def _is_ancestor(repo: Path, maybe_ancestor: str, commit: str) -> bool:
             ],
             capture_output=True,
             check=False,
+            timeout=GIT_COMMAND_TIMEOUT_SECONDS,
         )
         return _proc.returncode == 0
+    except subprocess.TimeoutExpired as exc:
+        raise GitTimeoutError(
+            "git merge-base --is-ancestor excedio el timeout de "
+            f"{GIT_COMMAND_TIMEOUT_SECONDS:g}s"
+        ) from exc
     except (subprocess.SubprocessError, OSError):
         return False
 
 
 def _git_batch(repo: Path, args: list[str], stdin: bytes) -> bytes:
     """`git <args>` con `stdin`; MeasurementError si falla (proceso unico)."""
-    proc = subprocess.run(  # noqa: S603
-        ["git", "-C", str(repo), *args],  # noqa: S607
-        input=stdin,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(  # noqa: S603
+            ["git", "-C", str(repo), *args],  # noqa: S607
+            input=stdin,
+            capture_output=True,
+            check=False,
+            timeout=GIT_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitTimeoutError(
+            f"git {' '.join(args)} excedio el timeout de "
+            f"{GIT_COMMAND_TIMEOUT_SECONDS:g}s"
+        ) from exc
     if proc.returncode != 0:
         raise MeasurementError(
             f"git {' '.join(args)} rc={proc.returncode}: "
@@ -2362,12 +2409,20 @@ def _own_branch_refs(repo: Path) -> set[str]:
     Una rama propia amendada y re-publicada deja en `origin/<rama>` la fila
     VIEJA de la misma alta: no es una colision con "otra" rama.
     """
-    proc = subprocess.run(  # noqa: S603
-        ["git", "-C", str(repo), "symbolic-ref", "-q", "--short", "HEAD"],  # noqa: S607
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    args = ["symbolic-ref", "-q", "--short", "HEAD"]
+    try:
+        proc = subprocess.run(  # noqa: S603
+            ["git", "-C", str(repo), *args],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitTimeoutError(
+            f"git {' '.join(args)} excedio el timeout de "
+            f"{GIT_COMMAND_TIMEOUT_SECONDS:g}s"
+        ) from exc
     branch = proc.stdout.strip()
     if proc.returncode != 0 or not branch:
         return set()
@@ -2468,6 +2523,8 @@ class _RefIndex:
                 self._tips.setdefault(parts[1], []).append(parts[0])
             self.n_tips = len(self._tips)
             self._tip_blobs = self._blobs_per_tip()
+        except GitTimeoutError:
+            raise
         except (MeasurementError, OSError) as exc:
             self._tips, self._tip_blobs = {}, {}
             self.warnings.append(
@@ -2541,6 +2598,8 @@ class _RefIndex:
                 _report_ref_collisions(
                     sha, subject, self._collisions(sha, candidates), lines, findings
                 )
+        except GitTimeoutError:
+            raise
         except (MeasurementError, OSError, ValueError) as exc:
             self.warnings.append(
                 f"unicidad del id entre refs NO verificada ({exc}); "
@@ -2615,12 +2674,20 @@ class _RefIndex:
         id no pudo preceder a la divergencia: no se exime.
         """
         if (sha, tip) not in self._merge_bases:
-            proc = subprocess.run(  # noqa: S603
-                ["git", "-C", str(self.repo), "merge-base", sha, tip],  # noqa: S607
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            args = ["merge-base", sha, tip]
+            try:
+                proc = subprocess.run(  # noqa: S603
+                    ["git", "-C", str(self.repo), *args],  # noqa: S607
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=GIT_COMMAND_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise GitTimeoutError(
+                    f"git {' '.join(args)} excedio el timeout de "
+                    f"{GIT_COMMAND_TIMEOUT_SECONDS:g}s"
+                ) from exc
             self._merge_bases[(sha, tip)] = (
                 proc.stdout.strip() if proc.returncode == 0 else ""
             )
@@ -3132,6 +3199,8 @@ def _audit_closeout(
         cutoff_sha = None
     try:
         base, head = resolve_default_range(repo)
+    except GitTimeoutError:
+        raise
     except MeasurementError as exc:
         return (
             0,

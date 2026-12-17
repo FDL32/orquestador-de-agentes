@@ -26,6 +26,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -1120,6 +1121,33 @@ def test_f05_measurement_warning_does_not_hide_seen_collision(
     assert "AVISO: FICHA_ID_SCAN_NO_MEDIBLE" in output
     assert "VEREDICTO: FICHA_ID_COLISION" in output
     assert str(destination_ficha) in output
+
+
+def test_check_ficha_git_worktree_timeout_is_bounded_and_fail_closed(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """o-01/o-02: a blocked worktree listing becomes MEDICION_FALLIDA."""
+    ficha = tmp_path / "FICHA_WOT-2026-232o.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+    original_run = cba.subprocess.run
+
+    def blocked_worktree_list(args, **kwargs):
+        if args[:4] == ["git", "-C", str(tmp_path), "worktree"]:
+            assert kwargs["timeout"] == cba.GIT_COMMAND_TIMEOUT_SECONDS
+            time.sleep(0.01)
+            raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+        return original_run(args, **kwargs)
+
+    monkeypatch.setattr(cba.subprocess, "run", blocked_worktree_list)
+    started = time.monotonic()
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+    elapsed = time.monotonic() - started
+
+    assert rc == 2
+    assert elapsed < 1
+    output = capsys.readouterr().out
+    assert "MEDICION_FALLIDA" in output
+    assert "timeout" in output.casefold()
 
 
 def _primary_trigger_ficha(receipt: str = "") -> str:
@@ -3983,6 +4011,25 @@ def test_wiring_skip_nombrado_sin_origin(tmp_path: Path) -> None:
     assert "No backlog.md" in result.output
 
 
+def test_closeout_git_timeout_is_medicion_fallida_not_skip(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Un timeout al resolver el rango de closeout llega como rc 2 al CLI."""
+    repo = init_repo(tmp_path)
+
+    def resolve_timeout(_repo: Path) -> tuple[str, str]:
+        raise cba.GitTimeoutError("git merge-base excedio el timeout")
+
+    monkeypatch.setattr(cba, "resolve_default_range", resolve_timeout)
+
+    rc = cba.main(["--git-root", str(repo)])
+
+    assert rc == 2
+    output = capsys.readouterr().out
+    assert "MEDICION_FALLIDA" in output
+    assert "SKIP" not in output
+
+
 def test_wiring_propagacion_closeout(tmp_path: Path, monkeypatch) -> None:
     """D7/D8: con el gate nuevo como unico fallo, run_preflight_check
     (closeout_mode=True, sin --skip-gates) retorna 1; sin el fallo, 0; y fuera
@@ -4791,6 +4838,39 @@ def test_127b_fallo_de_medicion_de_refs_es_fail_open_con_aviso(
     assert "NO verificada" in out
     assert "simulado roto" in out
     assert all(f["veredicto"] != "ID_EN_OTRA_RAMA" for f in findings)
+
+
+def test_127b_timeout_de_barrido_de_refs_es_medicion_fallida(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Un timeout Git no puede degradarse al fail-open ordinario de 127b."""
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-232o"
+    candidate = row(ticket)
+    receipt = build_recibo(repo, ticket, candidate, [backlog_surface(repo)])
+    commit_alta_with_ficha(
+        repo,
+        candidate,
+        msg_with_recibo("alta con timeout de refs", receipt),
+        ticket,
+        FICHA_CARRIL_CONFORME,
+    )
+    real_git = cba.git
+
+    def git_timeout(r: Path, *args: str) -> str:
+        if "for-each-ref" in args:
+            raise cba.GitTimeoutError("git for-each-ref excedio el timeout")
+        return real_git(r, *args)
+
+    monkeypatch.setattr(cba, "git", git_timeout)
+
+    rc = cba.main(["--git-root", str(repo), "--base", cutoff, "--head", "HEAD"])
+
+    assert rc == 2
+    output = capsys.readouterr().out
+    assert "MEDICION_FALLIDA" in output
+    assert "SKIP" not in output
 
 
 def test_127b_json_publica_veredicto_ref_y_commit(tmp_path: Path) -> None:
