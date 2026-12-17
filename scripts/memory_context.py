@@ -1189,11 +1189,11 @@ def _run_family(family: str, page: int) -> list[dict] | None:
     return rendered["entries"]
 
 
-# ASIGNACIONES:BEGIN sha=576466d3fa273328
+# ASIGNACIONES:BEGIN sha=8aa23d50a5ef8a8c
 # **Asignaciones del vuelo**:
 # refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 # - co[alto]:claude:claudeAgent/claude-sonnet-5-5
-# - co_subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
+# - co_subagentes[medio]:codex gpt-5.6-luna>codex gpt-5.6-luna>deepseek nan/deepseek-v4-flash
 # - supervisora[alto]:claude:claudeAgent/claude-sonnet-5-5
 # - im.builder[alto]:codex gpt-5.6-luna
 # - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>deepseek nan/deepseek-v4-flash

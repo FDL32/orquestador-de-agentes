@@ -1786,12 +1786,20 @@ def test_real_derived_eligible_and_pending_posts():
     backends = document["ensemble_registry"]["backend_keys"]
     tr_subagentes = module.resolve(assignments, "tr.subagentes", backends)
     assert tr_subagentes["candidato"]["backend_key"] == "BA273"
-    for post in ("co_subagentes", "im.subagentes"):
-        resolved = module.resolve(assignments, post, backends)
-        assert (
-            resolved["candidato"]["instanceId"],
-            resolved["candidato"]["cuenta"],
-        ) == ("claudeAgent_alvarovans", "alvarovans")
+    resolved = module.resolve(assignments, "im.subagentes", backends)
+    assert (
+        resolved["candidato"]["instanceId"],
+        resolved["candidato"]["cuenta"],
+    ) == ("claudeAgent_alvarovans", "alvarovans")
+    # Orden 03d0f3b8: co_subagentes va por codex (dos cuentas) y deepseek.
+    co_subagentes = assignments["co_subagentes"]["candidatos"]
+    assert [(c["backend_key"], c.get("cuenta")) for c in co_subagentes] == [
+        ("BA05", "codex"),
+        ("BA05", "gamsgo"),
+        ("BA256", None),
+    ]
+    resolved = module.resolve(assignments, "co_subagentes", backends)
+    assert resolved["candidato"] == co_subagentes[0]
     # Orden a9d29213 (2026-12-02): "co" y "supervisora" van por brabander con
     # sonnet 5.5 high; im.revisor por alvarovans con sonnet 5 high y brabander
     # de segunda opcion. WOT-2026-088q: tr.revisor hereda esa preferencia
@@ -1907,7 +1915,7 @@ def test_cli_main_success_pending_and_unreadable(tmp_path, capsys):
     assert payload["puesto"] == "im.revisor"
     assert module.main(["co_subagentes"]) == 0
     output = capsys.readouterr()
-    assert "claude medio" in output.out
+    assert "codex medio" in output.out
     assert not output.err
     assert (
         module.main(

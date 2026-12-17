@@ -3416,30 +3416,23 @@
     "co_subagentes": {
       "candidatos": [
         {
-          "backend_key": "BA05"
-        },
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
-          "instanceId": "claudeAgent_alvarovans",
-          "model": "claude-sonnet-5",
-          "effort": "high",
-          "cuenta": "alvarovans",
+          "backend_key": "BA05",
+          "cuenta": "codex",
           "orden": {
-            "messageId": "2d4c5729-cef1-488e-a5b2-727cac2d3690"
+            "messageId": "03d0f3b8-8870-47ba-96e8-0feb1af238b6"
           }
         },
         {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
-          "instanceId": "claudeAgent",
-          "model": "claude-sonnet-5",
-          "effort": "high",
-          "cuenta": "brabander",
+          "backend_key": "BA05",
+          "cuenta": "gamsgo",
           "orden": {
-            "messageId": "2d4c5729-cef1-488e-a5b2-727cac2d3690"
+            "messageId": "03d0f3b8-8870-47ba-96e8-0feb1af238b6"
+          }
+        },
+        {
+          "backend_key": "BA256",
+          "orden": {
+            "messageId": "03d0f3b8-8870-47ba-96e8-0feb1af238b6"
           }
         }
       ],
@@ -3455,7 +3448,7 @@
         }
       ],
       "orden": {
-        "messageId": null
+        "messageId": "03d0f3b8-8870-47ba-96e8-0feb1af238b6"
       }
     },
     "supervisora": {
