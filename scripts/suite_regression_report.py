@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import sys
 from pathlib import Path
@@ -41,13 +42,52 @@ from typing import Any
 # WOT-2026-022q [PATH]: resolve independently from __file__ (scripts/ hangs off
 # the project root) so this stays stdlib-only and never imports run_pytest_safe
 # (which drags `from runtime.project_root import ...`, fragile via sys.path).
-_DEFAULT_HISTORY = (
-    Path(__file__).resolve().parent.parent
-    / ".agent"
-    / "runtime"
-    / "pytest-safe"
-    / "run_history.jsonl"
+_HISTORY_RELATIVE_PATH = (
+    Path(".agent") / "runtime" / "pytest-safe" / "run_history.jsonl"
 )
+
+
+def _resolve_project_root() -> Path:
+    """Resolve the reporter root from the environment, then its own location.
+
+    Before: the reporter needs a project root without importing the runner.
+    During: ``AGENT_PROJECT_ROOT`` wins when non-empty; otherwise the motor root
+        is derived from this file.
+    After: returns an absolute path even when the configured root is absent or
+        not yet created.
+    """
+    configured = os.environ.get("AGENT_PROJECT_ROOT", "").strip()
+    if configured:
+        try:
+            return Path(configured).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return Path(__file__).resolve().parent.parent
+
+
+def _history_for_root(root: Path) -> Path:
+    """Return the canonical history path for an already resolved root."""
+    return root / _HISTORY_RELATIVE_PATH
+
+
+_DEFAULT_HISTORY = _history_for_root(_resolve_project_root())
+
+
+def _default_history() -> Path:
+    """Resolve the default history at call time so environment overrides work."""
+    return _history_for_root(_resolve_project_root())
+
+
+def _declared_root_for_history(path: Path) -> Path:
+    """Declare the root represented by a history path without filesystem I/O."""
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        resolved = Path(path).absolute()
+    if resolved.parts[-4:] == (".agent", "runtime", "pytest-safe", "run_history.jsonl"):
+        return resolved.parents[3]
+    return resolved.parent
+
 
 DEFAULT_WINDOW = 5
 DEFAULT_THRESHOLD_PCT = 20.0
@@ -128,14 +168,89 @@ def _is_full_run(rec: dict[str, Any]) -> bool:
 
 
 def _is_comparable(rec: dict[str, Any]) -> bool:
-    """A record usable as a green baseline: complete, level=all, finished, green, timed."""
+    """A record usable as a green baseline with a measured duration."""
     return (
         _is_full_run(rec)
         and rec.get("level") == "all"
         and rec.get("status") == "finished"
         and not _is_failed(rec)
+        and rec.get("exit_code", 0) == 0
         and _duration(rec) is not None
     )
+
+
+def _xdist_signature(value: object) -> tuple[bool, str, int | None, str | None]:
+    """Return the stable xdist identity used by the runner's history schema."""
+    if not isinstance(value, dict):
+        return False, "serial", None, None
+    requested = bool(value.get("requested"))
+    enabled = bool(value.get("enabled"))
+    workers = value.get("workers") if isinstance(value.get("workers"), int) else None
+    if isinstance(workers, bool):
+        workers = None
+    dist = value.get("dist") if isinstance(value.get("dist"), str) else None
+    if dist not in {"serial", "loadfile"}:
+        dist = "loadfile" if enabled else "serial"
+    requested_value = value.get("requested_value")
+    if not isinstance(requested_value, (str, type(None))):
+        requested_value = None
+    return requested, dist, workers, requested_value
+
+
+def _same_interpreter(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Accept legacy rows, but never mix two declared interpreter kinds."""
+    if "interpreter_kind" not in left or "interpreter_kind" not in right:
+        return True
+    return left.get("interpreter_kind") == right.get("interpreter_kind")
+
+
+def _is_pair_comparable(current: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    """Check baseline eligibility against the current run's regimes."""
+    return (
+        _is_comparable(candidate)
+        and _same_interpreter(current, candidate)
+        and _xdist_signature(current.get("xdist"))
+        == _xdist_signature(candidate.get("xdist"))
+    )
+
+
+def _current_metrics(current: dict[str, Any], window: int) -> str:
+    """Publish the current row's timing, throughput, interpreter and window."""
+    duration = _duration(current)
+    passed = current.get("passed")
+    if isinstance(passed, bool) or not isinstance(passed, (int, float)):
+        passed_text = "unknown"
+        ms_per_test = "unknown"
+    elif passed <= 0 or duration is None:
+        passed_text = str(passed)
+        ms_per_test = "unknown"
+    else:
+        passed_text = str(passed)
+        ms_per_test = f"{duration * 1000 / passed:.3f}"
+    interpreter = current.get("interpreter_kind", "unknown")
+    return (
+        f"duration_s={duration:.2f}, passed={passed_text}, ms/test={ms_per_test}, "
+        f"interpreter_kind={interpreter}, ventana={window}"
+    )
+
+
+def _current_comparison_issue(current: dict[str, Any]) -> str | None:
+    """Explain why the newest row cannot be used as a comparison current."""
+    if current.get("status") == "dry-run":
+        return "la ultima corrida level=all es dry-run -> comparacion omitida"
+    if current.get("status") != "finished":
+        return (
+            f"la ultima corrida level=all tiene status={current.get('status')!r} "
+            "-> comparacion omitida"
+        )
+    if _is_failed(current) or current.get("exit_code", 0) != 0:
+        return (
+            "la ultima corrida level=all FALLO (failed/errors o exit_code != 0) "
+            "-> WARN de rendimiento SUPRIMIDO (un suite en rojo no es baseline valido)"
+        )
+    if _duration(current) is None:
+        return "la ultima corrida level=all no tiene duration_s -> omitida"
+    return None
 
 
 def _nodeid_seconds(rec: dict[str, Any]) -> dict[str, float]:
@@ -281,18 +396,12 @@ def analyze(
         )
 
     current = level_all[-1]
-    if current.get("status") == "dry-run":
-        return [], "la ultima corrida level=all es dry-run -> comparacion omitida"
-    if _is_failed(current):
-        return [], (
-            "la ultima corrida level=all FALLO (failed/errors > 0) -> WARN de "
-            "rendimiento SUPRIMIDO (un suite en rojo no es baseline valido)"
-        )
-    if _duration(current) is None:
-        return [], "la ultima corrida level=all no tiene duration_s -> omitida"
+    current_issue = _current_comparison_issue(current)
+    if current_issue:
+        return [], current_issue
 
     # Comparable history = prior green level=all runs, excluding the current one.
-    history = [r for r in level_all[:-1] if _is_comparable(r)][-window:]
+    history = [r for r in level_all[:-1] if _is_pair_comparable(current, r)][-window:]
     if len(history) < MIN_HISTORY:
         return [], (
             f"historico comparable insuficiente ({len(history)} < {MIN_HISTORY}) "
@@ -310,17 +419,22 @@ def analyze(
     # WOT-2026-043l: publish the denominator. A report that does not say how many
     # rows it compared and how many it dropped is indistinguishable from one that
     # looked at nothing.
-    denom = f"{len(history)} corridas completas"
+    denom = (
+        f"{len(history)} corridas completas, "
+        f"denominador={len(history)} corridas comparadas"
+    )
     if dropped:
         denom += f", {dropped} filtrada(s) descartada(s)"
     if warns:
         info = (
             f"regresion(es) de rendimiento detectada(s) @ {sha} vs mediana de "
-            f"{denom} (umbral {threshold_pct:.0f}%)"
+            f"{denom} (umbral {threshold_pct:.0f}%); "
+            f"{_current_metrics(current, len(history))}"
         )
     else:
         info = (
-            f"sin regresion @ {sha} vs mediana de {denom} (umbral {threshold_pct:.0f}%)"
+            f"sin regresion @ {sha} vs mediana de {denom} (umbral {threshold_pct:.0f}%); "
+            f"{_current_metrics(current, len(history))}"
         )
     return warns, info
 
@@ -336,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--history",
         type=Path,
-        default=_DEFAULT_HISTORY,
+        default=None,
         help="Ruta a run_history.jsonl (default: .agent/runtime/pytest-safe/).",
     )
     parser.add_argument(
@@ -352,16 +466,21 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Umbral de crecimiento en %% (default {DEFAULT_THRESHOLD_PCT}).",
     )
     args = parser.parse_args(argv)
+    args.history = _default_history() if args.history is None else args.history
+    declared_root = _declared_root_for_history(args.history)
+    print(f"[suite-regression] RAIZ RESUELTA: {declared_root}")
 
     if not args.history.exists():
         print(
             f"[suite-regression] run_history ausente ({args.history}) -> nada que hacer"
         )
+        print("[suite-regression] denominador: 0 corridas comparadas")
         return 0
 
     records = _iter_records(args.history)
     if not records:
         print("[suite-regression] run_history vacio o ilegible -> nada que hacer")
+        print("[suite-regression] denominador: 0 corridas comparadas")
         return 0
 
     warns, info = analyze(records, args.window, args.threshold_pct)

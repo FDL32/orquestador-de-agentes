@@ -37,6 +37,8 @@ def _rec(
     sha: str = "abc1234",
     args_mode: str = "default_discovery",
     passed: int = 4000,
+    interpreter_kind: str | None = None,
+    xdist: dict | None = None,
 ) -> dict:
     """One run_history record in the REAL measured shape.
 
@@ -72,6 +74,10 @@ def _rec(
         rec["top_files"] = [
             {"file": file_, "seconds": s, "rows": 1} for file_, s in files.items()
         ]
+    if interpreter_kind is not None:
+        rec["interpreter_kind"] = interpreter_kind
+    if xdist is not None:
+        rec["xdist"] = xdist
     return rec
 
 
@@ -148,6 +154,15 @@ def test_failed_current_suppresses_warn(tmp_path: Path) -> None:
     assert "SUPRIMIDO" in info or "FALLO" in info
 
 
+def test_non_finished_current_is_not_comparable(tmp_path: Path) -> None:
+    hist = _write(tmp_path / "h.jsonl", [*_STABLE, _rec(900.0, status="crashed")])
+
+    warns, info = csr.analyze(csr._iter_records(hist), window=5, threshold_pct=20.0)
+
+    assert not warns
+    assert "status='crashed'" in info
+
+
 def test_failed_history_excluded_from_median(tmp_path: Path) -> None:
     """Failed runs poison the median; they must be excluded from the baseline."""
     # If the failed 900s run were counted, the median would jump and hide a real
@@ -177,6 +192,114 @@ def test_main_always_exits_zero_even_with_warn(tmp_path: Path) -> None:
     """The invariant: WARN present, but the process still exits 0 (never blocks)."""
     hist = _write(tmp_path / "h.jsonl", [*_STABLE, _rec(360.0)])
     assert csr.main(["--history", str(hist)]) == 0
+
+
+def test_default_history_honors_agent_project_root_and_declares_root(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    root = tmp_path / "project-root"
+    history = root / ".agent" / "runtime" / "pytest-safe" / "run_history.jsonl"
+    history.parent.mkdir(parents=True)
+    _write(history, [*_STABLE, _rec(255.0)])
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+
+    assert csr.main([]) == 0
+
+    output = capsys.readouterr().out
+    assert f"RAIZ RESUELTA: {root.resolve()}" in output
+    assert "5 corridas completas" in output
+
+
+def test_explicit_history_overrides_agent_project_root(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    env_root = tmp_path / "env-root"
+    explicit_root = tmp_path / "explicit-root"
+    explicit_history = explicit_root / "history.jsonl"
+    explicit_history.parent.mkdir(parents=True)
+    _write(explicit_history, [*_STABLE, _rec(255.0)])
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(env_root))
+
+    assert csr.main(["--history", str(explicit_history)]) == 0
+
+    output = capsys.readouterr().out
+    assert f"RAIZ RESUELTA: {explicit_root.resolve()}" in output
+    assert f"RAIZ RESUELTA: {env_root.resolve()}" not in output
+
+
+def test_invalid_agent_project_root_remains_fail_open(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    missing_root = tmp_path / "missing-root"
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(missing_root))
+
+    assert csr.main([]) == 0
+    assert f"RAIZ RESUELTA: {missing_root.resolve()}" in capsys.readouterr().out
+
+
+def test_mixed_interpreters_do_not_mix_report_baseline(tmp_path: Path) -> None:
+    records = [
+        *[_rec(250.0, interpreter_kind="venv-local") for _ in range(3)],
+        *[_rec(100.0, interpreter_kind="system-python") for _ in range(3)],
+        _rec(130.0, interpreter_kind="system-python"),
+    ]
+    hist = _write(tmp_path / "h.jsonl", records)
+
+    warns, _info = csr.analyze(csr._iter_records(hist), window=6, threshold_pct=20.0)
+
+    assert any("[total]" in warning for warning in warns), warns
+
+
+def test_xdist_regime_is_part_of_report_comparability(tmp_path: Path) -> None:
+    serial = {
+        "requested": False,
+        "enabled": False,
+        "workers": None,
+        "dist": "serial",
+        "requested_value": None,
+    }
+    parallel = {
+        "requested": True,
+        "enabled": True,
+        "workers": 4,
+        "dist": "loadfile",
+        "requested_value": "4",
+    }
+    records = [
+        *[_rec(250.0, xdist=serial) for _ in range(3)],
+        *[_rec(100.0, xdist=parallel) for _ in range(3)],
+        _rec(130.0, xdist=parallel),
+    ]
+    hist = _write(tmp_path / "h.jsonl", records)
+
+    warns, _info = csr.analyze(csr._iter_records(hist), window=6, threshold_pct=20.0)
+
+    assert any("[total]" in warning for warning in warns), warns
+
+
+def test_legacy_rows_without_interpreter_are_accepted(tmp_path: Path) -> None:
+    records = [*_STABLE[:3], _rec(360.0, interpreter_kind="venv-local")]
+    hist = _write(tmp_path / "h.jsonl", records)
+
+    warns, _info = csr.analyze(csr._iter_records(hist), window=5, threshold_pct=20.0)
+
+    assert any("[total]" in warning for warning in warns), warns
+
+
+def test_report_publishes_current_metrics_and_window(tmp_path: Path) -> None:
+    records = [
+        *_STABLE,
+        _rec(360.0, interpreter_kind="venv-local", passed=4000),
+    ]
+    hist = _write(tmp_path / "h.jsonl", records)
+
+    _warns, info = csr.analyze(csr._iter_records(hist), window=5, threshold_pct=20.0)
+
+    assert "duration_s=360.00" in info
+    assert "passed=4000" in info
+    assert "ms/test=90.000" in info
+    assert "interpreter_kind=venv-local" in info
+    assert "ventana=5" in info
 
 
 # ------------------------------------- WOT-2026-044o: only COMPLETE runs count
