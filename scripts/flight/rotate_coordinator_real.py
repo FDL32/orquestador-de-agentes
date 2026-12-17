@@ -25,6 +25,12 @@ import tempfile
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+render_handoff_template = importlib.import_module(
+    "scripts.flight.render_latido"
+).render_handoff_template
+
+
 _role_key_load_error: Exception | None = None
 try:
     _role_key_path = (
@@ -1201,6 +1207,33 @@ def rollback(fl, a, actor):
         _finish_relevo(paths)
 
 
+def _format_handoff_command(parts):
+    """Render a copy-pasteable command that runs in PowerShell AND Bash.
+
+    Before: ``parts`` is the argv list for the HANDOFF regeneration command.
+    During: switch every backslash to a forward slash (Windows accepts both,
+        neither shell treats it specially) and double-quote every part after
+        the executable; PowerShell only invokes a quoted first token with the
+        call operator ``&``, which Bash in turn rejects as a leading token,
+        so the executable stays unquoted.
+    After: return one line that `& `-free and shlex-free, verified to run
+        unmodified in both shells (WOT-2026-232p, measured 2026-12-17).
+
+    Known limitation (declared, not fixed, P34 round-2 MENOR finding): an
+    embedded double quote in a part (reachable only through ``--in-code``,
+    never through a Windows path, which cannot contain ``"``) is not
+    escaped. ``\\"`` breaks PowerShell's own parser (measured: it reads as a
+    terminator, not an escape) and there is no quoting scheme both shells
+    share for this case, so the line is only guaranteed correct for the
+    values this script itself produces (paths and short operator codes).
+    The real rejection already happened fail-closed before this line prints;
+    only the convenience regeneration hint would be malformed.
+    """
+    forward = [str(part).replace("\\", "/") for part in parts]
+    quoted = [forward[0]] + [f'"{part}"' for part in forward[1:]]
+    return " ".join(quoted)
+
+
 def _validar_paquete_relevo(fl_dir, args, *, abortar_si_falla):  # noqa: C901
     """Validate the handoff package before a CLI phase-A rotation.
 
@@ -1257,17 +1290,41 @@ def _validar_paquete_relevo(fl_dir, args, *, abortar_si_falla):  # noqa: C901
         verify_rc = 2
 
     handoff = getattr(args, "handoff", None)
+    handoff_command = [
+        sys.executable,
+        str(MOTOR / "scripts" / "flight" / "render_latido.py"),
+        "--handoff",
+        "--fl-dir",
+        str(Path(fl_dir).resolve()),
+        "--in-code",
+        str(args.in_code),
+        "--motor-root",
+        str(MOTOR),
+        "--out",
+        str(Path(handoff).resolve())
+        if handoff is not None
+        else str(Path(fl_dir) / "diseno" / f"HANDOFF_{args.in_code}.md"),
+    ]
     if handoff is None:
         handoff_cause = "handoff no declarado"
     else:
         try:
-            handoff_text = Path(handoff).read_text(encoding="utf-8")
+            handoff_path = Path(handoff)
+            handoff_bytes = handoff_path.read_bytes()
         except (OSError, UnicodeError):
-            handoff_text = ""
-        if (
-            "diseno/ESTADO_RELEVO_VIGENTE.json" not in handoff_text
-            or not state_path.is_file()
-        ):
+            handoff_bytes = b""
+        expected_rc, expected_text = render_handoff_template(
+            Path(fl_dir),
+            str(args.in_code),
+            MOTOR,
+            sys.executable,
+        )
+        if expected_rc != 0 or handoff_bytes != expected_text.encode("utf-8"):
+            if b"diseno/ESTADO_RELEVO_VIGENTE.json" not in handoff_bytes:
+                handoff_cause = "no cita diseno/ESTADO_RELEVO_VIGENTE.json"
+            else:
+                handoff_cause = "no es el render canonico de HANDOFF_PLANTILLA.md"
+        elif not state_path.is_file():
             handoff_cause = "no cita diseno/ESTADO_RELEVO_VIGENTE.json"
         else:
             handoff_cause = "ok"
@@ -1286,6 +1343,10 @@ def _validar_paquete_relevo(fl_dir, args, *, abortar_si_falla):  # noqa: C901
     if abortar_si_falla and causes:
         for cause in causes:
             print(f"RECHAZO: {cause}")
+        if any(cause.startswith("HANDOFF:") for cause in causes):
+            print(
+                "COMANDO HANDOFF CORRECTO: " + _format_handoff_command(handoff_command)
+            )
         return False
     return True
 

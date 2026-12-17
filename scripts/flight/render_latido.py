@@ -68,7 +68,7 @@ import importlib.util
 import json
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1316,6 +1316,83 @@ def _read_template_source(template: Path) -> tuple[str, str, list[str]]:
     return text, hashlib.sha256(raw).hexdigest()[:12], markers
 
 
+def _substitute_declared_markers(
+    text: str, declared_markers: list[str], values: Mapping[str, object]
+) -> tuple[str, list[str]]:
+    """Substitute declared markers and reject incomplete renders.
+
+    Before: ``text`` has the marker names declared by its header and ``values``
+        contains the available replacement data.
+    During: replace declared markers and inspect the complete result for
+        residual double-brace markers.
+    After: return rendered text and diagnostics; incomplete output is empty.
+    """
+    missing = sorted(
+        marker
+        for marker in declared_markers
+        if marker not in values or values[marker] is None
+    )
+    if missing:
+        return "", [f"marcador sin valor: {marker}" for marker in missing]
+    rendered = text
+    for marker in declared_markers:
+        rendered = rendered.replace("{{" + marker + "}}", str(values[marker]))
+    if "{{" in rendered or "}}" in rendered:
+        return "", ["quedan marcadores sin sustituir en la plantilla"]
+    return rendered, []
+
+
+_HANDOFF_TEMPLATE_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "prompts"
+    / "vuelo_pilares_templates"
+    / "HANDOFF_PLANTILLA.md"
+)
+_HANDOFF_MARKERS = ("VUELO_ID", "RECEPTOR", "FLIGHT_DIR", "PYTHON", "MOTOR_ROOT")
+
+
+def render_handoff_template(
+    flight_dir: Path,
+    receptor: str,
+    motor_root: Path,
+    python_executable: str,
+    *,
+    template: Path | None = None,
+) -> tuple[int, str]:
+    """Render the canonical handoff document for one flight.
+
+    Before: roots and the existing ``--in-code`` receptor are supplied.
+    During: read the handoff template and use the shared strict substitution.
+    After: return rc 0 with canonical UTF-8 text, or rc 2 with diagnostics.
+    """
+    source_path = template or _HANDOFF_TEMPLATE_PATH
+    text, _template_sha12, declared_markers = _read_template_source(source_path)
+    if not text:
+        return 2, _failure("", declared_markers)
+    if tuple(declared_markers) != _HANDOFF_MARKERS:
+        return 2, _failure(
+            "",
+            [
+                "HANDOFF: marcadores declarados no coinciden con el contrato: "
+                + " ".join(declared_markers)
+            ],
+        )
+    rendered, problems = _substitute_declared_markers(
+        text,
+        declared_markers,
+        {
+            "VUELO_ID": Path(flight_dir).resolve().name,
+            "RECEPTOR": receptor,
+            "FLIGHT_DIR": str(Path(flight_dir).resolve()).replace("\\", "/"),
+            "PYTHON": str(Path(python_executable).resolve()).replace("\\", "/"),
+            "MOTOR_ROOT": str(Path(motor_root).resolve()).replace("\\", "/"),
+        },
+    )
+    if problems:
+        return 2, _failure("", problems)
+    return 0, rendered
+
+
 def _validate_rendered_tick_orders(text: str) -> str:
     """Mark tick commands that cannot be copied and executed safely.
 
@@ -1412,11 +1489,11 @@ def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
     if problems:
         return 2, _failure("", problems)
 
-    rendered = text
-    for marker in declared_markers:
-        rendered = rendered.replace("{{" + marker + "}}", str(values[marker]))
-    if "{{" in rendered or "}}" in rendered:
-        problems.append("quedan marcadores sin sustituir en la plantilla")
+    rendered, substitution_problems = _substitute_declared_markers(
+        text, declared_markers, values
+    )
+    if substitution_problems:
+        problems.extend(substitution_problems)
         return 2, _failure("", problems)
     rendered = _validate_rendered_tick_orders(rendered)
     roster_sha12 = hashlib.sha256(args.roster.read_bytes()).hexdigest()[:12]
@@ -1432,7 +1509,7 @@ def _main(argv: list[str] | None = None) -> int:  # noqa: C901
     parser = argparse.ArgumentParser()
     parser.add_argument("--from-template", action="store_true")
     parser.add_argument("--predecessor", type=Path)
-    parser.add_argument("--roster", required=True, type=Path)
+    parser.add_argument("--roster", required=False, type=Path)
     parser.add_argument("--go-index", type=int)
     parser.add_argument("--juicio", action="append", default=[])
     parser.add_argument("--out", type=Path)
@@ -1440,13 +1517,37 @@ def _main(argv: list[str] | None = None) -> int:  # noqa: C901
     parser.add_argument("--template", type=Path, default=None)
     parser.add_argument("--template-sha12", default=None)
     parser.add_argument("--rol", choices=_TEMPLATE_ROLES, default=None)
+    parser.add_argument("--handoff", action="store_true")
+    parser.add_argument("--in-code", default=None)
     for attribute in _TEMPLATE_FLAG_MARKERS.values():
-        parser.add_argument(
-            "--" + attribute.replace("_", "-"),
-            dest=attribute,
-            default=None,
-        )
+        option = "--" + attribute.replace("_", "-")
+        options = [option, "--fl-dir"] if attribute == "flight_dir" else [option]
+        parser.add_argument(*options, dest=attribute, default=None)
     args = parser.parse_args(argv)
+    if args.handoff:
+        if args.flight_dir is None or args.in_code is None or args.motor_root is None:
+            output = _failure(
+                "",
+                ["--handoff requiere --fl-dir, --in-code y --motor-root"],
+            )
+            sys.stdout.write(output)
+            return 2
+        rc, output = render_handoff_template(
+            args.flight_dir,
+            args.in_code,
+            args.motor_root,
+            args.python or sys.executable,
+            template=args.template,
+        )
+        if rc == 0 and args.out is not None:
+            try:
+                args.out.write_text(output, encoding="utf-8", newline="")
+            except (OSError, UnicodeError) as exc:
+                sys.stdout.write(_failure("", [f"no se pudo escribir --out: {exc}"]))
+                return 2
+        elif rc != 0 or args.out is None:
+            sys.stdout.write(output)
+        return rc
     if args.from_template:
         mode_problems = []
         if args.predecessor is not None:
@@ -1459,6 +1560,10 @@ def _main(argv: list[str] | None = None) -> int:  # noqa: C901
             mode_problems.append("--rol es obligatorio con --from-template")
         if mode_problems:
             output = _failure("", mode_problems)
+            sys.stdout.write(output)
+            return 2
+        if args.roster is None:
+            output = _failure("", ["--roster es obligatorio con --from-template"])
             sys.stdout.write(output)
             return 2
         rc, output = _render_from_template(args)

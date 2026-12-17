@@ -168,6 +168,106 @@ def _run_from_template(tmp_path: Path, roster: Path, out: Path, **kwargs: object
     return subprocess.run(command, capture_output=True, check=False)
 
 
+def test_handoff_generator_renders_canonical_template(tmp_path: Path) -> None:
+    """232p: generate the exact handoff from flight-derived identities."""
+    flight_dir = tmp_path / "flight" / "vuelo-fixture"
+    out = tmp_path / "HANDOFF.md"
+    command = [
+        sys.executable,
+        str(ROOT / "scripts/flight/render_latido.py"),
+        "--handoff",
+        "--fl-dir",
+        str(flight_dir),
+        "--in-code",
+        "CO-11",
+        "--motor-root",
+        str(ROOT),
+        "--out",
+        str(out),
+    ]
+
+    result = subprocess.run(command, capture_output=True, check=False)
+
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    rendered = out.read_text(encoding="utf-8")
+    assert "vuelo-fixture" in rendered
+    assert "CO-11" in rendered
+    assert "{{" not in rendered and "}}" not in rendered
+
+
+def test_handoff_generator_missing_declared_marker_fails_without_writing(
+    tmp_path: Path,
+) -> None:
+    """232p: an incomplete handoff marker declaration is fail-closed."""
+    template = tmp_path / "handoff-missing-marker.md"
+    source = (ROOT / "prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md").read_text(
+        encoding="utf-8"
+    )
+    template.write_text(source.replace(" {{MOTOR_ROOT}}", "", 1), encoding="utf-8")
+    out = tmp_path / "HANDOFF.md"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/flight/render_latido.py"),
+            "--handoff",
+            "--template",
+            str(template),
+            "--fl-dir",
+            str(tmp_path / "flight" / "vuelo-fixture"),
+            "--in-code",
+            "CO-11",
+            "--motor-root",
+            str(ROOT),
+            "--out",
+            str(out),
+        ],
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert not out.exists()
+
+
+def test_handoff_generator_derives_vuelo_id_from_resolved_flight_dir(
+    tmp_path: Path,
+) -> None:
+    """232p: an unresolved --fl-dir (dotted segments) still yields the real name.
+
+    P34 round-2 MENOR finding (DeepSeek, 2026-12-17): VUELO_ID used
+    ``Path(flight_dir).name`` without resolving first, so a caller-supplied
+    ``.``/``..`` segment produced an empty or wrong VUELO_ID, diverging from
+    the resolved FLIGHT_DIR marker on the same render. Resolving before
+    taking ``.name`` keeps both markers consistent for any input form.
+    """
+    flight_dir = tmp_path / "flight" / "vuelo-fixture"
+    flight_dir.mkdir(parents=True)
+    unresolved = flight_dir / "nested" / ".."
+    out = tmp_path / "HANDOFF.md"
+    command = [
+        sys.executable,
+        str(ROOT / "scripts/flight/render_latido.py"),
+        "--handoff",
+        "--fl-dir",
+        str(unresolved),
+        "--in-code",
+        "CO-11",
+        "--motor-root",
+        str(ROOT),
+        "--out",
+        str(out),
+    ]
+
+    result = subprocess.run(command, capture_output=True, check=False)
+
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    rendered = out.read_text(encoding="utf-8")
+    vuelo_id_line = next(
+        line for line in rendered.splitlines() if line.startswith("0. Identifica")
+    )
+    assert vuelo_id_line == "0. Identifica el vuelo vuelo-fixture y el receptor CO-11."
+
+
 def _run_wiring_gate(roster: Path, coordinator: Path, supervisor: Path):
     """Run the production wiring gate against two rendered heartbeats.
 

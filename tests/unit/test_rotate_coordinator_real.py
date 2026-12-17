@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from scripts.flight.render_latido import render_handoff_template
 
 
 MODULE_PATH = (
@@ -380,9 +382,11 @@ def _make_relevo_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
     )
     assert emitted.returncode == 0, emitted.stdout + emitted.stderr
     handoff = design_dir / "HANDOFF_fixture.md"
-    handoff.write_text(
-        "Estado vigente: diseno/ESTADO_RELEVO_VIGENTE.json\n", encoding="utf-8"
+    handoff_rc, handoff_text = render_handoff_template(
+        fl_dir, IN_CODE, MOTOR_ROOT, sys.executable
     )
+    assert handoff_rc == 0
+    handoff.write_text(handoff_text, encoding="utf-8", newline="")
     return fl_dir, package, handoff
 
 
@@ -1391,6 +1395,91 @@ def test_apply_phase_a_rejects_handoff_without_signed_state_citation(
         name: (fl_dir / name).read_bytes()
         for name in ("flight_roster.json", "session_registry.json")
     } == before
+
+
+def test_validar_paquete_rechaza_handoff_con_texto_libre(tmp_path: Path) -> None:
+    """232p: a canonical handoff cannot carry an operator-added rule."""
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    handoff.write_text(
+        handoff.read_text(encoding="utf-8") + "\nRegla libre no declarada.\n",
+        encoding="utf-8",
+    )
+    before = {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    }
+
+    result = _apply_phase_a(fl_dir, package, tmp_path / "backups", handoff=handoff)
+
+    assert result.returncode != 0
+    assert "HANDOFF: no es el render canonico" in result.stdout
+    assert "COMANDO HANDOFF CORRECTO:" in result.stdout
+    assert {
+        name: (fl_dir / name).read_bytes()
+        for name in ("flight_roster.json", "session_registry.json")
+    } == before
+
+
+def test_comando_handoff_correcto_es_ejecutable_sin_backslash_ni_ampersand(
+    tmp_path: Path,
+) -> None:
+    """232p: the printed fix command runs as-is in PowerShell and in Bash.
+
+    `shlex.join` quotes Windows paths with single quotes, which PowerShell
+    refuses to invoke without a leading `&`; Bash in turn rejects a leading
+    `&` as a syntax error. Measured 2026-12-17 (CO-340): neither shell can
+    run the other's safe form unmodified. The fix drops backslashes (Windows
+    accepts forward slashes) and only quotes the arguments, never the
+    executable token, which both shells accept directly.
+    """
+    module = _load_module()
+    handoff_command = [
+        "C:\\PythonRuntime\\python.exe",
+        "C:\\motor\\scripts\\flight\\render_latido.py",
+        "--handoff",
+        "--fl-dir",
+        "C:\\flight\\vuelo-fixture",
+    ]
+
+    line = module._format_handoff_command(handoff_command)
+
+    assert "\\" not in line
+    assert not line.startswith("&")
+    assert not line.startswith('"')
+    command_head, rest = line.split(" ", 1)
+    assert command_head == "C:/PythonRuntime/python.exe"
+    for value in (
+        "C:/motor/scripts/flight/render_latido.py",
+        "--handoff",
+        "--fl-dir",
+        "C:/flight/vuelo-fixture",
+    ):
+        assert f'"{value}"' in rest
+
+
+def test_comando_handoff_correcto_regenera_el_render_canonico(tmp_path: Path) -> None:
+    """232p: the printed fix command, parsed back, reproduces the canonical bytes."""
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    handoff.write_text(
+        handoff.read_text(encoding="utf-8") + "\nRegla libre no declarada.\n",
+        encoding="utf-8",
+    )
+
+    rejection = _apply_phase_a(fl_dir, package, tmp_path / "backups", handoff=handoff)
+    line = next(
+        row
+        for row in rejection.stdout.splitlines()
+        if row.startswith("COMANDO HANDOFF CORRECTO:")
+    ).removeprefix("COMANDO HANDOFF CORRECTO: ")
+
+    regenerated = tmp_path / "HANDOFF_regenerado.md"
+    argv = [*shlex.split(line), "--out", str(regenerated)]
+    result = subprocess.run(argv, capture_output=True, text=True, check=False)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert regenerated.read_bytes() == render_handoff_template(
+        fl_dir, IN_CODE, MOTOR_ROOT, sys.executable
+    )[1].encode("utf-8")
 
 
 def test_apply_phase_a_rejects_corrupt_signed_state_without_writing(
