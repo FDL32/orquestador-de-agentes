@@ -4439,9 +4439,110 @@ class TestCollectEnvironment:
             "spawn_ms_mean",
             "probe_cost_s",
             "probe_errors",
+            "verdict_env",
         ]
         for key in required_keys:
             assert key in env, f"falta clave {key}"
+        assert "core_longpaths" in env["verdict_env"]
+
+    def test_unconfigured_core_longpaths_is_declared_as_none(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """An absent local Git setting is explicit and never raises."""
+        rps = load_runner_module()
+        monkeypatch.setattr(rps, "PROJECT_ROOT", tmp_path)
+
+        verdict_env = rps._collect_verdict_env()
+
+        assert verdict_env["core_longpaths"] is None
+
+    def test_local_longpaths_routes_share_commit_and_separate_outcomes(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """b-01/b-05: compare two seal runs from one commit using local config.
+
+        This chooses the reproducible local-configuration alternative allowed
+        by WOT-2026-100h instead of creating a real cwd at the Windows
+        MAX_PATH boundary. The fixture has one commit; changing only its local
+        ``core.longpaths`` value models the long-route risk (false, rc 1) and
+        the short-route green case (true, rc 0). The runner's actual seal
+        output supplies the compared output, and traced commands prove that no
+        ``git config --global`` invocation is involved.
+        """
+        rps = load_runner_module()
+        repo = tmp_path / "longpaths-fixture"
+        repo.mkdir()
+        subprocess.run(["git", "init", "--quiet"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "config", "--local", "user.email", "test@example.invalid"],
+            cwd=repo,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "config", "--local", "user.name", "pytest fixture"],
+            cwd=repo,
+            check=True,
+        )
+        (repo / "marker.txt").write_text("same commit\n", encoding="utf-8")
+        subprocess.run(["git", "add", "marker.txt"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "commit", "--quiet", "-m", "fixture"], cwd=repo, check=True
+        )
+
+        probe = (
+            "import json, sys\n"
+            f"sys.path.insert(0, {str(PROJECT_ROOT)!r})\n"
+            "from pathlib import Path\n"
+            "from scripts import run_pytest_safe as rps\n"
+            "rps.PROJECT_ROOT = Path.cwd()\n"
+            "seal = rps._collect_verdict_env()\n"
+            "print(json.dumps(seal, sort_keys=True))\n"
+            "raise SystemExit(0 if seal['core_longpaths'] else 1)\n"
+        )
+
+        def run_route(value: str) -> tuple[str, str, int]:
+            subprocess.run(
+                ["git", "config", "--local", "core.longpaths", value],
+                cwd=repo,
+                check=True,
+            )
+            result = subprocess.run(
+                [sys.executable, "-c", probe],
+                cwd=repo,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            commit = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            return commit, result.stdout.strip(), result.returncode
+
+        long_route = run_route("false")
+        short_route = run_route("true")
+
+        assert long_route[0] == short_route[0]
+        assert long_route[1] != short_route[1]
+        assert long_route[2] == 1
+        assert short_route[2] == 0
+
+        calls: list[list[str]] = []
+        real_run_cmd = rps._run_cmd
+
+        def traced_run_cmd(cmd, timeout=10.0, env=None):
+            calls.append(list(cmd))
+            return real_run_cmd(cmd, timeout=timeout, env=env)
+
+        monkeypatch.setattr(rps, "_run_cmd", traced_run_cmd)
+        monkeypatch.setattr(rps, "PROJECT_ROOT", repo)
+        assert rps._probe_git_core_longpaths() is True
+        config_calls = [call for call in calls if "core.longpaths" in call]
+        assert config_calls
+        assert all("--global" not in call for call in config_calls)
 
     def test_probe_errors_empty_on_success(self, monkeypatch) -> None:
         """When all probes succeed, probe_errors is empty.
@@ -4753,6 +4854,8 @@ class TestEmitCwdMaxpathWarn:
         captured = capsys.readouterr()
         assert "WARN" in captured.err
         assert "95" in captured.err
+        assert "94" in captured.err
+        assert "MAX_PATH" in captured.err
         assert calls == []
 
     def test_no_warn_when_cwd_prefix_at_threshold(self, monkeypatch, capsys) -> None:
@@ -4762,6 +4865,14 @@ class TestEmitCwdMaxpathWarn:
         rps._emit_env_preflight(env)
         captured = capsys.readouterr()
         assert "WARN" not in captured.err
+
+    def test_warn_when_cwd_prefix_is_between_frontiers(self, capsys) -> None:
+        """When cwd_chars=54, the intermediate risk band emits a WARN."""
+        rps = load_runner_module()
+        rps._emit_env_preflight({"cwd_chars": 54})
+        captured = capsys.readouterr()
+        assert "WARN" in captured.err
+        assert "54" in captured.err
 
     def test_warn_message_names_cause_and_remedy(self, monkeypatch, capsys) -> None:
         """WARN message mentions MAX_PATH, cause, and remedy."""

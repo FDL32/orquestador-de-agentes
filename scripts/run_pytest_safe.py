@@ -1528,15 +1528,49 @@ _VERDICT_ENV_VARS = (
 _PRESENCE_ONLY_ENV_VARS = frozenset({"AGENT_PROJECT_ROOT"})
 
 
-def _collect_verdict_env() -> dict[str, str | None]:
-    """Snapshot of the allowlisted env vars (None when unset). Pure read.
+def _probe_git_core_longpaths() -> bool | None:
+    """Resolve the effective local Git ``core.longpaths`` boolean.
+
+    Before: the runner has a resolved project root and Git may or may not
+        declare ``core.longpaths`` for it.
+    During: asks Git for its effective typed value using a read-only
+        ``git -C <project> config --get`` query; non-zero results, malformed
+        output, missing Git, and command failures degrade to ``None``.
+    After: returns ``True`` or ``False`` for a Git boolean, otherwise ``None``;
+        no path or secret is included in the returned value.
+    """
+    result = _run_cmd(
+        [
+            "git",
+            "-C",
+            str(PROJECT_ROOT),
+            "config",
+            "--get",
+            "--type=bool",
+            "core.longpaths",
+        ],
+        timeout=5.0,
+    )
+    if result is None or result.returncode != 0:
+        return None
+    value = result.stdout.strip().lower()
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    return None
+
+
+def _collect_verdict_env() -> dict[str, str | bool | None]:
+    """Snapshot of verdict inputs, including effective Git longpaths. Pure read.
 
     Variables in ``_PRESENCE_ONLY_ENV_VARS`` record ``"<set>"`` instead of their
     value, so run_history never stores a filesystem path; GIT_CONFIG_VALUE_0
     is masked unless GIT_CONFIG_KEY_0 is ``core.longpaths`` (it may hold a
-    credential).
+    credential). ``core_longpaths`` is resolved by Git and is ``None`` when
+    Git cannot return a typed boolean.
     """
-    snapshot: dict[str, str | None] = {}
+    snapshot: dict[str, str | bool | None] = {}
     for name in _VERDICT_ENV_VARS:
         value = os.environ.get(name)
         if value is not None and name in _PRESENCE_ONLY_ENV_VARS:
@@ -1550,6 +1584,7 @@ def _collect_verdict_env() -> dict[str, str | None]:
         and snapshot.get("GIT_CONFIG_KEY_0") != "core.longpaths"
     ):
         snapshot["GIT_CONFIG_VALUE_0"] = "<set>"
+    snapshot["core_longpaths"] = _probe_git_core_longpaths()
     return snapshot
 
 
