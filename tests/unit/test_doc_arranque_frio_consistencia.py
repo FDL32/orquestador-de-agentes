@@ -177,7 +177,7 @@ def test_relief_flight_tooling_home_line():
     sub = _region(
         text, "### Relevos encadenados autorizados (WOT-2026-153z)", "### Cuando aplica"
     )
-    for name in ("rotate_coordinator_v2.py", "ctx_acumulado.py", "next_go_relevo.py"):
+    for name in ("rotate_coordinator_v2.py", "ctx_acumulado.py"):
         assert sub.count(name) == 1
         assert text.count(name) == 1
         assert _read(CLOSED_DOCUMENTS[0]).count(name) == 0

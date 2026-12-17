@@ -113,38 +113,29 @@ el latido (rutas absolutas al motor, interprete fijado, las ordenes obligatorias
 hasta rc 0. No se escala al humano por esto. Si el check sale con rc 2, lee la causa: git que no
 responde, interprete fijado ausente (`<motor>/.venv`), latido ilegible o roster ilegible.
 
-## 5 bis. Solicitudes GO y límite residual de la cola
+## 5 bis. Avisos GO residuales y límite de la cola
 
-Una solicitud GO se produce únicamente con `comms_alert.py --go-id ... --what ... --owner ... --flight-dir ...`.
-El `owner` obligatorio tiene la forma `^[A-Z]{2,3}-[0-9]{1,4}$`; el productor escribe
-`- [YYYY-MM-DD HH:MM:SS] [OWNER] ABIERTA BLOQUEA | go-<id>: <frase>` usando el reloj local.
-`--resolve <go-id> --owner <OWNER> --flight-dir ...` añade el marcador correspondiente
-`RESUELTA | go-<id>: ...` (o `RESUELTA-SIN-EFECTO` con `--sin-efecto`).
-El latido no debe fabricar manualmente una línea `ABIERTA BLOQUEA` ni usar `--event go-<id>` para
-simularla; `check_latido_alert_wiring.py` lo marca como receta GO manual. La cola se comparte con
-sesiones que pueden escribir directamente: el productor GO usa un bloqueo del sistema operativo y
-append-only, detectando bloqueos huérfanos por la liberación del sistema operativo. Riesgo residual
-declarado: un escritor externo que reescriba el fichero completo mediante Edit/Write puede perder
-líneas concurrentes; este mecanismo no puede evitar una reescritura ajena y el dueño de esa deuda es
-la coordinadora del vuelo.
+Las entradas GO que aún puedan aparecer en la cola son avisos residuales de transporte.
+Describen una causa visible y no autorizan, bloquean ni solicitan el relevo por tokens.
+El productor de avisos escribe `ABIERTA BLOQUEA | go-<id>: <frase>` con el reloj local y
+el cierre conserva el marcador `RESUELTA` o `RESUELTA-SIN-EFECTO`; ambos son estado del
+aviso, no una orden de autoridad.
+La cola se comparte con sesiones que pueden escribir directamente: el productor GO usa un
+bloqueo del sistema operativo y append-only, detectando bloqueos huérfanos por la liberación
+del sistema operativo. Riesgo residual declarado: un escritor externo que reescriba el fichero
+completo mediante Edit/Write puede perder líneas concurrentes; este mecanismo no puede evitar
+una reescritura ajena y el dueño de esa deuda es la coordinadora del vuelo.
 
-La migracion de prompts/ARRANQUE y latidos existentes para invocar esta orden nueva queda
-pendiente de CO-28; este ticket no modifica el workspace ni esos artefactos.
-Toda corrida de `check_latido_alert_wiring.py --alert` fija `FLIGHT_OPS_DIR` a un directorio
-temporal y stubbea el notificador (o usa `--dry-run`); nunca se ejecuta contra el ops-dir real.
-Migracion pendiente: los prompts, latidos y ARRANQUE del workspace llamaran a `--go-id`; la hace
-la coordinadora tras integrar y queda fuera de este ticket. El toast observado alrededor de
-08:20–08:25 queda como causa NO DEMOSTRADA; no se dispone de dato fiable de la ultima corrida
-`--alert` anterior al toast.
+La migración de prompts, ARRANQUE y latidos existentes queda fuera de este ticket y no cambia
+la autoridad del relevo. Toda corrida de `check_latido_alert_wiring.py --alert` fija
+`FLIGHT_OPS_DIR` a un directorio temporal y stubbea el notificador (o usa `--dry-run`); nunca
+se ejecuta contra el ops-dir real.
+El toast observado alrededor de 08:20–08:25 queda como causa NO DEMOSTRADA; no se dispone de
+dato fiable de la última corrida `--alert` anterior al toast.
 
-La barrera solo detecta secciones marcadas `GO AL USUARIO` o `ABIERTA BLOQUEA`; una petición GO
-redactada con otra prosa queda fuera de alcance declarado (BA254 M2). Cuando sí hay sección GO,
-debe existir una orden de solicitud completa con `--go-id`, `--what`, `--flight-dir` y `--owner`;
-una orden `--resolve` sola no satisface esa barrera (BA03 m5b).
-Limites BA03 H3: una cadena `--event go-...` citada dentro de un `--what` entrecomillado puede
-marcarse como receta; `go_section` se activa por esa prosa en cualquier rol; y, mientras dura la
-migracion, mencionar `ABIERTA BLOQUEA` en una seccion GO marca receta manual aunque tambien exista
-una orden valida.
+Las marcas `GO AL USUARIO` y `ABIERTA BLOQUEA` pueden conservarse para diagnosticar avisos
+residuales. No abren una puerta de relevo ni exigen una orden GO completa a ningún rol; una
+orden de resolución solo actualiza el aviso que corresponda.
 
 ## 6. Ordenes exactas de un latido migrado
 
@@ -229,8 +220,8 @@ compatibilidad, pero se ignoran: el titulo visible es siempre el codigo de sesio
 `Vuelo ?`. El vigilante solo limpia el Group propio cuando no hay causas activas.
 La limpieza del Group es condicional: solo se ejecuta cuando no queda ninguna clave `event:` activa; una causa activa de otro productor impide la retirada global.
 `-OpenUri` puede llevar query en el productor, pero ningun productor de este ticket lo genera; queda reservado a 153v.
-El `--what` de un GO es solo la frase literal completa, escrita por la coordinadora y limitada a 160 caracteres; no lleva detalle adicional.
-Regla de formato de la solicitud de GO (vigente desde el 2026-11-12): toda solicitud NUEVA usa exactamente el nombre Go_Relevo_N, sin espacios, con N desde 32 y un numero por solicitud, como texto del `--what`. La solicitud se presenta en TEXTO PLANO, una linea por solicitud, FUERA de bloques de codigo, comillas o acentos graves y sin espacios finales, y el usuario debe copiarla tal cual. El limite de 160 caracteres sigue aplicando. Las lineas ya dadas del lote b1-b31 conservan su formato 'Go relevo 24h N' y no se renumeran.
+Cuando un aviso residual incluye `--what`, su valor es solo la frase literal completa y queda limitado a 160 caracteres; describe el aviso y no una autorización.
+Las etiquetas históricas `Go_Relevo_N` y `Go relevo 24h N` se conservan únicamente para reconocer y transportar avisos residuales ya existentes. No se presentan como orden al usuario, no se copian para abrir un relevo y no cambian la autoridad del vuelo.
 
 ## Canal externo y frontera C-1
 
@@ -252,5 +243,5 @@ El mismo tick comprueba también la liveness del poller único mediante
 está `ACTIVO` y el heartbeat supera tres ciclos de antigüedad, emite el aviso
 `telegram-poller-parado` por la vía de escritorio. Si nunca existe heartbeat, imprime
 `poller: NO_DESPLEGADO` sin crear aviso; un heartbeat fresco no produce salida. La comprobación
-no consume `getUpdates`, no modifica el offset y no autoriza push, GO de relevo ni órdenes de
-autoridad.
+no consume `getUpdates`, no modifica el offset y sus avisos GO residuales no autorizan push,
+relevo ni órdenes de autoridad.
