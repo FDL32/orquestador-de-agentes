@@ -25,13 +25,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from xml.etree import ElementTree
@@ -2216,6 +2217,76 @@ def path_is_accessible(path: Path) -> bool:
         return False
 
 
+_RECURSIVE_SCAN_OMISSIONS: list[dict[str, str]] = []
+
+
+def _record_recursive_scan_omission(scan: str, path: Path, error: OSError) -> None:
+    """Record one inaccessible path skipped by a tolerant recursive scan.
+
+    Before: a recursive scan is about to cross an inaccessible path.
+    During: store the scan name, POSIX-normalized path, and exception detail.
+    After: the omission is available to the focused test and diagnostics.
+    """
+    _RECURSIVE_SCAN_OMISSIONS.append(
+        {
+            "scan": scan,
+            "path": path.as_posix(),
+            "reason": f"{type(error).__name__}: {error}",
+        }
+    )
+
+
+def get_recursive_scan_omissions() -> tuple[dict[str, str], ...]:
+    """Return the omissions recorded by the most recent tolerant scan.
+
+    Before: a caller needs to audit whether a recursive scan skipped entries.
+    During: copy the internal records so callers cannot mutate scan state.
+    After: return an empty tuple for a clean scan or one record per omission.
+    """
+    return tuple(dict(record) for record in _RECURSIVE_SCAN_OMISSIONS)
+
+
+def _iter_rglob_tolerant(root: Path, pattern: str, *, scan: str) -> Iterator[Path]:
+    """Yield recursive matches while tolerating inaccessible directory links.
+
+    Before: ``root`` is a readable directory and ``pattern`` is a pathlib glob.
+    During: scan with ``os.scandir``, following readable directory links while
+        recording and skipping paths whose metadata cannot be read.
+    After: yield every readable matching path without propagating link errors.
+    """
+    pending = [root]
+    visited: set[str] = set()
+    try:
+        root_stat = root.stat()
+    except OSError as error:
+        _record_recursive_scan_omission(scan, root, error)
+        return
+    del root_stat
+    visited.add(str(root.resolve()).casefold())
+
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    try:
+                        target_stat = entry.stat(follow_symlinks=True)
+                        if path.match(pattern):
+                            yield path
+                        if not stat.S_ISDIR(target_stat.st_mode):
+                            continue
+                        del target_stat
+                        identity = str(path.resolve()).casefold()
+                        if identity not in visited:
+                            visited.add(identity)
+                            pending.append(path)
+                    except OSError as error:
+                        _record_recursive_scan_omission(scan, path, error)
+        except OSError as error:
+            _record_recursive_scan_omission(scan, directory, error)
+
+
 def get_lock_status() -> dict:
     if not LOCK_FILE.exists():
         return {"present": False}
@@ -3653,6 +3724,7 @@ def resolve_focal_args_from_range(
         import-consumer graph and must never be presented as one.
     After: return explicit test paths or an auditable fallback reason.
     """
+    _RECURSIVE_SCAN_OMISSIONS.clear()
     root = (project_root or _PROJECT_ROOT_BOOTSTRAP).resolve()
     try:
         result = subprocess.run(  # noqa: S603
@@ -3681,7 +3753,9 @@ def resolve_focal_args_from_range(
     }
     selected = sorted(
         str(path.relative_to(root)).replace("\\", "/")
-        for path in (root / "tests").rglob("test_*.py")
+        for path in _iter_rglob_tolerant(
+            root / "tests", "test_*.py", scan="resolve_focal_args_from_range"
+        )
         if any(stem in path.stem for stem in stems)
     )
     if not selected:
@@ -4804,6 +4878,7 @@ def snapshot_canonical_state() -> dict[str, str]:
         ``collaboration/STATE.md``, ``collaboration/_archive/plan_audit/AUDIT_WOT-2026-015l.md``)
       - runtime top-level: ``runtime/<filename>`` (e.g. ``runtime/builder_session.json``)
     """
+    _RECURSIVE_SCAN_OMISSIONS.clear()
     snapshot: dict[str, str] = {}
     collab = _AGENT_DIR / "collaboration"
     for name in ("STATE.md", "TURN.md", "work_plan.md", "execution_log.md"):
@@ -4812,7 +4887,9 @@ def snapshot_canonical_state() -> dict[str, str]:
             snapshot[f"collaboration/{name}"] = path.read_text(
                 encoding="utf-8", errors="replace"
             )
-    for wot_file in collab.rglob("*_WOT-*.md"):
+    for wot_file in _iter_rglob_tolerant(
+        collab, "*_WOT-*.md", scan="snapshot_canonical_state"
+    ):
         try:
             rel = wot_file.relative_to(collab).as_posix()
         except ValueError:

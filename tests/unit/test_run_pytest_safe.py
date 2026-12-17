@@ -21,6 +21,41 @@ RUNNER_PATH = PROJECT_ROOT / "scripts" / "run_pytest_safe.py"
 SELECTION_PATH = PROJECT_ROOT / "scripts" / "test_selection.py"
 
 
+def _make_dangling_directory_link(link: Path, target: Path) -> bool:
+    """Create a directory link, leaving the caller to remove its target.
+
+    Before: ``target`` exists and ``link`` does not.
+    During: create a real directory symlink, or a Windows junction fallback.
+    After: return whether the link was created successfully.
+    """
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        pass
+    if os.name != "nt":
+        return False
+    result = subprocess.run(
+        [os.environ["COMSPEC"], "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _remove_directory_link(link: Path) -> None:
+    """Remove a directory symlink or junction created by the fixture."""
+    if os.name == "nt":
+        subprocess.run(
+            [os.environ["COMSPEC"], "/c", "rmdir", str(link)],
+            capture_output=True,
+            check=False,
+        )
+    else:
+        link.unlink(missing_ok=True)
+
+
 def _load_conftest():
     """Load tests/conftest.py as a module to reuse REAL_SYSTEM_TEMP.
 
@@ -6425,6 +6460,122 @@ def test_resolve_focal_args_from_range_uses_explicit_git_range(tmp_path, monkeyp
 
     assert selected == []
     assert reason == "range_no_safe_mapping: no consumer test resolved"
+
+
+def test_range_selection_skips_dangling_directory_link_and_keeps_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: tests/ contains a readable test and a dangling directory link.
+    During: resolve the focal selection from a synthetic scripts/ change.
+    After: return the readable test and expose the skipped link audit record.
+    """
+    from scripts import run_pytest_safe as runner
+
+    tests_dir = tmp_path / "tests"
+    scripts_dir = tmp_path / "scripts"
+    tests_dir.mkdir()
+    scripts_dir.mkdir()
+    test_file = tests_dir / "test_feature_x.py"
+    test_file.write_text("def test_widget(): pass\n", encoding="utf-8")
+    dangling_target = tmp_path / "dangling-target"
+    dangling_link = tests_dir / "dangling-link"
+
+    class Result:
+        returncode = 0
+        stdout = "scripts/feature_x.py\n"
+        stderr = ""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner.subprocess, "run", lambda *args, **kwargs: Result())
+        baseline_selected, baseline_reason = runner.resolve_focal_args_from_range(
+            "origin/main..HEAD", project_root=tmp_path
+        )
+    assert baseline_selected == ["tests/test_feature_x.py"]
+    assert baseline_reason is None
+    assert runner.get_recursive_scan_omissions() == ()
+
+    dangling_target.mkdir()
+    if not _make_dangling_directory_link(dangling_link, dangling_target):
+        pytest.skip("cannot create a directory symlink or junction here")
+    dangling_target.rmdir()
+
+    try:
+        with monkeypatch.context() as patch:
+            original_rglob = Path.rglob
+
+            def raising_rglob(path: Path, pattern: str):
+                if path == tests_dir:
+                    raise FileNotFoundError(dangling_link)
+                return original_rglob(path, pattern)
+
+            patch.setattr(Path, "rglob", raising_rglob)
+            patch.setattr(runner.subprocess, "run", lambda *args, **kwargs: Result())
+            selected, reason = runner.resolve_focal_args_from_range(
+                "origin/main..HEAD", project_root=tmp_path
+            )
+    finally:
+        _remove_directory_link(dangling_link)
+
+    assert selected == ["tests/test_feature_x.py"]
+    assert reason is None
+    omissions = runner.get_recursive_scan_omissions()
+    assert len(omissions) == 1
+    assert omissions[0]["path"].endswith("tests/dangling-link")
+    assert omissions[0]["scan"] == "resolve_focal_args_from_range"
+
+
+def test_snapshot_skips_dangling_directory_link_without_losing_wot_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: collaboration/ has readable WOT files and a dangling link.
+    During: snapshot the isolated .agent tree.
+    After: readable files match the healthy baseline and the omission is audited.
+    """
+    from scripts import run_pytest_safe as runner
+
+    agent_dir = tmp_path / ".agent"
+    collab = agent_dir / "collaboration"
+    archive = collab / "_archive" / "plan_audit"
+    archive.mkdir(parents=True)
+    readable = collab / "PLAN_WOT-2026-393m.md"
+    archived = archive / "AUDIT_WOT-2026-393m.md"
+    readable.write_text("plan", encoding="utf-8")
+    archived.write_text("audit", encoding="utf-8")
+    dangling_target = tmp_path / "collaboration-target"
+    dangling_link = collab / "dangling-link"
+
+    monkeypatch.setattr(runner, "_AGENT_DIR", agent_dir)
+    healthy_snapshot = runner.snapshot_canonical_state()
+    assert healthy_snapshot == {
+        "collaboration/PLAN_WOT-2026-393m.md": "plan",
+        "collaboration/_archive/plan_audit/AUDIT_WOT-2026-393m.md": "audit",
+    }
+    assert runner.get_recursive_scan_omissions() == ()
+
+    dangling_target.mkdir()
+    if not _make_dangling_directory_link(dangling_link, dangling_target):
+        pytest.skip("cannot create a directory symlink or junction here")
+    dangling_target.rmdir()
+
+    try:
+        with monkeypatch.context() as patch:
+            original_rglob = Path.rglob
+
+            def raising_rglob(path: Path, pattern: str):
+                if path == collab:
+                    raise FileNotFoundError(dangling_link)
+                return original_rglob(path, pattern)
+
+            patch.setattr(Path, "rglob", raising_rglob)
+            snapshot = runner.snapshot_canonical_state()
+    finally:
+        _remove_directory_link(dangling_link)
+
+    assert snapshot == healthy_snapshot
+    omissions = runner.get_recursive_scan_omissions()
+    assert len(omissions) == 1
+    assert omissions[0]["path"].endswith("collaboration/dangling-link")
+    assert omissions[0]["scan"] == "snapshot_canonical_state"
 
 
 def test_370f_gate_runs_before_canonical_pytest_and_keeps_gate_evidence(
