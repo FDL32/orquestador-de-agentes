@@ -402,6 +402,23 @@ def test_no_complete_runs_says_so_instead_of_falling_back(tmp_path: Path) -> Non
     assert "completa" in info.lower(), f"the reason is not named; info={info!r}"
 
 
+def test_all_early_analyze_returns_publish_denominator() -> None:
+    """Every non-comparison path must publish one grep-able denominator."""
+    cases = [
+        [_rec(10.0, level="unit")],
+        [_rec(27.0, args_mode="explicit_args")],
+        [*_STABLE, _rec(999.0, status="dry-run")],
+        [*_STABLE, _rec(999.0, status="crashed")],
+        [*_STABLE, _rec(999.0, failed_count=1)],
+        [*_STABLE, _rec(None)],
+        [_rec(250.0), _rec(360.0)],
+    ]
+
+    for records in cases:
+        _warns, info = csr.analyze(records, window=5, threshold_pct=20.0)
+        assert "denominador=" in info, info
+
+
 def test_report_publishes_its_denominator(tmp_path: Path) -> None:
     """DENOMINATOR (WOT-2026-043l): say how many rows were compared and dropped.
 

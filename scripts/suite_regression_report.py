@@ -237,19 +237,26 @@ def _current_metrics(current: dict[str, Any], window: int) -> str:
 def _current_comparison_issue(current: dict[str, Any]) -> str | None:
     """Explain why the newest row cannot be used as a comparison current."""
     if current.get("status") == "dry-run":
-        return "la ultima corrida level=all es dry-run -> comparacion omitida"
+        return (
+            "la ultima corrida level=all es dry-run -> comparacion omitida; "
+            "denominador=0 corridas comparadas"
+        )
     if current.get("status") != "finished":
         return (
             f"la ultima corrida level=all tiene status={current.get('status')!r} "
-            "-> comparacion omitida"
+            "-> comparacion omitida; denominador=0 corridas comparadas"
         )
     if _is_failed(current) or current.get("exit_code", 0) != 0:
         return (
             "la ultima corrida level=all FALLO (failed/errors o exit_code != 0) "
-            "-> WARN de rendimiento SUPRIMIDO (un suite en rojo no es baseline valido)"
+            "-> WARN de rendimiento SUPRIMIDO (un suite en rojo no es baseline valido); "
+            "denominador=0 corridas comparadas"
         )
     if _duration(current) is None:
-        return "la ultima corrida level=all no tiene duration_s -> omitida"
+        return (
+            "la ultima corrida level=all no tiene duration_s -> omitida; "
+            "denominador=0 corridas comparadas"
+        )
     return None
 
 
@@ -387,12 +394,17 @@ def analyze(
     level_all = [r for r in all_level_all if _is_full_run(r)]
     dropped = len(all_level_all) - len(level_all)
     if not all_level_all:
-        return [], "sin corridas level=all en run_history -> nada que comparar"
+        return (
+            [],
+            "sin corridas level=all en run_history -> nada que comparar; "
+            "denominador=0 corridas comparadas",
+        )
     if not level_all:
         # NEVER fall back to the unfiltered list: that IS the bug this closes.
         return [], (
             f"sin corridas COMPLETAS en run_history ({dropped} filtrada(s) "
-            f"descartada(s)) -> disparador NO VERIFICABLE"
+            f"descartada(s)) -> disparador NO VERIFICABLE; "
+            "denominador=0 corridas comparadas"
         )
 
     current = level_all[-1]
@@ -405,7 +417,8 @@ def analyze(
     if len(history) < MIN_HISTORY:
         return [], (
             f"historico comparable insuficiente ({len(history)} < {MIN_HISTORY}) "
-            f"-> se necesitan mas corridas verdes level=all"
+            f"-> se necesitan mas corridas verdes level=all; "
+            f"denominador={len(history)} corridas comparadas"
         )
 
     warns: list[str] = []

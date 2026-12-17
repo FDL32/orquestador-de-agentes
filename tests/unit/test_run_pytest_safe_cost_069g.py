@@ -29,6 +29,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import run_pytest_safe as rps
+from runtime import project_root as project_root_runtime
 
 
 # Sello de contrato: estos tests son ROJOS antes de tocar produccion (D2 del
@@ -168,11 +169,14 @@ def test_i1_lazy_history_uses_agent_project_root(tmp_path, monkeypatch):
         assert f"RAIZ RESUELTA: {root.resolve()}" in note
         assert "1 corrida(s) comparable(s)" in note
     finally:
+        project_root_runtime.clear_cache()
         if original_root is None:
             monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
         else:
             monkeypatch.setenv("AGENT_PROJECT_ROOT", original_root)
         importlib.reload(rps)
+
+    assert rps._PROJECT_ROOT.resolve() == rps._PROJECT_ROOT_BOOTSTRAP.resolve()
 
 
 def test_i1_eta_aviso_plazo_configurable_y_fail_open(tmp_path, monkeypatch):
