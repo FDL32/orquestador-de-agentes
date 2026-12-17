@@ -6500,19 +6500,10 @@ def test_range_selection_skips_dangling_directory_link_and_keeps_tests(
     dangling_target.rmdir()
 
     try:
-        with monkeypatch.context() as patch:
-            original_rglob = Path.rglob
-
-            def raising_rglob(path: Path, pattern: str):
-                if path == tests_dir:
-                    raise FileNotFoundError(dangling_link)
-                return original_rglob(path, pattern)
-
-            patch.setattr(Path, "rglob", raising_rglob)
-            patch.setattr(runner.subprocess, "run", lambda *args, **kwargs: Result())
-            selected, reason = runner.resolve_focal_args_from_range(
-                "origin/main..HEAD", project_root=tmp_path
-            )
+        monkeypatch.setattr(runner.subprocess, "run", lambda *args, **kwargs: Result())
+        selected, reason = runner.resolve_focal_args_from_range(
+            "origin/main..HEAD", project_root=tmp_path
+        )
     finally:
         _remove_directory_link(dangling_link)
 
@@ -6558,16 +6549,7 @@ def test_snapshot_skips_dangling_directory_link_without_losing_wot_files(
     dangling_target.rmdir()
 
     try:
-        with monkeypatch.context() as patch:
-            original_rglob = Path.rglob
-
-            def raising_rglob(path: Path, pattern: str):
-                if path == collab:
-                    raise FileNotFoundError(dangling_link)
-                return original_rglob(path, pattern)
-
-            patch.setattr(Path, "rglob", raising_rglob)
-            snapshot = runner.snapshot_canonical_state()
+        snapshot = runner.snapshot_canonical_state()
     finally:
         _remove_directory_link(dangling_link)
 
@@ -6576,6 +6558,47 @@ def test_snapshot_skips_dangling_directory_link_without_losing_wot_files(
     assert len(omissions) == 1
     assert omissions[0]["path"].endswith("collaboration/dangling-link")
     assert omissions[0]["scan"] == "snapshot_canonical_state"
+
+
+def test_tolerant_scan_matches_rglob_for_live_directory_symlink(
+    tmp_path: Path,
+) -> None:
+    """Before: tests/ contains a readable file and a live directory symlink.
+    During: compare tolerant traversal with pathlib's healthy-tree traversal.
+    After: both traversals select the same files without recording an omission.
+    """
+    from scripts import run_pytest_safe as runner
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_local.py").write_text("local", encoding="utf-8")
+    target = tmp_path / "live-target"
+    target.mkdir()
+    (target / "test_linked.py").write_text("linked", encoding="utf-8")
+    live_link = tests_dir / "live-link"
+
+    try:
+        os.symlink(target, live_link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create a live directory symlink here")
+
+    runner._RECURSIVE_SCAN_OMISSIONS.clear()
+    try:
+        expected = sorted(
+            path.relative_to(tests_dir).as_posix()
+            for path in tests_dir.rglob("test_*.py")
+        )
+        actual = sorted(
+            path.relative_to(tests_dir).as_posix()
+            for path in runner._iter_rglob_tolerant(
+                tests_dir, "test_*.py", scan="live_symlink_parity"
+            )
+        )
+    finally:
+        _remove_directory_link(live_link)
+
+    assert actual == expected
+    assert runner.get_recursive_scan_omissions() == ()
 
 
 def test_370f_gate_runs_before_canonical_pytest_and_keeps_gate_evidence(

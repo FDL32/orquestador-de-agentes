@@ -2250,8 +2250,9 @@ def _iter_rglob_tolerant(root: Path, pattern: str, *, scan: str) -> Iterator[Pat
     """Yield recursive matches while tolerating inaccessible directory links.
 
     Before: ``root`` is a readable directory and ``pattern`` is a pathlib glob.
-    During: scan with ``os.scandir``, following readable directory links while
-        recording and skipping paths whose metadata cannot be read.
+    During: scan with ``os.scandir``, following readable directory links that
+        ``Path.rglob`` traverses while recording and skipping paths whose
+        metadata cannot be read.
     After: yield every readable matching path without propagating link errors.
     """
     pending = [root]
@@ -2262,7 +2263,7 @@ def _iter_rglob_tolerant(root: Path, pattern: str, *, scan: str) -> Iterator[Pat
         _record_recursive_scan_omission(scan, root, error)
         return
     del root_stat
-    visited.add(str(root.resolve()).casefold())
+    visited.add(os.path.normcase(str(root.resolve())))
 
     while pending:
         directory = pending.pop()
@@ -2276,8 +2277,10 @@ def _iter_rglob_tolerant(root: Path, pattern: str, *, scan: str) -> Iterator[Pat
                             yield path
                         if not stat.S_ISDIR(target_stat.st_mode):
                             continue
+                        if entry.is_symlink():
+                            continue
                         del target_stat
-                        identity = str(path.resolve()).casefold()
+                        identity = os.path.normcase(str(path.resolve()))
                         if identity not in visited:
                             visited.add(identity)
                             pending.append(path)
