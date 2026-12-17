@@ -1981,7 +1981,9 @@ def audit_commit(
     Before: ``scorecard_rows`` y ``emitted`` contienen las rondas y nonces
         disponibles; ``commit_sha`` es el SHA exacto del commit auditado.
     During: acredita instancias por nonce y evalua los recibos de nivel solo
-        para filas cuyo ``commit_sha`` coincide exactamente con el auditado.
+        para filas cuyo ``commit_sha`` coincide exactamente con el auditado;
+        las filas que ``is_hang_row`` reconoce como timeout no se consideran
+        candidatas a fallo de recibo de nivel.
     After: devuelve un veredicto por commit; ``level_failures`` solo puede
         contener filas del commit solicitado y bloquea ``ok`` cuando existe.
 
@@ -2019,6 +2021,8 @@ def audit_commit(
     )
 
     def is_level_candidate(row: dict) -> bool:
+        if is_hang_row(row):
+            return False
         if row.get("event", "ronda") != "ronda":
             return False
         if row.get("nivel_gate_version") or any(

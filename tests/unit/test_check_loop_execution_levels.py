@@ -275,10 +275,147 @@ def _coverage_row(
     return row
 
 
+def _timeout_matrix_row(
+    commit: str,
+    backend: str,
+    *,
+    marked: bool = True,
+    nonce: str = "N-TIMEOUT-MATRIX",
+    failure_mode: str | None = None,
+) -> dict:
+    """Construye una ronda sustantiva o de timeout para la matriz i-01..i-04."""
+    row = _coverage_row(commit, backend, marked=marked, nonce=nonce)
+    if failure_mode is None:
+        row.update({"output_chars": 40, "evidencia": "hallazgo sustantivo"})
+    else:
+        row.update({"failure_mode": failure_mode, "output_chars": 0})
+    return row
+
+
 def _patch_audit_inputs(monkeypatch, rows: list[dict], emitted: list[dict]) -> None:
     """Inyecta scorecard y nonces sin tocar el filesystem en tests de cobertura."""
     monkeypatch.setattr(cle, "_read_scorecard", lambda _root: (list(rows), "unused"))
     monkeypatch.setattr(cle, "read_emitted_nonces", lambda _root: list(emitted))
+
+
+def test_i01_watchdog_timeout_does_not_veto_a_nonce_at_the_minimum():
+    """i-01: dos lentes sustantivas sobreviven a un timeout de watchdog."""
+    commit = "3" * 40
+    emitted = [_coverage_emitted(commit, nonce="N-I01")]
+    substantive_a = _timeout_matrix_row(commit, "BA256", nonce="N-I01")
+    substantive_b = _timeout_matrix_row(commit, "BA273", nonce="N-I01")
+    timeout = _timeout_matrix_row(
+        commit,
+        "BA259",
+        marked=False,
+        nonce="N-I01",
+        failure_mode=f"{cle.TIMEOUT_FAILURE_PREFIX} watchdog vencido",
+    )
+
+    accepted = cle.audit_commit(
+        [substantive_a, substantive_b, timeout],
+        emitted,
+        commit_sha=commit,
+        min_distinct=2,
+    )
+    assert accepted["ok"] is True
+    assert accepted["per_nonce"] == [
+        {
+            "nonce": "N-I01",
+            "backends": ["BA256", "BA273"],
+            "distinct": 2,
+            "ok": True,
+        }
+    ]
+    assert accepted.get("level_failures", []) == []
+
+    incomplete = cle.audit_commit(
+        [substantive_a, timeout],
+        emitted,
+        commit_sha=commit,
+        min_distinct=2,
+    )
+    assert incomplete["ok"] is False
+    assert incomplete["per_nonce"][0]["distinct"] == 1
+    assert incomplete.get("level_failures", []) == []
+
+
+def test_i02_internal_timeout_has_the_same_level_receipt_exemption():
+    """i-02: el timeout interno usa el marcador productivo compartido."""
+    commit = "4" * 40
+    emitted = [_coverage_emitted(commit, nonce="N-I02")]
+    substantive_a = _timeout_matrix_row(commit, "BA256", nonce="N-I02")
+    substantive_b = _timeout_matrix_row(commit, "BA273", nonce="N-I02")
+    internal_timeout = _timeout_matrix_row(
+        commit,
+        "BA259",
+        marked=False,
+        nonce="N-I02",
+        failure_mode=f"RuntimeError: {cle.INTERNAL_TIMEOUT_MARKER} 300s",
+    )
+
+    accepted = cle.audit_commit(
+        [substantive_a, substantive_b, internal_timeout],
+        emitted,
+        commit_sha=commit,
+        min_distinct=2,
+    )
+    assert accepted["ok"] is True
+    assert accepted["per_nonce"][0]["backends"] == ["BA256", "BA273"]
+    assert accepted["per_nonce"][0]["distinct"] == 2
+    assert accepted.get("level_failures", []) == []
+
+    timeout_only = cle.audit_commit(
+        [internal_timeout], emitted, commit_sha=commit, min_distinct=2
+    )
+    assert timeout_only["ok"] is False
+    assert timeout_only["per_nonce"] == []
+    assert timeout_only.get("level_failures", []) == []
+
+
+def test_i03_completed_own_round_without_level_marker_still_blocks():
+    """i-03: solo una ronda completada sin sello sigue fallando cerrado."""
+    commit = "5" * 40
+    emitted = [_coverage_emitted(commit, nonce="N-I03")]
+    marked = _timeout_matrix_row(commit, "BA256", nonce="N-I03")
+    unmarked = _timeout_matrix_row(commit, "BA256", marked=False, nonce="N-I03")
+
+    accepted = cle.audit_commit([marked], emitted, commit_sha=commit, min_distinct=1)
+    assert accepted["ok"] is True
+    assert accepted.get("level_failures", []) == []
+
+    rejected = cle.audit_commit([unmarked], emitted, commit_sha=commit, min_distinct=1)
+    assert rejected["ok"] is False
+    assert rejected["per_nonce"][0]["ok"] is True
+    assert rejected["level_failures"] == [unmarked]
+
+
+def test_i04_timeout_rows_cannot_bypass_the_execution_minimum():
+    """i-04: cero o una lente sustantiva no alcanzan el minimo aunque no haya veto de nivel."""
+    commit = "6" * 40
+    emitted = [_coverage_emitted(commit, nonce="N-I04")]
+    substantive = _timeout_matrix_row(commit, "BA256", nonce="N-I04")
+    timeout = _timeout_matrix_row(
+        commit,
+        "BA259",
+        marked=False,
+        nonce="N-I04",
+        failure_mode=f"{cle.TIMEOUT_FAILURE_PREFIX} watchdog vencido",
+    )
+
+    one_substantive = cle.audit_commit(
+        [substantive, timeout], emitted, commit_sha=commit, min_distinct=2
+    )
+    assert one_substantive["ok"] is False
+    assert one_substantive["per_nonce"][0]["distinct"] == 1
+    assert one_substantive.get("level_failures", []) == []
+
+    no_substantive = cle.audit_commit(
+        [timeout], emitted, commit_sha=commit, min_distinct=2
+    )
+    assert no_substantive["ok"] is False
+    assert no_substantive["per_nonce"] == []
+    assert no_substantive.get("level_failures", []) == []
 
 
 def test_legacy_audit_ignores_foreign_post_cutoff_rows_and_cli_passes(tmp_path):
@@ -367,7 +504,7 @@ def test_coverage_keeps_level_veto_and_ignores_foreign_failures(monkeypatch):
 
 
 def test_level_failures_are_scoped_to_audited_commit():
-    """g-03: el diagnostico de niveles solo contiene filas del commit pedido."""
+    """i-05/g-03: solo la ronda completada propia bloquea el commit auditado."""
     own = "1" * 40
     foreign = "2" * 40
     emitted = [_coverage_emitted(own)]
@@ -376,21 +513,30 @@ def test_level_failures_are_scoped_to_audited_commit():
     clean = cle.audit_commit(
         [foreign_bad, own_good], emitted, commit_sha=own, min_distinct=1
     )
+    assert clean["ok"] is True
     assert "level_failures" not in clean
 
     own_bad = _coverage_row(own, "BA07", marked=False)
     failed = cle.audit_commit(
         [foreign_bad, own_good, own_bad], emitted, commit_sha=own, min_distinct=1
     )
-    assert failed["level_failures"]
+    assert failed["ok"] is False
+    assert failed["level_failures"] == [own_bad]
     assert all(row["commit_sha"] == own for row in failed["level_failures"])
 
 
 def test_audit_does_not_write_scorecard_bytes(tmp_path):
-    """g-04: audit mantiene el scorecard byte a byte, como guard de solo lectura."""
+    """i-05/g-04: audit y audit_commit mantienen scorecard y ledger de solo lectura."""
     sha = _git_repo_with_commit(tmp_path)
     _write_level_fixture(tmp_path, _audit_level_row(ts="2099-01-01T00:00:00Z"), sha)
     scorecard = tmp_path / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
+    ledger = tmp_path / ".agent" / "runtime" / "ensemble" / "emitted_nonces.jsonl"
     before = scorecard.read_bytes()
+    before_ledger = ledger.read_bytes()
+    rows, _ = cle._read_scorecard(tmp_path)
+    emitted = cle.read_emitted_nonces(tmp_path)
+    direct = cle.audit_commit(rows, emitted, commit_sha=sha, min_distinct=1)
+    assert direct["ok"] is True
     cle.audit(tmp_path, commit_shas=[sha], min_distinct=1)
     assert scorecard.read_bytes() == before
+    assert ledger.read_bytes() == before_ledger
