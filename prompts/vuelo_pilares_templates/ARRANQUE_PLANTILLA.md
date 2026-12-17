@@ -1,4 +1,4 @@
-<!-- Marcadores declarados: <ROL> <ID_PROPIO> <HILO_PROPIO> <VUELO_ID> <ID_SUPERVISORA> <HILO_SUPERVISORA> <ID_COORDINADORA> <HILO_COORDINADORA> <CASCADA_CONTEXTO> <MOTOR_ROOT> <FLIGHT_DIR> <OPS_DIR> <PYTHON> <CADENCIA_MIN> <COMANDO_CUPO_OPCIONAL> <HEAD_SHA> <RAMA_VUELO> <OBJETIVO_TEXTO> -->
+<!-- Marcadores declarados: <ROL> <ID_PROPIO> <HILO_PROPIO> <VUELO_ID> <ID_SUPERVISORA> <HILO_SUPERVISORA> <ID_COORDINADORA> <HILO_COORDINADORA> <CASCADA_CONTEXTO> <MOTOR_ROOT> <FLIGHT_DIR> <OPS_DIR> <PYTHON> <CADENCIA_MIN> <COMANDO_CUPO_OPCIONAL> <HEAD_SHA> <RAMA_VUELO> <OBJETIVO_TEXTO> <CONSULT_MODE> <MANIFEST_PATH> <MANIFEST_SHA256> -->
 
 # Plantilla de ARRANQUE
 
@@ -91,6 +91,12 @@
     {{PYTHON}} scripts/flight/stop_consult_mode.py status
     {{PYTHON}} scripts/flight/stop_consult_mode.py on --mode <vigente>
     ```
+
+    El modo vigente medido por `stop_consult_mode.py status` es
+    `{{CONSULT_MODE}}`. La instancia del manifiesto sigue el patron portable
+    `{{FLIGHT_DIR}}/diseno/MANIFIESTO_ARRANQUE_ROLES_<fecha>.md`, y su ruta
+    materializada es `{{MANIFEST_PATH}}`; su SHA-256 se recomputa del fichero
+    materializado y es `{{MANIFEST_SHA256}}`, nunca un hash copiado.
 
 6. Lecciones (AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k): viven en
    la memoria versionada y en el backlog; expandelas con

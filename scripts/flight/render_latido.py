@@ -67,8 +67,10 @@ import hashlib
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1348,7 +1350,96 @@ _HANDOFF_TEMPLATE_PATH = (
     / "vuelo_pilares_templates"
     / "HANDOFF_PLANTILLA.md"
 )
-_HANDOFF_MARKERS = ("VUELO_ID", "RECEPTOR", "FLIGHT_DIR", "PYTHON", "MOTOR_ROOT")
+_STOP_CONSULT_MODE_PATH = Path(__file__).resolve().with_name("stop_consult_mode.py")
+_HANDOFF_MARKERS = (
+    "VUELO_ID",
+    "RECEPTOR",
+    "FLIGHT_DIR",
+    "PYTHON",
+    "MOTOR_ROOT",
+    "CONSULT_MODE",
+    "MANIFEST_PATH",
+    "MANIFEST_SHA256",
+)
+
+
+def _resolve_handoff_dynamic_markers(
+    flight_dir: Path, python_executable: str
+) -> tuple[dict[str, str], list[str]]:
+    """Resolve the live handoff mode and the unique daily startup manifest.
+
+    Before: ``flight_dir`` identifies an existing flight and the supplied
+    Python executable can invoke the flight control script.
+    During: query ``stop_consult_mode.py status`` for that flight, require the
+    single UTC-dated manifest instance, and hash its materialized bytes.
+    After: return the three verifiable marker values or fail-closed problems.
+    """
+    resolved_flight_dir = Path(flight_dir).resolve()
+    python_path = str(Path(python_executable).resolve())
+    command = [
+        python_path,
+        str(_STOP_CONSULT_MODE_PATH),
+        "status",
+        "--flight-dir",
+        str(resolved_flight_dir),
+    ]
+    try:
+        status = subprocess.run(  # noqa: S603 - executable is the supplied flight Python
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {}, [f"HANDOFF: no se pudo consultar stop_consult_mode.py status: {exc}"]
+    if status.returncode != 0:
+        detail = status.stderr.strip() or status.stdout.strip()
+        suffix = f": {detail}" if detail else ""
+        return {}, [
+            "HANDOFF: stop_consult_mode.py status fallo "
+            f"con rc {status.returncode}{suffix}"
+        ]
+    mode_match = re.fullmatch(
+        r"stop_consult_mode:\s*(off|observe|canary|block)", status.stdout.strip()
+    )
+    if mode_match is None:
+        return {}, [
+            "HANDOFF: salida no verificable de stop_consult_mode.py status: "
+            + status.stdout.strip()
+        ]
+
+    design_dir = resolved_flight_dir / "diseno"
+    expected_date = datetime.now(timezone.utc).strftime("%Y%m%d")
+    expected_manifest = design_dir / f"MANIFIESTO_ARRANQUE_ROLES_{expected_date}.md"
+    try:
+        manifest_candidates = sorted(design_dir.glob("MANIFIESTO_ARRANQUE_ROLES_*.md"))
+    except OSError as exc:
+        return {}, [f"HANDOFF: no se pudo inspeccionar el MANIFIESTO: {exc}"]
+    if len(manifest_candidates) != 1:
+        return {}, [
+            "HANDOFF: se requiere exactamente una instancia de "
+            "MANIFIESTO_ARRANQUE_ROLES_*.md; encontradas "
+            f"{len(manifest_candidates)}"
+        ]
+    manifest_path = manifest_candidates[0]
+    if manifest_path != expected_manifest:
+        return {}, [
+            f"HANDOFF: falta la instancia determinista UTC: {expected_manifest}"
+        ]
+    try:
+        manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    except (OSError, UnicodeError) as exc:
+        return {}, [
+            "HANDOFF: no se pudo recomputar MANIFEST_SHA256 desde el fichero "
+            f"materializado: {exc}"
+        ]
+    return {
+        "CONSULT_MODE": mode_match.group(1),
+        "MANIFEST_PATH": str(manifest_path).replace("\\", "/"),
+        "MANIFEST_SHA256": manifest_sha256,
+    }, []
 
 
 def render_handoff_template(
@@ -1377,6 +1468,11 @@ def render_handoff_template(
                 + " ".join(declared_markers)
             ],
         )
+    dynamic_values, dynamic_problems = _resolve_handoff_dynamic_markers(
+        flight_dir, python_executable
+    )
+    if dynamic_problems:
+        return 2, _failure("", dynamic_problems)
     rendered, problems = _substitute_declared_markers(
         text,
         declared_markers,
@@ -1386,6 +1482,7 @@ def render_handoff_template(
             "FLIGHT_DIR": str(Path(flight_dir).resolve()).replace("\\", "/"),
             "PYTHON": str(Path(python_executable).resolve()).replace("\\", "/"),
             "MOTOR_ROOT": str(Path(motor_root).resolve()).replace("\\", "/"),
+            **dynamic_values,
         },
     )
     if problems:

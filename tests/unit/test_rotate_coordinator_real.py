@@ -6,6 +6,7 @@ rehearsal never reads the live flight directory.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -14,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -320,6 +322,9 @@ def _make_relevo_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
 
     design_dir = fl_dir / "diseno"
     design_dir.mkdir(exist_ok=True)
+    manifest_date = datetime.now(timezone.utc).strftime("%Y%m%d")
+    manifest = design_dir / f"MANIFIESTO_ARRANQUE_ROLES_{manifest_date}.md"
+    manifest.write_text("# Fixture manifest\n", encoding="utf-8", newline="\n")
     template = (
         MOTOR_ROOT / "prompts" / "vuelo_pilares_templates" / "ARRANQUE_PLANTILLA.md"
     ).read_text(encoding="utf-8")
@@ -343,6 +348,9 @@ def _make_relevo_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
         "RAMA_VUELO": "implantador/232k-20261213",
         "OBJETIVO_TEXTO": "validar el relevo de coordinadora",
         "GO_MENSAJE_ID": "fixture-go",
+        "CONSULT_MODE": "off",
+        "MANIFEST_PATH": str(manifest).replace("\\", "/"),
+        "MANIFEST_SHA256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
     }
     for marker, value in values.items():
         template = template.replace("{{" + marker + "}}", value)

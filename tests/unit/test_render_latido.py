@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -29,6 +30,21 @@ REAL_CO_143 = Path(
     ".agent/runtime/flight/vuelo-20261026b/diseno/"
     "LATIDO_CO-143_v7.1_20261120.md"
 )
+
+
+def _materialize_handoff_manifest(flight_dir: Path) -> Path:
+    """Create the one UTC-dated manifest required by handoff rendering.
+
+    Before: ``flight_dir`` is an isolated temporary flight directory.
+    During: create its design directory and materialize today's manifest.
+    After: return the exact path consumed by ``render_handoff_template``.
+    """
+    design_dir = flight_dir / "diseno"
+    design_dir.mkdir(parents=True, exist_ok=True)
+    date_utc = datetime.now(timezone.utc).strftime("%Y%m%d")
+    manifest = design_dir / f"MANIFIESTO_ARRANQUE_ROLES_{date_utc}.md"
+    manifest.write_text("# Fixture manifest\n", encoding="utf-8", newline="\n")
+    return manifest
 
 
 def test_reset_recipe_has_one_versioned_block_per_role_and_two_code_orders() -> None:
@@ -171,6 +187,7 @@ def _run_from_template(tmp_path: Path, roster: Path, out: Path, **kwargs: object
 def test_handoff_generator_renders_canonical_template(tmp_path: Path) -> None:
     """232p: generate the exact handoff from flight-derived identities."""
     flight_dir = tmp_path / "flight" / "vuelo-fixture"
+    _materialize_handoff_manifest(flight_dir)
     out = tmp_path / "HANDOFF.md"
     command = [
         sys.executable,
@@ -242,6 +259,7 @@ def test_handoff_generator_derives_vuelo_id_from_resolved_flight_dir(
     """
     flight_dir = tmp_path / "flight" / "vuelo-fixture"
     flight_dir.mkdir(parents=True)
+    _materialize_handoff_manifest(flight_dir)
     unresolved = flight_dir / "nested" / ".."
     out = tmp_path / "HANDOFF.md"
     command = [
@@ -3288,3 +3306,115 @@ def test_m04_launch_thread_id_invalid_forms_are_rejected(value: str) -> None:
 
     assert rc == 2
     assert "no tiene la forma esperada" in output
+
+
+def _template_contract_region(text: str, start_anchor: str, end_anchor: str) -> str:
+    """Extract one live template contract section for P29 assertions.
+
+    Before: ``text`` is one of the real repository templates.
+    During: locate the named section boundaries without synthesizing a fixture.
+    After: return only the section whose citations are being audited.
+    """
+    start = text.index(start_anchor)
+    end = text.index(end_anchor, start)
+    return text[start:end]
+
+
+def _mutate_template_region(
+    text: str, start_anchor: str, end_anchor: str, old: str, new: str
+) -> str:
+    """Apply one guarded mutation inside a real template section."""
+    start = text.index(start_anchor)
+    end = text.index(end_anchor, start)
+    region = text[start:end]
+    assert region.count(old) == 1, f"fixture fragment is not unique: {old!r}"
+    return text[:start] + region.replace(old, new, 1) + text[end:]
+
+
+def _assert_dynamic_manifest_contract(arranque: str, handoff: str) -> None:
+    """Assert the P29 dynamic-mode and manifest contract for both templates."""
+    sections = (
+        _template_contract_region(arranque, "5b.", "\n6."),
+        _template_contract_region(handoff, "\n1.", "\n2."),
+    )
+    route = "{{FLIGHT_DIR}}/diseno/MANIFIESTO_ARRANQUE_ROLES_<fecha>.md"
+    for section in sections:
+        assert "stop_consult_mode.py status" in section
+        assert "{{CONSULT_MODE}}" in section
+        assert "{{MANIFEST_PATH}}" in section
+        assert "{{MANIFEST_SHA256}}" in section
+        assert route in section
+        assert "recomputa" in section
+        assert not re.search(r"\b[A-Za-z]:[\\/]", section)
+        assert not re.search(r"(?<![A-Za-z0-9])[0-9a-f]{64}(?![A-Za-z0-9])", section)
+
+
+def test_p29_real_templates_cite_live_mode_and_manifest_contract() -> None:
+    """P29 positive: audit the real ARRANQUE and HANDOFF template sections."""
+    arranque = (
+        ROOT / "prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    handoff = (ROOT / "prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md").read_text(
+        encoding="utf-8"
+    )
+
+    _assert_dynamic_manifest_contract(arranque, handoff)
+
+
+@pytest.mark.parametrize(
+    ("target", "old"),
+    [
+        ("arranque", "{{CONSULT_MODE}}"),
+        ("handoff", "{{CONSULT_MODE}}"),
+        ("arranque", "{{MANIFEST_PATH}}"),
+        ("handoff", "{{MANIFEST_SHA256}}"),
+    ],
+)
+def test_p29_removing_one_real_template_citation_is_rejected(
+    target: str, old: str
+) -> None:
+    """P29 negative: removing any required citation fails the same validator."""
+    arranque = (
+        ROOT / "prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    handoff = (ROOT / "prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md").read_text(
+        encoding="utf-8"
+    )
+    if target == "arranque":
+        arranque = _mutate_template_region(arranque, "5b.", "\n6.", old, "")
+    else:
+        handoff = _mutate_template_region(handoff, "\n1.", "\n2.", old, "")
+
+    with pytest.raises(AssertionError):
+        _assert_dynamic_manifest_contract(arranque, handoff)
+
+
+@pytest.mark.parametrize(
+    ("target", "old", "new"),
+    [
+        ("arranque", "{{CONSULT_MODE}}", "on --mode activo"),
+        ("handoff", "{{MANIFEST_SHA256}}", "a" * 64),
+        (
+            "arranque",
+            "{{FLIGHT_DIR}}/diseno/MANIFIESTO_ARRANQUE_ROLES_<fecha>.md",
+            "C:/flight/diseno/MANIFIESTO_ARRANQUE_ROLES_<fecha>.md",
+        ),
+    ],
+)
+def test_p29_hardcoded_mode_hash_and_absolute_route_are_rejected(
+    target: str, old: str, new: str
+) -> None:
+    """P29 mutants: fixed mode, literal hash, and absolute route are rejected."""
+    arranque = (
+        ROOT / "prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md"
+    ).read_text(encoding="utf-8")
+    handoff = (ROOT / "prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md").read_text(
+        encoding="utf-8"
+    )
+    if target == "arranque":
+        arranque = _mutate_template_region(arranque, "5b.", "\n6.", old, new)
+    else:
+        handoff = _mutate_template_region(handoff, "\n1.", "\n2.", old, new)
+
+    with pytest.raises(AssertionError):
+        _assert_dynamic_manifest_contract(arranque, handoff)
