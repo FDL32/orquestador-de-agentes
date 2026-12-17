@@ -1,9 +1,10 @@
-"""Selecciona la primera fila SIN USAR del registro markdown de GO de relevo.
+"""Selecciona la primera fila SIN USAR del registro histórico de GO de relevo.
 
-Before: se proporciona un registro por `--registro` o `GO_RELEVO_REGISTRO`.
+Before: se proporciona un registro histórico por `--registro` o `GO_RELEVO_REGISTRO`.
 During: se leen las filas `bN` y se ordenan por el sufijo numérico sin escribir.
-After: rc 0 imprime un GO libre, rc 3 indica que todos están usados y rc 2
-    indica ausencia, ilegibilidad o falta de filas válidas.
+After: rc 0 imprime una fila informativa, rc 3 indica que todas están usadas y rc 2
+    indica ausencia, ilegibilidad o falta de filas válidas; nunca solicita ni autoriza
+    el relevo.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ def _parser() -> argparse.ArgumentParser:
 def _resolve_registry(argument: Path | None) -> Path | None:
     """Before: `argument` es el path explícito o None.
 
-    During: aplica precedencia al argumento y luego a GO_RELEVO_REGISTRO.
+    During: aplica precedencia al argumento y luego al registro histórico configurado.
     After: devuelve el path elegido o None sin inventar una ruta.
     """
     if argument is not None:
@@ -66,10 +67,10 @@ def _read_rows(path: Path) -> list[GoRow]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Before: argv selecciona opcionalmente un registro de GO.
+    """Before: argv selecciona opcionalmente un registro histórico.
 
-    During: lee las filas, selecciona la primera SIN USAR y emite instrucciones.
-    After: devuelve rc 0, 3 o 2 según el contrato funcional.
+    During: lee las filas y selecciona la primera SIN USAR como dato informativo.
+    After: devuelve rc 0, 3 o 2 según el contrato funcional, sin pedir autorización.
     """
     args = _parser().parse_args(argv)
     registry = _resolve_registry(args.registro)
@@ -87,12 +88,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     for row in rows:
         if row[5].startswith("SIN USAR"):
             print(
-                f"GO LIBRE: {row[0]} ({row[1]}); "
+                f"FILA GO HISTORICA DISPONIBLE: {row[0]} ({row[1]}); "
                 f"mensaje del usuario {row[2]}; linea {row[3]}; creado {row[4]}"
             )
-            print("NO PIDAS OTRO GO AL USUARIO: ya existe una fila SIN USAR.")
+            print("REGISTRO INFORMATIVO: no autoriza el relevo.")
             return 0
-    print("SIN GO LIBRE: todas las filas bN estan USADO; pide un GO nuevo al usuario.")
+    print(
+        "SIN FILA GO HISTORICA DISPONIBLE: todas las filas bN estan USADO; "
+        "el registro no solicita un GO nuevo."
+    )
     return 3
 
 

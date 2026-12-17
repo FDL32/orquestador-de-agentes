@@ -1,4 +1,4 @@
-"""Pruebas del selector de GO de relevo WOT-2026-161b."""
+"""Pruebas del selector informativo del registro historico WOT-2026-161b."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def test_rc0_selects_first_free_row_in_numeric_order(tmp_path: Path, capsys) -> 
     """Before: b10 appears before free b2 in file order.
 
     During: reads and sorts all valid rows by the numeric bN suffix.
-    After: returns rc 0 and selects b2 without requesting another GO.
+    After: returns rc 0 and selects b2 without requesting authorization.
     """
     registry = tmp_path / "registry.md"
     _write_registry(
@@ -47,15 +47,17 @@ def test_rc0_selects_first_free_row_in_numeric_order(tmp_path: Path, capsys) -> 
 
     output = capsys.readouterr().out
     assert rc == 0
-    assert "GO LIBRE: b2" in output
-    assert "NO PIDAS OTRO GO" in output
+    assert "FILA GO HISTORICA DISPONIBLE: b2" in output
+    assert "NO PIDAS OTRO GO" not in output
+    assert "pide un GO nuevo" not in output
+    assert "no autoriza el relevo" in output
 
 
 def test_rc3_when_every_row_is_used(tmp_path: Path, capsys) -> None:
     """Before: the registry has valid bN rows but none starts with SIN USAR.
 
     During: scans the sorted rows.
-    After: returns rc 3 and says that a new GO is needed.
+    After: returns rc 3 without asking the user for a new GO.
     """
     registry = tmp_path / "registry.md"
     _write_registry(registry, [("b1", "USADO"), ("b2", "USADO")])
@@ -63,7 +65,9 @@ def test_rc3_when_every_row_is_used(tmp_path: Path, capsys) -> None:
     rc = next_go_relevo.main(["--registro", str(registry)])
 
     assert rc == 3
-    assert "SIN GO LIBRE" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "SIN FILA GO HISTORICA DISPONIBLE" in output
+    assert "pide un GO nuevo" not in output
 
 
 def test_rc2_when_registry_is_absent_or_has_no_rows(
@@ -94,7 +98,7 @@ def test_environment_registry_is_used_when_argument_is_omitted(
     """Before: the registry is supplied only through GO_RELEVO_REGISTRO.
 
     During: resolves that environment variable and reads it without writing.
-    After: returns rc 0 for its free row.
+    After: returns rc 0 for its free historical row.
     """
     registry = tmp_path / "registry.md"
     _write_registry(registry, [("b3", "SIN USAR - pendiente")])
@@ -103,4 +107,4 @@ def test_environment_registry_is_used_when_argument_is_omitted(
     rc = next_go_relevo.main([])
 
     assert rc == 0
-    assert "GO LIBRE: b3" in capsys.readouterr().out
+    assert "FILA GO HISTORICA DISPONIBLE: b3" in capsys.readouterr().out

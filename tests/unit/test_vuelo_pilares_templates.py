@@ -220,6 +220,10 @@ RETIRED_CONDITION_NEGATIONS = (
 RETIRED_ANYWHERE_RE = re.compile(
     r"\bGO\b|GO_MENSAJE|\bP(?:4|6|23)\b|350(?:[ .]?000|k\b)"
 )
+LATIDO_RETIRED_ANYWHERE_RE = re.compile(
+    r"\bGO\b|GO_MENSAJE|\bP(?:4|6|23)\b|350(?:[ .]?000|k\b)|"
+    r"AJUSTE INTERINO|PROPUESTA_RELEVO_POR_TOKENS"
+)
 RETIRED_IN_RELEVO_RE = re.compile(r"ventana|objetivo", re.IGNORECASE)
 LATIDO_RELEVO_BLOCKS = (("9. Contexto y relevo:", "\n\n10."),)
 ARRANQUE_RELEVO_BLOCKS = (
@@ -260,7 +264,10 @@ def extract_block(text: str, start_marker: str, end_marker: str) -> str:
 
 
 def assert_no_retired_relevo_conditions(
-    text: str, relevo_blocks: tuple[tuple[str, str], ...] = ()
+    text: str,
+    relevo_blocks: tuple[tuple[str, str], ...] = (),
+    *,
+    retired_anywhere_re: re.Pattern[str] = RETIRED_ANYWHERE_RE,
 ) -> None:
     """Reject the retired GO, objective, window and 350000 relevo conditions.
 
@@ -273,7 +280,7 @@ def assert_no_retired_relevo_conditions(
     if header is None:
         raise ValueError("template is missing marker header")
     body = text[header.end() :]
-    scanned = [(RETIRED_ANYWHERE_RE, " ".join(body.split()))]
+    scanned = [(retired_anywhere_re, " ".join(body.split()))]
     for start_marker, end_marker in relevo_blocks:
         block = extract_block(body, start_marker, end_marker)
         if not block:
@@ -291,6 +298,8 @@ def assert_relevo_is_by_measurement(
     text: str,
     relevo_blocks: tuple[tuple[str, str], ...],
     required: tuple[str, ...],
+    *,
+    retired_anywhere_re: re.Pattern[str] = RETIRED_ANYWHERE_RE,
 ) -> None:
     """Require the current relevo rule inside its step and no retired condition.
 
@@ -303,7 +312,9 @@ def assert_relevo_is_by_measurement(
     for literal in required:
         if literal not in block:
             raise ValueError(f"relevo rule is missing: {literal}")
-    assert_no_retired_relevo_conditions(text, relevo_blocks)
+    assert_no_retired_relevo_conditions(
+        text, relevo_blocks, retired_anywhere_re=retired_anywhere_re
+    )
 
 
 RELEVO_RULES = {
@@ -315,7 +326,15 @@ RELEVO_RULES = {
 @pytest.mark.parametrize("name", RELEVO_RULES)
 def test_real_template_relevo_is_by_measurement(name: str) -> None:
     path, blocks, required = RELEVO_RULES[name]
-    assert_relevo_is_by_measurement(path.read_text(encoding="utf-8"), blocks, required)
+    retired_anywhere_re = (
+        LATIDO_RETIRED_ANYWHERE_RE if name == "latido" else RETIRED_ANYWHERE_RE
+    )
+    assert_relevo_is_by_measurement(
+        path.read_text(encoding="utf-8"),
+        blocks,
+        required,
+        retired_anywhere_re=retired_anywhere_re,
+    )
 
 
 def test_real_handoff_has_no_retired_relevo_conditions() -> None:
@@ -330,6 +349,7 @@ def test_real_handoff_has_no_retired_relevo_conditions() -> None:
         "Exige GO nuevo del usuario.",
         "Cita {{GO_MENSAJE_ID}}.",
         "Exige P6.",
+        "Exige P23.",
         "Exige el objetivo cerrado.",
         "Exige la ventana de no-relevo abierta.",
         "Pide relevo a 350000.",
@@ -360,6 +380,28 @@ def test_reintroduced_350000_fails_on_real_handoff() -> None:
     text = (TEMPLATES_DIR / "HANDOFF_PLANTILLA.md").read_text(encoding="utf-8")
     with pytest.raises(ValueError, match="retired relevo condition: 350000"):
         assert_no_retired_relevo_conditions(text + "\nPide relevo a 350000.\n")
+
+
+@pytest.mark.parametrize(
+    "reintroduced",
+    [
+        "AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k.",
+        "{{FLIGHT_DIR}}/diseno/PROPUESTA_RELEVO_POR_TOKENS_v3_FINAL_20261209_CO289.md",
+    ],
+)
+def test_reintroduced_latido_interim_dependency_fails(reintroduced: str) -> None:
+    """WOT-2026-387e: the retired interim rule cannot return to LATIDO."""
+    path, blocks, required = RELEVO_RULES["latido"]
+    candidate = mutate_once(
+        path.read_text(encoding="utf-8"), "Si no, OK.", f"Si no, OK. {reintroduced}"
+    )
+    with pytest.raises(ValueError, match="retired relevo condition"):
+        assert_relevo_is_by_measurement(
+            candidate,
+            blocks,
+            required,
+            retired_anywhere_re=LATIDO_RETIRED_ANYWHERE_RE,
+        )
 
 
 def test_relevo_rule_outside_step_nine_fails_on_real_template() -> None:
@@ -450,10 +492,16 @@ def test_latido_tick_blocks_are_versioned_and_addendum_is_empty_by_default() -> 
 
 
 def test_latido_step_9_mide_contexto_sin_umbral_fijo() -> None:
-    """WOT-2026-226e: la prosa remite a ctx_tick y no conserva la deuda retirada."""
+    """WOT-2026-387e: el relevo vigente es autónomo y se decide por medición."""
     text = TEMPLATE_PATHS[0].read_text(encoding="utf-8")
     assert "No existe condición de contexto mínimo" not in text
     assert "el contexto se mide con la orden ctx_tick" in text
+    assert "AJUSTE INTERINO" not in text
+    assert "PROPUESTA_RELEVO_POR_TOKENS" not in text
+    assert "now del tramo mayor o igual que 500000" in text
+    assert "PREPARA con now del tramo mayor o igual que 400000" in text
+    assert "NO_MEDIDO persistente" in text
+    assert "No hay GO, objetivo ni ventana de no-relevo." in text
 
 
 def test_real_template_role_roster_key_vs_visible_name(tmp_path: Path) -> None:

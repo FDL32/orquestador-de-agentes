@@ -1440,14 +1440,14 @@ def test_d14_clave_event_go_si_es_receta_manual(box, capsys):
     assert "receta GO manual" in out
 
 
-def test_d9_latido_real_go_manual_exige_productor_valido(box, capsys):
-    """D9a: el parrafo real marca receta manual y ausencia de orden GO valida."""
+def test_d9_latido_real_go_manual_historico_no_exige_productor(box, capsys):
+    """D9a: la prosa historica no crea una puerta GO ni exige una orden."""
     coord = box.latido("go-real.md", box.coord_orders(), LATIDO_REAL_GO_MANUAL)
     sup = box.latido("s.md", box.sup_orders())
     rc, out = run(box.argv(coord, sup), capsys)
-    assert rc == 1
-    assert "receta GO manual" in out
-    assert "falta una orden GO valida" in out
+    assert rc == 0, out
+    assert "receta GO manual" not in out
+    assert "falta una orden GO valida" not in out
 
 
 @pytest.mark.parametrize(
@@ -1458,32 +1458,35 @@ def test_d9_latido_real_go_manual_exige_productor_valido(box, capsys):
         ("what", "--go-id go-missing --flight-dir F --owner CO-28"),
     ],
 )
-def test_d9_orden_go_incompleta_no_cubre_seccion(box, capsys, missing, order):
-    """D9b: cada omision deja la orden invalida y nombra la barrera GO."""
+def test_d9_orden_go_incompleta_no_crea_requisito_de_relevo(
+    box, capsys, missing, order
+):
+    """D9b: una prosa GO no obliga a completar una orden de autorización."""
     orders = box.coord_orders()
     orders.insert(2, f"{box.py} {box.s('comms_alert.py')} {order}")
-    coord = box.latido(f"go-missing-{missing}.md", orders, "GO AL USUARIO")
+    coord = box.latido(f"go-missing-{missing}.md", orders, "progreso normal")
     sup = box.latido("s.md", box.sup_orders())
     rc, out = run(box.argv(coord, sup), capsys)
-    assert rc == 1
-    assert "falta una orden GO valida" in out
+    assert rc == 0, out
+    assert "falta una orden GO valida" not in out
 
 
-def test_d9_seccion_go_sin_go_id_se_marca_y_latido_normal_no(box, capsys):
-    """D9c: la seccion GO exige productor; un latido sin seccion no hereda el hallazgo."""
+def test_d9_prosa_go_no_exige_productor_y_latido_normal_no_hereda_hallazgo(box, capsys):
+    """D9c: ninguna prosa GO exige productor ni contamina un latido normal."""
     coord = box.latido("go-sin-orden.md", box.coord_orders(), "ABIERTA BLOQUEA")
     sup = box.latido("s.md", box.sup_orders())
     rc, out = run(box.argv(coord, sup), capsys)
-    assert rc == 1
-    assert "falta una orden GO valida" in out
+    assert rc == 0, out
+    assert "falta una orden GO valida" not in out
 
     coord = box.latido("sin-go.md", box.coord_orders(), "progreso normal")
     rc, out = run(box.argv(coord, sup), capsys)
+    assert rc == 0, out
     assert "falta una orden GO valida" not in out
     assert "receta GO manual" not in out
 
 
-def test_d20_go_dry_run_no_cubre_seccion(box, capsys):
+def test_d20_go_dry_run_no_crea_requisito_de_relevo(box, capsys):
     orders = box.coord_orders()
     orders.insert(
         2,
@@ -1494,18 +1497,19 @@ def test_d20_go_dry_run_no_cubre_seccion(box, capsys):
     sup = box.latido("s.md", box.sup_orders())
     rc, out = run(box.argv(coord, sup), capsys)
     assert rc == 1
-    assert "falta una orden GO valida" in out
+    assert "--dry-run" in out
+    assert "falta una orden GO valida" not in out
 
 
-def test_d9_go_id_en_prosa_manual_tambien_es_violation(box, capsys):
-    """D9d: go-<id> en prosa, junto a la receta manual, tambien muerde."""
+def test_d9_go_id_en_prosa_no_crea_requisito_de_relevo(box, capsys):
+    """D9d: go-<id> en prosa historica no abre la puerta de autorización."""
     prose = "GO AL USUARIO: usa --event go-<id> y escribe ABIERTA BLOQUEA a mano."
     coord = box.latido("go-prosa.md", box.coord_orders(), prose)
     sup = box.latido("s.md", box.sup_orders())
     rc, out = run(box.argv(coord, sup), capsys)
-    assert rc == 1
-    assert "receta GO manual" in out
-    assert "falta una orden GO valida" in out
+    assert rc == 0, out
+    assert "receta GO manual" not in out
+    assert "falta una orden GO valida" not in out
 
 
 @windows_only

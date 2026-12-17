@@ -33,7 +33,7 @@
 
 8. En los envíos usa prefijo `mcp:`, modo queue y comprueba la entrega.
 
-9. Contexto y relevo: AJUSTE INTERINO hasta integrar WOT-2026-369f/387e/232k (fuente: {{FLIGHT_DIR}}/diseno/PROPUESTA_RELEVO_POR_TOKENS_v3_FINAL_20261209_CO289.md, secciones 5 y 10; leela antes, en conflicto manda la fuente). En cada tick el contexto se mide con la orden ctx_tick del bloque de tick y --thread-id {{HILO_PROPIO}}: el now del tramo, no el acumulado; registra la lectura literal. Si eres supervisora, mide tambien a la coordinadora con su thread-id.
+9. Contexto y relevo: En cada tick el contexto se mide con la orden ctx_tick del bloque de tick y --thread-id {{HILO_PROPIO}}: el now del tramo, no el acumulado; registra la lectura literal. Si eres supervisora, mide tambien a la coordinadora con su thread-id.
    Primero LIMITE, basta una: now del tramo mayor o igual que 500000; compactacion; cambio de transcript del hilo (el transcript empieza como «Context handoff»; compruebalo, el tick no lo detecta); o NO_MEDIDO persistente tras reintento en el mismo tick (avisa al usuario; solo coordinadora activa con una lectura valida previa; «sin asistente aun» no cuenta). La coordinadora termina el paso en curso, cierra el HANDOFF, envia RELEVO LISTO y no lanza trabajo propio nuevo.
    Si no, PREPARA con now del tramo mayor o igual que 400000: borrador del HANDOFF, no leer mas RAW enteros y siguiente coordinadora en reposo con latido inerte hasta ACTIVO; SIN Fase A ni RELEVO LISTO.
    Si no, OK. Si ctx_tick dice OK y el now del tramo cumple un umbral, manda la cifra.

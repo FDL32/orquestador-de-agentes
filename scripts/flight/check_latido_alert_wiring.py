@@ -1874,19 +1874,6 @@ def evaluate_latido(  # noqa: C901
                     "orden de reset invalida dentro del bloque versionado",
                 )
             )
-    go_section = bool(re.search(r"GO AL USUARIO|ABIERTA BLOQUEA", text, re.IGNORECASE))
-    if go_section and re.search(
-        r"--event\s+go-\S+|ABIERTA BLOQUEA", text, re.IGNORECASE
-    ):
-        findings.append(
-            _Finding(
-                "V",
-                role,
-                "",
-                "receta GO manual: usa una orden valida --go-id --what --flight-dir --owner; "
-                "no escribas ABIERTA BLOQUEA ni uses --event go-<id>",
-            )
-        )
     orders, problems = extract_orders(text)
     findings.extend(_Finding("V", role, "", problem) for problem in problems)
     evaluated: list[_Order] = []
@@ -1919,20 +1906,6 @@ def evaluate_latido(  # noqa: C901
                     "no escribas ABIERTA ni uses --event go-<id>",
                 )
             )
-    if go_section and not any(
-        o.valid
-        and o.script == "comms_alert.py"
-        and {"--go-id", "--what", "--flight-dir", "--owner"} <= o.flags
-        for o in evaluated
-    ):
-        findings.append(
-            _Finding(
-                "V",
-                role,
-                "",
-                "falta una orden GO valida con --go-id --what --flight-dir --owner",
-            )
-        )
     coverage: list[_Order] = _role_block_coverage(role, text, checker, evaluated)
     used: set[int] = set()
     for script, required, forbidden in inventory[role]:
