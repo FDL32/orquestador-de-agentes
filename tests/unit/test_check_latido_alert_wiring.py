@@ -303,9 +303,12 @@ class Box:
             f"{py} {self.s('comms_alert.py')} --scan --ops-dir {self.ops}",
             f'{py} {self.s("comms_alert.py")} --event clave --level URGENTE --what "x"',
             f"{py} {self.s('flight_stall_check.py')} --ops-dir {self.ops}",
-            f"{py} {self.s('flight_stall_check.py')} --self-check",
+            f"{py} {self.s('flight_stall_check.py')} --self-check --flight-dir {self.flight}",
             f"{py} {self.s('quota_tick.py')} > {self.root / 'quota.txt'}",
-            f"{py} {self.s('check_latido_alert_wiring.py')} --alert",
+            f"{py} {self.s('check_latido_alert_wiring.py')} --alert "
+            f"--roster-path {self.roster} "
+            f"--latido-file coordinadora={self.root / 'c.md'} "
+            f"--latido-file supervisora={self.root / 's.md'}",
             self.trace_order(),
         ]
 

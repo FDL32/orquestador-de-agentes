@@ -368,9 +368,10 @@ def _write_hermetic_latidos(motor_root: Path, root: Path) -> dict[str, Path]:
         f"{python} {scripts / 'comms_alert.py'} --scan --ops-dir {ops}",
         f'{python} {scripts / "comms_alert.py"} --event clave --level URGENTE --what "x" --ops-dir {ops}',
         f"{python} {scripts / 'flight_stall_check.py'} --ops-dir {ops} --flight-dir {ops}",
-        f"{python} {scripts / 'flight_stall_check.py'} --self-check",
+        f"{python} {scripts / 'flight_stall_check.py'} --self-check --flight-dir {ops}",
         f"{python} {scripts / 'quota_tick.py'} --flight-dir {ops} > {root / 'quota.txt'}",
         f"{python} {scripts / 'check_latido_alert_wiring.py'} --alert "
+        f"--roster-path {roster} "
         f"--latido-file coordinadora={coordinator} --latido-file supervisora={supervisor}",
         f"{python} {scripts / 'tick_trace.py'} --ops-dir {ops} --coordinator CO-52 "
         f"--roster-sha12 0123456789ab --guard-rc 0 --quota-rc 0 --quota-summary ok",
