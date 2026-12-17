@@ -223,6 +223,8 @@ La limpieza del Group es condicional: solo se ejecuta cuando no queda ninguna cl
 Cuando un aviso residual incluye `--what`, su valor es solo la frase literal completa y queda limitado a 160 caracteres; describe el aviso y no una autorización.
 Las etiquetas históricas `Go_Relevo_N` y `Go relevo 24h N` se conservan únicamente para reconocer y transportar avisos residuales ya existentes. No se presentan como orden al usuario, no se copian para abrir un relevo y no cambian la autoridad del vuelo.
 
+Como descripcion historica, no como instruccion vigente, ese formato usaba `Go_Relevo_N` con N desde 32, en TEXTO PLANO y FUERA de bloques de codigo, sin espacios finales; las filas del lote b1-b31 usaban el formato anterior `Go relevo 24h N`.
+
 ## Canal externo y frontera C-1
 
 El vuelo puede usar un canal externo de aviso. Su estado visible es uno de estos cuatro:
