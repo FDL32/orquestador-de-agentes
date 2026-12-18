@@ -4452,13 +4452,49 @@ class TestCollectEnvironment:
     def test_unconfigured_core_longpaths_is_declared_as_none(
         self, tmp_path: Path, monkeypatch
     ) -> None:
-        """An absent local Git setting is explicit and never raises."""
+        """An absent local/global Git setting is explicit and never raises."""
         rps = load_runner_module()
         monkeypatch.setattr(rps, "PROJECT_ROOT", tmp_path)
+        empty_global_config = tmp_path / "empty_gitconfig"
+        empty_global_config.write_text("", encoding="utf-8")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_global_config))
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
         verdict_env = rps._collect_verdict_env()
 
         assert verdict_env["core_longpaths"] is None
+
+    def test_global_core_longpaths_is_ignored_when_global_config_is_isolated(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """A true host-like global setting cannot leak into the isolated probe."""
+        rps = load_runner_module()
+        monkeypatch.setattr(rps, "PROJECT_ROOT", tmp_path)
+
+        host_global_config = tmp_path / "host_global_gitconfig"
+        host_global_config.write_text("[core]\n\tlongpaths = true\n", encoding="utf-8")
+        empty_global_config = tmp_path / "empty_gitconfig"
+        empty_global_config.write_text("", encoding="utf-8")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_global_config))
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+        verdict_env = rps._collect_verdict_env()
+
+        assert verdict_env["core_longpaths"] is None
+
+    def test_global_core_longpaths_leaks_without_isolation(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """The unisolated global value is the defect the regression test prevents."""
+        rps = load_runner_module()
+        monkeypatch.setattr(rps, "PROJECT_ROOT", tmp_path)
+
+        global_config = tmp_path / "global_gitconfig"
+        global_config.write_text("[core]\n\tlongpaths = true\n", encoding="utf-8")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+        monkeypatch.delenv("GIT_CONFIG_NOSYSTEM", raising=False)
+
+        assert rps._probe_git_core_longpaths() is True
 
     def test_local_longpaths_routes_share_commit_and_separate_outcomes(
         self, tmp_path: Path, monkeypatch
