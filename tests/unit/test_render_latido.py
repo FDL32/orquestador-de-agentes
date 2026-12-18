@@ -123,6 +123,7 @@ def _from_template_args(
     role: str = "coordinadora",
     template: Path = LATIDO_TEMPLATE,
     powershell: str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    comando_cupo_opcional: str = "",
 ) -> list[str]:
     """Build the complete explicit D2 command-line argument set.
 
@@ -162,7 +163,7 @@ def _from_template_args(
         "--cadencia-min",
         "5",
         "--comando-cupo-opcional",
-        "",
+        comando_cupo_opcional,
         "--out",
         str(out),
     ]
@@ -315,6 +316,28 @@ def _run_wiring_gate(roster: Path, coordinator: Path, supervisor: Path):
     return subprocess.run(command, capture_output=True, check=False)
 
 
+def _run_parity_gate(role: str, latido: Path):
+    """Run the production parity-only gate against one rendered heartbeat.
+
+    Before: ``role`` identifies the rendered heartbeat and ``latido`` is a real
+    output from ``render_latido.py --from-template`` or one of its mutants.
+    During: invoke the checker subprocess with its real ``--parity`` path and
+    the motor root used by this test module.
+    After: return the completed checker process with its literal return code.
+    """
+
+    command = [
+        sys.executable,
+        str(ROOT / "scripts/flight/check_latido_alert_wiring.py"),
+        "--motor-root",
+        str(ROOT),
+        "--parity",
+        "--latido-file",
+        f"{role}={latido}",
+    ]
+    return subprocess.run(command, capture_output=True, check=False)
+
+
 @pytest.mark.parametrize("role_key", ["orquestador", "coordinadora"])
 @pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
 def test_from_template_d01_renders_both_roles_and_roster_keys(
@@ -331,11 +354,79 @@ def test_from_template_d01_renders_both_roles_and_roster_keys(
     assert result.returncode == 0, output
     rendered = out.read_text(encoding="utf-8")
     assert rendered.splitlines()[0] == "ESTADO: VIGENTE"
-    assert rendered.splitlines()[1].startswith("Fuente: plantilla=")
+    assert re.match(r"^\s*<!--\s*GENERADO\b.*-->\s*$", rendered.splitlines()[1])
     assert hashlib.sha256(LATIDO_TEMPLATE.read_bytes()).hexdigest()[:12] in rendered
     assert hashlib.sha256(roster.read_bytes()).hexdigest()[:12] in rendered
     assert "{{" not in rendered
     assert "}}" not in rendered
+
+
+@pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
+def test_from_template_preamble_passes_real_parity_and_rejects_mutants(
+    tmp_path: Path, role: str
+) -> None:
+    """WOT-2026-502: parity accepts only the generated preamble shape.
+
+    Before: the canonical template, roster, and production checker are available.
+    During: render one heartbeat, run real parity, then replace or remove the
+    generated line and run the same checker against each mutated artifact.
+    After: the canonical artifact returns rc 0 and both preamble mutants return
+    rc 1 with the checker reporting the forbidden preamble form.
+    """
+
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / "latido-coordinadora.md"
+    result = _run_from_template(
+        tmp_path,
+        roster,
+        out,
+        role=role,
+        comando_cupo_opcional="quota_tick.py",
+    )
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    rendered = out.read_text(encoding="utf-8")
+    lines = rendered.splitlines(keepends=True)
+    generated_line = lines[1]
+    template_sha12 = hashlib.sha256(LATIDO_TEMPLATE.read_bytes()).hexdigest()[:12]
+    roster_sha12 = hashlib.sha256(roster.read_bytes()).hexdigest()[:12]
+    assert template_sha12 in generated_line
+    assert str(LATIDO_TEMPLATE) in generated_line
+    assert roster_sha12 in generated_line
+    assert str(roster) in generated_line
+    assert f"rol={role}" in generated_line
+    assert "render_latido.py --from-template" in generated_line
+
+    positive = _run_parity_gate(role, out)
+    positive_output = positive.stdout.decode(
+        "utf-8", errors="replace"
+    ) + positive.stderr.decode("utf-8", errors="replace")
+    assert positive.returncode == 0, positive_output
+    assert "parity-check: OK" in positive_output
+
+    old_source = (
+        f"Fuente: plantilla={LATIDO_TEMPLATE} sha12={template_sha12}; "
+        f"roster={roster} sha12={roster_sha12}; rol={role}; "
+        "comando=render_latido.py --from-template\n"
+    )
+    old_source_path = tmp_path / "latido-mutant-old-source.md"
+    old_source_path.write_text(
+        "".join([*lines[:1], old_source, *lines[2:]]), encoding="utf-8"
+    )
+    old_source_result = _run_parity_gate(role, old_source_path)
+    old_source_output = old_source_result.stdout.decode(
+        "utf-8", errors="replace"
+    ) + old_source_result.stderr.decode("utf-8", errors="replace")
+    assert old_source_result.returncode == 1, old_source_output
+    assert "forma no permitida" in old_source_output
+
+    missing_generated_path = tmp_path / "latido-mutant-missing-generated.md"
+    missing_generated_path.write_text("".join(lines[:1] + lines[2:]), encoding="utf-8")
+    missing_generated_result = _run_parity_gate(role, missing_generated_path)
+    missing_generated_output = missing_generated_result.stdout.decode(
+        "utf-8", errors="replace"
+    ) + missing_generated_result.stderr.decode("utf-8", errors="replace")
+    assert missing_generated_result.returncode == 1, missing_generated_output
+    assert "forma no permitida" in missing_generated_output
 
 
 def test_tick_order_missing_required_flag_is_marked_instead_of_emitted(

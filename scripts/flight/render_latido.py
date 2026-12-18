@@ -1526,9 +1526,9 @@ def _render_from_template(args: argparse.Namespace) -> tuple[int, str]:
     rendered = _validate_rendered_tick_orders(rendered)
     roster_sha12 = hashlib.sha256(args.roster.read_bytes()).hexdigest()[:12]
     source = (
-        f"Fuente: plantilla={template} sha12={template_sha12}; "
-        f"roster={args.roster} sha12={roster_sha12}; rol={args.rol}; "
-        "comando=render_latido.py --from-template"
+        "<!-- GENERADO por render_latido.py --from-template; "
+        f"plantilla={template} sha12={template_sha12}; "
+        f"roster={args.roster} sha12={roster_sha12}; rol={args.rol} -->"
     )
     return 0, f"ESTADO: VIGENTE\n{source}\n{rendered}"
 
