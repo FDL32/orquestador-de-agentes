@@ -46,6 +46,24 @@
 | P42 | Toda ficha nueva o revalidada declara carril L E E-r o D con tabla L1-L10 medida segun la norma 502c4e02-cbe5-4e8a-addc-0c41f710bf13 | RATIFICADA | ef7919e9-5f1a-4c9f-90b1-c0bb5dd56a5b | DECISION_USUARIO_TRIAJE_CARRILES_20261128.md | cableada: scripts/check_backlog_admission.py --check-ficha y scripts/backlog_db_compare.py --emit-recibo (WOT-2026-246a) | coordinadora activa | CO, IM, TR |
 | P43 | Pausa temporal de latidos entre el congelado del motor y el push: coordinadora mantenida y espaciada a 30 minutos; supervisora pausada salvo una comprobacion cuando la suite deberia haber terminado; resto de sesiones pausado; con la suite terminada y esperando el push, todos pausados, tambien la coordinadora, y el mensaje del usuario despierta. Pausar con enabled=false sin borrar, anotar quien y cuando reactiva, reactivar todos si la suite sale roja y mantener activa la escucha de Telegram. Excepcion temporal a la cadencia de P21 mientras dura la ventana. Ratificacion y citas de usuario: messageId e1e45557-67a3-4f03-a575-540eb701acfc; 0d60359b-65f3-4912-82ac-e7585e59174a y e21149c9-aeff-4442-9b83-4f9ea86fb469. | RATIFICADA | e1e45557-67a3-4f03-a575-540eb701acfc | PROPUESTA_PAUSA_LATIDOS_20261205.md | NORMA SIN CABLEAR; barrera pendiente: tras el push o una suite roja, reactivar todos los latidos pausados y dejar dueno y hora de reactivacion | usuario | G |
 
+## Objetivo del vuelo
+
+El mecanismo de `scripts/flight/` es producto del motor: crea vuelos, los divide en pipelines y tickets. Hoy esta en la etapa 0 de 6; las etapas posteriores quedan fuera de este inventario.
+
+## Inventario de fuentes de datos del vuelo
+
+Estas son las siete fuentes de datos del vuelo que hoy viven en codigo o en artefactos operativos referenciados por el codigo:
+
+| Fuente | Ubicacion verificada y alcance |
+|---|---|
+| Cuentas preferida y refugio | `scripts/flight/account_cycle.py:24-25` declara `PREFERIDA = "alvarovans"` y `REFUGIO = "brabander"`. |
+| Mapa instancia a cuenta | `scripts/flight/worker_parado_probe.py`, `scripts/flight/resolver_asignacion.py` y `scripts/flight/registry_ops.py:21-24` contienen el mapa y la prosa de cuentas. |
+| Alias dentro de regex | `scripts/flight/flight_stall_check.py:1070` y `scripts/check_high_impact_action_consent.py:128` contienen los alias en expresiones regulares. |
+| Misma expresion en mutaciones | `scripts/flight/mutate_flight_detectors.py:256` conserva la misma expresion en la tabla de mutaciones. |
+| Umbrales de cuota | `flight_roster.json` (artefacto no versionado que vive en el vuelo) respalda los umbrales 92 y 97, junto con las constantes de `scripts/flight/quota_gate.py` y `scripts/flight/flight_stall_check.py`. La comprobacion de deriva vive en `scripts/flight/check_quota_index_drift.py`. |
+| Alias en normas y vistas | La fila P41 de `.agent/rules/common/vuelo_pilares.md:45`, `prompts/vuelo_pilares_views/vista_CO.md`, `prompts/vuelo_pilares_views/vista_IM.md`, `prompts/vuelo_pilares_views/vista_TR.md` y `prompts/orchestrator_child_dispatch_cross_claude.md` reflejan alias y normas de asignacion. |
+| Dependencia del almacen de T3 | Los nueve consumidores operativos verificados son `scripts/flight/check_cell_conformance.py`, `scripts/flight/coordinadora_state.py`, `scripts/flight/flight_stall_check.py`, `scripts/flight/hilo_failed_detector.py`, `scripts/flight/post_relevo_check.py`, `scripts/flight/registry_ops.py`, `scripts/flight/retire_worktree.py`, `scripts/flight/t3_delivery.py` y `scripts/flight/worker_parado_probe.py`. |
+
 ## Precedencia
 
 De mayor a menor:
@@ -53,6 +71,7 @@ De mayor a menor:
 1. Orden del usuario ratificada, con messageId comprobable con user_msgs.py (incluidas las que fijan vigencias provisionales).
 2. Lo que corre: AGENTS.md, los prompts versionados del motor, scripts/flight y sus tests.
 3. flight_roster.json y session_registry.json, SOLO para estado y números (quién es quién, topes, cuentas): son la fuente única de cifras.
+Los alias no tienen respaldo en codigo; este inventario los cita como fuentes distribuidas y no los reimplementa.
 4. Este índice (vuelo_pilares.md).
 5. Normas largas de diseño del vuelo con cabecera ESTADO: VIGENTE.
 6. OPERACION_EN_CURSO, ARRANQUE y LATIDO de cada coordinadora: registran estado y remiten, nunca crean reglas.

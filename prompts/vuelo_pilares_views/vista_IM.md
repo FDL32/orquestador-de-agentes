@@ -1,4 +1,4 @@
-<!-- CANON_SHA256: c2a7eb124cd9eedd3fae7a033d9e49539b726d65f2b8d8fbbe67e754dd65ad56 -->
+<!-- CANON_SHA256: e00a080356e803ec755982fcdd4ee57b6ed60de113bc27e9e0d1687a418d724f -->
 
 | Pilar | Frase | ESTADO | messageId | fuente larga | mecanismo | a quien preguntar | ambito |
 |---|---|---|---|---|---|---|---|
