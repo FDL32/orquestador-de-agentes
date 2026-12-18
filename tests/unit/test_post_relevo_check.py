@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1328,6 +1329,45 @@ def _add_relevo_rows(registry, *, incoming="CO-IN", outgoing="CO-OUT"):
     )
 
 
+def _prepare_transferred_inherited(
+    flight: Path, registry: dict[str, Any], store: Path
+) -> None:
+    """Materialize inherited sessions and their real registry transfer rows."""
+    inherited = next(
+        item for item in registry["sessions"] if item["code"] == "IM-NEW-1"
+    )
+    inherited.update(
+        {
+            "code": "IM-HEREDADO-1",
+            "threadId": "thread-im-heredado-1",
+            "started": "2026-11-16T16:00:00+00:00",
+            "reporta_a": "CO-IN",
+        }
+    )
+    inherited_two = dict(inherited)
+    inherited_two.update({"code": "IM-HEREDADO-2", "threadId": "thread-im-heredado-2"})
+    registry["sessions"] = [
+        item
+        for item in registry["sessions"]
+        if item["code"] not in {"IM-NEW-1", "IM-NEW-2"}
+    ] + [inherited, inherited_two]
+    _write_json(flight / "session_registry.json", registry)
+    _store_thread(store, "thread-co-out", settled=True)
+    _write_jsonl(
+        flight / "registry_changes.jsonl",
+        [
+            {
+                "change": "traspaso",
+                "detail": (
+                    f"code={code} reporta_a CO-OUT -> CO-IN "
+                    f"mensaje_id=traspaso-{code}-CO-IN"
+                ),
+            }
+            for code in ("IM-HEREDADO-1", "IM-HEREDADO-2")
+        ],
+    )
+
+
 def test_asiento_sin_drenar_alerts_when_outgoing_is_settled_without_drainage(
     tmp_path, monkeypatch, _t3_store
 ):
@@ -1678,10 +1718,19 @@ def test_non_supervisora_parent_still_counts_as_coordinator_capacity(
     assert any("TR-NORMAL-PARENT" in reason for reason in result.reasons)
 
 
-def test_traspaso_sin_aviso_requires_enviado_to_exact_thread_id(
-    tmp_path, monkeypatch, _t3_store
+@pytest.mark.parametrize(
+    "invalid_overrides",
+    [
+        {"a": "thread-wrong"},
+        {"resultado": "fallido"},
+        {"mensaje_id": "traspaso-IM-HEREDADO-CO-IN-incorrecto"},
+        {"a": None},
+    ],
+)
+def test_traspaso_sin_aviso_requires_valid_notice_row(
+    tmp_path, monkeypatch, _t3_store, invalid_overrides
 ):
-    """D-04/H8: a wrong destination is not a valid transfer notice."""
+    """D-04/H8: every transfer notice field must match the real recipient."""
     module = _load_module()
     flight, ops, backlog, registry = _fixture(tmp_path)
     _add_relevo_rows(registry)
@@ -1696,17 +1745,13 @@ def test_traspaso_sin_aviso_requires_enviado_to_exact_thread_id(
     )
     _write_json(flight / "session_registry.json", registry)
     _store_thread(_t3_store, "thread-co-out", settled=True)
-    (ops / "comms_ledger.jsonl").write_text(
-        json.dumps(
-            {
-                "mensaje_id": "traspaso-IM-HEREDADO-CO-IN",
-                "a": "thread-wrong",
-                "resultado": "enviado",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    row = {
+        "mensaje_id": "traspaso-IM-HEREDADO-CO-IN",
+        "a": "thread-im-heredado",
+        "resultado": "enviado",
+    }
+    row.update(invalid_overrides)
+    _write_jsonl(ops / "comms_ledger.jsonl", [row])
     _write_jsonl(
         flight / "registry_changes.jsonl",
         [
@@ -1731,61 +1776,55 @@ def test_traspaso_sin_aviso_requires_enviado_to_exact_thread_id(
     assert pending[1]["level"] == "AVISO"
 
 
-def test_heredados_traspasados_y_avisados_no_trigger_created_after(
-    tmp_path, monkeypatch, _t3_store
+@pytest.mark.parametrize("ledger_side", ["flight", "ops"])
+@pytest.mark.parametrize("malformed_line", ["not-json\n", "[]\n"])
+def test_malformed_transfer_ledger_fails_closed(
+    tmp_path, monkeypatch, _t3_store, ledger_side, malformed_line
 ):
-    """D-04/H7: transferred inherited capacity satisfies the post-ACTIVE check."""
+    """D-04/H8: malformed ledger content remains a measurement error anywhere."""
     module = _load_module()
     flight, ops, backlog, registry = _fixture(tmp_path)
     _add_relevo_rows(registry)
-    inherited = next(
-        item for item in registry["sessions"] if item["code"] == "IM-NEW-1"
-    )
-    inherited.update(
-        {
-            "code": "IM-HEREDADO-1",
-            "threadId": "thread-im-heredado-1",
-            "started": "2026-11-16T16:00:00+00:00",
-            "reporta_a": "CO-IN",
-        }
-    )
-    inherited_two = dict(inherited)
-    inherited_two.update({"code": "IM-HEREDADO-2", "threadId": "thread-im-heredado-2"})
-    registry["sessions"] = [
-        item
-        for item in registry["sessions"]
-        if item["code"] not in {"IM-NEW-1", "IM-NEW-2"}
-    ] + [inherited, inherited_two]
-    _write_json(flight / "session_registry.json", registry)
-    _store_thread(_t3_store, "thread-co-out", settled=True)
-    (ops / "comms_ledger.jsonl").write_text(
-        "\n".join(
-            json.dumps(
-                {
-                    "mensaje_id": f"traspaso-{code}-CO-IN",
-                    "a": thread_id,
-                    "resultado": "enviado",
-                }
-            )
+    _prepare_transferred_inherited(flight, registry, _t3_store)
+    ledger_dir = flight if ledger_side == "flight" else ops
+    if ledger_side == "flight":
+        (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    (ledger_dir / "comms_ledger.jsonl").write_text(malformed_line, encoding="utf-8")
+    monkeypatch.setattr(module, "_alert", lambda *args, **kwargs: 0)
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 2
+    assert "no medible" in result.message
+
+
+@pytest.mark.parametrize(
+    ("ledger_location", "same_dir"),
+    [("flight", False), ("ops", False), ("flight", True)],
+)
+def test_heredados_traspasados_y_avisados_no_trigger_created_after(
+    tmp_path, monkeypatch, _t3_store, ledger_location, same_dir
+):
+    """D-04/H7: either ledger, including one shared path, satisfies the notice."""
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    _prepare_transferred_inherited(flight, registry, _t3_store)
+    (ops / "comms_ledger.jsonl").write_text("", encoding="utf-8")
+    effective_ops = flight if same_dir else ops
+    ledger_dir = flight if same_dir or ledger_location == "flight" else ops
+    _write_jsonl(
+        ledger_dir / "comms_ledger.jsonl",
+        [
+            {
+                "mensaje_id": f"traspaso-{code}-CO-IN",
+                "a": thread_id,
+                "resultado": "enviado",
+            }
             for code, thread_id in (
                 ("IM-HEREDADO-1", "thread-im-heredado-1"),
                 ("IM-HEREDADO-2", "thread-im-heredado-2"),
             )
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    _write_jsonl(
-        flight / "registry_changes.jsonl",
-        [
-            {
-                "change": "traspaso",
-                "detail": (
-                    f"code={code} reporta_a CO-OUT -> CO-IN "
-                    f"mensaje_id=traspaso-{code}-CO-IN"
-                ),
-            }
-            for code in ("IM-HEREDADO-1", "IM-HEREDADO-2")
         ],
     )
     calls = []
@@ -1793,7 +1832,9 @@ def test_heredados_traspasados_y_avisados_no_trigger_created_after(
         module, "_alert", lambda *args, **kwargs: calls.append((args, kwargs)) or 0
     )
 
-    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+    result = module.evaluate(
+        flight, effective_ops, backlog, now="2026-11-16T17:20:00+00:00"
+    )
 
     assert result.rc == 0
     assert "sin IM/TR creados tras el ACTIVO" not in result.message

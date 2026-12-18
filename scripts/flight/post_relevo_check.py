@@ -528,7 +528,7 @@ def _outgoing_code(registry: dict, incoming: dict, roster: dict) -> str | None:
 def _read_comms_ledger(path: Path) -> list[dict]:
     """Read the send ledger used to verify transfer notices.
 
-    Before: ``path`` is the operations-directory communications ledger.
+    Before: ``path`` is a flight or operations-directory communications ledger.
     During: parse every non-empty JSON line and reject malformed content.
     After: return rows in append order or raise a measurement error; no file
         is created when the ledger is absent.
@@ -777,7 +777,11 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
                         + ", ".join(sorted(str(code) for code in pending)),
                     )
                 )
-            notice_rows = _read_comms_ledger(ops_dir / "comms_ledger.jsonl")
+            flight_ledger_path = flight_dir / "comms_ledger.jsonl"
+            ops_ledger_path = ops_dir / "comms_ledger.jsonl"
+            notice_rows = _read_comms_ledger(flight_ledger_path)
+            if flight_ledger_path.resolve() != ops_ledger_path.resolve():
+                notice_rows.extend(_read_comms_ledger(ops_ledger_path))
             missing_notices = []
             for item in sessions:
                 code = item.get("code")
