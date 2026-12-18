@@ -37,7 +37,6 @@ LEGACY_QUEUE_MOTIVES = (
     "SIN_BRIEF",
     "FLT_NO_DISJUNTO",
     "TOPE_ALCANZADO",
-    "SIN_GO",
     "BUILDER_O_LENTE_VIVO",
     "CUPO",
     "OTRO",
@@ -85,7 +84,7 @@ def parse_queue_motive(raw: object) -> dict[str, object] | None:  # noqa: C901
     """Parse one legacy or EAP queue motive without conflating projections.
 
     Before: ``raw`` is an untrusted ``--cola-motivo`` value.
-    During: match the ten bare legacy values first, then apply the canonical
+    During: match the nine bare legacy values first, then apply the canonical
         eight-action grammar and its required argument counts.
     After: return a projection/action/arguments mapping or ``None`` for every
         unknown, legacy-as-EAP, missing-argument, or surplus-argument form.

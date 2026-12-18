@@ -5806,9 +5806,7 @@ def _check_telegram_channel(ca, a):
 
 _DECISION_PREFIX = "DECISION_USUARIO_PENDIENTE:"
 _PARADA_PREFIX = "PARADA_PIPELINE:"
-_PARADA_CLASES = frozenset(
-    {"ronda_agotada", "bloqueo_espera_decision", "relevo_sin_go"}
-)
+_PARADA_CLASES = frozenset({"ronda_agotada", "bloqueo_espera_decision"})
 _DECISION_Q_RE = re.compile(r"(?<![A-Za-z0-9])#q(?P<id>[0-9a-fA-F]{32})(?![0-9a-fA-F])")
 _DECISION_UUID_RE = re.compile(
     r"(?<![0-9A-Za-z])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-"

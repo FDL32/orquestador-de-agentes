@@ -405,7 +405,7 @@ def test_tick_trace_schema_v2_cola_despachable(tmp_path: Path) -> None:
         "--cola-despachable",
         "2",
         "--cola-motivo",
-        "SIN_GO",
+        "OTRO",
         "--gate-rc",
         "0",
         "--quota-accounts",
@@ -416,21 +416,37 @@ def test_tick_trace_schema_v2_cola_despachable(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     record = read_lines(tmp_path)[0]
     assert record["v"] == 2
-    assert record["cola_despachable"] == 2 and record["cola_motivo"] == "SIN_GO"
+    assert record["cola_despachable"] == 2 and record["cola_motivo"] == "OTRO"
     assert record["gate_rc"] == 0 and record["destino"] == "IM-42"
     assert record["unmeasured"] == {}
+
+
+def test_tick_trace_cli_rejects_retired_sin_go_without_writing(tmp_path: Path) -> None:
+    """The retired SIN_GO motive is rejected before the append-only write."""
+    result = run_trace(
+        tmp_path,
+        *measured_args(),
+        "--cola-despachable",
+        "2",
+        "--cola-motivo",
+        "SIN_GO",
+    )
+
+    assert result.returncode == 2
+    assert "TICK_TRACE error" in result.stdout
+    assert not (tmp_path / "tick_trace.jsonl").exists()
 
 
 def test_wot184i_m01_canonical_queue_motive_projections_and_grammar(
     tmp_path: Path,
 ) -> None:
-    """m-01: one canonical table exposes eight EAP forms and ten legacy values."""
+    """m-01: one canonical table exposes eight EAP forms and nine legacy values."""
     spec = importlib.util.spec_from_file_location("tick_trace_184i", SCRIPT)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    assert len(module.LEGACY_QUEUE_MOTIVES) == 10
+    assert len(module.LEGACY_QUEUE_MOTIVES) == 9
     assert set(module.EAP_QUEUE_MOTIVES) == {
         "IM_LANZADO",
         "TR_LANZADO",
@@ -452,7 +468,8 @@ def test_wot184i_m01_canonical_queue_motive_projections_and_grammar(
         "NO_MEDIDO fuente_ausente",
     }
     assert all(module.parse_queue_motive(value) is not None for value in valid)
-    assert module.parse_queue_motive("SIN_GO")["projection"] == "legacy"
+    assert module.parse_queue_motive("OTRO")["projection"] == "legacy"
+    assert module.parse_queue_motive("SIN_GO") is None
     for invalid in (
         "SIN_FICHA",
         "DESCONOCIDO",
@@ -515,6 +532,20 @@ def test_tick_trace_v1_is_read_as_queue_not_declared(tmp_path: Path) -> None:
     spec.loader.exec_module(loaded)
     records = loaded.read_records(tmp_path)
     assert records[0]["v"] == 1 and records[0].get("cola_despachable") is None
+
+
+def test_tick_trace_read_records_preserves_retired_sin_go(tmp_path: Path) -> None:
+    """Historical SIN_GO records remain readable without current-value validation."""
+    trace = tmp_path / "tick_trace.jsonl"
+    historical = {"v": 2, "cola_despachable": 1, "cola_motivo": "SIN_GO"}
+    trace.write_text(json.dumps(historical) + "\n", encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location("tick_trace_historical", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+
+    assert loaded.read_records(tmp_path) == [historical]
 
 
 def test_tick_trace_quota_missing_account_roundtrip(tmp_path: Path) -> None:

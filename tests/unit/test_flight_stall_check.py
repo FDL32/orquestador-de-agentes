@@ -3126,7 +3126,8 @@ def test_wot184i_m01_flight_imports_the_single_queue_motive_projection(box):
         box.m.QUEUE_MOTIVES
     ) == set(tick_trace.QUEUE_MOTIVES)
     assert set(box.m.EAP_QUEUE_MOTIVES) == set(tick_trace.EAP_QUEUE_MOTIVES)
-    assert box.m.parse_queue_motive("SIN_GO")["projection"] == "legacy"
+    assert box.m.parse_queue_motive("OTRO")["projection"] == "legacy"
+    assert box.m.parse_queue_motive("SIN_GO") is None
 
 
 @pytest.mark.parametrize(
@@ -3264,12 +3265,13 @@ def test_wot184i_m04_im_streak_and_tr_lane_are_independent(box, monkeypatch):
 
 
 def test_wot184i_m05_legacy_queue_reason_and_v1_behavior_are_preserved(box):
-    """m-05: legacy reasons remain unchanged and v1 trace records stay readable."""
+    """m-05: retired reasons downgrade and v1 trace records stay readable."""
     box.m.CFG = types.SimpleNamespace(ops=box.ops, tick_trace=None, quota_soft=90)
     assert box.m._queue_reason({"cola_motivo": "SIN_GO"}) == (
-        "SIN_GO",
+        "OTRO",
         "motivo SIN_GO",
     )
+    assert box.m._queue_reason({"cola_motivo": "OTRO"}) == ("OTRO", "motivo OTRO")
     trace = box.ops / "tick_trace.jsonl"
     trace.write_text(
         json.dumps({"v": 1, "ts": "2026-12-09T10:00:00+00:00"}) + "\n", encoding="utf-8"
@@ -8367,7 +8369,7 @@ def test_wot2026_141a_parse_parada_pipeline_clases(box):
 
 @pytest.mark.parametrize(
     "clase",
-    ["ronda_agotada", "bloqueo_espera_decision", "relevo_sin_go"],
+    ["ronda_agotada", "bloqueo_espera_decision"],
 )
 def test_wot2026_141a_parada_pipeline_escalada_por_clave(box, monkeypatch, clase):
     """m-05: cada clase válida emite su propio evento urgente."""
@@ -8388,11 +8390,11 @@ def test_wot2026_141a_parada_pipeline_escalada_por_clave(box, monkeypatch, clase
 
 
 def test_wot2026_141a_parada_pipeline_resuelve_por_clave(box, monkeypatch):
-    """m-06: un marcador desaparecido se resuelve en el segundo tick legible."""
-    key = "clave-relevo"
+    """m-06: un marcador valido desaparecido se resuelve en el segundo tick legible."""
+    key = "clave-ronda"
     _wot248d_prepare(
         box,
-        f"PARADA_PIPELINE: {key} | relevo_sin_go | detalle=texto",
+        f"PARADA_PIPELINE: {key} | ronda_agotada | detalle=texto",
     )
     monkeypatch.setattr(box.ca, "telegram_activation_present", lambda: True)
     monkeypatch.setattr(box.ca, "telegram_channel_status", lambda: "ACTIVO")
@@ -8409,11 +8411,15 @@ def test_wot2026_141a_parada_pipeline_resuelve_por_clave(box, monkeypatch):
 
 
 def test_wot2026_141a_parada_pipeline_malformada_es_aviso(box, monkeypatch):
-    """m-07: una clase desconocida solo emite el aviso malformado."""
+    """m-07: the retired relevo_sin_go class only emits the malformed warning."""
     _wot248d_prepare(
         box,
-        "PARADA_PIPELINE: clave-mala | clase_inventada | detalle=texto",
+        "PARADA_PIPELINE: clave-mala | relevo_sin_go | detalle=texto",
     )
+    parsed = box.m._parse_parada_pipeline_line(
+        "PARADA_PIPELINE: clave-mala | relevo_sin_go | detalle=texto"
+    )
+    assert parsed["malformed"] is True
     (box.flight / "diseno" / "HANDOFF_CO-0_a_siguiente_20261201.md").write_text(
         "ESTADO: VIGENTE (recibido)\n# sin parada\n", encoding="utf-8"
     )
