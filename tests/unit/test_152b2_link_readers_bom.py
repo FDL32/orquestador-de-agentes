@@ -652,7 +652,7 @@ NOT_THE_LINK = {
 # 225 -> 226: WOT-2026-394a added scripts/flight/next_reset_runat.py (clean file: it never names motor_destination_link, so no new exemption).
 # 226 -> 227: WOT-2026-550 added scripts/check_ensemble_health.py (clean file: it
 # never names motor_destination_link, so no new exemption).
-# 226 first-level scripts are present in this checkout; the WOT-2026-370i
+# 227 first-level scripts are present in this checkout; the WOT-2026-370i
 # addition is included in that measured count and is clean (it never names
 # motor_destination_link, so no new exemption is needed).
 SCRIPTS_COUNT = 227

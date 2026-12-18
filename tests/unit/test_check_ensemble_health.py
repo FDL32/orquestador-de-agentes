@@ -185,8 +185,9 @@ def test_d06_fetches_one_models_catalog_per_provider():
     assert len(result["vivos"]) == 2
 
 
-def test_d07_default_is_read_only(tmp_path):
-    ensemble_dir = tmp_path / ".agent" / "runtime" / "ensemble"
+def test_d07_default_is_read_only(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    ensemble_dir = Path(".agent") / "runtime" / "ensemble"
     ensemble_dir.mkdir(parents=True)
     scorecard = ensemble_dir / "scorecard.jsonl"
     backend_status = ensemble_dir / "backend_status.json"
@@ -212,7 +213,7 @@ def test_d07_default_is_read_only(tmp_path):
     }
 
 
-def test_d08_unreadable_registry_returns_rc2(monkeypatch, capsys):
+def test_d08_unreadable_registry_returns_rc2(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(
         health,
         "load_motor_config",
@@ -223,6 +224,16 @@ def test_d08_unreadable_registry_returns_rc2(monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
     monkeypatch.setattr(health, "load_motor_config", lambda: {"ensemble_profiles": []})
+    assert health.main([]) == 2
+    assert capsys.readouterr().out == ""
+
+    missing_registry = tmp_path / "missing" / "agents.json"
+    assert not missing_registry.exists()
+
+    def load_missing_registry():
+        raise FileNotFoundError(2, "No such file or directory", str(missing_registry))
+
+    monkeypatch.setattr(health, "load_motor_config", load_missing_registry)
     assert health.main([]) == 2
     assert capsys.readouterr().out == ""
 
@@ -245,7 +256,15 @@ def test_d09_output_is_optional_identical_and_write_errors_are_rc2(
 ):
     config = _config(("healthy", "provider", "model", "BA1", True))
     monkeypatch.setattr(health, "load_motor_config", lambda: config)
+    monkeypatch.setattr(
+        health._dispatch,
+        "_fetch_models_for_group",
+        lambda names, *, config, timeout: {
+            config["ensemble_profiles"][name]["model"] for name in names
+        },
+    )
     monkeypatch.setattr(health, "_default_transport", lambda: lambda *_args: "ok")
+    monkeypatch.chdir(tmp_path)
 
     assert health.main([]) == 0
     stdout_payload = capsys.readouterr().out
