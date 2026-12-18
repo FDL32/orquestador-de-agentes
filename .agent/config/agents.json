@@ -3388,7 +3388,7 @@
         {
           "tipo": "t3_session",
           "familia": "claude",
-          "nivel": "alto",
+          "nivel": "medio",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-5",
           "effort": "medium",
@@ -3398,7 +3398,7 @@
           }
         }
       ],
-      "nivel": "alto",
+      "nivel": "medio",
       "refugio": [
         {
           "backend_key": "BA05",
