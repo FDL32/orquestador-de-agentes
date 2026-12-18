@@ -253,17 +253,17 @@ def _materialize_template_latido(tmp_path: Path, output: Path) -> None:
     ]
     result = subprocess.run(command, capture_output=True, check=False)
     assert result.returncode == 0, result.stdout.decode("utf-8", errors="replace")
-    # The parity CLI requires this envelope; the renderer currently omits it.
-    rendered = output.read_text(encoding="utf-8")
-    rendered = rendered.replace("Fuente: ", "# Fuente: ", 1)
-    output.write_text(
-        rendered.replace(
-            "ESTADO: VIGENTE\n",
-            "ESTADO: VIGENTE\n<!-- GENERADO por test -->\n",
-            1,
-        ),
-        encoding="utf-8",
-    )
+
+
+def test_wot502b_materialized_latido_has_single_generated_marker(tmp_path):
+    """The complete materialized heartbeat contains one generated marker."""
+    flight, _ops, _backlog, _registry = _fixture(tmp_path)
+    output = _design(flight) / "LATIDO_CO-IN_v1_20261213.md"
+
+    _materialize_template_latido(tmp_path, output)
+
+    content = output.read_text(encoding="utf-8")
+    assert content.count("<!-- GENERADO") == 1
 
 
 def _design(flight: Path) -> Path:
