@@ -22,6 +22,9 @@ After:
 Usage:
     python scripts/tools/run_and_exit.py [--tail N] -- <cmd> [args...]
 
+Bare ``python``, ``python.exe``, ``python3``, and ``python3.exe`` commands run
+with the same interpreter as this wrapper (``sys.executable``). To use a
+different interpreter, pass its absolute or relative path with a separator.
 Prefer this over ``<cmd> | tail`` + ``$?`` whenever you need the exit code of a
 command whose output you also want to skim.
 """
@@ -32,6 +35,39 @@ import argparse
 import contextlib
 import subprocess
 import sys
+
+
+_PYTHON_ALIASES = frozenset({"python", "python.exe", "python3", "python3.exe"})
+
+
+def _resolve_command(cmd: list[str]) -> list[str]:
+    """Resolve bare Python aliases to the interpreter running this wrapper.
+
+    Before:
+        A command may name ``python`` or ``python3`` without selecting the
+        interpreter that is executing this wrapper.
+
+    During:
+        Copy the command and replace only the four bare Python aliases,
+        comparing case-insensitively. Any executable containing a path
+        separator remains literal.
+
+    After:
+        Return an argv list whose selected Python alias is ``sys.executable``;
+        all other commands and the input list remain unchanged.
+    """
+    resolved = list(cmd)
+    if not resolved:
+        return resolved
+
+    executable = resolved[0]
+    if (
+        "/" not in executable
+        and "\\" not in executable
+        and executable.casefold() in _PYTHON_ALIASES
+    ):
+        resolved[0] = sys.executable
+    return resolved
 
 
 def _emit_line(stream, text):
@@ -67,12 +103,15 @@ def _emit_line(stream, text):
 def run_and_exit(cmd: list[str], tail: int = 20) -> int:
     """Run cmd as one process; print tail lines + real exit code; return it.
 
+    Bare Python aliases use ``sys.executable``; use a path containing a
+    separator when a different interpreter is required.
     Never reads a downstream consumer's exit: the returned code is the command's
     own ``returncode``.
     """
     if not cmd:
         print("[run-and-exit] ERROR: no command given", file=sys.stderr)
         return 2
+    cmd = _resolve_command(cmd)
     try:
         proc = subprocess.run(  # noqa: S603 - explicit argv, no shell
             cmd,

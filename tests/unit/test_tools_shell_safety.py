@@ -63,6 +63,47 @@ def test_reports_zero_for_success(capsys):
     assert "[run-and-exit] exit_code: 0" in out
 
 
+def test_resolves_only_bare_python_aliases():
+    aliases = ["python", "python.exe", "python3", "python3.exe", "PYTHON.EXE"]
+    for alias in aliases:
+        assert run_and_exit._resolve_command([alias, "-c", "pass"]) == [
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+
+    untouched = [
+        "git",
+        str(Path(sys.executable).resolve()),
+        "tools/python",
+        "./python",
+    ]
+    for executable in untouched:
+        command = [executable, "-c", "pass"]
+        assert run_and_exit._resolve_command(command) == command
+
+
+def test_bare_python_uses_wrapper_interpreter_even_with_fake_path(monkeypatch, capsys):
+    real_run = subprocess.run
+
+    def fake_path_run(cmd, **kwargs):
+        if cmd[0] == "python":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="fake-path-python\n", stderr=""
+            )
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(run_and_exit.subprocess, "run", fake_path_run)
+
+    # Without alias resolution, the fake PATH output makes this assertion fail.
+    rc = run_and_exit.run_and_exit(
+        ["python", "-c", "import sys; print(sys.executable)"]
+    )
+
+    assert rc == 0
+    assert str(sys.executable) in capsys.readouterr().out
+
+
 def test_tail_limits_output(capsys):
     code = "for i in range(100): print(i)"
     run_and_exit.run_and_exit([sys.executable, "-c", code], tail=3)
