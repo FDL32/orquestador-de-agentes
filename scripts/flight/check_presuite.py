@@ -210,14 +210,20 @@ def _range_spec(root: Path) -> str:
     return f"{remote_ref}..HEAD"
 
 
-def _ps0b_role_gate(root: Path, motor_root: Path) -> tuple[int, str]:
+def _ps0b_role_gate(
+    root: Path,
+    motor_root: Path,
+    repo: str = "motor",
+    state: dict[str, Any] | None = None,
+) -> tuple[int, str]:
     """Measure the active role marker without inventing a process identity.
 
     Before: ``root`` is the checkout under test and ``motor_root`` contains the
         canonical role-gate implementation.
     During: read the controller-owned TURN projection and reuse its evaluator.
-    After: return GREEN for an explicit Manager/exemption, FAIL for an explicit
-        non-Manager role, or NO_VERIFICABLE when no role marker is readable.
+    After: return GREEN for an explicit Manager/exemption, DECLARADO for the
+        closed destination role exception, FAIL for an explicit non-Manager
+        role, or NO_VERIFICABLE when no role marker is readable.
     """
     try:
         gate = _load_script(
@@ -236,6 +242,28 @@ def _ps0b_role_gate(root: Path, motor_root: Path) -> tuple[int, str]:
         if role is None:
             return 3, f"role-gate: NO_VERIFICABLE marker unreadable: {turn_path}"
         allowed, reason = gate.evaluate_role_gate(root, env=dict(os.environ))
+        if not allowed and repo == "destino" and role.upper() == "BUILDER":
+            pipeline_id = state.get("pipeline_id") if isinstance(state, dict) else None
+            sha_by_repo = state.get("sha_by_repo") if isinstance(state, dict) else None
+            motor_sha = (
+                sha_by_repo.get("motor") if isinstance(sha_by_repo, dict) else None
+            )
+            if (
+                isinstance(pipeline_id, str)
+                and pipeline_id
+                and isinstance(motor_sha, str)
+            ):
+                declaration = declared_phase.load_and_validate(
+                    root,
+                    pipeline_id,
+                    declared_phase.PS0B_ROLE_PHASE,
+                    motor_sha,
+                )
+                if declaration.ok:
+                    return (
+                        0,
+                        "role-gate: DECLARADO repo=destino scope=PS0b-role",
+                    )
         return (0 if allowed else 1), f"role-gate: {reason}"
     except (OSError, ImportError, AttributeError) as exc:
         return 3, f"role-gate: NO_VERIFICABLE ({type(exc).__name__}: {exc})"
@@ -286,7 +314,12 @@ def _ps0b_foreign_pytest(root: Path, motor_root: Path) -> tuple[int, str]:
         return 3, f"foreign-pytest: NO_VERIFICABLE ({type(exc).__name__}: {exc})"
 
 
-def _ps0b_observations(root: Path, motor_root: Path) -> tuple[int, str]:
+def _ps0b_observations(
+    root: Path,
+    motor_root: Path,
+    repo: str = "motor",
+    state: dict[str, Any] | None = None,
+) -> tuple[int, str]:
     """Measure all five PS0b conditions and preserve each individual result."""
     checks: list[tuple[str, int, str]] = []
     env_bad = [
@@ -301,7 +334,7 @@ def _ps0b_observations(root: Path, motor_root: Path) -> tuple[int, str]:
             else "GREEN absent encoding variables",
         )
     )
-    role_rc, role_text = _ps0b_role_gate(root, motor_root)
+    role_rc, role_text = _ps0b_role_gate(root, motor_root, repo, state)
     checks.append(("role-gate", role_rc, role_text))
     lock_rc, lock_text = _ps0b_lock_check(root, motor_root)
     checks.append(("pytest-lock", lock_rc, lock_text))
@@ -723,7 +756,7 @@ def _step_commands(
     """
     result: dict[str, tuple[int, str, float]] = {}
     result["PS0a"] = _ps0a_observation(repo, root, sha, state)
-    ps0b_rc, ps0b_text = _ps0b_observations(root, motor_root)
+    ps0b_rc, ps0b_text = _ps0b_observations(root, motor_root, repo, state)
     result["PS0b"] = (ps0b_rc, ps0b_text, 0.0)
 
     auth = _load_script(
@@ -785,8 +818,8 @@ def _step_commands(
     result["PS6a"] = _ps6a_observation(repo, root)
     result["PS6b"] = _ps6b_observation(state, repo=repo)
     result["PS6c"] = (
-        1 if result["PS6b"][0] == 1 else 0,
-        "rojo conocido bloquea S" if result["PS6b"][0] == 1 else "sin rojo conocido",
+        1 if result["PS6b"][0] != 0 else 0,
+        "rojo conocido bloquea S" if result["PS6b"][0] != 0 else "sin rojo conocido",
         0.0,
     )
     result["PS7"] = _cold_imports(motor_root)
@@ -972,11 +1005,12 @@ def _ps6b_observation(  # noqa: C901
         un cruce inconsistente; devolver GREEN para una corrida verde coherente,
         FAIL para un rojo coherente, y NO_VERIFICABLE solo sin fuentes.
     """
+    identity = f"repo={repo}"
     if not isinstance(state, dict):
-        return 3, PS6B_NO_SOURCE_MESSAGE, 0.0
+        return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
     raw_sources = state.get("ps6b_sources")
     if not isinstance(raw_sources, list) or not raw_sources:
-        return 3, PS6B_NO_SOURCE_MESSAGE, 0.0
+        return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
 
     sources: list[Path] = []
     for source in raw_sources:
@@ -984,15 +1018,19 @@ def _ps6b_observation(  # noqa: C901
             sources.append(Path(source))
             continue
         if not isinstance(source, dict):
-            return 1, "PS6b FAIL: fuente anterior ilegible", 0.0
+            return 1, f"PS6b FAIL ({identity}): fuente anterior ilegible", 0.0
         tree = source.get("delivery_tree", source)
         if isinstance(tree, dict):
-            tree = tree.get(repo)
+            tree = tree.get("motor")
         if not isinstance(tree, str) or not tree.strip():
-            return 1, "PS6b FAIL: delivery_tree de fuente ilegible", 0.0
+            return (
+                1,
+                f"PS6b FAIL ({identity}): delivery_tree.motor de fuente ilegible",
+                0.0,
+            )
         sources.append(Path(tree))
     if not sources:
-        return 1, "PS6b FAIL: fuentes PS6b ilegibles", 0.0
+        return 1, f"PS6b FAIL ({identity}): fuentes PS6b ilegibles", 0.0
 
     for delivery in sources:
         last_run = delivery / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
@@ -1007,17 +1045,21 @@ def _ps6b_observation(  # noqa: C901
             ]
             log_text = log.read_text(encoding="utf-8")
         except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
-            return 1, f"PS6b FAIL: fuente ilegible: {delivery}", 0.0
+            return 1, f"PS6b FAIL ({identity}): fuente ilegible: {delivery}", 0.0
         if not isinstance(stamp, dict) or not all(
             isinstance(row, dict) for row in rows
         ):
-            return 1, f"PS6b FAIL: fuente ilegible: {delivery}", 0.0
+            return 1, f"PS6b FAIL ({identity}): fuente ilegible: {delivery}", 0.0
         if (
             stamp.get("status") != "finished"
             or stamp.get("level") != "all"
             or not _ps6b_is_default_discovery(stamp)
         ):
-            return 1, "PS6b FAIL: last-run no es corrida canónica", 0.0
+            return (
+                1,
+                f"PS6b FAIL ({identity}): last-run no es corrida canónica",
+                0.0,
+            )
         matching = [
             row
             for row in rows
@@ -1029,26 +1071,38 @@ def _ps6b_observation(  # noqa: C901
             and row.get("finished_at") == stamp.get("finished_at")
         ]
         if len(matching) != 1:
-            return 1, "PS6b FAIL: fila canónica no casa con last-run", 0.0
+            return (
+                1,
+                f"PS6b FAIL ({identity}): fila canónica no casa con last-run",
+                0.0,
+            )
         row = matching[0]
         row_failed = row.get("failed_test_ids") or []
         if not isinstance(row_failed, list) or any(
             not isinstance(node_id, str) for node_id in row_failed
         ):
-            return 1, "PS6b FAIL: failed_test_ids ilegible", 0.0
+            return 1, f"PS6b FAIL ({identity}): failed_test_ids ilegible", 0.0
         log_failed = [
             line.split()[1]
             for line in log_text.splitlines()
             if line.startswith("FAILED ") and len(line.split()) >= 2
         ]
         if log_failed != row_failed:
-            return 1, "PS6b FAIL: last-run.log no casa con la fila canónica", 0.0
+            return (
+                1,
+                f"PS6b FAIL ({identity}): last-run.log no casa con la fila canónica",
+                0.0,
+            )
         if row.get("exit_code") == 1 and row_failed:
-            return 1, f"rojo conocido no resuelto: {len(row_failed)} tests", 0.0
+            return (
+                1,
+                f"rojo conocido no resuelto ({identity}): {len(row_failed)} tests",
+                0.0,
+            )
         if row.get("exit_code") != 0:
-            return 1, "PS6b FAIL: fila canónica no verde", 0.0
-        return 0, "GREEN: fila canónica y last-run.log coinciden", 0.0
-    return 3, PS6B_NO_SOURCE_MESSAGE, 0.0
+            return 1, f"PS6b FAIL ({identity}): fila canónica no verde", 0.0
+        return 0, f"GREEN: {identity}; fila canónica y last-run.log coinciden", 0.0
+    return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
 
 
 def _ps6b_is_default_discovery(record: dict[str, Any]) -> bool:

@@ -1,4 +1,4 @@
-"""Load and validate the temporary human declaration for K or L2.
+"""Load and validate temporary human declarations for closeout phases.
 
 Before: a destination pipeline may contain one canonical declaration artifact
 for phase K or L2 when its automatic guard is unavailable.
@@ -24,10 +24,20 @@ SCHEMA = "pipeline-phase-declaration-v1"
 PHASE_GUARDS = {
     "K": "check_retro_p13.py",
     "L2": "check_pipeline_residues.py",
+    "PS0b-role": "check_manager_role_for_suite.py",
 }
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 MARKER_IDS = {"tbd", "todo", "unknown", "none", "null"}
+PS0B_ROLE_PHASE = "PS0b-role"
+PS0B_ROLE_REPO = "destino"
+PS0B_ROLE_SCOPE = "PS0b-role"
+PS0B_ROLE_MESSAGE_IDS = frozenset(
+    {
+        "6f9da5e3-455c-41de-a4f2-09317e3ef1d7",
+        "f6a65a82-6739-4a61-8fe5-d2847d4e1ad0",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -45,7 +55,7 @@ class DeclarationResult:
 
         if not self.ok or self.data is None:
             return None
-        return {
+        metadata = {
             "artifact_path": str(self.path),
             "sha256": self.data["sha256"],
             "user_message_id": self.data["user_message_id"],
@@ -55,6 +65,14 @@ class DeclarationResult:
             "target_guard": self.data["target_guard"],
             "target_sha": self.data["target_sha"],
         }
+        if self.data["phase"] == PS0B_ROLE_PHASE:
+            metadata.update(
+                {
+                    "repo": self.data["repo"],
+                    "scope": self.data["scope"],
+                }
+            )
+        return metadata
 
 
 def _state_dir(project_root: Path, pipeline_id: str) -> Path:
@@ -141,7 +159,7 @@ def load_and_validate(  # noqa: C901
     artifact_path: str | Path | None = None,
     now: datetime | None = None,
 ) -> DeclarationResult:
-    """Load and validate one canonical K/L2 declaration.
+    """Load and validate one canonical closeout declaration.
 
     Before: caller supplies the project, pipeline, phase, and current motor SHA.
     During: validate location, JSON, schema, authority fields, expiry, and hash.
@@ -177,6 +195,8 @@ def load_and_validate(  # noqa: C901
         "expires_at",
         "sha256",
     )
+    if phase == PS0B_ROLE_PHASE:
+        required += ("repo", "scope")
     for field in required:
         if field not in raw:
             label = "hash" if field == "sha256" else field
@@ -200,6 +220,13 @@ def load_and_validate(  # noqa: C901
     uuid_error = _validate_uuid(raw["user_message_id"])
     if uuid_error:
         return DeclarationResult(False, uuid_error, path, raw)
+    if phase == PS0B_ROLE_PHASE:
+        if raw["repo"] != PS0B_ROLE_REPO:
+            return DeclarationResult(False, "repo incorrecto", path, raw)
+        if raw["scope"] != PS0B_ROLE_SCOPE:
+            return DeclarationResult(False, "scope incorrecto", path, raw)
+        if raw["user_message_id"] not in PS0B_ROLE_MESSAGE_IDS:
+            return DeclarationResult(False, "user_message_id no autorizado", path, raw)
     expiry_error = _parse_expiry(raw["expires_at"], now or datetime.now(timezone.utc))
     if expiry_error:
         return DeclarationResult(False, expiry_error, path, raw)

@@ -2494,6 +2494,47 @@ def _write_ps6b_source(
     )
 
 
+def _write_ps0b_role_declaration(
+    root: Path,
+    pipeline_id: str,
+    sha: str,
+    *,
+    repo: str = "destino",
+    scope: str = "PS0b-role",
+    user_message_id: str = "6f9da5e3-455c-41de-a4f2-09317e3ef1d7",
+    expires_at: str = "2099-01-01T00:00:00+00:00",
+) -> Path:
+    payload = {
+        "schema": "pipeline-phase-declaration-v1",
+        "pipeline_id": pipeline_id,
+        "phase": "PS0b-role",
+        "verdict": "DECLARADO",
+        "target_guard": "check_manager_role_for_suite.py",
+        "target_sha": sha,
+        "reason": "decision humana trazable",
+        "user_message_id": user_message_id,
+        "expires_at": expires_at,
+        "repo": repo,
+        "scope": scope,
+    }
+    canonical = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    payload["sha256"] = hashlib.sha256(canonical).hexdigest()
+    path = (
+        root
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / pipeline_id
+        / "declarations"
+        / "PS0b-role.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
 def test_ps6b_without_prior_source_is_only_tolerated_no_verifiable(tmp_path):
     """m-29: el primer pipeline declara la única tolerancia K-delta permitida."""
     rc, text, _ = check_presuite._ps6b_observation({"ps6b_sources": []})
@@ -2548,6 +2589,266 @@ def test_ps6b_accepts_matching_green_canonical_row(tmp_path):
     assert text.startswith("GREEN")
 
 
+def test_ps6b_destination_uses_motor_tree_and_keeps_destination_identity(tmp_path):
+    """The destination report must read the canonical motor tree only."""
+    motor = tmp_path / "motor"
+    destino = tmp_path / "destino"
+    _write_ps6b_source(
+        motor,
+        sha="b" * 40,
+        started="motor-start",
+        finished="motor-finish",
+        failed=[],
+    )
+    state = {
+        "ps6b_sources": [
+            {
+                "pipeline_id": "old",
+                "delivery_tree": {
+                    "motor": str(motor),
+                    "destino": str(destino),
+                },
+            }
+        ]
+    }
+
+    rc, text, _ = check_presuite._ps6b_observation(state, repo="destino")
+
+    assert rc == 0
+    assert text.startswith("GREEN")
+    assert "repo=destino" in text
+
+
+def test_ps6b_destination_rejects_valid_destination_when_motor_tree_missing(tmp_path):
+    """A destination last-run cannot substitute for a missing motor tree."""
+    destino = tmp_path / "destino"
+    _write_ps6b_source(
+        destino,
+        sha="b" * 40,
+        started="destination-start",
+        finished="destination-finish",
+        failed=[],
+    )
+    state = {
+        "ps6b_sources": [
+            {
+                "pipeline_id": "old",
+                "delivery_tree": {"destino": str(destino)},
+            }
+        ]
+    }
+
+    rc, text, _ = check_presuite._ps6b_observation(state, repo="destino")
+
+    assert rc == 1
+    assert "delivery_tree.motor" in text
+    assert "repo=destino" in text
+
+
+def test_ps6c_blocks_no_verifiable_ps6b_and_remains_blocking(tmp_path, monkeypatch):
+    """Any non-zero PS6b result, including rc 3, blocks through PS6c."""
+    monkeypatch.setattr(
+        check_presuite, "_ps0a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *args: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda *_: "range")
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        check_presuite, "_run_precommit_prepush", lambda *_: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_receipt_verify",
+        lambda *args, **kwargs: type("R", (), {"ok": True, "reason": "ok"})(),
+    )
+    monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite,
+        "_ps6b_observation",
+        lambda *args, **kwargs: (3, "NO_VERIFICABLE", 0.0),
+    )
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite, "_ps6a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps10_observation", lambda *_: (0, "ok", 0.0))
+
+    observations = check_presuite._step_commands(
+        "destino", tmp_path, tmp_path, "a" * 40, state={}
+    )
+
+    assert observations["PS6b"][0] == 3
+    assert observations["PS6c"][0] == 1
+    assert "PS6c" in check_presuite.BLOCKING_STEPS
+
+    monkeypatch.setattr(
+        check_presuite, "_ps6b_observation", lambda *args, **kwargs: (0, "GREEN", 0.0)
+    )
+    green_observations = check_presuite._step_commands(
+        "destino", tmp_path, tmp_path, "a" * 40, state={}
+    )
+    assert green_observations["PS6c"][0] == 0
+
+
+@pytest.mark.parametrize(
+    "user_message_id",
+    sorted(check_presuite.declared_phase.PS0B_ROLE_MESSAGE_IDS),
+)
+def test_ps0b_role_declaration_accepts_only_closed_destination_authority(
+    tmp_path, user_message_id
+):
+    """The shared declaration helper validates the nominal role contract."""
+    sha = "a" * 40
+    _write_ps0b_role_declaration(
+        tmp_path, "p398d", sha, user_message_id=user_message_id
+    )
+
+    result = check_presuite.declared_phase.load_and_validate(
+        tmp_path, "p398d", "PS0b-role", sha
+    )
+
+    assert result.ok
+    assert result.metadata["repo"] == "destino"
+    assert result.metadata["scope"] == "PS0b-role"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("repo", "motor"),
+        ("scope", "PS0b"),
+        ("user_message_id", "4d00825b-04bb-41b1-a450-50f428d579e2"),
+        ("expires_at", "2000-01-01T00:00:00+00:00"),
+        ("target_sha", "b" * 40),
+        ("sha256", "b" * 64),
+    ],
+)
+def test_ps0b_role_declaration_rejects_each_nominal_boundary(tmp_path, field, value):
+    """Changing one authority field prevents a nominal role declaration."""
+    sha = "a" * 40
+    path = _write_ps0b_role_declaration(tmp_path, "p398d", sha)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data[field] = value
+    if field not in {"expires_at", "sha256"}:
+        canonical = dict(data)
+        canonical.pop("sha256")
+        data["sha256"] = hashlib.sha256(
+            json.dumps(
+                canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        ).hexdigest()
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    result = check_presuite.declared_phase.load_and_validate(
+        tmp_path, "p398d", "PS0b-role", sha
+    )
+
+    assert not result.ok
+
+
+def test_ps0b_destination_role_declaration_preserves_declared_and_other_checks(
+    tmp_path, monkeypatch
+):
+    """DECLARADO satisfies only role-gate; another red condition still blocks."""
+    sha = "a" * 40
+    state = {"pipeline_id": "p398d", "sha_by_repo": {"motor": sha}}
+    (tmp_path / ".agent" / "collaboration").mkdir(parents=True)
+    (tmp_path / ".agent" / "collaboration" / "TURN.md").write_text(
+        "| **ROL** | **BUILDER** |\n", encoding="utf-8"
+    )
+    _write_ps0b_role_declaration(tmp_path, "p398d", sha)
+    monkeypatch.setattr(check_presuite, "_ps0b_lock_check", lambda *_: (0, "lock ok"))
+    monkeypatch.setattr(
+        check_presuite, "_ps0b_foreign_pytest", lambda *_: (0, "foreign ok")
+    )
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+    monkeypatch.setattr(
+        check_presuite.shutil,
+        "disk_usage",
+        lambda *_: type("Usage", (), {"free": check_presuite.MIN_FREE_DISK_BYTES})(),
+    )
+
+    rc, output = check_presuite._ps0b_observations(tmp_path, ROOT, "destino", state)
+
+    assert rc == 0
+    assert "role-gate: rc=0 role-gate: DECLARADO" in output
+    assert "role-gate: GREEN" not in output
+
+    (
+        tmp_path
+        / ".agent"
+        / "runtime"
+        / "pipeline_close"
+        / "p398d"
+        / "declarations"
+        / "PS0b-role.json"
+    ).unlink()
+    role_rc, role_text = check_presuite._ps0b_role_gate(
+        tmp_path, ROOT, "destino", state
+    )
+    assert role_rc == 1
+    assert "DECLARADO" not in role_text
+
+    (tmp_path / ".agent" / "collaboration" / "TURN.md").write_text(
+        "| **ROL** | **REVISOR** |\n", encoding="utf-8"
+    )
+    role_rc, role_text = check_presuite._ps0b_role_gate(
+        tmp_path, ROOT, "destino", state
+    )
+    assert role_rc == 1
+    assert "DECLARADO" not in role_text
+
+    monkeypatch.setattr(
+        check_presuite, "_ps0b_lock_check", lambda *_: (1, "lock stale")
+    )
+    rc, output = check_presuite._ps0b_observations(tmp_path, ROOT, "destino", state)
+    assert rc == 1
+    assert "pytest-lock: rc=1" in output
+
+
+def test_run_ps_production_route_keeps_ps6c_result(tmp_path, monkeypatch, capsys):
+    """run_ps must call _step_commands and persist its PS6b/PS6c decisions."""
+    observations = {
+        name: (0, f"output-{name}\n", 0.01) for name in check_presuite.STEP_NAMES
+    }
+    observations["PS6b"] = (3, "NO_VERIFICABLE", 0.0)
+    observations["PS6c"] = (1, "rojo conocido bloquea S", 0.0)
+    captured = []
+
+    def fake_step(*args):
+        captured.append(args)
+        return observations
+
+    monkeypatch.setattr(check_presuite, "_step_commands", fake_step)
+    rc = check_presuite.run_ps(
+        "destino",
+        tmp_path,
+        tmp_path,
+        "d" * 40,
+        tmp_path / "evidence",
+        {"pipeline_id": "p398d"},
+    )
+
+    assert rc == 1
+    assert captured and captured[0][0] == "destino"
+    output = capsys.readouterr().out
+    assert "STEP PS6c: FAIL" in output
+
+
 def test_ps6b_selects_canonical_row_from_multiple_history_runs(tmp_path):
     """m-28: una fila histórica ajena no desplaza la fila canónica."""
     node_id = "tests/test_red.py::test_canonical"
@@ -2582,7 +2883,7 @@ def test_ps6b_selects_canonical_row_from_multiple_history_runs(tmp_path):
     rc, text, _ = check_presuite._ps6b_observation(state)
 
     assert rc == 1
-    assert "rojo conocido no resuelto: 1 tests" in text
+    assert "rojo conocido no resuelto (repo=motor): 1 tests" in text
 
 
 def test_ps6b_registered_source_with_corrupt_last_run_fails(tmp_path):
