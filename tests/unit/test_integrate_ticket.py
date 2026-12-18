@@ -571,6 +571,186 @@ def test_integrate_records_level_and_reasons_in_receipt(tmp_path):
     receipt = json.loads(it.receipt_path(w.destino, w.tip).read_text(encoding="utf-8"))
     assert receipt["level"] == "delta"
     assert receipt["reasons"]
+    assert receipt["prev_level"] is None
+
+
+def test_run_review_level_forwards_previous_level_and_optional_reason(
+    tmp_path, monkeypatch
+):
+    """The subprocess receives the prior level and only a nonblank lower reason."""
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0, "NIVEL=delta\n", "")
+
+    monkeypatch.setattr(it.subprocess, "run", fake_run)
+    project_root = tmp_path / "destino"
+    motor_root = tmp_path / "motor"
+
+    it._run_review_level(
+        TICKET,
+        "base",
+        "tip",
+        project_root,
+        motor_root,
+        "completo",
+        "  motivo de bajada  ",
+    )
+    command = calls[-1][0]
+    assert command[command.index("--prev-level") + 1] == "completo"
+    assert command[command.index("--lower-reason") + 1] == "  motivo de bajada  "
+
+    it._run_review_level(TICKET, "base", "tip", project_root, motor_root)
+    command_without_previous = calls[-1][0]
+    assert "--prev-level" not in command_without_previous
+    assert "--lower-reason" not in command_without_previous
+
+
+@pytest.mark.parametrize("cherry_pick", [False, True])
+def test_integrate_forwards_previous_level_in_merge_modes(
+    tmp_path, monkeypatch, cherry_pick
+):
+    """Both ff and cherry-pick pass prior review state to the classifier."""
+    if cherry_pick:
+        w = _non_ff_world(
+            tmp_path,
+            flight_change=("flight.txt", "vuelo\n", "avance independiente"),
+        )
+    else:
+        w = _world(tmp_path)
+    calls = []
+
+    def fake_review(*args):
+        calls.append(args)
+        return review_level.Classification("delta", ("stub",), 0)
+
+    monkeypatch.setattr(it, "_run_review_level", fake_review)
+    rc, lines = it.integrate(
+        TICKET,
+        "candidate",
+        w.destino,
+        w.motor,
+        cherry_pick=cherry_pick,
+        prev_level="completo",
+        lower_reason="motivo",
+    )
+    assert rc == 0, lines
+    assert calls and calls[0][-2:] == ("completo", "motivo")
+
+
+def test_attest_does_not_forward_previous_level_to_classifier(tmp_path, monkeypatch):
+    """Attest mode never invokes review-level, even when prior state is supplied."""
+    w = _world(tmp_path)
+    _git(w.motor, "merge", "--ff-only", "candidate")
+
+    def unexpected_review(*_args):
+        raise AssertionError("attest no debe invocar review_level")
+
+    monkeypatch.setattr(it, "_run_review_level", unexpected_review)
+    rc, lines = it.integrate(
+        TICKET,
+        w.tip,
+        w.destino,
+        w.motor,
+        attest=True,
+        prev_level="completo",
+        lower_reason="motivo",
+    )
+    assert rc == 0, lines
+
+
+@pytest.mark.parametrize(
+    ("previous", "calculated", "expected"),
+    [
+        ("delta", "delta", "delta"),
+        ("delta", "completo", "completo"),
+        ("completo", "completo", "completo"),
+        ("completo", "delta", "completo"),
+    ],
+)
+def test_run_review_level_preserves_monotonicity(
+    tmp_path, monkeypatch, previous, calculated, expected
+):
+    """The wrapper forwards prior state so the canonical classifier applies monotonicity."""
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        previous_arg = None
+        if "--prev-level" in command:
+            previous_arg = command[command.index("--prev-level") + 1]
+        reason = ""
+        if "--lower-reason" in command:
+            reason = command[command.index("--lower-reason") + 1]
+        result = review_level.apply_previous_level(
+            calculated, previous_level=previous_arg, lower_reason=reason
+        )
+        stdout = "NIVEL=" + result.level + "\n"
+        stdout += "".join(f"RAZON={item}\n" for item in result.reasons)
+        return subprocess.CompletedProcess(command, result.rc, stdout, "")
+
+    monkeypatch.setattr(it.subprocess, "run", fake_run)
+    result = it._run_review_level(
+        TICKET,
+        "base",
+        "tip",
+        tmp_path / "destino",
+        tmp_path / "motor",
+        previous,
+    )
+    assert result.level == expected
+    assert "--prev-level" in captured["command"]
+
+
+def test_run_review_level_allows_explicit_monotonicity_drop(tmp_path, monkeypatch):
+    """A nonblank lower reason reaches the classifier and permits complete -> delta."""
+
+    def fake_run(command, **kwargs):
+        previous = command[command.index("--prev-level") + 1]
+        reason = command[command.index("--lower-reason") + 1]
+        result = review_level.apply_previous_level(
+            "delta", previous_level=previous, lower_reason=reason
+        )
+        return subprocess.CompletedProcess(
+            command, result.rc, f"NIVEL={result.level}\n", ""
+        )
+
+    monkeypatch.setattr(it.subprocess, "run", fake_run)
+    result = it._run_review_level(
+        TICKET,
+        "base",
+        "tip",
+        tmp_path / "destino",
+        tmp_path / "motor",
+        "completo",
+        "motivo explicito",
+    )
+    assert result.level == "delta"
+
+
+def test_integrate_receipt_records_applied_previous_level(tmp_path):
+    """A real classifier run persists level, reasons, and the input prior level."""
+    w = _world(tmp_path)
+    rc, lines = it.integrate(
+        TICKET, "candidate", w.destino, w.motor, prev_level="completo"
+    )
+    assert rc == 0, lines
+    receipt = json.loads(it.receipt_path(w.destino, w.tip).read_text(encoding="utf-8"))
+    assert receipt["level"] == "completo"
+    assert "nivel-no-baja-sin-motivo" in receipt["reasons"]
+    assert receipt["prev_level"] == "completo"
+
+
+def test_invalid_previous_level_blocks_merge_without_receipt(tmp_path):
+    """An invalid previous level remains fail-closed before ff or receipt creation."""
+    w = _world(tmp_path)
+    rc, lines = it.integrate(
+        TICKET, "candidate", w.destino, w.motor, prev_level="ilegible"
+    )
+    assert rc == 2, lines
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
 
 
 def test_integrate_review_level_rc2_blocks_ff_without_receipt(

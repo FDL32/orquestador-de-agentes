@@ -351,7 +351,13 @@ def _audit_line(project_root: Path, line: str) -> tuple[str, list[dict]]:
 
 
 def _run_review_level(
-    ticket: str, base: str, tip: str, project_root: Path, motor_root: Path
+    ticket: str,
+    base: str,
+    tip: str,
+    project_root: Path,
+    motor_root: Path,
+    prev_level: str | None = None,
+    lower_reason: str = "",
 ) -> Classification:
     """Run the review classifier over the candidate integration window.
 
@@ -362,21 +368,26 @@ def _run_review_level(
     """
     from scripts.flight.review_level import Classification
 
+    command = [
+        sys.executable,
+        "scripts/flight/review_level.py",
+        "--base",
+        base,
+        "--sha",
+        tip,
+        "--backlog",
+        str(project_root / ".agent" / "collaboration" / "backlog.md"),
+        "--ticket",
+        ticket,
+        "--repo",
+        str(motor_root),
+    ]
+    if prev_level is not None:
+        command.extend(["--prev-level", prev_level])
+        if lower_reason:
+            command.extend(["--lower-reason", lower_reason])
     completed = subprocess.run(  # noqa: S603
-        [
-            sys.executable,
-            "scripts/flight/review_level.py",
-            "--base",
-            base,
-            "--sha",
-            tip,
-            "--backlog",
-            str(project_root / ".agent" / "collaboration" / "backlog.md"),
-            "--ticket",
-            ticket,
-            "--repo",
-            str(motor_root),
-        ],
+        command,
         cwd=MOTOR_ROOT,
         capture_output=True,
         text=True,
@@ -405,6 +416,7 @@ def _finish(  # noqa: C901
     base: str,
     classification: Classification | None = None,
     merge_base: str | None = None,
+    prev_level: str | None = None,
 ) -> tuple[int, list[str]]:
     """Apply the review gate, then integrate and write the receipt.
 
@@ -422,6 +434,7 @@ def _finish(  # noqa: C901
             reason = ", ".join(classification.reasons) or "revision-ilegible"
             print(reason, file=sys.stderr)
             return 2, [f"NO VERIFICABLE review_level {reason}"]
+        review_fields["prev_level"] = prev_level
     else:
         review_fields = {}
     blob_paths: list[str] = []
@@ -538,6 +551,8 @@ def integrate(  # noqa: C901
     motor_root: Path,
     attest: bool = False,
     cherry_pick: bool = False,
+    prev_level: str | None = None,
+    lower_reason: str = "",
 ) -> tuple[int, list[str]]:
     """Audita el ultimo commit de `ticket` y, solo con OK, lo integra y deja el recibo.
 
@@ -604,7 +619,13 @@ def integrate(  # noqa: C901
     if not attest:
         review_base = merge_base if cherry_pick else head
         classification = _run_review_level(
-            ticket, review_base, tip, project_root, motor_root
+            ticket,
+            review_base,
+            tip,
+            project_root,
+            motor_root,
+            prev_level,
+            lower_reason,
         )
         gitleaks_decision = ticket_window_gitleaks_gate(motor_root, since)
         if gitleaks_decision.reason == "gitleaks-findings":
@@ -631,6 +652,7 @@ def integrate(  # noqa: C901
         head,
         classification,
         merge_base if cherry_pick else None,
+        prev_level,
     )
     return finish_rc, [*finish_lines, *family_lines]
 
@@ -828,6 +850,12 @@ def main(argv: list[str] | None = None) -> int:
         help="audita y aplica la ventana del ticket por cherry-pick",
     )
     ap.add_argument(
+        "--prev-level", help="nivel de revision aplicado en la ronda anterior"
+    )
+    ap.add_argument(
+        "--lower-reason", default="", help="motivo explicito para bajar de completo"
+    )
+    ap.add_argument(
         "--check-family",
         action="store_true",
         help="comprueba c-13 sin fusionar ni escribir recibo",
@@ -855,6 +883,8 @@ def main(argv: list[str] | None = None) -> int:
                 motor_root,
                 args.attest,
                 args.cherry_pick,
+                args.prev_level,
+                args.lower_reason,
             )
     except Exception as exc:
         rc, lines = 2, [f"NO VERIFICABLE defecto del wrapper: {exc!r}"]
