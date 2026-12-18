@@ -4473,6 +4473,12 @@ class TestCollectEnvironment:
 
         host_global_config = tmp_path / "host_global_gitconfig"
         host_global_config.write_text("[core]\n\tlongpaths = true\n", encoding="utf-8")
+        # Simulate an already-inherited GIT_CONFIG_GLOBAL pointing at a
+        # true-declaring file (stand-in for a real ~/.gitconfig with
+        # core.longpaths=true), then apply the isolation override on top of
+        # it: deleting the two lines below must make this test see True
+        # instead of None, so the override is exercised, not merely present.
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(host_global_config))
         empty_global_config = tmp_path / "empty_gitconfig"
         empty_global_config.write_text("", encoding="utf-8")
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty_global_config))
