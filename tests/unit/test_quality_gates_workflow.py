@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -255,3 +256,211 @@ class TestQualityGatesLevelAllFilter(TestQualityGatesXdistPilot):
             "mutante (sin --level all): el test de control SI debe seleccionarse, "
             "confirmando que el test mide el filtro real y no un artefacto"
         )
+
+
+class TestQualityGatesEvalStep(TestQualityGatesXdistPilot):
+    """Barriers for the WOT-2026-235d non-blocking eval workflow step."""
+
+    @staticmethod
+    def _eval_steps(workflow: dict[str, Any]) -> list[dict[str, Any]]:
+        command = (
+            r"(?m)^\s*uv run python scripts/run_pytest_safe\.py "
+            r"--level unit -- -m eval -q -rA(?:\s+>.*)?\s*$"
+        )
+        return [
+            step
+            for step in TestQualityGatesXdistPilot._pytest_steps(workflow)
+            if re.search(command, str(step.get("run", "")))
+        ]
+
+    @classmethod
+    def _eval_step(cls, workflow: dict[str, Any]) -> dict[str, Any]:
+        steps = cls._eval_steps(workflow)
+        assert len(steps) == 1, (
+            f"debe existir exactamente un paso eval; encontrados {len(steps)}"
+        )
+        return steps[0]
+
+    @staticmethod
+    def _eval_pytest_args(step: dict[str, Any]) -> tuple[str, list[str]]:
+        run = str(step.get("run", ""))
+        command_match = re.search(
+            r"(?m)^\s*(uv run python scripts/run_pytest_safe\.py "
+            r"--level unit -- -m eval -q -rA)(?:\s+>.*)?\s*$",
+            run,
+        )
+        assert command_match, "el paso eval debe contener el comando exacto del runner"
+        tokens = shlex.split(command_match.group(1))
+        level_index = tokens.index("--level")
+        level = tokens[level_index + 1]
+        separator_index = tokens.index("--")
+        return level, tokens[separator_index + 1 :]
+
+    @staticmethod
+    def _summary_parser_script(step: dict[str, Any]) -> str:
+        run = str(step.get("run", ""))
+        parser_match = re.search(r"<<'PY'\n(?P<script>.*?)\nPY\n", run, re.DOTALL)
+        assert parser_match, "el paso eval debe contener el parser Python embebido"
+        return textwrap.dedent(parser_match.group("script"))
+
+    @staticmethod
+    def _collected_control_counts(
+        tmp_path: Path, pytest_args: list[str]
+    ) -> tuple[int, int]:
+        eval_test = tmp_path / "test_control_eval.py"
+        plain_test = tmp_path / "test_control_plain.py"
+        eval_test.write_text(
+            "import pytest\n\n"
+            "@pytest.mark.eval\n"
+            "def test_control_eval():\n"
+            "    assert True\n",
+            encoding="utf-8",
+        )
+        plain_test.write_text(
+            "def test_control_plain():\n    assert True\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--collect-only",
+                *pytest_args,
+                "-p",
+                "no:cacheprovider",
+                str(eval_test),
+                str(plain_test),
+            ],
+            cwd=get_repo_root(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return (
+            result.stdout.count("::test_control_eval"),
+            result.stdout.count("::test_control_plain"),
+        )
+
+    def test_eval_step_exists_once_and_is_non_blocking(self, workflow):
+        """The eval runner is additive and cannot block the quality-gates job."""
+        step = self._eval_step(workflow)
+        assert step.get("continue-on-error") is True, (
+            "el paso eval debe declarar continue-on-error: true"
+        )
+        blocking_eval_steps = [
+            candidate
+            for candidate in self._pytest_steps(workflow)
+            if "-m eval" in str(candidate.get("run", ""))
+            and candidate.get("continue-on-error", False) is not True
+        ]
+        assert not blocking_eval_steps, "ningun paso eval puede ser bloqueante"
+
+    def test_eval_step_publishes_summary_and_conditional_warning(self, workflow):
+        """The non-blocking result remains visible in the Actions run."""
+        run = str(self._eval_step(workflow).get("run", ""))
+        assert "$GITHUB_STEP_SUMMARY" in run
+        assert "EVAL_SUMMARY: rc=" in run
+        assert "FAILED:" in run
+        assert "failed_nodeids" in run
+        conditional_warning = re.search(
+            r'if \[ "\$eval_rc" -ne 0 \]; then(?P<body>.*?)\n\s*fi',
+            run,
+            re.DOTALL,
+        )
+        assert conditional_warning, (
+            "la anotacion eval debe estar condicionada a un rc distinto de cero"
+        )
+        assert "::warning title=eval failures::" in conditional_warning.group("body")
+
+    def test_eval_summary_parser_reports_real_counts_from_failing_runner(
+        self, workflow, tmp_path
+    ):
+        """The embedded parser must handle pytest -q's undecorated summary line."""
+        control = tmp_path / "test_eval_summary_control.py"
+        control.write_text(
+            "import pytest\n\n"
+            "@pytest.mark.eval\n"
+            "def test_eval_passes():\n"
+            "    assert True\n\n"
+            "@pytest.mark.eval\n"
+            "def test_eval_fails():\n"
+            "    assert False\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-m",
+                "eval",
+                "-q",
+                "-rA",
+                str(control),
+            ],
+            cwd=get_repo_root(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        eval_rc = result.returncode
+        assert eval_rc != 0, result.stdout + result.stderr
+
+        output_file = tmp_path / "eval-output.log"
+        output_file.write_text(result.stdout + result.stderr, encoding="utf-8")
+        parser_file = tmp_path / "eval-summary-parser.py"
+        parser_file.write_text(
+            self._summary_parser_script(self._eval_step(workflow)), encoding="utf-8"
+        )
+        parsed = subprocess.run(
+            [sys.executable, str(parser_file), str(output_file), str(eval_rc)],
+            cwd=get_repo_root(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert parsed.returncode == 0, parsed.stdout + parsed.stderr
+        assert "EVAL_SUMMARY: rc=1 passed=1 failed=1" in parsed.stdout
+
+    def test_eval_step_selects_only_eval_control_with_exact_runner_args(
+        self, workflow, tmp_path
+    ):
+        """The exact unit runner command selects marked controls only."""
+        level, raw_args = self._eval_pytest_args(self._eval_step(workflow))
+        assert level == "unit"
+        assert raw_args == ["-m", "eval", "-q", "-rA"]
+        normalized_args = normalize_pytest_args(raw_args, level)
+        eval_count, plain_count = self._collected_control_counts(
+            tmp_path, normalized_args
+        )
+        assert eval_count == 1
+        assert plain_count == 0
+
+    def test_mutant_all_level_without_eval_marker_deselects_eval_control(
+        self, workflow, tmp_path
+    ):
+        """The all-level no-marker mutant must exclude eval in a real subprocess."""
+        step = self._eval_step(workflow)
+        _, raw_args = self._eval_pytest_args(step)
+        mutated_args = [arg for arg in raw_args if arg not in {"-m", "eval"}]
+        normalized_args = normalize_pytest_args(mutated_args, "all")
+        eval_count, plain_count = self._collected_control_counts(
+            tmp_path, normalized_args
+        )
+        assert eval_count == 0
+        assert plain_count == 1
+
+    def test_canonical_step_remains_blocking_and_without_eval(self, workflow):
+        """The canonical --level all gate remains unchanged in its contract."""
+        step = self._canonical_step(workflow)
+        run = str(step.get("run", ""))
+        assert "--level all" in run
+        assert "-m eval" not in run
+        assert step.get("continue-on-error", False) is False
+
+    def test_eval_step_has_no_credential_literals(self, workflow):
+        """The added step must not introduce credential-shaped literals."""
+        run = str(self._eval_step(workflow).get("run", ""))
+        assert not re.search(r"token|secret|api_key|password", run, re.IGNORECASE)
