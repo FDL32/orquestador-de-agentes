@@ -89,6 +89,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import fnmatch
 import hashlib
 import json
 import os
@@ -125,6 +126,7 @@ RECIBO_MARKER = "BACKLOG-ADMISSION-RECIBO:"
 ADMISION_RECIBO_KEY = "admision_recibo"
 ADMISION_VEREDICTOS = frozenset({"conforme", "no_conforme"})
 GIT_COMMAND_TIMEOUT_SECONDS = 30.0
+_FICHA_CENSUS_PRUNED_DIR_NAMES = frozenset({".venv", ".git", "node_modules"})
 _ADMISION_RECIBO_RE = re.compile(
     r"^admision_recibo: veredicto=(conforme|no_conforme) rc=(-?\d+) huella=([0-9a-f]{12})$"
 )
@@ -1066,6 +1068,42 @@ def _historical_copy_is_excludable(
     return _destination_admits_id(destination, ticket)
 
 
+def _raise_walk_error(error: OSError) -> None:
+    """Propaga un error de ``os.walk`` para conservar el aviso del caller.
+
+    Before: ``error`` describe un fallo de lectura del arbol del worktree.
+    During: lo relanza sin convertirlo en una colision ni silenciarlo.
+    After: el caller de la exploracion puede emitir
+        ``FICHA_ID_SCAN_NO_MEDIBLE`` con el contrato existente.
+    """
+    raise error
+
+
+def _ficha_paths_without_pruned_dirs(worktree: Path) -> list[Path]:
+    """Recorre fichas sin descender en los tres directorios excluidos.
+
+    Before: ``worktree`` es un worktree elegible cuyo arbol puede contener
+        fichas versionadas, sin versionar o symlinks.
+    During: usa ``os.walk`` en modo top-down y retira de ``dirnames`` solo
+        ``.venv``, ``.git`` y ``node_modules`` antes de seguir descendiendo.
+    After: devuelve las rutas que el ``rglob('FICHA_*.md')`` previo habria
+        encontrado fuera de esos directorios, propagando errores de lectura.
+    """
+    paths: list[Path] = []
+    for current, dirnames, filenames in os.walk(
+        worktree, topdown=True, onerror=_raise_walk_error, followlinks=False
+    ):
+        dirnames[:] = sorted(
+            name for name in dirnames if name not in _FICHA_CENSUS_PRUNED_DIR_NAMES
+        )
+        paths.extend(
+            Path(current) / filename
+            for filename in filenames
+            if fnmatch.fnmatch(filename, "FICHA_*.md")
+        )
+    return paths
+
+
 def _check_ficha_id_collisions(  # noqa: C901
     ficha: Path, root: Path
 ) -> tuple[int, list[str]]:
@@ -1140,7 +1178,7 @@ def _check_ficha_id_collisions(  # noqa: C901
         if _path_is_inside(ficha, worktree):
             continue
         try:
-            paths = sorted(worktree.rglob("FICHA_*.md"))
+            paths = sorted(_ficha_paths_without_pruned_dirs(worktree))
         except OSError as exc:
             warnings.append(
                 f"AVISO: FICHA_ID_SCAN_NO_MEDIBLE: no se pudo recorrer "

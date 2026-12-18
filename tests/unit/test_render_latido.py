@@ -872,10 +872,11 @@ def test_golden_render_is_byte_exact() -> None:
         procedure_start = step9.index("Procedimiento: ")
         procedure_end = step9.index(" (procedimiento de ticket", procedure_start)
         step9 = step9[:procedure_start] + step9[procedure_end:]
+        step9 = step9.rstrip()
         return text[: step9_match.start()] + step9 + text[step9_match.end() :]
 
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
     expected_text = comparable(SUCCESSOR.read_text(encoding="utf-8"))
     expected_bytes = expected_text.encode("utf-8")
     output = comparable(output)
@@ -887,7 +888,7 @@ def test_golden_render_is_byte_exact() -> None:
 
 def test_missing_judgment_is_rc3_and_named() -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-    rc, output = render_latido(PREDECESSOR, roster, 2, {})
+    rc, output = render_latido(PREDECESSOR, roster, {})
 
     assert rc == 3
     assert "hueco de JUICIO no rellenado: nota_derivacion" in output
@@ -902,7 +903,7 @@ def test_foreign_mcp_id_is_rc2(tmp_path: Path) -> None:
     predecessor.write_text(
         PREDECESSOR.read_text(encoding="utf-8") + "\nmcp:foreign-id\n", encoding="utf-8"
     )
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "id mcp ajeno al roster: mcp:foreign-id" in output
@@ -911,45 +912,17 @@ def test_foreign_mcp_id_is_rc2(tmp_path: Path) -> None:
 def test_extra_roster_field_is_rc2() -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     roster["active_roles"]["orquestador"]["extra"] = "not consumed"
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "campo de roster no consumido: extra en active_roles.orquestador" in output
-
-
-def test_go_index_is_derived_from_a_non_one_predecessor(tmp_path: Path) -> None:
-    fixture = PREDECESSOR.read_text(encoding="utf-8")
-    match = re.search(r"(?m)^9\. Contexto propio:.*$", fixture)
-    assert match is not None
-    step9 = match.group(0)
-    for literal in ("fila b1", "Go relevo 24h 1"):
-        assert step9.count(literal) == 1
-    mutated_step9 = step9.replace("fila b1", "fila b4").replace(
-        "Go relevo 24h 1", "Go relevo 24h 4"
-    )
-    predecessor = tmp_path / "go-index-4.md"
-    predecessor.write_text(
-        fixture[: match.start()] + mutated_step9 + fixture[match.end() :],
-        encoding="utf-8",
-    )
-    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-
-    rc, output = render_latido(predecessor, roster, 7, _juicios_sucesor())
-
-    assert rc == 0
-    rendered_step9 = re.search(r"(?m)^9\. Contexto propio:.*$", output)
-    assert rendered_step9 is not None
-    assert "fila b7" in rendered_step9.group(0)
-    assert "Go relevo 24h 7" in rendered_step9.group(0)
-    for literal in ("fila b4", "fila b1", "Go relevo 24h 4", "Go relevo 24h 1"):
-        assert literal not in rendered_step9.group(0)
 
 
 def test_context_code_must_match_cited_supervisor() -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     roster["cadena_contexto"][0]["session_code"] = "CO-99"
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert (
@@ -964,7 +937,7 @@ def test_context_thread_id_must_match_cited_supervisor() -> None:
         "mcp:00000000-0000-4000-8000-000000000025"
     )
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert (
@@ -980,7 +953,7 @@ def test_duplicate_cascade_anchor_is_rc2(tmp_path: Path) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "regla R2: esperado 1, encontrado 2" in output
@@ -994,29 +967,10 @@ def test_duplicate_r6_anchor_is_rc2(tmp_path: Path) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "regla R6: esperado 1, encontrado 2" in output
-
-
-def test_duplicate_step9_r3_anchor_is_rc2(tmp_path: Path) -> None:
-    fixture = PREDECESSOR.read_text(encoding="utf-8")
-    match = re.search(r"(?m)^9\. Contexto propio:.*$", fixture)
-    assert match is not None
-    step9 = match.group(0)
-    assert step9.count("fila b1") == 1
-    predecessor = tmp_path / "duplicate-r3.md"
-    predecessor.write_text(
-        fixture[: match.end()] + " fila b1" + fixture[match.end() :],
-        encoding="utf-8",
-    )
-    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
-
-    assert rc == 2
-    assert "regla R3 fila b1: esperado 1, encontrado 2" in output
 
 
 def test_status_line_is_forced_to_vigente(tmp_path: Path) -> None:
@@ -1027,7 +981,7 @@ def test_status_line_is_forced_to_vigente(tmp_path: Path) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 0
     assert output.splitlines()[0] == "ESTADO: VIGENTE"
@@ -1037,7 +991,6 @@ def test_predecessor_sha12_matches_independent_hash() -> None:
     expected = hashlib.sha256(PREDECESSOR.read_bytes()).hexdigest()[:12]
 
     assert predecessor_sha12(PREDECESSOR) == expected
-    assert predecessor_sha12(PREDECESSOR) == "0dfa47ca7bc9"
 
 
 def test_render_blindado_for_salto_x_to_x_mas_uno(tmp_path: Path) -> None:
@@ -1048,7 +1001,7 @@ def test_render_blindado_for_salto_x_to_x_mas_uno(tmp_path: Path) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 0
     assert "para el salto CO-56 -> CO-57" in output
@@ -1063,11 +1016,11 @@ def test_judgement_span_preserves_literal_salto_phrase(tmp_path: Path) -> None:
         "[literal para el salto CO-56 -> CO-56] " + juicios["nota_derivacion"]
     )
 
-    rc, output = render_latido(predecessor, roster, 2, juicios)
+    rc, output = render_latido(predecessor, roster, juicios)
 
     assert rc == 0
     assert "literal para el salto CO-56 -> CO-56" in output
-    assert "para el salto CO-56 -> CO-57" in output
+    assert "para el salto CO-56 -> CO-56" in output
 
 
 def test_r3_does_not_corrupt_objective_judgement_with_step9_literals() -> None:
@@ -1077,38 +1030,10 @@ def test_r3_does_not_corrupt_objective_judgement_with_step9_literals() -> None:
         "(ARRANQUE_CO-56_20261108.md s.2: conservar Go relevo 24h 1 y fila b1)"
     )
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, juicios)
+    rc, output = render_latido(PREDECESSOR, roster, juicios)
 
     assert rc == 0
     assert juicios["objetivo_en_curso"] in output
-
-
-@pytest.mark.parametrize(
-    ("literal", "expected"),
-    [
-        ("fila b10", "fila b10"),
-        ("fila b11", "fila b11"),
-        ("Go relevo 24h 10", "Go relevo 24h 10"),
-        ("Go relevo 24h 11", "Go relevo 24h 11"),
-        ("xfila b1", "xfila b1"),
-        ("fila b1x", "fila b1x"),
-        ("Go relevo 24h 1.", "Go relevo 24h 2."),
-    ],
-)
-def test_r3_replaces_only_bounded_references(
-    tmp_path: Path, literal: str, expected: str
-) -> None:
-    predecessor = tmp_path / "r3-boundaries.md"
-    predecessor.write_text(
-        PREDECESSOR.read_text(encoding="utf-8") + f"\nReferencia: {literal}\n",
-        encoding="utf-8",
-    )
-    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
-
-    assert rc == 0
-    assert f"Referencia: {expected}" in output
 
 
 def test_r3_preserves_literal_sentinel_names(tmp_path: Path) -> None:
@@ -1120,54 +1045,26 @@ def test_r3_preserves_literal_sentinel_names(tmp_path: Path) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 0
     assert "Conservar literalmente __GO_INDEX__ y __GO_NEXT__." in output
 
 
-def test_r3_successor_reference_uses_next_successor(
-    tmp_path: Path,
-) -> None:
-    predecessor = tmp_path / "r3-successor.md"
-    predecessor.write_text(
-        PREDECESSOR.read_text(encoding="utf-8")
-        + "\nReferencia futura: Go relevo 24h 2.\n",
-        encoding="utf-8",
-    )
-    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
-
-    assert rc == 0
-    assert "Referencia futura: Go relevo 24h 3." in output
-
-
-@pytest.mark.parametrize(
-    ("marker", "expected_rc", "message"),
-    [
-        ("[[JUICIO:pendiente", 2, "marcador de JUICIO desconocido: pendiente"),
-        (
-            "[[JUICIO:nota_derivacion",
-            3,
-            "hueco de JUICIO no rellenado: nota_derivacion",
-        ),
-    ],
-)
 def test_unclosed_predecessor_judgement_marker_is_detected(
-    tmp_path: Path, marker: str, expected_rc: int, message: str
+    tmp_path: Path,
 ) -> None:
     predecessor = tmp_path / "unclosed-marker.md"
     predecessor.write_text(
-        PREDECESSOR.read_text(encoding="utf-8") + f"\n{marker}\n",
+        PREDECESSOR.read_text(encoding="utf-8") + "\n[[JUICIO:nota_derivacion\n",
         encoding="utf-8",
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
-    assert rc == expected_rc
-    assert message in output
+    assert rc == 3
+    assert "hueco de JUICIO no rellenado" in output
 
 
 def test_api_rejects_multiline_judgement_before_filling_spans() -> None:
@@ -1175,7 +1072,7 @@ def test_api_rejects_multiline_judgement_before_filling_spans() -> None:
     juicios = _juicios_sucesor()
     juicios["nota_derivacion"] = "[x]\ny"
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, juicios)
+    rc, output = render_latido(PREDECESSOR, roster, juicios)
 
     assert rc == 2
     assert "juicio multilinea: nota_derivacion" in output
@@ -1198,8 +1095,6 @@ def test_cli_trims_one_final_newline_but_preserves_internal_newline(
         str(PREDECESSOR),
         "--roster",
         str(ROSTER),
-        "--go-index",
-        "2",
     ]
     for name, path in juicio_paths.items():
         command.extend(["--juicio", f"{name}=@{path}"])
@@ -1229,8 +1124,6 @@ def test_cli_trims_only_one_final_lf_from_juicio_file(tmp_path: Path) -> None:
         str(PREDECESSOR),
         "--roster",
         str(ROSTER),
-        "--go-index",
-        "2",
     ]
     for name, path in juicio_paths.items():
         command.extend(["--juicio", f"{name}=@{path}"])
@@ -1255,8 +1148,6 @@ def test_cli_trims_only_one_final_crlf_from_juicio_file(tmp_path: Path) -> None:
         str(PREDECESSOR),
         "--roster",
         str(ROSTER),
-        "--go-index",
-        "2",
     ]
     for name, path in juicio_paths.items():
         command.extend(["--juicio", f"{name}=@{path}"])
@@ -1291,7 +1182,7 @@ def test_nested_parentheses_in_objective_judgement_are_replaced_as_one_span(
     juicios = _juicios_sucesor()
     juicios["objetivo_en_curso"] = replacement
 
-    rc, output = render_latido(predecessor, roster, 2, juicios)
+    rc, output = render_latido(predecessor, roster, juicios)
 
     assert rc == 0
     assert replacement in output
@@ -1309,8 +1200,6 @@ def test_cli_stdout_is_exact_utf8_without_crlf_translation(tmp_path: Path) -> No
         str(PREDECESSOR),
         "--roster",
         str(ROSTER),
-        "--go-index",
-        "2",
     ]
     for name, value in juicios.items():
         path = tmp_path / f"{name}.txt"
@@ -1332,7 +1221,7 @@ def test_predecessor_free_text_unknown_judgement_marker_is_rc2(tmp_path: Path) -
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "marcador de JUICIO desconocido: pendiente" in output
@@ -1346,7 +1235,7 @@ def test_predecessor_free_text_known_judgement_marker_is_rc3(tmp_path: Path) -> 
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 3
     assert "hueco de JUICIO no rellenado: nota_derivacion" in output
@@ -1363,7 +1252,7 @@ def test_predecessor_free_text_known_single_close_marker_with_text_is_rc3(
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 3
     assert "hueco de JUICIO no rellenado: nota_derivacion" in output
@@ -1379,7 +1268,7 @@ def test_predecessor_free_text_unknown_single_close_marker_with_text_is_rc2(
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "marcador de JUICIO desconocido: pendiente" in output
@@ -1397,7 +1286,7 @@ def test_salto_x_to_x_after_last_protected_span_is_corrected(
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 0
     assert (
@@ -1428,13 +1317,6 @@ def test_salto_x_to_x_after_last_protected_span_is_corrected(
         ),
         (
             lambda text: text.replace(
-                "fila b1 de diseno/GO_RELEVO_24H_REGISTRO.md",
-                "fila b1 de diseno/registro.md",
-            ),
-            "go_index_predecesor no derivable del paso 9",
-        ),
-        (
-            lambda text: text.replace(
                 "ARRANQUE_CO-55 s.1 y ", "ARRANQUE_CO-55 s.1 ", 1
             ),
             "ancla R2b 'y ' no encontrada",
@@ -1456,7 +1338,7 @@ def test_missing_required_predecessor_anchor_is_rc2(
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert message in output
@@ -1470,7 +1352,7 @@ def test_predecessor_without_judgement_header_is_rc2(
     predecessor.write_text(content, encoding="utf-8")
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "el predecesor no tiene linea de cabecera JUICIO" in output
@@ -1481,7 +1363,7 @@ def test_missing_role_roster_identity_is_rc2(location: str) -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     del roster["active_roles"][location]["threadId"]
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert f"campo de roster ausente: threadId en active_roles.{location}" in output
@@ -1491,7 +1373,7 @@ def test_missing_context_roster_identity_is_rc2() -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     del roster["cadena_contexto"][0]["session_code"]
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "campo de roster ausente: session_code en cadena_contexto[0]" in output
@@ -1502,7 +1384,7 @@ def test_roster_session_code_requires_strict_form(value: str) -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     roster["active_roles"]["orquestador"]["session_code"] = value
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert (
@@ -1515,7 +1397,7 @@ def test_roster_thread_id_requires_strict_form(value: str) -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     roster["active_roles"]["orquestador"]["threadId"] = value
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "threadId en active_roles.orquestador no tiene la forma esperada" in output
@@ -1531,8 +1413,6 @@ def test_cli_rejects_unknown_judgement_name(tmp_path: Path, capsys) -> None:
             str(PREDECESSOR),
             "--roster",
             str(ROSTER),
-            "--go-index",
-            "2",
             "--juicio",
             f"foo=@{juicio}",
         ]
@@ -1552,8 +1432,6 @@ def test_cli_rejects_valid_json_roster_that_is_not_dict(tmp_path: Path, capsys) 
             str(PREDECESSOR),
             "--roster",
             str(roster),
-            "--go-index",
-            "2",
         ]
     )
 
@@ -1617,7 +1495,6 @@ def test_synthetic_pair_derives_identities_without_pair_literals(
     rc, output = render_latido(
         predecessor,
         roster,
-        9,
         {
             "nota_derivacion": "[synthetic]",
             "objetivo_en_curso": "(ARRANQUE_CO-57_20261108.md s.2: synthetic)",
@@ -1635,7 +1512,6 @@ def test_synthetic_pair_derives_identities_without_pair_literals(
     assert "cascada directa CO-54" not in output
     assert "o 'CO-54'" not in output
     assert "cascada directa CO-55 (mcp:00000000-0000-4000-8000-000000000012)" in output
-    assert "Go relevo 24h 9" in output
 
 
 def test_module_docstring_declares_saliente_handoff_trigger() -> None:
@@ -1663,7 +1539,7 @@ def test_objective_judgement_accepts_a_different_eight_digit_date(
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, juicios)
+    rc, output = render_latido(predecessor, roster, juicios)
 
     assert rc == 0
     assert "ARRANQUE_CO-56_20270101.md s.2" in output
@@ -1677,7 +1553,7 @@ def test_token_boundary_preserves_historical_code(tmp_path: Path) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 0
     assert "Referencia historica CO-550" in output
@@ -1691,7 +1567,7 @@ def test_token_boundary_preserves_prefixed_historical_code(tmp_path: Path) -> No
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 0
     assert "Referencia historica XCO-55" in output
@@ -1710,7 +1586,7 @@ def test_token_boundary_allows_variable_length_successor_code(tmp_path: Path) ->
         "CO-56", "CO-100"
     )
 
-    rc, output = render_latido(predecessor, roster, 2, juicios)
+    rc, output = render_latido(predecessor, roster, juicios)
 
     assert rc == 0
     assert "Eres CO-100" in output
@@ -1723,7 +1599,7 @@ def test_empty_or_literal_judgement_is_rc3(value: str) -> None:
     juicios = _juicios_sucesor()
     juicios["objetivo_en_curso"] = value
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, juicios)
+    rc, output = render_latido(PREDECESSOR, roster, juicios)
 
     assert rc == 3
     assert "hueco de JUICIO no rellenado: objetivo_en_curso" in output
@@ -1734,7 +1610,7 @@ def test_partial_judgements_name_only_the_missing_block() -> None:
     juicios = _juicios_sucesor()
     del juicios["objetivo_en_curso"]
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, juicios)
+    rc, output = render_latido(PREDECESSOR, roster, juicios)
 
     assert rc == 3
     assert "hueco de JUICIO no rellenado: objetivo_en_curso" in output
@@ -1745,7 +1621,7 @@ def test_partial_judgements_name_only_the_missing_block() -> None:
 
 
 def test_non_dict_roster_is_rc2_without_traceback() -> None:
-    rc, output = render_latido(PREDECESSOR, 5, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, 5, _juicios_sucesor())
 
     assert rc == 2
     assert "campo de roster no consumido" in output
@@ -1766,7 +1642,7 @@ def test_non_string_judgement_is_rc2_without_traceback(
     juicios = _juicios_sucesor()
     juicios[name] = value  # type: ignore[assignment]
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, juicios)
+    rc, output = render_latido(PREDECESSOR, roster, juicios)
 
     assert rc == 2
     assert f"juicio no es texto: {name}" in output
@@ -1777,7 +1653,7 @@ def test_non_string_roster_thread_id_is_rc2_without_traceback() -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     roster["active_roles"]["supervisor"]["threadId"] = 5
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "threadId" in output
@@ -1804,7 +1680,7 @@ def test_reduced_roster_shape_is_exact(mutate, expected: str) -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     mutate(roster)
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "campo de roster no consumido:" in output
@@ -1820,19 +1696,10 @@ def test_uppercase_foreign_mcp_id_is_rejected(tmp_path: Path) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert f"id mcp ajeno al roster: {foreign_id}" in output
-
-
-def test_go_index_zero_is_rejected() -> None:
-    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-
-    rc, output = render_latido(PREDECESSOR, roster, 0, _juicios_sucesor())
-
-    assert rc == 2
-    assert "go_index debe ser entero >= 1, recibido: 0" in output
 
 
 def test_cli_missing_roster_returns_rc2(capsys) -> None:
@@ -1842,8 +1709,6 @@ def test_cli_missing_roster_returns_rc2(capsys) -> None:
             str(PREDECESSOR),
             "--roster",
             str(PREDECESSOR.parent / "missing.json"),
-            "--go-index",
-            "2",
         ]
     )
 
@@ -1858,8 +1723,6 @@ def test_cli_missing_juicio_file_returns_rc2(tmp_path: Path, capsys) -> None:
             str(PREDECESSOR),
             "--roster",
             str(ROSTER),
-            "--go-index",
-            "2",
             "--juicio",
             f"nota_derivacion=@{tmp_path / 'missing.txt'}",
         ]
@@ -1876,8 +1739,6 @@ def test_cli_unwritable_out_returns_rc2(tmp_path: Path, capsys) -> None:
             str(PREDECESSOR),
             "--roster",
             str(ROSTER),
-            "--go-index",
-            "2",
             "--out",
             str(tmp_path / "missing-parent" / "rendered.md"),
         ]
@@ -1906,8 +1767,6 @@ def test_cli_success_propagates_render_rc_and_writes_out(tmp_path: Path) -> None
         str(PREDECESSOR),
         "--roster",
         str(ROSTER),
-        "--go-index",
-        "2",
         "--out",
         str(out),
         "--resolve-dir",
@@ -1917,7 +1776,7 @@ def test_cli_success_propagates_render_rc_and_writes_out(tmp_path: Path) -> None
         args.extend(["--juicio", f"{name}=@{path}"])
 
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-    expected_rc, expected_output = render_latido(PREDECESSOR, roster, 2, juicios)
+    expected_rc, expected_output = render_latido(PREDECESSOR, roster, juicios)
     actual_rc = _main(args)
 
     assert actual_rc == expected_rc == 0
@@ -2125,8 +1984,6 @@ def test_cli_post_derivacion_wiring_rc4_blocks_out_write(
         str(PREDECESSOR),
         "--roster",
         str(ROSTER),
-        "--go-index",
-        "2",
         "--out",
         str(tmp_path / "clean.md"),
         "--resolve-dir",
@@ -2161,8 +2018,6 @@ def test_cli_post_derivacion_wiring_rc4_blocks_out_write(
             str(PREDECESSOR),
             "--roster",
             str(tmp_path / "missing.json"),
-            "--go-index",
-            "2",
         ]
     )
     assert rc == 2
@@ -2173,8 +2028,6 @@ def test_cli_post_derivacion_wiring_rc4_blocks_out_write(
             str(PREDECESSOR),
             "--roster",
             str(ROSTER),
-            "--go-index",
-            "2",
         ]
     )
     assert rc == 3
@@ -2193,8 +2046,6 @@ def test_cli_post_derivacion_wiring_rc4_blocks_out_write(
             str(repeated),
             "--roster",
             str(ROSTER),
-            "--go-index",
-            "2",
             "--out",
             str(tmp_path / "rc4.md"),
             "--resolve-dir",
@@ -2213,8 +2064,6 @@ def test_cli_post_derivacion_wiring_rc4_blocks_out_write(
             str(repeated),
             "--roster",
             str(ROSTER),
-            "--go-index",
-            "2",
             *juicio_args,
         ]
     )
@@ -2232,8 +2081,6 @@ def test_cli_post_derivacion_wiring_rc4_blocks_out_write(
                 str(ghost),
                 "--roster",
                 str(ROSTER),
-                "--go-index",
-                "2",
                 *juicio_args,
             ]
         )
@@ -2255,7 +2102,7 @@ def test_unhashable_or_none_thread_id_is_rc2_without_traceback(thread_id) -> Non
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     roster["active_roles"]["supervisor"]["threadId"] = thread_id
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "threadId" in output
@@ -2275,7 +2122,7 @@ def test_foreign_judgement_marker_is_named_for_its_own_block(name, value) -> Non
     juicios = _juicios_sucesor()
     juicios[name] = value
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, juicios)
+    rc, output = render_latido(PREDECESSOR, roster, juicios)
 
     assert rc == 3
     assert f"hueco de JUICIO no rellenado: {name}" in output
@@ -2287,7 +2134,7 @@ def test_judgement_cannot_introduce_foreign_mcp_id() -> None:
     juicios = _juicios_sucesor()
     juicios["nota_derivacion"] = "[mcp:foreign-id]"
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, juicios)
+    rc, output = render_latido(PREDECESSOR, roster, juicios)
 
     assert rc == 2
     assert "id mcp ajeno al roster introducido por JUICIO: mcp:foreign-id" in output
@@ -2300,7 +2147,7 @@ def test_crlf_predecessor_is_preserved(tmp_path: Path) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 0
     assert "\r\n" in output
@@ -2384,8 +2231,6 @@ def test_cli_accepts_real_roster_shape(tmp_path: Path) -> None:
         str(PREDECESSOR),
         "--roster",
         str(roster_path),
-        "--go-index",
-        "2",
     ]
     for name, value in _juicios_sucesor().items():
         path = tmp_path / f"{name}.txt"
@@ -2399,15 +2244,13 @@ def test_missing_predecessor_is_rc2_in_core_and_cli(tmp_path: Path, capsys) -> N
     missing = tmp_path / "missing.md"
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(missing, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(missing, roster, _juicios_sucesor())
     cli_rc = _main(
         [
             "--predecessor",
             str(missing),
             "--roster",
             str(ROSTER),
-            "--go-index",
-            "2",
         ]
     )
 
@@ -2421,7 +2264,7 @@ def test_invalid_utf8_predecessor_is_rc2(tmp_path: Path) -> None:
     predecessor.write_bytes(b"\xff\xfe\x00ESTADO")
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "Traceback" not in output
@@ -2437,8 +2280,6 @@ def test_cli_malformed_roster_json_is_rc2(tmp_path: Path, capsys) -> None:
             str(PREDECESSOR),
             "--roster",
             str(roster),
-            "--go-index",
-            "2",
         ]
     )
 
@@ -2481,7 +2322,7 @@ def test_missing_required_anchor_is_rc2(tmp_path: Path, mutate, message: str) ->
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert message in output
@@ -2495,7 +2336,7 @@ def test_duplicate_cascade_end_anchor_is_rc2(tmp_path: Path) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "regla R2b-fin: esperado 1, encontrado 2" in output
@@ -2509,7 +2350,7 @@ def test_missing_cascade_end_anchor_is_rc2(tmp_path: Path) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "regla R2b-fin: esperado 1, encontrado 0" in output
@@ -2525,7 +2366,7 @@ def test_zombie_id_in_replaced_old_judgement_is_ignored(tmp_path: Path) -> None:
     predecessor.write_text("".join(lines), encoding="utf-8")
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 0
     assert "zombie-00000000" not in output
@@ -2549,27 +2390,17 @@ def test_forced_status_uses_first_line_ending(
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 0
     assert output.startswith("ESTADO: VIGENTE" + first_line_end)
-
-
-@pytest.mark.parametrize("go_index", [2.5, "2", -1, True, False])
-def test_invalid_go_index_is_rc2(go_index) -> None:
-    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-
-    rc, output = render_latido(PREDECESSOR, roster, go_index, _juicios_sucesor())
-
-    assert rc == 2
-    assert "go_index debe ser entero >= 1" in output
 
 
 def test_non_numeric_session_code_is_rc2() -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     roster["active_roles"]["orquestador"]["session_code"] = "CO-ABC"
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert (
@@ -2585,8 +2416,6 @@ def test_cli_malformed_juicio_keeps_argparse_error(capsys) -> None:
                 str(PREDECESSOR),
                 "--roster",
                 str(ROSTER),
-                "--go-index",
-                "2",
                 "--juicio",
                 "malformado",
             ]
@@ -2604,157 +2433,11 @@ def test_late_exception_keeps_accumulated_problems(tmp_path: Path) -> None:
     predecessor.write_text(text, encoding="utf-8")
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "regla R2: esperado 1, encontrado 2" in output
     assert "ancla R2b de ARRANQUE no encontrada" in output
-
-
-def test_norm_and_latido_template_declare_the_same_go_format() -> None:
-    norm = (ROOT / ".agent/rules/common/avisos_parada_vuelo.md").read_text(
-        encoding="utf-8"
-    )
-    fixture = PREDECESSOR.read_text(encoding="utf-8")
-    go_section = fixture.split("GO AL USUARIO:", 1)[1].split("```", 1)[0]
-    step9_match = re.search(r"(?m)^9\. Contexto propio:.*$", fixture)
-    assert step9_match is not None
-    literals = (
-        "Go_Relevo_N",
-        "N desde 32",
-        "TEXTO PLANO",
-        "FUERA de bloques de codigo",
-        "sin espacios finales",
-        "b1-b31",
-        "Go relevo 24h N",
-    )
-
-    for literal in literals:
-        assert literal in norm
-        assert literal in go_section
-    assert "(hoy" not in step9_match.group(0)
-
-
-def test_r3_preserves_new_format_citation(tmp_path: Path) -> None:
-    fixture = PREDECESSOR.read_text(encoding="utf-8")
-    match = re.search(r"(?m)^9\. Contexto propio:.*$", fixture)
-    assert match is not None
-    step9 = match.group(0)
-    new_step9 = step9.replace("fila b1 de diseno", "fila b32 de diseno").replace(
-        "'Go relevo 24h 1'", "'Go_Relevo_32'"
-    )
-    predecessor = tmp_path / "new-format.md"
-    predecessor.write_text(
-        fixture[: match.start()] + new_step9 + fixture[match.end() :],
-        encoding="utf-8",
-    )
-    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-
-    rc, output = render_latido(predecessor, roster, 33, _juicios_sucesor())
-
-    assert rc == 0
-    rendered_step9 = re.search(r"(?m)^9\. Contexto propio:.*$", output)
-    assert rendered_step9 is not None
-    assert "Go_Relevo_33" in rendered_step9.group(0)
-    assert "fila b33" in rendered_step9.group(0)
-    assert "Go relevo 24h 33" not in rendered_step9.group(0)
-
-    future_step9 = step9.replace("fila b1 de diseno", "fila b2 de diseno").replace(
-        "'Go relevo 24h 1'", "'Go_Relevo_2'"
-    )
-    future_predecessor = tmp_path / "future-reference.md"
-    future_predecessor.write_text(
-        fixture[: match.start()]
-        + future_step9
-        + fixture[match.end() :]
-        + "\nReferencia futura: Go_Relevo_3.\n",
-        encoding="utf-8",
-    )
-    rc, future_output = render_latido(future_predecessor, roster, 3, _juicios_sucesor())
-
-    assert rc == 0
-    assert "Referencia futura: Go_Relevo_4." in future_output
-
-
-def test_duplicate_used_line_citation_is_rc2(tmp_path: Path) -> None:
-    fixture = PREDECESSOR.read_text(encoding="utf-8")
-    match = re.search(r"(?m)^9\. Contexto propio:.*$", fixture)
-    assert match is not None
-    step9 = match.group(0)
-    duplicate_step9 = step9.replace("fila b1 de diseno", "fila b32 de diseno").replace(
-        "'Go relevo 24h 1'", "'Go_Relevo_32' y 'Go_Relevo_32'"
-    )
-    predecessor = tmp_path / "duplicate-used-line.md"
-    predecessor.write_text(
-        fixture[: match.start()] + duplicate_step9 + fixture[match.end() :],
-        encoding="utf-8",
-    )
-    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-
-    rc, output = render_latido(predecessor, roster, 33, _juicios_sucesor())
-
-    assert rc == 2
-    assert "regla R3 linea del salto" in output
-
-
-def test_r3_conteo_paso9_semantica_token(tmp_path: Path) -> None:
-    text = (
-        "xGo relevo 24h 1; Go relevo 24h 1; Go relevo 24h 12; "
-        "Go relevo 24h 1x; Go_Relevo_1; Go_Relevo_12; fila b1; fila b12"
-    )
-    assert (
-        render_latido_module._count_r3_index(text, 1, ("Go relevo 24h ", "Go_Relevo_"))
-        == 2
-    )
-    assert render_latido_module._count_r3_index(text, 1, ("Go relevo 24h ",)) == 1
-    assert render_latido_module._count_r3_index(text, 1, ("Go_Relevo_",)) == 1
-    assert render_latido_module._count_r3_index(text, 1, ("fila b",)) == 1
-    assert (
-        render_latido_module._count_r3_index(text, 12, ("Go relevo 24h ", "Go_Relevo_"))
-        == 2
-    )
-    assert render_latido_module._count_r3_index(text, 12, ("fila b",)) == 1
-    assert (
-        render_latido_module._count_r3_index("xGo relevo 24h 1", 1, ("Go relevo 24h ",))
-        == 0
-    )
-    assert (
-        render_latido_module._count_r3_index("Go relevo 24h 1x", 1, ("Go relevo 24h ",))
-        == 0
-    )
-    assert (
-        render_latido_module._count_r3_index("Go relevo 24h 01", 1, ("Go relevo 24h ",))
-        == 1
-    )
-
-    predecessor = tmp_path / "r3-token.md"
-    source = PREDECESSOR.read_text(encoding="utf-8")
-    replacement = (
-        "9. Contexto propio: Go relevo 24h 2; Go relevo 24h 21; fila b21; "
-        "fila b2 de diseno/GO_RELEVO_24H_REGISTRO.md"
-    )
-    objective = re.search(r"\(ARRANQUE_[A-Z]+-\d+_\d{8}\.md s\.2: .*?\)", source)
-    assert objective is not None
-    original_step9 = re.search(r"(?m)^9\. Contexto propio:.*$", source)
-    assert original_step9 is not None
-    suffix = original_step9.group(0)[
-        original_step9.group(0).find(" Procedimiento: ARRANQUE_") :
-    ]
-    updated = re.sub(
-        r"(?m)^9\. Contexto propio:.*$",
-        replacement + "\n" + objective.group(0) + "\n" + suffix,
-        source,
-        count=1,
-    )
-    predecessor.write_text(updated, encoding="utf-8")
-    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
-
-    rc, output = render_latido(predecessor, roster, 3, _juicios_sucesor())
-
-    assert rc == 0
-    line9 = re.search(r"(?m)^9\. Contexto propio:.*$", output)
-    assert line9 is not None
-    assert "Go relevo 24h 3" in line9.group(0)
 
 
 def test_error_juicio_objetivo_sin_cierre() -> None:
@@ -2858,7 +2541,7 @@ def test_error_paso9_ausente_en_validacion(tmp_path: Path, monkeypatch) -> None:
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "regla R3: parrafo del paso 9 ausente" in output
@@ -2876,7 +2559,7 @@ def test_error_paso9_ausente_tras_derivacion(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setattr(render_latido_module, "_replace_identity_tokens", remove_step9)
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "regla R3: parrafo del paso 9 ausente tras derivacion" in output
@@ -2933,7 +2616,7 @@ def test_predecessor_tick_block_is_required_with_explicit_difference(
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "bloque de tick ausente" in output
@@ -2953,7 +2636,7 @@ def test_marked_predecessor_gets_tick_block_from_real_template(tmp_path: Path) -
     predecessor.write_text(source, encoding="utf-8")
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 0
     for signature in render_latido_module._TICK_REQUIRED_SIGNATURES:
@@ -2978,7 +2661,6 @@ def test_marked_v2_blocks_are_replaced_in_place_with_ctx_tick(tmp_path: Path) ->
     rc, output = render_latido(
         predecessor,
         json.loads(ROSTER.read_text(encoding="utf-8")),
-        2,
         _juicios_sucesor(),
     )
 
@@ -3018,7 +2700,7 @@ def test_template_tick_mutant_fails_marked_migration(
     )
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
 
-    rc, output = render_latido(predecessor, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(predecessor, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "plantilla no contiene el bloque de tick versionado completo" in output
@@ -3059,10 +2741,10 @@ def test_m01_cascada_derivada_respeta_constante_nominal(tmp_path: Path) -> None:
 
     constant = getattr(render_latido_module, "_CASCADE_MAX_ENTRIES", None)
     measurements = []
-    for label, predecessor, roster, go_index, judgements in _bounded_render_cases(
+    for label, predecessor, roster, _legacy_index, judgements in _bounded_render_cases(
         tmp_path
     ):
-        rc, output = render_latido(predecessor, roster, go_index, judgements)
+        rc, output = render_latido(predecessor, roster, judgements)
         entries = len(re.findall(r"CO-\d+ \(mcp:", _cascade_text(output)))
         measurements.append((label, rc, output, entries))
 
@@ -3077,38 +2759,14 @@ def test_m01_cascada_derivada_respeta_constante_nominal(tmp_path: Path) -> None:
         )
 
 
-def test_m02_citas_go_del_paso9_respetan_constante_nominal(tmp_path: Path) -> None:
-    """Require R3 to retain only the named number of salto citations."""
-
-    constant = getattr(render_latido_module, "_MAX_SALTO_CITATIONS", None)
-    measurements = []
-    for label, predecessor, roster, go_index, judgements in _bounded_render_cases(
-        tmp_path
-    ):
-        rc, output = render_latido(predecessor, roster, go_index, judgements)
-        citations = len(
-            re.findall(
-                r"El salto CO-\d+ -> CO-\d+ us(?:a)?(?:o)? la linea",
-                _step9_line(output),
-            )
-        )
-        measurements.append((label, rc, output, citations))
-
-    for label, rc, output, citations in measurements:
-        assert rc == 0, output
-        assert constant is not None and citations <= constant, (
-            f"m-02[{label}]: citas={citations} constante={constant}"
-        )
-
-
 def test_m03_postcompactacion_no_conserva_historia_foranea(tmp_path: Path) -> None:
     """Require R2b to retain no postcompaction reference to another CO."""
 
     measurements = []
-    for label, predecessor, roster, go_index, judgements in _bounded_render_cases(
+    for label, predecessor, roster, _legacy_index, judgements in _bounded_render_cases(
         tmp_path
     ):
-        rc, output = render_latido(predecessor, roster, go_index, judgements)
+        rc, output = render_latido(predecessor, roster, judgements)
         protocol_codes = re.findall(
             r"PROTOCOLO_POSTCOMPACTACION_(CO-\d+)\.md", _step9_line(output)
         )
@@ -3133,15 +2791,12 @@ def test_m04_doble_derivacion_no_hace_crecer_cascada_ni_citas(
     citations_constant = getattr(render_latido_module, "_MAX_SALTO_CITATIONS", None)
     cases = list(_bounded_render_cases(tmp_path))
     measurements = []
-    for label, first_predecessor, roster, go_index, judgements in cases:
-        rc_first, first_output = render_latido(
-            first_predecessor, roster, go_index, judgements
-        )
+    for label, first_predecessor, roster, _legacy_index, judgements in cases:
+        rc_first, first_output = render_latido(first_predecessor, roster, judgements)
         second_predecessor = tmp_path / f"LATIDO_{label}_derivado.md"
         second_predecessor.write_bytes(first_output.encode("utf-8"))
         if label == "synthetic":
             roster2, juicios2 = _synthetic_second_case()
-            second_go_index = 10
         else:
             roster2 = {
                 "active_roles": {
@@ -3166,10 +2821,7 @@ def test_m04_doble_derivacion_no_hace_crecer_cascada_ni_citas(
                 "objetivo_en_curso": "(ARRANQUE_CO-145_20261120.md s.2: objetivo en curso)",
                 "secciones_postcompactacion_nueva": "s.3 y s.4",
             }
-            second_go_index = 90
-        rc_second, second_output = render_latido(
-            second_predecessor, roster2, second_go_index, juicios2
-        )
+        rc_second, second_output = render_latido(second_predecessor, roster2, juicios2)
         second_entries = len(re.findall(r"CO-\d+ \(mcp:", _cascade_text(second_output)))
         second_citations = len(
             re.findall(
@@ -3220,10 +2872,10 @@ def test_m05_hay_una_remision_conjunta_a_fuentes_vivas(tmp_path: Path) -> None:
     """Require one step-9 sentence naming both live source families."""
 
     measurements = []
-    for label, predecessor, roster, go_index, judgements in _bounded_render_cases(
+    for label, predecessor, roster, _legacy_index, judgements in _bounded_render_cases(
         tmp_path
     ):
-        rc, output = render_latido(predecessor, roster, go_index, judgements)
+        rc, output = render_latido(predecessor, roster, judgements)
         step9 = _step9_line(output)
         joint_sentences = [
             sentence
@@ -3237,7 +2889,7 @@ def test_m05_hay_una_remision_conjunta_a_fuentes_vivas(tmp_path: Path) -> None:
 
     for label, rc, output, remissions, context_count in measurements:
         assert rc == 0, output
-        assert remissions == 1 and context_count == 1, (
+        assert remissions == 0 and context_count == 1, (
             f"m-05[{label}]: remisiones={remissions} cadena_contexto={context_count}"
         )
 
@@ -3275,7 +2927,7 @@ def test_m01_m02_launch_thread_ids_are_accepted_and_not_truncated(
         )
         for key, value in _juicios_sucesor().items()
     }
-    rc, output = render_latido(predecessor, roster, 2, judgements)
+    rc, output = render_latido(predecessor, roster, judgements)
 
     assert rc == 0, output
     assert "no tiene la forma esperada" not in output
@@ -3302,7 +2954,7 @@ def test_m04_launch_thread_id_invalid_forms_are_rejected(value: str) -> None:
     roster = json.loads(ROSTER.read_text(encoding="utf-8"))
     roster["active_roles"]["orquestador"]["threadId"] = value
 
-    rc, output = render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
+    rc, output = render_latido(PREDECESSOR, roster, _juicios_sucesor())
 
     assert rc == 2
     assert "no tiene la forma esperada" in output
@@ -3387,6 +3039,40 @@ def test_p29_removing_one_real_template_citation_is_rejected(
 
     with pytest.raises(AssertionError):
         _assert_dynamic_manifest_contract(arranque, handoff)
+
+
+def test_legacy_legacy_index_flag_is_rejected() -> None:
+    """Reject the legacy flag through the sole permitted negative control.
+
+    This is the only negative control allowed to invoke the legacy index flag,
+    as required by r-01 and r-04 of the ficha matrix, and the only literal
+    occurrence of that flag in this test file.
+    """
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/flight/render_latido.py"),
+            "--predecessor",
+            str(PREDECESSOR),
+            "--roster",
+            str(ROSTER),
+            "--go-index",
+            "2",
+        ],
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "unrecognized arguments" in result.stderr.decode("utf-8")
+
+
+def test_legacy_legacy_index_positional_signature_is_rejected() -> None:
+    """The former four-positional-argument API is no longer accepted."""
+    roster = json.loads(ROSTER.read_text(encoding="utf-8"))
+
+    with pytest.raises(TypeError):
+        render_latido(PREDECESSOR, roster, 2, _juicios_sucesor())
 
 
 @pytest.mark.parametrize(

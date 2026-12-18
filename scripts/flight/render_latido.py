@@ -1,16 +1,12 @@
 """Derive the next flight heartbeat from a predecessor and a reduced roster.
 
 Before: ``predecessor`` must be a UTF-8 heartbeat file with the documented
-anchors, ``roster`` must contain exactly the three consumed roster objects, and
-``go_index`` must be the successor's positive Go number.
+anchors, ``roster`` must contain exactly the three consumed roster objects.
 
-During: the renderer validates and applies the closed R1-R7 rules. R1
+During: the renderer validates and applies the closed R1, R2/R2b-fin, and R4-R7 rules. R1
 substitutes identities and thread identifiers; R2 preserves the context
    cascade start with at most seven entries and R2b-fin preserves its unique
-   ending; R3 validates the
-step-9 used-line citation in either ``Go relevo 24h N`` or ``Go_Relevo_N``
-format and updates ``Go N+1`` and ``fila bN`` references while preserving
-the cited format; R4 forces ``ESTADO:
+   ending; R4 forces ``ESTADO:
 VIGENTE``; R5 detects explicit judgement holes and reports rc 3; R6 keeps the
 single postcompaction anchor; and R7 corrects the ``X -> X`` handoff jump.
 Protected cascade, postcompaction, and judgement spans are preserved while
@@ -173,25 +169,6 @@ _TICK_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[2]
     / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"
 )
-_R3_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])(fila b|Go relevo 24h |Go_Relevo_)(\d+)(?![A-Za-z0-9])"
-)
-
-
-def _count_r3_index(text: str, index: int, prefixes: tuple[str, ...]) -> int:
-    """Count R3 references for one index and a selected set of prefixes.
-
-    Before: ``text`` contains R3 references, ``index`` is the target numeric
-    index, and ``prefixes`` selects complete prefixes from ``_R3_PATTERN``.
-    During: each token-pattern match is filtered by its prefix and integer
-    index, preserving the same token boundaries used by R3 replacement.
-    After: return the number of matching R3 references.
-    """
-
-    return sum(
-        match.group(1) in prefixes and int(match.group(2)) == index
-        for match in _R3_PATTERN.finditer(text)
-    )
 
 
 def predecessor_sha12(predecessor: str | Path) -> str:
@@ -447,11 +424,6 @@ def _derive_predecessor(
     step9_match = re.search(r"(?m)^9\. Contexto propio:.*$", text)
     if own_match is None or supervisor_match is None or step9_match is None:
         raise ValueError("identidades o paso 9 no derivables del predecesor")
-    go_match = re.search(
-        r"fila b(\d+) de diseno/GO_RELEVO_24H_REGISTRO\.md", step9_match.group(0)
-    )
-    if go_match is None:
-        raise ValueError("go_index_predecesor no derivable del paso 9")
     cascade_match = re.match(
         r"(CO-\d+) \((" + THREAD_ID_TOKEN_PATTERN + r")\)",
         text[cascade_start:cascade_end],
@@ -475,7 +447,6 @@ def _derive_predecessor(
         "own_id": own_match.group(2),
         "supervisor_code": supervisor_match.group(1),
         "supervisor_id": supervisor_match.group(2),
-        "go_index": int(go_match.group(1)),
         "cascade_code": cascade_match.group(1),
         "cascade_id": cascade_match.group(2),
         "post_span": (post_start, post_end),
@@ -742,9 +713,9 @@ _SALTO_CITATION_PATTERN = _SALTO_CITATION_START_PATTERN
 
 
 def _bound_step9_citations(step9: str) -> str:
-    """Bound salto citations and add the single joint live-source remission.
+    """Bound salto citations and add the single live-source remission.
 
-    Before: ``step9`` is the transformed step-9 line with R3 references intact.
+    Before: ``step9`` is the transformed step-9 line.
     During: retain the first two citation sentences, remove later sentences,
     normalize their separators, and insert one sentence naming both live source
     families immediately before the non-expiring-lot sentence when present.
@@ -763,8 +734,7 @@ def _bound_step9_citations(step9: str) -> str:
         bounded = content[:removal_start] + content[removal_end:]
     remission = (
         "(historico de saltos y de la cascada: "
-        "diseno/GO_RELEVO_24H_REGISTRO.md, una fila por GO, y la cadena_contexto "
-        "del roster en session_registry.json)."
+        "la cadena_contexto del roster en session_registry.json)."
     )
     bounded = bounded.replace(remission, "")
     bounded = re.sub(r" {2,}", " ", bounded).strip()
@@ -788,13 +758,12 @@ def _bound_step9_citations(step9: str) -> str:
 def render_latido(  # noqa: C901
     predecessor: str | Path,
     roster: dict[str, Any],
-    go_index: int,
     juicios: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """Render the successor heartbeat according to the closed derivation rules.
 
     Before: see the module contract; the input mapping is not modified.
-    During: validates roster shape and ids, measures R2/R3 anchors, applies
+    During: validates roster shape and ids, measures R2 anchors, applies
     R1-R4 outside protected spans, and fills or marks the three judgement values.
     R7 applies the salto correction only in unprotected source pieces.
     After: returns the rendered UTF-8 text and rc 0, 2, or 3 as documented;
@@ -803,11 +772,6 @@ def render_latido(  # noqa: C901
 
     problems: list[str] = []
     try:
-        if not isinstance(go_index, int) or isinstance(go_index, bool) or go_index < 1:
-            return 2, _failure(
-                "",
-                [f"go_index debe ser entero >= 1, recibido: {go_index}"],
-            )
         text = _read_predecessor(predecessor)
         own, supervisor, context, roster_errors = _roster_values(roster)
         problems.extend(roster_errors)
@@ -888,28 +852,6 @@ def render_latido(  # noqa: C901
             )
         )
 
-        step9_match = re.search(r"(?m)^9\. Contexto propio:.*$", text)
-        if step9_match is None:
-            problems.append("regla R3: parrafo del paso 9 ausente")
-        else:
-            step9 = step9_match.group(0)
-            r3_rules = {
-                "linea del salto": _count_r3_index(
-                    step9,
-                    derived["go_index"],
-                    ("Go relevo 24h ", "Go_Relevo_"),
-                ),
-                f"fila b{derived['go_index']}": _count_r3_index(
-                    step9, derived["go_index"], ("fila b",)
-                ),
-            }
-            for literal, measured in r3_rules.items():
-                expected = 1
-                if measured != expected:
-                    problems.append(
-                        f"regla R3 {literal}: esperado {expected}, encontrado {measured}"
-                    )
-
         if problems:
             return 2, _failure(text, problems)
 
@@ -969,18 +911,7 @@ def render_latido(  # noqa: C901
                 f"para el salto {own['session_code']} -> {_next_session_code(own['session_code'])}",
             )
 
-            def r3_replace(match: re.Match[str]) -> str:
-                prefix, number = match.group(1), int(match.group(2))
-                if number == derived["go_index"]:
-                    return f"{prefix}{go_index}"
-                if (
-                    prefix in ("Go relevo 24h ", "Go_Relevo_")
-                    and number == derived["go_index"] + 1
-                ):
-                    return f"{prefix}{go_index + 1}"
-                return match.group(0)
-
-            return _R3_PATTERN.sub(r3_replace, transformed)
+            return transformed
 
         rendered = _replace_identity_tokens(
             text, protected, replacements, extra_transform=extra_transform
@@ -1607,7 +1538,6 @@ def _main(argv: list[str] | None = None) -> int:  # noqa: C901
     parser.add_argument("--from-template", action="store_true")
     parser.add_argument("--predecessor", type=Path)
     parser.add_argument("--roster", required=False, type=Path)
-    parser.add_argument("--go-index", type=int)
     parser.add_argument("--juicio", action="append", default=[])
     parser.add_argument("--out", type=Path)
     parser.add_argument("--resolve-dir", type=Path, default=None)
@@ -1649,8 +1579,6 @@ def _main(argv: list[str] | None = None) -> int:  # noqa: C901
         mode_problems = []
         if args.predecessor is not None:
             mode_problems.append("--from-template es excluyente con --predecessor")
-        if args.go_index is not None:
-            mode_problems.append("--from-template es excluyente con --go-index")
         if args.juicio:
             mode_problems.append("--from-template es excluyente con --juicio")
         if args.rol is None:
@@ -1675,10 +1603,8 @@ def _main(argv: list[str] | None = None) -> int:  # noqa: C901
         else:
             sys.stdout.write(output)
         return rc
-    if args.predecessor is None or args.go_index is None:
-        parser.error(
-            "--predecessor y --go-index son obligatorios fuera de --from-template"
-        )
+    if args.predecessor is None:
+        parser.error("--predecessor es obligatorio fuera de --from-template")
     try:
         roster = json.loads(args.roster.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -1720,7 +1646,7 @@ def _main(argv: list[str] | None = None) -> int:  # noqa: C901
             )
         )
         return 2
-    rc, output = render_latido(args.predecessor, roster, args.go_index, juicios)
+    rc, output = render_latido(args.predecessor, roster, juicios)
     if rc == 0:
         resolve_dir = (
             args.resolve_dir
