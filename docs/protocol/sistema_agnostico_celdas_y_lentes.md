@@ -190,11 +190,10 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 - El panel (`scripts/flight/resolver_asignacion.py` y la tabla derivada de este documento) manda sobre esta prosa en
   cualquier discrepancia futura.
 - Qwen 3.8 Flash deja de ser reserva (D3). Qwen 3.6 (BA258) NO se usa como lente ni como reserva (orden del usuario
-  2026-12-07). MEDIDO 2026-12-18 (WOT-2026-567): el resolvedor y `agents.json` YA NO lo listan en ninguna cadena
-  ejecutable (`lentes_p34`, `im.v1`, `tr.revisor`, `tr.subagentes`, `lente_de_cierre`, `bucle_retro`) ni en
-  `eligible_coverage.MANAGER_REVIEW:repo_motor.backend_keys`; su identidad de registro sigue activa (`status: active`,
-  sin `replaced_by`), solo sin uso. Prueban la ausencia `tests/unit/test_alta_qwen4_088w.py` y
-  `tests/unit/test_p34_lector_orden_sin_qwen36.py`.
+  2026-12-07). MEDIDO 2026-12-18 (WOT-2026-567): el resolvedor y `agents.json` YA NO lo listan en ninguna de las
+  cadenas ejecutables de la escalera (ver seccion 1) ni en `eligible_coverage.MANAGER_REVIEW:repo_motor.backend_keys`;
+  su identidad de registro sigue activa (`status: active`, sin `replaced_by`), solo sin uso. Prueban la ausencia
+  `tests/unit/test_alta_qwen4_088w.py` y `tests/unit/test_p34_lector_orden_sin_qwen36.py`.
 
 ### 8.2 Decisiones D1 a D7
 

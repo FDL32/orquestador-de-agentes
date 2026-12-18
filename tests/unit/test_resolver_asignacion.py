@@ -1229,7 +1229,7 @@ def _alta_args(
             if kind == "im"
             else [
                 "opencode|nan/mimo-v2.6-flash",
-                "opencode|nan/glm5.3-flash",
+                "opencode|nan/qwen4-35b-a3b",
             ]
         ),
     ]

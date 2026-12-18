@@ -539,7 +539,7 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
         *("--orden-message-id", UUID_D2, "--motivo", "prueba"),
         *(
             "--lentes-previstas",
-            '["opencode|nan/mimo-v2.6-flash", "opencode|nan/glm5.3-flash"]',
+            '["opencode|nan/mimo-v2.6-flash", "opencode|nan/qwen4-35b-a3b"]',
         ),
     ]
     assert registry_ops.main(argv) == 0
