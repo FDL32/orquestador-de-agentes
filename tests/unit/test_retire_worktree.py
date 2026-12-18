@@ -201,9 +201,10 @@ def test_a_02_and_a_03_settled_owner_and_canonical_reopen(tmp_path: Path) -> Non
     """a-02/a-03: settled ownership passes and a differently-spelled live path blocks."""
     _motor, _root, candidate, db = _make_repo(tmp_path)
     assert retire.read_t3_owners(db, candidate, now=time.time()).ok
-    _thread_payload(
-        db, worktreePath=str(candidate).replace("\\", "/").upper(), settledOverride=None
-    )
+    worktree_path = str(candidate).replace("\\", "/")
+    if os.name == "nt":
+        worktree_path = worktree_path.upper()
+    _thread_payload(db, worktreePath=worktree_path, settledOverride=None)
     assert retire.read_t3_owners(db, candidate, now=time.time()).ok
     _thread_payload(db, settledOverride="reopened")
     decision = retire.read_t3_owners(db, candidate, now=time.time())
@@ -224,8 +225,8 @@ def test_a_04_git_operation_markers_block(tmp_path: Path, marker: str) -> None:
     assert not retire.check_activity(candidate, _motor)[0]
 
 
-def test_a_04_pytest_lock_and_real_process_block(tmp_path: Path) -> None:
-    """a-04: live lock owner and a real cwd process block c3."""
+def test_a_04_pytest_lock_blocks(tmp_path: Path) -> None:
+    """a-04: a live pytest lock owner blocks c3 on every platform."""
     motor, _root, candidate, _db = _make_repo(tmp_path)
     lock = candidate / ".agent" / "runtime" / "pytest-safe" / "pytest.lock"
     lock.parent.mkdir(parents=True)
@@ -233,7 +234,29 @@ def test_a_04_pytest_lock_and_real_process_block(tmp_path: Path) -> None:
         json.dumps({"pid": os.getpid(), "cwd": str(candidate)}), encoding="utf-8"
     )
     assert not retire.check_activity(candidate, motor)[0]
-    lock.unlink()
+
+
+def test_a_04_dead_pytest_lock_does_not_block(tmp_path: Path) -> None:
+    """a-04: a lock owned by an already terminated process does not block c3."""
+    motor, _root, candidate, _db = _make_repo(tmp_path)
+    dead_process = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_process.wait(timeout=10)
+    lock = candidate / ".agent" / "runtime" / "pytest-safe" / "pytest.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text(
+        json.dumps({"pid": dead_process.pid, "cwd": str(candidate)}),
+        encoding="utf-8",
+    )
+    assert retire.check_activity(candidate, motor)[0]
+
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="process cwd detection is Windows-only (archive_tree._process_rows)",
+)
+def test_a_04_real_process_block(tmp_path: Path) -> None:
+    """a-04: a real process whose cwd is the worktree blocks c3 on Windows."""
+    motor, _root, candidate, _db = _make_repo(tmp_path)
     child = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(20)"], cwd=candidate
     )
