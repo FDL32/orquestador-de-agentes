@@ -1034,7 +1034,7 @@ ALLOWLIST_EXCEPCIONES: tuple[str, ...] = ()
 
 EXPECTED_CONFIRMED_PHRASES = {
     "P11": (
-        "Subagentes: como maximo 2 simultaneos por sesion; un subagente Claude "
+        "Subagentes: como maximo 3 simultaneos por sesion; un subagente Claude "
         "nunca sustituye a una lente de revision; se lanzan con las lentes de la "
         "tabla de lentes (panel unico, WOT-2026-229a); cuenta y modelo los fija el "
         "panel y se miden con t3_thread_configuration. [Retira la clausula 'cuenta "
