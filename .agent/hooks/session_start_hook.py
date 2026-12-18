@@ -538,7 +538,7 @@ def _health_line(root: Path) -> str:
 _LAYER_ROLES = ("orchestrator", "manager", "revisor", "builder")
 
 
-# ASIGNACIONES:BEGIN sha=e80844ad2811cd7f
+# ASIGNACIONES:BEGIN sha=a604af701cb40e93
 # **Asignaciones del vuelo**:
 # refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 # - co[medio]:claude:claudeAgent/claude-sonnet-5-5
@@ -552,7 +552,7 @@ _LAYER_ROLES = ("orchestrator", "manager", "revisor", "builder")
 # - tr.escritor[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 # - tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 # - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b
-# - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>glm nan/glm5.3-flash>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>glm opencode-go/glm-5.3-flash
+# - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>qwen nan/qwen4-35b-a3b>glm nan/glm5.3-flash>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>glm opencode-go/glm-5.3-flash
 # - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 # - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 # cambio:edita candidatos;render_asignaciones.py --apply.

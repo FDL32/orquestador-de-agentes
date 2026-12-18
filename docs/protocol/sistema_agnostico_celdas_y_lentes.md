@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=e80844ad2811cd7f -->
+<!-- ASIGNACIONES:BEGIN sha=a604af701cb40e93 -->
 **Asignaciones del vuelo**:
 refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - co[medio]:claude:claudeAgent/claude-sonnet-5-5
@@ -55,7 +55,7 @@ refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - tr.escritor[medio]:deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
 - tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b
-- lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>glm nan/glm5.3-flash>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>glm opencode-go/glm-5.3-flash
+- lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>qwen nan/qwen4-35b-a3b>glm nan/glm5.3-flash>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>glm opencode-go/glm-5.3-flash
 - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 cambio:edita candidatos;render_asignaciones.py --apply.
@@ -107,11 +107,19 @@ o por --cherry-pick del wrapper; nunca se ejecuta git cherry-pick manual.
 ### 4.2 Papeles fijos del panel P34
 
 El esquema aprobado de P34 resuelve dos revisiones con papel, no solo por
-familia. La revision 1 es el lector/triador: se intenta BA273 (qwen4) y sus
-reservas son BA259 (gemma4) y BA258 (qwen3.6). La revision 2 es el verificador: se intenta
-BA256 (deepseek) y despues BA257 (mimo), excluyendo las familias ya usadas y
-las del autor y del revisor. Si BA256 y BA257 no son elegibles, el resolvedor
-falla; nunca recicla BA259 ni otro candidato del panel para cubrir ese papel.
+familia. La revision 1 es el lector/triador: se intenta BA273 (qwen4) y su
+reserva es BA259 (gemma4). La revision 2 es el verificador, segun la celda:
+en IM se intenta BA256 (deepseek) y despues BA257 (mimo); en TR se intenta
+BA257 (mimo), despues BA271 (gemini), despues BA273 (qwen4, admitido por
+decision D-1 del usuario, WOT-2026-567) y por ultimo BA267 (glm5.3-flash).
+En ambos casos se excluyen las familias ya usadas y las del autor y del
+revisor. Gemma4 (BA259) NUNCA es candidato verificador, en ninguna celda; si
+los candidatos de la celda no son elegibles, el resolvedor falla, sin
+reciclar BA259 ni otro candidato del panel para cubrir ese papel. LIMITE
+MEDIDO (WOT-2026-567): dentro de una sola llamada, BA273 es normalmente
+INALCANZABLE como verificador de TR, porque la exclusion de familia con la
+revision 1 (P33) lo descarta en cuanto esta sirvio de lector, y es igual de
+inelegible para ambos papeles cuando no lo esta.
 
 ## 5. Riesgos y limites
 - Un selector demasiado flexible esconde cambios: el plan resuelto se imprime y se guarda en el ledger del vuelo con su hash.
@@ -167,7 +175,7 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 | Tria y escribe | hijo DeepSeek V4-Flash (nan) a medio, en el mismo puesto | `im.builder` = Codex gpt-5.6-luna |
 | Revisor de la celda, dueno unico de la matriz (P28) | la propia madre Codex gpt-5.6-luna | el propio `im.revisor` |
 | P34 revision 1, lector, con shell | qwen4-35b-a3b (BA273), reserva gemma4 (BA259) | qwen4-35b-a3b (BA273), reserva gemma4 (BA259) (es `im.v1`) |
-| P34 revision 2, verificador, con shell | MiMo V2.6 Flash (BA257); reservas Antigravity Gemini 4 Hydrogen (BA271) y despues GLM 5.3 Flash (BA267) | DeepSeek V4-Flash (BA256); reserva MiMo V2.6 Flash (BA257) |
+| P34 revision 2, verificador, con shell | MiMo V2.6 Flash (BA257); reservas Antigravity Gemini 4 Hydrogen (BA271), qwen4-35b-a3b (BA273, admitido por D-1 WOT-2026-567; ver 4.2, normalmente inalcanzable) y despues GLM 5.3 Flash (BA267) | DeepSeek V4-Flash (BA256); reserva MiMo V2.6 Flash (BA257) |
 | Pasada de paquete, no cuenta para P34 | no hay | MiMo, si no actua ya de verificador |
 | Solo si el cambio es arriesgado, manual, una pasada | Antigravity Gemini 4 Hydrogen (BA271) y detras GLM 5.3 completo (BA268, premium: solo por peticion expresa del usuario) | Antigravity Gemini 4 Hydrogen (BA271) y detras GLM 5.3 completo (BA268, premium: solo por peticion expresa del usuario) |
 
@@ -182,8 +190,11 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 - El panel (`scripts/flight/resolver_asignacion.py` y la tabla derivada de este documento) manda sobre esta prosa en
   cualquier discrepancia futura.
 - Qwen 3.8 Flash deja de ser reserva (D3). Qwen 3.6 (BA258) NO se usa como lente ni como reserva (orden del usuario
-  2026-12-07). Pendiente de codigo: el resolvedor y `agents.json` aun lo listan como ultima reserva (medido el
-  2026-12-08); quitarlo de la declaracion y de los tests que lo fijan es un ticket aparte.
+  2026-12-07). MEDIDO 2026-12-18 (WOT-2026-567): el resolvedor y `agents.json` YA NO lo listan en ninguna cadena
+  ejecutable (`lentes_p34`, `im.v1`, `tr.revisor`, `tr.subagentes`, `lente_de_cierre`, `bucle_retro`) ni en
+  `eligible_coverage.MANAGER_REVIEW:repo_motor.backend_keys`; su identidad de registro sigue activa (`status: active`,
+  sin `replaced_by`), solo sin uso. Prueban la ausencia `tests/unit/test_alta_qwen4_088w.py` y
+  `tests/unit/test_p34_lector_orden_sin_qwen36.py`.
 
 ### 8.2 Decisiones D1 a D7
 

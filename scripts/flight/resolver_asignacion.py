@@ -31,6 +31,16 @@ PUESTO_ALIASES = {"tr.escritor": "tr.triador"}
 # relativo que el panel ya declara en ``im.v1``, ``lentes_p34`` y ``tr.revisor``.
 # BA258/qwen3.6 conserva su identidad, pero queda fuera de la cadena ejecutable.
 LECTOR_ORDEN_FIJO = ("BA273", "BA259")
+# Orden fijo del papel verificador de ``resolve_panel_lentes_p34``, por celda.
+# BA273 (qwen4) esta ADMITIDO en VERIFIER_ORDEN_TR, delante de BA267 (glm5.3-
+# flash), por decision D-1 del usuario (2026-12-18, WOT-2026-567). LIMITE
+# MEDIDO: dentro de UNA sola llamada, BA273 es normalmente INALCANZABLE aqui
+# porque P33 excluye la familia (qwen) que ya conto la revision 1 cuando esta
+# elegible, y es igual de inelegible para el verificador cuando no lo esta
+# (mismo snapshot de backend_keys); se declara admitido por contrato, no por
+# alcanzabilidad garantizada. Gemma4 (BA259) NUNCA es candidato verificador.
+VERIFIER_ORDEN_IM = ("BA256", "BA257")
+VERIFIER_ORDEN_TR = ("BA257", "BA271", "BA273", "BA267")
 PUESTOS = (
     "co",
     "co_subagentes",
@@ -659,10 +669,15 @@ def resolve_panel_lentes_p34(
 
     Before: ``asignaciones`` declara ``lentes_p34`` y ``backend_keys`` contiene
         el registro de identidad; las familias de autor y revisor son texto.
-    During: intenta BA273 y BA259 para el lector, y BA256/BA257 para el verificador,
+    During: intenta BA273 y BA259 para el lector (``LECTOR_ORDEN_FIJO``); para
+        el verificador usa ``VERIFIER_ORDEN_TR`` (BA257, BA271, BA273, BA267)
+        en la celda ``tr`` o ``VERIFIER_ORDEN_IM`` (BA256, BA257) en ``im``,
         reutilizando los filtros y la forma de ``resolve``.
     After: devuelve dos resoluciones con las claves ``revision_1`` y
-        ``revision_2`` o lanza ``SinCandidatoError`` sin cruzar papeles.
+        ``revision_2`` o lanza ``SinCandidatoError`` sin cruzar papeles. BA273
+        esta admitido en ``VERIFIER_ORDEN_TR`` por D-1/WOT-2026-567 pero es
+        normalmente inalcanzable dentro de una sola llamada por la exclusion
+        de familia de P33.
     """
     _require(celda in {"im", "tr"}, f"celda desconocida: {celda}")
     excluded = {autor_familia.casefold(), revisor_familia.casefold()}
@@ -698,9 +713,7 @@ def resolve_panel_lentes_p34(
         raise SinCandidatoError(f"sin candidato valido para papel {role}", skipped)
 
     revision_1 = resolve_role("lector", LECTOR_ORDEN_FIJO)
-    verifier_candidates = (
-        ("BA257", "BA271", "BA267") if celda == "tr" else ("BA256", "BA257")
-    )
+    verifier_candidates = VERIFIER_ORDEN_TR if celda == "tr" else VERIFIER_ORDEN_IM
     revision_2 = resolve_role(
         "verificador", verifier_candidates, (revision_1["info"]["familia"],)
     )

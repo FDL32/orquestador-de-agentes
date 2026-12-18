@@ -1863,6 +1863,39 @@ def test_panel_lentes_p34_reserva_lector_requiere_orden():
         )
 
 
+def test_verifier_orden_admite_qwen4_delante_de_glm_en_tr_sin_tocar_im():
+    """D-1 (WOT-2026-567): BA273 declarado en el papel verificador de TR,
+    delante de BA267, sin salir del papel de lector ni admitir gemma4.
+    """
+    module = _load_module()
+    assert module.VERIFIER_ORDEN_TR == ("BA257", "BA271", "BA273", "BA267")
+    assert module.VERIFIER_ORDEN_IM == ("BA256", "BA257")
+    assert "BA259" not in module.VERIFIER_ORDEN_TR
+    assert "BA259" not in module.VERIFIER_ORDEN_IM
+    assert "BA273" in module.LECTOR_ORDEN_FIJO
+
+
+def test_ba273_verificador_tr_inalcanzable_en_una_sola_llamada_por_p33():
+    """D-1 (WOT-2026-567), limite medido: aunque BA273 este en
+    VERIFIER_ORDEN_TR, P33 (independencia de familia) excluye su familia qwen
+    de la revision 2 en cuanto la revision 1 ya la uso, y BA273 es igual de
+    inelegible para ambos papeles cuando no lo esta en el MISMO snapshot de
+    backend_keys. Forzar la caida de BA273+BA257+BA271 sigue resolviendo
+    BA267, nunca BA273, en el papel verificador. Esta prueba fija el limite
+    para que no se reporte como regresion futura.
+    """
+    module = _load_module()
+    document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    backend_keys = json.loads(json.dumps(document["ensemble_registry"]["backend_keys"]))
+    for key in ("BA273", "BA257", "BA271"):
+        backend_keys[key]["niveles"] = ["premium"]
+    panel = module.resolve_panel_lentes_p34(
+        assignments, backend_keys, "codex", "claude", celda="tr"
+    )
+    assert panel["revision_1"]["info"]["backend_key"] == "BA259"
+    assert panel["revision_2"]["info"]["backend_key"] == "BA267"
+
+
 def test_mutation_extra_backend_key_changes_backends_list(tmp_path):
     """Before: hay una lista base de backends. During: anade una clave solo en una copia. After: la lista deja de coincidir."""
     module = _load_module()
