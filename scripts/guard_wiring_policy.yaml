@@ -375,6 +375,17 @@ known_unwired:
     (036f, 036i); clasifica, nunca poda y devuelve rc 0 por contrato
     (DEC-025H-001 S.2); cablearlo como gate exige un umbral que ninguna
     decision fija.
+  # WOT-2026-550: sonda read-only de disponibilidad del registro activo de
+  # lentes (ok/retirado/no_disponible/error). Su propia ficha (L5) declara
+  # "sin consumidores previos; si se cablea como gate habra que decidir donde
+  # (no en esta ficha)" -- la invocacion es manual (CLI directo) hasta que un
+  # ticket aparte decida en que camino automatico (pre-commit, closeout,
+  # supervisora) se engancha.
+  check_ensemble_health: >-
+    BY-DESIGN: healthcheck de solo lectura sin consumidor automatico todavia;
+    decidir su enganche (pre-commit, closeout o supervisora) es trabajo de
+    diseno separado, declarado como NON-GOAL en la ficha FICHA_WOT-2026-550.md
+    (clausula L5).
 
 extra_guards:
   # Barreras REALES sin prefijo de guard. v3 no podia ni verlas ni contarlas.
