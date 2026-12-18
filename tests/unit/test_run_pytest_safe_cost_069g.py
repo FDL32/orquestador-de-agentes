@@ -158,6 +158,11 @@ def test_i1_lazy_history_uses_agent_project_root(tmp_path, monkeypatch):
     )
     original_root = rps.os.environ.get("AGENT_PROJECT_ROOT")
     monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    # importlib.reload exige que sys.modules["run_pytest_safe"] sea ESTE objeto;
+    # otros ficheros de test (test_run_pytest_safe.py::load_runner_module) lo
+    # sustituyen por una instancia propia y, ejecutado despues de ellos, el
+    # reload fallaba con "module run_pytest_safe not in sys.modules".
+    monkeypatch.setitem(sys.modules, rps.__name__, rps)
     try:
         importlib.reload(rps)
         assert Path(rps.RUN_HISTORY_JSONL.resolve()) == history.resolve()

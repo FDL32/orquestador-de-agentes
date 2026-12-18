@@ -1003,6 +1003,16 @@ def test_a05_9a467d51_included_case_depends_on_the_new_non_py_source(
     )
     assert _git(root, "cat-file", "-t", sha) == "commit"
 
+    # El control mide solo la fuente no-.py: el propio fichero de test del
+    # node-id se excluye del diff, porque cualquier commit posterior que lo toque
+    # (p. ej. 45f185777, WOT-2026-387f) lo meteria por la fuente `diff` y
+    # volveria rojo el control sin relacion con `find_runtime_text_consumers`.
+    test_file = nodeid.split("::", 1)[0]
+    changed = [
+        path
+        for path in _git(root, "diff", "--name-only", f"{sha}..HEAD").splitlines()
+        if path and path != test_file
+    ]
     monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
     report = sp.run_preflight(
         root,
@@ -1010,6 +1020,7 @@ def test_a05_9a467d51_included_case_depends_on_the_new_non_py_source(
         history_path=tmp_path / f"{sha}.jsonl",
         last_run_path=tmp_path / "no-green-last-run.json",
         output_path=tmp_path / f"{sha}.last-preflight.json",
+        changed_files=changed,
         execute=False,
     )
     assert nodeid not in report["candidates"]

@@ -28,7 +28,7 @@ productores:
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e; herramienta de archivado 158c PENDIENTE, sin alta de backlog"
 
   - ruta_o_patron: ".agent/runtime/flight/**/LATIDO*|.agent/runtime/flight/**/ARRANQUE*"
-    script_linea: "scripts/flight/render_latido.py:1574"
+    script_linea: "scripts/flight/render_latido.py:1671"
     script_contiene: "args.out.write_text"
     dueno: "render_latido.py"
     clase: efimero
@@ -56,17 +56,17 @@ productores:
       parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:74)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
-    script_linea: "scripts/run_pytest_safe.py:3346"
+    script_linea: "scripts/run_pytest_safe.py:3549"
     script_contiene: "path.write_text"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:3345"
+      herramienta_linea: "scripts/run_pytest_safe.py:3548"
       herramienta_contiene: "RUN_HISTORY_MAX"
       parametro: "RUN_HISTORY_MAX=500 (tail-cap)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/telemetry/<sha>/<run_id>/**"
-    script_linea: "scripts/run_pytest_safe.py:3145"
+    script_linea: "scripts/run_pytest_safe.py:3348"
     script_contiene: "artifact_dir.mkdir"
     dueno: "run_pytest_safe.py (WOT-2026-370i)"
     clase: efimero
@@ -75,12 +75,12 @@ productores:
       criterio_salida: "telemetria saneada ligada a SHA/run_id; la retencion y rotacion posterior quedan pendientes de un ticket especifico"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-run.*"
-    script_linea: "scripts/run_pytest_safe.py:5720"
+    script_linea: "scripts/run_pytest_safe.py:5923"
     script_contiene: "write_json(LAST_RUN_JSON"
     dueno: "run_pytest_safe.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/run_pytest_safe.py:1803"
+      herramienta_linea: "scripts/run_pytest_safe.py:1875"
       herramienta_contiene: "path.write_text"
       parametro: "sobrescritura completa por ejecucion (write_text sin append; 1 fichero vigente, sin acumulacion)"
 
@@ -104,8 +104,8 @@ productores:
       parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :74-78)"
 
   - ruta_o_patron: ".agent/runtime/flight/**/OBLIGACIONES_DIFERIDAS_*.jsonl"
-    script_linea: "scripts/flight/registrar_od.py:114"
-    script_contiene: "_atomic(path, [*rows, row])"
+    script_linea: "scripts/flight/registrar_od.py:168"
+    script_contiene: "_atomic_append(path, existing, row)"
     dueno: "registrar_od.py (WOT-2026-276b)"
     clase: efimero
     ticket_deuda:
