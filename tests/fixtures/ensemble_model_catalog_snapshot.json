@@ -84,6 +84,10 @@
     },
     {
       "backend": "opencode",
+      "model": "opencode-go/deepseek-v4.1-flash"
+    },
+    {
+      "backend": "opencode",
       "model": "opencode/deepseek-v4.1-flash-free"
     },
     {

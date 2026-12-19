@@ -383,6 +383,19 @@
       "backend_key": "BA256",
       "repo_scope": "destino"
     },
+    "challenger_opencode_deepseek_flash_go": {
+      "backend": "opencode",
+      "lens_class": "verificadora",
+      "readonly_agent": "verificador",
+      "channel": "agent",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "context": "diff-o-artefacto-publico",
+      "write": false,
+      "data_sensitivity": "public",
+      "backend_key": "BA276",
+      "repo_scope": "destino",
+      "auto_select": false
+    },
     "challenger_opencode_mimo_flash": {
       "backend": "opencode",
       "lens_class": "verificadora",
