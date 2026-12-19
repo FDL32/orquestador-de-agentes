@@ -267,3 +267,63 @@ def test_delegate_from_unregistered_flight_session_keeps_legacy_gap(tmp_path):
     _flight(tree)
     result = _run(_payload(), tree)
     assert result.returncode == 0, result.stderr
+
+
+def test_cell_delegate_outside_builder_ladder_has_no_receipt_remedy(tmp_path):
+    assignment = {"im.builder": {"candidatos": [{"backend_key": "BA05"}]}}
+    tree = _tree(
+        tmp_path,
+        levels=["medio", "alto"],
+        assignments=assignment,
+        extra_entries={
+            "BA05": {
+                "backend": "codex",
+                "model": "gpt-5.6-luna",
+                "status": "active",
+                "niveles": ["medio", "alto"],
+                "esfuerzo": "alto",
+                "acceso": "cuenta_propia",
+                "familia": "codex",
+            }
+        },
+    )
+    _flight(tree, registered=True)
+    payload = _payload(model="claude-sonnet-5", provider="claude_x")
+    payload["tool_input"]["task"] = "CELDA puesto=im.builder familia_autor=codex"
+    result = _run(payload, tree)
+    output = result.stdout + result.stderr
+    assert result.returncode == 2
+    assert "fuera de la escalera" in output or "no pertenece a la escalera" in output
+    assert "im.builder" in output
+    assert "gpt-5.6-luna" in output
+    assert "No existe una via de excepcion sancionada" in output
+    assert "Produce el recibo con" not in output
+
+
+def test_cell_delegate_ladder_candidate_not_expected_keeps_receipt_remedy(tmp_path):
+    assignment = {
+        "im.builder": {"candidatos": [{"backend_key": "BA05"}, {"backend_key": "BA06"}]}
+    }
+    tree = _tree(
+        tmp_path,
+        levels=["medio", "alto"],
+        assignments=assignment,
+        extra_entries={
+            "BA06": {
+                "backend": "codex",
+                "model": "gpt-5.6-mini",
+                "status": "active",
+                "niveles": ["medio", "alto"],
+                "esfuerzo": "alto",
+                "acceso": "cuenta_propia",
+                "familia": "codex",
+            }
+        },
+    )
+    _flight(tree, registered=True)
+    payload = _payload(model="gpt-5.6-mini", provider="codex_x")
+    payload["tool_input"]["task"] = "CELDA puesto=im.builder familia_autor=codex"
+    result = _run(payload, tree)
+    output = result.stdout + result.stderr
+    assert result.returncode == 2
+    assert "Produce el recibo con" in output

@@ -534,6 +534,70 @@ def _assignment_candidate(
     return None
 
 
+def _ladder_models(
+    root: Path, assignments: dict, backend_keys: dict, puesto: str
+) -> list[str]:
+    """Return the active model names declared in a post's candidate ladder.
+
+    Before: ``assignments`` and ``backend_keys`` contain the declared roster.
+    During: normalize the canonical post and each candidate through the
+        resolver's ``candidate_info`` helper, without resolving a winner.
+    After: return the distinct non-empty model names in declaration order.
+    """
+    resolver_path = root / "scripts" / "flight" / "resolver_asignacion.py"
+    canonical_root = os.environ.get("AGENT_MOTOR_ROOT")
+    if canonical_root and not resolver_path.is_file():
+        resolver_path = (
+            Path(canonical_root) / "scripts" / "flight" / "resolver_asignacion.py"
+        )
+    if not resolver_path.is_file():
+        return []
+    spec = importlib.util.spec_from_file_location(
+        "guard_resolver_asignacion_ladder", resolver_path
+    )
+    if not spec or not spec.loader:
+        return []
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    canonical_post = module._canonical_post(puesto)
+    data = assignments.get(canonical_post)
+    if not isinstance(data, dict) or not isinstance(data.get("candidatos"), list):
+        return []
+    models = []
+    for candidate in data["candidatos"]:
+        try:
+            info = module.candidate_info(candidate, backend_keys)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            key = candidate.get("backend_key") if isinstance(candidate, dict) else None
+            info = backend_keys.get(key, {}) if key else candidate
+        model = info.get("model") if isinstance(info, dict) else None
+        if isinstance(model, str) and model.strip() and model not in models:
+            models.append(model)
+    return models
+
+
+def _reject_cell_outside_ladder(
+    puesto: str, failed_model: str, admitted_models: list[str]
+) -> int:
+    """Reject a model that cannot be probed as a candidate of the cell.
+
+    Before: the requested model is absent from the post's declared ladder.
+    During: emit the explicit out-of-ladder diagnosis and the sanctioned-path
+        limitation without suggesting an unusable receipt command.
+    After: return the cell rejection status ``2``.
+    """
+    admitted = ", ".join(admitted_models) if admitted_models else "ninguno"
+    message = (
+        f"nivel-no-autorizado: el modelo {failed_model} no pertenece a la "
+        f"escalera de {puesto}. Modelos admitidos: {admitted}. "
+        "No existe una via de excepcion sancionada para modelos fuera de la "
+        "escalera; la desviacion exige decision y cambio de configuracion."
+    )
+    print(json.dumps({"additionalContext": message}))
+    print(message, file=sys.stderr)
+    return 2
+
+
 def _eligible_lens_specs(root: Path, author_family: str):
     """Use registry_ops' canonical, family-deduplicated lens staircase."""
     module_path = root / "scripts" / "flight" / "registry_ops.py"
@@ -619,6 +683,9 @@ def _cell_gate(
             )
             return _reject_cell(reason, puesto, model, root, flight)
         return None
+    ladder_models = _ladder_models(root, assignments, backend_keys, puesto)
+    if model not in ladder_models and not _receipt_valid(flight, puesto, model):
+        return _reject_cell_outside_ladder(puesto, model, ladder_models)
     resolved = _assignment_candidate(root, assignments, backend_keys, puesto)
     if resolved is None:
         return _reject_cell(

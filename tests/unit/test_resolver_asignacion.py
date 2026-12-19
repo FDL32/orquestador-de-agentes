@@ -151,6 +151,60 @@ def test_probe_receipt_subcommand_records_evidence_and_validates_ladder(
     )
 
 
+def test_probe_receipt_builder_model_outside_ladder_has_no_receipt(tmp_path):
+    module = _load_module()
+    agents = tmp_path / "agents.json"
+    evidence = tmp_path / "probe.json"
+    constancia = tmp_path / "receipts.jsonl"
+    evidence.write_text('{"rc": 0}', encoding="utf-8")
+    agents.write_text(
+        json.dumps(
+            {
+                "asignaciones": {
+                    "im.builder": {"candidatos": [{"backend_key": "BA05"}]}
+                },
+                "ensemble_registry": {
+                    "backend_keys": {
+                        "BA05": {
+                            "backend": "codex",
+                            "model": "gpt-5.6-luna",
+                            "family": "codex",
+                            "status": "active",
+                            "niveles": ["medio", "alto"],
+                            "nivel": "alto",
+                            "esfuerzo": "alto",
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        module.main(
+            [
+                "recibo",
+                "--puesto",
+                "im.builder",
+                "--candidato",
+                "claude-sonnet-5",
+                "--motivo",
+                "familia_autor",
+                "--rc",
+                "0",
+                "--evidencia",
+                str(evidence),
+                "--constancia",
+                str(constancia),
+                "--agents-json",
+                str(agents),
+            ]
+        )
+        == 2
+    )
+    assert not constancia.exists()
+
+
 def _three_candidate_fixture():
     """Before: no hay fixture de seleccion. During: crea tres candidatos y sus backends. After: devuelve ambos objetos."""
     module = _load_module()
