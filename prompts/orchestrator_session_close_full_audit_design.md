@@ -72,7 +72,7 @@ F1. Por cada plan en queued/, corre el freshness gate:
     - exit != 0 (ticket muerto) -> el plan esta DEAD: marcalo o retiralo de queued/.
     - WARN de HEAD distinto -> re-ejecuta los probes de design_premises cuyos `touches` intersectan
       git diff <state_at_triage.motor>..HEAD. Premisa que ya no se reproduce -> ese ticket del plan
-      esta STALE: anotalo (el vuelo debe congelarlo en su Paso 0).
+      esta STALE: anotalo (el vuelo debe congelarlo en su Paso 0). Para cada plan y cada `backlog_triage_<ts>.json` producido e inventariado por ESTA sesion que declare `state_at_triage.motor`, ejecuta literalmente `python <motor>/scripts/flight/triage_snapshot.py audit --motor-root <motor> --pin <pin> --artifact <artefacto> --receipt <recibo>`; exige rc 0 y reporta `SNAPSHOT_ATOMICO`. Si rc 1 o rc 2, aplica la regla de parada y reporta `SNAPSHOT_ROTO` con el campo nombrado; los planes de OTRAS sesiones sin recibo son legado y quedan fuera.
 F2. Reporta por plan: FRESCO / STALE(tickets afectados) / DEAD.
 F3. GATE DE SALIDA DEL TRIAJE (solo si ESTA sesion produjo un triaje): si escribiste un
     `backlog_triage_<ts>.json` en `<workspace>/orchestrator_pipeline/reports/` durante esta

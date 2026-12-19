@@ -119,7 +119,7 @@ entre este resumen y backlog_triage.md, gana backlog_triage.md. La definicion de
 vuelo" de abajo es MaS estricta que `APTO_AUTONOMO` del triaje a proposito (exige ROJO reproducible
 + mutation): un ticket APTO en el triaje puede NO estar LISTO para un vuelo; eso no es contradiccion,
 es que el vuelo pide mas evidencia que la agrupacion.
-1. SNAPSHOT DE ESTADO (linea base): git worktree list; git -C <motor> rev-parse HEAD (+ rama);
+1. SNAPSHOT DE ESTADO (linea base): git worktree list; git -C <motor> rev-parse HEAD (+ rama); antes de producir planes fija el pin write-once ejecutando literalmente `python <motor>/scripts/flight/triage_snapshot.py pin --motor-root <motor> --pin <workspace>/orchestrator_pipeline/reports/triage_snapshot_pin_<session>.json`; exige rc 0, un re-pin exige ruta nueva y todo `state_at_triage.motor` debe ser el `motor_head` de 40 hex del pin;
    git -C <motor> status --porcelain (arbol sucio = superficie que desarrollo toca AHORA);
    ls flight_plans/queued/; ls flight_plans/in_flight/; python <motor>/scripts/check_backlog_contract.py --project-root <workspace> (exit 0).
    Para cada fila VIVO de INDEX.md, verifica que el plan exista en queued/ o in_flight/ y ejecuta `python <motor>/scripts/validate_batch_dag.py <plan>.json --live-backlog <backlog.md> --head-sha <motor HEAD>`. Un plan AUSENTE de queued/ o in_flight/, o un rc != 0 de ese comando, convierte la fila en INDEX_STALE y debe reportarse antes de triar.
@@ -180,7 +180,7 @@ es que el vuelo pide mas evidencia que la agrupacion.
      normal. Si tras consolidar quedan hallazgos CHANGES, corrigelos y RE-verifica solo lo cambiado
      (max 2 rondas). Si un ticket sigue en CHANGES tras 2 rondas -> sacalo del vuelo (a DISENO_PRIMERO
      o al inbox como pendiente), no bloquees el vuelo entero por el.
-6. Registrar: plan validado en queued/ (+ fila en INDEX.md) y/o fichas en backlog_inbox/.
+6. Registrar: plan validado en queued/ (+ fila en INDEX.md) y/o fichas en backlog_inbox/. Despues de `validate_batch_dag.py <id>.json` exit 0 y ANTES de escribir/anadir la fila de `INDEX.md`, ejecuta literalmente `python <motor>/scripts/flight/triage_snapshot.py verify --motor-root <motor> --pin <pin> --artifact <workspace>/orchestrator_pipeline/flight_plans/queued/<id>.json --receipt <workspace>/orchestrator_pipeline/reports/triage_snapshot_seal_<id>.json`; solo rc 0 sella y registra. Si rc 1: `EXTERNAL_WRITE_DETECTED`, `NO anadir fila a INDEX.md`, retirar el plan no sellado, descartar el pin, crear `pin nuevo en ruta nueva`, `re-ejecutar los probes` y re-sellar; si rc 2, DETENER y reportar. El recibo vive en `reports/`, nunca en `queued/`.
 
 REGISTRO DE DECISIONES (obligatorio ANTES de adjudicar -- WOT-2026-042w):
 Una adjudicacion de diseno puede contradecir una decision YA ACEPTADA sin que nadie se entere. Por eso

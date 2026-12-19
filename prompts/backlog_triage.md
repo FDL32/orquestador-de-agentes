@@ -889,7 +889,7 @@ worktree `_dev` o checkout principal).
   - **Snapshot con hora:** al INICIO y al FINAL del triaje: hora (ISO-8601
     UTC), HEAD del motor, HEAD del workspace y `dirty` de ambos,
     correlacionados con los campos `generated_at` / `state_at_triage` del
-    JSON (el esquema JSON no cambia).
+    JSON (el esquema JSON no cambia). Al inicio fija el pin write-once ejecutando literalmente `python <MOTOR_ROOT>/scripts/flight/triage_snapshot.py pin --motor-root <MOTOR_ROOT> --pin <destino>/orchestrator_pipeline/reports/triage_snapshot_pin_<ts>.json`; exige rc 0 y usa su `motor_head` de 40 hex como `state_at_triage.motor`; un re-pin exige ruta nueva.
   - **Checklist binario de cierre:** lista de items SI/NO (`[x]` / `[ ]`,
     sin grises): gate de formato exit 0, recolector ejecutado y verificado
     por artefacto, universo de estados verificado (sin anomalias sin
@@ -902,7 +902,7 @@ worktree `_dev` o checkout principal).
     modificado) -- otra sesion escribio mientras el triaje corria -- el
     informe lo declara LITERALMENTE `EXTERNAL_WRITE_DETECTED`, identifica
     las fases afectadas y las re-analiza sobre un snapshot fresco. Nunca se
-    construyen conclusiones mezclando snapshots.
+    construyen conclusiones mezclando snapshots. Antes de declarar completo el triaje, tras `validate_batch_dag.py` exit 0, ejecuta literalmente `python <MOTOR_ROOT>/scripts/flight/triage_snapshot.py verify --motor-root <MOTOR_ROOT> --pin <destino>/orchestrator_pipeline/reports/triage_snapshot_pin_<ts>.json --artifact <destino>/orchestrator_pipeline/reports/backlog_triage_<ts>.json --receipt <destino>/orchestrator_pipeline/reports/triage_snapshot_seal_backlog_triage_<ts>.json`; solo rc 0 cierra. Con rc 1 declara `EXTERNAL_WRITE_DETECTED`, no mezcles snapshots y re-analiza sobre snapshot fresco con pin NUEVO; con rc 2, DETENER. Se conservan JSON+MD, escritor unico y encoding guard.
 
 - JSON portable: `backlog_triage_<YYYYMMDD-HHMMSS>.json`, con el esquema:
 
