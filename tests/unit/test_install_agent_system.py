@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import itertools
 import json
@@ -3925,9 +3926,19 @@ def _tree_140a(root: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root)
-        if ".git" in rel.parts or not path.is_file():
+        if ".git" in rel.parts or not os.path.lexists(path):
             continue
-        out[rel.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if ias.is_link_like(path):
+            try:
+                link_value = os.readlink(path)
+            except OSError:
+                link_value = "<unreadable-link>"
+            payload = f"LINK:{link_value}".encode()
+        elif path.is_file():
+            payload = path.read_bytes()
+        else:
+            continue
+        out[rel.as_posix()] = hashlib.sha256(payload).hexdigest()
     return out
 
 
@@ -6265,3 +6276,181 @@ def test_126a1_writer_refuses_null_on_unreadable_but_honours_clear(tmp_path):
     link = _write_link(tmp_path, prefix="WOT")
     link = _write_link(tmp_path, prefix=None, clear_ticket_prefix=True)
     assert _prefix_on_disk_126a(link) is None
+
+
+# ---------------------------------------------------------------------------
+# WOT-2026-148b: auxiliary writers reject a final internal link before mutation.
+# ---------------------------------------------------------------------------
+
+
+def _internal_aux_case_148b(tmp_path: Path, case: str) -> tuple[Path, Path, Path, Path]:
+    """Create one auxiliary final-link fixture pointing at destination agents.json."""
+    motor = _motor_140a(tmp_path)
+    dest = _dest_140a(tmp_path, "U")
+    agent = dest / ".agent"
+    agents = agent / "config" / "agents.json"
+    templates = motor.parent / "agent_system" / "templates"
+
+    if case == "memory":
+        source = motor / "runtime" / "memory"
+        source.mkdir(parents=True)
+        (source / "memory_rules.md").write_text("rules\n", encoding="utf-8")
+        link = agent / "runtime" / "memory" / "memory_rules.md"
+    elif case == "project":
+        templates.mkdir(parents=True, exist_ok=True)
+        (templates / "PROJECT_TEMPLATE.md").write_text(
+            TEMPLATE_WITH_PREFIX, encoding="utf-8"
+        )
+        link = dest / "PROJECT.md"
+    elif case == "repomix":
+        templates.mkdir(parents=True, exist_ok=True)
+        (templates / "repomix.config.json").write_text(
+            '{"repomix": true}\n', encoding="utf-8"
+        )
+        link = dest / "repomix.config.json"
+    elif case == "gitignore":
+        link = dest / ".gitignore"
+        link.unlink()
+    elif case == "motor_link":
+        link = agent / "config" / "motor_destination_link.json"
+    else:
+        raise AssertionError(f"unknown auxiliary case: {case}")
+
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if not _make_file_link_140a(link, agents):
+        pytest.skip("cannot create a file symlink here")
+    return motor, dest, link, agents
+
+
+def _assert_internal_aux_sync_refused_148b(
+    tmp_path: Path, capsys, case: str, *, dry_run: bool = False
+) -> None:
+    """Assert P4 rejects an internal final auxiliary link without changing the tree."""
+    motor, dest, link, agents = _internal_aux_case_148b(tmp_path, case)
+    before_dest = _tree_140a(dest)
+    before_agents = agents.read_bytes()
+    kwargs: dict[str, object] = {"dry_run": dry_run}
+    if case == "project":
+        kwargs["ticket_prefix"] = "XXX"
+
+    rc, out = _sync_140a(motor, dest, capsys, **kwargs)
+
+    assert rc == 1, out
+    assert "[PREFLIGHT] FAIL P4" in out
+    assert str(link.relative_to(dest)).replace("\\", "/") in out
+    assert _tree_140a(dest) == before_dest
+    assert agents.read_bytes() == before_agents
+    json.loads(agents.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_148b_d01_memory_rules_internal_link_fails_before_mutation(
+    tmp_path, capsys, dry_run
+):
+    """F1: memory_rules.md as an internal link is rejected in real and dry sync."""
+    _assert_internal_aux_sync_refused_148b(tmp_path, capsys, "memory", dry_run=dry_run)
+
+
+def test_148b_d02_project_prefix_internal_link_fails_before_mutation(tmp_path, capsys):
+    """F2: --prefix cannot update PROJECT.md through an internal link."""
+    _assert_internal_aux_sync_refused_148b(tmp_path, capsys, "project")
+
+
+def test_148b_d03_repomix_internal_link_fails_before_mutation(tmp_path, capsys):
+    """F2b: repomix.config.json cannot be copied through an internal link."""
+    _assert_internal_aux_sync_refused_148b(tmp_path, capsys, "repomix")
+
+
+def test_148b_d04_gitignore_internal_link_fails_before_mutation(tmp_path, capsys):
+    """F2c: projection ignores cannot be appended through an internal link."""
+    _assert_internal_aux_sync_refused_148b(tmp_path, capsys, "gitignore")
+
+
+def test_148b_d05_motor_link_internal_link_fails_before_mutation(tmp_path, capsys):
+    """F2d: the motor link cannot be written through an internal link."""
+    _assert_internal_aux_sync_refused_148b(tmp_path, capsys, "motor_link")
+
+
+def test_148b_d06_direct_auxiliary_writers_do_not_follow_internal_links(tmp_path):
+    """All five auxiliary writers refuse the same internal final-link hazard directly."""
+    for case in ("memory", "project", "repomix", "gitignore", "motor_link"):
+        case_root = tmp_path / case
+        motor, dest, _link, agents = _internal_aux_case_148b(case_root, case)
+        before = agents.read_bytes()
+
+        with pytest.raises(OSError, match="symlink o junction"):
+            if case == "memory":
+                sync_memory_rules(motor, dest / ".agent")
+            elif case == "project":
+                ias._write_prefix_to_project_md(dest, "XXX", False)
+            elif case == "repomix":
+                ias.copy_repomix_config(motor.parent, dest)
+            elif case == "gitignore":
+                ensure_destination_projections_ignored(dest)
+            else:
+                write_motor_destination_link(
+                    project_agent=dest / ".agent",
+                    motor_root=motor.parent,
+                    destination_root=dest,
+                    motor_version="9.9",
+                )
+        assert agents.read_bytes() == before
+
+
+def test_148b_d08_require_no_link_at_has_no_implicit_call_contract(tmp_path):
+    """Every call supplies an explicit relative path and the helper has no dead branch."""
+    source = Path(ias.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_require_no_link_at"
+    ]
+    assert calls
+    assert all(any(keyword.arg == "rel" for keyword in call.keywords) for call in calls)
+    assert all(
+        not (
+            len(call.args) > 1
+            and isinstance(call.args[1], ast.Constant)
+            and isinstance(call.args[1].value, str)
+            and not Path(call.args[1].value).is_absolute()
+        )
+        for call in calls
+    )
+    helper = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_require_no_link_at"
+    )
+    assert helper.args.defaults == []
+    assert "rel is None" not in source[helper.lineno - 1 : helper.end_lineno]
+
+
+def test_148b_d09_tree_includes_dangling_links(tmp_path):
+    """The tree snapshot records both a real file and a dangling file symlink."""
+    (tmp_path / "real.txt").write_text("real\n", encoding="utf-8")
+    dangling = tmp_path / "dangle.txt"
+    if not _make_file_link_140a(dangling, tmp_path / "missing.txt"):
+        pytest.skip("cannot create a file symlink here")
+
+    snapshot = _tree_140a(tmp_path)
+
+    assert set(snapshot) == {"real.txt", "dangle.txt"}
+
+
+def test_148b_d10_collect_write_targets_has_one_project_entry(tmp_path):
+    """PROJECT.md is listed once when the template and ticket prefix both apply."""
+    motor = _motor_140a(tmp_path)
+    templates = motor.parent / "agent_system" / "templates"
+    templates.mkdir(parents=True, exist_ok=True)
+    (templates / "PROJECT_TEMPLATE.md").write_text(
+        TEMPLATE_WITH_PREFIX, encoding="utf-8"
+    )
+    project_agent = tmp_path / "dest" / ".agent"
+    project_agent.mkdir(parents=True)
+
+    targets = ias._collect_write_targets(motor, project_agent, ias.SyncPlan(), "XXX")
+
+    assert sum(rel == Path("PROJECT.md") for rel, _is_plan in targets) == 1

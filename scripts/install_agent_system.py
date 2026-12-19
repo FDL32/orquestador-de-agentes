@@ -346,6 +346,7 @@ def ensure_destination_projections_ignored(
         added = missing + missing_reopen
         print(f"[DRY-RUN] Would add to .gitignore: {', '.join(added)}")
         return added
+    _require_no_link_at(project_root, gitignore, rel=Path(".gitignore"))
     block = [""] if existing and existing[-1].strip() else []
     if PROJECTIONS_GITIGNORE_MARKER not in existing_set:
         block.append(PROJECTIONS_GITIGNORE_MARKER)
@@ -872,33 +873,23 @@ def _require_no_link_in_chain(base: Path, rel: Path) -> None:
         )
 
 
-def _require_no_link_at(base: Path, target: Path, rel: Path | None = None) -> None:
+def _require_no_link_at(base: Path, target: Path, rel: Path) -> None:
     """Refuse (``OSError``) when ``target`` (and any ancestor above ``base``) is a
     symlink or junction.
 
-    Before: ``base`` is the destination ``.agent/``; ``target`` is the resolved
-            absolute path about to be written; ``rel`` is the ``.agent/``-relative
-            path used in the error message.
+    Before: ``base`` is the destination ``.agent/``; ``target`` is the absolute
+            path about to be written; ``rel`` is the ``base``-relative path used
+            in the error message.
     During: checks ``is_link_like`` on ``target`` and on every ancestor of ``target``
             that is BELOW ``base`` (the chain). ``link_in_chain`` covers the chain but
             not the target itself; this function covers both in one call.
     After: returns None when clean; raises ``OSError`` naming the offending link when
            found. Nothing is written.
     """
-    if rel is None:
-        rel = (
-            target.relative_to(base)
-            if target.is_absolute() and base in target.parents
-            else Path(target.name)
-        )
     _require_no_link_in_chain(base, rel)
-    if target.is_absolute() or target.is_relative_to(base):
-        check_path = target if target.is_absolute() else (base / target)
-    else:
-        check_path = target
-    if is_link_like(check_path):
+    if is_link_like(target):
         raise OSError(
-            f"{check_path} es un symlink o junction: no se escribe a traves de "
+            f"{target} es un symlink o junction: no se escribe a traves de "
             f"el ({rel.as_posix()})"
         )
 
@@ -1891,6 +1882,11 @@ def write_motor_destination_link(
         print(f"[DRY-RUN] Link payload: {json.dumps(payload, indent=2)}")
         return
 
+    _require_no_link_at(
+        project_agent,
+        link_file,
+        rel=Path("config/motor_destination_link.json"),
+    )
     config_dir.mkdir(parents=True, exist_ok=True)
     link_file.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
@@ -1995,6 +1991,10 @@ def _write_prefix_to_project_md(
             )
         return
 
+    if dry_run:
+        print(f"[DRY-RUN] Would update {project_md} with ticket prefix")
+        return
+    _require_no_link_at(destination_root, project_md, rel=Path("PROJECT.md"))
     content = project_md.read_text(encoding="utf-8")
     lines = content.splitlines()
 
@@ -2013,9 +2013,6 @@ def _write_prefix_to_project_md(
         new_lines.insert(1, f"Ticket prefix: {prefix}")
 
     new_content = "\n".join(new_lines) + "\n"
-    if dry_run:
-        print(f"[DRY-RUN] Would update {project_md} with ticket prefix")
-        return
     project_md.write_text(new_content, encoding="utf-8")
     print(f"[INFO] Updated {project_md} with ticket prefix")
 
@@ -2156,6 +2153,7 @@ def copy_repomix_config(
         print(f"[DRY-RUN] Would copy repomix.config.json to {dest}")
         return True
 
+    _require_no_link_at(destination_root, dest, rel=Path("repomix.config.json"))
     shutil.copy2(source, dest)
     print(f"[INFO] Copied repomix.config.json to {dest}")
     return True
@@ -3410,9 +3408,10 @@ def _collect_write_targets(
         destination_root / ".gitleaks.toml"
     ).exists():
         aux.append(Path(".gitleaks.toml"))
-    if (templates / "PROJECT_TEMPLATE.md").exists() and not (
-        destination_root / "PROJECT.md"
-    ).exists():
+    project_md = destination_root / "PROJECT.md"
+    if ((templates / "PROJECT_TEMPLATE.md").exists() and not project_md.exists()) or (
+        ticket_prefix and project_md.exists()
+    ):
         aux.append(Path("PROJECT.md"))
     # WOT-2026-148a ronda 2: los pasos "crear si falta" tambien escriben (un enlace
     # colgante cuenta como ausente y `shutil.copy2` lo sigue): entran en el conjunto
@@ -3432,8 +3431,6 @@ def _collect_write_targets(
         aux.append(agent_rel / "audits" / "system_health")
     if not (project_agent / "config" / "destination_context.json").exists():
         aux.append(agent_rel / "config" / "destination_context.json")
-    if ticket_prefix:
-        aux.append(Path("PROJECT.md"))
     return targets + [(rel, False) for rel in aux]
 
 
@@ -3454,12 +3451,12 @@ def _one_target_problems(
     found: dict[Path, str] = {}
     target = dest_root / rel_path
     shown = rel_path.as_posix()
-    if target.is_dir():
-        found[target] = f"P4: {shown} es un directorio y se esperaba un fichero"
-    elif not is_plan and is_link_like(target) and _escapes_boundary(target, boundary):
+    if not is_plan and is_link_like(target):
         found[target] = (
-            f"P4: {shown} es un symlink o junction roto o que sale del destino"
+            f"P4: {shown} es un symlink o junction (el sync escribiria a traves de el)"
         )
+    elif target.is_dir():
+        found[target] = f"P4: {shown} es un directorio y se esperaba un fichero"
     for depth in range(1, len(parts)):
         ancestor = dest_root.joinpath(*parts[:depth])
         if not (ancestor.exists() or ancestor.is_symlink()):
