@@ -1067,7 +1067,11 @@ class LevelGateError(DispatchBlockedError):
 # la capa de entropia" no tenia un referente unico. Simbolo privado: el
 # renombrado no toca ninguna firma publica.
 _CREDENTIAL_ASSIGNMENT = re.compile(
-    r"(password|api_key|token|secret)\s*=\s*[\"'][^\"']{8,}[\"']",
+    r"(?<!\w)(password|passwd|pwd|secret|api[_-]?key|token|"
+    r"clave[_-](?:maestra|secreta)|credencial(?:es)?|credential|auth|bearer)"
+    r"(?!\w)[ \t]*[:=][ \t]*"
+    r"(?:[\"'][^\"'\r\n]{8,}[\"']|"
+    r"(?![A-Za-z0-9_]+[.(])[A-Za-z0-9_./+=-]{8,})",
     re.IGNORECASE,
 )
 _CREDENTIAL_LITERALS = (
@@ -1370,9 +1374,10 @@ def _content_leak(payload_text: str) -> str | None:
 
     Before: `payload_text` es el material serializado que saldria hacia el
         backend. No se asume ningun encoding ni tamano.
-    During: casa (1) asignacion `clave = "<valor de >=8 chars>"` y (2) los
-        prefijos de credencial inequivocos. Ambos exigen un VALOR, de modo que
-        la mencion en prosa del nombre de la clave no dispara.
+    During: casa (1) asignacion con nombre de clave de credencial, separador
+        `:` o `=`, y valor quoted o unquoted de >=8 chars, y (2) los prefijos
+        de credencial inequivocos. Ambos exigen un VALOR, de modo que la
+        mencion en prosa del nombre de la clave no dispara.
     After: retorna la etiqueta del patron (para el `reason` del caller) o None.
         No lanza: el caller decide el veredicto.
     """
@@ -5943,7 +5948,7 @@ def preflight_profile(
             "Este es un fragmento de un documento real (puede estar "
             "truncado a mitad de frase, ignora eso). Resume su tema "
             "principal en UNA frase, y despues repite exactamente este "
-            f"token: {nonce}\n\n---FRAGMENTO---\n{sample}"
+            f"nonce: {nonce}\n\n---FRAGMENTO---\n{sample}"
         )
     else:
         prompt = _PREFLIGHT_PROMPT.format(nonce=nonce)
