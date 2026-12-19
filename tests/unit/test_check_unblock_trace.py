@@ -162,7 +162,7 @@ def test_m10_docstring_declares_limit_and_surface_source() -> None:
 
 
 def test_231s_grandfather_list_is_exact_and_only_exempts_listed_commits() -> None:
-    """La lista cerrada son ocho SHA completos y nada mas queda exento."""
+    """La lista cerrada son nueve SHA completos y nada mas queda exento."""
     spec = importlib.util.spec_from_file_location("check_unblock_trace", SCRIPT)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -176,10 +176,11 @@ def test_231s_grandfather_list_is_exact_and_only_exempts_listed_commits() -> Non
         "fd34c1488ff88a6ffb9d95a50eaa626d39312dac",
         "ce7d2d5c563e9a2e4bd8c48ffc6eb0dba6a7d92d",
         "5d32d47fbe99ca15ee32347d74812256530df529",
+        "9c871d20e548136a019616271802b5ef2ea03236",
     )
     assert len(module.GRANDFATHERED_SHAS) == module.GRANDFATHERED_COUNT
     paths = ["scripts/check_push_authority.py", "scripts/guard_denominator_policy.yaml"]
-    for sha in module.GRANDFATHERED_SHAS[-3:]:
+    for sha in module.GRANDFATHERED_SHAS[-4:]:
         assert module._findings_for_commit(sha, "WOT-2026-239d: x", paths)[3] == []
         other = sha[:-1] + ("0" if sha[-1] != "0" else "1")
         assert module._findings_for_commit(other, "WOT-2026-239d: x", paths)[3] == [

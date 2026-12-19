@@ -68,8 +68,19 @@ GRANDFATHERED_SHAS = (
     "fd34c1488ff88a6ffb9d95a50eaa626d39312dac",
     "ce7d2d5c563e9a2e4bd8c48ffc6eb0dba6a7d92d",
     "5d32d47fbe99ca15ee32347d74812256530df529",
+    # Entry nine, WOT-2026-550c: WOT-2026-550 (9c871d20, check_ensemble_health)
+    # is a new barrier, not an unblock, and landed in the flight branch without
+    # the NOT_PREEXISTING_UNBLOCK marker.  Measured on 2026-12-19 over
+    # origin/main..3ac84ff272dd (12 commits): `python scripts/
+    # check_unblock_trace.py --range origin/main..HEAD` returned rc 1 with
+    # "unclassified corrected non-declarative candidate" as the only finding.
+    # Admission instead of rewriting the flight history (which would change the
+    # SHA of every later commit) is an explicit user decision relayed in chat
+    # (no citable messageId), recorded in the WOT-2026-550c ticket.  Not a
+    # precedent: a new commit without marker must be fixed before it lands.
+    "9c871d20e548136a019616271802b5ef2ea03236",
 )
-GRANDFATHERED_COUNT = 8
+GRANDFATHERED_COUNT = 9
 DECLARATIVE_SUBJECT = re.compile(r"\b(?:hotfix|desbloqueo|unblock)\b", re.I)
 TRACE_MARKER = re.compile(
     r"^\s*(?:PREEXISTING_GATE_UNBLOCK|NOT_PREEXISTING_UNBLOCK)\s*:", re.I | re.M
