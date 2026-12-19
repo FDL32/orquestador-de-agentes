@@ -864,7 +864,7 @@ def _default_phase(  # noqa: C901 - dispatcher explicito
     if phase in {"PS", "PP"}:
         entries = {}
         invalidated = state.get("invalidated_repos")
-        invalidated_repos = set(invalidated) if invalidated else set(REPOS)
+        invalidated_repos = set(invalidated) if invalidated is not None else set(REPOS)
         previous = state.get("phases", {}).get(phase, {})
         for repo, root in context.repo_roots.items():
             preserved = previous.get(repo) if isinstance(previous, dict) else None

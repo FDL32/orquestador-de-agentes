@@ -1950,6 +1950,160 @@ def _recorded_calls(state_path: Path) -> list[dict[str, str]]:
     ]
 
 
+def test_wot_555_t1_empty_invalidated_repos_preserves_green_presuite(
+    tmp_path, monkeypatch
+):
+    motor, destino, result = _production_run(tmp_path, "wot-555-t1", monkeypatch)
+    _write_recording_presuite(motor)
+    calls_path = result.state_path.parent / "presuite-calls.jsonl"
+    calls_path.write_text("", encoding="utf-8")
+    state = json.loads(result.state_path.read_text(encoding="utf-8"))
+    state["invalidated_repos"] = []
+    context = cp._make_context(destino, motor, "wot-555-t1", result.state_path)
+    previous = {
+        phase: {repo: state["phases"][phase][repo] for repo in ("motor", "destino")}
+        for phase in ("PS", "PP")
+    }
+
+    for phase in ("PS", "PP"):
+        phase_result = cp._default_phase(phase, context, state)
+        assert phase_result["repos"] == previous[phase]
+
+    assert _recorded_calls(result.state_path) == []
+
+
+@pytest.mark.parametrize(
+    "invalidated_repos",
+    [pytest.param("absent", id="key-absent"), pytest.param(None, id="none")],
+)
+def test_wot_555_t2_absent_or_none_reexecutes_both_repos(
+    tmp_path, monkeypatch, invalidated_repos
+):
+    motor, destino, result = _production_run(
+        tmp_path, f"wot-555-t2-{invalidated_repos}", monkeypatch
+    )
+    _write_recording_presuite(motor)
+    calls_path = result.state_path.parent / "presuite-calls.jsonl"
+    state = json.loads(result.state_path.read_text(encoding="utf-8"))
+    if invalidated_repos == "absent":
+        state.pop("invalidated_repos", None)
+    else:
+        state["invalidated_repos"] = invalidated_repos
+    context = cp._make_context(
+        destino, motor, f"wot-555-t2-{invalidated_repos}", result.state_path
+    )
+
+    for phase in ("PS", "PP"):
+        calls_path.write_text("", encoding="utf-8")
+        cp._default_phase(phase, context, state)
+        calls = _recorded_calls(result.state_path)
+        assert len(calls) == 2
+        assert {call["repo"] for call in calls} == {"motor", "destino"}
+
+
+def test_wot_555_t3_invalidated_destination_reexecutes_only_destination(
+    tmp_path, monkeypatch
+):
+    motor, destino, result = _production_run(tmp_path, "wot-555-t3", monkeypatch)
+    _write_recording_presuite(motor)
+    calls_path = result.state_path.parent / "presuite-calls.jsonl"
+    state = json.loads(result.state_path.read_text(encoding="utf-8"))
+    state["invalidated_repos"] = ["destino"]
+    context = cp._make_context(destino, motor, "wot-555-t3", result.state_path)
+
+    for phase in ("PS", "PP"):
+        preserved_motor = state["phases"][phase]["motor"]
+        calls_path.write_text("", encoding="utf-8")
+        phase_result = cp._default_phase(phase, context, state)
+        calls = _recorded_calls(result.state_path)
+        assert len(calls) == 1
+        assert calls[0]["repo"] == "destino"
+        assert phase_result["repos"]["motor"] == preserved_motor
+
+
+def test_wot_555_t3b_non_green_motor_reexecutes_even_when_not_invalidated(
+    tmp_path, monkeypatch
+):
+    motor, destino, result = _production_run(tmp_path, "wot-555-t3b", monkeypatch)
+    _write_recording_presuite(motor)
+    calls_path = result.state_path.parent / "presuite-calls.jsonl"
+    state = json.loads(result.state_path.read_text(encoding="utf-8"))
+    state["invalidated_repos"] = ["destino"]
+    for phase in ("PS", "PP"):
+        state["phases"][phase]["motor"]["verdict"] = "FAIL"
+        state["phases"][phase]["motor"]["rc"] = 1
+    context = cp._make_context(destino, motor, "wot-555-t3b", result.state_path)
+
+    for phase in ("PS", "PP"):
+        calls_path.write_text("", encoding="utf-8")
+        cp._default_phase(phase, context, state)
+        calls = _recorded_calls(result.state_path)
+        assert len(calls) == 2
+        assert {call["repo"] for call in calls} == {"motor", "destino"}
+
+
+def test_wot_555_t4_p_conflicto_preserves_without_changes_and_tracks_remote(
+    tmp_path, monkeypatch
+):
+    motor, destino, result = _production_run(tmp_path, "wot-555-t4", monkeypatch)
+    _write_recording_presuite(motor)
+    calls_path = result.state_path.parent / "presuite-calls.jsonl"
+    state = json.loads(result.state_path.read_text(encoding="utf-8"))
+    state["p"]["motor"] = {"status": "P_CONFLICTO", "attempt": "kept"}
+    before = {
+        phase: {repo: state["phases"][phase][repo] for repo in ("motor", "destino")}
+        for phase in ("PS", "PP")
+    }
+    cp._atomic_write_json(result.state_path, state)
+    calls_path.write_text("", encoding="utf-8")
+
+    resumed = _resume_production(motor, destino, "wot-555-t4")
+
+    assert _recorded_calls(resumed.state_path) == []
+    resumed_state = json.loads(resumed.state_path.read_text(encoding="utf-8"))
+    assert resumed_state["resume_plan"] == ["PS", "S", "PP", "PS", "PP", "L2"]
+    assert {
+        repo: resumed_state["phases"]["PS"][repo] for repo in ("motor", "destino")
+    } == before["PS"]
+    assert {
+        repo: resumed_state["phases"]["PP"][repo] for repo in ("motor", "destino")
+    } == before["PP"]
+
+    remote_root = tmp_path.parent / "r"
+    motor, destino, remotes = _remote_repositories(remote_root)
+    _install_production_fixtures(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    result = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="wot-555-t4-remote",
+        phase_runner=_production_runner,
+    )
+    _write_recording_presuite(motor)
+    calls_path = result.state_path.parent / "presuite-calls.jsonl"
+    state = json.loads(result.state_path.read_text(encoding="utf-8"))
+    remote_before = {
+        phase: {repo: state["phases"][phase][repo] for repo in ("motor", "destino")}
+        for phase in ("PS", "PP")
+    }
+    state["p"]["motor"] = {"status": "P_CONFLICTO", "attempt": "kept"}
+    cp._atomic_write_json(result.state_path, state)
+    _advance_remote(remote_root, remotes["destino"], "wot-555-destino")
+    calls_path.write_text("", encoding="utf-8")
+    state = json.loads(result.state_path.read_text(encoding="utf-8"))
+    context = cp._make_context(destino, motor, "wot-555-t4-remote", result.state_path)
+    changed_remotes = cp._changed_remotes(state, context)
+    state["invalidated_repos"] = sorted(changed_remotes)
+
+    for phase in ("PS", "PP"):
+        calls_path.write_text("", encoding="utf-8")
+        phase_result = cp._default_phase(phase, context, state)
+        calls = _recorded_calls(result.state_path)
+        assert len(calls) == 1
+        assert calls[0]["repo"] == "destino"
+        assert phase_result["repos"]["motor"] == remote_before[phase]["motor"]
+
+
 @pytest.mark.parametrize("broken_phase", ["K", "L1", "PS", "S", "PP"])
 def test_m70_resume_completes_every_missing_phase_after_destination_commit(
     tmp_path, monkeypatch, broken_phase
