@@ -304,6 +304,30 @@ PRIMARY_SOURCE_RETROACTIVE_EXEMPT = frozenset(
         "WOT-2026-402a",
     }
 )  # DEC 2026-11-27, messageId ee81f56e-9921-46df-af71-e2e01b6030fd (usuario, '1', opcion 1): exencion retroactiva nombrada, nunca por fecha/corte. WOT-2026-231f.
+# Tabla cerrada de commits de alta que pueden recibir la degradacion
+# retroactiva de PRIMARY_SOURCE_CHECK. Cada sha es el prefijo de 12 caracteres
+# documentado en la ficha o comentario de la alta correspondiente.
+PRIMARY_SOURCE_RETROACTIVE_EXEMPT_COMMITS = {
+    "WOT-2026-231e": frozenset({"2ef767a50dcb"}),
+    "WOT-2026-237b": frozenset({"11416c96d4f7"}),
+    "WOT-2026-146b": frozenset({"0ddd1296b81e"}),
+    "WOT-2026-174b": frozenset({"79bdfe0cff35"}),
+    "WOT-2026-215c": frozenset({"ff8b4205ba19"}),
+    "WOT-2026-088p": frozenset({"351ddb6df4e3"}),
+    "WOT-2026-141b": frozenset({"b54bf8cb23db"}),
+    "WOT-2026-146s": frozenset({"1ddc49e4f852"}),
+    "WOT-2026-226e": frozenset({"b2d2df77b93a"}),
+    "WOT-2026-266d": frozenset({"5bb00e7a6ee1"}),
+    "WOT-2026-281a": frozenset({"9bb547f615da"}),
+    "WOT-2026-283a": frozenset({"f5a0b4a3b865"}),
+    "WOT-2026-369b": frozenset({"585234b6ff33"}),
+    "WOT-2026-146x": frozenset({"7880ea8fe4c2"}),
+    "WOT-2026-387j": frozenset({"15dac8f4f284"}),
+    "WOT-2026-232j": frozenset({"f17805345a79"}),
+    "WOT-2026-390a": frozenset({"fb944d9090ba"}),
+    "WOT-2026-232q": frozenset({"bc575aa54a9a"}),
+    "WOT-2026-402a": frozenset({"c0144d8dbdf0"}),
+}
 PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909 = frozenset(
     {
         "WOT-2026-146s",
@@ -1247,7 +1271,13 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
         verdict = VER_PRIMARY_SOURCE_CONFORME
         reason = f"trigger={trigger}; recibo valido"
     else:
-        if alta["id"] in PRIMARY_SOURCE_RETROACTIVE_EXEMPT:
+        retroactive_commits = PRIMARY_SOURCE_RETROACTIVE_EXEMPT_COMMITS.get(
+            alta["id"], ()
+        )
+        if (
+            alta["id"] in PRIMARY_SOURCE_RETROACTIVE_EXEMPT
+            and commit[:12] in retroactive_commits
+        ):
             verdict = VER_PRIMARY_SOURCE_WARN_RETROACTIVE
             reason = f"trigger={trigger}; {defect}; exencion retroactiva " + (
                 "DEC 5be64f90 (WOT-2026-231r)"

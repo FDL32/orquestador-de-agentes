@@ -1440,6 +1440,7 @@ def test_wot_2026_231f_retroactive_primary_warning_is_non_blocking(
     commit = commit_alta_with_ficha(
         repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
     )
+    _allow_synthetic_primary_source_commit(monkeypatch, ticket, commit)
     alta = {"id": ticket, "commit": commit}
     lines: list[str] = []
     finding = cba._primary_source_finding(repo, alta, lines)
@@ -1474,6 +1475,7 @@ def test_dec_e0f1a909_exempts_five_altas_with_their_own_label(
     commit = commit_alta_with_ficha(
         repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
     )
+    _allow_synthetic_primary_source_commit(monkeypatch, ticket, commit)
     lines: list[str] = []
     finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, lines)
     assert finding is not None
@@ -1491,6 +1493,28 @@ def test_dec_e0f1a909_exempts_five_altas_with_their_own_label(
     )
     assert finding2 is not None
     assert finding2["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+
+
+@pytest.mark.parametrize("ticket", ["WOT-2026-088p", "WOT-2026-141b"])
+def test_dec_5be64f90_exempts_two_altas_with_their_own_label(
+    monkeypatch, tmp_path, ticket
+):
+    """Las dos altas de DEC 231r degradan PRIMARY_SOURCE con su DEC."""
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    commit = commit_alta_with_ficha(
+        repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
+    )
+    _allow_synthetic_primary_source_commit(monkeypatch, ticket, commit)
+    lines: list[str] = []
+
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, lines)
+
+    assert finding is not None
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
+    assert "DEC 5be64f90 (WOT-2026-231r)" in lines[-1]
+    assert "DEC ee81f56e" not in lines[-1]
 
 
 _WOT_2026_397A_PRIMARY_CASES = (
@@ -1523,6 +1547,7 @@ def test_dec_9556aa2d_exempts_five_altas_with_their_own_label(
     commit = commit_alta_with_ficha(
         repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
     )
+    _allow_synthetic_primary_source_commit(monkeypatch, ticket, commit)
     lines: list[str] = []
     finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, lines)
     assert finding is not None
@@ -1563,6 +1588,7 @@ def test_dec_9556aa2d_global_positive_and_sixth_negative(monkeypatch, tmp_path):
         commit = commit_alta_with_ficha(
             repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
         )
+        _allow_synthetic_primary_source_commit(monkeypatch, ticket, commit)
         altas.append({"id": ticket, "commit": commit})
 
     code, lines, findings = cba._apply_lens_and_primary_checks(
@@ -1674,6 +1700,103 @@ def test_wot_2026_231f_exempt_conforming_primary_stays_conforme(monkeypatch, tmp
     assert finding["veredicto"] != cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
 
 
+def test_primary_source_retroactive_commit_table_is_closed_and_complete():
+    """La tabla tiene exactamente los 19 IDs y los SHA12 documentados."""
+    expected = {
+        "WOT-2026-231e": "2ef767a50dcb",
+        "WOT-2026-237b": "11416c96d4f7",
+        "WOT-2026-146b": "0ddd1296b81e",
+        "WOT-2026-174b": "79bdfe0cff35",
+        "WOT-2026-215c": "ff8b4205ba19",
+        "WOT-2026-088p": "351ddb6df4e3",
+        "WOT-2026-141b": "b54bf8cb23db",
+        "WOT-2026-146s": "1ddc49e4f852",
+        "WOT-2026-226e": "b2d2df77b93a",
+        "WOT-2026-266d": "5bb00e7a6ee1",
+        "WOT-2026-281a": "9bb547f615da",
+        "WOT-2026-283a": "f5a0b4a3b865",
+        "WOT-2026-369b": "585234b6ff33",
+        "WOT-2026-146x": "7880ea8fe4c2",
+        "WOT-2026-387j": "15dac8f4f284",
+        "WOT-2026-232j": "f17805345a79",
+        "WOT-2026-390a": "fb944d9090ba",
+        "WOT-2026-232q": "bc575aa54a9a",
+        "WOT-2026-402a": "c0144d8dbdf0",
+    }
+
+    assert set(expected) == cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT
+    assert {
+        ticket: frozenset({sha12}) for ticket, sha12 in expected.items()
+    } == cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT_COMMITS
+
+
+def test_primary_source_same_id_different_commit_does_not_degrade(
+    monkeypatch, tmp_path
+):
+    """El mismo ID con otro commit falla PRIMARY_SOURCE_CHECK y rc global 1."""
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    ticket = "WOT-2026-232q"
+    first_commit = commit_alta_with_ficha(
+        repo, row(ticket), "alta historica sintetica", ticket, _primary_trigger_ficha()
+    )
+    _allow_synthetic_primary_source_commit(monkeypatch, ticket, first_commit)
+
+    exact_lines: list[str] = []
+    exact = cba._primary_source_finding(
+        repo, {"id": ticket, "commit": first_commit}, exact_lines
+    )
+    assert exact is not None
+    assert exact["veredicto"] == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
+
+    different_commit = commit_alta_with_ficha(
+        repo, row(ticket), "realta del mismo id", ticket, _primary_trigger_ficha()
+    )
+    different_lines: list[str] = []
+    different = cba._primary_source_finding(
+        repo, {"id": ticket, "commit": different_commit}, different_lines
+    )
+    assert different is not None
+    assert different["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+    assert cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE not in different_lines[-1]
+
+    code, lines, findings = cba._apply_lens_and_primary_checks(
+        repo,
+        different_commit,
+        [{"id": ticket, "commit": different_commit}],
+        ["VEREDICTO GLOBAL: RECIBO_COHERENTE"],
+        [],
+        0,
+    )
+    assert code == 1
+    assert any(
+        finding["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+        for finding in findings
+    )
+    assert "VEREDICTO GLOBAL: FALLO" in "\n".join(lines)
+
+
+def test_primary_source_exempt_id_without_table_commit_fails_closed(
+    monkeypatch, tmp_path
+):
+    """Un ID aún exento pero ausente de la tabla no puede degradarse."""
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    ticket = "WOT-2026-402a"
+    commits = dict(cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT_COMMITS)
+    commits.pop(ticket)
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_RETROACTIVE_EXEMPT_COMMITS", commits)
+    commit = commit_alta_with_ficha(
+        repo, row(ticket), "alta sin entrada de tabla", ticket, _primary_trigger_ficha()
+    )
+
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, [])
+    assert finding is not None
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+
+
 _WOT_2026_397B_PRIMARY_CASES = (
     ("WOT-2026-232q", "bc575aa54a9a"),
     ("WOT-2026-402a", "c0144d8dbdf0"),
@@ -1696,6 +1819,7 @@ def test_dec_e3d47c4b_exempts_two_altas_with_their_own_label(
     commit = commit_alta_with_ficha(
         repo, row(ticket), "alta retroactiva", ticket, _primary_trigger_ficha()
     )
+    _allow_synthetic_primary_source_commit(monkeypatch, ticket, commit)
     lines: list[str] = []
     finding = cba._primary_source_finding(repo, {"id": ticket, "commit": commit}, lines)
     assert finding is not None
@@ -1940,6 +2064,24 @@ def primary_source_receipt(ticket: str = "WOT-2026-231c") -> str:
         "      linea: 1\n"
         '      texto: "# repo"\n'
     )
+
+
+def _allow_synthetic_primary_source_commit(
+    monkeypatch, ticket: str, commit: str
+) -> None:
+    """Autoriza el SHA generado por un fixture sin cambiar la tabla canonica.
+
+    Before: ``ticket`` pertenece al censo retroactivo y ``commit`` es el SHA
+        generado por un repositorio git temporal del test.
+    During: copia la tabla cerrada y sustituye solo el SHA del ticket del
+        fixture por su prefijo de 12 caracteres.
+    After: el test puede ejercitar la ruta de degradacion sobre ese commit
+        sintetico, mientras que los tests de contrato siguen fijando la tabla
+        versionada completa.
+    """
+    commits = dict(cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT_COMMITS)
+    commits[ticket] = frozenset({commit[:12]})
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_RETROACTIVE_EXEMPT_COMMITS", commits)
 
 
 def normative_flt_ficha(receipt: str = "") -> str:
