@@ -95,16 +95,15 @@ EVENTS = frozenset(
         # `--require-write`, because a receipt that IS the evidence must not
         # vanish under the E1 fail-open.
         #
-        # DECLARED LIMIT -- this is a NORM, not a wired barrier. The event and
-        # the flag exist and bite (exit 2 on an incomplete receipt, exit 3 when
-        # the append fails), and the invocation is now spelled out in
-        # finding_triage_protocol.md. But NOTHING runs it by itself: no hook, no
-        # closeout step, no prepush check emits it. By this repo's own rule a
-        # command cited in a prompt is a norm, so an unblock still depends on
-        # the operator remembering. Wiring it -- and the verifier that cross-
-        # checks unblock-shaped commits against these receipts -- is the
-        # remaining half, and its two channels are designed and measured in
-        # `reports/CIERRE_4FASES_y_DECISION_20260804.md` (PARTE 3), NOT here.
+        # DECLARED LIMIT -- the event remains a local manual-audit receipt
+        # according to finding_triage_protocol.md. The verifier exists in
+        # scripts/check_unblock_trace.py (WOT-2026-231d) and runs in closeout
+        # via scripts/prepush_check.py::run_unblock_trace_check. Its trace
+        # carrier is the COMMIT MESSAGE, marked with
+        # PREEXISTING_GATE_UNBLOCK: or NOT_PREEXISTING_UNBLOCK:, not this
+        # manifest receipt: the verifier derives from Git and does not consume
+        # local receipts. The printed commit_trace remains the line ready to
+        # paste into the commit message.
         "preexisting_gate_unblock",
     }
 )

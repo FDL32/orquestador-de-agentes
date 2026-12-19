@@ -22,6 +22,7 @@ reference the invocation tokens, and (e) never reads the prompt.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -96,6 +97,102 @@ def test_preexisting_unblock_emits_commit_trace_line(tmp_path: Path) -> None:
     assert add.returncode == 0, add.stdout
     payload = json.loads(add.stdout)
     assert payload["commit_trace"] == "PREEXISTING_GATE_UNBLOCK: WOT-2026-231d"
+
+
+def test_preexisting_unblock_commit_trace_matches_git_verifier(tmp_path: Path) -> None:
+    repo = tmp_path / "destination"
+    (repo / ".agent").mkdir(parents=True)
+    sid = "20261126-0000-nogit-1234"
+    init = subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPT),
+            "--project-root",
+            str(repo),
+            "init",
+            "--session-id",
+            sid,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert init.returncode == 0, init.stdout
+    add = subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPT),
+            "--project-root",
+            str(repo),
+            "add",
+            "--session-id",
+            sid,
+            "--event",
+            "preexisting_gate_unblock",
+            "--ticket-id",
+            "WOT-2026-231d",
+            "--gate-fallante",
+            "pytest focal",
+            "--evidencia",
+            "test rojo reproducible; no es scope creep",
+            "--decision",
+            "hotfix de desbloqueo",
+            "--reference",
+            "sha:abc123",
+            "--require-write",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert add.returncode == 0, add.stdout
+    payload = json.loads(add.stdout)
+    commit_trace = payload["commit_trace"]
+
+    verifier_spec = importlib.util.spec_from_file_location(
+        "check_unblock_trace", _MOTOR_ROOT / "scripts" / "check_unblock_trace.py"
+    )
+    assert verifier_spec and verifier_spec.loader
+    verifier = importlib.util.module_from_spec(verifier_spec)
+    verifier_spec.loader.exec_module(verifier)
+
+    assert verifier.TRACE_MARKER.search(commit_trace)
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    paths = ["scripts/check_example.py", "scripts/prepush_check.py"]
+
+    assert verifier._findings_for_commit(
+        sha,
+        f"WOT-2026-231d: ajuste de guard\n\n{commit_trace}",
+        paths,
+    ) == (False, True, True, [])
+    assert verifier._findings_for_commit(
+        sha,
+        "WOT-2026-231d: ajuste de guard",
+        paths,
+    ) == (
+        False,
+        True,
+        False,
+        [f"{sha}: unclassified corrected non-declarative candidate"],
+    )
+    assert verifier._findings_for_commit(
+        sha,
+        f"hotfix: desbloqueo de gate\n\n{commit_trace}",
+        paths,
+    ) == (True, True, True, [])
+    assert verifier._findings_for_commit(
+        sha,
+        "hotfix: desbloqueo de gate",
+        paths,
+    ) == (
+        True,
+        True,
+        False,
+        [
+            f"{sha}: declarative unblock without trace",
+            f"{sha}: unclassified corrected non-declarative candidate",
+        ],
+    )
 
 
 # ---------------------------------------------------------------------------
