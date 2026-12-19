@@ -684,6 +684,104 @@ def _read_registry(path):
     return data
 
 
+def _read_traspaso_comms_ledger(path, strict):
+    """Lee las filas JSONL de avisos R6 para un traspaso.
+
+    Before: ``path`` es la ruta opcional al ledger de comunicaciones y
+        ``strict`` indica si el modo es ``--apply``.
+    During: parsea todas las lineas y comprueba que cada una sea un objeto JSON.
+    After: retorna las filas validas; en modo estricto convierte cualquier
+        ausencia, error de lectura o linea invalida en ``RegistryError``.
+        En dry-run, un ledger ausente o invalido se trata como sin avisos para
+        poder reportar ``FALTA`` sin escribir nada.
+    """
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        if strict:
+            raise RegistryError(f"comms ledger ilegible: {path}", RC_INVALID) from exc
+        return []
+
+    rows = []
+    invalid_lines = []
+    for line_number, line in enumerate(lines, start=1):
+        try:
+            row = json.loads(line)
+        except (TypeError, json.JSONDecodeError):
+            invalid_lines.append(line_number)
+            continue
+        if not isinstance(row, dict):
+            invalid_lines.append(line_number)
+            continue
+        rows.append(row)
+    if strict and invalid_lines:
+        joined = ", ".join(str(line) for line in invalid_lines)
+        raise RegistryError(
+            f"comms ledger ilegible: {path}; lineas invalidas={joined}", RC_INVALID
+        )
+    return rows
+
+
+def _traspaso_aviso_states(candidates, incoming, comms_ledger, sin_aviso, apply):
+    """Calcula el estado R6 de cada candidato y valida las exenciones.
+
+    Before: ``candidates`` son filas vivas seleccionadas por ``_live_transfer_sessions``.
+    During: aplica el predicado de ``post_relevo_check`` para cada aviso y
+        comprueba que las exenciones sean nominales y no repetidas.
+    After: retorna un mapa ``code -> ok|FALTA|EXENTO`` o eleva rc 2 antes de
+        cualquier mutacion.
+    """
+    candidate_codes = {item["code"] for item in candidates}
+    seen = set()
+    for code in sin_aviso:
+        if code in seen:
+            raise RegistryError(f"--sin-aviso repetido: {code}", RC_INVALID)
+        seen.add(code)
+        if code not in candidate_codes:
+            raise RegistryError(
+                f"--sin-aviso no es candidato de traspaso: {code}", RC_INVALID
+            )
+
+    if apply and candidates and comms_ledger is None:
+        missing_ids = ", ".join(
+            f"{item['code']} (traspaso-{item['code']}-{incoming})"
+            for item in candidates
+            if item["code"] not in seen
+        )
+        suffix = f": {missing_ids}" if missing_ids else ""
+        raise RegistryError(
+            "traspaso --apply con candidatos exige --comms-ledger" + suffix,
+            RC_INVALID,
+        )
+
+    rows = []
+    if comms_ledger is not None:
+        rows = _read_traspaso_comms_ledger(comms_ledger, strict=apply)
+
+    states = {}
+    missing = []
+    for item in candidates:
+        code = item["code"]
+        message_id = f"traspaso-{code}-{incoming}"
+        if code in seen:
+            states[code] = "EXENTO"
+            continue
+        valid = any(
+            row.get("resultado") == "enviado"
+            and row.get("mensaje_id") == message_id
+            and row.get("a") == item.get("threadId")
+            for row in rows
+        )
+        states[code] = "ok" if valid else "FALTA"
+        if not valid:
+            missing.append(f"{code} ({message_id})")
+    if apply and missing:
+        raise RegistryError(
+            "faltan avisos R6 en comms ledger: " + ", ".join(missing), RC_INVALID
+        )
+    return states
+
+
 def _find_session(data, code):
     """Busca una sesion por codigo.
 
@@ -1797,20 +1895,29 @@ def _handle_traspaso(args, forced_suite_override=None):
     path = Path(args.registry)
     data = _read_registry(path)
     candidates = _live_transfer_sessions(data, args.de)
+    aviso_states = _traspaso_aviso_states(
+        candidates,
+        args.a,
+        Path(args.comms_ledger) if args.comms_ledger is not None else None,
+        args.sin_aviso,
+        args.apply,
+    )
     if not args.apply:
-        print("codigo\tthreadId\treporta_a\tstatus\tmensaje_id")
+        columns = ["codigo", "threadId", "reporta_a", "status", "mensaje_id"]
+        if args.comms_ledger is not None:
+            columns.append("aviso")
+        print("\t".join(columns))
         for item in candidates:
-            print(
-                "\t".join(
-                    [
-                        str(item.get("code", "")),
-                        str(item.get("threadId", "")),
-                        str(item.get("reporta_a", "")),
-                        str(item.get("status", "")),
-                        f"traspaso-{item['code']}-{args.a}",
-                    ]
-                )
-            )
+            row = [
+                str(item.get("code", "")),
+                str(item.get("threadId", "")),
+                str(item.get("reporta_a", "")),
+                str(item.get("status", "")),
+                f"traspaso-{item['code']}-{args.a}",
+            ]
+            if args.comms_ledger is not None:
+                row.append(aviso_states[item["code"]])
+            print("\t".join(row))
         return RC_OK
     if not candidates:
         print("traspaso: no hay IM/TR vivas que reporten a " + args.de)
@@ -2158,6 +2265,8 @@ def _parser():
     traspaso = _add_common(commands.add_parser("traspaso"))
     traspaso.add_argument("--de", required=True)
     traspaso.add_argument("--a", required=True)
+    traspaso.add_argument("--comms-ledger", default=None)
+    traspaso.add_argument("--sin-aviso", action="append", default=[])
     nota = _add_common(commands.add_parser("nota"))
     nota.add_argument("--code", required=True)
     nota.add_argument("--nota", default=None)

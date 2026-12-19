@@ -38,6 +38,7 @@ def run_cli(
     registry,
     *args,
     ledger=None,
+    comms_ledger=None,
     roster=None,
     snapshot=None,
     auto_roster=True,
@@ -49,6 +50,8 @@ def run_cli(
     command = [sys.executable, str(SCRIPT), *args, "--registry", str(registry)]
     if ledger is not None:
         command += ["--ledger", str(ledger)]
+    if comms_ledger is not None:
+        command += ["--comms-ledger", str(comms_ledger)]
     if roster is not None:
         command += ["--roster", str(roster)]
     if snapshot is not None:
@@ -5989,6 +5992,26 @@ def _transfer_fixture_sessions():
     ]
 
 
+def _write_transfer_comms_ledger(path, sessions, incoming="CO-B", **overrides):
+    rows = []
+    for item in sessions:
+        if item.get("role") not in ("implantacion", "triaje"):
+            continue
+        if item.get("reporta_a") != "CO-A" or item.get("status") not in {
+            "ACTIVA",
+            "ACTIVA (trabajando)",
+        }:
+            continue
+        row = {
+            "resultado": "enviado",
+            "mensaje_id": f"traspaso-{item['code']}-{incoming}",
+            "a": item["threadId"],
+        }
+        row.update(overrides.get(item["code"], {}))
+        rows.append(row)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
 def test_traspaso_dry_run_inventories_live_rows_without_writing(tmp_path):
     """D-02/H1/H2/H3: dry-run lists only live rows and preserves bytes."""
     registry = tmp_path / "registry.json"
@@ -6024,9 +6047,11 @@ def test_traspaso_apply_changes_only_live_rows_and_logs_each(tmp_path):
     """D-02/H2/H3: apply uses CO codes and one audit row per live session."""
     registry = tmp_path / "registry.json"
     ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
     roster = tmp_path / "roster.json"
     write_registry(registry, _transfer_fixture_sessions())
     write_roster(roster)
+    comms.write_text("", encoding="utf-8")
 
     result = run_cli(
         registry,
@@ -6040,7 +6065,12 @@ def test_traspaso_apply_changes_only_live_rows_and_logs_each(tmp_path):
         "--reason",
         "handoff",
         "--apply",
+        "--sin-aviso",
+        "IM-LIVE",
+        "--sin-aviso",
+        "TR-LIVE",
         ledger=ledger,
+        comms_ledger=comms,
         roster=roster,
     )
 
@@ -6064,9 +6094,11 @@ def test_traspaso_apply_changes_only_live_rows_and_logs_each(tmp_path):
 def test_traspaso_apply_blocks_live_canonical_suite(tmp_path):
     registry = tmp_path / "registry.json"
     ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
     roster = tmp_path / "roster.json"
     write_registry(registry, _transfer_fixture_sessions())
     write_roster(roster)
+    comms.write_text("", encoding="utf-8")
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
     paths = _REGISTRY_OPS_MODULE._coordination.resolve_coordination_paths(tmp_path)
     paths.cross_worktree_lock.parent.mkdir(parents=True, exist_ok=True)
@@ -6096,7 +6128,12 @@ def test_traspaso_apply_blocks_live_canonical_suite(tmp_path):
         "--reason",
         "handoff",
         "--apply",
+        "--sin-aviso",
+        "IM-LIVE",
+        "--sin-aviso",
+        "TR-LIVE",
         ledger=ledger,
+        comms_ledger=comms,
         roster=roster,
     )
 
@@ -6109,9 +6146,11 @@ def test_traspaso_apply_blocks_live_canonical_suite(tmp_path):
 def test_traspaso_apply_records_forced_suite_override(tmp_path):
     registry = tmp_path / "registry.json"
     ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
     roster = tmp_path / "roster.json"
     write_registry(registry, _transfer_fixture_sessions())
     write_roster(roster)
+    comms.write_text("", encoding="utf-8")
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
     paths = _REGISTRY_OPS_MODULE._coordination.resolve_coordination_paths(tmp_path)
     paths.cross_worktree_lock.parent.mkdir(parents=True, exist_ok=True)
@@ -6142,7 +6181,12 @@ def test_traspaso_apply_records_forced_suite_override(tmp_path):
         "--force-rotacion-con-suite-viva",
         "motivo fixture",
         "--apply",
+        "--sin-aviso",
+        "IM-LIVE",
+        "--sin-aviso",
+        "TR-LIVE",
         ledger=ledger,
+        comms_ledger=comms,
         roster=roster,
     )
 
@@ -6158,9 +6202,11 @@ def test_traspaso_apply_records_forced_suite_override(tmp_path):
 def test_traspaso_apply_allows_unit_suite(tmp_path):
     registry = tmp_path / "registry.json"
     ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
     roster = tmp_path / "roster.json"
     write_registry(registry, _transfer_fixture_sessions())
     write_roster(roster)
+    comms.write_text("", encoding="utf-8")
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
     paths = _REGISTRY_OPS_MODULE._coordination.resolve_coordination_paths(tmp_path)
     paths.cross_worktree_lock.parent.mkdir(parents=True, exist_ok=True)
@@ -6189,7 +6235,12 @@ def test_traspaso_apply_allows_unit_suite(tmp_path):
         "--reason",
         "handoff",
         "--apply",
+        "--sin-aviso",
+        "IM-LIVE",
+        "--sin-aviso",
+        "TR-LIVE",
         ledger=ledger,
+        comms_ledger=comms,
         roster=roster,
     )
 
@@ -6203,9 +6254,11 @@ def test_traspaso_apply_allows_unit_suite(tmp_path):
 def test_traspaso_apply_missing_level_blocks_fail_closed(tmp_path):
     registry = tmp_path / "registry.json"
     ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
     roster = tmp_path / "roster.json"
     write_registry(registry, _transfer_fixture_sessions())
     write_roster(roster)
+    comms.write_text("", encoding="utf-8")
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
     paths = _REGISTRY_OPS_MODULE._coordination.resolve_coordination_paths(tmp_path)
     paths.cross_worktree_lock.parent.mkdir(parents=True, exist_ok=True)
@@ -6233,13 +6286,261 @@ def test_traspaso_apply_missing_level_blocks_fail_closed(tmp_path):
         "--reason",
         "handoff",
         "--apply",
+        "--sin-aviso",
+        "IM-LIVE",
+        "--sin-aviso",
+        "TR-LIVE",
         ledger=ledger,
+        comms_ledger=comms,
         roster=roster,
     )
 
     assert result.returncode != 0
     assert "suite canonica" in result.stderr.casefold()
     assert not ledger.exists()
+
+
+def test_traspaso_apply_requires_and_accepts_valid_comms_ledger(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    sessions = _transfer_fixture_sessions()
+    write_registry(registry, sessions)
+    write_roster(roster)
+    _write_transfer_comms_ledger(comms, sessions)
+    before_comms = comms.read_bytes()
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+        roster=roster,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert {
+        row["reporta_a"]
+        for row in json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+        if row["code"] in {"IM-LIVE", "TR-LIVE"}
+    } == {"CO-B"}
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 2
+    assert comms.read_bytes() == before_comms
+
+
+@pytest.mark.parametrize(
+    "ledger_rows",
+    [
+        [
+            {
+                "resultado": "pendiente",
+                "mensaje_id": "traspaso-IM-LIVE-CO-B",
+                "a": "thread-im-live",
+            }
+        ],
+        [{"resultado": "enviado", "mensaje_id": "otro", "a": "thread-im-live"}],
+        [{"resultado": "enviado", "mensaje_id": "traspaso-IM-LIVE-CO-B", "a": "otro"}],
+    ],
+)
+def test_traspaso_apply_rejects_invalid_notice_without_writing(tmp_path, ledger_rows):
+    registry = tmp_path / "registry.json"
+    changes = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    comms.write_text(
+        "".join(json.dumps(row) + "\n" for row in ledger_rows), encoding="utf-8"
+    )
+    before_registry = registry.read_bytes()
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        ledger=changes,
+        comms_ledger=comms,
+        roster=roster,
+    )
+
+    assert result.returncode == 2
+    assert "IM-LIVE" in result.stderr and "traspaso-IM-LIVE-CO-B" in result.stderr
+    assert registry.read_bytes() == before_registry
+    assert not changes.exists()
+
+
+def test_traspaso_apply_without_comms_ledger_fails_closed(tmp_path):
+    registry = tmp_path / "registry.json"
+    changes = tmp_path / "registry_changes.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    before_registry = registry.read_bytes()
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        ledger=changes,
+        roster=roster,
+    )
+
+    assert result.returncode == 2
+    assert "--comms-ledger" in result.stderr
+    assert registry.read_bytes() == before_registry
+    assert not changes.exists()
+
+
+def test_traspaso_apply_rejects_missing_or_unreadable_comms_ledger(tmp_path):
+    """m-02/(b)/(vi): ledger ausente o con lineas no-JSON falla cerrado."""
+    registry = tmp_path / "registry.json"
+    changes = tmp_path / "registry_changes.jsonl"
+    roster = tmp_path / "roster.json"
+    missing_comms = tmp_path / "missing_comms_ledger.jsonl"
+    unreadable_comms = tmp_path / "unreadable_comms_ledger.jsonl"
+    unreadable_comms.write_text("not-json\n", encoding="utf-8")
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    before_registry = registry.read_bytes()
+
+    for comms in (missing_comms, unreadable_comms):
+        result = run_cli(
+            registry,
+            "traspaso",
+            "--de",
+            "CO-A",
+            "--a",
+            "CO-B",
+            "--by",
+            "tester",
+            "--reason",
+            "handoff",
+            "--apply",
+            ledger=changes,
+            comms_ledger=comms,
+            roster=roster,
+        )
+        assert result.returncode == 2, result.stderr
+        assert "ilegible" in result.stderr
+        assert registry.read_bytes() == before_registry
+        assert not changes.exists()
+
+
+def test_traspaso_sin_aviso_rejects_unknown_and_duplicate_codes(tmp_path):
+    for exemptions in (("IM-UNKNOWN",), ("IM-LIVE", "IM-LIVE")):
+        registry = tmp_path / ("registry-" + str(len(exemptions)) + ".json")
+        changes = registry.with_name(registry.stem + "-changes.jsonl")
+        roster = registry.with_name(registry.stem + "-roster.json")
+        write_registry(registry, _transfer_fixture_sessions())
+        write_roster(roster)
+        args = [
+            "traspaso",
+            "--de",
+            "CO-A",
+            "--a",
+            "CO-B",
+            "--by",
+            "tester",
+            "--reason",
+            "handoff",
+            "--apply",
+            "--sin-aviso",
+            exemptions[0],
+        ]
+        if len(exemptions) == 2:
+            args.extend(["--sin-aviso", exemptions[1]])
+        result = run_cli(registry, *args, ledger=changes, roster=roster)
+        assert result.returncode == 2
+        assert not changes.exists()
+
+
+def test_traspaso_dry_run_reports_notice_states_without_writing(tmp_path):
+    registry = tmp_path / "registry.json"
+    comms = tmp_path / "comms_ledger.jsonl"
+    sessions = _transfer_fixture_sessions()
+    sessions.append(
+        {
+            "code": "TR-MISSING",
+            "role": "triaje",
+            "threadId": "thread-tr-missing",
+            "started": "2026-11-20T10:04:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-A",
+        }
+    )
+    write_registry(registry, sessions)
+    _write_transfer_comms_ledger(comms, sessions)
+    comms.write_text(
+        json.dumps(
+            {
+                "resultado": "enviado",
+                "mensaje_id": "traspaso-IM-LIVE-CO-B",
+                "a": "thread-im-live",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    before = registry.read_bytes()
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--sin-aviso",
+        "TR-LIVE",
+        "--comms-ledger",
+        str(comms),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "codigo\tthreadId\treporta_a\tstatus\tmensaje_id\taviso" in result.stdout
+    assert (
+        "IM-LIVE\tthread-im-live\tCO-A\tACTIVA (trabajando)\ttraspaso-IM-LIVE-CO-B\tok"
+        in result.stdout
+    )
+    assert (
+        "TR-LIVE\tthread-tr-live\tCO-A\tACTIVA\ttraspaso-TR-LIVE-CO-B\tEXENTO"
+        in result.stdout
+    )
+    assert (
+        "TR-MISSING\tthread-tr-missing\tCO-A\tACTIVA\ttraspaso-TR-MISSING-CO-B\tFALTA"
+        in result.stdout
+    )
+    assert registry.read_bytes() == before
 
 
 @pytest.mark.parametrize("apply", [False, True])
