@@ -3239,6 +3239,8 @@ def send_to_profile(
         raise DispatchBlockedError(
             f"privacy_preflight BLOQUEA el envio via '{profile_name}': {reason}"
         )
+    from bus.payload_redaction import redact_messages
+
     if not level_gate_prechecked:
         profile["_level_gate_receipt"] = evaluate_level_gate(
             profile_name,
@@ -3260,7 +3262,9 @@ def send_to_profile(
     # WOT-2026-046c y queda vigilada por su censo AST.
     # Va DESPUES del preflight a proposito: si el envio se bloquea por privacidad
     # no hay nada que auditar, y el canary nunca debe retrasar un fail-closed.
-    receipt_canary(payload_text, root=MOTOR_ROOT, ticket=profile_name)
+    mensajes_envio = redact_messages(messages)
+    payload_envio = json.dumps(mensajes_envio, ensure_ascii=False)
+    receipt_canary(payload_envio, root=MOTOR_ROOT, ticket=profile_name)
     if transport is None:
         transport = _transport_api if profile["channel"] == "api" else _transport_agent
     verifier_snapshot = None
@@ -3278,7 +3282,7 @@ def send_to_profile(
         )
         backend_cfg = {**backend_cfg, "repo_root": str(verifier_snapshot)}
     try:
-        return transport(profile, backend_cfg, messages, timeout)
+        return transport(profile, backend_cfg, mensajes_envio, timeout)
     finally:
         if verifier_snapshot is not None:
             try:
@@ -6995,7 +6999,9 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
     # fallo con una respuesta valida; la fila es ADITIVA, no la sustituye.
     # WOT-2026-044l: el hash se calcula UNA vez sobre el `content` que de verdad
     # se envia (identico en las 3 ramas de abajo: exito, bloqueo, excepcion).
-    _bundle_sha = bundle_sha256(content)
+    from bus.payload_redaction import redact_payload_text
+
+    _bundle_sha = bundle_sha256(redact_payload_text(content))
     _t0 = time.perf_counter()
     try:
         reply = send_to_profile(
@@ -7525,8 +7531,10 @@ def run_pipeline(  # noqa: C901
     # llegue a las lentes -- el momento exacto en que un probe sin recibo
     # propaga una premisa falsa a las 9 lentes (HUECO-1). NO bloquea: ver el
     # contrato canary completo en `receipt_canary`.
+    from bus.payload_redaction import redact_payload_text
+
     receipt_canary(
-        payload,
+        redact_payload_text(payload),
         root=project_root,
         ticket=ticket,
         session_id=session_id,
@@ -7595,7 +7603,7 @@ def run_pipeline(  # noqa: C901
                 latency_ms=latency_ms,
                 failure_mode=discarded_reason,
                 outcome_override="no-aportacion" if discarded_reason else None,
-                bundle_sha256_value=bundle_sha256(content),
+                bundle_sha256_value=bundle_sha256(redact_payload_text(content)),
             )
             entry = {"ronda": ronda, "rol": rol, "reply": reply}
             if discarded_reason:

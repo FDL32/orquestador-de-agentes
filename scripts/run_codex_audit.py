@@ -34,12 +34,14 @@ During:
       limit ([WinError 206]), which a large audit prompt can exceed if
       passed positionally (reproduced in auditoria 19219, contrato+objetivo
       ~35KB).
-    - Launches it with `subprocess.Popen(..., stdin=subprocess.PIPE,
+    - After `privacy_preflight` allows the original prompt, computes
+      `prompt_envio = redact_payload_text(prompt)`, then launches it with
+      `subprocess.Popen(..., stdin=subprocess.PIPE,
       stdout=PIPE, stderr=PIPE, text=True, shell=False, encoding="utf-8",
       errors="replace")`, mirroring the productive shape measured in
       `scripts/ensemble_dispatch.py::_transport_agent` (Windows
-      pipe-inheritance hang, 2026-07-16 smoke), and delivers the prompt via
-      `proc.communicate(input=prompt, timeout=timeout)`. When `repo_root`
+      pipe-inheritance hang, 2026-07-16 smoke), and delivers `prompt_envio`
+      via `proc.communicate(input=prompt_envio, timeout=timeout)`. When `repo_root`
       is given (keyword-only, `str | Path | None`, default `None`), it is
       passed as `cwd=repo_root` to that `Popen` call, so `codex exec`'s own
       `rg`/`git grep` resolve relative paths against that tree instead of
@@ -357,13 +359,15 @@ def run_codex_audit(
         (fail-closed). `sensitivity` (keyword-only, default None) es la del
         caller: None cae al default DECLARADO de esta salida, `public`, y el
         CLI lo expone como `--data-sensitivity`.
-    During: builds `[codex_executable, *M4_ARGS, *extra_args, "-"]` (the
+    During: after `privacy_preflight` allows the original prompt, computes
+        `prompt_envio = redact_payload_text(prompt)`, then builds
+        `[codex_executable, *M4_ARGS, *extra_args, "-"]` (the
         `-` sentinel tells `codex exec` to read the prompt from stdin) and
         runs it via `subprocess.Popen` with `stdin=PIPE`, passing
         `cwd=repo_root` ONLY when `repo_root is not None` (an omitted
         `cwd=` preserves the exact inherited-cwd behavior of before this
-        param existed), sending `prompt` through
-        `proc.communicate(input=prompt, timeout=timeout)` and capturing
+        param existed), sending `prompt_envio` through
+        `proc.communicate(input=prompt_envio, timeout=timeout)` and capturing
         stdout+stderr as text (UTF-8, replace-on-error). When `repo_root is
         None`, emits ONE warning to STDERR (never STDOUT) noting codex will
         see the inherited parent cwd. On timeout, kills the process tree
@@ -388,6 +392,7 @@ def run_codex_audit(
     # el modulo pesa (agents_config + sys.path) y solo se paga cuando hay
     # envio REAL. Sin barrera cargable no hay envio: fail-closed.
     try:
+        from bus.payload_redaction import redact_payload_text
         from ensemble_dispatch import load_motor_config, privacy_preflight
     except Exception as exc:  # ImportError y cualquier fallo de su cadena
         raise CodexAuditBlockedError(
@@ -414,6 +419,7 @@ def run_codex_audit(
         raise CodexAuditBlockedError(
             f"privacy_preflight BLOQUEA el envio via codex: {block_reason}"
         )
+    prompt_envio = redact_payload_text(prompt)
 
     if repo_root is None:
         print(
@@ -439,7 +445,7 @@ def run_codex_audit(
         **popen_kwargs,
     )
     try:
-        out, err = proc.communicate(input=prompt, timeout=timeout)
+        out, err = proc.communicate(input=prompt_envio, timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_process_tree(proc.pid)
         raise TimeoutError(
