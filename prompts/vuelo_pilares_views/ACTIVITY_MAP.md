@@ -2,7 +2,7 @@
 <!-- ACTIVITY_UNIVERSE: mode=git ls-files; files=193 -->
 <!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->
 <!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md 65dbe87cc52c4b586e598b7981ae0ca05777544135b7ef57e359a0c7ab42d28d -->
-<!-- SOURCE_SHA256: .agent/rules/common/espera_trabajo_paralelo.md e881874c9393781173697b091cd38e677b74ecb3150d27026c779bd11a0bf54c -->
+<!-- SOURCE_SHA256: .agent/rules/common/espera_trabajo_paralelo.md f9a9b8a5056052e2e38976acbf6bcb6bc8c0d7494653494475a0fcc37e516232 -->
 <!-- la etiqueta la declara el ancla; la semantica no se comprueba -->
 
 | id | nombre | dueno resuelto | estado | deuda |
