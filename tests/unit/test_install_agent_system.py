@@ -6425,7 +6425,8 @@ def test_148b_d08_require_no_link_at_has_no_implicit_call_contract(tmp_path):
         if isinstance(node, ast.FunctionDef) and node.name == "_require_no_link_at"
     )
     assert helper.args.defaults == []
-    assert "rel is None" not in source[helper.lineno - 1 : helper.end_lineno]
+    body_lines = source.splitlines()[helper.lineno - 1 : helper.end_lineno]
+    assert "rel is None" not in "\n".join(body_lines)
 
 
 def test_148b_d09_tree_includes_dangling_links(tmp_path):

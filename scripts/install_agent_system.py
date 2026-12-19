@@ -3489,8 +3489,8 @@ def _write_target_problems(
     During: read-only, over ``_collect_write_targets``. An existing target that is a
             directory (plain or a link/junction to one) fails; so does an existing
             ancestor that is not a directory. Auxiliary targets outside ``.agent/``
-            fail when the target or an ancestor below the destination is a link that
-            dangles or resolves outside it.
+            fail when the target or an ancestor below the destination is any link,
+            whether internal, dangling, or resolving outside it.
             WOT-2026-148a (policy H4, fail-closed): every write target UNDER ``.agent/``
             (plan entries and the auxiliary steps: motor link, memory_rules.md,
             glossary.md, microagents, audits) fails through ANY symlink/junction
