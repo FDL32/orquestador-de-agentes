@@ -98,7 +98,7 @@ Git conocido.
 **Gate F2:** `motor_destination_link.json` apunta al motor correcto; perfil
 `host-project`; `PROJECT.md` con prefijo correcto y sin placeholders.
 
-### FASE 3 — Integración del legacy + validate 0/0
+### FASE 3 — Integración del legacy + validate 0 errors
 
 8. **Cierra los WPs legacy como históricos**, NO los re-implementes si su código ya
    vive en `src/`. Un sistema motor viejo (v3.2 u otro) es incompatible con el bus

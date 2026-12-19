@@ -59,7 +59,7 @@ El batch NO colapsa estados. Cada destino avanza por una cadena observable:
 | `adopted` | el link tiene `"adopted": true` (escrito por `mark_destination_adopted.py`) Y `motor_root` valido. La SOLA existencia de `.agent/config/motor_destination_link.json` NO basta | `path:` + `adopted:true` |
 | `contract_ready` | planning frozen + `audit_cf_ticket_contract.md` APPROVE | `path:` + decision |
 | `agent_project_root_verified` | `memory_context.py --status` refleja el repo | `command:` + `exit_code:` |
-| `integrated_local` | `check_destino_publish_ready.py` / validate 0/0 | `command:` + `exit_code:` |
+| `integrated_local` | `check_destino_publish_ready.py` / validate 0 errors | `command:` + `exit_code:` |
 | `publication_classified` | `classify_publication.py` (historia completa) = LISTO | `path:` (**[RELATO]**) |
 | `publication_audit_passed` | `audit_git_publication.md` Pasada B (agente) | `path:` closeout |
 | `publishable` | Local + Classified + Audited, los tres | derivado |

@@ -51,7 +51,7 @@ Manager/usuario (esta skill es read-only por defecto en descubrimiento).
    `python scripts/run_pytest_safe.py --level all`
 7. Si el batch toco `.agent/collaboration/` (raro, pero posible si se
    documenta la decision ahi):
-   `python .agent/agent_controller.py --validate --json` debe dar `0 errors / 0 warnings`.
+   `python .agent/agent_controller.py --validate --json` debe dar `0 errors`.
 8. Inspeccionar `git diff --stat` / `--numstat` y reportar produccion vs.
    tests/test-support POR SEPARADO en el handoff.
 

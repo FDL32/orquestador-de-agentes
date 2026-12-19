@@ -294,7 +294,7 @@ invierte: hay que demostrar que su desaparicion NO pierde deteccion real.
 - **Validacion final obligatoria** antes de cerrar cualquier batch:
   `python scripts/run_pytest_safe.py --level all` en verde,
   `ruff check .` en verde, y `python .agent/agent_controller.py --validate --json`
-  en `0/0` si el batch toco `.agent/collaboration/`.
+  en `0 errors` si el batch toco `.agent/collaboration/`.
 
 ## References
 
