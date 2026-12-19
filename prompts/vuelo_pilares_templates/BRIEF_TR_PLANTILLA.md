@@ -53,11 +53,13 @@ revisor y lentes. Maximo 2 hijos a la vez; 20 min sin actividad = `task_cancel`.
 TU NO editas el destino. No ejecutes pytest. Escribe SOLO bajo la ruta absoluta de tu worktree.
 
 Las pruebas focales, cuando correspondan al puesto escritor/revisor, se ejecutan
-con `scripts/run_pytest_safe.py --level unit` (y `--wait-lock` si hay otra
+con `scripts/run_pytest_safe.py --level unit -- <ficheros de test>` (y `--wait-lock` si hay otra
 corrida), conforme a `AGENTS.md`, sección "Comandos principales", bullet Tests,
 y `.agent/rules/common/comandos_tests_runner_detail.md`; no se usa
 `python -m pytest` directo. Sin push, conforme a P18 (RATIFICADA) en
-`prompts/vuelo_pilares_views/vista_TR.md`.
+`prompts/vuelo_pilares_views/vista_TR.md`. `--level unit` sin ficheros
+(nivel entero) NO es un focal; un comando focal nombra al menos un fichero o
+nodeid.
 
 ## Avisos de la coordinadora (fallos de las tandas anteriores)
 

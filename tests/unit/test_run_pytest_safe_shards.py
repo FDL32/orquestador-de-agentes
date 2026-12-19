@@ -742,6 +742,8 @@ def test_main_dispatches_ordinary_shards_only_after_acceptance(
             "2",
             "--shard-acceptance-registry",
             str(registry_path),
+            "--",
+            "tests/unit/test_run_pytest_safe.py",
         ],
     )
     monkeypatch.setattr(rps, "_abort_on_mismatch", lambda: None)
@@ -980,6 +982,8 @@ def test_ordinary_shards_default_discovery_produce_finished_seal(
             "2",
             "--shard-acceptance-registry",
             str(registry_path),
+            "--allow-full-unit",
+            "harness: verifica default discovery en shards",
         ],
     )
 

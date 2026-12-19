@@ -265,7 +265,7 @@ class TestQualityGatesEvalStep(TestQualityGatesXdistPilot):
     def _eval_steps(workflow: dict[str, Any]) -> list[dict[str, Any]]:
         command = (
             r"(?m)^\s*uv run python scripts/run_pytest_safe\.py "
-            r"--level unit -- -m eval -q -rA(?:\s+>.*)?\s*$"
+            r'--level unit (?:--allow-full-unit\s+"[^"]*"\s+)?-- -m eval -q -rA(?:\s+>.*)?\s*$'
         )
         return [
             step
@@ -286,7 +286,7 @@ class TestQualityGatesEvalStep(TestQualityGatesXdistPilot):
         run = str(step.get("run", ""))
         command_match = re.search(
             r"(?m)^\s*(uv run python scripts/run_pytest_safe\.py "
-            r"--level unit -- -m eval -q -rA)(?:\s+>.*)?\s*$",
+            r'--level unit (?:--allow-full-unit\s+"[^"]*"\s+)?-- -m eval -q -rA)(?:\s+>.*)?\s*$',
             run,
         )
         assert command_match, "el paso eval debe contener el comando exacto del runner"

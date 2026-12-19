@@ -78,7 +78,8 @@ sobre la rama probada ni sobre la rama que se publica.
 R3. Regla unica contra el bloqueo compartido: con suite o `run_pytest_safe` en curso ningun
 implantador corre pytest. No hay excepcion por `--wait-lock`: termina en rc 75 y solo vale para
 focales entre lotes. En paralelo solo va trabajo sin pytest. La implantacion con codigo arranca
-al terminar la suite.
+al terminar la suite. Las baterias amplias lanzadas por la coordinadora corren SOLO cuando no
+hay ningun IM en Builder o revision; toda corrida focal lleva `-- <ficheros de test>`.
 
 <!-- ACTIVIDAD: A-12 | integrar un IM y verificar | PARCIAL | dueno=aqui | deuda=pendiente -->
 R4. Traer sigue esta cadena real: (1) rebasar con `git rebase <base>`. La orden

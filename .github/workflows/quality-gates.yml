@@ -80,7 +80,7 @@ jobs:
     # xdist into a default or into the canonical run is out of scope (that is 011i).
     - name: Run Pytest (xdist pilot, non-blocking)
       continue-on-error: true
-      run: uv run python scripts/run_pytest_safe.py --level unit --xdist-workers auto
+      run: 'uv run python scripts/run_pytest_safe.py --level unit --xdist-workers auto --allow-full-unit "CI quality-gates: suite unit completa con xdist (piloto no bloqueante)"'
 
     - name: Run Pytest (eval, non-blocking)
       continue-on-error: true
@@ -89,7 +89,7 @@ jobs:
         eval_output="$(mktemp)"
         summary_output="$(mktemp)"
         trap 'rm -f "$eval_output" "$summary_output"' EXIT
-        uv run python scripts/run_pytest_safe.py --level unit -- -m eval -q -rA >"$eval_output" 2>&1
+        uv run python scripts/run_pytest_safe.py --level unit --allow-full-unit "CI quality-gates: job eval con -m eval, sin selector de fichero" -- -m eval -q -rA >"$eval_output" 2>&1
         eval_rc=$?
         set -e
         cat "$eval_output"

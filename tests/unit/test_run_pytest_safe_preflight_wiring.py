@@ -124,7 +124,7 @@ def _prepare_main(
         sys,
         "argv",
         ["run_pytest_safe.py", "--level", "unit"]
-        + (["--dry-run"] if dry_run else ["--", "tests"]),
+        + (["--dry-run"] if dry_run else ["--", "tests/unit/test_run_pytest_safe.py"]),
     )
     return runtime / "last-run.json"
 
@@ -158,7 +158,15 @@ def test_e01_preflight_red_never_changes_pytest_exit_code(
     )
     monkeypatch.setattr(active, "_read_last_run_log_text", lambda: "1 passed")
     monkeypatch.setattr(
-        sys, "argv", ["run_pytest_safe.py", "--level", "unit", "--", "tests"]
+        sys,
+        "argv",
+        [
+            "run_pytest_safe.py",
+            "--level",
+            "unit",
+            "--",
+            "tests/unit/test_run_pytest_safe.py",
+        ],
     )
     active_code = active.main()
 

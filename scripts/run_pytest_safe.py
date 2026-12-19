@@ -3706,6 +3706,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--allow-full-unit",
+        default=None,
+        metavar="MOTIVO",
+        help=(
+            "Permite ejecutar el nivel unit completo cuando MOTIVO no esta vacio; "
+            "queda registrado en el resumen de la corrida."
+        ),
+    )
+    parser.add_argument(
         "--select-from-diff",
         action="store_true",
         help=(
@@ -4051,6 +4060,35 @@ def apply_focal_selection(
     return raw_pytest_args, focal_reason
 
 
+def resolve_effective_focal_args(
+    raw_pytest_args: list[str], *, select_from_diff: bool, focal_range: str | None
+) -> tuple[list[str], str | None]:
+    """Resolve every opt-in focal selector before any shared lock operation.
+
+    Before: ``raw_pytest_args`` are the user REMAINDER arguments and the two
+        optional focal mechanisms have not been evaluated.
+    During: apply diff selection first, then replace the arguments with the
+        files resolved from ``focal_range`` when that resolution is non-empty.
+    After: return the effective pytest arguments and an auditable fallback
+        reason; a fallback never fabricates a selector.
+    """
+    effective_args, focal_reason = apply_focal_selection(
+        list(raw_pytest_args), select_from_diff=select_from_diff
+    )
+    if focal_range:
+        focal_extra, focal_reason = resolve_focal_args_from_range(focal_range)
+        if focal_extra:
+            effective_args = [
+                "--",
+                *strip_pytest_separator(effective_args),
+                *focal_extra,
+            ]
+            print(
+                f"[pytest-safe] Focal selection from explicit range: {len(focal_extra)} test file(s)."
+            )
+    return effective_args, focal_reason
+
+
 def has_marker_arg(args: list[str]) -> bool:
     return any(
         a == "-m" or a.startswith("-m") or a.startswith("--markers") for a in args
@@ -4068,22 +4106,70 @@ def pytest_args_mode(raw_args: list[str]) -> str:
     return EXPLICIT_ARGS_MODE if strip_pytest_separator(raw_args) else DEFAULT_ARGS_MODE
 
 
+def _is_valid_test_target(argument: str) -> bool:
+    """Return whether an argument is a test file/nodeid or strict tests subdir.
+
+    Before: ``argument`` is one token from pytest's REMAINDER arguments.
+    During: normalize nodeids and paths, then compare directories against the
+        active project's ``tests`` root without requiring the target to exist.
+    After: return True only for a ``.py`` target or a non-root subdirectory of
+        ``tests``; pytest options and the tests root return False.
+    """
+    if not argument or argument.startswith("-"):
+        return False
+    target = argument.split("::", 1)[0].replace("\\", "/")
+    if target.endswith(".py"):
+        return True
+    try:
+        project_root = Path(PROJECT_ROOT).resolve()
+        tests_root = (project_root / "tests").resolve()
+        candidate = Path(target)
+        candidate_path = (
+            candidate if candidate.is_absolute() else project_root / candidate
+        ).resolve()
+        relative = candidate_path.relative_to(tests_root)
+    except (OSError, ValueError):
+        return False
+    return bool(relative.parts)
+
+
 def explicit_test_files(raw_args: list[str]) -> list[str] | None:
-    """Extract explicit test-file/nodeid targets from pytest remainder args.
+    """Extract explicit test-file/nodeid/subdirectory targets.
 
     Before: ``raw_args`` contains the user's pytest arguments, optionally after
         the ``--`` separator.
-    During: keeps only file/nodeid targets and ignores pytest option values.
-    After: returns normalized file targets, or ``None`` for discovery/options.
+    During: keeps valid file/nodeid/subdirectory targets and ignores pytest
+        option values.
+    After: returns normalized targets, or ``None`` for discovery/options.
     """
     targets: list[str] = []
     for argument in strip_pytest_separator(raw_args):
-        if argument.startswith("-"):
-            continue
         file_name = argument.split("::", 1)[0].replace("\\", "/")
-        if file_name.endswith(".py"):
+        if _is_valid_test_target(argument):
             targets.append(file_name)
     return targets or None
+
+
+def has_valid_test_selector(raw_args: list[str]) -> bool:
+    """Return whether effective pytest arguments contain a valid focal selector.
+
+    Before: ``raw_args`` are the arguments after focal resolution.
+    During: accept test targets from :func:`explicit_test_files` and non-empty
+        ``-k`` expressions, while ignoring every other pytest option.
+    After: return True only for a file/nodeid, strict ``tests`` subdirectory,
+        or a non-empty ``-k`` expression.
+    """
+    args = strip_pytest_separator(raw_args)
+    for index, argument in enumerate(args):
+        if argument == "-k":
+            if index + 1 < len(args) and args[index + 1].strip():
+                return True
+            continue
+        if argument.startswith("-k") and argument[2:].strip():
+            return True
+        if _is_valid_test_target(argument):
+            return True
+    return False
 
 
 def default_test_target() -> str:
@@ -4791,13 +4877,11 @@ def _shard_lane_manifest(lane: Iterable[str]) -> dict[str, dict[str, object]]:
 
 def _prepare_shard_inputs(args) -> tuple[list[str], str | None, str, str]:
     """Resolve the same normalized pytest arguments used by capture/children."""
-    raw_args, focal_reason = apply_focal_selection(
-        list(args.pytest_args), select_from_diff=args.select_from_diff
+    raw_args, focal_reason = resolve_effective_focal_args(
+        list(args.pytest_args),
+        select_from_diff=args.select_from_diff,
+        focal_range=args.focal_range,
     )
-    if args.focal_range:
-        focal_extra, focal_reason = resolve_focal_args_from_range(args.focal_range)
-        if focal_extra:
-            raw_args = ["--", *strip_pytest_separator(raw_args), *focal_extra]
     normalized = normalize_pytest_args(raw_args, args.level)
     return normalized, focal_reason, pytest_args_mode(raw_args), str(PROJECT_ROOT)
 
@@ -5061,6 +5145,11 @@ def _run_shard_coordinator(args, acceptance: ShardAcceptanceRegistry) -> int:
                 "environment_at_start": _collect_environment(),
             }
         )
+        allow_full_unit_reason = (
+            getattr(args, "allow_full_unit", None) or ""
+        ).strip() or None
+        if allow_full_unit_reason:
+            summary["allow_full_unit_reason"] = allow_full_unit_reason
         write_json(artifact_dir / "shard_summary.json", summary, fsync=True)
         emit_failure_footer(summary, artifact_path=artifact_dir / "shard_summary.json")
         return int(summary.get("exit_code", 1))
@@ -5260,6 +5349,16 @@ def check_canonical_state_leak(snapshot: dict[str, str]) -> list[str]:  # noqa: 
 
 
 def main() -> int:  # noqa: C901
+    """Run the safe pytest coordinator.
+
+    Before: command-line arguments are parsed but no focal selection or shared
+        lock operation has been performed.
+    During: resolve focal arguments before the lock; a unit run without a
+        selector is rejected unless it has a non-empty full-suite reason.
+        ``--dry-run`` is explicitly exempt because it does not execute tests.
+    After: return the runner exit code and persist normal run evidence when a
+        real run proceeds.
+    """
     args = parse_args()
     # Calibration is a separate pilot path. It must not load/reconcile the
     # canonical run state before deciding whether its bounded invocation is
@@ -5337,6 +5436,29 @@ def main() -> int:  # noqa: C901
             return 1
         return 0
 
+    raw_pytest_args, focal_reason = resolve_effective_focal_args(
+        list(args.pytest_args),
+        select_from_diff=args.select_from_diff,
+        focal_range=args.focal_range,
+    )
+    allow_full_unit_reason = (
+        getattr(args, "allow_full_unit", None) or ""
+    ).strip() or None
+    if (
+        args.level == "unit"
+        and not args.dry_run
+        and not has_valid_test_selector(raw_pytest_args)
+        and not allow_full_unit_reason
+    ):
+        print(
+            "[pytest-safe] BLOQUEADO (exit 2): --level unit necesita un selector "
+            "focal tras --, por ejemplo -- <ficheros de test> (fichero, nodeid, "
+            "subdirectorio de tests/ o -k expr). Para autorizar la suite unit "
+            "completa, usa --allow-full-unit <MOTIVO> con un motivo no vacio.",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.shards > 1:
         # Ordinary shard execution has private evidence only; canonical state
         # belongs exclusively to the serial closing path.
@@ -5358,21 +5480,6 @@ def main() -> int:  # noqa: C901
 
     lock = acquire_lock(force_unlock=args.force_unlock)
     run_dir = make_run_dir()
-
-    raw_pytest_args, focal_reason = apply_focal_selection(
-        list(args.pytest_args), select_from_diff=args.select_from_diff
-    )
-    if args.focal_range:
-        focal_extra, focal_reason = resolve_focal_args_from_range(args.focal_range)
-        if focal_extra:
-            raw_pytest_args = [
-                "--",
-                *strip_pytest_separator(raw_pytest_args),
-                *focal_extra,
-            ]
-            print(
-                f"[pytest-safe] Focal selection from explicit range: {len(focal_extra)} test file(s)."
-            )
 
     args_mode = pytest_args_mode(raw_pytest_args)
     try:
@@ -5650,6 +5757,8 @@ def main() -> int:  # noqa: C901
     }
     if args.passed_explanation:
         summary["explanation"] = args.passed_explanation
+    if allow_full_unit_reason:
+        summary["allow_full_unit_reason"] = allow_full_unit_reason
     if _runner == "unittest":
         summary["runner_reason"] = unittest_fallback_reason(_chosen_interpreter)
     if "PYTHONIOENCODING" in os.environ:

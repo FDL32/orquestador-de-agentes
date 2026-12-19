@@ -791,7 +791,17 @@ def test_main_persists_xml_ids_instead_of_stream_ids(
         return 1, ["tests/wrong.py::stream_id"], [], False
 
     monkeypatch.setattr(runner, "stream_pytest", fake_stream)
-    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--", "tests"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_pytest_safe.py",
+            "--allow-full-unit",
+            "legacy XML harness",
+            "--",
+            "tests",
+        ],
+    )
 
     assert runner.main() == 1
     result = json.loads(last_run_json.read_text(encoding="utf-8"))
@@ -932,6 +942,263 @@ def test_runner_resolve_focal_args_uses_real_selector() -> None:
         assert reason is None
     else:
         assert reason is not None
+
+
+def test_unit_selector_contract_recognizes_only_focal_targets() -> None:
+    """WOT-2026-505: classify real selectors, not arbitrary pytest flags."""
+    runner = load_runner_module()
+
+    assert runner.has_valid_test_selector(["--", "tests/unit/test_run_pytest_safe.py"])
+    assert runner.has_valid_test_selector(
+        ["--", "tests/unit/test_run_pytest_safe.py::test_name"]
+    )
+    assert runner.has_valid_test_selector(["--", "tests/unit"])
+    assert runner.has_valid_test_selector(["--", "-k", "selector expression"])
+    assert runner.has_valid_test_selector(["--", "-kselector"])
+
+    for args in ([], ["-q"], ["--tb=short"], ["tests"], ["tests/"]):
+        assert not runner.has_valid_test_selector(["--", *args])
+
+
+def test_unit_barrier_rejects_non_selectors_before_lock(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """WOT-2026-505: invalid unit invocations cannot touch shared state."""
+    runner = load_runner_module()
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    monkeypatch.setattr(runner, "PROJECT_ROOT", root)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT", root)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT_BOOTSTRAP", root)
+    monkeypatch.setattr(runner, "_AGENT_DIR", root / ".agent")
+    base = root / ".agent" / "runtime" / "pytest-safe"
+    last_run = base / "last-run.json"
+    history = base / "run_history.jsonl"
+    calls: list[str] = []
+    monkeypatch.setattr(runner, "LAST_RUN_JSON", last_run)
+    monkeypatch.setattr(runner, "RUN_HISTORY_JSONL", history)
+    monkeypatch.setattr(
+        runner, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+    )
+    monkeypatch.setattr(
+        runner, "ensure_cross_worktree_slot", lambda **_: calls.append("cross")
+    )
+    monkeypatch.setattr(runner, "acquire_lock", lambda **_: calls.append("lock"))
+    monkeypatch.setattr(runner, "make_run_dir", lambda: calls.append("run_dir"))
+
+    for extra in ([], ["-q"], ["--tb=short"], ["tests"], ["tests/"]):
+        calls.clear()
+        monkeypatch.setattr(
+            sys, "argv", ["run_pytest_safe.py", "--level", "unit", "--", *extra]
+        )
+        assert runner.main() == 2
+        assert calls == []
+        assert not last_run.exists()
+        assert not history.exists()
+
+    error_output = capsys.readouterr().err
+    assert "-- <ficheros de test>" in error_output
+    assert "--allow-full-unit <MOTIVO>" in error_output
+
+    monkeypatch.setattr(runner, "resolve_focal_args", lambda _: ([], "diff fallback"))
+    monkeypatch.setattr(
+        sys, "argv", ["run_pytest_safe.py", "--level", "unit", "--select-from-diff"]
+    )
+    calls.clear()
+    assert runner.main() == 2
+    assert calls == []
+
+    monkeypatch.setattr(
+        runner,
+        "resolve_focal_args_from_range",
+        lambda _: ([], "range fallback"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_pytest_safe.py", "--level", "unit", "--focal-range", "HEAD~1..HEAD"],
+    )
+    calls.clear()
+    assert runner.main() == 2
+    assert calls == []
+
+
+def test_focal_resolution_result_controls_unit_barrier(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """WOT-2026-505: diff/range fallback is not a selector, subset is."""
+    runner = load_runner_module()
+    raw = ["--", "-q"]
+    monkeypatch.setattr(runner, "resolve_focal_args", lambda _: ([], "fallback"))
+    assert runner.resolve_effective_focal_args(
+        raw, select_from_diff=True, focal_range=None
+    ) == (
+        raw,
+        "fallback",
+    )
+    monkeypatch.setattr(
+        runner,
+        "resolve_focal_args",
+        lambda _: (["tests/unit/test_run_pytest_safe.py"], None),
+    )
+    selected, reason = runner.resolve_effective_focal_args(
+        raw, select_from_diff=True, focal_range=None
+    )
+    assert reason is None
+    assert "tests/unit/test_run_pytest_safe.py" in selected
+
+    monkeypatch.setattr(
+        runner,
+        "resolve_focal_args_from_range",
+        lambda _: ([], "range fallback"),
+    )
+    selected, reason = runner.resolve_effective_focal_args(
+        raw, select_from_diff=False, focal_range="HEAD~1..HEAD"
+    )
+    assert selected == raw
+    assert reason == "range fallback"
+
+
+def test_allow_full_unit_reason_is_recorded_and_empty_reason_rejected(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """WOT-2026-505: explicit full-unit exceptions are auditable and non-empty."""
+    runner = load_runner_module()
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    monkeypatch.setattr(runner, "PROJECT_ROOT", root)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT", root)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT_BOOTSTRAP", root)
+    monkeypatch.setattr(runner, "_AGENT_DIR", root / ".agent")
+    base = root / ".agent" / "runtime" / "pytest-safe"
+    monkeypatch.setattr(runner, "LAST_RUN_JSON", base / "last-run.json")
+    monkeypatch.setattr(runner, "RUN_HISTORY_JSONL", base / "run_history.jsonl")
+    monkeypatch.setattr(
+        runner, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+    )
+    monkeypatch.setattr(
+        runner,
+        "ensure_cross_worktree_slot",
+        lambda **_: (
+            None,
+            SimpleNamespace(
+                acquired=True,
+                holder=None,
+                relevo_holder=None,
+                forced_relevo_override=None,
+            ),
+        ),
+    )
+    monkeypatch.setattr(runner, "acquire_lock", lambda **_: {"pid": 1})
+    monkeypatch.setattr(runner, "release_lock", lambda: None)
+    monkeypatch.setattr(runner, "release_cross_worktree_lock", lambda: None)
+    monkeypatch.setattr(runner, "make_run_dir", lambda: tmp_path / "run-not-created")
+    monkeypatch.setattr(runner, "resolve_test_interpreter", lambda: sys.executable)
+    monkeypatch.setattr(
+        runner, "select_test_runner", lambda *args, **kwargs: (["fake"], "unittest")
+    )
+    monkeypatch.setattr(runner, "stream_pytest", lambda _: (0, [], [], False))
+    monkeypatch.setattr(runner, "snapshot_canonical_state", lambda: {})
+    monkeypatch.setattr(runner, "check_canonical_state_leak", lambda _: [])
+    monkeypatch.setattr(runner, "_delivery_head_sha", lambda: "sha505")
+    monkeypatch.setattr(runner, "_collect_environment", lambda: {})
+    monkeypatch.setattr(runner, "_apply_sleep_preflight", lambda *args: None)
+    monkeypatch.setattr(runner, "append_run_history", lambda _: None)
+    monkeypatch.setattr(runner, "emit_suite_regression_report", lambda: None)
+    monkeypatch.setattr(runner, "emit_suite_preflight_report", lambda *_: None)
+    monkeypatch.setattr(
+        runner, "_invariant_capture_state", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        runner,
+        "persist_run_telemetry",
+        lambda *args, **kwargs: {"telemetry_status": "unavailable"},
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_pytest_safe.py", "--level", "unit", "--allow-full-unit", "  motivo  "],
+    )
+    assert runner.main() == 0
+    summary = json.loads((base / "last-run.json").read_text(encoding="utf-8"))
+    assert summary["allow_full_unit_reason"] == "motivo"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_pytest_safe.py", "--level", "unit", "--allow-full-unit", "   "],
+    )
+    assert runner.main() == 2
+
+
+def test_unit_dry_run_is_exempt_from_selector_barrier(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """WOT-2026-505 delta: dry-run bypasses selector rejection only."""
+    runner = load_runner_module()
+    root = tmp_path / "repo"
+    root.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
+    monkeypatch.setattr(runner, "PROJECT_ROOT", root)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT", root)
+    monkeypatch.setattr(runner, "_PROJECT_ROOT_BOOTSTRAP", root)
+    monkeypatch.setattr(runner, "_AGENT_DIR", root / ".agent")
+    base = root / ".agent" / "runtime" / "pytest-safe"
+    monkeypatch.setattr(runner, "LAST_RUN_JSON", base / "last-run.json")
+    monkeypatch.setattr(runner, "RUN_HISTORY_JSONL", base / "run_history.jsonl")
+    monkeypatch.setattr(
+        runner, "cleanup_known_temp_dirs", lambda: {"removed": [], "failed": []}
+    )
+    monkeypatch.setattr(
+        runner,
+        "ensure_cross_worktree_slot",
+        lambda **_: (
+            None,
+            SimpleNamespace(
+                acquired=True,
+                holder=None,
+                relevo_holder=None,
+                forced_relevo_override=None,
+            ),
+        ),
+    )
+    monkeypatch.setattr(runner, "acquire_lock", lambda **_: {"pid": 1})
+    monkeypatch.setattr(runner, "release_lock", lambda: None)
+    monkeypatch.setattr(runner, "release_cross_worktree_lock", lambda: None)
+    monkeypatch.setattr(runner, "make_run_dir", lambda: tmp_path / "run-not-created")
+    monkeypatch.setattr(runner, "resolve_test_interpreter", lambda: sys.executable)
+    monkeypatch.setattr(
+        runner, "select_test_runner", lambda *args, **kwargs: (["fake"], "unittest")
+    )
+    monkeypatch.setattr(runner, "stream_pytest", lambda _: (0, [], [], False))
+    monkeypatch.setattr(runner, "snapshot_canonical_state", lambda: {})
+    monkeypatch.setattr(runner, "check_canonical_state_leak", lambda _: [])
+    monkeypatch.setattr(runner, "_delivery_head_sha", lambda: "sha505-dry-run")
+    monkeypatch.setattr(runner, "_collect_environment", lambda: {})
+    monkeypatch.setattr(runner, "_apply_sleep_preflight", lambda *args: None)
+    monkeypatch.setattr(runner, "append_run_history", lambda _: None)
+    monkeypatch.setattr(runner, "emit_suite_regression_report", lambda: None)
+    monkeypatch.setattr(runner, "emit_suite_preflight_report", lambda *_: None)
+    monkeypatch.setattr(
+        runner, "_invariant_capture_state", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        runner,
+        "persist_run_telemetry",
+        lambda *args, **kwargs: {"telemetry_status": "unavailable"},
+    )
+
+    monkeypatch.setattr(
+        sys, "argv", ["run_pytest_safe.py", "--level", "unit", "--dry-run"]
+    )
+    assert runner.main() != 2
+    assert "BLOQUEADO (exit 2)" not in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--level", "unit"])
+    assert runner.main() == 2
 
 
 def test_selection_module_uses_scope_gate_seam_not_parallel_parser() -> None:
@@ -3708,7 +3975,17 @@ class TestEmitFailureFooter:
         if mock_reporter:
             monkeypatch.setattr(mod, "emit_suite_regression_report", lambda: None)
         monkeypatch.setattr(
-            sys, "argv", ["run_pytest_safe.py", "--level", "unit", "--", "tests"]
+            sys,
+            "argv",
+            [
+                "run_pytest_safe.py",
+                "--level",
+                "unit",
+                "--allow-full-unit",
+                "legacy footer harness",
+                "--",
+                "tests",
+            ],
         )
 
     def _run_real_main(
@@ -6087,7 +6364,13 @@ class TestCrossWorktreeCliWiring:
         monkeypatch.setattr(
             sys,
             "argv",
-            ["run_pytest_safe.py", "--force-relevo", "motivo runner"],
+            [
+                "run_pytest_safe.py",
+                "--allow-full-unit",
+                "legacy relevo harness",
+                "--force-relevo",
+                "motivo runner",
+            ],
         )
 
         assert mod.main() == 0
@@ -6171,7 +6454,15 @@ def _run_main_199a(
         lambda interp, args, xdist, run_dir, test_dir: (["echo"], runner),
     )
     monkeypatch.setattr(mod, "resolve_test_interpreter", lambda: interpreter)
-    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_pytest_safe.py",
+            "--allow-full-unit",
+            "legacy unittest harness",
+        ],
+    )
 
     rc = mod.main()
     summary = json.loads((base / "last-run.json").read_text(encoding="utf-8"))
