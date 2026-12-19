@@ -376,8 +376,6 @@ def _make_relevo_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
             "engine-dev",
             "--delivery-authority",
             "fixture-authority",
-            "--go-fila",
-            "WOT-2026-232k",
             "--mensaje-id",
             "fixture-message",
             "--comando",

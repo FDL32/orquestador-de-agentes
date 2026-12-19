@@ -26,7 +26,7 @@ from typing import Any
 SCHEMA = {
     "identidad": ("rol", "hilo"),
     "autoridad": ("runtimeMode", "delivery_authority"),
-    "recibo": ("go_fila", "mensaje_id"),
+    "recibo": ("mensaje_id",),
 }
 DIGEST_FIELDS = (
     "identidad",
@@ -121,7 +121,7 @@ def _state_for_emit(args: argparse.Namespace) -> dict[str, Any]:
         "runtimeMode": args.runtime_mode,
         "delivery_authority": args.delivery_authority,
     }
-    recibo = {"go_fila": args.go_fila, "mensaje_id": args.mensaje_id}
+    recibo = {"mensaje_id": args.mensaje_id}
     state = {
         "identidad": identidad,
         "autoridad": autoridad,
@@ -273,7 +273,7 @@ def _selfcheck() -> int:
             "identidad": {"rol": "r", "hilo": "h"},
             "autoridad": {"runtimeMode": "m", "delivery_authority": "a"},
             "fecha_utc": "2026-01-01T00:00:00Z",
-            "recibo": {"go_fila": "g", "mensaje_id": "i"},
+            "recibo": {"mensaje_id": "i"},
             "comando_verificacion": "true",
             "sha_datos": "a" * 40,
         }
@@ -281,7 +281,7 @@ def _selfcheck() -> int:
         fixture["sha_estado"] = digest
         if _digest(fixture) != digest:
             raise ValueError("roundtrip de digest roto")
-        fixture["recibo"]["go_fila"] = "changed"
+        fixture["recibo"]["mensaje_id"] = "changed"
         if _digest(fixture) == digest:
             raise ValueError("mutacion no detectada")
     except (TypeError, ValueError, re.error):
@@ -309,7 +309,6 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--hilo", default=DEFAULT_TEXT)
     parser.add_argument("--runtime-mode", default=DEFAULT_TEXT)
     parser.add_argument("--delivery-authority", default=DEFAULT_TEXT)
-    parser.add_argument("--go-fila", default=DEFAULT_TEXT)
     parser.add_argument("--mensaje-id", default=DEFAULT_TEXT)
     parser.add_argument("--comando", default=DEFAULT_COMMAND)
     return parser

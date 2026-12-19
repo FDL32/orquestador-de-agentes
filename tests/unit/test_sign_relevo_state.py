@@ -258,7 +258,6 @@ def test_emit_bare_writes_valid_state(tmp_path: Path) -> None:
     assert state["autoridad"]["delivery_authority"]
     assert DATE_RE.fullmatch(state["fecha_utc"])
     dt.datetime.strptime(state["fecha_utc"], "%Y-%m-%dT%H:%M:%SZ")
-    assert state["recibo"]["go_fila"]
     assert state["recibo"]["mensaje_id"]
     assert "sign_relevo_state.py" in state["comando_verificacion"]
     assert "\n" not in state["comando_verificacion"]
@@ -272,7 +271,7 @@ def test_emit_bare_writes_valid_state(tmp_path: Path) -> None:
 
 
 def test_emit_explicit_campos_override(tmp_path: Path) -> None:
-    """Before: create a repository and seven explicit CLI values.
+    """Before: create a repository and six explicit CLI values.
 
     During: emit with every override flag and inspect its mapped field.
 
@@ -291,8 +290,6 @@ def test_emit_explicit_campos_override(tmp_path: Path) -> None:
         "4capas",
         "--delivery-authority",
         "manager",
-        "--go-fila",
-        "GO-17",
         "--mensaje-id",
         "MSG-213A",
         "--comando",
@@ -303,7 +300,7 @@ def test_emit_explicit_campos_override(tmp_path: Path) -> None:
         "runtimeMode": "4capas",
         "delivery_authority": "manager",
     }
-    assert state["recibo"] == {"go_fila": "GO-17", "mensaje_id": "MSG-213A"}
+    assert state["recibo"] == {"mensaje_id": "MSG-213A"}
     assert state["comando_verificacion"] == "python -c \"print('ok')\""
     assert state["sha_datos"] == _git(REPO_ROOT, "rev-parse", "HEAD")
 
@@ -334,6 +331,55 @@ def test_verify_intact_exit_zero(tmp_path: Path) -> None:
     _emit(repo, out)
     result = _run_script("--verify", str(out), cwd=repo)
     assert result.returncode == 0, result.stderr
+
+
+def test_verify_historical_state_with_extra_receipt_field_stays_valid(
+    tmp_path: Path,
+) -> None:
+    """Before: create a newly signed state and add the historical receipt key.
+
+    During: re-sign the complete legacy-shaped receipt and verify it through
+    the production CLI, then tamper with ``mensaje_id`` without re-signing.
+
+    After: accept the historical extra key while still rejecting a tampered
+    required receipt value.
+    """
+    repo = _git_repo(tmp_path)
+    source = repo / "state.json"
+    state = _emit(repo, source, "--mensaje-id", "MSG-213A")
+    assert "go_fila" not in state["recibo"]
+    state["recibo"]["go_fila"] = "GO-17"
+    state["sha_estado"] = _digest(state)
+    historical = repo / "historical-state.json"
+    _write_state(historical, state)
+
+    result = _run_script("--verify", str(historical), cwd=repo)
+    assert result.returncode == 0, result.stderr or result.stdout
+
+    state["recibo"]["mensaje_id"] = "MSG-TAMPERED"
+    mutated = repo / "historical-mutated.json"
+    _write_state(mutated, state)
+    result = _run_script("--verify", str(mutated), cwd=repo)
+    assert result.returncode != 0
+
+
+def test_verify_missing_mensaje_id_returns_schema_rc_11(tmp_path: Path) -> None:
+    """Before: create a valid emitted state with the required receipt value.
+
+    During: remove ``mensaje_id`` without repairing the candidate's digest and
+    verify it through the production CLI.
+
+    After: return the schema error before any digest-based error is considered.
+    """
+    repo = _git_repo(tmp_path)
+    source = repo / "state.json"
+    state = _emit(repo, source, "--mensaje-id", "MSG-213A")
+    del state["recibo"]["mensaje_id"]
+    candidate = repo / "missing-mensaje-id.json"
+    _write_state(candidate, state)
+
+    result = _run_script("--verify", str(candidate), cwd=repo)
+    assert result.returncode == 11
 
 
 @pytest.mark.parametrize("exit_code, expected_rc", [(0, 0), (3, 15)])
@@ -579,7 +625,7 @@ def test_verify_exact_exit_codes(tmp_path: Path, case: str, expected: int) -> No
         (("identidad", "rol"), "auditor"),
         (("autoridad", "runtimeMode"), "tradicional"),
         (("fecha_utc",), "2026-11-21T10:10:10Z"),
-        (("recibo", "go_fila"), "STOP"),
+        (("recibo", "mensaje_id"), "STOP"),
         (("comando_verificacion",), "python -c \"print('mutated')\""),
     ],
 )
