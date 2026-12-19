@@ -1034,11 +1034,21 @@ ALLOWLIST_EXCEPCIONES: tuple[str, ...] = ()
 
 EXPECTED_CONFIRMED_PHRASES = {
     "P11": (
-        "Subagentes: como maximo 3 simultaneos por sesion; un subagente Claude "
-        "nunca sustituye a una lente de revision; se lanzan con las lentes de la "
-        "tabla de lentes (panel unico, WOT-2026-229a); cuenta y modelo los fija el "
-        "panel y se miden con t3_thread_configuration. [Retira la clausula 'cuenta "
-        "prioritaria / umbral del roster' (nivel 3): la cubre el panel.]"
+        "Subagentes: sin tope propio de subagentes simultaneos por sesion "
+        "(limita la API del proveedor; los topes de sesiones IM/TR de P10 "
+        "siguen vigentes); un error de limite (`Usage limit reached`, `max "
+        "N simultaneous requests`, 429, 524) NO es una caida ni un fallo de "
+        "la lente: espera 60 s y reintenta la MISMA tarea (hasta 5 "
+        "intentos; punto de partida, no criterio medido), sin cancelarla, "
+        "sin sustituirla por otra lente y sin declararla fallida, y si "
+        "persiste tras los 5 intentos avisa a tu coordinadora con el "
+        "literal del error; un subagente Claude nunca sustituye a una lente "
+        "de revision; se lanzan con las lentes de la tabla de lentes (panel "
+        "unico, WOT-2026-229a); cuenta y modelo los fija el panel y se "
+        "miden con t3_thread_configuration; las lentes y subagentes de "
+        "modelos nan se lanzan SIEMPRE con providerInstanceId opencode. "
+        "[Retira la clausula 'cuenta prioritaria / umbral del roster' "
+        "(nivel 3): la cubre el panel.]"
     ),
     "P13": (
         "Mejora continua (bitacora Kaizen): una retro por PIPELINE, previa a la "
