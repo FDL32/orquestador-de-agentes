@@ -67,8 +67,25 @@ TICKET_REQUIRED = [
     "Builder clarification",
 ]
 
+# WOT-2026-090a: a newly admitted draft carries only the executable minimum.
+# Existing drafts remain valid through the legacy branch below because their
+# historical checklist does not include ``ticket_id`` or ``Depende de``.
+DRAFT_REQUIRED = ("ticket_id", "Premise", "DoD", "Depende de")
+
 # Estados de un contrato VIVO (en formacion): exigen TODO el checklist TICKET_REQUIRED.
 STATUS_LIVE = {"draft", "review", "frozen", "invalidated"}
+
+
+def _draft_missing_fields(block: str) -> list[str]:
+    """Return missing exact labels from the new four-field draft schema."""
+    return [
+        fld
+        for fld in DRAFT_REQUIRED
+        if not re.search(
+            rf"(?im)^\s*(?:[-*]\s+)?\*\*{re.escape(fld)}:\*\*",
+            block,
+        )
+    ]
 
 
 # Estados TERMINALES: derivados de la UNICA autoridad (bus/state_machine.py). Un
@@ -278,7 +295,7 @@ def _chk_frozen_memory_consultation(
     )
 
 
-def _chk_ticket(block: str, tid: str, fp: str, res: VResult) -> None:
+def _chk_ticket(block: str, tid: str, fp: str, res: VResult) -> None:  # noqa: C901
     bl = block.lower()
     sm = re.search(r"\*\*status:?\*\*:?\s*([A-Za-z_-]+)", block, re.IGNORECASE)
     st = sm.group(1).strip("*,'\"").lower() if sm else None
@@ -306,6 +323,23 @@ def _chk_ticket(block: str, tid: str, fp: str, res: VResult) -> None:
             "status",
             f"Valor invalido en {tid}: '{st}'. Validos: {sorted(STATUS_VALID)}",
         )
+
+    # WOT-2026-090a: a new draft is deliberately smaller than a review/frozen
+    # contract. A complete legacy checklist remains accepted for the 12 drafts
+    # already present in the destination, including those without Depende de.
+    if st == "draft":
+        missing = _draft_missing_fields(block)
+        if not missing:
+            return
+        if all(fld.lower() in bl for fld in TICKET_REQUIRED):
+            return
+        for fld in missing:
+            res.add(
+                fp,
+                fld,
+                f"Campo obligatorio ausente en draft minimo de ticket {tid}: {fld}",
+            )
+        return
 
     # Contrato VIVO (o con status ausente/invalido): exige el checklist completo.
     for fld in TICKET_REQUIRED:

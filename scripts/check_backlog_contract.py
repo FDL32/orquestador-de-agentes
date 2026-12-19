@@ -101,6 +101,12 @@ _TICKET_TRIGGER_RE: re.Pattern[str] | None = None
 _VAGUE_REACTIVATION = {"n/a", "na", "pendiente", "pending", "tbd", "todo", "?"}
 
 _VISTA_RAPIDA_HEADER = "## Vista rapida"
+LEGACY_PROSE_CUTOFF_DATE = "2026-12-19"
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_CONTRACT_PROSE_REF_RE = re.compile(
+    r"Contrato:\s*ticket_contracts\.md#\S+(?:\s*\(draft\))?", re.IGNORECASE
+)
+_HISTORY_PROSE_REF_RE = re.compile(r"Historial:\s*ticket_history/\S+", re.IGNORECASE)
 _TABLE_HEADER_COLS = (
     "Prioridad",
     "Ticket",
@@ -379,6 +385,34 @@ def _extract_active_table(content: str) -> tuple[list[str], str | None]:
         if stripped.startswith("|"):
             rows.append(stripped)
     return rows, None
+
+
+def validate_legacy_format(rows: list[str]) -> list[str]:
+    """Return WARN-only messages for new rows with unextracted long prose.
+
+    Before: ``rows`` are raw rows from the live Vista rapida table.
+    During: the greatest ISO date in Origen gates the check, then Contract and
+        Historial references are removed from the Titulo before counting prose.
+    After: one ``legacy-format`` warning is returned for each row whose free
+        prose is strictly longer than 500 characters; no hard violation exists.
+    """
+    warnings: list[str] = []
+    for row in rows:
+        cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
+        if len(cells) != len(_TABLE_HEADER_COLS):
+            continue
+        dates = _ISO_DATE_RE.findall(cells[6])
+        if not dates or max(dates) <= LEGACY_PROSE_CUTOFF_DATE:
+            continue
+        prose = _CONTRACT_PROSE_REF_RE.sub("", cells[2])
+        prose = _HISTORY_PROSE_REF_RE.sub("", prose)
+        if len(prose) > 500:
+            warnings.append(
+                f"WARN: {cells[1]}: legacy-format Titulo has {len(prose)} "
+                f"characters of free prose (> 500); use the extracted "
+                "Contrato/Historial convention."
+            )
+    return warnings
 
 
 def _orphan_fragments_in_table(content: str) -> list[str]:
@@ -2668,6 +2702,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
 
     backlog = root / ".agent" / "collaboration" / "backlog.md"
     violations = validate_backlog(backlog)
+    try:
+        backlog_content = backlog.read_text(encoding="utf-8-sig")
+        backlog_rows, _table_error = _extract_active_table(backlog_content)
+    except (OSError, UnicodeDecodeError):
+        backlog_rows = []
+    for warning in validate_legacy_format(backlog_rows):
+        print(warning, file=sys.stderr)
     # WOT-2026-023o: also audit the bus projection (STATE.md ACTIVE_TICKET).
     violations = violations + validate_active_ticket_state(root)
     # WOT-2026-027i: duplicate ids across / within the scheduling surfaces.

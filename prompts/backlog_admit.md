@@ -15,6 +15,35 @@ Skill canonica: skills/backlog-admit/SKILL.md
 source_of_truth: este prompt. La skill `skills/backlog-admit/SKILL.md` es wrapper
 operativo; si divergen, prevalece este prompt.
 
+## Convencion de alta corta (WOT-2026-090a)
+
+Esta convencion es forward-only: se aplica a tickets NUEVOS y no reescribe las
+filas existentes. La alta atomica escribe tres artefactos relacionados:
+
+1. En `.agent/collaboration/backlog.md`, la fila de `Vista rapida` conserva las
+   ocho columnas, pero su `Titulo` es corto y apunta al detalle con los literales
+   `Contrato: ticket_contracts.md#<ID> (draft)` y
+   `Historial: ticket_history/<ID>.md`. Si existe ficha de triaje, puede anadir
+   `Ficha FICHA_<ID>.md`; el DoD y el barrido completo no se duplican en la celda.
+2. En `.agent/planning/ticket_contracts.md`, el contrato se inicia como
+   `status: draft` con `ticket_id`, `Premise`, `DoD` provisional y `Depende de`.
+   El bloque usa una cabecera `## T-<SUFFIX>-001 -- <ID>: <titulo corto>` y el
+   campo `**ticket_id:** <ID>` para que los consumidores puedan resolver su
+   identidad. `draft` no exige todavia el checklist completo de Contract
+   Formation; `review`, `frozen` e `invalidated` mantienen sus reglas vigentes.
+3. En `.agent/collaboration/ticket_history/<ID>.md`, se conserva la evidencia
+   completa de admision: vecinos barridos, scores, lecturas, descartes y la
+   decision. Nada se elimina; solo se mueve fuera de la celda corta.
+
+Usa `scripts/backlog_admit_atomic.py` para escribir los tres destinos como una
+transaccion logica. El script valida primero duplicados y literales, y si falla
+cualquier escritura restaura byte por byte los destinos originales. La fila
+existente sin referencias sigue siendo valida por retrocompatibilidad. El lint
+`legacy-format` solo avisa (no cambia el rc) cuando una fila con `Origen` mayor
+que `LEGACY_PROSE_CUTOFF_DATE = 2026-12-19` conserva mas de 500 caracteres de
+prosa libre tras quitar las referencias `Contrato:` y `Historial:`. Las fechas
+iguales o anteriores al corte, y las filas sin fecha ISO, son legadas.
+
 Este prompt documenta el flujo de ALTA de un ticket nuevo al backlog del repo
 del alta, incluyendo el recibo que satisface el guard `check_backlog_admission.py`.
 
