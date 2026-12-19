@@ -607,6 +607,114 @@ def test_run_review_level_forwards_previous_level_and_optional_reason(
     assert "--lower-reason" not in command_without_previous
 
 
+def test_run_review_level_rejects_blank_lower_reason_without_subprocess(
+    tmp_path, monkeypatch
+):
+    """A blank lower reason is rejected before the classifier subprocess runs."""
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("no debe ejecutarse review_level")
+
+    monkeypatch.setattr(it.subprocess, "run", fake_run)
+    result = it._run_review_level(
+        TICKET,
+        "base",
+        "tip",
+        tmp_path / "destino",
+        tmp_path / "motor",
+        "completo",
+        "   ",
+    )
+    assert result.rc == 2
+    assert result.reasons == ("lower-reason-vacio",)
+    assert calls == []
+
+
+def test_run_review_level_rejects_lower_reason_without_previous_level(
+    tmp_path, monkeypatch
+):
+    """A lower reason without prior state is rejected before the classifier runs."""
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("no debe ejecutarse review_level")
+
+    monkeypatch.setattr(it.subprocess, "run", fake_run)
+    result = it._run_review_level(
+        TICKET,
+        "base",
+        "tip",
+        tmp_path / "destino",
+        tmp_path / "motor",
+        None,
+        "motivo",
+    )
+    assert result.rc == 2
+    assert result.reasons == ("lower-reason-sin-prev-level",)
+    assert calls == []
+
+
+def test_integrate_rejects_blank_lower_reason_without_merge_or_receipt(tmp_path):
+    """A blank lower reason blocks integration before changing Git or writing a receipt."""
+    w = _world(tmp_path)
+    rc, lines = it.integrate(
+        TICKET,
+        "candidate",
+        w.destino,
+        w.motor,
+        prev_level="completo",
+        lower_reason="   ",
+    )
+    assert rc == 2
+    assert lines == ["NO VERIFICABLE lower-reason-vacio"]
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+def test_integrate_rejects_lower_reason_without_previous_level(tmp_path):
+    """A lower reason without prior review state blocks before Git or receipt mutation."""
+    w = _world(tmp_path)
+    rc, lines = it.integrate(
+        TICKET,
+        "candidate",
+        w.destino,
+        w.motor,
+        lower_reason="motivo",
+    )
+    assert rc == 2
+    assert lines == ["NO VERIFICABLE lower-reason-sin-prev-level"]
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+def test_main_rejects_blank_lower_reason_without_mutation(tmp_path, capsys):
+    """The CLI reports the stable blank-reason failure before integration."""
+    w = _world(tmp_path)
+    rc = it.main(
+        [
+            "--ticket",
+            TICKET,
+            "--candidate",
+            "candidate",
+            "--project-root",
+            str(w.destino),
+            "--motor-root",
+            str(w.motor),
+            "--prev-level",
+            "completo",
+            "--lower-reason",
+            "   ",
+        ]
+    )
+    assert rc == 2
+    assert capsys.readouterr().out.startswith("NO VERIFICABLE lower-reason-vacio")
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+
+
 @pytest.mark.parametrize("cherry_pick", [False, True])
 def test_integrate_forwards_previous_level_in_merge_modes(
     tmp_path, monkeypatch, cherry_pick

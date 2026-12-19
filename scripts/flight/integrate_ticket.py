@@ -350,14 +350,14 @@ def _audit_line(project_root: Path, line: str) -> tuple[str, list[dict]]:
     return shas[0], failures
 
 
-def _run_review_level(
+def _run_review_level(  # noqa: C901
     ticket: str,
     base: str,
     tip: str,
     project_root: Path,
     motor_root: Path,
     prev_level: str | None = None,
-    lower_reason: str = "",
+    lower_reason: str | None = None,
 ) -> Classification:
     """Run the review classifier over the candidate integration window.
 
@@ -367,6 +367,12 @@ def _run_review_level(
     After: returns a classification, converting malformed output to rc 2.
     """
     from scripts.flight.review_level import Classification
+
+    if lower_reason is not None:
+        if not lower_reason.strip():
+            return Classification("completo", ("lower-reason-vacio",), 2)
+        if prev_level is None:
+            return Classification("completo", ("lower-reason-sin-prev-level",), 2)
 
     command = [
         sys.executable,
@@ -384,7 +390,7 @@ def _run_review_level(
     ]
     if prev_level is not None:
         command.extend(["--prev-level", prev_level])
-        if lower_reason:
+        if lower_reason is not None:
             command.extend(["--lower-reason", lower_reason])
     completed = subprocess.run(  # noqa: S603
         command,
@@ -552,7 +558,7 @@ def integrate(  # noqa: C901
     attest: bool = False,
     cherry_pick: bool = False,
     prev_level: str | None = None,
-    lower_reason: str = "",
+    lower_reason: str | None = None,
 ) -> tuple[int, list[str]]:
     """Audita el ultimo commit de `ticket` y, solo con OK, lo integra y deja el recibo.
 
@@ -564,6 +570,11 @@ def integrate(  # noqa: C901
     """
     if cherry_pick and attest:
         return 2, ["NO VERIFICABLE --cherry-pick es excluyente con --attest"]
+    if not attest and lower_reason is not None:
+        if not lower_reason.strip():
+            return 2, ["NO VERIFICABLE lower-reason-vacio"]
+        if prev_level is None:
+            return 2, ["NO VERIFICABLE lower-reason-sin-prev-level"]
     bad = _preflight(project_root, motor_root, attest)
     if bad is not None or project_root is None:
         return 2, [f"NO VERIFICABLE {bad[1] if bad else 'project-root ausente'}"]
@@ -853,7 +864,7 @@ def main(argv: list[str] | None = None) -> int:
         "--prev-level", help="nivel de revision aplicado en la ronda anterior"
     )
     ap.add_argument(
-        "--lower-reason", default="", help="motivo explicito para bajar de completo"
+        "--lower-reason", default=None, help="motivo explicito para bajar de completo"
     )
     ap.add_argument(
         "--check-family",
