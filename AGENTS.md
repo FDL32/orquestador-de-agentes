@@ -156,7 +156,7 @@ Al esperar, no cierres el turno ni bloquees una llamada >300 s (en segundo plano
 
 **La suite canonica es el ULTIMO paso antes del push, nunca uno intermedio.** El contrato exige
 `tested_commit_sha == HEAD` (`pre_handoff_guard.py::assert_canonical_suite_green`), asi que **cualquier commit posterior a la
-suite la invalida** y obliga a re-correrla entera (~7 min).
+suite la invalida** y obliga a re-correrla entera (~2 h).
 
 ```
 ORDEN CORRECTO                          ORDEN QUE DESPERDICIA

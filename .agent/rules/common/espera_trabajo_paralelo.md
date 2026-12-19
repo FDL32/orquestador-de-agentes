@@ -133,8 +133,8 @@ ademas se compara un listado del arbol de diseno/ con ruta, tamano y fecha antes
 
 SI: espera mayor que T_min y cola pendiente sin ficha lista. T_min = 15 min es PUNTO DE
 PARTIDA e incluye el coste de montar. La suite dura entre 39 y 99 min, medido 2026-11-14:
-39 min 28 s limpia y 1 h 40 min con una suspension. AGENTS.md aun dice "~7 min": cifra
-desactualizada y deuda de otra fila.
+39 min 28 s limpia y 1 h 40 min con una suspension. AGENTS.md dice ahora "~2 h"
+(WOT-2026-569).
 
 NO: espera menor que T_min; si exigiria tocar la rama probada; cola vacia; o la decision es
 del usuario. El coste es una suite completa solo al publicar y solo hay una rama de preparacion
@@ -196,5 +196,4 @@ antes de la suite; las lentes quedan en cola para el primer tick posterior a la 
   medido.
 - La rama de workspace para contabilidad no se ha ejecutado; hasta probarla, la contabilidad se
   aplica una sola vez al integrar.
-- AGENTS.md dice que la suite tarda "~7 min" frente a 39 a 99 min medido 2026-11-14; queda
-  para un ticket de documentacion aparte.
+- AGENTS.md ya dice "~2 h" (WOT-2026-569); decia "~7 min" frente a 39 a 99 min medido.
