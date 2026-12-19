@@ -18,6 +18,7 @@ import yaml
 
 
 SCHEMA_VERSION = 1
+CMDLINE_BUDGET = 28000
 DEFAULT_HISTORY = Path(".agent/runtime/pytest-safe/run_history.jsonl")
 DEFAULT_OUTPUT = Path(".agent/runtime/pytest-safe/last-preflight.json")
 DEFAULT_LAST_RUN = Path(".agent/runtime/pytest-safe/last-run.json")
@@ -733,71 +734,116 @@ def _group_candidates_by_file(candidates: list[str]) -> dict[str, list[str]]:
     return groups
 
 
-def _run_candidates(
+def _run_candidates(  # noqa: C901
     project_root: Path,
     candidates: list[str],
     *,
     budget_seconds: float | None = None,
 ) -> dict:
-    """Run candidates grouped by file, one pytest process per unique file.
+    """Run candidates in bounded, contiguous pytest chunks per file.
 
     Before: ``candidates`` may repeat a file across several node-ids.
-    During: invoke pytest once per unique file with all of that file's
-        candidate node-ids, stopping at the first file whose run is red or
-        when the optional wall-clock budget is exhausted.
-    After: return a red, green or distinct timeout result without raising for
-        a budget expiry; the default ``None`` budget preserves the standalone
-        CLI's previous unbounded execution behavior.
+    During: serialize the complete fixed pytest argv, greedily partition each
+        file's node-ids into contiguous budget-compliant chunks, and stop at
+        the first red, timeout, OS error, or unrepresentable node-id.
+    After: return a structured result without raising for execution failures;
+        the default ``None`` budget preserves unbounded execution behavior.
     """
+    pytest_prefix = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--maxfail=1",
+    ]
     started = time.monotonic()
     executed_files: list[str] = []
     for file_path, nodeids in _group_candidates_by_file(candidates).items():
+        chunks: list[list[str]] = []
+        chunk: list[str] = []
+        for nodeid in nodeids:
+            single_length = len(subprocess.list2cmdline([*pytest_prefix, nodeid]))
+            if single_length > CMDLINE_BUDGET:
+                return {
+                    "status": "command_too_long",
+                    "first_red": None,
+                    "candidate": file_path,
+                    "nodeid": nodeid,
+                    "length": single_length,
+                    "budget": CMDLINE_BUDGET,
+                }
+            proposed = [*chunk, nodeid]
+            if (
+                chunk
+                and len(subprocess.list2cmdline([*pytest_prefix, *proposed]))
+                > CMDLINE_BUDGET
+            ):
+                chunks.append(chunk)
+                chunk = [nodeid]
+            else:
+                chunk = proposed
+        if chunk:
+            chunks.append(chunk)
+
         run_kwargs: dict[str, object] = {
             "cwd": project_root,
             "capture_output": True,
             "text": True,
             "check": False,
         }
-        if budget_seconds is not None:
-            remaining = budget_seconds - (time.monotonic() - started)
-            if remaining <= 0:
+
+        for chunk in chunks:
+            if budget_seconds is not None:
+                remaining = budget_seconds - (time.monotonic() - started)
+                if remaining <= 0:
+                    return {
+                        "status": "timeout",
+                        "first_red": None,
+                        "budget_exceeded_after": executed_files,
+                    }
+                run_kwargs["timeout"] = remaining
+            if file_path not in executed_files:
+                executed_files.append(file_path)
+            command = [*pytest_prefix, *chunk]
+            try:
+                result = subprocess.run(  # noqa: S603 - fixed pytest invocation
+                    command,
+                    **run_kwargs,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"[suite-preflight] TIMEOUT: {file_path}")
                 return {
                     "status": "timeout",
                     "first_red": None,
                     "budget_exceeded_after": executed_files,
                 }
-            run_kwargs["timeout"] = remaining
-        executed_files.append(file_path)
-        try:
-            result = subprocess.run(  # noqa: S603 - fixed pytest invocation
-                [
-                    sys.executable,
-                    "-m",
-                    "pytest",
-                    "-q",
-                    "-p",
-                    "no:cacheprovider",
-                    "--maxfail=1",
-                    *nodeids,
-                ],
-                **run_kwargs,
-            )
-        except subprocess.TimeoutExpired:
-            print(f"[suite-preflight] TIMEOUT: {file_path}")
-            return {
-                "status": "timeout",
-                "first_red": None,
-                "budget_exceeded_after": executed_files,
-            }
-        if result.returncode:
-            first_red = {
-                "candidate": file_path,
-                "exit_code": result.returncode,
-                "output_tail": result.stdout.splitlines()[-10:]
-                + result.stderr.splitlines()[-10:],
-            }
-            print(f"[suite-preflight] PRIMER ROJO: {file_path}")
-            return {"status": "red", "first_red": first_red}
+            except OSError as exc:
+                error_code = getattr(exc, "winerror", None)
+                if not isinstance(error_code, int):
+                    error_code = getattr(exc, "errno", None)
+                if not isinstance(error_code, int):
+                    error_code = 1
+                message = str(exc).splitlines()[-10:]
+                if not message:
+                    message = [repr(exc)]
+                first_red = {
+                    "candidate": file_path,
+                    "exit_code": error_code,
+                    "output_tail": message,
+                }
+                print(f"[suite-preflight] PRIMER ROJO: {file_path}")
+                return {"status": "red", "first_red": first_red}
+            if result.returncode:
+                first_red = {
+                    "candidate": file_path,
+                    "exit_code": result.returncode,
+                    "output_tail": result.stdout.splitlines()[-10:]
+                    + result.stderr.splitlines()[-10:],
+                }
+                print(f"[suite-preflight] PRIMER ROJO: {file_path}")
+                return {"status": "red", "first_red": first_red}
     return {"status": "green", "first_red": None}
 
 
@@ -972,6 +1018,8 @@ def _gate_blocking_reasons(_sources: dict[str, dict], execution: dict) -> list[s
             f"{first_red.get('candidate', 'desconocido')} "
             f"rc={first_red.get('exit_code', 'desconocido')}"
         )
+    elif execution_status == "command_too_long":
+        reasons.append(f"command_too_long: {execution.get('candidate', 'desconocido')}")
     elif execution_status == "tree_changed":
         reasons.append(
             str(execution.get("cause") or "el arbol cambio durante la puerta")
@@ -1093,7 +1141,11 @@ def run_preflight(  # noqa: C901
         execution = _run_candidates(root, candidates, budget_seconds=remaining_budget)
     else:
         execution = {"status": "not_run", "first_red": None}
-    partial = execution.get("status") in {"timeout", "selection_timeout"} or any(
+    partial = execution.get("status") in {
+        "timeout",
+        "selection_timeout",
+        "command_too_long",
+    } or any(
         source["status"] == "partial"
         for source in (
             previous,

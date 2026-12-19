@@ -866,6 +866,240 @@ def test_d07_run_candidates_timeout_is_fail_open_and_reports_budget(
     assert len(calls) == 1
 
 
+def test_run_candidates_chunks_contiguously_within_cmdline_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Large candidate files become contiguous greedy argv-sized chunks."""
+    calls: list[list[str]] = []
+
+    def _fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp.subprocess, "run", _fake_run)
+    long_ids = [
+        f"tests/test_long.py::test_{index:03d}_{'x' * 90}" for index in range(500)
+    ]
+    candidates = [*long_ids, "tests/test_small.py::test_one"]
+
+    execution = sp._run_candidates(tmp_path, candidates)
+
+    assert execution["status"] == "green"
+    assert len(calls) > 1
+    node_chunks = [command[command.index("--maxfail=1") + 1 :] for command in calls]
+    assert node_chunks[-1] == ["tests/test_small.py::test_one"]
+    assert [nodeid for chunk in node_chunks for nodeid in chunk] == candidates
+    for command in calls:
+        assert len(subprocess.list2cmdline(command)) <= sp.CMDLINE_BUDGET
+    for index in range(len(node_chunks) - 1):
+        current = node_chunks[index]
+        following = node_chunks[index + 1]
+        if current[0].split("::", 1)[0] == following[0].split("::", 1)[0]:
+            proposed = [*current, following[0]]
+            assert (
+                len(
+                    subprocess.list2cmdline(
+                        [
+                            sys.executable,
+                            "-m",
+                            "pytest",
+                            "-q",
+                            "-p",
+                            "no:cacheprovider",
+                            "--maxfail=1",
+                            *proposed,
+                        ]
+                    )
+                )
+                > sp.CMDLINE_BUDGET
+            )
+
+
+def test_run_candidates_preserves_special_nodeids_in_argv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Spaces, brackets and Unicode remain literal argv node-id elements."""
+    calls: list[list[str]] = []
+
+    def _fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp.subprocess, "run", _fake_run)
+    candidates = [
+        "tests/test special [x].py::test spaced",
+        "tests/test special [x].py::test[uno]",
+        "tests/test special [x].py::test_áé",
+    ]
+
+    execution = sp._run_candidates(tmp_path, candidates)
+
+    assert execution["status"] == "green"
+    assert len(calls) == 1
+    command = calls[0]
+    nodeids = command[command.index("--maxfail=1") + 1 :]
+    assert nodeids == candidates
+    assert all(not nodeid.startswith("@") for nodeid in command)
+    assert len(subprocess.list2cmdline(command)) <= sp.CMDLINE_BUDGET
+
+
+def test_run_candidates_red_chunk_stops_all_later_processes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A red second chunk prevents its third chunk and later files."""
+    calls: list[list[str]] = []
+
+    def _fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(command)
+        return subprocess.CompletedProcess(
+            command,
+            3 if len(calls) == 2 else 0,
+            stdout="green output\n",
+            stderr="red output\n",
+        )
+
+    monkeypatch.setattr(sp.subprocess, "run", _fake_run)
+    first_file = [
+        f"tests/test_red.py::test_{index:03d}_{'x' * 90}" for index in range(500)
+    ]
+    candidates = [*first_file, "tests/test_later.py::test_never_called"]
+
+    execution = sp._run_candidates(tmp_path, candidates)
+
+    assert execution["status"] == "red"
+    assert execution["first_red"]["candidate"] == "tests/test_red.py"
+    assert execution["first_red"]["exit_code"] == 3
+    assert len(calls) == 2
+
+
+def test_run_candidates_command_too_long_is_structured_without_subprocess(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An individually oversized node-id fails closed before invocation."""
+    calls: list[list[str]] = []
+
+    def _fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp.subprocess, "run", _fake_run)
+    nodeid = "tests/test_giant.py::test_" + ("x" * sp.CMDLINE_BUDGET)
+
+    execution = sp._run_candidates(tmp_path, [nodeid])
+
+    assert execution["status"] == "command_too_long"
+    assert execution["first_red"] is None
+    assert execution["candidate"] == "tests/test_giant.py"
+    assert execution["nodeid"] == nodeid
+    assert isinstance(execution["length"], int)
+    assert execution["budget"] == sp.CMDLINE_BUDGET
+    assert execution["length"] > sp.CMDLINE_BUDGET
+    assert calls == []
+
+
+def test_run_candidates_oserror_is_red_and_stops_later_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An OS-level process launch failure is reported and does not escape."""
+    calls: list[list[str]] = []
+
+    def _fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(command)
+        raise OSError(206, "The filename or extension is too long")
+
+    monkeypatch.setattr(sp.subprocess, "run", _fake_run)
+    candidates = [
+        *[
+            f"tests/test_oserror.py::test_{index:03d}_{'x' * 90}"
+            for index in range(500)
+        ],
+        "tests/test_later.py::test_never_called",
+    ]
+
+    execution = sp._run_candidates(tmp_path, candidates)
+
+    assert execution["status"] == "red"
+    assert execution["first_red"]["candidate"] == "tests/test_oserror.py"
+    assert execution["first_red"]["exit_code"] == 206
+    assert (
+        "The filename or extension is too long"
+        in execution["first_red"]["output_tail"][0]
+    )
+    assert len(execution["first_red"]["output_tail"]) <= 10
+    assert len(calls) == 1
+
+
+def test_run_candidates_recalculates_timeout_per_chunk_and_tracks_files_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Each chunk gets a fresh remaining budget and each file is listed once."""
+    calls: list[tuple[list[str], dict[str, object]]] = []
+    clock_values = iter(range(30))
+    observed_clock: list[int] = []
+
+    def _monotonic() -> int:
+        value = next(clock_values)
+        observed_clock.append(value)
+        return value
+
+    def _fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append((command, kwargs))
+        if "tests/test_clock_b.py::test_only" in command:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp.time, "monotonic", _monotonic)
+    monkeypatch.setattr(sp.subprocess, "run", _fake_run)
+    candidates = [
+        *[
+            f"tests/test_clock_a.py::test_{index:03d}_{'x' * 90}"
+            for index in range(500)
+        ],
+        "tests/test_clock_b.py::test_only",
+    ]
+
+    execution = sp._run_candidates(tmp_path, candidates, budget_seconds=10)
+
+    assert execution["status"] == "timeout"
+    assert execution["budget_exceeded_after"] == [
+        "tests/test_clock_a.py",
+        "tests/test_clock_b.py",
+    ]
+    assert len(execution["budget_exceeded_after"]) == len(
+        set(execution["budget_exceeded_after"])
+    )
+    timeouts = [kwargs["timeout"] for _command, kwargs in calls]
+    assert timeouts == [
+        10 - (value - observed_clock[0]) for value in observed_clock[1:]
+    ]
+
+
+def test_run_candidates_budget_expiry_before_chunk_does_not_invoke_process(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An exhausted remaining budget returns timeout before subprocess.run."""
+    calls: list[list[str]] = []
+    clock_values = iter([0.0, 1.0])
+    monkeypatch.setattr(sp.time, "monotonic", lambda: next(clock_values))
+
+    def _fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp.subprocess, "run", _fake_run)
+
+    execution = sp._run_candidates(
+        tmp_path, ["tests/test_expired.py::test_candidate"], budget_seconds=1
+    )
+
+    assert execution == {
+        "status": "timeout",
+        "first_red": None,
+        "budget_exceeded_after": [],
+    }
+    assert calls == []
+
+
 def test_d04_find_runtime_text_consumers_detects_non_py_literal_reference(
     tmp_path: Path,
 ) -> None:
@@ -1496,6 +1730,56 @@ def test_gate_red_consumer_blocks_and_persists_cause(
     assert "tests/test_consumer.py" in " ".join(report["blocking_reasons"])
     persisted = json.loads((tmp_path / "last-preflight.json").read_text())
     assert persisted["execution"]["first_red"]["output_tail"] == ["assertion failed"]
+
+
+def test_gate_command_too_long_is_partial_and_blocking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An oversized node-id blocks a gate instead of being reported green."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "source.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _init_fixture_git(repo, "source.py")
+    base = _git(repo, "rev-parse", "HEAD")
+    included = _gate_included("tests/test_giant.py::test_giant")
+    for name in (
+        "_latest_failure_source",
+        "_source_diff",
+        "_source_importers",
+        "_source_non_py_consumers",
+        "_source_producer_citations",
+        "_source_tests_since_green",
+    ):
+        monkeypatch.setattr(sp, name, lambda *a, **k: included)
+    monkeypatch.setattr(
+        sp,
+        "_run_candidates",
+        lambda *a, **k: {
+            "status": "command_too_long",
+            "first_red": None,
+            "candidate": "tests/test_giant.py",
+            "nodeid": "tests/test_giant.py::test_giant",
+            "length": sp.CMDLINE_BUDGET + 1,
+            "budget": sp.CMDLINE_BUDGET,
+        },
+    )
+
+    report = sp.run_preflight(
+        repo,
+        base=base,
+        changed_files=["source.py"],
+        history_path=tmp_path / "history.jsonl",
+        last_run_path=tmp_path / "last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        execute=True,
+        gate=True,
+    )
+
+    assert report["execution"]["status"] == "command_too_long"
+    assert report["verdict"] == "PARCIAL"
+    assert report["blocked"] is True
+    assert "command_too_long" in " ".join(report["blocking_reasons"])
+    assert "tests/test_giant.py" in " ".join(report["blocking_reasons"])
 
 
 def test_gate_budget_starts_before_selection_and_times_out(
