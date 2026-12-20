@@ -75,7 +75,7 @@ productores:
       criterio_salida: "telemetria saneada ligada a SHA/run_id; la retencion y rotacion posterior quedan pendientes de un ticket especifico"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-run.*"
-    script_linea: "scripts/run_pytest_safe.py:5923"
+    script_linea: "scripts/run_pytest_safe.py:6032"
     script_contiene: "write_json(LAST_RUN_JSON"
     dueno: "run_pytest_safe.py"
     clase: rotacion
@@ -177,12 +177,12 @@ productores:
       parametro: "sobrescritura atomica completa por ejecucion (temporal + os.replace; 1 fichero vigente, sin acumulacion)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-preflight.json"
-    script_linea: "scripts/flight/suite_preflight.py:812"
+    script_linea: "scripts/flight/suite_preflight.py:858"
     script_contiene: "output_path.write_text("
     dueno: "suite_preflight.py (WOT-2026-370e)"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/suite_preflight.py:807"
+      herramienta_linea: "scripts/flight/suite_preflight.py:853"
       herramienta_contiene: "last-run.json"
       parametro: "sobrescritura completa por ejecucion (1 fichero vigente, sin acumulacion; el guard impide escribir los artefactos canonicos del runner)"
 
@@ -216,3 +216,21 @@ productores:
       herramienta_linea: "scripts/flight/close_pipeline.py:1467"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
       parametro: "retencion por rotacion P7; un registro JSONL y evidencia por worktree"
+
+  - ruta_o_patron: "<project_root>/.agent/collaboration/backlog.md|<project_root>/.agent/planning/ticket_contracts.md|<project_root>/.agent/collaboration/ticket_history/<ticket_id>.md"
+    script_linea: "scripts/backlog_admit_atomic.py:49"
+    script_contiene: "path.write_bytes(data)"
+    dueno: "backlog_admit_atomic.py (WOT-2026-090a)"
+    clase: fundamental
+    ticket_deuda:
+      ticket: "WOT-2026-090c"
+      criterio_salida: "indice verificable y politica de archivado/rotacion de ticket_contracts.md antiguos (WOT-2026-090c); presupuesto de celda del backlog en WOT-2026-090b; sin rotacion propia hasta entonces"
+
+  - ruta_o_patron: "<--pin del llamador>/triage_snapshot_pin_*.json|<--receipt del llamador>/triage_snapshot_seal_*.json (sin ruta por defecto; el llamador decide)"
+    script_linea: "scripts/flight/triage_snapshot.py:99"
+    script_contiene: "path.open(\"xb\")"
+    dueno: "triage_snapshot.py (WOT-2026-043h)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "pin write-once y recibo atomico por sesion de triaje (1 fichero por invocacion; el llamador decide la ruta); sin rotacion propia hasta entonces, sin alta de backlog"
