@@ -302,6 +302,12 @@ PRIMARY_SOURCE_RETROACTIVE_EXEMPT = frozenset(
         # 5 altas amparadas con fichas y recibos historicos conformes. WOT-2026-397b.
         "WOT-2026-232q",
         "WOT-2026-402a",
+        # DEC 2026-12-20, messageId 2794a96d-769c-474e-ac6e-28c390639e0c
+        # (usuario): 3 altas sin recibo de fuente primaria en su commit de alta.
+        # Lista cerrada: nunca por fecha ni corte. WOT-2026-576.
+        "WOT-2026-568",
+        "WOT-2026-568b",
+        "WOT-2026-569",
     }
 )  # DEC 2026-11-27, messageId ee81f56e-9921-46df-af71-e2e01b6030fd (usuario, '1', opcion 1): exencion retroactiva nombrada, nunca por fecha/corte. WOT-2026-231f.
 # Tabla cerrada de commits de alta que pueden recibir la degradacion
@@ -327,6 +333,11 @@ PRIMARY_SOURCE_RETROACTIVE_EXEMPT_COMMITS = {
     "WOT-2026-390a": frozenset({"fb944d9090ba"}),
     "WOT-2026-232q": frozenset({"bc575aa54a9a"}),
     "WOT-2026-402a": frozenset({"c0144d8dbdf0"}),
+    # DEC 2026-12-20, messageId 2794a96d-769c-474e-ac6e-28c390639e0c
+    # (usuario): lista cerrada, nunca por fecha ni corte. WOT-2026-576.
+    "WOT-2026-568": frozenset({"7f5cf7017fbb"}),
+    "WOT-2026-568b": frozenset({"31da3555cf70"}),
+    "WOT-2026-569": frozenset({"3e0049890ced"}),
 }
 PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909 = frozenset(
     {
@@ -352,6 +363,13 @@ PRIMARY_SOURCE_EXEMPT_DEC_E3D47C4B = frozenset(
         "WOT-2026-402a",
     }
 )  # subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por DEC e3d47c4b (WOT-2026-397b).
+PRIMARY_SOURCE_EXEMPT_DEC_2794A96D = frozenset(
+    {
+        "WOT-2026-568",
+        "WOT-2026-568b",
+        "WOT-2026-569",
+    }
+)  # subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por DEC 2794a96d (WOT-2026-576). Lista cerrada: nunca por fecha ni corte.
 VER_PRIMARY_SOURCE_WARN_RETROACTIVE = "PRIMARY_SOURCE_CHECK_WARN_RETROACTIVE"
 # DEC 2026-11-27, messageId 5ed73b6a-0792-4ec3-82db-614355d13ac5 (usuario): exencion
 # retroactiva del gate 6p (admision) para los 11 hallazgos medidos. Arreglo de fondo:
@@ -397,6 +415,25 @@ ADMISSION_6P_RETROACTIVE_EXEMPT = frozenset(
         ("WOT-2026-146j", "6c99d97b3875", "SIN_RECIBO"),
         ("WOT-2026-146j", "6c99d97b3875", "LENTES_TR_NO_CONFORME"),
         ("WOT-2026-276d", "9d54e3654ee3", "LENTES_TR_NO_CONFORME"),
+        # DEC 2026-12-20, messageId 2794a96d-769c-474e-ac6e-28c390639e0c
+        # (usuario): exencion retroactiva nominal de 15 altas de admision.
+        # Lista cerrada: nunca por fecha ni corte; cada tupla casa exactamente
+        # o no degrada. WOT-2026-576.
+        ("WOT-2026-546", "7b3ed8ee4e98", "RECIBO_INCOHERENTE"),
+        ("WOT-2026-548", "6de142121acf", "ALTA_CONCURRENTE"),
+        ("WOT-2026-550", "9da9fd1dfd86", "ALTA_CONCURRENTE"),
+        ("WOT-2026-552", "380b1207ad8c", "ALTA_CONCURRENTE"),
+        ("WOT-2026-553", "ec30ac436995", "ALTA_CONCURRENTE"),
+        ("WOT-2026-554", "76e32954e043", "ALTA_CONCURRENTE"),
+        ("WOT-2026-547", "84d03313ae47", "ALTA_CONCURRENTE"),
+        ("WOT-2026-549", "aa53a0e2da86", "ALTA_CONCURRENTE"),
+        ("WOT-2026-480b", "785dd15524e9", "ALTA_CONCURRENTE"),
+        ("WOT-2026-556", "46c7c1c0fd21", "ALTA_CONCURRENTE"),
+        ("WOT-2026-566", "256a0f7d2516", "ALTA_CONCURRENTE"),
+        ("WOT-2026-229j", "72b75b2c100c", "ALTA_CONCURRENTE"),
+        ("WOT-2026-087", "ddb597f420e5", "ALTA_CONCURRENTE"),
+        ("WOT-2026-229k", "4e54e250d297", "ALTA_CONCURRENTE"),
+        ("WOT-2026-229l", "bbaf1b978ffb", "ALTA_CONCURRENTE"),
     }
 )
 VER_ADMISSION_WARN_RETROACTIVE = "ADMISSION_6P_WARN_RETROACTIVE"
@@ -1280,18 +1317,22 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
         ):
             verdict = VER_PRIMARY_SOURCE_WARN_RETROACTIVE
             reason = f"trigger={trigger}; {defect}; exencion retroactiva " + (
-                "DEC 5be64f90 (WOT-2026-231r)"
-                if alta["id"] in {"WOT-2026-088p", "WOT-2026-141b"}
+                "DEC 2794a96d (WOT-2026-576)"
+                if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_2794A96D
                 else (
-                    "DEC e0f1a909 (CO-284 2026-12-08)"
-                    if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909
+                    "DEC 5be64f90 (WOT-2026-231r)"
+                    if alta["id"] in {"WOT-2026-088p", "WOT-2026-141b"}
                     else (
-                        "DEC 9556aa2d (WOT-2026-397a)"
-                        if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
+                        "DEC e0f1a909 (CO-284 2026-12-08)"
+                        if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909
                         else (
-                            "DEC e3d47c4b (WOT-2026-397b)"
-                            if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_E3D47C4B
-                            else "DEC ee81f56e (WOT-2026-231f)"
+                            "DEC 9556aa2d (WOT-2026-397a)"
+                            if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
+                            else (
+                                "DEC e3d47c4b (WOT-2026-397b)"
+                                if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_E3D47C4B
+                                else "DEC ee81f56e (WOT-2026-231f)"
+                            )
                         )
                     )
                 )
@@ -3060,6 +3101,27 @@ def _exemption_dec(candidate_id: str | None) -> str:
     During: cada familia de altas cita su DEC autorizadora; el resto conserva la suya.
     After: devuelve el texto de la DEC; no lee ni escribe nada.
     """
+    if candidate_id in {
+        "WOT-2026-546",
+        "WOT-2026-548",
+        "WOT-2026-550",
+        "WOT-2026-552",
+        "WOT-2026-553",
+        "WOT-2026-554",
+        "WOT-2026-547",
+        "WOT-2026-549",
+        "WOT-2026-480b",
+        "WOT-2026-556",
+        "WOT-2026-566",
+        "WOT-2026-229j",
+        "WOT-2026-087",
+        "WOT-2026-229k",
+        "WOT-2026-229l",
+        "WOT-2026-568",
+        "WOT-2026-568b",
+        "WOT-2026-569",
+    }:
+        return "DEC 2794a96d (WOT-2026-576)"
     if candidate_id in {
         "WOT-2026-017d",
         "WOT-2026-109f",
