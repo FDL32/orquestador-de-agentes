@@ -64,6 +64,7 @@ if _state_validation_spec is None or _state_validation_spec.loader is None:
 state_validation = importlib.util.module_from_spec(_state_validation_spec)
 sys.modules["_state_validation_for_backlog_contract"] = state_validation
 _state_validation_spec.loader.exec_module(state_validation)
+from bus.state_dialect import parse_state_projection  # noqa: E402
 from bus.state_machine import NON_TERMINAL_STATES, TicketState  # noqa: E402
 
 # WOT-2026-048g: import the deliverable_type regex from the landing guard to
@@ -830,9 +831,6 @@ def _check_ficha_bodies(content: str) -> list[str]:
 # proyeccion o una plantilla. Ninguno es un identificador de ticket.
 _NO_ACTIVE_TICKET_SENTINELS = state_validation.INVALID_PLAN_IDS
 
-_ACTIVE_TICKET_RE = re.compile(r"^ACTIVE_TICKET:\s*(\S+)", re.MULTILINE)
-_STATUS_RE = re.compile(r"^STATUS:\s*(\S+)", re.MULTILINE)
-
 
 def _read_active_ticket(root: Path) -> tuple[str | None, str | None]:
     """Return (active_ticket, status) from STATE.md, or (None, None) if absent.
@@ -845,10 +843,10 @@ def _read_active_ticket(root: Path) -> tuple[str | None, str | None]:
     if not state_path.exists():
         return None, None
     content = state_path.read_text(encoding="utf-8-sig")
-    m = _ACTIVE_TICKET_RE.search(content)
-    if not m:
+    projection = parse_state_projection(content)
+    if projection.ticket is None:
         return None, None
-    ticket = m.group(1).strip()
+    ticket = projection.ticket.strip()
     # `-` es el CENTINELA de "ninguno" que escribe el propio motor al cerrar
     # sesion (`.agent/agent_controller.py`, "tras cerrar la sesion ya no hay
     # ticket activo"). El regex captura `\S+`, asi que sin esta excepcion se
@@ -858,9 +856,7 @@ def _read_active_ticket(root: Path) -> tuple[str | None, str | None]:
     # (None, None), que es justo el contrato de "el check no aplica".
     if ticket.strip().lower() in _NO_ACTIVE_TICKET_SENTINELS:
         return None, None
-    status_m = _STATUS_RE.search(content)
-    status = status_m.group(1).strip() if status_m else None
-    return (ticket or None), status
+    return (ticket or None), projection.status
 
 
 def _status_is_non_terminal(status: str | None) -> bool:

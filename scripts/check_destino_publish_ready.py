@@ -47,6 +47,9 @@ _MOTOR_ROOT = Path(__file__).resolve().parent.parent
 if str(_MOTOR_ROOT) not in sys.path:
     sys.path.insert(0, str(_MOTOR_ROOT))
 
+from bus.state_dialect import parse_state_projection  # noqa: E402
+
+
 _NOT_PUBLISHABLE_STATUSES = {"APPROVED"}
 # WOT-2026-013n: honest non-success terminals (SUPERSEDED, BLOCKED_FINAL) are
 # publishable like COMPLETED — a ticket closed honestly does not block publish.
@@ -114,10 +117,8 @@ def _read_status(project_root: Path) -> str:
     state_file = project_root / ".agent" / "collaboration" / "STATE.md"
     if not state_file.exists():
         return "UNKNOWN"
-    for line in state_file.read_text(encoding="utf-8").splitlines():
-        if line.startswith("STATUS:"):
-            return line.split(":", 1)[1].strip()
-    return "UNKNOWN"
+    content = state_file.read_text(encoding="utf-8")
+    return parse_state_projection(content).status or "UNKNOWN"
 
 
 def _count_errors(validate_data: dict) -> int:

@@ -181,3 +181,96 @@ def test_state_projection_probe_rejects_other_ticket_and_plain_plan() -> None:
     assert _extract_state_from_projection(other_ticket) == "IN_PROGRESS"
     assert not _state_projection_matches_ticket(plain_plan, "WOT-2026-145")
     assert _extract_state_from_projection(plain_plan) is None
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (
+            "ACTIVE_TICKET: WOT-2026-100a\nSTATUS: IN_PROGRESS\n",
+            ("WOT-2026-100a", "IN_PROGRESS"),
+        ),
+        (
+            "- **Plan Activo:** WOT-2026-100a\n- **Estado actual:** IN_PROGRESS\n",
+            ("WOT-2026-100a", "IN_PROGRESS"),
+        ),
+        (
+            "# State - WOT-2026-100a\nEstado actual: IN_PROGRESS\n",
+            ("WOT-2026-100a", "IN_PROGRESS"),
+        ),
+        (
+            "# STATE - Snapshot Operativo\n"
+            "- **ID:** WOT-2026-100a\n"
+            "- **Estado actual:** IN_PROGRESS\n",
+            ("WOT-2026-100a", "IN_PROGRESS"),
+        ),
+    ],
+)
+def test_check_backlog_contract_reads_all_dialects(
+    tmp_path, content: str, expected
+) -> None:
+    from scripts import check_backlog_contract as cbc
+
+    root = _write_state(tmp_path=tmp_path, content=content)
+    assert cbc._read_active_ticket(root) == expected
+    assert not hasattr(cbc, "_ACTIVE_TICKET_RE")
+    assert not hasattr(cbc, "_STATUS_RE")
+
+
+@pytest.mark.parametrize("sentinel", ["-", "unknown", "None", "NONE", "N/A", "n/a"])
+def test_check_backlog_contract_preserves_all_sentinels_as_absence(
+    tmp_path, sentinel: str
+) -> None:
+    from scripts import check_backlog_contract as cbc
+
+    root = tmp_path
+    state_path = root / ".agent" / "collaboration" / "STATE.md"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text(
+        f"ACTIVE_TICKET: {sentinel}\nSTATUS: IN_PROGRESS\n", encoding="utf-8"
+    )
+
+    assert cbc._read_active_ticket(root) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("ACTIVE_TICKET: WOT-2026-100a\nSTATUS: IN_PROGRESS\n", "IN_PROGRESS"),
+        (
+            "- **Plan Activo:** WOT-2026-100a\n- **Estado actual:** IN_PROGRESS\n",
+            "IN_PROGRESS",
+        ),
+        ("# State - WOT-2026-100a\nEstado actual: IN_PROGRESS\n", "IN_PROGRESS"),
+        (
+            "# STATE - Snapshot Operativo\n"
+            "- **ID:** WOT-2026-100a\n"
+            "- **Estado actual:** IN_PROGRESS\n",
+            "IN_PROGRESS",
+        ),
+    ],
+)
+def test_publish_ready_reads_all_dialects(
+    tmp_path, content: str, expected: str
+) -> None:
+    from scripts import check_destino_publish_ready as publish_ready
+
+    state_path = tmp_path / ".agent" / "collaboration" / "STATE.md"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text(content, encoding="utf-8")
+
+    assert publish_ready._read_status(tmp_path) == expected
+
+
+def test_publish_ready_returns_unknown_when_state_is_absent(tmp_path) -> None:
+    from scripts import check_destino_publish_ready as publish_ready
+
+    assert publish_ready._read_status(tmp_path) == "UNKNOWN"
+
+
+def _write_state(tmp_path, content: str):
+    """Create a temporary collaboration STATE.md for consumer tests."""
+    state_path = tmp_path / ".agent" / "collaboration" / "STATE.md"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text(content, encoding="utf-8")
+    return tmp_path
