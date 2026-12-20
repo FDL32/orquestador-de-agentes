@@ -31,6 +31,23 @@ After (Post-condiciones y Errores):
     - Excepciones: subprocess.CalledProcessError si algun comando falla,
       FileNotFoundError si falta algun archivo requerido.
 
+CONTRATO DE SALIDA ESTABLE (stdout):
+    - Las filas usan las etiquetas `[OK]`, `[FAIL]` y `[WARN]`.
+    - Cada fila de check empieza en columna 0 con `<etiqueta> <nombre-del-check>`;
+      los checks no bloqueantes llevan el sufijo literal ` (informacional)`.
+    - El diagnostico se imprime indentado con seis espacios, con un maximo de
+      10 lineas; si hay mas, se emite la linea `      ... y N lineas mas`.
+    - Con fallos bloqueantes y `--skip-gates`, se emite el banner literal
+      `PREFLIGHT CON FALLOS pero --skip-gates activo`, en la linea completa
+      `PREFLIGHT CON FALLOS pero --skip-gates activo: cierre NO bloqueado`.
+    - Con `--skip-gates` el exit code es 0 aunque haya fallos bloqueantes, por
+      lo que los anclajes (b) de la fila y (d) del banner son el UNICO
+      discriminador entre cierre degradado y cierre limpio. El unico consumidor
+      maquina es `scripts/closeout_steps/gates.py` (WOT-2026-081c), que consume
+      `_PREFLIGHT_FAIL_PREFIX`, `_DEGRADED_PREFLIGHT_BANNER`,
+      `_extract_degraded_prepush_failures` y `step_prepush_check`; cambiar un
+      anclaje sin cambiar el consumidor rompe la discriminacion.
+
 BY-DESIGN (WOT-2026-049c): esto es un gate de CIERRE DE SESION, no de push.
     El nombre ENGANA. Pese a llamarse `prepush_check`, este script NO esta
     cableado al hook `pre-push` y **eso es deliberado**: el `git push` directo
