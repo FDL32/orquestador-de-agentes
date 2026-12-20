@@ -79,7 +79,8 @@ import subprocess
 import sys
 import tempfile
 from collections import defaultdict
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 
@@ -987,12 +988,17 @@ def build_parser() -> argparse.ArgumentParser:
             "Modo generador de recibo para el alta de backlog. Emite un JSON "
             "BACKLOG-ADMISSION-RECIBO a stdout con las superficies del "
             "universo obligatorio (DEFAULT_BACKLOG + DEFAULT_ARCHIVES), "
-            "resueltas SIEMPRE contra --git-root/cwd (ignora --backlog/"
+            "derivadas de --corpus-rev (default HEAD; ignora --backlog/"
             "--archive-file para el corpus, ver docstring de _emit_recibo). "
-            "Requiere --candidato-id. Para un recibo fiel a la revision "
-            "PADRE de un commit ya existente con varias altas: "
-            "'git worktree add --detach <ruta> <sha-padre>' y pasa "
-            "--git-root <ruta> (WOT-2026-104p; sin flag que lo automatice)."
+            "Requiere --candidato-id."
+        ),
+    )
+    p.add_argument(
+        "--corpus-rev",
+        default="HEAD",
+        help=(
+            "Revision Git commit de la que se deriva el corpus del recibo "
+            "(default: HEAD). No acepta arboles ni el working tree."
         ),
     )
     p.add_argument(
@@ -1604,7 +1610,67 @@ def _validate_recibo_arguments(
     return candidato_id, v_tipo, v_ids, None
 
 
-def _emit_recibo(args: argparse.Namespace) -> int:
+@contextmanager
+def _materialized_corpus_revision(
+    git_root: Path, corpus_rev: str, obligatorias: list[str]
+) -> Iterator[Path | str]:
+    """Valida un commit y materializa sus superficies obligatorias por bytes.
+
+    Before: `git_root` es la raiz del repositorio y `corpus_rev` la
+        revision solicitada por el emisor.
+    During: rechaza objetos que no sean commits, comprueba cada superficie y
+        crea un directorio temporal con los blobs normalizados por el guard.
+    After: entrega un root temporal aislado que solo contiene el corpus de la
+        revision; lo elimina al salir del contexto.
+    """
+    from scripts.check_backlog_admission import rev_content
+
+    try:
+        revision_check = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "git",
+                "-C",
+                str(git_root),
+                "rev-parse",
+                "--verify",
+                f"{corpus_rev}^{{commit}}",
+            ],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        yield f"no se pudo validar --corpus-rev {corpus_rev!r}: {exc}"
+        return
+    if revision_check.returncode != 0:
+        yield (f"--corpus-rev {corpus_rev!r} no existe o no resuelve a un commit")
+        return
+
+    revision_contents: dict[str, bytes] = {}
+    for relpath in obligatorias:
+        try:
+            content = rev_content(git_root, corpus_rev, relpath)
+        except RuntimeError as exc:
+            yield f"no se pudo leer --corpus-rev {corpus_rev!r}: {exc}"
+            return
+        if content is None:
+            yield (
+                f"superficie obligatoria {relpath} no existe en "
+                f"--corpus-rev {corpus_rev!r}"
+            )
+            return
+        revision_contents[relpath] = content
+
+    with tempfile.TemporaryDirectory(prefix="backlog_db_compare_corpus_") as tmp:
+        corpus_root = Path(tmp)
+        for relpath, content in revision_contents.items():
+            target = corpus_root / relpath
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        yield corpus_root
+
+
+def _emit_recibo(args: argparse.Namespace) -> int:  # noqa: C901
     """Modo generador de recibo para el alta de backlog.
 
     Carga las superficies del universo obligatorio (DEFAULT_BACKLOG +
@@ -1622,33 +1688,19 @@ def _emit_recibo(args: argparse.Namespace) -> int:
     Ficha ausente o no conforme -> rc 1, mensaje a stderr, stdout vacio y sin
     shadow log; solo `--sin-ficha-contrato` lo degrada a un aviso en stderr.
 
-    **`--backlog`/`--archive-file` NO alteran el corpus de este modo**
-    (WOT-2026-104p): `_build_corpus` siempre recalcula sobre
-    `DEFAULT_BACKLOG`/`DEFAULT_ARCHIVES` resueltos relativos a `--git-root`
-    (o cwd). `args.backlog`/`args.archive_file` solo entran en
-    `_check_universe_coverage` -- sirven para DECLARAR que superficies
-    espera cubrir el invocante, nunca para sustituir o ampliar el corpus
-    real que se censa. Un usuario que pase un `--backlog` distinto esperando
-    que el recibo se calcule sobre ESE fichero obtiene, en su lugar, el
-    corpus del `git_root` resuelto -- esta es la fuente del malentendido
-    documentado en WOT-2026-104p.
+    Fuente temporal del recibo: el recibo describe la revision padre HEAD
+    en el momento de emision; la fila nueva vive en el working tree. Emite el
+    recibo inmediatamente antes del commit. Si HEAD avanza entre emision y
+    commit, re-emite contra el nuevo HEAD. Para N altas en un mismo commit,
+    emite los N recibos contra el mismo HEAD padre antes de commitear.
 
-    **Receta para un recibo fiel de un commit YA EXISTENTE que admitio
-    VARIAS filas de golpe** (caso medido 2026-10-19: 5 filas en un solo
-    commit): este modo siempre lee el `git_root` TAL CUAL esta en disco
-    (working tree actual), nunca una revision historica por si solo. Para
-    generar el recibo que hubiera correspondido al estado PADRE de ese
-    commit (antes del alta), crea un worktree temporal detached en esa
-    revision y apunta `--git-root` ahi:
+    --backlog/--archive-file NO alteran el corpus de este modo
+    (WOT-2026-104p): solo declaran la cobertura esperada para
+    `_check_universe_coverage`; el corpus real siempre se deriva de
+    DEFAULT_BACKLOG/DEFAULT_ARCHIVES en --corpus-rev.
 
-        git worktree add --detach <ruta-temporal> <sha-padre>
-        python scripts/backlog_db_compare.py --emit-recibo \\
-            --git-root <ruta-temporal> --candidato-id <ID> --veredicto NUEVA
-        git worktree remove <ruta-temporal>
-
-    No hay flag que automatice este worktree temporal (considerado y
-    diferido como mejora opcional en WOT-2026-104p, `--parent-sha`): la
-    receta manual de arriba es la via soportada hoy.
+    Nota historica: antes de --corpus-rev se podia materializar manualmente
+    una revision en un worktree temporal, pero esa ya no es la via principal.
     """
     # Import DENTRO de la funcion para evitar circular import
     from scripts.check_backlog_admission import (
@@ -1683,6 +1735,8 @@ def _emit_recibo(args: argparse.Namespace) -> int:
         )
         return 2
 
+    corpus_rev = args.corpus_rev
+
     if args.ficha:
         # Un Path absoluto ignora git_root en el operador `/`.
         ficha_path = (git_root / args.ficha).resolve()
@@ -1709,44 +1763,96 @@ def _emit_recibo(args: argparse.Namespace) -> int:
             args.row_text.rstrip("\n").encode("utf-8")
         ).hexdigest()
 
-    corpus_result = _build_corpus(git_root, obligatorias)
-    if isinstance(corpus_result, str):
-        print(f"[db-compare] ERROR: {corpus_result}", file=sys.stderr)
-        return 2
-    corpus, entradas_censadas = corpus_result
+    with _materialized_corpus_revision(
+        git_root, corpus_rev, obligatorias
+    ) as corpus_root:
+        if isinstance(corpus_root, str):
+            print(
+                f"[db-compare] MEDICION_FALLIDA: {corpus_root}",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            corpus_result = _build_corpus(corpus_root, obligatorias)
+            if isinstance(corpus_result, str):
+                print(
+                    f"[db-compare] MEDICION_FALLIDA: {corpus_result}",
+                    file=sys.stderr,
+                )
+                return 2
+            corpus, entradas_censadas = corpus_result
+            corpus_sha, sin_pin, reconto = derive_corpus_sha(
+                git_root, corpus, corpus_rev, git_root
+            )
+            if sin_pin:
+                print(
+                    "[db-compare] MEDICION_FALLIDA: superficies sin pin en "
+                    f"--corpus-rev {corpus_rev!r}: {', '.join(sin_pin)}",
+                    file=sys.stderr,
+                )
+                return 2
+            if reconto != entradas_censadas:
+                print(
+                    "[db-compare] MEDICION_FALLIDA: reconteo inconsistente "
+                    f"para --corpus-rev {corpus_rev!r}: "
+                    f"corpus={entradas_censadas}, guard={reconto}",
+                    file=sys.stderr,
+                )
+                return 2
 
-    corpus_sha, _sin_pin, _reconto = derive_corpus_sha(git_root, corpus, None, git_root)
+            candidate_present = False
+            for relpath in obligatorias:
+                rows, _stats = load_backlog_rows(corpus_root / relpath)
+                if any(entry.label == candidato_id for entry in rows):
+                    candidate_present = True
+                    break
+            if candidate_present:
+                print(
+                    f"[db-compare] ERROR: candidato {candidato_id} ya tiene "
+                    f"una fila ya en el corpus de la revision "
+                    f"{corpus_rev!r}; no se emite contra el estado post-alta",
+                    file=sys.stderr,
+                )
+                return 2
 
-    # Calcular vecinos: el compare ya tiene la logica Jaccard con umbral 0.12.
-    vecinos, vecinos_fallback = _compute_vecinos(
-        git_root, obligatorias, candidato_id, args.row_text
-    )
+            # Calcular vecinos: el compare ya tiene la logica Jaccard con
+            # umbral 0.12, sobre el corpus materializado de la revision.
+            vecinos, vecinos_fallback = _compute_vecinos(
+                corpus_root, obligatorias, candidato_id, args.row_text
+            )
+        except (OSError, ParseError, UnicodeError) as exc:
+            print(
+                f"[db-compare] MEDICION_FALLIDA: no se pudo leer "
+                f"--corpus-rev {corpus_rev!r}: {exc}",
+                file=sys.stderr,
+            )
+            return 2
 
-    recibo = {
-        "recibo_version": RECIBO_VERSION,
-        "candidato_id": candidato_id,
-        "candidato_contenido_sha": candidato_contenido_sha,
-        "corpus": corpus,
-        "corpus_sha": corpus_sha,
-        "entradas_censadas": entradas_censadas,
-        "algoritmo": ALGORITMO_REQUERIDO,
-        "umbral": UMBRAL_REQUERIDO,
-        "veredicto_propuesta": {"tipo": v_tipo, "ids": v_ids},
-        "vecinos": vecinos,
-        "vecinos_barrido": vecinos_fallback,
-    }
+        recibo = {
+            "recibo_version": RECIBO_VERSION,
+            "candidato_id": candidato_id,
+            "candidato_contenido_sha": candidato_contenido_sha,
+            "corpus": corpus,
+            "corpus_sha": corpus_sha,
+            "entradas_censadas": entradas_censadas,
+            "algoritmo": ALGORITMO_REQUERIDO,
+            "umbral": UMBRAL_REQUERIDO,
+            "veredicto_propuesta": {"tipo": v_tipo, "ids": v_ids},
+            "vecinos": vecinos,
+            "vecinos_barrido": vecinos_fallback,
+        }
 
-    json_text = json.dumps(recibo, ensure_ascii=False, separators=(",", ":"))
-    return _finish_recibo_emission(
-        json_text,
-        out_path,
-        git_root,
-        candidato_id,
-        corpus_sha,
-        corpus,
-        obligatorias,
-        args.row_text,
-    )
+        json_text = json.dumps(recibo, ensure_ascii=False, separators=(",", ":"))
+        return _finish_recibo_emission(
+            json_text,
+            out_path,
+            git_root,
+            candidato_id,
+            corpus_sha,
+            corpus,
+            obligatorias,
+            args.row_text,
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

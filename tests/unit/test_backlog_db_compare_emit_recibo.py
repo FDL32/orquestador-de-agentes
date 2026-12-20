@@ -1128,3 +1128,348 @@ def test_m06_recibo_out_es_consumible_por_guard_en_rango_y_archivo(
         repo_msg, "--base", parent_msg, "--head", sha_msg
     )
     assert code_msg_bad == 1 and "RECIBO_INCOHERENTE" in output_msg_bad
+
+
+# ---------- P29 WOT-2026-577a: corpus anclado a una revision ----------
+
+
+def _materialize_revision_for_test(repo: Path, rev: str, root: Path) -> Path:
+    """Materializa las superficies obligatorias de una revision para el oracle.
+
+    Before: repo contiene un commit resoluble y root no contiene el corpus de
+    prueba.
+    During: copia los blobs Git normalizados sin leer el working tree.
+    After: devuelve root con las superficies obligatorias listas para ejecutar
+        el algoritmo canonico del compare.
+    """
+    for relpath in (BACKLOG_REL, ARCHIVE_REL):
+        content = cba.rev_content(repo, rev, relpath)
+        assert content is not None, f"falta {relpath} en {rev}"
+        target = root / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    return root
+
+
+def _shadow_log_path(repo: Path) -> Path:
+    """Devuelve la ruta del shadow log usada por el emisor."""
+    return (
+        repo
+        / ".agent"
+        / "runtime"
+        / "audit"
+        / "backlog_priority"
+        / "tds_shadow_log.jsonl"
+    )
+
+
+def test_p29_b01_recibo_post_alta_del_arbol_propio_es_rechazado(
+    tmp_path: Path,
+) -> None:
+    """P29 b-01: el recibo derivado del arbol post-alta falla en el guard.
+
+    Before: HEAD tiene dos filas y el candidato solo existe en el working tree.
+    During: genera deliberadamente el recibo con el corpus post-alta y audita
+        el commit resultante contra su padre.
+    After: el guard rechaza el alta con una causa de incoherencia/concurrencia.
+    """
+    repo = init_repo(
+        tmp_path,
+        backlog_extra=row("WOT-2026-577b", "corpus padre cache distribuida")
+        + row("WOT-2026-577c", "corpus padre eventos persistentes"),
+    )
+    parent = git(repo, "rev-parse", "HEAD").strip()
+    cid = "WOT-2026-577d"
+    row_text = row(cid, "corpus padre cache distribuida candidato")
+    backlog = repo / BACKLOG_REL
+    backlog.write_text(
+        backlog.read_text(encoding="utf-8") + row_text,
+        encoding="utf-8",
+    )
+    _emit_ficha(repo, cid)
+    corpus, _count = bdc._build_corpus(repo, [BACKLOG_REL, ARCHIVE_REL])
+    assert not isinstance(corpus, str)
+    recibo = build_recibo(repo, cid, row_text, corpus)
+    git(repo, "add", BACKLOG_REL)
+    git(repo, "commit", "-m", msg_with_recibo("alta post-alta", recibo))
+    head = git(repo, "rev-parse", "HEAD").strip()
+
+    code, output = run_guard(repo, "--base", parent, "--head", head)
+
+    assert code == 1
+    assert "ALTA_CONCURRENTE" in output or "RECIBO_INCOHERENTE" in output
+
+
+def test_p29_b02_emit_recibo_deriva_corpus_y_vecinos_de_head(
+    tmp_path: Path,
+) -> None:
+    """P29 b-02: el working tree extra no contamina el recibo.
+
+    Before: HEAD tiene dos filas; el working tree añade una fila extra y la
+    fila candidata, ambas ausentes de HEAD.
+    During: compara todas las listas y la huella contra un materializado de
+        HEAD y después audita un commit que solo contiene la candidata.
+    After: el recibo coincide exactamente con HEAD y el guard acepta.
+    """
+    repo = init_repo(
+        tmp_path,
+        backlog_extra=row("WOT-2026-577e", "cache distribuida padre")
+        + row("WOT-2026-577f", "eventos persistentes padre"),
+    )
+    parent = git(repo, "rev-parse", "HEAD").strip()
+    cid = "WOT-2026-577g"
+    extra_id = "WOT-2026-577h"
+    extra_text = row(extra_id, "cache distribuida revision solo working tree")
+    row_text = row(cid, "cache distribuida revision candidato")
+    backlog = repo / BACKLOG_REL
+    backlog.write_text(
+        backlog.read_text(encoding="utf-8") + extra_text + row_text,
+        encoding="utf-8",
+    )
+
+    rc, stdout, stderr = run_emit_recibo_capture(
+        repo,
+        "--candidato-id",
+        cid,
+        "--row-text",
+        row_text,
+        "--veredicto",
+        "NUEVA",
+    )
+    assert rc == 0, stderr
+    assert stderr == ""
+    recibo = json.loads(stdout)
+
+    head_root = _materialize_revision_for_test(repo, "HEAD", tmp_path / "head")
+    expected_corpus, expected_count = bdc._build_corpus(
+        head_root, [BACKLOG_REL, ARCHIVE_REL]
+    )
+    assert not isinstance(expected_corpus, str)
+    expected_sha, sin_pin, _recount = cba.derive_corpus_sha(
+        repo, expected_corpus, "HEAD", repo
+    )
+    expected_vecinos, expected_barrido = bdc._compute_vecinos(
+        head_root, [BACKLOG_REL, ARCHIVE_REL], cid, row_text
+    )
+    assert sin_pin == []
+    assert recibo["corpus"] == expected_corpus
+    assert recibo["entradas_censadas"] == expected_count == 2
+    assert recibo["corpus_sha"] == expected_sha
+    assert recibo["vecinos"] == expected_vecinos
+    assert recibo["vecinos_barrido"] == expected_barrido
+    assert extra_id not in {
+        item["id"] for item in recibo["vecinos"] + recibo["vecinos_barrido"]
+    }
+    assert extra_id not in json.dumps(recibo, ensure_ascii=False)
+
+    backlog.write_text(
+        git(repo, "show", f"HEAD:{BACKLOG_REL}") + row_text,
+        encoding="utf-8",
+    )
+    git(repo, "add", BACKLOG_REL)
+    git(repo, "commit", "-m", msg_with_recibo("alta anclada a HEAD", recibo))
+    head = git(repo, "rev-parse", "HEAD").strip()
+    code, output = run_guard(repo, "--base", parent, "--head", head)
+    assert code == 0, output
+    assert "RECIBO_COHERENTE" in output
+
+
+def test_p29_b03_varias_altas_comparten_el_mismo_head_padre(
+    tmp_path: Path,
+) -> None:
+    """P29 b-03: dos recibos previos al commit comparten corpus y huella.
+
+    Before: HEAD tiene dos filas y las dos candidatas están en el working tree
+    antes de emitir cualquiera de los recibos.
+    During: emite dos recibos consecutivos, luego crea un único commit con las
+        dos filas y los dos marcadores.
+    After: ambos recibos conservan el corpus de HEAD padre y el guard acepta.
+    """
+    repo = init_repo(
+        tmp_path,
+        backlog_extra=row("WOT-2026-577i", "cache distribuida padre")
+        + row("WOT-2026-577j", "eventos persistentes padre"),
+    )
+    parent = git(repo, "rev-parse", "HEAD").strip()
+    cid_a = "WOT-2026-577k"
+    cid_b = "WOT-2026-577l"
+    row_a = row(cid_a, "cache distribuida primera alta")
+    row_b = row(cid_b, "eventos persistentes segunda alta")
+    backlog = repo / BACKLOG_REL
+    backlog.write_text(
+        backlog.read_text(encoding="utf-8") + row_a + row_b,
+        encoding="utf-8",
+    )
+
+    receipts = []
+    for cid, row_text in ((cid_a, row_a), (cid_b, row_b)):
+        rc, stdout, stderr = run_emit_recibo_capture(
+            repo,
+            "--candidato-id",
+            cid,
+            "--row-text",
+            row_text,
+            "--veredicto",
+            "NUEVA",
+        )
+        assert rc == 0, stderr
+        receipts.append(json.loads(stdout))
+
+    assert [r["corpus_sha"] for r in receipts] == [receipts[0]["corpus_sha"]] * 2
+    assert [r["entradas_censadas"] for r in receipts] == [2, 2]
+    backlog_payload = backlog.read_text(encoding="utf-8")
+    assert row_a in backlog_payload and row_b in backlog_payload
+    git(repo, "add", BACKLOG_REL)
+    message = "alta doble anclada a HEAD\n\n" + "\n".join(
+        "BACKLOG-ADMISSION-RECIBO: "
+        + json.dumps(r, ensure_ascii=False, separators=(",", ":"))
+        for r in receipts
+    )
+    git(repo, "commit", "-m", message)
+    head = git(repo, "rev-parse", "HEAD").strip()
+
+    code, output = run_guard(repo, "--base", parent, "--head", head)
+    assert code == 0, output
+    assert "WOT-2026-577k" in output
+    assert "WOT-2026-577l" in output
+
+
+def test_p29_b04_candidato_existente_en_revision_rechaza_sin_efectos(
+    tmp_path: Path,
+) -> None:
+    """P29 b-04: no se emite un recibo para una fila ya presente en HEAD.
+
+    Before: HEAD ya contiene la fila cuyo ID se solicita.
+    During: invoca emit-recibo con out y un shadow log sentinel.
+    After: rc 2, stdout vacío y ambos artefactos permanecen intactos.
+    """
+    cid = "WOT-2026-577m"
+    repo = init_repo(tmp_path, backlog_extra=row(cid, "fila ya admitida"))
+    out = tmp_path / "duplicado.json"
+    shadow = _shadow_log_path(repo)
+    shadow.parent.mkdir(parents=True, exist_ok=True)
+    before = b"sentinel shadow\n"
+    shadow.write_bytes(before)
+    row_text = row(cid, "fila ya admitida")
+
+    rc, stdout, stderr = run_emit_recibo_capture(
+        repo,
+        "--candidato-id",
+        cid,
+        "--row-text",
+        row_text,
+        "--veredicto",
+        "NUEVA",
+        "--out",
+        str(out),
+    )
+
+    assert rc == 2
+    assert stdout == ""
+    assert not out.exists()
+    assert shadow.read_bytes() == before
+    assert cid in stderr
+    assert "HEAD" in stderr
+    assert "fila ya en el corpus" in stderr
+
+    rc_ok, stdout_ok, stderr_ok = run_emit_recibo_capture(
+        repo,
+        "--candidato-id",
+        "WOT-2026-577n",
+        "--row-text",
+        row("WOT-2026-577n", "fila nueva ausente"),
+        "--veredicto",
+        "NUEVA",
+    )
+    assert rc_ok == 0, stderr_ok
+    assert json.loads(stdout_ok)["candidato_id"] == "WOT-2026-577n"
+
+
+def test_p29_b05_revision_invalida_falla_fail_closed_y_head_valido_pasa(
+    tmp_path: Path,
+) -> None:
+    """P29 b-05: SHA, superficie ausente y árbol no son revisiones válidas.
+
+    Before: crea tres repos temporales, uno por causa de medición, y un shadow
+    log sentinel en cada uno.
+    During: invoca cada caso con out y luego prueba corpus-rev HEAD como
+        control positivo.
+    After: los tres inválidos devuelven rc 2 sin stdout ni efectos de salida;
+        el control positivo devuelve JSON parseable con rc 0.
+    """
+    repo = init_repo(tmp_path)
+    base_backlog = git(repo, "show", f"HEAD:{BACKLOG_REL}")
+    git(repo, "rm", BACKLOG_REL)
+    git(repo, "commit", "-m", "commit sin backlog")
+    missing_surface_rev = git(repo, "rev-parse", "HEAD").strip()
+    (repo / BACKLOG_REL).write_text(base_backlog, encoding="utf-8")
+    git(repo, "add", BACKLOG_REL)
+    git(repo, "commit", "-m", "restaurar backlog")
+    invalid_cases = [
+        (repo, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+        (repo, missing_surface_rev),
+        (repo, "HEAD^{tree}"),
+    ]
+
+    for index, (repo, rev) in enumerate(invalid_cases):
+        cid = f"WOT-2026-577{chr(ord('o') + index)}"
+        shadow = _shadow_log_path(repo)
+        shadow.parent.mkdir(parents=True, exist_ok=True)
+        before = b"invalid-revision-shadow\n"
+        shadow.write_bytes(before)
+        out = tmp_path / f"invalid-{index}.json"
+        rc, stdout, stderr = run_emit_recibo_capture(
+            repo,
+            "--candidato-id",
+            cid,
+            "--row-text",
+            row(cid, "revision invalida corpus"),
+            "--veredicto",
+            "NUEVA",
+            "--corpus-rev",
+            rev,
+            "--out",
+            str(out),
+        )
+        assert rc == 2, (rev, stderr)
+        assert stdout == ""
+        assert not out.exists()
+        assert shadow.read_bytes() == before
+        assert "MEDICION_FALLIDA" in stderr
+
+    repo = init_repo(tmp_path / "ok")
+    rc, stdout, stderr = run_emit_recibo_capture(
+        repo,
+        "--candidato-id",
+        "WOT-2026-577r",
+        "--row-text",
+        row("WOT-2026-577r", "revision valida corpus"),
+        "--veredicto",
+        "NUEVA",
+        "--corpus-rev",
+        "HEAD",
+    )
+    assert rc == 0, stderr
+    assert json.loads(stdout)["candidato_id"] == "WOT-2026-577r"
+
+
+def test_p29_b07_receta_declara_head_padre_y_reemision(
+    tmp_path: Path,
+) -> None:
+    """P29 b-07: la receta y el docstring fijan el contrato de reemisión.
+
+    Before: carga el prompt y el docstring actuales del emisor.
+    During: busca las frases normativas sobre padre, working tree, commit y
+        avance de HEAD.
+    After: ambos lugares documentan la reemisión contra el nuevo padre.
+    """
+    del tmp_path
+    prompt = (
+        Path(__file__).resolve().parents[2] / "prompts" / "backlog_admit.md"
+    ).read_text(encoding="utf-8")
+    docstring = bdc._emit_recibo.__doc__ or ""
+    for text in (prompt, docstring):
+        assert "HEAD" in text
+        assert "working tree" in text
+        assert "re-emit" in text or "reemit" in text
+        assert "inmediatamente antes del commit" in text

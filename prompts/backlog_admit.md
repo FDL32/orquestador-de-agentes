@@ -118,8 +118,14 @@ acumuladas>` o equivalente).
    a. Escribe primero en disco, junto al backlog, la ficha
       `.agent/collaboration/FICHA_<ID>.md` con su contrato conforme; la ficha
       debe existir antes de emitir el recibo.
-   b. Genera despues el recibo con `backlog_db_compare.py --emit-recibo --out <ruta>`
-      (el recibo mecanico lo emite ESTE generador, no `find_similar_signals`).
+   b. Genera despues el recibo con `backlog_db_compare.py --emit-recibo
+      --corpus-rev HEAD --out <ruta>` (el recibo mecanico lo emite ESTE
+      generador, no `find_similar_signals`). El recibo describe la
+      revision padre HEAD en el momento de emision; la fila nueva vive en el
+      working tree y se emite inmediatamente antes del commit. Si HEAD avanza
+      entre emision y commit, re-emite contra el nuevo HEAD. Para N altas en un
+      mismo commit, emite los N recibos contra el mismo HEAD padre antes de
+      commitear.
       Comprueba el rc real del comando (por ejemplo, con
       `scripts/tools/run_and_exit.py`) y lee el JSON desde `<ruta>`. El stdout de
       `--emit-recibo` no se captura por `run_and_exit`: su ultima linea es el
@@ -198,6 +204,7 @@ python scripts/tools/run_and_exit.py --tail 20 -- python scripts/backlog_db_comp
     --candidato-id WOT-2026-XXXXx \
     --veredicto NUEVA \
     --row-text "| Media | WOT-2026-XXXXx | titulo | ..." \
+    --corpus-rev HEAD \
     --backlog .agent/collaboration/backlog.md \
     --archive .agent/collaboration/_archive/backlog_done.md \
     --git-root <repo_del_alta> \
@@ -238,6 +245,7 @@ python scripts/tools/run_and_exit.py --tail 20 -- python scripts/backlog_db_comp
     --candidato-id WOT-2026-XXXXx \
     --veredicto NUEVA \
     --row-text "| Media | WOT-2026-XXXXx | titulo | ... |" \
+    --corpus-rev HEAD \
     --ficha .agent/collaboration/FICHA_WOT-2026-XXXXx.md \
     --backlog .agent/collaboration/backlog.md \
     --git-root . \
