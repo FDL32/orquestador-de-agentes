@@ -4,6 +4,8 @@ import ast
 import re
 from pathlib import Path
 
+import pytest
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BUS_DIR = PROJECT_ROOT / "bus"
@@ -21,6 +23,11 @@ ALLOWED_SCRIPTS_IMPORTS = {
     # invocacion NATURAL (scripts/check_role_models_distinct.py docstring).
     # Sin dependencia inversa: solo importa stdlib + agents_config.
     "scripts.check_role_models_distinct",
+    # WOT-2026-027v/027w: bus/payload_redaction.py:17 usa
+    # cp.REDACTION_PATTERNS (l.106) y cp._is_pii_placeholder (l.87).
+    # Sin ciclo: scripts/classify_publication.py tiene 0 imports de proyecto,
+    # solo stdlib + tomllib/tomli.
+    "scripts.classify_publication",
 }
 
 
@@ -56,7 +63,7 @@ def _find_scripts_imports_in_bus() -> dict[Path, set[str]]:
 
 
 def test_bus_only_imports_allowed_scripts_seam() -> None:
-    """bus/ may import scripts.discover_skills, but nothing else from scripts."""
+    """bus/ may import only explicitly declared scripts seams."""
     imports_by_file = _find_scripts_imports_in_bus()
 
     unexpected = {
@@ -84,3 +91,29 @@ def test_bus_has_no_dynamic_scripts_imports() -> None:
             assert not re.search(pattern, source), (
                 f"Dynamic scripts import found in {path}: pattern={pattern!r}"
             )
+
+
+def test_undeclared_scripts_import_in_bus_still_fails(tmp_path: Path) -> None:
+    """Undeclared scripts imports fail while declared seams remain accepted."""
+    synthetic_bus = tmp_path / "bus"
+    synthetic_bus.mkdir()
+    source_path = synthetic_bus / "synthetic.py"
+    original_bus_dir = BUS_DIR
+
+    try:
+        source_path.write_text(
+            "import scripts.ensemble_dispatch\n",
+            encoding="utf-8",
+        )
+        globals()["BUS_DIR"] = synthetic_bus
+
+        with pytest.raises(AssertionError):
+            test_bus_only_imports_allowed_scripts_seam()
+
+        source_path.write_text(
+            "import scripts.classify_publication\n",
+            encoding="utf-8",
+        )
+        test_bus_only_imports_allowed_scripts_seam()
+    finally:
+        globals()["BUS_DIR"] = original_bus_dir
