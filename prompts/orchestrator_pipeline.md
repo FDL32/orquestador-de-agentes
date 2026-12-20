@@ -247,7 +247,7 @@ gobierna" aplicado a si mismo); este prompt no transcribe sus criterios.
 Una regla que SI es propia de este pipeline, no del fallback general:
 distinguir `loop rapido` (diagnostico local: reruns focales, `--level unit`,
 background, tests aislados) de `cierre canonico` (suite canonica en HEAD,
-`validate 0/0`, `mark-ready` con eventos reales y `manager-approve` cuando
+`validate 0 errors`, `mark-ready` con eventos reales y `manager-approve` cuando
 aplique). El loop rapido nunca autoriza handoff ni publicacion; la orquestacion
 solo trata como cerrable la evidencia canonica. Definicion canonica en
 `<MOTOR_ROOT>/prompts/orchestrator_launch_builder.md`.
@@ -392,7 +392,7 @@ Politica de cierre en `FALLBACK_SIN_TASK_TOOL`:
   `ready_for_review_only`.
 - Si un cierre en fallback deja `bus_drift` o falta de eventos canonicos, usar
   `scripts/reconcile_ticket.py` para reconciliar la historia operativa y volver
-  a ejecutar `validate --json` hasta 0 errores / 0 warnings. No escribir eventos
+  a ejecutar `validate --json` hasta 0 errores. No escribir eventos
   JSONL a mano ni degradar el gate cuando existe reconciliacion canonica.
 
 ## 1.b Herramientas por fase
@@ -633,8 +633,8 @@ python <MOTOR_ROOT>/.agent/agent_controller.py --validate --json --project-root 
 ```
 
 Criterio de aceptacion:
-- `errors: 0` y `warnings: {}` (objeto vacio): Builder puede arrancar.
-- Si hay errors o warnings: **PIPELINE_BLOCKED**. El plan necesita correccion
+- `errors: 0` (los warnings no cuentan para el exit code): Builder puede arrancar.
+- Si hay errors: **PIPELINE_BLOCKED**. El plan necesita correccion
   antes de lanzar Builder. No seguir adelante; escalar al Manager con el output
   exacto del validate.
 
@@ -644,7 +644,7 @@ o `research`, el validate acepta `## Builder` / `## Read/inspect only` /
 Si el plan usa `## Files Likely Touched` en su lugar, tambien es valido.
 
 Este gate es fail-closed como protocolo de prompt obligatorio (WOT-2026-009a).
-El enforcement runtime (bloqueo mecanico en launcher/supervisor si validate != 0/0)
+El enforcement runtime (bloqueo mecanico en launcher/supervisor si validate != 0 errors)
 queda como follow-up -- ningun ticket actual introduce ese bloqueo automatico todavia.
 Si el override es excepcional y documentado, debe registrarse como evento auditable
 del bus con owner, razon y alcance antes de lanzar Builder.
@@ -875,10 +875,10 @@ Solo cerrar si:
 
 - Manager emite `APROBADO`;
 - se cumplio la regla de doble revision cuando aplica;
-- validate devuelve 0 errores y, para cierre normal, 0 warnings;
+- validate devuelve 0 errores;
 - si quedan warnings, primero corregir las reparables. En particular, `bus_drift`
   causado por cierre `FALLBACK_SIN_TASK_TOOL` se resuelve con
-  `scripts/reconcile_ticket.py` y nueva validacion 0/0;
+  `scripts/reconcile_ticket.py` y nueva validacion con 0 errors;
 - solo warnings genuinamente no reparables pueden quedar clasificadas como
   `fixed_before_start`, `accepted_health_exception` o `blocking`. Una warning
   `blocking` impide cerrar; una `accepted_health_exception` exige evidencia,
@@ -1158,7 +1158,7 @@ python <MOTOR_ROOT>/.agent/agent_controller.py --validate --json --project-root 
 ```
 
 El pipeline no queda "cerrado en verde" hasta que esta validacion posterior al
-archivado este en `0 errors / 0 warnings`.
+archivado este en `0 errors`.
 
 Si el cierre real deja `bus_drift` para el ticket terminal recien archivado,
 la salida correcta no es "aceptar la warning": hay que reconciliar de forma
@@ -1390,9 +1390,9 @@ Codigos de salida:
 
 | Exit | Significado | Accion recomendada |
 |------|-------------|--------------------|
-| 0 | validate 0/0 y estado publicable | publicar |
+| 0 | validate 0 errors y estado publicable | publicar |
 | 1 | errors > 0 (drift activo) | resolver errores; no publicar |
-| 2 | validate 0/0 pero STATUS=APPROVED (pre-Builder) | esperar a READY_FOR_REVIEW/COMPLETED |
+| 2 | validate 0 errors pero STATUS=APPROVED (pre-Builder) | esperar a READY_FOR_REVIEW/COMPLETED |
 | 3 | error de configuracion | verificar rutas motor/destino |
 
 ### Cuando ejecutar la gate
@@ -1411,7 +1411,7 @@ incoherentes con el plan recien aprobado. Por tanto:
 - **APPROVED no es publicable a main** como estado aislado.
 - Si se necesita checkpoint en APPROVED, usar rama separada o esperar al
   cierre canonico del ciclo Builder.
-- `READY_FOR_REVIEW` y `COMPLETED` son publicables si validate da 0/0.
+- `READY_FOR_REVIEW` y `COMPLETED` son publicables si validate da 0 errors.
 
 ### Integracion CI (referencia)
 

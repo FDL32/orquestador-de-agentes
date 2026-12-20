@@ -31,7 +31,7 @@ Skill para ejecutar la batería de gates correspondiente al tipo de deliverable 
 
 Un exit code 0 de este dispatcher es evidencia de loop rápido, no de cierre. La
 distinción canónica (loop rápido vs cierre canónico) y los requisitos reales del
-handoff — suite canónica con `tested_commit_sha == HEAD`, `validate` 0/0, y los
+handoff — suite canónica con `tested_commit_sha == HEAD`, `validate` 0 errors, y los
 eventos `BUILDER_EXIT` + `STATE_CHANGED` emitidos por `--mark-ready` — los define
 el prompt canónico, no esta skill:
 

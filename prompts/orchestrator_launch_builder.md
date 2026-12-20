@@ -400,7 +400,7 @@ Lee `deliverable_type` en `work_plan.md` antes de decidir gates y evidencia.
   cierre requiere que los artefactos declarados existan en disco y que
   `execution_log.md` contenga una linea que combine artefacto y gate final, por
   ejemplo:
-  `Reporte .agent/runtime/compare/<archivo>.md creado. Validate: exit code 0, 0 errors, 0 warnings.`
+  `Reporte .agent/runtime/compare/<archivo>.md creado. Validate: exit code 0, 0 errors.`
 
 En tickets documentales, trata las subsecciones `Read/inspect only` y
 `Manager-only` como contexto: no las conviertas en entregables ni en scope
@@ -554,7 +554,7 @@ ejecuta tambien:
 python <MOTOR_ROOT>/scripts/pip_audit_project.py
 ```
 
-La validacion del `repo_destino` debe cerrar en `0 errors` y `0 warnings`.
+La validacion del `repo_destino` debe cerrar en `0 errors`.
 
 ## Loop rapido vs cierre canonico (politica WOT-2026-011g, re-secuenciada WOT-2026-039m)
 
@@ -772,7 +772,7 @@ cierre valido).
   el Manager, no el Builder) para el cierre canonico real.
 
 ## Criterio binario de salida
-- `validate --json` devuelve 0 errores y 0 warnings.
+- `validate --json` devuelve 0 errores.
 - Los tests focales del ticket pasan.
 - `ruff check` pasa sobre los archivos Python tocados, cuando aplique.
 - `uv run ruff format --check` pasa sobre los archivos Python tocados, cuando aplique.

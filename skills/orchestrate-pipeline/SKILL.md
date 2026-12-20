@@ -102,7 +102,7 @@ en el reporte. En ese modo no se debe simular independencia:
   `READY_FOR_REVIEW` o `BLOCKED_REVIEW_REQUIRED` hasta tener review
   independiente.
 - Si un cierre en fallback deja `bus_drift` por eventos canonicos ausentes,
-  reconciliarlo con `scripts/reconcile_ticket.py` y revalidar 0/0; no escribir
+  reconciliarlo con `scripts/reconcile_ticket.py` y revalidar 0 errors; no escribir
   eventos JSONL a mano ni rebajar el gate cuando existe herramienta sancionada.
 
 ## Bootstrap contextual

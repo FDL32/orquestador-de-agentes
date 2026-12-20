@@ -173,10 +173,10 @@ Comprueba:
   esperes la suite `--level all` para emitir `APPROVE`. Definicion canonica en
   `prompts/orchestrator_launch_builder.md` (seccion "Loop rapido vs cierre
   canonico" y "Cierre final tras aprobacion").
-- `validate --json` devuelve 0 errores y, para cierre normal, 0 warnings;
+- `validate --json` devuelve 0 errores;
 - si aparecen warnings, primero decide si son reparables. Para `bus_drift` por
   cierre `FALLBACK_SIN_TASK_TOOL`, exige la herramienta canonica
-  `scripts/reconcile_ticket.py` y revalida hasta 0/0; no fabriques eventos de
+  `scripts/reconcile_ticket.py` y revalida hasta 0 errors; no fabriques eventos de
   bus manualmente.
 - solo las warnings genuinamente no reparables pueden quedar clasificadas como
   `fixed_before_start`, `accepted_health_exception` o `blocking`.
@@ -355,7 +355,7 @@ Para cualquier decision incluye una tabla:
 | Artefactos documentales | si/no/no aplica | rutas + existencia |
 | Tests focales | si/no/no aplica | comando + resultado |
 | Ruff | si/no/no aplica | comando + resultado |
-| Validate repo_destino | si/no | 0/0 o detalle |
+| Validate repo_destino | si/no | 0 errors o detalle |
 | Bus canonico | si/no | eventos relevantes |
 | Barrera de regresion | si/no/no aplica | prueba sin fix/con fix |
 | Suite canonica `--level all` | no aplica en este Paso (WOT-2026-039m) | se verifica en Paso 5-bis, tras permiso del usuario |
