@@ -2270,17 +2270,22 @@
         "tier": "flash",
         "generation": 2,
         "source": "https://openrouter.ai/deepseek/deepseek-v4.1-flash",
-        "nivel": "base",
+        "nivel": "medio",
         "esfuerzo": "maximo",
         "acceso": "gratuito",
         "presupuesto": "gratuito_limite",
         "limite": 1000,
-        "uso_maximo": "base",
-        "nivel_decidido_por": "WOT-2026-221b: decision de registro v2",
+        "uso_maximo": "medio",
+        "nivel_decidido_por": "orden del usuario 2026-12-19, messageId 10782394-ab0e-4324-a228-897a54724c9b: BA261 a nivel medio",
         "niveles": [
-          "base"
+          "medio"
         ],
-        "nivel_max": "base"
+        "nivel_max": "medio",
+        "contexto": {
+          "ventana": 200000,
+          "salto": 170000,
+          "salida_max": 32000
+        }
       },
       "BA262": {
         "backend": "opencode",
@@ -3155,7 +3160,7 @@
       "BA261": {
         "procedencia": "registro v2; informativo",
         "fecha": "2026-11-22",
-        "nivel_decidido_por": "WOT-2026-221b: decision de registro v2"
+        "nivel_decidido_por": "orden del usuario 2026-12-19, messageId 10782394-ab0e-4324-a228-897a54724c9b: BA261 a nivel medio"
       },
       "BA262": {
         "procedencia": "registro v2; informativo",
@@ -3641,9 +3646,15 @@
     "tr.triador": {
       "candidatos": [
         {
+          "backend_key": "BA261",
+          "orden": {
+            "messageId": "10782394-ab0e-4324-a228-897a54724c9b"
+          }
+        },
+        {
           "backend_key": "BA256",
           "orden": {
-            "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
+            "messageId": "dd9e41c6-5ce5-4f8f-a3f7-19fa689583c5"
           }
         },
         {
@@ -3683,15 +3694,21 @@
         }
       ],
       "orden": {
-        "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
+        "messageId": "10782394-ab0e-4324-a228-897a54724c9b"
       }
     },
     "tr.escritor": {
       "candidatos": [
         {
+          "backend_key": "BA261",
+          "orden": {
+            "messageId": "10782394-ab0e-4324-a228-897a54724c9b"
+          }
+        },
+        {
           "backend_key": "BA256",
           "orden": {
-            "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
+            "messageId": "dd9e41c6-5ce5-4f8f-a3f7-19fa689583c5"
           }
         },
         {
@@ -3731,7 +3748,7 @@
         }
       ],
       "orden": {
-        "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
+        "messageId": "10782394-ab0e-4324-a228-897a54724c9b"
       }
     },
     "tr.revisor": {

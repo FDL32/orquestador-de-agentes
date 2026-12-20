@@ -116,12 +116,12 @@ def _record_candidate(
 
 
 def test_q01_tr_triador_resuelve_deepseek_flash():
-    """q-01: el triador es el escritor (mismo puesto, DeepSeek flash BA256; orden 295188af del 2026-12-08, inversion escritor/revisor) y no resuelve a Claude."""
+    """q-01: el triador es BA261 por orden del usuario 2026-12-19 (messageId 10782394-ab0e-4324-a228-897a54724c9b); tr.escritor es el alias y resuelve igual, sin caer a Claude."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
     keys = document["ensemble_registry"]["backend_keys"]
     result = resolver.resolve(assignments, "tr.triador", keys)
     escritor = resolver.resolve(assignments, "tr.escritor", keys)
-    assert result["info"]["backend_key"] == escritor["info"]["backend_key"] == "BA256"
+    assert result["info"]["backend_key"] == escritor["info"]["backend_key"] == "BA261"
     assert result["info"]["familia"] != "claude"
 
 
@@ -131,7 +131,7 @@ def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
     result = resolver.resolve(
         assignments, "tr.escritor", document["ensemble_registry"]["backend_keys"]
     )
-    assert result["info"]["backend_key"] == "BA256"
+    assert result["info"]["backend_key"] == "BA261"
     assert resolver.PUESTOS.index("tr.escritor") > resolver.PUESTOS.index("tr.triador")
 
     declaration = _tr_declaration()
@@ -557,3 +557,69 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
     if "tr.escritor" in puestos:
         assert cell["escritor"].startswith("deepseek ")
     assert json.loads(registry.read_text(encoding="utf-8")) == {"sessions": []}
+
+
+def test_q18_ba261_nivel_medio_y_orden_triador_229k():
+    """q-18: BA261 queda en nivel medio y encabeza TR por la orden 229k."""
+    MID_BA261 = "10782394-ab0e-4324-a228-897a54724c9b"  # noqa: N806
+    MID_BA256 = "dd9e41c6-5ce5-4f8f-a3f7-19fa689583c5"  # noqa: N806
+    document, assignments = resolver.load_declaration(CONFIG_PATH)
+    registry = document["ensemble_registry"]
+    backend_keys = registry["backend_keys"]
+    ba261 = backend_keys["BA261"]
+
+    assert ba261["nivel"] == ba261["uso_maximo"] == ba261["nivel_max"] == "medio"
+    assert ba261["niveles"] == ["medio"]
+    assert ba261["esfuerzo"] == "maximo"
+    assert ba261["acceso"] == "gratuito"
+    assert ba261["presupuesto"] == "gratuito_limite"
+    assert ba261["limite"] == 1000
+    assert ba261["status"] == "active"
+    assert ba261["backend"] == "opencode"
+    assert ba261["model"] == "opencode/deepseek-v4.1-flash-free"
+    assert MID_BA261 in ba261["nivel_decidido_por"]
+    assert (
+        registry["precios"]["BA261"]["nivel_decidido_por"]
+        == ba261["nivel_decidido_por"]
+    )
+
+    triador = assignments["tr.triador"]
+    assert len(triador["candidatos"]) == 4
+    assert triador["candidatos"][0] == {
+        "backend_key": "BA261",
+        "orden": {"messageId": MID_BA261},
+    }
+    assert triador["candidatos"][1] == {
+        "backend_key": "BA256",
+        "orden": {"messageId": MID_BA256},
+    }
+    assert triador["candidatos"][2]["instanceId"] == "claudeAgent_alvarovans"
+    assert triador["candidatos"][3]["instanceId"] == "claudeAgent"
+    assert triador["orden"] == {"messageId": MID_BA261}
+    assert assignments["tr.escritor"] == triador
+
+    resolved = resolver.resolve(assignments, "tr.triador", backend_keys)
+    assert resolved["info"]["backend_key"] == "BA261"
+    assert resolved["orden"] == MID_BA261
+    assert assignments["tr.revisor"]["orden"]["messageId"].startswith("295188af")
+
+    coverage = registry["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][
+        "backend_keys"
+    ]
+    assert coverage == resolver.derive_eligible(assignments, document)
+    assert "BA261" in coverage
+
+    assert ba261["contexto"] == {
+        "ventana": 200000,
+        "salto": 170000,
+        "salida_max": 32000,
+    }
+    assert len(backend_keys) == 83
+    assert sum("contexto" in value for value in backend_keys.values()) == 1
+
+    mutated = copy.deepcopy(ba261)
+    mutated["nivel"] = "base"
+    with pytest.raises(AssertionError):
+        assert (
+            mutated["nivel"] == mutated["uso_maximo"] == mutated["nivel_max"] == "medio"
+        )
