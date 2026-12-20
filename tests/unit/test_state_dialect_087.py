@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from bus.state_dialect import StateProjection, parse_state_projection
@@ -274,3 +274,152 @@ def _write_state(tmp_path, content: str):
     state_path.parent.mkdir(parents=True)
     state_path.write_text(content, encoding="utf-8")
     return tmp_path
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "ACTIVE_TICKET: WOT-2026-045e\nSTATUS: IN_PROGRESS\n",
+        "- **Plan Activo:** WOT-2026-045e\n- **Estado actual:** IN_PROGRESS\n",
+        "# State - WOT-2026-045e\nEstado actual: IN_PROGRESS\n",
+        "# STATE - Snapshot Operativo\n"
+        "- **ID:** WOT-2026-045e\n"
+        "- **Estado actual:** IN_PROGRESS\n",
+    ],
+)
+def test_builder_relaunch_detects_all_ticket_mismatches(tmp_path, content: str) -> None:
+    from bus.builder_relaunch import _verify_relaunch_topology
+
+    collab = tmp_path / ".agent" / "collaboration"
+    runtime = tmp_path / ".agent" / "runtime"
+    collab.mkdir(parents=True)
+    (runtime / "events").mkdir(parents=True)
+    (collab / "work_plan.md").write_text("work plan\n", encoding="utf-8")
+    (collab / "TURN.md").write_text("turn\n", encoding="utf-8")
+    state_path = collab / "STATE.md"
+    state_path.write_text(content, encoding="utf-8")
+
+    valid, message = _verify_relaunch_topology(
+        tmp_path,
+        collab,
+        runtime,
+        state_path,
+        collab / "TURN.md",
+        collab / "work_plan.md",
+        "WOT-2026-100a",
+    )
+
+    assert not valid
+    assert "Ticket mismatch" in message
+    assert "WOT-2026-045e" in message
+
+
+def test_builder_relaunch_preserves_raw_sentinel_mismatch(tmp_path) -> None:
+    from bus.builder_relaunch import _verify_relaunch_topology
+
+    collab = tmp_path / ".agent" / "collaboration"
+    runtime = tmp_path / ".agent" / "runtime"
+    collab.mkdir(parents=True)
+    (runtime / "events").mkdir(parents=True)
+    (collab / "work_plan.md").write_text("work plan\n", encoding="utf-8")
+    (collab / "TURN.md").write_text("turn\n", encoding="utf-8")
+    state_path = collab / "STATE.md"
+    state_path.write_text("ACTIVE_TICKET: -\nSTATUS: IDLE\n", encoding="utf-8")
+
+    valid, message = _verify_relaunch_topology(
+        tmp_path,
+        collab,
+        runtime,
+        state_path,
+        collab / "TURN.md",
+        collab / "work_plan.md",
+        "WOT-2026-100a",
+    )
+
+    assert not valid
+    assert "STATE.md says -" in message
+
+
+def test_builder_relaunch_allows_missing_state_projection(tmp_path) -> None:
+    from bus.builder_relaunch import _verify_relaunch_topology
+
+    collab = tmp_path / ".agent" / "collaboration"
+    runtime = tmp_path / ".agent" / "runtime"
+    collab.mkdir(parents=True)
+    (runtime / "events").mkdir(parents=True)
+    work_plan = collab / "work_plan.md"
+    turn = collab / "TURN.md"
+    work_plan.write_text("work plan\n", encoding="utf-8")
+    turn.write_text("turn\n", encoding="utf-8")
+
+    assert _verify_relaunch_topology(
+        tmp_path, collab, runtime, collab / "STATE.md", turn, work_plan, "WOT-2026-100a"
+    ) == (True, "")
+
+
+def test_agent_controller_bootstrap_mismatch_reads_legacy_state() -> None:
+    import agent_controller
+
+    result = agent_controller._check_bootstrap_mismatch(
+        "**ID:** WOT-2026-100a\n",
+        "- **Plan Activo:** WOT-2026-045e\n- **Estado actual:** IN_PROGRESS\n",
+    )
+
+    assert len(result) == 1
+    assert "WOT-2026-045e" in result[0]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "STATUS: COMPLETED\n",
+        "- **Estado actual:** COMPLETED\n",
+        "Estado actual: COMPLETED\n",
+        "# STATE - Snapshot Operativo\n"
+        "- **ID:** WOT-2026-100a\n"
+        "- **Estado actual:** COMPLETED\n",
+    ],
+)
+def test_agent_controller_terminal_status_reads_all_dialects(content: str) -> None:
+    import agent_controller
+
+    assert agent_controller._state_status_is_terminal(content)
+
+
+@pytest.mark.parametrize(
+    "content", ["STATUS: IN_PROGRESS\n", "", "Plan Activo: WOT-2026-100a\n"]
+)
+def test_agent_controller_terminal_status_rejects_non_terminal_or_absent(
+    content: str,
+) -> None:
+    import agent_controller
+
+    assert not agent_controller._state_status_is_terminal(content)
+
+
+def test_agent_controller_projection_consistency_reads_legacy_status(
+    monkeypatch, tmp_path
+) -> None:
+    import agent_controller
+
+    event = MagicMock()
+    event.to_dict.return_value = {
+        "event_type": "STATE_CHANGED",
+        "payload": {"to_state": "COMPLETED"},
+    }
+    fake_bus = MagicMock()
+    fake_bus.read_events.return_value = [event]
+    state_file = tmp_path / "STATE.md"
+    exec_log = tmp_path / "execution_log.md"
+    state_file.write_text(
+        "- **Plan Activo:** WOT-2026-100a\n- **Estado actual:** COMPLETED\n",
+        encoding="utf-8",
+    )
+    exec_log.write_text("- **Estado:** COMPLETED\n", encoding="utf-8")
+    monkeypatch.setattr(agent_controller, "BUS_AVAILABLE", True)
+    monkeypatch.setattr(agent_controller, "event_bus", fake_bus)
+    monkeypatch.setattr(agent_controller, "STATE_FILE", state_file)
+    monkeypatch.setattr(agent_controller, "EXEC_LOG", exec_log)
+
+    assert agent_controller._assert_bus_projection_consistency("WOT-2026-100a") == []
+    assert not hasattr(agent_controller, "_STATE_STATUS_RE")

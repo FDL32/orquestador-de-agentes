@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +23,7 @@ from .builder_locks import (
     bus_cleanup_builder_session,
 )
 from .event_bus import EventBus
+from .state_dialect import parse_state_projection
 
 
 _BUILDER_START_VERIFY_TIMEOUT_ENV = "BUILDER_START_VERIFY_TIMEOUT_SECONDS"
@@ -150,15 +150,13 @@ def _verify_relaunch_topology(  # noqa: C901
     if state_path_file.exists():
         try:
             state_content = state_path_file.read_text(encoding="utf-8")
-            match = re.search(r"ACTIVE_TICKET:\s*(\S+)", state_content)
-            if match:
-                artifact_ticket = match.group(1)
-                if artifact_ticket != ticket_id:
-                    return (
-                        False,
-                        f"Ticket mismatch: STATE.md says {artifact_ticket} "
-                        f"but relaunching for {ticket_id}",
-                    )
+            artifact_ticket = parse_state_projection(state_content).ticket
+            if artifact_ticket is not None and artifact_ticket != ticket_id:
+                return (
+                    False,
+                    f"Ticket mismatch: STATE.md says {artifact_ticket} "
+                    f"but relaunching for {ticket_id}",
+                )
         except OSError:
             pass
 

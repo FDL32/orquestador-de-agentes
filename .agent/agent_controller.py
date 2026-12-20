@@ -52,6 +52,7 @@ import closure_invariants  # noqa: E402 - sibling module in .agent/
 import motor_checkpoint  # noqa: E402 - sibling module in .agent/
 import scope_gate  # noqa: E402 - sibling module in .agent/
 import state_validation  # noqa: E402 - sibling module in .agent/
+from bus.state_dialect import parse_state_projection  # noqa: E402
 from bus.ticket_id import extract_all_ticket_ids  # noqa: E402
 from runtime.project_root import (  # noqa: E402
     get_agent_dir,
@@ -4736,8 +4737,7 @@ def _check_bootstrap_mismatch(plan_content: str, state_content: str) -> list[str
         lands (errors vs warnings).
     """
     plan_ticket = get_plan_id(plan_content)
-    state_match = re.search(r"ACTIVE_TICKET:\s*(\S+)", state_content)
-    state_ticket = state_match.group(1) if state_match else None
+    state_ticket = parse_state_projection(state_content).ticket
     if is_invalid_plan_id(plan_ticket) or is_invalid_plan_id(state_ticket):
         return []
     if plan_ticket == state_ticket:
@@ -6658,9 +6658,7 @@ def _assert_bus_projection_consistency(ticket_id: str) -> list[str]:
     state_content = read_file(STATE_FILE)
     exec_log_content = read_file(EXEC_LOG)
 
-    state_md_state = (
-        get_status(state_content, "**Estado actual:**") if state_content else "UNKNOWN"
-    )
+    state_md_state = parse_state_projection(state_content or "").status or "UNKNOWN"
     exec_log_state = (
         get_status(exec_log_content, "**Estado:**") if exec_log_content else "UNKNOWN"
     )
@@ -7237,9 +7235,6 @@ def _refresh_session_tracker_after_close() -> None:
         pass
 
 
-_STATE_STATUS_RE = re.compile(r"^STATUS:\s*(\S+)\s*$", re.MULTILINE)
-
-
 def _state_status_is_terminal(state_content: str) -> bool:
     """True si el CAMPO ``STATUS:`` de STATE.md declara un estado terminal.
 
@@ -7271,8 +7266,8 @@ def _state_status_is_terminal(state_content: str) -> bool:
     TicketState, asi que un ticket cerrado como SUPERSEDED o BLOCKED_FINAL
     (terminales IRREVERSIBLES por diseno) volveria a correr el closeout entero.
     """
-    match = _STATE_STATUS_RE.search(state_content or "")
-    if match is None:
+    status = parse_state_projection(state_content or "").status
+    if status is None:
         return False
     try:
         from bus.state_machine import is_terminal_state
@@ -7286,7 +7281,7 @@ def _state_status_is_terminal(state_content: str) -> bool:
         # terminalidad, asi que el closeout CORRE (direccion segura).
         return False
 
-    return is_terminal_state(match.group(1).strip())
+    return is_terminal_state(status)
 
 
 def _handle_session_close(  # noqa: C901 - delegation handler with flag building
