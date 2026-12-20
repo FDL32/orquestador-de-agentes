@@ -344,6 +344,79 @@ def _patch_unrelated_presuite_steps(monkeypatch, *real_command_fragments: str) -
     monkeypatch.setattr(check_presuite, "_run", selective_run)
 
 
+def _patch_admission_step_dependencies(
+    monkeypatch, calls: list[dict], *, ps4_rc: int
+) -> None:
+    """Keep the PS production map real while isolating admission outcomes.
+
+    Before: PS has one destination admission wrapper whose return code controls
+        whether the expensive PS2 and PS8 checks may run.
+    During: replace unrelated observations and capture subprocess environments.
+    After: tests can assert the exact fail-fast and SKIP contracts.
+    """
+    monkeypatch.setattr(
+        check_presuite, "_ps0a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *args: (0, "ok"))
+    monkeypatch.setattr(
+        check_presuite, "_ps2_pre_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps3_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps6a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps6b_observation", lambda *args, **kwargs: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps10_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps11_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *args: (0, "ok", 0.0))
+
+    def fake_prepush(*args):
+        calls.append({"kind": "prepush", "args": args})
+        return 0, "prepush ok", 0.1
+
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", fake_prepush)
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("Decision", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_receipt_verify",
+        lambda *args, **kwargs: type("Receipt", (), {"ok": True, "reason": "ok"})(),
+    )
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda *_: "origin/main..HEAD")
+
+    def fake_run(argv, cwd, env=None):
+        rendered = " ".join(str(item) for item in argv)
+        if "check_backlog_admission_hook.py" in rendered:
+            calls.append({"kind": "admission", "argv": argv, "cwd": cwd, "env": env})
+            return ps4_rc, f"PS4 rc={ps4_rc}", 0.2
+        if "pre_commit" in rendered:
+            calls.append({"kind": "precommit", "argv": argv, "cwd": cwd, "env": env})
+            return 0, "pre-commit ok", 0.3
+        calls.append({"kind": "other", "argv": argv, "cwd": cwd, "env": env})
+        return 0, "other ok", 0.0
+
+    monkeypatch.setattr(check_presuite, "_run", fake_run)
+
+
 def test_ps6a_reads_the_existing_motor_range_without_mutation(tmp_path, monkeypatch):
     """Before: PS owns a remote-to-HEAD range.
     During: PS6a asks Git to read exactly that range.
@@ -3218,6 +3291,258 @@ def test_ps4_invokes_destination_hook_with_no_extra_argv(tmp_path, monkeypatch):
     assert invocation == {"argv": [], "cwd": str(root)}
 
 
+@pytest.mark.parametrize("ps4_rc", [1, 2])
+def test_destination_ps4_fail_fast_skips_precommit_and_prepush(
+    tmp_path, monkeypatch, ps4_rc
+):
+    """c-01: every non-zero PS4 result blocks the expensive PS2 and PS8 calls."""
+    calls = []
+    _patch_admission_step_dependencies(monkeypatch, calls, ps4_rc=ps4_rc)
+
+    rc = check_presuite.run_ps(
+        "destino",
+        tmp_path,
+        ROOT,
+        "a" * 40,
+        tmp_path / "evidence",
+        {"pipeline_id": "wot-2026-578a"},
+    )
+
+    assert rc == 1
+    assert [item for item in calls if item["kind"] == "precommit"] == []
+    assert [item for item in calls if item["kind"] == "prepush"] == []
+    assert (tmp_path / "evidence" / "ps-result-v1.json").exists()
+
+
+def test_destination_ps4_green_runs_precommit_and_prepush_once(tmp_path, monkeypatch):
+    """c-01 control: green PS4 permits exactly one PS2 and one PS8 execution."""
+    calls = []
+    _patch_admission_step_dependencies(monkeypatch, calls, ps4_rc=0)
+
+    assert (
+        check_presuite.run_ps(
+            "destino",
+            tmp_path,
+            ROOT,
+            "a" * 40,
+            tmp_path / "evidence",
+            {"pipeline_id": "wot-2026-578a"},
+        )
+        == 0
+    )
+    sidecar = json.loads(
+        (tmp_path / "evidence" / "ps-result-v1.json").read_text(encoding="utf-8")
+    )
+    assert len(sidecar["steps"]) == 16
+    assert sidecar["verdict"] == "GREEN"
+    assert len([item for item in calls if item["kind"] == "admission"]) == 1
+    assert len([item for item in calls if item["kind"] == "precommit"]) == 1
+    assert len([item for item in calls if item["kind"] == "prepush"]) == 1
+
+
+@pytest.mark.parametrize("inherited_skip", ["foo,bar", None])
+def test_destination_ps4_green_replaces_skip_without_losing_other_environment(
+    tmp_path, monkeypatch, inherited_skip
+):
+    """c-02: destination PS2 gets only the admission hook skip and keeps KEEP."""
+    calls = []
+    _patch_admission_step_dependencies(monkeypatch, calls, ps4_rc=0)
+    monkeypatch.setenv("KEEP", "1")
+    if inherited_skip is None:
+        monkeypatch.delenv("SKIP", raising=False)
+    else:
+        monkeypatch.setenv("SKIP", inherited_skip)
+
+    observations = check_presuite._step_commands(
+        "destino", tmp_path, ROOT, "a" * 40, {"pipeline_id": "wot-2026-578a"}
+    )
+
+    precommit = [item for item in calls if item["kind"] == "precommit"]
+    admissions = [item for item in calls if item["kind"] == "admission"]
+    assert observations["PS4"][0] == 0
+    assert len(precommit) == 1
+    assert len(admissions) == 1
+    assert precommit[0]["env"]["SKIP"] == "check-backlog-admission"
+    assert "foo" not in precommit[0]["env"]["SKIP"]
+    assert "bar" not in precommit[0]["env"]["SKIP"]
+    assert precommit[0]["env"]["KEEP"] == "1"
+
+
+def test_motor_precommit_keeps_inherited_skip_environment(tmp_path, monkeypatch):
+    """c-02 control: motor PS2 receives no destination-only environment override."""
+    calls = []
+    _patch_admission_step_dependencies(monkeypatch, calls, ps4_rc=0)
+    monkeypatch.setenv("SKIP", "foo,bar")
+
+    check_presuite._step_commands("motor", tmp_path, ROOT, "a" * 40)
+
+    precommit = [item for item in calls if item["kind"] == "precommit"]
+    assert len(precommit) == 1
+    assert precommit[0]["env"] is None
+    assert [item for item in calls if item["kind"] == "admission"] == []
+
+
+@pytest.mark.parametrize("ps4_rc", [0, 1, 2])
+def test_ps4_is_read_only_exact_wrapper_and_fail_closed(tmp_path, monkeypatch, ps4_rc):
+    """c-03: PS4 has exact argv/cwd, and only rc zero continues the sequence."""
+    calls = []
+    _patch_admission_step_dependencies(monkeypatch, calls, ps4_rc=ps4_rc)
+    before = {path.relative_to(tmp_path) for path in tmp_path.rglob("*")}
+
+    observations = check_presuite._step_commands(
+        "destino", tmp_path, ROOT, "a" * 40, {"pipeline_id": "wot-2026-578a"}
+    )
+
+    after = {path.relative_to(tmp_path) for path in tmp_path.rglob("*")}
+    admission = [item for item in calls if item["kind"] == "admission"]
+    assert len(admission) == 1
+    assert admission[0]["argv"] == [
+        sys.executable,
+        str(tmp_path / "scripts" / "check_backlog_admission_hook.py"),
+    ]
+    assert admission[0]["cwd"] == tmp_path
+    assert before == after
+    assert observations["PS4"][0] == ps4_rc
+    if ps4_rc == 0:
+        assert len([item for item in calls if item["kind"] == "precommit"]) == 1
+    else:
+        assert observations["PS2"] == (
+            3,
+            f"OMITIDO: fail-fast PS4 rc={ps4_rc}",
+            0.0,
+        )
+        assert observations["PS8"] == (
+            3,
+            f"OMITIDO: fail-fast PS4 rc={ps4_rc}",
+            0.0,
+        )
+
+
+def test_close_pipeline_orders_ps_before_s_and_stops_before_verify_suite(
+    tmp_path, monkeypatch
+):
+    """c-04: a red PS destination prevents the suite seal phase from running."""
+    module = _load_close_pipeline()
+    assert module.PHASE_ORDER.index("PS") < module.PHASE_ORDER.index("S")
+    state_path = tmp_path / "state.json"
+    state = {
+        "pipeline_id": "wot-2026-578a",
+        "project_root": str(tmp_path),
+        "state_path": str(state_path),
+        "sha_by_repo": {"motor": "a" * 40, "destino": "b" * 40},
+        "phases": {},
+        "evidence": {},
+        "write_budget_bytes": 100_000,
+        "write_budget_used": 0,
+    }
+    context = module._make_context(
+        tmp_path / "destino", tmp_path / "motor", "wot-2026-578a", state_path
+    )
+    phases = []
+    verify_calls = []
+    monkeypatch.setattr(
+        module,
+        "verify_suite",
+        lambda *args: verify_calls.append(args) or True,
+    )
+
+    def phase_runner(phase, _context, _state):
+        phases.append(phase)
+        if phase == "PS":
+            return {
+                "verdict": "NO_VERIFICABLE",
+                "rc": 1,
+                "repos": {
+                    "motor": {"verdict": "GREEN", "rc": 0},
+                    "destino": {"verdict": "FAIL", "rc": 1},
+                },
+                "output": "PS destino FAIL",
+            }
+        if phase == "S":
+            return module._default_phase(phase, _context, _state)
+        return {"verdict": "GREEN", "rc": 0, "output": f"{phase}: GREEN"}
+
+    result = module._execute_plan(state, context, ["K", "L1", "PS", "S"], phase_runner)
+
+    assert result.rc == 1
+    assert phases == ["K", "L1", "PS"]
+    assert verify_calls == []
+
+    green_state_path = tmp_path / "green-state.json"
+    green_state = {
+        **state,
+        "state_path": str(green_state_path),
+        "phases": {},
+        "evidence": {},
+        "write_budget_used": 0,
+    }
+    green_context = module._make_context(
+        tmp_path / "green-destino",
+        tmp_path / "green-motor",
+        "wot-2026-578a-green",
+        green_state_path,
+    )
+    green_phases = []
+
+    def green_phase_runner(phase, _context, _state):
+        green_phases.append(phase)
+        if phase == "PS":
+            return {
+                "verdict": "GREEN",
+                "rc": 0,
+                "repos": {
+                    "motor": {"verdict": "GREEN", "rc": 0},
+                    "destino": {"verdict": "GREEN", "rc": 0},
+                },
+                "output": "PS GREEN",
+            }
+        if phase == "S":
+            return module._default_phase(phase, _context, _state)
+        return {"verdict": "GREEN", "rc": 0, "output": f"{phase}: GREEN"}
+
+    module._execute_plan(
+        green_state,
+        green_context,
+        ["K", "L1", "PS", "S"],
+        green_phase_runner,
+    )
+    assert green_phases == ["K", "L1", "PS", "S"]
+    assert len(verify_calls) == 1
+
+
+def test_fail_fast_omissions_are_non_green_in_evidence_and_sidecar(
+    tmp_path, monkeypatch
+):
+    """c-05: omitted PS2/PS8 evidence remains fail-closed in the sidecar."""
+    calls = []
+    _patch_admission_step_dependencies(monkeypatch, calls, ps4_rc=2)
+    evidence_dir = tmp_path / "evidence"
+
+    assert (
+        check_presuite.run_ps(
+            "destino",
+            tmp_path,
+            ROOT,
+            "a" * 40,
+            evidence_dir,
+            {"pipeline_id": "wot-2026-578a"},
+        )
+        == 1
+    )
+    sidecar = json.loads(
+        (evidence_dir / "ps-result-v1.json").read_text(encoding="utf-8")
+    )
+    assert sidecar["verdict"] == "FAIL"
+    assert sidecar["rc"] == 1
+    for name in ("PS2", "PS8"):
+        text = (evidence_dir / f"{name}.log").read_text(encoding="utf-8")
+        assert text == "OMITIDO: fail-fast PS4 rc=2"
+        assert (
+            sidecar["steps"][check_presuite.STEP_NAMES.index(name)]["verdict"]
+            != "GREEN"
+        )
+
+
 def test_ps10_warns_on_low_disk_without_blocking(tmp_path, monkeypatch):
     """Before: disk usage reports less than the informational minimum.
     During: execute PS10 while replacing only the disk measurement.
@@ -3358,7 +3683,8 @@ def test_run_pipeline_records_sixteen_real_presuite_steps(tmp_path):
         assert {step["name"] for step in steps} == set(check_presuite.STEP_NAMES)
         ps2 = next(step for step in steps if step["name"] == "PS2")
         # Production serializes the status with duration and evidence metadata.
-        assert ps2["verdict"].split(maxsplit=1)[0] == "GREEN"
+        expected_ps2 = "FAIL" if repo == "destino" else "GREEN"
+        assert ps2["verdict"].split(maxsplit=1)[0] == expected_ps2
         ps4_verdict = next(step for step in steps if step["name"] == "PS4")["verdict"]
         expected_ps4 = "NO_VERIFICABLE" if repo == "destino" else "GREEN"
         assert ps4_verdict.startswith(expected_ps4)

@@ -126,15 +126,23 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _run(argv: list[str], cwd: Path) -> tuple[int, str, float]:
+def _run(
+    argv: list[str], cwd: Path, env: dict[str, str] | None = None
+) -> tuple[int, str, float]:
     """Before: argv is a bounded executable check.
-    During: run it with real return-code capture and no shell pipeline.
+    During: run it with real return-code capture, an optional explicit
+        environment, and no shell pipeline.
     After: return rc, combined output and elapsed seconds.
     """
     started = time.monotonic()
     try:
         result = subprocess.run(  # noqa: S603
-            argv, cwd=cwd, capture_output=True, text=True, check=False
+            argv,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
         )
     except OSError as exc:
         return 127, str(exc), time.monotonic() - started
@@ -358,28 +366,31 @@ def _ps0b_observations(
     ) + "\n"
 
 
-def _run_precommit_prepush(root: Path) -> tuple[int, str, float]:
+def _run_precommit_prepush(
+    root: Path, env: dict[str, str] | None = None
+) -> tuple[int, str, float]:
     """Before: root has the remote range used by the push under test.
-    During: run pre-commit's pre-push hooks over remote-to-HEAD changes.
+    During: run pre-commit's pre-push hooks over remote-to-HEAD changes using
+        the supplied environment when one is provided.
     After: return the hook executor's unmodified rc, output, and duration.
     """
     range_spec = _range_spec(root)
     from_ref, to_ref = range_spec.split("..", maxsplit=1)
-    return _run(
-        [
-            sys.executable,
-            "-m",
-            "pre_commit",
-            "run",
-            "--hook-stage",
-            "pre-push",
-            "--from-ref",
-            from_ref,
-            "--to-ref",
-            to_ref,
-        ],
-        root,
-    )
+    argv = [
+        sys.executable,
+        "-m",
+        "pre_commit",
+        "run",
+        "--hook-stage",
+        "pre-push",
+        "--from-ref",
+        from_ref,
+        "--to-ref",
+        to_ref,
+    ]
+    if env is None:
+        return _run(argv, root)
+    return _run(argv, root, env)
 
 
 def _run_prepush_6p(root: Path, motor_root: Path) -> tuple[int, str, float]:
@@ -739,7 +750,7 @@ def _ps6a_observation(repo: str, root: Path) -> tuple[int, str, float]:
     return 0, "INFORMATIVO: no aplica al repo destino", 0.0
 
 
-def _step_commands(
+def _step_commands(  # noqa: C901
     repo: str,
     root: Path,
     motor_root: Path,
@@ -769,16 +780,34 @@ def _step_commands(
 
     if repo == "destino":
         result["PS2-pre"] = _ps2_pre_observation(root, state)
+        hook = root / "scripts" / "check_backlog_admission_hook.py"
+        result["PS4"] = _run([sys.executable, str(hook)], root)
+        ps4_green = result["PS4"][0] == 0
     else:
         result["PS2-pre"] = (0, "not-applicable", 0.0)
-    ps2_rc, ps2_text, ps2_duration = _run_precommit_prepush(root)
-    receipt_ensayo = _receipt_verify(root, sha, motor_root, ensayo=True)
-    if not receipt_ensayo.ok:
-        ps2_rc = max(ps2_rc, 1)
-        ps2_text = f"{ps2_text}\nrecibo-ensayo: {receipt_ensayo.reason}"
-    if ps2_rc == 3:
-        ps2_text = f"pre-commit-internal-error: {ps2_text}"
-    result["PS2"] = (ps2_rc, ps2_text, ps2_duration)
+        result["PS4"] = (0, "not-applicable", 0.0)
+        ps4_green = True
+
+    if not ps4_green:
+        ps4_rc = result["PS4"][0]
+        omitted = f"OMITIDO: fail-fast PS4 rc={ps4_rc}"
+        result["PS2"] = (3, omitted, 0.0)
+    else:
+        precommit_env = None
+        if repo == "destino":
+            precommit_env = os.environ.copy()
+            precommit_env["SKIP"] = "check-backlog-admission"
+        if precommit_env is None:
+            ps2_rc, ps2_text, ps2_duration = _run_precommit_prepush(root)
+        else:
+            ps2_rc, ps2_text, ps2_duration = _run_precommit_prepush(root, precommit_env)
+        receipt_ensayo = _receipt_verify(root, sha, motor_root, ensayo=True)
+        if not receipt_ensayo.ok:
+            ps2_rc = max(ps2_rc, 1)
+            ps2_text = f"{ps2_text}\nrecibo-ensayo: {receipt_ensayo.reason}"
+        if ps2_rc == 3:
+            ps2_text = f"pre-commit-internal-error: {ps2_text}"
+        result["PS2"] = (ps2_rc, ps2_text, ps2_duration)
 
     def command_step(name: str, *args: str) -> None:
         rc2, out2, d2 = _run([sys.executable, *args], root)
@@ -788,11 +817,6 @@ def _step_commands(
         result["PS3"] = _ps3_observation(root, motor_root)
     else:
         result["PS3"] = (0, "not-applicable", 0.0)
-    if repo == "destino":
-        hook = root / "scripts" / "check_backlog_admission_hook.py"
-        result["PS4"] = _run([sys.executable, str(hook)], root)
-    else:
-        result["PS4"] = (0, "not-applicable", 0.0)
     if repo == "motor":
         command_step(
             "PS5",
@@ -823,7 +847,10 @@ def _step_commands(
         0.0,
     )
     result["PS7"] = _cold_imports(motor_root)
-    result["PS8"] = _run_prepush_6p(root, motor_root)
+    if not ps4_green:
+        result["PS8"] = (3, f"OMITIDO: fail-fast PS4 rc={result['PS4'][0]}", 0.0)
+    else:
+        result["PS8"] = _run_prepush_6p(root, motor_root)
     if repo == "motor":
         command_step("PS9", _script_path("scripts", "check_guard_wiring.py"))
     else:
