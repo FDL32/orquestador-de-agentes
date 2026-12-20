@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
 from bus.state_dialect import StateProjection, parse_state_projection
 
 
@@ -93,3 +94,90 @@ def test_local_audit_parsea_state_formato_maquina(tmp_path) -> None:
             "plan": "WOT-2026-100a",
             "status": "IN_PROGRESS",
         }
+
+
+def test_local_audit_falls_back_for_sentinel_and_preserves_bold(tmp_path) -> None:
+    collab_dir = tmp_path / ".agent" / "collaboration"
+    collab_dir.mkdir(parents=True)
+    work_plan = collab_dir / "work_plan.md"
+    work_plan.write_text(
+        "## WP-2026-099z: Existing plan\n"
+        "- **ID:** WP-2026-099z\n"
+        "- **Estado:** COMPLETED\n",
+        encoding="utf-8",
+    )
+    state_file = collab_dir / "STATE.md"
+    state_file.write_text("ACTIVE_TICKET: -\nSTATUS: IDLE\n", encoding="utf-8")
+
+    from scripts import local_audit
+
+    with patch.object(local_audit, "COLLAB_DIR", collab_dir):
+        assert local_audit.get_active_state() == {
+            "plan": "WP-2026-099z",
+            "status": "COMPLETED",
+        }
+
+    state_file.write_text(
+        "- **Plan Activo:** ** WP-999 **\n- **Estado actual:** IN_PROGRESS\n",
+        encoding="utf-8",
+    )
+    with patch.object(local_audit, "COLLAB_DIR", collab_dir):
+        assert local_audit.get_active_state() == {
+            "plan": "WP-999",
+            "status": "IN_PROGRESS",
+        }
+
+
+@pytest.mark.parametrize(
+    ("content", "ticket", "status"),
+    [
+        (
+            "ACTIVE_TICKET: WOT-2026-100a\nSTATUS: IN_PROGRESS\n",
+            "WOT-2026-100a",
+            "IN_PROGRESS",
+        ),
+        (
+            "- **Plan Activo:** ** WOT-2026-100a **\n"
+            "- **Estado actual:** ** IN_PROGRESS **\n",
+            "WOT-2026-100a",
+            "IN_PROGRESS",
+        ),
+        (
+            "# State - WOT-2026-100a\nEstado actual: IN_PROGRESS\n",
+            "WOT-2026-100a",
+            "IN_PROGRESS",
+        ),
+        (
+            "# STATE - Snapshot Operativo\n"
+            "- **ID:** WOT-2026-100a\n"
+            "- **Estado actual:** IN_PROGRESS\n",
+            "WOT-2026-100a",
+            "IN_PROGRESS",
+        ),
+    ],
+)
+def test_state_projection_probe_consumes_all_supported_dialects(
+    content: str, ticket: str, status: str
+) -> None:
+    from scripts.state_projection_probe import (
+        _extract_state_from_projection,
+        _state_projection_matches_ticket,
+    )
+
+    assert _state_projection_matches_ticket(content, ticket)
+    assert _extract_state_from_projection(content) == status
+
+
+def test_state_projection_probe_rejects_other_ticket_and_plain_plan() -> None:
+    from scripts.state_projection_probe import (
+        _extract_state_from_projection,
+        _state_projection_matches_ticket,
+    )
+
+    other_ticket = "# State - WOT-2026-145\nEstado actual: IN_PROGRESS\n"
+    plain_plan = "Plan Activo: WOT-2026-145\n"
+
+    assert not _state_projection_matches_ticket(other_ticket, "WOT-2026-100a")
+    assert _extract_state_from_projection(other_ticket) == "IN_PROGRESS"
+    assert not _state_projection_matches_ticket(plain_plan, "WOT-2026-145")
+    assert _extract_state_from_projection(plain_plan) is None

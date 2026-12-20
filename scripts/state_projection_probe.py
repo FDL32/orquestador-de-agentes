@@ -36,6 +36,7 @@ _AGENT_DIR = _PROJECT_ROOT / ".agent"
 if str(_AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(_AGENT_DIR))
 
+from bus.state_dialect import parse_state_projection  # noqa: E402
 from bus.state_machine import StateMachine, TicketState, is_terminal_state  # noqa: E402
 
 
@@ -128,24 +129,12 @@ def _extract_ticket_id_from_work_plan(work_plan_path: Path) -> str | None:
 
 def _state_projection_matches_ticket(content: str, ticket_id: str) -> bool:
     """Return whether STATE.md content belongs to ticket_id."""
-    for line in content.splitlines():
-        line_stripped = line.strip()
-        if line_stripped.startswith("ACTIVE_TICKET:"):
-            return line_stripped.split(":", 1)[1].strip() == ticket_id
-    return f"# State - {ticket_id}" in content
+    return parse_state_projection(content).ticket == ticket_id
 
 
 def _extract_state_from_projection(content: str) -> str | None:
     """Extract the state from canonical or legacy STATE.md content."""
-    for line in content.splitlines():
-        line_stripped = line.strip()
-        if line_stripped.startswith("STATUS:"):
-            return line_stripped.split(":", 1)[1].strip()
-        if line_stripped.startswith("Estado actual:"):
-            return line_stripped.split(":", 1)[1].strip()
-        if line_stripped.startswith("- **Estado actual:**"):
-            return line_stripped.split(":", 1)[1].strip().replace("*", "")
-    return None
+    return parse_state_projection(content).status
 
 
 def _parse_markdown_state(state_md_path: Path, ticket_id: str) -> str | None:

@@ -5,6 +5,7 @@ WP-2026-122: Uses runtime.project_root for dynamic project root resolution.
 """
 
 import contextlib
+import importlib.util
 import json
 import subprocess
 import sys
@@ -17,7 +18,20 @@ if str(_PROJECT_ROOT_BOOTSTRAP) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT_BOOTSTRAP))
 
 # WP-2026-122 / WP-2026-155: Centralized path resolution via runtime.project_root
+from bus.state_dialect import parse_state_projection  # noqa: E402
 from runtime.project_root import get_agent_dir, resolve_project_root  # noqa: E402
+
+
+_STATE_VALIDATION_PATH = _PROJECT_ROOT_BOOTSTRAP / ".agent" / "state_validation.py"
+_STATE_VALIDATION_SPEC = importlib.util.spec_from_file_location(
+    "_state_validation_for_local_audit", _STATE_VALIDATION_PATH
+)
+if _STATE_VALIDATION_SPEC is None or _STATE_VALIDATION_SPEC.loader is None:
+    raise ImportError(
+        f"no se pudo cargar state_validation desde {_STATE_VALIDATION_PATH}"
+    )
+state_validation = importlib.util.module_from_spec(_STATE_VALIDATION_SPEC)
+_STATE_VALIDATION_SPEC.loader.exec_module(state_validation)
 
 
 PROJECT_ROOT = resolve_project_root()
@@ -123,17 +137,15 @@ def get_active_state():
     state = {"plan": "None", "status": "None"}
     state_file = COLLAB_DIR / "STATE.md"
     if state_file.exists():
-        for line in state_file.read_text(encoding="utf-8").splitlines():
-            if line.startswith("- **Plan Activo:**") or line.startswith("- **ID:**"):
-                state["plan"] = (
-                    line.split(":", 1)[1].replace("**", "").replace("*", "").strip()
-                )
-            elif line.startswith("- **Estado actual:**"):
-                state["status"] = (
-                    line.split(":", 1)[1].replace("**", "").replace("*", "").strip()
-                )
-        if state["plan"] != "None":
-            return state
+        content = state_file.read_text(encoding="utf-8")
+        projection = parse_state_projection(content)
+        if projection.ticket is not None and not state_validation.is_invalid_plan_id(
+            projection.ticket
+        ):
+            return {
+                "plan": projection.ticket,
+                "status": projection.status or "None",
+            }
 
     wp_state = get_active_state_from_work_plan()
     if wp_state:
