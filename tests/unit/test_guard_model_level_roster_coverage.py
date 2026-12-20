@@ -548,6 +548,7 @@ def test_real_lens_staircase_rejects_model_after_inverted_front(tmp_path):
     for relative in (
         Path("scripts/flight/registry_ops.py"),
         Path("scripts/flight/resolver_asignacion.py"),
+        Path("scripts/flight/check_cell_conformance.py"),
         Path("scripts/check_loop_execution.py"),
     ):
         destination = tree / relative
@@ -583,6 +584,7 @@ def test_real_lens_staircase_rejects_model_after_inverted_front(tmp_path):
         env=_real_env(flight),
     )
     assert result.returncode == 2, result.stderr
+    assert "modelo no elegible para lentes_p34" in result.stderr, result.stderr
 
 
 def test_all_real_posts_are_explicitly_reviewer_or_non_reviewer():

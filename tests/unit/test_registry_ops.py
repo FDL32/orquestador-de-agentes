@@ -5580,9 +5580,9 @@ def test_wot_2026_183j_m102_mutated_staircase_accepts_new_rejects_old(tmp_path):
     """Before: the real agents.json defines the current lens staircase.
 
     During: clone the real fixture, move two eligible backend keys to the
-        front of ``asignaciones.lentes_p34.candidatos``, and run the same alta
-        twice with that mutated file: once with its new first pair and once
-        with the old pair.
+        front of ``asignaciones.lentes_p34.candidatos``, and run four altas
+        with that mutated file: one accepted, one stale rejection, and two
+        inverted-front controls (without and with a motive).
     After: the dynamic assignment accepts the new pair (rc 0) and rejects the
         stale pair (rc 2, ``dos primeras elegibles``); a hardcoded staircase
         would fail this mutant-control test.
