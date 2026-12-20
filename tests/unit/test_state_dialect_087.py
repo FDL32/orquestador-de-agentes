@@ -262,8 +262,23 @@ def test_publish_ready_reads_all_dialects(
     assert publish_ready._read_status(tmp_path) == expected
 
 
-def test_publish_ready_returns_unknown_when_state_is_absent(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "state_content",
+    [
+        None,
+        "ACTIVE_TICKET: WOT-2026-100a\n",
+    ],
+    ids=["state-file-absent", "state-file-without-status"],
+)
+def test_publish_ready_returns_unknown_when_state_or_status_is_absent(
+    tmp_path, state_content: str | None
+) -> None:
     from scripts import check_destino_publish_ready as publish_ready
+
+    if state_content is not None:
+        state_path = tmp_path / ".agent" / "collaboration" / "STATE.md"
+        state_path.parent.mkdir(parents=True)
+        state_path.write_text(state_content, encoding="utf-8")
 
     assert publish_ready._read_status(tmp_path) == "UNKNOWN"
 
@@ -357,12 +372,34 @@ def test_builder_relaunch_allows_missing_state_projection(tmp_path) -> None:
     ) == (True, "")
 
 
-def test_agent_controller_bootstrap_mismatch_reads_legacy_state() -> None:
+@pytest.mark.parametrize(
+    "state_content",
+    [
+        pytest.param(
+            "- **Plan Activo:** WOT-2026-045e\n- **Estado actual:** IN_PROGRESS\n",
+            id="T2-bold",
+        ),
+        pytest.param(
+            "# State - WOT-2026-045e\nEstado actual: IN_PROGRESS\n",
+            id="T4-plain",
+        ),
+        pytest.param(
+            "# STATE - Snapshot Operativo\n"
+            "- **ID:** WOT-2026-045e\n"
+            "- **Estado actual:** IN_PROGRESS\n",
+            id="T5-snapshot-heading",
+        ),
+    ],
+)
+def test_agent_controller_bootstrap_mismatch_reads_t2_t4_t5_legacy_states(
+    state_content: str,
+) -> None:
+    """d-13: T2, T4, and T5 legacy dialects all expose the mismatch ticket."""
     import agent_controller
 
     result = agent_controller._check_bootstrap_mismatch(
         "**ID:** WOT-2026-100a\n",
-        "- **Plan Activo:** WOT-2026-045e\n- **Estado actual:** IN_PROGRESS\n",
+        state_content,
     )
 
     assert len(result) == 1

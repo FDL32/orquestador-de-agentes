@@ -7319,7 +7319,7 @@ def _handle_session_close(  # noqa: C901 - delegation handler with flag building
     # (gates, reconcile, archivado) devolviendo exit 0 con already_completed.
     # Es el patron CEM "un exit 0 puede significar que no hice nada", con
     # disparador TEXTUAL. Mismo `^STATUS:` canonico que ya usan :4699 y
-    # scripts/check_backlog_contract.py::_STATUS_RE (un dato, una forma de leerlo).
+    # `parse_state_projection` (un dato, una forma de leerlo).
     state_content = read_file(STATE_FILE)
     if not force_mode and state_content and _state_status_is_terminal(state_content):
         if json_output:
