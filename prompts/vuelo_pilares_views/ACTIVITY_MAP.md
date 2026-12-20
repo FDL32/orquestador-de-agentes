@@ -2,7 +2,7 @@
 <!-- ACTIVITY_UNIVERSE: mode=git ls-files; files=193 -->
 <!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->
 <!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md 65dbe87cc52c4b586e598b7981ae0ca05777544135b7ef57e359a0c7ab42d28d -->
-<!-- SOURCE_SHA256: .agent/rules/common/espera_trabajo_paralelo.md f9a9b8a5056052e2e38976acbf6bcb6bc8c0d7494653494475a0fcc37e516232 -->
+<!-- SOURCE_SHA256: .agent/rules/common/espera_trabajo_paralelo.md 1a93f3f8a6bf775f16e79c7e21e9a041334edc7371b6f71bd6c78b25911adae9 -->
 <!-- la etiqueta la declara el ancla; la semantica no se comprueba -->
 
 | id | nombre | dueno resuelto | estado | deuda |
@@ -18,13 +18,13 @@
 | A-09 | lanzar un TR | .agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | PARCIAL | pendiente |
 | A-10 | brief IM desde el borrador de un TR | ninguno | NO_TIPIFICADA | pendiente |
 | A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | prompts/t3_role_session_relief.md:497 | PARCIAL | pendiente |
-| A-12 | integrar un IM y verificar | .agent/rules/common/espera_trabajo_paralelo.md:84 | PARCIAL | pendiente |
+| A-12 | integrar un IM y verificar | .agent/rules/common/espera_trabajo_paralelo.md:85 | PARCIAL | pendiente |
 | A-13 | alta de backlog con recibo | prompts/backlog_admit.md:88 | TIPIFICADA | ninguna |
 | A-14 | archivar fila y enmendar ficha | ninguno | NO_TIPIFICADA | pendiente |
 | A-15 | bucle de lentes P34, cierre, V1 | prompts/ensemble_loop.md:40 | PARCIAL | pendiente |
 | A-16 | cupo y cambio de cuenta D5 | docs/protocol/ciclo_cuentas_madre_hija.md:3 | PARCIAL | pendiente |
 | A-17 | vigilancia de hilos huerfanos | ninguno | NO_TIPIFICADA | pendiente |
-| A-18 | ctx_acumulado y marcado del objetivo | .agent/rules/common/espera_trabajo_paralelo.md:124 | PARCIAL | pendiente |
+| A-18 | ctx_acumulado y marcado del objetivo | .agent/rules/common/espera_trabajo_paralelo.md:125 | PARCIAL | pendiente |
 | A-19 | GO de relevo | .agent/rules/common/avisos_parada_vuelo.md:223 | TIPIFICADA | ninguna |
 | A-20 | mensajeria entre sesiones | docs/protocol/flight_supervision.md:375 | TIPIFICADA | ninguna |
 | A-21 | push, suite y congelacion | ninguno | NO_TIPIFICADA | pendiente |
