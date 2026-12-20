@@ -1061,6 +1061,58 @@ def test_validate_schema_canonical_invalid_impact() -> None:
     assert any("Impacto invalido" in e for e in errors)
 
 
+@pytest.mark.parametrize("applies_to", ["process", "not-an-applies-to-value"])
+def test_validate_schema_canonical_rejects_invalid_applies_to(
+    applies_to: str,
+) -> None:
+    """Canonical validation rejects applies_to values outside its enum."""
+    entry = {
+        "timestamp": "2026-05-30T12:00:00Z",
+        "signal": "This is a valid canonical observation with enough length",
+        "domain": "delivery-hygiene",
+        "confidence": 0.9,
+        "applies_to": applies_to,
+        "impact": "medium",
+        "source_ticket": "WOT-2026-038p",
+        "topic": "invalid-applies-to",
+        "source": "session-close",
+    }
+
+    is_valid, errors = validate_schema(entry)
+
+    assert is_valid is False
+    assert any("applies_to" in error for error in errors)
+
+
+@pytest.mark.parametrize("applies_to", ["code", "mixed", "docs", "all"])
+def test_validate_schema_canonical_accepts_valid_applies_to(applies_to: str) -> None:
+    """Canonical validation accepts every member of the applies_to enum."""
+    entry = {
+        "timestamp": "2026-05-30T12:00:00Z",
+        "signal": "This is a valid canonical observation with enough length",
+        "domain": "delivery-hygiene",
+        "confidence": 0.9,
+        "applies_to": applies_to,
+        "impact": "medium",
+        "source_ticket": "WOT-2026-038p",
+        "topic": "valid-applies-to",
+        "source": "session-close",
+    }
+
+    is_valid, errors = validate_schema(entry)
+
+    assert is_valid is True
+    assert errors == []
+
+
+def test_writer_uses_validator_applies_to_enum_object() -> None:
+    """The writer imports the validator's applies_to enum without copying it."""
+    import scripts.session_close_observations as sco
+    from scripts.validate_observations import VALID_APPLIES_TO
+
+    assert sco._VALID_APPLIES_TO is VALID_APPLIES_TO
+
+
 def test_extract_candidates_writes_canonical(monkeypatch, tmp_path: Path) -> None:
     """extract_candidates_from_ticket writes canonical format with domain, confidence, applies_to."""
     import scripts.session_close_observations as sco
