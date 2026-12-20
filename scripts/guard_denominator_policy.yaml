@@ -250,6 +250,12 @@ guards:
     skip_explicito: desconocido
     nota: --queued-dir; docstring declara fail-closed explicito con prefix "nunca
       un verde mudo"; rama de 0 planes no verificada
+  scripts/check_flight_plans_index.py:
+    clase: external_targets
+    skip_explicito: si
+    nota: universo INDEX.md, queued/ e in_flight/; vacio legitimo = [OK] sin
+      INDEX.md ni planes en queued/ (nada que reconciliar), con SKIP nombrado en
+      closeout; directorio inexistente devuelve rc 2
   scripts/check_flt_versionable.py:
     clase: external_targets
     skip_explicito: si

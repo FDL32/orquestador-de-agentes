@@ -258,6 +258,7 @@ EXPECTED_WIRED_REAL = {
     "check_distribution_boundary",  # WOT-2026-025i: cableado en pre-commit (entry: uv run python)
     "check_encoding_guard",
     "check_flight_plan_collision",  # WOT-2026-027h: cableado via import estatico en prepush_check.py::run_flight_plan_collision_check (closeout, WARN). Check HERMANO de validate_batch_dag: colision inter-plan en queued/. Endurecer a bloqueante: 040r.
+    "check_flight_plans_index",  # WOT-2026-042c: cableado via import estatico en prepush_check.py::run_flight_plans_index_check (closeout, WARN).
     # WOT-2026-069a: cableado via import ESTATICO en
     # agent_controller.py::_handle_validate (preflight: FAIL para plan activo NO
     # terminal con ruta del FLT ignorada en el repo que resuelve

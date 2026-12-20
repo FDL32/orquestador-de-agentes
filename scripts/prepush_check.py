@@ -3301,6 +3301,64 @@ def run_flight_plan_collision_check(project_root: Path) -> CheckResult:
     )
 
 
+def run_flight_plans_index_check(project_root: Path) -> CheckResult:
+    """WOT-2026-042c: reconcile INDEX.md with queued/ and in_flight/.
+
+    Before: ``project_root`` resolves to a destination that may contain
+        ``orchestrator_pipeline/flight_plans``.
+    During: import the read-only reconciler statically and compare the registry
+        with its managed plan directories.
+    After: return a non-blocking SKIP when there is no registry to reconcile,
+        a non-blocking clean result when it is consistent, or a non-blocking
+        warning listing every discrepancy.
+    """
+    name = "Flight Plans Index (WOT-2026-042c)"
+    try:
+        from scripts.check_flight_plans_index import find_discrepancies
+    except ImportError:
+        from check_flight_plans_index import (  # type: ignore[no-redef]
+            find_discrepancies,
+        )
+
+    flight_plans_dir = project_root / "orchestrator_pipeline" / "flight_plans"
+    index_path = flight_plans_dir / "INDEX.md"
+    queued_dir = flight_plans_dir / "queued"
+    queued_plans = (
+        [
+            path
+            for path in queued_dir.iterdir()
+            if path.is_file()
+            and not path.name.startswith(".")
+            and path.name.endswith((".json", ".md"))
+        ]
+        if queued_dir.is_dir()
+        else []
+    )
+    if not index_path.is_file() and not queued_plans:
+        return CheckResult(
+            name=name,
+            passed=True,
+            output="SKIP: [OK] sin INDEX.md ni planes en queued/ (nada que reconciliar)",
+            is_blocking=False,
+        )
+
+    discrepancies = find_discrepancies(flight_plans_dir)
+    if discrepancies:
+        detail = "\n".join(f"  - {item.render()}" for item in discrepancies)
+        return CheckResult(
+            name=name,
+            passed=False,
+            output=f"{len(discrepancies)} discrepancia(s) en flight_plans/:\n{detail}",
+            is_blocking=False,
+        )
+    return CheckResult(
+        name=name,
+        passed=True,
+        output="INDEX.md y planes de vuelo reconciliados",
+        is_blocking=False,
+    )
+
+
 def run_launch_prompt_paths_check(project_root: Path) -> CheckResult:
     """WOT-2026-067n: un prompt de arranque no puede mandar leer runtime SIN ruta.
 
@@ -5610,6 +5668,8 @@ def run_preflight_check(
         # programada de opencode/kilo models todavia, ver docstring.)
         results.append(run_ensemble_profile_catalog_check(project_root))
         results.append(run_flight_plan_collision_check(project_root))
+        # 6m-index. Reconciliacion de INDEX.md contra planes en disco (WOT-2026-042c; WARN).
+        results.append(run_flight_plans_index_check(project_root))
         # 6m-bis. Launch Prompt Paths (WOT-2026-067n; WARN -- 2 de 3 prompts vivos
         # ya violan la regla antes de la barrera (deuda medida: 6 hallazgos).
         # Endurecer a bloqueante cuando el censo de R1 llegue a 0.)
