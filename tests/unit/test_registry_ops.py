@@ -5304,6 +5304,52 @@ _WOT_183C_EXAMPLE = (
 )
 
 
+def _expected_lens_pair(document, author_family):
+    """Before: ``document`` contiene la declaracion viva de la escalera.
+
+    During: reproduce localmente el filtro ordenado de ``lentes_p34`` sin
+        importar el resolver ni ninguna otra funcion productiva.
+    After: devuelve las dos primeras etiquetas de familias elegibles distintas.
+    """
+    staircase = document["asignaciones"]["lentes_p34"]
+    levels = {"base": 0, "medio": 1, "alto": 2}
+    allowed = levels[staircase["nivel"]]
+    excluded = set(
+        document["ensemble_registry"]["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][
+            "excluded_backend_keys"
+        ]
+    )
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    author_key = (author_family or "").casefold()
+    seen_keys = set()
+    seen_families = set()
+    selected = []
+    for candidate in staircase["candidatos"]:
+        key = candidate.get("backend_key") or candidate.get("registro_backend_key")
+        if not key or key in seen_keys or key in excluded:
+            continue
+        seen_keys.add(key)
+        marker = candidate.get("cuenta_como_lente")
+        explicit_coverage = isinstance(marker, dict) and bool(marker.get("messageId"))
+        if candidate.get("auto_select") is False and not explicit_coverage:
+            continue
+        entry = backend_keys[key]
+        family = entry["family"]
+        family_key = family.casefold()
+        if family_key == author_key or family_key in seen_families:
+            continue
+        entry_levels = entry.get("niveles") or [entry.get("nivel")]
+        if not explicit_coverage and not any(
+            levels[level] <= allowed for level in entry_levels
+        ):
+            continue
+        selected.append(f"{entry['backend']}|{entry['model']}")
+        seen_families.add(family_key)
+        if len(selected) == 2:
+            return selected
+    raise AssertionError("la escalera no tiene dos familias elegibles")
+
+
 def _wot_183c_alta_args(
     *, role="implantacion", started="2026-11-12T10:00:00+01:00", with_cell=True
 ):
@@ -5546,46 +5592,96 @@ def test_wot_2026_183j_m102_mutated_staircase_accepts_new_rejects_old(tmp_path):
     write_registry(registry)
     source = Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
     document = json.loads(source.read_text(encoding="utf-8"))
-    candidates = document["asignaciones"]["lentes_p34"]["candidatos"]
-    moved = {"BA267", "BA273"}
-    document["asignaciones"]["lentes_p34"]["candidatos"] = [
-        *[candidate for candidate in candidates if candidate["backend_key"] in moved],
-        *[
-            candidate
-            for candidate in candidates
-            if candidate["backend_key"] not in moved
-        ],
-    ]
-    agents.write_text(json.dumps(document), encoding="utf-8")
+    mutated_front = ("BA273", "BA267")
+    inverted_front = ("BA267", "BA273")
+
+    def with_front(front):
+        mutated = json.loads(json.dumps(document))
+        candidates = mutated["asignaciones"]["lentes_p34"]["candidatos"]
+        by_key = {candidate["backend_key"]: candidate for candidate in candidates}
+        mutated["asignaciones"]["lentes_p34"]["candidatos"] = [
+            *(by_key[key] for key in front),
+            *[
+                candidate
+                for candidate in candidates
+                if candidate["backend_key"] not in front
+            ],
+        ]
+        return mutated
+
+    document_mutated = with_front(mutated_front)
+    assert [
+        candidate["backend_key"]
+        for candidate in document_mutated["asignaciones"]["lentes_p34"]["candidatos"][
+            :2
+        ]
+    ] == list(mutated_front)
+    agents.write_text(json.dumps(document_mutated), encoding="utf-8")
     common = [
         *_wot_183c_alta_args(),
         "--agents-json",
         str(agents),
     ]
-    new_pair = json.dumps(
-        [
-            "opencode|nan/glm5.3-flash",
-            "opencode|nan/qwen4-35b-a3b",
-        ]
-    )
+    new_pair = _expected_lens_pair(document_mutated, None)
     accepted = run_cli(
         registry,
         *common,
         "--lentes-previstas",
-        new_pair,
+        json.dumps(new_pair),
         ledger=tmp_path / "accepted.jsonl",
     )
     assert accepted.returncode == 0
 
+    before_rejected = registry.read_bytes()
+    rejected_ledger = tmp_path / "rejected.jsonl"
     rejected = run_cli(
         registry,
         *common,
         "--lentes-previstas",
         _WOT_183C_LENSES_JSON,
-        ledger=tmp_path / "rejected.jsonl",
+        ledger=rejected_ledger,
     )
     assert rejected.returncode == 2
     assert "dos primeras elegibles" in rejected.stderr
+    assert registry.read_bytes() == before_rejected
+    assert not rejected_ledger.exists()
+
+    document_inverted = with_front(inverted_front)
+    assert [
+        candidate["backend_key"]
+        for candidate in document_inverted["asignaciones"]["lentes_p34"]["candidatos"][
+            :2
+        ]
+    ] == list(inverted_front)
+    agents.write_text(json.dumps(document_inverted), encoding="utf-8")
+    before_inverted = registry.read_bytes()
+    inverted_ledger = tmp_path / "inverted.jsonl"
+    inverted = run_cli(
+        registry,
+        *common,
+        "--lentes-previstas",
+        json.dumps(new_pair),
+        ledger=inverted_ledger,
+    )
+    assert inverted.returncode == 2
+    assert "dos primeras elegibles" in inverted.stderr
+    assert registry.read_bytes() == before_inverted
+    assert not inverted_ledger.exists()
+
+    inverted_with_reason_ledger = tmp_path / "inverted-with-reason.jsonl"
+    inverted_with_reason = run_cli(
+        registry,
+        *common,
+        "--lentes-previstas",
+        json.dumps(new_pair),
+        "--lentes-previstas-motivo",
+        "gate",
+        ledger=inverted_with_reason_ledger,
+    )
+    assert inverted_with_reason.returncode == 2
+    assert "debe conservar el orden de la escalera" in inverted_with_reason.stderr
+    assert registry.read_bytes() == before_inverted
+    assert not inverted_with_reason_ledger.exists()
 
 
 def test_wot_2026_183j_m102_skips_repeated_family_from_mutated_fixture(tmp_path):

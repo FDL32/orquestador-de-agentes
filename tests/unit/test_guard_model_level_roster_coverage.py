@@ -21,6 +21,52 @@ LAUNCH = "mcp__t3-code__t3_thread_launch"
 CONFIGURE = "mcp__t3-code__t3_thread_configure"
 
 
+def _expected_lens_pair(document, author_family):
+    """Before: ``document`` contiene la declaracion viva de la escalera.
+
+    During: reproduce localmente el filtro ordenado de ``lentes_p34`` sin
+        importar el hook, el resolver ni ninguna otra funcion productiva.
+    After: devuelve las dos primeras etiquetas de familias elegibles distintas.
+    """
+    staircase = document["asignaciones"]["lentes_p34"]
+    levels = {"base": 0, "medio": 1, "alto": 2}
+    allowed = levels[staircase["nivel"]]
+    excluded = set(
+        document["ensemble_registry"]["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][
+            "excluded_backend_keys"
+        ]
+    )
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    author_key = (author_family or "").casefold()
+    seen_keys = set()
+    seen_families = set()
+    selected = []
+    for candidate in staircase["candidatos"]:
+        key = candidate.get("backend_key") or candidate.get("registro_backend_key")
+        if not key or key in seen_keys or key in excluded:
+            continue
+        seen_keys.add(key)
+        marker = candidate.get("cuenta_como_lente")
+        explicit_coverage = isinstance(marker, dict) and bool(marker.get("messageId"))
+        if candidate.get("auto_select") is False and not explicit_coverage:
+            continue
+        entry = backend_keys[key]
+        family = entry["family"]
+        family_key = family.casefold()
+        if family_key == author_key or family_key in seen_families:
+            continue
+        entry_levels = entry.get("niveles") or [entry.get("nivel")]
+        if not explicit_coverage and not any(
+            levels[level] <= allowed for level in entry_levels
+        ):
+            continue
+        selected.append(f"{entry['backend']}|{entry['model']}")
+        seen_families.add(family_key)
+        if len(selected) == 2:
+            return selected
+    raise AssertionError("la escalera no tiene dos familias elegibles")
+
+
 def _command(tool_name: str) -> str:
     for group in SETTINGS["hooks"]["PreToolUse"]:
         if group.get("matcher") == tool_name:
@@ -433,19 +479,42 @@ def test_real_codex_author_cannot_review_with_ba05_codex_alias(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("author_family", "model", "expected"),
+    ("author_family", "model_position"),
     [
-        ("codex", "nan/deepseek-v4-flash", 0),
-        ("codex", "nan/mimo-v2.6-flash", 0),
-        ("codex", "nan/glm5.3-flash", 2),
-        ("deepseek", "nan/mimo-v2.6-flash", 0),
-        ("deepseek", "nan/glm5.3-flash", 0),
-        ("deepseek", "nan/qwen4-35b-a3b", 2),
+        ("codex", 0),
+        ("codex", 1),
+        ("codex", 2),
+        ("deepseek", 0),
+        ("deepseek", 1),
+        ("deepseek", 2),
     ],
 )
 def test_real_lens_staircase_allows_first_two_families(
-    tmp_path, author_family, model, expected
+    tmp_path, author_family, model_position
 ):
+    document = json.loads(AGENTS.read_text(encoding="utf-8"))
+    expected_pair = _expected_lens_pair(document, author_family)
+    first_two_models = [label.split("|", 1)[1] for label in expected_pair]
+    if model_position < 2:
+        model = first_two_models[model_position]
+        expected = 0
+    else:
+        model = next(
+            document["ensemble_registry"]["backend_keys"][candidate["backend_key"]][
+                "model"
+            ]
+            for candidate in document["asignaciones"]["lentes_p34"]["candidatos"]
+            if candidate.get("backend_key")
+            and document["ensemble_registry"]["backend_keys"][candidate["backend_key"]][
+                "family"
+            ].casefold()
+            != author_family.casefold()
+            and document["ensemble_registry"]["backend_keys"][candidate["backend_key"]][
+                "model"
+            ]
+            not in first_two_models
+        )
+        expected = 2
     flight = tmp_path / "flight"
     flight.mkdir()
     (flight / "flight_roster.json").write_text("{}", encoding="utf-8")
@@ -463,6 +532,57 @@ def test_real_lens_staircase_allows_first_two_families(
         env={**os.environ, "FLIGHT_DIR": str(flight)},
     )
     assert result.returncode == expected, result.stderr
+
+
+def test_real_lens_staircase_rejects_model_after_inverted_front(tmp_path):
+    """Before: a model is admitted by the current first two families.
+
+    During: move the next eligible family ahead of the second current family
+        in a hermetic copy of the real document.
+    After: the previously admitted model is rejected by the real hook (rc 2).
+    """
+    document = json.loads(AGENTS.read_text(encoding="utf-8"))
+    current_pair = _expected_lens_pair(document, "deepseek")
+    previously_admitted = current_pair[1].split("|", 1)[1]
+    tree, flight = _real_cell_fixture(tmp_path)
+    for relative in (
+        Path("scripts/flight/registry_ops.py"),
+        Path("scripts/flight/resolver_asignacion.py"),
+        Path("scripts/check_loop_execution.py"),
+    ):
+        destination = tree / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / relative, destination)
+    inverted_front = ("BA267", "BA257", "BA273")
+    by_key = {
+        candidate["backend_key"]: candidate
+        for candidate in document["asignaciones"]["lentes_p34"]["candidatos"]
+    }
+    document["asignaciones"]["lentes_p34"]["candidatos"] = [
+        *(by_key[key] for key in inverted_front),
+        *[
+            candidate
+            for candidate in by_key.values()
+            if candidate["backend_key"] not in inverted_front
+        ],
+    ]
+    (tree / ".agent" / "config" / "agents.json").write_text(
+        json.dumps(document), encoding="utf-8"
+    )
+    payload = {
+        "tool_name": LAUNCH,
+        "tool_input": {
+            "modelSelection": {"instanceId": "nan", "model": previously_admitted},
+            "title": "CELDA puesto=lentes_p34 familia_autor=deepseek",
+        },
+    }
+    result = _run(
+        payload,
+        tree,
+        LAUNCH,
+        env=_real_env(flight),
+    )
+    assert result.returncode == 2, result.stderr
 
 
 def test_all_real_posts_are_explicitly_reviewer_or_non_reviewer():

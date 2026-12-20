@@ -87,6 +87,52 @@ def _write_agents(path, mutate=None):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def _expected_lens_pair(document, author_family):
+    """Before: ``document`` contiene la declaracion viva de la escalera.
+
+    During: reproduce localmente el filtro ordenado de ``lentes_p34`` sin
+        importar el registry, el resolver ni ninguna otra funcion productiva.
+    After: devuelve las dos primeras etiquetas de familias elegibles distintas.
+    """
+    staircase = document["asignaciones"]["lentes_p34"]
+    levels = {"base": 0, "medio": 1, "alto": 2}
+    allowed = levels[staircase["nivel"]]
+    excluded = set(
+        document["ensemble_registry"]["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][
+            "excluded_backend_keys"
+        ]
+    )
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    author_key = (author_family or "").casefold()
+    seen_keys = set()
+    seen_families = set()
+    selected = []
+    for candidate in staircase["candidatos"]:
+        key = candidate.get("backend_key") or candidate.get("registro_backend_key")
+        if not key or key in seen_keys or key in excluded:
+            continue
+        seen_keys.add(key)
+        marker = candidate.get("cuenta_como_lente")
+        explicit_coverage = isinstance(marker, dict) and bool(marker.get("messageId"))
+        if candidate.get("auto_select") is False and not explicit_coverage:
+            continue
+        entry = backend_keys[key]
+        family = entry["family"]
+        family_key = family.casefold()
+        if family_key == author_key or family_key in seen_families:
+            continue
+        entry_levels = entry.get("niveles") or [entry.get("nivel")]
+        if not explicit_coverage and not any(
+            levels[level] <= allowed for level in entry_levels
+        ):
+            continue
+        selected.append(f"{entry['backend']}|{entry['model']}")
+        seen_families.add(family_key)
+        if len(selected) == 2:
+            return selected
+    raise AssertionError("la escalera no tiene dos familias elegibles")
+
+
 def _unique_candidate(candidates, predicate):
     """Before: ``candidates`` contiene el panel de un puesto.
     During: filtra por una propiedad de datos estable, no por posición.
@@ -1535,17 +1581,33 @@ def test_contract_error_is_explicit_registry_error():
     assert caught.value.code == registry_ops.RC_INVALID
 
 
-def _r3_hashed_session(tmp_path, kind, agents):
+def _r3_hashed_session(
+    tmp_path,
+    kind,
+    agents,
+    *,
+    planned_lenses=None,
+    planned_motive=None,
+    expected_rc=0,
+):
     """Produce una sesion hashada mediante el CLI productivo de altas."""
     from scripts.flight import registry_ops
 
+    tmp_path.mkdir(parents=True, exist_ok=True)
     registry = tmp_path / f"{kind}-registry.json"
     roster = tmp_path / f"{kind}-roster.json"
+    ledger = tmp_path / f"{kind}-ledger.jsonl"
     _write_registry(registry, [])
     roster.write_text(
         json.dumps({"active_roles": {"orquestador": {"estado": "ACTIVO"}}}),
         encoding="utf-8",
     )
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    author_post = "im.builder" if kind == "im" else "tr.triador"
+    author_key = document["asignaciones"][author_post]["candidatos"][0]["backend_key"]
+    author_family = document["ensemble_registry"]["backend_keys"][author_key]["family"]
+    if planned_lenses is None:
+        planned_lenses = _expected_lens_pair(document, author_family)
     args = [
         "alta",
         "--registry",
@@ -1578,20 +1640,19 @@ def _r3_hashed_session(tmp_path, kind, agents):
         "--celda-de",
         kind,
         "--lentes-previstas",
-        json.dumps(
-            [
-                "opencode|nan/deepseek-v4-flash",
-                "opencode|nan/mimo-v2.6-flash",
-            ]
-            if kind == "im"
-            else [
-                "opencode|nan/mimo-v2.6-flash",
-                "opencode|nan/glm5.3-flash",
-            ]
-        ),
+        json.dumps(planned_lenses),
+        "--ledger",
+        str(ledger),
         "--apply",
     ]
-    assert registry_ops.main(args) == 0
+    if planned_motive is not None:
+        args[-1:-1] = ["--lentes-previstas-motivo", planned_motive]
+    before = registry.read_bytes()
+    assert registry_ops.main(args) == expected_rc
+    if expected_rc:
+        assert registry.read_bytes() == before
+        assert not ledger.exists()
+        return registry, None
     return registry, json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
 
 
@@ -1714,6 +1775,42 @@ def test_m05_hashed_tr_negative_cases_fail_closed(tmp_path):
             )
             == 2
         )
+
+
+def test_m05_hashed_tr_rejects_stale_and_inverted_lens_order(tmp_path, capsys):
+    """Before: TR accepts only the current ordered pair.
+
+    During: submit the stale pair and then the derived pair in reverse order.
+    After: both calls reject before writing the registry or ledger.
+    """
+    agents = tmp_path / "agents.json"
+    _write_agents(agents)
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    author_key = document["asignaciones"]["tr.triador"]["candidatos"][0]["backend_key"]
+    author_family = document["ensemble_registry"]["backend_keys"][author_key]["family"]
+    current_pair = _expected_lens_pair(document, author_family)
+    stale_pair = [
+        "opencode|nan/mimo-v2.6-flash",
+        "opencode|nan/glm5.3-flash",
+    ]
+    _r3_hashed_session(
+        tmp_path / "stale",
+        "tr",
+        agents,
+        planned_lenses=stale_pair,
+        expected_rc=2,
+    )
+    assert "dos primeras elegibles" in capsys.readouterr().err
+
+    _r3_hashed_session(
+        tmp_path / "inverted",
+        "tr",
+        agents,
+        planned_lenses=[current_pair[1], current_pair[0]],
+        planned_motive="gate",
+        expected_rc=2,
+    )
+    assert "debe conservar el orden de la escalera" in capsys.readouterr().err
 
 
 def test_mutation_compare_against_current_hash_breaks_old_session(tmp_path):
