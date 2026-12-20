@@ -477,6 +477,35 @@ def test_real_repo_assignments_are_in_sync():
     assert after == before
 
 
+def test_contexto_in_backend_keys_does_not_change_rendered_surfaces(tmp_path):
+    """Before: copy the real agents.json. During: add contexto to lens candidates and check rendering. After: block bytes and derived checks are unchanged."""
+    render = _load(RENDER_PATH, "render_contexto_229l")
+    original_path = _real_agents_copy(tmp_path / "original")
+
+    def add_contexto(document):
+        """Before: document is a real agents config. During: annotate lens backend keys. After: only contexto is added."""
+        backend_keys = document["ensemble_registry"]["backend_keys"]
+        for candidate in document["asignaciones"]["lentes_p34"]["candidatos"]:
+            backend_keys[candidate["backend_key"]]["contexto"] = {
+                "ventana": 200000,
+                "salto": 170000,
+                "salida_max": 32000,
+            }
+
+    context_path = _real_agents_copy(tmp_path / "contexto", add_contexto)
+    original = json.loads(original_path.read_text(encoding="utf-8"))
+    contextual = json.loads(context_path.read_text(encoding="utf-8"))
+    original_block = render.render_block(
+        original["asignaciones"], original["ensemble_registry"]["backend_keys"]
+    )
+    contextual_block = render.render_block(
+        contextual["asignaciones"], contextual["ensemble_registry"]["backend_keys"]
+    )
+    assert contextual_block == original_block
+    assert len(contextual_block) <= 2100
+    assert render.main(["--check", "--agents-json", str(context_path)]) == 0
+
+
 def _real_agents_copy(tmp_path, mutate=None):
     """Before: existe el agents.json real. During: copia y muta solo el campo pedido. After: devuelve la copia aislada."""
     source = ROOT / ".agent" / "config" / "agents.json"

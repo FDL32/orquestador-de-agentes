@@ -31,6 +31,7 @@ from agents_config import (  # noqa: E402
     AgentsConfigError,
     _migrate_1_0_to_1_1,
     _migrate_1_3_to_1_4,
+    _validate_ensemble,
     get_backend_args,
     get_backend_config,
     get_backend_for_role,
@@ -1402,6 +1403,58 @@ class TestLensClass210a:
             config["ensemble_profiles"]["challenger_opencode_deepseek_flash"]
         )
         _validate_ensemble_profile("synthetic_valid_lens", profile, config["backends"])
+
+
+class TestContextoUmbralSalto229l:
+    """WOT-2026-229l: contexto opcional y umbral de salto por candidato."""
+
+    @staticmethod
+    def _real_config() -> tuple[dict, Path]:
+        """Before: the versioned agents.json exists. During: load a fresh copy. After: return config and its path."""
+        path = _project_root / ".agent" / "config" / "agents.json"
+        return json.loads(path.read_text(encoding="utf-8")), path
+
+    def test_valid_contexto_is_optional_and_accepted(self):
+        """Before: use the real registry. During: add valid data once and leave it absent once. After: both configurations validate."""
+        config, config_path = self._real_config()
+        config["ensemble_registry"]["backend_keys"]["BA256"]["contexto"] = {
+            "ventana": 200000,
+            "salto": 170000,
+            "salida_max": 32000,
+        }
+        _validate_ensemble(config, config_path)
+
+        without_contexto, config_path = self._real_config()
+        without_contexto["ensemble_registry"]["backend_keys"]["BA256"].pop(
+            "contexto", None
+        )
+        _validate_ensemble(without_contexto, config_path)
+
+    @pytest.mark.parametrize(
+        "contexto",
+        [
+            [],
+            {"desconocida": 1},
+            {"ventana": True},
+            {"ventana": 0},
+            {"ventana": "200000"},
+            {"ventana": 200000, "salto": True},
+            {"ventana": 200000, "salto": "170000"},
+            {"salto": 170000},
+            {"ventana": 170000, "salto": 170000},
+            {"ventana": 170000, "salto": 170001},
+            {"ventana": 200000, "salida_max": 0},
+            {"ventana": 200000, "salida_max": True},
+        ],
+    )
+    def test_invalid_contexto_fails_closed_and_names_backend_key_and_field(
+        self, contexto
+    ):
+        """Before: start from the real registry. During: inject one malformed contexto. After: validation raises an actionable schema error."""
+        config, config_path = self._real_config()
+        config["ensemble_registry"]["backend_keys"]["BA256"]["contexto"] = contexto
+        with pytest.raises(AgentsConfigError, match=r"BA256.*contexto"):
+            _validate_ensemble(config, config_path)
 
 
 class TestMigrationBackupsNeverCollide:

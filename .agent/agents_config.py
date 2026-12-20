@@ -541,6 +541,7 @@ def _validate_ensemble(config: dict, config_path: Path) -> None:  # noqa: C901
                     f"Ensemble registry backend_key '{backend_key}': lens_class "
                     f"must be one of ['texto', 'verificadora'], got '{lens_class}'"
                 )
+            _validate_backend_key_context(backend_key, entry, config_path)
 
     if pipelines is not None:
         if not isinstance(pipelines, dict):
@@ -549,6 +550,56 @@ def _validate_ensemble(config: dict, config_path: Path) -> None:  # noqa: C901
             )
         for pipe_name, pipe in pipelines.items():
             _validate_ensemble_pipeline(pipe_name, pipe, profiles or {})
+
+
+def _validate_backend_key_context(
+    backend_key: str, entry: dict, config_path: Path
+) -> None:
+    """Validate the optional per-candidate context thresholds.
+
+    Before: ``entry`` is a registry backend-key object with a valid
+        ``lens_class``.
+    During: validate the optional ``contexto`` object, its integer-positive
+        fields, and the strict ``salto < ventana`` relationship.
+    After: return when the optional field is absent or valid; otherwise raise
+        ``AgentsConfigError`` naming the backend key and defective field.
+    """
+    if "contexto" not in entry:
+        return
+
+    contexto = entry["contexto"]
+    if not isinstance(contexto, dict):
+        raise AgentsConfigError(
+            f"Ensemble registry backend_key '{backend_key}': contexto "
+            f"must be an object in {config_path}"
+        )
+
+    allowed_fields = {"ventana", "salto", "salida_max"}
+    unknown_fields = sorted(set(contexto) - allowed_fields)
+    if unknown_fields:
+        raise AgentsConfigError(
+            f"Ensemble registry backend_key '{backend_key}': contexto "
+            f"contains unknown field(s) {unknown_fields}"
+        )
+
+    for field in sorted(contexto):
+        value = contexto[field]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise AgentsConfigError(
+                f"Ensemble registry backend_key '{backend_key}': contexto.{field} "
+                "must be a positive integer"
+            )
+
+    if "salto" in contexto and "ventana" not in contexto:
+        raise AgentsConfigError(
+            f"Ensemble registry backend_key '{backend_key}': contexto.salto "
+            "requires contexto.ventana"
+        )
+    if "salto" in contexto and contexto["salto"] >= contexto["ventana"]:
+        raise AgentsConfigError(
+            f"Ensemble registry backend_key '{backend_key}': contexto.salto "
+            "must be less than contexto.ventana"
+        )
 
 
 def _validate_ensemble_backend_extras(backend_name: str, backend: dict) -> None:
