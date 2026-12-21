@@ -21,6 +21,123 @@ from scripts.install_agent_system import write_motor_destination_link
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_e01_run_replaces_invalid_stdout_bytes_without_losing_text(tmp_path):
+    """Before: a real child emits one invalid UTF-8 byte in stdout.
+    During: compare ``_run`` with an explicit cp1252/strict mutant helper.
+    After: UTF-8 replacement preserves the surrounding output and the mutant
+        demonstrably loses the invalid stream instead.
+    """
+    code = r"import sys; sys.stdout.buffer.write(b'abc\x8ddef\n')"
+    rc, output, _ = check_presuite._run([sys.executable, "-c", code], tmp_path)
+
+    def cp1252_strict_output() -> str | None:
+        try:
+            mutant = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+                encoding="cp1252",
+                errors="strict",
+                check=False,
+            )
+        except UnicodeDecodeError:
+            return None
+        return mutant.stdout
+
+    assert rc == 0
+    assert isinstance(output, str)
+    assert "abc" in output and "def" in output and "\ufffd" in output
+    assert cp1252_strict_output() in (None, "")
+
+
+def test_e02_run_preserves_valid_utf8_characters_exactly(tmp_path):
+    """Before: a real child emits UTF-8 bytes for accented characters.
+    During: run the production boundary and an explicit cp1252 mutant.
+    After: production output equals the original text, while the mutant is
+        deterministic mojibake.
+    """
+    expected = "caf\u00e9 \u00f1\n"
+    code = r"import sys; sys.stdout.buffer.write(b'caf\xc3\xa9 \xc3\xb1\n')"
+    rc, output, _ = check_presuite._run([sys.executable, "-c", code], tmp_path)
+    mutant = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        encoding="cp1252",
+        errors="strict",
+        check=False,
+    )
+
+    assert rc == 0
+    assert output == expected
+    assert mutant.stdout != expected
+    assert "\u00c3\u00a9" in mutant.stdout and "\u00c3\u00b1" in mutant.stdout
+
+
+def test_e03_run_preserves_child_rc_with_invalid_stderr_bytes(tmp_path):
+    """Before: a real child writes an invalid stderr byte and exits nonzero.
+    During: capture it through the production ``_run`` boundary.
+    After: the real child rc survives and stderr contains the replacement
+        character rather than becoming unavailable.
+    """
+    code = r"import sys; sys.stderr.buffer.write(b'\x8d'); sys.exit(3)"
+    rc, output, _ = check_presuite._run([sys.executable, "-c", code], tmp_path)
+
+    assert rc == 3
+    assert isinstance(output, str)
+    assert "\ufffd" in output
+
+
+def test_e04_run_concatenates_streams_and_writes_complete_evidence(tmp_path):
+    """Before: a real child writes ordinary stdout and invalid stderr bytes.
+    During: concatenate the production output and persist it as evidence.
+    After: the evidence round-trip retains both streams and the replacement
+        character under UTF-8.
+    """
+    code = (
+        r"import sys; sys.stdout.write('out'); "
+        r"sys.stderr.buffer.write(b'\x8d')"
+    )
+    rc, output, _ = check_presuite._run([sys.executable, "-c", code], tmp_path)
+    evidence_dir = tmp_path / "evidence"
+    check_presuite._write_evidence(evidence_dir, "combined", output)
+    evidence = (evidence_dir / "combined.log").read_text(encoding="utf-8")
+
+    assert rc == 0
+    assert "out" in output and "\ufffd" in output
+    assert evidence == output
+
+
+def test_e05_every_check_presuite_subprocess_capture_has_exact_encoding_contract():
+    """Before: ``check_presuite.py`` contains subprocess captures.
+    During: inspect every ``subprocess.run`` call in its source AST.
+    After: each capture specifies the exact UTF-8 replacement contract.
+    """
+    source = (ROOT / "scripts" / "flight" / "check_presuite.py").read_text(
+        encoding="utf-8"
+    )
+    tree = ast.parse(source)
+    captures = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "run"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "subprocess"
+    ]
+
+    assert captures
+    for capture in captures:
+        kwargs = {keyword.arg: keyword.value for keyword in capture.keywords}
+        assert isinstance(kwargs.get("encoding"), ast.Constant)
+        assert kwargs["encoding"].value == "utf-8"
+        assert isinstance(kwargs.get("errors"), ast.Constant)
+        assert kwargs["errors"].value == "replace"
+
+
 def _git(root: Path, *args: str) -> str:
     result = subprocess.run(
         ["git", *args], cwd=root, text=True, capture_output=True, check=True
