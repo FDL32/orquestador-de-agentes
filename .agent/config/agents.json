@@ -2859,6 +2859,7 @@
       "MANAGER_REVIEW:repo_motor": {
         "backend_keys": [
           "BA256",
+          "BA264",
           "BA257",
           "BA273",
           "BA267",
@@ -3646,6 +3647,18 @@
     "tr.triador": {
       "candidatos": [
         {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
+          "model": "claude-sonnet-5",
+          "effort": "high",
+          "cuenta": "brabander",
+          "orden": {
+            "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
+          }
+        },
+        {
           "backend_key": "BA261",
           "orden": {
             "messageId": "10782394-ab0e-4324-a228-897a54724c9b"
@@ -3665,18 +3678,6 @@
           "model": "claude-sonnet-5",
           "effort": "high",
           "cuenta": "alvarovans",
-          "orden": {
-            "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
-          }
-        },
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
-          "instanceId": "claudeAgent",
-          "model": "claude-sonnet-5",
-          "effort": "high",
-          "cuenta": "brabander",
           "orden": {
             "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
           }
@@ -3700,6 +3701,18 @@
     "tr.escritor": {
       "candidatos": [
         {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
+          "model": "claude-sonnet-5",
+          "effort": "high",
+          "cuenta": "brabander",
+          "orden": {
+            "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
+          }
+        },
+        {
           "backend_key": "BA261",
           "orden": {
             "messageId": "10782394-ab0e-4324-a228-897a54724c9b"
@@ -3719,18 +3732,6 @@
           "model": "claude-sonnet-5",
           "effort": "high",
           "cuenta": "alvarovans",
-          "orden": {
-            "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
-          }
-        },
-        {
-          "tipo": "t3_session",
-          "familia": "claude",
-          "nivel": "medio",
-          "instanceId": "claudeAgent",
-          "model": "claude-sonnet-5",
-          "effort": "high",
-          "cuenta": "brabander",
           "orden": {
             "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
           }
@@ -3832,6 +3833,12 @@
       "candidatos": [
         {
           "backend_key": "BA256",
+          "orden": {
+            "messageId": "cd332b51-64f7-4a79-92c5-2b88a4e8c623"
+          }
+        },
+        {
+          "backend_key": "BA264",
           "orden": {
             "messageId": "cd332b51-64f7-4a79-92c5-2b88a4e8c623"
           }

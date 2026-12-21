@@ -115,14 +115,17 @@ def _record_candidate(
     return rc, rows
 
 
-def test_q01_tr_triador_resuelve_deepseek_flash():
-    """q-01: el triador es BA261 por orden del usuario 2026-12-19 (messageId 10782394-ab0e-4324-a228-897a54724c9b); tr.escritor es el alias y resuelve igual, sin caer a Claude."""
+def test_q01_tr_triador_resuelve_claude_brabander():
+    """q-01: TR prioriza la sesion Claude de brabander y el alias resuelve igual."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
     keys = document["ensemble_registry"]["backend_keys"]
     result = resolver.resolve(assignments, "tr.triador", keys)
     escritor = resolver.resolve(assignments, "tr.escritor", keys)
-    assert result["info"]["backend_key"] == escritor["info"]["backend_key"] == "BA261"
-    assert result["info"]["familia"] != "claude"
+    assert result["candidato"] == escritor["candidato"]
+    assert result["info"]["familia"] == escritor["info"]["familia"] == "claude"
+    assert result["candidato"]["instanceId"] == "claudeAgent"
+    assert result["candidato"]["cuenta"] == "brabander"
+    assert result["orden"] == escritor["orden"] == UUID_D2
 
 
 def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
@@ -131,7 +134,10 @@ def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
     result = resolver.resolve(
         assignments, "tr.escritor", document["ensemble_registry"]["backend_keys"]
     )
-    assert result["info"]["backend_key"] == "BA261"
+    assert result["info"]["familia"] == "claude"
+    assert result["candidato"]["instanceId"] == "claudeAgent"
+    assert result["candidato"]["cuenta"] == "brabander"
+    assert result["orden"] == UUID_D2
     assert resolver.PUESTOS.index("tr.escritor") > resolver.PUESTOS.index("tr.triador")
 
     declaration = _tr_declaration()
@@ -539,7 +545,7 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
         *("--orden-message-id", UUID_D2, "--motivo", "prueba"),
         *(
             "--lentes-previstas",
-            '["opencode|nan/mimo-v2.6-flash", "opencode|nan/qwen4-35b-a3b"]',
+            '["opencode|nan/deepseek-v4-flash", "opencode|opencode/mimo-v2.6-flash-free"]',
         ),
     ]
     assert registry_ops.main(argv) == 0
@@ -555,12 +561,12 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
     assert cell["revisor"].startswith("codex ")
     assert cell.get("escritor") == etiquetas.get("tr.escritor")
     if "tr.escritor" in puestos:
-        assert cell["escritor"].startswith("deepseek ")
+        assert cell["escritor"].startswith("claude ")
     assert json.loads(registry.read_text(encoding="utf-8")) == {"sessions": []}
 
 
 def test_q18_ba261_nivel_medio_y_orden_triador_229k():
-    """q-18: BA261 queda en nivel medio y encabeza TR por la orden 229k."""
+    """q-18: BA261 queda en nivel medio y conserva su orden dentro de TR."""
     MID_BA261 = "10782394-ab0e-4324-a228-897a54724c9b"  # noqa: N806
     MID_BA256 = "dd9e41c6-5ce5-4f8f-a3f7-19fa689583c5"  # noqa: N806
     document, assignments = resolver.load_declaration(CONFIG_PATH)
@@ -586,21 +592,31 @@ def test_q18_ba261_nivel_medio_y_orden_triador_229k():
     triador = assignments["tr.triador"]
     assert len(triador["candidatos"]) == 4
     assert triador["candidatos"][0] == {
+        "tipo": "t3_session",
+        "familia": "claude",
+        "nivel": "medio",
+        "instanceId": "claudeAgent",
+        "model": "claude-sonnet-5",
+        "effort": "high",
+        "cuenta": "brabander",
+        "orden": {"messageId": UUID_D2},
+    }
+    assert triador["candidatos"][1] == {
         "backend_key": "BA261",
         "orden": {"messageId": MID_BA261},
     }
-    assert triador["candidatos"][1] == {
+    assert triador["candidatos"][2] == {
         "backend_key": "BA256",
         "orden": {"messageId": MID_BA256},
     }
-    assert triador["candidatos"][2]["instanceId"] == "claudeAgent_alvarovans"
-    assert triador["candidatos"][3]["instanceId"] == "claudeAgent"
+    assert triador["candidatos"][3]["instanceId"] == "claudeAgent_alvarovans"
     assert triador["orden"] == {"messageId": MID_BA261}
     assert assignments["tr.escritor"] == triador
 
     resolved = resolver.resolve(assignments, "tr.triador", backend_keys)
-    assert resolved["info"]["backend_key"] == "BA261"
-    assert resolved["orden"] == MID_BA261
+    assert resolved["info"]["familia"] == "claude"
+    assert resolved["candidato"]["instanceId"] == "claudeAgent"
+    assert resolved["orden"] == UUID_D2
     assert assignments["tr.revisor"]["orden"]["messageId"].startswith("295188af")
 
     coverage = registry["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][

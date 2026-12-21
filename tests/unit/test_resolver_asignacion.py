@@ -1278,12 +1278,7 @@ def _alta_args(
         json.dumps(
             [
                 "opencode|nan/deepseek-v4-flash",
-                "opencode|nan/mimo-v2.6-flash",
-            ]
-            if kind == "im"
-            else [
-                "opencode|nan/mimo-v2.6-flash",
-                "opencode|nan/qwen4-35b-a3b",
+                "opencode|opencode/mimo-v2.6-flash-free",
             ]
         ),
     ]
@@ -2001,8 +1996,7 @@ def test_real_derived_eligible_and_pending_posts():
     # Orden a9d29213 (2026-12-02): "co" y "supervisora" van por brabander con
     # sonnet 5.5 high; im.revisor por alvarovans con sonnet 5 high y brabander
     # de segunda opcion. WOT-2026-088q: tr.revisor hereda esa preferencia
-    # (orden 5e1a9d97) y tr.triador pasa a BA261 por orden del usuario 2026-12-19
-    # (messageId 10782394-ab0e-4324-a228-897a54724c9b).
+    # (orden 5e1a9d97) y tr.triador prioriza brabander por la orden 229n.
     # Orden 4805057d (2026-12-04): "co" baja el razonamiento a medium.
     orden = "a9d29213-723a-4f5f-b82a-6c361165cb8d"
     for puesto, effort, orden_puesto in (
@@ -2024,11 +2018,19 @@ def test_real_derived_eligible_and_pending_posts():
             orden_puesto,
         )
     triador = module.resolve(assignments, "tr.triador", backends)
-    # Orden del usuario 2026-12-19 (messageId 10782394-ab0e-4324-a228-897a54724c9b):
-    # BA261 vuelve a triar y escribir, y Codex conserva el puesto revisor.
-    assert (triador["candidato"]["backend_key"], triador["orden"]) == (
-        "BA261",
-        "10782394-ab0e-4324-a228-897a54724c9b",
+    # Orden 229n: brabander encabeza TR, conservando el UUID de la sesion Claude.
+    assert (
+        triador["candidato"]["instanceId"],
+        triador["candidato"]["model"],
+        triador["candidato"]["effort"],
+        triador["candidato"]["cuenta"],
+        triador["orden"],
+    ) == (
+        "claudeAgent",
+        "claude-sonnet-5",
+        "high",
+        "brabander",
+        "5e1a9d97-fe97-4aae-8bc9-4510de7ba131",
     )
     # Orden 48b44271 (2026-12-05): im.revisor pasa de nan/glm5.3 a
     # nan/deepseek-v4-flash (BA256, nivel medio) con Claude de reserva.

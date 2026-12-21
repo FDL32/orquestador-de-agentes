@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=dee6d9d8081e9ab3 -->
+<!-- ASIGNACIONES:BEGIN sha=e79e6c11d46f1628 -->
 **Asignaciones del vuelo**:
 refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - co[medio]:claude:claudeAgent/claude-sonnet-5-5
@@ -51,11 +51,11 @@ refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>deepseek nan/deepseek-v4-flash
 - im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
-- tr.triador[medio]:deepseek opencode/deepseek-v4.1-flash-free>deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
-- tr.escritor[medio]:deepseek opencode/deepseek-v4.1-flash-free>deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
+- tr.triador[medio]:claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5
+- tr.escritor[medio]:claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5
 - tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b
-- lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>qwen nan/qwen4-35b-a3b>glm nan/glm5.3-flash>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>glm opencode-go/glm-5.3-flash
+- lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo opencode/mimo-v2.6-flash-free>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>qwen nan/qwen4-35b-a3b>glm nan/glm5.3-flash>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>glm opencode-go/glm-5.3-flash
 - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 cambio:edita candidatos;render_asignaciones.py --apply.
