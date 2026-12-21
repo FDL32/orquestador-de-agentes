@@ -121,19 +121,20 @@ def _parse_timestamp(value: object) -> datetime:
     return parsed
 
 
-def _canonical_root(destination: Path) -> Path:
-    """Resuelve el root del destino y lo mantiene fuera de ``FLIGHT_DIR``.
+def _raise_if_in_flight(path: Path) -> None:
+    """Rechaza un path cuyo destino resuelto cae dentro de ``FLIGHT_DIR``.
 
-    Before: ``destination`` es el root solicitado por el consumidor.
-    During: resuelve symlinks y comprueba que ni el root ni el registro estén
-        bajo ``.agent/runtime/flight``.
-    After: devuelve el root canónico o eleva ``ValueError`` estable.
+    Before: ``path`` puede no existir todavía, pero sus ancestros sí pueden
+        contener un symlink o junction hacia ``.agent/runtime/flight``.
+    During: resuelve sin exigir que exista el fichero final y camina todos sus
+        ancestros con el patrón canónico de ``FLIGHT_DIR``.
+    After: retorna para un path seguro o eleva ``ValueError`` estable.
     """
     try:
-        root = Path(destination).resolve()
+        resolved = Path(path).resolve()
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         raise ValueError("destination-invalid") from exc
-    current = root
+    current = resolved
     while True:
         if (
             current.name == "flight"
@@ -142,8 +143,24 @@ def _canonical_root(destination: Path) -> Path:
         ):
             raise ValueError("destination-in-flight")
         if current.parent == current:
-            return root
+            return
         current = current.parent
+
+
+def _canonical_root(destination: Path) -> Path:
+    """Resuelve el root del destino y lo mantiene fuera de ``FLIGHT_DIR``.
+
+    Before: ``destination`` es el root solicitado por el consumidor.
+    During: resuelve symlinks y comprueba que el root no esté bajo
+        ``.agent/runtime/flight``.
+    After: devuelve el root canónico o eleva ``ValueError`` estable.
+    """
+    try:
+        root = Path(destination).resolve()
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise ValueError("destination-invalid") from exc
+    _raise_if_in_flight(root)
+    return root
 
 
 def _authorization_dir(destination: Path) -> Path:
@@ -244,7 +261,8 @@ def _validate_record(
         raise ValueError("authorization-invalid")
     message_id = record["message_id"]
     if (
-        record["version"] != 1
+        not isinstance(record["version"], int)
+        or record["version"] != 1
         or isinstance(record["version"], bool)
         or not _is_message_id(message_id)
         or (expected_message_id is not None and message_id != expected_message_id)
@@ -526,6 +544,10 @@ def consultar_autorizacion_fuera_vuelo(  # noqa: C901
             return _denied(reason, message_id)
     authorization_dir = _authorization_dir(root)
     path = authorization_dir / f"{message_id}.json"
+    try:
+        _raise_if_in_flight(path)
+    except ValueError as exc:
+        return _denied(str(exc), message_id)
     if not path.is_file():
         return _denied("authorization-missing", message_id)
     try:
@@ -723,6 +745,7 @@ def emitir_autorizacion_fuera_vuelo(  # noqa: C901
             connection.close()
     directory = _authorization_dir(root)
     path = directory / f"{message_id}.json"
+    _raise_if_in_flight(path)
     temporary: str | None = None
     try:
         directory.mkdir(parents=True, exist_ok=True)

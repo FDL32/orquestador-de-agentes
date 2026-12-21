@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -176,6 +178,23 @@ def _write_record(
     return path
 
 
+def _make_directory_link(link: Path, target: Path) -> str:
+    """Crea symlink de directorio o junction fallback en Windows."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return "symlink"
+    except OSError:
+        result = subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            pytest.skip("el entorno no permite symlink ni junction")
+        return "junction"
+
+
 def _emit(destination: Path, store: Path, *, message_id: str = MESSAGE_ID) -> Path:
     """Emite la autorización canónica del mensaje fixture."""
     return aff.emitir_autorizacion_fuera_vuelo(
@@ -258,6 +277,7 @@ def test_d01_valid_emission_and_exact_scope_authorizes(tmp_path):
     [
         lambda record: record.update({"extra": 1}),
         lambda record: record.pop("destino"),
+        lambda record: record.update({"version": 1.0}),
         lambda record: record.update({"duration_hours": True}),
         lambda record: record.update({"duration_hours": 13}),
         lambda record: record.update({"duration_hours": 0}),
@@ -519,6 +539,42 @@ def test_d06_destination_is_canonical_and_outside_flight(tmp_path):
             store_path=store,
         )
     assert not (inside_flight / ".agent" / "runtime" / "authorizations").exists()
+
+
+def test_d06_registry_symlink_into_flight_is_rejected(tmp_path):
+    """d-06: symlink/junction del registro hacia flight se rechaza en ambas APIs."""
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    store = _build_store(tmp_path)
+    _insert_message(store)
+    flight_target = destination / ".agent" / "runtime" / "flight" / "redirected"
+    flight_target.mkdir(parents=True)
+    authorization_dir = destination / ".agent" / "runtime" / "authorizations"
+    authorization_dir.parent.mkdir(parents=True, exist_ok=True)
+    link_kind = _make_directory_link(authorization_dir, flight_target)
+    assert link_kind in {"symlink", "junction"}
+    with pytest.raises(ValueError, match="destination-in-flight"):
+        aff.emitir_autorizacion_fuera_vuelo(
+            destino=destination,
+            message_id=MESSAGE_ID,
+            backend=BACKEND,
+            modelo=MODEL,
+            horas=2,
+            store_path=store,
+        )
+    decision = aff.consultar_autorizacion_fuera_vuelo(
+        destino=destination,
+        message_id=MESSAGE_ID,
+        backend=BACKEND,
+        modelo=MODEL,
+        superficie="test",
+        ahora=NOW,
+        store_path=store,
+        registrar_uso=False,
+    )
+    assert decision.allowed is False
+    assert decision.reason == "destination-in-flight"
+    assert not list(flight_target.iterdir())
 
 
 def test_d07_ledger_has_exactly_two_lines_and_uses_uso_locks(tmp_path):
