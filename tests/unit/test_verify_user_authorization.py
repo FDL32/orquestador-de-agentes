@@ -3341,6 +3341,106 @@ def test_cli_returns_20_on_push_failure(tmp_path, capsys):
     assert ledger_path.exists()
 
 
+def _fake_cli_git_runner(context, reconciliation_state):
+    """Return a lower-level Git runner with a controlled post-push view."""
+    ls_remote_calls = 0
+    static = {
+        ("rev-parse", "--is-inside-work-tree"): (0, "true\n", ""),
+        ("rev-parse", "HEAD"): (0, f"{context.full_sha}\n", ""),
+        ("fetch", "--prune", context.remote): (0, "", ""),
+        ("rev-parse", "--verify", "origin/main^{commit}"): (
+            0,
+            f"{context.remote_sha}\n",
+            "",
+        ),
+        ("merge-base", "--is-ancestor", "origin/main", "HEAD"): (0, "", ""),
+        ("rev-list", "--count", "origin/main..HEAD"): (0, "1\n", ""),
+        ("rev-parse", "--verify", f"{context.sha12}^{{commit}}"): (
+            0,
+            f"{context.full_sha}\n",
+            "",
+        ),
+        ("remote", "get-url", context.remote): (
+            0,
+            "https://example.invalid/demo_repo.git\n",
+            "",
+        ),
+        ("remote", "get-url", "--push", "--all", context.remote): (
+            0,
+            "https://example.invalid/demo_repo.git\n",
+            "",
+        ),
+    }
+
+    def git_runner(args):
+        nonlocal ls_remote_calls
+        argv = tuple(args)
+        ls_remote = ("ls-remote", context.remote, "refs/heads/main")
+        if argv == ls_remote:
+            ls_remote_calls += 1
+            if ls_remote_calls == 1:
+                return 0, f"{context.remote_sha}\trefs/heads/main\n", ""
+            if reconciliation_state == "NO_RECONCILIADO":
+                return 1, "", "remote unavailable"
+            observed = {
+                "REINTENTABLE": context.remote_sha,
+                "CONSUMIDA": context.full_sha,
+                "P_CONFLICTO": "c" * 40,
+            }[reconciliation_state]
+            return 0, f"{observed}\trefs/heads/main\n", ""
+        if "push" in argv:
+            return 1, "", "push rejected"
+        try:
+            return static[argv]
+        except KeyError as exc:
+            raise AssertionError(f"inesperado: {argv}") from exc
+
+    return git_runner
+
+
+def _run_cli_push_failure_case(tmp_path, monkeypatch, capsys, reconciliation_state):
+    """Run the CLI through the real executor and only fake the Git layer.
+
+    Before: a real authorization row and a production-shaped Git context exist.
+    During: fake only the lower Git subprocess calls, making the push fail and
+        controlling the post-failure remote observation.
+    After: return the real CLI exit code and rendered output.
+    """
+    context = _attempt_context(tmp_path)
+    head = context.full_sha
+    db = build_db(
+        tmp_path / "db",
+        rows=[{"message_id": SYNTH_THREAD, "text": context.expected.phrase}],
+    )
+    (tmp_path / ".gitleaks.toml").write_text(
+        'title = "test"\n\n[[rules]]\nid = "synthetic"\n'
+        'description = "synthetic"\nregex = "SYNTHETIC-[A-Z0-9]+"\n'
+        'keywords = ["synthetic"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        vua,
+        "_default_git_runner",
+        lambda _root: _fake_cli_git_runner(context, reconciliation_state),
+    )
+
+    rc = vua.main(
+        [
+            "--project-root",
+            str(tmp_path),
+            "--db",
+            str(db),
+            "--anchor-message-id",
+            ANCHOR_ID,
+            "--tested-commit-sha",
+            head,
+            "--ledger",
+            str(tmp_path / "ledger.jsonl"),
+        ]
+    )
+    return rc, capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     ("ledger_state", "expected_text"),
     [
@@ -3352,78 +3452,20 @@ def test_cli_returns_20_on_push_failure(tmp_path, capsys):
 def test_cli_push_failed_formats_reconciliation_state(
     tmp_path, monkeypatch, capsys, ledger_state, expected_text
 ):
-    context = _attempt_context(tmp_path)
-    detail = f"push rejected; estado-ledger={ledger_state}"
-    monkeypatch.setattr(
-        vua,
-        "collect_push_context",
-        lambda *args, **kwargs: (context, None),
-    )
-    monkeypatch.setattr(
-        vua,
-        "execute_authorized_push",
-        lambda *args, **kwargs: vua.ExecutionResult(
-            vua.EXIT_PUSH_FAILED,
-            vua.Decision(False, "push-failed", detail=detail),
-            detail=detail,
-            push_rc=1,
-        ),
-    )
-
-    rc = vua.main(
-        [
-            "--project-root",
-            str(tmp_path),
-            "--db",
-            str(tmp_path / "unused.sqlite"),
-            "--anchor-message-id",
-            ANCHOR_ID,
-            "--tested-commit-sha",
-            context.full_sha,
-            "--ledger",
-            str(tmp_path / "ledger.jsonl"),
-        ]
-    )
+    rc, output = _run_cli_push_failure_case(tmp_path, monkeypatch, capsys, ledger_state)
 
     assert rc == vua.EXIT_PUSH_FAILED
-    output = capsys.readouterr().out
     assert expected_text in output
-    assert detail in output
+    assert f"estado-ledger={ledger_state}" in output
 
 
 def test_cli_push_failed_default_text_is_neutral_when_unreconciled(
     tmp_path, monkeypatch, capsys
 ):
-    context = _attempt_context(tmp_path)
-    detail = "push rejected; estado-ledger=NO_RECONCILIADO"
-    monkeypatch.setattr(vua, "collect_push_context", lambda *a, **k: (context, None))
-    monkeypatch.setattr(
-        vua,
-        "execute_authorized_push",
-        lambda *a, **k: vua.ExecutionResult(
-            vua.EXIT_PUSH_FAILED,
-            vua.Decision(False, "push-failed", detail=detail),
-            detail=detail,
-            push_rc=1,
-        ),
+    rc, output = _run_cli_push_failure_case(
+        tmp_path, monkeypatch, capsys, "NO_RECONCILIADO"
     )
 
-    rc = vua.main(
-        [
-            "--project-root",
-            str(tmp_path),
-            "--db",
-            str(tmp_path / "unused.sqlite"),
-            "--anchor-message-id",
-            ANCHOR_ID,
-            "--tested-commit-sha",
-            context.full_sha,
-            "--ledger",
-            str(tmp_path / "ledger.jsonl"),
-        ]
-    )
-
-    output = capsys.readouterr().out
     assert rc == vua.EXIT_PUSH_FAILED
     assert "queda indicado en el detalle" in output
     assert "se reconcilio con el remoto observado" not in output
