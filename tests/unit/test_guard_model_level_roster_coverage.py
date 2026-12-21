@@ -375,7 +375,7 @@ def test_real_im_and_tr_mothers_accept_real_launch_headers(tmp_path):
             {
                 "modelSelection": {
                     "instanceId": "claudeAgent",
-                    "model": "claude-sonnet-5-5",
+                    "model": "claude-sonnet-5-6",
                 },
                 "title": "CELDA puesto=co familia_autor=ninguna",
             },
@@ -440,6 +440,37 @@ def test_real_im_reviewer_refuge_requires_and_accepts_receipt(tmp_path):
     assert rejected.returncode == 2
     receipt = {
         "puesto": "im.revisor",
+        "motivo": "caida",
+        "rc": 0,
+        "hora": datetime.datetime.now(datetime.timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z"),
+        "fallido": [model],
+    }
+    (flight / "reserve-receipts.jsonl").write_text(
+        json.dumps(receipt), encoding="utf-8"
+    )
+    accepted = _run(payload, tree, LAUNCH, env=_real_env(flight))
+    assert accepted.returncode == 0, accepted.stderr
+
+
+def test_real_co_reserve_requires_and_accepts_receipt(tmp_path):
+    """WOT-2026-229q: claude-sonnet-5-5 sigue admitido como reserva de 'co'
+    (mismo mecanismo para 'supervisora'), pero desviarse del preferente 5-6
+    exige el recibo documentado, igual que cualquier otra reserva."""
+    tree, flight = _real_cell_fixture(tmp_path)
+    model = "claude-sonnet-5-5"
+    payload = {
+        "tool_name": LAUNCH,
+        "tool_input": {
+            "modelSelection": {"instanceId": "claudeAgent", "model": model},
+            "title": "CELDA puesto=co familia_autor=ninguna",
+        },
+    }
+    rejected = _run(payload, tree, LAUNCH, env=_real_env(flight))
+    assert rejected.returncode == 2
+    receipt = {
+        "puesto": "co",
         "motivo": "caida",
         "rc": 0,
         "hora": datetime.datetime.now(datetime.timezone.utc)
@@ -790,3 +821,24 @@ def test_roster_control_positive_rejects_premium_without_order(tmp_path):
     result = _run(payload, tmp_path, DELEGATE)
     assert result.returncode == 2
     assert "nivel-no-autorizado" in result.stdout + result.stderr
+
+
+def test_real_co_model_outside_ladder_is_rejected(tmp_path):
+    """WOT-2026-229q: un modelo fuera de la escalera declarada de 'co'
+    (claude-sonnet-5-6 preferente, claude-sonnet-5-5 reserva) se sigue
+    rechazando con el hook real sobre el registro real, sin via de recibo."""
+    tree, flight = _real_cell_fixture(tmp_path)
+    payload = {
+        "tool_name": LAUNCH,
+        "tool_input": {
+            "modelSelection": {
+                "instanceId": "claudeAgent",
+                "model": "claude-sonnet-5-7",
+            },
+            "title": "CELDA puesto=co familia_autor=ninguna",
+        },
+    }
+    result = _run(payload, tree, LAUNCH, env=_real_env(flight))
+    output = result.stdout + result.stderr
+    assert result.returncode == 2
+    assert "no pertenece a la escalera de co" in output

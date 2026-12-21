@@ -1993,16 +1993,25 @@ def test_real_derived_eligible_and_pending_posts():
     ]
     resolved = module.resolve(assignments, "co_subagentes", backends)
     assert resolved["candidato"] == co_subagentes[0]
-    # Orden a9d29213 (2026-12-02): "co" y "supervisora" van por brabander con
-    # sonnet 5.5 high; im.revisor por alvarovans con sonnet 5 high y brabander
-    # de segunda opcion. WOT-2026-088q: tr.revisor hereda esa preferencia
-    # (orden 5e1a9d97) y tr.triador prioriza brabander por la orden 229n.
-    # Orden 4805057d (2026-12-04): "co" baja el razonamiento a medium.
+    # WOT-2026-229q (2026-12-21): "co" (messageId 7471d6a5) y "supervisora"
+    # (messageId 5268a7c9) pasan a preferir sonnet 5.6; sonnet 5.5 queda de
+    # reserva con el orden que ya tenian (4805057d para co, a9d29213 para
+    # supervisora).
     orden = "a9d29213-723a-4f5f-b82a-6c361165cb8d"
-    for puesto, effort, orden_puesto in (
-        ("co", "medium", "4805057d-4704-4a20-b611-93ffc67ee942"),
-        ("supervisora", "high", orden),
+    for puesto, effort, orden_nuevo, orden_reserva in (
+        (
+            "co",
+            "medium",
+            "7471d6a5-d8cc-4d4b-91e1-b699cd4306ee",
+            "4805057d-4704-4a20-b611-93ffc67ee942",
+        ),
+        ("supervisora", "high", "5268a7c9-44fe-4c77-919e-0704d62c44fa", orden),
     ):
+        candidatos = assignments[puesto]["candidatos"]
+        assert [(c["model"], c["orden"]["messageId"]) for c in candidatos] == [
+            ("claude-sonnet-5-6", orden_nuevo),
+            ("claude-sonnet-5-5", orden_reserva),
+        ]
         resuelto = module.resolve(assignments, puesto, backends)
         assert (
             resuelto["candidato"]["instanceId"],
@@ -2012,10 +2021,10 @@ def test_real_derived_eligible_and_pending_posts():
             resuelto["orden"],
         ) == (
             "claudeAgent",
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             effort,
             "brabander",
-            orden_puesto,
+            orden_nuevo,
         )
     triador = module.resolve(assignments, "tr.triador", backends)
     # Orden 229n: brabander encabeza TR, conservando el UUID de la sesion Claude.
@@ -2157,6 +2166,7 @@ def test_hash_is_stable_scoped_and_changes_with_assignment():
         if candidate.get("tipo") == "t3_session"
         and candidate.get("familia") == "claude"
         and candidate.get("cuenta") == "brabander"
+        and candidate.get("model") == "claude-sonnet-5-6"
     ]
     assert len(co_matches) == 1
     co_matches[0]["backend_key"] = "BA269"

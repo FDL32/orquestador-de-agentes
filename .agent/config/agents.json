@@ -2056,6 +2056,29 @@
         ],
         "nivel_max": "alto"
       },
+      "BA280": {
+        "backend": "anthropic_api",
+        "lens_class": "texto",
+        "model": "claude-sonnet-5-6",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Anthropic",
+        "family": "claude",
+        "tier": "full",
+        "generation": 1,
+        "variant": "sonnet-5-6",
+        "nivel": "alto",
+        "esfuerzo": "alto",
+        "acceso": "externo_pago",
+        "presupuesto": "externo_pago",
+        "limite": null,
+        "uso_maximo": "alto",
+        "nivel_decidido_por": "decision del usuario 2026-12-21 (messageId 7471d6a5-d8cc-4d4b-91e1-b699cd4306ee, WOT-2026-229q): co y supervisora a claude-sonnet-5-6, 5-5 reserva",
+        "niveles": [
+          "alto"
+        ],
+        "nivel_max": "alto"
+      },
       "BA252": {
         "backend": "claude",
         "lens_class": "texto",
@@ -3409,6 +3432,18 @@
           "familia": "claude",
           "nivel": "medio",
           "instanceId": "claudeAgent",
+          "model": "claude-sonnet-5-6",
+          "effort": "medium",
+          "cuenta": "brabander",
+          "orden": {
+            "messageId": "7471d6a5-d8cc-4d4b-91e1-b699cd4306ee"
+          }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-5",
           "effort": "medium",
           "cuenta": "brabander",
@@ -3472,6 +3507,18 @@
     },
     "supervisora": {
       "candidatos": [
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "alto",
+          "instanceId": "claudeAgent",
+          "model": "claude-sonnet-5-6",
+          "effort": "high",
+          "cuenta": "brabander",
+          "orden": {
+            "messageId": "5268a7c9-44fe-4c77-919e-0704d62c44fa"
+          }
+        },
         {
           "tipo": "t3_session",
           "familia": "claude",
