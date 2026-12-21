@@ -108,6 +108,75 @@ def _payload(model: str) -> dict:
     }
 
 
+def _expected_lens_pair(document, author_family):
+    """Derive the first two eligible lens families from the live declaration.
+
+    Before: ``document`` contains the configured lens staircase and the author's
+        family is known or explicitly unavailable.
+    During: reproduce the production eligibility filter without importing the
+        production resolver or hook.
+    After: return the first two distinct eligible lens labels in staircase order.
+    """
+    staircase = document["asignaciones"]["lentes_p34"]
+    levels = {"base": 0, "medio": 1, "alto": 2}
+    allowed = levels[staircase["nivel"]]
+    excluded = set(
+        document["ensemble_registry"]["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][
+            "excluded_backend_keys"
+        ]
+    )
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    author_key = (author_family or "").casefold()
+    seen_keys = set()
+    seen_families = set()
+    selected = []
+    for candidate in staircase["candidatos"]:
+        key = candidate.get("backend_key") or candidate.get("registro_backend_key")
+        if not key or key in seen_keys or key in excluded:
+            continue
+        seen_keys.add(key)
+        marker = candidate.get("cuenta_como_lente")
+        explicit_coverage = isinstance(marker, dict) and bool(marker.get("messageId"))
+        if candidate.get("auto_select") is False and not explicit_coverage:
+            continue
+        entry = backend_keys[key]
+        family = entry["family"]
+        family_key = family.casefold()
+        if family_key == author_key or family_key in seen_families:
+            continue
+        entry_levels = entry.get("niveles") or [entry.get("nivel")]
+        if not explicit_coverage and not any(
+            levels[level] <= allowed for level in entry_levels
+        ):
+            continue
+        selected.append(f"{entry['backend']}|{entry['model']}")
+        seen_families.add(family_key)
+        if len(selected) == 2:
+            return selected
+    raise AssertionError("la escalera no tiene dos familias elegibles")
+
+
+def _lentes_previstas_json():
+    """Return the current planned pair for the implantacion author scenario.
+
+    Before: the test root contains the agents.json consumed by its copied
+        production command.
+    During: resolve the im.builder family and derive the pair from that file.
+    After: return the pair encoded as the alta CLI expects it.
+    """
+    document = json.loads(
+        (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    author_candidate = document["asignaciones"]["im.builder"]["candidatos"][0]
+    author_family = author_candidate.get("familia")
+    if not author_family:
+        author_key = author_candidate["backend_key"]
+        author_family = document["ensemble_registry"]["backend_keys"][author_key][
+            "family"
+        ]
+    return json.dumps(_expected_lens_pair(document, author_family))
+
+
 def test_configure_strict_high_without_table_is_rejected(tmp_path):
     model = "opencode-go/high-model"
     tree = _tree(tmp_path, model=model, levels=["alto"])
@@ -228,7 +297,7 @@ def _configure_alta(
                 "--motivo",
                 "configure hook test",
                 "--lentes-previstas",
-                '["opencode|nan/deepseek-v4-flash", "opencode|nan/mimo-v2.6-flash"]',
+                _lentes_previstas_json(),
             ]
         )
     result = subprocess.run(
