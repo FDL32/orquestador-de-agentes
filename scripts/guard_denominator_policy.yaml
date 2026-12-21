@@ -381,6 +381,14 @@ guards:
       de close_pipeline.py); registro ausente o entrada incompleta hace fallar FAIL
       cerrado, nunca SKIP (WOT-2026-239f, fase L1; wired_via declarado por WOT-2026-239d
       en scripts/guard_wiring_policy.yaml)
+  scripts/flight/check_pipeline_residues.py:
+    clase: external_targets
+    skip_explicito: 'no'
+    nota: universo = foto de las raices basicas del pipeline bajo --project-root/--motor-root
+      recibida de close_pipeline.py (codigos de CO, worktrees/ramas triaje|builder|implantador,
+      tests/sandbox, arbol de entrega corto); resto sin clase o dato ausente falla cerrado
+      (SUCIO/NO_VERIFICABLE), nunca SKIP (WOT-2026-239g, fase L2; wired_via declarado por
+      WOT-2026-239d en scripts/guard_wiring_policy.yaml)
   scripts/check_prompt_bias.py:
     clase: external_targets
     skip_explicito: 'no'
