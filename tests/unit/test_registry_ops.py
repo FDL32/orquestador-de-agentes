@@ -3941,7 +3941,7 @@ def test_alta_implantacion_con_celda_rc0(tmp_path):
         "--celda",
         '{"revisor":"nan","builder":"codex luna"}',
         "--lentes-previstas",
-        _WOT_183C_LENSES_JSON,
+        _wot_183c_lenses_json(),
         "--by",
         "test",
         "--reason",
@@ -5226,7 +5226,7 @@ def test_triaje_alta_requires_canonical_cell_in_dry_run_and_apply(tmp_path, appl
         "--reason",
         "test",
         "--lentes-previstas",
-        _WOT_183C_LENSES_JSON,
+        _wot_183c_lenses_json("triaje"),
     ]
     legacy = json.dumps(
         {
@@ -5348,6 +5348,67 @@ def _expected_lens_pair(document, author_family):
         if len(selected) == 2:
             return selected
     raise AssertionError("la escalera no tiene dos familias elegibles")
+
+
+def _wot_183c_lenses_json(role="implantacion"):
+    """Derive the current planned lens pair for the role under test.
+
+    Before: the real repository config declares the author and the lens
+        staircase for this alta.
+    During: resolve the author's family from the first candidate, accepting
+        session candidates that expose ``familia`` without ``backend_key``.
+    After: return the current first-two-family pair as CLI JSON.
+    """
+    document = json.loads(
+        (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    if role == "triaje":
+        author_family = None
+    else:
+        author_candidate = document["asignaciones"]["im.builder"]["candidatos"][0]
+        author_family = author_candidate.get("familia")
+        if not author_family:
+            author_key = author_candidate["backend_key"]
+            author_family = document["ensemble_registry"]["backend_keys"][author_key][
+                "family"
+            ]
+    return json.dumps(_expected_lens_pair(document, author_family))
+
+
+def _wot_183c_later_lenses_json():
+    """Derive a later valid pair for the explicit skip-reason test.
+
+    Before: the live staircase has a current first pair and later eligible
+        families whose order can be skipped only with a declared reason.
+    During: remove the families selected by the current pair and reuse the
+        local staircase helper for the next two distinct families.
+    After: return a config-derived later pair as CLI JSON.
+    """
+    config_path = ROOT / ".agent" / "config" / "agents.json"
+    document = json.loads(config_path.read_text(encoding="utf-8"))
+    current_pair = set(json.loads(_wot_183c_lenses_json()))
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    current_families = set()
+    for candidate in document["asignaciones"]["lentes_p34"]["candidatos"]:
+        key = candidate.get("backend_key") or candidate.get("registro_backend_key")
+        entry = backend_keys.get(key) if key else None
+        if entry and f"{entry['backend']}|{entry['model']}" in current_pair:
+            current_families.add(entry["family"].casefold())
+    later_document = json.loads(json.dumps(document))
+    later_document["asignaciones"]["lentes_p34"]["candidatos"] = [
+        candidate
+        for candidate in document["asignaciones"]["lentes_p34"]["candidatos"]
+        if (
+            backend_keys.get(
+                candidate.get("backend_key") or candidate.get("registro_backend_key"),
+                {},
+            )
+            .get("family", "")
+            .casefold()
+            not in current_families
+        )
+    ]
+    return json.dumps(_expected_lens_pair(later_document, None))
 
 
 def _wot_183c_alta_args(
@@ -5473,18 +5534,19 @@ def test_wot_2026_183c_m03_alta_conforme_guarda_lentes_previstas(tmp_path, role,
     registry = tmp_path / "registry.json"
     ledger = tmp_path / "registry_changes.jsonl"
     write_registry(registry)
+    expected_lenses = json.loads(_wot_183c_lenses_json(role))
     result = run_cli(
         registry,
         *_wot_183c_alta_args(role=role),
         "--lentes-previstas",
-        _WOT_183C_LENSES_JSON,
+        json.dumps(expected_lenses),
         *(["--apply"] if apply else []),
         ledger=ledger,
     )
     assert result.returncode == 0
     if apply:
         rows = json.loads(registry.read_text(encoding="utf-8"))["sessions"]
-        assert rows[0]["lentes_previstas"] == _WOT_183C_LENSES
+        assert rows[0]["lentes_previstas"] == expected_lenses
     else:
         assert json.loads(registry.read_text(encoding="utf-8"))["sessions"] == []
         assert not ledger.exists()
@@ -5867,16 +5929,12 @@ def test_wot_2026_183j_acepta_salto_con_motivo_valido(tmp_path):
     """Accept an eligible later pair when the declared skip reason is valid."""
     registry = tmp_path / "registry.json"
     write_registry(registry)
+    expected_lenses = json.loads(_wot_183c_later_lenses_json())
     result = run_cli(
         registry,
         *_wot_183c_alta_args(),
         "--lentes-previstas",
-        json.dumps(
-            [
-                "opencode|nan/mimo-v2.6-flash",
-                "opencode|nan/glm5.3-flash",
-            ]
-        ),
+        _wot_183c_later_lenses_json(),
         "--lentes-previstas-motivo",
         "gate",
         "--apply",
@@ -5884,10 +5942,7 @@ def test_wot_2026_183j_acepta_salto_con_motivo_valido(tmp_path):
     )
     assert result.returncode == 0
     stored = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
-    assert stored["lentes_previstas"] == [
-        "opencode|nan/mimo-v2.6-flash",
-        "opencode|nan/glm5.3-flash",
-    ]
+    assert stored["lentes_previstas"] == expected_lenses
 
 
 def test_wot_2026_183j_legacy_cell_records_author_family_unverifiable(tmp_path):
@@ -5898,12 +5953,7 @@ def test_wot_2026_183j_legacy_cell_records_author_family_unverifiable(tmp_path):
         registry,
         *_wot_183c_alta_args(),
         "--lentes-previstas",
-        json.dumps(
-            [
-                "opencode|nan/mimo-v2.6-flash",
-                "opencode|nan/glm5.3-flash",
-            ]
-        ),
+        _wot_183c_later_lenses_json(),
         "--lentes-previstas-motivo",
         "gate",
         "--apply",
@@ -5930,12 +5980,7 @@ def test_wot_2026_183j_hashed_cell_excludes_author_family(tmp_path):
             "--motivo",
             "celda canonica",
             "--lentes-previstas",
-            json.dumps(
-                [
-                    "opencode|nan/deepseek-v4-flash",
-                    "opencode|nan/mimo-v2.6-flash",
-                ]
-            ),
+            _wot_183c_lenses_json(),
         ]
     )
     result = run_cli(registry, *args, ledger=tmp_path / "ledger.jsonl")
@@ -5987,7 +6032,7 @@ def test_wot_2026_241a_alta_account_warning_never_changes_rc(
             registry,
             *_wot_183c_alta_args(),
             "--lentes-previstas",
-            _WOT_183C_LENSES_JSON,
+            _wot_183c_lenses_json(),
             *(["--apply"] if apply else []),
             ledger=ledger,
         )
@@ -6001,7 +6046,7 @@ def test_wot_2026_241a_alta_account_warning_never_changes_rc(
         missing,
         *_wot_183c_alta_args(),
         "--lentes-previstas",
-        _WOT_183C_LENSES_JSON,
+        _wot_183c_lenses_json(),
         *(["--apply"] if apply else []),
         ledger=tmp_path / "ledger-missing.jsonl",
     )
@@ -6029,7 +6074,7 @@ def test_wot_2026_241a_alta_account_check_is_wired(tmp_path, monkeypatch, apply)
     args.extend(
         [
             "--lentes-previstas",
-            _WOT_183C_LENSES_JSON,
+            _wot_183c_lenses_json(),
             "--registry",
             str(registry),
             "--ledger",
@@ -6771,7 +6816,7 @@ def test_wot146n_alta_acepta_ticket_sin_letra(tmp_path, brief_ticket, rc_ok):
     write_registry(registry)
     args = _wot_183c_alta_args(role="implantacion", with_cell=True)
     args[args.index("--ticket") + 1] = "WOT-2026-256"
-    args += ["--lentes-previstas", _WOT_183C_LENSES_JSON]
+    args += ["--lentes-previstas", _wot_183c_lenses_json()]
     args += ["--brief", f"diseno/im/BRIEF_IM417_{brief_ticket}_v1.md"]  # dry-run
     result = run_cli(
         registry, *args, ledger=tmp_path / "l.jsonl", roster=tmp_path / "r.json"

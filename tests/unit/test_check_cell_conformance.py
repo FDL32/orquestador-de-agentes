@@ -1604,8 +1604,13 @@ def _r3_hashed_session(
     )
     document = json.loads(agents.read_text(encoding="utf-8"))
     author_post = "im.builder" if kind == "im" else "tr.triador"
-    author_key = document["asignaciones"][author_post]["candidatos"][0]["backend_key"]
-    author_family = document["ensemble_registry"]["backend_keys"][author_key]["family"]
+    author_candidate = document["asignaciones"][author_post]["candidatos"][0]
+    author_family = author_candidate.get("familia")
+    if not author_family:
+        author_key = author_candidate["backend_key"]
+        author_family = document["ensemble_registry"]["backend_keys"][author_key][
+            "family"
+        ]
     if planned_lenses is None:
         planned_lenses = _expected_lens_pair(document, author_family)
     args = [
@@ -1786,8 +1791,13 @@ def test_m05_hashed_tr_rejects_stale_and_inverted_lens_order(tmp_path, capsys):
     agents = tmp_path / "agents.json"
     _write_agents(agents)
     document = json.loads(agents.read_text(encoding="utf-8"))
-    author_key = document["asignaciones"]["tr.triador"]["candidatos"][0]["backend_key"]
-    author_family = document["ensemble_registry"]["backend_keys"][author_key]["family"]
+    author_candidate = document["asignaciones"]["tr.triador"]["candidatos"][0]
+    author_family = author_candidate.get("familia")
+    if not author_family:
+        author_key = author_candidate["backend_key"]
+        author_family = document["ensemble_registry"]["backend_keys"][author_key][
+            "family"
+        ]
     current_pair = _expected_lens_pair(document, author_family)
     stale_pair = [
         "opencode|nan/mimo-v2.6-flash",
