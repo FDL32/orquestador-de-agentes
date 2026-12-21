@@ -268,7 +268,9 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     assert f"ps.{repo}.{sha}" in state
     assert state[f"ps.{repo}.{sha}"]["steps"]
     assert state["sha_by_repo"]["motor"] != state["sha_by_repo"]["destino"]
-    _write_last_run(root)
+    _write_last_run(motor, state["sha_by_repo"]["motor"])
+    if root != motor:
+        _write_last_run(root, state["sha_by_repo"][repo])
     _publish_valid_ps_sidecar(result.state_path, state, repo, sha)
     return module, root, motor, result.state_path, state, sha
 
@@ -340,6 +342,8 @@ def _fixed_destination_receipt_fixture(
     state["remote_sha_by_repo"]["destino"] = remote_sha or destino_sha
     state["phases"]["S"]["tested_sha"] = motor_sha
     state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_last_run(motor, motor_sha)
+    _write_last_run(root, destino_sha)
     _publish_valid_ps_sidecar(state_path, state, "destino", destino_sha)
     return root, motor, state_path, state, motor_sha, destino_sha
 
@@ -378,18 +382,25 @@ def _patch_destination_pp_git(
     monkeypatch.setattr(check_presuite, "_git", fake_git)
 
 
-def _write_last_run(root: Path) -> None:
+def _write_last_run(root: Path, tested_sha: str) -> None:
     path = root / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
     path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "status": "finished",
+        "level": "all",
+        "args_mode": "default_discovery",
+        "tested_commit_sha": tested_sha,
+        "exit_code": 0,
+        "started_at": "last-run-suite-start",
+        "finished_at": "last-run-suite-finish",
+        "duration_s": 3.5,
+    }
     path.write_text(
-        json.dumps(
-            {
-                "started_at": "last-run-suite-start",
-                "finished_at": "last-run-suite-finish",
-                "duration_s": 3.5,
-            }
-        ),
+        json.dumps(record),
         encoding="utf-8",
+    )
+    path.with_name("run_history.jsonl").write_text(
+        json.dumps(record) + "\n", encoding="utf-8"
     )
 
 
@@ -1686,7 +1697,7 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
     After: the receipt is discoverable and state.json bytes are unchanged.
     """
     _, root, motor, state_path, _state, sha = _real_state_fixture(tmp_path)
-    _write_last_run(root)
+    _write_last_run(root, sha)
     receipt_dir = root / ".agent" / "runtime" / "pipeline_close"
     for existing in receipt_dir.glob("receipt_*.json"):
         existing.unlink()
@@ -1708,8 +1719,18 @@ def test_run_pp_writes_repo_derived_receipt_without_state_mutation(
             "started_at": "2099-01-01T00:00:00+00:00",
             "finished_at": "2099-01-01T00:01:00+00:00",
             "duration_s": 60.0,
+            "tested_commit_sha": sha,
         },
     )
+    history_path = root / ".agent" / "runtime" / "pytest-safe" / "run_history.jsonl"
+    history_record = json.loads(history_path.read_text(encoding="utf-8"))
+    history_record.update(
+        {
+            "started_at": "2099-01-01T00:00:00+00:00",
+            "finished_at": "2099-01-01T00:01:00+00:00",
+        }
+    )
+    history_path.write_text(json.dumps(history_record) + "\n", encoding="utf-8")
 
     def fake_git(root, *args):
         if args[:3] == ("remote", "get-url", "--push"):
@@ -1927,7 +1948,7 @@ def test_receipt_records_and_enforces_tested_sha_invariant(tmp_path, monkeypatch
     )
     assert all(payload["phases"][phase]["sha256"] for phase in ("K", "L1", "PS", "S"))
 
-    state["phases"]["S"]["tested_sha"] = "d" * 40
+    _write_last_run(motor, "d" * 40)
     payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
     assert rc == 1
     assert payload["verdict"] == "FAIL"
@@ -1980,6 +2001,433 @@ def test_receipt_uses_last_run_window_for_suite_phase(tmp_path, monkeypatch):
     )
     assert payload["phases"]["S"]["duration_s"] == 3.5
     assert payload["phases"]["PP"]["duration_s"] > 0
+
+
+def test_receipt_reads_suite_seal_and_history_from_motor_root(tmp_path, monkeypatch):
+    """Before: destination and motor have different canonical suite seals.
+    During: compose the destination receipt with the motor's suite evidence.
+    After: S carries the motor SHA, window, and exactly its matching history row.
+    """
+    root = tmp_path / "destino"
+    motor = tmp_path / "motor"
+    root.mkdir()
+    motor.mkdir()
+    sha = "d" * 40
+    motor_sha = "m" * 40
+
+    def write_seal(base: Path, tested_sha: str, started: str, finished: str) -> None:
+        runtime = base / ".agent" / "runtime" / "pytest-safe"
+        runtime.mkdir(parents=True)
+        record = {
+            "status": "finished",
+            "level": "all",
+            "args_mode": "default_discovery",
+            "tested_commit_sha": tested_sha,
+            "started_at": started,
+            "finished_at": finished,
+            "duration_s": 12.5,
+            "exit_code": 0,
+        }
+        (runtime / "last-run.json").write_text(json.dumps(record), encoding="utf-8")
+        (runtime / "run_history.jsonl").write_text(
+            json.dumps(record) + "\n", encoding="utf-8"
+        )
+
+    write_seal(root, sha, "destination-start", "destination-finish")
+    write_seal(motor, motor_sha, "motor-start", "motor-finish")
+    state = {
+        "pipeline_id": "motor-seal-source",
+        "project_root": str(root),
+        "sha_by_repo": {"motor": motor_sha, "destino": sha},
+        "remote_sha_by_repo": {"destino": "r" * 40},
+        "phases": {},
+    }
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda _root, *args: (
+            (0, "https://example.invalid/actual.git\n", 0.0)
+            if args == ("remote", "get-url", "--push", "origin")
+            else (0, "r" * 40 + "\trefs/heads/main\n", 0.0)
+            if args == ("ls-remote", "origin", "refs/heads/main")
+            else (0, "", 0.0)
+        ),
+    )
+
+    def fake_phase(
+        current_state, phase, repo, pushed_sha, started, finished, duration, pp
+    ):
+        del current_state, repo, pp
+        tested = motor_sha if phase == "S" else pushed_sha
+        return {
+            "verdict": "GREEN",
+            "rc": 0,
+            "started_at": started,
+            "finished_at": finished,
+            "sha256": phase,
+            "tested_sha": tested,
+            "duration_s": duration,
+        }
+
+    monkeypatch.setattr(check_presuite, "_receipt_phase", fake_phase)
+    payload, rc = check_presuite._receipt("destino", root, motor, sha, state, True)
+
+    assert rc == 0
+    assert payload["phases"]["S"]["tested_sha"] == motor_sha
+    assert payload["phases"]["S"]["started_at"] == "motor-start"
+    assert payload["phases"]["S"]["finished_at"] == "motor-finish"
+
+
+def test_suite_history_rejects_seal_without_tested_commit_sha(tmp_path):
+    record = {
+        "started_at": "suite-start",
+        "finished_at": "suite-finish",
+        "status": "finished",
+        "level": "all",
+        "args_mode": "default_discovery",
+        "exit_code": 0,
+    }
+
+    assert (
+        check_presuite._suite_history_error(tmp_path, record)
+        == "suite-tested-sha-missing"
+    )
+
+
+def test_receipt_injects_motor_suite_sha_into_real_s_receipt_phase(
+    tmp_path, monkeypatch
+):
+    """The production receipt phase must consume the motor suite SHA itself."""
+    _, root, motor, _state_path, state, sha = _real_state_fixture(tmp_path)
+    state["phases"]["S"].pop("tested_sha", None)
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda _root, *args: (
+            (0, "https://example.invalid/actual.git\n", 0.0)
+            if args == ("remote", "get-url", "--push", "origin")
+            else (
+                0,
+                state["remote_sha_by_repo"]["motor"] + "\trefs/heads/main\n",
+                0.0,
+            )
+            if args == ("ls-remote", "origin", "refs/heads/main")
+            else (0, "", 0.0)
+        ),
+    )
+
+    payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
+
+    assert rc == 0
+    assert payload["phases"]["S"]["tested_sha"] == state["sha_by_repo"]["motor"]
+
+
+def test_receipt_does_not_reuse_pp_when_suite_identity_changes(tmp_path, monkeypatch):
+    """Before: a prior PP receipt has the same pushed SHA but an older S.
+    During: emit PP again after the suite seal changes identity.
+    After: the new PP timestamps are retained instead of stale previous_pp.
+    """
+    root = tmp_path / "repo"
+    motor = tmp_path / "motor"
+    root.mkdir()
+    motor.mkdir()
+    sha = motor_sha = "a" * 40
+    state = {
+        "pipeline_id": "pp-refresh",
+        "project_root": str(root),
+        "sha_by_repo": {"motor": motor_sha},
+        "remote_sha_by_repo": {"motor": "b" * 40},
+        "phases": {},
+    }
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda _root, *args: (
+            (0, "https://example.invalid/actual.git\n", 0.0)
+            if args == ("remote", "get-url", "--push", "origin")
+            else (0, "b" * 40 + "\trefs/heads/main\n", 0.0)
+            if args == ("ls-remote", "origin", "refs/heads/main")
+            else (0, "", 0.0)
+        ),
+    )
+    seals = iter(
+        [
+            {
+                "started_at": "suite-1-start",
+                "finished_at": "suite-1-finish",
+                "duration_s": 1.0,
+                "tested_commit_sha": sha,
+            },
+            {
+                "started_at": "suite-2-start",
+                "finished_at": "suite-2-finish",
+                "duration_s": 2.0,
+                "tested_commit_sha": sha,
+            },
+        ]
+    )
+    monkeypatch.setattr(check_presuite, "_suite_record", lambda _root: next(seals))
+    monkeypatch.setattr(check_presuite, "_suite_history_error", lambda *_: None)
+    now = iter(["pp-1-start", "pp-1-finish", "pp-2-start", "pp-2-finish"])
+    monkeypatch.setattr(check_presuite, "_now", lambda: next(now))
+
+    def fake_phase(
+        current_state, phase, repo, pushed_sha, started, finished, duration, pp
+    ):
+        del current_state, repo, pp
+        return {
+            "verdict": "GREEN",
+            "rc": 0,
+            "started_at": started,
+            "finished_at": finished,
+            "sha256": phase,
+            "tested_sha": pushed_sha,
+            "duration_s": duration,
+        }
+
+    monkeypatch.setattr(check_presuite, "_receipt_phase", fake_phase)
+    first, first_rc = check_presuite._receipt("motor", root, motor, sha, state, True)
+    second, second_rc = check_presuite._receipt("motor", root, motor, sha, state, True)
+
+    assert first_rc == second_rc == 0
+    assert first["phases"]["PP"]["started_at"] == "pp-1-start"
+    assert second["phases"]["PP"]["started_at"] == "pp-2-start"
+
+
+def test_receipt_incorporates_valid_l2_when_k_declared_and_p_pending(
+    tmp_path, monkeypatch
+):
+    """Before: K is declared, P is NO_VERIFICABLE and L2 is not in state.
+    During: load the canonical L2 declaration while composing PP.
+    After: the receipt contains validated L2 metadata without state mutation.
+    """
+    root = tmp_path / "repo"
+    motor = tmp_path / "motor"
+    root.mkdir()
+    motor.mkdir()
+    sha = motor_sha = "a" * 40
+    metadata = {
+        "artifact_path": str(root / "l2.json"),
+        "sha256": "h" * 64,
+        "user_message_id": "4d00825b-04bb-41b1-a450-50f428d579e2",
+        "expires_at": "2099-01-01T00:00:00+00:00",
+        "pipeline_id": "l2-before-p",
+        "phase": "L2",
+        "target_guard": "check_pipeline_residues.py",
+        "target_sha": motor_sha,
+    }
+    state = {
+        "pipeline_id": "l2-before-p",
+        "project_root": str(root),
+        "sha_by_repo": {"motor": motor_sha},
+        "remote_sha_by_repo": {"motor": "b" * 40},
+        "phases": {
+            "K": {"verdict": "DECLARADO", "rc": 0, "declaration": metadata},
+            "P": {"verdict": "NO_VERIFICABLE", "rc": 1},
+        },
+    }
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(check_presuite, "_state_declaration_error", lambda *args: None)
+    monkeypatch.setattr(
+        check_presuite.declared_phase,
+        "load_and_validate",
+        lambda *args, **kwargs: type(
+            "Result", (), {"ok": True, "reason": "ok", "metadata": metadata}
+        )(),
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda _root, *args: (
+            (0, "https://example.invalid/actual.git\n", 0.0)
+            if args == ("remote", "get-url", "--push", "origin")
+            else (0, "b" * 40 + "\trefs/heads/main\n", 0.0)
+            if args == ("ls-remote", "origin", "refs/heads/main")
+            else (0, "", 0.0)
+        ),
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_suite_record",
+        lambda _root: {
+            "started_at": "suite-start",
+            "finished_at": "suite-finish",
+            "duration_s": 1.0,
+            "tested_commit_sha": sha,
+        },
+    )
+    monkeypatch.setattr(check_presuite, "_suite_history_error", lambda *_: None)
+
+    def fake_phase(
+        current_state, phase, repo, pushed_sha, started, finished, duration, pp
+    ):
+        del repo, pp
+        if phase == "L2":
+            assert current_state["phases"]["L2"]["declaration"] == metadata
+            return {
+                "verdict": "DECLARADO",
+                "rc": 0,
+                "started_at": "l2-start",
+                "finished_at": "l2-finish",
+                "sha256": metadata["sha256"],
+                "tested_sha": pushed_sha,
+                "declaration": metadata,
+            }
+        return {
+            "verdict": "GREEN",
+            "rc": 0,
+            "started_at": started,
+            "finished_at": finished,
+            "sha256": phase,
+            "tested_sha": pushed_sha,
+            "duration_s": duration,
+        }
+
+    monkeypatch.setattr(check_presuite, "_receipt_phase", fake_phase)
+    payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
+
+    assert rc == 0
+    assert payload["phases"]["L2"]["declaration"] == metadata
+
+
+def test_receipt_rejects_invalid_l2_declaration_without_marking_it_declared(
+    tmp_path, monkeypatch
+):
+    """An expired or wrong-SHA L2 declaration remains NO_VERIFICABLE.
+
+    Before: K is declared and P is pending, but the canonical L2 declaration
+    cannot be validated.  During: compose the receipt-local L2 state.
+    After: PP is not green and L2 has no declaration metadata.
+    """
+    root = tmp_path / "repo"
+    motor = tmp_path / "motor"
+    root.mkdir()
+    motor.mkdir()
+    sha = motor_sha = "a" * 40
+    metadata = {
+        "artifact_path": str(root / "l2.json"),
+        "sha256": "h" * 64,
+        "user_message_id": "4d00825b-04bb-41b1-a450-50f428d579e2",
+        "expires_at": "2000-01-01T00:00:00+00:00",
+        "pipeline_id": "l2-before-p",
+        "phase": "L2",
+        "target_guard": "check_pipeline_residues.py",
+        "target_sha": "b" * 40,
+    }
+    state = {
+        "pipeline_id": "l2-before-p",
+        "project_root": str(root),
+        "sha_by_repo": {"motor": motor_sha},
+        "remote_sha_by_repo": {"motor": "b" * 40},
+        "phases": {
+            "K": {"verdict": "DECLARADO", "rc": 0, "declaration": metadata},
+            "P": {"verdict": "NO_VERIFICABLE", "rc": 1},
+        },
+    }
+
+    class Auth:
+        @staticmethod
+        def _repo_from_url(url):
+            return "actual"
+
+    monkeypatch.setattr(check_presuite, "_load_script", lambda *args: Auth)
+    monkeypatch.setattr(check_presuite, "_state_declaration_error", lambda *args: None)
+    monkeypatch.setattr(
+        check_presuite.declared_phase,
+        "load_and_validate",
+        lambda *args, **kwargs: type(
+            "Result",
+            (),
+            {
+                "ok": False,
+                "reason": "expirada o SHA no coincide",
+                "metadata": None,
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_git",
+        lambda _root, *args: (
+            (0, "https://example.invalid/actual.git\n", 0.0)
+            if args == ("remote", "get-url", "--push", "origin")
+            else (0, "b" * 40 + "\trefs/heads/main\n", 0.0)
+            if args == ("ls-remote", "origin", "refs/heads/main")
+            else (0, "", 0.0)
+        ),
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_suite_record",
+        lambda _root: {
+            "started_at": "suite-start",
+            "finished_at": "suite-finish",
+            "duration_s": 1.0,
+            "tested_commit_sha": sha,
+        },
+    )
+    monkeypatch.setattr(check_presuite, "_suite_history_error", lambda *_: None)
+
+    def fake_phase(
+        current_state, phase, repo, pushed_sha, started, finished, duration, pp
+    ):
+        del repo, pp
+        if phase == "L2":
+            assert current_state["phases"]["L2"]["verdict"] == "NO_VERIFICABLE"
+            assert "declaration" not in current_state["phases"]["L2"]
+            return {
+                "verdict": "NO_VERIFICABLE",
+                "rc": 1,
+                "started_at": "l2-start",
+                "finished_at": "l2-finish",
+                "sha256": "invalid-l2",
+                "tested_sha": pushed_sha,
+            }
+        return {
+            "verdict": "GREEN",
+            "rc": 0,
+            "started_at": started,
+            "finished_at": finished,
+            "sha256": phase,
+            "tested_sha": pushed_sha,
+            "duration_s": duration,
+        }
+
+    monkeypatch.setattr(check_presuite, "_receipt_phase", fake_phase)
+    payload, rc = check_presuite._receipt("motor", root, motor, sha, state, True)
+
+    assert rc == 1
+    assert payload["verdict"] == "FAIL"
+    assert payload["phases"]["L2"]["verdict"] == "NO_VERIFICABLE"
+    assert "declaration" not in payload["phases"]["L2"]
+    assert "declaration L2" in payload["reason"]
 
 
 def test_receipt_marks_absent_state_field_without_inventing_value(
@@ -2070,7 +2518,7 @@ def test_pp_prints_collect_push_context_phrase_for_each_repo(tmp_path, capsys):
         tmp_path, repo="motor"
     )
     destino = tmp_path / "destino"
-    _write_last_run(destino)
+    _write_last_run(destino, state["sha_by_repo"]["destino"])
     auth = check_presuite._load_script(
         ROOT,
         "scripts/flight/verify_user_authorization.py",
@@ -2098,6 +2546,7 @@ def test_pp_prints_collect_push_context_phrase_for_each_repo(tmp_path, capsys):
         if repo == "motor":
             state["phases"]["S"]["tested_sha"] = sha
         state_path.write_text(json.dumps(state), encoding="utf-8")
+        _write_last_run(root, sha)
         _publish_valid_ps_sidecar(state_path, state, repo, sha)
         context, reason = auth.collect_push_context(root, tested_commit_sha=sha)
         assert reason is None
@@ -2125,7 +2574,7 @@ def test_receipt_backup_preserves_previous_bytes(tmp_path, monkeypatch):
 
     assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 0
     previous_bytes = path.read_bytes()
-    state["phases"]["S"]["tested_sha"] = destino_sha
+    _write_last_run(motor, "3" * 40)
     state_path.write_text(json.dumps(state), encoding="utf-8")
 
     assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 1
@@ -2368,6 +2817,7 @@ def test_destination_receipt_rejects_wrong_motor_s_sha(tmp_path, monkeypatch):
     )
     state["phases"]["S"]["tested_sha"] = destino_sha
     state_path.write_text(json.dumps(state), encoding="utf-8")
+    _write_last_run(motor, "3" * 40)
     _patch_destination_pp_git(monkeypatch, destino_sha)
 
     assert check_presuite.run_pp("destino", root, motor, destino_sha, state_path) == 1

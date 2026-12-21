@@ -1211,7 +1211,7 @@ _REASON_TEXT = {
         "se corto y NO se autoriza. Remedio: pide una NUEVA peticion (ancla "
         "nueva) y repite el comando con --anchor-message-id del ancla nueva"
     ),
-    "push-failed": "el push fallo; la confirmacion queda reintentable si el remoto no cambio",
+    "push-failed": "el push fallo; el estado de la confirmacion queda indicado en el detalle",
     "ls-remote-failed": (
         "no se pudo verificar el remoto tras el push; la confirmacion queda pendiente de reconciliacion"
     ),
@@ -1307,7 +1307,6 @@ def format_decision(decision: Decision, expected: ExpectedAuthorization) -> str:
         lines.append(f"detalle: {decision.detail}")
     burn_reasons = {
         "consumed",
-        "push-failed",
         "ls-remote-failed",
         "ls-remote-mismatch",
         "head-moved",
@@ -1331,6 +1330,22 @@ def format_decision(decision: Decision, expected: ExpectedAuthorization) -> str:
             "La confirmacion anterior quedo CONSUMIDA (un solo uso): envia un "
             "mensaje NUEVO con la frase exacta tras corregir la causa."
         )
+    if decision.reason == "push-failed":
+        if "estado-ledger=REINTENTABLE" in decision.detail:
+            lines.append(
+                "La confirmacion queda REINTENTABLE: el remoto conserva el SHA "
+                "original; puede reintentarse sin enviar una frase nueva."
+            )
+        elif "estado-ledger=CONSUMIDA" in decision.detail:
+            lines.append(
+                "La confirmacion quedo CONSUMIDA: envia un mensaje NUEVO con la "
+                "frase exacta tras revisar el push."
+            )
+        elif "estado-ledger=P_CONFLICTO" in decision.detail:
+            lines.append(
+                "La confirmacion queda BLOQUEADA por P_CONFLICTO: revisa el "
+                "remoto antes de autorizar otro push."
+            )
     if decision.reason == "scan-limit":
         lines.append(
             "Remedio: pide una NUEVA peticion en el hilo (ancla nueva) y repite "
@@ -1467,12 +1482,14 @@ class PushAuthorityLedger:
         lock_poll_interval: float = 0.01,
         replace_retry_timeout: float = 1.0,
         replace_retry_interval: float = 0.01,
+        remote_observer: Callable[[dict], str | None] | None = None,
     ) -> None:
         self.path = Path(path)
         self.lock_timeout = lock_timeout
         self.lock_poll_interval = lock_poll_interval
         self.replace_retry_timeout = replace_retry_timeout
         self.replace_retry_interval = replace_retry_interval
+        self.remote_observer = remote_observer
 
     @classmethod
     def default(cls, project_root: str | Path) -> PushAuthorityLedger:
@@ -1596,6 +1613,44 @@ class PushAuthorityLedger:
     def _attempt_lock_path(self, message_id: str) -> Path:
         return self.lock_dir / ("attempt-" + self._key(message_id) + ".lock")
 
+    def _attempt_record_for_lock(self, message_id: str) -> dict | None:
+        """Load an INTENTO payload from an orphan lock or its ledger row."""
+        lock_path = self._attempt_lock_path(message_id)
+        try:
+            if lock_path.exists():
+                record = json.loads(lock_path.read_text(encoding="utf-8"))
+                if isinstance(record, dict) and record.get("state") == "INTENTO":
+                    return record
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+            return None
+        for record in self._records_unlocked(message_id):
+            if record.get("state") == "INTENTO":
+                return record
+        return None
+
+    def _observe_attempt_remote(self, record: dict) -> str | None:
+        """Observe the exact remote ref needed to reconcile an orphan lock."""
+        if callable(self.remote_observer):
+            return self.remote_observer(record)
+        project_root = record.get("projectRoot")
+        if not isinstance(project_root, str) or not project_root:
+            return None
+        remote = str(record.get("remote", "origin"))
+        ref = str(record.get("ref", ""))
+        if not ref:
+            return None
+        try:
+            result = subprocess.run(  # noqa: S603
+                ["git", "-C", project_root, "ls-remote", remote, ref],  # noqa: S607
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            return None
+        fields = result.stdout.split()
+        return fields[0].strip().lower() if result.returncode == 0 and fields else None
+
     def _records_unlocked(self, message_id: str) -> list[dict]:
         if not self.path.exists():
             return []
@@ -1629,25 +1684,45 @@ class PushAuthorityLedger:
     def is_consumed(self, message_id: str) -> bool:
         """True si el messageId ya fue consumido.
 
-        Un lock existente cuenta aunque NO haya linea en el ledger (lock
-        huerfano: el consumo se considero hecho); una linea sin lock tambien
-        cuenta. En ambos casos el motivo `consumed` lo explica en self-service.
+        Un lock legacy sin linea cuenta; un lock INTENTO se reconcilia contra
+        el remoto observado antes de decidir. Un intento no observable se
+        considera consumido para que no oculte candidatos posteriores.
         """
-        if not self.path.exists():
-            return self._lock_path(message_id).exists()
+        orphan_record: dict | None = None
+        observed: str | None = None
         with self._ledger_serialization():
-            if self._lock_path(message_id).exists():
-                return True
-            records = self._records_unlocked(message_id)
-            key = self._key(message_id)
-            return any(
-                (
-                    record.get("messageIdSha256") == key
-                    and record.get("state") in {None, "CONSUMIDO"}
+            if self._attempt_lock_path(message_id).exists():
+                orphan_record = self._attempt_record_for_lock(message_id)
+                if orphan_record is None:
+                    return True
+                observed = self._observe_attempt_remote(orphan_record)
+                if self.path.exists():
+                    existing = self._records_unlocked(message_id)
+                    if any(record.get("state") == "CONSUMIDO" for record in existing):
+                        return True
+                if observed is None:
+                    return True
+            if not self.path.exists():
+                if orphan_record is None:
+                    return self._lock_path(message_id).exists()
+                consumed = False
+            else:
+                if self._lock_path(message_id).exists():
+                    return True
+                records = self._records_unlocked(message_id)
+                key = self._key(message_id)
+                consumed = any(
+                    (
+                        record.get("messageIdSha256") == key
+                        and record.get("state") in {None, "CONSUMIDO"}
+                    )
+                    or record.get("state") == "CONSUMIDO"
+                    for record in records
                 )
-                or record.get("state") == "CONSUMIDO"
-                for record in records
-            )
+        if orphan_record is not None and observed is not None:
+            self.reconcile_attempt(orphan_record, observed)
+            return observed != str(orphan_record["remoteSha"]).lower()
+        return consumed
 
     def _has_conflict(self, message_id: str) -> bool:
         """Consulta conflictos sin reentrar en el lock cuando el ledger existe."""
@@ -2783,6 +2858,8 @@ def execute_authorized_push(
             "repo": context.repo,
             "ref": f"refs/heads/{context.branch}",
             "remoteSha": context.remote_sha,
+            "remote": context.remote,
+            "projectRoot": str(context.project_root),
         }
         if not ledger.consume(record):
             reason = (
@@ -2917,6 +2994,7 @@ def _push_and_verify(  # noqa: C901
         )
     rc, _out, err = run(_push_argv(context, dry_run=False))
     if rc != 0:
+        reconciliation_state = "NO_RECONCILIADO"
         if ledger is not None and record is not None:
             rc_after, out_after, _err_after = run(
                 ["ls-remote", context.remote, f"refs/heads/{context.branch}"]
@@ -2926,11 +3004,18 @@ def _push_and_verify(  # noqa: C901
                 observed_after = (
                     fields_after[0].strip().lower() if fields_after else None
                 )
+                if observed_after == str(record["remoteSha"]).lower():
+                    reconciliation_state = "REINTENTABLE"
+                elif observed_after == str(record["fullSha"]).lower():
+                    reconciliation_state = "CONSUMIDA"
+                else:
+                    reconciliation_state = "P_CONFLICTO"
                 reconcile_push_attempt(ledger, record, observed_after)
+        detail = f"{err.strip()[:500]}; estado-ledger={reconciliation_state}"
         return ExecutionResult(
             EXIT_PUSH_FAILED,
-            Decision(False, "push-failed"),
-            detail=err.strip()[:500],
+            Decision(False, "push-failed", detail=detail),
+            detail=detail,
             push_rc=rc,
         )
     rc, out, err = run(["ls-remote", context.remote, f"refs/heads/{context.branch}"])
@@ -3129,7 +3214,7 @@ def _run_verify(args, ledger) -> int:
         print(f"AUTORIZADO ({suffix}).")
         return result.exit_code
     print(format_decision(result.decision, context.expected))
-    if result.detail:
+    if result.detail and result.detail != result.decision.detail:
         print(f"detalle: {result.detail}")
     return result.exit_code
 

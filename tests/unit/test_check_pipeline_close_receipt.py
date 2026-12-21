@@ -140,14 +140,15 @@ def test_verify_accepts_declared_k_l2_only_with_live_complete_metadata(
 
     assert receipt.verify(tmp_path, sha, tmp_path).ok
 
-    for field in ("artifact_path", "sha256", "user_message_id", "expires_at"):
-        broken = json.loads(path.read_text(encoding="utf-8"))
-        broken["phases"]["K"]["declaration"].pop(field)
-        path.write_text(json.dumps(broken), encoding="utf-8")
-        result = receipt.verify(tmp_path, sha, tmp_path)
-        assert not result.ok, field
-        assert field in result.reason
-        path.write_text(json.dumps(data), encoding="utf-8")
+    for phase in ("K", "L2"):
+        for field in ("artifact_path", "sha256", "user_message_id", "expires_at"):
+            broken = json.loads(path.read_text(encoding="utf-8"))
+            broken["phases"][phase]["declaration"].pop(field)
+            path.write_text(json.dumps(broken), encoding="utf-8")
+            result = receipt.verify(tmp_path, sha, tmp_path)
+            assert not result.ok, (phase, field)
+            assert field in result.reason
+            path.write_text(json.dumps(data), encoding="utf-8")
 
     broken = json.loads(path.read_text(encoding="utf-8"))
     broken["phases"]["K"]["verdict"] = "GREEN"

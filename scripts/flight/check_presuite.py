@@ -1169,6 +1169,100 @@ def _suite_record(root: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _suite_history_error(root: Path, record: dict[str, Any]) -> str | None:
+    """Validate the one canonical run-history row belonging to a suite seal.
+
+    Before: ``record`` is the motor's decoded ``last-run.json`` stamp.
+    During: compare its identity fields with the canonical finished rows.
+    After: return a named failure, or ``None`` when the seal is coherent.
+    A readable seal without ``tested_commit_sha`` is rejected rather than
+    being mistaken for production evidence.
+    """
+    tested_sha = record.get("tested_commit_sha")
+    if not isinstance(tested_sha, str) or not tested_sha:
+        return "suite-tested-sha-missing"
+    history = root / ".agent" / "runtime" / "pytest-safe" / "run_history.jsonl"
+    try:
+        rows = [
+            json.loads(line)
+            for line in history.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return "run-history-unreadable"
+    compatible = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("status") == "finished"
+        and row.get("level") == "all"
+        and row.get("args_mode") == "default_discovery"
+        and row.get("tested_commit_sha") == tested_sha
+        and row.get("started_at") == record.get("started_at")
+        and row.get("finished_at") == record.get("finished_at")
+        and row.get("exit_code") == 0
+    ]
+    return None if len(compatible) == 1 else "run-history-seal-row-missing"
+
+
+def _receipt_state_with_l2(
+    state: dict[str, Any], project_root: Path, motor_sha: str | None
+) -> tuple[dict[str, Any], str | None]:
+    """Add a validated L2 declaration to a receipt-only state copy when P waits.
+
+    Before: K is declared, P is pending/unverifiable, and L2 may be absent.
+    During: load the canonical L2 artifact without writing ``state.json``.
+    After: return a receipt-local state containing L2 and an explicit error if
+        the declaration is missing or invalid.
+    """
+    phases = state.get("phases")
+    if not isinstance(phases, dict):
+        return state, None
+    k_item = phases.get("K")
+    p_item = phases.get("P")
+    p_verdict = p_item.get("verdict") if isinstance(p_item, dict) else None
+    needs_l2 = (
+        isinstance(k_item, dict)
+        and k_item.get("verdict") == "DECLARADO"
+        and p_verdict in {None, "PENDIENTE", "NO_VERIFICABLE"}
+        and not isinstance(phases.get("L2"), dict)
+    )
+    if not needs_l2:
+        return state, None
+    if not isinstance(motor_sha, str) or not motor_sha:
+        return state, "declaration L2: motor SHA ausente"
+    result = declared_phase.load_and_validate(
+        project_root,
+        state.get("pipeline_id", ""),
+        "L2",
+        motor_sha,
+    )
+    receipt_state = dict(state)
+    receipt_state["phases"] = dict(phases)
+    now = _now()
+    if not result.ok or result.metadata is None:
+        receipt_state["phases"]["L2"] = {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 1,
+            "started_at": now,
+            "finished_at": now,
+            "sha256": hashlib.sha256(result.reason.encode("utf-8")).hexdigest(),
+            "tested_sha": motor_sha,
+        }
+        return receipt_state, f"declaration L2: {result.reason}"
+    metadata = result.metadata
+    receipt_state["phases"]["L2"] = {
+        "verdict": "DECLARADO",
+        "rc": 0,
+        "started_at": now,
+        "finished_at": now,
+        "sha256": metadata["sha256"],
+        "tested_sha": motor_sha,
+        "declaration": metadata,
+    }
+    return receipt_state, None
+
+
 def _receipt_phase(  # noqa: C901
     state: dict[str, Any],
     phase: str,
@@ -1362,16 +1456,37 @@ def _receipt(  # noqa: C901
     baseline = baselines.get(repo) if isinstance(baselines, dict) else None
     remote_sha, remote_reasons = _remote_verdict(root, sha, baseline)
     reasons.extend(remote_reasons)
-    suite_record = _suite_record(root)
+    suite_record = _suite_record(motor_root)
     suite_started = suite_record.get("started_at")
     suite_finished = suite_record.get("finished_at")
     suite_duration = suite_record.get("duration_s")
+    suite_tested_sha = suite_record.get("tested_commit_sha")
+    if suite_tested_sha and suite_tested_sha != state.get("sha_by_repo", {}).get(
+        "motor"
+    ):
+        reasons.append("suite-tested-sha-mismatch")
+    history_error = _suite_history_error(motor_root, suite_record)
+    if history_error:
+        reasons.append(history_error)
+    project_root = Path(state.get("project_root", root)).resolve()
+    motor_sha = state.get("sha_by_repo", {}).get("motor")
+    receipt_state, l2_error = _receipt_state_with_l2(state, project_root, motor_sha)
+    if l2_error:
+        reasons.append(l2_error)
+    phases_state = receipt_state.get("phases")
+    if isinstance(phases_state, dict) and suite_tested_sha:
+        phases_state = dict(phases_state)
+        suite_phase = phases_state.get("S")
+        suite_phase = dict(suite_phase) if isinstance(suite_phase, dict) else {}
+        suite_phase["tested_sha"] = suite_tested_sha
+        phases_state["S"] = suite_phase
+        receipt_state["phases"] = phases_state
     phase_names = ["K", "L1", "PS", "S", "PP"]
-    if isinstance(state.get("phases", {}).get("L2"), dict):
+    if isinstance(receipt_state.get("phases", {}).get("L2"), dict):
         phase_names.append("L2")
     phases = {
         phase: _receipt_phase(
-            state,
+            receipt_state,
             phase,
             repo,
             sha,
@@ -1407,6 +1522,7 @@ def _receipt(  # noqa: C901
         and previous.get("sha40") == sha
         and previous_pp.get("verdict") == ("PASS" if pp_ok else "FAIL")
         and previous_pp.get("rc") == (0 if pp_ok else 1)
+        and previous.get("phases", {}).get("S") == phases.get("S")
     ):
         phases["PP"] = previous_pp
     phrase_collector = getattr(auth, "collect_push_context", None)
@@ -1433,9 +1549,8 @@ def _receipt(  # noqa: C901
         reasons.append("motor-sha-unreadable")
     if suite_started is None or suite_finished is None:
         reasons.append("suite-window-unreadable")
-    project_root = Path(state.get("project_root", root)).resolve()
     for phase in ("K", "L2"):
-        declaration_error = _state_declaration_error(state, project_root, phase)
+        declaration_error = _state_declaration_error(receipt_state, project_root, phase)
         if declaration_error:
             reasons.append(declaration_error)
     if not all(

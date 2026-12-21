@@ -898,6 +898,38 @@ def test_consumed_earliest_falls_through_to_next(tmp_path):
     assert decision.message_id == "33333333-3333-4333-8333-333333333333"
 
 
+def test_legacy_orphan_attempt_lock_skips_to_next_candidate(tmp_path):
+    """A legacy INTENTO lock without projectRoot cannot hide a valid reply."""
+    second = "33333333-3333-4333-8333-333333333333"
+    db = build_db(
+        tmp_path / "db",
+        rows=[
+            {"message_id": SYNTH_THREAD, "created_at": CANDIDATE_CREATED},
+            {"message_id": second, "created_at": "2026-01-01T00:00:02.000Z"},
+        ],
+    )
+    ledger = vua.PushAuthorityLedger(tmp_path / "ledger.jsonl")
+    legacy = _attempt_record(messageId=SYNTH_THREAD)
+    ledger.lock_dir.mkdir(parents=True, exist_ok=True)
+    ledger._attempt_lock_path(SYNTH_THREAD).write_text(
+        json.dumps({**legacy, "state": "INTENTO"}), encoding="utf-8"
+    )
+
+    connection = vua.open_store_ro(db)
+    try:
+        decision = vua.find_authorization(
+            connection,
+            anchor_message_id=ANCHOR_ID,
+            expected=EXPECTED,
+            is_consumed=ledger.is_consumed,
+        )
+    finally:
+        connection.close()
+
+    assert decision.allowed is True
+    assert decision.message_id == second
+
+
 # --------------------------------------------------------------------------
 # Negativos: procedencia, messageId, sender, hilo y orden
 # --------------------------------------------------------------------------
@@ -1589,11 +1621,11 @@ def test_self_service_message_has_reason_and_phrase():
     assert "Como repetir" in text
 
 
-def test_self_service_push_failed_says_burned():
+def test_self_service_push_failed_does_not_claim_consumed_without_ledger_state():
     decision = vua.Decision(False, "push-failed")
     text = vua.format_decision(decision, EXPECTED)
-    assert "CONSUMIDA" in text
-    assert "mensaje NUEVO" in text
+    assert "CONSUMIDA" not in text
+    assert "REINTENTABLE" not in text
     assert PHRASE in text
 
 
@@ -2052,6 +2084,60 @@ def test_orphan_lock_counts_as_consumed(tmp_path):
     assert ledger.is_consumed("33333333-3333-4333-8333-333333333333") is True
     assert ledger.consume(_ledger_record()) is False
     assert "lock" in vua.describe_reason("consumed").lower()
+
+
+@pytest.mark.parametrize(
+    ("observed", "expected_consumed", "expected_state", "lock_kept"),
+    [
+        ("b" * 40, False, "INTENTO", False),
+        ("a" * 40, True, "CONSUMIDO", True),
+        ("c" * 40, True, "P_CONFLICTO", True),
+    ],
+)
+def test_orphan_attempt_lock_reconciles_against_current_remote(
+    tmp_path, observed, expected_consumed, expected_state, lock_kept
+):
+    """Before: an INTENTO ledger row still has its orphaned attempt lock.
+    During: read the current remote observation and reconcile the reservation.
+    After: original remote is retryable, full SHA is consumed, third SHA conflicts.
+    """
+    record = _attempt_record(projectRoot=str(tmp_path), remote="origin")
+    ledger = vua.PushAuthorityLedger(
+        tmp_path / "ledger.jsonl", remote_observer=lambda _record: observed
+    )
+    assert ledger.consume(record) is True
+
+    assert ledger.is_consumed(record["messageId"]) is expected_consumed
+    rows = [
+        json.loads(line)
+        for line in ledger.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert rows[-1]["state"] == expected_state
+    assert ledger._attempt_lock_path(record["messageId"]).exists() is lock_kept
+
+
+def test_orphan_attempt_lock_without_ledger_line_is_reconciled(tmp_path):
+    """An attempt lock with no ledger row must not become a permanent consume."""
+    record = _attempt_record(projectRoot=str(tmp_path), remote="origin")
+    ledger = vua.PushAuthorityLedger(
+        tmp_path / "ledger.jsonl", remote_observer=lambda _record: record["remoteSha"]
+    )
+    ledger.lock_dir.mkdir(parents=True)
+    lock_path = ledger._attempt_lock_path(record["messageId"])
+    lock_path.write_text(
+        json.dumps(
+            {**record, "state": "INTENTO", "attemptKey": ledger._attempt_key(record)}
+        ),
+        encoding="utf-8",
+    )
+
+    assert ledger.is_consumed(record["messageId"]) is False
+    assert not lock_path.exists()
+    assert (
+        json.loads(ledger.path.read_text(encoding="utf-8").splitlines()[0])["state"]
+        == "INTENTO"
+    )
 
 
 def test_ledger_rejects_incomplete_record(tmp_path):
@@ -3250,8 +3336,97 @@ def test_cli_returns_20_on_push_failure(tmp_path, capsys):
     captured = capsys.readouterr()
     assert rc == vua.EXIT_PUSH_FAILED
     assert "push-failed" in captured.out
-    assert "CONSUMIDA" in captured.out
+    assert "REINTENTABLE" in captured.out
+    assert "CONSUMIDA" not in captured.out
     assert ledger_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("ledger_state", "expected_text"),
+    [
+        ("REINTENTABLE", "La confirmacion queda REINTENTABLE"),
+        ("CONSUMIDA", "La confirmacion quedo CONSUMIDA"),
+        ("P_CONFLICTO", "La confirmacion queda BLOQUEADA por P_CONFLICTO"),
+    ],
+)
+def test_cli_push_failed_formats_reconciliation_state(
+    tmp_path, monkeypatch, capsys, ledger_state, expected_text
+):
+    context = _attempt_context(tmp_path)
+    detail = f"push rejected; estado-ledger={ledger_state}"
+    monkeypatch.setattr(
+        vua,
+        "collect_push_context",
+        lambda *args, **kwargs: (context, None),
+    )
+    monkeypatch.setattr(
+        vua,
+        "execute_authorized_push",
+        lambda *args, **kwargs: vua.ExecutionResult(
+            vua.EXIT_PUSH_FAILED,
+            vua.Decision(False, "push-failed", detail=detail),
+            detail=detail,
+            push_rc=1,
+        ),
+    )
+
+    rc = vua.main(
+        [
+            "--project-root",
+            str(tmp_path),
+            "--db",
+            str(tmp_path / "unused.sqlite"),
+            "--anchor-message-id",
+            ANCHOR_ID,
+            "--tested-commit-sha",
+            context.full_sha,
+            "--ledger",
+            str(tmp_path / "ledger.jsonl"),
+        ]
+    )
+
+    assert rc == vua.EXIT_PUSH_FAILED
+    output = capsys.readouterr().out
+    assert expected_text in output
+    assert detail in output
+
+
+def test_cli_push_failed_default_text_is_neutral_when_unreconciled(
+    tmp_path, monkeypatch, capsys
+):
+    context = _attempt_context(tmp_path)
+    detail = "push rejected; estado-ledger=NO_RECONCILIADO"
+    monkeypatch.setattr(vua, "collect_push_context", lambda *a, **k: (context, None))
+    monkeypatch.setattr(
+        vua,
+        "execute_authorized_push",
+        lambda *a, **k: vua.ExecutionResult(
+            vua.EXIT_PUSH_FAILED,
+            vua.Decision(False, "push-failed", detail=detail),
+            detail=detail,
+            push_rc=1,
+        ),
+    )
+
+    rc = vua.main(
+        [
+            "--project-root",
+            str(tmp_path),
+            "--db",
+            str(tmp_path / "unused.sqlite"),
+            "--anchor-message-id",
+            ANCHOR_ID,
+            "--tested-commit-sha",
+            context.full_sha,
+            "--ledger",
+            str(tmp_path / "ledger.jsonl"),
+        ]
+    )
+
+    output = capsys.readouterr().out
+    assert rc == vua.EXIT_PUSH_FAILED
+    assert "queda indicado en el detalle" in output
+    assert "se reconcilio con el remoto observado" not in output
 
 
 def test_cli_print_phrase_is_already_filled(tmp_path, capsys):
@@ -4537,10 +4712,12 @@ def test_m12_attempt_reservation_is_exclusive_for_same_message(tmp_path):
 
 def test_m13_remote_unreadable_is_fail_closed_without_consumption(tmp_path):
     ledger = vua.PushAuthorityLedger(tmp_path / "ledger.jsonl")
-    record = _attempt_record()
+    record = _attempt_record(projectRoot=str(tmp_path), remote="origin")
     ledger.consume(record)
     assert vua.reconcile_push_attempt(ledger, record, None) is False
-    assert ledger.is_consumed(record["messageId"]) is False
+    # The reconciliation remains unresolved, but the orphan reservation is
+    # consumed for candidate scanning so it cannot hide a later candidate.
+    assert ledger.is_consumed(record["messageId"]) is True
 
 
 def test_m14_third_remote_sha_is_conflict_and_attempt_is_retained(tmp_path):

@@ -520,8 +520,7 @@ def test_m05_destination_commit_returns_only_destination_to_ps(tmp_path):
         ),
     )
     assert result.rc == 0
-    assert calls[:3] == ["PS", "PP", "L2"]
-    assert "S" not in calls
+    assert calls[:4] == ["PS", "S", "PP", "L2"]
 
 
 def test_m06_motor_commit_invalidates_both_presuites_but_keeps_k_l1(tmp_path):
@@ -667,9 +666,16 @@ def test_m09_destination_remote_advance_skips_suite(tmp_path):
         ),
     )
     assert result.rc == 0
-    assert calls == ["PS", "PP", "L2"]
+    assert calls == ["PS", "S", "PP", "L2"]
     data = json.loads(result.state_path.read_text(encoding="utf-8"))
-    assert "S" not in data["resume_plan"]
+    assert data["resume_plan"][:3] == ["PS", "S", "PP"]
+
+
+def test_resume_plan_documents_current_p_conflicto_double_ps_compatibility():
+    """P_CONFLICTO keeps the current compatibility sequence unchanged."""
+    state = {"p": {"motor": {"status": "P_CONFLICTO"}}, "phases": {}}
+
+    assert cp._resume_plan(state, set()) == ["PS", "S", "PP", "PS", "PP", "L2"]
 
 
 def test_m10_p_conflicto_keeps_attempt_and_orders_motor_before_destination(tmp_path):
@@ -1778,8 +1784,9 @@ def test_m65_destination_commit_preserves_motor_presuite_and_phase_windows(
     resumed = _resume_production(motor, destino, "m65")
     after = json.loads(resumed.state_path.read_text(encoding="utf-8"))
 
-    for phase in ("K", "L1", "S", "P"):
+    for phase in ("K", "L1", "P"):
         assert after["phases"][phase] == before["phases"][phase]
+    assert after["phases"]["S"] != before["phases"]["S"]
     assert after["phases"]["PS"]["motor"] == before["phases"]["PS"]["motor"]
     assert after["phases"]["PP"]["motor"] == before["phases"]["PP"]["motor"]
     for phase in ("PS", "PP"):
@@ -2288,7 +2295,7 @@ def test_m73_remote_refresh_prevents_second_rollback(
     _advance_remote(tmp_path, remotes[remote_repo], remote_repo)
     remote_new = _git(remotes[remote_repo], "rev-parse", "refs/heads/main")
     resumed = _resume_production(motor, destino, pipeline)
-    expected = ["PS", "S", "PP", "L2"] if remote_repo == "motor" else ["PS", "PP", "L2"]
+    expected = ["PS", "S", "PP", "L2"]
     assert resumed.state["resume_plan"] == expected
     assert resumed.state["remote_sha_by_repo"][remote_repo] == remote_new
     assert resumed.state["rollback_count"] == 1

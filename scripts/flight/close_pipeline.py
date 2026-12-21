@@ -1345,18 +1345,9 @@ def _resume_plan(state: dict[str, Any], changed: set[str]) -> list[str]:
         return ["PS", "S", "PP", "PS", "PP", "L2"]
     if motor_push.get("status") == "INTENTO":
         return ["P", "L2"]
-    if "remote_motor" in changed:
+    if {"remote_motor", "remote_destino", "motor", "destino"} & changed:
         state["rollback_count"] += 1
         plan = ["PS", "S", "PP", "L2"]
-    elif "remote_destino" in changed:
-        state["rollback_count"] += 1
-        plan = ["PS", "PP", "L2"]
-    elif "motor" in changed:
-        state["rollback_count"] += 1
-        plan = ["PS", "S", "PP", "L2"]
-    elif "destino" in changed:
-        state["rollback_count"] += 1
-        plan = ["PS", "PP", "L2"]
     else:
         current = state.get("current_phase")
         if current in {"PS_PENDIENTE", "PS"}:

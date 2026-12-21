@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from scripts import check_push_authority as cpa
 
 
@@ -477,6 +478,43 @@ def _line(remote_ref: str, sha: str) -> dict[str, str]:
         "remote_ref": remote_ref,
         "remote_sha": "0" * 40,
     }
+
+
+@pytest.mark.parametrize(
+    ("verification", "expected"),
+    [
+        (SimpleNamespace(ok=True, reason="recibo valido"), None),
+        (
+            SimpleNamespace(ok=False, reason="S: SHA de otro motor"),
+            "S: SHA de otro motor",
+        ),
+        (
+            SimpleNamespace(ok=False, reason="declaration L2: expirada"),
+            "declaration L2: expirada",
+        ),
+    ],
+)
+def test_040z_main_receipt_verification_covers_s_and_l2_failures(
+    tmp_path: Path, monkeypatch, verification, expected
+) -> None:
+    """The main-ref gate must propagate receipt failures, including S/L2.
+
+    The three outcomes model a valid receipt, a receipt whose S evidence was
+    produced by another motor, and a missing/expired L2 declaration.  A mutant
+    that ignores ``verify`` and always returns ``None`` fails both negative
+    cases.
+    """
+    calls = []
+
+    def fake_verify(repo, sha, motor_root, *, ensayo):
+        calls.append((repo, sha, motor_root, ensayo))
+        return verification
+
+    monkeypatch.setattr(cpa.check_pipeline_close_receipt, "verify", fake_verify)
+
+    sha = "a" * 40
+    assert cpa._check_main_receipt(tmp_path, [_line(MAIN_REFS[0], sha)], {}) == expected
+    assert calls == [(tmp_path, sha, tmp_path, False)]
 
 
 def test_040z_manifest_equivalente_del_fallback(tmp_path: Path) -> None:
