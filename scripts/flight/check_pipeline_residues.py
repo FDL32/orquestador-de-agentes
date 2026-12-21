@@ -42,6 +42,10 @@ class NoVerifiableError(ValueError):
     """The pipeline window cannot be established from its durable state."""
 
 
+class GitWorktreeDiscoveryError(NoVerifiableError):
+    """Git worktree enumeration failed and the residue photo is incomplete."""
+
+
 sys.dont_write_bytecode = True
 
 
@@ -276,7 +280,11 @@ def census(
         if p7_common.is_reparse_or_link(candidate.path):
             continue
         key = os.path.normcase(str(candidate.path.resolve()))
-        unique.setdefault(key, candidate)
+        existing = unique.get(key)
+        if existing is None or (
+            candidate.kind == "delivery" and existing.kind == "worktree"
+        ):
+            unique[key] = candidate
     live_worktree_keys = {
         os.path.normcase(str(Path(path).resolve())) for path in live_worktrees
     }
@@ -393,14 +401,16 @@ def _session_registry_state(project_root: Path) -> tuple[set[Path], bool]:
 def _git_worktrees(motor_root: Path) -> list[tuple[Path, str]]:
     """Before: ``motor_root`` may be a Git checkout.
     During: read porcelain worktree records and retain approved branch names.
-    After: return path/branch pairs; an absent or non-Git checkout contributes
-    no candidates and never causes a write.
+    After: return path/branch pairs; an unavailable or failed Git probe raises
+    ``GitWorktreeDiscoveryError`` so an incomplete photo cannot pass as clean.
     """
 
     try:
         git = shutil.which("git")
         if not git:
-            return []
+            raise GitWorktreeDiscoveryError(
+                "git no esta disponible para enumerar worktrees"
+            )
         completed = subprocess.run(  # noqa: S603
             [git, "-C", str(motor_root), "worktree", "list", "--porcelain"],
             capture_output=True,
@@ -408,10 +418,17 @@ def _git_worktrees(motor_root: Path) -> list[tuple[Path, str]]:
             check=False,
             timeout=5,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
+    except GitWorktreeDiscoveryError:
+        raise
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitWorktreeDiscoveryError(
+            f"no se pudo enumerar worktrees con git: {exc}"
+        ) from exc
     if completed.returncode != 0:
-        return []
+        detail = completed.stderr.strip() or f"rc={completed.returncode}"
+        raise GitWorktreeDiscoveryError(
+            f"git worktree list fallo al enumerar worktrees: {detail}"
+        )
     result: list[tuple[Path, str]] = []
     current: Path | None = None
     for line in completed.stdout.splitlines():

@@ -82,6 +82,16 @@ def _run(*args: str, cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _init_git_repository(path: Path) -> None:
+    """Before: ``path`` is an empty directory used as a motor fixture.
+    During: initialize a real Git repository without creating worktrees.
+    After: Git discovery can distinguish an empty photo from an unavailable
+    repository.
+    """
+
+    _run("git", "init", str(path)).check_returncode()
+
+
 def test_m01_basic_photo_emits_list_and_hashes_and_mutation_fails(tmp_path: Path):
     """The synthetic six-root photo emits list and per-entry hashes."""
 
@@ -201,6 +211,37 @@ def test_state_json_ausente_no_verificable(tmp_path: Path):
     assert "VERDICT: NO_VERIFICABLE" in proc.stdout
 
 
+def test_git_worktree_discovery_failure_is_no_verificable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """Git discovery failure cannot be reported as an empty clean census.
+
+    Before: a valid pipeline window exists, but the Git executable is absent.
+    During: invoke the real guard entry point with the discovery dependency
+    unavailable.
+    After: ``main`` emits ``NO_VERIFICABLE`` and returns a non-zero code.
+    """
+
+    _write_pipeline_state(tmp_path, "git-missing", datetime.now(timezone.utc))
+    monkeypatch.setattr(guard.shutil, "which", lambda _name: None)
+
+    rc = guard.main(
+        [
+            "--project-root",
+            str(tmp_path),
+            "--motor-root",
+            str(tmp_path),
+            "--pipeline",
+            "git-missing",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert rc != 0
+    assert "VERDICT: NO_VERIFICABLE" in captured.out
+    assert "VERDICT: GREEN" not in captured.out
+
+
 def test_delivery_ancla_motor_root(tmp_path: Path):
     """The short delivery tree is anchored to motor_root, not project_root.
 
@@ -214,10 +255,71 @@ def test_delivery_ancla_motor_root(tmp_path: Path):
     motor = tmp_path / "w" / "i754"
     project.mkdir()
     motor.mkdir(parents=True)
+    _init_git_repository(motor)
     candidates = guard.discover_candidates(
         project, motor, created_after=datetime.now(timezone.utc).timestamp()
     )
     assert guard.Candidate(motor, "delivery") in candidates
+
+
+@pytest.mark.parametrize("registry_status", ["ACTIVA", "ASENTADA", None])
+def test_delivery_precedes_worktree_on_real_git_topology(
+    tmp_path: Path, registry_status: str | None
+):
+    """The short delivery root stays conserved on a real implantador worktree.
+
+    Before: a real Git checkout under ``w`` is on an ``implantador/*`` branch;
+    the optional project registry may mark it active, settled, or be absent.
+    During: discover and census the actual porcelain worktree records.
+    After: the motor path is classified through the delivery rule in every
+    registry state, independently of liveness.
+    """
+
+    project = tmp_path / "destination"
+    motor = tmp_path / "w" / "i754"
+    project.mkdir()
+    motor.mkdir(parents=True)
+    _run("git", "init", str(motor)).check_returncode()
+    _run("git", "-C", str(motor), "config", "user.name", "test").check_returncode()
+    _run(
+        "git", "-C", str(motor), "config", "user.email", "test@example.invalid"
+    ).check_returncode()
+    (motor / "tracked.txt").write_text("tracked\n", encoding="utf-8")
+    _run("git", "-C", str(motor), "add", "tracked.txt").check_returncode()
+    _run("git", "-C", str(motor), "commit", "-m", "initial").check_returncode()
+    _run("git", "-C", str(motor), "branch", "-M", "implantador/test").check_returncode()
+
+    if registry_status is not None:
+        registry = (
+            project / ".agent" / "runtime" / "flight" / "f1" / "session_registry.json"
+        )
+        registry.parent.mkdir(parents=True)
+        registry.write_text(
+            json.dumps(
+                {"sessions": [{"worktree": str(motor), "status": registry_status}]}
+            ),
+            encoding="utf-8",
+        )
+
+    candidates = [
+        candidate
+        for candidate in guard.discover_candidates(project, motor, created_after=0)
+        if candidate.path.resolve() == motor.resolve()
+    ]
+    active, available = guard._session_registry_state(project)
+    report = guard.census(
+        candidates,
+        pipeline="delivery-topology",
+        live_worktrees=active,
+        session_registry_available=available,
+    )
+
+    entries = [
+        entry for entry in report["entries"] if entry["path"] == str(motor.resolve())
+    ]
+    assert len(entries) == 1
+    assert entries[0]["class"] == "CONSERVAR"
+    assert entries[0]["rule"] == "respaldo-unico-entrega"
 
 
 def test_worktree_vivo_no_es_borrar(tmp_path: Path):
@@ -377,6 +479,7 @@ def test_m17_wiring_and_real_receipt_probe_fail_when_l2_is_deleted(tmp_path: Pat
 def test_m19_cli_accepts_three_flags_and_reports_verdict(tmp_path: Path):
     """The subprocess contract is explicit and rc-zero only accompanies GREEN."""
 
+    _init_git_repository(tmp_path)
     _write_pipeline_state(tmp_path, "vuelo-test", datetime.now(timezone.utc))
     proc = _run(
         sys.executable,
@@ -402,6 +505,7 @@ def test_m19_default_phase_invokes_present_guard_instead_of_declaration(tmp_path
     p7_path = motor / "scripts" / "flight" / "p7_common.py"
     guard_path.parent.mkdir(parents=True)
     project.mkdir()
+    _init_git_repository(motor)
     shutil.copy2(ROOT / "scripts" / "flight" / "check_pipeline_residues.py", guard_path)
     shutil.copy2(ROOT / "scripts" / "flight" / "p7_common.py", p7_path)
     state_path = project / ".agent" / "runtime" / "pipeline_close" / "p1" / "state.json"
