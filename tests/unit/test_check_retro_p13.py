@@ -530,6 +530,8 @@ def test_m13_invalid_lens_round_is_fail_with_user_warning(
     out = capsys.readouterr().out
     assert "VERDICT: FAIL" in out and "AVISO USUARIO:" in out
     assert "K_DEGRADADA" not in out and "K-DEGRADADA" not in out
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "K_DEGRADADA" not in source and "K-DEGRADADA" not in source
     assert kind in out
 
 
@@ -650,6 +652,7 @@ def test_m19_ast_has_one_normative_source_and_named_round_trip_references():
     ):
         assert name in validated
     assert source.count("## RETRO POR PIPELINE") == 2
+    assert source.count("FORMATO_RETRO_P13_V2") == 2
     assert source.count("- Corte:") == 2
     assert source.count("### Cierre de la retro") == 1
     assert source.count("- Nonce:") == 2

@@ -1904,6 +1904,36 @@ def test_wot239e_m12_k_result_fixes_cuts_only_on_green_and_only_once(tmp_path):
         assert state["head_at_retro"] == snapshot["head_at_retro"]
         assert state["k_cut"] == snapshot["k_cut"]
 
+    for verdict in ("FAIL", "DECLARADO"):
+        fresh_path = _state(destino, f"m12-fresh-{verdict.lower()}")
+        fresh = cp._new_state(
+            destino, motor, f"m12-fresh-{verdict.lower()}", fresh_path
+        )
+        cp._apply_result(
+            fresh,
+            fresh_path,
+            "K",
+            {"verdict": verdict, "rc": 1 if verdict == "FAIL" else 0, "output": output},
+        )
+        assert fresh["head_at_retro"] == {"motor": None, "destino": None}
+        assert fresh["k_cut"] == {"motor": None, "destino": None}
+
+    mismatch_path = _state(destino, "m12-mismatch")
+    mismatch = cp._new_state(destino, motor, "m12-mismatch", mismatch_path)
+    mismatch_output = (
+        f"HEAD_AT_RETRO motor={'a' * 40} destino={'b' * 40}\n"
+        f"K_CUT motor={'c' * 40} destino={'b' * 40}\n"
+    )
+    assert cp._parse_k_cuts(mismatch_output) is None
+    cp._apply_result(
+        mismatch,
+        mismatch_path,
+        "K",
+        {"verdict": "GREEN", "rc": 0, "output": mismatch_output},
+    )
+    assert mismatch["head_at_retro"] == {"motor": None, "destino": None}
+    assert mismatch["k_cut"] == {"motor": None, "destino": None}
+
     invalid = json.loads(json.dumps(state))
     cp._apply_result(
         state,
