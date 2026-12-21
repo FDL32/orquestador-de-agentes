@@ -13,6 +13,7 @@ import json
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,24 @@ from scripts.flight import check_pipeline_residues as guard, close_pipeline as c
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _write_pipeline_state(
+    project_root: Path, pipeline: str, created_at: datetime
+) -> Path:
+    """Before: a synthetic destination has a pipeline id and timestamp.
+    During: write only the minimal durable state consumed by the guard.
+    After: return the state path for subprocess and window tests.
+    """
+
+    path = (
+        project_root / ".agent" / "runtime" / "pipeline_close" / pipeline / "state.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"created_at": created_at.isoformat()}), encoding="utf-8"
+    )
+    return path
 
 
 def _candidate_tree(root: Path) -> list[guard.Candidate]:
@@ -125,6 +144,186 @@ def test_m04_four_classes_are_closed_and_fifth_is_rejected(tmp_path: Path):
         guard.validate_report(report)
 
 
+def test_ventana_temporal_excludes_old_co_and_worktree(tmp_path: Path, monkeypatch):
+    """The pipeline state window excludes candidates created before it.
+
+    Before: two CO/worktree candidates have synthetic creation times around a
+    timezone-aware ``created_at`` in state.json.
+    During: apply the production temporal filter with the stat seam patched.
+    After: only candidates at or after the state timestamp enter the photo.
+    """
+
+    created_at = datetime.now(timezone.utc)
+    _write_pipeline_state(tmp_path, "window", created_at)
+    old_co = tmp_path / "co-old"
+    new_co = tmp_path / "co-new"
+    old_worktree = tmp_path / "old-worktree"
+    new_worktree = tmp_path / "new-worktree"
+    for path in (old_co, new_co, old_worktree, new_worktree):
+        path.mkdir()
+    candidates = [
+        guard.Candidate(old_co, "co"),
+        guard.Candidate(new_co, "co"),
+        guard.Candidate(old_worktree, "worktree"),
+        guard.Candidate(new_worktree, "worktree"),
+    ]
+    creation = {
+        old_co.resolve(): created_at.timestamp() - 1,
+        new_co.resolve(): created_at.timestamp() + 1,
+        old_worktree.resolve(): created_at.timestamp() - 1,
+        new_worktree.resolve(): created_at.timestamp() + 1,
+    }
+    monkeypatch.setattr(guard, "_creation_time", lambda path: creation[path.resolve()])
+    window = guard._pipeline_created_at(tmp_path, "window")
+    selected = guard.filter_candidates_by_window(candidates, created_after=window)
+    assert {candidate.path for candidate in selected} == {new_co, new_worktree}
+
+
+def test_state_json_ausente_no_verificable(tmp_path: Path):
+    """A missing durable state cannot produce a GREEN census.
+
+    Before: project and motor roots exist but the pipeline state is absent.
+    During: invoke the real guard subprocess with all three CLI flags.
+    After: the guard emits NO_VERIFICABLE and a non-zero rc.
+    """
+
+    proc = _run(
+        sys.executable,
+        str(ROOT / "scripts" / "flight" / "check_pipeline_residues.py"),
+        "--project-root",
+        str(tmp_path),
+        "--motor-root",
+        str(tmp_path),
+        "--pipeline",
+        "missing-state",
+    )
+    assert proc.returncode != 0
+    assert "VERDICT: NO_VERIFICABLE" in proc.stdout
+
+
+def test_delivery_ancla_motor_root(tmp_path: Path):
+    """The short delivery tree is anchored to motor_root, not project_root.
+
+    Before: motor_root is under a synthetic ``w`` directory while project_root
+    is elsewhere, matching the real motor/destination topology.
+    During: discover candidates with a valid temporal window.
+    After: the motor_root is emitted as a delivery candidate.
+    """
+
+    project = tmp_path / "destination"
+    motor = tmp_path / "w" / "i754"
+    project.mkdir()
+    motor.mkdir(parents=True)
+    candidates = guard.discover_candidates(
+        project, motor, created_after=datetime.now(timezone.utc).timestamp()
+    )
+    assert guard.Candidate(motor, "delivery") in candidates
+
+
+def test_worktree_vivo_no_es_borrar(tmp_path: Path):
+    """An ACTIVA registry entry changes a worktree from BORRAR to CONSERVAR.
+
+    Before: a worktree candidate and a readable session registry share the
+    same resolved path.
+    During: pass that active path through the production census classifier.
+    After: the entry is CONSERVAR with the ticket-vivo rule.
+    """
+
+    worktree = tmp_path / "triaje-live"
+    worktree.mkdir()
+    project = tmp_path / "destination"
+    registry = (
+        project / ".agent" / "runtime" / "flight" / "f1" / "session_registry.json"
+    )
+    registry.parent.mkdir(parents=True)
+    registry.write_text(
+        json.dumps({"sessions": [{"worktree": str(worktree), "status": "ACTIVA"}]}),
+        encoding="utf-8",
+    )
+    active, available = guard._session_registry_state(project)
+    report = guard.census(
+        [guard.Candidate(worktree, "worktree")],
+        pipeline="live",
+        live_worktrees=active,
+        session_registry_available=available,
+    )
+    assert report["entries"][0]["class"] == "CONSERVAR"
+    assert report["entries"][0]["rule"] == "ticket-vivo-session-registry"
+
+
+def test_registro_ausente_es_decision_usuario(tmp_path: Path):
+    """Missing session registries fail closed to DECISION_USUARIO.
+
+    Before: a worktree candidate has no legible session_registry.json under the
+    project root.
+    During: classify it with the registry availability flag from discovery.
+    After: the candidate is not silently marked BORRAR.
+    """
+
+    worktree = tmp_path / "triaje-unregistered"
+    worktree.mkdir()
+    active, available = guard._session_registry_state(tmp_path / "destination")
+    report = guard.census(
+        [guard.Candidate(worktree, "worktree")],
+        pipeline="unregistered",
+        live_worktrees=active,
+        session_registry_available=available,
+    )
+    assert available is False
+    assert report["entries"][0]["class"] == "DECISION_USUARIO"
+
+
+def test_performance_sin_lectura_de_contenido(tmp_path: Path, monkeypatch):
+    """Structural manifests do not read large worktree file contents.
+
+    Before: a synthetic worktree contains fifty large files.
+    During: forbid Path.read_bytes and build its census entry.
+    After: census succeeds, proving the directory path uses stat metadata only.
+    """
+
+    worktree = tmp_path / "large-worktree"
+    worktree.mkdir()
+    payload = "x" * (256 * 1024)
+    for index in range(50):
+        (worktree / f"large-{index}.dat").write_text(payload, encoding="utf-8")
+
+    def fail_read_bytes(_path: Path) -> bytes:
+        raise AssertionError("worktree manifest must not read file bytes")
+
+    monkeypatch.setattr(Path, "read_bytes", fail_read_bytes)
+    report = guard.census(
+        [guard.Candidate(worktree, "worktree")], pipeline="large-files"
+    )
+    assert report["status"] == "LIMPIO"
+    assert len(report["entries"][0]["manifest"]) == 50
+
+
+def test_reparse_point_is_omitted_from_structural_manifest(tmp_path: Path, monkeypatch):
+    """A reparse-point child is omitted rather than followed.
+
+    Before: a synthetic worktree has a normal file and a directory marked by a
+    patched p7_common reparse detector.
+    During: build the structural manifest through the production census path.
+    After: the marked subtree is absent from the manifest and no bytes are read.
+    """
+
+    worktree = tmp_path / "worktree"
+    junction = worktree / "shared-venv-junction"
+    worktree.mkdir()
+    junction.mkdir()
+    (junction / "foreign.dat").write_text("foreign", encoding="utf-8")
+    (worktree / "owned.dat").write_text("owned", encoding="utf-8")
+    real_detector = guard.p7_common.is_reparse_or_link
+    monkeypatch.setattr(
+        guard.p7_common,
+        "is_reparse_or_link",
+        lambda path: real_detector(path) or Path(path).resolve() == junction.resolve(),
+    )
+    report = guard.census([guard.Candidate(worktree, "worktree")], pipeline="reparse")
+    rels = {row["rel"] for row in report["entries"][0]["manifest"]}
+    assert rels == {"owned.dat"}
+
+
 def test_m17_wiring_and_real_receipt_probe_fail_when_l2_is_deleted(tmp_path: Path):
     """The existing wiring gate sees the guard and the declared probe sees absent L2."""
 
@@ -178,6 +377,7 @@ def test_m17_wiring_and_real_receipt_probe_fail_when_l2_is_deleted(tmp_path: Pat
 def test_m19_cli_accepts_three_flags_and_reports_verdict(tmp_path: Path):
     """The subprocess contract is explicit and rc-zero only accompanies GREEN."""
 
+    _write_pipeline_state(tmp_path, "vuelo-test", datetime.now(timezone.utc))
     proc = _run(
         sys.executable,
         str(ROOT / "scripts" / "flight" / "check_pipeline_residues.py"),
@@ -199,11 +399,14 @@ def test_m19_default_phase_invokes_present_guard_instead_of_declaration(tmp_path
     motor = tmp_path / "motor"
     project = tmp_path / "project"
     guard_path = motor / "scripts" / "flight" / "check_pipeline_residues.py"
+    p7_path = motor / "scripts" / "flight" / "p7_common.py"
     guard_path.parent.mkdir(parents=True)
     project.mkdir()
     shutil.copy2(ROOT / "scripts" / "flight" / "check_pipeline_residues.py", guard_path)
+    shutil.copy2(ROOT / "scripts" / "flight" / "p7_common.py", p7_path)
     state_path = project / ".agent" / "runtime" / "pipeline_close" / "p1" / "state.json"
     state = cp._new_state(project, motor, "p1", state_path)
+    _write_pipeline_state(project, "p1", datetime.now(timezone.utc))
     context = cp._make_context(project, motor, "p1", state_path)
     result = cp._default_phase("L2", context, state)
     assert result["verdict"] == "GREEN"

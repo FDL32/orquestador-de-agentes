@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import shutil
@@ -20,13 +21,26 @@ import subprocess
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+
+_MOTOR_ROOT = Path(__file__).resolve().parents[2]
+if str(_MOTOR_ROOT) not in sys.path:
+    sys.path.insert(0, str(_MOTOR_ROOT))
+
+p7_common = importlib.import_module("scripts.flight.p7_common")
 
 
 CLASSES = frozenset({"BORRAR", "ARCHIVAR", "CONSERVAR", "DECISION_USUARIO"})
 ALLOWED_BRANCH_PREFIXES = ("triaje/", "builder/", "implantador/")
 CO_NAME_PREFIX = "co"
+
+
+class NoVerifiableError(ValueError):
+    """The pipeline window cannot be established from its durable state."""
+
 
 sys.dont_write_bytecode = True
 
@@ -66,33 +80,38 @@ def _sha256_bytes(value: bytes) -> str:
 
 
 def _tree_manifest(root: Path) -> list[dict[str, Any]]:
-    """Before: ``root`` is an existing regular directory.
-    During: walk it without following links and hash every file and empty dir.
-    After: return deterministic relative manifest rows, or raise on an
-    unreadable/link-backed tree.
+    """Before: ``root`` is an existing regular directory candidate.
+    During: walk it without following reparse points and record only relative
+    path, size and mtime for regular files.  This is deliberately a structural
+    manifest: unlike the original ficha's content manifest, it never reads
+    file bytes, which keeps L2 bounded for large worktrees.
+    After: return deterministic structural rows; junctions/reparse points and
+    their descendants are omitted rather than followed or failed closed.
     """
 
-    if not root.is_dir() or root.is_symlink():
+    if not root.is_dir() or p7_common.is_reparse_or_link(root):
         raise ValueError(f"raiz no es un directorio regular: {root}")
     rows: list[dict[str, Any]] = []
     for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
         current_path = Path(current)
         dirs[:] = sorted(
-            name for name in dirs if not (current_path / name).is_symlink()
+            name
+            for name in dirs
+            if not p7_common.is_reparse_or_link(current_path / name)
         )
         files[:] = sorted(files)
-        if not dirs and not files and current_path != root:
-            rows.append({"dir": True, "rel": current_path.relative_to(root).as_posix()})
         for name in files:
             path = current_path / name
-            if path.is_symlink() or not path.is_file():
-                raise ValueError(f"enlace o fichero no regular: {path}")
-            info = path.stat()
+            if p7_common.is_reparse_or_link(path) or not path.is_file():
+                continue
+            try:
+                info = path.stat()
+            except OSError:
+                continue
             rows.append(
                 {
                     "mtime_ns": info.st_mtime_ns,
                     "rel": path.relative_to(root).as_posix(),
-                    "sha256": _sha256_bytes(path.read_bytes()),
                     "size": info.st_size,
                 }
             )
@@ -101,11 +120,12 @@ def _tree_manifest(root: Path) -> list[dict[str, Any]]:
 
 def _candidate_digest(path: Path) -> tuple[str, list[dict[str, Any]] | None]:
     """Before: ``path`` is an existing candidate.
-    During: hash a file directly or hash its complete directory manifest.
-    After: return the content/tree digest and an optional directory manifest.
+    During: hash a file directly or hash a structural directory manifest.
+    After: return the digest and optional manifest without reading directory
+    file contents; a regular standalone file retains its direct byte hash.
     """
 
-    if path.is_symlink():
+    if p7_common.is_reparse_or_link(path):
         raise ValueError(f"candidato enlazado: {path}")
     if path.is_dir():
         manifest = _tree_manifest(path)
@@ -115,13 +135,30 @@ def _candidate_digest(path: Path) -> tuple[str, list[dict[str, Any]] | None]:
     raise ValueError(f"candidato inexistente o no regular: {path}")
 
 
-def _classification(kind: str) -> tuple[str | None, str, str]:
+def _classification(
+    kind: str,
+    *,
+    worktree_live: bool = False,
+    session_registry_available: bool = True,
+) -> tuple[str | None, str, str]:
     """Before: ``kind`` comes from the closed basic census selectors.
     During: map recognized selectors to one closed class and its rationale.
     After: return ``(class, reason, rule)``; unknown selectors stay unclassified
     instead of receiving a fail-open default.
     """
 
+    if kind == "worktree" and worktree_live:
+        return (
+            "CONSERVAR",
+            "worktree citado por un ticket vivo con sesion ACTIVA",
+            "ticket-vivo-session-registry",
+        )
+    if kind == "worktree" and not session_registry_available:
+        return (
+            "DECISION_USUARIO",
+            "registro de sesiones ausente o ilegible; retirada no verificable",
+            "session-registry-fail-closed",
+        )
     rules = {
         "co": (
             "BORRAR",
@@ -155,7 +192,12 @@ def _classification(kind: str) -> tuple[str | None, str, str]:
     )
 
 
-def _entry(candidate: Candidate) -> dict[str, Any]:
+def _entry(
+    candidate: Candidate,
+    *,
+    live_worktrees: set[str] | None = None,
+    session_registry_available: bool = True,
+) -> dict[str, Any]:
     """Before: ``candidate`` identifies a readable basic root.
     During: collect its class, rationale, content/tree hash and manifest.
     After: return one self-contained, serializable census entry.
@@ -163,7 +205,12 @@ def _entry(candidate: Candidate) -> dict[str, Any]:
 
     path = candidate.path.resolve()
     digest, manifest = _candidate_digest(path)
-    residue_class, reason, rule = _classification(candidate.kind)
+    live_worktrees = live_worktrees or set()
+    residue_class, reason, rule = _classification(
+        candidate.kind,
+        worktree_live=os.path.normcase(str(path)) in live_worktrees,
+        session_registry_available=session_registry_available,
+    )
     entry: dict[str, Any] = {
         "class": residue_class,
         "kind": candidate.kind,
@@ -210,7 +257,13 @@ def validate_report(report: dict[str, Any]) -> None:
         raise ValueError("hash de lista no coincide")
 
 
-def census(candidates: Iterable[Candidate], *, pipeline: str) -> dict[str, Any]:
+def census(
+    candidates: Iterable[Candidate],
+    *,
+    pipeline: str,
+    live_worktrees: Iterable[Path] = (),
+    session_registry_available: bool = True,
+) -> dict[str, Any]:
     """Before: ``candidates`` is the selected basic-root photo.
     During: deduplicate paths, emit deterministic entries and classify unknowns
     as dirty without deleting or changing any source.
@@ -220,9 +273,21 @@ def census(candidates: Iterable[Candidate], *, pipeline: str) -> dict[str, Any]:
 
     unique: dict[str, Candidate] = {}
     for candidate in candidates:
+        if p7_common.is_reparse_or_link(candidate.path):
+            continue
         key = os.path.normcase(str(candidate.path.resolve()))
         unique.setdefault(key, candidate)
-    entries = [_entry(unique[key]) for key in sorted(unique, key=os.path.normcase)]
+    live_worktree_keys = {
+        os.path.normcase(str(Path(path).resolve())) for path in live_worktrees
+    }
+    entries = [
+        _entry(
+            unique[key],
+            live_worktrees=live_worktree_keys,
+            session_registry_available=session_registry_available,
+        )
+        for key in sorted(unique, key=os.path.normcase)
+    ]
     report: dict[str, Any] = {
         "entries": entries,
         "pipeline": pipeline,
@@ -234,6 +299,95 @@ def census(candidates: Iterable[Candidate], *, pipeline: str) -> dict[str, Any]:
     report["list_sha256"] = _sha256_bytes(_canonical(entries))
     validate_report(report)
     return report
+
+
+def _pipeline_created_at(project_root: Path, pipeline: str) -> float:
+    """Before: ``project_root`` and ``pipeline`` identify a close state.
+    During: read and parse its timezone-aware ``created_at`` field.
+    After: return epoch seconds, or raise ``NoVerifiableError`` before any
+    residue discovery when the durable window cannot be established.
+    """
+
+    state_path = (
+        project_root / ".agent" / "runtime" / "pipeline_close" / pipeline / "state.json"
+    )
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        value = data.get("created_at") if isinstance(data, dict) else None
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (OSError, TypeError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise NoVerifiableError(
+            f"created_at ausente o ilegible en state.json: {state_path}"
+        ) from exc
+    if parsed.tzinfo is None:
+        raise NoVerifiableError(f"created_at sin zona horaria: {state_path}")
+    return parsed.timestamp()
+
+
+def _creation_time(path: Path) -> float:
+    """Before: ``path`` is a candidate root.
+    During: read the platform creation timestamp used for the pipeline window.
+    After: return ``st_ctime`` without opening or modifying candidate content.
+    """
+
+    return path.stat().st_ctime
+
+
+def filter_candidates_by_window(
+    candidates: Iterable[Candidate], *, created_after: float
+) -> list[Candidate]:
+    """Before: candidates are basic roots and ``created_after`` is state time.
+    During: retain only CO/worktree roots created at or after the window; other
+    kinds are retained because their inclusion follows an admitted parent/root.
+    After: return the temporal photo without hashing or reading file bytes.
+    """
+
+    filtered: list[Candidate] = []
+    for candidate in candidates:
+        if candidate.kind not in {"co", "worktree"}:
+            filtered.append(candidate)
+            continue
+        try:
+            if _creation_time(candidate.path) >= created_after:
+                filtered.append(candidate)
+        except OSError:
+            continue
+    return filtered
+
+
+def _session_registry_state(project_root: Path) -> tuple[set[Path], bool]:
+    """Before: ``project_root`` contains zero or more flight registries.
+    During: load every parseable ``sessions`` list and collect ACTIVA paths.
+    After: return active worktree roots and whether at least one registry was
+    legible; an absent/corrupt complete registry set is fail-closed metadata.
+    """
+
+    active: set[Path] = set()
+    valid_registries = 0
+    registry_glob = (project_root / ".agent" / "runtime" / "flight").glob(
+        "*/session_registry.json"
+    )
+    for registry_path in sorted(registry_glob):
+        if p7_common.is_reparse_or_link(registry_path):
+            continue
+        try:
+            data = json.loads(registry_path.read_text(encoding="utf-8"))
+            sessions = data.get("sessions") if isinstance(data, dict) else None
+            if not isinstance(sessions, list):
+                continue
+        except (OSError, UnicodeError, TypeError, ValueError, json.JSONDecodeError):
+            continue
+        valid_registries += 1
+        for session in sessions:
+            if not isinstance(session, dict) or session.get("status") != "ACTIVA":
+                continue
+            worktree = session.get("worktree")
+            if isinstance(worktree, str) and worktree.strip():
+                try:
+                    active.add(Path(worktree).resolve())
+                except OSError:
+                    continue
+    return active, valid_registries > 0
 
 
 def _git_worktrees(motor_root: Path) -> list[tuple[Path, str]]:
@@ -271,7 +425,9 @@ def _git_worktrees(motor_root: Path) -> list[tuple[Path, str]]:
     return result
 
 
-def discover_candidates(project_root: Path, motor_root: Path) -> list[Candidate]:
+def discover_candidates(
+    project_root: Path, motor_root: Path, *, created_after: float
+) -> list[Candidate]:
     """Before: project and motor roots identify the live invocation context.
     During: discover only the four basic root families named by the ticket.
     After: return a read-only candidate photo; no scratch, SQLite or inherited
@@ -280,7 +436,7 @@ def discover_candidates(project_root: Path, motor_root: Path) -> list[Candidate]
 
     candidates: list[Candidate] = []
     is_short_delivery_context = (
-        project_root.parent.name.lower() == "w" and project_root.is_dir()
+        motor_root.parent.name.lower() == "w" and motor_root.is_dir()
     )
     if is_short_delivery_context:
         for base in (Path("C:/Temp"), Path.home() / "tmp_or8"):
@@ -289,17 +445,26 @@ def discover_candidates(project_root: Path, motor_root: Path) -> list[Candidate]
             candidates.extend(
                 Candidate(child, "co")
                 for child in sorted(base.iterdir(), key=lambda item: item.name.lower())
-                if child.is_dir() and child.name.lower().startswith(CO_NAME_PREFIX)
+                if child.is_dir()
+                and not p7_common.is_reparse_or_link(child)
+                and child.name.lower().startswith(CO_NAME_PREFIX)
             )
+        candidates = filter_candidates_by_window(
+            candidates, created_after=created_after
+        )
     for worktree, _branch in _git_worktrees(motor_root):
-        if not worktree.is_dir():
+        if (
+            not worktree.is_dir()
+            or p7_common.is_reparse_or_link(worktree)
+            or _creation_time(worktree) < created_after
+        ):
             continue
         candidates.append(Candidate(worktree, "worktree"))
         sandbox = worktree / "tests" / "sandbox"
-        if sandbox.is_dir():
+        if sandbox.is_dir() and not p7_common.is_reparse_or_link(sandbox):
             candidates.append(Candidate(sandbox, "sandbox"))
     if is_short_delivery_context:
-        candidates.append(Candidate(project_root, "delivery"))
+        candidates.append(Candidate(motor_root, "delivery"))
     return candidates
 
 
@@ -337,10 +502,15 @@ def main(argv: list[str] | None = None) -> int:
         motor_root = args.motor_root.resolve()
         if not project_root.is_dir() or not motor_root.is_dir():
             raise ValueError("project-root y motor-root deben ser directorios")
+        created_after = _pipeline_created_at(project_root, args.pipeline)
+        live_worktrees, registry_available = _session_registry_state(project_root)
         report = census(
-            discover_candidates(project_root, motor_root), pipeline=args.pipeline
+            discover_candidates(project_root, motor_root, created_after=created_after),
+            pipeline=args.pipeline,
+            live_worktrees=live_worktrees,
+            session_registry_available=registry_available,
         )
-    except (OSError, ValueError, UnicodeError) as exc:
+    except (NoVerifiableError, OSError, ValueError, UnicodeError) as exc:
         print(f"ERROR: {exc}")
         print("VERDICT: NO_VERIFICABLE")
         return 2
