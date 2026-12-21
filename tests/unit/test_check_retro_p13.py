@@ -1,0 +1,752 @@
+"""Matrix for the post-cut P13 retro guard.
+
+Before: each fixture creates real Git repositories and real ensemble evidence.
+During: the matrix mutates one contract property at a time.
+After: every mechanism row has a positive or negative assertion tied to its
+       controlling branch.
+"""
+
+# ruff: noqa: I001
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+FLIGHT = SCRIPTS / "flight"
+if str(FLIGHT) not in sys.path:
+    sys.path.insert(0, str(FLIGHT))
+
+import check_retro_p13 as retro  # noqa: E402
+import check_loop_execution as cle  # noqa: E402
+import ensemble_dispatch as ed  # noqa: E402
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "flight" / "check_retro_p13.py"
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args], cwd=root, text=True, capture_output=True, check=True
+    )
+
+
+def _repo(root: Path, seed: str) -> tuple[Path, str]:
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-q", "--initial-branch=main", str(root))
+    _git(root, "config", "user.email", "test@example.invalid")
+    _git(root, "config", "user.name", "P13")
+    (root / "seed.txt").write_text(seed, encoding="utf-8")
+    _git(root, "add", "seed.txt")
+    _git(root, "commit", "-qm", seed)
+    return root, _git(root, "rev-parse", "HEAD").stdout.strip()
+
+
+def _commit(root: Path, value: str) -> str:
+    (root / "seed.txt").write_text(value, encoding="utf-8")
+    _git(root, "add", "seed.txt")
+    _git(root, "commit", "-qm", value)
+    return _git(root, "rev-parse", "HEAD").stdout.strip()
+
+
+def _copy_motor_runtime(root: Path) -> None:
+    """Copy only the production import closure into a temporary motor repo."""
+
+    for package in ("runtime", "bus"):
+        shutil.copytree(ROOT / package, root / package, dirs_exist_ok=True)
+    files = (
+        "scripts/check_loop_execution.py",
+        "scripts/ensemble_dispatch.py",
+        "scripts/__init__.py",
+        "scripts/flight/__init__.py",
+        "scripts/flight/verify_user_authorization.py",
+        ".agent/agents_config.py",
+        ".agent/config/agents.json",
+        "runtime/__init__.py",
+        "runtime/project_root.py",
+        "runtime/motor_link.py",
+        "runtime/ui_state_projector.py",
+        "bus/__init__.py",
+        "bus/redact.py",
+        "bus/subprocess_env.py",
+    )
+    for relative in files:
+        source = ROOT / relative
+        if not source.is_file():
+            continue
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+
+
+def _round(dest: Path, sha: str, nonce: str, backend: str) -> None:
+    ed.append_scorecard(
+        dest,
+        {
+            "event": "ronda",
+            "commit_sha": sha,
+            "backend_key": backend,
+            "challenge_nonce": nonce,
+            "ts": "2099-01-01T00:00:00+00:00",
+            "nivel_gate_version": cle.LEVEL_GATE_VERSION,
+            "uso": "U4",
+            "nivel_max_uso": "medio",
+            "nivel_clave": "medio",
+            "peticion": None,
+            "techo": 7000,
+        },
+    )
+
+
+def _fixture(tmp_path: Path, *, target_backends: tuple[str, ...] = ("BA10", "BA11")):
+    motor, motor_sha = _repo(tmp_path / "motor", "motor-a")
+    destino, destino_sha = _repo(tmp_path / "destino", "destino-b")
+    _copy_motor_runtime(motor)
+    nonce, _ = ed.emit_nonce(
+        destino,
+        commit_sha=motor_sha,
+        loop_id="P13-FIXTURE",
+        issuer_role="orchestrator",
+        issuer_backend_key="BA01",
+    )
+    for backend in target_backends:
+        _round(destino, motor_sha, nonce, backend)
+    return motor, destino, motor_sha, destino_sha, nonce
+
+
+def _emit(motor: Path, destino: Path, nonce: str, *, entries: int = 1) -> str:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--emit-template",
+            "--project-root",
+            str(destino),
+            "--motor-root",
+            str(motor),
+            "--co",
+            "CO-382",
+            "--date",
+            "2026-12-21",
+            "--nonce",
+            nonce,
+            "--entries",
+            str(entries),
+        ],
+        cwd=ROOT.parent,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def _log(destino: Path, text: str, *, name: str = "vuelo-test") -> Path:
+    path = (
+        destino
+        / ".agent"
+        / "runtime"
+        / "flight"
+        / name
+        / "diseno"
+        / "BITACORA_KAIZEN_vuelo24h.md"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _old_section() -> str:
+    return (
+        "## RETRO POR PIPELINE (P13; CO-340, 2026-11-01)\n"
+        + "\n".join(f"### E{i}" for i in range(6))
+        + "\n"
+    )
+
+
+def _run_direct(
+    monkeypatch,
+    motor: Path,
+    destino: Path,
+    bitacora: Path | None,
+    pipeline: str = "p13",
+    *,
+    load_loop: bool = True,
+):
+    if load_loop:
+        monkeypatch.setattr(retro, "_load_loop_execution", lambda _root: cle)
+    args = [
+        "--project-root",
+        str(destino),
+        "--motor-root",
+        str(motor),
+        "--pipeline",
+        pipeline,
+    ]
+    if bitacora is not None:
+        args.extend(["--bitacora", str(bitacora)])
+    rc = retro.main(args)
+    return rc
+
+
+def _state(destino: Path, pipeline: str, data: dict) -> Path:
+    path = destino / ".agent" / "runtime" / "pipeline_close" / pipeline / "state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_m01_round_trip_uses_literal_template_and_ignores_old_retro(
+    tmp_path, monkeypatch, capsys
+):
+    motor, dest, motor_sha, dest_sha, nonce = _fixture(tmp_path)
+    generated = _emit(motor, dest, nonce)
+    assert "<hex32>" not in generated
+    path = _log(dest, _old_section() + generated)
+    assert _run_direct(monkeypatch, motor, dest, path) == 0
+    out = capsys.readouterr().out
+    assert "VERDICT: GREEN" in out
+    assert f"HEAD_AT_RETRO motor={motor_sha} destino={dest_sha}" in out
+    assert "K-DELTA: sin pendientes" in out
+
+
+@pytest.mark.parametrize(
+    ("name", "mutate", "expected"),
+    [
+        (
+            "marker_missing",
+            lambda lines: [line for line in lines if line != retro.MARKER_LINE],
+            "sin corte declarado",
+        ),
+        (
+            "marker_after",
+            lambda lines: [*lines[:1], retro.MARKER_LINE + " extra", *lines[1:]],
+            "marcador alterado",
+        ),
+        (
+            "nonce_missing",
+            lambda lines: [line for line in lines if not line.startswith("- Nonce:")],
+            "nonce ausente",
+        ),
+        (
+            "nonce_duplicate",
+            lambda lines: [*lines, retro.NONCE_FMT.format(nonce="0" * 32)],
+            "nonce duplicado",
+        ),
+        (
+            "decision_missing",
+            lambda lines: [
+                line for line in lines if not line.startswith("- Decision:")
+            ],
+            "entrada sin Decision",
+        ),
+        (
+            "closure_missing",
+            lambda lines: [line for line in lines if line != retro.CIERRE_HEADING],
+            "cierre ausente",
+        ),
+        (
+            "closure_duplicate",
+            lambda lines: [*lines, retro.CIERRE_HEADING],
+            "cierre duplicado",
+        ),
+    ],
+)
+def test_m02_one_mutation_one_failure(
+    tmp_path, monkeypatch, capsys, name, mutate, expected
+):
+    motor, dest, _motor_sha, _dest_sha, nonce = _fixture(tmp_path)
+    lines = _emit(motor, dest, nonce).splitlines()
+    mutated = "\n".join(mutate(lines)) + "\n"
+    path = _log(dest, mutated)
+    assert _run_direct(monkeypatch, motor, dest, path) == 1
+    assert expected in capsys.readouterr().out
+    if name == "marker_after":
+        before = (
+            _old_section() + retro.MARKER_LINE + " extra\n" + _emit(motor, dest, nonce)
+        )
+        path = _log(dest, before, name="before-marker")
+        assert _run_direct(monkeypatch, motor, dest, path) == 0
+
+
+@pytest.mark.parametrize(
+    "text", [retro.MARKER_LINE + "\ntexto\n", retro.MARKER_LINE + "\n"]
+)
+def test_m03_marker_without_immediate_retro(tmp_path, monkeypatch, capsys, text):
+    motor, dest, _motor_sha, _dest_sha, _nonce = _fixture(tmp_path)
+    path = _log(dest, text)
+    assert _run_direct(monkeypatch, motor, dest, path) == 1
+    assert "marcador sin retro inmediatamente despues" in capsys.readouterr().out
+
+
+def test_m04_state_is_read_without_head_remeasurement_and_is_immutable(
+    tmp_path, monkeypatch, capsys
+):
+    motor, dest, motor_sha, dest_sha, nonce = _fixture(tmp_path)
+    path = _log(dest, _emit(motor, dest, nonce))
+    state_path = _state(
+        dest,
+        "p13",
+        {
+            "head_at_retro": {"motor": motor_sha, "destino": dest_sha},
+            "pending_k_failures": [],
+        },
+    )
+    before = hashlib.sha256(state_path.read_bytes()).digest()
+    _commit(motor, "motor-new")
+    _commit(dest, "destino-new")
+    assert _run_direct(monkeypatch, motor, dest, path) == 0
+    assert hashlib.sha256(state_path.read_bytes()).digest() == before
+    assert "VERDICT: GREEN" in capsys.readouterr().out
+
+    _state(
+        dest,
+        "p13",
+        {"head_at_retro": {"motor": None, "destino": None}, "pending_k_failures": []},
+    )
+    invalid = _log(dest, _emit(motor, dest, nonce), name="invalid-sha")
+    current_motor_sha = _git(motor, "rev-parse", "HEAD").stdout.strip()
+    invalid.write_text(
+        invalid.read_text(encoding="utf-8").replace(current_motor_sha, "0" * 40),
+        encoding="utf-8",
+    )
+    assert _run_direct(monkeypatch, motor, dest, invalid) == 1
+    assert "sha de corte invalido para motor" in capsys.readouterr().out
+
+
+def test_m05_retro_cannot_change_fixed_cut(tmp_path, monkeypatch, capsys):
+    motor, dest, motor_sha, dest_sha, nonce = _fixture(tmp_path)
+    path = _log(dest, _emit(motor, dest, nonce))
+    other_motor_sha = _commit(motor, "motor-x")
+    _state(
+        dest,
+        "p13",
+        {
+            "head_at_retro": {"motor": other_motor_sha, "destino": dest_sha},
+            "pending_k_failures": [],
+        },
+    )
+    assert _run_direct(monkeypatch, motor, dest, path) == 1
+    assert (
+        "corte declarado distinto del ya fijado para motor" in capsys.readouterr().out
+    )
+    assert motor_sha != other_motor_sha
+
+
+@pytest.mark.parametrize("entries, expected", [(5, 0), (6, 1)])
+def test_m06_proposed_entries_have_maximum_five(
+    tmp_path, monkeypatch, capsys, entries, expected
+):
+    motor, dest, _motor_sha, _dest_sha, nonce = _fixture(tmp_path)
+    path = _log(dest, _emit(motor, dest, nonce, entries=entries))
+    assert _run_direct(monkeypatch, motor, dest, path) == expected
+    out = capsys.readouterr().out
+    if expected:
+        assert "6 entradas PROPUESTA (maximo 5)" in out
+
+    if entries == 5:
+        text = path.read_text(encoding="utf-8").replace(
+            retro.NONCE_FMT.format(nonce=nonce),
+            "- Estado: PROPUESTA\n" + retro.NONCE_FMT.format(nonce=nonce),
+        )
+        path.write_text(text, encoding="utf-8")
+        assert _run_direct(monkeypatch, motor, dest, path) == 0
+
+
+@pytest.mark.parametrize("state_line", ["- Decision:   ", "- Estado: ACEPTADA"])
+def test_m07_every_entry_needs_nonempty_decision(
+    tmp_path, monkeypatch, capsys, state_line
+):
+    motor, dest, _motor_sha, _dest_sha, nonce = _fixture(tmp_path)
+    text = _emit(motor, dest, nonce)
+    if state_line.startswith("- Decision"):
+        text = text.replace("- Decision: <texto>", state_line)
+    else:
+        text = text.replace(retro.ESTADO_PROPUESTA_LINE, state_line).replace(
+            "- Decision: <texto>", ""
+        )
+    path = _log(dest, text)
+    assert _run_direct(monkeypatch, motor, dest, path) == 1
+    assert "entrada sin Decision: E1 (<titulo>)" in capsys.readouterr().out
+
+
+def test_m08_nonce_selects_its_per_nonce_entry_not_aggregate(
+    tmp_path, monkeypatch, capsys
+):
+    motor, dest, motor_sha, _dest_sha, target = _fixture(
+        tmp_path, target_backends=("BA10",)
+    )
+    other, _ = ed.emit_nonce(
+        dest,
+        commit_sha=motor_sha,
+        loop_id="P13-OTHER",
+        issuer_role="orchestrator",
+        issuer_backend_key="BA01",
+    )
+    _round(dest, motor_sha, other, "BA11")
+    _round(dest, motor_sha, other, "BA12")
+    path = _log(dest, _emit(motor, dest, target))
+    assert _run_direct(monkeypatch, motor, dest, path) == 1
+    assert "FAIL: 1/2 lentes distintas" in capsys.readouterr().out
+
+
+def test_m09_audit_is_called_with_documentation_type_and_no_extra_policy(
+    tmp_path, monkeypatch, capsys
+):
+    motor, dest, _motor_sha, _dest_sha, nonce = _fixture(tmp_path)
+    calls = []
+    original = cle.audit
+
+    def spy(project_root, **kwargs):
+        calls.append(kwargs)
+        return original(project_root, **kwargs)
+
+    monkeypatch.setattr(cle, "audit", spy)
+    path = _log(dest, _emit(motor, dest, nonce))
+    assert _run_direct(monkeypatch, motor, dest, path) == 0
+    assert calls and calls[0] == {
+        "commit_shas": [calls[0]["commit_shas"][0]],
+        "deliverable_type": "documentation",
+    }
+    assert "phase" not in calls[0] and "delivery_authority" not in calls[0]
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(
+    ("pending", "citation", "expected"),
+    [
+        ([], "", "K-DELTA: sin pendientes"),
+        ([{"id": "k-delta-1"}], "", "k-delta-1 sin cita"),
+        ([{"id": "k-delta-1"}], "k-delta-1", "K-DELTA: 1 pendientes citados"),
+        ([{"id": "k-delta-1"}], "Cierre k-delta-1", "k-delta-1 sin cita"),
+    ],
+)
+def test_m10_k_delta_requires_entry_citation(
+    tmp_path, monkeypatch, capsys, pending, citation, expected
+):
+    motor, dest, _motor_sha, _dest_sha, nonce = _fixture(tmp_path)
+    text = _emit(motor, dest, nonce)
+    if citation:
+        if citation.startswith("Cierre"):
+            text = text.replace(
+                retro.NONCE_FMT.format(nonce=nonce),
+                citation + "\n" + retro.NONCE_FMT.format(nonce=nonce),
+            )
+        else:
+            text = text.replace("- Indicador: <texto>", f"- Indicador: {citation}")
+    path = _log(dest, text)
+    _state(
+        dest,
+        "p13",
+        {
+            "head_at_retro": {"motor": None, "destino": None},
+            "pending_k_failures": pending,
+        },
+    )
+    rc = _run_direct(monkeypatch, motor, dest, path)
+    assert (rc == 0) == (not pending or citation == "k-delta-1")
+    assert expected in capsys.readouterr().out
+
+
+def test_m11_failed_k_never_emits_cut(tmp_path, monkeypatch, capsys):
+    motor, dest, _motor_sha, _dest_sha, nonce = _fixture(tmp_path)
+    path = _log(dest, _emit(motor, dest, nonce))
+    _state(
+        dest,
+        "p13",
+        {
+            "head_at_retro": {"motor": None, "destino": None},
+            "pending_k_failures": [{"id": "k-delta-1"}],
+        },
+    )
+    assert _run_direct(monkeypatch, motor, dest, path) == 1
+    out = capsys.readouterr().out
+    assert "VERDICT: FAIL" in out and "HEAD_AT_RETRO" not in out and "K_CUT" not in out
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "nonce ausente",
+        "nonce duplicado",
+        "nonce no emitido",
+        "1/2 lentes distintas",
+        "cierre ausente",
+        "cierre duplicado",
+        "evaluacion de lentes no disponible",
+    ],
+)
+def test_m13_invalid_lens_round_is_fail_with_user_warning(
+    tmp_path, monkeypatch, capsys, kind
+):
+    target_backends = ("BA10",) if kind == "1/2 lentes distintas" else ("BA10", "BA11")
+    motor, dest, _motor_sha, _dest_sha, nonce = _fixture(
+        tmp_path, target_backends=target_backends
+    )
+    text = _emit(motor, dest, nonce)
+    if kind == "nonce ausente":
+        text = (
+            "\n".join(
+                line for line in text.splitlines() if not line.startswith("- Nonce:")
+            )
+            + "\n"
+        )
+    elif kind == "nonce duplicado":
+        text += retro.NONCE_FMT.format(nonce=nonce) + "\n"
+    elif kind == "nonce no emitido":
+        text = text.replace(nonce, "f" * 32)
+    elif kind == "cierre ausente":
+        text = (
+            "\n".join(
+                line for line in text.splitlines() if line != retro.CIERRE_HEADING
+            )
+            + "\n"
+        )
+    elif kind == "cierre duplicado":
+        text += retro.CIERRE_HEADING + "\n"
+    path = _log(dest, text)
+    if kind == "evaluacion de lentes no disponible":
+        monkeypatch.setattr(
+            retro,
+            "_load_loop_execution",
+            lambda _root: (_ for _ in ()).throw(ImportError("missing")),
+        )
+    else:
+        monkeypatch.setattr(retro, "_load_loop_execution", lambda _root: cle)
+    assert _run_direct(monkeypatch, motor, dest, path, load_loop=False) == 1
+    out = capsys.readouterr().out
+    assert "VERDICT: FAIL" in out and "AVISO USUARIO:" in out
+    assert "K_DEGRADADA" not in out and "K-DEGRADADA" not in out
+    assert kind in out
+
+
+def test_m14_m15_scope_surfaces_are_untouched():
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert "reserve_activation" not in source
+    assert "eligible_coverage" not in source
+    assert (
+        subprocess.run(
+            [
+                "git",
+                "diff",
+                "--quiet",
+                "--",
+                "scripts/guard_wiring_policy.yaml",
+                ".agent/config/agents.json",
+            ],
+            cwd=ROOT,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def test_m17_cold_help_and_full_guard_are_cwd_independent(tmp_path):
+    motor, dest, _motor_sha, _dest_sha, nonce = _fixture(tmp_path)
+    path = _log(dest, _emit(motor, dest, nonce))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    help_result = subprocess.run(
+        [sys.executable, "-I", str(SCRIPT), "--help"],
+        cwd=outside,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert help_result.returncode == 0 and "usage:" in help_result.stdout
+    full = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--project-root",
+            str(dest),
+            "--motor-root",
+            str(motor),
+            "--pipeline",
+            "p13",
+            "--bitacora",
+            str(path),
+        ],
+        cwd=outside,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert full.returncode == 0, full.stdout + full.stderr
+    assert "VERDICT: GREEN" in full.stdout
+
+
+def test_m19_ast_has_one_normative_source_and_named_round_trip_references():
+    source = SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    names = {
+        target.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    assert {
+        "MARKER_LINE",
+        "MARKER_PREFIX",
+        "HEADER_FMT",
+        "HEADER_RE",
+        "CORTE_FMT",
+        "CORTE_LINE_RE",
+        "ESTADO_PROPUESTA_LINE",
+        "DECISION_LINE_PREFIX",
+        "CIERRE_HEADING",
+        "NONCE_FMT",
+        "NONCE_LINE_RE",
+        "NONCE_VALUE_RE",
+    } <= names
+    emitted = ast.get_source_segment(
+        source,
+        next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_emit_template"
+        ),
+    )
+    validated = ast.get_source_segment(
+        source,
+        next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_validate"
+        ),
+    )
+    for name in (
+        "HEADER_FMT",
+        "CORTE_FMT",
+        "NONCE_FMT",
+        "CIERRE_HEADING",
+        "MARKER_LINE",
+        "DECISION_LINE_PREFIX",
+    ):
+        assert name in emitted
+    for name in (
+        "HEADER_RE",
+        "CORTE_LINE_RE",
+        "NONCE_LINE_RE",
+        "CIERRE_HEADING",
+        "MARKER_LINE",
+        "MARKER_PREFIX",
+        "DECISION_LINE_PREFIX",
+    ):
+        assert name in validated
+    assert source.count("## RETRO POR PIPELINE") == 2
+    assert source.count("- Corte:") == 2
+    assert source.count("### Cierre de la retro") == 1
+    assert source.count("- Nonce:") == 2
+    assert source.count("- Estado: PROPUESTA") == 1
+    assert source.count("- Decision:") == 1
+
+
+@pytest.mark.parametrize(
+    "bad", ["zero", "two", "state-json", "head-map", "pending-items", "utf8"]
+)
+def test_m20_environment_inputs_fail_closed(tmp_path, monkeypatch, capsys, bad):
+    motor, dest, _motor_sha, _dest_sha, nonce = _fixture(tmp_path)
+    text = _emit(motor, dest, nonce)
+    use_explicit = True
+    if bad == "zero":
+        path = None
+        use_explicit = False
+    elif bad == "two":
+        path = _log(dest, text, name="one")
+        _log(dest, text, name="two")
+        use_explicit = False
+    elif bad == "utf8":
+        path = dest / "bad.md"
+        path.write_bytes(b"\xff\xfe")
+    else:
+        path = _log(dest, text)
+        if bad == "state-json":
+            state_path = _state(dest, "p13", {"broken": True})
+            state_path.write_text("{broken", encoding="utf-8")
+        elif bad == "head-map":
+            _state(dest, "p13", {"head_at_retro": [], "pending_k_failures": []})
+        else:
+            _state(
+                dest,
+                "p13",
+                {
+                    "head_at_retro": {"motor": None, "destino": None},
+                    "pending_k_failures": [{"x": 1}],
+                },
+            )
+    rc = _run_direct(monkeypatch, motor, dest, path if use_explicit else None)
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "VERDICT: GREEN" not in out
+    if bad == "zero":
+        assert "bitacora no resuelta (0 candidatas)" in out
+    elif bad == "two":
+        assert "bitacora no resuelta (2 candidatas)" in out
+    elif bad == "utf8":
+        assert "bitacora ilegible" in out
+    else:
+        assert "estado ilegible" in out
+
+
+def test_d01_documentation_fallback_is_measurably_two_not_four(tmp_path):
+    dest, sha = _repo(tmp_path / "destino", "d01")
+    nonce, _ = ed.emit_nonce(
+        dest,
+        commit_sha=sha,
+        loop_id="D01",
+        issuer_role="orchestrator",
+        issuer_backend_key="BA01",
+    )
+    _round(dest, sha, nonce, "BA10")
+    _round(dest, sha, nonce, "BA11")
+    doc = cle.audit(dest, commit_shas=[sha], deliverable_type="documentation")[0]
+    fallback = cle.audit(dest, commit_shas=[sha])[0]
+    by_doc = next(item for item in doc["per_nonce"] if item["nonce"] == nonce)
+    by_fallback = next(item for item in fallback["per_nonce"] if item["nonce"] == nonce)
+    assert (doc["min_aplicado"], by_doc["distinct"], by_doc["ok"]) == (2, 2, True)
+    assert (fallback["min_aplicado"], by_fallback["distinct"], by_fallback["ok"]) == (
+        4,
+        2,
+        False,
+    )
+    script = ROOT / "scripts" / "check_loop_execution.py"
+    common = [
+        sys.executable,
+        str(script),
+        "--project-root",
+        str(dest),
+        "--commit-sha",
+        sha,
+    ]
+    assert (
+        subprocess.run(
+            [*common, "--deliverable-type", "documentation"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    assert (
+        subprocess.run(
+            common, cwd=ROOT, capture_output=True, text=True, check=False
+        ).returncode
+        == 1
+    )

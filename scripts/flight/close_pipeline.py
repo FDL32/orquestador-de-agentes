@@ -42,6 +42,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1073,7 +1074,33 @@ def _save_output(
     }
 
 
-def _apply_result(
+def _parse_k_cuts(output: str) -> dict[str, str] | None:
+    """Parse a complete, internally consistent K guard cut from stdout.
+
+    Before: K output may contain exactly one ``HEAD_AT_RETRO`` and one
+            ``K_CUT`` line for both repositories.
+    During: accept the pair only when every SHA is a valid SHA40 and the two
+            lines agree repository by repository.
+    After: return the two repository values, or ``None`` without side effects.
+    """
+
+    pattern = r"^(HEAD_AT_RETRO|K_CUT) motor=([0-9a-f]{40}) destino=([0-9a-f]{40})$"
+    parsed: dict[str, tuple[str, str]] = {}
+    for line in output.splitlines():
+        match = re.fullmatch(pattern, line)
+        if match is not None:
+            parsed[match.group(1)] = (match.group(2), match.group(3))
+    if set(parsed) != {"HEAD_AT_RETRO", "K_CUT"}:
+        return None
+    if parsed["HEAD_AT_RETRO"] != parsed["K_CUT"]:
+        return None
+    return {
+        "motor": parsed["HEAD_AT_RETRO"][0],
+        "destino": parsed["HEAD_AT_RETRO"][1],
+    }
+
+
+def _apply_result(  # noqa: C901 - K cut projection is an additive branch
     state: dict[str, Any], state_path: Path, phase: str, result: dict[str, Any]
 ) -> dict[str, Any]:
     """Before: a raw phase result is returned by a runner.
@@ -1097,6 +1124,16 @@ def _apply_result(
             if key in normalized:
                 budget_result[key] = normalized[key]
         normalized = _normalize_result(budget_result)
+    if phase == "K" and normalized["verdict"] == "GREEN":
+        cuts = _parse_k_cuts(normalized.get("output", ""))
+        if cuts is not None:
+            for repo in REPOS:
+                head_at_retro = state.setdefault("head_at_retro", {}).get(repo)
+                k_cut = state.setdefault("k_cut", {}).get(repo)
+                if head_at_retro is None:
+                    state["head_at_retro"][repo] = cuts[repo]
+                if k_cut is None:
+                    state["k_cut"][repo] = cuts[repo]
     if "repos" in normalized:
         phase_state = {
             key: value for key, value in normalized.items() if key != "repos"

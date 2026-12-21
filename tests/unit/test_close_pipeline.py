@@ -24,6 +24,10 @@ from scripts.flight import close_pipeline as cp
 
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+import check_loop_execution as cle  # noqa: E402
+import ensemble_dispatch as ed  # noqa: E402
 
 
 def _write_phase_declaration(
@@ -124,6 +128,92 @@ def _context(tmp_path: Path):
     flight.mkdir(parents=True, exist_ok=True)
     (flight / "OBLIGACIONES_DIFERIDAS_test.jsonl").write_text("", encoding="utf-8")
     return motor, destino
+
+
+def _real_retro_guard_output(tmp_path: Path) -> str:
+    """Produce bridge evidence from the real P13 subprocess, not a hand stub."""
+
+    _unused_motor, destino = _context(tmp_path)
+    motor_sha = _git(ROOT, "rev-parse", "HEAD")
+    nonce, _ = ed.emit_nonce(
+        destino,
+        commit_sha=motor_sha,
+        loop_id="M12-BRIDGE",
+        issuer_role="orchestrator",
+        issuer_backend_key="BA01",
+    )
+    for backend in ("BA10", "BA11"):
+        ed.append_scorecard(
+            destino,
+            {
+                "event": "ronda",
+                "commit_sha": motor_sha,
+                "backend_key": backend,
+                "challenge_nonce": nonce,
+                "ts": "2099-01-01T00:00:00+00:00",
+                "nivel_gate_version": cle.LEVEL_GATE_VERSION,
+                "uso": "U4",
+                "nivel_max_uso": "medio",
+                "nivel_clave": "medio",
+                "peticion": None,
+                "techo": 7000,
+            },
+        )
+    emit = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(ROOT / "scripts" / "flight" / "check_retro_p13.py"),
+            "--emit-template",
+            "--project-root",
+            str(destino),
+            "--motor-root",
+            str(ROOT),
+            "--co",
+            "CO-382",
+            "--date",
+            "2026-12-21",
+            "--nonce",
+            nonce,
+        ],
+        cwd=ROOT.parent,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert emit.returncode == 0, emit.stderr
+    bitacora = (
+        destino
+        / ".agent"
+        / "runtime"
+        / "flight"
+        / "bridge"
+        / "diseno"
+        / "BITACORA_KAIZEN_vuelo24h.md"
+    )
+    bitacora.parent.mkdir(parents=True, exist_ok=True)
+    bitacora.write_text(emit.stdout, encoding="utf-8")
+    guard = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(ROOT / "scripts" / "flight" / "check_retro_p13.py"),
+            "--project-root",
+            str(destino),
+            "--motor-root",
+            str(ROOT),
+            "--pipeline",
+            "bridge",
+            "--bitacora",
+            str(bitacora),
+        ],
+        cwd=ROOT.parent,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert guard.returncode == 0, guard.stdout + guard.stderr
+    return guard.stdout
 
 
 def test_m01_fixed_order_and_state_is_written_between_phases(tmp_path):
@@ -1763,6 +1853,107 @@ def test_m63_presuite_windows_cover_complete_absent_and_oserror_paths(
         _parse_timestamp(item["started_at"]) <= _parse_timestamp(item["finished_at"])
         for item in failed
     )
+
+
+def test_wot239e_m12_k_result_fixes_cuts_only_on_green_and_only_once(tmp_path):
+    motor, destino = _context(tmp_path / "m12")
+    state_path = _state(destino, "m12")
+    state = cp._new_state(destino, motor, "m12", state_path)
+    first = {"motor": "a" * 40, "destino": "b" * 40}
+    output = (
+        f"HEAD_AT_RETRO motor={first['motor']} destino={first['destino']}\n"
+        f"K_CUT motor={first['motor']} destino={first['destino']}\n"
+    )
+
+    result = cp._apply_result(
+        state,
+        state_path,
+        "K",
+        {"verdict": "GREEN", "rc": 0, "output": output},
+    )
+    assert result["verdict"] == "GREEN"
+    assert state["head_at_retro"] == first
+    assert state["k_cut"] == first
+
+    state["head_at_retro"]["motor"] = "c" * 40
+    state["k_cut"]["motor"] = "c" * 40
+    state["head_at_retro"]["destino"] = None
+    state["k_cut"]["destino"] = None
+    second = {"motor": "d" * 40, "destino": "e" * 40}
+    second_output = (
+        f"HEAD_AT_RETRO motor={second['motor']} destino={second['destino']}\n"
+        f"K_CUT motor={second['motor']} destino={second['destino']}\n"
+    )
+    cp._apply_result(
+        state,
+        state_path,
+        "K",
+        {"verdict": "GREEN", "rc": 0, "output": second_output},
+    )
+    assert state["head_at_retro"] == {"motor": "c" * 40, "destino": "e" * 40}
+    assert state["k_cut"] == {"motor": "c" * 40, "destino": "e" * 40}
+
+    snapshot = json.loads(json.dumps(state))
+    for verdict in ("FAIL", "DECLARADO"):
+        cp._apply_result(
+            state,
+            state_path,
+            "K",
+            {"verdict": verdict, "rc": 1 if verdict == "FAIL" else 0, "output": output},
+        )
+        assert state["head_at_retro"] == snapshot["head_at_retro"]
+        assert state["k_cut"] == snapshot["k_cut"]
+
+    invalid = json.loads(json.dumps(state))
+    cp._apply_result(
+        state,
+        state_path,
+        "K",
+        {
+            "verdict": "GREEN",
+            "rc": 0,
+            "output": f"HEAD_AT_RETRO motor={'f' * 40} destino={'1' * 40}\n",
+        },
+    )
+    assert state["head_at_retro"] == invalid["head_at_retro"]
+    assert state["k_cut"] == invalid["k_cut"]
+
+    bridge_state_path = _state(destino, "m12-bridge")
+    bridge_state = cp._new_state(destino, motor, "m12-bridge", bridge_state_path)
+    real_output = _real_retro_guard_output(tmp_path / "real-guard")
+    cp._apply_result(
+        bridge_state,
+        bridge_state_path,
+        "K",
+        {"verdict": "GREEN", "rc": 0, "output": real_output},
+    )
+    parsed = cp._parse_k_cuts(real_output)
+    assert parsed is not None
+    assert bridge_state["head_at_retro"] == parsed
+    assert bridge_state["k_cut"] == parsed
+
+
+def test_wot239e_m18_revert_routes_k_to_validated_declaration(tmp_path):
+    motor, destino = _context(tmp_path / "m18")
+    missing_motor = tmp_path / "m18" / "missing-motor"
+    missing_motor.mkdir()
+    state_path = _state(destino, "m18")
+    state = cp._new_state(destino, missing_motor, "m18", state_path)
+    state["sha_by_repo"]["motor"] = _git(motor, "rev-parse", "HEAD")
+    context = cp._make_context(destino, missing_motor, "m18", state_path)
+
+    absent = cp._declared_phase_result("K", context, state)
+    assert absent["verdict"] == "NO_VERIFICABLE"
+
+    _write_phase_declaration(
+        destino,
+        "m18",
+        "K",
+        state["sha_by_repo"]["motor"],
+    )
+    declared = cp._declared_phase_result("K", context, state)
+    assert declared["verdict"] == "DECLARADO"
+    assert cp._is_satisfied(declared, "K") is True
 
 
 def test_m64_state_windows_prove_k_ps_pp_order_per_repo(tmp_path, monkeypatch):
