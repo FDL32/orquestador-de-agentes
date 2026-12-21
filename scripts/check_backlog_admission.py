@@ -1659,7 +1659,18 @@ def _count_lines(content: bytes) -> int:
 
 
 def _dir_children_at_rev(repo: Path, rev: str, relpath: str) -> list[tuple[str, bytes]]:
+    """Lee los `.md` de un subarbol de Git con un lote de blobs.
+
+    Before: ``repo`` contiene ``rev`` y ``relpath`` identifica el subarbol que
+        antes se recorria con un ``git show`` por cada fichero Markdown.
+    During: conserva el ``ls-tree`` unico, resuelve los blobs Markdown con
+        ``cat-file --batch-check`` y los lee en una unica sesion ``--batch``.
+    After: devuelve las mismas rutas en el orden de ``ls-tree`` y su contenido
+        normalizado; los paths sin blob resoluble se omiten como hacia
+        ``rev_content``.
+    """
     out = git(repo, "ls-tree", "-r", rev, "--", relpath)
+    paths: list[str] = []
     children: list[tuple[str, bytes]] = []
     for line in out.splitlines():
         if "\t" not in line:
@@ -1668,9 +1679,35 @@ def _dir_children_at_rev(repo: Path, rev: str, relpath: str) -> list[tuple[str, 
         child_rel = path.strip()
         if not child_rel.lower().endswith(".md"):
             continue
-        content = rev_content(repo, rev, child_rel)
+
+        paths.append(child_rel)
+
+    if len(paths) == 1:
+        # Para un unico fichero, un batch de lectura mantiene el coste de la
+        # ruta antigua (ls-tree + show) sin introducir el proceso extra del
+        # batch-check; los lotes de varios ficheros usan ambos pasos.
+        data = _git_batch(
+            repo,
+            ["cat-file", "--batch"],
+            (f"{rev}:{paths[0]}\n").encode(),
+        )
+        marker = data.find(b"\n")
+        if marker >= 0:
+            header = data[:marker].split()
+            if len(header) == 3 and header[1] == b"blob":
+                size = int(header[2])
+                start = marker + 1
+                if data[start + size : start + size + 1] == b"\n":
+                    children.append(
+                        (paths[0], norm_newlines(data[start : start + size]))
+                    )
+        return children
+
+    contents = _read_blob_specs(repo, [f"{rev}:{path}" for path in paths])
+    for child_rel in paths:
+        content = contents.get(f"{rev}:{child_rel}")
         if content is not None:
-            children.append((child_rel, content))
+            children.append((child_rel, norm_newlines(content)))
     return children
 
 
@@ -2510,6 +2547,85 @@ def _git_batch(repo: Path, args: list[str], stdin: bytes) -> bytes:
             f"{(proc.stderr or b'').decode('utf-8', 'replace').strip()[:200]}"
         )
     return proc.stdout
+
+
+def _read_blob_specs(repo: Path, specs: list[str]) -> dict[str, bytes]:
+    """Resuelve y lee varios blobs mediante las dos sesiones batch de Git.
+
+    Before: ``specs`` contiene referencias ``rev:path`` que deben resolverse
+        dentro del repositorio indicado.
+    During: ``cat-file --batch-check`` resuelve los object ids y una unica
+        sesion ``cat-file --batch`` lee los blobs resueltos, deduplicados.
+    After: devuelve el contenido crudo por spec; referencias ausentes o que no
+        sean blobs quedan fuera, y los errores de protocolo fallan cerrados.
+    """
+    if not specs:
+        return {}
+    checked = _git_batch(
+        repo,
+        ["cat-file", "--batch-check"],
+        ("\n".join(specs) + "\n").encode("utf-8"),
+    ).decode("utf-8", "replace")
+    answers = checked.splitlines()
+    if len(answers) != len(specs):
+        raise MeasurementError("cat-file --batch-check devolvio filas de menos")
+
+    sha_by_spec: dict[str, str] = {}
+    for spec, answer in zip(specs, answers, strict=True):
+        fields = answer.split()
+        if len(fields) == 3 and fields[1] == "blob":
+            sha_by_spec[spec] = fields[0]
+    if not sha_by_spec:
+        return {}
+
+    data = _git_batch(
+        repo,
+        ["cat-file", "--batch"],
+        ("\n".join(sorted(set(sha_by_spec.values()))) + "\n").encode("utf-8"),
+    )
+    blobs = _decode_cat_file_batch(data)
+    return {
+        spec: blobs[object_id]
+        for spec, object_id in sha_by_spec.items()
+        if object_id in blobs
+    }
+
+
+def _decode_cat_file_batch(data: bytes) -> dict[str, bytes]:
+    """Decodifica la respuesta binaria de `cat-file --batch`.
+
+    Before: ``data`` es la respuesta completa de una sesion batch de Git.
+    During: consume cada cabecera, payload y separador newline respetando el
+        tamano declarado por Git.
+    After: devuelve solo los payloads cuyo tipo es ``blob``; un protocolo
+        truncado o invalido produce ``MeasurementError``.
+    """
+    blobs: dict[str, bytes] = {}
+    pos = 0
+    while pos < len(data):
+        end = data.find(b"\n", pos)
+        if end < 0:
+            raise MeasurementError("cat-file --batch devolvio una cabecera truncada")
+        header = data[pos:end].split()
+        if len(header) == 2 and header[1] == b"missing":
+            pos = end + 1
+            continue
+        if len(header) != 3:
+            raise MeasurementError("cat-file --batch devolvio una cabecera invalida")
+        try:
+            size = int(header[2])
+        except ValueError as exc:
+            raise MeasurementError(
+                "cat-file --batch devolvio un tamano invalido"
+            ) from exc
+        start = end + 1
+        payload_end = start + size
+        if payload_end >= len(data) or data[payload_end : payload_end + 1] != b"\n":
+            raise MeasurementError("cat-file --batch devolvio un blob truncado")
+        if header[1] == b"blob":
+            blobs[header[0].decode("ascii")] = data[start:payload_end]
+        pos = payload_end + 1
+    return blobs
 
 
 def _own_branch_refs(repo: Path) -> set[str]:

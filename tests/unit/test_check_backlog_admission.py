@@ -2067,6 +2067,162 @@ def commit_alta_with_ficha(
     return git(repo, "rev-parse", "HEAD").strip()
 
 
+def _legacy_dir_children_at_rev(
+    repo: Path, rev: str, relpath: str
+) -> list[tuple[str, bytes]]:
+    """Referencia local del contrato anterior, con un `git show` por Markdown."""
+    out = cba.git(repo, "ls-tree", "-r", rev, "--", relpath)
+    children: list[tuple[str, bytes]] = []
+    for line in out.splitlines():
+        if "\t" not in line:
+            continue
+        _meta, path = line.split("\t", 1)
+        child_rel = path.strip()
+        if child_rel.lower().endswith(".md"):
+            content = cba.rev_content(repo, rev, child_rel)
+            if content is not None:
+                children.append((child_rel, content))
+    return children
+
+
+def _commit_collaboration(repo: Path, message: str) -> str:
+    git(repo, "add", ".agent/collaboration")
+    git(repo, "commit", "-m", message)
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
+def test_wot_2026_421c_batch_matches_legacy_across_revision_history(tmp_path):
+    """421c c-01: anadidos, borrados y renombrados conservan rutas y bytes."""
+    repo = init_repo(tmp_path)
+    collab = repo / ".agent" / "collaboration"
+    (collab / "alpha.md").write_bytes(b"alpha\r\nrev1\r")
+    (collab / "beta.md").write_bytes(b"beta\nrev1\n")
+    rev1 = _commit_collaboration(repo, "add alpha and beta")
+
+    git(repo, "mv", ".agent/collaboration/beta.md", ".agent/collaboration/gamma.md")
+    (collab / "alpha.md").write_bytes(b"alpha\nrev2\n")
+    (collab / "delta.md").write_bytes(b"delta\r\nrev2\n")
+    rev2 = _commit_collaboration(repo, "rename beta and add delta")
+
+    (collab / "alpha.md").unlink()
+    (collab / "gamma.md").unlink()
+    (collab / "epsilon.md").write_bytes(b"epsilon\nrev3\n")
+    rev3 = _commit_collaboration(repo, "delete and replace markdown")
+
+    for revision in (rev1, rev2, rev3):
+        assert cba._dir_children_at_rev(repo, revision, ".agent/collaboration") == (
+            _legacy_dir_children_at_rev(repo, revision, ".agent/collaboration")
+        )
+
+
+def test_wot_2026_421c_batch_reduces_git_processes_and_singleton_is_not_worse(
+    tmp_path, monkeypatch
+):
+    """421c c-03: 5 blobs usan 3 procesos; un blob queda en 2 como el legado."""
+    repo = init_repo(tmp_path)
+    collab = repo / ".agent" / "collaboration"
+    for name in ("one.md", "two.md", "three.md"):
+        (collab / name).write_text(name, encoding="utf-8")
+    revision = _commit_collaboration(repo, "add batch fixture")
+
+    calls: list[tuple[str, ...]] = []
+    original_run = cba.subprocess.run
+
+    def counted_run(args, *run_args, **run_kwargs):
+        if args and args[0] == "git":
+            calls.append(tuple(str(arg) for arg in args))
+        return original_run(args, *run_args, **run_kwargs)
+
+    monkeypatch.setattr(cba.subprocess, "run", counted_run)
+    old = _legacy_dir_children_at_rev(repo, revision, ".agent/collaboration")
+    old_count = len(calls)
+    calls.clear()
+    new = cba._dir_children_at_rev(repo, revision, ".agent/collaboration")
+    new_count = len(calls)
+
+    assert old == new
+    assert old_count == 6
+    assert new_count == 3
+    assert new_count < old_count
+    assert any("cat-file" in call and "--batch-check" in call for call in calls)
+    assert any("cat-file" in call and "--batch" in call for call in calls)
+
+    single_dir = repo / "single"
+    single_dir.mkdir()
+    (single_dir / "only.md").write_text("only\n", encoding="utf-8")
+    git(repo, "add", "single/only.md")
+    git(repo, "commit", "-m", "commit single fixture")
+    single_revision = git(repo, "rev-parse", "HEAD").strip()
+    calls.clear()
+    old_single = _legacy_dir_children_at_rev(repo, single_revision, "single")
+    old_single_count = len(calls)
+    calls.clear()
+    new_single = cba._dir_children_at_rev(repo, single_revision, "single")
+    new_single_count = len(calls)
+    assert old_single == new_single
+    assert old_single_count == new_single_count == 2
+
+
+def test_wot_2026_421c_family_findings_are_byte_identical(tmp_path, monkeypatch):
+    """421c c-02: family_findings mantienen orden, motivos y veredicto."""
+    repo = init_repo(tmp_path)
+    collab = repo / ".agent" / "collaboration"
+    (collab / "FICHA_WOT-2026-800a.md").write_text(
+        _family_ficha("Admission", "Vuelo 1"), encoding="utf-8"
+    )
+    (collab / "FICHA_WOT-2026-801a.md").write_text(
+        _family_ficha("admission", "vuelo 1"), encoding="utf-8"
+    )
+    revision = _commit_collaboration(repo, "add divergent family fichas")
+    alta = [{"id": "WOT-2026-800a", "commit": revision}]
+    batch = cba._dir_children_at_rev
+
+    def run(method):
+        monkeypatch.setattr(cba, "_dir_children_at_rev", method)
+        return cba._apply_lens_and_primary_checks(
+            repo,
+            revision,
+            alta,
+            ["VEREDICTO GLOBAL: RECIBO_COHERENTE"],
+            [],
+            0,
+        )
+
+    monkeypatch.setattr(cba, "_is_ancestor", lambda *_args: False)
+    legacy = run(_legacy_dir_children_at_rev)
+    optimized = run(batch)
+    assert legacy == optimized
+    assert legacy[2]
+    assert json.dumps(legacy[2], ensure_ascii=False, sort_keys=True).encode() == (
+        json.dumps(optimized[2], ensure_ascii=False, sort_keys=True).encode()
+    )
+
+
+def test_wot_2026_421c_corpus_sha_is_byte_identical(tmp_path, monkeypatch):
+    """421c c-04: huella y reconteo coinciden con la referencia anterior."""
+    repo = init_repo(tmp_path)
+    surface = repo / "surface"
+    surface.mkdir()
+    (surface / "first.md").write_text("first\n", encoding="utf-8")
+    (surface / "second.md").write_text("second\n", encoding="utf-8")
+    git(repo, "add", "surface")
+    git(repo, "commit", "-m", "add corpus surface")
+    revision = git(repo, "rev-parse", "HEAD").strip()
+    corpus = [{"path": "surface", "repo": "alta", "tipo": "inbox"}]
+    batch = cba._dir_children_at_rev
+
+    monkeypatch.setattr(cba, "_dir_children_at_rev", _legacy_dir_children_at_rev)
+    legacy = cba.derive_corpus_sha(repo, corpus, revision, repo)
+    monkeypatch.setattr(cba, "_dir_children_at_rev", batch)
+    optimized = cba.derive_corpus_sha(repo, corpus, revision, repo)
+
+    assert legacy == optimized
+    assert (
+        json.dumps(legacy, ensure_ascii=False).encode()
+        == json.dumps(optimized, ensure_ascii=False).encode()
+    )
+
+
 def primary_source_receipt(ticket: str = "WOT-2026-231c") -> str:
     return (
         "PRIMARY_SOURCE_CHECK:\n"
