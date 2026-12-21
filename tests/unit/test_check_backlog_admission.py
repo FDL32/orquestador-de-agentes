@@ -702,6 +702,22 @@ def test_146s_emit_recibo_persiste_en_la_ficha(tmp_path):
         encoding="utf-8",
     )
     (archive_dir / "backlog_done.md").write_text("# Archivo\n", encoding="utf-8")
+    # WOT-2026-577a: --emit-recibo deriva el corpus de --corpus-rev (HEAD) del
+    # --git-root, asi que el repo temporal necesita un commit real.
+    for git_args in (
+        ["init", "-b", "main"],
+        ["config", "user.email", "builder@example.com"],
+        ["config", "user.name", "Builder Test"],
+        ["add", "."],
+        ["commit", "-m", "base"],
+    ):
+        subprocess.run(
+            ["git", "-C", str(root), *git_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
 
     def emit(candidate_id):
         return subprocess.run(
