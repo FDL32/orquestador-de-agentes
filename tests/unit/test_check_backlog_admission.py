@@ -933,6 +933,214 @@ def test_check_ficha_cli_admits_c14_only_for_tr_and_remaps_missing_verdicts(
         capsys.readouterr()
 
 
+@pytest.mark.parametrize(
+    "autor_modelo",
+    (
+        "POR_FIJAR_AL_LANZAR_COORDINADORA",
+        "POR_FIJAR|gpt-5.6-luna",
+        "codex|POR_FIJAR",
+        "",
+        "codex|gpt-5.6-luna|extra",
+        "codex",
+        "codex|",
+        "|gpt-5.6-luna",
+    ),
+)
+def test_check_ficha_admission_rejects_unfixed_autor_modelo(tmp_path, autor_modelo):
+    """ADMISION rechaza cada forma de ``autor_modelo`` no fijado."""
+    path = tmp_path / "invalid.md"
+    path.write_text(
+        FICHA_CARRIL_CONFORME + f"autor_modelo: {autor_modelo}\n",
+        encoding="utf-8",
+    )
+
+    assert cba.main(["--check-ficha", str(path), "--for-admission"]) == 1
+
+
+def test_check_ficha_admission_rejects_duplicate_autor_modelo(tmp_path, capsys):
+    """ADMISION rechaza dos declaraciones de ``autor_modelo``, ambas fijadas."""
+    path = tmp_path / "duplicate.md"
+    path.write_text(
+        FICHA_CARRIL_CONFORME
+        + "autor_modelo: codex|gpt-5.6-luna\n"
+        + "autor_modelo: claude|claude-sonnet-5\n",
+        encoding="utf-8",
+    )
+
+    assert cba.main(["--check-ficha", str(path), "--for-admission"]) == 1
+    assert "duplicada" in capsys.readouterr().out
+
+
+def test_check_ficha_admission_rejects_missing_autor_modelo(tmp_path):
+    """ADMISION rechaza una ficha sin declaracion de ``autor_modelo``."""
+    path = tmp_path / "missing.md"
+    path.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8")
+
+    assert cba.main(["--check-ficha", str(path), "--for-admission"]) == 1
+
+
+@pytest.mark.parametrize(
+    "decoy",
+    (
+        None,
+        "autor_modelo_previo: POR_FIJAR\n",
+        "revisor_modelo: POR_FIJAR_AL_LANZAR_COORDINADORA\n",
+        "lentes: POR_FIJAR\n",
+        "Nota: el valor POR_FIJAR aparece aqui en prosa, no como clave.\n",
+    ),
+)
+def test_check_ficha_admission_accepts_fixed_autor_modelo_and_decoys(tmp_path, decoy):
+    """ADMISION acepta el autor fijado y no confunde claves o prosa decoy."""
+    path = tmp_path / "valid.md"
+    text = FICHA_CARRIL_CONFORME + "autor_modelo: codex|gpt-5.6-luna\n"
+    if decoy is not None:
+        text += decoy
+    path.write_text(text, encoding="utf-8")
+
+    assert cba.main(["--check-ficha", str(path), "--for-admission"]) == 0
+
+
+@pytest.mark.parametrize(
+    "autor_modelo_line",
+    (
+        "- autor_modelo: codex|gpt-5.6-luna\n",
+        "* autor_modelo: codex|gpt-5.6-luna\n",
+        "AUTOR_MODELO: codex|gpt-5.6-luna\n",
+    ),
+)
+def test_check_ficha_admission_accepts_fixed_autor_modelo_forms(
+    tmp_path, autor_modelo_line
+):
+    """ADMISION acepta las formas validas decoradas y case-insensitive."""
+    path = tmp_path / "valid-form.md"
+    path.write_text(FICHA_CARRIL_CONFORME + autor_modelo_line, encoding="utf-8")
+
+    assert cba.main(["--check-ficha", str(path), "--for-admission"]) == 0
+
+
+def test_check_ficha_without_admission_flag_preserves_legacy_rc_and_rejects_with_flag(
+    tmp_path,
+):
+    """Sin ``--for-admission`` las fichas legacy conservan exactamente rc 0."""
+    co_text = FICHA_CARRIL_CONFORME.replace(
+        "redactada_por: co",
+        "redactada_por: co\nautor_modelo: POR_FIJAR_AL_LANZAR_COORDINADORA",
+    )
+    co_path = tmp_path / "co.md"
+    co_path.write_text(co_text, encoding="utf-8")
+    assert cba.main(["--check-ficha", str(co_path)]) == 0
+    assert cba.main(["--check-ficha", str(co_path), "--for-admission"]) == 1
+
+    tr_base = FICHA_CARRIL_CONFORME.replace("redactada_por: co", "redactada_por: tr")
+    tr_text = (
+        tr_base.replace(
+            "redactada_por: tr",
+            "redactada_por: tr\nautor_modelo: POR_FIJAR_AL_LANZAR_COORDINADORA",
+        )
+        + "triador_modelo: kilo|nan/gemma4\n"
+        + "lente_1: nan_api|deepseek-v4-flash|APPROVE\n"
+        + "lente_2: kilo|nan/glm5.3-flash|APPROVE\n"
+    )
+    tr_path = tmp_path / "tr.md"
+    tr_path.write_text(tr_text, encoding="utf-8")
+    assert cba.main(["--check-ficha", str(tr_path)]) == 0
+
+    admitted_path = tmp_path / "admitted.md"
+    admitted_path.write_text(
+        co_text + "admision_recibo: veredicto=conforme rc=0 huella=deadbeef0000\n",
+        encoding="utf-8",
+    )
+    assert cba.main(["--check-ficha", str(admitted_path)]) == 0
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    (
+        "autor_modelo_previo: POR_FIJAR\n",
+        "revisor_modelo: POR_FIJAR\n",
+        "lentes: POR_FIJAR\n",
+        "evidencia_lente_1: medida con POR_FIJAR en prosa\n",
+        "## Seccion\nautor_modelo: POR_FIJAR\n",
+    ),
+)
+def test_check_ficha_admission_ignores_placeholder_decoys_outside_key_window(
+    tmp_path, suffix
+):
+    """Solo una clave de cabecera exacta gobierna la admision de autor_modelo."""
+    path = tmp_path / "decoy.md"
+    path.write_text(
+        FICHA_CARRIL_CONFORME + "autor_modelo: codex|gpt-5.6-luna\n" + suffix,
+        encoding="utf-8",
+    )
+
+    assert cba.main(["--check-ficha", str(path), "--for-admission"]) == 0
+
+
+def test_check_ficha_admission_parser_errors_and_composes_carril_failure(
+    tmp_path, capsys
+):
+    """ADMISION exige ficha y conserva el veredicto de carril roto en la composicion."""
+    with pytest.raises(SystemExit) as exc:
+        cba.main(["--for-admission"])
+    assert exc.value.code == 2
+
+    path = tmp_path / "broken.md"
+    path.write_text(
+        FICHA_CARRIL_CONFORME.replace("carril: E", "carril: BOGUS").replace(
+            "redactada_por: co", "redactada_por: co\nautor_modelo: POR_FIJAR"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exc:
+        cba.main(
+            [
+                "--check-ficha",
+                str(path),
+                "--check-tr-lenses",
+                "--for-admission",
+            ]
+        )
+    assert exc.value.code == 2
+
+    assert cba.main(["--check-ficha", str(path), "--for-admission"]) == 1
+    output = capsys.readouterr().out
+    assert "CARRIL_FICHA_NO_CONFORME" in output
+    assert "AUTOR_MODELO_NO_CONFORME" in output
+
+
+def test_check_autor_modelo_admission_uses_single_source_regex():
+    """La funcion usa la constante unica de regex de autor_modelo."""
+    assert "_AUTOR_MODELO_LINE_RE" in inspect.getsource(
+        cba.check_autor_modelo_admission
+    )
+    assert inspect.getsource(cba).count("_AUTOR_MODELO_LINE_RE = ") == 1
+
+
+def test_check_autor_modelo_admission_uses_single_source_sentinel():
+    """El centinela del placeholder vive en una sola constante reusada."""
+    assert cba.AUTOR_MODELO_PLACEHOLDER_PREFIX == "por_fijar"
+    source = inspect.getsource(cba)
+    assert source.count("AUTOR_MODELO_PLACEHOLDER_PREFIX = ") == 1
+    assert source.count('"por_fijar"') == 1
+    assert source.count("def _is_autor_modelo_placeholder") == 1
+    assert "_is_autor_modelo_placeholder" in inspect.getsource(
+        cba.check_autor_modelo_admission
+    )
+
+
+def test_check_autor_modelo_admission_failure_is_self_service():
+    """El rechazo explica la clave, la forma y la validacion aguas abajo."""
+    rc, lines = cba.check_autor_modelo_admission(
+        "autor_modelo: POR_FIJAR|gpt-5.6-luna\n"
+    )
+
+    assert rc == 1
+    message = "\n".join(lines)
+    assert "autor_modelo" in message
+    assert "backend|model" in message
+    assert "parse_ficha_models" in message
+
+
 def test_check_ficha_c14_remap_does_not_change_lens_cli_or_push(tmp_path, monkeypatch):
     """El remapeo solo vive en alta; CLI de lentes y push conservan rc/veredicto."""
     ficha = (

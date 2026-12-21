@@ -240,11 +240,18 @@ LENTES_TR_GRANDFATHERED = "LENTES_TR_GRANDFATHERED"
 LENTES_TR_SIN_VEREDICTOS_MSG = "MEDICION_FALLIDA: ficha sin veredictos"
 REDACTADA_POR_KEY = "redactada_por"
 REDACTADA_POR_VALUES = ("tr", "co", "im")
+AUTOR_MODELO_KEY = "autor_modelo"
+AUTOR_MODELO_PLACEHOLDER_PREFIX = "por_fijar"
+_AUTOR_MODELO_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?autor_modelo\s*:(.*)$", re.IGNORECASE
+)
 FICHA_CONTRACT_REL = ".agent/rules/common/backlog_ficha_contract.md"
 CAUSA_CLAVE_AUSENTE = "clave_ausente_o_mal_escrita"
 CAUSA_CLAVE_DUPLICADA = "clave_duplicada"
 CAUSA_VALOR_FUERA_VOCAB = "valor_fuera_de_vocabulario"
 CAUSA_FICHA_NO_PRESENTE = "ficha_no_presente_en_commit_de_alta"
+CAUSA_AUTOR_MODELO_AUSENTE = "autor_modelo_ausente_o_duplicado"
+CAUSA_AUTOR_MODELO_PLACEHOLDER = "autor_modelo_placeholder_o_mal_formado"
 CARRIL_KEY = "carril"
 CARRIL_VALUES = ("L", "E", "E-r", "D")
 CARRIL_PILAR = "P42"
@@ -770,6 +777,80 @@ def check_ficha_carril(  # noqa: C901
         ],
         value,
         None,
+    )
+
+
+def _is_autor_modelo_placeholder(token: str) -> bool:
+    """Comprueba si un componente de ``autor_modelo`` sigue sin fijar.
+
+    Before: ``token`` es un componente textual del valor ``backend|model``.
+    During: normaliza espacios y mayusculas para comparar el prefijo canonico.
+    After: devuelve ``True`` si el componente empieza por el sentinel placeholder.
+    """
+    return token.strip().casefold().startswith(AUTOR_MODELO_PLACEHOLDER_PREFIX)
+
+
+def check_autor_modelo_admission(ficha_text: str) -> tuple[int, list[str]]:
+    """Comprueba que ``autor_modelo`` esta fijado para ADMISION.
+
+    Before: ``ficha_text`` contiene una ficha UTF-8 completa, sin escribir
+        nada en disco.
+    During: recoge las declaraciones exactas de ``autor_modelo`` solo en la
+        cabecera, exige una unica forma ``backend|model`` y rechaza cualquier
+        placeholder ``POR_FIJAR``.
+    After: devuelve ``(0, lineas)`` para un autor fijado o ``(1, lineas)``
+        con una causa accionable que tambien referencia ``parse_ficha_models``.
+    """
+    header_lines: list[str] = []
+    for line in ficha_text.splitlines():
+        if line.startswith("## "):
+            break
+        header_lines.append(line)
+
+    values = [
+        match.group(1).strip()
+        for line in header_lines
+        if (match := _AUTOR_MODELO_LINE_RE.match(line)) is not None
+    ]
+    downstream_reference = "scripts/flight/integrate_ticket.py::parse_ficha_models"
+    expected_form = (
+        f"la forma esperada es '{AUTOR_MODELO_KEY}: backend|model'; "
+        f"esa forma tambien la valida aguas abajo {downstream_reference}"
+    )
+    if len(values) != 1:
+        state = "ausente" if not values else "duplicada"
+        return (
+            1,
+            [
+                "VEREDICTO: AUTOR_MODELO_NO_CONFORME",
+                f"CAUSA {CAUSA_AUTOR_MODELO_AUSENTE}: clave {AUTOR_MODELO_KEY} "
+                f"{state}; fija una unica linea {AUTOR_MODELO_KEY}: backend|model; "
+                f"{expected_form}",
+            ],
+        )
+
+    value = values[0]
+    parts = value.split("|")
+    malformed = (
+        len(parts) != 2
+        or any(not part.strip() for part in parts)
+        or any(_is_autor_modelo_placeholder(part) for part in parts)
+    )
+    if malformed:
+        return (
+            1,
+            [
+                "VEREDICTO: AUTOR_MODELO_NO_CONFORME",
+                f"CAUSA {CAUSA_AUTOR_MODELO_PLACEHOLDER}: {AUTOR_MODELO_KEY}="
+                f"{value or '<vacio>'!r} no esta fijado; {expected_form}",
+            ],
+        )
+    return (
+        0,
+        [
+            "VEREDICTO: AUTOR_MODELO_CONFORME",
+            f"{AUTOR_MODELO_KEY}={value}",
+        ],
     )
 
 
@@ -1453,7 +1534,10 @@ def _run_tr_lenses_cli(parser: argparse.ArgumentParser, ficha: Path | None) -> i
 
 
 def _run_ficha_contract_cli(
-    parser: argparse.ArgumentParser, ficha: Path | None, root: Path
+    parser: argparse.ArgumentParser,
+    ficha: Path | None,
+    root: Path,
+    for_admission: bool = False,
 ) -> int:
     """Ejecuta el modo CLI del contrato estructural de la ficha.
 
@@ -1485,6 +1569,10 @@ def _run_ficha_contract_cli(
                 )
             if lens_code == 2 and lens_lines[:1] == [LENTES_TR_SIN_VEREDICTOS_MSG]:
                 lens_code = 1
+        autor_code = 0
+        autor_lines: list[str] = []
+        if for_admission:
+            autor_code, autor_lines = check_autor_modelo_admission(text)
         family_fichas = {
             path.name: path.read_text(encoding="utf-8")
             for path in sorted(ficha.parent.glob("FICHA_*.md"))
@@ -1504,12 +1592,13 @@ def _run_ficha_contract_cli(
                 *contract_lines,
                 *carril_lines,
                 *lens_lines,
+                *autor_lines,
                 *family_lines,
                 *collision_lines,
             ]
         )
     )
-    return max(code, carril_code, lens_code, family_code, collision_code)
+    return max(code, carril_code, lens_code, autor_code, family_code, collision_code)
 
 
 def git(repo: Path, *args: str) -> str:
@@ -3660,6 +3749,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         help="comprueba el contrato de la ficha, sin validar lentes",
     )
     parser.add_argument(
+        "--for-admission",
+        action="store_true",
+        help="modo ADMISION: exige autor_modelo fijado y sin placeholder (exclusivo de --check-ficha)",
+    )
+    parser.add_argument(
         "--check-commit-local",
         action="store_true",
         help="comprueba la admision local del commit staged en backlog.md",
@@ -3679,11 +3773,16 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     parser.add_argument("--json", action="store_true", help="Reporte JSON a stdout")
     args = parser.parse_args(argv)
 
+    if args.for_admission and args.check_ficha is None:
+        parser.error("--for-admission exige --check-ficha <ruta>")
     if args.check_tr_lenses:
         return _run_tr_lenses_cli(parser, args.ficha)
     if args.check_ficha is not None:
         return _run_ficha_contract_cli(
-            parser, args.check_ficha, root=args.git_root or Path.cwd()
+            parser,
+            args.check_ficha,
+            root=args.git_root or Path.cwd(),
+            for_admission=args.for_admission,
         )
     if args.check_commit_local:
         if args.message_file is None:
