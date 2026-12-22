@@ -51,9 +51,9 @@ productores:
     dueno: "start_ticket.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:1467"
+      herramienta_linea: "scripts/flight/close_pipeline.py:75"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
-      parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:74)"
+      parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:75)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
     script_linea: "scripts/run_pytest_safe.py:3549"
@@ -94,14 +94,14 @@ productores:
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e, sin alta de backlog"
 
   - ruta_o_patron: ".agent/runtime/pipeline_close/**"
-    script_linea: "scripts/flight/close_pipeline.py:307"
+    script_linea: "scripts/flight/close_pipeline.py:308"
     script_contiene: "_atomic_write_json"
     dueno: "close_pipeline.py / PIPE-B"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:1467"
+      herramienta_linea: "scripts/flight/close_pipeline.py:75"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
-      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :74-78)"
+      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :75-79)"
 
   - ruta_o_patron: ".agent/runtime/flight/**/OBLIGACIONES_DIFERIDAS_*.jsonl"
     script_linea: "scripts/flight/registrar_od.py:168"
@@ -213,7 +213,7 @@ productores:
     dueno: "retire_worktree.py (WOT-2026-480a)"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:1467"
+      herramienta_linea: "scripts/flight/close_pipeline.py:75"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
       parametro: "retencion por rotacion P7; un registro JSONL y evidencia por worktree"
 
@@ -234,3 +234,12 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "pin write-once y recibo atomico por sesion de triaje (1 fichero por invocacion; el llamador decide la ruta); sin rotacion propia hasta entonces, sin alta de backlog"
+
+  - ruta_o_patron: ".agent/runtime/authorizations/*.json|.agent/runtime/authorizations/uso.jsonl|.agent/runtime/authorizations/uso.locks/**"
+    script_linea: "scripts/flight/autorizacion_fuera_vuelo.py:760"
+    script_contiene: "os.replace(temporary, path)"
+    dueno: "autorizacion_fuera_vuelo.py (WOT-2026-423b)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "politica de retencion y archivado aplicada a los registros de autorizacion, uso.jsonl y locks temporales; sin rotacion propia hasta entonces, sin alta de backlog"
