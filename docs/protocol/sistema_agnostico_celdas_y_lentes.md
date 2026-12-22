@@ -107,19 +107,16 @@ o por --cherry-pick del wrapper; nunca se ejecuta git cherry-pick manual.
 ### 4.2 Papeles fijos del panel P34
 
 El esquema aprobado de P34 resuelve dos revisiones con papel, no solo por
-familia. La revision 1 es el lector/triador: se intenta BA273 (qwen4) y su
-reserva es BA259 (gemma4). La revision 2 es el verificador, segun la celda:
-en IM se intenta BA256 (deepseek) y despues BA257 (mimo); en TR se intenta
-BA257 (mimo), despues BA271 (gemini), despues BA273 (qwen4, admitido por
-decision D-1 del usuario, WOT-2026-567) y por ultimo BA267 (glm5.3-flash).
-En ambos casos se excluyen las familias ya usadas y las del autor y del
-revisor. Gemma4 (BA259) NUNCA es candidato verificador, en ninguna celda; si
-los candidatos de la celda no son elegibles, el resolvedor falla, sin
-reciclar BA259 ni otro candidato del panel para cubrir ese papel. LIMITE
-MEDIDO (WOT-2026-567): dentro de una sola llamada, BA273 es normalmente
-INALCANZABLE como verificador de TR, porque la exclusion de familia con la
-revision 1 (P33) lo descarta en cuanto esta sirvio de lector, y es igual de
-inelegible para ambos papeles cuando no lo esta.
+familia. La fuente unica de los ordenes por papel y celda es
+`asignaciones.lentes_p34.papeles` en `.agent/config/agents.json`; el resolvedor,
+el alta y el guard consumen esa misma declaracion y no mantienen listas
+paralelas. La revision 1 es el lector qwen4 (BA273), con gemma4 (BA259) como
+reserva de su mismo papel. La revision 2 es el verificador deepseek (BA256),
+con MiMo V2.6 nan (BA257) como reserva de su mismo papel. En ambos casos se
+excluyen las familias ya usadas y las del autor y del revisor. Si una lente
+queda sin actividad durante 15 minutos, se cancela sin relanzarla, se registra un
+recibo `motivo=caida` y se propone la siguiente reserva declarada del mismo
+papel; no se cambia al otro papel ni se recicla la lente colgada.
 
 ## 5. Riesgos y limites
 - Un selector demasiado flexible esconde cambios: el plan resuelto se imprime y se guarda en el ledger del vuelo con su hash.
@@ -171,13 +168,17 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 
 | Puesto | TR | IM |
 |---|---|---|
-| Dirige la celda | Codex gpt-5.6-luna (hilo madre; dirige y revisa) | `im.revisor` = Claude Sonnet 5, high (cuenta alvarovans primero y brabander si esta agotada, P41; no cuenta como lente) |
-| Tria y escribe | hijo DeepSeek V4-Flash (nan) a medio, en el mismo puesto | `im.builder` = Codex gpt-5.6-luna |
-| Revisor de la celda, dueno unico de la matriz (P28) | la propia madre Codex gpt-5.6-luna | el propio `im.revisor` |
-| P34 revision 1, lector, con shell | qwen4-35b-a3b (BA273), reserva gemma4 (BA259) | qwen4-35b-a3b (BA273), reserva gemma4 (BA259) (es `im.v1`) |
-| P34 revision 2, verificador, con shell | MiMo V2.6 Flash (BA257); reservas Antigravity Gemini 4 Hydrogen (BA271), qwen4-35b-a3b (BA273, admitido por D-1 WOT-2026-567; ver 4.2, normalmente inalcanzable) y despues GLM 5.3 Flash (BA267) | DeepSeek V4-Flash (BA256); reserva MiMo V2.6 Flash (BA257) |
+| Escribe la celda | Claude | Codex |
+| Revisa la celda | Codex | Claude |
+| Revisor de la celda, dueño único de la matriz (P28) | la propia madre Codex gpt-5.6-luna | el propio `im.revisor` |
+| P34 revision 1, lector, con shell | qwen4 (BA273), reserva gemma4 (BA259) | qwen4 (BA273), reserva gemma4 (BA259) |
+| P34 revision 2, verificador, con shell | deepseek (BA256), reserva MiMo V2.6 nan (BA257) | deepseek (BA256), reserva MiMo V2.6 nan (BA257) |
 | Pasada de paquete, no cuenta para P34 | no hay | MiMo, si no actua ya de verificador |
 | Solo si el cambio es arriesgado, manual, una pasada | Antigravity Gemini 4 Hydrogen (BA271) y detras GLM 5.3 completo (BA268, premium: solo por peticion expresa del usuario) | Antigravity Gemini 4 Hydrogen (BA271) y detras GLM 5.3 completo (BA268, premium: solo por peticion expresa del usuario) |
+
+La excepcion de IM es simetrica: si la escritura la realiza Claude, la
+revision de la celda la realiza Codex. El revisor de la celda conserva el
+dominio unico de la matriz en ambos casos.
 
 - Las revisiones y la pasada de paquete se lanzan a la vez sobre el MISMO commit y nonce; se corrige una vez; si hay
   cambios, ronda nueva completa. El tope de 3 rondas con CHANGES (P38) es por ticket.
@@ -236,12 +237,12 @@ actualizacion automatica ni freno (D5).
 La herramienta calcula la siguiente reserva declarada, pero no la ejecuta:
 
 ```text
-python scripts/flight/resolver_asignacion.py --siguiente-reserva tr|im|riesgo \
+python scripts/flight/resolver_asignacion.py --siguiente-reserva im.lector|im.verificador|tr.lector|tr.verificador|riesgo \
   --fallido BAxxx --constancia ruta/reservas.jsonl \
   --motivo sin_cupo|caida|gate|familia_autor --json
 ```
 
-`tr` e `im` recorren sus candidatos P34; `riesgo` recorre
+Cada cadena `celda.papel` recorre el orden declarado para ese papel; `riesgo` recorre
 `BA271` (Gemini 4 Hydrogen) y `BA268` (nan/glm5.3). La familia excluida se pasa con
 `--excluir-familia`; el nivel y su `excepcion_nivel` se respetan. Cada
 sugerencia anade exactamente una linea JSON al fichero indicado, y un rc

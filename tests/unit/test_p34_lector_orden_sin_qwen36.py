@@ -46,11 +46,14 @@ def _generated_block(path: Path) -> str:
     return text[begin:end]
 
 
-def _assert_p34_contract(config, blocks, lector_order=resolver.LECTOR_ORDEN_FIJO):
+def _assert_p34_contract(config, blocks, lector_order=None):
     """Before: config, bloques y tupla representan una declaracion P34.
     During: comprueba la ausencia ejecutable de BA258 en cada superficie.
     After: cualquier reintroduccion de BA258 deja la barrera en rojo.
     """
+    lector_order = (
+        lector_order or config["asignaciones"]["lentes_p34"]["papeles"]["lector"]
+    )
     assert tuple(lector_order) == ("BA273", "BA259")
     for post in TARGET_POSTS:
         keys = [
@@ -76,7 +79,10 @@ def test_lector_orden_resuelve_qwen4_y_reserva_gemma_sin_qwen36():
     config = _config()
     backend_keys = copy.deepcopy(config["ensemble_registry"]["backend_keys"])
 
-    assert resolver.LECTOR_ORDEN_FIJO == ("BA273", "BA259")
+    assert tuple(config["asignaciones"]["lentes_p34"]["papeles"]["lector"]) == (
+        "BA273",
+        "BA259",
+    )
     panel = resolver.resolve_panel_lentes_p34(
         config["asignaciones"], backend_keys, "codex", "claude", celda="im"
     )
@@ -122,7 +128,7 @@ def test_f01_copy_mutants_reinserted_ba258_are_rejected(mutant):
     """
     config = _config()
     blocks = [_generated_block(path) for path in GENERATED_SURFACES]
-    lector_order = resolver.LECTOR_ORDEN_FIJO
+    lector_order = config["asignaciones"]["lentes_p34"]["papeles"]["lector"]
 
     if mutant == "chain":
         config["asignaciones"]["lentes_p34"]["candidatos"].append(

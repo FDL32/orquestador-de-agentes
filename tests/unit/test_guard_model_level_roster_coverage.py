@@ -22,49 +22,28 @@ CONFIGURE = "mcp__t3-code__t3_thread_configure"
 
 
 def _expected_lens_pair(document, author_family):
-    """Before: ``document`` contiene la declaracion viva de la escalera.
+    """Resuelve la pareja vigente mediante el resolvedor productivo."""
+    from scripts.flight import resolver_asignacion as resolver
 
-    During: reproduce localmente el filtro ordenado de ``lentes_p34`` sin
-        importar el hook, el resolver ni ninguna otra funcion productiva.
-    After: devuelve las dos primeras etiquetas de familias elegibles distintas.
-    """
-    staircase = document["asignaciones"]["lentes_p34"]
-    levels = {"base": 0, "medio": 1, "alto": 2}
-    allowed = levels[staircase["nivel"]]
-    excluded = set(
-        document["ensemble_registry"]["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][
-            "excluded_backend_keys"
-        ]
-    )
+    assignments = document["asignaciones"]
     backend_keys = document["ensemble_registry"]["backend_keys"]
-    author_key = (author_family or "").casefold()
-    seen_keys = set()
-    seen_families = set()
-    selected = []
-    for candidate in staircase["candidatos"]:
-        key = candidate.get("backend_key") or candidate.get("registro_backend_key")
-        if not key or key in seen_keys or key in excluded:
-            continue
-        seen_keys.add(key)
-        marker = candidate.get("cuenta_como_lente")
-        explicit_coverage = isinstance(marker, dict) and bool(marker.get("messageId"))
-        if candidate.get("auto_select") is False and not explicit_coverage:
-            continue
-        entry = backend_keys[key]
-        family = entry["family"]
-        family_key = family.casefold()
-        if family_key == author_key or family_key in seen_families:
-            continue
-        entry_levels = entry.get("niveles") or [entry.get("nivel")]
-        if not explicit_coverage and not any(
-            levels[level] <= allowed for level in entry_levels
-        ):
-            continue
-        selected.append(f"{entry['backend']}|{entry['model']}")
-        seen_families.add(family_key)
-        if len(selected) == 2:
-            return selected
-    raise AssertionError("la escalera no tiene dos familias elegibles")
+    reviewer = resolver.resolve(
+        assignments,
+        "im.revisor",
+        backend_keys,
+        excluir_familias=(author_family,),
+    )
+    panel = resolver.resolve_panel_lentes_p34(
+        assignments,
+        backend_keys,
+        author_family,
+        reviewer["info"]["familia"],
+        celda="im",
+    )
+    return [
+        f"{panel[role]['info']['backend']}|{panel[role]['info']['model']}"
+        for role in ("revision_1", "revision_2")
+    ]
 
 
 def _command(tool_name: str) -> str:
@@ -535,6 +514,85 @@ def test_real_im_builder_and_lens_accept_from_registered_worktree(tmp_path):
         assert result.returncode == 0, result.stderr
 
 
+def test_registered_worktree_row_supplies_cell_but_not_header_post(tmp_path):
+    """The active row supplies IM identity while the header keeps the post."""
+    tree, flight = _real_cell_fixture(tmp_path, registered=True)
+    (tree / "scripts" / "flight").mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "scripts" / "flight" / "registry_ops.py",
+        tree / "scripts" / "flight" / "registry_ops.py",
+    )
+    shutil.copy2(
+        ROOT / "scripts" / "flight" / "check_cell_conformance.py",
+        tree / "scripts" / "flight" / "check_cell_conformance.py",
+    )
+    (flight / "session_registry.json").write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {
+                        "role": "implantacion",
+                        "status": "ACTIVA (test)",
+                        "worktree": str(tree.resolve()),
+                        "celda_asignacion": {
+                            "resolucion": {
+                                "puestos": {"im.builder": {"familia": "codex"}}
+                            }
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    for model in ("nan/qwen4-35b-a3b", "nan/deepseek-v4-flash"):
+        result = _run(
+            {
+                "tool_name": LAUNCH,
+                "tool_input": {
+                    "modelSelection": {"instanceId": "nan", "model": model},
+                    "title": "CELDA puesto=lentes_p34 familia_autor=codex",
+                },
+            },
+            tree,
+            LAUNCH,
+            env=_real_env(flight),
+        )
+        assert result.returncode == 0, result.stderr
+    builder = _run(
+        {
+            "tool_name": DELEGATE,
+            "tool_input": {
+                "target": {
+                    "providerInstanceId": "codex_x",
+                    "model": "gpt-5.6-luna",
+                },
+                "task": "CELDA puesto=im.builder familia_autor=codex",
+            },
+        },
+        tree,
+        DELEGATE,
+        env=_real_env(flight),
+    )
+    assert builder.returncode == 0, builder.stderr
+    missing_header = _run(
+        {
+            "tool_name": LAUNCH,
+            "tool_input": {
+                "modelSelection": {
+                    "instanceId": "nan",
+                    "model": "nan/qwen4-35b-a3b",
+                }
+            },
+        },
+        tree,
+        LAUNCH,
+        env=_real_env(flight),
+    )
+    assert missing_header.returncode == 2
+    assert "cabecera CELDA ausente o mal formada" in missing_header.stderr
+
+
 def test_real_configure_accepts_registered_im_mother(tmp_path):
     tree, flight = _real_cell_fixture(tmp_path)
     _produce_real_im_alta(tree, flight)
@@ -732,6 +790,10 @@ def test_real_lens_staircase_rejects_model_after_inverted_front(tmp_path):
             if candidate["backend_key"] not in inverted_front
         ],
     ]
+    for order in document["asignaciones"]["lentes_p34"]["papeles"][
+        "verificador"
+    ].values():
+        order.sort(key=lambda key: key != "BA267")
     (tree / ".agent" / "config" / "agents.json").write_text(
         json.dumps(document), encoding="utf-8"
     )

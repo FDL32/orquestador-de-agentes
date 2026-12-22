@@ -4027,6 +4027,24 @@
       }
     },
     "lentes_p34": {
+      "papeles": {
+        "lector": [
+          "BA273",
+          "BA259"
+        ],
+        "verificador": {
+          "im": [
+            "BA256",
+            "BA257"
+          ],
+          "tr": [
+            "BA256",
+            "BA257",
+            "BA271",
+            "BA267"
+          ]
+        }
+      },
       "candidatos": [
         {
           "backend_key": "BA256",

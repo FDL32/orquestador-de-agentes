@@ -200,23 +200,21 @@ def test_z09_alta_mide_desde_el_director_con_asercion_exacta(
 
 
 def test_a4_orden_del_lector_coincide_con_el_panel():
-    """LECTOR_ORDEN_FIJO no diverge del orden relativo declarado en el panel.
+    """El orden del lector no diverge del orden declarado en ``papeles``.
 
-    A4 (CO-283): la tupla fija de ``resolve_panel_lentes_p34`` duplica el orden
-    que el panel YA declara en ``im.v1``, ``lentes_p34`` y ``tr.revisor``; esta
-    prueba ata ambas fuentes para que una edicion del panel que invierta ese
-    orden deje el test en rojo en vez de divergir en silencio.
+    La prueba ata la declaracion del panel a las superficies de candidatos para
+    que una inversion del orden quede en rojo en vez de divergir en silencio.
     """
     assignments = _config()["asignaciones"]
-    tracked = set(resolver.LECTOR_ORDEN_FIJO)
+    lector_order = tuple(assignments["lentes_p34"]["papeles"]["lector"])
+    tracked = set(lector_order)
     for puesto in ("im.v1", "lentes_p34", "tr.revisor"):
         candidate_keys = [
             c.get("backend_key") for c in assignments[puesto]["candidatos"]
         ]
         relative = [key for key in candidate_keys if key in tracked]
-        assert relative == list(resolver.LECTOR_ORDEN_FIJO), (
-            f"{puesto}: orden relativo {relative} "
-            f"!= LECTOR_ORDEN_FIJO {resolver.LECTOR_ORDEN_FIJO}"
+        assert relative == list(lector_order), (
+            f"{puesto}: orden relativo {relative} != papeles.lector {lector_order}"
         )
 
 

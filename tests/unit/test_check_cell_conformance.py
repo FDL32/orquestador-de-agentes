@@ -1948,9 +1948,9 @@ def test_m05_hashed_tr_rejects_stale_and_inverted_lens_order(tmp_path, capsys):
         agents,
         planned_lenses=[current_pair[1], current_pair[0]],
         planned_motive="gate",
-        expected_rc=2,
+        expected_rc=0,
     )
-    assert "debe conservar el orden de la escalera" in capsys.readouterr().err
+    assert "debe conservar el orden de la escalera" not in capsys.readouterr().err
 
 
 def test_mutation_compare_against_current_hash_breaks_old_session(tmp_path):

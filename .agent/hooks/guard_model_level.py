@@ -36,7 +36,8 @@ UUID36_RE = re.compile(
 )
 CELL_HEADER_RE = re.compile(
     r"(?m)^CELDA\s+puesto=(?P<puesto>[^\s]+)\s+"
-    r"familia_autor=(?P<familia>[^\s]+)\s*$"
+    r"familia_autor=(?P<familia>[^\s]+)"
+    r"(?:\s+celda=(?P<celda>im|tr))?\s*$"
 )
 VALID_RECEIPT_REASONS = {"sin_cupo", "caida", "gate", "familia_autor"}
 RECEIPT_EXPIRY_SECONDS = 7200
@@ -309,6 +310,14 @@ def _reject_cell_metadata(reason: str, tool_name: str) -> int:
     return 2
 
 
+def _reject_cell_without_receipt(reason: str, puesto: str, failed_model: str) -> int:
+    """Reject unverifiable P34 metadata without suggesting a reserve receipt."""
+    message = f"nivel-no-autorizado: {reason} para {puesto} ({failed_model})."
+    print(json.dumps({"additionalContext": message}))
+    print(message, file=sys.stderr)
+    return 2
+
+
 def _settings_active(root: Path, tool_name: str) -> bool:
     """Check the exact project hook matcher for the received tool.
 
@@ -433,7 +442,7 @@ def extract_target(tool_name: str, tool_input: object) -> dict | None:
     return target
 
 
-def _header(tool_name: str, tool_input: object) -> tuple[str, str] | None:
+def _header(tool_name: str, tool_input: object) -> tuple[str, str, str | None] | None:
     """Parse the provisional versioned cell header from an existing text field."""
     if not isinstance(tool_input, dict):
         return None
@@ -449,7 +458,11 @@ def _header(tool_name: str, tool_input: object) -> tuple[str, str] | None:
             continue
         match = CELL_HEADER_RE.search(value)
         if match:
-            return match.group("puesto"), match.group("familia")
+            return (
+                match.group("puesto"),
+                match.group("familia"),
+                match.group("celda"),
+            )
     return None
 
 
@@ -514,7 +527,7 @@ def _is_registered_flight_worktree(flight: Path, cwd: Path) -> bool:
 
 def _configure_cell(
     flight: Path, tool_input: dict, root: Path | None = None
-) -> tuple[str, str | None] | None:
+) -> tuple[str, str | None, str | None] | None:
     """Derive ``(puesto, familia_autor)`` from a configured flight alta."""
     entry, corrupt = _registry_entry(flight, tool_input.get("threadId"))
     if corrupt:
@@ -544,7 +557,46 @@ def _configure_cell(
     spec.loader.exec_module(module)
     family_name, _reason = module._familia_autor(entry, role)
     normalized_family = family_name.strip() if isinstance(family_name, str) else None
-    return post, normalized_family
+    cell = {"implantacion": "im", "triaje": "tr"}.get(role)
+    return post, normalized_family, cell
+
+
+def _registered_cell_for_worktree(
+    flight: Path, cwd: Path, root: Path | None = None
+) -> tuple[str | None, str] | None:
+    """Derive P34 identity from the active registry row owning ``cwd``."""
+    path = flight / "session_registry.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        sessions = data.get("sessions") if isinstance(data, dict) else None
+        if not isinstance(sessions, list):
+            return None
+        effective_root = root or _root_from_cwd()
+        registry_path = effective_root / "scripts" / "flight" / "registry_ops.py"
+        spec = importlib.util.spec_from_file_location(
+            "guard_registry_ops_worktree_cell", registry_path
+        )
+        if not spec or not spec.loader:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for item in sessions:
+            role = item.get("role") if isinstance(item, dict) else None
+            if role not in {"implantacion", "triaje"}:
+                continue
+            if not isinstance(item.get("worktree"), str):
+                continue
+            if Path(item["worktree"]).resolve() != cwd.resolve():
+                continue
+            is_active = getattr(module, "_claim_is_active", None)
+            if callable(is_active) and not is_active(item):
+                continue
+            family_name, _reason = module._familia_autor(item, role)
+            family_name = family_name.strip() if isinstance(family_name, str) else None
+            return family_name, {"implantacion": "im", "triaje": "tr"}[role]
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    return None
 
 
 def _assignment_candidate(
@@ -640,18 +692,68 @@ def _reject_cell_outside_ladder(
     return 2
 
 
-def _eligible_lens_specs(root: Path, author_family: str):
-    """Use registry_ops' canonical, family-deduplicated lens staircase."""
-    module_path = root / "scripts" / "flight" / "registry_ops.py"
+def _eligible_lens_specs(
+    root: Path,
+    assignments: dict,
+    backend_keys: dict,
+    author_family: str,
+    celda: str,
+):
+    """Resolve exactly the two P34 lenses for one author and one cell.
+
+    Before: ``assignments`` and ``backend_keys`` are the loaded declaration,
+        and author/cell metadata is verified.
+    During: resolve the cell reviewer family and delegate the whole choice to
+        ``resolve_panel_lentes_p34``.
+    After: return the two panel resolution objects in revision order.
+    """
+    module_path = root / "scripts" / "flight" / "resolver_asignacion.py"
+    canonical_root = os.environ.get("AGENT_MOTOR_ROOT")
+    if canonical_root and not module_path.is_file():
+        module_path = (
+            Path(canonical_root) / "scripts" / "flight" / "resolver_asignacion.py"
+        )
     spec = importlib.util.spec_from_file_location(
-        "guard_registry_ops_lenses", module_path
+        "guard_resolver_panel_lenses", module_path
     )
     if not spec or not spec.loader:
-        raise ImportError("registry_ops ausente")
+        raise ImportError("resolver_asignacion ausente")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    agents_json = root / ".agent" / "config" / "agents.json"
-    return module._eligible_lens_specs(agents_json, author_family)
+    cells = (celda,) if celda in {"im", "tr"} else ("im", "tr")
+    if len(cells) == 2:
+        writers = {"im": "im.builder", "tr": "tr.escritor"}
+        matching = tuple(
+            cell
+            for cell in cells
+            if author_family.casefold()
+            in {
+                module.candidate_info(candidate, backend_keys)["familia"].casefold()
+                for candidate in assignments[writers[cell]]["candidatos"]
+            }
+        )
+        cells = matching or cells
+    panels = []
+    for cell in cells:
+        reviewer_post = {"im": "im.revisor", "tr": "tr.revisor"}[cell]
+        reviewer = module.resolve(
+            assignments,
+            reviewer_post,
+            backend_keys,
+            excluir_familias=(author_family,),
+        )
+        panel = module.resolve_panel_lentes_p34(
+            assignments,
+            backend_keys,
+            author_family,
+            reviewer["info"]["familia"],
+            celda=cell,
+        )
+        panels.append([panel[role] for role in ("revision_1", "revision_2")])
+    if len(panels) == 1:
+        return panels[0]
+    tr_models = {item["info"]["model"] for item in panels[1]}
+    return [item for item in panels[0] if item["info"]["model"] in tr_models]
 
 
 def _known_families(root: Path, backend_keys: dict) -> set[str]:
@@ -686,15 +788,15 @@ def _known_families(root: Path, backend_keys: dict) -> set[str]:
 def _cell_gate(
     root: Path,
     flight: Path,
-    header: tuple[str, str] | None,
-    cell_identity: tuple[str, str],
+    header: tuple[str, str, str | None] | None,
+    cell_identity: tuple[str, str, str | None],
     target: dict,
     model: str,
     backend_keys: dict,
     assignments: dict,
 ) -> int | None:
     """Apply cell placement and family policy, returning a rejection if needed."""
-    puesto, author_family = cell_identity
+    puesto, author_family, celda = cell_identity
     known_families = _known_families(root, backend_keys)
     if puesto in REVIEWER_POSTS_REQUIRING_AUTHOR and (
         not author_family or author_family.casefold() not in known_families
@@ -710,8 +812,21 @@ def _cell_gate(
     provider_instance = target.get("providerInstanceId")
     actual_family = _semantic_family(root, backend_keys, model, provider_instance)
     if puesto == "lentes_p34":
-        selectable = _eligible_lens_specs(root, author_family)
-        free_models = {spec["model"] for spec in selectable[:2]}
+        if celda not in {"im", "tr"} and _receipt_valid(flight, puesto, model):
+            return None
+        try:
+            panel = _eligible_lens_specs(
+                root, assignments, backend_keys, author_family, celda
+            )
+        except Exception as exc:
+            if "papeles" in str(exc):
+                return _reject_cell_without_receipt(
+                    f"{exc}; actualiza la rama para cargar la declaracion vigente",
+                    puesto,
+                    model,
+                )
+            raise
+        free_models = {spec["info"]["model"] for spec in panel}
         needs_receipt = (
             actual_family is None
             or model not in free_models
@@ -959,11 +1074,15 @@ def _main_impl() -> int:  # noqa: C901
         except ValueError:
             return _inactive("registro de alta ilegible")
     elif is_cell:
-        cell_identity = header
-        if cell_identity is None:
+        if header is None:
             return _reject_cell_metadata(
                 "cabecera CELDA ausente o mal formada", tool_name
             )
+        cell_identity = header
+        if header[0] == "lentes_p34":
+            row = _registered_cell_for_worktree(flight, Path.cwd(), registry_root)
+            if row is not None:
+                cell_identity = (header[0], row[0] or header[1], row[1])
     elif flight is not None and header is not None:
         cell_identity = header
     loaded = _load_registry(registry_root)
@@ -972,7 +1091,7 @@ def _main_impl() -> int:  # noqa: C901
     backend_keys, asignaciones = loaded
     model = target["model"]
     if cell_identity is not None:
-        puesto, _author_family = cell_identity
+        puesto, _author_family, _celda = cell_identity
         try:
             cell_result = _cell_gate(
                 registry_root,

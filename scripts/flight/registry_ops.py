@@ -1192,9 +1192,9 @@ def _validate_evidencia_ocioso(field, payload):
 
 
 _LENTES_PREVISTAS_ERROR = (
-    "alta de IM/TR exige --lentes-previstas con al menos dos textos no vacios "
-    "y distintos tras strip().casefold(); una tarea sin lentes va a un "
-    "subagente por delegate_task y no entra en el registry. Ejemplo valido: "
+    "--lentes-previstas debe contener al menos dos textos no vacios y distintos "
+    "tras strip().casefold(); una tarea sin lentes va a un subagente por "
+    "delegate_task y no entra en el registry. Ejemplo valido: "
     '--lentes-previstas \'["opencode|nan/deepseek-v4-flash",'
     '"opencode|nan/mimo-v2.6-flash"]\''
 )
@@ -1230,14 +1230,50 @@ def _familia_autor(item, role):
     return None, "celda legacy o ausencia de resolucion canonica"
 
 
+def _panel_context(item, role):
+    """Extrae las familias y la celda congeladas para resolver el panel.
+
+    Before: ``item`` es una alta IM/TR con ``celda_asignacion`` persistida.
+    During: selecciona los puestos autor y revisor de la celda y valida sus
+        familias sin confiar en la lista plana de lentes.
+    After: devuelve ``(familia_autor, familia_revisor, celda)`` o lanza
+        ``RegistryError`` si la identidad no es verificable.
+    """
+    cell_by_role = {
+        "implantacion": ("im", "im.builder", "im.revisor"),
+        "triaje": ("tr", "tr.escritor", "tr.revisor"),
+    }
+    cell, author_post, reviewer_post = cell_by_role.get(role, (None, None, None))
+    if cell is None:
+        raise RegistryError("rol sin celda P34 verificable", RC_INVALID)
+    resolution = item.get("celda_asignacion", {}).get("resolucion", {})
+    posts = resolution.get("puestos", {})
+    if role == "triaje" and author_post not in posts:
+        author_post = "tr.triador"
+    author = posts.get(author_post, {}).get("familia")
+    reviewer = posts.get(reviewer_post, {}).get("familia")
+    if not isinstance(author, str) or not author.strip():
+        raise RegistryError(
+            "familia de autor no verificable: celda legacy o resolucion incompleta",
+            RC_INVALID,
+        )
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        raise RegistryError(
+            "familia de revisor no verificable: celda legacy o resolucion incompleta",
+            RC_INVALID,
+        )
+    return author.strip(), reviewer.strip(), cell
+
+
 def _eligible_lens_specs(agents_json, author_family):
-    """Deriva la escalera de lentes y sus familias desde la config vigente.
+    """Deriva el universo de reservas de lentes desde la config vigente.
 
     Before: ``agents_json`` identifica un agents.json valido y ``author_family``
         es la familia del autor o ``None`` cuando no es verificable.
     During: usa ``derive_eligible`` y ``candidate_info`` en modo solo lectura,
         y resuelve cada familia con ``model_family``.
-    After: devuelve los candidatos seleccionables en orden de escalera.
+    After: devuelve los candidatos seleccionables en orden de escalera; no
+        decide la pareja del panel.
     """
     resolver = _load_assignment_resolver()
     document, assignments = resolver.load_declaration(agents_json)
@@ -1276,6 +1312,81 @@ def _eligible_lens_specs(agents_json, author_family):
     return selected
 
 
+def _resolve_lens_panel(agents_json, item, role):
+    """Resuelve la pareja P34 con la misma regla que consume el guard.
+
+    Before: ``item`` es una alta IM/TR y ``agents_json`` es la declaracion
+        vigente.
+    During: obtiene familias y celda de la resolucion congelada y delega la
+        eleccion al resolvedor canonico.
+    After: devuelve ``(document, assignments, panel, options)`` para validar
+        la pareja y los dos papeles con motivo.
+    """
+    resolver = _load_assignment_resolver()
+    document, assignments = resolver.load_declaration(agents_json)
+    author, reviewer, cell = _panel_context(item, role)
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    panel = resolver.resolve_panel_lentes_p34(
+        assignments,
+        backend_keys,
+        author,
+        reviewer,
+        celda=cell,
+    )
+    options = _panel_paper_options(
+        resolver, document, assignments, backend_keys, author, reviewer, cell
+    )
+    return document, assignments, panel, options
+
+
+def _panel_paper_options(
+    resolver, document, assignments, backend_keys, author, reviewer, cell
+):
+    """Resolve eligible labels independently for each declared panel paper.
+
+    Before: the live declaration contains ``papeles`` and frozen author/reviewer
+        families for one IM/TR cell.
+    During: resolve each declared backend key in isolation, excluding the two
+        cell families, without consulting the flat reserve universe.
+    After: return reader/verifier label metadata for closed-motive jumps.
+    """
+    orders = resolver._panel_orders(assignments, cell)
+    excluded = (author, reviewer)
+    declared = {
+        candidate.get("backend_key"): candidate
+        for candidate in assignments["lentes_p34"].get("candidatos", [])
+        if isinstance(candidate, dict) and isinstance(candidate.get("backend_key"), str)
+    }
+    options = {"lector": [], "verificador": []}
+    for paper, keys in orders.items():
+        for key in keys:
+            candidate = declared.get(key)
+            if candidate is None:
+                continue
+            isolated = dict(assignments)
+            panel_data = dict(assignments["lentes_p34"])
+            panel_data["candidatos"] = [candidate]
+            isolated["lentes_p34"] = panel_data
+            try:
+                resolved = resolver.resolve(
+                    isolated,
+                    "lentes_p34",
+                    backend_keys,
+                    excluir_familias=excluded,
+                )
+            except (resolver.AsignacionError, resolver.SinCandidatoError):
+                continue
+            info = resolved["info"]
+            options[paper].append(
+                {
+                    "backend_key": key,
+                    "label": f"{info['backend']}|{info['model']}",
+                    "family": info["familia"].casefold(),
+                }
+            )
+    return options
+
+
 def _validate_lentes_against_assignment(
     planned, *, role, item, agents_json, skip_reason
 ):
@@ -1283,9 +1394,9 @@ def _validate_lentes_against_assignment(
 
     Before: ``planned`` tiene la forma basica valida y la alta es IM/TR
         post-corte.
-    During: deriva candidatos y familias sin escribir la configuracion; permite
-        saltos solo con el motivo cerrado.
-    After: retorna ``None`` o lanza ``RegistryError`` antes de cualquier I/O.
+    During: deriva la pareja del panel y conserva la lista plana solo para
+        saltos con recibo y motivo cerrado.
+    After: retorna la pareja calculada o ``None`` sin mutar configuracion.
     """
     if skip_reason is not None and skip_reason not in _LENTES_PREVISTAS_SKIP_REASONS:
         raise RegistryError(
@@ -1293,76 +1404,139 @@ def _validate_lentes_against_assignment(
             + ", ".join(sorted(_LENTES_PREVISTAS_SKIP_REASONS)),
             RC_INVALID,
         )
-    author_family, author_reason = _familia_autor(item or {}, role)
-    if author_reason is not None:
+    try:
+        (
+            _document,
+            _assignments,
+            panel,
+            options,
+        ) = _resolve_lens_panel(
+            agents_json or _load_assignment_resolver().DEFAULT_AGENTS_JSON,
+            item or {},
+            role,
+        )
+    except RegistryError:
         if item is not None:
             item["familia_autor"] = "NO VERIFICABLE"
-        print(
-            "registry_ops: familia_autor NO VERIFICABLE (" + author_reason + ")",
-            file=sys.stderr,
-        )
-    try:
-        selectable = _eligible_lens_specs(
-            agents_json or _load_assignment_resolver().DEFAULT_AGENTS_JSON,
-            author_family,
-        )
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError) as exc:
+        raise
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+        ImportError,
+    ) as exc:
         raise RegistryError(
-            f"no se pudo verificar --lentes-previstas contra la asignacion: {exc}",
+            f"no se pudo resolver panel P34 para --lentes-previstas: {exc}",
             RC_INVALID,
         ) from exc
-    _validate_lentes_selection(planned, selectable, skip_reason)
+    expected = [
+        panel[role_name]["info"]["backend"] + "|" + panel[role_name]["info"]["model"]
+        for role_name in ("revision_1", "revision_2")
+    ]
+    if planned is None:
+        return expected
+    _validate_lentes_selection(planned, options, skip_reason, expected)
+    return planned
 
 
-def _validate_lentes_selection(planned, selectable, skip_reason):
+def _validate_lentes_selection(planned, options, skip_reason, expected):
     """Valida posiciones, orden y motivo de los candidatos declarados.
 
-    Before: ``selectable`` es la escalera ya resuelta sin la familia del autor.
-    During: compara dos etiquetas normalizadas y exige motivo para saltos.
+    Before: ``options`` contiene las dos escaleras declaradas por papel y
+        ``expected`` la pareja del panel ya resuelta.
+    During: compara el conjunto exacto sin motivo; con motivo cerrado exige una
+        lente de cada papel, sin consultar la lista plana.
     After: retorna ``None`` o lanza ``RegistryError`` sin mutar entradas.
     """
+    expected = [label.casefold() for label in expected]
+    normalized_planned = [lens.strip().casefold() for lens in planned]
+    if len(planned) != 2:
+        raise RegistryError(
+            "--lentes-previstas debe declarar la pareja del panel: "
+            + json.dumps(expected, ensure_ascii=True),
+            RC_INVALID,
+        )
+    if skip_reason is None and set(normalized_planned) != set(expected):
+        raise RegistryError(
+            "--lentes-previstas debe declarar la pareja del panel (dos primeras elegibles): "
+            + json.dumps(expected, ensure_ascii=True),
+            RC_INVALID,
+        )
+    if skip_reason is None:
+        return
+    reader = {option["label"].casefold(): option for option in options["lector"]}
+    verifier = {option["label"].casefold(): option for option in options["verificador"]}
+    reader_hits = [reader[label] for label in normalized_planned if label in reader]
+    verifier_hits = [
+        verifier[label] for label in normalized_planned if label in verifier
+    ]
+    if len(reader_hits) != 1 or len(verifier_hits) != 1:
+        raise RegistryError(
+            "--lentes-previstas debe contener una lente de lector y una de verificador",
+            RC_INVALID,
+        )
+    if reader_hits[0]["family"] == verifier_hits[0]["family"]:
+        raise RegistryError(
+            "--lentes-previstas debe contener familias distintas",
+            RC_INVALID,
+        )
+
+
+def _validate_legacy_lentes(planned, *, agents_json, skip_reason):
+    """Valida la escalera plana que conserva el modo ``--celda`` legacy.
+
+    Before: la alta legacy ya declaro dos textos de lente, pero no tiene una
+        familia de autor ni una celda canonica con la que resolver un panel.
+    During: comprueba solo la escalera historica y permite saltos con motivo
+        cerrado, sin calcular la pareja P34.
+    After: acepta una pareja valida o lanza ``RegistryError`` antes de escribir.
+    """
+    selectable = _eligible_lens_specs(
+        agents_json or _load_assignment_resolver().DEFAULT_AGENTS_JSON,
+        None,
+    )
     if len(selectable) < 2:
         raise RegistryError(
             "--lentes-previstas no tiene dos elegibles verificables en la escalera",
             RC_INVALID,
         )
-    expected = [spec["label"].casefold() for spec in selectable[:2]]
-    normalized_planned = [lens.strip().casefold() for lens in planned]
-    selectable_labels = [spec["label"].casefold() for spec in selectable]
-    if len(planned) != 2 or any(
-        label not in selectable_labels for label in normalized_planned
-    ):
+    labels = [spec["label"].casefold() for spec in selectable]
+    expected = labels[:2]
+    normalized = [lens.strip().casefold() for lens in planned]
+    if len(planned) != 2 or any(label not in labels for label in normalized):
         raise RegistryError(
             "--lentes-previstas debe declarar las dos primeras elegibles: "
             + json.dumps([spec["label"] for spec in selectable[:2]], ensure_ascii=True),
             RC_INVALID,
         )
-    if normalized_planned != expected and skip_reason is None:
+    positions = [labels.index(label) for label in normalized]
+    if len(set(positions)) != 2 or positions != sorted(positions):
+        if skip_reason is not None:
+            raise RegistryError(
+                "--lentes-previstas debe conservar el orden de la escalera",
+                RC_INVALID,
+            )
         raise RegistryError(
             "--lentes-previstas debe declarar las dos primeras elegibles: "
             + json.dumps([spec["label"] for spec in selectable[:2]], ensure_ascii=True),
             RC_INVALID,
         )
-    positions = [selectable_labels.index(label) for label in normalized_planned]
-    if positions != sorted(positions) or len(set(positions)) != 2:
-        raise RegistryError(
-            "--lentes-previstas debe conservar el orden de la escalera",
-            RC_INVALID,
-        )
-    skipped_prior = positions[0] > 0 or positions[1] > 1
-    if normalized_planned == expected and skip_reason is not None:
+    if normalized == expected and skip_reason is not None:
         raise RegistryError(
             "--lentes-previstas-motivo solo aplica al saltar una elegible anterior",
             RC_INVALID,
         )
-    if not skipped_prior and normalized_planned != expected:
+    if normalized != expected and skip_reason is None:
         raise RegistryError(
-            "--lentes-previstas no coincide con la escalera vigente",
+            "--lentes-previstas debe declarar las dos primeras elegibles: "
+            + json.dumps([spec["label"] for spec in selectable[:2]], ensure_ascii=True),
             RC_INVALID,
         )
 
 
-def _validate_lentes_previstas(
+def _validate_lentes_previstas(  # noqa: C901
     role,
     started,
     raw_value,
@@ -1375,11 +1549,9 @@ def _validate_lentes_previstas(
 
     Before: ``raw_value`` es el JSON opcional recibido por ``alta`` y ``role``
         y ``started`` son los campos de la fila que aun no se ha escrito.
-    During: usa ``_before_cutoff`` como unica fuente de la exencion; exige para
-        IM/TR post-corte dos textos no vacios y distintos tras normalizarlos.
-    After: retorna la lista original decodificada o lanza rc 2 sin mutaciones.
-        Para IM/TR post-corte compara la lista con las dos primeras elegibles
-        de la escalera y exige motivo cerrado cuando se salta una anterior.
+    During: usa ``_before_cutoff`` como unica fuente de la exencion; para IM/TR
+        post-corte calcula la pareja si no se declara y valida saltos con motivo.
+    After: retorna la lista declarada o la pareja calculada sin mutaciones.
     """
     if raw_value is None:
         planned = None
@@ -1400,17 +1572,50 @@ def _validate_lentes_previstas(
         started
     )
     if requires_declaration:
-        normalized = (
-            [] if planned is None else [lens.strip().casefold() for lens in planned]
-        )
+        if planned is None:
+            _author_family, author_reason = _familia_autor(item or {}, role)
+            if author_reason is not None:
+                if item is not None:
+                    item["familia_autor"] = "NO VERIFICABLE"
+                print(
+                    "registry_ops: familia_autor NO VERIFICABLE ("
+                    + author_reason
+                    + ")",
+                    file=sys.stderr,
+                )
+                raise RegistryError(_LENTES_PREVISTAS_ERROR, RC_INVALID)
+            if skip_reason is not None:
+                raise RegistryError(
+                    "--lentes-previstas-motivo solo aplica al saltar una pareja declarada",
+                    RC_INVALID,
+                )
+            return _validate_lentes_against_assignment(
+                None,
+                role=role,
+                item=item,
+                agents_json=agents_json,
+                skip_reason=skip_reason,
+            )
+        normalized = [lens.strip().casefold() for lens in planned]
         if (
-            planned is None
-            or len(planned) < 2
+            len(planned) < 2
             or any(not lens.strip() for lens in planned)
             or len(set(normalized)) != len(normalized)
         ):
             raise RegistryError(_LENTES_PREVISTAS_ERROR, RC_INVALID)
-        _validate_lentes_against_assignment(
+        _author_family, author_reason = _familia_autor(item or {}, role)
+        if author_reason is not None:
+            if item is not None:
+                item["familia_autor"] = "NO VERIFICABLE"
+            print(
+                "registry_ops: familia_autor NO VERIFICABLE (" + author_reason + ")",
+                file=sys.stderr,
+            )
+            _validate_legacy_lentes(
+                planned, agents_json=agents_json, skip_reason=skip_reason
+            )
+            return planned
+        return _validate_lentes_against_assignment(
             planned,
             role=role,
             item=item,

@@ -1248,6 +1248,15 @@ def _alta_args(
     motivo="orden de prueba",
 ):
     """Before: existe un fixture de alta. During: compone los argumentos productivos. After: devuelve argv."""
+    legacy_pair = [
+        spec["label"]
+        for spec in registry_ops._eligible_lens_specs(
+            agents
+            if agents.is_file()
+            else MODULE_PATH.parents[2] / ".agent" / "config" / "agents.json",
+            None,
+        )[:2]
+    ]
     args = [
         "alta",
         "--registry",
@@ -1275,12 +1284,7 @@ def _alta_args(
         "--celda-de",
         kind,
         "--lentes-previstas",
-        json.dumps(
-            [
-                "opencode|nan/deepseek-v4-flash",
-                "opencode|nan/qwen4-35b-a3b",
-            ]
-        ),
+        json.dumps(legacy_pair),
     ]
     if kind == "im":
         args.extend(["--ticket", "WOT-2026-111a"])
@@ -1768,45 +1772,28 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
     module = _load_module()
     document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
     backend_keys = document["ensemble_registry"]["backend_keys"]
-    panel_candidates = assignments["lentes_p34"]["candidatos"]
-    # La declaracion compartida de im.v1 identifica el papel lector sin
-    # repetir claves de produccion en este test.
-    reader_keys = {
-        candidate.get("backend_key")
-        for candidate in assignments["im.v1"]["candidatos"]
-        if candidate.get("backend_key")
+    papeles = assignments["lentes_p34"]["papeles"]
+    expected_orders = {
+        "im": {
+            "lector": tuple(papeles["lector"]),
+            "verificador": tuple(papeles["verificador"]["im"]),
+        },
+        "tr": {
+            "lector": tuple(papeles["lector"]),
+            "verificador": tuple(papeles["verificador"]["tr"]),
+        },
     }
-    assert reader_keys
-    lentes_p34_keys = {candidate.get("backend_key") for candidate in panel_candidates}
-    reader_candidates_ordered = [
-        panel_candidate
-        for reader_candidate in assignments["im.v1"]["candidatos"]
-        if reader_candidate.get("backend_key") in lentes_p34_keys
-        for panel_candidate in panel_candidates
-        if panel_candidate.get("backend_key") == reader_candidate.get("backend_key")
-    ]
-
-    def resolve_isolated(candidates, excluded_families=()):
-        """Before: candidates define one papel aislado del panel.
-        During: delega en el mismo resolver con una copia de la declaración.
-        After: devuelve la primera resolución válida para ese papel.
-        """
-        isolated = json.loads(json.dumps(assignments))
-        isolated["lentes_p34"]["candidatos"] = candidates
-        return module.resolve(
-            isolated,
-            "lentes_p34",
-            backend_keys,
-            excluir_familias=excluded_families,
-        )
-
-    expected_reader = resolve_isolated(
-        reader_candidates_ordered,
-        ("codex", "claude"),
-    )
+    assert {
+        cell: module._panel_orders(assignments, cell) for cell in ("im", "tr")
+    } == expected_orders
+    reader_keys = set(expected_orders["im"]["lector"])
     for _cell in ("tr", "im"):
         panel = module.resolve_panel_lentes_p34(
-            assignments, backend_keys, autor_familia="codex", revisor_familia="claude"
+            assignments,
+            backend_keys,
+            autor_familia="codex",
+            revisor_familia="claude",
+            celda=_cell,
         )
         selected = [
             panel["revision_1"]["info"],
@@ -1815,7 +1802,7 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
         selected_keys = [info["backend_key"] for info in selected]
         assert (
             panel["revision_1"]["info"]["backend_key"]
-            == expected_reader["info"]["backend_key"]
+            == expected_orders[_cell]["lector"][0]
         )
         # No hay declaracion estable analoga a im.v1 para el verificador; un
         # swap interno BA256<->BA257 no se detecta aqui, ver LIMITES del ticket,
@@ -1840,6 +1827,153 @@ def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
         assert len(families) == 4
 
 
+def test_panel_pair_general_gate_uses_real_alta_and_guard_paths(tmp_path):
+    """Las puertas reales comparten el panel aunque no coincida con la plana.
+
+    Before: la lista plana comienza por BA256/BA273.
+    During: una copia declara BA259 como lector y BA257 como verificador, y
+        recorre ambas celdas y todas las familias con pareja resoluble.
+    After: alta admite la pareja del panel en cualquier orden, mientras el
+        guard admite sus modelos y rechaza una lente plana fuera del panel.
+    """
+    module = _load_module()
+    document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    mutated = json.loads(json.dumps(document))
+    mutated["asignaciones"]["lentes_p34"]["papeles"]["lector"] = [
+        "BA259",
+        "BA273",
+    ]
+    for cell in ("im", "tr"):
+        mutated["asignaciones"]["lentes_p34"]["papeles"]["verificador"][cell] = [
+            "BA257",
+            "BA256",
+            "BA271",
+            "BA267",
+        ]
+    agents_path = tmp_path / "agents-panel-mutant.json"
+    agents_path.write_text(json.dumps(mutated), encoding="utf-8")
+    registry_spec = importlib.util.spec_from_file_location(
+        "registry_ops_panel_gate", MODULE_PATH.with_name("registry_ops.py")
+    )
+    registry = importlib.util.module_from_spec(registry_spec)
+    registry_spec.loader.exec_module(registry)
+    guard_path = MODULE_PATH.parents[2] / ".agent" / "hooks" / "guard_model_level.py"
+    guard_spec = importlib.util.spec_from_file_location(
+        "guard_model_level_panel_gate", guard_path
+    )
+    guard = importlib.util.module_from_spec(guard_spec)
+    guard_spec.loader.exec_module(guard)
+    families = sorted(
+        {
+            info.get("family")
+            for info in backend_keys.values()
+            if isinstance(info, dict) and isinstance(info.get("family"), str)
+        }
+    )
+    checked = 0
+    for cell in ("im", "tr"):
+        reviewer_post = f"{cell}.revisor"
+        author_post = "im.builder" if cell == "im" else "tr.escritor"
+        role = "implantacion" if cell == "im" else "triaje"
+        for author in families:
+            try:
+                reviewer = module.resolve(
+                    assignments,
+                    reviewer_post,
+                    backend_keys,
+                    excluir_familias=(author,),
+                )["info"]["familia"]
+                panel = module.resolve_panel_lentes_p34(
+                    mutated["asignaciones"],
+                    backend_keys,
+                    author,
+                    reviewer,
+                    celda=cell,
+                )
+            except (module.AsignacionError, module.SinCandidatoError, KeyError):
+                continue
+            labels = [
+                panel[name]["info"]["backend"] + "|" + panel[name]["info"]["model"]
+                for name in ("revision_1", "revision_2")
+            ]
+            item = {
+                "celda_asignacion": {
+                    "resolucion": {
+                        "puestos": {
+                            author_post: {"familia": author},
+                            reviewer_post: {"familia": reviewer},
+                        }
+                    }
+                }
+            }
+            assert registry._validate_lentes_previstas(
+                role,
+                "2026-12-22T10:00:00+01:00",
+                json.dumps(list(reversed(labels))),
+                item=item,
+                agents_json=agents_path,
+            ) == list(reversed(labels))
+            flight = tmp_path / f"flight-{cell}-{author}"
+            flight.mkdir(exist_ok=True)
+            for panel_item in panel.values():
+                result = guard._cell_gate(
+                    MODULE_PATH.parents[2],
+                    flight,
+                    ("lentes_p34", author, cell),
+                    ("lentes_p34", author, cell),
+                    {"model": panel_item["info"]["model"]},
+                    panel_item["info"]["model"],
+                    backend_keys,
+                    mutated["asignaciones"],
+                )
+                assert result is None
+            flat = registry._eligible_lens_specs(agents_path, author)
+            accepted_models = {
+                panel_item["info"]["model"] for panel_item in panel.values()
+            }
+            rejected = next(
+                (spec for spec in flat[:2] if spec["model"] not in accepted_models),
+                None,
+            )
+            if rejected is not None:
+                assert (
+                    guard._cell_gate(
+                        MODULE_PATH.parents[2],
+                        flight,
+                        ("lentes_p34", author, cell),
+                        ("lentes_p34", author, cell),
+                        {"model": rejected["model"]},
+                        rejected["model"],
+                        backend_keys,
+                        mutated["asignaciones"],
+                    )
+                    == 2
+                )
+            checked += 1
+    assert checked >= 2
+
+
+@pytest.mark.parametrize("mutation", ["missing", "malformed"])
+def test_panel_declaration_never_falls_back_to_flat_candidates(mutation):
+    """Un panel ausente o corrupto se rechaza sin usar ``candidatos[:2]``."""
+    module = _load_module()
+    _document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    assignments = json.loads(json.dumps(assignments))
+    if mutation == "missing":
+        assignments["lentes_p34"].pop("papeles")
+    else:
+        assignments["lentes_p34"]["papeles"]["verificador"]["tr"] = "BA256"
+    with pytest.raises(module.AsignacionError, match="papeles"):
+        module.resolve_panel_lentes_p34(
+            assignments,
+            _document["ensemble_registry"]["backend_keys"],
+            "codex",
+            "claude",
+            celda="tr",
+        )
+
+
 def test_panel_lentes_p34_reserva_lector_es_ba259():
     """Before: BA258 queda excluido por la familia del autor.
     During: resuelve el papel lector con su única reserva declarada.
@@ -1852,6 +1986,7 @@ def test_panel_lentes_p34_reserva_lector_es_ba259():
         document["ensemble_registry"]["backend_keys"],
         autor_familia="qwen",
         revisor_familia="claude",
+        celda="im",
     )
     assert result["revision_1"]["info"]["backend_key"] == "BA259"
 
@@ -1876,7 +2011,11 @@ def test_panel_lentes_p34_no_recurre_a_ba259_si_falla_verificador():
         backend_keys[key]["niveles"] = ["premium"]
     with pytest.raises(module.SinCandidatoError):
         module.resolve_panel_lentes_p34(
-            assignments, backend_keys, autor_familia="codex", revisor_familia="claude"
+            assignments,
+            backend_keys,
+            autor_familia="codex",
+            revisor_familia="claude",
+            celda="im",
         )
 
 
@@ -1900,24 +2039,13 @@ def test_panel_lentes_p34_reserva_lector_requiere_orden():
             document["ensemble_registry"]["backend_keys"],
             autor_familia="qwen",
             revisor_familia="claude",
+            celda="im",
         )
-
-
-def test_verifier_orden_admite_qwen4_delante_de_glm_en_tr_sin_tocar_im():
-    """D-1 (WOT-2026-567): BA273 declarado en el papel verificador de TR,
-    delante de BA267, sin salir del papel de lector ni admitir gemma4.
-    """
-    module = _load_module()
-    assert module.VERIFIER_ORDEN_TR == ("BA257", "BA271", "BA273", "BA267")
-    assert module.VERIFIER_ORDEN_IM == ("BA256", "BA257")
-    assert "BA259" not in module.VERIFIER_ORDEN_TR
-    assert "BA259" not in module.VERIFIER_ORDEN_IM
-    assert "BA273" in module.LECTOR_ORDEN_FIJO
 
 
 def test_ba273_verificador_tr_inalcanzable_en_una_sola_llamada_por_p33():
     """D-1 (WOT-2026-567), limite medido: aunque BA273 este en
-    VERIFIER_ORDEN_TR, P33 (independencia de familia) excluye su familia qwen
+    orden de verificador TR, P33 (independencia de familia) excluye su familia qwen
     de la revision 2 en cuanto la revision 1 ya la uso, y BA273 es igual de
     inelegible para ambos papeles cuando no lo esta en el MISMO snapshot de
     backend_keys. Forzar la caida de BA273+BA257+BA271 sigue resolviendo
@@ -1927,7 +2055,7 @@ def test_ba273_verificador_tr_inalcanzable_en_una_sola_llamada_por_p33():
     module = _load_module()
     document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
     backend_keys = json.loads(json.dumps(document["ensemble_registry"]["backend_keys"]))
-    for key in ("BA273", "BA257", "BA271"):
+    for key in ("BA273", "BA256", "BA257", "BA271"):
         backend_keys[key]["niveles"] = ["premium"]
     panel = module.resolve_panel_lentes_p34(
         assignments, backend_keys, "codex", "claude", celda="tr"

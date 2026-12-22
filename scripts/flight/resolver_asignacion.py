@@ -27,20 +27,6 @@ UUID_RE = re.compile(
 # ``tr.triador`` es la identidad canonica; ``tr.escritor`` conserva el nombre
 # historico como alias de compatibilidad para recibos y celdas ya emitidos.
 PUESTO_ALIASES = {"tr.escritor": "tr.triador"}
-# Orden fijo del papel lector de ``resolve_panel_lentes_p34``. DUPLICA el orden
-# relativo que el panel ya declara en ``im.v1``, ``lentes_p34`` y ``tr.revisor``.
-# BA258/qwen3.6 conserva su identidad, pero queda fuera de la cadena ejecutable.
-LECTOR_ORDEN_FIJO = ("BA273", "BA259")
-# Orden fijo del papel verificador de ``resolve_panel_lentes_p34``, por celda.
-# BA273 (qwen4) esta ADMITIDO en VERIFIER_ORDEN_TR, delante de BA267 (glm5.3-
-# flash), por decision D-1 del usuario (2026-12-18, WOT-2026-567). LIMITE
-# MEDIDO: dentro de UNA sola llamada, BA273 es normalmente INALCANZABLE aqui
-# porque P33 excluye la familia (qwen) que ya conto la revision 1 cuando esta
-# elegible, y es igual de inelegible para el verificador cuando no lo esta
-# (mismo snapshot de backend_keys); se declara admitido por contrato, no por
-# alcanzabilidad garantizada. Gemma4 (BA259) NUNCA es candidato verificador.
-VERIFIER_ORDEN_IM = ("BA256", "BA257")
-VERIFIER_ORDEN_TR = ("BA257", "BA271", "BA273", "BA267")
 PUESTOS = (
     "co",
     "co_subagentes",
@@ -67,11 +53,10 @@ DEFAULT_AGENTS_JSON = (
     Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
 )
 ROTACION_DUENA = "coordinadora del vuelo"
-RESERVE_CHAINS = {
-    "tr": ("BA257", "BA271", "BA267", "BA268"),
-    "im": ("BA256", "BA257"),
-    "riesgo": ("BA271", "BA268"),
-}
+RISK_RESERVE_CHAIN = ("BA271", "BA268")
+PANEL_RESERVE_CHAINS = tuple(
+    f"{celda}.{papel}" for celda in ("im", "tr") for papel in ("lector", "verificador")
+)
 MODEL_LAUNCH_OPTIONS_PATH = (
     Path(__file__).resolve().parents[2]
     / ".agent"
@@ -665,21 +650,27 @@ def derive_eligible(asignaciones, config):
 def resolve_panel_lentes_p34(
     asignaciones, backend_keys, autor_familia, revisor_familia, celda="im"
 ):
-    """Resuelve el panel P34 por papel fijo, con reserva solo para el lector.
+    """Resuelve el panel P34 por el orden declarado en ``papeles``.
 
     Before: ``asignaciones`` declara ``lentes_p34`` y ``backend_keys`` contiene
         el registro de identidad; las familias de autor y revisor son texto.
-    During: intenta BA273 y BA259 para el lector (``LECTOR_ORDEN_FIJO``); para
-        el verificador usa ``VERIFIER_ORDEN_TR`` (BA257, BA271, BA273, BA267)
-        en la celda ``tr`` o ``VERIFIER_ORDEN_IM`` (BA256, BA257) en ``im``,
-        reutilizando los filtros y la forma de ``resolve``.
+    During: valida ``asignaciones.lentes_p34.papeles`` y recorre el orden del
+        lector y del verificador declarado para la celda, reutilizando los
+        filtros y la forma de ``resolve``.
     After: devuelve dos resoluciones con las claves ``revision_1`` y
-        ``revision_2`` o lanza ``SinCandidatoError`` sin cruzar papeles. BA273
-        esta admitido en ``VERIFIER_ORDEN_TR`` por D-1/WOT-2026-567 pero es
-        normalmente inalcanzable dentro de una sola llamada por la exclusion
-        de familia de P33.
+        ``revision_2`` o lanza ``AsignacionError``/``SinCandidatoError`` sin
+        aplicar un valor por defecto silencioso.
     """
     _require(celda in {"im", "tr"}, f"celda desconocida: {celda}")
+    _require(
+        isinstance(autor_familia, str) and autor_familia.strip(),
+        "familia de autor no verificable",
+    )
+    _require(
+        isinstance(revisor_familia, str) and revisor_familia.strip(),
+        "familia de revisor no verificable",
+    )
+    panel_orders = _panel_orders(asignaciones, celda)
     excluded = {autor_familia.casefold(), revisor_familia.casefold()}
 
     def resolve_role(role, candidates, extra_excluded=()):
@@ -712,26 +703,104 @@ def resolve_panel_lentes_p34(
                 skipped.append({"candidato": backend_key, "motivo": str(exc)})
         raise SinCandidatoError(f"sin candidato valido para papel {role}", skipped)
 
-    revision_1 = resolve_role("lector", LECTOR_ORDEN_FIJO)
-    verifier_candidates = VERIFIER_ORDEN_TR if celda == "tr" else VERIFIER_ORDEN_IM
+    revision_1 = resolve_role("lector", panel_orders["lector"])
     revision_2 = resolve_role(
-        "verificador", verifier_candidates, (revision_1["info"]["familia"],)
+        "verificador",
+        panel_orders["verificador"],
+        (revision_1["info"]["familia"],),
     )
     return {"revision_1": revision_1, "revision_2": revision_2}
 
 
-def _reserve_chain(asignaciones, cadena):
-    """Before: ``cadena`` identifica una celda o riesgo y P34 esta declarada.
-    During: conserva solo sus claves en el orden materializado de candidatos.
-    After: devuelve la secuencia declarada, sin inventar reservas nuevas.
+def _panel_orders(asignaciones, celda):
+    """Valida y devuelve el orden de cada papel de P34.
+
+    Before: ``asignaciones`` contiene la declaracion de P34 y ``celda`` es
+        ``im`` o ``tr``.
+    During: exige el bloque ``papeles`` y listas de backend_key no vacias,
+        sin inventar una cadena alternativa.
+    After: devuelve ``{"lector": [...], "verificador": [...]}`` en el orden
+        declarado o lanza ``AsignacionError`` con el campo defectuoso.
     """
-    _require(cadena in RESERVE_CHAINS, f"cadena desconocida: {cadena}")
+    data = asignaciones.get("lentes_p34") if isinstance(asignaciones, dict) else None
+    _require(isinstance(data, dict), "falta asignaciones.lentes_p34")
+    papeles = data.get("papeles")
+    _require(
+        isinstance(papeles, dict),
+        "falta asignaciones.lentes_p34.papeles; actualiza la rama antes de continuar",
+    )
+    lector = papeles.get("lector")
+    verificador = papeles.get("verificador")
+    _require(
+        isinstance(lector, list) and lector,
+        "asignaciones.lentes_p34.papeles.lector debe ser una lista no vacia",
+    )
+    _require(
+        isinstance(verificador, dict),
+        "asignaciones.lentes_p34.papeles.verificador debe ser un objeto",
+    )
+    verifier_order = verificador.get(celda)
+
+    def validate_order(value, field):
+        """Valida una lista de backend_key declarada en el panel."""
+        _require(
+            isinstance(value, list)
+            and value
+            and all(isinstance(item, str) and item.strip() for item in value),
+            f"{field} debe ser una lista no vacia de backend_key",
+        )
+        _require(
+            len(set(value)) == len(value),
+            f"{field} no puede repetir backend_key",
+        )
+        return tuple(value)
+
+    orders = {
+        "lector": validate_order(lector, "asignaciones.lentes_p34.papeles.lector"),
+        "verificador": validate_order(
+            verifier_order,
+            f"asignaciones.lentes_p34.papeles.verificador.{celda}",
+        ),
+    }
+    candidatos = data.get("candidatos", [])
+    candidatos_lista = candidatos if isinstance(candidatos, list) else []
+    declared = {
+        candidate.get("backend_key")
+        for candidate in candidatos_lista
+        if isinstance(candidate, dict) and isinstance(candidate.get("backend_key"), str)
+    }
+    for paper, keys in orders.items():
+        field = (
+            "asignaciones.lentes_p34.papeles.lector"
+            if paper == "lector"
+            else f"asignaciones.lentes_p34.papeles.verificador.{celda}"
+        )
+        for key in keys:
+            _require(
+                key in declared,
+                f"clave {key!r} de {field} no existe en "
+                "asignaciones.lentes_p34.candidatos",
+            )
+    return orders
+
+
+def _reserve_chain(asignaciones, cadena):
+    """Before: ``cadena`` identifica un papel/celda P34 o el riesgo global.
+    During: lee el orden de ``papeles``; no mantiene una escalera paralela.
+    After: devuelve las claves declaradas para ese papel en orden de reserva.
+    """
+    if cadena == "riesgo":
+        order = RISK_RESERVE_CHAIN
+    else:
+        _require(cadena in PANEL_RESERVE_CHAINS, f"cadena desconocida: {cadena}")
+        celda, papel = cadena.split(".", 1)
+        order = _panel_orders(asignaciones, celda)[papel]
     declared = {
         candidate.get("backend_key"): candidate
         for candidate in asignaciones["lentes_p34"]["candidatos"]
         if isinstance(candidate, dict) and isinstance(candidate.get("backend_key"), str)
     }
-    return [(key, declared[key]) for key in RESERVE_CHAINS[cadena] if key in declared]
+    return [(key, declared[key]) for key in order if key in declared]
 
 
 def next_reserve(
@@ -921,7 +990,7 @@ def _parser():
     mode.add_argument(
         "--siguiente-reserva",
         "--reserva",
-        choices=tuple(RESERVE_CHAINS),
+        choices=(*PANEL_RESERVE_CHAINS, "riesgo"),
         dest="cadena_reserva",
     )
     mode.add_argument(

@@ -410,8 +410,13 @@ def test_q16_glm_completo_solo_por_nan():
     assert "BA272" not in candidate_by_key
     assert registry["BA268"]["model"] == "nan/glm5.3"
     assert candidate_by_key["BA268"]["auto_select"] is False
-    assert resolver.RESERVE_CHAINS["riesgo"] == ("BA271", "BA268")
-    assert resolver.RESERVE_CHAINS["tr"] == ("BA257", "BA271", "BA267", "BA268")
+    assert resolver.RISK_RESERVE_CHAIN == ("BA271", "BA268")
+    assert set(resolver.PANEL_RESERVE_CHAINS) == {
+        "im.lector",
+        "im.verificador",
+        "tr.lector",
+        "tr.verificador",
+    }
     assert (
         resolver.next_reserve(config["asignaciones"], registry, "riesgo", ["BA271"])[
             "candidato"
@@ -472,11 +477,11 @@ def test_q17_reserva_asistida_escribe_una_linea_y_no_repite_fallidos(tmp_path):
         resolver.next_reserve(
             _config()["asignaciones"],
             _config()["ensemble_registry"]["backend_keys"],
-            "tr",
-            ["BA257"],
-            excluir_familias=["mimo"],
+            "tr.lector",
+            ["BA273"],
+            excluir_familias=["qwen"],
         )["candidato"]["backend_key"]
-        == "BA271"
+        == "BA259"
     )
     with pytest.raises(resolver.SinCandidatoError):
         resolver.next_reserve(
@@ -486,43 +491,6 @@ def test_q17_reserva_asistida_escribe_una_linea_y_no_repite_fallidos(tmp_path):
             [],
             excluir_familias=["gemini", "glm"],
         )
-
-
-@pytest.mark.parametrize(
-    ("celda", "caidas", "esperado"),
-    [
-        ("im", (), ("BA273", "BA256")),
-        ("im", ("BA273",), ("BA259", "BA256")),
-        ("im", ("BA273", "BA259"), None),
-        ("im", ("BA256",), ("BA273", "BA257")),
-        ("im", ("BA256", "BA257"), None),
-        ("tr", (), ("BA273", "BA257")),
-        ("tr", ("BA273",), ("BA259", "BA257")),
-        ("tr", ("BA273", "BA259"), None),
-        ("tr", ("BA257",), ("BA273", "BA271")),
-        ("tr", ("BA257", "BA271"), ("BA273", "BA267")),
-        ("tr", ("BA257", "BA271", "BA267"), None),
-    ],
-)
-def test_orden_exacto_del_panel_por_papel_y_celda(celda, caidas, esperado):
-    """El orden de lector y verificador queda fijado con claves literales."""
-    document, assignments = resolver.load_declaration(CONFIG_PATH)
-    backend_keys = copy.deepcopy(document["ensemble_registry"]["backend_keys"])
-    for key in caidas:
-        backend_keys[key]["niveles"] = ["premium"]
-    if esperado is None:
-        with pytest.raises(resolver.SinCandidatoError):
-            resolver.resolve_panel_lentes_p34(
-                assignments, backend_keys, "codex", "claude", celda=celda
-            )
-        return
-    panel = resolver.resolve_panel_lentes_p34(
-        assignments, backend_keys, "codex", "claude", celda=celda
-    )
-    assert (
-        panel["revision_1"]["info"]["backend_key"],
-        panel["revision_2"]["info"]["backend_key"],
-    ) == esperado
 
 
 def test_ba258_is_absent_from_both_cell_candidate_chains():
@@ -537,6 +505,40 @@ def test_ba258_is_absent_from_both_cell_candidate_chains():
             for candidate in assignments[post]["candidatos"]
         ]
         assert "BA258" not in keys
+
+
+def test_missing_panel_candidate_key_names_path_and_key():
+    """A paper key absent from candidates fails at the shared order reader."""
+    config = _config()
+    mutated = copy.deepcopy(config)
+    mutated["asignaciones"]["lentes_p34"]["papeles"]["lector"] = ["BA-NO-DECLARADA"]
+    with pytest.raises(resolver.AsignacionError, match="BA-NO-DECLARADA") as caught:
+        resolver.resolve_panel_lentes_p34(
+            mutated["asignaciones"],
+            mutated["ensemble_registry"]["backend_keys"],
+            "codex",
+            "claude",
+            celda="im",
+        )
+    assert "asignaciones.lentes_p34.papeles.lector" in str(caught.value)
+    assert "asignaciones.lentes_p34.candidatos" in str(caught.value)
+
+
+def test_reader_reservations_exhaust_without_crossing_verifier():
+    """Exhausting reader paper raises without borrowing verifier candidates."""
+    config = _config()
+    mutated = copy.deepcopy(config)
+    panel = mutated["asignaciones"]["lentes_p34"]
+    panel["papeles"]["lector"] = ["BA273", "BA259"]
+    with pytest.raises(resolver.SinCandidatoError) as caught:
+        resolver.next_reserve(
+            mutated["asignaciones"],
+            mutated["ensemble_registry"]["backend_keys"],
+            "im.lector",
+            ["BA273", "BA259"],
+        )
+    assert "BA256" not in str(caught.value)
+    assert "verificador" not in str(caught.value).casefold()
 
 
 @pytest.mark.parametrize(
@@ -562,7 +564,7 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
         *("--orden-message-id", UUID_D2, "--motivo", "prueba"),
         *(
             "--lentes-previstas",
-            '["opencode|nan/deepseek-v4-flash", "opencode|nan/qwen4-35b-a3b"]',
+            '["opencode|nan/qwen4-35b-a3b", "opencode|nan/deepseek-v4-flash"]',
         ),
     ]
     assert registry_ops.main(argv) == 0
