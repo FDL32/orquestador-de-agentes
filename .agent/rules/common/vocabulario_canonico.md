@@ -149,6 +149,15 @@ reserva para la familia completa; el artefacto de estrategia de un ticket es
 | `STRATEGY_WOT-<ID>.md` | **Estrategia tecnica del ticket** (opcional). Sustituye al antiguo `PLAN_WT-<ID>.md`. Libera "PLAN" para la familia. Legacy: `PLAN_WP-*`, `PLAN_WT-*`. |
 | `AUDIT_WOT-<ID>.md` | **Criterios de auditoria del ticket.** Solo cambia el prefijo `WT->WOT`. Legacy: `AUDIT_WP-*`, `AUDIT_WT-*`. |
 
+Reglas de numeracion de altas nuevas:
+
+- Un ID de ticket nuevo lleva una sola letra (`WOT-YYYY-NNNx`); nunca se crea
+  una variante de dos o mas letras para ampliar una familia.
+- Si la familia `NNN` agota las letras `[a-z]`, se asigna un `NNN` nuevo,
+  nunca una doble letra.
+- Las filas ya cerradas no se renumeran; las antiguas de dos letras se
+  conservan como historico de solo lectura.
+
 **REGLA: en contextos inter-ticket o inter-repo, usa el ID COMPLETO con prefijo.**
 Referencia cada ticket con su identificador completo `<PREFIJO>-YYYY-NNNx` (p.ej.
 `CTL-2026-008k`, `WOT-2026-020p`, `EXF-2026-007a`) en chat, commits, memoria, backlog,

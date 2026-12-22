@@ -315,7 +315,7 @@ def _ficha_args(cid: str) -> tuple[str, ...]:
 def test_mutation_m01_ficha_no_permitida_rechaza_y_co_emite(tmp_path: Path) -> None:
     """m-01: el valor fuera del vocabulario no puede emitir el recibo."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-161ya"
+    cid = "WOT-2026-961a"
     rc, stdout, stderr = run_emit_recibo_capture(
         repo, *_ficha_args(cid), ficha_text="redactada_por: codex\n"
     )
@@ -407,7 +407,7 @@ def test_m01_to_m05_emit_recibo_applies_c14_and_keeps_bypass_reason(
     for author in ("co", "im"):
         rc_other, stdout_other, stderr_other = run_emit_recibo_capture(
             repo,
-            *_ficha_args(f"WOT-2026-262{author}"),
+            *_ficha_args(f"WOT-2026-262{author[0]}"),
             ficha_text=FICHA_CARRIL_CONFORME.replace(
                 "redactada_por: co", f"redactada_por: {author}"
             ),
@@ -426,7 +426,7 @@ def test_mutation_m02_causas_distintas_en_stderr(tmp_path: Path) -> None:
     messages = []
     for index, (ficha, causa) in enumerate(cases):
         repo = init_repo(tmp_path / str(index))
-        cid = f"WOT-2026-161y{index}"
+        cid = f"WOT-2026-961{'abc'[index]}"
         rc, stdout, stderr = run_emit_recibo_capture(
             repo, *_ficha_args(cid), ficha_text=ficha
         )
@@ -441,7 +441,7 @@ def test_mutation_m02_causas_distintas_en_stderr(tmp_path: Path) -> None:
 def test_mutation_m03_ficha_inexistente_rechaza_sin_stdout(tmp_path: Path) -> None:
     """m-03: la ficha ausente tiene causa explícita y no deja JSON parcial."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-161ym"
+    cid = "WOT-2026-962a"
     rc, stdout, stderr = run_emit_recibo_capture(
         repo, *_ficha_args(cid), create_ficha=False
     )
@@ -480,7 +480,7 @@ def test_mutation_m04_importa_check_ficha_contract_una_vez() -> None:
 def test_mutation_m05_json_identico_con_y_sin_comprobacion(tmp_path: Path) -> None:
     """m-05: contrastar la ficha no cambia el schema ni el JSON del recibo."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-161yn"
+    cid = "WOT-2026-963a"
     args = _ficha_args(cid)
     rc_a, stdout_a, stderr_a = run_emit_recibo_capture(repo, *args)
     rc_b, stdout_b, stderr_b = run_emit_recibo_capture(
@@ -494,7 +494,7 @@ def test_mutation_m05_json_identico_con_y_sin_comprobacion(tmp_path: Path) -> No
 def test_sin_ficha_contrato_emite_aviso_y_json_con_ficha_rota(tmp_path: Path) -> None:
     """El bypass solo advierte por stderr y conserva stdout como JSON puro."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-161yo"
+    cid = "WOT-2026-964a"
     rc, stdout, stderr = run_emit_recibo_capture(
         repo,
         *_ficha_args(cid),
@@ -509,7 +509,7 @@ def test_sin_ficha_contrato_emite_aviso_y_json_con_ficha_rota(tmp_path: Path) ->
 def test_sin_ficha_contrato_conforme_no_emite_aviso(tmp_path: Path) -> None:
     """Una ficha conforme no produce constancia al usar el bypass."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-161yp"
+    cid = "WOT-2026-965a"
     rc, stdout, stderr = run_emit_recibo_capture(
         repo, *_ficha_args(cid), "--sin-ficha-contrato"
     )
@@ -521,7 +521,7 @@ def test_sin_ficha_contrato_conforme_no_emite_aviso(tmp_path: Path) -> None:
 def test_shadow_log_no_se_ejecuta_si_ficha_rechaza(tmp_path: Path) -> None:
     """El rechazo de contrato ocurre antes del efecto secundario shadow."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-161yq"
+    cid = "WOT-2026-966a"
     rc, stdout, stderr = run_emit_recibo_capture(
         repo, *_ficha_args(cid), ficha_text="redactada_por: codex\n"
     )
@@ -543,7 +543,7 @@ def test_ficha_opcion_relativa_y_absoluta_se_resuelven_contra_git_root(
 ) -> None:
     """--ficha manda sobre la ficha derivada: relativa a --git-root o absoluta."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-161yr"
+    cid = "WOT-2026-967a"
     otra = repo / "otra_ficha.md"
     otra.write_text("redactada_por: codex\n", encoding="utf-8")
     # La ficha derivada es conforme: solo --ficha puede producir el rechazo.
@@ -577,7 +577,7 @@ def test_ficha_opcion_relativa_y_absoluta_se_resuelven_contra_git_root(
 def test_ficha_ilegible_rechaza_con_rc2_y_el_bypass_la_degrada(tmp_path: Path) -> None:
     """Una ficha que no es UTF-8 no se puede contrastar: rc 2, o aviso con bypass."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-161ys"
+    cid = "WOT-2026-968a"
     (repo / ".agent" / "collaboration" / f"FICHA_{cid}.md").write_bytes(
         b"redactada_por: co\n\xff\xfe\n"
     )
@@ -852,7 +852,7 @@ def test_contador_del_generador_coincide_con_el_del_guard(tmp_path: Path) -> Non
 def test_m01_out_escribe_exactamente_el_recibo_stdout(tmp_path: Path) -> None:
     """m-01: --out conserva byte a byte la salida previa del generador."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-104ta"
+    cid = "WOT-2026-969a"
     args = (*_ficha_args(cid),)
 
     rc_stdout, stdout, stderr_stdout = run_emit_recibo_capture(repo, *args)
@@ -876,7 +876,7 @@ def test_m01_out_escribe_exactamente_el_recibo_stdout(tmp_path: Path) -> None:
 def test_m02_out_separa_stdout_y_publica_sha256(tmp_path: Path) -> None:
     """m-02: --out deja stdout vacio y el stderr contiene un unico recibo."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-104tb"
+    cid = "WOT-2026-970a"
     out = tmp_path / "recibo-m02.json"
     rc, stdout, stderr = run_emit_recibo_capture(
         repo, *_ficha_args(cid), "--out", str(out)
@@ -892,7 +892,7 @@ def test_m02_out_separa_stdout_y_publica_sha256(tmp_path: Path) -> None:
     assert len(stderr.rstrip("\n").rsplit("sha256=", 1)[-1]) == 64
 
     rc_base, stdout_base, stderr_base = run_emit_recibo_capture(
-        repo, *_ficha_args("WOT-2026-104tc")
+        repo, *_ficha_args("WOT-2026-971a")
     )
     assert rc_base == 0
     assert stderr_base == ""
@@ -903,7 +903,7 @@ def test_m02_out_separa_stdout_y_publica_sha256(tmp_path: Path) -> None:
 def test_m03_run_and_exit_consumes_file_and_not_stdout_json(tmp_path: Path) -> None:
     """m-03: run_and_exit reports rc real; only --out leaves JSON consumible."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-104td"
+    cid = "WOT-2026-972a"
     out = tmp_path / "recibo-m03.json"
     _emit_ficha(repo, cid)
     rc_base, stdout_base, stderr_base = run_emit_recibo_capture(repo, *_ficha_args(cid))
@@ -938,7 +938,7 @@ def test_m03_run_and_exit_consumes_file_and_not_stdout_json(tmp_path: Path) -> N
     assert lines[-1] == "[run-and-exit] exit_code: 0"
     assert json.loads(out.read_text(encoding="utf-8")) == json.loads(stdout_base)
 
-    cid_stdout = "WOT-2026-104te"
+    cid_stdout = "WOT-2026-973a"
     _emit_ficha(repo, cid_stdout)
     control = subprocess.run(
         [
@@ -968,7 +968,7 @@ def test_m03_run_and_exit_consumes_file_and_not_stdout_json(tmp_path: Path) -> N
 def test_m04_out_falla_cerrado_sin_tocar_corpus_ni_ficha(tmp_path: Path) -> None:
     """m-04: colisiones, ficha invalida y --out-json no escriben."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-104tf"
+    cid = "WOT-2026-974a"
 
     cases = [
         ("ficha-no-conforme", 1, {"ficha_text": "redactada_por: codex\n"}),
@@ -1021,7 +1021,7 @@ def test_m04_out_falla_cerrado_sin_tocar_corpus_ni_ficha(tmp_path: Path) -> None
     free_repo = init_repo(tmp_path / "positivo")
     free = tmp_path / "recibo-m04-ok.json"
     rc_ok, stdout_ok, stderr_ok = run_emit_recibo_capture(
-        free_repo, *_ficha_args("WOT-2026-104tg"), "--out", str(free)
+        free_repo, *_ficha_args("WOT-2026-975a"), "--out", str(free)
     )
     assert rc_ok == 0
     assert stdout_ok == ""
@@ -1034,7 +1034,7 @@ def test_m05_out_escritura_atomica_preserva_preexistente_en_error(
 ) -> None:
     """m-05: os.replace fallido conserva el fichero anterior; el control reemplaza."""
     repo = init_repo(tmp_path)
-    cid = "WOT-2026-104th"
+    cid = "WOT-2026-976a"
     out = tmp_path / "recibo-m05.json"
     previous = b"contenido anterior\n"
     out.write_bytes(previous)

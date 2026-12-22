@@ -6783,7 +6783,7 @@ def test_421a_a02_receipt_hint_emits_a_valid_receipt_with_real_row_text(
 ) -> None:
     """The remediation command includes the real row and emits a valid receipt."""
     repo = init_repo(tmp_path / "a02-hint")
-    ticket = "WOT-2026-421ba"
+    ticket = "WOT-2026-421c"
     candidate = row(ticket)
     message_file = _stage_local_admission(repo, ticket, "alta sin recibo\n")
     ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
@@ -7077,3 +7077,323 @@ def test_421a_native_commit_admission_delegates_to_local_function(
 
     assert cpa.native_commit_admission(tmp_path, message_file) == 7
     assert calls == [(tmp_path, message_file)]
+
+
+def test_alta_nueva_rechaza_id_con_mas_de_una_letra(tmp_path: Path, capsys) -> None:
+    """El predicado comun rechaza 2+ letras y conserva 401a como control positivo.
+
+    Before: se preparan IDs de alta nuevos con dos, tres y una letra.
+    During: se validan identidad de recibo y nombre de ficha por sus caminos
+        publicos.
+    After: los IDs invalidos nombran la causa y 401a queda conforme.
+    """
+    for ticket in ("WOT-2026-245aa", "WOT-2026-245ab", "WOT-2026-123aaa"):
+        issues = cba._check_recibo_identity(
+            {
+                "recibo_version": cba.RECIBO_VERSION,
+                "candidato_id": ticket,
+                "candidato_contenido_sha": "sha256",
+            }
+        )
+        assert any(cba.VER_ID_DE_MAS_DE_UNA_LETRA in issue for issue in issues)
+
+    assert (
+        cba._check_recibo_identity(
+            {
+                "recibo_version": cba.RECIBO_VERSION,
+                "candidato_id": "WOT-2026-401a",
+                "candidato_contenido_sha": "sha256",
+            }
+        )
+        == []
+    )
+
+    repo = init_repo(tmp_path / "ficha-check")
+    ficha = repo / ".agent" / "collaboration" / "FICHA_WOT-2026-245aa.md"
+    ficha.write_text(FICHA_CARRIL_CONFORME, encoding="utf-8", newline="\n")
+    assert cba.main(["--git-root", str(repo), "--check-ficha", str(ficha)]) == 1
+    assert cba.VER_ID_DE_MAS_DE_UNA_LETRA in capsys.readouterr().out
+
+
+def test_canon_numeracion_una_letra_y_numero_nuevo_al_agotar() -> None:
+    """El canon explicita una letra, NNN nuevo al agotar y no renumeracion.
+
+    Before: el documento canonico contiene el glosario de tickets.
+    During: se leen las reglas de numeracion de altas nuevas.
+    After: quedan fijadas las tres reglas requeridas por el ticket.
+    """
+    canon = (
+        _REPO_ROOT / ".agent" / "rules" / "common" / "vocabulario_canonico.md"
+    ).read_text(encoding="utf-8")
+    assert "Un ID de ticket nuevo lleva una sola letra" in canon
+    assert "agota las letras `[a-z]`" in canon
+    assert "filas ya cerradas no se renumeran" in canon
+    assert "historico de solo lectura" in canon
+
+
+def test_402a_one_letter_legacy_ids_exact_set() -> None:
+    """La excepcion historica es una lista cerrada y exactamente conocida.
+
+    Before: el guard expone la allowlist historica.
+    During: se compara contra el conjunto cerrado aprobado.
+    After: cualquier ampliacion o perdida de un ID hace fallar este control.
+    """
+    assert (
+        frozenset(
+            {
+                "WOT-2026-059aa",
+                "WOT-2026-059ab",
+                "WOT-2026-070aa",
+                "WOT-2026-146aa",
+                "WOT-2026-146ab",
+                "WOT-2026-146ac",
+                "WOT-2026-239aa",
+                "WOT-2026-239ab",
+                "WOT-2026-387ab",
+            }
+        )
+        == cba.ONE_LETTER_LEGACY_IDS
+    )
+
+
+def test_402a_historic_double_letter_lifecycle_has_no_id_verdict(
+    tmp_path: Path,
+) -> None:
+    """Las altas y bajas de IDs historicos no generan el veredicto de doble letra.
+
+    Before: existe un repositorio temporal con una base anterior a tres altas.
+    During: se anaden 146ab, 146ac y 239ab, despues se eliminan sus filas y se
+        audita el rango completo desde la base original.
+    After: ningun hallazgo del rango tiene ``ID_DE_MAS_DE_UNA_LETRA``; otros
+        veredictos mecanicos, como ``SIN_RECIBO``, siguen siendo posibles.
+    """
+    repo = init_repo(tmp_path / "historic-lifecycle")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    historic_ids = ("WOT-2026-146ab", "WOT-2026-146ac", "WOT-2026-239ab")
+    for ticket in historic_ids:
+        commit_alta(repo, row(ticket), f"alta historica {ticket}")
+
+    backlog = repo / BACKLOG_REL
+    remaining = backlog.read_text(encoding="utf-8")
+    for ticket in historic_ids:
+        remaining = "".join(
+            line for line in remaining.splitlines(keepends=True) if ticket not in line
+        )
+    backlog.write_text(remaining, encoding="utf-8", newline="\n")
+    git(repo, "add", BACKLOG_REL)
+    git(repo, "commit", "-m", "bajas historicas")
+    head = git(repo, "rev-parse", "HEAD").strip()
+
+    _code, _lines, findings = cba.audit_range(
+        repo,
+        base,
+        head,
+        [cba.DEFAULT_BACKLOG, *cba.DEFAULT_ARCHIVES],
+        cutoff_sha="",
+    )
+    assert all(
+        finding.get("veredicto") != cba.VER_ID_DE_MAS_DE_UNA_LETRA
+        for finding in findings
+    )
+
+
+def test_402a_check_commit_local_rejects_new_double_letter_and_keeps_history(
+    tmp_path: Path, capsys
+) -> None:
+    """El camino local distingue alta nueva, edicion historica y reapertura archivada.
+
+    Before: se crean repositorios temporales Git con filas vivas y archivadas.
+    During: se ejecuta la admision local sobre alta, edicion y reapertura.
+    After: solo la alta nueva invalida obtiene el veredicto de doble letra.
+    """
+    invalid = init_repo(tmp_path / "invalid")
+    invalid_message = _stage_local_admission(
+        invalid, "WOT-2026-245aa", "alta doble letra\n"
+    )
+    assert cba.check_commit_local(invalid, invalid_message) == 1
+    assert cba.VER_ID_DE_MAS_DE_UNA_LETRA in capsys.readouterr().out
+
+    valid = init_repo(tmp_path / "valid")
+    valid_message = _stage_local_admission(valid, "WOT-2026-401a", "alta valida\n")
+    valid_message.write_text(
+        _local_valid_receipt_message(valid, "WOT-2026-401a"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert cba.check_commit_local(valid, valid_message) == 0
+    capsys.readouterr()
+
+    edited = init_repo(tmp_path / "edited", backlog_extra=row("WOT-2026-239aa"))
+    backlog = edited / BACKLOG_REL
+    backlog.write_text(
+        backlog.read_text(encoding="utf-8").replace(
+            "ficha de prueba", "titulo editado"
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    git(edited, "add", BACKLOG_REL)
+    edited_message = edited / "COMMIT_MSG"
+    edited_message.write_text("edicion historica\n", encoding="utf-8", newline="\n")
+    assert cba.check_commit_local(edited, edited_message) == 0
+
+    reopened = init_repo(tmp_path / "reopened", archive_extra=row("WOT-2026-239aa"))
+    reopened_message = _stage_local_admission(
+        reopened, "WOT-2026-239aa", "reapertura historica\n"
+    )
+    reopened_message.write_text(
+        _local_valid_receipt_message(reopened, "WOT-2026-239aa"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert cba.check_commit_local(reopened, reopened_message) == 0
+
+
+def test_402a_audit_range_rejects_new_double_letter_but_allows_legacy(tmp_path: Path):
+    """El rango emite el nuevo veredicto solo para IDs nuevos no historicos.
+
+    Before: se preparan dos rangos Git temporales, uno nuevo y uno historico.
+    During: se audita cada rango con y sin recibo coherente.
+    After: el rango nuevo devuelve rc 1 y el ID historico no dispara el
+        veredicto de doble letra.
+    """
+    invalid = init_repo(tmp_path / "range-invalid")
+    invalid_base = git(invalid, "rev-parse", "HEAD").strip()
+    invalid_row = row("WOT-2026-245aa")
+    invalid_receipt = build_recibo(
+        invalid, "WOT-2026-245aa", invalid_row, [backlog_surface(invalid)]
+    )
+    commit_alta(
+        invalid,
+        invalid_row,
+        msg_with_recibo("alta con dos letras", invalid_receipt),
+    )
+    invalid_head = commit_alta(
+        invalid, row("WOT-2026-123aaa"), "alta con tres letras sin recibo"
+    )
+    invalid_code, _invalid_lines, invalid_findings = cba.audit_range(
+        invalid,
+        invalid_base,
+        invalid_head,
+        [cba.DEFAULT_BACKLOG, *cba.DEFAULT_ARCHIVES],
+        cutoff_sha="",
+    )
+    assert invalid_code == 1
+    invalid_ids = {
+        finding.get("candidato_id")
+        for finding in invalid_findings
+        if finding.get("veredicto") == cba.VER_ID_DE_MAS_DE_UNA_LETRA
+    }
+    assert invalid_ids == {"WOT-2026-245aa", "WOT-2026-123aaa"}
+
+    legacy = init_repo(tmp_path / "range-legacy")
+    legacy_base = git(legacy, "rev-parse", "HEAD").strip()
+    legacy_row = row("WOT-2026-059aa")
+    legacy_receipt = build_recibo(
+        legacy, "WOT-2026-059aa", legacy_row, [backlog_surface(legacy)]
+    )
+    legacy_head = commit_alta(
+        legacy,
+        legacy_row,
+        msg_with_recibo("alta historica permitida", legacy_receipt),
+    )
+    legacy_code, _legacy_lines, legacy_findings = cba.audit_range(
+        legacy,
+        legacy_base,
+        legacy_head,
+        [cba.DEFAULT_BACKLOG, *cba.DEFAULT_ARCHIVES],
+        cutoff_sha="",
+    )
+    assert legacy_code == 0
+    assert all(
+        finding.get("veredicto") != cba.VER_ID_DE_MAS_DE_UNA_LETRA
+        for finding in legacy_findings
+    )
+
+
+def test_402a_ticket_cell_window_ignores_dependency_and_prose_mentions() -> None:
+    """Las menciones fuera de las dos celdas de ticket no son altas nuevas.
+
+    Before: se preparan ambos layouts de fila y una mencion en prosa.
+    During: se extraen IDs usando la ventana de celdas del guard.
+    After: solo el ID de la celda Ticket queda como candidato.
+    """
+    assert cba.row_line_ids(
+        "| Media | WOT-2026-401a | depende de WOT-2026-245aa | prosa |"
+    ) == {"WOT-2026-401a"}
+    assert cba.row_line_ids("| WOT-2026-401a | pending | prosa WOT-2026-245aa |") == {
+        "WOT-2026-401a"
+    }
+
+
+def test_402a_emit_recibo_rejects_double_letter_without_json(tmp_path: Path) -> None:
+    """El emisor importa el predicado y conserva un corpus historico sin bloquear 401a.
+
+    Before: se crea un repositorio temporal con un historico archivado y una
+        ficha valida para 401a.
+    During: se invoca el CLI de emision para un ID invalido y uno valido.
+    After: el primero devuelve rc distinto de cero sin stdout y el segundo
+        emite JSON.
+    """
+    root = tmp_path / "emit"
+    ficha_dir = root / ".agent" / "collaboration"
+    archive_dir = ficha_dir / "_archive"
+    archive_dir.mkdir(parents=True)
+    (ficha_dir / "backlog.md").write_text(HEADER, encoding="utf-8")
+    (archive_dir / "backlog_done.md").write_text(
+        HEADER + row("WOT-2026-239aa"), encoding="utf-8"
+    )
+    (ficha_dir / "FICHA_WOT-2026-401a.md").write_text(
+        FICHA_CARRIL_CONFORME, encoding="utf-8"
+    )
+    for git_args in (
+        ["init", "-b", "main"],
+        ["config", "user.email", "builder@example.com"],
+        ["config", "user.name", "Builder Test"],
+        ["add", "."],
+        ["commit", "-m", "base"],
+    ):
+        subprocess.run(
+            ["git", "-C", str(root), *git_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+
+    def emit(ticket: str) -> subprocess.CompletedProcess[str]:
+        """Ejecuta el emisor contra el repositorio temporal.
+
+        Before: ``ticket`` identifica el candidato de la prueba.
+        During: lanza ``backlog_db_compare.py --emit-recibo`` sin mutar el
+            checkout.
+        After: devuelve stdout, stderr y rc del proceso.
+        """
+        return subprocess.run(
+            [
+                sys.executable,
+                str(bdc.__file__),
+                "--emit-recibo",
+                "--git-root",
+                str(root),
+                "--candidato-id",
+                ticket,
+                "--row-text",
+                row(ticket).rstrip("\n"),
+                "--veredicto",
+                "NUEVA",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    rejected = emit("WOT-2026-245aa")
+    assert rejected.returncode != 0
+    assert rejected.stdout == ""
+    assert cba.VER_ID_DE_MAS_DE_UNA_LETRA in rejected.stderr
+
+    accepted = emit("WOT-2026-401a")
+    assert accepted.returncode == 0
+    assert json.loads(accepted.stdout)["candidato_id"] == "WOT-2026-401a"

@@ -262,6 +262,26 @@ CAUSA_CARRIL_FUERA_VOCAB = "carril_fuera_de_vocabulario"
 CAUSA_TABLA_L1_L10_INCOMPLETA = "tabla_l1_l10_incompleta"
 # Forma canonica de id del contrato (requisito F2.1): acepta legacy WP-/WT-.
 ID_RE = re.compile(r"\b[A-Z]{2,6}-\d{4}-\d{2,3}[a-z]{0,2}\b")
+# Patron de admision adicional: ID_RE conserva su frontera historica de hasta
+# dos letras, pero las filas nuevas deben ser detectables tambien cuando el
+# sufijo tiene tres o mas letras.
+_MULTI_LETTER_ID_RE = re.compile(r"\b[A-Z]{2,6}-\d{4}-\d{2,3}[a-z]{2,}\b")
+# Lista cerrada de IDs de dos letras que ya existieron con fila (vivos,
+# archivados o dados de baja); solo eximen de la regla de una letra (una re-alta
+# sigue exigiendo recibo); no se amplia.
+ONE_LETTER_LEGACY_IDS = frozenset(
+    {
+        "WOT-2026-059aa",
+        "WOT-2026-059ab",
+        "WOT-2026-070aa",
+        "WOT-2026-146aa",
+        "WOT-2026-146ab",
+        "WOT-2026-146ac",
+        "WOT-2026-239aa",
+        "WOT-2026-239ab",
+        "WOT-2026-387ab",
+    }
+)
 
 VER_SIN_RECIBO = "SIN_RECIBO"
 VER_WARN_GRANDFATHERED = "WARN_GRANDFATHERED"
@@ -275,6 +295,7 @@ VER_OTRA_RAMA = "ID_EN_OTRA_RAMA"
 VER_PRIMARY_SOURCE_CONFORME = "PRIMARY_SOURCE_CHECK_CONFORME"
 VER_PRIMARY_SOURCE_NO_CONFORME = "PRIMARY_SOURCE_CHECK_NO_CONFORME"
 VER_FAMILIA_DIVERGENTE = "NUMERACION_FAMILIA_DIVERGENTE"
+VER_ID_DE_MAS_DE_UNA_LETRA = "ID_DE_MAS_DE_UNA_LETRA"
 PRIMARY_SOURCE_RETROACTIVE_EXEMPT = frozenset(
     {
         "WOT-2026-231e",
@@ -455,11 +476,62 @@ FAIL_VERDICTS = (
     LENTES_TR_NO_CONFORME,
     VER_PRIMARY_SOURCE_NO_CONFORME,
     VER_FAMILIA_DIVERGENTE,
+    VER_ID_DE_MAS_DE_UNA_LETRA,
 )
 SEMI_FAIL_VERDICTS = (VER_WARN_GRANDFATHERED,)
 SEMANTIC_TIPOS = {"DUPLICADO_DE", "ABSORBE_A", "VINCULADA_A"}
 VALID_PROPUESTA_TIPOS = SEMANTIC_TIPOS | {"NUEVA"}
 RECIBO_VERSION = 1
+
+
+def id_de_mas_de_una_letra(ticket_id: str) -> bool:
+    """Indica si un ID lleva mas de una letra y no es historico amnistiado.
+
+    Before: ``ticket_id`` es el identificador de una fila, ficha o recibo que
+        puede conservar la forma historica de ``ID_RE``.
+    During: aplica el patron especifico de dos o mas letras y consulta la lista
+        cerrada de IDs historicos, sin modificar ``ID_RE``.
+    After: devuelve ``True`` solo para un ID de alta no historica que viola el
+        canon de una sola letra.
+    """
+    return bool(
+        isinstance(ticket_id, str)
+        and _MULTI_LETTER_ID_RE.fullmatch(ticket_id)
+        and ticket_id not in ONE_LETTER_LEGACY_IDS
+    )
+
+
+def _ticket_id_is_recognized(ticket_id: str) -> bool:
+    """Comprueba la forma de ID que el guard puede auditar en una fila.
+
+    Before: ``ticket_id`` procede de una celda de ticket o de un nombre de
+        ficha.
+    During: conserva ``ID_RE`` para IDs historicos de hasta dos letras y anade
+        el patron de dos o mas letras para no perder un sufijo de tres letras.
+    After: devuelve ``True`` cuando el ID puede entrar en el flujo de admision.
+    """
+    return bool(
+        isinstance(ticket_id, str)
+        and (ID_RE.fullmatch(ticket_id) or _MULTI_LETTER_ID_RE.fullmatch(ticket_id))
+    )
+
+
+def _ticket_numbering_message(ticket_id: str) -> str:
+    """Construye la causa accionable para un ID con dos o mas letras.
+
+    Before: ``ticket_id`` satisface ``id_de_mas_de_una_letra``.
+    During: extrae el NNN cuando la forma permite identificar una familia.
+    After: devuelve una causa estable que indica la siguiente letra libre o
+        el uso de un numero nuevo al agotar la familia.
+    """
+    family_match = re.search(r"-(\d{2,3})[a-z]{2,}$", ticket_id)
+    family = family_match.group(1) if family_match is not None else "NNN"
+    return (
+        f"{VER_ID_DE_MAS_DE_UNA_LETRA}: {ticket_id} lleva mas de una letra; "
+        f"ticket relacionado = siguiente letra libre de la familia {family}; "
+        "si la familia esta agotada (z) o no hay familia, numero nuevo"
+    )
+
 
 EXT_RECOUNT_MARKDOWN = "markdown"
 EXT_RECOUNT_LINES = "lines"
@@ -887,7 +959,7 @@ def _ficha_family_and_origin(text: str) -> tuple[str, str]:
 def _ficha_nnn(name: str) -> str | None:
     """Devuelve el NNN de un nombre ``FICHA_<ID>.md`` canónico."""
     match = re.fullmatch(r"FICHA_(.+)\.md", name)
-    if match is None or ID_RE.fullmatch(match.group(1)) is None:
+    if match is None or not _ticket_id_is_recognized(match.group(1)):
         return None
     return match.group(1).rsplit("-", 1)[-1].rstrip("abcdefghijklmnopqrstuvwxyz")
 
@@ -1046,14 +1118,15 @@ def _ficha_id_from_name(name: str) -> str | None:
 
     Before: ``name`` es el nombre de una entrada encontrada en un worktree.
     During: aplica ``fullmatch`` a ``FICHA_<ID>.md`` y vuelve a validar el ID
-        con ``ID_RE`` para conservar la frontera exacta de sufijo.
+        con ``_ticket_id_is_recognized`` para aceptar la frontera historica y
+        detectar tambien sufijos de dos o mas letras.
     After: devuelve el ID completo o ``None`` para cualquier prefijo parcial.
     """
     match = re.fullmatch(r"FICHA_(?P<ticket>.+)\.md", name)
     if match is None:
         return None
     ticket = match.group("ticket")
-    return ticket if ID_RE.fullmatch(ticket) is not None else None
+    return ticket if _ticket_id_is_recognized(ticket) else None
 
 
 def _same_canonical_path(left: Path, right: Path) -> bool:
@@ -1576,6 +1649,15 @@ def _run_ficha_contract_cli(
         autor_lines: list[str] = []
         if for_admission:
             autor_code, autor_lines = check_autor_modelo_admission(text)
+        ticket_code = 0
+        ticket_lines: list[str] = []
+        ficha_ticket_id = _ficha_id_from_name(ficha.name)
+        if ficha_ticket_id is not None and id_de_mas_de_una_letra(ficha_ticket_id):
+            ticket_code = 1
+            ticket_lines = [
+                f"VEREDICTO: {_ticket_numbering_message(ficha_ticket_id)}; "
+                "la ficha no puede representar un alta nueva con doble letra"
+            ]
         family_fichas = {
             path.name: path.read_text(encoding="utf-8")
             for path in sorted(ficha.parent.glob("FICHA_*.md"))
@@ -1596,12 +1678,21 @@ def _run_ficha_contract_cli(
                 *carril_lines,
                 *lens_lines,
                 *autor_lines,
+                *ticket_lines,
                 *family_lines,
                 *collision_lines,
             ]
         )
     )
-    return max(code, carril_code, lens_code, autor_code, family_code, collision_code)
+    return max(
+        code,
+        carril_code,
+        lens_code,
+        autor_code,
+        ticket_code,
+        family_code,
+        collision_code,
+    )
 
 
 def git(repo: Path, *args: str) -> str:
@@ -1666,7 +1757,7 @@ def _sha(data: bytes) -> str:
 
 def canonical_ids(text: str) -> set[str]:
     """Ids con forma canonica en `text` (borde de palabra)."""
-    return set(ID_RE.findall(text))
+    return set(ID_RE.findall(text)) | set(_MULTI_LETTER_ID_RE.findall(text))
 
 
 # Ambos layouts reales del repo ponen `Ticket` en celda 1 o celda 2
@@ -1986,7 +2077,7 @@ def _read_staged_ficha(repo: Path, ficha_relpath: str) -> tuple[str | None, str 
         return None, str(exc)
 
 
-def check_commit_local(
+def check_commit_local(  # noqa: C901
     repo: Path,
     message_file: Path,
     *,
@@ -2033,6 +2124,13 @@ def check_commit_local(
     parsed_receipts = parse_recibos_from_message(commit_message)
     failures: list[str] = []
     for candidate_id in candidate_ids:
+        if id_de_mas_de_una_letra(candidate_id):
+            failures.append(
+                f"VEREDICTO: {_ticket_numbering_message(candidate_id)} para "
+                f"{candidate_id}: las altas nuevas usan una sola letra; no se "
+                "emite recibo para este ID."
+            )
+            continue
         recibo = _recibo_de_candidato(candidate_id, {}, parsed_receipts)
         if recibo is None:
             causa, explicacion = _causa_sin_recibo(parsed_receipts)
@@ -2101,6 +2199,8 @@ def _check_recibo_identity(recibo: dict) -> list[str]:
     cid = recibo.get("candidato_id")
     if not isinstance(cid, str) or not ID_RE.fullmatch(cid):
         issues.append("candidato_id no canonico")
+    if isinstance(cid, str) and id_de_mas_de_una_letra(cid):
+        issues.append(_ticket_numbering_message(cid))
     if not isinstance(recibo.get("candidato_contenido_sha"), str) or not recibo.get(
         "candidato_contenido_sha"
     ):
@@ -3140,6 +3240,20 @@ def _audit_commit(
     findings.extend(_broken_recibo_findings(sha, msg_recibos))
     touched = _touched_paths(repo, sha)
     for raw_id in sorted(nuevos):
+        if id_de_mas_de_una_letra(raw_id):
+            motivo = _ticket_numbering_message(raw_id)
+            lines.append(
+                f"ALTA {raw_id} en {sha[:12]} '{subject}' -> VEREDICTO: {motivo}"
+            )
+            findings.append(
+                {
+                    "commit": sha[:12],
+                    "candidato_id": raw_id,
+                    "veredicto": VER_ID_DE_MAS_DE_UNA_LETRA,
+                    "motivos": [motivo],
+                }
+            )
+            continue
         recibo = _recibo_de_candidato(raw_id, recibo_files, msg_recibos)
         if recibo is None:
             grandfathered = cutoff_sha is not None and _is_ancestor(

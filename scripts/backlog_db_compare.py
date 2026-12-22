@@ -1572,7 +1572,8 @@ def _validate_recibo_arguments(
     During: valida el candidato, separa tipo e ids del veredicto y publica
         cualquier causa de uso en stderr.
     After: devuelve ``candidato_id``, tipo, ids y ``None`` si puede continuar;
-        ante error devuelve la causa ya publicada y rc 2.
+        el rechazo de un ID con dos o mas letras devuelve la causa publicada y
+        rc 1; el resto de errores de argumentos devuelve rc 2.
     """
     candidato_id = args.candidato_id
     if not candidato_id:
@@ -1581,6 +1582,23 @@ def _validate_recibo_arguments(
             file=sys.stderr,
         )
         return None, None, [], 2
+    try:
+        from scripts.check_backlog_admission import (
+            _ticket_numbering_message,
+            id_de_mas_de_una_letra,
+        )
+    except ImportError:  # pragma: no cover - ejecucion directa fuera del motor
+        from check_backlog_admission import (  # type: ignore[no-redef]
+            _ticket_numbering_message,
+            id_de_mas_de_una_letra,
+        )
+    if id_de_mas_de_una_letra(candidato_id):
+        print(
+            f"[db-compare] ERROR: {_ticket_numbering_message(candidato_id)}; "
+            "no se emite JSON ni recibo para un alta nueva invalida.",
+            file=sys.stderr,
+        )
+        return None, None, [], 1
 
     veredicto_raw = args.veredicto
     if not veredicto_raw:
