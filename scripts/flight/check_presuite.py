@@ -1130,6 +1130,7 @@ def _ps6b_observation(  # noqa: C901
     if not sources:
         return 1, f"PS6b FAIL ({identity}): fuentes PS6b ilegibles", 0.0
 
+    prior_red_observation: str | None = None
     for delivery in sources:
         last_run = delivery / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
         history = delivery / ".agent" / "runtime" / "pytest-safe" / "run_history.jsonl"
@@ -1185,11 +1186,11 @@ def _ps6b_observation(  # noqa: C901
         if prior_red and _ps6b_is_prior_ancestor_red(
             tested_sha, current_sha, ancestry_root
         ):
-            return (
-                1,
-                f"rojo conocido anterior sha={tested_sha} tests={len(row_failed)}",
-                0.0,
-            )
+            if prior_red_observation is None:
+                prior_red_observation = (
+                    f"rojo conocido anterior sha={tested_sha} tests={len(row_failed)}"
+                )
+            continue
         log_failed = [
             line.split()[1]
             for line in log_text.splitlines()
@@ -1209,8 +1210,9 @@ def _ps6b_observation(  # noqa: C901
             )
         if row.get("exit_code") != 0:
             return 1, f"PS6b FAIL ({identity}): fila canónica no verde", 0.0
-        return 0, f"GREEN: {identity}; fila canónica y last-run.log coinciden", 0.0
-    return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
+    if prior_red_observation is not None:
+        return 1, prior_red_observation, 0.0
+    return 0, f"GREEN: {identity}; fila canónica y last-run.log coinciden", 0.0
 
 
 def _ps6b_is_prior_ancestor_red(

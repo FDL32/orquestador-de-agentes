@@ -3716,6 +3716,169 @@ def test_ps6c_keeps_non_ancestor_red_fail_closed(tmp_path, monkeypatch):
     assert "rojo conocido no resuelto" in text
 
 
+@pytest.mark.parametrize("source_order", [("prior", "current"), ("current", "prior")])
+def test_ps6b_evaluates_later_current_sha_red_after_prior_red(
+    tmp_path, monkeypatch, source_order
+):
+    """A later red for the current SHA must override an earlier ancestor red."""
+    prior_dir = tmp_path / "prior"
+    current_dir = tmp_path / "current"
+    _write_ps6b_source(
+        prior_dir,
+        sha="a" * 40,
+        started="prior-start",
+        finished="prior-finish",
+        failed=["tests/test_red.py::test_prior"],
+        log_failed=[],
+    )
+    _write_ps6b_source(
+        current_dir,
+        sha="b" * 40,
+        started="current-start",
+        finished="current-finish",
+        failed=[
+            "tests/test_red.py::test_current",
+            "tests/test_red.py::test_current_two",
+        ],
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_ps6b_is_prior_ancestor_red",
+        lambda tested, *_: tested == "a" * 40,
+    )
+    state = {
+        "ps6b_sources": [
+            {"delivery_tree": {"motor": str(locals()[f"{name}_dir"])}}
+            for name in source_order
+        ]
+    }
+
+    rc, text, _ = check_presuite._ps6b_observation(
+        state, current_sha="b" * 40, ancestry_root=tmp_path
+    )
+
+    assert rc == 1
+    assert "rojo conocido no resuelto" in text
+    assert ": 2 tests" in text
+
+
+def test_ps6b_later_ill_readable_source_overrides_prior_red(tmp_path, monkeypatch):
+    """A registered unreadable source must override a tolerated ancestor red."""
+    prior_dir = tmp_path / "prior"
+    _write_ps6b_source(
+        prior_dir,
+        sha="a" * 40,
+        started="prior-start",
+        finished="prior-finish",
+        failed=["tests/test_red.py::test_prior"],
+        log_failed=[],
+    )
+    monkeypatch.setattr(check_presuite, "_ps6b_is_prior_ancestor_red", lambda *_: True)
+    state = {
+        "ps6b_sources": [
+            {"delivery_tree": {"motor": str(prior_dir)}},
+            {"delivery_tree": {"motor": str(tmp_path / "missing")}},
+        ]
+    }
+
+    rc, text, _ = check_presuite._ps6b_observation(state)
+
+    assert rc == 1
+    assert "fuente ilegible" in text
+
+
+def test_ps6b_two_prior_reds_keep_ps6c_non_blocking(tmp_path, monkeypatch):
+    """Multiple tolerated ancestor reds remain a non-blocking PS6c result."""
+    sources = []
+    for index, sha in enumerate(("a" * 40, "b" * 40)):
+        source = tmp_path / f"prior-{index}"
+        _write_ps6b_source(
+            source,
+            sha=sha,
+            started=f"start-{index}",
+            finished=f"finish-{index}",
+            failed=[f"tests/test_red.py::test_{index}"],
+            log_failed=[],
+        )
+        sources.append({"delivery_tree": {"motor": str(source)}})
+    monkeypatch.setattr(
+        check_presuite,
+        "_ps6b_is_prior_ancestor_red",
+        lambda tested, *_: tested in {"a" * 40, "b" * 40},
+    )
+    monkeypatch.setattr(
+        check_presuite, "_ps0a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *args: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda *_: "range")
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        check_presuite, "_run_precommit_prepush", lambda *_: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_receipt_verify",
+        lambda *args, **kwargs: type("R", (), {"ok": True, "reason": "ok"})(),
+    )
+    monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite, "_ps6a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps10_observation", lambda *_: (0, "ok", 0.0))
+
+    observations = check_presuite._step_commands(
+        "motor",
+        tmp_path,
+        ROOT,
+        "c" * 40,
+        state={"ps6b_sources": sources},
+    )
+
+    assert observations["PS6b"][0] == 1
+    assert observations["PS6b"][1].startswith("rojo conocido anterior")
+    assert observations["PS6c"][0] == 0
+
+
+def test_ps6b_is_prior_ancestor_red_real_git_cases(tmp_path):
+    """The ancestry exception is fail-closed for every SHA boundary."""
+    repo = _init_repo(tmp_path / "repo")
+    ancestor = _git(repo, "rev-parse", "HEAD")
+    (repo / "file.txt").write_text("next\n", encoding="utf-8")
+    _git(repo, "add", "file.txt")
+    _git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "next",
+    )
+    current = _git(repo, "rev-parse", "HEAD")
+
+    assert check_presuite._ps6b_is_prior_ancestor_red(ancestor, current, repo)
+    assert not check_presuite._ps6b_is_prior_ancestor_red(current, ancestor, repo)
+    assert not check_presuite._ps6b_is_prior_ancestor_red(current, current, repo)
+    assert not check_presuite._ps6b_is_prior_ancestor_red("f" * 40, current, repo)
+    assert not check_presuite._ps6b_is_prior_ancestor_red("not-a-sha", current, repo)
+    assert not check_presuite._ps6b_is_prior_ancestor_red(ancestor, current, None)
+
+
 def test_close_pipeline_records_prior_delivery_trees_once(tmp_path):
     """m-29: el state nuevo conserva solo delivery trees de pipelines anteriores."""
     old = tmp_path / ".agent" / "runtime" / "pipeline_close" / "old"
