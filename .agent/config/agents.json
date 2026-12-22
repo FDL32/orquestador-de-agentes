@@ -1002,6 +1002,17 @@
       "backend_key": "BA253",
       "repo_scope": "destino"
     },
+    "challenger_claude_opus": {
+      "backend": "claude",
+      "lens_class": "texto",
+      "channel": "agent",
+      "model": "claude-opus-5-6",
+      "context": "diff-o-artefacto-publico",
+      "write": false,
+      "data_sensitivity": "public",
+      "backend_key": "BA281",
+      "repo_scope": "destino"
+    },
     "challenger_codex_sol_cli": {
       "backend": "codex",
       "lens_class": "texto",
@@ -2079,6 +2090,32 @@
         ],
         "nivel_max": "alto"
       },
+      "BA281": {
+        "backend": "claude",
+        "lens_class": "texto",
+        "model": "claude-opus-5-6",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Anthropic",
+        "family": "claude",
+        "tier": "full",
+        "generation": 1,
+        "variant": "opus-5-6",
+        "nivel": "base",
+        "esfuerzo": "medio",
+        "acceso": "cuenta_propia",
+        "presupuesto": "suscripcion_claude",
+        "limite": null,
+        "uso_maximo": "premium",
+        "nivel_decidido_por": "decision del usuario 2026-12-22 (messageId a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b): claude-opus-5-6 para co y supervisora; ampliacion: dalo de alta para todo, tambien como lente",
+        "niveles": [
+          "base",
+          "medio",
+          "alto",
+          "premium"
+        ],
+        "nivel_max": "premium"
+      },
       "BA252": {
         "backend": "claude",
         "lens_class": "texto",
@@ -2891,7 +2928,8 @@
           "BA151",
           "BA261",
           "BA268",
-          "BA06"
+          "BA06",
+          "BA281"
         ],
         "min_distinct": 2,
         "policy": "declared",
@@ -3432,6 +3470,19 @@
           "familia": "claude",
           "nivel": "medio",
           "instanceId": "claudeAgent",
+          "model": "claude-opus-5-6",
+          "effort": "medium",
+          "cuenta": "brabander",
+          "registro_backend_key": "BA281",
+          "orden": {
+            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
+          }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-6",
           "effort": "medium",
           "cuenta": "brabander",
@@ -3507,6 +3558,19 @@
     },
     "supervisora": {
       "candidatos": [
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "alto",
+          "instanceId": "claudeAgent",
+          "model": "claude-opus-5-6",
+          "effort": "medium",
+          "cuenta": "brabander",
+          "registro_backend_key": "BA281",
+          "orden": {
+            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
+          }
+        },
         {
           "tipo": "t3_session",
           "familia": "claude",
@@ -3605,6 +3669,19 @@
           "orden": {
             "messageId": "501c816d-0d87-453a-aa44-c533d017bf8a"
           }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
+          "model": "claude-opus-5-6",
+          "effort": "medium",
+          "cuenta": "brabander",
+          "registro_backend_key": "BA281",
+          "orden": {
+            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
+          }
         }
       ],
       "nivel": "medio",
@@ -3683,6 +3760,19 @@
           "orden": {
             "messageId": "2d4c5729-cef1-488e-a5b2-727cac2d3690"
           }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
+          "model": "claude-opus-5-6",
+          "effort": "medium",
+          "cuenta": "brabander",
+          "registro_backend_key": "BA281",
+          "orden": {
+            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
+          }
         }
       ],
       "nivel": "medio",
@@ -3746,6 +3836,19 @@
           "orden": {
             "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
           }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
+          "model": "claude-opus-5-6",
+          "effort": "medium",
+          "cuenta": "brabander",
+          "registro_backend_key": "BA281",
+          "orden": {
+            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
+          }
         }
       ],
       "nivel": "medio",
@@ -3808,6 +3911,19 @@
           "cuenta": "alvarovans",
           "orden": {
             "messageId": "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
+          }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
+          "model": "claude-opus-5-6",
+          "effort": "medium",
+          "cuenta": "brabander",
+          "registro_backend_key": "BA281",
+          "orden": {
+            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
           }
         }
       ],
@@ -3986,6 +4102,12 @@
           "orden": {
             "messageId": "dd80b3fc-537d-4857-a5ee-f30c06513973"
           }
+        },
+        {
+          "backend_key": "BA281",
+          "orden": {
+            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
+          }
         }
       ],
       "nivel": "medio",
@@ -4045,6 +4167,19 @@
           "backend_key": "BA261",
           "orden": {
             "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
+          }
+        },
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "medio",
+          "instanceId": "claudeAgent",
+          "model": "claude-opus-5-6",
+          "effort": "medium",
+          "cuenta": "brabander",
+          "registro_backend_key": "BA281",
+          "orden": {
+            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
           }
         }
       ],

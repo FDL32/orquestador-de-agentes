@@ -501,7 +501,7 @@ def test_real_im_and_tr_mothers_accept_real_launch_headers(tmp_path):
             {
                 "modelSelection": {
                     "instanceId": "claudeAgent",
-                    "model": "claude-sonnet-5-6",
+                    "model": "claude-opus-5-6",
                 },
                 "title": "CELDA puesto=co familia_autor=ninguna",
             },

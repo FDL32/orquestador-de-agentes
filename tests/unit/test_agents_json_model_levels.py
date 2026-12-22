@@ -65,6 +65,7 @@ def test_schema_v2_has_complete_active_classification_and_flat_usage_table():
         ("claude-haiku-5-5", "anthropic_api", "medio", "externo_pago"),
         ("claude-sonnet-5-5", "anthropic_api", "alto", "externo_pago"),
         ("claude-sonnet-5-6", "anthropic_api", "alto", "externo_pago"),
+        ("claude-opus-5-6", "claude", "base", "cuenta_propia"),
         ("claude-sonnet-5", "claude", "medio", "cuenta_propia"),
     ],
 )

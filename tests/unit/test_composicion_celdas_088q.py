@@ -591,7 +591,7 @@ def test_q18_ba261_nivel_medio_y_orden_triador_229k():
     )
 
     triador = assignments["tr.triador"]
-    assert len(triador["candidatos"]) == 5
+    assert len(triador["candidatos"]) == 6
     assert triador["candidatos"][0] == {
         "tipo": "t3_session",
         "familia": "claude",
@@ -640,7 +640,7 @@ def test_q18_ba261_nivel_medio_y_orden_triador_229k():
         "salto": 170000,
         "salida_max": 32000,
     }
-    assert len(backend_keys) == 84
+    assert len(backend_keys) == 85
     assert sum("contexto" in value for value in backend_keys.values()) == 1
 
     mutated = copy.deepcopy(ba261)
