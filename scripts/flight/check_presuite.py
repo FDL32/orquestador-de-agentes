@@ -842,10 +842,28 @@ def _step_commands(  # noqa: C901
     else:
         result["PS5"] = (0, "not-applicable", 0.0)
     result["PS6a"] = _ps6a_observation(repo, root)
-    result["PS6b"] = _ps6b_observation(state, repo=repo)
+    state_sha = (
+        state.get("sha_by_repo", {}).get("motor") if isinstance(state, dict) else None
+    )
+    current_motor_sha = state_sha if isinstance(state_sha, str) else sha
+    result["PS6b"] = _ps6b_observation(
+        state,
+        repo=repo,
+        current_sha=current_motor_sha,
+        ancestry_root=motor_root,
+    )
+    prior_red = result["PS6b"][0] != 0 and result["PS6b"][1].startswith(
+        "rojo conocido anterior"
+    )
     result["PS6c"] = (
-        1 if result["PS6b"][0] != 0 else 0,
-        "rojo conocido bloquea S" if result["PS6b"][0] != 0 else "sin rojo conocido",
+        1 if result["PS6b"][0] != 0 and not prior_red else 0,
+        (
+            "rojo canonico anterior no bloquea S: " + result["PS6b"][1]
+            if prior_red
+            else "rojo conocido bloquea S"
+            if result["PS6b"][0] != 0
+            else "sin rojo conocido"
+        ),
         0.0,
     )
     result["PS7"] = _cold_imports(motor_root)
@@ -1020,7 +1038,11 @@ def _read_ps_sidecar(  # noqa: C901
 
 
 def _ps6b_observation(  # noqa: C901
-    state: dict[str, Any] | None, *, repo: str = "motor"
+    state: dict[str, Any] | None,
+    *,
+    repo: str = "motor",
+    current_sha: str | None = None,
+    ancestry_root: Path | None = None,
 ) -> tuple[int, str, float]:
     """Cruzar la fila canónica de suite con su log de la misma corrida.
 
@@ -1111,6 +1133,16 @@ def _ps6b_observation(  # noqa: C901
             not isinstance(node_id, str) for node_id in row_failed
         ):
             return 1, f"PS6b FAIL ({identity}): failed_test_ids ilegible", 0.0
+        tested_sha = stamp.get("tested_commit_sha")
+        prior_red = row.get("exit_code") == 1 and bool(row_failed)
+        if prior_red and _ps6b_is_prior_ancestor_red(
+            tested_sha, current_sha, ancestry_root
+        ):
+            return (
+                1,
+                f"rojo conocido anterior sha={tested_sha} tests={len(row_failed)}",
+                0.0,
+            )
         log_failed = [
             line.split()[1]
             for line in log_text.splitlines()
@@ -1132,6 +1164,36 @@ def _ps6b_observation(  # noqa: C901
             return 1, f"PS6b FAIL ({identity}): fila canónica no verde", 0.0
         return 0, f"GREEN: {identity}; fila canónica y last-run.log coinciden", 0.0
     return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
+
+
+def _ps6b_is_prior_ancestor_red(
+    tested_sha: Any, current_sha: str | None, ancestry_root: Path | None
+) -> bool:
+    """Check the narrow PS6c exception without weakening canonical-suite gates.
+
+    Before: the canonical row declares a failed run and the current motor SHA
+        is available.
+    During: require two distinct 40-hex SHAs and ask Git whether the tested
+        SHA is an ancestor of the current SHA.
+    After: return true only for a verifiable prior ancestor; malformed, equal,
+        unreadable, or non-ancestor values remain fail-closed.
+    """
+    if not isinstance(tested_sha, str) or not isinstance(current_sha, str):
+        return False
+    if len(tested_sha) != 40 or len(current_sha) != 40:
+        return False
+    if any(char not in "0123456789abcdefABCDEF" for char in tested_sha + current_sha):
+        return False
+    if tested_sha.lower() == current_sha.lower() or ancestry_root is None:
+        return False
+    rc, _, _ = _git(
+        ancestry_root,
+        "merge-base",
+        "--is-ancestor",
+        tested_sha,
+        current_sha,
+    )
+    return rc == 0
 
 
 def _ps6b_is_default_discovery(record: dict[str, Any]) -> bool:

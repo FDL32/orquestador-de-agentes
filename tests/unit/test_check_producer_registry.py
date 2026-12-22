@@ -339,7 +339,7 @@ def test_m15_wired_via_declared_by_239d_without_this_ficha_touching_policy() -> 
         encoding="utf-8"
     )
     assert "check_producer_registry" in policy_text
-    assert "close_pipeline.py:758" in policy_text
+    assert "close_pipeline.py:852" in policy_text
     wiring = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "check_guard_wiring.py")],
         cwd=ROOT,

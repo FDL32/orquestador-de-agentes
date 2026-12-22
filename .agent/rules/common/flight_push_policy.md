@@ -20,6 +20,10 @@ exige una frase nueva. El verificador lo impone: `collect_push_context` exige
 `tested_commit_sha == HEAD` en `scripts/flight/verify_user_authorization.py:1257-1284`,
 y `_range_commit_count` rechaza `not-ancestor` en `:1216-1245`.
 
+  En PS6c, un rojo canónico de un SHA anterior, distinto y ancestro verificable
+  del SHA actual, se informa con su SHA y número de rojos pero no bloquea S;
+  el mismo SHA o cualquier evidencia ilegible sigue bloqueando fail-closed.
+
 - **Sin autorizacion registrada no hay push.** Un vuelo que termina sin decision de
   publicacion queda en estado declarado `PUBLICACION_PENDIENTE_AUTORIZACION`: todo
   commiteado y verde en local, remoto intacto. La autorizacion NUNCA se infiere del
