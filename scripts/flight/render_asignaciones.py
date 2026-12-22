@@ -16,6 +16,9 @@ DEFAULT_HOOK = ROOT / ".agent" / "hooks" / "session_start_hook.py"
 DEFAULT_MEMORY = ROOT / "scripts" / "memory_context.py"
 _BEGIN_RE = re.compile(rb"ASIGNACIONES:BEGIN(?: sha=([0-9a-fA-F]{16}))?")
 _END = b"ASIGNACIONES:END"
+# El bloque se inyecta en cada sesion y tiene presupuesto: muestra los primeros
+# candidatos y cuenta el resto. La cadena completa vive en agents.json.
+MAX_CANDIDATOS_VISIBLES = 4
 
 
 def _resolver():
@@ -51,7 +54,7 @@ def _common_refuge(asignaciones, resolver):
 
 
 def render_block(asignaciones, backend_keys):
-    """Before: asignaciones y backends cumplen el contrato. During: compone la vista determinista. After: devuelve el bloque compacto."""
+    """Before: asignaciones y backends cumplen el contrato. During: compone la vista determinista. After: devuelve el bloque compacto, con las reservas que exceden MAX_CANDIDATOS_VISIBLES contadas como +k."""
     resolver = _resolver()
     lines = ["**Asignaciones del vuelo**:"]
     common_refuge_data = _common_refuge(asignaciones, resolver)
@@ -67,9 +70,14 @@ def render_block(asignaciones, backend_keys):
             if resolver.is_pendiente(data, candidate):
                 label += " PENDIENTE"
             candidates.append(label)
-        candidate_text = ">".join(candidates)
+        ocultos = len(candidates) - MAX_CANDIDATOS_VISIBLES
+        candidate_text = ">".join(candidates[:MAX_CANDIDATOS_VISIBLES])
+        if ocultos > 0:
+            candidate_text += f">+{ocultos}"
         lines.append(f"- {post}[{data['nivel']}]:{candidate_text}")
-    lines.append("cambio:edita candidatos;render_asignaciones.py --apply.")
+    lines.append(
+        "cambio:edita candidatos;render_asignaciones.py --apply. +k:reservas en agents.json."
+    )
     lines.append("no derivados:role_models/role_assignments reservados.")
     return "\n".join(lines)
 

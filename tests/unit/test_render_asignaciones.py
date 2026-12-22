@@ -398,7 +398,7 @@ def test_mutation_bootstrap_without_block_fails(tmp_path):
 
 
 def test_render_block_is_deterministic_and_bounded():
-    """Before: hay una declaracion real. During: renderiza dos veces. After: bytes deterministas y <= 2600 caracteres."""
+    """Before: hay una declaracion real. During: renderiza dos veces. After: bytes deterministas y <= 2100 caracteres."""
     render = _load(RENDER_PATH, "render_size")
     document = json.loads(
         (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
@@ -418,9 +418,37 @@ def test_render_block_is_deterministic_and_bounded():
     # Subida a 2100 por orden 295188af (2026-12-08): la celda TR invertida
     # lleva a Codex en dos cuentas como revisor y DeepSeek flash escritor; el
     # tamano real es 2026, margen deliberado para no fijar un umbral en meseta.
-    # Subida a 2600 por orden a6fd33ea (2026-12-22): Sonnet 5.6 encabeza IM/TR y
-    # Opus 5.6 entra en co, supervisora y como ultima reserva; tamano real 2478.
-    assert len(block) <= 2600
+    # 2026-12-22: la cota NO sube con las altas de Sonnet 5.6 y Opus 5.6; el
+    # render compacta las reservas a partir de MAX_CANDIDATOS_VISIBLES.
+    assert len(block) <= 2100
+
+
+def test_render_block_counts_hidden_reserves_without_losing_any():
+    """Before: la declaracion real tiene puestos largos y cortos. During: compara cada linea con sus candidatos. After: visibles + k == total y solo se compacta lo que excede."""
+    render = _load(RENDER_PATH, "render_hidden_reserves")
+    document = json.loads(
+        (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    assignments = document["asignaciones"]
+    block = render.render_block(
+        assignments, document["ensemble_registry"]["backend_keys"]
+    )
+    visible = render.MAX_CANDIDATOS_VISIBLES
+    compacted = 0
+    for line in block.splitlines():
+        if not line.startswith("- "):
+            continue
+        post = line[2:].split("[", 1)[0]
+        total = len(assignments[post]["candidatos"])
+        parts = line.split(">")
+        if total > visible:
+            assert parts[-1] == f"+{total - visible}"
+            assert len(parts) == visible + 1
+            compacted += 1
+        else:
+            assert len(parts) == total
+            assert not parts[-1].startswith("+")
+    assert compacted > 0
 
 
 def test_run_asignaciones_check_wiring_with_fixture(tmp_path, monkeypatch):
@@ -504,7 +532,7 @@ def test_contexto_in_backend_keys_does_not_change_rendered_surfaces(tmp_path):
         contextual["asignaciones"], contextual["ensemble_registry"]["backend_keys"]
     )
     assert contextual_block == original_block
-    assert len(contextual_block) <= 2600
+    assert len(contextual_block) <= 2100
     assert render.main(["--check", "--agents-json", str(context_path)]) == 0
 
 
