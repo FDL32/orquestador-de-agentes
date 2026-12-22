@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,9 @@ COLD_IMPORT_MODULES = (
     "scripts.flight.verify_user_authorization",
 )
 MIN_FREE_DISK_BYTES = 100 * 1024 * 1024
+# 3600 s is 2.2x the longest measured PS step (1615 s) in the 2026-12-22
+# snapshot; it leaves margin without turning a slow but valid step into FAIL.
+STEP_TIMEOUT_S = 3600
 PS6B_NO_SOURCE_MESSAGE = (
     "NO_VERIFICABLE WARN: no hay fuente PS6b anterior; K-delta no verificable"
 )
@@ -127,6 +131,129 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _kill_process_tree(process: subprocess.Popen[bytes]) -> bool:
+    """Before: ``process`` is the direct child of a timed-out bounded run.
+    During: request termination of that child and every descendant, using the
+        platform tree primitive and never an unbounded wait.
+    After: return whether the tree termination request was accepted.
+    """
+    if os.name == "nt":
+        try:
+            taskkill = (
+                Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+                / "System32"
+                / "taskkill.exe"
+            )
+            result = subprocess.run(  # noqa: S603
+                [str(taskkill), "/T", "/F", "/PID", str(process.pid)],
+                capture_output=True,
+                check=False,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        try:
+            process.kill()
+        except OSError:
+            return False
+        return False
+    return True
+
+
+def _decode_bounded_output(data: bytes, encoding: str, errors: str) -> str:
+    """Before: ``data`` is one captured child stream.
+    During: decode with the caller contract and normalize all common line
+        endings to the same form as ``subprocess`` text mode.
+    After: return deterministic textual output, including replacement chars
+        when the caller requested ``errors='replace'``.
+    """
+    return (
+        data.decode(encoding, errors=errors).replace("\r\n", "\n").replace("\r", "\n")
+    )
+
+
+def run_bounded(
+    argv: list[str],
+    *,
+    cwd: Path,
+    timeout_s: float,
+    encoding: str,
+    errors: str,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Before: ``argv`` identifies a child process with a finite timeout.
+    During: capture both streams in temporary files, wait only for the direct
+        child, and terminate its process tree when the bound expires.
+    After: return a CompletedProcess-compatible result with decoded output;
+        timeout returns rc 124, marks ``timed_out`` and retains every byte
+        written before the cut; a child that exits with rc 124 is not marked.
+    """
+    with (
+        tempfile.TemporaryFile() as stdout_file,
+        tempfile.TemporaryFile() as stderr_file,
+    ):
+        popen_kwargs: dict[str, object] = {
+            "cwd": cwd,
+            "env": env,
+            "stdout": stdout_file,
+            "stderr": stderr_file,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+        process = subprocess.Popen(argv, **popen_kwargs)  # noqa: S603
+        timed_out = False
+        tree_requested = True
+        child_confirmed_dead = True
+        try:
+            process.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            tree_requested = _kill_process_tree(process)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child_confirmed_dead = False
+        except BaseException:
+            with suppress(BaseException):
+                _kill_process_tree(process)
+            with suppress(BaseException):
+                process.wait(timeout=10)
+            raise
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        stdout = _decode_bounded_output(stdout_file.read(), encoding, errors)
+        stderr = _decode_bounded_output(stderr_file.read(), encoding, errors)
+        if not timed_out:
+            completed = subprocess.CompletedProcess(
+                argv, process.returncode, stdout, stderr
+            )
+            completed.timed_out = False
+            return completed
+
+        details = []
+        if not tree_requested:
+            details.append("muerte del arbol no confirmada")
+        if not child_confirmed_dead:
+            details.append("muerte del hijo no confirmada")
+        if not stdout and not stderr:
+            details.append("sin salida parcial")
+        else:
+            details.append("salida parcial conservada")
+        command = " ".join(str(part) for part in argv)
+        message = f"TIMEOUT tras {timeout_s:g} s: {command} ({'; '.join(details)})"
+        prefix = "" if (stdout + stderr).endswith("\n") else "\n"
+        stderr = f"{stderr}{prefix}{message}\n"
+        completed = subprocess.CompletedProcess(argv, 124, stdout, stderr)
+        completed.timed_out = True
+        return completed
+
+
 def _run(
     argv: list[str], cwd: Path, env: dict[str, str] | None = None
 ) -> tuple[int, str, float]:
@@ -137,15 +264,13 @@ def _run(
     """
     started = time.monotonic()
     try:
-        result = subprocess.run(  # noqa: S603
+        result = run_bounded(
             argv,
             cwd=cwd,
             env=env,
-            capture_output=True,
-            text=True,
+            timeout_s=STEP_TIMEOUT_S,
             encoding="utf-8",
             errors="replace",
-            check=False,
         )
     except OSError as exc:
         return 127, str(exc), time.monotonic() - started

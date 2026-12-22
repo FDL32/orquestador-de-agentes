@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import hashlib
 import importlib.util
 import itertools
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -19,6 +24,74 @@ from scripts.install_agent_system import write_motor_destination_link
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Before: ``pid`` is a process started by the current test.
+    During: query its state without sending a probe signal on Windows.
+    After: return whether the process is still active.
+    """
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        exit_code = ctypes.c_ulong()
+        try:
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _terminate_pid(pid: int) -> None:
+    """Before: ``pid`` belongs to a child started by this test.
+    During: terminate that exact PID using a platform-specific primitive.
+    After: return after requesting termination, without name-based killing.
+    """
+    if sys.platform == "win32":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x0001, False, pid)
+        if not handle:
+            return
+        try:
+            kernel32.TerminateProcess(handle, 1)
+        finally:
+            kernel32.CloseHandle(handle)
+        return
+    with suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+
+
+def _read_pid(path: Path) -> int | None:
+    """Before: a helper child may have written one PID file.
+    During: read and validate the decimal PID if the file is complete.
+    After: return the PID or ``None`` while the child is still starting.
+    """
+    try:
+        value = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return None
+    return int(value) if value.isdigit() else None
+
+
+def _cleanup_pids(*paths: Path) -> None:
+    """Before: PID files identify only processes created by the test.
+    During: terminate each still-active PID directly.
+    After: no named process-wide kill is attempted.
+    """
+    for path in paths:
+        pid = _read_pid(path)
+        if pid is not None and _pid_is_alive(pid):
+            _terminate_pid(pid)
 
 
 def test_e01_run_replaces_invalid_stdout_bytes_without_losing_text(tmp_path):
@@ -110,10 +183,41 @@ def test_e04_run_concatenates_streams_and_writes_complete_evidence(tmp_path):
     assert evidence == output
 
 
+def test_p29_e09_run_oserror_is_127_with_diagnostic(tmp_path, monkeypatch):
+    """Before: process creation can fail at the bounded seam.
+    During: make that failure explicit for ``_run``.
+    After: return rc 127 and the original diagnostic without raising.
+    """
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("subprocess unavailable")
+
+    monkeypatch.setattr(check_presuite, "run_bounded", unavailable)
+    rc, output, duration = check_presuite._run(["synthetic"], tmp_path)
+
+    assert rc == 127
+    assert "subprocess unavailable" in output
+    assert duration >= 0
+
+
+def test_p29_e09_real_run_bounded_oserror_is_127(tmp_path):
+    """Before: an executable may be absent at the real bounded seam.
+    During: invoke ``_run`` without replacing ``run_bounded``.
+    After: return rc 127 when process creation raises ``OSError``.
+    """
+    missing = tmp_path / "missing-executable"
+
+    rc, output, duration = check_presuite._run([str(missing)], tmp_path)
+
+    assert rc == 127
+    assert output
+    assert duration >= 0
+
+
 def test_e05_every_check_presuite_subprocess_capture_has_exact_encoding_contract():
-    """Before: ``check_presuite.py`` contains subprocess captures.
-    During: inspect every ``subprocess.run`` call in its source AST.
-    After: each capture specifies the exact UTF-8 replacement contract.
+    """Before: ``_run`` must use the bounded subprocess boundary.
+    During: inspect its call-site contract in the source AST.
+    After: the call keeps UTF-8 replacement and a real timeout argument.
     """
     source = (ROOT / "scripts" / "flight" / "check_presuite.py").read_text(
         encoding="utf-8"
@@ -123,19 +227,367 @@ def test_e05_every_check_presuite_subprocess_capture_has_exact_encoding_contract
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "run"
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "subprocess"
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "run_bounded"
     ]
 
-    assert captures
-    for capture in captures:
-        kwargs = {keyword.arg: keyword.value for keyword in capture.keywords}
-        assert isinstance(kwargs.get("encoding"), ast.Constant)
-        assert kwargs["encoding"].value == "utf-8"
-        assert isinstance(kwargs.get("errors"), ast.Constant)
-        assert kwargs["errors"].value == "replace"
+    assert len(captures) == 1
+    capture = captures[0]
+    kwargs = {keyword.arg: keyword.value for keyword in capture.keywords}
+    assert isinstance(kwargs.get("encoding"), ast.Constant)
+    assert kwargs["encoding"].value == "utf-8"
+    assert isinstance(kwargs.get("errors"), ast.Constant)
+    assert kwargs["errors"].value == "replace"
+    assert isinstance(kwargs.get("timeout_s"), ast.Name)
+    assert kwargs["timeout_s"].id == "STEP_TIMEOUT_S"
+
+
+def test_p29_e05_run_real_bounded_normalizes_cr_and_replaces_invalid_utf8(
+    tmp_path,
+):
+    """Before: ``_run`` receives output from a real short-lived child.
+    During: compare CRLF and lone-CR streams containing invalid UTF-8 bytes.
+    After: both forms preserve rc and normalize to the same replacement text.
+    """
+    payloads = (r"uno\r\ndos\rfin\xe9\x81", r"uno\rdos\rfin\xe9\x81")
+    results = []
+    for payload in payloads:
+        code = f"import sys; sys.stdout.buffer.write(b'{payload}'); sys.exit(7)"
+        results.append(check_presuite._run([sys.executable, "-c", code], tmp_path)[:2])
+
+    expected = "uno\ndos\nfin\ufffd"
+    assert results == [(7, expected), (7, expected)]
+
+
+def test_p29_e01_no_direct_subprocess_capture_outside_bounded_seams():  # noqa: C901
+    """Before: process capture is centralized in the two bounded modules.
+    During: inspect every direct ``subprocess.run`` and ``Popen`` call by AST.
+    After: only the bounded seam and Windows tree-kill taskkill remain allowed.
+    """
+    paths = (
+        ROOT / "scripts" / "flight" / "check_presuite.py",
+        ROOT / "scripts" / "flight" / "close_pipeline.py",
+    )
+    violations = []
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        owners = {}
+        for function in ast.walk(tree):
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for node in ast.walk(function):
+                    owners[node] = function.name
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(
+                node.func, ast.Attribute
+            ):
+                continue
+            if (
+                not isinstance(node.func.value, ast.Name)
+                or node.func.value.id != "subprocess"
+            ):
+                continue
+            if node.func.attr not in {"run", "Popen"}:
+                continue
+            owner = owners.get(node)
+            if owner == "run_bounded":
+                continue
+            if (
+                owner == "_kill_process_tree"
+                and node.func.attr == "run"
+                and any(keyword.arg == "timeout" for keyword in node.keywords)
+            ):
+                continue
+            violations.append(f"{path.name}:{node.lineno}:{owner}:{node.func.attr}")
+    assert violations == []
+
+
+def test_p29_e01_wait_baseexception_kills_tree_and_reraises(tmp_path, monkeypatch):
+    """Before: ``wait`` may be interrupted by a non-timeout BaseException.
+    During: provide a finite fake process and record the tree-kill request.
+    After: the original exception is reraised only after cleanup is attempted.
+    """
+
+    class InterruptedProcess:
+        pid = 12345
+        returncode = None
+
+        def wait(self, timeout=None):
+            raise KeyboardInterrupt
+
+    killed = []
+    monkeypatch.setattr(
+        check_presuite.subprocess, "Popen", lambda *a, **k: InterruptedProcess()
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_kill_process_tree",
+        lambda process: killed.append(process) or True,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        check_presuite.run_bounded(
+            ["synthetic"],
+            cwd=tmp_path,
+            timeout_s=1,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    assert len(killed) == 1
+
+
+def test_p29_e01_run_bounded_receives_step_timeout_and_preserves_rc():
+    """Before: ``_run`` delegates process control to one bounded seam.
+    During: replace that seam and inspect the production call arguments.
+    After: the caller returns the seam's rc/output and the measured timeout.
+    """
+    calls = []
+
+    def fake_run_bounded(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 7, "out", "err")
+
+    original = check_presuite.run_bounded
+    check_presuite.run_bounded = fake_run_bounded
+    try:
+        rc, output, duration = check_presuite._run(["synthetic"], ROOT)
+    finally:
+        check_presuite.run_bounded = original
+
+    assert (rc, output) == (7, "outerr")
+    assert duration >= 0
+    assert len(calls) == 1
+    assert calls[0][1] == {
+        "cwd": ROOT,
+        "env": None,
+        "timeout_s": check_presuite.STEP_TIMEOUT_S,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+
+
+def test_p29_e02_bounded_timeout_does_not_wait_for_inherited_stdout_handle(tmp_path):
+    """Before: a child leaves a finite-lived grandchild holding stdout open.
+    During: impose a finite bound on the real bounded executor.
+    After: rc 124 returns promptly instead of waiting for the grandchild.
+    """
+    pid_file = tmp_path / "grandchild.pid"
+    grandchild_code = "import time; time.sleep(30)"
+    child_code = (
+        "import pathlib, subprocess, sys, time; "
+        f"grandchild = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}]); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(grandchild.pid)); "
+        "time.sleep(30)"
+    )
+    started = time.monotonic()
+    try:
+        result = check_presuite.run_bounded(
+            [sys.executable, "-c", child_code],
+            cwd=tmp_path,
+            timeout_s=3,
+            encoding="utf-8",
+            errors="replace",
+        )
+        elapsed = time.monotonic() - started
+
+        assert result.returncode == 124
+        assert pid_file.exists()
+        assert "TIMEOUT tras 3 s" in result.stderr
+        assert elapsed < 15
+    finally:
+        _cleanup_pids(pid_file)
+
+
+def test_p29_e02_child_exit_does_not_wait_for_inherited_stdout_grandchild(tmp_path):
+    """Before: the direct child can leave a finite-lived stdout inheritor.
+    During: let the direct child exit with rc 7 immediately.
+    After: return promptly with rc 7 even while the grandchild remains alive.
+    """
+    pid_file = tmp_path / "grandchild.pid"
+    grandchild_code = "import time; time.sleep(30)"
+    child_code = (
+        "import pathlib, subprocess, sys; "
+        f"grandchild = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}]); "
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(grandchild.pid)); "
+        "sys.exit(7)"
+    )
+    started = time.monotonic()
+    try:
+        result = check_presuite.run_bounded(
+            [sys.executable, "-c", child_code],
+            cwd=tmp_path,
+            timeout_s=2,
+            encoding="utf-8",
+            errors="replace",
+        )
+        elapsed = time.monotonic() - started
+        assert result.returncode == 7
+        assert not getattr(result, "timed_out", False)
+        assert elapsed < 5
+    finally:
+        _cleanup_pids(pid_file)
+
+
+def test_p29_e03_timeout_reports_unconfirmed_tree_but_returns(tmp_path, monkeypatch):
+    """Before: tree termination can fail while both child processes stay alive.
+    During: simulate that failure with finite-lived test-owned processes.
+    After: report the unconfirmed child death and return within the safety bound.
+    """
+    child_pid_file = tmp_path / "child.pid"
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    grandchild_code = "import time; time.sleep(30)"
+    child_code = (
+        "import os, pathlib, subprocess, sys, time; "
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
+        f"grandchild = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}]); "
+        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(grandchild.pid)); "
+        "time.sleep(30)"
+    )
+    monkeypatch.setattr(check_presuite, "_kill_process_tree", lambda _process: False)
+    started = time.monotonic()
+    try:
+        result = check_presuite.run_bounded(
+            [sys.executable, "-c", child_code],
+            cwd=tmp_path,
+            timeout_s=0.05,
+            encoding="utf-8",
+            errors="replace",
+        )
+        elapsed = time.monotonic() - started
+        assert result.returncode == 124
+        assert "muerte del arbol no confirmada" in result.stderr
+        assert "muerte del hijo no confirmada" in result.stderr
+        assert elapsed < 20
+    finally:
+        _cleanup_pids(child_pid_file, grandchild_pid_file)
+
+
+def test_p29_e03_timeout_kills_grandchild_tree(tmp_path):
+    """Before: a timed-out child owns a grandchild with inherited output.
+    During: use the real tree termination path and record the grandchild PID.
+    After: the grandchild no longer exists after the bounded cut.
+    """
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    grandchild_code = "import time; time.sleep(30)"
+    child_code = (
+        "import pathlib, subprocess, sys, time; "
+        f"grandchild = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}]); "
+        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(grandchild.pid)); "
+        "time.sleep(30)"
+    )
+    try:
+        result = check_presuite.run_bounded(
+            [sys.executable, "-c", child_code],
+            cwd=tmp_path,
+            timeout_s=5,
+            encoding="utf-8",
+            errors="replace",
+        )
+        grandchild_pid = _read_pid(grandchild_pid_file)
+        assert result.returncode == 124
+        assert grandchild_pid is not None
+        assert not _pid_is_alive(grandchild_pid)
+    finally:
+        _cleanup_pids(grandchild_pid_file)
+
+
+def test_p29_e04_timeout_keeps_partial_or_reports_empty_output(tmp_path):
+    """Before: a child can flush useful output before it stalls.
+    During: let the bounded executor cut it after the flush.
+    After: the partial text and explicit timeout diagnosis are retained.
+    """
+    code = "import sys, time; print('partial', flush=True); time.sleep(30)"
+    result = check_presuite.run_bounded(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        timeout_s=5,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    assert result.returncode == 124
+    assert result.stdout == "partial\n"
+    assert "salida parcial conservada" in result.stderr
+
+
+def test_p29_e04_timeout_message_starts_on_its_own_line(tmp_path):
+    """Before: partial stdout may omit its final newline.
+    During: cut the child after flushing that unterminated text.
+    After: concatenated streams place ``TIMEOUT`` on a new line.
+    """
+    code = "import sys, time; sys.stdout.write('partial'); sys.stdout.flush(); time.sleep(30)"
+    result = check_presuite.run_bounded(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        timeout_s=5,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    combined = result.stdout + result.stderr
+    assert result.returncode == 124
+    assert "partial\nTIMEOUT" in combined
+
+
+def test_p29_e04_silent_timeout_reports_no_partial_output(tmp_path):
+    """Before: a stalled child may have emitted no bytes at all.
+    During: cut a deliberately silent finite-lived process.
+    After: the timeout diagnosis states that no partial output was available.
+    """
+    result = check_presuite.run_bounded(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        cwd=tmp_path,
+        timeout_s=0.1,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    assert result.returncode == 124
+    assert "sin salida parcial" in result.stderr
+
+
+def test_p29_e05_run_bounded_normalizes_crlf_cr_and_invalid_bytes(tmp_path):
+    """Before: the child emits mixed line endings and an invalid byte.
+    During: use the production binary-capture/decode boundary.
+    After: line endings normalize and invalid UTF-8 becomes a replacement char.
+    """
+    code = r"import sys; sys.stdout.buffer.write(b'a\r\nb\rc\x8d')"
+    result = check_presuite.run_bounded(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        timeout_s=5,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == "a\nb\nc\ufffd"
+
+
+def test_p29_e09_child_returncode_124_is_not_a_timeout(tmp_path):
+    """Before: rc 124 is also a legitimate child exit code.
+    During: run a child that exits with 124 before the bound expires.
+    After: the result carries rc 124 but the explicit timeout marker is false.
+    """
+    result = check_presuite.run_bounded(
+        [sys.executable, "-c", "raise SystemExit(124)"],
+        cwd=tmp_path,
+        timeout_s=5,
+        encoding="utf-8",
+        errors="replace",
+    )
+
+    assert result.returncode == 124
+    assert getattr(result, "timed_out", False) is False
+
+
+def test_p29_e07_timeout_constants_match_measured_table():
+    """Before: timeout values are part of the measured close contract.
+    During: inspect the constants used by the production module.
+    After: values retain the approved margins and the PS lower bound.
+    """
+    assert check_presuite.STEP_TIMEOUT_S == 3600
+    assert check_presuite.STEP_TIMEOUT_S >= 1615
 
 
 def _git(root: Path, *args: str) -> str:

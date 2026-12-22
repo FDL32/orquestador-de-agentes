@@ -714,7 +714,36 @@ def test_m17_tr269_real_close_pipeline_run_aggregates_fail(tmp_path: Path) -> No
         "check_presuite.py",
     ):
         path = motor / "scripts" / "flight" / name
-        path.write_text("print('VERDICT: GREEN')\n", encoding="utf-8")
+        if name == "check_presuite.py":
+            path.write_text(
+                """from __future__ import annotations
+
+import subprocess
+import sys
+
+
+def run_bounded(
+    argv, *, cwd, timeout_s, encoding, errors, env=None
+):
+    return subprocess.run(
+        argv,
+        cwd=cwd,
+        env=env,
+        timeout=timeout_s,
+        capture_output=True,
+        encoding=encoding,
+        errors=errors,
+        check=False,
+    )
+
+
+if __name__ == "__main__":
+    print("VERDICT: GREEN")
+""",
+                encoding="utf-8",
+            )
+        else:
+            path.write_text("print('VERDICT: GREEN')\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=motor, check=True)
     subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=motor, check=True)
     subprocess.run(["git", "add", "scripts", ".agent"], cwd=motor, check=True)

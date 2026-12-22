@@ -53,9 +53,9 @@ productores:
     dueno: "start_ticket.py"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:75"
+      herramienta_linea: "scripts/flight/close_pipeline.py:76"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
-      parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:75)"
+      parametro: "ROTATION_KEEP_COUNT=10 (definido en scripts/flight/close_pipeline.py:76)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/run_history.jsonl"
     script_linea: "scripts/run_pytest_safe.py:3867"
@@ -96,14 +96,14 @@ productores:
       criterio_salida: "pendiente del mapa de duenos de CO-189, T-e, sin alta de backlog"
 
   - ruta_o_patron: ".agent/runtime/pipeline_close/**"
-    script_linea: "scripts/flight/close_pipeline.py:308"
+    script_linea: "scripts/flight/close_pipeline.py:349"
     script_contiene: "_atomic_write_json"
     dueno: "close_pipeline.py / PIPE-B"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:75"
+      herramienta_linea: "scripts/flight/close_pipeline.py:76"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
-      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :75-79)"
+      parametro: "ROTATION_KEEP_COUNT=10; ROTATION_TTL_SECONDS=691200 (ver :76-80)"
 
   - ruta_o_patron: ".agent/runtime/flight/**/OBLIGACIONES_DIFERIDAS_*.jsonl"
     script_linea: "scripts/flight/registrar_od.py:168"
@@ -215,7 +215,7 @@ productores:
     dueno: "retire_worktree.py (WOT-2026-480a)"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/close_pipeline.py:75"
+      herramienta_linea: "scripts/flight/close_pipeline.py:76"
       herramienta_contiene: "ROTATION_KEEP_COUNT"
       parametro: "retencion por rotacion P7; un registro JSONL y evidencia por worktree"
 

@@ -1005,6 +1005,271 @@ def _write_green_presuite(motor: Path) -> None:
     path.write_text("print('VERDICT: GREEN')\n", encoding="utf-8")
 
 
+def _bounded_context(motor: Path, destino: Path, pipeline: str) -> cp.PhaseContext:
+    """Before: tests have two roots and a pipeline identifier.
+    During: construct the same immutable context used by close phases.
+    After: return the minimum context for the three bounded call sites.
+    """
+    return cp.PhaseContext(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id=pipeline,
+        state_path=_state(destino, pipeline),
+        repo_roots={"motor": motor, "destino": destino},
+    )
+
+
+def _completed_process(
+    argv: list[str],
+    returncode: int,
+    stdout: str = "",
+    stderr: str = "",
+    *,
+    timed_out: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Before: a close caller needs a subprocess-shaped seam result.
+    During: attach the explicit timeout marker independently of the rc.
+    After: return a result suitable for testing real caller branching.
+    """
+    result = subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+    result.timed_out = timed_out
+    return result
+
+
+def test_p29_e01_close_callers_use_their_approved_bounds_and_locale(
+    tmp_path, monkeypatch
+):
+    """Before: close invokes Git, guards and the pre-suite separately.
+    During: replace the module seam and inspect each bounded invocation.
+    After: each caller supplies its approved timeout and locale replacement.
+    """
+    motor, destino = _context(tmp_path / "e01")
+    _write_green_guard(motor, "check_retro_p13.py")
+    _write_green_presuite(motor)
+    context = _bounded_context(motor, destino, "e01")
+    calls = []
+    monkeypatch.setattr(
+        cp.locale, "getpreferredencoding", lambda _do_setlocale: "cp1252"
+    )
+
+    def fake_run_bounded(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, "VERDICT: GREEN\n", "")
+
+    monkeypatch.setattr(cp, "run_bounded", fake_run_bounded)
+    cp._git(motor, "rev-parse", "HEAD")
+    cp._run_guard(name="check_retro_p13.py", phase="K", context=context, state={})
+    cp._invoke_presuite(
+        phase="ps",
+        repo="motor",
+        repo_root=motor,
+        motor_root=motor,
+        sha="a" * 40,
+        state_path=context.state_path,
+    )
+
+    assert [call[1]["timeout_s"] for call in calls] == [
+        cp.GIT_TIMEOUT_S,
+        cp.GUARD_TIMEOUT_S,
+        cp.PRESUITE_TIMEOUT_S,
+    ]
+    assert all(call[1]["errors"] == "replace" for call in calls)
+    assert all(call[1]["encoding"] == "cp1252" for call in calls)
+
+
+def test_p29_e05_close_callers_real_bounded_normalize_cr_and_use_locale(
+    tmp_path, monkeypatch
+):
+    """Before: each close caller launches a short real child through its seam.
+    During: force cp1252 and compare CRLF with lone-CR plus invalid bytes.
+    After: all three callers preserve rc and produce identical normalized text.
+    """
+    monkeypatch.setattr(
+        cp.locale, "getpreferredencoding", lambda _do_setlocale: "cp1252"
+    )
+    motor, destino = _context(tmp_path / "e05")
+    _write_green_guard(motor, "check_retro_p13.py")
+    _write_green_presuite(motor)
+    context = _bounded_context(motor, destino, "e05")
+    real_run_bounded = cp.run_bounded
+
+    def invoke_child(argv, **kwargs):
+        return real_run_bounded(child_argv, **kwargs)
+
+    def run_caller(caller, child_argv):
+        monkeypatch.setattr(cp, "run_bounded", invoke_child)
+        if caller == "git":
+            result = cp._git(motor, "status")
+            return result[0], result[1] + result[2]
+        if caller == "guard":
+            result = cp._run_guard(
+                name="check_retro_p13.py", phase="K", context=context, state={}
+            )
+        else:
+            result = cp._invoke_presuite(
+                phase="ps",
+                repo="motor",
+                repo_root=motor,
+                motor_root=motor,
+                sha="a" * 40,
+                state_path=context.state_path,
+            )
+        return result["rc"], result["output"]
+
+    results = {}
+    for caller in ("git", "guard", "presuite"):
+        caller_results = []
+        for payload in (r"uno\r\ndos\rfin\xe9\x81", r"uno\rdos\rfin\xe9\x81"):
+            code = f"import sys; sys.stdout.buffer.write(b'{payload}'); sys.exit(7)"
+            child_argv = [sys.executable, "-c", code]
+            caller_results.append(run_caller(caller, child_argv))
+        results[caller] = caller_results
+
+    expected = "uno\ndos\nfin\u00e9\ufffd"
+    assert results == {
+        caller: [(7, expected), (7, expected)]
+        for caller in ("git", "guard", "presuite")
+    }
+
+
+def test_p29_e06_timeout_is_no_verificable_for_guard_and_presuite(
+    tmp_path, monkeypatch
+):
+    """Before: a guard or PS may exceed its external bound.
+    During: return the bounded executor's timeout result through both callers.
+    After: neither path opens the declaration escape hatch.
+    """
+    motor, destino = _context(tmp_path / "e06")
+    _write_green_guard(motor, "check_retro_p13.py")
+    _write_green_presuite(motor)
+    context = _bounded_context(motor, destino, "e06")
+
+    def timeout_result(argv, **_kwargs):
+        return _completed_process(
+            argv, 124, "partial\n", "TIMEOUT tras 1 s\n", timed_out=True
+        )
+
+    monkeypatch.setattr(cp, "run_bounded", timeout_result)
+    guard = cp._run_guard(
+        name="check_retro_p13.py", phase="K", context=context, state={}
+    )
+    presuite = cp._invoke_presuite(
+        phase="ps",
+        repo="motor",
+        motor_root=motor,
+        repo_root=motor,
+        sha="a" * 40,
+        state_path=context.state_path,
+    )
+
+    for result in (guard, presuite):
+        assert result["verdict"] == "NO_VERIFICABLE"
+        assert result["rc"] == 124
+        assert result["reason"] == "timeout"
+    assert presuite["steps"] == []
+    assert presuite["state_json"] == str(context.state_path)
+    assert "started_at" in presuite and "finished_at" in presuite
+
+
+def test_p29_e06_declared_k_does_not_open_on_timeout(tmp_path, monkeypatch):
+    """Before: K has a valid human declaration but its guard is present.
+    During: make the present guard return an explicit bounded timeout.
+    After: the phase remains NO_VERIFICABLE and never becomes DECLARADO.
+    """
+    motor, destino = _context(tmp_path / "e06-declared")
+    _write_green_guard(motor, "check_retro_p13.py")
+    context = _bounded_context(motor, destino, "e06-declared")
+    state = {"sha_by_repo": {"motor": "a" * 40}}
+    _write_phase_declaration(destino, context.pipeline_id, "K", "a" * 40)
+
+    def timeout_result(argv, **_kwargs):
+        return _completed_process(argv, 124, "partial\n", "TIMEOUT\n", timed_out=True)
+
+    monkeypatch.setattr(cp, "run_bounded", timeout_result)
+    result = cp._default_phase("K", context, state)
+
+    assert result["verdict"] == "NO_VERIFICABLE"
+    assert result["reason"] == "timeout"
+    assert result["verdict"] != "DECLARADO"
+
+
+def test_p29_e06_rc_124_from_completed_child_is_not_timeout(tmp_path, monkeypatch):
+    """Before: a child may exit on time with the reserved rc 124.
+    During: return rc 124 while explicitly marking the run as not timed out.
+    After: guard and presuite parse it as an ordinary non-green result.
+    """
+    motor, destino = _context(tmp_path / "e06-rc124")
+    _write_green_guard(motor, "check_retro_p13.py")
+    _write_green_presuite(motor)
+    context = _bounded_context(motor, destino, "e06-rc124")
+
+    def completed_124(argv, **_kwargs):
+        return _completed_process(argv, 124, "", "", timed_out=False)
+
+    monkeypatch.setattr(cp, "run_bounded", completed_124)
+    guard = cp._run_guard(
+        name="check_retro_p13.py", phase="K", context=context, state={}
+    )
+    presuite = cp._invoke_presuite(
+        phase="ps",
+        repo="motor",
+        repo_root=motor,
+        motor_root=motor,
+        sha="a" * 40,
+        state_path=context.state_path,
+    )
+
+    assert guard["rc"] == 124 and guard.get("reason") != "timeout"
+    assert presuite["rc"] == 124 and presuite.get("reason") != "timeout"
+    assert guard["verdict"] == "FAIL"
+    assert presuite["verdict"] == "FAIL"
+
+
+def test_p29_e07_close_timeout_constants_match_measured_table():
+    """Before: close timeout values are fixed by the measured snapshot.
+    During: inspect the four production constants.
+    After: all values and the PS lower bound match the approved table.
+    """
+    assert cp.PRESUITE_TIMEOUT_S == 5400
+    assert cp.GUARD_TIMEOUT_S == 600
+    assert cp.GIT_TIMEOUT_S == 120
+    assert cp.PRESUITE_TIMEOUT_S >= 2763
+
+
+def test_p29_e09_oserror_remains_fail_closed_at_each_call_site(tmp_path, monkeypatch):
+    """Before: process creation can fail with OSError at each bounded seam.
+    During: raise that error from the module substitution point.
+    After: callers retain rc 127 and diagnostic text without treating it green.
+    """
+    motor, destino = _context(tmp_path / "e09")
+    _write_green_guard(motor, "check_retro_p13.py")
+    _write_green_presuite(motor)
+    context = _bounded_context(motor, destino, "e09")
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("subprocess unavailable")
+
+    monkeypatch.setattr(cp, "run_bounded", unavailable)
+    git_result = cp._git(motor, "rev-parse", "HEAD")
+    guard = cp._run_guard(
+        name="check_retro_p13.py", phase="K", context=context, state={}
+    )
+    presuite = cp._invoke_presuite(
+        phase="ps",
+        repo="motor",
+        repo_root=motor,
+        motor_root=motor,
+        sha="a" * 40,
+        state_path=context.state_path,
+    )
+
+    assert git_result[0] == 127 and "subprocess unavailable" in git_result[2]
+    assert guard["verdict"] == "NO_VERIFICABLE" and guard["rc"] == 127
+    assert "subprocess unavailable" in guard["output"]
+    assert presuite["verdict"] == "NO_VERIFICABLE" and presuite["rc"] == 127
+    assert "subprocess unavailable" in presuite["output"]
+
+
 def test_m20_missing_l2_after_green_k_through_p_is_not_verde(tmp_path, monkeypatch):
     motor, destino = _context(tmp_path)
     _write_green_guard(motor, "check_retro_p13.py")
@@ -1836,7 +2101,7 @@ def test_m63_presuite_windows_cover_complete_absent_and_oserror_paths(
     def raise_oserror(*args, **kwargs):
         raise OSError("subprocess unavailable")
 
-    monkeypatch.setattr(cp.subprocess, "run", raise_oserror)
+    monkeypatch.setattr(cp, "run_bounded", raise_oserror)
     failed = [
         cp._invoke_presuite(
             phase="ps",

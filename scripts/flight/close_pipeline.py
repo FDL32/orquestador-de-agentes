@@ -41,6 +41,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import locale
 import os
 import re
 import subprocess
@@ -77,6 +78,15 @@ ROTATION_MAX_BYTES = ROTATION_KEEP_COUNT * PIPELINE_WRITE_BUDGET_BYTES
 # The two dated complete logs span 317940 seconds; ceiling to four days and
 # retaining two such windows derives 2*4*86400 = 691200 seconds.
 ROTATION_TTL_SECONDS = 691_200
+# 5400 s is 1.9x the longest complete pre-suite (2763 s) in the 2026-12-22
+# snapshot; it preserves margin for a valid destination suite.
+PRESUITE_TIMEOUT_S = 5400
+# Guards measured below one second; 600 s keeps a stuck guard diagnosable
+# without changing the existing fail-closed verdict semantics.
+GUARD_TIMEOUT_S = 600
+# Local rev-parse and network ls-remote are normally seconds; 120 s bounds a
+# network stall while preserving the previous rc/None handling.
+GIT_TIMEOUT_S = 120
 
 PHASE_ORDER = ("K", "L1", "PS", "S", "PP", "P", "OB", "L2")
 REPOS = ("motor", "destino")
@@ -204,6 +214,37 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def run_bounded(
+    argv: list[str],
+    *,
+    cwd: Path,
+    timeout_s: float,
+    encoding: str,
+    errors: str,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Before: a close-phase child needs the bounded PS executor.
+    During: load the sibling checker through the canonical split literal and
+        delegate without duplicating process-control logic.
+    After: return the sibling's CompletedProcess-compatible result unchanged.
+    """
+    path = Path(__file__).with_name("check_" + "presuite.py")
+    spec = importlib.util.spec_from_file_location("close_pipeline_presuite", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"no se pudo cargar {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.run_bounded(
+        argv,
+        cwd=cwd,
+        timeout_s=timeout_s,
+        encoding=encoding,
+        errors=errors,
+        env=env,
+    )
+
+
 def _git(root: Path, *args: str) -> tuple[int, str, str]:
     """Before: ``root`` is a repository and ``args`` is a git argv tail.
     During: execute git without a shell and capture the real rc and streams.
@@ -211,12 +252,12 @@ def _git(root: Path, *args: str) -> tuple[int, str, str]:
     """
 
     try:
-        result = subprocess.run(  # noqa: S603
-            ["git", *args],  # noqa: S607
+        result = run_bounded(
+            ["git", *args],
             cwd=root,
-            capture_output=True,
-            text=True,
-            check=False,
+            timeout_s=GIT_TIMEOUT_S,
+            encoding=locale.getpreferredencoding(False),
+            errors="replace",
         )
     except OSError as exc:
         return 127, "", str(exc)
@@ -436,7 +477,7 @@ def _run_guard(
         }
     started = time.monotonic()
     try:
-        completed = subprocess.run(  # noqa: S603
+        completed = run_bounded(
             [
                 sys.executable,
                 str(path),
@@ -448,9 +489,9 @@ def _run_guard(
                 context.pipeline_id,
             ],
             cwd=context.motor_root,
-            capture_output=True,
-            text=True,
-            check=False,
+            timeout_s=GUARD_TIMEOUT_S,
+            encoding=locale.getpreferredencoding(False),
+            errors="replace",
         )
     except OSError as exc:
         return {
@@ -460,6 +501,15 @@ def _run_guard(
             "duration_s": time.monotonic() - started,
         }
     output = completed.stdout + completed.stderr
+    if getattr(completed, "timed_out", False):
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 124,
+            "output": output,
+            "reason": "timeout",
+            "duration_s": time.monotonic() - started,
+            "steps": [],
+        }
     verdict = _parse_verdict(output, completed.returncode)
     return {
         "verdict": verdict,
@@ -551,12 +601,12 @@ def _invoke_presuite(
     ]
     started = time.monotonic()
     try:
-        completed = subprocess.run(  # noqa: S603
+        completed = run_bounded(
             argv,
             cwd=motor_root,
-            capture_output=True,
-            text=True,
-            check=False,
+            timeout_s=PRESUITE_TIMEOUT_S,
+            encoding=locale.getpreferredencoding(False),
+            errors="replace",
         )
     except OSError as exc:
         finished_at = _utc_now()
@@ -571,6 +621,18 @@ def _invoke_presuite(
         }
     finished_at = _utc_now()
     output = completed.stdout + completed.stderr
+    if getattr(completed, "timed_out", False):
+        return {
+            "verdict": "NO_VERIFICABLE",
+            "rc": 124,
+            "output": output,
+            "reason": "timeout",
+            "duration_s": time.monotonic() - started,
+            "steps": [],
+            "state_json": str(state_path),
+            "started_at": started_at,
+            "finished_at": finished_at,
+        }
     return {
         "verdict": _parse_verdict(output, completed.returncode),
         "rc": completed.returncode,
