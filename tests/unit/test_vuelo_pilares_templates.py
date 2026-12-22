@@ -450,7 +450,7 @@ def test_arranque_header_substitution_does_not_duplicate_objetivo() -> None:
 def test_latido_missing_motor_root_marker_fails_explicitly() -> None:
     text = TEMPLATE_PATHS[0].read_text(encoding="utf-8")
     # D2: cada orden del bloque de tick usa ahora la ruta absoluta del motor.
-    assert text.count("{{MOTOR_ROOT}}") == 22
+    assert text.count("{{MOTOR_ROOT}}") == 20
     candidate = text.replace("{{MOTOR_ROOT}}", "")
     declared, _used = parse_template(candidate)
     with pytest.raises(ValueError, match="missing required marker: MOTOR_ROOT"):
@@ -478,6 +478,12 @@ def test_latido_tick_blocks_are_versioned_and_addendum_is_empty_by_default() -> 
     assert text.count("--role supervisora") == 2
     coord_block = text[coord_open:coord_end]
     supervisor_block = text[supervisor_open:supervisor_end]
+    quota_marker = "{{COMANDO_CUPO_OPCIONAL}}"
+    quota_bare = "quota_tick.py --flight-dir {{FLIGHT_DIR}}"
+    assert coord_block.count(quota_marker) == 1
+    assert supervisor_block.count(quota_marker) == 1
+    assert quota_bare not in coord_block
+    assert quota_bare not in supervisor_block
     assert coord_block.count("ctx_tick.py") == 2
     assert supervisor_block.count("ctx_tick.py") == 2
     assert coord_block.count("--role coordinadora") == 2

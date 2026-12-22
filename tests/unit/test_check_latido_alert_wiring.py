@@ -26,6 +26,7 @@ from scripts.session_closeout import StepResult
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SCRIPT = _ROOT / "scripts" / "flight" / "check_latido_alert_wiring.py"
+_RENDERER = _ROOT / "scripts" / "flight" / "render_latido.py"
 _spec = importlib.util.spec_from_file_location("check_latido_alert_wiring_t", _SCRIPT)
 chk = importlib.util.module_from_spec(_spec)
 sys.modules["check_latido_alert_wiring_t"] = chk
@@ -597,6 +598,21 @@ def test_inventario_derivado_de_plantilla_real_contiene_el_suelo_literal():
             )
 
 
+def test_inventario_reconoce_marcador_de_cupo_solo_si_es_linea_exacta():
+    """WOT-2026-507 C-2: el marcador aislado modela quota y el mutante es ilegible."""
+    derived = chk._derive_template_inventory(_ROOT)
+
+    for role in ("coordinadora", "supervisora"):
+        quota_entries = [
+            entry for entry in derived[role] if entry[0] == "quota_tick.py"
+        ]
+        assert quota_entries == [
+            ("quota_tick.py", frozenset({"--flight-dir"}), frozenset())
+        ]
+        with pytest.raises(chk.Unreadable, match="sin script del inventario"):
+            chk._template_inventory_entry("{{COMANDO_CUPO_OPCIONAL}} texto-extra", role)
+
+
 def test_inventario_derivado_omite_orden_retirada_de_plantilla(box, capsys):
     """D7/M7: retirar una orden de la plantilla retira tambien su exigencia.
 
@@ -733,7 +749,9 @@ def test_ruta_canonica_copiada_a_flight_se_rechaza_con_rc1(box, capsys):
     assert "ruta canonica" in out
 
 
-def _real_template_latidos(tmp_path: Path) -> tuple[Path, Path, Path]:
+def _real_template_latidos(
+    tmp_path: Path, *, comando_cupo_opcional: str | None = None
+) -> tuple[Path, Path, Path]:
     """Renderiza dos latidos desde la plantilla real para el CLI del gate.
 
     Before: ``tmp_path`` es un directorio de prueba y la plantilla canónica del
@@ -741,9 +759,6 @@ def _real_template_latidos(tmp_path: Path) -> tuple[Path, Path, Path]:
     creando una copia coordinadora con ``orquestador`` y otra supervisora con
     ``supervisor``. After: devuelve ambas rutas y un roster JSON mínimo.
     """
-    template = (
-        _ROOT / "prompts" / "vuelo_pilares_templates" / "LATIDO_PLANTILLA.md"
-    ).read_text(encoding="utf-8")
     flight = tmp_path / "flight"
     ops = tmp_path / "ops"
     flight.mkdir()
@@ -751,40 +766,66 @@ def _real_template_latidos(tmp_path: Path) -> tuple[Path, Path, Path]:
     backlog = tmp_path / "backlog.md"
     backlog.write_text("", encoding="utf-8")
     roster = flight / "flight_roster.json"
-    roster.write_text("{}", encoding="utf-8")
+    roster.write_text(
+        (_ROOT / "tests/fixtures/render_latido/flight_roster.json").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
     coordinator = tmp_path / "coordinadora.md"
     supervisor = tmp_path / "supervisora.md"
-    values = {
-        "ROL": "ROL_PRUEBA",
-        "ID_PROPIO": "ID-1",
-        "HILO_PROPIO": "mcp:thread-prueba",
-        "VUELO_ID": "vuelo-prueba",
-        "ID_SUPERVISORA": "SUP-1",
-        "HILO_SUPERVISORA": "mcp:thread-supervisora",
-        "ID_COORDINADORA": "CO-1",
-        "HILO_COORDINADORA": "mcp:thread-coordinadora",
-        "CASCADA_CONTEXTO": "sin-cascada",
-        "MOTOR_ROOT": _ROOT.as_posix(),
-        "FLIGHT_DIR": flight.as_posix(),
-        "OPS_DIR": ops.as_posix(),
-        "BACKLOG": backlog.as_posix(),
-        "PYTHON": Path(sys.executable).as_posix(),
-        "POWERSHELL": Path(_powershell_path()).as_posix(),
-        "LATIDO_COORDINADORA": coordinator.as_posix(),
-        "LATIDO_SUPERVISORA": supervisor.as_posix(),
-        "CADENCIA_MIN": "5",
-        "COMANDO_CUPO_OPCIONAL": "",
-    }
+    if comando_cupo_opcional is None:
+        comando_cupo_opcional = (
+            f"{Path(sys.executable).as_posix()} "
+            f"{(_ROOT / 'scripts/flight/quota_tick.py').as_posix()} "
+            f"--flight-dir {flight.as_posix()} "
+            f"--monitor {(tmp_path / 'monitor.ps1').as_posix()} "
+            f"--probe {(tmp_path / 'probe.json').as_posix()} "
+            f"--codex-home {(tmp_path / 'codex-home').as_posix()}"
+        )
 
-    def render(role_key: str, role: str, path: Path) -> None:
-        rendered = template
-        replacements = {**values, "ROL_ROSTER": role_key, "ROL": role}
-        for marker, value in replacements.items():
-            rendered = rendered.replace("{{" + marker + "}}", value)
-        path.write_text(rendered, encoding="utf-8")
-
-    render("orquestador", "coordinadora", coordinator)
-    render("supervisor", "supervisora", supervisor)
+    for role, path in (("coordinadora", coordinator), ("supervisora", supervisor)):
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(_RENDERER),
+                "--from-template",
+                "--template",
+                str(_ROOT / "prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md"),
+                "--roster",
+                str(roster),
+                "--rol",
+                role,
+                "--vuelo-id",
+                "vuelo-prueba",
+                "--motor-root",
+                str(_ROOT),
+                "--flight-dir",
+                str(flight),
+                "--ops-dir",
+                str(ops),
+                "--backlog",
+                str(backlog),
+                "--python",
+                sys.executable,
+                "--powershell",
+                _powershell_path(),
+                "--latido-coordinadora",
+                str(coordinator),
+                "--latido-supervisora",
+                str(supervisor),
+                "--cadencia-min",
+                "5",
+                "--comando-cupo-opcional",
+                comando_cupo_opcional,
+                "--out",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
     return coordinator, supervisor, roster
 
 
@@ -822,17 +863,54 @@ def test_real_template_both_roles_pass_gate_with_roster_keys(tmp_path):
     """D1/D4: dos copias reales pasan juntas con claves de roster distintas."""
     coordinator, supervisor, roster = _real_template_latidos(tmp_path)
 
+    for path in (coordinator, supervisor):
+        rendered = path.read_text(encoding="utf-8")
+        blocks = (
+            rendered.split("<!-- LATIDO_TICK_BLOCK_VERSION: 2 -->", 1)[1].split(
+                "<!-- END LATIDO_TICK_BLOCK_VERSION: 2 -->", 1
+            )[0],
+            rendered.split("<!-- LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->", 1)[
+                1
+            ].split("<!-- END LATIDO_TICK_BLOCK_SUPERVISORA_VERSION: 1 -->", 1)[0],
+        )
+        for block in blocks:
+            quota_lines = [
+                line for line in block.splitlines() if "quota_tick.py" in line
+            ]
+            assert len(quota_lines) == 1
+            assert all(
+                flag in quota_lines[0]
+                for flag in ("--monitor", "--probe", "--codex-home")
+            )
+        assert "ORDEN NO VALIDADA" not in rendered
+
     result = _run_real_template_gate(coordinator, supervisor, roster)
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "latido-check: OK" in result.stdout
 
 
+def test_real_render_without_quota_provider_fails_closed_in_guard(tmp_path):
+    """WOT-2026-507 C-2/C-5: cupo vacio no puede pasar silenciosamente."""
+    coordinator, supervisor, roster = _real_template_latidos(
+        tmp_path, comando_cupo_opcional=""
+    )
+
+    for path in (coordinator, supervisor):
+        rendered = path.read_text(encoding="utf-8")
+        assert not any("quota_tick.py" in line for line in rendered.splitlines())
+
+    result = _run_real_template_gate(coordinator, supervisor, roster)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "falta una orden VALIDA de quota_tick.py --flight-dir" in result.stdout
+
+
 def test_latido_ctx_tick_without_thread_id_is_named_and_rc1(tmp_path):
     """m3-05: the real rendered fixture rejects a ctx_tick without thread-id."""
     coordinator, supervisor, roster = _real_template_latidos(tmp_path)
     text = coordinator.read_text(encoding="utf-8")
-    needle = " --thread-id mcp:thread-prueba"
+    needle = " --thread-id mcp:00000000-0000-4000-8000-000000000017"
     ctx_orders = [line for line in text.splitlines() if "ctx_tick.py" in line]
     assert sum(needle in line for line in ctx_orders) >= 1
     mutated_lines = [

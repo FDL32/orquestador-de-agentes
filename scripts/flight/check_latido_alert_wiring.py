@@ -1063,6 +1063,8 @@ def _template_inventory_entry(
     interpretar valores de opciones como scripts. After: devuelve script,
     flags y prohibiciones fijas; ``Unreadable`` evita inventarios parciales.
     """
+    if order.strip() == "{{COMANDO_CUPO_OPCIONAL}}":
+        return "quota_tick.py", frozenset({"--flight-dir"}), frozenset()
     try:
         words = [value for kind, value in tokenize(order) if kind == "word"]
     except ValueError as exc:

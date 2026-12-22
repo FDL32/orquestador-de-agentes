@@ -32,6 +32,18 @@ REAL_CO_143 = Path(
 )
 
 
+def _complete_quota_command(tmp_path: Path) -> str:
+    """Construye el comando de cupo completo usado por los renders positivos."""
+    return (
+        f"{Path(sys.executable).as_posix()} "
+        f"{(ROOT / 'scripts/flight/quota_tick.py').as_posix()} "
+        f"--flight-dir {(tmp_path / 'flight').as_posix()} "
+        f"--monitor {(tmp_path / 'monitor.ps1').as_posix()} "
+        f"--probe {(tmp_path / 'probe.json').as_posix()} "
+        f"--codex-home {(tmp_path / 'codex-home').as_posix()}"
+    )
+
+
 def _materialize_handoff_manifest(flight_dir: Path) -> Path:
     """Create the one UTC-dated manifest required by handoff rendering.
 
@@ -362,6 +374,38 @@ def test_from_template_d01_renders_both_roles_and_roster_keys(
 
 
 @pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
+def test_from_template_renders_complete_quota_command_in_both_tick_blocks(
+    tmp_path: Path, role: str
+) -> None:
+    """WOT-2026-507 C-1/C-5: el proveedor completo llega a ambos bloques."""
+    roster = _from_template_roster(tmp_path)
+    out = tmp_path / f"latido-{role}.md"
+    command = _complete_quota_command(tmp_path)
+
+    result = _run_from_template(
+        tmp_path, roster, out, role=role, comando_cupo_opcional=command
+    )
+
+    assert result.returncode == 0, result.stdout.decode("utf-8")
+    rendered = out.read_text(encoding="utf-8")
+    tick_blocks = re.findall(
+        r"<!-- LATIDO_TICK_BLOCK(?:_SUPERVISORA)?_VERSION: \d+ -->\n(.*?)"
+        r"<!-- END LATIDO_TICK_BLOCK(?:_SUPERVISORA)?_VERSION: \d+ -->",
+        rendered,
+        flags=re.DOTALL,
+    )
+    assert len(tick_blocks) == 2
+    for block in tick_blocks:
+        quota_lines = [line for line in block.splitlines() if "quota_tick.py" in line]
+        assert len(quota_lines) == 1
+        assert all(
+            flag in quota_lines[0]
+            for flag in ("--flight-dir", "--monitor", "--probe", "--codex-home")
+        )
+    assert "ORDEN NO VALIDADA" not in rendered
+
+
+@pytest.mark.parametrize("role", ["coordinadora", "supervisora"])
 def test_from_template_preamble_passes_real_parity_and_rejects_mutants(
     tmp_path: Path, role: str
 ) -> None:
@@ -381,7 +425,7 @@ def test_from_template_preamble_passes_real_parity_and_rejects_mutants(
         roster,
         out,
         role=role,
-        comando_cupo_opcional="quota_tick.py",
+        comando_cupo_opcional=_complete_quota_command(tmp_path),
     )
     assert result.returncode == 0, result.stdout.decode("utf-8")
     rendered = out.read_text(encoding="utf-8")
@@ -658,7 +702,13 @@ def test_from_template_d03_wiring_gate_and_tr194_negative_control(
         ("coordinadora", coordinator),
         ("supervisora", supervisor),
     ):
-        result = _run_from_template(tmp_path, roster, output, role=role)
+        result = _run_from_template(
+            tmp_path,
+            roster,
+            output,
+            role=role,
+            comando_cupo_opcional=_complete_quota_command(tmp_path),
+        )
         assert result.returncode == 0, result.stdout.decode("utf-8")
 
     gate = _run_wiring_gate(roster, coordinator, supervisor)
@@ -672,7 +722,12 @@ def test_from_template_d03_wiring_gate_and_tr194_negative_control(
         ("supervisora", mutated_supervisor),
     ):
         result = _run_from_template(
-            tmp_path, roster, output, role=role, powershell="powershell"
+            tmp_path,
+            roster,
+            output,
+            role=role,
+            powershell="powershell",
+            comando_cupo_opcional=_complete_quota_command(tmp_path),
         )
         assert result.returncode == 0, result.stdout.decode("utf-8")
 
