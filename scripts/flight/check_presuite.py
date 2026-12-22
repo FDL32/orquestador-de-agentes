@@ -1456,7 +1456,7 @@ def _receipt(  # noqa: C901
     baseline = baselines.get(repo) if isinstance(baselines, dict) else None
     remote_sha, remote_reasons = _remote_verdict(root, sha, baseline)
     reasons.extend(remote_reasons)
-    suite_record = _suite_record(motor_root)
+    suite_record = _suite_record(root)
     suite_started = suite_record.get("started_at")
     suite_finished = suite_record.get("finished_at")
     suite_duration = suite_record.get("duration_s")
@@ -1465,7 +1465,7 @@ def _receipt(  # noqa: C901
         "motor"
     ):
         reasons.append("suite-tested-sha-mismatch")
-    history_error = _suite_history_error(motor_root, suite_record)
+    history_error = _suite_history_error(root, suite_record)
     if history_error:
         reasons.append(history_error)
     project_root = Path(state.get("project_root", root)).resolve()

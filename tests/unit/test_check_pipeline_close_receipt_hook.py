@@ -444,11 +444,31 @@ def test_real_end_to_end_ensayo_receipt_then_blocking_push(
     suite_record.write_text(
         json.dumps(
             {
+                "status": "finished",
+                "exit_code": 0,
+                "tested_commit_sha": sha,
+                "level": "all",
+                "args_mode": "default_discovery",
                 "started_at": "2026-01-01T00:03:00+00:00",
                 "finished_at": "2026-01-01T00:04:00+00:00",
                 "duration_s": 60.0,
             }
         ),
+        encoding="utf-8",
+    )
+    (suite_record.parent / "run_history.jsonl").write_text(
+        json.dumps(
+            {
+                "status": "finished",
+                "exit_code": 0,
+                "tested_commit_sha": sha,
+                "level": "all",
+                "args_mode": "default_discovery",
+                "started_at": "2026-01-01T00:03:00+00:00",
+                "finished_at": "2026-01-01T00:04:00+00:00",
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
 
