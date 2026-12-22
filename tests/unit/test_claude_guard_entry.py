@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import importlib.util
+import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 
 sys.path.insert(
@@ -93,6 +100,240 @@ def _payload(*file_paths: str) -> bytes:
         keys = ["file_path", "path", "target_path", "new_path"]
         tool_input = {keys[i]: fp for i, fp in enumerate(file_paths)}
     return json.dumps({"tool_input": tool_input}).encode("utf-8")
+
+
+def _flight_entry_topology(
+    tmp_path: Path, *, registry_status: str | None = "ACTIVA (test)"
+) -> tuple[Path, Path, Path]:
+    """Build the real hook topology used by the Source-5 entrypoint tests.
+
+    Before: ``tmp_path`` is empty and ``registry_status`` selects an active,
+    settled or absent IM registration.
+    During: creates a principal checkout, a two-way motor worktree, a destino
+    whose link points to the principal, and copies the production hook plus
+    conformance module into the worktree.
+    After: returns ``(worktree, destino, flight)`` without touching the source
+    repository.
+    """
+    root = Path(__file__).resolve().parents[2]
+    principal = tmp_path / "principal"
+    worktree = tmp_path / "flight-worktree"
+    destino = tmp_path / "D"
+    flight = destino / ".agent" / "runtime" / "flight" / "cell-1"
+
+    (principal / ".git").mkdir(parents=True)
+    (principal / ".claude").mkdir()
+    (principal / ".agent" / "config").mkdir(parents=True)
+    (principal / ".agent" / "hooks").mkdir(parents=True)
+    (principal / "bus").mkdir()
+    shutil.copy2(
+        root / ".agent/hooks/guard_paths.py", principal / ".agent/hooks/guard_paths.py"
+    )
+    shutil.copy2(
+        root / "bus/paired_destination.py", principal / "bus/paired_destination.py"
+    )
+    shutil.copy2(
+        root / ".agent/config/agents.json", principal / ".agent/config/agents.json"
+    )
+    (principal / ".agent/config/motor_workspace.txt").write_text(
+        "D\n", encoding="utf-8"
+    )
+    (principal / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    worktree.mkdir()
+    (worktree / ".claude").mkdir()
+    (worktree / ".agent" / "hooks").mkdir(parents=True)
+    (worktree / ".agent" / "config").mkdir(parents=True)
+    (worktree / "scripts" / "flight").mkdir(parents=True)
+    for filename in ("guard_paths.py", "guard_model_level.py"):
+        shutil.copy2(
+            root / ".agent" / "hooks" / filename,
+            worktree / ".agent" / "hooks" / filename,
+        )
+    shutil.copy2(
+        root / ".agent/config/agents.json", worktree / ".agent/config/agents.json"
+    )
+    shutil.copy2(
+        root / "scripts/flight/check_cell_conformance.py",
+        worktree / "scripts/flight/check_cell_conformance.py",
+    )
+    gitdir = principal / ".git" / "worktrees" / worktree.name
+    gitdir.mkdir(parents=True)
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+    (gitdir / "HEAD").write_text("ref: refs/heads/implantador/cell\n", encoding="utf-8")
+    (gitdir / "gitdir").write_text(str(worktree / ".git"), encoding="utf-8")
+
+    destino.mkdir()
+    (destino / ".claude").mkdir()
+    (destino / ".agent" / "config").mkdir(parents=True)
+    (destino / ".agent" / "config" / "motor_destination_link.json").write_text(
+        json.dumps({"motor_root": str(principal.resolve())}), encoding="utf-8"
+    )
+    flight.mkdir(parents=True)
+    (flight / "flight_roster.json").write_text("{}", encoding="utf-8")
+    if registry_status is not None:
+        (flight / "session_registry.json").write_text(
+            json.dumps(
+                {
+                    "sessions": [
+                        {
+                            "role": "implantacion",
+                            "status": registry_status,
+                            "worktree": str(worktree.resolve()),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+    return worktree, destino, flight
+
+
+class TestFlightRegistrationAuthorizedRoots:
+    """WOT-2026-531 R3: entrypoint authorization follows the flight predicate."""
+
+    def _run_write(
+        self, worktree: Path, destino: Path, *, flight_dir: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(destino / "src" / "main.py")},
+        }
+        env = os.environ.copy()
+        for key in ("FLIGHT_DIR", "AGENT_PROJECT_ROOT", "T3_THREAD_ID"):
+            env.pop(key, None)
+        if flight_dir is not None:
+            env["FLIGHT_DIR"] = str(flight_dir)
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        return subprocess.run(
+            [
+                sys.executable,
+                str(
+                    Path(__file__).resolve().parents[2]
+                    / ".agent/hooks/claude_guard_entry.py"
+                ),
+            ],
+            input=json.dumps(payload),
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+
+    def test_registered_worktree_authorizes_destino_write_end_to_end(self, tmp_path):
+        """Positive: Source 5 selects D and the real entrypoint returns rc 0."""
+        worktree, destino, _flight = _flight_entry_topology(tmp_path)
+        result = self._run_write(worktree, destino)
+        assert result.returncode == 0, result.stderr
+
+    @pytest.mark.parametrize(
+        "status", [None, "SETTLED"], ids=["unregistered", "settled"]
+    )
+    def test_unregistered_or_settled_worktree_returns_literal_rc_2(
+        self, tmp_path, status
+    ):
+        """Negative: absent and settled registrations cannot widen roots."""
+        worktree, destino, _flight = _flight_entry_topology(
+            tmp_path, registry_status=status
+        )
+        result = self._run_write(worktree, destino)
+        assert result.returncode == 2
+        assert "fuera del repo" in result.stderr
+
+    def test_flight_dir_cannot_authorize_unregistered_worktree(self, tmp_path):
+        """An existing FLIGHT_DIR never widens entrypoint authorization."""
+        worktree, destino, _flight = _flight_entry_topology(
+            tmp_path, registry_status=None
+        )
+        result = self._run_write(worktree, destino, flight_dir=tmp_path)
+        assert result.returncode == 2
+        assert "fuera del repo" in result.stderr
+
+    def test_flight_dir_callsite_mutation_would_fail_open(self, tmp_path, monkeypatch):
+        """Mutation: omitting the kwarg makes an existing FLIGHT_DIR authorize D."""
+        worktree, destino, _flight = _flight_entry_topology(
+            tmp_path, registry_status=None
+        )
+        monkeypatch.setenv("FLIGHT_DIR", str(tmp_path))
+        current = self._run_write(worktree, destino, flight_dir=tmp_path)
+        assert current.returncode == 2
+        assert "fuera del repo" in current.stderr
+
+        def legacy_resolver(repo_root: Path) -> Path | None:
+            module_path = repo_root / ".agent" / "hooks" / "guard_model_level.py"
+            spec = importlib.util.spec_from_file_location(
+                "legacy_guard_model_entry", module_path
+            )
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            flight = module._flight_from_root(repo_root)
+            return destino if flight is not None else None
+
+        monkeypatch.setattr(
+            entry, "_resolve_destino_via_flight_registration", legacy_resolver
+        )
+        monkeypatch.setattr(entry, "resolve_repo_root", lambda _start=None: worktree)
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(destino / "src" / "main.py")},
+        }
+        monkeypatch.setattr(
+            entry.sys,
+            "stdin",
+            io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode("utf-8"))),
+        )
+        legacy_rc = entry.main([])
+        assert legacy_rc == 0
+
+    def test_foreign_topology_stays_blocked(self, tmp_path, monkeypatch):
+        """A repo root unrelated to the registered principal cannot authorize D."""
+        _worktree, destino, _flight = _flight_entry_topology(tmp_path)
+        foreign = tmp_path / "foreign"
+        (foreign / ".claude").mkdir(parents=True)
+        (foreign / ".git").mkdir()
+        foreign_hooks = foreign / ".agent" / "hooks"
+        foreign_hooks.mkdir(parents=True)
+        shutil.copy2(
+            Path(__file__).resolve().parents[2] / ".agent/hooks/guard_paths.py",
+            foreign_hooks / "guard_paths.py",
+        )
+        result = self._run_write(foreign, destino)
+        assert result.returncode == 2
+        assert "fuera del repo" in result.stderr
+
+    def test_registered_worktree_mutation_without_source_5_is_blocked(
+        self, tmp_path, monkeypatch
+    ):
+        """Mutation: disabling Source 5 removes the positive authorization."""
+        worktree, destino, _flight = _flight_entry_topology(tmp_path)
+        monkeypatch.setattr(
+            entry, "_resolve_destino_via_flight_registration", lambda _root: None
+        )
+        monkeypatch.setattr(entry, "resolve_repo_root", lambda _start=None: worktree)
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(destino / "src" / "main.py")},
+        }
+        monkeypatch.setattr(
+            entry.sys,
+            "stdin",
+            io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode("utf-8"))),
+        )
+        seen_cwds: list[Path] = []
+
+        def fake_guard_run(args, *, input, cwd):
+            del args, input
+            seen_cwds.append(Path(cwd).resolve())
+            return subprocess.CompletedProcess(
+                args=[], returncode=0 if seen_cwds[-1] == destino.resolve() else 2
+            )
+
+        monkeypatch.setattr(entry.subprocess, "run", fake_guard_run)
+        assert entry.main([]) == 2
+        assert seen_cwds == [worktree.resolve()]
 
 
 class TestResolveRepoRoot:

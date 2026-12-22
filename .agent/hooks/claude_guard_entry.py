@@ -21,6 +21,7 @@ After: exits with guard_paths' return code, or 2 when the guard is unavailable.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -205,6 +206,84 @@ def _destino_linked_to_motor(path_obj: Path, motor_root: Path) -> Path | None:
     return None
 
 
+def _resolve_destino_via_flight_registration(repo_root: Path) -> Path | None:  # noqa: C901
+    """WOT-2026-531 Source 5: authorize D for a registered flight worktree.
+
+    Mirrors ``guard_paths._resolve_destino_via_flight_registration`` (kept as
+    an independent copy, like every other topology helper duplicated between
+    these two hooks): ``repo_root`` may be a flight worktree whose own
+    ``motor_destination_link.json`` does not exist (only D has one), so
+    direction 1 (``_linked_root``) and the payload-path walk of
+    ``_destino_linked_to_motor`` both come up empty. This source instead
+    resolves the shared git common dir of ``repo_root`` -- via the canonical
+    ``guard_paths.py`` located by ``resolve_guard_paths`` -- derives the
+    principal checkout as its parent, forward-resolves the paired destino
+    through ``bus.paired_destination.resolve_paired_destination`` (loaded via
+    ``importlib``, reusing the single hardened implementation rather than a
+    third hand-copy), and applies the EXACT SAME predicate
+    ``guard_model_level`` itself uses for a flight cell, with the real
+    topology and ``honor_flight_dir_env=False`` -- so a worktree that is not a
+    registered ``implantacion``/``triaje`` cell (or whose session has settled)
+    is not authorized here either. The ``FLIGHT_DIR`` shortcut still applies
+    in ``guard_model_level.py``'s own model-level domain, but never to this
+    write authorization path.
+    Returns ``None`` (never raises) on any I/O, import, JSON or resolution
+    error, or when the canonical guard, the common dir, the destino, or the
+    flight do not resolve -- fail-closed.
+    """
+    guard_paths_file = resolve_guard_paths(repo_root)
+    if guard_paths_file is None:
+        return None
+    try:
+        guard_spec = importlib.util.spec_from_file_location(
+            "guard_paths_topology_entry", guard_paths_file
+        )
+        if not guard_spec or not guard_spec.loader:
+            return None
+        guard_paths_module = importlib.util.module_from_spec(guard_spec)
+        guard_spec.loader.exec_module(guard_paths_module)
+        common = guard_paths_module._resolve_git_common_dir(repo_root)
+    except (OSError, ImportError, AttributeError, TypeError, ValueError, SystemExit):
+        return None
+    if common is None:
+        return None
+    try:
+        principal = common.parent.resolve()
+    except (OSError, ValueError):
+        return None
+    paired_module_path = principal / "bus" / "paired_destination.py"
+    if not paired_module_path.is_file():
+        return None
+    try:
+        paired_spec = importlib.util.spec_from_file_location(
+            "paired_destination_topology_entry", paired_module_path
+        )
+        if not paired_spec or not paired_spec.loader:
+            return None
+        paired_module = importlib.util.module_from_spec(paired_spec)
+        paired_spec.loader.exec_module(paired_module)
+        destino = paired_module.resolve_paired_destination(principal)
+    except (OSError, ImportError, AttributeError, TypeError, ValueError, SystemExit):
+        return None
+    if destino is None:
+        return None
+    flight_module_path = repo_root / ".agent" / "hooks" / "guard_model_level.py"
+    if not flight_module_path.is_file():
+        return None
+    try:
+        flight_spec = importlib.util.spec_from_file_location(
+            "guard_model_level_topology_entry", flight_module_path
+        )
+        if not flight_spec or not flight_spec.loader:
+            return None
+        flight_module = importlib.util.module_from_spec(flight_spec)
+        flight_spec.loader.exec_module(flight_module)
+        flight = flight_module._flight_from_root(repo_root, honor_flight_dir_env=False)
+    except (OSError, ImportError, AttributeError, TypeError, ValueError, SystemExit):
+        return None
+    return destino if flight is not None else None
+
+
 def _authorized_roots(repo_root: Path, payload_paths: list[str]) -> list[Path]:
     """Build the set of authorized roots for this invocation.
 
@@ -214,6 +293,11 @@ def _authorized_roots(repo_root: Path, payload_paths: list[str]) -> list[Path]:
         - if ``repo_root`` is the motor (no link of its own), each payload
           path's ancestors are searched for a destino whose link points back
           at this motor (WOT-2026-038c).
+    R3 (WOT-2026-531): a flight worktree can forward-resolve its paired
+        destino through the principal checkout and the shared paired-destination
+        resolver, but only when ``guard_model_level._flight_from_root`` confirms
+        the same active flight predicate; the destino's link is not read here
+        because it names the principal checkout, not this worktree.
     Only roots with a repo marker and a verifiable link are included --
     never an arbitrary nearest-marker directory (that would let a forged
     ``.claude``/``.git`` widen the write surface).
@@ -232,6 +316,16 @@ def _authorized_roots(repo_root: Path, payload_paths: list[str]) -> list[Path]:
         destino = _destino_linked_to_motor(candidate_path, repo_root)
         if destino is not None and destino not in roots:
             roots.append(destino)
+    topology_destino = _resolve_destino_via_flight_registration(repo_root)
+    if (
+        topology_destino is not None
+        and topology_destino not in roots
+        and (
+            (topology_destino / ".claude").exists()
+            or (topology_destino / ".git").exists()
+        )
+    ):
+        roots.append(topology_destino)
     return roots
 
 

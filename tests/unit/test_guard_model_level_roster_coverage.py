@@ -213,6 +213,132 @@ def test_two_flight_branches_resolve_their_own_rosters(tmp_path):
     assert module._flight_from_root(second).name == "vuelo-2"
 
 
+def test_flight_dir_override_is_opt_in_for_direct_resolver(tmp_path, monkeypatch):
+    """The model-level shortcut remains defaulted on but is bypassable."""
+    principal, _worktree, _destination = _real_topology(tmp_path, "vuelo-1")
+    fake_flight = tmp_path / "existing-flight-dir"
+    fake_flight.mkdir()
+    spec = importlib.util.spec_from_file_location("guard_override_test", HOOK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setenv("FLIGHT_DIR", str(fake_flight))
+    assert module._flight_from_root(principal) == fake_flight.resolve()
+    assert module._flight_from_root(principal, honor_flight_dir_env=False) is None
+
+
+def test_destino_cwd_uses_registered_motor_worktree_and_ignores_destino_agents(
+    tmp_path, monkeypatch
+):
+    """m-03: cwd=D delegates registry and flight resolution to motor checkout."""
+    principal, worktree, destino = _real_topology(tmp_path, "vuelo-cwd-d")
+    flight_destination = destino / ".agent" / "runtime" / "flight" / "vuelo-cwd-d"
+    (worktree / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(AGENTS, worktree / ".agent" / "config" / "agents.json")
+    (destino / ".claude").mkdir(parents=True, exist_ok=True)
+    (destino / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        ROOT / ".claude" / "settings.json", destino / ".claude" / "settings.json"
+    )
+    (destino / ".agent" / "config" / "motor_destination_link.json").write_text(
+        json.dumps(
+            {
+                "motor_checkout": str(worktree.resolve()),
+                "motor_root": str(principal.resolve()),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (destino / ".agent" / "config" / "agents.json").write_text(
+        "{ this is deliberately invalid destino state", encoding="utf-8"
+    )
+    payload = {
+        "tool_name": LAUNCH,
+        "tool_input": {
+            "modelSelection": {
+                "instanceId": "claudeAgent",
+                "model": "claude-sonnet-5-6",
+            },
+            "title": "CELDA puesto=co familia_autor=ninguna",
+        },
+    }
+    monkeypatch.delenv("FLIGHT_DIR", raising=False)
+    from_worktree = _run(payload, worktree, LAUNCH)
+    from_destino = _run(payload, destino, LAUNCH)
+    assert from_worktree.returncode == from_destino.returncode
+    assert from_worktree.stdout == from_destino.stdout
+    assert from_worktree.stderr == from_destino.stderr
+    assert from_destino.returncode == 2
+    assert "agents.json no carga" not in from_destino.stderr
+    assert flight_destination.exists()
+    assert principal.exists()
+
+
+@pytest.mark.parametrize("link_payload", [None, {"motor_root": "missing"}])
+def test_destino_without_valid_motor_link_keeps_current_inactive_behavior(
+    tmp_path, link_payload
+):
+    """Negative: absent or unusable links do not invent a flight registry root."""
+    _principal, _worktree, destino = _real_topology(tmp_path, "vuelo-no-link")
+    (destino / ".claude").mkdir(parents=True, exist_ok=True)
+    (destino / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        ROOT / ".claude" / "settings.json", destino / ".claude" / "settings.json"
+    )
+    if link_payload is not None:
+        (destino / ".agent" / "config" / "motor_destination_link.json").write_text(
+            json.dumps(link_payload), encoding="utf-8"
+        )
+    result = _run({"tool_name": LAUNCH, "tool_input": {}}, destino, LAUNCH)
+    assert result.returncode == 2
+
+
+def test_destino_cwd_mutant_without_effective_motor_root_changes_verdict(
+    tmp_path, monkeypatch, capsys
+):
+    """Mutation: returning D unchanged makes the C-3 probe diverge from W."""
+    _principal, worktree, destino = _real_topology(tmp_path, "vuelo-mutant")
+    (worktree / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(AGENTS, worktree / ".agent" / "config" / "agents.json")
+    (destino / ".claude").mkdir(parents=True, exist_ok=True)
+    (destino / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        ROOT / ".claude" / "settings.json", destino / ".claude" / "settings.json"
+    )
+    (destino / ".agent" / "config" / "motor_destination_link.json").write_text(
+        json.dumps(
+            {
+                "motor_checkout": str(worktree.resolve()),
+                "motor_root": str(_principal.resolve()),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (destino / ".agent" / "config" / "agents.json").write_text(
+        "{ invalid destino roster", encoding="utf-8"
+    )
+    payload = {
+        "tool_name": LAUNCH,
+        "tool_input": {
+            "modelSelection": {
+                "instanceId": "claudeAgent",
+                "model": "claude-sonnet-5-6",
+            },
+            "title": "CELDA puesto=co familia_autor=ninguna",
+        },
+    }
+    spec = importlib.util.spec_from_file_location("guard_model_level_mutant", HOOK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.chdir(destino)
+    monkeypatch.setattr(module, "_effective_motor_root", lambda root: root)
+    monkeypatch.setattr(
+        "sys.stdin",
+        type("S", (), {"read": staticmethod(lambda: json.dumps(payload))})(),
+    )
+    assert module.main() == 2
+    assert "agents.json no carga" in capsys.readouterr().err
+
+
 def test_settled_flight_worktree_is_not_cell_but_live_alta_is(tmp_path):
     _, flight_worktree, destination = _real_topology(tmp_path, "vuelo-1")
     flight = destination / ".agent" / "runtime" / "flight" / "vuelo-1"

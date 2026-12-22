@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -309,6 +310,77 @@ def _resolve_git_common_dir(root: Path) -> Path | None:
     return None
 
 
+def _resolve_destino_via_flight_registration(repo_root: Path) -> Path | None:
+    """WOT-2026-531 Source 5: authorize D for a registered flight worktree.
+
+    Before: ``repo_root`` is a motor worktree whose cwd-resolved root is NOT
+    the destino and carries no ``motor_destination_link.json`` of its own
+    (that is Sources 1-4's territory); it may still be a flight worktree of the
+    SAME motor repo that a destino has registered.
+    During: resolves this checkout's shared git common dir (same helper as
+    ``_resolve_motor_worktree``), derives the principal checkout as its
+    parent, and forward-resolves the paired destino through
+    ``bus.paired_destination.resolve_paired_destination`` -- loaded via
+    ``importlib`` (never ``subprocess``) to reuse the single hardened
+    implementation of that matching rule instead of a third hand-copy.
+    ``guard_model_level._flight_from_root(repo_root, honor_flight_dir_env=False)``
+    then applies the EXACT
+    SAME predicate ``guard_model_level`` itself uses to decide whether a
+    dispatch from this worktree is a flight cell (its own branch named
+    ``flight/<id>``, or a worktree registered ``implantacion``/``triaje``
+    AND ``is_activa`` in that flight's ``session_registry.json``) -- no
+    separate, potentially looser registration check is defined here.
+    After: returns the resolved destino only when BOTH the topology
+    forward-resolves it AND that predicate finds a flight; ``None`` on any
+    I/O, import, JSON or resolution error, or when either step comes up empty
+    -- fail-closed, never raises. Write authorization never depends on
+    ``FLIGHT_DIR``; it uses only the real worktree topology.
+    """
+    common = _resolve_git_common_dir(repo_root)
+    if common is None:
+        return None
+    try:
+        principal = common.parent.resolve()
+    except (OSError, ValueError):
+        return None
+    paired_module_path = principal / "bus" / "paired_destination.py"
+    if not paired_module_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "paired_destination_topology_guard_paths", paired_module_path
+        )
+        if not spec or not spec.loader:
+            return None
+        paired_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(paired_module)
+        destino = paired_module.resolve_paired_destination(principal)
+    except (OSError, ImportError, AttributeError, TypeError, ValueError, SystemExit):
+        return None
+    if destino is None:
+        return None
+    flight_module_path = repo_root / ".agent" / "hooks" / "guard_model_level.py"
+    if not flight_module_path.is_file():
+        return None
+    try:
+        flight_spec = importlib.util.spec_from_file_location(
+            "guard_model_level_topology_guard_paths", flight_module_path
+        )
+        if not flight_spec or not flight_spec.loader:
+            return None
+        flight_module = importlib.util.module_from_spec(flight_spec)
+        flight_spec.loader.exec_module(flight_module)
+        flight = flight_module._flight_from_root(repo_root, honor_flight_dir_env=False)
+    except (OSError, ImportError, AttributeError, TypeError, ValueError, SystemExit):
+        return None
+    return (
+        destino
+        if flight is not None
+        and ((destino / ".claude").exists() or (destino / ".git").exists())
+        else None
+    )
+
+
 def _resolve_extra_root(repo_root: Path, path_obj: Path | None = None) -> Path | None:
     """Resolve a second valid root beyond ``repo_root``.
 
@@ -336,6 +408,12 @@ def _resolve_extra_root(repo_root: Path, path_obj: Path | None = None) -> Path |
     flights declaring ``worktree_isolation.required``, which previously died on
     their first write and could only proceed by abusing ``AGENT_PROJECT_ROOT``
     (documented motor-wide for the repo_destino, not for a motor worktree).
+    Source 5 (WOT-2026-531, fallback after source 4): when the target is not
+    accepted through Sources 1-4, derive the principal checkout from the git
+    common dir, forward-resolve its paired destino through
+    ``bus.paired_destination``, and require the exact flight predicate from
+    ``guard_model_level``. The destino link is never read here because it names
+    the principal checkout, not this flight worktree.
 
     Returns ``None`` (fail-safe, never raises) when no source resolves,
     when the resolved value is malformed, when the resolved path does not
@@ -372,7 +450,10 @@ def _resolve_extra_root(repo_root: Path, path_obj: Path | None = None) -> Path |
         destino = _resolve_destino_from_target(path_obj, repo_root)
         if destino is not None:
             return destino
-        return _resolve_motor_worktree(repo_root, path_obj)
+        motor_worktree = _resolve_motor_worktree(repo_root, path_obj)
+        if motor_worktree is not None:
+            return motor_worktree
+        return _resolve_destino_via_flight_registration(repo_root)
 
     return None
 

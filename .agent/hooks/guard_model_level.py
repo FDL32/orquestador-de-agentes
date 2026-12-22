@@ -166,18 +166,21 @@ def _own_branch(root: Path) -> str | None:
     return match.group(1) if match else None
 
 
-def _flight_from_root(root: Path) -> Path | None:
+def _flight_from_root(root: Path, *, honor_flight_dir_env: bool = True) -> Path | None:
     """Find the canonical flight directory through the worktree topology.
 
     The worktree branch selects a flight in the paired destination; IM/TR
     worktrees without ``flight/`` branches select the unique flight whose
     registry records their worktree. This follows guard_paths' gitdir helpers
-    and paired_destination, without subprocess or git commands.
+    and paired_destination, without subprocess or git commands. Callers that
+    authorize writes can disable the ``FLIGHT_DIR`` test/model-level shortcut
+    so their decision is always based on the real topology (WOT-2026-531).
     """
-    raw = os.environ.get("FLIGHT_DIR", "").strip()
-    if raw:
-        candidate = Path(raw).resolve()
-        return candidate if candidate.is_dir() else None
+    if honor_flight_dir_env:
+        raw = os.environ.get("FLIGHT_DIR", "").strip()
+        if raw:
+            candidate = Path(raw).resolve()
+            return candidate if candidate.is_dir() else None
     common = _resolve_git_common_dir(root)
     branch = _own_branch(root)
     if branch is None or common is None:
@@ -200,6 +203,45 @@ def _flight_from_root(root: Path) -> Path | None:
         return candidates[0] if len(candidates) == 1 else None
     except (OSError, UnicodeError, RuntimeError, ValueError):
         return None
+
+
+def _effective_motor_root(root: Path) -> Path:
+    """WOT-2026-531 C-3: resolve the motor root when ``root`` is the destino.
+
+    Before: ``root`` is whatever ``_root_from_cwd`` returned; it may be a
+    motor worktree (no link of its own) or the destino D (carries
+    ``motor_destination_link.json``).
+    During: when ``root`` has no such link, or it cannot be read, returns
+    ``root`` unchanged -- ONLY substitute when the candidate actually
+    resolves a flight, so a motor worktree cwd (today's only live case) is
+    never touched and an unreadable/stale link on D never invents a vuelo.
+    Tries ``motor_checkout`` first, then ``motor_root`` (same preference
+    order as the link's own fields), accepting the first existing directory
+    for which ``_flight_from_root`` finds a flight.
+    After: returns the resolved motor path, or ``root`` itself when no link,
+    no candidate directory exists, or no candidate resolves a flight --
+    fail-closed, never raises.
+    """
+    link = root / ".agent" / "config" / "motor_destination_link.json"
+    if not link.is_file():
+        return root
+    try:
+        data = json.loads(link.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return root
+    if not isinstance(data, dict):
+        return root
+    for key in ("motor_checkout", "motor_root"):
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        try:
+            candidate = Path(value).resolve()
+        except (OSError, ValueError):
+            continue
+        if candidate.is_dir() and _flight_from_root(candidate) is not None:
+            return candidate
+    return root
 
 
 def _inactive(reason: str) -> int:
@@ -870,14 +912,15 @@ def _main_impl() -> int:  # noqa: C901
         return _inactive("matcher no reconocido")
     if not _settings_active(root, tool_name):
         return _inactive("settings.json ausente, invalido o matcher mutado")
-    flight = _flight_from_root(root)
+    registry_root = _effective_motor_root(root)
+    flight = _flight_from_root(registry_root)
     tool_input = payload.get("tool_input")
     header = _header(tool_name, tool_input)
     is_cell = False
     if flight is not None and tool_name == "mcp__t3-code__t3_thread_launch":
         is_cell = True
     elif flight is not None and tool_name == "mcp__t3-code__delegate_task":
-        is_cell = _is_registered_flight_worktree(flight, root)
+        is_cell = _is_registered_flight_worktree(flight, registry_root)
     target = extract_target(tool_name, payload.get("tool_input"))
     if target is None:
         if is_cell:
@@ -891,7 +934,7 @@ def _main_impl() -> int:  # noqa: C901
         if flight is not None and tool_name == "mcp__t3-code__t3_thread_configure":
             try:
                 configure_identity = _configure_cell(
-                    flight, payload.get("tool_input", {}), root
+                    flight, payload.get("tool_input", {}), registry_root
                 )
                 if configure_identity is not None and configure_identity[1]:
                     return _reject_cell_metadata(
@@ -910,7 +953,9 @@ def _main_impl() -> int:  # noqa: C901
     cell_identity = None
     if flight is not None and tool_name == "mcp__t3-code__t3_thread_configure":
         try:
-            cell_identity = _configure_cell(flight, payload.get("tool_input", {}), root)
+            cell_identity = _configure_cell(
+                flight, payload.get("tool_input", {}), registry_root
+            )
         except ValueError:
             return _inactive("registro de alta ilegible")
     elif is_cell:
@@ -921,7 +966,7 @@ def _main_impl() -> int:  # noqa: C901
             )
     elif flight is not None and header is not None:
         cell_identity = header
-    loaded = _load_registry(root)
+    loaded = _load_registry(registry_root)
     if loaded is None:
         return _inactive("agents.json no carga")
     backend_keys, asignaciones = loaded
@@ -930,7 +975,7 @@ def _main_impl() -> int:  # noqa: C901
         puesto, _author_family = cell_identity
         try:
             cell_result = _cell_gate(
-                root,
+                registry_root,
                 flight,
                 header,
                 cell_identity,
@@ -944,7 +989,7 @@ def _main_impl() -> int:  # noqa: C901
                 f"verificacion de celda fallo: {exc}",
                 puesto,
                 model,
-                root,
+                registry_root,
                 flight,
             )
         if cell_result is not None:

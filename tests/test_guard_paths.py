@@ -1,7 +1,10 @@
 """Tests for guard_paths core logic."""
 
+import ast
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +17,7 @@ agent_dir = Path(__file__).parent.parent / ".agent"
 if str(agent_dir) not in sys.path:
     sys.path.insert(0, str(agent_dir))
 
+from hooks import guard_paths as guard_paths_module  # noqa: E402
 from hooks.guard_paths import (  # noqa: E402
     DANGEROUS_COMMAND_PATTERNS,
     DEFAULT_ALLOWLIST,
@@ -1502,3 +1506,312 @@ class TestWot2026052c:
             / "check_high_impact_action_consent.py"
         ).read_text(encoding="utf-8")
         assert "SIN ANCLAR" not in prose
+
+
+def _flight_registration_topology(
+    tmp_path: Path,
+    *,
+    branch: str = "implantador/cell",
+    registry_status: str | None = "ACTIVA (test)",
+    include_workspace_declaration: bool = True,
+) -> tuple[Path, Path, Path, Path]:
+    """Build a real principal/worktree/destino topology for WOT-2026-531.
+
+    Before: ``tmp_path`` is an empty temporary directory and ``branch`` plus
+    ``registry_status`` describe the desired flight-cell state.
+    During: creates the principal checkout, two-way worktree git pointers, the
+    real paired-destination resolver, the copied production hooks and the
+    flight roster/session registry.
+    After: returns ``(principal, worktree, destino, flight)``; no repository
+    files outside ``tmp_path`` are changed.
+    """
+    project_root = Path(__file__).resolve().parents[1]
+    principal = tmp_path / "principal"
+    worktree = tmp_path / "flight-worktree"
+    destino = tmp_path / "D"
+    flight = destino / ".agent" / "runtime" / "flight" / "cell-1"
+
+    (principal / ".git").mkdir(parents=True)
+    (principal / ".claude").mkdir()
+    (principal / ".agent" / "config").mkdir(parents=True)
+    (principal / "bus").mkdir()
+    shutil.copy2(
+        project_root / "bus" / "paired_destination.py",
+        principal / "bus" / "paired_destination.py",
+    )
+    if include_workspace_declaration:
+        (principal / ".agent" / "config" / "motor_workspace.txt").write_text(
+            "D\n", encoding="utf-8"
+        )
+    (principal / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    worktree.mkdir()
+    (worktree / ".claude").mkdir()
+    (worktree / ".agent" / "hooks").mkdir(parents=True)
+    (worktree / "scripts" / "flight").mkdir(parents=True)
+    for filename in ("guard_paths.py", "guard_model_level.py"):
+        shutil.copy2(
+            project_root / ".agent" / "hooks" / filename,
+            worktree / ".agent" / "hooks" / filename,
+        )
+    shutil.copy2(
+        project_root / "scripts" / "flight" / "check_cell_conformance.py",
+        worktree / "scripts" / "flight" / "check_cell_conformance.py",
+    )
+    (worktree / ".git").write_text(
+        f"gitdir: {principal / '.git' / 'worktrees' / worktree.name}\n",
+        encoding="utf-8",
+    )
+    gitdir = principal / ".git" / "worktrees" / worktree.name
+    gitdir.mkdir(parents=True)
+    (gitdir / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
+    (gitdir / "gitdir").write_text(str(worktree / ".git"), encoding="utf-8")
+
+    destino.mkdir()
+    (destino / ".claude").mkdir()
+    flight.mkdir(parents=True)
+    (flight / "flight_roster.json").write_text("{}", encoding="utf-8")
+    if registry_status is not None:
+        (flight / "session_registry.json").write_text(
+            json.dumps(
+                {
+                    "sessions": [
+                        {
+                            "role": "implantacion",
+                            "status": registry_status,
+                            "worktree": str(worktree.resolve()),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+    return principal, worktree, destino, flight
+
+
+class TestFlightRegistrationTopology:
+    """WOT-2026-531 Source 5: authorize only active flight worktrees."""
+
+    @staticmethod
+    def _config() -> dict[str, object]:
+        return json.loads(
+            (
+                Path(__file__).resolve().parents[1] / ".agent/config/agents.json"
+            ).read_text(encoding="utf-8")
+        )
+
+    def test_active_registered_worktree_and_flight_branch_authorize_only_destino(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """m-01: active registry and the branch form both authorize D, not outside."""
+        _principal, worktree, destino, _flight = _flight_registration_topology(tmp_path)
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(destino / "src" / "main.py")},
+        }
+        monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+        monkeypatch.delenv("FLIGHT_DIR", raising=False)
+        rc, reason = guard_paths_module.evaluate_tool_request(
+            payload, self._config(), repo_root=worktree
+        )
+        assert rc == 0
+        assert reason is None
+
+        (_flight / "session_registry.json").unlink(missing_ok=True)
+        branch_root = tmp_path / "branch-worktree"
+        shutil.copytree(worktree, branch_root)
+        branch_gitdir = _principal / ".git" / "worktrees" / branch_root.name
+        branch_gitdir.mkdir(parents=True)
+        (branch_root / ".git").write_text(
+            f"gitdir: {branch_gitdir}\n", encoding="utf-8"
+        )
+        (branch_gitdir / "HEAD").write_text(
+            "ref: refs/heads/flight/cell-1\n", encoding="utf-8"
+        )
+        (branch_gitdir / "gitdir").write_text(
+            str(branch_root / ".git"), encoding="utf-8"
+        )
+        (destino / "branch-case.txt").unlink(missing_ok=True)
+        branch_payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(destino / "branch-case.txt")},
+        }
+        branch_rc, _ = guard_paths_module.evaluate_tool_request(
+            branch_payload, self._config(), repo_root=branch_root
+        )
+        assert branch_rc == 0
+
+        outside = tmp_path / "outside" / "evil.py"
+        outside_rc, outside_reason = guard_paths_module.evaluate_tool_request(
+            {"tool_name": "Write", "tool_input": {"file_path": str(outside)}},
+            self._config(),
+            repo_root=worktree,
+        )
+        assert outside_rc == 2
+        assert "fuera del repo" in (outside_reason or "")
+
+    @pytest.mark.parametrize(
+        ("registry_status", "include_workspace_declaration"),
+        [
+            (None, True),
+            ("SETTLED", True),
+            ("ACTIVA (test)", False),
+        ],
+        ids=["unregistered", "settled-D-2", "unpaired-principal"],
+    )
+    def test_inactive_or_unpaired_worktree_stays_blocked(
+        self,
+        tmp_path: Path,
+        monkeypatch,
+        registry_status: str | None,
+        include_workspace_declaration: bool,
+    ):
+        """m-02: the three non-authorizing states return literal rc 2."""
+        _principal, worktree, destino, _flight = _flight_registration_topology(
+            tmp_path,
+            registry_status=registry_status,
+            include_workspace_declaration=include_workspace_declaration,
+        )
+        monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+        monkeypatch.delenv("FLIGHT_DIR", raising=False)
+        rc, reason = guard_paths_module.evaluate_tool_request(
+            {"tool_name": "Write", "tool_input": {"file_path": str(destino / "x.py")}},
+            self._config(),
+            repo_root=worktree,
+        )
+        assert rc == 2
+        assert "fuera del repo" in (reason or "")
+
+    def test_foreign_or_forged_git_marker_stays_blocked(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """m-02(iv): foreign common dirs and malformed git markers fail closed."""
+        _principal, worktree, destino, _flight = _flight_registration_topology(tmp_path)
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        (foreign / ".git").mkdir()
+        forged = tmp_path / "forged"
+        forged.mkdir()
+        (forged / ".git").write_text("not a gitdir pointer\n", encoding="utf-8")
+        monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+        monkeypatch.delenv("FLIGHT_DIR", raising=False)
+        for root in (foreign, forged):
+            rc, reason = guard_paths_module.evaluate_tool_request(
+                {
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": str(destino / "x.py")},
+                },
+                self._config(),
+                repo_root=root,
+            )
+            assert rc == 2
+            assert "fuera del repo" in (reason or "")
+        assert worktree.exists()
+
+    def test_guard_paths_module_never_imports_subprocess(self):
+        """m-04: the source AST forbids subprocess import and dynamic import."""
+        source = (
+            Path(__file__).resolve().parents[1] / ".agent/hooks/guard_paths.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import) and any(
+                alias.name == "subprocess" for alias in node.names
+            ):
+                pytest.fail("guard_paths.py must not import subprocess")
+            if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+                pytest.fail("guard_paths.py must not import subprocess")
+            if (
+                isinstance(node, ast.Call)
+                and (
+                    (
+                        isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "import_module"
+                    )
+                    or (
+                        isinstance(node.func, ast.Name) and node.func.id == "__import__"
+                    )
+                )
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "subprocess"
+            ):
+                pytest.fail("guard_paths.py must not import subprocess dynamically")
+
+    def test_new_source_is_required_for_registered_worktree(
+        self, tmp_path, monkeypatch
+    ):
+        """Mutation: disabling Source 5 turns the active positive into rc 2."""
+        _principal, worktree, destino, _flight = _flight_registration_topology(tmp_path)
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(destino / "x.py")},
+        }
+        monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+        monkeypatch.delenv("FLIGHT_DIR", raising=False)
+        monkeypatch.setattr(
+            guard_paths_module,
+            "_resolve_destino_via_flight_registration",
+            lambda _repo_root: None,
+        )
+        rc, reason = guard_paths_module.evaluate_tool_request(
+            payload, self._config(), repo_root=worktree
+        )
+        assert rc == 2
+        assert "fuera del repo" in (reason or "")
+
+    def test_flight_dir_cannot_authorize_unregistered_worktree(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """An existing FLIGHT_DIR never widens write authorization."""
+        _principal, worktree, destino, _flight = _flight_registration_topology(
+            tmp_path, registry_status=None
+        )
+        monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+        monkeypatch.setenv("FLIGHT_DIR", str(tmp_path))
+        rc, reason = guard_paths_module.evaluate_tool_request(
+            {"tool_name": "Write", "tool_input": {"file_path": str(destino / "x.py")}},
+            self._config(),
+            repo_root=worktree,
+        )
+        assert rc == 2
+        assert "fuera del repo" in (reason or "")
+
+    def test_flight_dir_callsite_mutation_would_fail_open(self, tmp_path, monkeypatch):
+        """Mutation: omitting the kwarg makes an existing FLIGHT_DIR authorize D."""
+        _principal, worktree, destino, _flight = _flight_registration_topology(
+            tmp_path, registry_status=None
+        )
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(destino / "x.py")},
+        }
+        monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+        monkeypatch.setenv("FLIGHT_DIR", str(tmp_path))
+        current_rc, current_reason = guard_paths_module.evaluate_tool_request(
+            payload, self._config(), repo_root=worktree
+        )
+        assert current_rc == 2
+        assert "fuera del repo" in (current_reason or "")
+
+        def legacy_resolver(_repo_root: Path) -> Path | None:
+            module_path = worktree / ".agent" / "hooks" / "guard_model_level.py"
+            spec = importlib.util.spec_from_file_location(
+                "legacy_guard_model", module_path
+            )
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            flight = module._flight_from_root(worktree)
+            return destino if flight is not None else None
+
+        monkeypatch.setattr(
+            guard_paths_module,
+            "_resolve_destino_via_flight_registration",
+            legacy_resolver,
+        )
+        legacy_rc, legacy_reason = guard_paths_module.evaluate_tool_request(
+            payload, self._config(), repo_root=worktree
+        )
+        assert legacy_rc == 0
+        assert legacy_reason is None
