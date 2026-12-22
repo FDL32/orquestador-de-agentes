@@ -79,8 +79,16 @@ GRANDFATHERED_SHAS = (
     # (no citable messageId), recorded in the WOT-2026-550c ticket.  Not a
     # precedent: a new commit without marker must be fixed before it lands.
     "9c871d20e548136a019616271802b5ef2ea03236",
+    # Entries ten and eleven: WOT-2026-239g (5a074aa6, check_pipeline_residues)
+    # and WOT-2026-239e (84eaef00, check_retro_p13) are new barriers, not
+    # unblocks, and landed in the flight branch without the marker.  Measured on
+    # 2026-12-22 over origin/main..d3dd4e417 (21 commits): the only findings.
+    # Admitted by user decision (messageId 28d3083b-aac3-4a9e-ba42-3285e124617b)
+    # instead of rewriting the flight history.  Not a precedent.
+    "5a074aa6b1d77bfaa30a8c26b53ea64b67f06b54",
+    "84eaef003dc04b4644a26a195bde1fd092a34ba9",
 )
-GRANDFATHERED_COUNT = 9
+GRANDFATHERED_COUNT = 11
 DECLARATIVE_SUBJECT = re.compile(r"\b(?:hotfix|desbloqueo|unblock)\b", re.I)
 TRACE_MARKER = re.compile(
     r"^\s*(?:PREEXISTING_GATE_UNBLOCK|NOT_PREEXISTING_UNBLOCK)\s*:", re.I | re.M
