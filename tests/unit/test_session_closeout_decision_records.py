@@ -85,7 +85,9 @@ def repos(tmp_path: Path) -> tuple[Path, Path]:
     return destino, motor
 
 
-def _run_step(destino: Path, motor: Path, tickets: list[str]) -> None:
+def _run_step(
+    destino: Path, motor: Path, tickets: list[str]
+) -> session_closeout.StepResult | None:
     """Invoke the step with the motor resolved, as production does.
 
     `session_closeout` imports `resolve_motor_root` INSIDE the function, so the
@@ -95,11 +97,140 @@ def _run_step(destino: Path, motor: Path, tickets: list[str]) -> None:
     import runtime.motor_link
 
     with patch.object(runtime.motor_link, "resolve_motor_root", return_value=motor):
-        session_closeout._step_write_decision_records(destino, tickets)
+        return session_closeout._step_write_decision_records(destino, tickets)
 
 
 def _record(destino: Path, ticket: str) -> Path:
     return destino / ".flight-decision" / f"{ticket}.json"
+
+
+def _write_ficha(destino: Path, ticket: str, heading: str) -> None:
+    """Write a destination ficha declaring the FLT for ``ticket``."""
+    ficha = destino / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.parent.mkdir(parents=True, exist_ok=True)
+    ficha.write_text(
+        f"# {ticket}\n\n{heading}\n\n- src/feature.py\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(
+    "heading",
+    ["## 6. Files Likely Touched", "## Files Likely Touched"],
+)
+def test_flt_commit_without_ticket_citation_writes_no_record_and_warns(
+    repos: tuple[Path, Path], heading: str
+) -> None:
+    """(m-01) A productive FLT commit without the ticket stays unclassified."""
+    destino, motor = repos
+    ticket = "WOT-2026-254"
+    _write_ficha(destino, ticket, heading)
+    _commit(motor, "src/feature.py", "unrelated productive change")
+
+    result = _run_step(destino, motor, [ticket])
+
+    assert not _record(destino, ticket).exists()
+    assert result is not None
+    assert result.status == "WARN"
+    assert ticket in result.detail
+    assert "FLT" in result.detail
+
+
+def test_flt_commit_with_ticket_citation_still_skips_record(
+    repos: tuple[Path, Path],
+) -> None:
+    """(m-03) A cited FLT commit remains a clean landed-ticket path."""
+    destino, motor = repos
+    ticket = "WOT-2026-254"
+    _write_ficha(destino, ticket, "## Files Likely Touched")
+    _commit(motor, "src/feature.py", f"{ticket}: productive change")
+
+    result = _run_step(destino, motor, [ticket])
+
+    assert not _record(destino, ticket).exists()
+    assert result is None
+
+
+def test_unresolved_flt_writes_record_and_returns_ticket_warn(
+    repos: tuple[Path, Path],
+) -> None:
+    """(m-04) No contract surface yields STOPPED plus one ticket warning."""
+    destino, motor = repos
+    ticket = "WOT-2026-254"
+
+    result = _run_step(destino, motor, [ticket])
+
+    assert _record(destino, ticket).exists()
+    assert result is not None
+    assert result.status == "WARN"
+    assert ticket in result.detail
+    assert "FLT no resuelto" in result.detail
+
+
+def test_resolved_flt_without_flt_commits_writes_record_and_returns_none(
+    repos: tuple[Path, Path],
+) -> None:
+    """(m-02) A resolved FLT with no productive history is a clean STOPPED."""
+    destino, motor = repos
+    ticket = "WOT-2026-254"
+    _write_ficha(destino, ticket, "## Files Likely Touched")
+
+    result = _run_step(destino, motor, [ticket])
+
+    assert _record(destino, ticket).exists()
+    assert result is None
+
+
+def test_un_numbered_prose_heading_does_not_resolve_flt(
+    repos: tuple[Path, Path],
+) -> None:
+    """D1: a prose heading containing the phrase is not a FLT heading."""
+    destino, motor = repos
+    ticket = "WOT-2026-254"
+    _write_ficha(destino, ticket, "## Notas sobre Files Likely Touched")
+
+    result = _run_step(destino, motor, [ticket])
+
+    assert result is not None
+    assert result.status == "WARN"
+    assert ticket in result.detail
+    assert "FLT no resuelto" in result.detail
+
+
+@pytest.mark.parametrize("query", ["flt", "confirmation"])
+@pytest.mark.parametrize("failure", ["rc", "timeout"])
+def test_flt_and_confirmation_failures_never_write_stopped_record(
+    repos: tuple[Path, Path], query: str, failure: str
+) -> None:
+    """(m-07) Every FLT/confirmation failure mode is fail-closed."""
+    destino, motor = repos
+    ticket = "WOT-2026-254"
+    _write_ficha(destino, ticket, "## Files Likely Touched")
+    real_run = session_closeout.subprocess.run
+
+    def fail_selected_query(command, **kwargs):
+        is_flt_query = len(command) > 2 and command[:3] == ["git", "log", "HEAD"]
+        is_confirmation = "--fixed-strings" in command and command[-1] == "--pretty=%H"
+        selected = is_flt_query if query == "flt" else is_confirmation
+        if selected and failure == "rc":
+            return subprocess.CompletedProcess(command, 2, "", "git failure")
+        if selected and failure == "timeout":
+            raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 30))
+        return real_run(command, **kwargs)
+
+    with patch.object(
+        session_closeout.subprocess, "run", side_effect=fail_selected_query
+    ):
+        result = _run_step(destino, motor, [ticket])
+
+    assert not _record(destino, ticket).exists()
+    assert result is not None
+    assert result.status == "WARN"
+    assert ticket in result.detail
+    if failure == "rc":
+        assert "rc=2" in result.detail
+    else:
+        assert "expirada" in result.detail
 
 
 def test_decision_record_written_when_this_ticket_has_no_commit(

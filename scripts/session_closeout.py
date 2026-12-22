@@ -497,7 +497,157 @@ def _resolve_tickets_detail(
     return detail
 
 
-def _step_write_decision_records(project_root: Path, ticket_ids: list[str]) -> None:
+def _normalize_numbered_flt_heading(content: str) -> str:
+    """Normalize only numbered ``Files Likely Touched`` headings.
+
+    Before: ``content`` is the text of one ticket contract surface.
+    During: replaces an exact ``## <number>[.] Files Likely Touched`` line with
+        the canonical unnumbered heading required by ``scope_gate``. Other
+        headings, including prose that merely contains the phrase, are kept.
+    After: returns content suitable for the canonical FLT parser.
+    """
+    return re.sub(
+        r"^##[ \t]+\d+\.?[ \t]+Files Likely Touched[ \t]*$",
+        "## Files Likely Touched",
+        content,
+        flags=re.MULTILINE,
+    )
+
+
+def _import_scope_gate_for_closeout():
+    """Import ``scope_gate`` from the resolved motor package tree.
+
+    Before: the closeout module is executing from the motor package.
+    During: adds the motor ``.agent`` directory to ``sys.path`` when needed and
+        imports the canonical scope gate.
+    After: returns the imported scope gate module or propagates its import
+        failure to the caller's fail-closed handling.
+    """
+    agent_dir = _MOTOR_ROOT_BOOTSTRAP / ".agent"
+    if str(agent_dir) not in sys.path:
+        sys.path.insert(0, str(agent_dir))
+    import scope_gate as _sg
+
+    return _sg
+
+
+def _decision_record_flt_paths(
+    project_root: Path,
+    motor_root: Path | None,
+    ticket_id: str,
+) -> tuple[set[str], str | None]:
+    """Resolve the union of a ticket's FLT paths across motor and destino.
+
+    Before: ``project_root`` is the destino root; ``motor_root`` is the
+        resolved motor root or ``None``; the ticket may have several contract
+        surfaces.
+    During: reads ``_root_authority_surfaces`` for each distinct root, ignores
+        ``backlog.md``, filters each surface through
+        ``_surface_text_for_ticket``, normalizes numbered headings, and calls
+        the canonical ``scope_gate.parse_flt_raw_paths(..., target="all")``.
+    After: returns the deduplicated raw path union and an error detail, if the
+        parser cannot be imported or a surface cannot be parsed.
+    """
+    roots: list[Path] = [project_root]
+    if motor_root is not None:
+        try:
+            same_root = motor_root.resolve() == project_root.resolve()
+        except OSError:
+            same_root = motor_root == project_root
+        if not same_root:
+            roots.append(motor_root)
+
+    try:
+        scope_gate = _import_scope_gate_for_closeout()
+    except (ImportError, OSError) as exc:
+        return set(), f"FLT no resoluble: no se pudo importar scope_gate ({exc})"
+
+    paths: set[str] = set()
+    try:
+        for root in roots:
+            for surface in _root_authority_surfaces(root, ticket_id):
+                if surface.name == "backlog.md":
+                    continue
+                content = _surface_text_for_ticket(surface, ticket_id)
+                if content is None:
+                    continue
+                normalized = _normalize_numbered_flt_heading(content)
+                paths |= scope_gate.parse_flt_raw_paths(normalized, target="all")
+    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+        return set(), f"FLT no resoluble: error al parsear superficies ({exc})"
+    return paths, None
+
+
+def _git_log_paths_for_decision_record(
+    repo: Path,
+    paths: set[str],
+) -> tuple[set[str] | None, str | None]:
+    """Find commits reachable from HEAD that touch any FLT path.
+
+    Before: ``repo`` is a git root and ``paths`` contains normalized FLT paths.
+    During: runs the read-only ``git log HEAD`` path query and captures its
+        return code, timeout, or operating-system failure.
+    After: returns commit hashes with no error, or ``(None, detail)`` when the
+        query cannot prove its result.
+    """
+    if not paths:
+        return set(), None
+    try:
+        result = subprocess.run(  # noqa: S603
+            ["git", "log", "HEAD", "--pretty=%H", "--", *sorted(paths)],  # noqa: S607
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "consulta FLT expirada"
+    except OSError as exc:
+        return None, f"consulta FLT no ejecutable: {exc}"
+    if result.returncode != 0:
+        return None, f"consulta FLT fallo con rc={result.returncode}"
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}, None
+
+
+def _git_log_ticket_for_decision_record(
+    repo: Path,
+    ticket_id: str,
+) -> tuple[set[str] | None, str | None]:
+    """Confirm ticket absence with the independent all-refs git query.
+
+    Before: ``repo`` is a git root and ``ticket_id`` is the complete ID.
+    During: runs the independent ``git log --all --fixed-strings`` query and
+        records non-zero, timeout, and operating-system failures.
+    After: returns matching commit hashes with no error, or ``(None, detail)``
+        when absence cannot be proven.
+    """
+    try:
+        result = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "git",
+                "log",
+                "--all",
+                "--fixed-strings",
+                f"--grep={ticket_id}",
+                "--pretty=%H",
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "confirmacion de cita expirada"
+    except OSError as exc:
+        return None, f"confirmacion de cita no ejecutable: {exc}"
+    if result.returncode != 0:
+        return None, f"confirmacion de cita fallo con rc={result.returncode}"
+    return {line.strip() for line in result.stdout.splitlines() if line.strip()}, None
+
+
+def _step_write_decision_records(  # noqa: C901
+    project_root: Path, ticket_ids: list[str]
+) -> StepResult | None:
     """Write and commit decision records for tickets without commits.
 
     WOT-2026-040w. Wires write_decision_record (check_handoff_committed.py)
@@ -505,13 +655,14 @@ def _step_write_decision_records(project_root: Path, ticket_ids: list[str]) -> N
     closeout writes a decision record and commits it so the handoff committed
     check (prepush) finds a commit and passes.
 
-    The commit query is PER TICKET (``git log --all --grep=<ticket_id>``, via
-    ``_signal_commits``), not per repo. A repo-wide query is True in any repo
-    with history, so it made this step inert: the ``continue`` always fired and
-    ``write_decision_record`` was never reached. It also matches the predicate
-    of the barrier this step unblocks -- ``assert_ticket_commit_visible``
-    (pre_handoff_guard) looks for the ticket_id in commit subjects, so both
-    sides of the contract now ask the same question.
+    The first commit query is PER TICKET (``git log --all --grep=<ticket_id>``,
+    via ``_signal_commits``), not per repo. When it finds no citation, the
+    step first checks ``git log HEAD --pretty=%H -- <FLT paths>`` in every
+    distinct repo. A commit touching the FLT without the ticket citation is
+    treated as productive work in limbo: no record is invented and a WARN is
+    returned. Only when that check is empty does the step independently confirm
+    absence with ``git log --all --fixed-strings --grep=<ticket_id> --pretty=%H``
+    before writing the STOPPED record.
 
     PROXY BIAS, MEASURED AND DECLARED: ``_signal_commits`` greps the whole
     commit MESSAGE while the barrier greps only the SUBJECT, so a commit that
@@ -524,11 +675,23 @@ def _step_write_decision_records(project_root: Path, ticket_ids: list[str]) -> N
     repo-wide query had this same bias at its maximum (SKIP always).
 
     Before: ticket_ids is non-empty, project_root is a git working tree.
-    During: For each ticket, searches motor and destino for a commit naming it.
-        If none exists, writes a decision record via write_decision_record and
-        commits it. An unresolvable motor narrows the search to destino rather
-        than skipping the check (which would write blindly).
-    After: The working tree has decision records committed for stopped tickets.
+    During: For each ticket, searches motor and destino for a commit naming it,
+        then checks the FLT from ticket surfaces against commits reachable from
+        HEAD. The FLT is parsed canonically from the contract surfaces, with a
+        numbered heading normalized only when the complete line matches. The
+        independent absence confirmation uses ``--all``. ``--fixed-strings``
+        also matches an id that is a prefix of another id (for example 254
+        matches 254b); this can omit a record but can never invent one.
+    After: The working tree has decision records committed for stopped tickets,
+        or the returned WARN identifies every ticket whose absence was not
+        safely proven. A clean run returns ``None``.
+
+    Limit: ``assert_ticket_commit_visible`` in ``pre_handoff_guard`` scans only
+        subjects of the last 20 commits in the delivery repo for code/mixed
+        tickets. If a repo_destino commit touches the FLT without citing the id,
+        this step writes no record and a later handoff can report
+        ``no_visible_commit``. The FLT is deliberately not expanded to hide
+        that limitation.
     """
     try:
         from scripts.check_handoff_committed import write_decision_record
@@ -548,9 +711,54 @@ def _step_write_decision_records(project_root: Path, ticket_ids: list[str]) -> N
         return
 
     repos = [r for r in (mr, project_root) if r is not None]
+    warning_details: list[str] = []
 
     for ticket_id in ticket_ids:
         if any(_signal_commits(ticket_id, repo) for repo in repos):
+            continue
+        reasons: list[str] = []
+        if mr is None:
+            reasons.append("motor no resoluble")
+
+        flt_paths, flt_error = _decision_record_flt_paths(project_root, mr, ticket_id)
+        if flt_error:
+            reasons.append(flt_error)
+        elif not flt_paths:
+            reasons.append("FLT no resuelto")
+        else:
+            touching_commits: set[str] = set()
+            query_error: str | None = None
+            for repo in repos:
+                commits, error = _git_log_paths_for_decision_record(repo, flt_paths)
+                if error:
+                    query_error = error
+                    break
+                touching_commits |= commits or set()
+            if query_error:
+                reasons.append(query_error)
+                warning_details.append(f"{ticket_id}: {'; '.join(reasons)}")
+                continue
+            if touching_commits:
+                reasons.append(
+                    "commits que tocan el FLT sin citar el id: "
+                    + ", ".join(sorted(touching_commits))
+                )
+                warning_details.append(f"{ticket_id}: {'; '.join(reasons)}")
+                continue
+
+        confirmation_error: str | None = None
+        confirmed_commits: set[str] = set()
+        for repo in repos:
+            commits, error = _git_log_ticket_for_decision_record(repo, ticket_id)
+            if error:
+                confirmation_error = error
+                break
+            confirmed_commits |= commits or set()
+        if confirmation_error:
+            reasons.append(confirmation_error)
+            warning_details.append(f"{ticket_id}: {'; '.join(reasons)}")
+            continue
+        if confirmed_commits:
             continue
         try:
             write_decision_record(
@@ -580,6 +788,17 @@ def _step_write_decision_records(project_root: Path, ticket_ids: list[str]) -> N
             )
         except Exception:  # noqa: S110
             pass
+
+        if reasons:
+            warning_details.append(f"{ticket_id}: {'; '.join(reasons)}")
+
+    if warning_details:
+        return StepResult(
+            name="decision_records",
+            status="WARN",
+            detail=" | ".join(warning_details),
+        )
+    return None
 
 
 def _detect_tickets_in_window(
@@ -3305,7 +3524,9 @@ def run_closeout(  # noqa: C901 - already complex, new step adds to it
     # closeout because the working tree is dirty (decision files written but not
     # committed) or there is no commit to audit (F7: work in limbo).
     if ticket_ids and not dry_run:
-        _step_write_decision_records(project_root, ticket_ids)
+        decision_records = _step_write_decision_records(project_root, ticket_ids)
+        if decision_records is not None:
+            report.steps.append(decision_records)
     prepush = _step_prepush_check(project_root, dry_run, skip_gates=skip_gates)
     report.steps.append(prepush)
     if prepush.status == "FAIL":
