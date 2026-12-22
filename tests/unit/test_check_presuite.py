@@ -3746,9 +3746,10 @@ def test_ps6b_evaluates_later_current_sha_red_after_prior_red(
         "_ps6b_is_prior_ancestor_red",
         lambda tested, *_: tested == "a" * 40,
     )
+    directories = {"prior": prior_dir, "current": current_dir}
     state = {
         "ps6b_sources": [
-            {"delivery_tree": {"motor": str(locals()[f"{name}_dir"])}}
+            {"delivery_tree": {"motor": str(directories[name])}}
             for name in source_order
         ]
     }
@@ -3790,13 +3791,8 @@ def test_ps6b_later_noncanonical_source_does_not_block_prior_red(
         for filename in ("last-run.json", "run_history.jsonl"):
             path = runtime / filename
             data = json.loads(path.read_text(encoding="utf-8"))
-            if filename == "run_history.jsonl":
-                data = [json.loads(data)]
-                data[0]["args_mode"] = "unit"
-                path.write_text(json.dumps(data[0]) + "\n", encoding="utf-8")
-            else:
-                data["args_mode"] = "unit"
-                path.write_text(json.dumps(data), encoding="utf-8")
+            data["args_mode"] = "unit"
+            path.write_text(json.dumps(data) + "\n", encoding="utf-8")
     state = {
         "ps6b_sources": [
             {"delivery_tree": {"motor": str(prior_dir)}},
