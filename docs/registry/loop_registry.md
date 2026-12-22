@@ -109,6 +109,7 @@ Y como cualquier `status` distinto de `active` puede sacar al backend de los buc
 | BA279 | opencode | opencode-go/mimo-v2.6-flash | active |
 | BA28 | nan_api | hy4 | deprecated |
 | BA280 | anthropic_api | claude-sonnet-5-6 | active |
+| BA281 | claude | claude-opus-5-6 | active |
 | BA29 | nan_api | qwen3.8-max | deprecated |
 | BA30 | groq_api | qwen/qwen3.8-27b | active |
 | BA31 | groq_api | openai/gpt-oss-120b | active |

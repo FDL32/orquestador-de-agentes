@@ -1397,7 +1397,8 @@ def test_celdas_edit_does_not_change_hashed_alta(tmp_path):
         )
         if kind == "im":
             assert right["celda"]["nivel"] == "medio"
-            assert right["celda"]["esfuerzo"] == "alto"
+            # Sonnet 5.6 medium encabeza im.revisor desde el 2026-12-22.
+            assert right["celda"]["esfuerzo"] == "medio"
 
 
 def test_mutation_alta_reading_celdas_nivel_changes_cell(tmp_path):

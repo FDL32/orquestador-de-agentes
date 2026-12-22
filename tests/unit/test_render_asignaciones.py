@@ -398,7 +398,7 @@ def test_mutation_bootstrap_without_block_fails(tmp_path):
 
 
 def test_render_block_is_deterministic_and_bounded():
-    """Before: hay una declaracion real. During: renderiza dos veces. After: bytes deterministas y <= 2000 caracteres."""
+    """Before: hay una declaracion real. During: renderiza dos veces. After: bytes deterministas y <= 2600 caracteres."""
     render = _load(RENDER_PATH, "render_size")
     document = json.loads(
         (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
@@ -418,7 +418,9 @@ def test_render_block_is_deterministic_and_bounded():
     # Subida a 2100 por orden 295188af (2026-12-08): la celda TR invertida
     # lleva a Codex en dos cuentas como revisor y DeepSeek flash escritor; el
     # tamano real es 2026, margen deliberado para no fijar un umbral en meseta.
-    assert len(block) <= 2100
+    # Subida a 2600 por orden a6fd33ea (2026-12-22): Sonnet 5.6 encabeza IM/TR y
+    # Opus 5.6 entra en co, supervisora y como ultima reserva; tamano real 2478.
+    assert len(block) <= 2600
 
 
 def test_run_asignaciones_check_wiring_with_fixture(tmp_path, monkeypatch):
@@ -502,7 +504,7 @@ def test_contexto_in_backend_keys_does_not_change_rendered_surfaces(tmp_path):
         contextual["asignaciones"], contextual["ensemble_registry"]["backend_keys"]
     )
     assert contextual_block == original_block
-    assert len(contextual_block) <= 2100
+    assert len(contextual_block) <= 2600
     assert render.main(["--check", "--agents-json", str(context_path)]) == 0
 
 

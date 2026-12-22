@@ -14,6 +14,8 @@ from scripts.flight import resolver_asignacion as resolver
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / ".agent" / "config" / "agents.json"
 ORDER_ID = "4a247aef-2cd5-4f7f-b9dc-8d6f2d9035b7"
+# Orden 728cf95e (2026-12-22): qwen4 sube al segundo puesto de lentes_p34.
+ORDER_ID_LENTES_P34 = "728cf95e-4e18-489b-8676-d41ef9529e6d"
 TARGET_POSTS = (
     "lentes_p34",
     "im.v1",
@@ -104,18 +106,23 @@ def test_ba258_is_absent_and_each_post_has_the_expected_last_candidate():
     """
     assignments = _config()["asignaciones"]
     expected_last = {
-        "lentes_p34": "BA06",
+        # Orden a6fd33ea (2026-12-22): Opus 5.6 (BA281) es la ultima reserva.
+        "lentes_p34": "BA281",
         "im.v1": "BA261",
         "tr.revisor": "BA261",
         "tr.subagentes": "BA273",
-        "lente_de_cierre": "BA261",
+        "lente_de_cierre": "BA281",
         "bucle_retro": "BA261",
     }
     for post in TARGET_POSTS:
         candidates = assignments[post]["candidatos"]
-        keys = [candidate.get("backend_key") for candidate in candidates]
+        keys = [
+            candidate.get("backend_key") or candidate.get("registro_backend_key")
+            for candidate in candidates
+        ]
         ba273_index = keys.index("BA273")
-        assert candidates[ba273_index]["orden"]["messageId"] == ORDER_ID
+        expected_order = ORDER_ID_LENTES_P34 if post == "lentes_p34" else ORDER_ID
+        assert candidates[ba273_index]["orden"]["messageId"] == expected_order
         assert "BA258" not in keys
         assert keys[-1] == expected_last[post]
 
