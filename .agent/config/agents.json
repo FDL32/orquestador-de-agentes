@@ -3468,20 +3468,20 @@
         {
           "tipo": "t3_session",
           "familia": "claude",
-          "nivel": "medio",
+          "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-opus-5-6",
-          "effort": "medium",
+          "effort": "high",
           "cuenta": "brabander",
           "registro_backend_key": "BA281",
           "orden": {
-            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
+            "messageId": "a16ea99e-f114-4dac-93ec-4d01685a14da"
           }
         },
         {
           "tipo": "t3_session",
           "familia": "claude",
-          "nivel": "medio",
+          "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-6",
           "effort": "medium",
@@ -3493,7 +3493,7 @@
         {
           "tipo": "t3_session",
           "familia": "claude",
-          "nivel": "medio",
+          "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-sonnet-5-5",
           "effort": "medium",
@@ -3503,7 +3503,7 @@
           }
         }
       ],
-      "nivel": "medio",
+      "nivel": "alto",
       "refugio": [
         {
           "backend_key": "BA05",
@@ -3564,11 +3564,11 @@
           "nivel": "alto",
           "instanceId": "claudeAgent",
           "model": "claude-opus-5-6",
-          "effort": "medium",
+          "effort": "high",
           "cuenta": "brabander",
           "registro_backend_key": "BA281",
           "orden": {
-            "messageId": "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b"
+            "messageId": "a16ea99e-f114-4dac-93ec-4d01685a14da"
           }
         },
         {
