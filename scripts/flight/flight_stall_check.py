@@ -754,23 +754,59 @@ def p8_sin_tr(im_live, tr_live, dispatchable_im=0, dispatchable_tr=0):
     )
 
 
-def _confirmed_run_ids(connection):
-    """Return thread ids with a latest confirmed run in the T3 projection.
+_MISSING_RUN_PAYLOAD = object()
+
+
+def _cancelled_run_never_started(payload_json):
+    """WOT-2026-579a: return whether a cancelled run explicitly records no start.
+
+    Before: ``payload_json`` is the optional payload column from a projection
+        run, or ``_MISSING_RUN_PAYLOAD`` when the legacy schema lacks it.
+    During: decode a JSON object and require the explicit ``startedAt`` key
+        with a JSON ``null`` value; malformed or incomplete payloads are kept.
+    After: return ``True`` only for the safe-to-ignore cancelled-run shape.
+    """
+    if payload_json is _MISSING_RUN_PAYLOAD:
+        return False
+    try:
+        payload = json.loads(payload_json)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and "startedAt" in payload
+        and payload["startedAt"] is None
+    )
+
+
+def _confirmed_run_ids(connection):  # noqa: C901 - projection and fail-closed gates are one contract
+    """WOT-2026-579a: return thread ids with a latest confirmed run in T3.
 
     Before: ``connection`` is the read-only connection returned by
         ``check_cell_conformance._store_lookup``.
-    During: select the highest ordinal run per thread and retain confirmed,
-        non-terminal launch statuses.
+    During: select the highest ordinal run per thread, ignoring only a
+        cancelled run whose readable payload explicitly contains
+        ``startedAt: null``, and retain confirmed, non-terminal launch statuses.
     After: return a set of thread ids; malformed or unavailable run data yields
         an empty set so a launch cannot be falsely declared.
     """
     latest = {}
     try:
-        rows = connection.execute(
-            "SELECT thread_id, status, ordinal FROM orchestration_v2_projection_runs"
-        ).fetchall()
+        try:
+            rows = connection.execute(
+                "SELECT thread_id, status, ordinal, payload_json "
+                "FROM orchestration_v2_projection_runs"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such column: payload_json" not in str(exc).casefold():
+                raise
+            rows = connection.execute(
+                "SELECT thread_id, status, ordinal FROM orchestration_v2_projection_runs"
+            ).fetchall()
         for row in rows:
-            thread_id, status, ordinal = row
+            if len(row) not in (3, 4):
+                return set()
+            thread_id, status, ordinal = row[0], row[1], row[2]
             if not isinstance(thread_id, str) or not isinstance(status, str):
                 return set()
             if isinstance(ordinal, bool) or not isinstance(ordinal, (int, float)):
@@ -778,9 +814,15 @@ def _confirmed_run_ids(connection):
             if isinstance(ordinal, float) and not ordinal.is_integer():
                 return set()
             ordinal_value = int(ordinal)
+            status_value = status.casefold()
+            payload_json = row[3] if len(row) == 4 else _MISSING_RUN_PAYLOAD
+            if status_value == "cancelled" and _cancelled_run_never_started(
+                payload_json
+            ):
+                continue
             previous = latest.get(thread_id)
             if previous is None or ordinal_value > previous[0]:
-                latest[thread_id] = (ordinal_value, status.casefold())
+                latest[thread_id] = (ordinal_value, status_value)
     except (sqlite3.Error, TypeError, ValueError):
         return set()
     return {

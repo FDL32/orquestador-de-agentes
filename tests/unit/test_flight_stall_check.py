@@ -6888,6 +6888,191 @@ def test_wot184h_fix5_invalid_launches_type_is_no_medido_not_broken(box):
     assert '"cola_motivo": "NO_MEDIDO"' in result.out
 
 
+def _run_projection_connection(rows, *, with_payload=True):
+    """WOT-2026-579a. Before: ``rows`` contains synthetic projection runs for one or more threads.
+    During: create the minimal runs table, optionally with the current payload column,
+        and insert every supplied row without involving the real store.
+    After: return an open in-memory SQLite connection for the detector.
+    """
+    connection = sqlite3.connect(":memory:")
+    payload_column = ", payload_json TEXT" if with_payload else ""
+    connection.execute(
+        "CREATE TABLE orchestration_v2_projection_runs ("
+        f"thread_id TEXT, status TEXT, ordinal INTEGER{payload_column})"
+    )
+    if with_payload:
+        connection.executemany(
+            "INSERT INTO orchestration_v2_projection_runs "
+            "(thread_id, status, ordinal, payload_json) VALUES (?, ?, ?, ?)",
+            rows,
+        )
+    else:
+        connection.executemany(
+            "INSERT INTO orchestration_v2_projection_runs "
+            "(thread_id, status, ordinal) VALUES (?, ?, ?)",
+            rows,
+        )
+    connection.commit()
+    return connection
+
+
+def test_wot2026_579a_completed_plus_cancelled_never_started_stays_confirmed():
+    """WOT-2026-579a / IM-765-1: an unstarted cancellation cannot erase a launch."""
+    module = _load()
+    connection = _run_projection_connection(
+        [
+            (
+                "im:579a",
+                "completed",
+                45,
+                json.dumps({"startedAt": "2026-12-22T20:00:00Z"}),
+            ),
+            ("im:579a", "cancelled", 46, json.dumps({"startedAt": None})),
+        ]
+    )
+    try:
+        assert module._confirmed_run_ids(connection) == {"im:579a"}
+    finally:
+        connection.close()
+
+
+def test_wot2026_579a_started_cancelled_remains_unconfirmed():
+    """WOT-2026-579a: a started cancellation remains the latest unconfirmed run."""
+    module = _load()
+    connection = _run_projection_connection(
+        [
+            (
+                "im:579a",
+                "completed",
+                45,
+                json.dumps({"startedAt": "2026-12-22T20:00:00Z"}),
+            ),
+            (
+                "im:579a",
+                "cancelled",
+                46,
+                json.dumps({"startedAt": "2026-12-22T20:01:00Z"}),
+            ),
+        ]
+    )
+    try:
+        assert module._confirmed_run_ids(connection) == set()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("status", ["interrupted", "failed"])
+def test_wot2026_579a_started_at_null_non_cancelled_remains_unconfirmed(status):
+    """WOT-2026-579a: only cancelled runs may use startedAt=null as a skip."""
+    module = _load()
+    connection = _run_projection_connection(
+        [
+            (
+                "im:579a",
+                "completed",
+                45,
+                json.dumps({"startedAt": "2026-12-22T20:00:00Z"}),
+            ),
+            ("im:579a", status, 46, json.dumps({"startedAt": None})),
+        ]
+    )
+    try:
+        assert module._confirmed_run_ids(connection) == set()
+    finally:
+        connection.close()
+
+
+def test_wot2026_579a_only_unstarted_cancelled_is_not_confirmed():
+    """WOT-2026-579a: only unstarted cancellations never confirm a thread."""
+    module = _load()
+    connection = _run_projection_connection(
+        [("im:579a", "cancelled", 46, json.dumps({"startedAt": None}))]
+    )
+    try:
+        assert module._confirmed_run_ids(connection) == set()
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    ("payload_json", "expected"),
+    [
+        ("{", False),
+        (json.dumps({"other": "field"}), False),
+        (json.dumps({"startedAt": "2026-12-22T20:01:00Z"}), False),
+        ("[]", False),
+        ("null", False),
+        (None, False),
+    ],
+)
+def test_wot2026_579a_cancelled_payload_without_null_started_at_is_kept(
+    payload_json, expected
+):
+    """WOT-2026-579a: malformed/incomplete payloads preserve fail-closed semantics."""
+    module = _load()
+    assert module._cancelled_run_never_started(payload_json) is expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [
+        (
+            [
+                ("im:579a", "completed", 45),
+            ],
+            {"im:579a"},
+        ),
+        (
+            [
+                ("im:579a", "completed", 45),
+                ("im:579a", "cancelled", 46),
+            ],
+            set(),
+        ),
+    ],
+)
+def test_wot2026_579a_legacy_runs_schema_keeps_previous_semantics(rows, expected):
+    """WOT-2026-579a: missing payload_json retains the pre-change fail-closed behavior."""
+    module = _load()
+    connection = _run_projection_connection(rows, with_payload=False)
+    try:
+        assert module._confirmed_run_ids(connection) == expected
+    finally:
+        connection.close()
+
+
+def test_wot2026_579a_check_hueco_uses_recovered_confirmation(box):
+    """WOT-2026-579a: the gap consumer must not report IM=1 after cancellation."""
+    _write_cell_fixtures(box, 2)
+    connection = sqlite3.connect(box.m.CFG.store)
+    connection.execute(
+        "ALTER TABLE orchestration_v2_projection_runs ADD COLUMN payload_json TEXT"
+    )
+    connection.execute(
+        "UPDATE orchestration_v2_projection_runs SET status = 'completed', "
+        "payload_json = ? WHERE thread_id = 'mcp:IM-0'",
+        (json.dumps({"startedAt": "2026-12-22T20:00:00Z"}),),
+    )
+    connection.execute(
+        "UPDATE orchestration_v2_projection_runs SET status = 'running', "
+        "payload_json = ? WHERE thread_id = 'mcp:IM-1'",
+        (json.dumps({"startedAt": "2026-12-22T20:00:00Z"}),),
+    )
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_runs "
+        "(thread_id, status, ordinal, payload_json) VALUES (?, ?, ?, ?)",
+        ("mcp:IM-0", "cancelled", 2, json.dumps({"startedAt": None})),
+    )
+    connection.commit()
+    connection.close()
+
+    out = {}
+    found = box.m.check_hueco_puestos(out, {})
+
+    assert out["hueco_puestos"]["IM"] == 0
+    assert not any(item[0] == "hueco-puestos-im" for item in found)
+
+
 def test_wot184i_co292_p8_action_preserves_queue_reader_states(box):
     """CO-292: bare queue states remain actions, independently of EAP grammar."""
     sessions = [_im_tr_session("IM-184I-STATE", "im-184i-state")]
