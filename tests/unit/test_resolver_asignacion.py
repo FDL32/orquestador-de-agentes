@@ -1713,25 +1713,15 @@ def test_m12_real_backends_and_required_assignments():
         "default",
     ]
     assert list(document["backends"]) == expected
-    revisor_matches = [
-        candidate
-        for candidate in assignments["im.revisor"]["candidatos"]
-        if candidate.get("tipo") == "t3_session"
-        and candidate.get("familia") == "claude"
-        and candidate.get("cuenta") == "alvarovans"
+    revisor = assignments["im.revisor"]["candidatos"]
+    assert [
+        (candidate["instanceId"], candidate["model"], candidate["effort"])
+        for candidate in revisor[:3]
+    ] == [
+        ("claudeAgent", "claude-sonnet-5-6", "medium"),
+        ("claudeAgent", "claude-sonnet-5", "high"),
+        ("claudeAgent_alvarovans", "claude-sonnet-5", "high"),
     ]
-    assert len(revisor_matches) == 1
-    revisor = revisor_matches[0]
-    assert revisor["familia"] == "claude"
-    # Orden a9d29213 (2026-12-02): im.revisor va por alvarovans (sonnet 5 high)
-    # con brabander de segunda opcion; sustituye a la orden 7922c951.
-    assert revisor["instanceId"] == "claudeAgent_alvarovans"
-    assert revisor["cuenta"] == "alvarovans"
-    assert revisor["model"] == "claude-sonnet-5"
-    assert (
-        module.effective_orden(assignments["im.revisor"], revisor)
-        == "a9d29213-723a-4f5f-b82a-6c361165cb8d"
-    )
     assert assignments["im.revisor"]["refugio"] == [
         {"backend_key": "BA05", "cuenta": "codex"},
         {"backend_key": "BA269", "cuenta": "brabander"},
@@ -2027,7 +2017,7 @@ def test_real_derived_eligible_and_pending_posts():
             orden_nuevo,
         )
     triador = module.resolve(assignments, "tr.triador", backends)
-    # Orden 229n: brabander encabeza TR, conservando el UUID de la sesion Claude.
+    # CO-386: Sonnet 5.6 medium encabeza TR; Sonnet 5 queda de reserva.
     assert (
         triador["candidato"]["instanceId"],
         triador["candidato"]["model"],
@@ -2036,13 +2026,13 @@ def test_real_derived_eligible_and_pending_posts():
         triador["orden"],
     ) == (
         "claudeAgent",
-        "claude-sonnet-5",
-        "high",
+        "claude-sonnet-5-6",
+        "medium",
         "brabander",
-        "5e1a9d97-fe97-4aae-8bc9-4510de7ba131",
+        "10782394-ab0e-4324-a228-897a54724c9b",
     )
-    # Orden 48b44271 (2026-12-05): im.revisor pasa de nan/glm5.3 a
-    # nan/deepseek-v4-flash (BA256, nivel medio) con Claude de reserva.
+    # CO-386: IM usa Sonnet 5.6 medium en brabander y conserva Sonnet 5
+    # (brabander y alvarovans) como reservas.
     im_revisor = module.resolve(assignments, "im.revisor", backends)
     assert (
         im_revisor["candidato"]["instanceId"],
@@ -2050,17 +2040,17 @@ def test_real_derived_eligible_and_pending_posts():
         im_revisor["info"]["backend_key"],
         im_revisor["orden"],
     ) == (
-        "claudeAgent_alvarovans",
-        "claude-sonnet-5",
+        "claudeAgent",
+        "claude-sonnet-5-6",
         None,
-        "a9d29213-723a-4f5f-b82a-6c361165cb8d",
+        "2ebbe20e-2f64-48ad-b298-3187da4861cc",
     )
     reserva = module.resolve(
         assignments, "im.revisor", backends, excluir_familias=("mimo",)
     )
     assert (reserva["candidato"]["instanceId"], reserva["orden"]) == (
-        "claudeAgent_alvarovans",
-        orden,
+        "claudeAgent",
+        "2ebbe20e-2f64-48ad-b298-3187da4861cc",
     )
     # Orden 295188af (2026-12-08): tr.revisor es Codex con sus dos cuentas
     # (codex y gamsgo); si una se agota, resuelve la otra.

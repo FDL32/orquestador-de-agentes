@@ -538,18 +538,18 @@ def _health_line(root: Path) -> str:
 _LAYER_ROLES = ("orchestrator", "manager", "revisor", "builder")
 
 
-# ASIGNACIONES:BEGIN sha=c703a3a868a3049f
+# ASIGNACIONES:BEGIN sha=56f702dca35eb218
 # **Asignaciones del vuelo**:
 # refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 # - co[medio]:claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
 # - co_subagentes[medio]:codex gpt-5.6-luna>codex gpt-5.6-luna>deepseek nan/deepseek-v4-flash
 # - supervisora[alto]:claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
 # - im.builder[alto]:codex gpt-5.6-luna
-# - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>deepseek nan/deepseek-v4-flash
+# - im.revisor[medio]:claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>claude:claudeAgent_alvarovans/claude-sonnet-5>deepseek nan/deepseek-v4-flash
 # - im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 # - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5
-# - tr.triador[medio]:claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5
-# - tr.escritor[medio]:claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5
+# - tr.triador[medio]:claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5
+# - tr.escritor[medio]:claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>deepseek nan/deepseek-v4-flash>claude:claudeAgent_alvarovans/claude-sonnet-5
 # - tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 # - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b
 # - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>mimo opencode/mimo-v2.6-flash-free>mimo nan/mimo-v2.6-flash>gemini gemini-4-hydrogen-medium>qwen nan/qwen4-35b-a3b>glm nan/glm5.3-flash>gemma nan/gemma4>mistral mistral-large-2512 PENDIENTE>codestral codestral-2508 PENDIENTE>deepseek opencode/deepseek-v4.1-flash-free>glm nan/glm5.3>glm opencode-go/glm-5.3-flash

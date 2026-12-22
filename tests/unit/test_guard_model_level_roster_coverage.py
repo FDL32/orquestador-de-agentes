@@ -480,8 +480,8 @@ def test_real_im_and_tr_mothers_accept_real_launch_headers(tmp_path):
             LAUNCH,
             {
                 "modelSelection": {
-                    "instanceId": "claudeAgent_alvarovans",
-                    "model": "claude-sonnet-5",
+                    "instanceId": "claudeAgent",
+                    "model": "claude-sonnet-5-6",
                 },
                 "title": "CELDA puesto=im.revisor familia_autor=codex",
             },
@@ -543,8 +543,8 @@ def test_real_configure_accepts_registered_im_mother(tmp_path):
         "tool_input": {
             "threadId": "mcp:im-real",
             "modelSelection": {
-                "provider": "claudeAgent_alvarovans",
-                "model": "claude-sonnet-5",
+                "provider": "claudeAgent",
+                "model": "claude-sonnet-5-6",
             },
         },
     }
@@ -968,3 +968,46 @@ def test_real_co_model_outside_ladder_is_rejected(tmp_path):
     output = result.stdout + result.stderr
     assert result.returncode == 2
     assert "no pertenece a la escalera de co" in output
+
+
+@pytest.mark.parametrize("puesto", ["im.revisor", "tr.triador", "tr.escritor"])
+def test_real_im_tr_sonnet_56_positive_and_outside_ladder_negative(tmp_path, puesto):
+    """CO-386: IM/TR admiten Sonnet 5.6 medium y rechazan un modelo ajeno."""
+    tree, flight = _real_cell_fixture(tmp_path)
+    family_header = "codex" if puesto == "im.revisor" else "ninguna"
+    accepted = _run(
+        {
+            "tool_name": LAUNCH,
+            "tool_input": {
+                "modelSelection": {
+                    "instanceId": "claudeAgent",
+                    "model": "claude-sonnet-5-6",
+                },
+                "title": f"CELDA puesto={puesto} familia_autor={family_header}",
+            },
+        },
+        tree,
+        LAUNCH,
+        env=_real_env(flight),
+    )
+    assert accepted.returncode == 0, accepted.stderr
+
+    rejected = _run(
+        {
+            "tool_name": LAUNCH,
+            "tool_input": {
+                "modelSelection": {
+                    "instanceId": "claudeAgent",
+                    "model": "claude-sonnet-5-7",
+                },
+                "title": f"CELDA puesto={puesto} familia_autor={family_header}",
+            },
+        },
+        tree,
+        LAUNCH,
+        env=_real_env(flight),
+    )
+    assert rejected.returncode == 2
+    assert f"no pertenece a la escalera de {puesto}" in (
+        rejected.stdout + rejected.stderr
+    )

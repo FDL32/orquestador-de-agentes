@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = ROOT / ".agent" / "config" / "agents.json"
 TR_CUTOFF = "2026-12-05T00:00:00+01:00"
 UUID_D2 = "5e1a9d97-fe97-4aae-8bc9-4510de7ba131"
+MID_BA261 = "10782394-ab0e-4324-a228-897a54724c9b"
 UUID_HYDROGEN = "a33de189-46d8-4ac9-8403-7c2ead5fcb3e"
 
 
@@ -125,7 +126,7 @@ def test_q01_tr_triador_resuelve_claude_brabander():
     assert result["info"]["familia"] == escritor["info"]["familia"] == "claude"
     assert result["candidato"]["instanceId"] == "claudeAgent"
     assert result["candidato"]["cuenta"] == "brabander"
-    assert result["orden"] == escritor["orden"] == UUID_D2
+    assert result["orden"] == escritor["orden"] == MID_BA261
 
 
 def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
@@ -137,7 +138,7 @@ def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
     assert result["info"]["familia"] == "claude"
     assert result["candidato"]["instanceId"] == "claudeAgent"
     assert result["candidato"]["cuenta"] == "brabander"
-    assert result["orden"] == UUID_D2
+    assert result["orden"] == MID_BA261
     assert resolver.PUESTOS.index("tr.escritor") > resolver.PUESTOS.index("tr.triador")
 
     declaration = _tr_declaration()
@@ -590,8 +591,17 @@ def test_q18_ba261_nivel_medio_y_orden_triador_229k():
     )
 
     triador = assignments["tr.triador"]
-    assert len(triador["candidatos"]) == 4
+    assert len(triador["candidatos"]) == 5
     assert triador["candidatos"][0] == {
+        "tipo": "t3_session",
+        "familia": "claude",
+        "nivel": "medio",
+        "instanceId": "claudeAgent",
+        "model": "claude-sonnet-5-6",
+        "effort": "medium",
+        "cuenta": "brabander",
+    }
+    assert triador["candidatos"][1] == {
         "tipo": "t3_session",
         "familia": "claude",
         "nivel": "medio",
@@ -601,22 +611,22 @@ def test_q18_ba261_nivel_medio_y_orden_triador_229k():
         "cuenta": "brabander",
         "orden": {"messageId": UUID_D2},
     }
-    assert triador["candidatos"][1] == {
+    assert triador["candidatos"][2] == {
         "backend_key": "BA261",
         "orden": {"messageId": MID_BA261},
     }
-    assert triador["candidatos"][2] == {
+    assert triador["candidatos"][3] == {
         "backend_key": "BA256",
         "orden": {"messageId": MID_BA256},
     }
-    assert triador["candidatos"][3]["instanceId"] == "claudeAgent_alvarovans"
+    assert triador["candidatos"][4]["instanceId"] == "claudeAgent_alvarovans"
     assert triador["orden"] == {"messageId": MID_BA261}
     assert assignments["tr.escritor"] == triador
 
     resolved = resolver.resolve(assignments, "tr.triador", backend_keys)
     assert resolved["info"]["familia"] == "claude"
     assert resolved["candidato"]["instanceId"] == "claudeAgent"
-    assert resolved["orden"] == UUID_D2
+    assert resolved["orden"] == MID_BA261
     assert assignments["tr.revisor"]["orden"]["messageId"].startswith("295188af")
 
     coverage = registry["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][
