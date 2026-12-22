@@ -1278,7 +1278,7 @@ def _alta_args(
         json.dumps(
             [
                 "opencode|nan/deepseek-v4-flash",
-                "opencode|opencode/mimo-v2.6-flash-free",
+                "opencode|nan/qwen4-35b-a3b",
             ]
         ),
     ]
