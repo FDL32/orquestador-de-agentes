@@ -1278,6 +1278,15 @@ def test_a05_e0cd26a2_included_case_depends_on_the_new_non_py_source(
     )
     assert _git(root, "cat-file", "-t", sha) == "commit"
 
+    # The control measures only the non-Python source.  This test file may
+    # itself be part of the diff after WOT-2026-531 added tests/test_guard_paths.py;
+    # exclude it so the ordinary changed-test source cannot mask the control.
+    test_file = nodeid.split("::", 1)[0]
+    changed = [
+        path
+        for path in _git(root, "diff", "--name-only", f"{sha}..HEAD").splitlines()
+        if path and path != test_file
+    ]
     monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
     report = sp.run_preflight(
         root,
@@ -1285,6 +1294,7 @@ def test_a05_e0cd26a2_included_case_depends_on_the_new_non_py_source(
         history_path=tmp_path / f"{sha}.jsonl",
         last_run_path=tmp_path / "no-green-last-run.json",
         output_path=tmp_path / f"{sha}.last-preflight.json",
+        changed_files=changed,
         execute=False,
     )
     assert nodeid not in report["candidates"]
