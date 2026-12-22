@@ -46,6 +46,7 @@ STEP_NAMES = (
     "PS0b",
     "PS1",
     "PS2-pre",
+    "PS2-clean",
     "PS2",
     "PS3",
     "PS4",
@@ -493,6 +494,37 @@ def _delivery_tree_status(
     )
 
 
+def _destino_clean_preflight(root: Path) -> tuple[int, str, float]:
+    """Before: ``root`` identifies the destination delivery repository.
+    During: read its complete Git porcelain, including untracked paths, without
+        changing the repository or any pipeline state.
+    After: return GREEN only for empty porcelain; unreadable or dirty status is
+        an actionable fail-closed result for the destination PS.
+    """
+    rc, status, duration = _run(["git", "-C", str(root), "status", "--porcelain"], root)
+    if rc != 0:
+        return (
+            1,
+            f"NO_VERIFICABLE: no se pudo leer el estado de delivery destino {root}: "
+            f"{status.strip()}",
+            duration,
+        )
+    if status.strip():
+        status_lines = [line for line in status.splitlines() if line.strip()]
+        paths = [line[3:] if len(line) > 3 else line for line in status_lines]
+        rendered_paths = ", ".join(paths)
+        return (
+            1,
+            "FAIL: delivery destino "
+            f"{root} sucio; porcelain observado:\n{status.rstrip()}\n"
+            f"limpia o revierte {rendered_paths} y repite la PS; "
+            "si reaparece, identifica al escritor, que puede ser un hook como "
+            "pre_compact_hook.py de 002e",
+            duration,
+        )
+    return 0, f"GREEN: delivery destino {root} limpio", duration
+
+
 def _ps0a_observation(
     repo: str, root: Path, sha: str, state: dict[str, Any] | None
 ) -> tuple[int, str, float]:
@@ -763,7 +795,8 @@ def _step_commands(  # noqa: C901
     During: execute the deterministic checks shared by PS and PP. PS2 runs the
         measured pre-push hook over the remote-to-HEAD range. PS0a reads the
         registered delivery worktree, PS2-pre compares the linked motor SHA,
-        and PS4 invokes the destination hook wrapper. PS8 remains the push-wrapper
+        PS2-clean gates destination execution on complete porcelain, and PS4
+        invokes the destination hook wrapper. PS8 remains the push-wrapper
         measurement.
     After: return all step observations, including non-blocking warnings.
     """
@@ -782,17 +815,25 @@ def _step_commands(  # noqa: C901
 
     if repo == "destino":
         result["PS2-pre"] = _ps2_pre_observation(root, state)
+        result["PS2-clean"] = _destino_clean_preflight(root)
         hook = root / "scripts" / "check_backlog_admission_hook.py"
         result["PS4"] = _run([sys.executable, str(hook)], root)
         ps4_green = result["PS4"][0] == 0
+        clean_green = result["PS2-clean"][0] == 0
     else:
         result["PS2-pre"] = (0, "not-applicable", 0.0)
+        result["PS2-clean"] = (0, "not-applicable", 0.0)
         result["PS4"] = (0, "not-applicable", 0.0)
         ps4_green = True
+        clean_green = True
 
     if not ps4_green:
         ps4_rc = result["PS4"][0]
         omitted = f"OMITIDO: fail-fast PS4 rc={ps4_rc}"
+        result["PS2"] = (3, omitted, 0.0)
+    elif not clean_green:
+        clean_rc = result["PS2-clean"][0]
+        omitted = f"OMITIDO: fail-fast PS2-clean rc={clean_rc}"
         result["PS2"] = (3, omitted, 0.0)
     else:
         precommit_env = None
@@ -869,6 +910,12 @@ def _step_commands(  # noqa: C901
     result["PS7"] = _cold_imports(motor_root)
     if not ps4_green:
         result["PS8"] = (3, f"OMITIDO: fail-fast PS4 rc={result['PS4'][0]}", 0.0)
+    elif not clean_green:
+        result["PS8"] = (
+            3,
+            f"OMITIDO: fail-fast PS2-clean rc={result['PS2-clean'][0]}",
+            0.0,
+        )
     else:
         result["PS8"] = _run_prepush_6p(root, motor_root)
     if repo == "motor":
@@ -893,7 +940,7 @@ def run_ps(
 ) -> int:
     """Before: PS arguments identify a repository and tested SHA.
     During: measure every named step and write complete evidence files.
-    After: print exactly one aggregate verdict and all sixteen STEP lines.
+    After: print exactly one aggregate verdict and all STEP_NAMES lines.
     """
     started_at = _now()
     started_monotonic = time.monotonic()
@@ -1668,6 +1715,8 @@ def run_pp(repo: str, root: Path, motor_root: Path, sha: str, state_path: Path) 
         return 1
     observations = {
         "PP": _git(root, "rev-parse", "HEAD"),
+        # This is a late PP measurement: --untracked-files=no excludes
+        # untracked paths and does not replace the initial PS2-clean barrier.
         "PP-clean": _git(root, "status", "--porcelain", "--untracked-files=no"),
     }
     receipt_ensayo = _receipt_verify(root, sha, motor_root, ensayo=True)

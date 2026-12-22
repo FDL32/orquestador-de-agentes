@@ -231,7 +231,7 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     Before: fresh Git sandboxes have one main commit and a real bare origin.
     During: run_pipeline invokes the real PS/PP subprocess path and _apply_result;
         only the aggregate is normalized green so receipt tests can reach S/PP
-        while retaining the actual parsed sixteen-step evidence.
+        while retaining the actual parsed STEP_NAMES evidence.
     After: return the selected repository, motor, state path, and decoded state.
     """
     module = _load_close_pipeline()
@@ -472,6 +472,54 @@ def _patch_unrelated_presuite_steps(monkeypatch, *real_command_fragments: str) -
     monkeypatch.setattr(check_presuite, "_run", selective_run)
 
 
+def _patch_destination_real_status_dependencies(monkeypatch):
+    """Before: a destination fixture has a real admission wrapper.
+    During: keep Git status and that wrapper real while isolating unrelated PS
+        observations and recording the expensive PS2/PS8 executors.
+    After: return call lists for the pre-commit and pre-push measurements.
+    """
+    _patch_unrelated_presuite_steps(monkeypatch, "check_backlog_admission_hook.py")
+    calls = {"precommit": [], "prepush": []}
+
+    def fake_precommit(*args):
+        calls["precommit"].append(args)
+        return 0, "pre-commit ok", 0.1
+
+    def fake_prepush(*args):
+        calls["prepush"].append(args)
+        return 0, "pre-push ok", 0.1
+
+    monkeypatch.setattr(check_presuite, "_run_precommit_prepush", fake_precommit)
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", fake_prepush)
+    monkeypatch.setattr(
+        check_presuite,
+        "_receipt_verify",
+        lambda *args, **kwargs: type("Receipt", (), {"ok": True, "reason": "ok"})(),
+    )
+    return calls
+
+
+def _add_green_destination_admission_hook(root: Path) -> None:
+    """Before: ``root`` is an initialized destination fixture.
+    During: install and commit the admission wrapper used by PS4.
+    After: the fixture remains clean until a test deliberately changes it.
+    """
+    hook = root / "scripts" / "check_backlog_admission_hook.py"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text("raise SystemExit(0)\n", encoding="utf-8")
+    _git(root, "add", "scripts/check_backlog_admission_hook.py")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "add green admission hook",
+    )
+
+
 def _patch_admission_step_dependencies(
     monkeypatch, calls: list[dict], *, ps4_rc: int
 ) -> None:
@@ -533,6 +581,8 @@ def _patch_admission_step_dependencies(
 
     def fake_run(argv, cwd, env=None):
         rendered = " ".join(str(item) for item in argv)
+        if argv and argv[0] == "git" and "status" in argv and "--porcelain" in argv:
+            return 0, "", 0.0
         if "check_backlog_admission_hook.py" in rendered:
             calls.append({"kind": "admission", "argv": argv, "cwd": cwd, "env": env})
             return ps4_rc, f"PS4 rc={ps4_rc}", 0.2
@@ -858,8 +908,8 @@ def _run_ps11(root: Path) -> tuple[int, str, float]:
 
 
 def test_ps11_is_destination_only_and_blocking(tmp_path, monkeypatch, capsys):
-    """m4-01: PS11 is the sixteenth blocking step and is N/A for the motor."""
-    assert len(check_presuite.STEP_NAMES) == 16
+    """m4-01: PS11 remains the final blocking step and is N/A for the motor."""
+    assert len(check_presuite.STEP_NAMES) == 17
     assert check_presuite.STEP_NAMES[-1] == "PS11"
     assert "PS11" in check_presuite.BLOCKING_STEPS
 
@@ -1155,7 +1205,7 @@ def test_ps11_reports_calendar_invalid_marker_and_override_dates(tmp_path):
 def test_run_ps_measures_all_steps_after_failures(tmp_path, monkeypatch, capsys):
     """Before: one early step fails and later steps remain measurable.
     During: run the production PS formatter with deterministic observations.
-    After: all sixteen step records exist and the aggregate is fail-closed.
+    After: all named step records exist and the aggregate is fail-closed.
     """
     observations = {
         name: (1 if name == "PS1" else 0, f"output-{name}\n", 0.01)
@@ -1169,15 +1219,17 @@ def test_run_ps_measures_all_steps_after_failures(tmp_path, monkeypatch, capsys)
 
     assert rc == 1
     output = capsys.readouterr().out
-    assert output.count("STEP ") == 16
+    assert output.count("STEP ") == len(check_presuite.STEP_NAMES)
     assert "STEP PS10:" in output
     assert "VERDICT: FAIL" in output
-    assert len(list((tmp_path / "evidence").glob("*.log"))) == 16
+    assert len(list((tmp_path / "evidence").glob("*.log"))) == len(
+        check_presuite.STEP_NAMES
+    )
 
 
 def test_run_ps_prints_duration_for_each_step(tmp_path, monkeypatch, capsys):
     """Before: every PS step has a measured duration in its observation.
-    During: run the production PS formatter over all sixteen observations.
+    During: run the production PS formatter over all STEP_NAMES observations.
     After: every emitted STEP line carries the literal duration field required by d-02.
     """
     observations = {
@@ -3019,6 +3071,8 @@ def test_ps4_and_ps8_use_the_push_wrapper_rc(tmp_path, monkeypatch):
 
     def fake_run(argv, cwd):
         calls.append((argv, cwd))
+        if argv[:2] == ["git", "-C"] and "status" in argv and "--porcelain" in argv:
+            return 0, "", 0.0
         return 0, "ok", 0.0
 
     monkeypatch.setattr(check_presuite, "_run", fake_run)
@@ -3930,6 +3984,164 @@ def test_ps4_invokes_destination_hook_with_no_extra_argv(tmp_path, monkeypatch):
     assert invocation == {"argv": [], "cwd": str(root)}
 
 
+def test_e01_destination_dirty_versioned_and_untracked_blocks_ps2_and_ps8(
+    tmp_path, monkeypatch
+):
+    """e-01: real destination porcelain blocks PS2 and PS8 before executors."""
+    root = _init_repo(tmp_path / "destino-dirty-both")
+    _add_green_destination_admission_hook(root)
+    (root / "file.txt").write_text("modified\n", encoding="utf-8")
+    (root / "untracked.txt").write_text("untracked\n", encoding="utf-8")
+    calls = _patch_destination_real_status_dependencies(monkeypatch)
+
+    observations = check_presuite._step_commands(
+        "destino", root, ROOT, "a" * 40, state={}
+    )
+
+    assert observations["PS2-clean"][0] == 1
+    assert "file.txt" in observations["PS2-clean"][1]
+    assert "untracked.txt" in observations["PS2-clean"][1]
+    assert observations["PS2"][1] == "OMITIDO: fail-fast PS2-clean rc=1"
+    assert observations["PS8"][1] == "OMITIDO: fail-fast PS2-clean rc=1"
+    assert calls["precommit"] == []
+    assert calls["prepush"] == []
+
+
+def test_e02_destination_clean_failure_is_actionable_and_skips_stash_path(
+    tmp_path, monkeypatch
+):
+    """e-02: rejection names the cause and route and explains revalidation."""
+    root = _init_repo(tmp_path / "destino-dirty-message")
+    _add_green_destination_admission_hook(root)
+    (root / "file.txt").write_text("dirty\n", encoding="utf-8")
+    calls = _patch_destination_real_status_dependencies(monkeypatch)
+
+    observations = check_presuite._step_commands("destino", root, ROOT, "a" * 40)
+    message = observations["PS2-clean"][1]
+
+    assert observations["PS2-clean"][0] == 1
+    assert "FAIL" in message
+    assert "file.txt" in message
+    assert "limpia o revierte file.txt" in message
+    assert "repite la PS" in message
+    assert calls["precommit"] == []
+
+
+def test_e03_unreadable_destination_status_is_no_verificable_and_blocking(
+    tmp_path, monkeypatch
+):
+    """e-03: a status read error cannot be interpreted as clean."""
+    root = _init_repo(tmp_path / "destino-status-error")
+    _add_green_destination_admission_hook(root)
+    _patch_destination_real_status_dependencies(monkeypatch)
+    real_run = check_presuite._run
+
+    def unreadable_status(argv, cwd):
+        if argv and argv[0] == "git" and "status" in argv:
+            return 128, "fatal: status unavailable", 0.2
+        return real_run(argv, cwd)
+
+    monkeypatch.setattr(check_presuite, "_run", unreadable_status)
+
+    observations = check_presuite._step_commands("destino", root, ROOT, "a" * 40)
+
+    assert observations["PS2-clean"][0] == 1
+    assert observations["PS2-clean"][1].startswith("NO_VERIFICABLE")
+    assert observations["PS2"][1] == "OMITIDO: fail-fast PS2-clean rc=1"
+    assert observations["PS8"][1] == "OMITIDO: fail-fast PS2-clean rc=1"
+
+
+def test_e04_clean_destination_reaches_ps2_and_ps8_without_mutation(
+    tmp_path, monkeypatch
+):
+    """e-04: empty porcelain is a read-only gate that permits nominal PS."""
+    root = _init_repo(tmp_path / "destino-clean")
+    _add_green_destination_admission_hook(root)
+    ledger = root / "ledger-fixture.json"
+    ledger.write_text('{"ticket": "WOT-2026-398e"}\n', encoding="utf-8")
+    _git(root, "add", "ledger-fixture.json")
+    _git(
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-m",
+        "add ledger fixture",
+    )
+    calls = _patch_destination_real_status_dependencies(monkeypatch)
+    state = {"pipeline_id": "wot-2026-398e", "ledger": {"entry": "keep"}}
+    state_before = state.copy()
+    ledger_before = ledger.read_bytes()
+    status_before = _git(root, "status", "--porcelain")
+
+    observations = check_presuite._step_commands("destino", root, ROOT, "a" * 40, state)
+
+    assert status_before == ""
+    assert observations["PS2-clean"] == (
+        0,
+        f"GREEN: delivery destino {root} limpio",
+        observations["PS2-clean"][2],
+    )
+    assert not observations["PS2"][1].startswith("OMITIDO")
+    assert not observations["PS8"][1].startswith("OMITIDO")
+    assert len(calls["precommit"]) == 1
+    assert len(calls["prepush"]) == 1
+    assert state == state_before
+    assert ledger.read_bytes() == ledger_before
+    assert _git(root, "status", "--porcelain") == status_before
+
+
+def test_e05_pp_clean_excludes_untracked_but_initial_barrier_catches_it(
+    tmp_path,
+):
+    """e-05: late PP-clean keeps its narrower contract than PS2-clean."""
+    source = (ROOT / "scripts" / "flight" / "check_presuite.py").read_text(
+        encoding="utf-8"
+    )
+    run_pp_source = source[source.index("def run_pp(") :]
+    assert '"--untracked-files=no"' in run_pp_source
+    assert "late PP measurement" in run_pp_source
+    root = _init_repo(tmp_path / "destino-untracked-only")
+    (root / "untracked.txt").write_text("untracked\n", encoding="utf-8")
+
+    assert _git(root, "status", "--porcelain", "--untracked-files=no") == ""
+    rc, message, _duration = check_presuite._destino_clean_preflight(root)
+
+    assert rc == 1
+    assert "untracked.txt" in message
+    assert "limpia o revierte untracked.txt" in message
+
+
+def test_e06_ps2_clean_is_blocking_and_wired_in_shared_step_commands():
+    """e-06: the barrier is a blocking shared call-site, not prompt-only text."""
+    source = (ROOT / "scripts" / "flight" / "check_presuite.py").read_text(
+        encoding="utf-8"
+    )
+    step_start = source.index("def _step_commands(")
+    step_end = source.index("\ndef run_ps(", step_start)
+    step_source = source[step_start:step_end]
+
+    assert "PS2-clean" in check_presuite.STEP_NAMES
+    assert "PS2-clean" in check_presuite.BLOCKING_STEPS
+    assert "_destino_clean_preflight(root)" in step_source
+    assert step_source.index("_destino_clean_preflight(root)") < step_source.index(
+        'result["PS4"]'
+    )
+
+
+def test_ps2_clean_is_not_applicable_for_motor(tmp_path, monkeypatch):
+    """Motor PS keeps the new destination-only step explicitly not applicable."""
+    calls = []
+    _patch_admission_step_dependencies(monkeypatch, calls, ps4_rc=0)
+
+    observations = check_presuite._step_commands("motor", tmp_path, ROOT, "a" * 40)
+
+    assert observations["PS2-clean"] == (0, "not-applicable", 0.0)
+    assert observations["PS2"][1] != "OMITIDO: fail-fast PS2-clean rc=0"
+
+
 @pytest.mark.parametrize("ps4_rc", [1, 2])
 def test_destination_ps4_fail_fast_skips_precommit_and_prepush(
     tmp_path, monkeypatch, ps4_rc
@@ -3972,7 +4184,7 @@ def test_destination_ps4_green_runs_precommit_and_prepush_once(tmp_path, monkeyp
     sidecar = json.loads(
         (tmp_path / "evidence" / "ps-result-v1.json").read_text(encoding="utf-8")
     )
-    assert len(sidecar["steps"]) == 16
+    assert len(sidecar["steps"]) == len(check_presuite.STEP_NAMES)
     assert sidecar["verdict"] == "GREEN"
     assert len([item for item in calls if item["kind"] == "admission"]) == 1
     assert len([item for item in calls if item["kind"] == "precommit"]) == 1
@@ -4246,11 +4458,11 @@ def test_wired_via_has_the_only_code_literal_at_its_call_site():
     assert f"close_pipeline.py:{line}" in policy
 
 
-def test_run_pipeline_records_sixteen_real_presuite_steps(tmp_path):
+def test_run_pipeline_records_all_real_presuite_steps(tmp_path):
     """Before: K/L1/S/P/L2 are simulated green while PS/PP use _default_phase.
     During: load close_pipeline by file location and invoke the copied guard
     subprocess without fabricating its output.
-    After: each PS repository state has all sixteen parsed step records, including
+    After: each PS repository state has all parsed step records, including
         the real PS2 result and honest deferred checks.
     """
     spec = importlib.util.spec_from_file_location(
@@ -4317,7 +4529,7 @@ def test_run_pipeline_records_sixteen_real_presuite_steps(tmp_path):
     data = json.loads(result.state_path.read_text(encoding="utf-8"))
     for repo in ("motor", "destino"):
         sha = data["sha_by_repo"][repo]
-        assert len(data[f"ps.{repo}.{sha}"]["steps"]) == 16
+        assert len(data[f"ps.{repo}.{sha}"]["steps"]) == len(check_presuite.STEP_NAMES)
         steps = data[f"ps.{repo}.{sha}"]["steps"]
         assert {step["name"] for step in steps} == set(check_presuite.STEP_NAMES)
         ps2 = next(step for step in steps if step["name"] == "PS2")
