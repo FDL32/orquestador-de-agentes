@@ -103,60 +103,95 @@ def _citation(value: object) -> tuple[str, int] | None:
     return match.group("path"), int(match.group("line"))
 
 
-def _resolve_one(root: Path, value: object, label: str, expected: object) -> str | None:
-    """Resolve one citation and require a non-empty content anchor.
+def _resolve_one(
+    root: Path, value: object, label: str, expected: object
+) -> tuple[str | None, str | None]:
+    """Resolve one citation and classify blocking findings separately.
 
     Before: ``value`` is a candidate ``path:line`` citation and ``expected``
     is the declared anchor for it (may be falsy).
-    During: a missing or unresolved citation, and a citation with no anchor
-    declared at all, are both named findings -- never silently accepted.
-    After: return None only when the citation resolves AND its declared
-    anchor text is still present on that exact line.
+    During: resolve the anchor across the whole file, allowing only a unique
+    displacement to become a non-blocking warning; ambiguous displacement
+    remains blocking.
+    After: return ``(blocking, warning)``, with at most one non-None finding.
     """
     parsed = _citation(value)
     if parsed is None:
-        return f"cita rota {label}: {value}"
+        return f"cita rota {label}: {value}", None
     relative, line_number = parsed
     path = (root / relative).resolve()
     try:
         if root.resolve() not in path.parents and path != root.resolve():
-            return f"cita fuera del motor {label}: {value}"
+            return f"cita fuera del motor {label}: {value}", None
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as exc:
-        return f"cita rota {label}: {value} ({type(exc).__name__})"
-    if line_number > len(lines) or not lines[line_number - 1].strip():
-        return f"cita rota {label}: {value}"
+        return f"cita rota {label}: {value} ({type(exc).__name__})", None
+    if not expected and (
+        line_number > len(lines) or not lines[line_number - 1].strip()
+    ):
+        return f"cita rota {label}: {value}", None
     if not expected:
-        return f"cita sin ancla {label}: {value}"
-    if str(expected) not in lines[line_number - 1]:
-        return f"cita desplazada {label}: {value}"
-    return None
+        return f"cita sin ancla {label}: {value}", None
+    matches = [
+        index for index, line in enumerate(lines, start=1) if str(expected) in line
+    ]
+    if not matches:
+        return f"cita rota {label}: {value} (ancla ausente del fichero)", None
+    if len(matches) == 1:
+        if matches[0] == line_number:
+            return None, None
+        return (
+            None,
+            f"cita desactualizada (informativa, no bloqueante) {label}: "
+            f"declarada en linea {line_number}, ancla real en linea {matches[0]}",
+        )
+    if line_number in matches:
+        return None, None
+    return (
+        f"cita ambigua {label}: {value} (ancla '{expected}' aparece en "
+        f"lineas {matches}; declara un ancla mas especifica)",
+        None,
+    )
 
 
-def resolve_registry_citations(registry: dict[str, Any], motor_root: Path) -> list[str]:
-    """Resolve all citations afresh on every call, anchor mandatory on both kinds."""
-    findings: list[str] = []
+def resolve_registry_citations(
+    registry: dict[str, Any], motor_root: Path
+) -> tuple[list[str], list[str]]:
+    """Resolve all citations and return blocking findings plus warnings.
+
+    Before: ``registry`` contains producer citations and ``motor_root`` is the
+    root against which their paths must be resolved.
+    During: resolve every script and rotation citation afresh, preserving
+    blocking findings while collecting unique-anchor displacements as warnings.
+    After: return ``(blocking, warnings)`` for the L1 guard to aggregate.
+    """
+    blocking: list[str] = []
+    warnings: list[str] = []
     for index, entry in enumerate(registry.get("productores", [])):
         label = f"productores[{index}]"
-        finding = _resolve_one(
+        finding, warning = _resolve_one(
             motor_root,
             entry.get("script_linea"),
             f"{label}.script_linea",
             entry.get("script_contiene"),
         )
         if finding:
-            findings.append(finding)
+            blocking.append(finding)
+        if warning:
+            warnings.append(warning)
         rotation = entry.get("rotacion")
         if isinstance(rotation, dict):
-            finding = _resolve_one(
+            finding, warning = _resolve_one(
                 motor_root,
                 rotation.get("herramienta_linea"),
                 f"{label}.rotacion",
                 rotation.get("herramienta_contiene"),
             )
             if finding:
-                findings.append(finding)
-    return findings
+                blocking.append(finding)
+            if warning:
+                warnings.append(warning)
+    return blocking, warnings
 
 
 def _entry_covers_script(entry: dict[str, Any], relative: str) -> bool:
@@ -391,7 +426,14 @@ def _inventory_findings(
 def run_guard(
     project_root: Path, motor_root: Path, pipeline: str
 ) -> tuple[str, int, list[str], list[str]]:
-    """Run all L1 checks without creating an inventory artifact or other file."""
+    """Run all L1 checks without creating an inventory artifact or other file.
+
+    Before: ``project_root``, ``motor_root`` and ``pipeline`` identify the
+    read-only close-pipeline check and its registry.
+    During: aggregate schema and blocking citation findings, while preserving
+    citation warnings separately from the other inventory warnings.
+    After: return ``(verdict, rc, blocking, warnings)`` without writing files.
+    """
     registry_path = motor_root / ".agent" / "config" / "producer_registry.yaml"
     blocking: list[str] = []
     warnings: list[str] = []
@@ -400,7 +442,11 @@ def run_guard(
     except ValueError as exc:
         return "FAIL", 1, [str(exc)], []
     blocking.extend(validate_registry(registry))
-    blocking.extend(resolve_registry_citations(registry, motor_root))
+    registry_blocking, registry_warnings = resolve_registry_citations(
+        registry, motor_root
+    )
+    blocking.extend(registry_blocking)
+    warnings.extend(registry_warnings)
     base = _resolve_base(project_root, motor_root, pipeline)
     if base is None:
         return (

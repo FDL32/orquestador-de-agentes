@@ -5,6 +5,8 @@
 # coordinadora a mano); tipo_productor: sesion cita la norma vigente en vez
 # de fabricar una cita de script. LATIDO/ARRANQUE SI tienen productor real
 # (render_latido.py) y se separan en su propia fila.
+# ROTATION_KEEP_COUNT aparece en varias lineas de close_pipeline.py.
+# Su ancla es ambigua y mantiene la exigencia de linea exacta.
 version: 1
 productores:
   - ruta_o_patron: ".agent/runtime/flight/**/OPERACION_EN_CURSO*"

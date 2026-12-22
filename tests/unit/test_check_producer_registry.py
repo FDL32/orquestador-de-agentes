@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -109,17 +111,57 @@ def test_h2_tipo_productor_sesion_requires_ticket_deuda() -> None:
 
 def test_m08_broken_citation_is_named_and_re_resolved(tmp_path: Path) -> None:
     source = tmp_path / "producer.py"
-    source.write_text("write()\n", encoding="utf-8")
+    source.write_text("other()\n", encoding="utf-8")
     registry = {
         "productores": [_entry(script_linea="producer.py:9", ruta_o_patron="out/*")]
     }
-    findings = cpr.resolve_registry_citations(registry, tmp_path)
-    assert any("producer.py:9" in item for item in findings)
-    source.write_text("write()\n\n", encoding="utf-8")
-    assert cpr.resolve_registry_citations(registry, tmp_path)
+    registry["productores"][0].pop("rotacion")
+    blocking, warnings = cpr.resolve_registry_citations(registry, tmp_path)
+    assert blocking == [
+        "cita rota productores[0].script_linea: producer.py:9 "
+        "(ancla ausente del fichero)"
+    ]
+    assert warnings == []
 
 
-def test_m09_mutating_real_citation_fails(tmp_path: Path) -> None:
+def test_p29_1_unique_anchor_displacement_is_a_warning(tmp_path: Path) -> None:
+    source = tmp_path / "producer.py"
+    source.write_text("prefix()\nwrite()\n", encoding="utf-8")
+    entry = _entry(script_linea="producer.py:1", ruta_o_patron="out/*")
+    entry.pop("rotacion")
+    blocking, warnings = cpr.resolve_registry_citations(
+        {"productores": [entry]}, tmp_path
+    )
+    assert blocking == []
+    assert warnings == [
+        "cita desactualizada (informativa, no bloqueante) "
+        "productores[0].script_linea: declarada en linea 1, ancla real en linea 2"
+    ]
+
+
+def test_p29_1_rotation_unique_anchor_displacement_is_a_warning(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "producer.py").write_text("write()\n", encoding="utf-8")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "rotate.py").write_text(
+        "prefix()\nrotate()\n", encoding="utf-8"
+    )
+    entry = _entry(script_linea="producer.py:1", ruta_o_patron="out/*")
+    entry["rotacion"]["herramienta_linea"] = "scripts/rotate.py:1"
+    blocking, warnings = cpr.resolve_registry_citations(
+        {"productores": [entry]}, tmp_path
+    )
+    assert blocking == []
+    assert warnings == [
+        "cita desactualizada (informativa, no bloqueante) "
+        "productores[0].rotacion: declarada en linea 1, ancla real en linea 2"
+    ]
+
+
+def test_m09_mutating_real_citation_warns_and_missing_anchor_fails(
+    tmp_path: Path,
+) -> None:
     source = tmp_path / "producer.py"
     source.write_text("write()\n", encoding="utf-8")
     (tmp_path / "scripts").mkdir()
@@ -127,20 +169,98 @@ def test_m09_mutating_real_citation_fails(tmp_path: Path) -> None:
     registry = {
         "productores": [_entry(script_linea="producer.py:1", ruta_o_patron="out/*")]
     }
-    assert not cpr.resolve_registry_citations(registry, tmp_path)
+    blocking, warnings = cpr.resolve_registry_citations(registry, tmp_path)
+    assert blocking == []
+    assert warnings == []
     source.write_text("\nwrite()\n", encoding="utf-8")
-    assert cpr.resolve_registry_citations(registry, tmp_path)
+    blocking, warnings = cpr.resolve_registry_citations(registry, tmp_path)
+    assert blocking == []
+    assert warnings == [
+        "cita desactualizada (informativa, no bloqueante) "
+        "productores[0].script_linea: declarada en linea 1, ancla real en linea 2"
+    ]
+    source.write_text("\nother()\n", encoding="utf-8")
+    blocking, warnings = cpr.resolve_registry_citations(registry, tmp_path)
+    assert blocking == [
+        "cita rota productores[0].script_linea: producer.py:1 "
+        "(ancla ausente del fichero)"
+    ]
+    assert warnings == []
+
+
+def test_p29_3_ambiguous_anchor_without_declared_match_is_blocking(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "producer.py"
+    source.write_text("\nwrite()\n\nwrite()\n", encoding="utf-8")
+    entry = _entry(script_linea="producer.py:1", ruta_o_patron="out/*")
+    entry.pop("rotacion")
+    blocking, warnings = cpr.resolve_registry_citations(
+        {"productores": [entry]}, tmp_path
+    )
+    assert blocking == [
+        "cita ambigua productores[0].script_linea: producer.py:1 "
+        "(ancla 'write()' aparece en lineas [2, 4]; declara un ancla mas especifica)"
+    ]
+    assert warnings == []
+
+
+def test_p29_4_ambiguous_anchor_with_declared_match_stays_clean(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "producer.py"
+    source.write_text("\nwrite()\n\nwrite()\n", encoding="utf-8")
+    entry = _entry(script_linea="producer.py:2", ruta_o_patron="out/*")
+    entry.pop("rotacion")
+    blocking, warnings = cpr.resolve_registry_citations(
+        {"productores": [entry]}, tmp_path
+    )
+    assert blocking == []
+    assert warnings == []
+
+
+def test_p29_out_of_range_missing_anchor_is_blocking(tmp_path: Path) -> None:
+    source = tmp_path / "producer.py"
+    source.write_text("other()\n", encoding="utf-8")
+    entry = _entry(script_linea="producer.py:9", ruta_o_patron="out/*")
+    entry.pop("rotacion")
+    blocking, warnings = cpr.resolve_registry_citations(
+        {"productores": [entry]}, tmp_path
+    )
+    assert blocking == [
+        "cita rota productores[0].script_linea: producer.py:9 "
+        "(ancla ausente del fichero)"
+    ]
+    assert warnings == []
+
+
+def test_p29_empty_declared_line_missing_anchor_is_blocking(tmp_path: Path) -> None:
+    source = tmp_path / "producer.py"
+    source.write_text("\nother()\n", encoding="utf-8")
+    entry = _entry(script_linea="producer.py:1", ruta_o_patron="out/*")
+    entry.pop("rotacion")
+    blocking, warnings = cpr.resolve_registry_citations(
+        {"productores": [entry]}, tmp_path
+    )
+    assert blocking == [
+        "cita rota productores[0].script_linea: producer.py:1 "
+        "(ancla ausente del fichero)"
+    ]
+    assert warnings == []
 
 
 def test_h2_missing_script_anchor_is_blocking(tmp_path: Path) -> None:
     """H2 (CO-256): ancla obligatoria tambien cuando la cita SI resuelve."""
     source = tmp_path / "producer.py"
     source.write_text("write()\n", encoding="utf-8")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "rotate.py").write_text("rotate()\n", encoding="utf-8")
     entry = _entry(script_linea="producer.py:1", ruta_o_patron="out/*")
     entry["script_contiene"] = None
     registry = {"productores": [entry]}
-    findings = cpr.resolve_registry_citations(registry, tmp_path)
-    assert any("sin ancla" in item and "script_linea" in item for item in findings)
+    blocking, warnings = cpr.resolve_registry_citations(registry, tmp_path)
+    assert blocking == ["cita sin ancla productores[0].script_linea: producer.py:1"]
+    assert warnings == []
 
 
 def test_h2_missing_rotation_anchor_is_blocking(tmp_path: Path) -> None:
@@ -155,8 +275,9 @@ def test_h2_missing_rotation_anchor_is_blocking(tmp_path: Path) -> None:
         "parametro": "7 dias",
     }
     registry = {"productores": [entry]}
-    findings = cpr.resolve_registry_citations(registry, tmp_path)
-    assert any("sin ancla" in item and "rotacion" in item for item in findings)
+    blocking, warnings = cpr.resolve_registry_citations(registry, tmp_path)
+    assert blocking == ["cita sin ancla productores[0].rotacion: scripts/rotate.py:1"]
+    assert warnings == []
 
 
 def test_m10_live_database_copy_fails_and_ro_read_passes(tmp_path: Path) -> None:
@@ -334,12 +455,37 @@ def test_m14_snapshot_sees_writes_but_not_ignored_files(tmp_path: Path) -> None:
     assert _git_visible_snapshot(tmp_path) != added
 
 
+_M15_ANCHOR = 'name="check_producer_registry.py"'
+_M15_LINE_PATTERN = re.compile(r"close_pipeline\.py:(\d+)")
+
+
+def _check_m15_anchor(root: Path, policy_path: Path) -> str | None:
+    data = yaml.safe_load(policy_path.read_text(encoding="utf-8"))
+    wired_via = data["wired_via"]["check_producer_registry"]
+    matches = _M15_LINE_PATTERN.findall(wired_via)
+    assert len(matches) == 1, (
+        "wired_via.check_producer_registry debe contener exactamente una "
+        "cita a close_pipeline.py"
+    )
+    declared_line = int(matches[0])
+    blocking, warning = cpr._resolve_one(
+        root,
+        f"scripts/flight/close_pipeline.py:{declared_line}",
+        "wired_via.check_producer_registry",
+        _M15_ANCHOR,
+    )
+    assert blocking is None, blocking
+    if warning:
+        print(warning)
+    return warning
+
+
 def test_m15_wired_via_declared_by_239d_without_this_ficha_touching_policy() -> None:
     policy_text = (ROOT / "scripts" / "guard_wiring_policy.yaml").read_text(
         encoding="utf-8"
     )
     assert "check_producer_registry" in policy_text
-    assert "close_pipeline.py:852" in policy_text
+    _check_m15_anchor(ROOT, ROOT / "scripts" / "guard_wiring_policy.yaml")
     wiring = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "check_guard_wiring.py")],
         cwd=ROOT,
@@ -356,6 +502,123 @@ def _unwired_block(output: str) -> str:
     if marker not in output:
         return ""
     return output.split(marker, 1)[1]
+
+
+def test_p29_7_m15_unique_shift_prints_discrepancy(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "wired_via:\n  check_producer_registry: >-\n"
+        "    scripts/flight/close_pipeline.py:10\n",
+        encoding="utf-8",
+    )
+    close_pipeline = tmp_path / "scripts" / "flight" / "close_pipeline.py"
+    close_pipeline.parent.mkdir(parents=True)
+    close_pipeline.write_text(f"prefix\n{_M15_ANCHOR}\n", encoding="utf-8")
+    _check_m15_anchor(tmp_path, policy)
+    output = capsys.readouterr().out
+    assert "declarada en linea 10" in output
+    assert "ancla real en linea 2" in output
+
+
+def test_p29_8_m15_missing_anchor_is_blocking(tmp_path: Path) -> None:
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "wired_via:\n  check_producer_registry: >-\n"
+        "    scripts/flight/close_pipeline.py:7\n",
+        encoding="utf-8",
+    )
+    close_pipeline = tmp_path / "scripts" / "flight" / "close_pipeline.py"
+    close_pipeline.parent.mkdir(parents=True)
+    close_pipeline.write_text("other_call()\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="ancla ausente"):
+        _check_m15_anchor(tmp_path, policy)
+
+
+def test_p29_3_m15_ambiguous_without_declared_match_is_blocking(tmp_path: Path) -> None:
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "wired_via:\n  check_producer_registry: >-\n"
+        "    scripts/flight/close_pipeline.py:9\n",
+        encoding="utf-8",
+    )
+    close_pipeline = tmp_path / "scripts" / "flight" / "close_pipeline.py"
+    close_pipeline.parent.mkdir(parents=True)
+    close_pipeline.write_text(
+        f"prefix\n{_M15_ANCHOR}\npadding\n{_M15_ANCHOR}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="cita ambigua"):
+        _check_m15_anchor(tmp_path, policy)
+
+
+def test_p29_7_m15_helper_rejects_multiple_declared_line_matches(
+    tmp_path: Path,
+) -> None:
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "wired_via:\n"
+        "  check_producer_registry: >-\n"
+        "    scripts/flight/close_pipeline.py:1 and "
+        "scripts/flight/close_pipeline.py:2\n",
+        encoding="utf-8",
+    )
+    close_pipeline = tmp_path / "scripts" / "flight" / "close_pipeline.py"
+    close_pipeline.parent.mkdir(parents=True)
+    close_pipeline.write_text(_M15_ANCHOR + "\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="exactamente una"):
+        _check_m15_anchor(tmp_path, policy)
+
+
+def test_p29_7_m15_helper_reads_only_selected_wired_via_entry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "wired_via:\n"
+        "  other_guard: >-\n"
+        "    scripts/flight/close_pipeline.py:99\n"
+        "  check_producer_registry: >-\n"
+        "    scripts/flight/close_pipeline.py:12\n",
+        encoding="utf-8",
+    )
+    close_pipeline = tmp_path / "scripts" / "flight" / "close_pipeline.py"
+    close_pipeline.parent.mkdir(parents=True)
+    close_pipeline.write_text(f"prefix\n{_M15_ANCHOR}\n", encoding="utf-8")
+    _check_m15_anchor(tmp_path, policy)
+    output = capsys.readouterr().out
+    assert "declarada en linea 12" in output
+    assert "declarada en linea 99" not in output
+
+
+def test_p29_9_run_guard_propagates_registry_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warning = "cita desactualizada de registro"
+    monkeypatch.setattr(cpr, "load_registry", lambda _path: {"productores": []})
+    monkeypatch.setattr(
+        cpr,
+        "resolve_registry_citations",
+        lambda _registry, _motor_root: ([], [warning]),
+    )
+    monkeypatch.setattr(cpr, "_resolve_base", lambda *_args: "base")
+    monkeypatch.setattr(cpr, "_new_script_paths", lambda *_args: [])
+    monkeypatch.setattr(cpr, "detect_live_database_copies", lambda _paths: [])
+    monkeypatch.setattr(cpr, "detect_new_producers", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(cpr, "_inventory_findings", lambda *_args: [])
+    monkeypatch.setattr(
+        cpr.shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(free=101 * 1024**3),
+    )
+
+    verdict, rc, blocking, warnings = cpr.run_guard(tmp_path, tmp_path, "p29-9")
+
+    assert verdict == "GREEN"
+    assert rc == 0
+    assert blocking == []
+    assert warnings == [warning]
 
 
 def test_m15_probe_from_239d_fails_when_l1_verdict_is_erased(tmp_path: Path) -> None:
