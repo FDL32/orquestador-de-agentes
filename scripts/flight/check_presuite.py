@@ -1130,7 +1130,6 @@ def _ps6b_observation(  # noqa: C901
     if not sources:
         return 1, f"PS6b FAIL ({identity}): fuentes PS6b ilegibles", 0.0
 
-    prior_red_observation: str | None = None
     for delivery in sources:
         last_run = delivery / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
         history = delivery / ".agent" / "runtime" / "pytest-safe" / "run_history.jsonl"
@@ -1186,11 +1185,22 @@ def _ps6b_observation(  # noqa: C901
         if prior_red and _ps6b_is_prior_ancestor_red(
             tested_sha, current_sha, ancestry_root
         ):
-            if prior_red_observation is None:
-                prior_red_observation = (
-                    f"rojo conocido anterior sha={tested_sha} tests={len(row_failed)}"
+            current_red, current_failed, non_evaluable = _ps6b_find_current_sha_red(
+                sources[1:], current_sha=current_sha
+            )
+            if current_red:
+                return (
+                    1,
+                    f"rojo conocido no resuelto ({identity}): {current_failed} tests",
+                    0.0,
                 )
-            continue
+            suffix = f" fuentes no evaluables={non_evaluable}" if non_evaluable else ""
+            return (
+                1,
+                f"rojo conocido anterior sha={tested_sha} tests={len(row_failed)}"
+                f"{suffix}",
+                0.0,
+            )
         log_failed = [
             line.split()[1]
             for line in log_text.splitlines()
@@ -1210,9 +1220,84 @@ def _ps6b_observation(  # noqa: C901
             )
         if row.get("exit_code") != 0:
             return 1, f"PS6b FAIL ({identity}): fila canónica no verde", 0.0
-    if prior_red_observation is not None:
-        return 1, prior_red_observation, 0.0
-    return 0, f"GREEN: {identity}; fila canónica y last-run.log coinciden", 0.0
+        return 0, f"GREEN: {identity}; fila canónica y last-run.log coinciden", 0.0
+    return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
+
+
+def _ps6b_find_current_sha_red(
+    sources: list[Path], *, current_sha: str | None
+) -> tuple[bool, int, int]:
+    """Search later sources only for a canonical red at the current SHA.
+
+    Before: the first PS6b source already yielded a tolerated prior-ancestor
+        red and later sources may contain stale or non-canonical artifacts.
+    During: inspect later sources without letting malformed, non-canonical, or
+        differently targeted records block the original first-source decision.
+    After: return whether a canonical current-SHA red was found, its failure
+        count, and the number of sources that could not be evaluated.
+    """
+    non_evaluable = 0
+    for delivery in sources:
+        runtime = delivery / ".agent" / "runtime" / "pytest-safe"
+        try:
+            stamp = json.loads((runtime / "last-run.json").read_text(encoding="utf-8"))
+            rows = [
+                json.loads(line)
+                for line in (runtime / "run_history.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            ]
+            log_text = (runtime / "last-run.log").read_text(encoding="utf-8")
+        except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+            non_evaluable += 1
+            continue
+        if not isinstance(stamp, dict) or not all(
+            isinstance(row, dict) for row in rows
+        ):
+            non_evaluable += 1
+            continue
+        if (
+            stamp.get("status") != "finished"
+            or stamp.get("level") != "all"
+            or not _ps6b_is_default_discovery(stamp)
+        ):
+            non_evaluable += 1
+            continue
+        matching = [
+            row
+            for row in rows
+            if row.get("status") == "finished"
+            and row.get("level") == "all"
+            and _ps6b_is_default_discovery(row)
+            and row.get("tested_commit_sha") == stamp.get("tested_commit_sha")
+            and row.get("started_at") == stamp.get("started_at")
+            and row.get("finished_at") == stamp.get("finished_at")
+        ]
+        if len(matching) != 1:
+            non_evaluable += 1
+            continue
+        row = matching[0]
+        row_failed = row.get("failed_test_ids") or []
+        if not isinstance(row_failed, list) or any(
+            not isinstance(node_id, str) for node_id in row_failed
+        ):
+            non_evaluable += 1
+            continue
+        if stamp.get("tested_commit_sha") != current_sha:
+            non_evaluable += 1
+            continue
+        log_failed = [
+            line.split()[1]
+            for line in log_text.splitlines()
+            if line.startswith("FAILED ") and len(line.split()) >= 2
+        ]
+        if log_failed != row_failed:
+            non_evaluable += 1
+            continue
+        if row.get("exit_code") == 1 and row_failed:
+            return True, len(row_failed), non_evaluable
+    return False, 0, non_evaluable
 
 
 def _ps6b_is_prior_ancestor_red(

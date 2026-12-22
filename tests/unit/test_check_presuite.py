@@ -3762,8 +3762,11 @@ def test_ps6b_evaluates_later_current_sha_red_after_prior_red(
     assert ": 2 tests" in text
 
 
-def test_ps6b_later_ill_readable_source_overrides_prior_red(tmp_path, monkeypatch):
-    """A registered unreadable source must override a tolerated ancestor red."""
+@pytest.mark.parametrize("later_kind", ["unit", "missing"])
+def test_ps6b_later_noncanonical_source_does_not_block_prior_red(
+    tmp_path, monkeypatch, later_kind
+):
+    """A later unit or unreadable source is counted but PS6c stays green."""
     prior_dir = tmp_path / "prior"
     _write_ps6b_source(
         prior_dir,
@@ -3774,17 +3777,99 @@ def test_ps6b_later_ill_readable_source_overrides_prior_red(tmp_path, monkeypatc
         log_failed=[],
     )
     monkeypatch.setattr(check_presuite, "_ps6b_is_prior_ancestor_red", lambda *_: True)
+    later_dir = tmp_path / ("unit" if later_kind == "unit" else "missing")
+    if later_kind == "unit":
+        _write_ps6b_source(
+            later_dir,
+            sha="b" * 40,
+            started="unit-start",
+            finished="unit-finish",
+            failed=[],
+        )
+        runtime = later_dir / ".agent" / "runtime" / "pytest-safe"
+        for filename in ("last-run.json", "run_history.jsonl"):
+            path = runtime / filename
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if filename == "run_history.jsonl":
+                data = [json.loads(data)]
+                data[0]["args_mode"] = "unit"
+                path.write_text(json.dumps(data[0]) + "\n", encoding="utf-8")
+            else:
+                data["args_mode"] = "unit"
+                path.write_text(json.dumps(data), encoding="utf-8")
     state = {
         "ps6b_sources": [
             {"delivery_tree": {"motor": str(prior_dir)}},
-            {"delivery_tree": {"motor": str(tmp_path / "missing")}},
+            {"delivery_tree": {"motor": str(later_dir)}},
         ]
     }
 
     rc, text, _ = check_presuite._ps6b_observation(state)
 
     assert rc == 1
-    assert "fuente ilegible" in text
+    assert text.startswith("rojo conocido anterior")
+    assert "fuentes no evaluables=1" in text
+
+    monkeypatch.setattr(
+        check_presuite, "_ps0a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *args: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda *_: "range")
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "Auth",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        check_presuite, "_run_precommit_prepush", lambda *_: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_receipt_verify",
+        lambda *args, **kwargs: type("R", (), {"ok": True, "reason": "ok"})(),
+    )
+    monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite, "_ps6a_observation", lambda *args: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(check_presuite, "_ps10_observation", lambda *_: (0, "ok", 0.0))
+    observations = check_presuite._step_commands(
+        "motor", tmp_path, ROOT, "b" * 40, state=state
+    )
+    assert observations["PS6c"][0] == 0
+
+
+def test_ps6b_first_green_keeps_original_short_circuit(tmp_path):
+    """A later unreadable source cannot change the first green result."""
+    green_dir = tmp_path / "green"
+    _write_ps6b_source(
+        green_dir,
+        sha="a" * 40,
+        started="green-start",
+        finished="green-finish",
+        failed=[],
+    )
+    state = {
+        "ps6b_sources": [
+            {"delivery_tree": {"motor": str(green_dir)}},
+            {"delivery_tree": {"motor": str(tmp_path / "missing")}},
+        ]
+    }
+
+    rc, text, _ = check_presuite._ps6b_observation(state)
+
+    assert rc == 0
+    assert text.startswith("GREEN")
 
 
 def test_ps6b_two_prior_reds_keep_ps6c_non_blocking(tmp_path, monkeypatch):
