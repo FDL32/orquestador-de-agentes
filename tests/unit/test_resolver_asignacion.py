@@ -2112,45 +2112,13 @@ def test_real_derived_eligible_and_pending_posts():
     ]
     resolved = module.resolve(assignments, "co_subagentes", backends)
     assert resolved["candidato"] == co_subagentes[0]
-    # WOT-2026-229q + orden de usuario 2026-12-22: Opus 5.6 encabeza co y
-    # supervisora; Sonnet 5.6 y 5.5 conservan su orden de reserva.
-    orden = "a9d29213-723a-4f5f-b82a-6c361165cb8d"
-    for puesto, effort, orden_nuevo, orden_sonnet56, orden_reserva in (
-        (
-            "co",
-            "medium",
-            "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b",
-            "7471d6a5-d8cc-4d4b-91e1-b699cd4306ee",
-            "4805057d-4704-4a20-b611-93ffc67ee942",
-        ),
-        (
-            "supervisora",
-            "medium",
-            "a6fd33ea-5e0a-431b-bc7f-420ae0ca0f3b",
-            "5268a7c9-44fe-4c77-919e-0704d62c44fa",
-            orden,
-        ),
-    ):
-        candidatos = assignments[puesto]["candidatos"]
-        assert [(c["model"], c["orden"]["messageId"]) for c in candidatos] == [
-            ("claude-opus-5-6", orden_nuevo),
-            ("claude-sonnet-5-6", orden_sonnet56),
-            ("claude-sonnet-5-5", orden_reserva),
-        ]
+    # Orden de usuario 2026-12-22: cambiar el modelo de un puesto es una linea del
+    # panel. Se comprueba que manda el primer candidato declarado, no cual es.
+    for puesto in ("co", "supervisora"):
+        primero = assignments[puesto]["candidatos"][0]
         resuelto = module.resolve(assignments, puesto, backends)
-        assert (
-            resuelto["candidato"]["instanceId"],
-            resuelto["candidato"]["model"],
-            resuelto["candidato"]["effort"],
-            resuelto["candidato"]["cuenta"],
-            resuelto["orden"],
-        ) == (
-            "claudeAgent",
-            "claude-opus-5-6",
-            effort,
-            "brabander",
-            orden_nuevo,
-        )
+        assert resuelto["candidato"] == primero
+        assert resuelto["orden"] == primero["orden"]["messageId"]
     triador = module.resolve(assignments, "tr.triador", backends)
     # CO-386: Sonnet 5.6 medium encabeza TR; Sonnet 5 queda de reserva.
     assert (
