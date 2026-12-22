@@ -42,6 +42,21 @@ ALTA_ACCOUNT_POSTS = {
 }
 
 
+def _emit_mode_diagnostic(mode, detail, session=None, status="VIOLACION"):
+    """Emite el motivo de un veredicto no conforme en un modo.
+
+    Before: ``mode`` identifica un comprobador y ``detail`` describe la regla
+        incumplida; ``session`` puede aportar el codigo publico de la sesion.
+    During: escribe una linea estable en stderr sin incluir identificadores de
+        hilo sensibles.
+    After: el diagnostico queda disponible para el operador y no altera el
+        codigo de retorno ni el estado consultado.
+    """
+    code = session.get("code") if isinstance(session, dict) else None
+    label = f"sesion={code}; " if code else ""
+    print(f"{status} {mode}: {label}{detail}", file=sys.stderr)
+
+
 class MeasurementError(Exception):
     """Indica que una comprobacion no pudo medir su dato de entrada.
 
@@ -748,6 +763,11 @@ def check_im(sessions, cutoff, declaration=None, agents_json=None):
         if s.get("role") == "implantacion"
     ]
     if not measured:
+        _emit_mode_diagnostic(
+            "im",
+            "no hay sesiones implantacion medibles; regla de presencia",
+            status="NO MEDIDO",
+        )
         return RC_NOT_MEASURED
     resolved = _resolve_declaration(measured, "implantacion", declaration)
     for session in measured:
@@ -755,6 +775,11 @@ def check_im(sessions, cutoff, declaration=None, agents_json=None):
             if not _hashed_session_conforms(
                 session, "im", agents_json or _default_agents_json_path()
             ):
+                _emit_mode_diagnostic(
+                    "im",
+                    "campo celda_asignacion incumple la regla del recibo hashado",
+                    session,
+                )
                 return RC_VIOLATION
             continue
         cell = _cell(session)
@@ -762,6 +787,11 @@ def check_im(sessions, cutoff, declaration=None, agents_json=None):
         builder_text = _builder_name(builder)
         if _uses_new_cell_rules(session):
             if resolved is None:
+                _emit_mode_diagnostic(
+                    "im",
+                    "declaracion IM ausente o no verificable; regla de celda declarada",
+                    session,
+                )
                 return RC_VIOLATION
             required = resolved["im"]
             v1 = (cell or {}).get("v1")
@@ -789,6 +819,11 @@ def check_im(sessions, cutoff, declaration=None, agents_json=None):
                 or fase != required["fase"]
                 or any(item not in {"A", "B", "C", "D"} for item in fase)
             ):
+                _emit_mode_diagnostic(
+                    "im",
+                    "campos builder/revisor/v1/nivel/esfuerzo/cuenta/fase incumplen la regla de celda IM",
+                    session,
+                )
                 return RC_VIOLATION
             continue
         if (
@@ -797,6 +832,11 @@ def check_im(sessions, cutoff, declaration=None, agents_json=None):
             or not builder_text
             or revisor.strip().casefold() == builder_text.casefold()
         ):
+            _emit_mode_diagnostic(
+                "im",
+                "campos revisor/builder incumplen la regla de separacion de roles",
+                session,
+            )
             return RC_VIOLATION
         lowered = builder_text.casefold()
         # MINOR-2 (BA03 ronda 7): "codex" exige frontera, igual que "sol"; por
@@ -804,6 +844,11 @@ def check_im(sessions, cutoff, declaration=None, agents_json=None):
         if not re.search(r"(?<![a-z0-9])codex(?![a-z0-9])", lowered) or re.search(
             r"(?<![a-z0-9])sol(?![a-z0-9])", lowered
         ):
+            _emit_mode_diagnostic(
+                "im",
+                "campo builder incumple la regla de modelo codex y exclusion sol",
+                session,
+            )
             return RC_VIOLATION
     return RC_OK
 
@@ -856,6 +901,11 @@ def check_tr(sessions, cutoff, declaration=None, agents_json=None):  # noqa: C90
         s for s in _sessions_for_measure(sessions, cutoff) if s.get("role") == "triaje"
     ]
     if not measured:
+        _emit_mode_diagnostic(
+            "tr",
+            "no hay sesiones triaje medibles; regla de presencia",
+            status="NO MEDIDO",
+        )
         return RC_NOT_MEASURED
     resolved = _resolve_declaration(measured, "triaje", declaration)
     for session in measured:
@@ -863,6 +913,11 @@ def check_tr(sessions, cutoff, declaration=None, agents_json=None):  # noqa: C90
             if not _hashed_session_conforms(
                 session, "tr", agents_json or _default_agents_json_path()
             ):
+                _emit_mode_diagnostic(
+                    "tr",
+                    "campo celda_asignacion incumple la regla del recibo hashado",
+                    session,
+                )
                 return RC_VIOLATION
             continue
         cell = _cell(session) or {}
@@ -870,19 +925,44 @@ def check_tr(sessions, cutoff, declaration=None, agents_json=None):  # noqa: C90
         revisor = cell["revisor"] if "revisor" in cell else cell.get("supervisor")
         triador_text = _builder_name(triador)
         if not triador_text or not isinstance(revisor, str) or not revisor.strip():
+            _emit_mode_diagnostic(
+                "tr",
+                "campos triador/revisor incumplen la regla de presencia textual",
+                session,
+            )
             return RC_VIOLATION
         if _uses_new_cell_rules(session):
             if resolved is None:
+                _emit_mode_diagnostic(
+                    "tr",
+                    "declaracion TR ausente o no verificable; regla de celda declarada",
+                    session,
+                )
                 return RC_VIOLATION
             required = resolved["tr"]
             if not _tr_declared_models_conform(cell, required):
+                _emit_mode_diagnostic(
+                    "tr",
+                    "campos triador/revisor incumplen la declaracion de modelos TR",
+                    session,
+                )
                 return RC_VIOLATION
             writer_required = required if _requires_tr_escritor(session) else None
             if not _tr_writer_conforms(cell, writer_required):
+                _emit_mode_diagnostic(
+                    "tr",
+                    "campo escritor incumple la declaracion de modelos TR",
+                    session,
+                )
                 return RC_VIOLATION
         elif not RE_TRIADOR.search(triador_text.casefold()) or not RE_REVISOR_TR.search(
             revisor.casefold()
         ):
+            _emit_mode_diagnostic(
+                "tr",
+                "campos triador/revisor incumplen la regla de modelos legacy TR",
+                session,
+            )
             return RC_VIOLATION
     return RC_OK
 
@@ -904,6 +984,11 @@ def check_lenses(sessions, cutoff):
         if s.get("role") in {"triaje", "implantacion"}
     ]
     if not measured:
+        _emit_mode_diagnostic(
+            "lenses",
+            "no hay sesiones triaje/implantacion medibles; regla de presencia",
+            status="NO MEDIDO",
+        )
         return RC_NOT_MEASURED
     for session in measured:
         session_lenses = session.get("lentes")
@@ -912,6 +997,11 @@ def check_lenses(sessions, cutoff):
         else:
             lenses = (_cell(session) or {}).get("lentes")
         if not isinstance(lenses, list):
+            _emit_mode_diagnostic(
+                "lenses",
+                "campo lentes no es una lista",
+                session,
+            )
             return RC_VIOLATION
         named = set()
         for item in lenses:
@@ -925,6 +1015,11 @@ def check_lenses(sessions, cutoff):
             if name:
                 named.add(name.casefold())
         if len(named) < 2:
+            _emit_mode_diagnostic(
+                "lenses",
+                "campo lentes tiene menos de dos modelos distintos",
+                session,
+            )
             return RC_VIOLATION
     return RC_OK
 
@@ -941,6 +1036,11 @@ def check_cutoff(sessions, cutoff):
         regresion: el filtro canonico mantiene ambos conjuntos disjuntos.
     """
     if not sessions:
+        _emit_mode_diagnostic(
+            "cutoff",
+            "no hay sesiones para medir; regla de presencia",
+            status="NO MEDIDO",
+        )
         return RC_NOT_MEASURED
     previous = []
     governed = [
@@ -962,9 +1062,19 @@ def check_cutoff(sessions, cutoff):
         if date.isoformat() < cutoff:
             previous.append(session)
     if not previous:
+        _emit_mode_diagnostic(
+            "cutoff",
+            "no hay sesiones previas al corte; regla de sesion previa",
+            status="NO MEDIDO",
+        )
         return RC_NOT_MEASURED
     measured = _sessions_for_measure(sessions, cutoff)
     if any(any(candidate is session for candidate in measured) for session in previous):
+        _emit_mode_diagnostic(
+            "cutoff",
+            "sesiones previas entran en la medicion; regla de exencion del corte",
+            next((session for session in previous if session in measured), None),
+        )
         return RC_VIOLATION
     return RC_OK
 
@@ -1093,26 +1203,59 @@ def check_pairing(sessions, cutoff, store):
         if s.get("role") == "implantacion"
     ]
     if not measured:
+        _emit_mode_diagnostic(
+            "pairing",
+            "no hay sesiones implantacion medibles; regla de presencia",
+            status="NO MEDIDO",
+        )
         return RC_NOT_MEASURED
     connection, row, _ = _store_lookup(store)
     try:
         for session in measured:
             child_id = _child_id((_cell(session) or {}).get("builder"))
             if not child_id or not child_id.startswith("thread:delegated-task:"):
+                _emit_mode_diagnostic(
+                    "pairing",
+                    "campo builder.threadId no identifica un hijo delegated-task",
+                    session,
+                    status="NO MEDIDO",
+                )
                 return RC_NOT_MEASURED
             child = row(child_id)
             if child is None:
+                _emit_mode_diagnostic(
+                    "pairing",
+                    "hilo hijo declarado en builder.threadId no existe en el store",
+                    session,
+                )
                 return RC_VIOLATION
             payload = _payload(child)
             lineage = payload.get("lineage")
             if not isinstance(lineage, dict) or not lineage.get("parentThreadId"):
+                _emit_mode_diagnostic(
+                    "pairing",
+                    "campo lineage.parentThreadId ausente o no textual",
+                    session,
+                    status="NO MEDIDO",
+                )
                 return RC_NOT_MEASURED
             # c-12 (CO-69): el almacen real guarda relationshipToParent en el
             # 100 % de los hijos delegados (ver docstring: 583/583). Sin ese
             # dato el emparejamiento no esta declarado: NO MEDIDO, no veredicto.
             if lineage.get("relationshipToParent") != "subagent":
+                _emit_mode_diagnostic(
+                    "pairing",
+                    "campo lineage.relationshipToParent no declara subagent",
+                    session,
+                    status="NO MEDIDO",
+                )
                 return RC_NOT_MEASURED
             if lineage.get("parentThreadId") != session.get("threadId"):
+                _emit_mode_diagnostic(
+                    "pairing",
+                    "campo lineage.parentThreadId no coincide con la sesion IM",
+                    session,
+                )
                 return RC_VIOLATION
     finally:
         connection.close()
@@ -1123,19 +1266,36 @@ def check_im_vivos(sessions, cutoff, store):
     """Exige como maximo dos IM vivos."""
     measured = _sessions_for_measure(sessions, cutoff)
     if not measured:
+        _emit_mode_diagnostic(
+            "im-vivos",
+            "no hay sesiones IM medibles; regla de presencia",
+            status="NO MEDIDO",
+        )
         return RC_NOT_MEASURED
     connection, _, settled = _store_lookup(store)
     try:
         vivos = live_ims(measured, settled)
     finally:
         connection.close()
-    return RC_VIOLATION if len(vivos) > 2 else RC_OK
+    if len(vivos) > 2:
+        _emit_mode_diagnostic(
+            "im-vivos",
+            "regla maximo 2 IM vivos incumplida",
+            vivos[2],
+        )
+        return RC_VIOLATION
+    return RC_OK
 
 
 def check_im_cuentas(sessions, cutoff, store):
     """Exige cuentas provider distintas para IM vivos."""
     measured = _sessions_for_measure(sessions, cutoff)
     if not measured:
+        _emit_mode_diagnostic(
+            "im-cuentas",
+            "no hay sesiones IM medibles; regla de presencia",
+            status="NO MEDIDO",
+        )
         return RC_NOT_MEASURED
     connection, row, settled = _store_lookup(store)
     try:
@@ -1147,19 +1307,44 @@ def check_im_cuentas(sessions, cutoff, store):
             # delegated-task; sin el prefijo no hay dato medible (NO MEDIDO),
             # no un verde por omision.
             if not child_id or not child_id.startswith("thread:delegated-task:"):
+                _emit_mode_diagnostic(
+                    "im-cuentas",
+                    "campo builder.threadId no identifica un hijo delegated-task",
+                    session,
+                    status="NO MEDIDO",
+                )
                 return RC_NOT_MEASURED
             child = row(child_id)
             if child is None:
+                _emit_mode_diagnostic(
+                    "im-cuentas",
+                    "hilo hijo declarado en builder.threadId no existe en el store",
+                    session,
+                    status="NO MEDIDO",
+                )
                 return RC_NOT_MEASURED
             account = child.get("provider_instance_id") or _payload(child).get(
                 "providerInstanceId"
             )
             if not account:
+                _emit_mode_diagnostic(
+                    "im-cuentas",
+                    "campo provider_instance_id/providerInstanceId ausente",
+                    session,
+                    status="NO MEDIDO",
+                )
                 return RC_NOT_MEASURED
             accounts.append(account)
     finally:
         connection.close()
-    return RC_VIOLATION if len(accounts) != len(set(accounts)) else RC_OK
+    if len(accounts) != len(set(accounts)):
+        _emit_mode_diagnostic(
+            "im-cuentas",
+            "regla de cuentas provider distintas incumplida; hay cuentas duplicadas",
+            vivos[0],
+        )
+        return RC_VIOLATION
+    return RC_OK
 
 
 def _paths(args):

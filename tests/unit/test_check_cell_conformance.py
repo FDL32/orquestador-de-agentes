@@ -157,6 +157,20 @@ def _run_new(registry, store, agents, flag):
     )
 
 
+def _assert_mode_diagnostic(capsys, result, mode, expected, cause, session_code=None):
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert result == expected
+    assert captured.out.strip() == (
+        f"check_cell_conformance: {mode}={expected} rc={expected}"
+    )
+    status = "VIOLACION" if expected == 2 else "NO MEDIDO"
+    assert f"{status} {mode}:" in output
+    assert cause in output
+    if session_code is not None:
+        assert f"sesion={session_code}" in output
+
+
 def _load_checker_from(path, name):
     """Carga una copia del checker para verificar mutaciones sin tocar el modulo real."""
     spec = importlib.util.spec_from_file_location(name, path)
@@ -559,6 +573,122 @@ def test_read_only_no_escribe(fixtures):
     assert before == {
         path: hashlib.sha256(path.read_bytes()).digest() for path in (registry, store)
     }
+
+
+def test_direct_return_diagnostic_im(fixtures, capsys):
+    registry, store = fixtures
+    _write_registry(
+        registry,
+        [_session("IM-diag", celda={"builder": "claude", "revisor": "nan"})],
+    )
+
+    result = _run(registry, store, "--check-im")
+
+    _assert_mode_diagnostic(capsys, result, "im", 2, "builder", "IM-diag")
+
+
+def test_direct_return_diagnostic_tr(fixtures, capsys):
+    registry, store = fixtures
+    _write_registry(
+        registry,
+        [_session("TR-diag", "triaje", celda={"triador": "gemma4"})],
+    )
+
+    result = _run(registry, store, "--check-tr")
+
+    _assert_mode_diagnostic(capsys, result, "tr", 2, "triador/revisor", "TR-diag")
+
+
+def test_direct_return_diagnostic_lenses(fixtures, capsys):
+    registry, store = fixtures
+    _write_registry(registry, [_session("LENSES-diag", celda={"lentes": ["glm"]})])
+
+    result = _run(registry, store, "--check-lenses")
+
+    _assert_mode_diagnostic(capsys, result, "lenses", 2, "lentes", "LENSES-diag")
+
+
+def test_direct_return_diagnostic_cutoff(fixtures, capsys):
+    registry, store = fixtures
+    _write_registry(registry, [_session("CUTOFF-diag")])
+
+    result = _run(registry, store, "--check-cutoff")
+
+    _assert_mode_diagnostic(capsys, result, "cutoff", 3, "sesiones previas")
+
+
+def test_direct_return_diagnostic_pairing(fixtures, capsys):
+    registry, store = fixtures
+    _write_registry(
+        registry,
+        [_session("PAIRING-diag", celda={"builder": "codex luna"})],
+    )
+
+    result = _run(registry, store, "--check-pairing")
+
+    _assert_mode_diagnostic(
+        capsys, result, "pairing", 3, "builder.threadId", "PAIRING-diag"
+    )
+
+
+def test_direct_return_diagnostic_im_vivos(fixtures, capsys):
+    registry, store = fixtures
+    _three_ims(registry)
+
+    result = _run(registry, store, "--check-im-vivos")
+
+    _assert_mode_diagnostic(capsys, result, "im-vivos", 2, "maximo 2 IM vivos", "IM-2")
+
+
+def test_direct_return_diagnostic_im_cuentas(fixtures, capsys):
+    registry, store = fixtures
+    sessions = [
+        _session(f"CUENTAS-diag-{index}", celda=_cell(f"thread:delegated-task:{index}"))
+        for index in range(2)
+    ]
+    _write_registry(registry, sessions)
+    _write_store(
+        store,
+        [
+            {
+                "thread_id": f"thread:delegated-task:{index}",
+                "account": "codex-same",
+                "payload": {},
+            }
+            for index in range(2)
+        ],
+    )
+
+    result = _run(registry, store, "--check-im-cuentas")
+
+    _assert_mode_diagnostic(
+        capsys, result, "im-cuentas", 2, "cuentas provider", "CUENTAS-diag-0"
+    )
+
+
+def test_diagnostic_mutant_without_common_emission_is_red(tmp_path, capsys):
+    registry = tmp_path / "registry.json"
+    store = tmp_path / "state.sqlite"
+    _write_registry(
+        registry,
+        [_session("IM-mutant", celda={"builder": "claude", "revisor": "nan"})],
+    )
+    _write_store(store, [])
+    source = Path(checker.__file__).read_text(encoding="utf-8")
+    needle = 'print(f"{status} {mode}: {label}{detail}", file=sys.stderr)'
+    assert source.count(needle) == 1
+    mutant_path = tmp_path / "checker_diagnostic_mutant.py"
+    mutant_path.write_text(source.replace(needle, "pass"), encoding="utf-8")
+    mutant = _load_checker_from(mutant_path, "checker_diagnostic_mutant")
+
+    assert (
+        mutant.main(["--registry", str(registry), "--store", str(store), "--check-im"])
+        == 2
+    )
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "check_cell_conformance: im=2 rc=2"
+    with pytest.raises(AssertionError):
+        assert "VIOLACION im:" in captured.err
 
 
 def test_check_im_celda_valida_rc0(fixtures):
