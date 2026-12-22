@@ -331,7 +331,23 @@ def test_q10_render_derivado_incluye_el_puesto_nuevo():
     memory = (ROOT / "scripts" / "memory_context.py").read_text(encoding="utf-8")
     assert hook.count("- tr.escritor") == 1
     assert memory.count("- tr.escritor") == 1
-    assert "gemini-4-hydrogen-medium" in hook
+    # El bloque muestra solo los primeros candidatos y cuenta el resto (+k):
+    # Hydrogen sigue en la cadena declarada, visible o contado.
+    document, assignments = resolver.load_declaration(CONFIG_PATH)
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    modelos = [
+        resolver.candidate_info(candidate, backend_keys)["model"]
+        for candidate in assignments["lentes_p34"]["candidatos"]
+    ]
+    assert "gemini-4-hydrogen-medium" in modelos
+    linea = next(
+        line
+        for line in hook.splitlines()
+        if line.lstrip("# ").startswith("- lentes_p34[")
+    )
+    visibles = linea.split(">")
+    ocultos = int(visibles[-1].removeprefix("+")) if visibles[-1][0] == "+" else 0
+    assert (len(visibles) - 1 if ocultos else len(visibles)) + ocultos == len(modelos)
 
 
 def test_q12_puestos_admite_tr_escritor():

@@ -9378,6 +9378,7 @@ def test_058y_ratio_is_the_adjudicated_option_b():
         "BA267",
         "BA273",
         "BA274",
+        "BA281",
     ], "lentes con arbol = backend_key DISTINTAS, no perfiles cualesquiera"
 
 
