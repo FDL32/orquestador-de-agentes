@@ -267,6 +267,9 @@ VER_SIN_RECIBO = "SIN_RECIBO"
 VER_WARN_GRANDFATHERED = "WARN_GRANDFATHERED"
 VER_INCOHERENTE = "RECIBO_INCOHERENTE"
 VER_CONCURRENTE = "ALTA_CONCURRENTE"
+CAUSA_SIN_MARCADOR = "SIN_MARCADOR"
+CAUSA_JSON_NO_PARSEA = "JSON_NO_PARSEA"
+CAUSA_CANDIDATO_AJENO = "CANDIDATO_AJENO"
 VER_COHERENTE = "RECIBO_COHERENTE"
 VER_OTRA_RAMA = "ID_EN_OTRA_RAMA"
 VER_PRIMARY_SOURCE_CONFORME = "PRIMARY_SOURCE_CHECK_CONFORME"
@@ -2032,9 +2035,16 @@ def check_commit_local(
     for candidate_id in candidate_ids:
         recibo = _recibo_de_candidato(candidate_id, {}, parsed_receipts)
         if recibo is None:
+            causa, explicacion = _causa_sin_recibo(parsed_receipts)
+            detalle = (
+                "falta BACKLOG-ADMISSION-RECIBO en el mensaje del commit "
+                f"(causa={causa})"
+                if causa == CAUSA_SIN_MARCADOR
+                else f"{explicacion} (causa={causa})"
+            )
             failures.append(
                 f"VEREDICTO: {VER_SIN_RECIBO} para {candidate_id}: "
-                "falta BACKLOG-ADMISSION-RECIBO en el mensaje del commit. "
+                f"{detalle}. "
                 "Genera el recibo con: "
                 f"{_recibo_generation_hint(candidate_id, candidate_rows[candidate_id])}"
             )
@@ -2469,6 +2479,35 @@ def _recibo_de_candidato(
     return None
 
 
+def _causa_sin_recibo(msg_recibos: list[tuple[dict | None, str]]) -> tuple[str, str]:
+    """Deriva la causa concreta de una alta sin recibo resoluble.
+
+    Before: ``msg_recibos`` es exactamente la salida de
+        ``parse_recibos_from_message`` para el mensaje del commit.
+    During: prioriza JSON roto sobre candidatos ajenos y conserva el primer
+        ``candidato_id`` valido en orden de aparicion, sin consultar ficheros.
+    After: devuelve ``(codigo, explicacion)`` para el diagnostico de
+        ``SIN_RECIBO``.
+    """
+    if not msg_recibos:
+        return (
+            CAUSA_SIN_MARCADOR,
+            "sin marcador BACKLOG-ADMISSION-RECIBO en el mensaje",
+        )
+    if any(parsed is None for parsed, _raw in msg_recibos):
+        return CAUSA_JSON_NO_PARSEA, "el recibo esta presente pero no parsea como JSON"
+    for parsed, _raw in msg_recibos:
+        if not isinstance(parsed, dict):
+            continue
+        candidato_id = parsed.get("candidato_id")
+        if isinstance(candidato_id, str) and candidato_id:
+            return (
+                CAUSA_CANDIDATO_AJENO,
+                f"el recibo declara otro candidato_id {candidato_id!r}",
+            )
+    return CAUSA_CANDIDATO_AJENO, "el recibo no declara candidato_id"
+
+
 def _registrar_sin_recibo(
     lines: list[str],
     findings: list[dict],
@@ -2478,11 +2517,15 @@ def _registrar_sin_recibo(
     subject: str,
     touched: set[str],
     grandfathered: bool = False,
+    *,
+    causa: tuple[str, str],
 ) -> None:
     """Alta sin recibo: linea por-alta, hallazgo y registro sin recibo.
 
     Si `grandfathered` es True, degrada a WARN_GRANDFATHERED citando el censo
-    17/30 (57%) de altas historicas sin recibo; el veredicto global no falla.
+    17/30 (57%) de altas historicas sin recibo; el veredicto global no falla y
+    ``causa`` se ignora. En el camino no grandfathered, ``causa`` es obligatoria
+    y debe proceder de ``_causa_sin_recibo``.
     """
     if grandfathered:
         veredicto = VER_WARN_GRANDFATHERED
@@ -2513,17 +2556,21 @@ def _registrar_sin_recibo(
             }
         )
     else:
+        causa_codigo, causa_texto = causa
+        motivo = (
+            f"alta de id nuevo {raw_id} en '{subject}' sin recibo de barrido; "
+            f"causa={causa_codigo}: {causa_texto}"
+        )
         lines.append(
-            f"ALTA {raw_id} en {sha[:12]} '{subject}' -> VEREDICTO: {VER_SIN_RECIBO}"
+            f"ALTA {raw_id} en {sha[:12]} '{subject}' -> VEREDICTO: "
+            f"{VER_SIN_RECIBO} (causa={causa_codigo})"
         )
         findings.append(
             {
                 "commit": sha[:12],
                 "candidato_id": raw_id,
                 "veredicto": VER_SIN_RECIBO,
-                "motivos": [
-                    f"alta de id nuevo {raw_id} en '{subject}' sin recibo de barrido"
-                ],
+                "motivos": [motivo],
             }
         )
         altas_procesadas.append(
@@ -3107,6 +3154,7 @@ def _audit_commit(
                 subject,
                 touched,
                 grandfathered=grandfathered,
+                causa=_causa_sin_recibo(msg_recibos),
             )
             continue
         extra_lines, finding, registro = _veredicto_con_recibo(

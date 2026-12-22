@@ -4317,6 +4317,188 @@ def test_alta_commiteada_con_staging_vacio_dispara(tmp_path: Path) -> None:
     assert "SIN_RECIBO" in out
 
 
+def test_421b_audit_range_distinguishes_all_three_sin_recibo_causes(
+    tmp_path: Path,
+) -> None:
+    """Las tres causas de SIN_RECIBO recorren la auditoria Git real y no colapsan.
+
+    Before: cada repositorio temporal contiene una alta nueva con una variante
+        de mensaje de recibo.
+    During: ``audit_range`` procesa los commits y compara los tres motivos.
+    After: las causas, explicaciones y lineas por-alta son diferenciables.
+    """
+    ticket = "WOT-2026-421b"
+    foreign_id = "WOT-2026-888"
+    subject = "alta diagnostico misma linea"
+    cases = (
+        (
+            cba.CAUSA_SIN_MARCADOR,
+            f"{subject}\n",
+            "sin marcador BACKLOG-ADMISSION-RECIBO",
+        ),
+        (
+            cba.CAUSA_JSON_NO_PARSEA,
+            f"{subject}\n\nBACKLOG-ADMISSION-RECIBO: {{esto no es json\n",
+            "el recibo esta presente pero no parsea como JSON",
+        ),
+        (
+            cba.CAUSA_CANDIDATO_AJENO,
+            f"{subject}\n\n"
+            f"BACKLOG-ADMISSION-RECIBO: {json.dumps({'candidato_id': foreign_id})}\n",
+            f"el recibo declara otro candidato_id {foreign_id!r}",
+        ),
+    )
+    motivos: list[str] = []
+    alta_lines_without_sha: list[str] = []
+
+    for index, (causa, message, explanation) in enumerate(cases):
+        repo = init_repo(tmp_path / f"audit-{index}", backlog_extra=row(foreign_id))
+        base = git(repo, "rev-parse", "HEAD").strip()
+        commit = commit_alta(repo, row(ticket), message)
+
+        extra_recibos = (
+            [{"candidato_id": foreign_id}] if causa == cba.CAUSA_SIN_MARCADOR else None
+        )
+        code, lines, findings = cba.audit_range(
+            repo,
+            base,
+            commit,
+            [cba.DEFAULT_BACKLOG, *cba.DEFAULT_ARCHIVES],
+            extra_recibos=extra_recibos,
+        )
+
+        finding = next(
+            item
+            for item in findings
+            if item.get("candidato_id") == ticket
+            and item.get("veredicto") == cba.VER_SIN_RECIBO
+        )
+        motivo = finding["motivos"][0]
+        alta_line = next(line for line in lines if line.startswith(f"ALTA {ticket} "))
+        assert code == 1
+        assert f"causa={causa}: {explanation}" in motivo
+        assert alta_line.endswith(f"(causa={causa})")
+        motivos.append(motivo)
+        alta_lines_without_sha.append(
+            re.sub(r" en [0-9a-f]{12} ", " en <sha> ", alta_line)
+        )
+
+    assert len(set(motivos)) == 3
+    assert len(set(alta_lines_without_sha)) == 3
+
+
+def test_421b_audit_range_uses_json_precedence_and_first_foreign_candidate(
+    tmp_path: Path,
+) -> None:
+    """Un JSON roto gana y, si no lo hay, se cita el primer candidato ajeno.
+
+    Before: cada mensaje contiene dos marcadores validos o uno valido y uno roto.
+    During: la auditoria pasa los marcadores por el helper de causa.
+    After: JSON roto tiene precedencia y dos candidatos citan el primero.
+    """
+    ticket = "WOT-2026-421b"
+    cases = (
+        (
+            "dos-ajenos",
+            "alta con dos recibos ajenos\n\n"
+            'BACKLOG-ADMISSION-RECIBO: {"candidato_id": "WOT-2026-888"}\n'
+            'BACKLOG-ADMISSION-RECIBO: {"candidato_id": "WOT-2026-777"}\n',
+            cba.CAUSA_CANDIDATO_AJENO,
+            "el recibo declara otro candidato_id 'WOT-2026-888'",
+        ),
+        (
+            "roto-gana",
+            "alta con recibo roto y ajeno\n\n"
+            'BACKLOG-ADMISSION-RECIBO: {"candidato_id": "WOT-2026-888"}\n'
+            "BACKLOG-ADMISSION-RECIBO: {esto no es json\n",
+            cba.CAUSA_JSON_NO_PARSEA,
+            "el recibo esta presente pero no parsea como JSON",
+        ),
+    )
+
+    for name, message, causa, expected in cases:
+        repo = init_repo(tmp_path / name, backlog_extra=row("WOT-2026-888"))
+        base = git(repo, "rev-parse", "HEAD").strip()
+        commit = commit_alta(repo, row(ticket), message)
+        _code, _lines, findings = cba.audit_range(
+            repo, base, commit, [cba.DEFAULT_BACKLOG, *cba.DEFAULT_ARCHIVES]
+        )
+        finding = next(
+            item
+            for item in findings
+            if item.get("candidato_id") == ticket
+            and item.get("veredicto") == cba.VER_SIN_RECIBO
+        )
+        motivo = finding["motivos"][0]
+        assert f"causa={causa}: {expected}" in motivo
+        if causa == cba.CAUSA_CANDIDATO_AJENO:
+            assert "WOT-2026-777" not in motivo
+
+
+def test_421b_causa_sin_recibo_ignores_missing_and_invalid_candidate_ids() -> None:
+    """El helper busca el primer id valido y rechaza valores no utilizables.
+
+    Before: se preparan marcadores JSON validos con claves ausentes o valores
+        ``int``, ``None`` y cadena vacia.
+    During: ``_causa_sin_recibo`` clasifica ambas secuencias.
+    After: cita el primer id ajeno y explica la ausencia de un id declarable.
+    """
+    causa_ajeno, explicacion_ajeno = cba._causa_sin_recibo(
+        [
+            ({"corpus": []}, '{"corpus": []}'),
+            ({"candidato_id": "WOT-2026-888"}, '{"candidato_id": ...}'),
+        ]
+    )
+    causa_invalida, explicacion_invalida = cba._causa_sin_recibo(
+        [
+            ({"candidato_id": 123}, '{"candidato_id": 123}'),
+            ({"candidato_id": None}, '{"candidato_id": null}'),
+            ({"candidato_id": ""}, '{"candidato_id": ""}'),
+        ]
+    )
+
+    assert causa_ajeno == cba.CAUSA_CANDIDATO_AJENO
+    assert explicacion_ajeno == "el recibo declara otro candidato_id 'WOT-2026-888'"
+    assert causa_invalida == cba.CAUSA_CANDIDATO_AJENO
+    assert explicacion_invalida == "el recibo no declara candidato_id"
+
+
+def test_421b_audit_range_explains_valid_receipt_without_candidate_id(
+    tmp_path: Path,
+) -> None:
+    """Un JSON valido sin candidato_id no imprime None ni una cadena vacia.
+
+    Before: el commit contiene un marcador JSON valido sin ``candidato_id``.
+    During: ``audit_range`` audita la alta sin recibo resoluble.
+    After: el motivo explica que el recibo no declara el campo.
+    """
+    repo = init_repo(tmp_path, backlog_extra=row("WOT-2026-888"))
+    ticket = "WOT-2026-421b"
+    base = git(repo, "rev-parse", "HEAD").strip()
+    commit = commit_alta(
+        repo,
+        row(ticket),
+        'alta sin candidato_id\n\nBACKLOG-ADMISSION-RECIBO: {"corpus": []}\n',
+    )
+
+    _code, _lines, findings = cba.audit_range(
+        repo, base, commit, [cba.DEFAULT_BACKLOG, *cba.DEFAULT_ARCHIVES]
+    )
+    finding = next(
+        item
+        for item in findings
+        if item.get("candidato_id") == ticket
+        and item.get("veredicto") == cba.VER_SIN_RECIBO
+    )
+    motivo = finding["motivos"][0]
+    assert (
+        f"causa={cba.CAUSA_CANDIDATO_AJENO}: el recibo no declara candidato_id"
+        in motivo
+    )
+    assert "None" not in motivo
+    assert "candidato_id ''" not in motivo
+
+
 # Seccion D6: altas concurrentes deterministas.
 
 
@@ -4612,6 +4794,45 @@ def test_wiring_propagacion_closeout(tmp_path: Path, monkeypatch) -> None:
 
 
 # Seccion WOT-2026-071a: grandfather-cutoff-sha.
+
+
+def test_421b_grandfathered_sin_recibo_keeps_legacy_output_without_cause(
+    tmp_path: Path,
+) -> None:
+    """La rama grandfathered conserva linea y motivo sin el desglose nuevo.
+
+    Before: la alta temporal es ancestro del cutoff y no tiene recibo.
+    During: ``audit_range`` la procesa por la rama grandfathered.
+    After: linea y motivo mantienen exactamente el texto heredado sin causa.
+    """
+    repo = init_repo(tmp_path)
+    ticket = "WOT-2026-421b"
+    base = git(repo, "rev-parse", "HEAD").strip()
+    commit = commit_alta(repo, row(ticket), "alta historica sin recibo")
+
+    code, lines, findings = cba.audit_range(
+        repo,
+        base,
+        commit,
+        [cba.DEFAULT_BACKLOG, *cba.DEFAULT_ARCHIVES],
+        cutoff_sha=commit,
+    )
+
+    expected_line = (
+        f"ALTA {ticket} en {commit[:12]} 'alta historica sin recibo' -> "
+        "VEREDICTO: WARN_GRANDFATHERED (grandfathered pre-cutoff; "
+        "censo 17/30 (57%) sin recibo)"
+    )
+    finding = next(item for item in findings if item.get("candidato_id") == ticket)
+    assert code == 0
+    assert expected_line in lines
+    assert finding["motivos"] == [
+        f"alta de id nuevo {ticket} en 'alta historica sin recibo' sin recibo de barrido; "
+        "degradada a WARN_GRANDFATHERED (commit ancestro del cutoff SHA; "
+        "censo 17/30 (57%) sin recibo)"
+    ]
+    assert "causa=" not in expected_line
+    assert all("causa=" not in motivo for motivo in finding["motivos"])
 
 
 def test_grandfather_cutoff_pre_cutoff_fails_without_flag(tmp_path: Path) -> None:
@@ -6481,6 +6702,80 @@ def test_421a_a02_missing_message_receipt_is_sin_recibo(tmp_path: Path, capsys) 
     assert "SIN_RECIBO" in output
     assert "backlog_db_compare.py --emit-recibo" in output
     assert ticket in output
+
+
+def test_421b_check_commit_local_sin_marcador_preserves_legacy_text(
+    tmp_path: Path, capsys
+) -> None:
+    """El caso sin marcador conserva literalmente el diagnostico anterior.
+
+    Before: el indice staged contiene una alta y el mensaje no tiene marcador.
+    During: ``check_commit_local`` valida el mensaje del hook.
+    After: devuelve rc 1, mantiene el texto antiguo y anade su causa.
+    """
+    repo = init_repo(tmp_path / "local-no-marker")
+    ticket = "WOT-2026-421b"
+    message_file = _stage_local_admission(repo, ticket, "alta sin recibo\n")
+
+    assert cba.check_commit_local(repo, message_file) == 1
+    output = capsys.readouterr().out
+    assert "falta BACKLOG-ADMISSION-RECIBO en el mensaje del commit" in output
+    assert f"(causa={cba.CAUSA_SIN_MARCADOR})" in output
+    assert "Genera el recibo con:" in output
+
+
+def test_421b_check_commit_local_reports_json_no_parse_cause(
+    tmp_path: Path, capsys
+) -> None:
+    """El hook local distingue un marcador cuyo JSON no parsea.
+
+    Before: el indice staged contiene una alta y un marcador JSON roto.
+    During: ``check_commit_local`` deriva la causa desde el mensaje.
+    After: devuelve rc 1 con causa JSON_NO_PARSEA y el hint ejecutable.
+    """
+    repo = init_repo(tmp_path / "local-json-broken")
+    ticket = "WOT-2026-421b"
+    message_file = _stage_local_admission(
+        repo,
+        ticket,
+        "alta JSON roto\n\nBACKLOG-ADMISSION-RECIBO: {esto no es json\n",
+    )
+
+    assert cba.check_commit_local(repo, message_file) == 1
+    output = capsys.readouterr().out
+    assert f"causa={cba.CAUSA_JSON_NO_PARSEA}" in output
+    assert "el recibo esta presente pero no parsea como JSON" in output
+    assert "falta BACKLOG-ADMISSION-RECIBO en el mensaje del commit" not in output
+    assert "backlog_db_compare.py --emit-recibo" in output
+    assert "Genera el recibo con:" in output
+
+
+def test_421b_check_commit_local_reports_foreign_candidate_cause(
+    tmp_path: Path, capsys
+) -> None:
+    """El hook local identifica un recibo valido de otro candidato.
+
+    Before: el indice staged contiene una alta y un marcador de otro id.
+    During: ``check_commit_local`` deriva la causa sin consultar recibos externos.
+    After: devuelve rc 1 con causa CANDIDATO_AJENO y conserva el hint.
+    """
+    repo = init_repo(tmp_path / "local-foreign")
+    ticket = "WOT-2026-421b"
+    foreign_id = "WOT-2026-888"
+    message_file = _stage_local_admission(
+        repo,
+        ticket,
+        "alta con recibo ajeno\n\n"
+        f"BACKLOG-ADMISSION-RECIBO: {json.dumps({'candidato_id': foreign_id})}\n",
+    )
+
+    assert cba.check_commit_local(repo, message_file) == 1
+    output = capsys.readouterr().out
+    assert f"causa={cba.CAUSA_CANDIDATO_AJENO}" in output
+    assert f"el recibo declara otro candidato_id {foreign_id!r}" in output
+    assert "falta BACKLOG-ADMISSION-RECIBO en el mensaje del commit" not in output
+    assert "backlog_db_compare.py --emit-recibo" in output
+    assert "Genera el recibo con:" in output
 
 
 def test_421a_a02_receipt_hint_emits_a_valid_receipt_with_real_row_text(
