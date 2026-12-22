@@ -299,6 +299,11 @@ SCORECARD_FIELDS = [
     "peticion",
     "techo",
     "procedencia_stall",
+    # WOT-2026-548: perfil solicitado antes de una sustitucion por fallback.
+    # Extensiones append-only; backend/model/backend_key siguen describiendo
+    # al perfil realmente ejecutado.
+    "requested_profile",
+    "requested_backend_key",
 ]
 
 _LEVEL_ORDER = {"base": 0, "medio": 1, "alto": 2, "premium": 3}
@@ -6704,6 +6709,8 @@ def _record_round(
     commit_sha: str | None = None,
     challenge_nonce: str | None = None,
     bundle_sha256_value: str | None = None,
+    requested_profile: str | None = None,
+    requested_backend_key: str | None = None,
 ) -> None:
     # WOT-2026-039c: `outcome_override` permite registrar una salida DESCARTADA
     # por el filtro de lente sin vaciar `reply` -- vaciarlo para forzar el
@@ -6786,6 +6793,10 @@ def _record_round(
             # la ronda no paso por el dispatcher (fila historica o caller que no
             # despacha): AUSENCIA de dato, que no es lo mismo que `motor`.
             "lens_scope": profile.get(_LENS_SCOPE_KEY),
+            # WOT-2026-548: None en rondas normales; en un fallback identifica
+            # el perfil pedido, mientras `profile` conserva el ejecutado.
+            "requested_profile": requested_profile,
+            "requested_backend_key": requested_backend_key,
             # WOT-2026-089n: canal DECLARADO del perfil (api | agent | None).
             # Permite analizar rendimiento por S (sin filesystem) vs F (con
             # filesystem) sin un join manual contra agents.json.
@@ -6837,6 +6848,8 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
     peticion_store_path: Path | None = None,
     peticion_anchor: str | None = None,
     no_substitute: bool = False,
+    requested_profile: str | None = None,
+    requested_backend_key: str | None = None,
     _tried_profiles: frozenset[str] = frozenset(),
 ) -> str:
     """UNA ronda de un bucle de GOBIERNO (`launched_from: chat`), registrada.
@@ -7039,6 +7052,8 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
             commit_sha=commit_sha,
             challenge_nonce=challenge_nonce,
             bundle_sha256_value=_bundle_sha,
+            requested_profile=requested_profile,
+            requested_backend_key=requested_backend_key,
         )
         raise
     except Exception as exc:
@@ -7080,6 +7095,8 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
             commit_sha=commit_sha,
             challenge_nonce=challenge_nonce,
             bundle_sha256_value=_bundle_sha,
+            requested_profile=requested_profile,
+            requested_backend_key=requested_backend_key,
         )
         if clase != "transport_failed":
             # WOT-2026-034a (Revisor N1): `clase != "transport_failed"` ya
@@ -7205,6 +7222,8 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
         commit_sha=commit_sha,
         challenge_nonce=challenge_nonce,
         bundle_sha256_value=_bundle_sha,
+        requested_profile=requested_profile,
+        requested_backend_key=requested_backend_key,
     )
 
     _reply_stripped = reply.strip()
@@ -7397,6 +7416,7 @@ def _retry_with_similar_fallback(
     failed_profile_cfg = config["ensemble_profiles"].get(failed_profile_name, {})
     fallback_profile_cfg = config["ensemble_profiles"][fallback_profile]
     fallback_backend_key = fallback_profile_cfg.get("backend_key")
+    requested_backend_key = failed_profile_cfg.get("backend_key")
 
     append_fallback_event(
         project_root,
@@ -7443,6 +7463,8 @@ def _retry_with_similar_fallback(
         author_model=author_model,
         reviewer_model=reviewer_model,
         repo_scope_override=repo_scope_override,
+        requested_profile=failed_profile_name,
+        requested_backend_key=requested_backend_key,
         _tried_profiles=tried_profiles,
     )
 

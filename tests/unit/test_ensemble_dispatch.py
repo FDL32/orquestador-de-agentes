@@ -894,7 +894,9 @@ def test_scorecard_fields_prefix_is_frozen():
         "peticion",
         "techo",
         "procedencia_stall",
-    ], "los 14 campos nuevos deben ir DESPUES del prefijo frozen (D1)"
+        "requested_profile",
+        "requested_backend_key",
+    ], "los campos nuevos deben ir DESPUES del prefijo frozen (D1)"
     # WOT-2026-037b review (mimo lens): append_scorecard normaliza via
     # {k: row.get(k) for k in SCORECARD_FIELDS}; una clave DUPLICADA se
     # colapsaria en silencio (la 2a pisa la 1a) sin error. Invariante: la
@@ -5225,6 +5227,44 @@ def test_run_loop_round_auto_fallback_writes_event_with_correct_backend_key(
     assert event["failure_class"] == ed._FAILURE_CLASS_QUOTA
     assert event["ticket"] == "T-1"
     assert event["loop_id"] == "L-TEST"
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / ed.SCORECARD_REL)
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert len(rows) == 2
+    failed, fallback = rows
+    assert failed["requested_profile"] is None
+    assert failed["requested_backend_key"] is None
+    assert fallback["backend"] == "fake"
+    assert fallback["model"] == "m2"
+    assert fallback["backend_key"] == "BA02"
+    assert fallback["requested_profile"] == "p_prop"
+    assert fallback["requested_backend_key"] == "BA01"
+
+
+def test_normal_round_scorecard_requested_fields_are_none(tmp_path, monkeypatch):
+    config = _config()
+    monkeypatch.setattr(ed, "send_to_profile", lambda *_a, **_kw: "ok")
+    ed.run_loop_round(
+        "p_chal",
+        "contenido",
+        config=config,
+        project_root=tmp_path,
+        ticket="T-1",
+        task_type="exploracion",
+        rol="challenger",
+        phase="DESIGN_REVIEW",
+        loop_id="L-TEST",
+        backend_key="BA11",
+        sensitivity="public",
+    )
+    row = json.loads(
+        (tmp_path / ed.SCORECARD_REL).read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert row["requested_profile"] is None
+    assert row["requested_backend_key"] is None
 
 
 def test_run_loop_round_no_fallback_for_unexpected_errors(tmp_path, monkeypatch):

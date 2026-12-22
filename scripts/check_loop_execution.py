@@ -984,12 +984,174 @@ def _valid_nonces_for(
     return valid
 
 
+def _fallback_substitution_for_row(  # noqa: C901
+    row: dict,
+    *,
+    fallback_events: list[dict] | None,
+    config: dict | None,
+) -> dict | None:
+    """Deriva si una fila ejecutada sustituyo al perfil solicitado.
+
+    Before: row es una ronda del scorecard; fallback_events es la fuente
+        append-only ya leida y config puede contener los perfiles.
+    During: casa primero el par (challenge_nonce, fallback_backend_key) del
+        evento y, como respaldo, los campos requested_* de la propia fila.
+        Conserva la identidad efectiva de la fila y anade misma_familia
+        cuando la familia solicitada y ejecutada se puede resolver.
+    After: devuelve una sustitucion trazable o None para una ronda normal;
+        no escribe ni muta ninguna entrada.
+    """
+    if not isinstance(row, dict) or row.get("event", "ronda") != "ronda":
+        return None
+    profiles = (config or {}).get("ensemble_profiles") or {}
+    if not isinstance(profiles, dict):
+        profiles = {}
+    executed_backend_key = row.get("backend_key")
+    executed_profile = next(
+        (
+            name
+            for name, profile in profiles.items()
+            if isinstance(name, str)
+            and isinstance(profile, dict)
+            and profile.get("backend_key") == executed_backend_key
+        ),
+        None,
+    )
+    event_match = None
+    for event in fallback_events or []:
+        if not isinstance(event, dict):
+            continue
+        if event.get("fallback_backend_key") != executed_backend_key:
+            continue
+        if event.get("challenge_nonce") != row.get("challenge_nonce"):
+            continue
+        if event.get("challenge_nonce") is None:
+            # Sin nonce, el ticket/loop son el unico acotador disponible; no
+            # casar una fila de otro vuelo solo por backend_key.
+            if event.get("ticket") and event.get("ticket") != row.get("ticket"):
+                continue
+            if event.get("loop_id") and event.get("loop_id") != row.get("loop_id"):
+                continue
+        event_match = event
+        break
+
+    requested_profile = row.get("requested_profile")
+    requested_backend_key = row.get("requested_backend_key")
+    fallback_profile = executed_profile
+    failure_class = None
+    if event_match is not None:
+        requested_profile = requested_profile or event_match.get("failed_profile")
+        if requested_backend_key is None and isinstance(requested_profile, str):
+            requested_backend_key = (profiles.get(requested_profile) or {}).get(
+                "backend_key"
+            )
+        fallback_profile = event_match.get("fallback_profile") or fallback_profile
+        failure_class = event_match.get("failure_class")
+
+    profile_mismatch = bool(
+        requested_profile and fallback_profile and requested_profile != fallback_profile
+    )
+    backend_mismatch = bool(
+        requested_backend_key and requested_backend_key != executed_backend_key
+    )
+    if event_match is None and not (profile_mismatch or backend_mismatch):
+        return None
+    if not requested_profile and not requested_backend_key:
+        return None
+
+    substitution = {
+        "nonce": row.get("challenge_nonce"),
+        "requested_profile": requested_profile,
+        "requested_backend_key": requested_backend_key,
+        "fallback_profile": fallback_profile,
+        "fallback_backend_key": executed_backend_key,
+        "failure_class": failure_class,
+    }
+    requested_cfg = profiles.get(requested_profile) or {}
+    executed_cfg = profiles.get(fallback_profile) or {}
+    requested_backend = requested_cfg.get("backend") or row.get("requested_backend")
+    requested_model = requested_cfg.get("model") or row.get("requested_model")
+    executed_backend = executed_cfg.get("backend") or row.get("backend")
+    executed_model = executed_cfg.get("model") or row.get("model")
+    registry = (config or {}).get("ensemble_registry") or {}
+    registry_keys = registry.get("backend_keys") if isinstance(registry, dict) else {}
+    requested_registry = (
+        registry_keys.get(requested_backend_key)
+        if isinstance(registry_keys, dict)
+        else {}
+    )
+    executed_registry = (
+        registry_keys.get(executed_backend_key)
+        if isinstance(registry_keys, dict)
+        else {}
+    )
+    requested_family = requested_cfg.get("family") or (
+        requested_registry.get("family")
+        if isinstance(requested_registry, dict)
+        else None
+    )
+    executed_family = executed_cfg.get("family") or (
+        executed_registry.get("family") if isinstance(executed_registry, dict) else None
+    )
+    try:
+        requested_family = requested_family or model_family(
+            requested_backend, requested_model
+        )
+        executed_family = executed_family or model_family(
+            executed_backend, executed_model
+        )
+        if requested_family == executed_family:
+            substitution["motivo"] = "misma_familia"
+    except FamilyResolutionError:
+        pass
+    return substitution
+
+
+def _fallback_substitutions_for_rows(
+    rows: list[dict],
+    *,
+    fallback_events: list[dict] | None,
+    config: dict | None,
+) -> list[dict]:
+    """Proyecta las sustituciones de unas filas sin duplicar pares identicos.
+
+    Before: rows es una coleccion de scorecard ya acotada al commit.
+    During: reutiliza la deteccion de una fila y ordena por nonce y backend
+        efectivo para que el veredicto sea determinista.
+    After: lista de dicts de sustitucion, sin efectos laterales.
+    """
+    found: dict[tuple[object, object, object], dict] = {}
+    for row in rows:
+        substitution = _fallback_substitution_for_row(
+            row, fallback_events=fallback_events, config=config
+        )
+        if substitution is None:
+            continue
+        key = (
+            substitution.get("nonce"),
+            substitution.get("requested_backend_key"),
+            substitution.get("fallback_backend_key"),
+        )
+        found[key] = substitution
+    return [
+        found[key]
+        for key in sorted(
+            found,
+            key=lambda item: tuple(
+                "" if value is None else str(value) for value in item
+            ),
+        )
+    ]
+
+
 def distinct_execution_backends(
     scorecard_rows: list[dict],
     emitted: list[dict],
     *,
     commit_sha: str,
     loop_id: str | None = None,
+    fallback_events: list[dict] | None = None,
+    config: dict | None = None,
 ) -> set[str]:
     """Conjunto de `backend_key` DISTINTOS que ejecutaron una ronda VALIDA de este
     commit. Una ronda es valida sii:
@@ -1014,6 +1176,10 @@ def distinct_execution_backends(
             scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
         )
         if is_substantive(row)
+        and _fallback_substitution_for_row(
+            row, fallback_events=fallback_events, config=config
+        )
+        is None
     }
 
 
@@ -1365,6 +1531,8 @@ def nonce_fanouts(
     *,
     commit_sha: str,
     loop_id: str | None = None,
+    fallback_events: list[dict] | None = None,
+    config: dict | None = None,
 ) -> dict[str, set[str]]:
     """nonce -> conjunto de `backend_key` sustantivos de ESA corrida (C').
 
@@ -1379,7 +1547,9 @@ def nonce_fanouts(
     for row in structurally_valid_rounds(
         scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
     ):
-        if not is_substantive(row):
+        if not is_substantive(row) or _fallback_substitution_for_row(
+            row, fallback_events=fallback_events, config=config
+        ):
             continue
         # structurally_valid_rounds ya exige nonce y backend_key no vacios
         fanouts.setdefault(row["challenge_nonce"], set()).add(row["backend_key"])
@@ -1412,11 +1582,23 @@ def fanout_composition(
         scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
     )
     live = nonce_fanouts(
-        scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+        scorecard_rows,
+        emitted,
+        commit_sha=commit_sha,
+        loop_id=loop_id,
+        fallback_events=fallback_events,
+        config=config,
     )
     rows_by_nonce: dict[str, dict[str, dict]] = {}
+    substitutions_by_nonce: dict[str, list[dict]] = {}
     for row in valid_rounds:
         nonce = row["challenge_nonce"]
+        substitution = _fallback_substitution_for_row(
+            row, fallback_events=fallback_events, config=config
+        )
+        if substitution is not None:
+            substitutions_by_nonce.setdefault(nonce, []).append(substitution)
+            continue
         rows_by_nonce.setdefault(nonce, {}).setdefault(row["backend_key"], row)
 
     try:
@@ -1448,6 +1630,7 @@ def fanout_composition(
         report[nonce] = {
             "pedidas": sorted(requested),
             "vivas": sorted(alive),
+            "sustituciones": substitutions_by_nonce.get(nonce, []),
             "perdidas": [
                 {
                     "backend_key": backend_key,
@@ -1998,10 +2181,20 @@ def audit_commit(
     `resolve_input_commit_sha`; S1B item 1).
     """
     backends = distinct_execution_backends(
-        scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+        scorecard_rows,
+        emitted,
+        commit_sha=commit_sha,
+        loop_id=loop_id,
+        fallback_events=fallback_events,
+        config=config,
     )
     fanouts = nonce_fanouts(
-        scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+        scorecard_rows,
+        emitted,
+        commit_sha=commit_sha,
+        loop_id=loop_id,
+        fallback_events=fallback_events,
+        config=config,
     )
     per_nonce = [
         {
@@ -2044,6 +2237,16 @@ def audit_commit(
         and is_level_candidate(row)
         and not validate_level_receipt(row)["ok"]
     ]
+    substitutions = _fallback_substitutions_for_rows(
+        [
+            row
+            for row in scorecard_rows
+            if row.get("commit_sha") == commit_sha
+            and row.get("event", "ronda") == "ronda"
+        ],
+        fallback_events=fallback_events,
+        config=config,
+    )
     result = {
         "commit_sha": commit_sha,
         "distinct_backends": sorted(backends),
@@ -2080,6 +2283,8 @@ def audit_commit(
     }
     if level_failures:
         result["level_failures"] = level_failures
+    if substitutions:
+        result["sustituciones"] = substitutions
     if lab_warnings:
         result["lab_warnings"] = lab_warnings
     return result
@@ -2130,6 +2335,7 @@ def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un a
     phase: str | None = None,
     delivery_authority: str | None = None,
     config: dict | None = None,
+    fallback_events: list[dict] | None = None,
     require_destino_lens: bool = False,
 ) -> list[dict]:
     """Veredicto por cada commit del vuelo, leyendo scorecard + emitted del destino.
@@ -2210,6 +2416,8 @@ def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un a
             min_distinct=plan["applied_min"],
             loop_id=loop_id,
             backend_labs=backend_labs,
+            fallback_events=fallback_events,
+            config=cfg,
         )
         if plan["eligible"] is not None:
             reason_map = apply_eligible_reasons(coverage_entry or {}, plan["removed"])
@@ -2323,6 +2531,8 @@ def _receipt_view(v: dict) -> dict:
         receipt["reserve_policy"] = v["reserve_policy"]
         receipt["reserve_substitutions"] = v.get("reserve_substitutions")
         receipt["reserve_exhausted"] = v.get("reserve_exhausted")
+    if v.get("sustituciones"):
+        receipt["sustituciones"] = v["sustituciones"]
     return receipt
 
 
@@ -2513,7 +2723,7 @@ def _print_composition_warnings(v: dict) -> None:
         )
 
 
-def _print_verdict(v: dict) -> None:
+def _print_verdict(v: dict) -> None:  # noqa: C901
     """Imprime UN veredicto por-commit y sus senales, todas NOMBRADAS.
 
     Reparto de ciclomatica (el CLI supera C901 con el render inline). Criterio
@@ -2527,6 +2737,15 @@ def _print_verdict(v: dict) -> None:
         f"{v['distinct_backends']}"
     )
     _print_lab_warnings(v)
+    for sub in v.get("sustituciones") or []:
+        motivo = f" ({sub['motivo']})" if sub.get("motivo") else ""
+        print(
+            f"[loop-exec]   SUSTITUCION {sub.get('requested_profile')} "
+            f"[{sub.get('requested_backend_key')}] -> "
+            f"{sub.get('fallback_profile')} [{sub.get('fallback_backend_key')}] "
+            f"nonce={sub.get('nonce')}: "
+            f"{sub.get('failure_class') or 'fallback'}{motivo}"
+        )
     _print_composition_warnings(v)
     # WOT-2026-129y: bloqueos de cobertura NOMBRADOS (DoD 2) antes de senales.
     if v.get("coverage_error"):
@@ -2631,6 +2850,47 @@ def _run_early_mode(args: argparse.Namespace) -> int | None:
     return None
 
 
+FALLBACK_EVENTS_REL = Path(".agent/runtime/ensemble/fallback_events.jsonl")
+
+
+def _read_fallback_events(project_root: Path) -> list[dict]:
+    """Lee fallback_events.jsonl con degradacion controlada.
+
+    Before: project_root es la raiz del proyecto auditado.
+    During: lee cada linea JSON; una ausencia, lectura fallida o linea corrupta
+        devuelve una lista vacia y emite exactamente un WARN en stderr.
+    After: devuelve solo objetos dict validos o una lista vacia; nunca propaga
+        una excepcion del artefacto historico.
+    """
+    path = project_root / FALLBACK_EVENTS_REL
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        print(
+            f"[loop-exec] WARN: no se pudo leer {FALLBACK_EVENTS_REL}: {exc}; "
+            "se audita sin eventos de fallback.",
+            file=sys.stderr,
+        )
+        return []
+    events: list[dict] = []
+    try:
+        for line_number, line in enumerate(raw.splitlines(), start=1):
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError(f"linea {line_number} no contiene un objeto JSON")
+            events.append(event)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        print(
+            f"[loop-exec] WARN: {FALLBACK_EVENTS_REL} corrupto ({exc}); "
+            "se audita sin eventos de fallback.",
+            file=sys.stderr,
+        )
+        return []
+    return events
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument(
@@ -2711,6 +2971,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     project_root = Path(args.project_root).resolve()
+    fallback_events = _read_fallback_events(project_root)
     # S1B item 1: normalizar la ENTRADA CLI (sha corto -> sha40) ANTES de
     # auditar. El join exacto de `audit_commit` queda intacto.
     resolved_shas: list[str] = []
@@ -2734,6 +2995,7 @@ def main(argv: list[str] | None = None) -> int:
         loop_id=args.loop_id,
         phase=args.phase,
         delivery_authority=args.delivery_authority,
+        fallback_events=fallback_events,
         require_destino_lens=args.require_destino_lens,
     )
     failures = [v for v in verdicts if not v["ok"]]

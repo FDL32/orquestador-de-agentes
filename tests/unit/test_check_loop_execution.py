@@ -422,6 +422,163 @@ def test_fallback_event_without_profile_never_matches_unresolved_backend():
     ]
 
 
+def _fallback_substitution_config():
+    return {
+        "ensemble_profiles": {
+            "challenger_llm7_minimax": {
+                "backend": "llm7_api",
+                "model": "minimax-m2.7",
+                "backend_key": "BA170",
+            },
+            "proposer_claude": {
+                "backend": "claude",
+                "model": None,
+                "backend_key": "BA05",
+            },
+            "challenger_tokenharbor_qwen_flash": {
+                "backend": "tokenharbor_api",
+                "model": "qwen3.8-flash:free",
+                "backend_key": "BA30",
+            },
+            "challenger_groq_qwen": {
+                "backend": "groq_api",
+                "model": "qwen/qwen3.8-27b",
+                "backend_key": "BA31",
+            },
+            "normal_lens": {
+                "backend": "nan_api",
+                "model": "deepseek-v4-flash",
+                "backend_key": "BA12",
+            },
+        }
+    }
+
+
+def test_fallback_substitutions_are_visible_and_excluded_from_quorum():
+    config = _fallback_substitution_config()
+    emitted = [{**_emitted(), "issuer_backend_key": "BA99"}]
+    rows = [
+        {
+            **_ronda("BA05"),
+            "backend": "claude",
+            "model": None,
+        },
+        {
+            **_ronda("BA12"),
+            "backend": "nan_api",
+            "model": "deepseek-v4-flash",
+        },
+        {
+            **_ronda("BA31", nonce=None),
+            "backend": "groq_api",
+            "model": "qwen/qwen3.8-27b",
+            "requested_profile": "challenger_tokenharbor_qwen_flash",
+            "requested_backend_key": "BA30",
+        },
+    ]
+    events = [
+        {
+            "challenge_nonce": "N1",
+            "failed_profile": "challenger_llm7_minimax",
+            "fallback_profile": "proposer_claude",
+            "fallback_backend_key": "BA05",
+            "failure_class": "quota_exhausted",
+        },
+        {
+            "challenge_nonce": None,
+            "failed_profile": "challenger_tokenharbor_qwen_flash",
+            "fallback_profile": "challenger_groq_qwen",
+            "fallback_backend_key": "BA31",
+            "failure_class": "network_timeout",
+        },
+    ]
+
+    verdict = cle.audit_commit(
+        rows,
+        emitted,
+        commit_sha="abc",
+        min_distinct=2,
+        fallback_events=events,
+        config=config,
+    )
+
+    assert verdict["ok"] is False
+    assert verdict["distinct_backends"] == ["BA12"]
+    assert verdict["per_nonce"] == [
+        {"nonce": "N1", "backends": ["BA12"], "distinct": 1, "ok": False}
+    ]
+    assert verdict["sustituciones"] == [
+        {
+            "nonce": None,
+            "requested_profile": "challenger_tokenharbor_qwen_flash",
+            "requested_backend_key": "BA30",
+            "fallback_profile": "challenger_groq_qwen",
+            "fallback_backend_key": "BA31",
+            "failure_class": "network_timeout",
+            "motivo": "misma_familia",
+        },
+        {
+            "nonce": "N1",
+            "requested_profile": "challenger_llm7_minimax",
+            "requested_backend_key": "BA170",
+            "fallback_profile": "proposer_claude",
+            "fallback_backend_key": "BA05",
+            "failure_class": "quota_exhausted",
+        },
+    ]
+    assert verdict["composicion"]["N1"]["pedidas"] == ["BA12"]
+    assert (
+        verdict["composicion"]["N1"]["sustituciones"][0]["fallback_backend_key"]
+        == "BA05"
+    )
+
+
+def test_legacy_rows_without_requested_fields_keep_the_old_quorum():
+    emitted = [{**_emitted(), "issuer_backend_key": "BA99"}]
+    rows = [_ronda("BA10"), _ronda("BA11")]
+    before = cle.audit_commit(rows, emitted, commit_sha="abc", min_distinct=2)
+    after = cle.audit_commit(
+        rows, emitted, commit_sha="abc", min_distinct=2, fallback_events=[]
+    )
+    assert before["ok"] is True
+    assert after["ok"] is True
+    assert before["distinct_backends"] == after["distinct_backends"]
+    assert "sustituciones" not in after
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_cli_missing_or_corrupt_fallback_events_warns_and_degrades(
+    tmp_path, monkeypatch, capsys, corrupt
+):
+    events_path = tmp_path / cle.FALLBACK_EVENTS_REL
+    if corrupt:
+        events_path.parent.mkdir(parents=True)
+        events_path.write_text("{bad json\\n", encoding="utf-8")
+    seen = {}
+
+    def fake_audit(*_args, **kwargs):
+        seen["fallback_events"] = kwargs["fallback_events"]
+        return [
+            {
+                "ok": True,
+                "commit_sha": "abc",
+                "distinct_backends": [],
+                "min_distinct": 0,
+                "per_nonce": [],
+                "silent_rounds": [],
+                "orphan_nonces": [],
+                "composicion": {},
+                "fabricated_rounds": [],
+            }
+        ]
+
+    monkeypatch.setattr(cle, "audit", fake_audit)
+    monkeypatch.setattr(cle, "resolve_input_commit_sha", lambda _root, sha: sha)
+    assert cle.main(["--project-root", str(tmp_path), "--commit-sha", "abc"]) == 0
+    assert seen["fallback_events"] == []
+    assert capsys.readouterr().err.count("WARN") == 1
+
+
 # --------------------------------------------------------------------- ataques
 def test_degraded_loop_same_backend_fails():
     """VECTOR PRINCIPAL: 4 rondas del MISMO backend (8 instancias del mismo modelo,
