@@ -17,6 +17,7 @@ import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from scripts.flight import check_presuite
@@ -677,20 +678,36 @@ def _prepare_precommit_range_repo(tmp_path: Path, hook_name: str, rc: int):
     return root, sha
 
 
-def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
-    """Create state through the production pipeline and return its flat state.
+class _StateTemplate(NamedTuple):
+    """Immutable description of the production-shaped fixture template."""
 
-    Before: fresh Git sandboxes have one main commit and a real bare origin.
-    During: run_pipeline invokes the real PS/PP subprocess path and _apply_result;
-        only the aggregate is normalized green so receipt tests can reach S/PP
-        while retaining the actual parsed STEP_NAMES evidence.
-    After: return the selected repository, motor, state path, and decoded state.
-    """
+    root: Path
+    state_path: Path
+    manifest: dict[str, tuple[int, int]]
+
+
+_STATE_TEMPLATE: _StateTemplate | None = None
+
+
+def _tree_manifest(root: Path) -> dict[str, tuple[int, int]]:
+    """Before: a completed fixture tree exists. During: inventory every file. After: return size and mtime data."""
+    return {
+        path.relative_to(root).as_posix(): (
+            path.stat().st_size,
+            path.stat().st_mtime_ns,
+        )
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def _build_state_template(template_root: Path) -> _StateTemplate:
+    """Before: template_root is an empty directory. During: build the real PS/PP fixture. After: return its manifest."""
     module = _load_close_pipeline()
-    motor = _init_repo(tmp_path / "motor")
-    destino = _init_repo(tmp_path / "destino", "destination fixture\n")
-    _add_main_remote(motor, tmp_path)
-    _add_main_remote(destino, tmp_path)
+    motor = _init_repo(template_root / "motor")
+    destino = _init_repo(template_root / "destino", "destination fixture\n")
+    _add_main_remote(motor, template_root)
+    _add_main_remote(destino, template_root)
     shutil.copytree(ROOT / "scripts", motor / "scripts", dirs_exist_ok=True)
     shutil.copytree(ROOT / "scripts", destino / "scripts", dirs_exist_ok=True)
     (destino / "scripts" / "check_backlog_admission_hook.py").write_text(
@@ -698,6 +715,7 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     )
 
     def phase_runner(phase, context, state):
+        """Run the production phase and normalize only its aggregate verdict."""
         if phase in {"PS", "PP"}:
             result = module._default_phase(phase, context, state)
             result["verdict"] = "GREEN"
@@ -714,7 +732,110 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
         pipeline_id="real-fixture",
         phase_runner=phase_runner,
     )
-    state = json.loads(result.state_path.read_text(encoding="utf-8"))
+    return _StateTemplate(
+        root=template_root,
+        state_path=result.state_path,
+        manifest=_tree_manifest(template_root),
+    )
+
+
+def _state_template(parent: Path) -> _StateTemplate:
+    """Before: no cached template exists or a valid one is cached. During: build lazily once. After: return the valid template."""
+    global _STATE_TEMPLATE
+    if _STATE_TEMPLATE is None:
+        template_root = Path(tempfile.mkdtemp(prefix="ps-", dir=parent))
+        template = _build_state_template(template_root)
+        _STATE_TEMPLATE = template
+    return _STATE_TEMPLATE
+
+
+def _assert_template_unchanged(template: _StateTemplate) -> None:
+    """Before: a template manifest was captured. During: compare it with disk. After: raise with every drifted path."""
+    current = _tree_manifest(template.root)
+    missing = sorted(set(template.manifest) - set(current))
+    extra = sorted(set(current) - set(template.manifest))
+    changed = sorted(
+        path
+        for path in set(template.manifest) & set(current)
+        if template.manifest[path] != current[path]
+    )
+    if missing or extra or changed:
+        details = []
+        if missing:
+            details.append(f"missing={missing}")
+        if extra:
+            details.append(f"extra={extra}")
+        if changed:
+            details.append(f"changed={changed}")
+        raise AssertionError("state template changed: " + ", ".join(details))
+
+
+def _rewrite_template_paths(value, old: str, new: str):
+    """Before: decoded JSON may contain template paths. During: rewrite only matching string prefixes. After: return the transformed value."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            value[key] = _rewrite_template_paths(item, old, new)
+        return value
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            value[index] = _rewrite_template_paths(item, old, new)
+        return value
+    if isinstance(value, str):
+        if value == old:
+            return new
+        if value.startswith(old) and len(value) > len(old) and value[len(old)] in "\\/":
+            return new + value[len(old) :]
+    return value
+
+
+def _copy_state_template(template: _StateTemplate, tmp_path: Path) -> Path:
+    """Before: an unchanged template and empty copy parent exist. During: clone and rebase its Git and JSON paths. After: return copied state.json."""
+    _assert_template_unchanged(template)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    for name in ("motor", "destino", "motor.git", "destino.git"):
+        shutil.copytree(
+            template.root / name,
+            tmp_path / name,
+            ignore=shutil.ignore_patterns("__pycache__", ".ruff_cache"),
+        )
+    for name in ("motor", "destino"):
+        _git(
+            tmp_path / name,
+            "remote",
+            "set-url",
+            "origin",
+            str(tmp_path / f"{name}.git"),
+        )
+
+    state_path = tmp_path / template.state_path.relative_to(template.root)
+    json_paths = [state_path]
+    for name in ("motor", "destino"):
+        pipeline_close = tmp_path / name / ".agent" / "runtime" / "pipeline_close"
+        json_paths.extend(pipeline_close.glob("receipt_*.json"))
+    for path in json_paths:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        _rewrite_template_paths(payload, str(template.root), str(tmp_path))
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    return state_path
+
+
+def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
+    """Create an isolated state copy through the production-shaped fixture.
+
+    Before: fresh Git sandboxes have one main commit and a real bare origin; call
+        this before any monkeypatch because the first call builds the template.
+    During: load the close module, copy the lazy template, and prepare the copy's
+        last-run and PS sidecar evidence without changing the template.
+    After: return the selected repository, motor, copied state path, and state.
+    """
+    module = _load_close_pipeline()
+    template = _state_template(tmp_path.parent)
+    state_path = _copy_state_template(template, tmp_path)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    motor = tmp_path / "motor"
+    destino = tmp_path / "destino"
     root = motor if repo == "motor" else destino
     sha = state["sha_by_repo"][repo]
     assert f"ps.{repo}.{sha}" in state
@@ -723,8 +844,8 @@ def _real_state_fixture(tmp_path: Path, repo: str = "motor"):
     _write_last_run(motor, state["sha_by_repo"]["motor"])
     if root != motor:
         _write_last_run(root, state["sha_by_repo"][repo])
-    _publish_valid_ps_sidecar(result.state_path, state, repo, sha)
-    return module, root, motor, result.state_path, state, sha
+    _publish_valid_ps_sidecar(state_path, state, repo, sha)
+    return module, root, motor, state_path, state, sha
 
 
 def _publish_valid_ps_sidecar(
@@ -5293,3 +5414,109 @@ def test_real_pp_receipt_is_accepted_and_three_rejections_are_typed(
         json.dumps(invalid), encoding="utf-8"
     )
     assert auth._read_pp_receipt(root, repo_key, sha)[1] == "pp-receipt-missing"
+
+
+def test_state_template_copies_are_isolated(tmp_path):
+    """Before: two copy directories are ready. During: use each real PP copy with the template hidden. After: all paths and manifests remain isolated."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    module_a, root_a, motor_a, state_path_a, state_a, sha_a = _real_state_fixture(
+        tmp_path / "a", "motor"
+    )
+    module_b, root_b, motor_b, state_path_b, state_b, sha_b = _real_state_fixture(
+        tmp_path / "b", "destino"
+    )
+    del module_a, module_b
+
+    for _root, motor, state_path, state, copy_root in (
+        (root_a, motor_a, state_path_a, state_a, tmp_path / "a"),
+        (root_b, motor_b, state_path_b, state_b, tmp_path / "b"),
+    ):
+        destino = copy_root / "destino"
+        disk_state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert state["project_root"] == str(destino)
+        assert disk_state["project_root"] == str(destino)
+        assert destino in state_path.parents
+        assert (
+            Path(_git(motor, "remote", "get-url", "origin")).resolve()
+            == (copy_root / "motor.git").resolve()
+        )
+        assert (
+            Path(_git(destino, "remote", "get-url", "origin")).resolve()
+            == (copy_root / "destino.git").resolve()
+        )
+
+    template = _STATE_TEMPLATE
+    assert template is not None
+    hidden_template = template.root.with_name(template.root.name + "-hidden")
+    template.root.rename(hidden_template)
+    try:
+        receipt_a = (
+            root_a
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_motor_{sha_a}.json"
+        )
+        if receipt_a.exists():
+            receipt_a.unlink()
+        b_before_a = _tree_manifest(tmp_path / "b")
+        assert check_presuite.run_pp("motor", root_a, motor_a, sha_a, state_path_a) == 0
+        receipt_payload_a = json.loads(receipt_a.read_text(encoding="utf-8"))
+        assert receipt_payload_a["project_root"] == str(tmp_path / "a" / "destino")
+        assert _tree_manifest(tmp_path / "b") == b_before_a
+
+        receipt_b = (
+            root_b
+            / ".agent"
+            / "runtime"
+            / "pipeline_close"
+            / f"receipt_destino_{sha_b}.json"
+        )
+        if receipt_b.exists():
+            receipt_b.unlink()
+        a_before_b = _tree_manifest(tmp_path / "a")
+        assert (
+            check_presuite.run_pp("destino", root_b, motor_b, sha_b, state_path_b) == 0
+        )
+        receipt_payload_b = json.loads(receipt_b.read_text(encoding="utf-8"))
+        assert receipt_payload_b["project_root"] == str(tmp_path / "b" / "destino")
+        assert _tree_manifest(tmp_path / "a") == a_before_b
+    finally:
+        hidden_template.rename(template.root)
+
+    _assert_template_unchanged(template)
+    new_file = template.root / "template-new-file.txt"
+    try:
+        new_file.write_text("new\n", encoding="utf-8")
+        with pytest.raises(AssertionError, match=r"template-new-file\.txt"):
+            _assert_template_unchanged(template)
+    finally:
+        if new_file.exists():
+            new_file.unlink()
+
+
+def test_state_template_failure_is_red_and_not_cached(tmp_path, monkeypatch):
+    """Before: template construction is reset and a seeded failure is ready. During: call twice. After: both calls fail identically and nothing is cached."""
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "_STATE_TEMPLATE", None)
+    failure = RuntimeError("seeded template failure")
+    calls = 0
+
+    def failing_builder(template_root):
+        """Before: a template build is requested. During: count and raise the seeded failure. After: no template is returned."""
+        del template_root
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    monkeypatch.setattr(module, "_build_state_template", failing_builder)
+    for _ in range(2):
+        caught = None
+        try:
+            _real_state_fixture(tmp_path / f"attempt-{calls}")
+        except BaseException as exc:
+            caught = exc
+        assert caught is failure
+        assert _STATE_TEMPLATE is None
+    assert calls == 2
