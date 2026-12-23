@@ -1,7 +1,7 @@
 <!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->
 <!-- ACTIVITY_UNIVERSE: mode=git ls-files; files=193 -->
 <!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->
-<!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md 59603256c71ca8a10732576e3f648a498beb6b207ad5f5f4b3295720460040cf -->
+<!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md 4ce4f4a740ffdcf01c97ea2a2561f54f254241ed1e4370bd76e4ae604939fbb0 -->
 <!-- SOURCE_SHA256: .agent/rules/common/espera_trabajo_paralelo.md 1a93f3f8a6bf775f16e79c7e21e9a041334edc7371b6f71bd6c78b25911adae9 -->
 <!-- la etiqueta la declara el ancla; la semantica no se comprueba -->
 
@@ -25,7 +25,7 @@
 | A-16 | cupo y cambio de cuenta D5 | docs/protocol/ciclo_cuentas_madre_hija.md:3 | PARCIAL | pendiente |
 | A-17 | vigilancia de hilos huerfanos | ninguno | NO_TIPIFICADA | pendiente |
 | A-18 | ctx_acumulado y marcado del objetivo | .agent/rules/common/espera_trabajo_paralelo.md:125 | PARCIAL | pendiente |
-| A-19 | GO de relevo | .agent/rules/common/avisos_parada_vuelo.md:223 | TIPIFICADA | ninguna |
+| A-19 | aviso GO residual, sin puerta | .agent/rules/common/avisos_parada_vuelo.md:224 | TIPIFICADA | ninguna |
 | A-20 | mensajeria entre sesiones | docs/protocol/flight_supervision.md:375 | TIPIFICADA | ninguna |
 | A-21 | push, suite y congelacion | ninguno | NO_TIPIFICADA | pendiente |
 | A-22 | retirada de disco P7 | docs/protocol/rotacion_disco_vuelo.md:72 | TIPIFICADA | ninguna |

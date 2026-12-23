@@ -66,7 +66,6 @@ operar y usa esta tabla como inventario mínimo del paquete CO.
 | arranque CO | `<flight>/diseno/ARRANQUE_<CO>_<fecha>.md` | Existe; ejemplo `ARRANQUE_CO-141_20261120.md`. |
 | handoff entre CO | `<flight>/diseno/HANDOFF_CO-<n>_a_CO-<n+1>_<fecha>.md` | Existe; ejemplo `HANDOFF_CO-140_a_CO-141_20261120.md`. |
 | plantilla de handoff | `<motor>/prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md` | Existe. |
-| registro de relevo | `<flight>/diseno/GO_RELEVO_24H_REGISTRO.md` | Existe. |
 
 ### TR
 

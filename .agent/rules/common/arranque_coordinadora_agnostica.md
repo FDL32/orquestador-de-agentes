@@ -107,7 +107,7 @@ Cumplimiento estricto de los protocolos P33/P34 de revision y triaje adversarial
 <!-- ACTIVIDAD: A-15 | bucle de lentes P34, cierre, V1 | PARCIAL | dueno=prompts/ensemble_loop.md:40 | deuda=pendiente -->
 <!-- ACTIVIDAD: A-16 | cupo y cambio de cuenta D5 | PARCIAL | dueno=docs/protocol/ciclo_cuentas_madre_hija.md:3 | deuda=pendiente -->
 <!-- ACTIVIDAD: A-17 | vigilancia de hilos huerfanos | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
-<!-- ACTIVIDAD: A-19 | GO de relevo | TIPIFICADA | dueno=.agent/rules/common/avisos_parada_vuelo.md:223 | deuda=ninguna -->
+<!-- ACTIVIDAD: A-19 | aviso GO residual, sin puerta | TIPIFICADA | dueno=.agent/rules/common/avisos_parada_vuelo.md:224 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-20 | mensajeria entre sesiones | TIPIFICADA | dueno=docs/protocol/flight_supervision.md:375 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-21 | push, suite y congelacion | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
 <!-- ACTIVIDAD: A-22 | retirada de disco P7 | TIPIFICADA | dueno=docs/protocol/rotacion_disco_vuelo.md:72 | deuda=ninguna -->
