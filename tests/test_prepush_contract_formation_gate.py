@@ -1,4 +1,4 @@
-"""Regression: WOT-2026-023m(c) — contract-formation gate wired in closeout-mode.
+"""Regression: WOT-2026-023m(c) -- contract-formation gate wired in closeout-mode.
 
 Background: validate_contract_formation validated the STRUCTURE of the motor CF
 triple (repo_charter.md + plan_graph.md + .agent/planning/ticket_contracts.md)
@@ -39,12 +39,22 @@ from scripts.prepush_check import (
 
 
 def _valid_ws_contract() -> str:
-    """A minimal workspace ticket_contracts.md that passes CF (terminal + trace)."""
+    """Return a terminal workspace contract with all non-status fields declared."""
     return (
         "# Ticket Contracts\n\n"
         "## T-999Z-001 -- ejemplo terminal limpio\n\n"
         "- **status:** completed\n"
         "- closed: 2026-07-21 commit:deadbee\n"
+        "- **Objective-Link:** OBJ-999\n"
+        "- **Plan-Link:** N/A (sin plan)\n"
+        "- **Premise:** N/A (terminal)\n"
+        "- **Premise Re-check:** N/A (terminal)\n"
+        "- **Context Baseline:** N/A (terminal)\n"
+        "- **Forbidden Surfaces:** N/A (terminal)\n"
+        "- **DoD:** N/A (terminal)\n"
+        "- **STOP conditions:** N/A (terminal)\n"
+        "- **CONTRACT_GAP:** N/A (terminal)\n"
+        "- **Builder clarification:** N/A (terminal)\n"
     )
 
 

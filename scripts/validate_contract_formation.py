@@ -89,9 +89,8 @@ def _draft_missing_fields(block: str) -> list[str]:
 
 
 # Estados TERMINALES: derivados de la UNICA autoridad (bus/state_machine.py). Un
-# contrato terminal NO es un contrato en formacion -> se exime del checklist de
-# campos-vivos (no tiene sentido exigir "Premise Re-check" a un ticket cerrado);
-# solo exige `status` valido + una traza minima de cierre (`closed:` o `Evidence:`).
+# contrato terminal conserva la traza de cierre y debe declarar los campos
+# ausentes mediante N/A trazable; no se exime del checklist de campos.
 # terminal_state_strings() da COMPLETED/SUPERSEDED/BLOCKED_FINAL (+legacy CLOSED);
 # se normaliza a minusculas y se aceptan las variantes con guion que el vocabulario
 # de contrato uso historicamente (blocked-final == BLOCKED_FINAL).
@@ -295,16 +294,104 @@ def _chk_frozen_memory_consultation(
     )
 
 
-def _chk_ticket(block: str, tid: str, fp: str, res: VResult) -> None:  # noqa: C901
+def _field_values(block: str, fld: str) -> list[str]:
+    """Before: recibe bloque y campo. During: extrae lineas exactas. After: devuelve sus valores."""
+    escaped = re.escape(fld)
+    pattern = re.compile(
+        rf"^[ \t]*(?:[-*][ \t]+)?(?:\*\*{escaped}:\*\*|\*\*{escaped}\*\*:|{escaped}:)[ \t]*(.*)$",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    return [match.group(1) for match in pattern.finditer(block)]
+
+
+def _na_declaration(block: str, fld: str) -> str | None:
+    """Before: recibe un bloque y campo. During: clasifica sus N/A. After: devuelve empty, ok o None."""
+    found = False
+    for value in _field_values(block, fld):
+        if not re.match(r"N/A(?![A-Za-z0-9])", value, re.IGNORECASE):
+            continue
+        found = True
+        rest = value[3:].lstrip(" \t")
+        reason = rest[1:].split(")", 1)[0] if rest.startswith("(") else rest
+        if not any(char.isalnum() for char in reason):
+            return "empty"
+    return "ok" if found else None
+
+
+def _missing_terminal_fields(block: str) -> list[str]:
+    """Before: recibe un contrato terminal. During: comprueba diez campos. After: lista los ausentes."""
+    bl = block.lower()
+    missing: list[str] = []
+    for fld in TICKET_REQUIRED:
+        if fld == "status":
+            continue
+        declaration = _na_declaration(block, fld)
+        if declaration == "empty" or (declaration is None and fld.lower() not in bl):
+            missing.append(fld)
+    return missing
+
+
+def _plan_link_ids(block: str) -> list[str]:
+    """Before: recibe un bloque. During: extrae ids iniciales de Plan-Link. After: devuelve ids en mayúsculas."""
+    ids: list[str] = []
+    for value in _field_values(block, "Plan-Link"):
+        value = value.lstrip(" \t")
+        while True:
+            token = re.match(r"[`*]*(PLAN-\d[A-Za-z0-9-]*)[`*]*", value, re.IGNORECASE)
+            if token is None:
+                break
+            ids.append(token.group(1).upper())
+            value = value[token.end() :]
+            separator = re.match(r"(?:\s*(?:[,+/]|\by\b)\s*|\s+)", value, re.IGNORECASE)
+            if separator is None:
+                break
+            candidate = value[separator.end() :]
+            if not re.match(r"[`*]*PLAN-\d", candidate, re.IGNORECASE):
+                break
+            value = candidate
+    return ids
+
+
+def _plan_graph_ids(paths: list[str]) -> set[str]:
+    """Before: recibe plan_graph existentes. During: lee sus encabezados. After: devuelve ids completos."""
+    ids: set[str] = set()
+    for path in paths:
+        content = Path(path).read_text(encoding="utf-8")
+        for match in re.finditer(
+            r"^##[ \t]+(PLAN-[A-Za-z0-9-]+)", content, re.IGNORECASE | re.MULTILINE
+        ):
+            ids.add(match.group(1).upper())
+    return ids
+
+
+def _chk_plan_link(
+    block: str, tid: str, fp: str, res: VResult, plan_ids: set[str] | None
+) -> None:
+    """Before: recibe contrato y plan ids. During: cruza Plan-Link. After: registra referencias inexistentes."""
+    if plan_ids is None:
+        return
+    for plan_id in _plan_link_ids(block):
+        if plan_id not in plan_ids:
+            res.add(
+                fp,
+                "Plan-Link",
+                f"Plan-Link del ticket {tid} referencia {plan_id}, que no existe en el plan_graph",
+            )
+
+
+def _chk_ticket(  # noqa: C901
+    block: str,
+    tid: str,
+    fp: str,
+    res: VResult,
+    plan_ids: set[str] | None = None,
+) -> None:
     bl = block.lower()
     sm = re.search(r"\*\*status:?\*\*:?\s*([A-Za-z_-]+)", block, re.IGNORECASE)
     st = sm.group(1).strip("*,'\"").lower() if sm else None
 
-    # Un contrato TERMINAL con traza valida se exime del checklist de campos-vivos
-    # (un ticket cerrado no necesita "Premise Re-check"); solo exige la traza de
-    # cierre. Cualquier otra cosa -- vivo, sin status, o status invalido -- NO es
-    # un cierre legitimo y se le exige el checklist COMPLETO de contrato-en-formacion
-    # (asi un contrato al que le falte status no escapa a la validacion de campos).
+    # Un contrato TERMINAL conserva la traza de cierre y exige los diez campos
+    # restantes, presentes o declarados como N/A con motivo.
     if st in STATUS_TERMINAL:
         if "closed:" not in bl and "evidence:" not in bl:
             res.add(
@@ -313,6 +400,8 @@ def _chk_ticket(block: str, tid: str, fp: str, res: VResult) -> None:  # noqa: C
                 f"Ticket terminal {tid} ('{st}') sin traza de cierre "
                 "(se exige `closed:` o `Evidence:`)",
             )
+        for fld in _missing_terminal_fields(block):
+            res.add(fp, fld, f"Campo obligatorio ausente en ticket {tid}")
         return
 
     if st is None:
@@ -323,6 +412,8 @@ def _chk_ticket(block: str, tid: str, fp: str, res: VResult) -> None:  # noqa: C
             "status",
             f"Valor invalido en {tid}: '{st}'. Validos: {sorted(STATUS_VALID)}",
         )
+
+    _chk_plan_link(block, tid, fp, res, plan_ids)
 
     # WOT-2026-090a: a new draft is deliberately smaller than a review/frozen
     # contract. A complete legacy checklist remains accepted for the 12 drafts
@@ -351,7 +442,9 @@ def _chk_ticket(block: str, tid: str, fp: str, res: VResult) -> None:  # noqa: C
         _chk_frozen_memory_consultation(block, tid, fp, res)
 
 
-def validate_ticket_contracts(fp: str, res: VResult) -> None:
+def validate_ticket_contracts(
+    fp: str, res: VResult, plan_ids: set[str] | None = None
+) -> None:
     content = Path(fp).read_text(encoding="utf-8")
     blocks = re.split(r"\n(?=##\s+(?:<?[A-Z]))", content)
     found = False
@@ -385,7 +478,7 @@ def validate_ticket_contracts(fp: str, res: VResult) -> None:
         )
         if m:
             found = True
-            _chk_ticket(block, m.group(1), fp, res)
+            _chk_ticket(block, m.group(1), fp, res, plan_ids)
     if not found:
         res.add(
             fp, "ticket_contract", "No se encontraron bloques de ticket (## TICKET_ID)"
@@ -661,6 +754,10 @@ def _resolve_typed(args: argparse.Namespace) -> list[tuple[str, str]]:
 
 
 def _validate_all(typed: list[tuple[str, str]], res: VResult) -> None:
+    plan_paths = [
+        fp for fp, doc_type in typed if doc_type == "plan_graph" and Path(fp).exists()
+    ]
+    plan_ids = _plan_graph_ids(plan_paths) if plan_paths else None
     for fp, doc_type in typed:
         if not Path(fp).exists():
             res.add(fp, "file", f"Archivo no encontrado: {fp}")
@@ -673,7 +770,10 @@ def _validate_all(typed: list[tuple[str, str]], res: VResult) -> None:
                 f"Tipo no reconocido: {doc_type}. Use --charter/--plan/--tickets/--gap",
             )
             continue
-        fn(fp, res)
+        if doc_type == "ticket_contracts":
+            fn(fp, res, plan_ids)
+        else:
+            fn(fp, res)
 
 
 def main(argv: list[str] | None = None) -> int:

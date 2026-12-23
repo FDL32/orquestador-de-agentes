@@ -10,9 +10,12 @@ After: Reports pass/fail per test case.
 
 from pathlib import Path
 
+import pytest
 from scripts.validate_contract_formation import (
+    TICKET_REQUIRED,
     VResult,
     _detect,
+    main,
     validate_contract_gap,
     validate_plan_graph,
     validate_repo_charter,
@@ -788,8 +791,7 @@ class TestNewRequiredTicketFields:
 # ===========================================================================
 # Vocabulario de estados terminales (WOT: cierre de sesion 2026-07-15)
 # El validador NO mantiene su propia lista de terminales: la deriva de la UNICA
-# autoridad bus/state_machine.py. Un contrato terminal se exime del checklist de
-# campos-vivos pero exige traza de cierre.
+# autoridad bus/state_machine.py. Un contrato terminal exige campos y traza de cierre.
 # ===========================================================================
 
 
@@ -815,14 +817,12 @@ class TestTerminalStatusVocabulary:
         # los tres honestos y el legacy
         assert {"completed", "superseded", "blocked_final", "closed"} <= STATUS_TERMINAL
 
-    def test_terminal_with_evidence_is_exempt_from_live_fields(self):
-        # completed + Evidence -> NO exige Premise/DoD/etc (contrato cerrado).
+    def test_terminal_with_evidence_still_requires_fields(self):
+        # completed + Evidence -> exige los diez campos no status.
         block = self._block(
             "T-X-001", "completed", extra="- **Evidence:** commit:abc1234"
         )
-        assert self._run(block) == [], (
-            "un terminal con traza no debe exigir campos-vivos"
-        )
+        assert self._run(block) == [fld for fld in TICKET_REQUIRED if fld != "status"]
 
     def test_terminal_without_trace_fails(self):
         # completed SIN closed:/Evidence: -> closure_trace (no dejar huerfanos).
@@ -831,8 +831,13 @@ class TestTerminalStatusVocabulary:
         assert any("closure_trace" in f for f in fields), fields
 
     def test_superseded_and_blocked_final_accepted(self):
+        fields = "\n".join(
+            f"- **{fld}:** N/A (motivo)" for fld in TICKET_REQUIRED if fld != "status"
+        )
         for st in ("superseded", "blocked-final", "blocked_final"):
-            block = self._block("T-X-001", st, extra="- **closed:** 2026-06-21")
+            block = self._block(
+                "T-X-001", st, extra=f"- **closed:** 2026-06-21\n{fields}"
+            )
             assert self._run(block) == [], (
                 f"{st} deberia ser un terminal valido con traza"
             )
@@ -1131,3 +1136,357 @@ class TestFrozenMemoryArchiveHashReal(TestFrozenMemoryConsultation055e):
         )
         errors = _errors_for(tmp_path, _ticket_block("WOT-2026-900q", "frozen", matrix))
         assert errors == [], errors
+
+
+TERMINAL_FIELDS_081B = [field for field in TICKET_REQUIRED if field != "status"]
+
+
+class TestTerminalFieldsAndPlanLink081b:
+    """Cover terminal N/A declarations and Plan-Link cross-checks for WOT-2026-081b."""
+
+    def _terminal_block(
+        self,
+        status: str = "completed",
+        values: dict[str, str] | None = None,
+        *,
+        bold: bool = True,
+        trace: bool = True,
+    ) -> str:
+        lines = [
+            "# Ticket Contracts",
+            "",
+            "## T-081B-001",
+            "",
+            f"- **status:** {status}",
+        ]
+        if trace:
+            lines.append("Evidence: commit:abc1234")
+        if values is not None:
+            for field in TERMINAL_FIELDS_081B:
+                label = f"**{field}:**" if bold else f"{field}:"
+                lines.append(f"{label} {values[field]}")
+        return "\n".join(lines) + "\n"
+
+    def _live_block(
+        self, status: str = "review", *, plan_link: str = "PLAN-0001"
+    ) -> str:
+        values = {field: "valor" for field in TERMINAL_FIELDS_081B}
+        values["Plan-Link"] = plan_link
+        lines = [
+            "# Ticket Contracts",
+            "",
+            "## T-081B-001",
+            "",
+            f"- **status:** {status}",
+        ]
+        lines.extend(
+            f"- **{field}:** {values[field]}" for field in TERMINAL_FIELDS_081B
+        )
+        return "\n".join(lines) + "\n"
+
+    def _write_plan(self, tmp_path: Path) -> Path:
+        path = tmp_path / "plan_graph.md"
+        path.write_text(
+            "## PLAN-0001: ejemplo\n\n"
+            "shared_dependencies: none\n\n"
+            "## Impact Simulation\n\n"
+            "| plan | superficies | shared | conflicto | paralelizable |\n"
+            "|---|---|---|---|---|\n"
+            "| PLAN-0001 | a | none | no | no |\n\n"
+            "## Forbidden Surfaces\n"
+            "x\n\n"
+            "## Merge Regression Audit\n"
+            "x",
+            encoding="utf-8",
+        )
+        return path
+
+    def _run_main(
+        self,
+        tmp_path: Path,
+        capsys,
+        content: str,
+        *,
+        with_plan: bool = False,
+        positional: bool = False,
+    ) -> tuple[int, str, Path]:
+        tickets = tmp_path / "ticket_contracts.md"
+        tickets.write_text(content, encoding="utf-8")
+        if positional:
+            plan = self._write_plan(tmp_path)
+            rc = main([str(tickets), str(plan)])
+        elif with_plan:
+            plan = self._write_plan(tmp_path)
+            rc = main(["--tickets", str(tickets), "--plan", str(plan)])
+        else:
+            rc = main(["--tickets", str(tickets)])
+        return rc, capsys.readouterr().out, tickets
+
+    def _fields(self, tickets: Path, plan_ids: set[str] | None = None) -> list[str]:
+        res = VResult()
+        validate_ticket_contracts(str(tickets), res, plan_ids)
+        return [error.field_ for error in res.errors]
+
+    def test_terminal_evidence_missing_fields_reports_exact_ten(self, tmp_path, capsys):
+        """Require exactly the ten non-status fields on a terminal with evidence."""
+        assert len(TERMINAL_FIELDS_081B) == 10
+        rc, output, tickets = self._run_main(
+            tmp_path, capsys, self._terminal_block(values=None)
+        )
+        assert rc == 1
+        assert self._fields(tickets) == TERMINAL_FIELDS_081B
+        assert all(field in output for field in TERMINAL_FIELDS_081B)
+
+    def test_terminal_without_trace_reports_trace_then_ten_fields(
+        self, tmp_path, capsys
+    ):
+        """Report closure_trace before the ten missing terminal fields."""
+        rc, _, tickets = self._run_main(
+            tmp_path, capsys, self._terminal_block(values=None, trace=False)
+        )
+        assert rc == 1
+        assert self._fields(tickets) == ["closure_trace", *TERMINAL_FIELDS_081B]
+
+    @pytest.mark.parametrize("bold", [True, False])
+    def test_terminal_traced_na_fields_pass_with_or_without_bold(
+        self, tmp_path, capsys, bold
+    ):
+        """Accept ten non-empty N/A reasons with either field syntax."""
+        values = {field: "N/A (motivo)" for field in TERMINAL_FIELDS_081B}
+        rc, output, tickets = self._run_main(
+            tmp_path, capsys, self._terminal_block(values=values, bold=bold)
+        )
+        assert rc == 0
+        assert "ERRORS:" not in output
+        assert self._fields(tickets) == []
+
+    @pytest.mark.parametrize("field", TERMINAL_FIELDS_081B)
+    def test_terminal_empty_na_reports_only_that_field(self, tmp_path, capsys, field):
+        """Reject an empty N/A reason even when prose repeats the field name."""
+        values = {name: "N/A (motivo)" for name in TERMINAL_FIELDS_081B}
+        values[field] = "N/A ()"
+        block = self._terminal_block(values=values) + f"Nota: {field}\n"
+        rc, output, tickets = self._run_main(tmp_path, capsys, block)
+        assert rc == 1
+        assert self._fields(tickets) == [field]
+        assert field in output
+
+    @pytest.mark.parametrize("empty_value", ["N/A", "N/A()", "N/A (   )", "N/A --"])
+    def test_terminal_other_empty_na_forms_fail(self, tmp_path, capsys, empty_value):
+        """Reject N/A forms whose reason has no letter or digit."""
+        values = {field: "N/A (motivo)" for field in TERMINAL_FIELDS_081B}
+        values["Objective-Link"] = empty_value
+        rc, _, tickets = self._run_main(
+            tmp_path, capsys, self._terminal_block(values=values)
+        )
+        assert rc == 1
+        assert self._fields(tickets) == ["Objective-Link"]
+
+    def test_terminal_valid_then_empty_na_still_fails(self, tmp_path, capsys):
+        """Make an empty repeated declaration prevail over a valid declaration."""
+        values = {field: "N/A (motivo)" for field in TERMINAL_FIELDS_081B}
+        block = self._terminal_block(values=values)
+        block += "Objective-Link: N/A ()\n"
+        rc, _, tickets = self._run_main(tmp_path, capsys, block)
+        assert rc == 1
+        assert self._fields(tickets) == ["Objective-Link"]
+
+    def test_terminal_na_reason_without_parentheses_passes(self, tmp_path, capsys):
+        """Accept a non-empty N/A reason without parentheses."""
+        values = {field: "N/A (motivo)" for field in TERMINAL_FIELDS_081B}
+        values["Objective-Link"] = "N/A -- motivo sin parentesis"
+        rc, _, tickets = self._run_main(
+            tmp_path, capsys, self._terminal_block(values=values)
+        )
+        assert rc == 0
+        assert self._fields(tickets) == []
+
+    def test_terminal_na_reason_without_space_passes(self, tmp_path, capsys):
+        """Accept N/A(motivo) as a non-empty declaration."""
+        values = {field: "N/A (motivo)" for field in TERMINAL_FIELDS_081B}
+        values["Objective-Link"] = "N/A(motivo)"
+        rc, _, tickets = self._run_main(
+            tmp_path, capsys, self._terminal_block(values=values)
+        )
+        assert rc == 0
+        assert self._fields(tickets) == []
+
+    @pytest.mark.parametrize(
+        ("empty_field", "other_field"),
+        [("Premise", "Premise Re-check"), ("Premise Re-check", "Premise")],
+    )
+    def test_premise_fields_are_matched_exactly(
+        self, tmp_path, capsys, empty_field, other_field
+    ):
+        """Keep Premise and Premise Re-check declarations distinct."""
+        values = {field: "N/A (motivo)" for field in TERMINAL_FIELDS_081B}
+        values[empty_field] = "N/A ()"
+        values[other_field] = "N/A (motivo)"
+        rc, _, tickets = self._run_main(
+            tmp_path, capsys, self._terminal_block(values=values)
+        )
+        assert rc == 1
+        assert self._fields(tickets) == [empty_field]
+
+    @pytest.mark.parametrize("status", ["review", "frozen"])
+    def test_live_plan_link_missing_id_fails(self, tmp_path, capsys, status):
+        """Reject a missing Plan-Link id for review and frozen contracts."""
+        block = self._live_block(status=status, plan_link="PLAN-9999")
+        if status == "frozen":
+            block = block + _MATRIX_OK
+        rc, output, tickets = self._run_main(tmp_path, capsys, block, with_plan=True)
+        assert rc == 1
+        assert "Plan-Link" in output and "PLAN-9999" in output
+        assert [
+            field
+            for field in self._fields(tickets, {"PLAN-0001"})
+            if field == "Plan-Link"
+        ] == ["Plan-Link"]
+
+    def test_positional_contracts_before_plan_still_cross_check(self, tmp_path, capsys):
+        """Cross-check Plan-Link when positional files arrive in reverse order."""
+        rc, output, tickets = self._run_main(
+            tmp_path,
+            capsys,
+            self._live_block(plan_link="PLAN-9999"),
+            positional=True,
+        )
+        assert rc == 1
+        assert "Plan-Link" in output and "PLAN-9999" in output
+        assert self._fields(tickets, {"PLAN-0001"}).count("Plan-Link") == 1
+
+    def test_plan_graph_fixture_is_clean(self, tmp_path, capsys):
+        """Validate the minimal PLAN-0001 graph without contract errors."""
+        plan = self._write_plan(tmp_path)
+        assert main(["--plan", str(plan)]) == 0
+        assert "0 errors" in capsys.readouterr().out
+
+    def test_existing_plan_link_id_passes(self, tmp_path, capsys):
+        """Accept a Plan-Link id present in the plan graph."""
+        rc, output, tickets = self._run_main(
+            tmp_path, capsys, self._live_block(), with_plan=True
+        )
+        assert rc == 0
+        assert "ERRORS:" not in output
+        assert self._fields(tickets, {"PLAN-0001"}) == []
+
+    def test_plan_link_without_plan_preserves_current_behavior(self, tmp_path, capsys):
+        """Skip Plan-Link cross-checking when no plan graph is supplied."""
+        rc, output, tickets = self._run_main(
+            tmp_path, capsys, self._live_block(plan_link="PLAN-9999")
+        )
+        assert rc == 0
+        assert "ERRORS:" not in output
+        assert self._fields(tickets) == []
+
+    def test_minimal_draft_without_plan_link_passes_with_plan(self, tmp_path, capsys):
+        """Keep the minimal draft branch valid without Plan-Link."""
+        block = (
+            "# Ticket Contracts\n\n## T-081B-001\n\n"
+            "- **status:** draft\n"
+            "**ticket_id:** T-081B-001\n"
+            "**Premise:** pending\n"
+            "**DoD:** pending\n"
+            "**Depende de:** none\n"
+        )
+        rc, output, tickets = self._run_main(tmp_path, capsys, block, with_plan=True)
+        assert rc == 0
+        assert "ERRORS:" not in output
+        assert self._fields(tickets) == []
+
+    def test_legacy_draft_plan_link_is_cross_checked(self, tmp_path, capsys):
+        """Cross-check a legacy complete draft before its accepted return."""
+        rc, output, tickets = self._run_main(
+            tmp_path,
+            capsys,
+            self._live_block(status="draft", plan_link="PLAN-9999"),
+            with_plan=True,
+        )
+        assert rc == 1
+        assert "Plan-Link" in output and "PLAN-9999" in output
+        assert [
+            field
+            for field in self._fields(tickets, {"PLAN-0001"})
+            if field == "Plan-Link"
+        ] == ["Plan-Link"]
+
+    def test_minimal_draft_plan_link_is_cross_checked(self, tmp_path, capsys):
+        """Cross-check a minimal draft that explicitly declares Plan-Link."""
+        block = (
+            "# Ticket Contracts\n\n## T-081B-001\n\n"
+            "- **status:** draft\n"
+            "**ticket_id:** T-081B-001\n"
+            "**Premise:** pending\n"
+            "**DoD:** pending\n"
+            "**Depende de:** none\n"
+            "Plan-Link: PLAN-9999\n"
+        )
+        rc, output, tickets = self._run_main(tmp_path, capsys, block, with_plan=True)
+        assert rc == 1
+        assert "Plan-Link" in output and "PLAN-9999" in output
+        assert self._fields(tickets, {"PLAN-0001"}) == ["Plan-Link"]
+
+    @pytest.mark.parametrize(
+        "plan_link",
+        ["N/A (antes PLAN-9999)", "- (PLAN-9999)", "PLAN-0001 (antes PLAN-9999)"],
+    )
+    def test_plan_link_explanations_do_not_create_ids(
+        self, tmp_path, capsys, plan_link
+    ):
+        """Ignore plan ids that occur after a non-id prefix or trailing text."""
+        rc, output, tickets = self._run_main(
+            tmp_path, capsys, self._live_block(plan_link=plan_link), with_plan=True
+        )
+        assert rc == 0
+        assert "ERRORS:" not in output
+        assert self._fields(tickets, {"PLAN-0001"}) == []
+
+    def test_multiple_plan_link_ids_report_only_missing_ids(self, tmp_path, capsys):
+        """Report each missing Plan-Link id while accepting PLAN-0001."""
+        block = self._live_block(plan_link="`PLAN-0001`, PLAN-9999 y PLAN-8888")
+        rc, output, tickets = self._run_main(tmp_path, capsys, block, with_plan=True)
+        assert rc == 1
+        assert "PLAN-9999" in output and "PLAN-8888" in output
+        assert "PLAN-0001" not in output
+        assert self._fields(tickets, {"PLAN-0001"}) == ["Plan-Link", "Plan-Link"]
+
+    def test_plan_link_suffix_is_not_trimmed(self, tmp_path, capsys):
+        """Treat a suffixed Plan-Link id as a distinct missing id."""
+        rc, output, tickets = self._run_main(
+            tmp_path, capsys, self._live_block(plan_link="PLAN-0001-B"), with_plan=True
+        )
+        assert rc == 1
+        assert "PLAN-0001-B" in output
+        assert self._fields(tickets, {"PLAN-0001"}) == ["Plan-Link"]
+
+    def test_plan_link_colon_outside_bold_is_cross_checked(self, tmp_path, capsys):
+        """Cross-check Plan-Link when its colon is outside the bold label."""
+        block = self._live_block().replace(
+            "- **Plan-Link:** PLAN-0001", "* **Plan-Link**: PLAN-9999"
+        )
+        rc, output, tickets = self._run_main(tmp_path, capsys, block, with_plan=True)
+        assert rc == 1
+        assert "PLAN-9999" in output
+        assert self._fields(tickets, {"PLAN-0001"}) == ["Plan-Link"]
+
+    def test_terminal_plan_link_is_not_cross_checked(self, tmp_path, capsys):
+        """Do not cross-check Plan-Link on a terminal contract."""
+        values = {field: "N/A (motivo)" for field in TERMINAL_FIELDS_081B}
+        values["Plan-Link"] = "PLAN-9999"
+        rc, output, tickets = self._run_main(
+            tmp_path, capsys, self._terminal_block(values=values), with_plan=True
+        )
+        assert rc == 0
+        assert "Plan-Link" not in output
+        assert self._fields(tickets, {"PLAN-0001"}) == []
+
+    def test_live_empty_na_preserves_textual_presence(self, tmp_path, capsys):
+        """Keep live contracts valid when a present field says N/A ()."""
+        block = self._live_block().replace(
+            "- **Objective-Link:** valor", "- **Objective-Link:** N/A ()"
+        )
+        assert "**Objective-Link:** N/A ()" in block
+        rc, output, tickets = self._run_main(tmp_path, capsys, block)
+        assert rc == 0
+        assert "ERRORS:" not in output
+        assert self._fields(tickets) == []
