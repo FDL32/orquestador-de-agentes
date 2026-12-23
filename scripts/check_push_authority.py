@@ -214,13 +214,32 @@ sys.exit(subprocess.run([sys.executable, script, "--native", *sys.argv[1:]]).ret
 
 COMMIT_ADMISSION_SHIM = f"""#!/usr/bin/env python
 # {COMMIT_ADMISSION_SENTINEL} (instalado por scripts/check_push_authority.py)
+import json
 import os
 import subprocess
 import sys
 
 script = os.path.join("scripts", "check_push_authority.py")
+link = os.path.join(".agent", "config", "motor_destination_link.json")
 if not os.path.isfile(script):
-    sys.exit(0)
+    # Checkout sin el guard: se usa el del motor enlazado; sin motor, se bloquea.
+    try:
+        with open(link, encoding="utf-8-sig") as handle:
+            motor_root = json.load(handle)["motor_root"]
+        guard = os.path.join(motor_root, "scripts", "check_push_authority.py")
+        with open(guard, encoding="utf-8") as handle:
+            if "--native-commit-msg" not in handle.read():
+                raise ValueError(guard + " no trae --native-commit-msg")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(
+            "[admision-commit] ERROR: commit bloqueado: falta " + script
+            + " en este checkout y el motor no se resuelve por " + link + ": "
+            + repr(exc) + ". Repara con `git checkout main -- "
+            "scripts/check_push_authority.py` o corrige motor_root en el link.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    script = guard
 sys.exit(subprocess.run(
     [sys.executable, script, "--native-commit-msg", *sys.argv[1:]],
     cwd=os.getcwd(),
