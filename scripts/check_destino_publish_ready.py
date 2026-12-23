@@ -1,4 +1,7 @@
-"""Gate de publicacion pre-push para repo_destino.
+"""Gate de publicacion pre-push para repo_destino: mide el drift operativo del ticket.
+
+No busca secretos ni PII, ni revisa los ficheros sin versionar: eso lo mide
+scripts/classify_publication.py.
 
 Before:
     Se invoca desde el repo_destino con --project-root apuntando al workspace activo
@@ -9,11 +12,11 @@ During:
     1. Corre agent_controller.py --validate --json --project-root <destino>.
     2. Si hay errors > 0: imprime diagnostico con comando de reproduccion y sale con exit 1.
     3. Si errors = 0 pero STATE.md muestra STATUS = APPROVED: imprime aviso de estado
-       pre-Builder no publicable y sale con exit 2.
-    4. Si errors = 0 y estado publicable (READY_FOR_REVIEW, COMPLETED, IDLE, etc.): exit 0.
+       pre-Builder, no apto para push, y sale con exit 2.
+    4. Si errors = 0 y estado admitido por este gate (READY_FOR_REVIEW, COMPLETED, IDLE, etc.): exit 0.
 
 After:
-    exit 0 = publicable.
+    exit 0 = sin drift operativo; no acredita ausencia de secretos ni PII.
     exit 1 = drift detectado; publicacion bloqueada.
     exit 2 = APPROVED pre-Builder; publicacion no recomendada (aviso, no error duro).
     exit 3 = error de configuracion (motor no encontrado, validate no ejecutable).
@@ -194,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     if error_count > 0:
         print(
             f"[BLOQUEADO] validate --json devuelve {error_count} error(s). "
-            "El repo_destino no esta en estado publicable.\n"
+            "El repo_destino tiene drift operativo y no esta listo para push.\n"
         )
         for line in _format_errors(validate_data):
             print(line)
@@ -211,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     if status in _NOT_PUBLISHABLE_STATUSES:
         print(
             f"[AVISO] validate {error_count}/{warning_count} pero STATUS={status} (ticket activo pre-Builder). "
-            "Un APPROVED aislado no es publicable a main.\n"
+            "Un APPROVED aislado no es apto para push a main.\n"
             "\nEspera a que el Builder implemente y el ticket alcance "
             "READY_FOR_REVIEW o COMPLETED antes de publicar.\n"
             "\nSi es checkpoint intencional, usa rama separada o documenta "
@@ -220,7 +223,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print(
-        f"[OK] validate {error_count}/{warning_count} y STATUS={status}. El repo_destino esta en estado publicable."
+        f"[OK] validate {error_count}/{warning_count} y STATUS={status}. Sin drift operativo en el repo_destino. "
+        "No comprueba secretos, PII ni ficheros sin versionar."
     )
     return 0
 

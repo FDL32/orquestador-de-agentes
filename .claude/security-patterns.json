@@ -3,7 +3,7 @@
     {
       "rule_name": "privada_path_access",
       "regex": "privada[/\\\\]",
-      "reminder": "guard_paths blocks writes to privada/. Do not read or write there."
+      "reminder": "Do not read or write privada/. guard_paths only blocks Write/Edit/MultiEdit there; it does not see Bash or reads."
     },
     {
       "rule_name": "hardcoded_token_prefix",

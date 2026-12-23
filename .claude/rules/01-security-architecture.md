@@ -18,9 +18,12 @@ prohibiciones duras ya estan siempre-cargadas en AGENTS.md seccion "Secretos y s
 
 ## Controles Activos
 ### Hook `guard_paths` (Claude Code)
-Registrado en `.claude/settings.json`. Bloquea escrituras en:
-- `privada/` y archivos `.env`
-- `.agent/collaboration/TURN.md`
+Lo lanza `.agent/hooks/claude_guard_entry.py`, registrado en `.claude/settings.json` como `PreToolUse` de `Write|Edit|MultiEdit`. Solo ve esas herramientas: no ve `Bash` ni las lecturas. En ellas bloquea:
+- `privada/`, archivos `.env` y las demás rutas de `PROTECTED_PATH_PATTERNS` y `PROTECTED_FILENAMES` (`.agent/hooks/guard_paths.py`)
+- rutas fuera de los repos autorizados
+
+NO protege `.agent/collaboration/TURN.md`: ningún patrón lo cubre. No editarlo a mano es una norma sin cablear.
+
 - Si el hook bloquea, informa al usuario y detente.
 
 ### `pip-audit` (Supply Chain)

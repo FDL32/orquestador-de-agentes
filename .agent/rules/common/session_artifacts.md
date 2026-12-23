@@ -12,7 +12,7 @@ El estado operativo de tickets vive en `.agent/collaboration/` del `repo_destino
 .agent/collaboration/
 ├── work_plan.md          (aprobado por Manager, ejecutado por Builder)
 ├── execution_log.md      (bitácora de ejecución actual)
-├── TURN.md               (turno actual del agente -- protegido por guard_paths)
+├── TURN.md               (turno actual del agente -- no editar a mano; guard_paths NO lo protege)
 ├── STATE.md              (proyección del ticket activo)
 ├── backlog.md            (cola de candidatos pendientes/activos)
 ├── review_queue.md       (cola viva de reviews)
@@ -38,7 +38,7 @@ El estado operativo de tickets vive en `.agent/collaboration/` del `repo_destino
 
 ## Relación con TURN.md
 - `TURN.md` es el "turno actual del agente", NO un artefacto de sesión temporal.
-- Su modificación directa está bloqueada por `guard_paths`; solo el controller/supervisor lo materializa.
+- No se edita a mano: solo el controller/supervisor lo materializa. Es una norma sin cablear: `guard_paths` no tiene ningún patrón que lo cubra.
 
 ## Artefactos de runtime (gitignored)
 - `.agent/runtime/reviews/`: raw NDJSON de reviews y `decision_<ticket>.json` (decision artifact del Manager).
