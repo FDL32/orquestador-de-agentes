@@ -184,6 +184,210 @@ ticket que toque esta seccion: cambiar un snipped sin re-ejecutarlo deja la guia
 `BUILDER_EXIT`. Esta seccion no lo contradice: aporta el UNICO sustituto mecanico disponible para saber
 cuando la invocacion termino, dado que no hay evento.
 
+### 1.B. Verificacion post-kill de un dispatch detenido (WOT-2026-127c)
+
+Un aviso de `detenido`, `timeout` o `killed` no prueba que todo el dispatch haya muerto. Aplica esto
+a un Builder directo y a `scripts/ensemble_dispatch.py loop-round` antes de relanzar o usar el arbol.
+
+1. **Guarda la evidencia.** Necesitas PID capturado, hora anotada justo antes de lanzar y cadena unica,
+   la ruta del prompt o log de ESE dispatch tal como aparecio en la orden, incluida `/` o `\`. Sin PID
+   escribe `-1`: no se consulta la via de padres y no se puede confirmar. Sin cadena, paso 7. Usa el
+   metodo A y el metodo B de la Seccion 1.A para el log y CADA PID. No sondees por nombre.
+
+2. **Valida y recoge antes de matar.** La hora es ISO `yyyy-MM-ddTHH:mm:ss`. Si cada orden abre una
+   consola, pega este bloque antes de los pasos 3, 4 y 5 en la misma orden y apunta los PIDs vistos,
+   porque las variables no sobreviven a otra consola. Es una sentencia dot-sourced que valida antes
+   de consultar Windows, limpia la lista y lanza `throw` ante hueco invalido.
+
+```powershell
+. {
+    $dispatchCandidates = @()
+    $allSeenPids = @{}
+    $CAPTURED_PID_TEXT = "<pid-capturado-al-lanzar>"
+    $LAUNCH_TIME_TEXT = "<hora-de-lanzamiento-ISO>"
+    $UNIQUE = "<cadena-unica-del-prompt-o-log>"
+    [int]$capturedPid = 0
+    if (-not [int]::TryParse($CAPTURED_PID_TEXT, [ref]$capturedPid)) { throw "PID entero o -1" }
+    if ($capturedPid -lt 1 -and $capturedPid -ne -1) { throw "PID positivo o -1" }
+    [datetime]$launchTime = [datetime]::MinValue
+    $culture = [System.Globalization.CultureInfo]::InvariantCulture
+    $styles = [System.Globalization.DateTimeStyles]::None
+    if (-not [datetime]::TryParseExact($LAUNCH_TIME_TEXT, "yyyy-MM-ddTHH:mm:ss", $culture, $styles, [ref]$launchTime)) {
+        throw "Hora ISO yyyy-MM-ddTHH:mm:ss, anotada justo antes del lanzamiento"
+    }
+    if ([string]::IsNullOrWhiteSpace($UNIQUE) -or $UNIQUE.Length -lt 12) { throw "Cadena de 12 caracteres minimo" }
+    if ($UNIQUE.StartsWith("<") -and $UNIQUE.EndsWith(">")) { throw "Sustituye la cadena unica" }
+    function Get-DispatchCandidates {
+        $snapshot = @(Get-CimInstance Win32_Process)
+        $byId = @{}
+        foreach ($p in $snapshot) { $byId[[int]$p.ProcessId] = $p }
+        $forbidden = @{}
+        $cursor = [int]$PID
+        while ($cursor -gt 0 -and -not $forbidden.ContainsKey($cursor)) {
+            $forbidden[$cursor] = $true
+            if (-not $byId.ContainsKey($cursor)) { break }
+            $current = $byId[$cursor]
+            $parentId = [int]$current.ParentProcessId
+            if ($parentId -le 0 -or -not $byId.ContainsKey($parentId)) { break }
+            $parent = $byId[$parentId]
+            if ([datetime]$parent.CreationDate -ge [datetime]$current.CreationDate) { break }
+            $cursor = $parentId
+        }
+        $descendantIds = @{}
+        $frontier = @()
+        if ($capturedPid -gt 0) { $frontier = @($capturedPid) }
+        while ($frontier.Count -gt 0) {
+            $next = @()
+            foreach ($parentId in $frontier) {
+                if ($descendantIds.ContainsKey($parentId)) { continue }
+                $descendantIds[$parentId] = $true
+                foreach ($p in $snapshot) {
+                    $childId = [int]$p.ProcessId
+                    if ([int]$p.ParentProcessId -eq $parentId -and
+                        -not $descendantIds.ContainsKey($childId) -and
+                        -not ($next -contains $childId)) {
+                        $next += $childId
+                    }
+                }
+            }
+            $frontier = $next
+        }
+        $candidateById = @{}
+        foreach ($p in $snapshot) {
+            $id = [int]$p.ProcessId
+            $hasUnique = $null -ne $p.CommandLine -and
+                ([string]$p.CommandLine).IndexOf($UNIQUE, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+            if (($descendantIds.ContainsKey($id) -or $hasUnique) -and
+                -not $forbidden.ContainsKey($id)) { $candidateById[$id] = $p }
+        }
+        $result = @($candidateById.Values | Sort-Object ProcessId)
+        foreach ($candidate in $result) { $allSeenPids[[int]$candidate.ProcessId] = $true }
+        $result | Select-Object ProcessId, ParentProcessId, Name, CreationDate, CommandLine | Format-List | Out-Host
+        $result
+    }
+    $dispatchCandidates = @(Get-DispatchCandidates)
+}
+```
+
+   La union incluye el PID capturado si vive, excluye `$PID` y ascendientes, y corta si un padre no se
+   creo antes que su hijo. `CommandLine` casa literalmente, sin comodines, sin distinguir mayusculas
+   y tolerando nulos. Aplica el metodo A y el metodo B de la Seccion 1.A al log y a CADA `ProcessId`.
+
+3. **Atribuye, mata y vuelve a recoger.** En una consola nueva pega antes el paso 2. Si no existen
+   candidatos o la lista de PIDs atribuidos no contiene ningun entero, este bloque hace `throw` y no
+   mata. Lee entero `Name`, `CommandLine` y `CreationDate`. Solo los PIDs escritos y los filtros de
+   fecha, cadena literal y misma fecha llegan a `taskkill`. Lo anterior al lanzamiento se imprime y descarta.
+
+```powershell
+. {
+    if (-not (Get-Variable -Name dispatchCandidates -ErrorAction SilentlyContinue)) {
+        throw "Falta la recogida del paso 2"
+    }
+    if ($null -eq $dispatchCandidates -or $dispatchCandidates.Count -eq 0) { throw "La lista de candidatos esta vacia" }
+    $ATTRIBUTED_PIDS_TEXT = "<pids-leidos-y-atribuidos, separados por comas>"
+    $attributedPids = @{}
+    foreach ($part in $ATTRIBUTED_PIDS_TEXT.Split(",")) {
+        [int]$pidValue = 0
+        if ([int]::TryParse($part.Trim(), [ref]$pidValue) -and $pidValue -gt 0) { $attributedPids[$pidValue] = $true }
+    }
+    if ($attributedPids.Count -eq 0) { throw "No hay ningun PID atribuido" }
+    $toKill = @()
+    foreach ($candidate in $dispatchCandidates) {
+        $id = [int]$candidate.ProcessId
+        $reason = $null
+        if (-not $attributedPids.ContainsKey($id)) {
+            $reason = "NO SE MATA PID $($id): no esta atribuido"
+        } elseif ($candidate.CreationDate -isnot [datetime]) {
+            $reason = "NO SE MATA PID $($id): sin fecha"
+        } elseif ($candidate.CreationDate -lt $launchTime) {
+            $reason = "DESCARTADO PID $($id): CreationDate anterior al lanzamiento"
+        } elseif ($null -eq $candidate.CommandLine -or
+            ([string]$candidate.CommandLine).IndexOf($UNIQUE, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            $reason = "NO SE MATA PID $($id): sin cadena literal"
+        }
+        if ($null -ne $reason) {
+            Write-Output $reason
+            continue
+        }
+        $toKill += $candidate
+    }
+    foreach ($candidate in ($toKill | Sort-Object CreationDate)) {
+        $id = [int]$candidate.ProcessId
+        $current = @(Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $id))
+        $reason = $null
+        if ($current.Count -ne 1) {
+            $reason = "NO SE MATA PID $($id): ausente, no se invoca taskkill"
+        } elseif (([datetime]$current[0].CreationDate).Ticks -ne ([datetime]$candidate.CreationDate).Ticks) {
+            $reason = "NO SE MATA PID $($id): cambio de CreationDate, no se invoca taskkill"
+        }
+        if ($null -ne $reason) {
+            Write-Output $reason
+            continue
+        }
+        & taskkill.exe /T /F /PID $id
+        Write-Output "taskkill PID $id rc=$LASTEXITCODE, el rc no es la prueba"
+    }
+}
+```
+
+   Un PID ausente o con fecha cambiada no recibe un segundo `taskkill`. Si `/T` ya mato a un hijo,
+   otro intento puede devolver 128. Para la segunda foto repite exactamente
+   `$dispatchCandidates = @(Get-DispatchCandidates)`. La funcion acumula cada PID en `$allSeenPids`
+   y muestra la union con `Format-List`. Si aparece un proceso atribuible nuevo, actualiza el hueco
+   y repite el paso 3 una sola vez. Si queda algo que no puedes descartar, paso 7.
+
+4. **Exige tres condiciones en la misma ventana.** Log estable con el metodo A, todos los PIDs de
+   `$allSeenPids` muertos con el metodo B y dos `git status --short` identicos. La pausa minima de
+   30 segundos es un valor elegido, no medido. Usa `git -C`, valida la ruta y no compares si falla.
+
+```powershell
+. {
+    $DISPATCH_TREE = "<arbol-donde-escribia-el-dispatch>"
+    if ([string]::IsNullOrWhiteSpace($DISPATCH_TREE)) { throw "Arbol vacio" }
+    if (-not (Test-Path -LiteralPath $DISPATCH_TREE -PathType Container)) { throw "Arbol inexistente" }
+    $status1 = (& git -C $DISPATCH_TREE status --short 2>&1 | Out-String)
+    $rc1 = $LASTEXITCODE
+    Start-Sleep -Seconds 30
+    $status2 = (& git -C $DISPATCH_TREE status --short 2>&1 | Out-String)
+    $rc2 = $LASTEXITCODE
+    "STATUS1 rc=$rc1"
+    $status1
+    "STATUS2 rc=$rc2"
+    $status2
+    if ($rc1 -ne 0 -or $rc2 -ne 0) { "SIN COMPARACION: git status fallo" }
+    elseif ([string]::Equals($status1, $status2, [System.StringComparison]::Ordinal)) { "STATUS IGUALES" }
+    else { "STATUS CAMBIO" }
+}
+```
+
+   Despues del segundo status repite los metodos A y B, con B para cada PID de `$allSeenPids`. Status
+   iguales no significan arbol limpio. La inspeccion de ignorados queda para el paso 5, que debes hacer
+   siempre. Si algo cambia, vuelve al paso 2.
+
+5. **Lee todo cambio inesperado.** Contrasta ENTERO cada cambio inesperado con el alcance del ticket
+   ANTES de clasificarlo como ruido o senal. No lo descartes por pequeno ni lo commitees o retengas sin
+   contraste. `git status --short` no ve ignorados, segundos cambios sobre ficheros ya modificados ni
+   ficheros dentro de carpetas ya sin seguimiento.
+
+```powershell
+$ignoredRuntime = Join-Path $DISPATCH_TREE ".agent/runtime"
+if (Test-Path -LiteralPath $ignoredRuntime -PathType Container) {
+    Get-ChildItem -LiteralPath $ignoredRuntime -File -Recurse -Force |
+        Where-Object { $_.LastWriteTime -ge $launchTime } |
+        Select-Object FullName, LastWriteTime | Format-List
+}
+```
+
+   Haz lo mismo con cada ruta que saque `git status --short --ignored` y lee entero el diff y las carpetas.
+
+6. **Hijos `delegate_task` de T3.** Para con `task_cancel` y confirma estado terminal con `task_status`.
+   No tienen PID ni log propios: usa dos `git status --short` identicos, separados por la pausa, en el
+   arbol hijo, y lee el punto 5. No lo presentes como muerte de proceso verificada.
+
+7. **Si no confirmas.** Sin PID atribuible, sin cadena, sin log, con un proceso que no muere o que no
+   puedes descartar, o con un status que cambia: NO relanzar sobre el mismo arbol ni commitear desde el.
+   Anotar PIDs y evidencia y escalar a la coordinadora.
+
 ## 1.4. Nota doble-backgrounding: NUNCA combines `&` con el backgrounding gestionado por la herramienta (WOT-2026-108c)
 
 **Incidente que origina esta norma (2026-10-18, reportado por opencode/glm en vuelo 4 capas):**
