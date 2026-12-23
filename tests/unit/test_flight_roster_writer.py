@@ -3392,3 +3392,247 @@ class TestWriteAncestroDirecto:
                 actor="test",
                 reason="invalid",
             )
+
+
+class TestContrato136k:
+    """Fixed contract cases for supervisor rotation validation and CAS."""
+
+    def _rechaza_136k(self, tmp_path, roster, thread, code, match):
+        """Check CLI and direct rejection while preserving roster and log bytes."""
+        from scripts.flight_roster_writer import (
+            RosterInvalidSupervisor,
+            write_supervisor,
+        )
+
+        assert _sweep_cli(
+            tmp_path,
+            roster,
+            ["--supervisor-thread", thread, "--supervisor-code", code],
+        ) == (3, True)
+        roster_p, changes_p = _write_rotation_files(tmp_path, roster)
+        roster_before = roster_p.read_bytes()
+        changes_before = changes_p.read_bytes()
+        with pytest.raises(RosterInvalidSupervisor, match=match):
+            write_supervisor(
+                roster_p,
+                thread,
+                code,
+                changes_log_path=changes_p,
+                actor="test",
+                reason="sweep",
+            )
+        assert roster_p.read_bytes() == roster_before
+        assert changes_p.read_bytes() == changes_before
+
+    def test_136k_b1_no_op_ignora_codigo_vacio_y_rechaza_predecesor(self, tmp_path):
+        """B1 fija que el no-op compara identidad y el rechazo valida session_code."""
+        assert _sweep_cli(
+            tmp_path,
+            _rotation_roster(),
+            ["--supervisor-thread", "mcp:sup-viejo", "--supervisor-code", ""],
+        ) == (0, True)
+        self._rechaza_136k(
+            tmp_path, _rotation_roster(), "mcp:sup-previo", "", "session_code"
+        )
+
+    def test_136k_b2_ts_precede_a_la_peticion_y_el_codigo_vacio_falla_sin_ts(
+        self, tmp_path
+    ):
+        """B2 fija que ts falla antes de leer y sin ts se valida session_code."""
+        from scripts.flight_roster_writer import (
+            RosterInvalidSupervisor,
+            write_supervisor,
+        )
+
+        roster_p, changes_p = _write_rotation_files(tmp_path, _rotation_roster())
+        roster_before = roster_p.read_bytes()
+        changes_before = changes_p.read_bytes()
+        with pytest.raises(ValueError, match="ts por argumento"):
+            write_supervisor(
+                roster_p,
+                "mcp:otro",
+                "",
+                changes_log_path=changes_p,
+                actor="test",
+                reason="sweep",
+                ts="2026-01-01",
+            )
+        assert roster_p.read_bytes() == roster_before
+        assert changes_p.read_bytes() == changes_before
+        with pytest.raises(RosterInvalidSupervisor, match="session_code"):
+            write_supervisor(
+                roster_p,
+                "mcp:otro",
+                "",
+                changes_log_path=changes_p,
+                actor="test",
+                reason="sweep",
+            )
+        assert roster_p.read_bytes() == roster_before
+        assert changes_p.read_bytes() == changes_before
+
+    def test_136k_b3_conflicto_con_misma_rotacion_termina_en_no_op(
+        self, tmp_path, monkeypatch
+    ):
+        """B3 fija que una rotacion concurrente deja un solo write_conflict."""
+        import scripts.flight_roster_writer as fw
+
+        real_read = fw._read_roster
+        reads = {"count": 0}
+        other_bytes = {}
+
+        def reader(path):
+            data = real_read(path)
+            reads["count"] += 1
+            if reads["count"] == 1:
+                changed = json.loads(Path(path).read_text(encoding="utf-8"))
+                changed["active_roles"]["supervisor"].update(
+                    {"threadId": "mcp:sup-previo", "session_code": "sp", "version": 4}
+                )
+                Path(path).write_text(
+                    json.dumps(changed, indent=2) + "\n", encoding="utf-8"
+                )
+                other_bytes["roster"] = Path(path).read_bytes()
+            return data
+
+        monkeypatch.setattr(fw, "_read_roster", reader)
+        roster_p = tmp_path / "flight_roster.json"
+        changes_p = tmp_path / "roster_changes.jsonl"
+        rc, _ = _sweep_cli(
+            tmp_path,
+            _rotation_roster(),
+            ["--supervisor-thread", "mcp:sup-previo", "--supervisor-code", "sp"],
+        )
+        assert rc == 0
+        assert roster_p.read_bytes() == other_bytes["roster"]
+        changes = [
+            json.loads(line)["change"]
+            for line in changes_p.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert changes == ["write_conflict"]
+
+        rc, _ = _sweep_cli(
+            tmp_path,
+            _rotation_roster(),
+            ["--supervisor-thread", "mcp:sup-previo", "--supervisor-code", "sp"],
+        )
+        assert rc == 0
+        current = json.loads(roster_p.read_text(encoding="utf-8"))
+        assert current["active_roles"]["supervisor"]["threadId"] == "mcp:sup-previo"
+        assert current["active_roles"]["supervisor"]["version"] == 4
+        changes = [
+            json.loads(line)["change"]
+            for line in changes_p.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert changes == ["supervisor_rotation"]
+
+    @pytest.mark.parametrize(
+        "mutate,match",
+        [
+            (
+                lambda r: r["active_roles"].__setitem__("orquestador", "roto"),
+                "orquestador",
+            ),
+            (lambda r: r["active_roles"].pop("orquestador"), "orquestador"),
+            (lambda r: r["active_roles"].__setitem__("coordinadora", {}), "ambiguous"),
+        ],
+        ids=["no-mapping", "ausente", "ambiguo"],
+    )
+    def test_136k_b5_orquestador_invalido_falla_antes_del_no_op(
+        self, tmp_path, mutate, match
+    ):
+        """B5 fija que el orquestador estructural se valida antes del no-op."""
+        self._rechaza_136k(tmp_path, _sweep_mut(mutate), "mcp:sup-viejo", "sv", match)
+
+    def test_136k_b5_roster_valido_con_misma_identidad_es_no_op(self, tmp_path):
+        """B5 fija el control valido de identidad con roster correcto."""
+        assert _sweep_cli(
+            tmp_path,
+            _rotation_roster(),
+            ["--supervisor-thread", "mcp:sup-viejo", "--supervisor-code", "sv"],
+        ) == (0, True)
+
+    @pytest.mark.parametrize(
+        "mutate,match",
+        [
+            (
+                lambda r: r["active_roles"]["supervisor"].pop("session_code"),
+                "session_code",
+            ),
+            (
+                lambda r: r["active_roles"]["supervisor"].__setitem__("version", "3"),
+                "version",
+            ),
+        ],
+        ids=["sin-session-code", "version-string"],
+    )
+    def test_136k_b6_supervisor_invalido_falla_antes_del_no_op(
+        self, tmp_path, mutate, match
+    ):
+        """B6 fija que el supervisor guardado se valida antes del no-op."""
+        self._rechaza_136k(tmp_path, _sweep_mut(mutate), "mcp:sup-viejo", "sv", match)
+
+    def test_136k_b6_roster_valido_con_misma_identidad_es_no_op(self, tmp_path):
+        """B6 fija el control valido de campos con identidad identica."""
+        assert _sweep_cli(
+            tmp_path,
+            _rotation_roster(),
+            ["--supervisor-thread", "mcp:sup-viejo", "--supervisor-code", "sv"],
+        ) == (0, True)
+
+    def test_136k_r1_cadena_valida_se_conserva_y_cadena_corrupta_se_rechaza(
+        self, tmp_path
+    ):
+        """R1 fija la forma valida de cadena_contexto y sus rechazos cerrados."""
+        roster = _rotation_roster()
+        roster["cadena_contexto"] = [{"threadId": "mcp:otro", "session_code": "x"}]
+        rc, intact = _sweep_cli(
+            tmp_path,
+            roster,
+            ["--supervisor-thread", "mcp:sup-previo", "--supervisor-code", "sp"],
+        )
+        assert rc == 0 and not intact
+        written = json.loads(
+            (tmp_path / "flight_roster.json").read_text(encoding="utf-8")
+        )
+        assert [entry["threadId"] for entry in written["cadena_contexto"]] == [
+            "mcp:sup-viejo",
+            "mcp:otro",
+        ]
+        for mutate in (
+            lambda r: r.__setitem__("cadena_contexto", "corrupta"),
+            lambda r: r.__setitem__("cadena_contexto", [{"session_code": "x"}]),
+        ):
+            self._rechaza_136k(
+                tmp_path, _sweep_mut(mutate), "mcp:sup-previo", "sp", "cadena_contexto"
+            )
+
+    def test_136k_r2_version_entera_rota_y_version_no_entera_respeta_limite(
+        self, tmp_path
+    ):
+        """R2 fija que orquestador.version solo se exige tras el no-op."""
+        rc, intact = _sweep_cli(
+            tmp_path,
+            _rotation_roster(),
+            ["--supervisor-thread", "mcp:sup-previo", "--supervisor-code", "sp"],
+        )
+        assert rc == 0 and not intact
+        same = _rotation_roster()
+        same["active_roles"]["orquestador"]["version"] = "4"
+        assert _sweep_cli(
+            tmp_path,
+            same,
+            ["--supervisor-thread", "mcp:sup-viejo", "--supervisor-code", "sv"],
+        ) == (0, True)
+        for version in ("4", None):
+            invalid = _rotation_roster()
+            invalid["active_roles"]["orquestador"]["version"] = version
+            self._rechaza_136k(
+                tmp_path,
+                invalid,
+                "mcp:sup-previo",
+                "sp",
+                "version del orquestador",
+            )

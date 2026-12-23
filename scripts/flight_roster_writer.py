@@ -594,7 +594,10 @@ def _validate_supervisor_fields(entry: dict[str, Any]) -> None:
     """Raise RosterInvalidSupervisor if required supervisor fields are missing or wrong type.
 
     Before: `entry` is a dict representing one active_roles supervisor item.
-    During: checks presence and type of threadId (str), session_code (str), version (int).
+    During:
+    C6: checks that the saved supervisor has a non-empty string threadId,
+        a non-empty string session_code, and an integer version; `_validate_rotation`
+        calls this validation before its no-op check.
     After: raises RosterInvalidSupervisor if any field is missing or wrong type.
     """
     for key in ("threadId", "session_code"):
@@ -620,13 +623,28 @@ def _validate_rotation(  # noqa: C901
 
     Before: `state` is a roster dict freshly read from disk; `excepcion` is
         already normalized (None when empty).
-    During: checks that active_roles, supervisor and orquestador are mappings and
-        the supervisor field types.  Then, if the requested supervisor is already
-        the active one, returns at once (the no-op wins over every rule below,
-        even over corrupt data).  Otherwise checks supervisor != orquestador,
-        cadena_contexto shape, orquestador and requested supervisor absent from
-        it, mcp: prefix, non-empty session_code, orquestador version int, and
-        the rule predecessor-xor-excepcion.  No I/O.
+    During:
+    C5: the orquestador must be present as a mapping, and exactly one coordinator
+        key must be usable; an absent, non-mapping, or ambiguous coordinator fails
+        before the no-op even with the same identity.  Its version is not part of
+        this check: with the same identity a bad version is still a no-op.
+    C6: the saved supervisor must be present as a mapping with a non-empty string
+        threadId and session_code and an integer version; this validation runs
+        before the no-op.
+    C1: if the requested threadId is the active supervisor threadId, returns
+        immediately and compares only that threadId.  The following complete list
+        of rules is skipped by that no-op and applies in every other case:
+        requested supervisor != orquestador; cadena_contexto shape; orquestador
+        and requested supervisor absent from cadena_contexto; mcp: prefix;
+        non-empty session_code; orquestador.version int; predecessor-xor-excepcion.
+    cadena_contexto: absent or null is empty; otherwise it must be a list of
+        mappings whose entries have a string threadId, checked only for a real
+        rotation after the no-op.
+    orquestador.version: must be an int, checked only for a real rotation after
+        the no-op.
+    guard rule: `check_roster_matches_acting_thread` has its own cadena_contexto
+        check on the written roster; that is the guard's rule, not the writer's.
+    No I/O.
     After: returns True for the no-op (nothing is written); returns False when
         the rotation is valid; raises RosterInvalidSupervisor on any closed failure.
     """
@@ -744,28 +762,44 @@ def write_supervisor(  # noqa: C901
     Before: roster_path points to a valid JSON roster file.  The roster must
         have active_roles.supervisor and active_roles.orquestador as mappings,
         with the required fields (threadId, session_code, version for supervisor;
-        predecessor_threadId for orquestador).  If ts is not None, raises
-        ValueError immediately (before reading anything).
+        version int for a real rotation, and predecessor_threadId for orquestador
+        unless an excepcion is provided).  If ts is not None, raises ValueError
+        immediately (before reading anything).
 
-    During: normalizes excepcion (empty/whitespace -> absent).  Validates the
-        rotation with _validate_rotation (mappings, field types, supervisor !=
-        orquestador, orquestador and supervisor absent from cadena_contexto,
-        mcp: prefix, non-empty session_code, predecessor-or-excepcion rule),
-        first on the initial read and again on EVERY CAS attempt over the
-        freshly read state about to be written.  If the requested supervisor
-        is already the active one, returns the state unchanged (no-op).
-        Builds the new roster:
+    During:
+    normalizes excepcion (empty/whitespace -> absent).  Validates the rotation
+        with _validate_rotation (mappings, field types, supervisor != orquestador,
+        orquestador and supervisor absent from cadena_contexto, mcp: prefix,
+        non-empty session_code, predecessor-or-excepcion rule), initially and on
+        each CAS attempt whose version check passes over the freshly read state
+        about to be written.  Builds the new roster:
         updates supervisor with new identity, increments version, sets
         predecessor_threadId to old supervisor, adds old supervisor to
         cadena_contexto at the head (deduplicated by threadId).  If excepcion
         is provided, writes excepcion_supervisor; otherwise removes it.
         Writes atomically with CAS retry (same pattern as write_role_estado).
         Before writing, checks consistency via supervisor_esperado helper.
+    C1: rejects `ts` and checks the excepcion / excepcion_message_id pair before
+        reading the roster, so either can fail even when the requested threadId is
+        already active.  After those checks, an active requested threadId is a
+        no-op that returns the state unchanged and does not validate the rules
+        after the cut, as described in _validate_rotation.
+    C2: a non-None `ts` argument raises ValueError before validating the request
+        and before reading the roster.
+    C3: if another writer makes the same rotation between read and write, the
+        first attempt sees a different version and appends one write_conflict;
+        the second rereads and revalidates, then returns the other writer's state
+        as a no-op without writing the roster or a supervisor_rotation line.
+    A RosterWriteConflict is raised only when the second attempt also sees another
+        version.  If a reread after a conflict is invalid, the write_conflict line
+        already written remains; that case belongs to WOT-2026-136o.
 
-    After: returns the new roster dict.  The roster file reflects the rotated
-        supervisor with incremented version and new cascada head.  One canonical
-        log line (supervisor_rotation) is appended.  Raises RosterWriteConflict
-        on CAS mismatch.  Raises RosterInvalidSupervisor for validation failures.
+    After: for a no-op, returns the roster read and does not append a
+        supervisor_rotation line.  For a real rotation, returns the new roster
+        dict; the roster file reflects the rotated supervisor with incremented
+        version and new cascada head, and one canonical log line
+        (supervisor_rotation) is appended.  Raises RosterInvalidSupervisor for
+        validation failures.
     """
     if ts is not None:
         raise ValueError(
