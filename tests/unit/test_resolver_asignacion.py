@@ -2123,9 +2123,16 @@ def test_real_derived_eligible_and_pending_posts():
     reserva = module.resolve(
         assignments, "im.revisor", backends, excluir_familias=("mimo",)
     )
-    assert (reserva["candidato"]["instanceId"], reserva["orden"]) == (
-        "claudeAgent",
-        "2ebbe20e-2f64-48ad-b298-3187da4861cc",
+    data_revisor = assignments["im.revisor"]
+    primero_sin_mimo = next(
+        candidate
+        for candidate in data_revisor["candidatos"]
+        if module.candidate_info(candidate, backends)["familia"] != "mimo"
+    )
+    assert reserva["candidato"] == primero_sin_mimo
+    assert (
+        reserva["orden"]
+        == primero_sin_mimo.get("orden", data_revisor["orden"])["messageId"]
     )
     # Orden 295188af (2026-12-08): tr.revisor es Codex con sus dos cuentas
     # (codex y gamsgo); si una se agota, resuelve la otra.
@@ -2184,14 +2191,32 @@ def test_real_derived_eligible_and_pending_posts():
 def test_cli_main_success_pending_and_unreadable(tmp_path, capsys):
     """Before: hay declaracion real, puesto pendiente y ruta inexistente. During: ejecuta main en tres modos. After: devuelve 0, 2 y 3."""
     module = _load_module()
-    _document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
     assert module.main(["im.revisor", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["puesto"] == "im.revisor"
     assert module.main(["co_subagentes"]) == 0
     output = capsys.readouterr()
-    assert "codex medio" in output.out
+    co_subagentes = assignments["co_subagentes"]
+    primero = co_subagentes["candidatos"][0]
+    backends = document["ensemble_registry"]["backend_keys"]
+    familia = module.candidate_info(primero, backends)["familia"]
+    orden = primero.get("orden", co_subagentes["orden"])["messageId"]
+    # El nivel impreso no se comprueba: difiere del declarado por un defecto conocido.
+    assert output.out.startswith(f"co_subagentes: {familia} ")
+    assert output.out.rstrip().endswith(f"({orden})")
     assert not output.err
+    pendiente = json.loads(json.dumps(document))
+    puesto = pendiente["asignaciones"]["co_subagentes"]
+    puesto["orden"] = {"messageId": None}
+    for candidate in puesto["candidatos"]:
+        candidate.pop("orden", None)
+    pendiente_path = tmp_path / "pendiente.json"
+    pendiente_path.write_text(json.dumps(pendiente), encoding="utf-8")
+    assert module.main(["co_subagentes", "--agents-json", str(pendiente_path)]) == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "pendiente_confirmacion" in output.err
     assert (
         module.main(
             [

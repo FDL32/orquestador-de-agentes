@@ -32,6 +32,25 @@ def _config() -> dict:
     return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 
 
+def _assert_primer_candidato(result: dict, assignments: dict, puesto: str) -> None:
+    """Comprueba el puesto contra el panel, sin fijar que modelo va primero.
+
+    Before: ``result`` es la resolucion sin filtros de ``puesto``.
+    During: compara candidato, lanzamiento y orden con el primer declarado.
+    After: retorna ``None`` o falla si el resolvedor no refleja el panel.
+    """
+    data = assignments[puesto]
+    primero = data["candidatos"][0]
+    assert result["candidato"] == primero
+    assert result["saltados"] == []
+    assert result["orden"] == primero.get("orden", data["orden"])["messageId"]
+    if primero.get("tipo") == "t3_session":
+        assert result["info"]["familia"] == primero["familia"]
+        assert result["info"]["lanzamiento"] == {
+            key: primero[key] for key in ("instanceId", "model", "effort")
+        }
+
+
 def _tr_session(cell: dict, started: str = TR_CUTOFF) -> dict:
     """Construye una sesion TR minima con fecha de frontera explicita."""
     return {"role": "triaje", "started": started, "celda": cell}
@@ -116,17 +135,16 @@ def _record_candidate(
     return rc, rows
 
 
-def test_q01_tr_triador_resuelve_claude_brabander():
-    """q-01: TR prioriza la sesion Claude de brabander y el alias resuelve igual."""
+def test_q01_tr_triador_resuelve_el_primero_del_panel():
+    """q-01: TR prioriza el primer candidato declarado y el alias resuelve igual."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
     keys = document["ensemble_registry"]["backend_keys"]
     result = resolver.resolve(assignments, "tr.triador", keys)
     escritor = resolver.resolve(assignments, "tr.escritor", keys)
+    _assert_primer_candidato(result, assignments, "tr.triador")
     assert result["candidato"] == escritor["candidato"]
-    assert result["info"]["familia"] == escritor["info"]["familia"] == "claude"
-    assert result["candidato"]["instanceId"] == "claudeAgent"
-    assert result["candidato"]["cuenta"] == "brabander"
-    assert result["orden"] == escritor["orden"] == MID_BA261
+    assert result["info"] == escritor["info"]
+    assert result["orden"] == escritor["orden"]
 
 
 def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
@@ -135,10 +153,7 @@ def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
     result = resolver.resolve(
         assignments, "tr.escritor", document["ensemble_registry"]["backend_keys"]
     )
-    assert result["info"]["familia"] == "claude"
-    assert result["candidato"]["instanceId"] == "claudeAgent"
-    assert result["candidato"]["cuenta"] == "brabander"
-    assert result["orden"] == MID_BA261
+    _assert_primer_candidato(result, assignments, "tr.escritor")
     assert resolver.PUESTOS.index("tr.escritor") > resolver.PUESTOS.index("tr.triador")
 
     declaration = _tr_declaration()
@@ -584,7 +599,6 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
 
 def test_q18_ba261_nivel_medio_y_orden_triador_229k():
     """q-18: BA261 queda en nivel medio y conserva su orden dentro de TR."""
-    MID_BA261 = "10782394-ab0e-4324-a228-897a54724c9b"  # noqa: N806
     MID_BA256 = "dd9e41c6-5ce5-4f8f-a3f7-19fa689583c5"  # noqa: N806
     document, assignments = resolver.load_declaration(CONFIG_PATH)
     registry = document["ensemble_registry"]
@@ -607,35 +621,14 @@ def test_q18_ba261_nivel_medio_y_orden_triador_229k():
     )
 
     triador = assignments["tr.triador"]
-    assert len(triador["candidatos"]) == 6
-    assert triador["candidatos"][1] == {
-        "tipo": "t3_session",
-        "familia": "claude",
-        "nivel": "medio",
-        "instanceId": "claudeAgent",
-        "model": "claude-sonnet-5",
-        "effort": "high",
-        "cuenta": "brabander",
-        "orden": {"messageId": UUID_D2},
-    }
-    assert triador["candidatos"][2] == {
-        "backend_key": "BA261",
-        "orden": {"messageId": MID_BA261},
-    }
-    assert triador["candidatos"][3] == {
-        "backend_key": "BA256",
-        "orden": {"messageId": MID_BA256},
-    }
-    assert triador["candidatos"][4]["instanceId"] == "claudeAgent_alvarovans"
-    resolved_triador = resolver.resolve(assignments, "tr.triador", backend_keys)
-    assert resolved_triador["candidato"] == triador["candidatos"][0]
-    assert resolved_triador["orden"] == triador["candidatos"][0]["orden"]["messageId"]
+    # BA261 conserva su orden y precede a BA256, sea cual sea su posicion.
+    assert [c for c in triador["candidatos"] if "backend_key" in c] == [
+        {"backend_key": "BA261", "orden": {"messageId": MID_BA261}},
+        {"backend_key": "BA256", "orden": {"messageId": MID_BA256}},
+    ]
     assert assignments["tr.escritor"] == triador
-
     resolved = resolver.resolve(assignments, "tr.triador", backend_keys)
-    assert resolved["info"]["familia"] == "claude"
-    assert resolved["candidato"]["instanceId"] == "claudeAgent"
-    assert resolved["orden"] == MID_BA261
+    _assert_primer_candidato(resolved, assignments, "tr.triador")
     assert assignments["tr.revisor"]["orden"]["messageId"].startswith("295188af")
 
     coverage = registry["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][
@@ -649,8 +642,10 @@ def test_q18_ba261_nivel_medio_y_orden_triador_229k():
         "salto": 170000,
         "salida_max": 32000,
     }
-    assert len(backend_keys) == 85
-    assert sum("contexto" in value for value in backend_keys.values()) == 1
+    # El total de claves es dato del registro: solo BA261 declara contexto.
+    assert [key for key, value in backend_keys.items() if "contexto" in value] == [
+        "BA261"
+    ]
 
     mutated = copy.deepcopy(ba261)
     mutated["nivel"] = "base"
