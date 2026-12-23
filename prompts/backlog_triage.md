@@ -963,7 +963,7 @@ esquema: sigue siendo `validate_batch_dag.py` quien lo valida despues.
       "tickets": ["WOT-2026-XXXa"],
       "depends_on_groups": [],
       "blocks_groups": ["G-OTRO"],
-      "shared_surfaces": ["ruta/relativa/archivo.py"],
+      "shared_surfaces": ["ruta/relativa/archivo.py", "ruta/relativa/nuevo.py"], "surfaces_to_create": ["ruta/relativa/nuevo.py"],
       "surface_scan": {
         "executed": true,
         "coverage": "11/23",
@@ -994,12 +994,12 @@ MANTIENEN sin cambios: es un cambio ADITIVO. Las claves nuevas
 (`schema`, `generated_at`, `state_at_triage`, `groups`, `stop_policy`,
 `budget`) anaden el DAG de grupos: cada `group` es una unidad de
 serializacion/paralelizacion derivada de los `pipelines` de la Fase 2 mas
-el cross-ticket surface scan. `depends_on_groups` / `blocks_groups` deben
+el cross-ticket surface scan. `surfaces_to_create` (opcional) lista las rutas de `shared_surfaces` que el propio plan va a CREAR; una ruta que no existe y no esta ahi, o que esta ahi y ya existe, hace fallar el validador. `depends_on_groups` / `blocks_groups` deben
 ser reciprocas (si G1 bloquea G2, G2 depende de G1). Antes de entregar
 el JSON, validarlo con:
 
 ```powershell
-python <MOTOR_ROOT>/scripts/validate_batch_dag.py <destino>/orchestrator_pipeline/reports/backlog_triage_<YYYYMMDD-HHMMSS>.json
+python <MOTOR_ROOT>/scripts/validate_batch_dag.py <destino>/orchestrator_pipeline/reports/backlog_triage_<YYYYMMDD-HHMMSS>.json --tree-root <MOTOR_ROOT> --tree-root <destino>
 ```
 
 Exigir exit 0. Un DAG que no valida no es una salida completa de esta

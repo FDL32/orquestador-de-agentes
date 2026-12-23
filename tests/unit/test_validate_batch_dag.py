@@ -1862,3 +1862,159 @@ def test_062c_common_gate_root_errors_added_to_validate_dag():
     schema_errors = [e for e in errors if "class" in e and "INVALID" in e]
     assert len(gate_errors) >= 1
     assert len(schema_errors) >= 1
+
+
+def _run_with_tree_roots(
+    tmp_path: Path, dag: dict[str, Any], roots: list[Path]
+) -> subprocess.CompletedProcess:
+    """Run the validator with the requested tree roots."""
+    dag_path = _write_dag(tmp_path, dag, "surface_dag.json")
+    args = [str(PYTHON), str(SCRIPT_PATH), str(dag_path)]
+    for root in roots:
+        args.extend(["--tree-root", str(root)])
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def _surface_dag() -> dict[str, Any]:
+    """Return the baseline DAG with controlled surfaces on all three groups."""
+    dag = copy.deepcopy(_valid_dag())
+    for group in dag["groups"]:
+        group["shared_surfaces"] = []
+    return dag
+
+
+def test_041v_missing_surface_and_root_safety(tmp_path: Path):
+    """Reject missing, absolute, parent-traversing, and invalid-root surfaces."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    dag = _surface_dag()
+    dag["groups"][0]["shared_surfaces"] = ["new/ghost.py"]
+    result = _run_with_tree_roots(tmp_path, dag, [tree])
+    assert result.returncode == 1
+    assert "G-LOCKS" in result.stderr
+    assert "new/ghost.py" in result.stderr
+
+    (tree / "new").mkdir()
+    (tree / "new" / "ghost.py").write_text("", encoding="utf-8")
+    assert _run_with_tree_roots(tmp_path, dag, [tree]).returncode == 0
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("", encoding="utf-8")
+    for surface in (str(outside), f"..\\{outside.name}"):
+        absolute_dag = _surface_dag()
+        absolute_dag["groups"][0]["shared_surfaces"] = [surface]
+        result = _run_with_tree_roots(tmp_path, absolute_dag, [tree])
+        assert result.returncode == 1
+        assert surface in result.stderr
+
+        absolute_dag["groups"][0]["surfaces_to_create"] = [surface]
+        result = _run_with_tree_roots(tmp_path, absolute_dag, [tree])
+        assert result.returncode == 1
+        assert surface in result.stderr
+        assert "debe ser relativa" in result.stderr
+
+    second = tmp_path / "second"
+    second.mkdir()
+    (second / "only.py").write_text("", encoding="utf-8")
+    second_dag = _surface_dag()
+    second_dag["groups"][0]["shared_surfaces"] = ["only.py"]
+    assert _run_with_tree_roots(tmp_path, second_dag, [tree, second]).returncode == 0
+
+    missing_root = tmp_path / "missing-root"
+    result = _run_with_tree_roots(tmp_path, second_dag, [second, missing_root])
+    assert result.returncode == 1
+    assert "--tree-root no es una carpeta" in result.stderr
+
+
+def test_041v_creation_markers_are_normalized_and_plan_wide(tmp_path: Path):
+    """Accept absent marked surfaces and reject stale or unmarked markers."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    dag = _surface_dag()
+    dag["groups"][0]["shared_surfaces"] = ["new/mark.py"]
+    dag["groups"][0]["surfaces_to_create"] = ["new/mark.py"]
+    assert _run_with_tree_roots(tmp_path, dag, [tree]).returncode == 0
+
+    unmarked = copy.deepcopy(dag)
+    del unmarked["groups"][0]["surfaces_to_create"]
+    assert _run_with_tree_roots(tmp_path, unmarked, [tree]).returncode == 1
+
+    alternate = copy.deepcopy(dag)
+    alternate["groups"][0]["surfaces_to_create"] = ["./New\\MARK.PY"]
+    assert _run_with_tree_roots(tmp_path, alternate, [tree]).returncode == 0
+
+    connected = _surface_dag()
+    connected["groups"][0]["shared_surfaces"] = ["shared/connected.py"]
+    connected["groups"][1]["shared_surfaces"] = ["shared/connected.py"]
+    connected["groups"][0]["surfaces_to_create"] = ["shared/connected.py"]
+    assert _run_with_tree_roots(tmp_path, connected, [tree]).returncode == 0
+
+
+def test_041v_existing_creation_marker_fails_and_no_root_is_compatible(tmp_path: Path):
+    """Reject a marker for an existing motor file and preserve no-root behavior."""
+    dag = _surface_dag()
+    dag["groups"][0]["shared_surfaces"] = ["scripts/validate_batch_dag.py"]
+    dag["groups"][0]["surfaces_to_create"] = ["scripts/validate_batch_dag.py"]
+    result = _run_with_tree_roots(tmp_path, dag, [PROJECT_ROOT])
+    assert result.returncode == 1
+    assert "G-LOCKS" in result.stderr
+    assert "scripts/validate_batch_dag.py" in result.stderr
+
+    no_marker = copy.deepcopy(dag)
+    del no_marker["groups"][0]["surfaces_to_create"]
+    assert _run_with_tree_roots(tmp_path, no_marker, [PROJECT_ROOT]).returncode == 0
+
+    no_root = _surface_dag()
+    no_root["groups"][0]["shared_surfaces"] = ["missing/no-root.py"]
+    assert _run(_write_dag(tmp_path, no_root, "no_root_dag.json")).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["texto", None, [""], [7], ["not-in-shared.py"]],
+)
+def test_041v_surfaces_to_create_form_is_always_checked(value: Any, tmp_path: Path):
+    """Reject malformed creation markers even without tree-root checks."""
+    dag = _surface_dag()
+    dag["groups"][0]["shared_surfaces"] = ["declared.py"]
+    dag["groups"][0]["surfaces_to_create"] = value
+    result = _run(_write_dag(tmp_path, dag, "form_dag.json"))
+    assert result.returncode == 1
+    assert "surfaces_to_create" in result.stderr
+
+    v1 = _surface_dag()
+    v1["groups"][0]["shared_surfaces"] = []
+    assert _run(_write_dag(tmp_path, v1, "v1_dag.json")).returncode == 0
+
+
+def test_041v_backlog_prompt_example_is_valid(tmp_path: Path):
+    """Validate the documented surfaces example with only its existing file."""
+    prompt = (PROJECT_ROOT / "prompts" / "backlog_triage.md").read_text(
+        encoding="utf-8"
+    )
+    line = next(line for line in prompt.splitlines() if '"surfaces_to_create"' in line)
+    fragment = line.strip().rstrip(",")
+    example = json.loads("{" + fragment + "}")
+    dag = _surface_dag()
+    dag["groups"][0]["shared_surfaces"] = example["shared_surfaces"]
+    dag["groups"][0]["surfaces_to_create"] = example["surfaces_to_create"]
+    root = tmp_path / "tree"
+    (root / "ruta" / "relativa").mkdir(parents=True)
+    (root / "ruta" / "relativa" / "archivo.py").write_text("", encoding="utf-8")
+    assert _run_with_tree_roots(tmp_path, dag, [root]).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "prompt_path",
+    [
+        PROJECT_ROOT / "prompts" / "backlog_triage.md",
+        PROJECT_ROOT / "prompts" / "orchestrator_autonomous_ticket_batch.md",
+    ],
+)
+def test_041v_executor_prompt_passes_both_tree_roots(prompt_path: Path):
+    """Require both roots inside each prompt's validate-DAG code block."""
+    prompt = prompt_path.read_text(encoding="utf-8")
+    code_blocks = prompt.split("```")[1::2]
+    command = next(block for block in code_blocks if "validate_batch_dag.py" in block)
+    assert "--tree-root <MOTOR_ROOT>" in command
+    assert "--tree-root <destino>" in command

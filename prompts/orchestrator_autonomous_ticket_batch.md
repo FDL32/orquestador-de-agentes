@@ -220,10 +220,10 @@ resolved before the first ticket starts.
        `derive_session_state` helper). HARD-STOP if stale.
     3. **(d) DECISION HUMANA**: tickets in `autonomy_mode: "autonomous"` groups
        must not carry `REQUIERE_HUMANO` or `DISENO_PRIMERO` in their live
-       backlog row (case-insensitive literal search). HARD-STOP naming ticket
-       + group.
+       backlog row (case-insensitive literal search). HARD-STOP naming ticket + group.
+    4. **(e) SUPERFICIE INEXISTENTE**: every `shared_surfaces` path must exist in the motor or the destino, or be declared in `surfaces_to_create` (and then must NOT exist yet). HARD-STOP naming the group and the path.
 
-- **Criterion**: exit 0 = clean (all three deterministic classes pass).
+- **Criterion**: exit 0 = clean (all four deterministic classes pass).
   Exit 1 = blocking condition found (exit 1 with the list of blocks).
   Exit 2 = execution/collection error (bad paths, script not found).
 
@@ -1067,7 +1067,7 @@ Before consuming any DAG produced by `/backlog-triage`, run:
 python <MOTOR_ROOT>/scripts/validate_batch_dag.py \
     <destino>/orchestrator_pipeline/reports/backlog_triage_<YYYYMMDD-HHMMSS>.json \
     --live-backlog <destino>/.agent/collaboration/backlog.md \
-    --head-sha <HEAD actual del motor>
+    --head-sha <HEAD actual del motor> --tree-root <MOTOR_ROOT> --tree-root <destino>
 ```
 
 Require exit 0. A DAG that does not validate is not a valid input: return it

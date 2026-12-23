@@ -1,9 +1,10 @@
 """Tests for scripts/preflight_flight.py (WOT-2026-037c).
 
-Four fixtures covering the three deterministic blocking classes:
+Four fixtures covering the four deterministic blocking classes:
     (a) GATE NO EJECUTABLE -- common_gate script fails argparse --help.
     (c) ESTADO STALE -- workspace session_state is "stale".
     (d) DECISION HUMANA -- backlog row contains REQUIERE_HUMANO / DISENO_PRIMERO.
+    (e) SUPERFICIE INEXISTENTE -- shared_surfaces is absent from motor and destino.
 
 (b) is a DECLARED NON-GOAL (gate mide el sitio equivocado): requires judgment
     (adversarial 1->9->2), not a determinista. This script does NOT cover it.
@@ -790,3 +791,65 @@ def test_backlog_multiple_continuations():
     assert "Line one" in desc
     assert "Line two" in desc
     assert "DISENO_PRIMERO" in desc
+
+
+def test_041v_preflight_rejects_missing_surface_and_accepts_marked_motor_surface(
+    tmp_path,
+):
+    """Class e blocks an absent surface and accepts a marked new one."""
+    ws = _init_repo(tmp_path / "workspace_e")
+    bl = _make_backlog(
+        tmp_path,
+        [{"Ticket": "WOT-2026-037a", "Status": "pending", "Description": "clean task"}],
+    )
+    missing = f"missing_{uuid.uuid4().hex}.py"
+    script = _make_temp_script(
+        tmp_path,
+        "clean_script.py",
+        """import argparse
+p = argparse.ArgumentParser()
+args = p.parse_args()
+""",
+    )
+    dag = _make_clean_dag(gate_command=f"python {script}")
+    dag["groups"][0]["shared_surfaces"] = [missing]
+    dag_file = _make_dag_file(tmp_path, dag)
+    rc, stdout, _ = _run_preflight(dag_file, ws, bl)
+    assert rc == 1
+    assert "[class e]" in stdout
+    assert "g1" in stdout
+    assert missing in stdout
+    assert "blocks found    : 1" in stdout
+
+    marked = _make_clean_dag(gate_command=f"python {script}")
+    marked["groups"][0]["shared_surfaces"] = [missing, "scripts/preflight_flight.py"]
+    marked["groups"][0]["surfaces_to_create"] = [missing]
+    marked_file = _make_dag_file(tmp_path, marked)
+    rc, stdout, _ = _run_preflight(marked_file, ws, bl)
+    assert rc == 0
+    assert "blocks found    : 0" in stdout
+
+
+def test_041v_preflight_accepts_surface_existing_only_in_destino(tmp_path):
+    """Class e accepts a shared surface found only in the destino root."""
+    ws = _init_repo(tmp_path / "workspace_destino")
+    destino_only = "destino_only_041v.py"
+    (ws / destino_only).write_text("", encoding="utf-8")
+    bl = _make_backlog(
+        tmp_path,
+        [{"Ticket": "WOT-2026-037a", "Status": "pending", "Description": "clean task"}],
+    )
+    script = _make_temp_script(
+        tmp_path,
+        "clean_script.py",
+        """import argparse
+p = argparse.ArgumentParser()
+args = p.parse_args()
+""",
+    )
+    dag = _make_clean_dag(gate_command=f"python {script}")
+    dag["groups"][0]["shared_surfaces"] = [destino_only]
+    dag_file = _make_dag_file(tmp_path, dag)
+    rc, stdout, _ = _run_preflight(dag_file, ws, bl)
+    assert rc == 0
+    assert "blocks found    : 0" in stdout

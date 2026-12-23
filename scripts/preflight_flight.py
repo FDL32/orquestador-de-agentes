@@ -13,6 +13,8 @@ Checks:
         (derived from init_session_scratch.py list).
     (d) DECISION HUMANA: tickets in autonomous-mode groups must not carry
         REQUIERE_HUMANO or DISENO_PRIMERO in their live backlog row.
+    (e) SUPERFICIE INEXISTENTE: every shared_surfaces path must exist in the
+        motor or destino, unless the plan declares it in surfaces_to_create.
     (b) DECLARED NON-GOAL: "gate mide el sitio equivocado" requires judgment
         (adversarial 1->9->2 phase), not a determinista; this script does NOT
         cover it (ficha WOT-2026-037c).
@@ -22,7 +24,7 @@ Usage:
         --backlog <path.md> [--json]
 
 Exit codes:
-    0 = all three deterministic classes (a, c, d) passed clean.
+    0 = all four deterministic classes (a, c, d, e) passed clean.
     1 = at least one blocking condition found (exit 1 with the list).
     2 = execution/collection error (bad paths, script not found).
 
@@ -35,7 +37,7 @@ During: splits common_gate by '&&' and shlex-splits each sub-command;
     consumes init_session_scratch list output, parses backlog table rows;
     never mutates the tree.
 After: exits 0 if clean, or exits 1 with a list of blocking conditions
-    each tagged with its class (a, c, d) and a resolver hint; always
+    each tagged with its class (a, c, d, e) and a resolver hint; always
     prints a count summary (groups/tickets censused).
 """
 
@@ -63,6 +65,8 @@ if str(_SCRIPTS_DIR) not in sys.path:
 _MOTOR_ROOT_BOOTSTRAP = _SCRIPTS_DIR.parent
 if str(_MOTOR_ROOT_BOOTSTRAP) not in sys.path:
     sys.path.insert(0, str(_MOTOR_ROOT_BOOTSTRAP))
+
+from validate_batch_dag import errors_surface_existence  # noqa: E402, I001
 
 try:
     from preflight_codeonly_pipeline import derive_session_state
@@ -548,6 +552,27 @@ def _census_class_d(dag: dict, backlog_path: Path) -> list[dict[str, Any]]:
     return blocks
 
 
+def _census_class_e(dag: dict, workspace_root: Path) -> list[dict[str, Any]]:
+    """Check (e): SUPERFICIE INEXISTENTE.
+
+    Before: ``dag`` is parsed and ``workspace_root`` is the destino root.
+    During: compares every shared surface against motor and destino roots.
+    After: returns one class-e blocking dict per existence error.
+    """
+    errors = errors_surface_existence(dag, [_MOTOR_ROOT_BOOTSTRAP, workspace_root])
+    return [
+        {
+            "class": "e",
+            "reason": error,
+            "resolver": (
+                "corregir la ruta, marcarla en surfaces_to_create si se va a "
+                "crear, o quitar la marca si ya existe"
+            ),
+        }
+        for error in errors
+    ]
+
+
 def _count_groups_and_tickets(dag: dict) -> tuple[int, int]:
     """Count total groups and total tickets in the DAG for the summary."""
     groups = dag.get("groups")
@@ -589,12 +614,13 @@ def main(argv: list[str] | None = None) -> int:
     workspace_root = Path(args.workspace_root)
     backlog_path = Path(args.backlog)
 
-    # Run the three deterministic censuses
+    # Run the four deterministic censuses
     blocks_a = _census_class_a(dag)
     blocks_c = _census_class_c(workspace_root)
     blocks_d = _census_class_d(dag, backlog_path)
+    blocks_e = _census_class_e(dag, workspace_root)
 
-    all_blocks = blocks_a + blocks_c + blocks_d
+    all_blocks = blocks_a + blocks_c + blocks_d + blocks_e
     n_groups, n_tickets = _count_groups_and_tickets(dag)
 
     summary = {
@@ -617,7 +643,7 @@ def main(argv: list[str] | None = None) -> int:
             print("")
             print("=> HARD-STOP: corregir los bloqueos antes de arrancar el batch.")
         else:
-            print("=> Preflight clean: las 3 clases deterministas pasaron.")
+            print("=> Preflight clean: las 4 clases deterministas pasaron.")
 
     # Exit 0 if clean, exit 1 if any blocking condition found
     return 1 if all_blocks else 0

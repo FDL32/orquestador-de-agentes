@@ -28,6 +28,9 @@ Reglas de rechazo (exit 1):
    (executed: bool, coverage: str, method: str). Lo que se bloquea es el
    SILENCIO, no la ausencia de dato: `{executed: false, ...}` pasa. Los /v1
    validan exactamente como antes (rollout por bump de schema, D4).
+7. WOT-2026-041v: las shared_surfaces inexistentes deben declararse como
+   surfaces_to_create antes de ejecutar el plan, y las marcas no pueden
+   apuntar a superficies ya existentes.
 
 La regla 4 (solapamiento de superficies) es un camino de codigo
 INDEPENDIENTE de las reglas 1 y 2 (ciclo / common_gate): debe poder
@@ -38,6 +41,7 @@ aristas directas.
 
 Uso:
     python scripts/validate_batch_dag.py <path-a-dag.json> [--json]
+        [--tree-root <motor-root>] [--tree-root <destino>]
 
 Salida:
 - Exit 0: el DAG es valido.
@@ -167,6 +171,45 @@ def _errors_group_checkpoints(group: dict[str, Any]) -> list[str]:
         errors.extend(
             _errors_single_checkpoint(cp, tickets, f"grupo '{gid}': checkpoints[{idx}]")
         )
+    return errors
+
+
+def _errors_group_surfaces_to_create(group: dict[str, Any]) -> list[str]:
+    """Validate the optional ``surfaces_to_create`` marker of one group.
+
+    Before: ``group`` is a parsed DAG group, possibly without the optional
+        marker.
+    During: validates the marker's list shape and compares its text entries
+        with this group's ``shared_surfaces`` using canonical comparison.
+    After: returns one form error per invalid marker or entry, or an empty list.
+    """
+    if "surfaces_to_create" not in group:
+        return []
+
+    gid = group.get("id")
+    raw = group.get("surfaces_to_create")
+    if not isinstance(raw, list):
+        return [
+            f"grupo '{gid}': 'surfaces_to_create' debe ser una lista, "
+            f"no {type(raw).__name__}"
+        ]
+
+    raw_shared = group.get("shared_surfaces")
+    shared = raw_shared if isinstance(raw_shared, list) else []
+    shared_norm = {
+        _normalize_surface(surface) for surface in shared if isinstance(surface, str)
+    }
+    errors: list[str] = []
+    for idx, surface in enumerate(raw):
+        where = f"grupo '{gid}': surfaces_to_create[{idx}]"
+        if not isinstance(surface, str) or not surface.strip():
+            errors.append(
+                f"{where} debe ser texto no vacio, no {type(surface).__name__}"
+            )
+        elif _normalize_surface(surface) not in shared_norm:
+            errors.append(
+                f"{where} '{surface}' tambien debe aparecer en shared_surfaces"
+            )
     return errors
 
 
@@ -311,6 +354,8 @@ def _errors_single_group(
 
     # WOT-2026-029a: checkpoints opcionales, validados por FORMA.
     errors.extend(_errors_group_checkpoints(group))
+    # WOT-2026-041v: creation markers are optional but form-checked always.
+    errors.extend(_errors_group_surfaces_to_create(group))
 
     # WOT-2026-055x (D3 + D4): /v2 exige surface_scan SOLO en grupos raiz.
     # Un grupo con dependencias se ejecuta en serie tras ellas: el scan que
@@ -475,6 +520,172 @@ def _normalize_surface(surface: str) -> str:
     text = surface.replace("\\", "/")
     parts = [p for p in text.split("/") if p not in ("", ".")]
     return "/".join(parts).casefold()
+
+
+def _surface_exists(surface: str, tree_roots: list[Path]) -> bool:
+    """Return whether a safe relative surface exists below any tree root.
+
+    Before: ``surface`` is the raw path text from a DAG and ``tree_roots`` are
+        candidate repository roots.
+    During: rejects absolute, drive-qualified, parent-traversing, and blank
+        paths, then probes the raw path spelling below each root.
+    After: returns ``True`` only when one probe exists; filesystem errors count
+        as non-existence and never escape this helper.
+    """
+    parts = _surface_relative_parts(surface)
+    if parts is None:
+        return False
+
+    return any(_surface_exists_under_root(root, parts) for root in tree_roots)
+
+
+def _surface_relative_parts(surface: str) -> tuple[str, ...] | None:
+    """Return safe relative path parts, or ``None`` for an unsafe surface.
+
+    Before: ``surface`` is the raw path text from a DAG.
+    During: parses both slash styles and rejects blank, absolute, drive-based,
+        parent-traversing, and empty paths.
+    After: returns the original parsed parts only when the path is safe.
+    """
+    if not surface.strip():
+        return None
+    parsed = PureWindowsPath(surface)
+    if parsed.drive or parsed.root or ".." in parsed.parts or not parsed.parts:
+        return None
+    return parsed.parts
+
+
+def _surface_exists_under_root(root: Path, parts: tuple[str, ...]) -> bool:
+    """Probe one raw surface path under one root, treating OSError as absent."""
+    try:
+        return root.joinpath(*parts).exists()
+    except OSError:
+        return False
+
+
+def _surface_root_is_dir(root: Path) -> bool:
+    """Return whether a tree root is a directory without leaking OSError."""
+    try:
+        return root.is_dir()
+    except OSError:
+        return False
+
+
+def _surface_error_missing(group_id: Any, surface: str) -> str:
+    """Build the WOT-2026-041v error for an unmarked missing surface."""
+    return (
+        f"grupo '{group_id}': shared_surfaces '{surface}' no existe en las "
+        "raices indicadas; corregir la ruta o marcarla en "
+        "surfaces_to_create (WOT-2026-041v)"
+    )
+
+
+def _surface_error_existing_mark(group_id: Any, surface: str) -> str:
+    """Build the WOT-2026-041v error for a stale creation marker."""
+    return (
+        f"grupo '{group_id}': surfaces_to_create '{surface}' ya existe; "
+        "corregir la ruta o quitar la marca de surfaces_to_create "
+        "(WOT-2026-041v)"
+    )
+
+
+def _surface_group_records(
+    groups: list[Any],
+) -> tuple[list[tuple[Any, list[str], list[str]]], list[str]]:
+    """Collect valid surface fields and malformed-field errors from groups."""
+    errors: list[str] = []
+    records: list[tuple[Any, list[str], list[str]]] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        gid = group.get("id")
+        raw_shared = group.get("shared_surfaces")
+        if raw_shared is None:
+            continue
+        if not isinstance(raw_shared, list):
+            errors.append(
+                f"grupo '{gid}': 'shared_surfaces' debe ser una lista, "
+                f"no {type(raw_shared).__name__}"
+            )
+            continue
+
+        shared = [surface for surface in raw_shared if isinstance(surface, str)]
+        for idx, surface in enumerate(raw_shared):
+            if not isinstance(surface, str):
+                errors.append(
+                    f"grupo '{gid}': shared_surfaces[{idx}] debe ser texto, "
+                    f"no {type(surface).__name__}"
+                )
+        raw_create = group.get("surfaces_to_create")
+        markers = (
+            raw_create
+            if isinstance(raw_create, list)
+            and all(isinstance(surface, str) for surface in raw_create)
+            else []
+        )
+        records.append((gid, shared, markers))
+    return records, errors
+
+
+def _surface_existence_errors(
+    records: list[tuple[Any, list[str], list[str]]],
+    tree_roots: list[Path],
+) -> list[str]:
+    """Build missing-surface and stale-creation-marker errors."""
+    existing_shared = {
+        _normalize_surface(surface)
+        for _, shared, _ in records
+        for surface in shared
+        if _surface_exists(surface, tree_roots)
+    }
+    marked = {
+        _normalize_surface(surface) for _, _, markers in records for surface in markers
+    }
+    errors: list[str] = []
+    for gid, shared, _ in records:
+        for surface in shared:
+            normalized = _normalize_surface(surface)
+            if not _surface_exists(surface, tree_roots) and normalized not in marked:
+                errors.append(_surface_error_missing(gid, surface))
+    for gid, _, markers in records:
+        for surface in markers:
+            normalized = _normalize_surface(surface)
+            if _surface_relative_parts(surface) is None:
+                errors.append(
+                    f"grupo '{gid}': surfaces_to_create '{surface}' debe ser "
+                    "relativa a la raiz, sin '..' (WOT-2026-041v)"
+                )
+            elif _surface_exists(surface, tree_roots) or normalized in existing_shared:
+                errors.append(_surface_error_existing_mark(gid, surface))
+    return errors
+
+
+def errors_surface_existence(data: dict[str, Any], tree_roots: list[Path]) -> list[str]:
+    """Validate DAG surfaces against one or more repository roots.
+
+    Before: ``data`` is a parsed DAG and ``tree_roots`` are the motor and
+        destino roots supplied by the caller.
+    During: checks root directories, collects valid shared surfaces and
+        creation markers, then compares them by normalized form while probing
+        the raw spelling on disk.
+    After: returns all blocking existence/marker errors without raising for
+        malformed group surface fields.
+    """
+    root_errors = [
+        f"--tree-root no es una carpeta: {root}"
+        for root in tree_roots
+        if not _surface_root_is_dir(root)
+    ]
+    if root_errors:
+        return root_errors
+
+    groups = data.get("groups")
+    if not isinstance(groups, list):
+        return []
+
+    records, errors = _surface_group_records(groups)
+    errors.extend(_surface_existence_errors(records, tree_roots))
+    return errors
 
 
 def _errors_surface_overlap(groups: list[dict[str, Any]]) -> list[str]:
@@ -1411,6 +1622,17 @@ def main(argv: list[str] | None = None) -> int:
             "usa --flight-plans-dir)."
         ),
     )
+    parser.add_argument(
+        "--tree-root",
+        action="append",
+        type=Path,
+        default=None,
+        help=(
+            "Raiz de arbol a comprobar para shared_surfaces; se repite para "
+            "pasar el motor y el destino. Se usa antes de ejecutar el plan: "
+            "al cerrar, lo marcado ya existe. Se ignora con --flight-plans-dir."
+        ),
+    )
 
     # WOT-2026-062c: when --flight-plans-dir is used, dag_path is not required.
     # Provide a dummy value so argparse doesn't reject the call.
@@ -1433,6 +1655,8 @@ def main(argv: list[str] | None = None) -> int:
         return data
 
     errors = validate_dag(data)
+    if args.tree_root is not None:
+        errors.extend(errors_surface_existence(data, args.tree_root))
     errors.extend(_freshness_errors(args.live_backlog, data, args.as_of))
     errors.extend(_pair_completeness_errors(args.dag_path))
     warnings = _head_sha_warnings(args.head_sha, data)
