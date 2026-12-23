@@ -5239,6 +5239,56 @@ def test_wot_2026_232e_d01_materialized_real_latido_has_parity(tmp_path, capsys,
     assert "parity-check: OK" in out
 
 
+@pytest.mark.parametrize(
+    ("role", "case"),
+    [
+        ("coordinadora", "duplicado"),
+        ("coordinadora", "version 9"),
+        ("supervisora", "duplicado"),
+        ("supervisora", "version 9"),
+    ],
+)
+def test_wot_2026_387k_tick_duplicado_u_otra_version_falla(
+    tmp_path, capsys, monkeypatch, role, case
+):
+    """Before: la copia real pasa; During: muta tick duplicado o VERSION 9.
+    After: ambos mutantes dan rc 1 con el diagnostico literal de bloque ausente o duplicado.
+    """
+    monkeypatch.delenv("FLIGHT_ROSTER_PATH", raising=False)
+    template, actual, _ = _materialized_real_template(tmp_path, "LATIDO_PLANTILLA.md")
+
+    rc, out = run(_parity_argv(template, actual, role=role), capsys)
+    assert rc == 0
+    assert "parity-check: OK" in out
+
+    opening, closing = chk._TICK_BLOCK_MARKERS[role]
+    text = actual.read_text(encoding="utf-8")
+    assert text.count(opening) == 1
+    assert text.count(closing) == 1
+    start = text.index(opening)
+    end = text.index(closing, start) + len(closing)
+    block = text[start:end]
+
+    if case == "duplicado":
+        assert text.count(block) == 1
+        mutated = text + "\n" + block
+    else:
+        new_opening = re.sub(r"VERSION: \d+", "VERSION: 9", opening)
+        new_closing = re.sub(r"VERSION: \d+", "VERSION: 9", closing)
+        assert text.count(opening) == 1
+        assert text.count(closing) == 1
+        mutated = text.replace(opening, new_opening, 1).replace(closing, new_closing, 1)
+    actual.write_text(mutated, encoding="utf-8")
+
+    rc, out = run(_parity_argv(template, actual, role=role), capsys)
+    assert rc == 1
+    assert "parity-check: VIOLACION" in out
+    assert (
+        f"[{role}] bloque de tick distinto o ausente: "
+        f"bloque de tick ausente o duplicado para {role}"
+    ) in out
+
+
 def test_wot_2026_232e_realistic_values_do_not_create_phantom_step(tmp_path, capsys):
     """Los valores con espacios y ``CADENCIA_MIN=15`` no rompen la paridad."""
     template, actual, values = _materialized_real_template(
