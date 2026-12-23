@@ -1343,6 +1343,43 @@ _EXPECTED_SKIP_CAUSES = {
     ],
     "run_pilares_views_fresh_check": ["NO_MEDIDO"],
 }
+_EXPECTED_MEASURED_GREENS = {
+    "run_agent_write_enforced_check": 1,
+    "run_arranque_budget_check": 1,
+    "run_arranques_index_check": 1,
+    "run_audit_skips_check": 1,
+    "run_backlog_contract_check": 1,
+    "run_backlog_debt_ownership_check": 1,
+    "run_backlog_live_landed_check": 1,
+    "run_batch_run_accounting_check": 1,
+    "run_builder_prompt_obligations_check": 1,
+    "run_closeout_reconciliation_check": 1,
+    "run_collaboration_state_clean_check": 1,
+    "run_contract_formation_check": 1,
+    "run_contract_reconcile_check": 1,
+    "run_destination_pii_check": 1,
+    "run_distributable_planning_check": 1,
+    "run_ensemble_profile_catalog_check": 1,
+    "run_flight_plan_collision_check": 1,
+    "run_flight_plans_index_check": 1,
+    "run_ghost_ticket_ids_check": 1,
+    "run_gov_rounds_adjudication_check": 1,
+    "run_guard_wiring_orphan_check": 1,
+    "run_handoff_state_sha_check": 1,
+    "run_landed_evidence_shape_check": 1,
+    "run_launch_prompt_paths_check": 1,
+    "run_loop_execution_check": 1,
+    "run_motor_destination_integration_check": 1,
+    "run_pilares_views_fresh_check": 1,
+    "run_prompt_line_budget_check": 1,
+    "run_prompt_wired_invocations_check": 1,
+    "run_seal_staleness_check": 1,
+    "run_sibling_audit_check": 1,
+    "run_sibling_commit_parity_check": 1,
+    "run_state_integrity_check": 1,
+    "run_workspace_contract_formation_check": 1,
+    "run_principal_freshness_check": 3,
+}
 
 _SKIP_CAUSE_VALUES = {"NO_MEDIDO", "SIN_MATERIA"}
 _DYNAMIC_SKIP_CAUSE_FUNCTIONS = {
@@ -1357,10 +1394,14 @@ _SKIP_CAUSE_GUIDANCE = (
 )
 
 
-def _prepush_checkresult_calls() -> list[tuple[str, ast.Call]]:
+def _prepush_checkresult_calls(source: str | None = None) -> list[tuple[str, ast.Call]]:
     """Return every production CheckResult call with its enclosing function."""
-    source_path = Path(__file__).resolve().parents[1] / "scripts" / "prepush_check.py"
-    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    if source is None:
+        source_path = (
+            Path(__file__).resolve().parents[1] / "scripts" / "prepush_check.py"
+        )
+        source = source_path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
     functions = [
         node
         for node in ast.walk(tree)
@@ -1393,6 +1434,44 @@ def _prepush_checkresult_calls() -> list[tuple[str, ast.Call]]:
 def _keyword(call: ast.Call, name: str) -> ast.keyword | None:
     """Return a named keyword from a CheckResult call, if present."""
     return next((keyword for keyword in call.keywords if keyword.arg == name), None)
+
+
+def _measured_green_failures(calls: list[tuple[str, ast.Call]]) -> list[str]:
+    """Report measured-green CheckResult counts that differ from the map."""
+    measured_lines: dict[str, list[int]] = {}
+    for function_name, call in calls:
+        passed = _keyword(call, "passed")
+        skipped = _keyword(call, "skipped")
+        passed_is_true = (
+            passed is not None
+            and isinstance(passed.value, ast.Constant)
+            and passed.value.value is True
+        )
+        skipped_is_false = (
+            skipped is not None
+            and isinstance(skipped.value, ast.Constant)
+            and skipped.value.value is False
+        )
+        if passed_is_true and (skipped is None or skipped_is_false):
+            measured_lines.setdefault(function_name, []).append(call.lineno)
+
+    guidance = (
+        "si es un salto, declara `skipped=True` y `skip_cause`; "
+        "si es un verde tras medir, cambia su numero en "
+        "`_EXPECTED_MEASURED_GREENS`"
+    )
+    failures = []
+    for function_name in sorted(set(_EXPECTED_MEASURED_GREENS) | set(measured_lines)):
+        expected = _EXPECTED_MEASURED_GREENS.get(function_name, 0)
+        found_lines = measured_lines.get(function_name, [])
+        if len(found_lines) == expected:
+            continue
+        lines = ", ".join(str(line) for line in found_lines) or "ninguna"
+        failures.append(
+            f"funcion {function_name}: esperada={expected}, "
+            f"encontrada={len(found_lines)}, lineas de codigo={lines}; {guidance}"
+        )
+    return failures
 
 
 def _map_cause_value(value: ast.AST) -> str:
@@ -1505,6 +1584,74 @@ class TestSkipCauseContract:
                 )
 
         assert not failures, "\n".join(failures)
+
+    def test_081e_e01_measured_green_map_matches_real_source(self) -> None:
+        """The measured-green map matches every production CheckResult site."""
+        assert _measured_green_failures(_prepush_checkresult_calls()) == []
+
+    def test_081e_e02_unmapped_measured_green_reports_both_remedies(self) -> None:
+        """An unmapped early measured green reports both contract remedies."""
+        source_path = (
+            Path(__file__).resolve().parents[1] / "scripts" / "prepush_check.py"
+        )
+        source = source_path.read_text(encoding="utf-8")
+        source += """
+
+def _synthetic_081e_e02_early_return():
+    return CheckResult(passed=True, output="")
+"""
+
+        failures = _measured_green_failures(_prepush_checkresult_calls(source))
+
+        assert len(failures) == 1
+        assert "_synthetic_081e_e02_early_return" in failures[0]
+        assert "skip_cause" in failures[0]
+        assert "_EXPECTED_MEASURED_GREENS" in failures[0]
+
+    def test_081e_e02_skipped_false_measured_green_is_counted(self) -> None:
+        """A literal skipped=False measured green is part of the measured map."""
+        source_path = (
+            Path(__file__).resolve().parents[1] / "scripts" / "prepush_check.py"
+        )
+        source = source_path.read_text(encoding="utf-8")
+        source += """
+
+def _synthetic_081e_e02_skipped_false():
+    return CheckResult(passed=True, skipped=False, output="")
+"""
+
+        failures = _measured_green_failures(_prepush_checkresult_calls(source))
+
+        assert len(failures) == 1
+        assert "_synthetic_081e_e02_skipped_false" in failures[0]
+        assert "skip_cause" in failures[0]
+        assert "_EXPECTED_MEASURED_GREENS" in failures[0]
+
+    def test_081e_e03_missing_measured_green_is_reported(self) -> None:
+        """Removing a mapped production function reports its zero count."""
+        source_path = (
+            Path(__file__).resolve().parents[1] / "scripts" / "prepush_check.py"
+        )
+        source = source_path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        target = next(
+            node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "run_agent_write_enforced_check"
+        )
+        lines = source.splitlines(keepends=True)
+        source_without_target = "".join(
+            [*lines[: target.lineno - 1], *lines[target.end_lineno :]]
+        )
+
+        failures = _measured_green_failures(
+            _prepush_checkresult_calls(source_without_target)
+        )
+
+        assert len(failures) == 1
+        assert "run_agent_write_enforced_check" in failures[0]
+        assert "encontrada=0" in failures[0]
 
     def test_suite_regression_without_last_run_is_no_medido(
         self, tmp_path: Path
