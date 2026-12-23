@@ -2972,6 +2972,8 @@ def _loop_accreditation_failures(
     per_commit_loop: dict[str, str] | None = None,
     per_commit_phase: dict[str, str] | None = None,
     per_commit_authority: dict[str, str] | None = None,
+    motor_root: Path | None = None,
+    veredictos: list[dict] | None = None,
 ) -> list[dict]:
     """WOT-2026-059b: veredictos de acreditacion por commit (reparto de ciclomatica).
 
@@ -3004,9 +3006,36 @@ def _loop_accreditation_failures(
             loop_id=loop_map.get(sha),
             phase=phase_map.get(sha),
             delivery_authority=authority_map.get(sha),
+            git_root=motor_root,
         )
+        if veredictos is not None:
+            veredictos.extend(verdicts)
         failures.extend(v for v in verdicts if not v["ok"])
     return failures
+
+
+def _loop_equivalence_output(veredictos: list[dict]) -> list[str]:
+    """Formatea las lineas de equivalencia para el informe prepush.
+
+    Before: ``veredictos`` son resultados de auditoria, verdes o rojos.
+    During: delega el formato canonico y anade dos espacios de informe.
+    After: devuelve solo lineas equivalentes, sin modificar los veredictos.
+    """
+    try:
+        from scripts.check_loop_execution import equivalence_lines
+    except ImportError:
+        from check_loop_execution import (  # type: ignore[no-redef]
+            equivalence_lines,
+        )
+    lines: list[str] = []
+    for verdict in veredictos:
+        lines.extend(
+            f"  {line}"
+            for line in equivalence_lines(
+                verdict.get("commit_sha", ""), verdict.get("equivalentes", [])
+            )
+        )
+    return lines
 
 
 def run_loop_execution_check(project_root: Path) -> CheckResult:
@@ -3176,6 +3205,14 @@ def run_loop_execution_check(project_root: Path) -> CheckResult:
             is_blocking=True,
         )
 
+    veredictos: list[dict] = []
+    motor_root: Path | None = None
+    try:
+        from runtime.motor_link import resolve_motor_root
+
+        motor_root = resolve_motor_root(project_root)
+    except Exception:
+        motor_root = None
     failures = _loop_accreditation_failures(
         project_root,
         commit_shas,
@@ -3183,6 +3220,8 @@ def run_loop_execution_check(project_root: Path) -> CheckResult:
         per_commit_loop,
         per_commit_phase,
         per_commit_authority,
+        motor_root,
+        veredictos,
     )
     if failures:
         detail = "\n".join(
@@ -3190,6 +3229,7 @@ def run_loop_execution_check(project_root: Path) -> CheckResult:
             f"lentes distintas {v['distinct_backends']}"
             for v in failures
         )
+        equivalence_detail = _loop_equivalence_output(veredictos)
         return CheckResult(
             name=name,
             passed=False,
@@ -3199,6 +3239,7 @@ def run_loop_execution_check(project_root: Path) -> CheckResult:
                 "Cada commit exige >=N rondas con backend_key DISTINTO y un "
                 "challenge_nonce emitido FUERA antes de la ronda. El bucle es una "
                 "barrera, no una norma (WOT-2026-040b/055q): esto ABORTA el cierre."
+                + ("\n" + "\n".join(equivalence_detail) if equivalence_detail else "")
             ),
             is_blocking=True,
         )
@@ -3213,12 +3254,14 @@ def run_loop_execution_check(project_root: Path) -> CheckResult:
         f"  - grupo {loop_key or '(sin loop_id)'}: {len(shas)} commit(s) {shas}"
         for loop_key, shas in groups.items()
     ]
+    equivalence_detail = _loop_equivalence_output(veredictos)
     return CheckResult(
         name=name,
         passed=True,
         output=(
             f"{len(commit_shas)} commit(s) con fan-out de gobierno ejecutado.\n"
             + "\n".join(group_lines)
+            + ("\n" + "\n".join(equivalence_detail) if equivalence_detail else "")
         ),
         is_blocking=False,
     )

@@ -339,15 +339,69 @@ def _target_line(
     return res.lines[0], 0, res.detail
 
 
-def _audit_line(project_root: Path, line: str) -> tuple[str, list[dict]]:
-    """Audita UNA linea con las funciones de prepush. Devuelve `(tip, fallos)`."""
+def _audit_line(
+    project_root: Path,
+    line: str,
+    motor_root: Path | None = None,
+    veredictos: list[dict] | None = None,
+) -> tuple[str, list[dict]]:
+    """Audita UNA linea con las funciones de prepush y propaga el motor.
+
+    Before: ``line`` es un target parseable y ``motor_root`` puede ser None.
+    During: delega la auditoria y recoge todos los veredictos opcionalmente.
+    After: devuelve ``(tip, fallos)`` manteniendo la firma consumida externamente.
+    """
     from scripts import prepush_check as pp
 
     shas, dtype, loop, _src, _decl, phase, auth = pp._parse_loop_execution_targets(line)
     failures = pp._loop_accreditation_failures(
-        project_root, shas, dtype, loop, phase, auth
+        project_root,
+        shas,
+        dtype,
+        loop,
+        phase,
+        auth,
+        motor_root,
+        veredictos,
     )
     return shas[0], failures
+
+
+def _append_equivalence_lines(lines: list[str], veredictos: list[dict]) -> list[str]:
+    """Anade al final las equivalencias aun no impresas, sin duplicarlas.
+
+    Before: ``lines`` es la salida de una rama posterior a la auditoria.
+    During: agrega lineas canonicas que no aparecen ya en la salida.
+    After: devuelve una lista nueva y deja ``lines`` intacta.
+    """
+    from scripts.check_loop_execution import equivalence_lines
+
+    result = list(lines)
+    existing = set(result)
+    for verdict in veredictos:
+        for line in equivalence_lines(
+            verdict.get("commit_sha", ""), verdict.get("equivalentes", [])
+        ):
+            if line not in existing:
+                result.append(line)
+                existing.add(line)
+    return result
+
+
+def _family_equivalence_lines(commit_sha: str, records: list[dict]) -> list[str]:
+    """Formatea la trazabilidad de equivalencias de las lentes de familia.
+
+    Before: ``records`` son lentes contadas y pueden llevar ``equivalent_of``.
+    During: genera una linea por origen y backend y elimina duplicados.
+    After: devuelve lineas ordenadas sin tocar los registros.
+    """
+    result: list[str] = []
+    for record in records:
+        result.extend(
+            f"EQUIVALENCIA {commit_sha} <- {source}: {record['backend_key']}"
+            for source in record.get("equivalent_of", [])
+        )
+    return sorted(set(result))
 
 
 def _run_review_level(  # noqa: C901
@@ -607,25 +661,37 @@ def integrate(  # noqa: C901
         return rc_t, [f"{'NO VERIFICABLE' if rc_t == 2 else 'FAIL'} {why}"]
     if f"delivery_authority={_WRAPPER_AUTHORITY}" not in line.split():
         return 1, [f"FAIL {ticket} no declara delivery_authority={_WRAPPER_AUTHORITY}"]
-    tip, failures = _audit_line(project_root, line)
+    veredictos: list[dict] = []
+    tip, failures = _audit_line(project_root, line, motor_root, veredictos)
     if tip != cand:
-        return 1, [
-            f"FAIL el tip {tip[:12]} no es el candidato {cand[:12]}: hay commits sin auditar"
-        ]
+        return 1, _append_equivalence_lines(
+            [
+                f"FAIL el tip {tip[:12]} no es el candidato {cand[:12]}: hay commits sin auditar"
+            ],
+            veredictos,
+        )
     if failures:
         detail = [
             f"  {v['commit_sha']}: {len(v['distinct_backends'])}/{v['min_distinct']}"
             for v in failures
         ]
-        return 1, [f"FAIL audit del bucle en rojo para {ticket}", *detail]
+        return 1, _append_equivalence_lines(
+            [f"FAIL audit del bucle en rojo para {ticket}", *detail], veredictos
+        )
     family_lines: list[str] = []
     if not attest:
-        family_rc, family_lines = check_family(ticket, tip, project_root, motor_root)
+        family_rc, family_lines = check_family(
+            ticket,
+            tip,
+            project_root,
+            motor_root,
+            any(v.get("equivalentes") for v in veredictos),
+        )
         if family_rc != 0:
-            return family_rc, family_lines
+            return family_rc, _append_equivalence_lines(family_lines, veredictos)
         views_rc, views_lines = check_pilares_views(motor_root)
         if views_rc != 0:
-            return views_rc, views_lines
+            return views_rc, _append_equivalence_lines(views_lines, veredictos)
     classification = None
     if not attest:
         review_base = merge_base if cherry_pick else head
@@ -641,18 +707,24 @@ def integrate(  # noqa: C901
         gitleaks_decision = ticket_window_gitleaks_gate(motor_root, since)
         if gitleaks_decision.reason == "gitleaks-findings":
             detail = gitleaks_decision.detail or "sin detalle reproducible"
-            return 1, [
-                "FAIL hallazgo de gitleaks en la ventana del ticket",
-                f"  {detail}",
-            ]
+            return 1, _append_equivalence_lines(
+                [
+                    "FAIL hallazgo de gitleaks en la ventana del ticket",
+                    f"  {detail}",
+                ],
+                veredictos,
+            )
         if not (
             gitleaks_decision.allowed and gitleaks_decision.reason == "gitleaks-clean"
         ):
             detail = gitleaks_decision.detail or "sin detalle reproducible"
-            return 2, [
-                f"NO VERIFICABLE gate de gitleaks ({gitleaks_decision.reason})",
-                f"  {detail}",
-            ]
+            return 2, _append_equivalence_lines(
+                [
+                    f"NO VERIFICABLE gate de gitleaks ({gitleaks_decision.reason})",
+                    f"  {detail}",
+                ],
+                veredictos,
+            )
     # --attest queda fuera del alcance de este ticket: no se escanea (NO VERIFICADO).
     finish_rc, finish_lines = _finish(
         ticket,
@@ -665,7 +737,9 @@ def integrate(  # noqa: C901
         merge_base if cherry_pick else None,
         prev_level,
     )
-    return finish_rc, [*finish_lines, *family_lines]
+    return finish_rc, _append_equivalence_lines(
+        [*finish_lines, *family_lines], veredictos
+    )
 
 
 def parse_ficha_models(text: str) -> dict[str, tuple[str, str]]:
@@ -746,6 +820,7 @@ def check_family(  # noqa: C901
     candidate: str,
     project_root: Path | None,
     motor_root: Path,
+    equivalencias: bool = True,
 ) -> tuple[int, list[str]]:
     """Comprueba c-13 para las lentes contadas del commit candidato.
 
@@ -803,7 +878,12 @@ def check_family(  # noqa: C901
             return 2, [f"NO VERIFICABLE familia {ticket}: {reason}"]
         from scripts.ensemble_dispatch import MODEL_FAMILY_MAP
 
-        records = counted_lenses_for_commit(project_root, candidate_sha)
+        records = counted_lenses_for_commit(
+            project_root,
+            candidate_sha,
+            git_root=motor_root,
+            equivalencias=equivalencias,
+        )
         if not records:
             return 2, [f"NO VERIFICABLE familia {ticket}: cero lentes contadas"]
         author_family = model_family(*declarations["autor"], MODEL_FAMILY_MAP)
@@ -821,12 +901,17 @@ def check_family(  # noqa: C901
     ) as exc:
         return 2, [f"NO VERIFICABLE familia {ticket}: {exc}"]
     violations = family_violations(author_family, reviewer_family, lenses)
+    equivalence_detail = _family_equivalence_lines(candidate_sha, records)
     if violations:
         return 1, [
             f"FAIL familia {ticket}: {len(violations)} violacion(es)",
             *violations,
+            *equivalence_detail,
         ]
-    return 0, [f"OK familia {ticket} {len(lenses)} lentes contadas"]
+    return 0, [
+        f"OK familia {ticket} {len(lenses)} lentes contadas",
+        *equivalence_detail,
+    ]
 
 
 def _cwd_toplevel() -> Path:

@@ -236,6 +236,7 @@ def _validate(args: argparse.Namespace) -> int:  # noqa: C901 - ordered contract
     """Validate the target retro in ordered fail-closed steps."""
 
     causes: list[str] = []
+    equivalence_detail: list[str] = []
     try:
         bitacora = _resolve_bitacora(args.project_root, args.bitacora)
         lines = bitacora.read_text(encoding="utf-8").splitlines()
@@ -333,6 +334,14 @@ def _validate(args: argparse.Namespace) -> int:  # noqa: C901 - ordered contract
             if not isinstance(verdicts, list) or not verdicts:
                 raise ValueError("lista de veredictos vacia")
             verdict = verdicts[0]
+            formatter = getattr(module, "equivalence_lines", None)
+            if isinstance(verdict, dict) and callable(formatter):
+                matching = [
+                    item
+                    for item in verdict.get("equivalentes", [])
+                    if isinstance(item, dict) and item.get("nonce") == nonce
+                ]
+                equivalence_detail = formatter(corte.group(1), matching)
             per_nonce = verdict.get("per_nonce") if isinstance(verdict, dict) else None
             if not isinstance(per_nonce, list):
                 raise ValueError("per_nonce ausente")
@@ -385,11 +394,13 @@ def _validate(args: argparse.Namespace) -> int:  # noqa: C901 - ordered contract
         )
     ]
     if causes:
-        return _result(causes, warnings)
+        return _result(causes, [*warnings, *equivalence_detail])
     if corte is None:
         return _result(["corte ausente/invalido"])
     print(f"HEAD_AT_RETRO motor={corte.group(1)} destino={corte.group(2)}")
     print(f"K_CUT motor={corte.group(1)} destino={corte.group(2)}")
+    for line in equivalence_detail:
+        print(line)
     print("VERDICT: GREEN")
     return 0
 

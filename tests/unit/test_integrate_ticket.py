@@ -344,46 +344,50 @@ def _non_ff_world(
 
 
 def _write_family_evidence(
-    destino: Path, sha: str, lenses: list[tuple[str, str]]
+    destino: Path,
+    sha: str,
+    lenses: list[tuple[str, str]],
+    *,
+    loop_id: str | None = None,
+    nonce: str = "N-FAMILY",
+    append: bool = False,
 ) -> None:
     ensemble = destino / ".agent" / "runtime" / "ensemble"
     ensemble.mkdir(parents=True, exist_ok=True)
     family_keys = tuple(
         dict.fromkeys((*EVIDENCE_BACKEND_KEYS, "BA08", "BA09", "BA150", "BA151"))
     )
-    rows = [
-        {
+    rows = []
+    for index, (backend, model) in enumerate(lenses):
+        row = {
             "event": "ronda",
             "commit_sha": sha,
-            "backend_key": (
-                family_keys[index] if index < len(family_keys) else f"BA{index:02d}"
-            ),
+            "backend_key": family_keys[index]
+            if index < len(family_keys)
+            else f"BA{index:02d}",
             "backend": backend,
             "model": model,
-            "challenge_nonce": "N-FAMILY",
+            "challenge_nonce": nonce,
             "ts": _TS_ROUND,
             "output_chars": 100,
             "evidencia": "veredicto",
         }
-        for index, (backend, model) in enumerate(lenses)
-    ]
-    (ensemble / "scorecard.jsonl").write_text(
-        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
-    )
-    (ensemble / "emitted_nonces.jsonl").write_text(
-        json.dumps(
-            {
-                "ts": _TS_EMIT,
-                "issued_before_ts": _TS_EMIT,
-                "commit_sha": sha,
-                "loop_id": "L-FAMILY",
-                "challenge_nonce": "N-FAMILY",
-                "issuer_backend_key": "BA01",
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+        if loop_id is not None:
+            row["loop_id"] = loop_id
+        rows.append(row)
+    emission = {
+        "ts": _TS_EMIT,
+        "issued_before_ts": _TS_EMIT,
+        "commit_sha": sha,
+        "loop_id": loop_id if loop_id is not None else "L-FAMILY",
+        "challenge_nonce": nonce,
+        "issuer_backend_key": "BA01",
+    }
+    mode = "a" if append else "w"
+    with (ensemble / "scorecard.jsonl").open(mode, encoding="utf-8") as handle:
+        handle.write("".join(json.dumps(row) + "\n" for row in rows))
+    with (ensemble / "emitted_nonces.jsonl").open(mode, encoding="utf-8") as handle:
+        handle.write(json.dumps(emission) + "\n")
 
 
 def _family_world(tmp_path: Path, lenses: list[tuple[str, str]]) -> World:
@@ -394,6 +398,225 @@ def _family_world(tmp_path: Path, lenses: list[tuple[str, str]]) -> World:
     )
     _write_family_evidence(w.destino, w.tip, lenses)
     return w
+
+
+def _eq_world(tmp_path: Path) -> tuple[World, str]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    world = _world(tmp_path, evidence=False)
+    base = _commit(world.motor, "README.md", "# base\n", "WOT-2026-901a: base")
+    _git(world.cand, "checkout", "-q", "-B", "s", base)
+    source = _commit(world.cand, "src/x.py", "x = 1\n", f"{TICKET}: cambio")
+    branch_base = _commit(world.motor, "docs/otro.md", "otro\n", "WOT-2026-902b: otro")
+    _git(world.cand, "checkout", "-q", "-B", "candidate", branch_base)
+    subprocess.run(
+        ["git", "-C", str(world.cand), "cherry-pick", source],
+        capture_output=True,
+        check=True,
+    )
+    tip = _git(world.cand, "rev-parse", "HEAD")
+    return World(world.motor, world.cand, world.destino, branch_base, tip), source
+
+
+BUENAS = [
+    ("nan_api", "deepseek-v4-flash"),
+    ("kilo", "nan/glm5.3-flash"),
+]
+MALAS = [
+    ("nan_api", "deepseek-v4-flash"),
+    ("codex", "gpt-5.6-luna"),
+]
+LOOP = "L-FAMILY"
+
+
+def test_246e_e05_integrate_por_equivalencia(tmp_path):
+    world, source = _eq_world(tmp_path)
+    _write_family_evidence(world.destino, source, BUENAS, loop_id=LOOP, nonce="N-S")
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0
+    assert lines[0].startswith("OK integrate")
+    for key in EVIDENCE_BACKEND_KEYS:
+        line = f"EQUIVALENCIA {world.tip} <- {source}: {key}"
+        assert lines.count(line) == 1
+    assert _git(world.motor, "rev-parse", "HEAD") == world.tip
+    assert it.receipt_path(world.destino, world.tip).is_file()
+
+
+def test_246e_e05_attest_por_equivalencia(tmp_path):
+    world, source = _eq_world(tmp_path)
+    _write_family_evidence(world.destino, source, BUENAS, loop_id=LOOP, nonce="N-S")
+    subprocess.run(
+        ["git", "-C", str(world.motor), "merge", "--ff-only", "candidate"],
+        capture_output=True,
+        check=True,
+    )
+    rc, lines = it.integrate(
+        TICKET, "candidate", world.destino, world.motor, attest=True
+    )
+    assert rc == 0
+    assert lines[0].startswith("OK attest")
+    for key in EVIDENCE_BACKEND_KEYS:
+        line = f"EQUIVALENCIA {world.tip} <- {source}: {key}"
+        assert lines.count(line) == 1
+
+
+def test_246e_e05_check_family_por_equivalencia(tmp_path, capsys):
+    world, source = _eq_world(tmp_path)
+    _write_family_evidence(world.destino, source, BUENAS, loop_id=LOOP, nonce="N-S")
+    rc = it.main(
+        [
+            "--ticket",
+            TICKET,
+            "--candidate",
+            "candidate",
+            "--project-root",
+            str(world.destino),
+            "--motor-root",
+            str(world.motor),
+            "--check-family",
+        ]
+    )
+    lines = capsys.readouterr().out.splitlines()
+    assert rc == 0
+    assert lines[0] == f"OK familia {TICKET} 2 lentes contadas"
+    for key in EVIDENCE_BACKEND_KEYS:
+        line = f"EQUIVALENCIA {world.tip} <- {source}: {key}"
+        assert lines.count(line) == 1
+
+
+def test_246e_e05_integrate_en_rojo_imprime_la_equivalencia(tmp_path):
+    world, source = _eq_world(tmp_path)
+    _write_family_evidence(world.destino, source, BUENAS[:1], loop_id=LOOP, nonce="N-S")
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 1
+    assert lines[0].startswith("FAIL audit")
+    assert (
+        lines.count(f"EQUIVALENCIA {world.tip} <- {source}: {EVIDENCE_BACKEND_KEYS[0]}")
+        == 1
+    )
+    assert _git(world.motor, "rev-parse", "HEAD") == world.base
+    assert not it.receipt_path(world.destino, world.tip).exists()
+
+
+def test_246e_e04_familia_del_autor_en_s_se_rechaza(tmp_path):
+    world, source = _eq_world(tmp_path)
+    _write_family_evidence(world.destino, source, MALAS, loop_id=LOOP, nonce="N-S")
+    family_rc, family_lines = it.check_family(
+        TICKET, "candidate", world.destino, world.motor
+    )
+    assert family_rc == 1
+    assert any("autor" in line for line in family_lines)
+    assert any("EQUIVALENCIA" in line for line in family_lines)
+    rc, _lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 1
+    assert _git(world.motor, "rev-parse", "HEAD") == world.base
+
+
+def test_246e_e06_dos_loops_no_cuentan(tmp_path):
+    world, source = _eq_world(tmp_path)
+    _write_family_evidence(
+        world.destino, source, BUENAS, loop_id=LOOP, nonce="N-FAMILY"
+    )
+    _write_family_evidence(
+        world.destino,
+        source,
+        BUENAS,
+        loop_id="OTRO",
+        nonce="N-OTRO",
+        append=True,
+    )
+    family_rc, family_lines = it.check_family(
+        TICKET, "candidate", world.destino, world.motor
+    )
+    assert family_rc == 2
+    assert any("cero lentes contadas" in line for line in family_lines)
+    assert not any("EQUIVALENCIA" in line for line in family_lines)
+    rc, _lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 1
+
+
+def test_246e_t_acreditado_solo_ignora_la_familia_de_s(tmp_path):
+    world, source = _eq_world(tmp_path)
+    _write_family_evidence(world.destino, world.tip, BUENAS, loop_id=LOOP, nonce="N-T")
+    _write_family_evidence(
+        world.destino, source, MALAS, loop_id=LOOP, nonce="N-S", append=True
+    )
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0
+    assert not any("EQUIVALENCIA" in line for line in lines)
+
+
+def test_246e_check_family_suelto_suma_las_de_s(tmp_path):
+    world, source = _eq_world(tmp_path)
+    _write_family_evidence(world.destino, world.tip, BUENAS, loop_id=LOOP, nonce="N-T")
+    _write_family_evidence(
+        world.destino, source, MALAS, loop_id=LOOP, nonce="N-S", append=True
+    )
+    rc_with, _lines_with = it.check_family(
+        TICKET, "candidate", world.destino, world.motor
+    )
+    rc_without, _lines_without = it.check_family(
+        TICKET, "candidate", world.destino, world.motor, False
+    )
+    assert rc_with == 1
+    assert rc_without == 0
+
+
+@pytest.mark.parametrize("lenses", [BUENAS, MALAS], ids=["buenas", "malas"])
+def test_246e_e06_check_family_igual_que_emitida_sobre_t(tmp_path, lenses):
+    world, source = _eq_world(tmp_path)
+    _write_family_evidence(world.destino, source, lenses, loop_id=LOOP, nonce="N-S")
+    source_rc, source_lines = it.check_family(
+        TICKET, "candidate", world.destino, world.motor
+    )
+    _write_family_evidence(world.destino, world.tip, lenses, loop_id=LOOP, nonce="N-T")
+    target_rc, target_lines = it.check_family(
+        TICKET, "candidate", world.destino, world.motor
+    )
+
+    def without_equivalence(lines):
+        return [line for line in lines if "EQUIVALENCIA" not in line]
+
+    assert source_rc == target_rc
+    assert without_equivalence(source_lines) == without_equivalence(target_lines)
+
+
+@pytest.mark.parametrize(
+    "lenses", [BUENAS, BUENAS[:1], MALAS], ids=["buenas", "una", "malas"]
+)
+def test_246e_e06_integrate_igual_que_emitida_sobre_t(tmp_path, lenses):
+    source_world, source = _eq_world(tmp_path / "s")
+    _write_family_evidence(
+        source_world.destino, source, lenses, loop_id=LOOP, nonce="N-S"
+    )
+    source_rc, source_lines = it.integrate(
+        TICKET, "candidate", source_world.destino, source_world.motor
+    )
+    target_world, _target_source = _eq_world(tmp_path / "t")
+    _write_family_evidence(
+        target_world.destino, target_world.tip, lenses, loop_id=LOOP, nonce="N-T"
+    )
+    target_rc, target_lines = it.integrate(
+        TICKET, "candidate", target_world.destino, target_world.motor
+    )
+    assert source_rc == target_rc
+    assert source_lines[0].split()[:2] == target_lines[0].split()[:2]
+
+
+def test_246e_e01_audit_line_usa_la_raiz_recibida(tmp_path):
+    world, source = _eq_world(tmp_path)
+    _write_family_evidence(world.destino, source, BUENAS, loop_id=LOOP, nonce="N-S")
+    line = f"{world.tip} code phase=MANAGER_REVIEW delivery_authority=repo_motor"
+    assert it._audit_line(world.destino, line, world.motor) == (world.tip, [])
+    _tip, failures = it._audit_line(world.destino, line)
+    assert len(failures) == 1
+
+
+def test_246e_sin_equivalencia_no_la_nombra(tmp_path):
+    world, _source = _eq_world(tmp_path)
+    _write_family_evidence(world.destino, world.tip, BUENAS, loop_id=LOOP, nonce="N-T")
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0
+    assert not any("EQUIVALENCIA" in line for line in lines)
 
 
 def test_check_family_cli_accepts_distinct_families_and_rejects_author_mutant(

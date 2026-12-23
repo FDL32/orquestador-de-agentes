@@ -25,13 +25,19 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from prepush_check import run_loop_execution_check  # noqa: E402
+from prepush_check import (  # noqa: E402
+    CheckResult,
+    _loop_accreditation_failures,
+    run_loop_execution_check,
+)
 
 
 COMMIT = "a" * 40
@@ -212,6 +218,51 @@ def _make_motor_repo(root: Path) -> str:
     return out.stdout.strip()
 
 
+def _make_equivalent_motor(root: Path) -> tuple[str, str]:
+    """Repo real con S y T equivalentes sobre una base que cambio otro fichero."""
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(
+        ["git", "-C", str(root), "config", "user.email", "test@localhost"], check=True
+    )
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "test"], check=True)
+
+    def commit(message: str) -> str:
+        subprocess.run(["git", "-C", str(root), "add", "--all"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", message], check=True)
+        return subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    (root / "change.txt").write_text("old\n", encoding="utf-8")
+    (root / "other.txt").write_text("a\n", encoding="utf-8")
+    base = commit("WOT-2026-901a: base")
+    subprocess.run(
+        ["git", "-C", str(root), "checkout", "-qb", "source", base], check=True
+    )
+    (root / "change.txt").write_text("new\n", encoding="utf-8")
+    source = commit("WOT-2026-246e: change")
+    subprocess.run(
+        ["git", "-C", str(root), "checkout", "-q", "-b", "target", base], check=True
+    )
+    (root / "other.txt").write_text("b\n", encoding="utf-8")
+    commit("WOT-2026-902b: other")
+    subprocess.run(
+        ["git", "-C", str(root), "cherry-pick", source],
+        capture_output=True,
+        check=True,
+    )
+    target = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return source, target
+
+
 def _link_motor(dest: Path, motor: Path) -> Path:
     """Escribe el motor_destination_link.json que `resolve_motor_root` lee."""
     cfg = dest / ".agent" / "config"
@@ -220,6 +271,104 @@ def _link_motor(dest: Path, motor: Path) -> Path:
         json.dumps({"motor_root": str(motor)}), encoding="utf-8"
     )
     return dest
+
+
+def _eq_prepush(tmp_path, donde, backends) -> tuple[CheckResult, str, str]:
+    motor = tmp_path / "motor"
+    source, target = _make_equivalent_motor(motor)
+    dest = _link_motor(tmp_path / "dest", motor)
+    if donde not in {"s", "t"}:
+        raise ValueError(f"donde invalido: {donde}")
+    commit = source if donde == "s" else target
+    rounds = [
+        {**_round_row(backend, commit=commit), "loop_id": "L900"}
+        for backend in backends
+    ]
+    _build_destination(
+        dest,
+        targets=f"{target} documentation loop=L900\n",
+        rounds=rounds,
+        emitted=[_emitted_row(commit=commit)],
+    )
+    return run_loop_execution_check(dest), source, target
+
+
+def test_246e_e05_prepush_verde_imprime_la_equivalencia(tmp_path):
+    result, source, target = _eq_prepush(tmp_path, "s", ["BA10", "BA11"])
+    assert result.passed is True
+    assert result.skipped is False
+    for backend in ("BA10", "BA11"):
+        line = f"EQUIVALENCIA {target} <- {source}: {backend}"
+        assert result.output.count(line) == 1
+
+
+def test_246e_e05_prepush_rojo_imprime_la_equivalencia(tmp_path):
+    result, source, target = _eq_prepush(tmp_path, "s", ["BA10"])
+    assert result.passed is False
+    assert result.is_blocking is True
+    assert f"EQUIVALENCIA {target} <- {source}: BA10" in result.output
+
+
+def test_246e_e05_prepush_sin_equivalencia_no_la_nombra(tmp_path):
+    result, _source, _target = _eq_prepush(tmp_path, "t", ["BA10", "BA11"])
+    assert result.passed is True
+    assert "EQUIVALENCIA" not in result.output
+
+
+@pytest.mark.parametrize("backends", [["BA10", "BA11"], ["BA10"]], ids=["dos", "una"])
+def test_246e_e06_prepush_igual_que_emitida_sobre_t(tmp_path, backends):
+    source_result, _source, source_target = _eq_prepush(
+        tmp_path / "source-world", "s", backends
+    )
+    target_result, _target_source, target_target = _eq_prepush(
+        tmp_path / "target-world", "t", backends
+    )
+
+    def normalized(result, target):
+        lines = [
+            line.replace(target, "<T>")
+            for line in result.output.splitlines()
+            if "EQUIVALENCIA" not in line
+        ]
+        return "\n".join(lines)
+
+    assert source_result.passed == target_result.passed
+    assert source_result.is_blocking == target_result.is_blocking
+    assert source_result.skipped == target_result.skipped
+    assert normalized(source_result, source_target) == normalized(
+        target_result, target_target
+    )
+
+
+def test_246e_loop_accreditation_failures_solo_devuelve_fallos(tmp_path):
+    result, source, target = _eq_prepush(tmp_path, "s", ["BA10", "BA11"])
+    assert result.passed is True
+    verdicts = []
+    failures = _loop_accreditation_failures(
+        tmp_path / "dest",
+        [target],
+        {target: "documentation"},
+        motor_root=tmp_path / "motor",
+        veredictos=verdicts,
+    )
+    assert failures == []
+    assert verdicts[0]["equivalentes"][0]["commit_sha"] == source
+
+
+def test_246e_loop_accreditation_failures_usa_la_raiz_recibida(tmp_path):
+    _result, _source, target = _eq_prepush(tmp_path, "s", ["BA10", "BA11"])
+    empty_motor = tmp_path / "empty-motor"
+    subprocess.run(["git", "init", "-q", str(empty_motor)], check=True)
+    verdicts = []
+    failures = _loop_accreditation_failures(
+        tmp_path / "dest",
+        [target],
+        {target: "documentation"},
+        motor_root=empty_motor,
+        veredictos=verdicts,
+    )
+    assert len(failures) == 1
+    assert failures[0].get("equivalentes") == []
 
 
 def test_targets_citing_unresolvable_sha_fail_closed(tmp_path):

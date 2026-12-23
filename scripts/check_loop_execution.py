@@ -87,6 +87,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -94,9 +95,12 @@ from pathlib import Path
 
 
 MOTOR_ROOT = Path(__file__).resolve().parent.parent
+if str(MOTOR_ROOT) not in sys.path:
+    sys.path.insert(0, str(MOTOR_ROOT))
 if str(MOTOR_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(MOTOR_ROOT / "scripts"))
 
+from bus.ticket_id import TICKET_ID_PATTERN, TICKET_ID_RE  # noqa: E402
 from ensemble_dispatch import (  # noqa: E402
     _read_scorecard,
     load_motor_config,
@@ -1198,27 +1202,485 @@ def counted_lens_records(
         deduplica por terna y ordena de forma determinista.
     After: devuelve las lentes contadas; no escribe ni altera las entradas.
     """
-    records = {
-        (row.get("backend"), row.get("model"), row.get("backend_key"))
+    valid_rows = [
+        row
         for row in structurally_valid_rounds(
             scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
         )
         if is_substantive(row)
-    }
-    return [
-        {"backend": backend, "model": model, "backend_key": backend_key}
-        for backend, model, backend_key in sorted(
-            records,
-            key=lambda item: tuple(
-                (value is not None, value if isinstance(value, str) else "")
-                for value in item
-            ),
-        )
     ]
+    records: dict[tuple[object, object, object], set[str]] = {}
+    for row in valid_rows:
+        key = (row.get("backend"), row.get("model"), row.get("backend_key"))
+        origin = row.get("equivalent_of")
+        records.setdefault(key, set()).update(
+            {origin} if isinstance(origin, str) and origin else set()
+        )
+    result: list[dict] = []
+    for backend, model, backend_key in sorted(
+        records,
+        key=lambda item: tuple(
+            (value is not None, value if isinstance(value, str) else "")
+            for value in item
+        ),
+    ):
+        record = {"backend": backend, "model": model, "backend_key": backend_key}
+        origins = records[(backend, model, backend_key)]
+        if origins and not any(
+            not isinstance(row.get("equivalent_of"), str)
+            for row in valid_rows
+            if (row.get("backend"), row.get("model"), row.get("backend_key"))
+            == (backend, model, backend_key)
+        ):
+            record["equivalent_of"] = sorted(origins)
+        result.append(record)
+    return result
+
+
+def _git_bytes(root: Path, args: list[str], stdin: bytes | None = None) -> bytes | None:
+    """Ejecuta Git sin identidad de repositorio y devuelve stdout en bytes.
+
+    Before: ``root`` es una raiz Git candidata y ``args`` no contiene opciones
+        de shell.
+    During: ejecuta una unica orden con timeout y el entorno de Git aislado.
+    After: devuelve stdout solo con rc cero; cualquier fallo se representa con
+        ``None`` y nunca escapa al auditor.
+    """
+    try:
+        from scripts.prefix_resolver import _git_env_without_repo_identity
+
+        completed = subprocess.run(  # noqa: S603
+            [  # noqa: S607
+                "git",
+                "-C",
+                str(root),
+                "--no-replace-objects",
+                *args,
+            ],
+            input=stdin,
+            capture_output=True,
+            timeout=60,
+            check=False,
+            env=_git_env_without_repo_identity(),
+        )
+    except (ImportError, OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+def _batch_record(raw: bytes, offset: int) -> tuple[int, list[bytes], bytes] | None:
+    """Consume un registro de ``cat-file --batch`` desde ``offset``.
+
+    Before: ``raw`` contiene la salida batch y ``offset`` apunta a una cabecera.
+    During: valida el tamano declarado y salta el separador del objeto.
+    After: devuelve nuevo offset, cabecera y cuerpo, o ``None`` si esta truncado.
+    """
+    end = raw.find(b"\n", offset)
+    if end < 0:
+        return None
+    header = raw[offset:end].split()
+    offset = end + 1
+    if len(header) < 3:
+        return offset, header, b""
+    try:
+        size = int(header[2])
+    except ValueError:
+        return None
+    if size < 0 or offset + size > len(raw):
+        return None
+    body_end = offset + size
+    next_offset = body_end + (raw[body_end : body_end + 1] == b"\n")
+    return next_offset, header, raw[offset:body_end]
+
+
+def _read_commits(root: Path, shas: list[str]) -> dict[str, tuple[list[str], str]]:
+    """Lee padres y asunto de varios commits con una sola lectura batch.
+
+    Before: ``shas`` contiene referencias sin espacios y ``root`` es un repo.
+    During: consume cada objeto ``cat-file --batch`` por el tamaño declarado y
+        solo acepta objetos commit con cabecera y mensaje UTF-8 legibles.
+    After: devuelve ``sha -> (padres, asunto)``; objetos ausentes o truncados
+        quedan fuera sin lanzar.
+    """
+    if not shas:
+        return {}
+    payload = b"".join(f"{sha}\n".encode("ascii", errors="ignore") for sha in shas)
+    raw = _git_bytes(root, ["cat-file", "--batch"], payload)
+    if raw is None:
+        return {}
+    result: dict[str, tuple[list[str], str]] = {}
+    offset = 0
+    for requested in shas:
+        record = _batch_record(raw, offset)
+        if record is None:
+            break
+        offset, header, body = record
+        if len(header) < 3 or header[1] != b"commit":
+            continue
+        try:
+            text = body.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        headers, separator, message = text.partition("\n\n")
+        if not separator:
+            continue
+        parents = [
+            line.split(" ", 1)[1]
+            for line in headers.splitlines()
+            if line.startswith("parent ") and len(line.split(" ", 1)[1]) == 40
+        ]
+        result[requested] = (parents, message.splitlines()[0] if message else "")
+    return result
+
+
+def _ancestor_subjects(root: Path, parent: str) -> list[str] | None:
+    """Devuelve los asuntos de la historia empezando en ``parent``.
+
+    Before: ``parent`` es un SHA40 de commit.
+    During: ejecuta ``rev-list --format=%s`` y empareja cada cabecera commit con
+        su linea de asunto, admitiendo asuntos vacios.
+    After: lista ordenada de asuntos o ``None`` si la salida no es legible.
+    """
+    raw = _git_bytes(root, ["rev-list", "--format=%s", parent])
+    if raw is None:
+        return None
+    lines = raw.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    subjects: list[str] = []
+    index = 0
+    while index < len(lines):
+        if not re.fullmatch(rb"commit [0-9a-f]{40}", lines[index]):
+            return None
+        if index + 1 >= len(lines):
+            return None
+        subjects.append(lines[index + 1].decode("utf-8", errors="replace"))
+        index += 2
+    return subjects
+
+
+def _diff_signature(root: Path, parent: str, sha: str) -> bytes | None:
+    """Obtiene la salida raw exacta del diff-tree de un commit.
+
+    Before: ``parent`` y ``sha`` identifican commits en ``root``.
+    During: ejecuta el formato de diff-tree fijado por el contrato, sin
+        renombrados ni abreviaturas.
+    After: devuelve bytes no vacios o ``None`` si Git falla o no hay cambios.
+    """
+    raw = _git_bytes(
+        root,
+        [
+            "diff-tree",
+            "--no-commit-id",
+            "-r",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            parent,
+            sha,
+        ],
+    )
+    return raw if raw else None
+
+
+def _commit_ticket(subject: str) -> str | None:
+    """Extrae el ID del ticket que inicia exactamente un asunto de commit.
+
+    Before: ``subject`` es la primera linea del mensaje de commit.
+    During: aplica el patron canonico seguido de dos puntos y espacio.
+    After: devuelve el ID original o ``None`` si el prefijo no casa.
+    """
+    match = re.match(rf"^({TICKET_ID_PATTERN}): ", subject)
+    return match.group(1) if match else None
+
+
+def _subject_mentions_ticket(subject: str, ticket_id: str) -> bool:
+    """Comprueba un ID completo en el asunto, sin casar prefijos parciales.
+
+    Before: ``subject`` es solo el asunto y ``ticket_id`` un ID canonico.
+    During: extrae IDs con ``TICKET_ID_RE`` y compara en mayusculas.
+    After: devuelve si aparece el ID completo, sin mirar el cuerpo.
+    """
+    return ticket_id.upper() in {
+        value.upper() for value in TICKET_ID_RE.findall(subject.upper())
+    }
+
+
+def _commit_is_equivalent(
+    root: Path,
+    commits: dict[str, tuple[list[str], str]],
+    sha: str,
+    ticket_id: str,
+    target_diff: bytes,
+) -> bool:
+    """Comprueba la historia local y el diff de un candidato equivalente.
+
+    Before: ``commits`` proviene de una lectura batch y ``target_diff`` es la
+        firma raw de T.
+    During: valida ticket, padre, ancestros y firma del candidato S.
+    After: devuelve ``True`` solo si todas las condiciones son satisfechas.
+    """
+    parents, subject = commits.get(sha, ([], ""))
+    if _commit_ticket(subject) != ticket_id or len(parents) != 1:
+        return False
+    parent_subjects = _ancestor_subjects(root, parents[0])
+    if parent_subjects is None or not parent_subjects:
+        return False
+    if not TICKET_ID_RE.findall(parent_subjects[0]):
+        return False
+    if any(_subject_mentions_ticket(item, ticket_id) for item in parent_subjects):
+        return False
+    return _diff_signature(root, parents[0], sha) == target_diff
+
+
+def equivalent_commits(
+    git_roots: tuple[Path, ...] | list[Path], commit_sha: str, candidates: list[str]
+) -> list[str]:
+    """Encuentra commits de otro checkout con el mismo cambio y ticket.
+
+    Before: ``commit_sha`` y candidatos son referencias potenciales; las raices
+        se prueban en orden y pueden ser el motor y el destino.
+    During: resuelve objetos con una sola lectura batch por raiz, valida ticket,
+        padres, historia no repetida y la firma raw del diff.
+    After: devuelve candidatos equivalentes ordenados; ante cualquier duda,
+        repositorio shallow o fallo de Git devuelve una lista vacia.
+    """
+    sha_re = re.compile(r"[0-9a-f]{40}")
+    if not sha_re.fullmatch(commit_sha):
+        return []
+    clean = sorted(
+        {candidate for candidate in candidates if sha_re.fullmatch(candidate)}
+    )
+    clean = [candidate for candidate in clean if candidate != commit_sha]
+    if not clean:
+        return []
+    for root in git_roots:
+        commits = _read_commits(root, [commit_sha, *clean])
+        target = commits.get(commit_sha)
+        if target is None:
+            continue
+        parents, subject = target
+        ticket_id = _commit_ticket(subject)
+        if ticket_id is None or len(parents) != 1:
+            return []
+        eligible_candidates = [
+            candidate
+            for candidate in clean
+            if candidate in commits
+            and _commit_ticket(commits[candidate][1]) == ticket_id
+            and len(commits[candidate][0]) == 1
+        ]
+        if not eligible_candidates:
+            return []
+        if (
+            _git_bytes(root, ["rev-parse", "--is-shallow-repository"]) or b""
+        ).strip() != b"false":
+            return []
+        target_ancestors = _ancestor_subjects(root, parents[0])
+        target_diff = _diff_signature(root, parents[0], commit_sha)
+        if (
+            target_ancestors is None
+            or not target_ancestors
+            or not TICKET_ID_RE.findall(target_ancestors[0])
+            or any(
+                _subject_mentions_ticket(item, ticket_id) for item in target_ancestors
+            )
+            or target_diff is None
+        ):
+            return []
+        return [
+            candidate
+            for candidate in eligible_candidates
+            if _commit_is_equivalent(root, commits, candidate, ticket_id, target_diff)
+        ]
+    return []
+
+
+def _equivalent_evidence(
+    scorecard_rows: list[dict],
+    emitted: list[dict],
+    *,
+    commit_sha: str,
+    git_roots: tuple[Path, ...] | list[Path],
+    loop_id: str | None = None,
+) -> tuple[list[dict], list[dict], dict[str, str]]:
+    """Proyecta evidencia de commits equivalentes sin mutar sus entradas.
+
+    Before: filas y emisiones son lecturas append-only y ``commit_sha`` es T.
+    During: valida colisiones de nonce, homogeneidad de loop cuando no se pasa
+        ``loop_id`` y copia rondas/emisiones de cada S con ``equivalent_of``.
+        Una emision huerfana se copia sin nonce para excluirla del recuento pero
+        conservar su ``issuer_backend_key`` como emisor no elegible.
+    After: devuelve solo filas, emisiones y mapa nonce->S anadidos; sin cambios
+        en las listas recibidas ni en disco.
+    """
+    rows = [row for row in scorecard_rows if isinstance(row, dict)]
+    emissions = [row for row in emitted if isinstance(row, dict)]
+    candidates = [
+        row.get("commit_sha")
+        for row in [*rows, *emissions]
+        if isinstance(row.get("commit_sha"), str)
+    ]
+    sources = equivalent_commits(git_roots, commit_sha, candidates)
+    if not sources:
+        return [], [], {}
+    round_rows, source_nonces, own_nonces = _equivalence_nonce_sets(
+        rows, emissions, sources, commit_sha
+    )
+    valid_sources = _non_colliding_sources(sources, source_nonces, own_nonces)
+    if loop_id is None and not _single_loop(rows, sources, commit_sha):
+        return [], [], {}
+    if not any(round_rows[source] for source in valid_sources):
+        return [], [], {}
+    added_rows: list[dict] = []
+    added_emissions: list[dict] = []
+    nonce_sources: dict[str, str] = {}
+    for source in valid_sources:
+        rows_added, emissions_added, source_map = _project_source_evidence(
+            source,
+            round_rows[source],
+            emissions,
+            commit_sha,
+        )
+        added_rows.extend(rows_added)
+        added_emissions.extend(emissions_added)
+        nonce_sources.update(source_map)
+    return added_rows, added_emissions, nonce_sources
+
+
+def _equivalence_nonce_sets(
+    rows: list[dict], emissions: list[dict], sources: list[str], commit_sha: str
+) -> tuple[dict[str, list[dict]], dict[str, set[str]], set[str]]:
+    """Agrupa rondas y nonces propios/de origen para detectar colisiones.
+
+    Before: ``rows`` y ``emissions`` son lecturas filtradas a objetos dict.
+    During: separa rondas por S y recoge nonces de S y de T.
+    After: devuelve agrupaciones nuevas, sin mutar evidencia.
+    """
+    round_rows = {
+        source: [
+            row
+            for row in rows
+            if row.get("commit_sha") == source and row.get("event", "ronda") == "ronda"
+        ]
+        for source in sources
+    }
+    source_nonces = {
+        source: {
+            nonce
+            for nonce in [
+                *(row.get("challenge_nonce") for row in round_rows[source]),
+                *(
+                    row.get("challenge_nonce")
+                    for row in emissions
+                    if row.get("commit_sha") == source
+                ),
+            ]
+            if isinstance(nonce, str) and nonce
+        }
+        for source in sources
+    }
+    own_nonces = {
+        row.get("challenge_nonce")
+        for row in [*rows, *emissions]
+        if row.get("commit_sha") == commit_sha
+        and isinstance(row.get("challenge_nonce"), str)
+        and row.get("challenge_nonce")
+    }
+    return round_rows, source_nonces, own_nonces
+
+
+def _non_colliding_sources(
+    sources: list[str], source_nonces: dict[str, set[str]], own_nonces: set[str]
+) -> list[str]:
+    """Descarta fuentes con nonce propio o compartido con otra fuente.
+
+    Before: los mapas de nonce estan agrupados por fuente equivalente.
+    During: marca colisiones T-S y S-S de forma determinista.
+    After: devuelve solo fuentes sin colision.
+    """
+    invalid = {source for source in sources if source_nonces[source] & own_nonces}
+    for index, first in enumerate(sources):
+        for second in sources[index + 1 :]:
+            if source_nonces[first] & source_nonces[second]:
+                invalid.update({first, second})
+    return [source for source in sources if source not in invalid]
+
+
+def _single_loop(rows: list[dict], sources: list[str], commit_sha: str) -> bool:
+    """Comprueba que las rondas proyectables tienen un unico loop declarado.
+
+    Before: ``rows`` contiene evidencia propia y candidata; ``sources`` son S.
+    During: recoge los ``loop_id`` de rondas de T y de todas las S.
+    After: devuelve ``True`` solo si hay un unico valor y ninguno falta.
+    """
+    loop_values = {
+        row.get("loop_id")
+        for row in rows
+        if row.get("commit_sha") in {*sources, commit_sha}
+        and row.get("event", "ronda") == "ronda"
+    }
+    return (
+        not any(value in {None, ""} for value in loop_values) and len(loop_values) <= 1
+    )
+
+
+def _project_source_evidence(
+    source: str,
+    source_rounds: list[dict],
+    emissions: list[dict],
+    commit_sha: str,
+) -> tuple[list[dict], list[dict], dict[str, str]]:
+    """Copia una fuente equivalente y conserva el veto de sus emisores.
+
+    Before: ``source_rounds`` son las rondas de S y ``emissions`` su ledger.
+    During: remapea filas, nonces validos y emisores huerfanos sobre T.
+    After: devuelve copias nuevas y el mapa nonce->S, sin mutar las entradas.
+    """
+    added_rows = [
+        {**row, "commit_sha": commit_sha, "equivalent_of": source}
+        for row in source_rounds
+    ]
+    round_nonces = {
+        row.get("challenge_nonce")
+        for row in source_rounds
+        if isinstance(row.get("challenge_nonce"), str) and row.get("challenge_nonce")
+    }
+    added_emissions: list[dict] = []
+    for emission in emissions:
+        if emission.get("commit_sha") != source:
+            continue
+        if emission.get("challenge_nonce") in round_nonces:
+            added_emissions.append(
+                {**emission, "commit_sha": commit_sha, "equivalent_of": source}
+            )
+        else:
+            # El emisor huerfano no autoriza nonce, pero conserva su veto.
+            added_emissions.append(
+                {
+                    **emission,
+                    "commit_sha": commit_sha,
+                    "challenge_nonce": None,
+                    "equivalent_of": source,
+                }
+            )
+    nonce_sources = {
+        row["challenge_nonce"]: source
+        for row in source_rounds
+        if isinstance(row.get("challenge_nonce"), str) and row.get("challenge_nonce")
+    }
+    return added_rows, added_emissions, nonce_sources
 
 
 def counted_lenses_for_commit(
-    project_root: Path, commit_sha: str, loop_id: str | None = None
+    project_root: Path,
+    commit_sha: str,
+    loop_id: str | None = None,
+    *,
+    git_root: Path | None = None,
+    equivalencias: bool = True,
 ) -> list[dict]:
     """Lee el scorecard real y devuelve las lentes contadas del commit.
 
@@ -1226,9 +1688,21 @@ def counted_lenses_for_commit(
     During: lee scorecard y nonces con sus helpers estrictos y delega en el
         mismo recuento que usa la barrera de ejecucion.
     After: devuelve una lista deduplicada de registros de lentes sin escribir.
+        Con ``equivalencias=False`` conserva el recuento exacto historico.
     """
     scorecard_rows, _sha = _read_scorecard(project_root)
     emitted = read_emitted_nonces(project_root)
+    if equivalencias:
+        roots = (git_root or MOTOR_ROOT, project_root)
+        added_rows, added_emissions, _nonce_sources = _equivalent_evidence(
+            scorecard_rows,
+            emitted,
+            commit_sha=commit_sha,
+            git_roots=roots,
+            loop_id=loop_id,
+        )
+        scorecard_rows = [*scorecard_rows, *added_rows]
+        emitted = [*emitted, *added_emissions]
     return counted_lens_records(
         scorecard_rows, emitted, commit_sha=commit_sha, loop_id=loop_id
     )
@@ -2178,7 +2652,8 @@ def audit_commit(
 
     El commit_sha se compara por prefijo NO: se exige match exacto del campo
     `commit_sha` que el receipt declara (la ENTRADA CLI se normaliza en
-    `resolve_input_commit_sha`; S1B item 1).
+    `resolve_input_commit_sha`; S1B item 1). La equivalencia de un rebase se
+    aplica fuera de esta funcion, proyectando copias sobre T antes de llamarla.
     """
     backends = distinct_execution_backends(
         scorecard_rows,
@@ -2325,7 +2800,136 @@ def summarize_loop_groups(
     return groups
 
 
-def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un auditor ya en el umbral
+def _audit_verdict_with_rows(
+    rows: list[dict],
+    emitted: list[dict],
+    *,
+    commit_sha: str,
+    loop_id: str | None,
+    plan: dict,
+    coverage_entry: dict | None,
+    coverage_key: str | None,
+    tickets: list[str],
+    exempt: bool,
+    policy_min: int,
+    deliverable_type: str | None,
+    min_distinct: int | None,
+    phase: str | None,
+    delivery_authority: str | None,
+    backend_labs: dict[str, str],
+    fallback_events: list[dict] | None,
+    config: dict,
+    require_destino_lens: bool,
+) -> dict:
+    """Calcula un veredicto con evidencia propia o proyectada.
+
+    Before: ``rows`` y ``emitted`` son la evidencia a contar; ``plan`` y el
+        resto de metadatos ya se calcularon exclusivamente desde T.
+    During: ejecuta el pipeline canonico de auditoria, elegibilidad, reservas,
+        ambito de destino y deuda.
+    After: devuelve un veredicto sin escribir ni modificar las listas recibidas.
+    """
+    destination_lens_ok = has_substantive_destination_lens(
+        rows, emitted, commit_sha=commit_sha, loop_id=loop_id
+    )
+    verdict = audit_commit(
+        rows,
+        emitted,
+        commit_sha=commit_sha,
+        min_distinct=plan["applied_min"],
+        loop_id=loop_id,
+        backend_labs=backend_labs,
+        fallback_events=fallback_events,
+        config=config,
+    )
+    if plan["eligible"] is not None:
+        reason_map = apply_eligible_reasons(coverage_entry or {}, plan["removed"])
+        reserve = None
+        if _declares_reserve(coverage_entry):
+            reserve = reserve_activation(
+                rows,
+                emitted,
+                coverage_entry,
+                config,
+                commit_sha=commit_sha,
+                loop_id=loop_id,
+            )
+            reason_map = {**_reserve_reason_map(coverage_entry, config), **reason_map}
+        apply_eligibility(
+            verdict,
+            plan["eligible"],
+            reason_map,
+            reserve["by_nonce"] if reserve else None,
+        )
+        if reserve is not None:
+            _stamp_reserve(verdict, coverage_entry, reserve)
+    if plan["block_reason"] is not None:
+        verdict["ok"] = False
+        verdict["coverage_error"] = plan["block_reason"]
+    if require_destino_lens and not destination_lens_ok:
+        verdict["ok"] = False
+    verdict.update(
+        {
+            "loop_id": loop_id,
+            "deliverable_type": deliverable_type,
+            "policy_min": policy_min,
+            "min_aplicado": plan["applied_min"],
+            "min_origen": plan["min_origen"],
+            "coverage_key": coverage_key,
+            "coverage_source": COVERAGE_SOURCE_LABEL if coverage_key else None,
+            "eligible_declared": (
+                sorted(coverage_entry["backend_keys"])
+                if coverage_entry is not None
+                else None
+            ),
+            "eligible_effective": (
+                sorted(plan["eligible"]) if plan["eligible"] is not None else None
+            ),
+            "declared_removed": plan["removed"],
+            "tickets": tickets,
+            "exempt": exempt,
+            "override": min_distinct,
+            "override_below_policy": plan["override_below_policy"],
+            "phase": phase,
+            "delivery_authority": delivery_authority,
+        }
+    )
+    # WOT-2026-143a: deuda historica declarada por SHA40 exacto. Solo levanta
+    # un FALLO (nunca altera un OK) y queda NOMBRADA en el veredicto.
+    debt = historic_debt_ficha(commit_sha)
+    verdict["debt"] = debt
+    verdict["debt_waived"] = debt is not None and not verdict["ok"]
+    if verdict["debt_waived"]:
+        verdict["ok"] = True
+    return verdict
+
+
+def _equivalence_records(verdict: dict, nonce_sources: dict[str, str]) -> list[dict]:
+    """Resume las equivalencias cuyos backends sobrevivieron elegibilidad.
+
+    Before: ``verdict`` ya paso ``apply_eligibility`` y el mapa nonce->S es local.
+    During: conserva solo nonces con backend keys contadas.
+    After: devuelve entradas ordenadas para recibo y salida, sin mutar el veredicto.
+    """
+    by_nonce = {
+        entry.get("nonce"): entry
+        for entry in verdict.get("per_nonce", [])
+        if isinstance(entry, dict)
+    }
+    result: list[dict] = []
+    for nonce, source in sorted(
+        nonce_sources.items(), key=lambda item: (item[1], item[0])
+    ):
+        entry = by_nonce.get(nonce)
+        backend_keys = sorted(entry.get("backends") or []) if entry else []
+        if backend_keys:
+            result.append(
+                {"commit_sha": source, "nonce": nonce, "backend_keys": backend_keys}
+            )
+    return result
+
+
+def audit(
     project_root: Path,
     *,
     commit_shas: list[str],
@@ -2337,6 +2941,7 @@ def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un a
     config: dict | None = None,
     fallback_events: list[dict] | None = None,
     require_destino_lens: bool = False,
+    git_root: Path | None = None,
 ) -> list[dict]:
     """Veredicto por cada commit del vuelo, leyendo scorecard + emitted del destino.
 
@@ -2353,6 +2958,9 @@ def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un a
         `audit_commit` y, si hay cobertura valida, filtra a las claves elegibles
         (`apply_eligibility`). Cada veredicto lleva el receipt DoD 6
         (min_aplicado/min_origen/eligible/tickets/override).
+        La equivalencia de un rebase se intenta solo si el veredicto propio falla:
+        se valida en Git y sus filas se proyectan en memoria sobre T antes de
+        repetir el mismo pipeline.
     After: lista de veredictos por commit. NO imprime ni sale; el CLI formatea.
         Sin efectos de escritura.
     """
@@ -2375,23 +2983,13 @@ def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un a
     verdicts: list[dict] = []
     for sha in commit_shas:
         policy_min = min_distinct_for(deliverable_type)
-        rows_for_sha = [
+        own_rows = [
             r
             for r in scorecard_rows
             if isinstance(r, dict) and r.get("commit_sha") == sha
         ]
-        destination_lens_ok = has_substantive_destination_lens(
-            rows_for_sha,
-            emitted,
-            commit_sha=sha,
-            loop_id=loop_id,
-        )
         tickets = sorted(
-            {
-                t
-                for t in (r.get("ticket") for r in rows_for_sha)
-                if isinstance(t, str) and t
-            }
+            {t for t in (r.get("ticket") for r in own_rows) if isinstance(t, str) and t}
         )
         exempt = bool(
             coverage_entry
@@ -2409,75 +3007,57 @@ def audit(  # noqa: C901 - WOT-2026-055l anade un gate de ambito efectivo a un a
             min_distinct=min_distinct,
             policy_min=policy_min,
         )
-        verdict = audit_commit(
+        verdict = _audit_verdict_with_rows(
             scorecard_rows,
             emitted,
             commit_sha=sha,
-            min_distinct=plan["applied_min"],
             loop_id=loop_id,
+            plan=plan,
+            coverage_entry=coverage_entry,
+            coverage_key=coverage_key,
+            tickets=tickets,
+            exempt=exempt,
+            policy_min=policy_min,
+            deliverable_type=deliverable_type,
+            min_distinct=min_distinct,
+            phase=phase,
+            delivery_authority=delivery_authority,
             backend_labs=backend_labs,
             fallback_events=fallback_events,
             config=cfg,
+            require_destino_lens=require_destino_lens,
         )
-        if plan["eligible"] is not None:
-            reason_map = apply_eligible_reasons(coverage_entry or {}, plan["removed"])
-            reserve = None
-            if _declares_reserve(coverage_entry):
-                reserve = reserve_activation(
-                    scorecard_rows,
-                    emitted,
-                    coverage_entry,
-                    cfg,
+        nonce_sources: dict[str, str] = {}
+        if not verdict["ok"]:
+            added_rows, added_emissions, nonce_sources = _equivalent_evidence(
+                scorecard_rows,
+                emitted,
+                commit_sha=sha,
+                git_roots=(git_root or MOTOR_ROOT, project_root),
+                loop_id=loop_id,
+            )
+            if added_rows:
+                verdict = _audit_verdict_with_rows(
+                    [*scorecard_rows, *added_rows],
+                    [*emitted, *added_emissions],
                     commit_sha=sha,
                     loop_id=loop_id,
+                    plan=plan,
+                    coverage_entry=coverage_entry,
+                    coverage_key=coverage_key,
+                    tickets=tickets,
+                    exempt=exempt,
+                    policy_min=policy_min,
+                    deliverable_type=deliverable_type,
+                    min_distinct=min_distinct,
+                    phase=phase,
+                    delivery_authority=delivery_authority,
+                    backend_labs=backend_labs,
+                    fallback_events=fallback_events,
+                    config=cfg,
+                    require_destino_lens=require_destino_lens,
                 )
-                reason_map = {**_reserve_reason_map(coverage_entry, cfg), **reason_map}
-            apply_eligibility(
-                verdict,
-                plan["eligible"],
-                reason_map,
-                reserve["by_nonce"] if reserve else None,
-            )
-            if reserve is not None:
-                _stamp_reserve(verdict, coverage_entry, reserve)
-        if plan["block_reason"] is not None:
-            verdict["ok"] = False
-            verdict["coverage_error"] = plan["block_reason"]
-        if require_destino_lens and not destination_lens_ok:
-            verdict["ok"] = False
-        verdict.update(
-            {
-                "loop_id": loop_id,
-                "deliverable_type": deliverable_type,
-                "policy_min": policy_min,
-                "min_aplicado": plan["applied_min"],
-                "min_origen": plan["min_origen"],
-                "coverage_key": coverage_key,
-                "coverage_source": COVERAGE_SOURCE_LABEL if coverage_key else None,
-                "eligible_declared": (
-                    sorted(coverage_entry["backend_keys"])
-                    if coverage_entry is not None
-                    else None
-                ),
-                "eligible_effective": (
-                    sorted(plan["eligible"]) if plan["eligible"] is not None else None
-                ),
-                "declared_removed": plan["removed"],
-                "tickets": tickets,
-                "exempt": exempt,
-                "override": min_distinct,
-                "override_below_policy": plan["override_below_policy"],
-                "phase": phase,
-                "delivery_authority": delivery_authority,
-            }
-        )
-        # WOT-2026-143a: deuda historica declarada por SHA40 exacto. Solo levanta
-        # un FALLO (nunca altera un OK) y queda NOMBRADA en el veredicto.
-        debt = historic_debt_ficha(sha)
-        verdict["debt"] = debt
-        verdict["debt_waived"] = debt is not None and not verdict["ok"]
-        if verdict["debt_waived"]:
-            verdict["ok"] = True
+        verdict["equivalentes"] = _equivalence_records(verdict, nonce_sources)
         verdicts.append(verdict)
     return verdicts
 
@@ -2524,6 +3104,7 @@ def _receipt_view(v: dict) -> dict:
         "debt": v.get("debt"),
         "composicion": v.get("composicion"),
         "ok": v.get("ok"),
+        "equivalentes": v.get("equivalentes", []),
     }
     if v.get("reserve_policy") is not None:
         # WOT-2026-152t: SOLO con reserva declarada (aditivo: sin ella el recibo
@@ -2534,6 +3115,30 @@ def _receipt_view(v: dict) -> dict:
     if v.get("sustituciones"):
         receipt["sustituciones"] = v["sustituciones"]
     return receipt
+
+
+def equivalence_lines(commit_sha: str, equivalentes: list[dict]) -> list[str]:
+    """Formatea las equivalencias de un veredicto sin duplicar claves.
+
+    Before: ``equivalentes`` contiene entradas derivadas de la auditoria.
+    During: valida tipos, ordena claves y elimina lineas repetidas.
+    After: devuelve lineas estables sin efectos laterales.
+    """
+    lines: list[str] = []
+    seen: set[str] = set()
+    for entry in equivalentes:
+        source = entry.get("commit_sha")
+        nonce = entry.get("nonce")
+        if not isinstance(source, str) or not isinstance(nonce, str):
+            continue
+        for backend_key in sorted(entry.get("backend_keys") or []):
+            if not isinstance(backend_key, str):
+                continue
+            line = f"EQUIVALENCIA {commit_sha} <- {source}: {backend_key}"
+            if line not in seen:
+                seen.add(line)
+                lines.append(line)
+    return lines
 
 
 def resolve_input_commit_sha(project_root: Path, commit_sha: str) -> str:
@@ -2804,6 +3409,8 @@ def _print_verdict(v: dict) -> None:  # noqa: C901
             f"[loop-exec]   HUERFANO {o['nonce'][:12]}... "
             f"(loop={o['loop_id']}): {o['diagnosis']}"
         )
+    for line in equivalence_lines(v["commit_sha"], v.get("equivalentes", [])):
+        print(f"[loop-exec]   {line}")
 
 
 def _run_writer_model_mode(args: argparse.Namespace) -> int | None:

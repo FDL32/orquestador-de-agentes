@@ -68,6 +68,7 @@ def _copy_motor_runtime(root: Path) -> None:
     files = (
         "scripts/check_loop_execution.py",
         "scripts/ensemble_dispatch.py",
+        "scripts/prefix_resolver.py",
         "scripts/__init__.py",
         "scripts/flight/__init__.py",
         "scripts/flight/verify_user_authorization.py",
@@ -90,23 +91,25 @@ def _copy_motor_runtime(root: Path) -> None:
         shutil.copy2(source, target)
 
 
-def _round(dest: Path, sha: str, nonce: str, backend: str) -> None:
-    ed.append_scorecard(
-        dest,
-        {
-            "event": "ronda",
-            "commit_sha": sha,
-            "backend_key": backend,
-            "challenge_nonce": nonce,
-            "ts": "2099-01-01T00:00:00+00:00",
-            "nivel_gate_version": cle.LEVEL_GATE_VERSION,
-            "uso": "U4",
-            "nivel_max_uso": "medio",
-            "nivel_clave": "medio",
-            "peticion": None,
-            "techo": 7000,
-        },
-    )
+def _round(
+    dest: Path, sha: str, nonce: str, backend: str, *, loop_id: str | None = None
+) -> None:
+    row = {
+        "event": "ronda",
+        "commit_sha": sha,
+        "backend_key": backend,
+        "challenge_nonce": nonce,
+        "ts": "2099-01-01T00:00:00+00:00",
+        "nivel_gate_version": cle.LEVEL_GATE_VERSION,
+        "uso": "U4",
+        "nivel_max_uso": "medio",
+        "nivel_clave": "medio",
+        "peticion": None,
+        "techo": 7000,
+    }
+    if loop_id is not None:
+        row["loop_id"] = loop_id
+    ed.append_scorecard(dest, row)
 
 
 def _fixture(tmp_path: Path, *, target_backends: tuple[str, ...] = ("BA10", "BA11")):
@@ -200,6 +203,154 @@ def _run_direct(
         args.extend(["--bitacora", str(bitacora)])
     rc = retro.main(args)
     return rc
+
+
+def _eq_motor(tmp_path) -> tuple[Path, Path, str, str]:
+    motor, _base = _repo(tmp_path / "motor", "WOT-2026-901a: base")
+    base = _git(motor, "rev-parse", "HEAD").stdout.strip()
+    _git(motor, "checkout", "-qb", "s", base)
+    (motor / "change.txt").write_text("new\n", encoding="utf-8")
+    _git(motor, "add", "change.txt")
+    _git(motor, "commit", "-qm", "WOT-2026-777a: cambio")
+    source = _git(motor, "rev-parse", "HEAD").stdout.strip()
+    _git(motor, "checkout", "-q", "main")
+    (motor / "other.txt").write_text("other\n", encoding="utf-8")
+    _git(motor, "add", "other.txt")
+    _git(motor, "commit", "-qm", "WOT-2026-902b: otro")
+    branch_base = _git(motor, "rev-parse", "HEAD").stdout.strip()
+    _git(motor, "checkout", "-q", "-B", "candidate", branch_base)
+    _git(motor, "cherry-pick", source)
+    target = _git(motor, "rev-parse", "HEAD").stdout.strip()
+    destino, _destino_sha = _repo(tmp_path / "destino", "destino")
+    _copy_motor_runtime(motor)
+    return motor, destino, source, target
+
+
+def _eq_emit(dest: Path, sha: str, loop: str) -> str:
+    nonce, _created = ed.emit_nonce(
+        dest,
+        commit_sha=sha,
+        loop_id=loop,
+        issuer_role="orchestrator",
+        issuer_backend_key="BA01",
+    )
+    return nonce
+
+
+def test_246e_e05_p13_verde_imprime_la_equivalencia(tmp_path, capsys):
+    motor, destino, source, target = _eq_motor(tmp_path)
+    nonce = _eq_emit(destino, source, "UNI-2")
+    _round(destino, source, nonce, "BA10", loop_id="UNI-2")
+    _round(destino, source, nonce, "BA11", loop_id="UNI-2")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+    assert _run_direct(None, motor, destino, path, load_loop=False) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines.count(f"EQUIVALENCIA {target} <- {source}: BA10") == 1
+    assert lines.count(f"EQUIVALENCIA {target} <- {source}: BA11") == 1
+    assert next(line for line in reversed(lines) if line.strip()) == "VERDICT: GREEN"
+
+
+def test_246e_e05_p13_rojo_imprime_la_equivalencia(tmp_path, capsys):
+    motor, destino, source, target = _eq_motor(tmp_path)
+    nonce = _eq_emit(destino, source, "UNI-2")
+    _round(destino, source, nonce, "BA10", loop_id="UNI-2")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+    assert _run_direct(None, motor, destino, path, load_loop=False) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert f"EQUIVALENCIA {target} <- {source}: BA10" in lines
+    assert "1/2 lentes distintas" in "\n".join(lines)
+    assert next(line for line in reversed(lines) if line.strip()) == "VERDICT: FAIL"
+
+
+def test_246e_e06_p13_dos_loops_no_cuentan(tmp_path, capsys):
+    motor, destino, source, _target = _eq_motor(tmp_path)
+    nonce = _eq_emit(destino, source, "UNI-2")
+    _round(destino, source, nonce, "BA10", loop_id="UNI-2")
+    _round(destino, source, nonce, "BA11", loop_id="UNI-2")
+    other_nonce = _eq_emit(destino, source, "OTRO")
+    _round(destino, source, other_nonce, "BA12", loop_id="OTRO")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+    assert _run_direct(None, motor, destino, path, load_loop=False) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert not any("EQUIVALENCIA" in line for line in lines)
+
+
+@pytest.mark.parametrize("backends", [("BA10", "BA11"), ("BA10",)], ids=["dos", "una"])
+def test_246e_e06_p13_igual_que_emitida_sobre_t(tmp_path, capsys, backends):
+    motor_s, destino_s, source_s, _target_s = _eq_motor(tmp_path / "s")
+    nonce_s = _eq_emit(destino_s, source_s, "UNI-2")
+    for backend in backends:
+        _round(destino_s, source_s, nonce_s, backend, loop_id="UNI-2")
+    path_s = _log(destino_s, _old_section() + _emit(motor_s, destino_s, nonce_s))
+    rc_s = _run_direct(None, motor_s, destino_s, path_s, load_loop=False)
+    output_s = capsys.readouterr().out.splitlines()
+
+    motor_t, destino_t, _source_t, target_t = _eq_motor(tmp_path / "t")
+    nonce_t = _eq_emit(destino_t, target_t, "UNI-2")
+    for backend in backends:
+        _round(destino_t, target_t, nonce_t, backend, loop_id="UNI-2")
+    path_t = _log(destino_t, _old_section() + _emit(motor_t, destino_t, nonce_t))
+    rc_t = _run_direct(None, motor_t, destino_t, path_t, load_loop=False)
+    output_t = capsys.readouterr().out.splitlines()
+
+    def verdict_lines(lines):
+        return [
+            line
+            for line in lines
+            if line.startswith("FAIL:") or line.startswith("VERDICT:")
+        ]
+
+    assert rc_s == rc_t
+    assert verdict_lines(output_s) == verdict_lines(output_t)
+
+
+def test_246e_p13_solo_nombra_el_nonce_de_la_retro(tmp_path, capsys):
+    motor, destino, source, target = _eq_motor(tmp_path)
+    nonce_one = _eq_emit(destino, source, "UNI-2")
+    _round(destino, source, nonce_one, "BA10", loop_id="UNI-2")
+    nonce_two = _eq_emit(destino, source, "UNI-2")
+    _round(destino, source, nonce_two, "BA11", loop_id="UNI-2")
+    _round(destino, source, nonce_two, "BA12", loop_id="UNI-2")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce_one))
+    assert _run_direct(None, motor, destino, path, load_loop=False) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert f"EQUIVALENCIA {target} <- {source}: BA10" in lines
+    assert not any(
+        f"EQUIVALENCIA {target} <- {source}: {backend}" in lines
+        for backend in ("BA11", "BA12")
+    )
+
+
+def test_246e_p13_sin_equivalencia_no_la_nombra(tmp_path, capsys):
+    motor, destino, _source, target = _eq_motor(tmp_path)
+    nonce = _eq_emit(destino, target, "UNI-2")
+    _round(destino, target, nonce, "BA10", loop_id="UNI-2")
+    _round(destino, target, nonce, "BA11", loop_id="UNI-2")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+    assert _run_direct(None, motor, destino, path, load_loop=False) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert not any("EQUIVALENCIA" in line for line in lines)
+
+
+def test_246e_p13_motor_sin_equivalentes_no_falla(tmp_path, monkeypatch, capsys):
+    motor, destino, _source, target = _eq_motor(tmp_path)
+    nonce = _eq_emit(destino, target, "UNI-2")
+    _round(destino, target, nonce, "BA10", loop_id="UNI-2")
+    _round(destino, target, nonce, "BA11", loop_id="UNI-2")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    class LoopModule:
+        def audit(self, *args, **kwargs):
+            verdicts = cle.audit(*args, **kwargs)
+            return [
+                {key: value for key, value in verdict.items() if key != "equivalentes"}
+                for verdict in verdicts
+            ]
+
+    monkeypatch.setattr(retro, "_load_loop_execution", lambda _root: LoopModule())
+    assert _run_direct(monkeypatch, motor, destino, path, load_loop=False) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert next(line for line in reversed(lines) if line.strip()) == "VERDICT: GREEN"
 
 
 def _state(destino: Path, pipeline: str, data: dict) -> Path:

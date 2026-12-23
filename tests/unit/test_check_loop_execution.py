@@ -10,7 +10,9 @@ Fixtures REALISTAS: filas con la forma exacta que escribe `_record_round`
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -159,11 +161,17 @@ def test_counted_lenses_for_commit_uses_real_scorecard_and_emitted_nonce(tmp_pat
     ]
 
 
-def _emitted(nonce="N1", commit="abc", loop="L700", ts="2026-07-24T10:00:00+00:00"):
+def _emitted(
+    nonce="N1",
+    commit="abc",
+    loop="L700",
+    ts="2026-07-24T10:00:00+00:00",
+    issuer="BA01",
+):
     return {
         "ts": ts,
         "issuer_role": "orchestrator",
-        "issuer_backend_key": "BA01",
+        "issuer_backend_key": issuer,
         "issued_before_ts": ts,
         "commit_sha": commit,
         "loop_id": loop,
@@ -184,6 +192,761 @@ def _ronda(
     if loop_id is not None:
         row["loop_id"] = loop_id
     return row
+
+
+def test_246e_e01_lentes_de_s_cuentan_para_t(_eq_repo, tmp_path):
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    assert verdict["ok"] is True
+    assert verdict["distinct_backends"] == ["BA03", "BA07"]
+    assert verdict["equivalentes"] == [
+        {
+            "commit_sha": _eq_repo.sha["S"],
+            "nonce": "N-S",
+            "backend_keys": ["BA03", "BA07"],
+        }
+    ]
+
+
+def test_246e_e01_t_solo_en_el_checkout_recibido(_eq_repo, tmp_path):
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(_eq_repo.root), str(clone)], check=True)
+    subprocess.run(["git", "-C", str(clone), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(clone), "config", "user.name", "t"], check=True)
+    tree = subprocess.run(
+        ["git", "-C", str(clone), "rev-parse", f"{_eq_repo.sha['T']}^{{tree}}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    new_t = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone),
+            "commit-tree",
+            tree,
+            "-p",
+            _eq_repo.sha["B"],
+            "-m",
+            "WOT-2026-777a: cambio",
+            "-m",
+            "solo aqui",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    assert _eq_audit(clone, dest, new_t)["ok"] is True
+    rejected = _eq_audit(_eq_repo.root, dest, new_t)
+    assert (
+        rejected["ok"] is False
+        and rejected["equivalentes"] == []
+        and rejected["per_nonce"] == []
+    )
+
+
+def test_246e_e01_t_en_project_root(_eq_repo, tmp_path):
+    clone = tmp_path / "clone"
+    empty = tmp_path / "empty"
+    subprocess.run(["git", "clone", "-q", str(_eq_repo.root), str(clone)], check=True)
+    subprocess.run(["git", "init", "-q", str(empty)], check=True)
+    ensemble = clone / ".agent" / "runtime" / "ensemble"
+    ensemble.mkdir(parents=True)
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07")
+    (ensemble / "scorecard.jsonl").write_text(
+        "".join(json.dumps(row, ensure_ascii=True) + "\n" for row in rows),
+        encoding="ascii",
+    )
+    (ensemble / "emitted_nonces.jsonl").write_text(
+        json.dumps(_eq_emit(_eq_repo.sha["S"]), ensure_ascii=True) + "\n",
+        encoding="ascii",
+    )
+    assert _eq_audit(empty, clone, _eq_repo.sha["T"])["ok"] is True
+
+
+def test_246e_e01_id_en_el_cuerpo_de_un_ancestro_no_bloquea(_eq_repo, tmp_path):
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T_cuerpo"])
+    assert verdict["ok"] is True
+    assert verdict["equivalentes"][0]["commit_sha"] == _eq_repo.sha["S"]
+
+
+def test_246e_e01_id_mas_corto_en_un_ancestro_no_bloquea(_eq_repo, tmp_path):
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T_prefijo"])
+    assert verdict["ok"] is True
+    assert verdict["equivalentes"][0]["commit_sha"] == _eq_repo.sha["S"]
+
+
+@pytest.mark.parametrize(
+    "t, s",
+    [
+        ("T_blob", "S"),
+        ("T_espacios", "S"),
+        ("T_modo", "S"),
+        ("T_viejo", "S"),
+        ("T_dos_padres", "S"),
+        ("T", "S_dos_padres"),
+        ("T_consecutivo", "S"),
+        ("T_lejano", "S"),
+        ("T", "S_lejano"),
+        ("T_vacio", "S_vacio"),
+        ("T", "S_otro"),
+    ],
+    ids=[
+        "blob",
+        "espacios",
+        "modo",
+        "blob_viejo",
+        "t_dos_padres",
+        "s_dos_padres",
+        "t_consecutivo",
+        "t_ancestro_lejano",
+        "s_ancestro_lejano",
+        "diff_vacio",
+        "otro_ticket",
+    ],
+)
+def test_246e_e02_rechaza_commit_no_equivalente(_eq_repo, tmp_path, t, s):
+    dest = _eq_dest(
+        tmp_path, _eq_rows(_eq_repo.sha[s], "BA03", "BA07"), [_eq_emit(_eq_repo.sha[s])]
+    )
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha[t])
+    assert (
+        verdict["ok"] is False
+        and verdict["equivalentes"] == []
+        and verdict["per_nonce"] == []
+    )
+
+
+def test_246e_e02_nonce_de_s_en_una_fila_de_t(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07") + _eq_rows(
+        _eq_repo.sha["T"], "BA03"
+    )
+    emitted = [_eq_emit(_eq_repo.sha["S"])]
+    verdict = _eq_audit(
+        _eq_repo.root, _eq_dest(tmp_path, rows, emitted), _eq_repo.sha["T"]
+    )
+    assert verdict["ok"] is False and verdict["equivalentes"] == []
+
+
+def test_246e_e02_nonce_de_s_en_una_emision_de_t(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07")
+    emitted = [_eq_emit(_eq_repo.sha["S"]), _eq_emit(_eq_repo.sha["T"])]
+    verdict = _eq_audit(
+        _eq_repo.root, _eq_dest(tmp_path, rows, emitted), _eq_repo.sha["T"]
+    )
+    assert verdict["ok"] is False and verdict["equivalentes"] == []
+
+
+def test_246e_e02_nonce_repetido_en_dos_s(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07") + _eq_rows(
+        _eq_repo.sha["S2"], "BA03", "BA07"
+    )
+    emitted = [_eq_emit(_eq_repo.sha["S"]), _eq_emit(_eq_repo.sha["S2"])]
+    rejected = _eq_audit(
+        _eq_repo.root, _eq_dest(tmp_path, rows, emitted), _eq_repo.sha["T"]
+    )
+    assert (
+        rejected["ok"] is False
+        and rejected["equivalentes"] == []
+        and rejected["per_nonce"] == []
+    )
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07") + _eq_rows(
+        _eq_repo.sha["S2"], "BA03", "BA07", nonce="N-S2"
+    )
+    emitted = [_eq_emit(_eq_repo.sha["S"]), _eq_emit(_eq_repo.sha["S2"], nonce="N-S2")]
+    accepted = _eq_audit(
+        _eq_repo.root, _eq_dest(tmp_path, rows, emitted), _eq_repo.sha["T"]
+    )
+    assert accepted["ok"] is True
+    assert {item["commit_sha"] for item in accepted["equivalentes"]} == {
+        _eq_repo.sha["S"],
+        _eq_repo.sha["S2"],
+    }
+
+
+def test_246e_e02_dos_loops_sin_loop_id(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07") + _eq_rows(
+        _eq_repo.sha["S"], "BA03", nonce="N-O", loop="OTRO"
+    )
+    emitted = [
+        _eq_emit(_eq_repo.sha["S"]),
+        _eq_emit(_eq_repo.sha["S"], nonce="N-O", loop="OTRO"),
+    ]
+    rejected = _eq_audit(
+        _eq_repo.root, _eq_dest(tmp_path, rows, emitted), _eq_repo.sha["T"]
+    )
+    assert (
+        rejected["ok"] is False
+        and rejected["equivalentes"] == []
+        and rejected["per_nonce"] == []
+    )
+    accepted = _eq_audit(
+        _eq_repo.root,
+        _eq_dest(tmp_path, rows, emitted),
+        _eq_repo.sha["T"],
+        loop_id="UNI-2",
+    )
+    assert accepted["ok"] is True
+
+
+@pytest.mark.parametrize("missing", [None, ""], ids=["none", "empty"])
+def test_246e_e02_fila_sin_loop_id(_eq_repo, tmp_path, missing):
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07")
+    rows[0]["loop_id"] = missing
+    dest = _eq_dest(tmp_path, rows, [_eq_emit(_eq_repo.sha["S"])])
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    assert (
+        verdict["ok"] is False
+        and verdict["equivalentes"] == []
+        and verdict["per_nonce"] == []
+    )
+
+
+def test_246e_e04_loop_distinto_no_cuenta(_eq_repo, tmp_path):
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"], loop_id="OTRO")
+    assert (
+        verdict["ok"] is False
+        and verdict["equivalentes"] == []
+        and verdict["per_nonce"] == []
+    )
+
+
+@pytest.mark.parametrize(
+    "t, s",
+    [
+        ("T", "S_sin_id"),
+        ("T_sin_id", "S"),
+        ("T", "S_padre_sin_id"),
+        ("T_padre_sin_id", "S"),
+    ],
+    ids=["s", "t", "padre_s", "padre_t"],
+)
+def test_246e_e03_asunto_sin_ticket(_eq_repo, tmp_path, t, s):
+    dest = _eq_dest(
+        tmp_path, _eq_rows(_eq_repo.sha[s], "BA03", "BA07"), [_eq_emit(_eq_repo.sha[s])]
+    )
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha[t])
+    assert (
+        verdict["ok"] is False
+        and verdict["equivalentes"] == []
+        and verdict["per_nonce"] == []
+    )
+
+
+def test_246e_e03_objeto_s_ausente(_eq_repo, tmp_path):
+    dest = _eq_dest(tmp_path, _eq_rows("0" * 40, "BA03", "BA07"), [_eq_emit("0" * 40)])
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    assert (
+        verdict["ok"] is False
+        and verdict["equivalentes"] == []
+        and verdict["per_nonce"] == []
+    )
+
+
+def test_246e_e03_git_no_disponible(_eq_repo, tmp_path, monkeypatch):
+    def unavailable(*_args, **_kwargs):
+        raise OSError("git no disponible")
+
+    monkeypatch.setattr(cle.subprocess, "run", unavailable)
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    assert (
+        verdict["ok"] is False
+        and verdict["equivalentes"] == []
+        and verdict["per_nonce"] == []
+    )
+
+
+def test_246e_e03_clon_shallow(_eq_repo, tmp_path):
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(_eq_repo.root), str(clone)], check=True)
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    assert _eq_audit(clone, dest, _eq_repo.sha["T"])["ok"] is True
+    (clone / ".git" / "shallow").write_text(_eq_repo.sha["A"] + "\n", encoding="ascii")
+    rejected = _eq_audit(clone, dest, _eq_repo.sha["T"])
+    assert (
+        rejected["ok"] is False
+        and rejected["equivalentes"] == []
+        and rejected["per_nonce"] == []
+    )
+
+
+def test_246e_e03_asunto_antiguo_con_bytes_raros(_eq_repo, tmp_path):
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(_eq_repo.root), str(clone)], check=True)
+    subprocess.run(["git", "-C", str(clone), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(clone), "config", "user.name", "t"], check=True)
+    tree_b = subprocess.run(
+        ["git", "-C", str(clone), "rev-parse", f"{_eq_repo.sha['B']}^{{tree}}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    raw_commit = (
+        f"tree {tree_b}\n"
+        f"parent {_eq_repo.sha['B']}\n"
+        "author t <t@t> 1700000000 +0000\n"
+        "committer t <t@t> 1700000000 +0000\n\n"
+    ).encode("ascii") + b"WOT-2026-904d: raro \x0b \x85\n"
+    old_parent = (
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(clone),
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                "--stdin",
+            ],
+            input=raw_commit,
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode("ascii")
+        .strip()
+    )
+    raw_parent = subprocess.run(
+        ["git", "-C", str(clone), "cat-file", "commit", old_parent],
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert b"\x0b \x85" in raw_parent
+    tree_t = subprocess.run(
+        ["git", "-C", str(clone), "rev-parse", f"{_eq_repo.sha['T']}^{{tree}}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    new_t = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone),
+            "commit-tree",
+            tree_t,
+            "-p",
+            old_parent,
+            "-m",
+            "WOT-2026-777a: cambio",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    assert _eq_audit(clone, dest, new_t)["ok"] is True
+
+
+def test_246e_e04_una_sola_lente_no_alcanza_y_se_nombra(_eq_repo, tmp_path):
+    dest = _eq_dest(
+        tmp_path, _eq_rows(_eq_repo.sha["S"], "BA03"), [_eq_emit(_eq_repo.sha["S"])]
+    )
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    assert verdict["ok"] is False
+    assert verdict["equivalentes"] == [
+        {"commit_sha": _eq_repo.sha["S"], "nonce": "N-S", "backend_keys": ["BA03"]}
+    ]
+
+
+def test_246e_e04_lente_no_elegible_no_cuenta(_eq_repo, tmp_path):
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA15"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    assert verdict["ok"] is False
+    assert all("BA15" not in item["backend_keys"] for item in verdict["equivalentes"])
+    assert any(
+        item["backend_key"] == "BA15" for item in verdict["not_eligible_backends"]
+    )
+
+
+def test_246e_e04_nivel_fallido_en_s_deja_t_en_rojo(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07") + _eq_rows(
+        _eq_repo.sha["S"], "BA03", nivel_gate_version=cle.LEVEL_GATE_VERSION
+    )
+    dest = _eq_dest(tmp_path, rows, [_eq_emit(_eq_repo.sha["S"])])
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    assert verdict["ok"] is False and verdict["level_failures"]
+
+
+@pytest.mark.parametrize(
+    "variant", ["con_rondas", "huerfano"], ids=["con_rondas", "huerfano"]
+)
+def test_246e_e04_emisor_de_s_no_es_lente(_eq_repo, tmp_path, variant):
+    if variant == "con_rondas":
+        rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07")
+        emitted = [_eq_emit(_eq_repo.sha["S"], issuer="BA03")]
+    else:
+        rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07")
+        emitted = [
+            _eq_emit(_eq_repo.sha["S"], issuer="BA01"),
+            _eq_emit(_eq_repo.sha["S"], nonce="N-H", issuer="BA03"),
+        ]
+    verdict = _eq_audit(
+        _eq_repo.root, _eq_dest(tmp_path, rows, emitted), _eq_repo.sha["T"]
+    )
+    assert verdict["ok"] is False and verdict["distinct_backends"] == ["BA07"]
+
+
+def test_246e_e04_nonce_huerfano_de_s_no_viaja(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07")
+    emitted = [
+        _eq_emit(_eq_repo.sha["S"]),
+        _eq_emit(_eq_repo.sha["S"], nonce="N-H", issuer="BA01"),
+    ]
+    verdict = _eq_audit(
+        _eq_repo.root, _eq_dest(tmp_path, rows, emitted), _eq_repo.sha["T"]
+    )
+    assert verdict["ok"] is True and verdict["orphan_nonces"] == []
+
+
+def test_246e_e04_exencion_de_s_no_viaja(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07", ticket="WOT-2026-129d")
+    dest = _eq_dest(tmp_path, rows, [_eq_emit(_eq_repo.sha["S"])])
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    assert (
+        verdict["exempt"] is False
+        and verdict["tickets"] == []
+        and verdict["ok"] is True
+    )
+
+
+def test_246e_e04_no_escribe(_eq_repo, tmp_path):
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    paths = [
+        dest / ".agent" / "runtime" / "ensemble" / name
+        for name in ("scorecard.jsonl", "emitted_nonces.jsonl")
+    ]
+    before = [hashlib.sha256(path.read_bytes()).digest() for path in paths]
+    _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    cle.counted_lenses_for_commit(dest, _eq_repo.sha["T"], git_root=_eq_repo.root)
+    assert before == [hashlib.sha256(path.read_bytes()).digest() for path in paths]
+
+
+@pytest.mark.parametrize(
+    "contamination", ["nivel", "emisor", "loops"], ids=["nivel", "emisor", "loops"]
+)
+def test_246e_t_verde_por_si_mismo_ignora_s_contaminado(
+    _eq_repo, tmp_path, monkeypatch, contamination
+):
+    rows = _eq_rows(_eq_repo.sha["T"], "BA03", "BA07", nonce="N-T")
+    emitted = [_eq_emit(_eq_repo.sha["T"], nonce="N-T")]
+    source_rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07")
+    source_emitted = [_eq_emit(_eq_repo.sha["S"])]
+    if contamination == "nivel":
+        source_rows += _eq_rows(
+            _eq_repo.sha["S"], "BA03", nivel_gate_version=cle.LEVEL_GATE_VERSION
+        )
+    elif contamination == "emisor":
+        source_emitted = [_eq_emit(_eq_repo.sha["S"], issuer="BA03")]
+    else:
+        source_rows += _eq_rows(_eq_repo.sha["S"], "BA03", nonce="N-O", loop="OTRO")
+        source_emitted += [_eq_emit(_eq_repo.sha["S"], nonce="N-O", loop="OTRO")]
+
+    def no_git(*_args, **_kwargs):
+        raise AssertionError("no debe consultar git con T verde")
+
+    monkeypatch.setattr(cle.subprocess, "run", no_git)
+    dest = _eq_dest(tmp_path, rows + source_rows, emitted + source_emitted)
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    assert verdict["ok"] is True and verdict["equivalentes"] == []
+
+
+def test_246e_t_rojo_por_si_mismo_recibe_s(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["T"], "BA03", nonce="N-T") + _eq_rows(
+        _eq_repo.sha["S"], "BA03", "BA07"
+    )
+    emitted = [_eq_emit(_eq_repo.sha["T"], nonce="N-T"), _eq_emit(_eq_repo.sha["S"])]
+    verdict = _eq_audit(
+        _eq_repo.root, _eq_dest(tmp_path, rows, emitted), _eq_repo.sha["T"]
+    )
+    assert verdict["ok"] is True
+    assert {item["commit_sha"] for item in verdict["equivalentes"]} == {
+        _eq_repo.sha["S"]
+    }
+
+
+def test_246e_t_rojo_por_si_mismo_con_s_contaminado_sigue_rojo(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["T"], "BA03", nonce="N-T") + _eq_rows(
+        _eq_repo.sha["S"], "BA03", "BA07"
+    )
+    rows += _eq_rows(
+        _eq_repo.sha["S"], "BA03", nivel_gate_version=cle.LEVEL_GATE_VERSION
+    )
+    emitted = [_eq_emit(_eq_repo.sha["T"], nonce="N-T"), _eq_emit(_eq_repo.sha["S"])]
+    verdict = _eq_audit(
+        _eq_repo.root, _eq_dest(tmp_path, rows, emitted), _eq_repo.sha["T"]
+    )
+    assert verdict["ok"] is False
+
+
+def test_246e_counted_lenses_con_y_sin_equivalencias(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07")
+    rows = [
+        {**row, "backend": "kilo", "model": f"m-{row['backend_key']}"} for row in rows
+    ]
+    dest = _eq_dest(tmp_path, rows, [_eq_emit(_eq_repo.sha["S"])])
+    records = cle.counted_lenses_for_commit(
+        dest, _eq_repo.sha["T"], git_root=_eq_repo.root
+    )
+    assert len(records) == 2 and all(
+        record["equivalent_of"] == [_eq_repo.sha["S"]] for record in records
+    )
+    assert (
+        cle.counted_lenses_for_commit(
+            dest, _eq_repo.sha["T"], git_root=_eq_repo.root, equivalencias=False
+        )
+        == []
+    )
+
+
+def test_246e_counted_lenses_dos_loops_no_cuenta(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07") + _eq_rows(
+        _eq_repo.sha["S"], "BA03", nonce="N-O", loop="OTRO"
+    )
+    emitted = [
+        _eq_emit(_eq_repo.sha["S"]),
+        _eq_emit(_eq_repo.sha["S"], nonce="N-O", loop="OTRO"),
+    ]
+    dest = _eq_dest(tmp_path, rows, emitted)
+    assert (
+        cle.counted_lenses_for_commit(dest, _eq_repo.sha["T"], git_root=_eq_repo.root)
+        == []
+    )
+
+
+def test_246e_counted_lenses_s_con_solo_huerfano_no_veta(_eq_repo, tmp_path):
+    rows = _eq_rows(_eq_repo.sha["T"], "BA03", "BA07", nonce="N-T")
+    emitted = [
+        _eq_emit(_eq_repo.sha["T"], nonce="N-T"),
+        _eq_emit(_eq_repo.sha["S"], issuer="BA03"),
+    ]
+    dest = _eq_dest(tmp_path, rows, emitted)
+    records = cle.counted_lenses_for_commit(
+        dest, _eq_repo.sha["T"], git_root=_eq_repo.root
+    )
+    assert len(records) == 2 and all(
+        "equivalent_of" not in record for record in records
+    )
+
+
+def test_246e_e05_cli_imprime_la_equivalencia(_eq_repo, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cle, "MOTOR_ROOT", _eq_repo.root)
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    rc = cle.main(
+        [
+            "--project-root",
+            str(dest),
+            "--commit-sha",
+            _eq_repo.sha["T"],
+            "--deliverable-type",
+            "documentation",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert f"EQUIVALENCIA {_eq_repo.sha['T']} <- {_eq_repo.sha['S']}: BA03" in out
+    assert f"EQUIVALENCIA {_eq_repo.sha['T']} <- {_eq_repo.sha['S']}: BA07" in out
+    receipt = next(
+        json.loads(line)["loop_exec_receipt"]
+        for line in out.splitlines()
+        if "loop_exec_receipt" in line
+    )
+    assert receipt["equivalentes"][0]["commit_sha"] == _eq_repo.sha["S"]
+
+
+def test_246e_e05_cli_en_rojo_tambien_la_imprime(
+    _eq_repo, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(cle, "MOTOR_ROOT", _eq_repo.root)
+    dest = _eq_dest(
+        tmp_path, _eq_rows(_eq_repo.sha["S"], "BA03"), [_eq_emit(_eq_repo.sha["S"])]
+    )
+    rc = cle.main(
+        [
+            "--project-root",
+            str(dest),
+            "--commit-sha",
+            _eq_repo.sha["T"],
+            "--deliverable-type",
+            "documentation",
+        ]
+    )
+    assert rc == 1
+    assert (
+        f"EQUIVALENCIA {_eq_repo.sha['T']} <- {_eq_repo.sha['S']}: BA03"
+        in capsys.readouterr().out
+    )
+
+
+def test_246e_e05_cli_sin_equivalencia_no_la_nombra(
+    _eq_repo, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(cle, "MOTOR_ROOT", _eq_repo.root)
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["T"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["T"])],
+    )
+    assert (
+        cle.main(
+            [
+                "--project-root",
+                str(dest),
+                "--commit-sha",
+                _eq_repo.sha["T"],
+                "--deliverable-type",
+                "documentation",
+            ]
+        )
+        == 0
+    )
+    assert "EQUIVALENCIA" not in capsys.readouterr().out
+
+
+def test_246e_cli_arranca_como_script_desde_otra_carpeta(_eq_repo, tmp_path):
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS_DIR / "check_loop_execution.py"),
+            "--project-root",
+            str(dest),
+            "--commit-sha",
+            "f" * 40,
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert "ModuleNotFoundError" not in result.stderr
+    assert result.returncode == 1
+    assert "no resuelve" in result.stdout
+
+
+@pytest.mark.parametrize("backends", [("BA03", "BA07"), ("BA03",)], ids=["dos", "una"])
+def test_246e_e06_cli_igual_que_emitida_sobre_t(
+    _eq_repo, tmp_path, monkeypatch, capsys, backends
+):
+    monkeypatch.setattr(cle, "MOTOR_ROOT", _eq_repo.root)
+    source_dest = _eq_dest(
+        tmp_path / "source",
+        _eq_rows(_eq_repo.sha["S"], *backends),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    target_dest = _eq_dest(
+        tmp_path / "target",
+        _eq_rows(_eq_repo.sha["T"], *backends),
+        [_eq_emit(_eq_repo.sha["T"])],
+    )
+    args = ["--commit-sha", _eq_repo.sha["T"], "--deliverable-type", "documentation"]
+    rc_source = cle.main(["--project-root", str(source_dest), *args])
+    source_out = capsys.readouterr().out
+    rc_target = cle.main(["--project-root", str(target_dest), *args])
+    target_out = capsys.readouterr().out
+    source_receipt = next(
+        json.loads(line)["loop_exec_receipt"]
+        for line in source_out.splitlines()
+        if "loop_exec_receipt" in line
+    )
+    target_receipt = next(
+        json.loads(line)["loop_exec_receipt"]
+        for line in target_out.splitlines()
+        if "loop_exec_receipt" in line
+    )
+    source_receipt.pop("equivalentes", None)
+    target_receipt.pop("equivalentes", None)
+    source_receipt.pop("ticket", None)
+    target_receipt.pop("ticket", None)
+    assert rc_source == rc_target and source_receipt == target_receipt
+
+
+def test_246e_e04_cli_nonce_huerfano_de_s_da_verde(
+    _eq_repo, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(cle, "MOTOR_ROOT", _eq_repo.root)
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07")
+    emitted = [_eq_emit(_eq_repo.sha["S"]), _eq_emit(_eq_repo.sha["S"], nonce="N-H")]
+    dest = _eq_dest(tmp_path, rows, emitted)
+    assert (
+        cle.main(
+            [
+                "--project-root",
+                str(dest),
+                "--commit-sha",
+                _eq_repo.sha["T"],
+                "--deliverable-type",
+                "documentation",
+            ]
+        )
+        == 0
+    )
+    assert "HUERFANO" not in capsys.readouterr().out
+
+
+def test_246e_equivalence_lines_no_repite():
+    entries = [
+        {"commit_sha": "s" * 40, "nonce": "N1", "backend_keys": ["BA03"]},
+        {"commit_sha": "s" * 40, "nonce": "N2", "backend_keys": ["BA03"]},
+    ]
+    assert cle.equivalence_lines("t" * 40, entries) == [
+        f"EQUIVALENCIA {'t' * 40} <- {'s' * 40}: BA03"
+    ]
 
 
 # --------------------------------------------------------------- fixture positivo
@@ -2867,6 +3630,7 @@ _LEGACY_GOLDEN = {
             "commit_sha": "abc",
             "coverage_key": "MANAGER_REVIEW:repo_motor",
             "debt": None,
+            "equivalentes": [],
             "deliverable_type": "code",
             "distinct_backends": ["BA03"],
             "eligible_declared": ["BA03", "BA07", "BA254"],
@@ -2887,6 +3651,7 @@ _LEGACY_GOLDEN = {
             "coverage_key": "MANAGER_REVIEW:repo_motor",
             "coverage_source": "agents.json::ensemble_registry.eligible_coverage",
             "debt": None,
+            "equivalentes": [],
             "debt_waived": False,
             "declared_removed": [],
             "deliverable_type": "code",
@@ -2971,6 +3736,7 @@ _LEGACY_GOLDEN = {
             "commit_sha": "abc",
             "coverage_key": "MANAGER_REVIEW:repo_motor",
             "debt": None,
+            "equivalentes": [],
             "deliverable_type": "code",
             "distinct_backends": ["BA03", "BA254"],
             "eligible_declared": ["BA03", "BA07", "BA254"],
@@ -2991,6 +3757,7 @@ _LEGACY_GOLDEN = {
             "coverage_key": "MANAGER_REVIEW:repo_motor",
             "coverage_source": "agents.json::ensemble_registry.eligible_coverage",
             "debt": None,
+            "equivalentes": [],
             "debt_waived": False,
             "declared_removed": [],
             "deliverable_type": "code",
@@ -4326,3 +5093,164 @@ def test_new_internal_timeout_form_counts_once_and_the_old_form_still_counts(
 
 def test_266a_writer_model_parity_rejects_sol_even_when_equal():
     assert cle.check_writer_model_parity("gpt-6.2-sol", "gpt-6.2-sol")["ok"] is False
+
+
+@pytest.fixture(scope="module")
+def _eq_repo(tmp_path_factory):
+    root = tmp_path_factory.mktemp("wot-246e-equivalence")
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "t@t"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "t"], check=True)
+
+    def commit(parents, ficheros, asunto, cuerpo=""):
+        tree_lines = []
+        for name, value in sorted(ficheros.items()):
+            mode, content = value if isinstance(value, tuple) else (100644, value)
+            blob = (
+                subprocess.run(
+                    ["git", "-C", str(root), "hash-object", "-w", "--stdin"],
+                    input=content.encode("utf-8"),
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.strip()
+                .decode("ascii")
+            )
+            tree_lines.append(f"{mode} blob {blob}\t{name}\n")
+        tree = (
+            subprocess.run(
+                ["git", "-C", str(root), "mktree"],
+                input="".join(tree_lines).encode("ascii"),
+                capture_output=True,
+                check=True,
+            )
+            .stdout.strip()
+            .decode("ascii")
+        )
+        message = asunto + "\n"
+        if cuerpo:
+            message += "\n" + cuerpo
+        parent_args = [arg for parent in parents for arg in ("-p", parent)]
+        return (
+            subprocess.run(
+                ["git", "-C", str(root), "commit-tree", tree, *parent_args, "-F", "-"],
+                input=message.encode("utf-8"),
+                capture_output=True,
+                check=True,
+            )
+            .stdout.strip()
+            .decode("ascii")
+        )
+
+    f0 = "uno\ndos\n"
+    f1 = "uno\nDOS\n"
+    sha = {}
+    sha["A"] = commit([], {"f": f0, "g": "a\n"}, "WOT-2026-901a: base")
+    sha["B"] = commit([sha["A"]], {"f": f0, "g": "b\n"}, "WOT-2026-902b: otro")
+    files_s = {"f": f1, "g": "a\n"}
+    files_t = {"f": f1, "g": "b\n"}
+    sha["S"] = commit([sha["A"]], files_s, "WOT-2026-777a: cambio")
+    sha["T"] = commit([sha["B"]], files_t, "WOT-2026-777a: cambio")
+    sha["S2"] = commit([sha["A"]], files_s, "WOT-2026-777a: cambio", "segunda")
+    sha["T_blob"] = commit(
+        [sha["B"]], {"f": "uno\nTRES\n", "g": "b\n"}, "WOT-2026-777a: cambio"
+    )
+    sha["T_espacios"] = commit(
+        [sha["B"]], {"f": "uno\nDOS \n", "g": "b\n"}, "WOT-2026-777a: cambio"
+    )
+    sha["T_modo"] = commit(
+        [sha["B"]], {"f": (100755, f1), "g": "b\n"}, "WOT-2026-777a: cambio"
+    )
+    sha["BF"] = commit(
+        [sha["A"]], {"f": "otro\ndos\n", "g": "b\n"}, "WOT-2026-902b: otro"
+    )
+    sha["T_viejo"] = commit([sha["BF"]], files_t, "WOT-2026-777a: cambio")
+    sha["X"] = commit([], {"z": "z\n"}, "WOT-2026-903c: raiz")
+    sha["T_dos_padres"] = commit([sha["B"], sha["X"]], files_t, "WOT-2026-777a: cambio")
+    sha["S_dos_padres"] = commit([sha["A"], sha["X"]], files_s, "WOT-2026-777a: cambio")
+    p1_files = {"f": f0, "g": "b\n", "h": "1\n"}
+    sha["P1"] = commit([sha["B"]], p1_files, "WOT-2026-777a: parte 1")
+    sha["T_consecutivo"] = commit(
+        [sha["P1"]], {**p1_files, "f": f1}, "WOT-2026-777a: cambio"
+    )
+    p2_files = {**p1_files, "h": "2\n"}
+    sha["P2"] = commit([sha["P1"]], p2_files, "WOT-2026-902b: otro")
+    sha["T_lejano"] = commit(
+        [sha["P2"]], {**p2_files, "f": f1}, "WOT-2026-777a: cambio"
+    )
+    q1_files = {"f": f0, "g": "a\n", "h": "1\n"}
+    sha["Q1"] = commit([sha["A"]], q1_files, "WOT-2026-777a: parte 1")
+    q2_files = {**q1_files, "h": "2\n"}
+    sha["Q2"] = commit([sha["Q1"]], q2_files, "WOT-2026-902b: otro")
+    sha["S_lejano"] = commit(
+        [sha["Q2"]], {**q2_files, "f": f1}, "WOT-2026-777a: cambio"
+    )
+    sha["S_vacio"] = commit([sha["A"]], {"f": f0, "g": "a\n"}, "WOT-2026-777a: cambio")
+    sha["T_vacio"] = commit([sha["B"]], {"f": f0, "g": "b\n"}, "WOT-2026-777a: cambio")
+    sha["S_otro"] = commit([sha["A"]], files_s, "WOT-2026-778b: cambio")
+    sha["S_sin_id"] = commit([sha["A"]], files_s, "cambio sin ticket")
+    sha["T_sin_id"] = commit([sha["B"]], files_t, "cambio sin ticket")
+    sha["A_sin_id"] = commit([], {"f": f0, "g": "a\n"}, "base sin ticket")
+    sha["S_padre_sin_id"] = commit([sha["A_sin_id"]], files_s, "WOT-2026-777a: cambio")
+    sha["B_sin_id"] = commit([sha["A"]], {"f": f0, "g": "b\n"}, "otro sin ticket")
+    sha["T_padre_sin_id"] = commit([sha["B_sin_id"]], files_t, "WOT-2026-777a: cambio")
+    c1_files = {"f": f0, "g": "b\n", "h": "1\n"}
+    sha["C1"] = commit(
+        [sha["B"]], c1_files, "WOT-2026-902b: otro", "Relacionado con WOT-2026-777a"
+    )
+    sha["T_cuerpo"] = commit(
+        [sha["C1"]], {**c1_files, "f": f1}, "WOT-2026-777a: cambio"
+    )
+    d1_files = {"f": f0, "g": "b\n", "h": "1\n"}
+    sha["D1"] = commit([sha["B"]], d1_files, "WOT-2026-777: otro ticket")
+    sha["T_prefijo"] = commit(
+        [sha["D1"]], {**d1_files, "f": f1}, "WOT-2026-777a: cambio"
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "update-ref", "refs/heads/main", sha["B"]], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "update-ref", "refs/heads/s", sha["S"]], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "symbolic-ref", "HEAD", "refs/heads/main"], check=True
+    )
+    return SimpleNamespace(root=root, sha=sha, commit=commit)
+
+
+def _eq_dest(tmp_path, rows, emitted):
+    dest = tmp_path / "dest"
+    ensemble = dest / ".agent" / "runtime" / "ensemble"
+    ensemble.mkdir(parents=True, exist_ok=True)
+    (ensemble / "scorecard.jsonl").write_text(
+        "".join(json.dumps(row, ensure_ascii=True) + "\n" for row in rows),
+        encoding="ascii",
+    )
+    (ensemble / "emitted_nonces.jsonl").write_text(
+        "".join(json.dumps(row, ensure_ascii=True) + "\n" for row in emitted),
+        encoding="ascii",
+    )
+    return dest
+
+
+def _eq_rows(sha, *keys, nonce="N-S", loop="UNI-2", **extra):
+    return [
+        {**_ronda(key, nonce=nonce, commit=sha, loop_id=loop), **extra} for key in keys
+    ]
+
+
+def _eq_emit(sha, nonce="N-S", loop="UNI-2", issuer="BA01"):
+    return _emitted(nonce=nonce, commit=sha, loop=loop, issuer=issuer)
+
+
+def _eq_audit(repo_root, dest, sha, **kw):
+    return cle.audit(
+        dest,
+        commit_shas=[sha],
+        phase="MANAGER_REVIEW",
+        delivery_authority="repo_motor",
+        deliverable_type="code",
+        config=_cov_config(),
+        git_root=repo_root,
+        **kw,
+    )[0]
