@@ -106,7 +106,7 @@ def test_ba258_is_absent_and_each_post_has_the_expected_last_candidate():
     """
     assignments = _config()["asignaciones"]
     expected_last = {
-        # Orden a6fd33ea (2026-12-22): Opus 5.6 (BA281) es la ultima reserva.
+        # Orden a6fd33ea (2026-12-22): BA281 es la ultima reserva.
         "lentes_p34": "BA281",
         "im.v1": "BA261",
         "tr.revisor": "BA261",

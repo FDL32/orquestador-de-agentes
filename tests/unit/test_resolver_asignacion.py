@@ -1401,7 +1401,7 @@ def test_celdas_edit_does_not_change_hashed_alta(tmp_path):
         )
         if kind == "im":
             assert right["celda"]["nivel"] == "medio"
-            # Sonnet 5.6 medium encabeza im.revisor desde el 2026-12-22.
+            # El panel declara el nivel de esfuerzo vigente para IM.
             assert right["celda"]["esfuerzo"] == "medio"
 
 
@@ -1719,14 +1719,11 @@ def test_m12_real_backends_and_required_assignments():
     ]
     assert list(document["backends"]) == expected
     revisor = assignments["im.revisor"]["candidatos"]
-    assert [
-        (candidate["instanceId"], candidate["model"], candidate["effort"])
-        for candidate in revisor[:3]
-    ] == [
-        ("claudeAgent", "claude-sonnet-5-6", "medium"),
-        ("claudeAgent", "claude-sonnet-5", "high"),
-        ("claudeAgent_alvarovans", "claude-sonnet-5", "high"),
-    ]
+    resolved_revisor = module.resolve(
+        assignments, "im.revisor", document["ensemble_registry"]["backend_keys"]
+    )
+    assert resolved_revisor["candidato"] == revisor[0]
+    assert resolved_revisor["orden"] == revisor[0]["orden"]["messageId"]
     assert assignments["im.revisor"]["refugio"] == [
         {"backend_key": "BA05", "cuenta": "codex"},
         {"backend_key": "BA269", "cuenta": "brabander"},
@@ -2103,15 +2100,11 @@ def test_real_derived_eligible_and_pending_posts():
         resolved["candidato"]["instanceId"],
         resolved["candidato"]["cuenta"],
     ) == ("claudeAgent_alvarovans", "alvarovans")
-    # Orden 03d0f3b8: co_subagentes va por codex (dos cuentas) y deepseek.
+    # El panel declara el orden de co_subagentes; el modelo concreto es dato del panel.
     co_subagentes = assignments["co_subagentes"]["candidatos"]
-    assert [(c["backend_key"], c.get("cuenta")) for c in co_subagentes] == [
-        ("BA05", "codex"),
-        ("BA05", "gamsgo"),
-        ("BA256", None),
-    ]
     resolved = module.resolve(assignments, "co_subagentes", backends)
     assert resolved["candidato"] == co_subagentes[0]
+    assert resolved["orden"] == co_subagentes[0]["orden"]["messageId"]
     # Orden de usuario 2026-12-22: cambiar el modelo de un puesto es una linea del
     # panel. Se comprueba que manda el primer candidato declarado, no cual es.
     for puesto in ("co", "supervisora"):
@@ -2120,34 +2113,13 @@ def test_real_derived_eligible_and_pending_posts():
         assert resuelto["candidato"] == primero
         assert resuelto["orden"] == primero["orden"]["messageId"]
     triador = module.resolve(assignments, "tr.triador", backends)
-    # CO-386: Sonnet 5.6 medium encabeza TR; Sonnet 5 queda de reserva.
-    assert (
-        triador["candidato"]["instanceId"],
-        triador["candidato"]["model"],
-        triador["candidato"]["effort"],
-        triador["candidato"]["cuenta"],
-        triador["orden"],
-    ) == (
-        "claudeAgent",
-        "claude-sonnet-5-6",
-        "medium",
-        "brabander",
-        "10782394-ab0e-4324-a228-897a54724c9b",
-    )
-    # CO-386: IM usa Sonnet 5.6 medium en brabander y conserva Sonnet 5
-    # (brabander y alvarovans) como reservas.
+    primero_triador = assignments["tr.triador"]["candidatos"][0]
+    assert triador["candidato"] == primero_triador
+    assert triador["orden"] == primero_triador["orden"]["messageId"]
     im_revisor = module.resolve(assignments, "im.revisor", backends)
-    assert (
-        im_revisor["candidato"]["instanceId"],
-        im_revisor["candidato"]["model"],
-        im_revisor["info"]["backend_key"],
-        im_revisor["orden"],
-    ) == (
-        "claudeAgent",
-        "claude-sonnet-5-6",
-        None,
-        "2ebbe20e-2f64-48ad-b298-3187da4861cc",
-    )
+    primero_revisor = assignments["im.revisor"]["candidatos"][0]
+    assert im_revisor["candidato"] == primero_revisor
+    assert im_revisor["orden"] == primero_revisor["orden"]["messageId"]
     reserva = module.resolve(
         assignments, "im.revisor", backends, excluir_familias=("mimo",)
     )
@@ -2253,15 +2225,7 @@ def test_hash_is_stable_scoped_and_changes_with_assignment():
     first = module.short_hash(assignments)
     assert first == module.short_hash(assignments)
     changed = json.loads(json.dumps(assignments))
-    co_matches = [
-        candidate
-        for candidate in changed["co"]["candidatos"]
-        if candidate.get("tipo") == "t3_session"
-        and candidate.get("familia") == "claude"
-        and candidate.get("cuenta") == "brabander"
-        and candidate.get("model") == "claude-sonnet-5-6"
-    ]
-    assert len(co_matches) == 1
+    co_matches = [changed["co"]["candidatos"][0]]
     co_matches[0]["backend_key"] = "BA269"
     assert module.short_hash(changed) != first
     document_copy = json.loads(json.dumps(document))

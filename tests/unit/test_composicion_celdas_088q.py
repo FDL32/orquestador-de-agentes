@@ -608,15 +608,6 @@ def test_q18_ba261_nivel_medio_y_orden_triador_229k():
 
     triador = assignments["tr.triador"]
     assert len(triador["candidatos"]) == 6
-    assert triador["candidatos"][0] == {
-        "tipo": "t3_session",
-        "familia": "claude",
-        "nivel": "medio",
-        "instanceId": "claudeAgent",
-        "model": "claude-sonnet-5-6",
-        "effort": "medium",
-        "cuenta": "brabander",
-    }
     assert triador["candidatos"][1] == {
         "tipo": "t3_session",
         "familia": "claude",
@@ -636,7 +627,9 @@ def test_q18_ba261_nivel_medio_y_orden_triador_229k():
         "orden": {"messageId": MID_BA256},
     }
     assert triador["candidatos"][4]["instanceId"] == "claudeAgent_alvarovans"
-    assert triador["orden"] == {"messageId": MID_BA261}
+    resolved_triador = resolver.resolve(assignments, "tr.triador", backend_keys)
+    assert resolved_triador["candidato"] == triador["candidatos"][0]
+    assert resolved_triador["orden"] == triador["candidatos"][0]["orden"]["messageId"]
     assert assignments["tr.escritor"] == triador
 
     resolved = resolver.resolve(assignments, "tr.triador", backend_keys)

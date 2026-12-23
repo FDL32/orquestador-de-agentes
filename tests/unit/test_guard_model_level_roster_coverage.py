@@ -86,6 +86,12 @@ def _candidate_payload(candidate: dict, backend_keys: dict) -> tuple[str, dict]:
     }
 
 
+def _declared_model(puesto: str) -> str:
+    """Return the model declared by the first candidate in the panel."""
+    config = json.loads(AGENTS.read_text(encoding="utf-8"))
+    return config["asignaciones"][puesto]["candidatos"][0]["model"]
+
+
 def test_roster_candidates_all_pass_real_hook(tmp_path):
     config = json.loads(AGENTS.read_text(encoding="utf-8"))
     backend_keys = config["ensemble_registry"]["backend_keys"]
@@ -235,7 +241,7 @@ def test_destino_cwd_uses_registered_motor_worktree_and_ignores_destino_agents(
         "tool_input": {
             "modelSelection": {
                 "instanceId": "claudeAgent",
-                "model": "claude-sonnet-5-6",
+                "model": _declared_model("co"),
             },
             "title": "CELDA puesto=co familia_autor=ninguna",
         },
@@ -300,7 +306,7 @@ def test_destino_cwd_mutant_without_effective_motor_root_changes_verdict(
         "tool_input": {
             "modelSelection": {
                 "instanceId": "claudeAgent",
-                "model": "claude-sonnet-5-6",
+                "model": _declared_model("co"),
             },
             "title": "CELDA puesto=co familia_autor=ninguna",
         },
@@ -454,13 +460,18 @@ def _produce_real_im_alta(tree: Path, flight: Path) -> Path:
 
 def test_real_im_and_tr_mothers_accept_real_launch_headers(tmp_path):
     tree, flight = _real_cell_fixture(tmp_path)
+    config = json.loads(AGENTS.read_text(encoding="utf-8"))
+    panel_models = {
+        puesto: config["asignaciones"][puesto]["candidatos"][0]["model"]
+        for puesto in ("im.revisor", "co")
+    }
     cases = [
         (
             LAUNCH,
             {
                 "modelSelection": {
                     "instanceId": "claudeAgent",
-                    "model": "claude-sonnet-5-6",
+                    "model": panel_models["im.revisor"],
                 },
                 "title": "CELDA puesto=im.revisor familia_autor=codex",
             },
@@ -480,7 +491,7 @@ def test_real_im_and_tr_mothers_accept_real_launch_headers(tmp_path):
             {
                 "modelSelection": {
                     "instanceId": "claudeAgent",
-                    "model": "claude-opus-5-6",
+                    "model": panel_models["co"],
                 },
                 "title": "CELDA puesto=co familia_autor=ninguna",
             },
@@ -602,7 +613,7 @@ def test_real_configure_accepts_registered_im_mother(tmp_path):
             "threadId": "mcp:im-real",
             "modelSelection": {
                 "provider": "claudeAgent",
-                "model": "claude-sonnet-5-6",
+                "model": _declared_model("im.revisor"),
             },
         },
     }
@@ -1013,8 +1024,7 @@ def test_roster_control_positive_rejects_premium_without_order(tmp_path):
 
 def test_real_co_model_outside_ladder_is_rejected(tmp_path):
     """WOT-2026-229q: un modelo fuera de la escalera declarada de 'co'
-    (claude-sonnet-5-6 preferente, claude-sonnet-5-5 reserva) se sigue
-    rechazando con el hook real sobre el registro real, sin via de recibo."""
+    se sigue rechazando con el hook real sobre el registro real, sin via de recibo."""
     tree, flight = _real_cell_fixture(tmp_path)
     payload = {
         "tool_name": LAUNCH,
@@ -1033,9 +1043,10 @@ def test_real_co_model_outside_ladder_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize("puesto", ["im.revisor", "tr.triador", "tr.escritor"])
-def test_real_im_tr_sonnet_56_positive_and_outside_ladder_negative(tmp_path, puesto):
-    """CO-386: IM/TR admiten Sonnet 5.6 medium y rechazan un modelo ajeno."""
+def test_real_im_tr_panel_first_candidate_and_outside_ladder_negative(tmp_path, puesto):
+    """IM/TR admiten el primer candidato declarado y rechazan un modelo ajeno."""
     tree, flight = _real_cell_fixture(tmp_path)
+    config = json.loads(AGENTS.read_text(encoding="utf-8"))
     family_header = "codex" if puesto == "im.revisor" else "ninguna"
     accepted = _run(
         {
@@ -1043,7 +1054,7 @@ def test_real_im_tr_sonnet_56_positive_and_outside_ladder_negative(tmp_path, pue
             "tool_input": {
                 "modelSelection": {
                     "instanceId": "claudeAgent",
-                    "model": "claude-sonnet-5-6",
+                    "model": config["asignaciones"][puesto]["candidatos"][0]["model"],
                 },
                 "title": f"CELDA puesto={puesto} familia_autor={family_header}",
             },

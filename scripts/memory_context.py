@@ -1189,18 +1189,18 @@ def _run_family(family: str, page: int) -> list[dict] | None:
     return rendered["entries"]
 
 
-# ASIGNACIONES:BEGIN sha=0db862831d98ee72
+# ASIGNACIONES:BEGIN sha=fc576f8747a5dd19
 # **Asignaciones del vuelo**:
 # refugio:codex gpt-5.6-luna,claude claude-sonnet-5
-# - co[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
-# - co_subagentes[medio]:codex gpt-5.6-luna>codex gpt-5.6-luna>deepseek nan/deepseek-v4-flash
-# - supervisora[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
+# - co[alto]:claude:claudeAgent/claude-fable-5-2>claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
+# - co_subagentes[medio]:claude:claudeAgent/claude-opus-5-6>codex gpt-5.6-luna>codex gpt-5.6-luna>deepseek nan/deepseek-v4-flash
+# - supervisora[alto]:claude:claudeAgent/claude-fable-5-2>claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
 # - im.builder[alto]:codex gpt-5.6-luna
-# - im.revisor[medio]:claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>claude:claudeAgent_alvarovans/claude-sonnet-5>codex gpt-5.6-luna>+2
+# - im.revisor[medio]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>claude:claudeAgent_alvarovans/claude-sonnet-5>+2
 # - im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 # - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>claude:claudeAgent/claude-opus-5-6
-# - tr.triador[medio]:claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>deepseek nan/deepseek-v4-flash>+2
-# - tr.escritor[medio]:claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>deepseek nan/deepseek-v4-flash>+2
+# - tr.triador[medio]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>+2
+# - tr.escritor[medio]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>+2
 # - tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>+1
 # - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b
 # - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>qwen nan/qwen4-35b-a3b>mimo opencode/mimo-v2.6-flash-free>mimo nan/mimo-v2.6-flash>+9
