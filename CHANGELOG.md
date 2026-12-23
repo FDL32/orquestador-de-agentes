@@ -1,3 +1,13 @@
+# 2026-12-23 - WOT-2026-235e: gitleaks sin exclusiones por ruta
+
+### Changed
+- La plantilla y `.gitleaks.toml` dejan de excluir por ruta las superficies
+  `.agent/collaboration/`, `.agent/runtime/`, `orchestrator_pipeline/`,
+  `execution_log.md` y `CHANGELOG.md`; las excepciones se declaran por valor
+  exacto o por huella.
+- AVISO: el instalador es no-clobber; un destino ya instalado conserva sus
+  exclusiones hasta que edite su `.gitleaks.toml`.
+
 # 2026-11-30 - WOT-2026-194b: ancestro_directo en el rotador real de coordinadora
 
 ### Added
