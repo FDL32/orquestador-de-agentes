@@ -8068,6 +8068,320 @@ def test_im_sin_asentar_mutation_m01_sesion_activa_en_curso_no_dispara(box):
     assert box.m.check_im_sin_asentar({}, {}) == []
 
 
+REABIERTO = {
+    "settledAt": "2026-11-28T02:47:12.679Z",
+    "unsettledAt": "2026-11-28T02:47:58.444Z",
+}
+ASENTADO = {
+    "settledAt": "2026-11-28T21:17:13.337Z",
+    "unsettledAt": None,
+}
+
+
+def _detecta_146w(box, rows, runs, sessions):
+    """Before: ``rows``, ``runs`` y ``sessions`` describen un caso de 146w.
+    During: monta el store, registry y CFG de prueba y ejecuta solo el detector.
+    After: devuelve sus hallazgos y su salida, confirmando que no se rompio.
+    """
+    _im_tr_store(box, rows, runs)
+    _im_tr_registry(box, sessions)
+    _im_tr_cfg(box)
+    out = {}
+    found, broke = box.m._detect(out, {}, "im-sin-asentar")
+    assert broke is False
+    return found, out
+
+
+@pytest.mark.parametrize(
+    ("payload", "status"),
+    [
+        pytest.param(REABIERTO, "ASENTADA", id="im310"),
+        pytest.param(
+            {"settledAt": None, "unsettledAt": "2026-12-22T23:48:00.000Z"},
+            "ASENTADA",
+            id="sin_settled_at",
+        ),
+        pytest.param(REABIERTO, "ASENTADA: motivo", id="estado_con_motivo"),
+    ],
+)
+def test_146w_m01_reabierta_avisa_urgente(box, payload, status):
+    """Protege el URGENTE por cada IM ASENTADA cuyo hilo se reabrio."""
+    found, out = _detecta_146w(
+        box,
+        [_im_tr_row("thread-310", payload=payload)],
+        [("thread-310", "running", 1), ("thread-310", "completed", 2)],
+        [_im_tr_session("IM-310", "thread-310", status=status)],
+    )
+
+    assert found == [
+        (
+            "im-sin-asentar-reabierta-IM-310",
+            "URGENTE",
+            "IM/TR asentada y reabierta en T3: IM-310 (thread-310)",
+        )
+    ]
+    assert out["im_sin_asentar_reabiertas"] == ["IM-310"]
+    assert out["im_sin_asentar"] == []
+
+
+def test_146w_m01_varias_reabiertas_una_clave_cada_una_sin_topes(box):
+    """Protege una clave URGENTE independiente por fila, sin aplicar topes."""
+    count = box.m.IM_TOPE + 1
+    rows = []
+    sessions = []
+    runs = []
+    codes = []
+    for index in range(count):
+        code = f"IM-{310 + index}"
+        thread_id = f"thread-{310 + index}"
+        codes.append(code)
+        rows.append(_im_tr_row(thread_id, payload=REABIERTO))
+        sessions.append(_im_tr_session(code, thread_id, status="ASENTADA"))
+        runs.extend([(thread_id, "running", 1), (thread_id, "completed", 2)])
+    rows.append(_im_tr_row("thread-9", payload=REABIERTO))
+    sessions.append(_im_tr_session("TR-9", "thread-9", status="ASENTADA"))
+    runs.extend([("thread-9", "running", 1), ("thread-9", "completed", 2)])
+    codes.append("TR-9")
+
+    found, out = _detecta_146w(box, rows, runs, sessions)
+
+    assert {(key, level) for key, level, _text in found} == {
+        (f"im-sin-asentar-reabierta-{code}", "URGENTE") for code in codes
+    }
+    assert len(found) == len(rows)
+    assert all("tope" not in key for key, _level, _text in found)
+    assert out["im_sin_asentar_reabiertas"] == codes
+    assert out["im_sin_asentar"] == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            (
+                [_im_tr_row("thread-310", payload=ASENTADO)],
+                [("thread-310", "completed", 2)],
+                [_im_tr_session("IM-310", "thread-310", status="ASENTADA")],
+            ),
+            id="reasentada",
+        ),
+        pytest.param(
+            (
+                [_im_tr_row("thread-other", payload=ASENTADO)],
+                [("thread-other", "completed", 2)],
+                [_im_tr_session("IM-310", "thread-310", status="ASENTADA")],
+            ),
+            id="hilo_ausente",
+        ),
+        pytest.param(
+            (
+                [
+                    _im_tr_row(
+                        "thread-310",
+                        payload=REABIERTO,
+                        deleted_at="2026-11-28T03:00:00Z",
+                    )
+                ],
+                [("thread-310", "completed", 2)],
+                [_im_tr_session("IM-310", "thread-310", status="ASENTADA")],
+            ),
+            id="hilo_borrado",
+        ),
+    ],
+)
+def test_146w_m02_m03_silencio_sin_ceguera(box, case):
+    """Protege el silencio medible para re-asentadas, ausentes y borradas."""
+    found, out = _detecta_146w(box, *case)
+
+    assert found == []
+    assert out.get("im_sin_asentar_ciego") is None
+    assert out.get("im_sin_asentar_reabiertas", []) == []
+
+
+def test_146w_m04_asentada_sin_hilo_no_es_omitida(box):
+    """Protege que una ASENTADA sin hilo no se marque omitida ni ciega el detector."""
+    found, out = _detecta_146w(
+        box,
+        [],
+        [],
+        [
+            _im_tr_session("IM-310", None, status="ASENTADA"),
+            _im_tr_session("IM-311", None, status="COMPLETED"),
+        ],
+    )
+
+    assert found == []
+    assert out["im_sin_asentar_omitidas"] == ["IM-311"]
+    assert out.get("im_sin_asentar_ciego") is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [pytest.param(REABIERTO, id="reabierto"), pytest.param(ASENTADO, id="asentado")],
+)
+def test_146w_m05_hilo_en_clave_legada(box, payload):
+    """Protege la resolucion de ``thread_id`` legado para reabiertas y asentadas."""
+    session = _im_tr_session("IM-310", None, status="ASENTADA")
+    session["threadId"] = None
+    session["thread_id"] = "thread-310"
+    found, out = _detecta_146w(
+        box,
+        [_im_tr_row("thread-310", payload=payload)],
+        [("thread-310", "completed", 2)],
+        [session],
+    )
+
+    if payload is REABIERTO:
+        assert found == [
+            (
+                "im-sin-asentar-reabierta-IM-310",
+                "URGENTE",
+                "IM/TR asentada y reabierta en T3: IM-310 (thread-310)",
+            )
+        ]
+    else:
+        assert found == []
+    assert out["im_sin_asentar_reabiertas"] == (
+        [] if payload is ASENTADO else ["IM-310"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("payload", "runs"),
+    [
+        pytest.param(
+            {
+                "settledAt": "2026-11-28T02:47:12.679Z",
+                "unsettledAt": "2026-11-28T02:47:12.679Z",
+            },
+            [("thread-310", "completed", 2)],
+            id="fechas_iguales",
+        ),
+        pytest.param(
+            REABIERTO,
+            [("thread-310", "completed", 1), ("thread-310", "running", 2)],
+            id="run_en_curso",
+        ),
+        pytest.param(
+            {
+                "settledAt": ASENTADO["settledAt"],
+                "unsettledAt": REABIERTO["unsettledAt"],
+            },
+            [("thread-310", "completed", 2)],
+            id="unsettled_anterior",
+        ),
+    ],
+)
+def test_146w_m06_fechas_iguales_y_run_en_curso(box, payload, runs):
+    """Protege la comparacion estricta de fechas y el run mas reciente en curso."""
+    found, out = _detecta_146w(
+        box,
+        [_im_tr_row("thread-310", payload=payload)],
+        runs,
+        [_im_tr_session("IM-310", "thread-310", status="ASENTADA")],
+    )
+
+    if payload["unsettledAt"] == payload["settledAt"]:
+        assert found == [
+            (
+                "im-sin-asentar-reabierta-IM-310",
+                "URGENTE",
+                "IM/TR asentada y reabierta en T3: IM-310 (thread-310)",
+            )
+        ]
+    else:
+        assert found == []
+    assert out["im_sin_asentar_reabiertas"] == ([] if not found else ["IM-310"])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("store_ilegible", id="store_ilegible"),
+        pytest.param("fecha_numerica", id="fecha_numerica"),
+    ],
+)
+def test_146w_m07_medicion_imposible_es_un_aviso_ciego(box, case):
+    """Protege el aviso ciego cuando la medicion del store o de fechas es imposible."""
+    rows = [_im_tr_row("thread-310", payload=REABIERTO)]
+    runs = [("thread-310", "completed", 2)]
+    sessions = [_im_tr_session("IM-310", "thread-310", status="ASENTADA")]
+    if case == "store_ilegible":
+        db = _im_tr_store(box, rows, runs)
+        db.write_bytes(b"no sqlite")
+        _im_tr_registry(box, sessions)
+        _im_tr_cfg(box)
+        out = {}
+        found, broke = box.m._detect(out, {}, "im-sin-asentar")
+        assert broke is False
+    else:
+        rows = [
+            _im_tr_row(
+                "thread-310",
+                payload={
+                    "settledAt": 20261128,
+                    "unsettledAt": REABIERTO["unsettledAt"],
+                },
+            )
+        ]
+        found, out = _detecta_146w(box, rows, runs, sessions)
+
+    assert found == [("im-sin-asentar", "AVISO", "IM/TR sin asentar: store no medido")]
+    assert out["im_sin_asentar_ciego"] == "store no medido"
+    assert out["im_sin_asentar_reabiertas"] == []
+
+
+def test_146w_m08_reconcile_resuelve_y_respeta_el_tick_ciego(box):
+    """Protege la resolucion de la clave y su permanencia durante un tick ciego."""
+    args = types.SimpleNamespace(baseline=False, dry_run=False)
+    clave = "im-sin-asentar-reabierta-IM-310"
+
+    found, out = _detecta_146w(
+        box,
+        [_im_tr_row("thread-310", payload=REABIERTO)],
+        [("thread-310", "completed", 2)],
+        [_im_tr_session("IM-310", "thread-310", status="ASENTADA")],
+    )
+    assert found == [
+        (
+            clave,
+            "URGENTE",
+            "IM/TR asentada y reabierta en T3: IM-310 (thread-310)",
+        )
+    ]
+    assert out["im_sin_asentar_reabiertas"] == ["IM-310"]
+    box.m._notify_all(box.ca, found, args, {})
+    box.m._reconcile(box.ca, out, found, args)
+    assert "event:" + clave in box.ca.load_state()
+
+    db = _im_tr_store(
+        box,
+        [_im_tr_row("thread-310", payload=REABIERTO)],
+        [("thread-310", "completed", 2)],
+    )
+    db.write_bytes(b"no sqlite")
+    _im_tr_registry(box, [_im_tr_session("IM-310", "thread-310", status="ASENTADA")])
+    _im_tr_cfg(box)
+    out = {}
+    found, broke = box.m._detect(out, {}, "im-sin-asentar")
+    assert broke is False
+    assert found == [("im-sin-asentar", "AVISO", "IM/TR sin asentar: store no medido")]
+    assert out["im_sin_asentar_reabiertas"] == []
+    box.m._reconcile(box.ca, out, found, args)
+    assert "event:" + clave in box.ca.load_state()
+
+    found, out = _detecta_146w(
+        box,
+        [_im_tr_row("thread-310", payload=ASENTADO)],
+        [("thread-310", "completed", 2)],
+        [_im_tr_session("IM-310", "thread-310", status="ASENTADA")],
+    )
+    assert found == []
+    assert out["im_sin_asentar_reabiertas"] == []
+    box.m._reconcile(box.ca, out, found, args)
+    assert "event:" + clave not in box.ca.load_state()
+
+
 def test_im_sin_asentar_mutation_m02_proyectos_ajenos_y_archivados(box):
     """M-02: project_id y archived_at no excluyen una sesión IM/TR asentable."""
     rows = [
@@ -8210,12 +8524,41 @@ def test_im_sin_asentar_mutation_m07_cableado_en_detect(box, monkeypatch):
 
 
 def test_im_sin_asentar_mutation_asentada_en_registry_no_dispara(box):
-    """Una sesión ASENTADA no avisa aunque su último run esté completed."""
+    """Conserva el nombre de 227b, pero 146w cambia lo que asevera: una ASENTADA reabierta avisa y una asentada calla."""
     _im_tr_store(box, [_im_tr_row("thread-801")], [("thread-801", "completed", 1)])
     _im_tr_registry(box, [_im_tr_session("IM-801", "thread-801", status="ASENTADA")])
     _im_tr_cfg(box)
 
-    assert box.m.check_im_sin_asentar({}, {}) == []
+    out = {}
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert found == [
+        (
+            "im-sin-asentar-reabierta-IM-801",
+            "URGENTE",
+            "IM/TR asentada y reabierta en T3: IM-801 (thread-801)",
+        )
+    ]
+    assert out["im_sin_asentar_reabiertas"] == ["IM-801"]
+
+    _im_tr_store(
+        box,
+        [
+            _im_tr_row(
+                "thread-801",
+                payload={
+                    "settledAt": "2026-11-28T21:17:13.337Z",
+                    "unsettledAt": None,
+                },
+            )
+        ],
+        [("thread-801", "completed", 1)],
+    )
+    out = {}
+    found = box.m.check_im_sin_asentar(out, {})
+
+    assert found == []
+    assert out["im_sin_asentar_reabiertas"] == []
 
 
 def test_im_sin_asentar_m03_incluye_raiz_terminada_sin_filtro_activa(box):

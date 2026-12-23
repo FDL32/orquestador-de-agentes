@@ -5145,12 +5145,14 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
         the flight session registry; ``st`` is the heartbeat state.
     During: read all live projection threads, their latest runs, the registry and
         integration receipts without filtering by project or archive status.
-    After: return one AVISO per unsettled IM/TR session plus cap warnings, or one
-        observable fail-closed AVISO when the store or registry cannot be measured.
+    After: return one AVISO per unsettled IM/TR session plus cap warnings, one
+        URGENTE per ASENTADA row whose T3 thread has reopened, or one observable
+        fail-closed AVISO when the store or registry cannot be measured.
     """
     del st
     out["im_sin_asentar_omitidas"] = []
     out["im_sin_asentar_terminales"] = []
+    out["im_sin_asentar_reabiertas"] = []
 
     def blind(cause):
         """Return the fixed-key finding for an unreadable measurement.
@@ -5245,6 +5247,7 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
                 integrated.add(receipt["ticket"])
 
     unsettled = []
+    reopened = []
     for session in sessions:
         code = session.get("code")
         role = session.get("role")
@@ -5267,6 +5270,9 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
             )
             continue
         if status.startswith("ASENTADA"):
+            seated_thread = _im_tr_thread_id(session)
+            if seated_thread is not None and thread_state.get(seated_thread, False):
+                reopened.append((code, seated_thread))
             continue
         thread_id = _im_tr_thread_id(session)
         if thread_id is None:
@@ -5293,7 +5299,15 @@ def check_im_sin_asentar(out, st):  # noqa: C901 - ramas fail-closed del contrat
             )
 
     out["im_sin_asentar"] = unsettled
-    found = []
+    out["im_sin_asentar_reabiertas"] = [code for code, _ in reopened]
+    found = [
+        (
+            f"im-sin-asentar-reabierta-{code}",
+            "URGENTE",
+            f"IM/TR asentada y reabierta en T3: {code} ({thread_id})",
+        )
+        for code, thread_id in reopened
+    ]
     for item in unsettled:
         session = next(
             session for session in sessions if session.get("code") == item["code"]
