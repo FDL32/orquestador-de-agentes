@@ -1764,6 +1764,61 @@ class PushAuthorityLedger:
                 raise InfraError("ledger-unreadable", str(exc)) from exc
         return False
 
+    def _ledger_exists(self) -> bool:
+        """Consulta existencia sin crear directorios ni locks.
+
+        Before: ``self.path`` puede apuntar a un ledger ausente o ilegible.
+        During: consulta el sistema de ficheros y convierte OSError en causa
+            estable de infraestructura.
+        After: devuelve existencia booleana sin efectos de escritura.
+        """
+
+        try:
+            return self.path.exists()
+        except OSError as exc:
+            raise InfraError("ledger-unreadable", str(exc)) from exc
+
+    def attempts_for(self, ref: str, full_sha: str) -> list[dict]:
+        """Lee los intentos del ref y SHA solicitados en orden del ledger.
+
+        Before: ``ref`` y ``full_sha`` identifican el contenido que P debe
+            observar, y el ledger puede no existir todavia.
+        During: serializa la lectura y valida cada linea JSON como objeto;
+            compara ``ref`` exactamente y ``fullSha`` sin distinguir caja.
+        After: devuelve todos los registros que casan, o eleva
+            ``InfraError('ledger-unreadable', ...)`` sin devolver parciales.
+        """
+
+        if not isinstance(ref, str) or not isinstance(full_sha, str):
+            raise InfraError("ledger-unreadable", "ref/fullSha no son texto")
+        sha_key = full_sha.casefold()
+        if not self._ledger_exists():
+            return []
+        with self._ledger_serialization():
+            if not self._ledger_exists():
+                return []
+            records: list[dict] = []
+            try:
+                with self.path.open("r", encoding="utf-8") as handle:
+                    for raw in handle:
+                        if not raw.strip():
+                            continue
+                        record = json.loads(raw)
+                        if not isinstance(record, dict):
+                            raise ValueError("linea no es un objeto")
+                        record_ref = record.get("ref")
+                        record_sha = record.get("fullSha")
+                        if (
+                            isinstance(record_ref, str)
+                            and isinstance(record_sha, str)
+                            and record_ref == ref
+                            and record_sha.casefold() == sha_key
+                        ):
+                            records.append(record)
+            except (OSError, UnicodeError, TypeError, ValueError) as exc:
+                raise InfraError("ledger-unreadable", str(exc)) from exc
+            return records
+
     def _append_unlocked(self, payload: dict) -> None:
         """Añade una fila suponiendo que el lock del ledger ya está tomado."""
         try:

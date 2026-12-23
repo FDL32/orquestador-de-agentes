@@ -111,6 +111,10 @@ El procedimiento manual vigente contiene estos pasos, en este orden:
    publicar. No hay push sin esa frase, y una frase ya consumida no se reutiliza; si el
    HEAD cambia tras la verificacion (Gate 2, rechazo non-fast-forward o cualquier otra
    causa) se exige una frase nueva sobre el HEAD nuevo.
+   El push lo hace solo el wrapper, sobre las mismas raices que usa el cierre; tras
+   publicar los dos repos sigue `close_pipeline resume --cierre-vuelo`, cuya fase P
+   comprueba lo publicado y nunca empuja; un `git push` directo no deja registro y la
+   fase P no da verde. Remite a la fase P del cierre para los veredictos concretos.
 7. El unico refresco del estado es `close_pipeline resume`; las comprobaciones
    standalone no autorizan editar `state.json` a mano.
 

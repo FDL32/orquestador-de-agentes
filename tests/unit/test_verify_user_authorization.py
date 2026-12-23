@@ -2056,6 +2056,38 @@ def test_ledger_default_path_is_the_contract_path(tmp_path):
     )
 
 
+def test_wot582a_p18_attempts_for_filters_in_order_and_fails_closed(tmp_path):
+    """La lectura publica filtra por ref/SHA, conserva orden y falla cerrado.
+
+    Before: el ledger temporal contiene filas validas, una fila no coincidente
+        y, despues, una linea JSON invalida.
+    During: consulta el metodo nuevo para un SHA con caja distinta y para un
+        fichero ausente.
+    After: devuelve solo las filas coincidentes en orden, devuelve ``[]`` para
+        ausencia y eleva ``InfraError`` para contenido ilegible.
+    """
+
+    path = tmp_path / "ledger.jsonl"
+    rows = [
+        {"repo": "motor", "ref": "refs/heads/Main", "fullSha": "A" * 40, "n": 1},
+        {"repo": "destino", "ref": "refs/heads/main", "fullSha": "B" * 40, "n": 2},
+        {"repo": "motor", "ref": "refs/heads/main", "fullSha": "a" * 40, "n": 3},
+    ]
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    ledger = vua.PushAuthorityLedger(path)
+
+    assert [row["n"] for row in ledger.attempts_for("refs/heads/main", "a" * 40)] == [3]
+    missing = tmp_path / "missing" / "ledger.jsonl"
+    assert (
+        vua.PushAuthorityLedger(missing).attempts_for("refs/heads/main", "a" * 40) == []
+    )
+    assert not missing.parent.exists()
+
+    path.write_text("{}\nnot-json\n", encoding="utf-8")
+    with pytest.raises(vua.InfraError, match="ledger-unreadable"):
+        ledger.attempts_for("refs/heads/main", "a" * 40)
+
+
 def test_ledger_consumes_only_once(tmp_path):
     ledger = vua.PushAuthorityLedger(tmp_path / "ledger.jsonl")
     assert ledger.consume(_ledger_record()) is True

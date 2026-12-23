@@ -9,9 +9,13 @@ After: el modulo debe poder satisfacer la matriz sin modificar consumidores.
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
+import io
 import json
+import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -20,7 +24,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from scripts.flight import close_pipeline as cp
+from scripts.flight import (
+    autorizacion_fuera_vuelo as afv,
+    close_pipeline as cp,
+    verify_user_authorization as vua,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +36,21 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 import check_loop_execution as cle  # noqa: E402
 import ensemble_dispatch as ed  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolate_push_dependencies(tmp_path, monkeypatch):
+    """Aisla path y almacen T3 para cada prueba de cierre.
+
+    Before: una prueba puede haber alterado ``sys.path`` o el entorno del
+        almacen durante un bootstrap diferido.
+    During: conserva una copia del path y fija un SQLite inexistente temporal.
+    After: pytest restaura ambos valores sin tocar el almacen real.
+    """
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "missing-statev2.sqlite"))
+    _ = afv, vua
 
 
 def _write_phase_declaration(
@@ -111,9 +134,14 @@ def _state(root: Path, pipeline: str = "p1") -> Path:
 
 def _green_runner(phase, context, state):
     result = {"verdict": "GREEN", "rc": 0, "output": f"{phase}: GREEN\n"}
-    if phase in {"PS", "PP"}:
+    if phase in {"PS", "PP", "P"}:
         result["repos"] = {
-            repo: {"verdict": "GREEN", "rc": 0, "output": f"{repo}: GREEN\n"}
+            repo: {
+                "verdict": "GREEN",
+                "rc": 0,
+                "sha": state.get("sha_by_repo", {}).get(repo),
+                "output": f"{repo}: GREEN\n",
+            }
             for repo in ("motor", "destino")
         }
     return result
@@ -610,7 +638,7 @@ def test_m05_destination_commit_returns_only_destination_to_ps(tmp_path):
         ),
     )
     assert result.rc == 0
-    assert calls[:4] == ["PS", "S", "PP", "L2"]
+    assert calls[:6] == ["PS", "S", "PP", "P", "OB", "L2"]
 
 
 def test_m06_motor_commit_invalidates_both_presuites_but_keeps_k_l1(tmp_path):
@@ -632,7 +660,7 @@ def test_m06_motor_commit_invalidates_both_presuites_but_keeps_k_l1(tmp_path):
         ),
     )
     assert result.rc == 0
-    assert calls[:4] == ["PS", "S", "PP", "L2"]
+    assert calls[:6] == ["PS", "S", "PP", "P", "OB", "L2"]
     assert calls.count("PS") == 1
     data = json.loads(result.state_path.read_text(encoding="utf-8"))
     assert data["rollback_count"] == 1
@@ -732,7 +760,7 @@ def test_m09_motor_remote_advance_rechecks_motor_suite(tmp_path):
         ),
     )
     assert result.rc == 0
-    assert calls == ["PS", "S", "PP", "L2"]
+    assert calls == ["PS", "S", "PP", "P", "OB", "L2"]
     data = json.loads(result.state_path.read_text(encoding="utf-8"))
     assert data["phases"]["S"]["tested_sha"] == tested_sha
 
@@ -756,69 +784,33 @@ def test_m09_destination_remote_advance_skips_suite(tmp_path):
         ),
     )
     assert result.rc == 0
-    assert calls == ["PS", "S", "PP", "L2"]
+    assert calls == ["PS", "S", "PP", "P", "OB", "L2"]
     data = json.loads(result.state_path.read_text(encoding="utf-8"))
     assert data["resume_plan"][:3] == ["PS", "S", "PP"]
 
 
-def test_resume_plan_documents_current_p_conflicto_double_ps_compatibility():
-    """P_CONFLICTO keeps the current compatibility sequence unchanged."""
-    state = {"p": {"motor": {"status": "P_CONFLICTO"}}, "phases": {}}
+@pytest.mark.parametrize("status", ["INTENTO", "P_CONFLICTO"])
+def test_wot582a_p21_legacy_push_status_does_not_change_plan(status):
+    """El estado legado no altera un plan ya derivado de fases verdes."""
 
-    assert cp._resume_plan(state, set()) == ["PS", "S", "PP", "PS", "PP", "L2"]
+    green = {"verdict": "GREEN", "rc": 0}
+    sha_by_repo = {"motor": "a" * 40, "destino": "b" * 40}
+    phases = {phase: dict(green) for phase in cp.PHASE_ORDER}
+    for phase in ("PS", "PP"):
+        phases[phase] = {repo: dict(green) for repo in cp.REPOS}
+    phases["P"] = {repo: {**green, "sha": sha_by_repo[repo]} for repo in cp.REPOS}
+    state = {
+        "current_phase": "L2",
+        "rollback_count": 0,
+        "sha_by_repo": sha_by_repo,
+        "phases": phases,
+        "p": {"motor": {"status": status}},
+    }
+    clean = json.loads(json.dumps(state))
+    clean.pop("p")
 
-
-def test_m10_p_conflicto_keeps_attempt_and_orders_motor_before_destination(tmp_path):
-    motor, destino = _context(tmp_path)
-    cp.run_pipeline(
-        project_root=destino,
-        motor_root=motor,
-        pipeline_id="m10",
-        phase_runner=_green_runner,
-    )
-    path = _state(destino, "m10")
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["p"]["motor"] = {"status": "P_CONFLICTO", "attempt": "kept"}
-    cp._atomic_write_json(path, data)
-    calls = []
-    result = cp.resume_pipeline(
-        project_root=destino,
-        motor_root=motor,
-        pipeline_id="m10",
-        phase_runner=lambda phase, context, state: (
-            calls.append(phase) or _green_runner(phase, context, state)
-        ),
-    )
-    assert result.rc == 0
-    assert calls[:5] == ["PS", "S", "PP", "PS", "PP"]
-    assert (
-        json.loads(path.read_text(encoding="utf-8"))["p"]["motor"]["attempt"] == "kept"
-    )
-
-
-def test_m11_push_failed_same_remote_retries_only_p(tmp_path):
-    motor, destino = _context(tmp_path)
-    cp.run_pipeline(
-        project_root=destino,
-        motor_root=motor,
-        pipeline_id="m11",
-        phase_runner=_green_runner,
-    )
-    path = _state(destino, "m11")
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data["p"]["motor"] = {"status": "INTENTO", "remote_sha": "same"}
-    cp._atomic_write_json(path, data)
-    calls = []
-    result = cp.resume_pipeline(
-        project_root=destino,
-        motor_root=motor,
-        pipeline_id="m11",
-        phase_runner=lambda phase, context, state: (
-            calls.append(phase) or _green_runner(phase, context, state)
-        ),
-    )
-    assert result.rc == 0
-    assert calls == ["P", "L2"]
+    assert cp._resume_plan(state, set()) == ["L2"]
+    assert cp._resume_plan(clean, set()) == ["L2"]
 
 
 @pytest.mark.parametrize(
@@ -2270,8 +2262,9 @@ def test_m65_destination_commit_preserves_motor_presuite_and_phase_windows(
     resumed = _resume_production(motor, destino, "m65")
     after = json.loads(resumed.state_path.read_text(encoding="utf-8"))
 
-    for phase in ("K", "L1", "P"):
+    for phase in ("K", "L1"):
         assert after["phases"][phase] == before["phases"][phase]
+    assert after["phases"]["P"] != before["phases"]["P"]
     assert after["phases"]["S"] != before["phases"]["S"]
     assert after["phases"]["PS"]["motor"] == before["phases"]["PS"]["motor"]
     assert after["phases"]["PP"]["motor"] == before["phases"]["PP"]["motor"]
@@ -2535,14 +2528,11 @@ def test_wot_555_t3b_non_green_motor_reexecutes_even_when_not_invalidated(
         assert {call["repo"] for call in calls} == {"motor", "destino"}
 
 
-def test_wot_555_t4_p_conflicto_preserves_without_changes_and_tracks_remote(
-    tmp_path, monkeypatch
-):
+def test_wot_555_t4_preserves_without_changes_and_tracks_remote(tmp_path, monkeypatch):
     motor, destino, result = _production_run(tmp_path, "wot-555-t4", monkeypatch)
     _write_recording_presuite(motor)
     calls_path = result.state_path.parent / "presuite-calls.jsonl"
     state = json.loads(result.state_path.read_text(encoding="utf-8"))
-    state["p"]["motor"] = {"status": "P_CONFLICTO", "attempt": "kept"}
     before = {
         phase: {repo: state["phases"][phase][repo] for repo in ("motor", "destino")}
         for phase in ("PS", "PP")
@@ -2554,7 +2544,7 @@ def test_wot_555_t4_p_conflicto_preserves_without_changes_and_tracks_remote(
 
     assert _recorded_calls(resumed.state_path) == []
     resumed_state = json.loads(resumed.state_path.read_text(encoding="utf-8"))
-    assert resumed_state["resume_plan"] == ["PS", "S", "PP", "PS", "PP", "L2"]
+    assert resumed_state["resume_plan"] == []
     assert {
         repo: resumed_state["phases"]["PS"][repo] for repo in ("motor", "destino")
     } == before["PS"]
@@ -2579,7 +2569,6 @@ def test_wot_555_t4_p_conflicto_preserves_without_changes_and_tracks_remote(
         phase: {repo: state["phases"][phase][repo] for repo in ("motor", "destino")}
         for phase in ("PS", "PP")
     }
-    state["p"]["motor"] = {"status": "P_CONFLICTO", "attempt": "kept"}
     cp._atomic_write_json(result.state_path, state)
     _advance_remote(remote_root, remotes["destino"], "wot-555-destino")
     calls_path.write_text("", encoding="utf-8")
@@ -2781,7 +2770,7 @@ def test_m73_remote_refresh_prevents_second_rollback(
     _advance_remote(tmp_path, remotes[remote_repo], remote_repo)
     remote_new = _git(remotes[remote_repo], "rev-parse", "refs/heads/main")
     resumed = _resume_production(motor, destino, pipeline)
-    expected = ["PS", "S", "PP", "L2"]
+    expected = ["PS", "S", "PP", "P", "OB", "L2"]
     assert resumed.state["resume_plan"] == expected
     assert resumed.state["remote_sha_by_repo"][remote_repo] == remote_new
     assert resumed.state["rollback_count"] == 1
@@ -2882,3 +2871,1167 @@ def test_wot252a_close_and_heartbeat_name_same_read_helper():
     assert "read_indexer_registry" in heartbeat_source
     assert "diagnostico" in close_source
     assert "indexador" in close_source
+
+
+# ---------------------------------------------------------------------------
+# Infraestructura real de los casos WOT-2026-582a de la fase P.
+
+_P_ANCHOR = "message:p-anchor-582a"
+_P_THREAD = "11111111-1111-4111-8111-111111111111"
+_P_MESSAGE = "33333333-3333-4333-8333-333333333333"
+_P_MESSAGE_2 = "44444444-4444-4444-8444-444444444444"
+_P_CREATED = "2026-01-01T00:00:01.000Z"
+
+
+def _p_build_db(path: Path, rows: list[dict[str, str]]) -> Path:
+    """Construye el SQLite minimo que exige ``check_schema`` y ``revalidate``.
+
+    Before: ``path`` es un directorio temporal y ``rows`` son mensajes user.
+    During: crea las dos tablas de proyeccion y anade ancla, hilo y candidatos.
+    After: devuelve un SQLite autocontenido, sin tocar el almacen real.
+    """
+
+    path.mkdir(parents=True, exist_ok=True)
+    db = path / "state_synthetic.sqlite"
+    connection = sqlite3.connect(db)
+    connection.executescript(
+        """
+        CREATE TABLE orchestration_v2_projection_messages (
+            message_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT,
+            node_id TEXT, role TEXT NOT NULL, streaming INTEGER NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+            default_provider TEXT NOT NULL, runtime_mode TEXT NOT NULL,
+            interaction_mode TEXT NOT NULL, active_provider_thread_id TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT,
+            deleted_at TEXT, payload_json TEXT NOT NULL, provider_instance_id TEXT
+        );
+        """
+    )
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_threads "
+        "(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,"
+        "created_at,updated_at,deleted_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (
+            _P_THREAD,
+            "project-582a",
+            "Synthetic thread",
+            "synthetic",
+            "default",
+            "default",
+            "2026-01-01T00:00:00.000Z",
+            "2026-01-01T00:00:00.000Z",
+            None,
+            "{}",
+        ),
+    )
+
+    def insert(
+        message_id: str, text: str, *, created_by: str, role: str, created_at: str
+    ):
+        payload = json.dumps(
+            {
+                "createdBy": created_by,
+                "creationSource": "web",
+                "id": message_id,
+                "threadId": _P_THREAD,
+                "runId": "run:582a",
+                "nodeId": "node:582a",
+                "role": role,
+                "text": text,
+                "streaming": False,
+                "createdAt": created_at,
+                "updatedAt": created_at,
+            }
+        )
+        connection.execute(
+            "INSERT INTO orchestration_v2_projection_messages "
+            "(message_id,thread_id,run_id,node_id,role,streaming,created_at,"
+            "updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                message_id,
+                _P_THREAD,
+                "run:582a",
+                "node:582a",
+                role,
+                0,
+                created_at,
+                created_at,
+                payload,
+            ),
+        )
+
+    insert(
+        _P_ANCHOR,
+        "peticion sintetica",
+        created_by="agent",
+        role="assistant",
+        created_at="2026-01-01T00:00:00.000Z",
+    )
+    for row in rows:
+        insert(
+            row["message_id"],
+            row["text"],
+            created_by="user",
+            role="user",
+            created_at=row.get("created_at", _P_CREATED),
+        )
+    connection.commit()
+    connection.close()
+    return db
+
+
+def _p_repositories(tmp_path: Path) -> tuple[Path, Path, dict[str, Path]]:
+    """Prepara dos repositorios con bare remoto y un commit local nuevo.
+
+    Before: ``tmp_path`` es un directorio de prueba vacio.
+    During: reutiliza la topologia bare existente y anade configuracion Gitleaks
+        seguida de un commit que deja HEAD por delante del remoto.
+    After: devuelve motor, destino y sus remotos bare reales temporales.
+    """
+
+    motor, destino, remotes = _remote_repositories(tmp_path)
+    for root in (motor, destino):
+        (root / ".gitleaks.toml").write_text(
+            'title = "test"\n\n[[rules]]\nid = "synthetic"\n'
+            'regex = "SYNTHETIC-[A-Z0-9]+"\nkeywords = ["synthetic"]\n',
+            encoding="utf-8",
+        )
+        _git(root, "add", ".gitleaks.toml")
+        _git(
+            root,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "gitleaks config",
+        )
+        _commit(root, "local change")
+    return motor, destino, remotes
+
+
+def _p_clean_gitleaks_runner(calls: list[list[str]]):
+    """Devuelve un doble limpio y observable para el gate Gitleaks."""
+
+    def runner(args):
+        calls.append(list(args))
+        if list(args) == ["version"]:
+            return 0, "8.30.1\n", ""
+        return 0, "", ""
+
+    return runner
+
+
+def _p_authorize_push(
+    root: Path, db_root: Path, message_id: str = _P_MESSAGE
+) -> tuple[Path, dict, Path]:
+    """Hace un push autorizado real y devuelve DB, contexto y ledger.
+
+    Before: ``root`` tiene HEAD nuevo, remoto bare y configuracion Gitleaks.
+    During: reconstruye la frase desde Git, la inserta como mensaje user y
+        ejecuta el wrapper con el doble limpio.
+    After: exige ``pushed is True`` y devuelve artefactos temporales del caso.
+    """
+
+    head = _git(root, "rev-parse", "HEAD")
+    context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+    assert reason is None and context is not None
+    db = _p_build_db(
+        db_root, [{"message_id": message_id, "text": context.expected.phrase}]
+    )
+    calls: list[list[str]] = []
+    ledger = vua.PushAuthorityLedger.default(root)
+    result = vua.execute_authorized_push(
+        context,
+        anchor_message_id=_P_ANCHOR,
+        db_path=db,
+        ledger=ledger,
+        gitleaks_runner=_p_clean_gitleaks_runner(calls),
+    )
+    assert result.pushed is True
+    return db, context, ledger.path
+
+
+def _p_authorize_pair(tmp_path: Path):
+    """Autoriza y publica ambos repos con un unico SQLite temporal."""
+
+    motor, destino, remotes = _p_repositories(tmp_path / "repos")
+    roots = (("motor", motor, _P_MESSAGE), ("destino", destino, _P_MESSAGE_2))
+    contexts = {}
+    rows = []
+    for name, root, message_id in roots:
+        head = _git(root, "rev-parse", "HEAD")
+        context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+        assert reason is None and context is not None
+        contexts[name] = context
+        rows.append({"message_id": message_id, "text": context.expected.phrase})
+    db = _p_build_db(tmp_path / "db", rows)
+    for name, root, _message_id in roots:
+        calls: list[list[str]] = []
+        result = vua.execute_authorized_push(
+            contexts[name],
+            anchor_message_id=_P_ANCHOR,
+            db_path=db,
+            ledger=vua.PushAuthorityLedger.default(root),
+            gitleaks_runner=_p_clean_gitleaks_runner(calls),
+        )
+        assert result.pushed is True
+    return motor, destino, remotes, db, contexts
+
+
+def _p_authorize_existing_pair(
+    motor: Path, destino: Path, db_root: Path
+) -> tuple[Path, dict[str, vua.PushContext]]:
+    """Autoriza los dos repositorios ya creados y conserva sus contextos.
+
+    Before: ``motor`` y ``destino`` tienen HEAD local por delante de sus bare.
+    During: inserta las dos frases en un SQLite temporal y ejecuta ambos
+        wrappers de push contra sus ledgers temporales.
+    After: devuelve el SQLite y los contextos que describen los pushes reales.
+    """
+
+    contexts: dict[str, vua.PushContext] = {}
+    rows = []
+    for name, root, message_id in (
+        ("motor", motor, _P_MESSAGE),
+        ("destino", destino, _P_MESSAGE_2),
+    ):
+        head = _git(root, "rev-parse", "HEAD")
+        context, reason = vua.collect_push_context(root, tested_commit_sha=head)
+        assert reason is None and context is not None
+        contexts[name] = context
+        rows.append({"message_id": message_id, "text": context.expected.phrase})
+    db = _p_build_db(db_root, rows)
+    for name, root in (("motor", motor), ("destino", destino)):
+        calls: list[list[str]] = []
+        result = vua.execute_authorized_push(
+            contexts[name],
+            anchor_message_id=_P_ANCHOR,
+            db_path=db,
+            ledger=vua.PushAuthorityLedger.default(root),
+            gitleaks_runner=_p_clean_gitleaks_runner(calls),
+        )
+        assert result.pushed is True
+    return db, contexts
+
+
+def _p_context(motor: Path, destino: Path, state_path: Path) -> cp.PhaseContext:
+    """Crea un contexto P con las dos raices temporales."""
+
+    return cp.PhaseContext(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-582a",
+        state_path=state_path,
+        repo_roots={"motor": motor, "destino": destino},
+    )
+
+
+def _p_state(motor: Path, destino: Path) -> dict:
+    """Construye el estado minimo con SHA HEAD, remoto y rama canonicos."""
+
+    return {
+        "sha_by_repo": {
+            "motor": _git(motor, "rev-parse", "HEAD"),
+            "destino": _git(destino, "rev-parse", "HEAD"),
+        },
+        "remote": "origin",
+        "branch": "main",
+    }
+
+
+def _p_records(path: Path) -> list[dict]:
+    """Lee el ledger temporal sin consultar ninguna superficie real."""
+
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def _p_write_records(path: Path, records: list[dict]) -> None:
+    """Reemplaza solo el ledger temporal de un caso P."""
+
+    path.write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("with_record", [False, True])
+def test_wot582a_p01_remote_descendant_never_green(tmp_path, monkeypatch, with_record):
+    """Un remoto descendiente queda pendiente con o sin CONSUMIDO."""
+
+    motor, destino, remotes = _p_repositories(tmp_path / "p01")
+    if with_record:
+        db, _context_value, _ledger = _p_authorize_push(
+            motor, tmp_path / "p01" / "authorized-db"
+        )
+        monkeypatch.setenv("T3_STATE_DB", str(db))
+    else:
+        _git(motor, "push", "origin", "main")
+    state = _p_state(motor, destino)
+    _advance_remote(tmp_path, remotes["motor"], "p01")
+    context = _p_context(motor, destino, tmp_path / "state.json")
+    result = cp._default_phase("P", context, state)
+
+    assert result["verdict"] == "NO_VERIFICABLE"
+    assert result["repos"]["motor"]["reason"] == "push-pendiente"
+
+
+@pytest.mark.parametrize("altered", ["none", "repo", "ref", "fullSha"])
+def test_wot582a_p05_raw_push_requires_matching_record(tmp_path, monkeypatch, altered):
+    """Un registro anterior no casa con un HEAD publicado en crudo."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / altered)
+    if altered == "none":
+        db = _p_build_db(tmp_path / altered / "db", [])
+        _git(motor, "push", "origin", "main")
+    else:
+        db, _context_value, ledger_path = _p_authorize_push(
+            motor, tmp_path / altered / "authorized-db"
+        )
+        record = _p_records(ledger_path)[0]
+        if altered == "repo":
+            record["repo"] = "other"
+            _p_write_records(ledger_path, [record])
+        elif altered == "ref":
+            record["ref"] = "refs/heads/other"
+            _p_write_records(ledger_path, [record])
+        else:
+            _commit(motor, "raw push after authorization")
+            _git(motor, "push", "origin", "main")
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    context = _p_context(motor, destino, tmp_path / "state.json")
+    result = cp._default_phase("P", context, _p_state(motor, destino))
+
+    assert result["repos"]["motor"]["reason"] == "push-sin-registro"
+
+
+def test_wot582a_p06_synthetic_consumed_without_store_message(tmp_path, monkeypatch):
+    """Un CONSUMIDO escrito a mano no sustituye al mensaje del almacen."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "p06")
+    old_remote = _git(motor, "rev-parse", "refs/remotes/origin/main")
+    head = _git(motor, "rev-parse", "HEAD")
+    _git(motor, "push", "origin", "main")
+    db = _p_build_db(tmp_path / "p06-db", [])
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    ledger = vua.PushAuthorityLedger.default(motor)
+    ledger.path.parent.mkdir(parents=True, exist_ok=True)
+    _p_write_records(
+        ledger.path,
+        [
+            {
+                "messageId": _P_MESSAGE,
+                "threadId": _P_THREAD,
+                "createdAt": _P_CREATED,
+                "textSha256": "0" * 64,
+                "anchorMessageId": _P_ANCHOR,
+                "remoteSha": old_remote,
+                "fullSha": head,
+                "repo": "motor.bare",
+                "ref": "refs/heads/main",
+                "state": "CONSUMIDO",
+            }
+        ],
+    )
+    context = _p_context(motor, destino, tmp_path / "state.json")
+    result = cp._default_phase("P", context, _p_state(motor, destino))
+
+    assert result["repos"]["motor"]["reason"] == "push-autorizacion-no-verificada"
+    assert "revalidation-missing" in result["repos"]["motor"]["output"]
+
+
+@pytest.mark.parametrize(
+    "altered, expected",
+    [
+        ("textSha256", "revalidation-edited"),
+        ("threadId", "revalidation-thread"),
+        ("createdAt", "revalidation-edited"),
+        ("anchorMessageId", "revalidation-anchor-missing"),
+        ("messageId", "revalidation-missing"),
+        ("N", "revalidation-text"),
+        ("remoteSha", "rango-no-ancestro"),
+        ("store", "almacen-ilegible"),
+    ],
+)
+def test_wot582a_p07_each_record_mutation_has_named_reason(
+    tmp_path, monkeypatch, altered, expected
+):
+    """Cada mutacion aislada de un CONSUMIDO nombra su rechazo concreto."""
+
+    motor, destino, _remotes, db, contexts = _p_authorize_pair(tmp_path / altered)
+    ledger = vua.PushAuthorityLedger.default(motor)
+    record = _p_records(ledger.path)[0]
+    if altered == "textSha256":
+        record["textSha256"] = "0" * 64
+    elif altered == "threadId":
+        record["threadId"] = "22222222-2222-4222-8222-222222222222"
+    elif altered == "createdAt":
+        record["createdAt"] = "2026-01-01T00:00:02.000Z"
+    elif altered == "anchorMessageId":
+        record["anchorMessageId"] = "message:missing"
+    elif altered == "messageId":
+        record["messageId"] = "55555555-5555-4555-8555-555555555555"
+    elif altered == "N":
+        record["remoteSha"] = _git(motor, "rev-parse", "HEAD^")
+    elif altered == "remoteSha":
+        remote_sha = record["remoteSha"]
+        tree = _git(motor, "rev-parse", f"{remote_sha}^{{tree}}")
+        brother = _git(
+            motor,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            tree,
+            "-p",
+            remote_sha,
+            "-m",
+            "sibling",
+        )
+        count = _git(motor, "rev-list", "--count", f"{brother}..{record['fullSha']}")
+        assert count == str(contexts["motor"].commit_count)
+        record["remoteSha"] = brother
+    elif altered == "store":
+        monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "missing.sqlite"))
+    _p_write_records(ledger.path, [record])
+    if altered != "store":
+        monkeypatch.setenv("T3_STATE_DB", str(db))
+    context = _p_context(motor, destino, tmp_path / "state.json")
+    result = cp._default_phase("P", context, _p_state(motor, destino))
+
+    assert result["repos"]["motor"]["reason"] == "push-autorizacion-no-verificada"
+    assert expected in result["repos"]["motor"]["output"]
+
+
+@pytest.mark.parametrize("case", ["consumed", "unchanged"])
+def test_wot582a_p10_attempt_reconciliation_is_fail_closed(tmp_path, monkeypatch, case):
+    """INTENTO se consume solo cuando remoto confirma el HEAD probado."""
+
+    if case == "consumed":
+        motor, destino, _remotes, db, _contexts = _p_authorize_pair(tmp_path / case)
+        ledger = vua.PushAuthorityLedger.default(motor)
+        record = _p_records(ledger.path)[0]
+        record["state"] = "INTENTO"
+        _p_write_records(ledger.path, [record])
+        monkeypatch.setenv("T3_STATE_DB", str(db))
+        context = _p_context(motor, destino, tmp_path / "state.json")
+        result = cp._default_phase("P", context, _p_state(motor, destino))
+        assert result["repos"]["motor"]["verdict"] == "GREEN"
+        assert _p_records(ledger.path)[0]["state"] == "CONSUMIDO"
+    else:
+        motor, destino, _remotes = _p_repositories(tmp_path / case)
+        state = _p_state(motor, destino)
+        old_remote = _git(motor, "rev-parse", "refs/remotes/origin/main")
+        ledger = vua.PushAuthorityLedger.default(motor)
+        ledger.path.parent.mkdir(parents=True, exist_ok=True)
+        record = {
+            "messageId": _P_MESSAGE,
+            "threadId": _P_THREAD,
+            "createdAt": _P_CREATED,
+            "textSha256": "0" * 64,
+            "anchorMessageId": _P_ANCHOR,
+            "remoteSha": old_remote,
+            "fullSha": state["sha_by_repo"]["motor"],
+            "repo": "motor.bare",
+            "ref": "refs/heads/main",
+            "state": "INTENTO",
+        }
+        _p_write_records(ledger.path, [record])
+        before = ledger.path.read_bytes()
+        db = _p_build_db(tmp_path / "db", [{"message_id": _P_MESSAGE, "text": "x"}])
+        monkeypatch.setenv("T3_STATE_DB", str(db))
+        context = _p_context(motor, destino, tmp_path / "state.json")
+        result = cp._default_phase("P", context, state)
+        assert result["repos"]["motor"]["reason"] == "push-pendiente"
+        assert ledger.path.read_bytes() == before
+
+
+def test_wot582a_p11_single_published_repo_is_not_aggregate_green(
+    tmp_path, monkeypatch
+):
+    """Un solo repo publicado no abre el agregado P."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "p11")
+    db, _context_value, _ledger = _p_authorize_push(motor, tmp_path / "db")
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    context = _p_context(motor, destino, tmp_path / "state.json")
+    result = cp._default_phase("P", context, _p_state(motor, destino))
+
+    assert result["verdict"] == "NO_VERIFICABLE"
+    assert result["repos"]["motor"]["verdict"] == "GREEN"
+    assert result["repos"]["destino"]["reason"] == "push-pendiente"
+
+
+def test_wot582a_p12_first_consumed_failure_does_not_hide_second(tmp_path, monkeypatch):
+    """P recorre todos los CONSUMIDO y conserva el primero que revalida."""
+
+    motor, destino, _remotes, db, _contexts = _p_authorize_pair(tmp_path / "p12")
+    ledger = vua.PushAuthorityLedger.default(motor)
+    valid = _p_records(ledger.path)[0]
+    _p_write_records(
+        ledger.path, [{**valid, "anchorMessageId": "message:missing"}, valid]
+    )
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    context = _p_context(motor, destino, tmp_path / "state.json")
+    result = cp._default_phase("P", context, _p_state(motor, destino))
+
+    assert result["repos"]["motor"]["verdict"] == "GREEN"
+    assert result["repos"]["motor"]["message_id"] == valid["messageId"]
+
+
+@pytest.mark.parametrize("case", ["remote", "ledger", "conflict"])
+def test_wot582a_p15_infrastructure_and_conflict_reasons(tmp_path, monkeypatch, case):
+    """P nombra remoto/ledger ilegible y marca P_CONFLICTO como FAIL."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / case)
+    state = _p_state(motor, destino)
+    if case == "remote":
+        _git(
+            motor,
+            "remote",
+            "set-url",
+            "origin",
+            str(tmp_path / case / "missing-origin.git"),
+        )
+    else:
+        ledger = vua.PushAuthorityLedger.default(motor)
+        ledger.path.parent.mkdir(parents=True, exist_ok=True)
+        if case == "ledger":
+            ledger.path.write_text("not-json\n", encoding="utf-8")
+        else:
+            _p_write_records(
+                ledger.path,
+                [
+                    {
+                        "repo": "motor.bare",
+                        "ref": "refs/heads/main",
+                        "fullSha": state["sha_by_repo"]["motor"],
+                        "state": "P_CONFLICTO",
+                    }
+                ],
+            )
+    db = _p_build_db(tmp_path / "db", [{"message_id": _P_MESSAGE, "text": "x"}])
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    context = _p_context(motor, destino, tmp_path / "state.json")
+    result = cp._default_phase("P", context, state)
+
+    if case == "remote":
+        assert result["repos"]["motor"]["reason"] == "push-remoto-ilegible"
+    elif case == "ledger":
+        assert result["repos"]["motor"]["reason"] == "push-ledger-ilegible"
+    else:
+        assert result["verdict"] == "FAIL"
+        assert result["repos"]["motor"]["verdict"] == "FAIL"
+        assert result["repos"]["motor"]["reason"] == "push-conflicto"
+
+
+def test_wot582a_p15_incomplete_attempt_is_ignored_without_exception(
+    tmp_path, monkeypatch
+):
+    """Un INTENTO sin messageId no reconcilia ni tumba P."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "incomplete")
+    _git(motor, "push", "origin", "main")
+    state = _p_state(motor, destino)
+    ledger = vua.PushAuthorityLedger.default(motor)
+    ledger.path.parent.mkdir(parents=True, exist_ok=True)
+    _p_write_records(
+        ledger.path,
+        [
+            {
+                "threadId": _P_THREAD,
+                "createdAt": _P_CREATED,
+                "textSha256": "0" * 64,
+                "anchorMessageId": _P_ANCHOR,
+                "remoteSha": state["sha_by_repo"]["motor"],
+                "fullSha": state["sha_by_repo"]["motor"],
+                "repo": "motor.bare",
+                "ref": "refs/heads/main",
+                "state": "INTENTO",
+            }
+        ],
+    )
+    db = _p_build_db(tmp_path / "db", [{"message_id": _P_MESSAGE, "text": "x"}])
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    context = _p_context(motor, destino, tmp_path / "state.json")
+    result = cp._default_phase("P", context, state)
+
+    assert result["repos"]["motor"]["reason"] == "push-sin-registro"
+
+
+@pytest.mark.parametrize("bad_repo", ["motor", "destino"])
+def test_wot582a_p03_phase_green_requires_both_current_repos(bad_repo):
+    """P agregado exige dos repositorios GREEN y sus SHA actuales."""
+
+    shas = {"motor": "a" * 40, "destino": "b" * 40}
+    state = {"sha_by_repo": shas, "phases": {}}
+    state["phases"]["P"] = {
+        "verdict": "GREEN",
+        "rc": 0,
+        **{
+            repo: {"verdict": "GREEN", "rc": 0, "sha": sha}
+            for repo, sha in shas.items()
+        },
+    }
+    state["phases"]["P"][bad_repo]["verdict"] = "NO_VERIFICABLE"
+    assert cp._phase_green(state, "P") is False
+
+    state["phases"]["P"][bad_repo] = {
+        "verdict": "GREEN",
+        "rc": 0,
+        "sha": "c" * 40,
+    }
+    assert cp._phase_green(state, "P") is False
+
+
+def test_wot582a_p02_resume_after_new_motor_commit_blocks_and_drops_p_ob(
+    tmp_path, monkeypatch
+):
+    """Un commit posterior a P invalida P/OB y bloquea la reanudacion."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "p02")
+    _install_production_fixtures(motor)
+    db, _contexts = _p_authorize_existing_pair(motor, destino, tmp_path / "p02-db")
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-02",
+        phase_runner=lambda phase, context, state: (
+            _green_runner(phase, context, state)
+            if phase == "S"
+            else cp._default_phase(phase, context, state)
+        ),
+    )
+    assert initial.rc == 0
+    _commit(motor, "commit after P")
+    calls = []
+
+    def resume_runner(phase, context, state):
+        calls.append(phase)
+        if phase == "PS":
+            assert "P" not in state["phases"]
+            assert "OB" not in state["phases"]
+        if phase == "P":
+            return cp._default_phase(phase, context, state)
+        return _green_runner(phase, context, state)
+
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-02",
+        phase_runner=resume_runner,
+    )
+    assert resumed.rc != 0
+    assert resumed.state["status"] == "BLOCKED"
+    assert resumed.state["current_phase"] == "P"
+    assert calls[:3] == ["PS", "S", "PP"]
+
+
+def test_wot582a_p04_authorized_wrapper_updates_remote_baselines(tmp_path, monkeypatch):
+    """El wrapper propio permite reanudar P y actualiza ambos remotos."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "p04")
+    _install_production_fixtures(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-04",
+        phase_runner=lambda phase, context, state: (
+            _green_runner(phase, context, state)
+            if phase == "S"
+            else cp._default_phase(phase, context, state)
+        ),
+    )
+    assert initial.rc != 0 and initial.state["current_phase"] == "P"
+    state = json.loads(initial.state_path.read_text(encoding="utf-8"))
+    state["remote_sha_by_repo"] = {"motor": None, "destino": None}
+    cp._atomic_write_json(initial.state_path, state)
+    db, _contexts = _p_authorize_existing_pair(motor, destino, tmp_path / "p04-db")
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-04",
+        phase_runner=cp._default_phase,
+    )
+    assert resumed.rc == 0
+    assert resumed.state["remote_sha_by_repo"] == {
+        repo: resumed.state["sha_by_repo"][repo] for repo in cp.REPOS
+    }
+    assert resumed.state["invalidated_repos"] == []
+
+
+def test_wot582a_p08_authorized_resume_skips_ps_s_pp(tmp_path, monkeypatch):
+    """P autorizado reanuda solo P, OB y L2 sin rehacer fases previas."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "p08")
+    _install_production_fixtures(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-08",
+        phase_runner=lambda phase, context, state: (
+            _green_runner(phase, context, state)
+            if phase == "S"
+            else cp._default_phase(phase, context, state)
+        ),
+    )
+    assert initial.rc != 0
+    db, _contexts = _p_authorize_existing_pair(motor, destino, tmp_path / "p08-db")
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    calls = []
+
+    def runner(phase, context, state):
+        calls.append(phase)
+        return cp._default_phase(phase, context, state)
+
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-08",
+        phase_runner=runner,
+    )
+    assert resumed.rc == 0
+    assert calls == ["P", "OB", "L2"]
+    assert resumed.state["reexecuted_repos"] == {}
+
+
+def test_wot582a_p09_foreign_remote_change_invalidates_only_destination(
+    tmp_path, monkeypatch
+):
+    """Un avance remoto ajeno registra exactamente el repo afectado."""
+
+    motor, destino, remotes = _remote_repositories(tmp_path / "p09")
+    _install_production_fixtures(motor)
+    _commit(destino, "own unpublished destination head")
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-09",
+        phase_runner=_production_runner,
+    )
+    assert initial.rc == 0
+    _advance_remote(tmp_path / "p09", remotes["destino"], "p09-destino")
+    calls = []
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-09",
+        phase_runner=lambda phase, context, state: (
+            calls.append(phase) or _green_runner(phase, context, state)
+        ),
+    )
+    assert resumed.rc == 0
+    assert resumed.state["invalidated_repos"] == ["destino"]
+    assert calls[:3] == ["PS", "S", "PP"]
+
+
+def test_wot582a_p13_templates_use_both_roots_and_main_reports_blocked(
+    tmp_path, monkeypatch
+):
+    """P emite plantillas para ambos repos y main conserva su diagnostico."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "p13")
+    context = _p_context(motor, destino, tmp_path / "p13-state.json")
+    result = cp._default_phase("P", context, _p_state(motor, destino))
+    assert str(motor) in result["output"]
+    assert str(destino) in result["output"]
+    assert result["output"].count("--tested-commit-sha") == 2
+
+    source = cp.subprocess.Popen
+    seen = []
+
+    class SpyPopen(source):
+        """Registra argv sin sustituir el proceso real de Git."""
+
+        def __init__(self, *args, **kwargs):
+            seen.append(list(args[0]))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(cp.subprocess, "Popen", SpyPopen)
+    cp._default_phase("P", context, _p_state(motor, destino))
+    assert any("ls-remote" in argv for argv in seen)
+    forbidden = {"push", "--print-phrase", "--check-gates", "--dry-run", "pre-commit"}
+    assert all(not any(item in forbidden for item in argv) for argv in seen)
+    assert all(
+        not any(item.endswith("verify_user_authorization.py") for item in argv)
+        for argv in seen
+    )
+    state = _p_state(motor, destino)
+    for repo, root in (("motor", motor), ("destino", destino)):
+        assert f'--project-root "{root}"' in result["output"]
+        assert f"--tested-commit-sha {state['sha_by_repo'][repo]}" in result["output"]
+    assert result["output"].count('"<db>"') == 4
+    assert result["output"].count('"<anchor-message-id>"') == 4
+    assert result["output"].count('"<environment-id>"') == 4
+    assert result["output"].count("--print-phrase") == 2
+
+    state_path = tmp_path / "main-state.json"
+    state_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        cp,
+        "run_pipeline",
+        lambda **kwargs: cp.PipelineResult(
+            1,
+            state_path,
+            {"current_phase": "P", "phases": {"P": {"output": "template-p13"}}},
+        ),
+    )
+    output = io.StringIO()
+    with contextlib.redirect_stderr(output):
+        rc = cp.main(
+            [
+                "--project-root",
+                str(destino),
+                "--motor-root",
+                str(motor),
+                "--pipeline",
+                "p-13-main",
+                "run",
+            ]
+        )
+    assert rc != 0
+    assert "template-p13" in output.getvalue()
+
+
+def test_wot582a_p14_real_p_ob_route_closes_after_authorized_push(
+    tmp_path, monkeypatch
+):
+    """La ruta completa bloquea P y luego cierra con P y OB reales."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "p14")
+    _install_production_fixtures(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-14",
+        phase_runner=lambda phase, context, state: (
+            _green_runner(phase, context, state)
+            if phase == "S"
+            else cp._default_phase(phase, context, state)
+        ),
+    )
+    assert initial.rc != 0
+    db, _contexts = _p_authorize_existing_pair(motor, destino, tmp_path / "p14-db")
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-14",
+        phase_runner=cp._default_phase,
+    )
+    assert resumed.rc == 0
+    assert resumed.state["current_phase"] == "CERRADO"
+    assert resumed.state["phases"]["P"]["verdict"] == "GREEN"
+    assert resumed.state["phases"]["OB"]["verdict"] == "GREEN"
+
+
+def test_wot582a_p16_l2_commit_blocks_with_current_motor_reason(tmp_path, monkeypatch):
+    """Un commit durante L2 no deja un bloqueo heredado de otra fase."""
+
+    motor, destino, initial = _production_run(tmp_path / "p16", "p-16", monkeypatch)
+    state = json.loads(initial.state_path.read_text(encoding="utf-8"))
+    state["status"] = "BLOCKED"
+    state["current_phase"] = "L2"
+    cp._atomic_write_json(initial.state_path, state)
+    commit_number = 0
+
+    def committing_runner(phase, context, current):
+        nonlocal commit_number
+        if phase == "L2":
+            commit_number += 1
+            _commit(context.motor_root, f"commit during L2 {commit_number}")
+        return _green_runner(phase, context, current)
+
+    first = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-16",
+        phase_runner=committing_runner,
+    )
+    assert first.rc != 0
+    assert first.state["current_phase"] == "P"
+    assert "motor" in first.state["blocked_reason"]
+
+    def second_runner(phase, context, current):
+        if phase == "P":
+            return cp._default_phase(phase, context, current)
+        return _green_runner(phase, context, current)
+
+    second = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-16",
+        phase_runner=second_runner,
+    )
+    assert second.rc != 0
+    assert second.state["status"] == "BLOCKED"
+    assert second.state["current_phase"] == "P"
+    assert second.state["phases"]["P"]["motor"]["verdict"] != "GREEN"
+    assert "blocked_reason" not in second.state
+
+
+def test_wot582a_p17_import_by_path_uses_motor_root_only_for_import(
+    tmp_path, monkeypatch
+):
+    """El subprocess aislado importa el motor y consume INTENTO confirmado."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "p17")
+    db, _contexts = _p_authorize_existing_pair(motor, destino, tmp_path / "p17-db")
+    ledger = vua.PushAuthorityLedger.default(motor)
+    record = _p_records(ledger.path)[0]
+    record["state"] = "INTENTO"
+    _p_write_records(ledger.path, [record])
+    source = textwrap.dedent(
+        """
+        import importlib.util
+        import json
+        import sys
+        from pathlib import Path
+        root = Path(sys.argv[1])
+        motor = Path(sys.argv[2])
+        destino = Path(sys.argv[3])
+        spec = importlib.util.spec_from_file_location("close_by_path", root / "scripts" / "flight" / "close_pipeline.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        state = {"sha_by_repo": {"motor": module._head(motor), "destino": module._head(destino)}, "remote": "origin", "branch": "main"}
+        context = module.PhaseContext(destino, root, "p-17", destino / "state.json", {"motor": motor, "destino": destino})
+        result = module._default_phase("P", context, state)
+        print(json.dumps(result, sort_keys=True))
+        """
+    )
+    away = tmp_path / "away"
+    away.mkdir()
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", source, str(ROOT), str(motor), str(destino)],
+        cwd=away,
+        env={**os.environ, "T3_STATE_DB": str(db), "PYTHONIOENCODING": "utf-8"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload["repos"]["motor"]["verdict"] == "GREEN"
+    assert _p_records(ledger.path)[0]["state"] == "CONSUMIDO"
+
+
+@pytest.mark.parametrize("case", ["blocked", "head", "foreign", "own", "none"])
+def test_wot582a_p20_resume_invalidation_matrix(tmp_path, monkeypatch, case):
+    """La reanudacion distingue bloqueo, HEAD, remoto ajeno, push propio y nada."""
+
+    if case == "blocked":
+        motor, destino, initial = _production_run(
+            tmp_path / case, "p-20-blocked", monkeypatch
+        )
+        state = json.loads(initial.state_path.read_text(encoding="utf-8"))
+        state["status"] = "BLOCKED"
+        state["current_phase"] = "L2"
+        cp._atomic_write_json(initial.state_path, state)
+        calls = []
+        resumed = cp.resume_pipeline(
+            project_root=destino,
+            motor_root=motor,
+            pipeline_id="p-20-blocked",
+            phase_runner=lambda phase, context, current: (
+                calls.append(phase) or _green_runner(phase, context, current)
+            ),
+        )
+        assert resumed.rc == 0
+        assert calls[:2] == ["P", "OB"]
+        return
+
+    if case in {"head", "foreign", "none"}:
+        motor, destino, remotes = _remote_repositories(tmp_path / case)
+        _install_production_fixtures(motor)
+        monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+        initial = cp.run_pipeline(
+            project_root=destino,
+            motor_root=motor,
+            pipeline_id=f"p-20-{case}",
+            phase_runner=_production_runner,
+        )
+        assert initial.rc == 0
+        if case == "head":
+            _commit(motor, "new motor head")
+        elif case == "foreign":
+            _advance_remote(tmp_path / case, remotes["destino"], "p20-foreign")
+        calls = []
+
+        def runner(phase, context, current):
+            calls.append(phase)
+            if phase == "PS":
+                assert "P" not in current["phases"]
+                assert "OB" not in current["phases"]
+            return _green_runner(phase, context, current)
+
+        resumed = cp.resume_pipeline(
+            project_root=destino,
+            motor_root=motor,
+            pipeline_id=f"p-20-{case}",
+            phase_runner=runner,
+        )
+        assert resumed.rc == 0
+        if case == "head":
+            assert resumed.state["invalidated_repos"] == ["destino", "motor"]
+            assert calls == ["PS", "S", "PP", "P", "OB", "L2"]
+        elif case == "foreign":
+            assert resumed.state["invalidated_repos"] == ["destino"]
+            assert calls == ["PS", "S", "PP", "P", "OB", "L2"]
+        else:
+            assert calls == []
+            assert resumed.state["resume_plan"] == []
+        return
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "own")
+    _install_production_fixtures(motor)
+    db, _contexts = _p_authorize_existing_pair(motor, destino, tmp_path / "own-db")
+    monkeypatch.setenv("T3_STATE_DB", str(db))
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-20-own",
+        phase_runner=_production_runner,
+    )
+    assert initial.rc == 0
+    state = json.loads(initial.state_path.read_text(encoding="utf-8"))
+    state["remote_sha_by_repo"]["motor"] = "0" * 40
+    cp._atomic_write_json(initial.state_path, state)
+    calls = []
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-20-own",
+        phase_runner=lambda phase, context, current: (
+            calls.append(phase) or _green_runner(phase, context, current)
+        ),
+    )
+    assert resumed.rc == 0
+    assert calls == []
+    assert resumed.state["resume_plan"] == []
+
+
+def test_wot582a_m10_p_conflicto_blocks_without_repeating_prior_phases(
+    tmp_path, monkeypatch
+):
+    """P_CONFLICTO remoto bloquea P y no repite PS/S/PP."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "m10")
+    _install_production_fixtures(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m-10",
+        phase_runner=lambda phase, context, state: (
+            _green_runner(phase, context, state)
+            if phase == "S"
+            else cp._default_phase(phase, context, state)
+        ),
+    )
+    assert initial.rc != 0
+    state = initial.state
+    ledger = vua.PushAuthorityLedger.default(motor)
+    ledger.path.parent.mkdir(parents=True, exist_ok=True)
+    _p_write_records(
+        ledger.path,
+        [
+            {
+                "messageId": _P_MESSAGE,
+                "threadId": _P_THREAD,
+                "createdAt": _P_CREATED,
+                "textSha256": "0" * 64,
+                "anchorMessageId": _P_ANCHOR,
+                "remoteSha": _git(motor, "rev-parse", "refs/remotes/origin/main"),
+                "fullSha": state["sha_by_repo"]["motor"],
+                "repo": "motor.bare",
+                "ref": "refs/heads/main",
+                "state": "P_CONFLICTO",
+            }
+        ],
+    )
+    calls = []
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m-10",
+        phase_runner=lambda phase, context, current: (
+            calls.append(phase) or cp._default_phase(phase, context, current)
+        ),
+    )
+    assert resumed.rc != 0
+    assert calls == ["P"]
+    assert resumed.state["phases"]["P"]["motor"]["reason"] == "push-conflicto"
+
+
+def test_wot582a_m11_intento_unchanged_is_pending_and_ledger_stays_identical(
+    tmp_path, monkeypatch
+):
+    """INTENTO con remoto sin cambios queda pendiente sin reescritura."""
+
+    motor, destino, _remotes = _p_repositories(tmp_path / "m11")
+    _install_production_fixtures(motor)
+    monkeypatch.setattr(cp, "verify_suite", lambda *args: True)
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m-11",
+        phase_runner=lambda phase, context, state: (
+            _green_runner(phase, context, state)
+            if phase == "S"
+            else cp._default_phase(phase, context, state)
+        ),
+    )
+    assert initial.rc != 0
+    state = initial.state
+    ledger = vua.PushAuthorityLedger.default(motor)
+    ledger.path.parent.mkdir(parents=True, exist_ok=True)
+    old_remote = _git(motor, "rev-parse", "refs/remotes/origin/main")
+    _p_write_records(
+        ledger.path,
+        [
+            {
+                "messageId": _P_MESSAGE,
+                "threadId": _P_THREAD,
+                "createdAt": _P_CREATED,
+                "textSha256": "0" * 64,
+                "anchorMessageId": _P_ANCHOR,
+                "remoteSha": old_remote,
+                "fullSha": state["sha_by_repo"]["motor"],
+                "repo": "motor.bare",
+                "ref": "refs/heads/main",
+                "state": "INTENTO",
+            }
+        ],
+    )
+    before = ledger.path.read_bytes()
+    calls = []
+    resumed = cp.resume_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="m-11",
+        phase_runner=lambda phase, context, current: (
+            calls.append(phase) or cp._default_phase(phase, context, current)
+        ),
+    )
+    assert resumed.rc != 0
+    assert calls == ["P"]
+    assert resumed.state["phases"]["P"]["motor"]["reason"] == "push-pendiente"
+    assert ledger.path.read_bytes() == before

@@ -26,8 +26,8 @@ recorded in ``reexecuted_repos``.  ``CERRADO`` requires every phase in
 ``remote_sha_by_repo`` are refreshed in place before resume planning, while
 historical per-SHA sections remain preserved; the aggregate still evaluates
 every executed and preserved repository.
-S consumes the deferred suite-seal helper and P consumes the deferred push
-reconciliation helper.  No external package is imported at module load time.
+S consumes the deferred suite-seal helper; P verifies, never executes the authorized
+push (remote, ledger and user message). No external package is imported at load.
 
 After: every state write is sibling-temporary + flush + fsync + os.replace;
 partial or unverifiable phases remain non-green.  ``status`` prints a named
@@ -798,16 +798,16 @@ def _reconcile_push_attempt(
 
 
 def reconcile_push(
-    record: dict[str, Any], observed_remote_sha: str | None, ledger: Any | None = None
+    record: dict[str, Any], observed_remote_sha: str | None, **deferred: Any
 ) -> bool:
     """Before: a P attempt is ready for reconciliation.
-    During: route through the deferred helper seam.
+    During: route through the deferred helper seam; ``deferred`` carries the
+        ledger and ``motor_root`` used by the production caller.
+        This keeps the public seam independent from deferred import details.
     After: return its fail-closed boolean result.
     """
 
-    if ledger is None:
-        return _reconcile_push_attempt(record, observed_remote_sha)
-    return _reconcile_push_attempt(record, observed_remote_sha, ledger=ledger)
+    return _reconcile_push_attempt(record, observed_remote_sha, **deferred)
 
 
 def verify_suite(  # noqa: C901
@@ -961,13 +961,550 @@ def _default_phase(  # noqa: C901 - dispatcher explicito
             "output": "suite seal verified" if ok else "suite seal rejected",
         }
     if phase == "P":
-        return {
-            "verdict": "NO_VERIFICABLE",
-            "rc": 1,
-            "output": "authorization required",
-            "reason": "authorization-required",
-        }
+        return _run_push_verification(context, state)
     return {"verdict": "NO_VERIFICABLE", "rc": 1, "output": "unknown phase"}
+
+
+def _load_push_authority(motor_root: Path) -> tuple[Any, Any]:
+    """Carga los dos modulos de P usando siempre la raiz del motor.
+
+    Before: P necesita el verificador y el resolvedor del almacen sin importar
+        dependencias externas al cargar ``close_pipeline``.
+    During: anade ``motor_root`` al path y difiere ambos imports.
+    After: devuelve ``(authority, store)`` o propaga ``ImportError``.
+    """
+
+    _bootstrap_helper_path(motor_root)
+    from scripts.flight import (
+        autorizacion_fuera_vuelo as store,
+        verify_user_authorization as authority,
+    )
+
+    return authority, store
+
+
+def _head_moved_after_push(state: dict[str, Any], context: PhaseContext) -> list[str]:
+    """Detecta cambios de HEAD despues de P.
+
+    Before: cada repo tiene una entrada P persistida.
+    During: relee HEAD sin modificar ningun repo.
+    After: devuelve los repos ausentes o distintos de su SHA P.
+    """
+
+    result = state.get("phases", {}).get("P", {})
+    moved: list[str] = []
+    for repo, root in context.repo_roots.items():
+        entry = result.get(repo) if isinstance(result, dict) else None
+        expected = entry.get("sha") if isinstance(entry, dict) else None
+        live = _head(root)
+        if live is None or live != expected:
+            moved.append(repo)
+    return moved
+
+
+def _push_phase_matches_state(result: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Comprueba la vigencia del agregado P.
+
+    Before: ``result`` es la fase P normalizada y ``state`` conserva sus SHA.
+    During: exige GREEN, rc cero y una entrada valida para cada repo.
+    After: devuelve true solo si ambos SHA coinciden con el estado actual.
+    """
+
+    expected_shas = state.get("sha_by_repo", {})
+    return all(
+        isinstance(result.get(repo), dict)
+        and _is_green(result[repo])
+        and isinstance(result[repo].get("sha"), str)
+        and result[repo]["sha"] == expected_shas.get(repo)
+        for repo in REPOS
+    )
+
+
+def _block_failed_phase(
+    state: dict[str, Any], context: PhaseContext, phase: str, result: dict[str, Any]
+) -> None:
+    """Registra el delta legacy y bloquea una fase no satisfecha.
+
+    Before: ``result`` no satisface la fase que se estaba ejecutando.
+    During: conserva la retrocompatibilidad de S y PP y escribe el estado.
+    After: el estado queda BLOCKED con la fase de reanudacion adecuada.
+    """
+
+    if phase == "S":
+        _record_failure(
+            state,
+            phase,
+            result.get("reason", "suite-failed"),
+            cls="suite",
+            repo="motor",
+            sha=state.get("sha_by_repo", {}).get("motor"),
+        )
+        state["current_phase"] = "PS_PENDIENTE"
+    elif phase == "PP" and _phase_green(state, "PS"):
+        failed_repo = "motor"
+        failed_sha = state.get("sha_by_repo", {}).get(failed_repo)
+        for candidate, candidate_result in result.get("repos", {}).items():
+            if not _is_green(candidate_result):
+                failed_repo = candidate
+                failed_sha = state.get("sha_by_repo", {}).get(candidate)
+                break
+        _record_failure(
+            state,
+            phase,
+            result.get("reason", "pp-failed"),
+            cls="hueco-PS",
+            repo=failed_repo,
+            sha=failed_sha,
+        )
+        state["current_phase"] = "PS_PENDIENTE"
+    state["status"] = "BLOCKED"
+    _write_state(context.state_path, state)
+
+
+@dataclass(frozen=True)
+class _PushVerificationTarget:
+    """Objetivo de P con el remoto observado sin efectos secundarios.
+
+    Before: Git ya hizo legibles HEAD, la URL push y la ref remota.
+    During: conserva los datos inmutables usados por ledger y revalidacion.
+    After: los consumidores pueden evaluar un repo sin volver a derivar su
+        identidad.
+    """
+
+    repo: str
+    root: Path
+    repository: str
+    remote: str
+    branch: str
+    sha: str
+    observed: str
+
+
+def _push_repository(root: Path, remote: str, authority: Any) -> str | None:
+    """Deriva el nombre de repositorio solo de una URL push unica.
+
+    Before: ``root`` es una raiz git y ``remote`` el remoto configurado.
+    During: consulta las URLs push sin shell y elimina lineas vacias.
+    After: devuelve el nombre derivado o ``None`` si la URL no es unica.
+    """
+
+    rc, output, _error = _git(root, "remote", "get-url", "--push", "--all", remote)
+    urls = [line.strip() for line in output.splitlines() if line.strip()]
+    if rc != 0 or len(urls) != 1:
+        return None
+    repository = authority._repo_from_url(urls[0])
+    return repository or None
+
+
+def _push_target(
+    repo: str, root: Path, state: dict[str, Any], authority: Any
+) -> tuple[_PushVerificationTarget | None, str, str]:
+    """Construye el objetivo o el motivo de no poder observarlo.
+
+    Before: ``state`` contiene la rama, remoto y SHA esperado del repositorio.
+    During: lee HEAD remoto y la URL push actual, sin escribir estado.
+    After: devuelve un objetivo completo o ``push-head-ilegible``,
+        ``push-remoto-ilegible`` o ``push-url-ilegible``.
+    """
+
+    sha = state.get("sha_by_repo", {}).get(repo)
+    if not isinstance(sha, str) or not sha:
+        return None, "push-head-ilegible", ""
+    remote = str(state.get("remote", "origin"))
+    branch = str(state.get("branch", "main"))
+    observed = _remote_sha(root, remote, branch)
+    if observed is None:
+        return None, "push-remoto-ilegible", ""
+    repository = _push_repository(root, remote, authority)
+    if repository is None:
+        return None, "push-url-ilegible", ""
+    return (
+        _PushVerificationTarget(
+            repo, root, repository, remote, branch, sha.lower(), observed.lower()
+        ),
+        "",
+        "",
+    )
+
+
+def _push_entry(
+    repo: str,
+    verdict: str,
+    reason: str,
+    sha: str | None,
+    observed: str | None,
+    detail: str = "",
+    **extra: Any,
+) -> dict[str, Any]:
+    """Forma una entrada de P con rc y una linea de diagnostico estable.
+
+    Before: la evaluacion de un repositorio ya tiene veredicto y motivo.
+    During: conserva SHA, remoto y metadatos opcionales en la entrada.
+    After: devuelve una entrada compatible con ``_is_green`` y el estado.
+    """
+
+    text = " ".join(part for part in (repo, verdict, reason, detail) if part)
+    entry = {
+        "verdict": verdict,
+        "rc": 0 if verdict == "GREEN" else 1,
+        "sha": sha,
+        "remote_sha": observed,
+        "reason": reason,
+        "output": text,
+    }
+    entry.update(extra)
+    return entry
+
+
+def _green_push_entry(
+    target: _PushVerificationTarget, message_id: str
+) -> dict[str, Any]:
+    """Forma la unica entrada GREEN de P tras una revalidacion positiva.
+
+    Before: el registro CONSUMIDO ya revalido contra Git y el almacen.
+    During: conserva el SHA, remoto y messageId de la autorizacion.
+    After: devuelve una entrada GREEN compatible con el agregado de P.
+    """
+
+    return _push_entry(
+        target.repo,
+        "GREEN",
+        "push-verificado",
+        target.sha,
+        target.observed,
+        message_id=message_id,
+    )
+
+
+def _revalidate_push_record(
+    target: _PushVerificationTarget, record: dict[str, Any], authority: Any, store: Any
+) -> tuple[bool, str, str | None]:
+    """Revalida un registro CONSUMIDO contra git y el almacen T3.
+
+    Before: ``record`` casa con repo, ref y fullSha del objetivo.
+    During: reconstruye la frase desde el rango git y pasa al almacen solo los
+        cinco campos de identidad del registro.
+    After: devuelve ``(ok, motivo, message_id)`` y cierra siempre SQLite.
+    """
+
+    if not _push_record_is_complete(record):
+        return False, "registro-incompleto", None
+    remote_sha = record["remoteSha"].lower()
+    full_sha = record["fullSha"].lower()
+    ancestor_rc, _out, _err = _git(
+        target.root, "merge-base", "--is-ancestor", remote_sha, full_sha
+    )
+    if ancestor_rc != 0:
+        return False, "rango-no-ancestro", None
+    count_rc, count_out, _err = _git(
+        target.root, "rev-list", "--count", f"{remote_sha}..{full_sha}"
+    )
+    try:
+        commit_count = int(count_out.strip())
+    except (TypeError, ValueError):
+        commit_count = 0
+    if count_rc != 0 or commit_count < 1:
+        return False, "rango-ilegible", None
+    try:
+        expected = authority.ExpectedAuthorization.from_git_parts(
+            repo=target.repository,
+            remote=target.remote,
+            branch=target.branch,
+            sha12=full_sha[:12],
+            commit_count=commit_count,
+            full_sha=full_sha,
+        )
+    except ValueError:
+        return False, "frase-no-reconstruible", None
+    connection = None
+    try:
+        connection = authority.open_store_ro(store._resolve_store_path(None))
+        decision = authority.revalidate(
+            connection,
+            message_id=record["messageId"],
+            thread_id=record["threadId"],
+            created_at=record["createdAt"],
+            text_sha256=record["textSha256"],
+            anchor_message_id=record["anchorMessageId"],
+            expected=expected,
+        )
+    except authority.InfraError as exc:
+        return False, f"almacen-ilegible:{exc.cause}", None
+    finally:
+        if connection is not None:
+            connection.close()
+    if not decision.allowed:
+        return False, decision.reason, None
+    return True, "push-verificado", record["messageId"]
+
+
+def _push_record_is_complete(record: dict[str, Any]) -> bool:
+    """Valida los campos imprescindibles antes de revalidar o reconciliar.
+
+    Before: ``record`` procede del JSONL local y puede estar escrito a mano.
+    During: exige texto no vacio para identidad y SHA hex de 40 caracteres.
+    After: devuelve false para un registro que no puede consumir el reconciliador.
+    """
+
+    required = (
+        "messageId",
+        "threadId",
+        "createdAt",
+        "textSha256",
+        "anchorMessageId",
+        "remoteSha",
+        "fullSha",
+    )
+    if any(
+        not isinstance(record.get(field), str) or not record[field]
+        for field in required
+    ):
+        return False
+    return all(
+        re.fullmatch(r"[0-9a-fA-F]{40}", record[field]) is not None
+        for field in ("remoteSha", "fullSha")
+    )
+
+
+def _matching_push_records(ledger: Any, target: _PushVerificationTarget) -> list[dict]:
+    """Lee y filtra registros del ref, SHA y repositorio del objetivo.
+
+    Before: ``target`` identifica una ref y un SHA exactos.
+    During: delega la lectura fail-closed al ledger y filtra el repo derivado.
+    After: devuelve las filas coincidentes en orden de aparicion.
+    """
+
+    records = ledger.attempts_for(f"refs/heads/{target.branch}", target.sha)
+    return [record for record in records if record.get("repo") == target.repository]
+
+
+def _first_valid_consumed(
+    records: list[dict], target: _PushVerificationTarget, authority: Any, store: Any
+) -> tuple[str | None, list[str]]:
+    """Encuentra el primer CONSUMIDO que revalida en orden del ledger.
+
+    Before: ``records`` ya esta filtrado por el objetivo.
+    During: revalida todos los CONSUMIDO hasta hallar el primero autorizado.
+    After: devuelve su messageId o los motivos de los consumidos rechazados.
+    """
+
+    reasons: list[str] = []
+    for record in records:
+        if record.get("state") != "CONSUMIDO":
+            continue
+        valid, reason, message_id = _revalidate_push_record(
+            target, record, authority, store
+        )
+        if valid:
+            return message_id, reasons
+        reasons.append(reason)
+    return None, reasons
+
+
+def _push_pending_template(
+    context: PhaseContext, target: _PushVerificationTarget
+) -> str:
+    """Genera las lineas copiables para obtener y ejecutar el push.
+
+    Before: P no puede dar verde porque el remoto aun no es el HEAD.
+    During: rellena raices, SHA, remoto y rama, dejando tres huecos literales.
+    After: devuelve la plantilla de frase, push y sus opciones de entorno.
+    """
+
+    script = context.motor_root / "scripts" / "flight" / "verify_user_authorization.py"
+    command = f'"{sys.executable}" "{script}"'
+    common = (
+        f'--project-root "{target.root}" --db "<db>" '
+        f'--anchor-message-id "<anchor-message-id>" --environment-id "<environment-id>" '
+        f'--remote "{target.remote}" --branch "{target.branch}"'
+    )
+    return "\n".join(
+        (
+            f"1) {command} {common} --print-phrase",
+            "tras la frase del usuario",
+            f"2) {command} {common} --tested-commit-sha {target.sha}",
+        )
+    )
+
+
+def _evaluate_push_target(
+    context: PhaseContext,
+    target: _PushVerificationTarget,
+    authority: Any,
+    store: Any,
+) -> tuple[dict[str, Any], bool]:
+    """Evalua ledger, remoto y revalidacion de un objetivo P.
+
+    Before: remoto, URL y SHA del objetivo ya son legibles.
+    During: empareja registros, reconcilia solo con remoto igual a HEAD y
+        vuelve a leer antes de aceptar un CONSUMIDO.
+    After: devuelve la entrada y si debe adjuntar plantilla de comandos.
+    """
+
+    ledger = authority.PushAuthorityLedger.default(target.root)
+    records = _matching_push_records(ledger, target)
+    if target.observed != target.sha:
+        conflicts = [
+            record for record in records if record.get("state") == "P_CONFLICTO"
+        ]
+        if conflicts:
+            return (
+                _push_entry(
+                    target.repo,
+                    "FAIL",
+                    "push-conflicto",
+                    target.sha,
+                    target.observed,
+                    f"remoto={target.observed}",
+                ),
+                False,
+            )
+        return (
+            _push_entry(
+                target.repo,
+                "NO_VERIFICABLE",
+                "push-pendiente",
+                target.sha,
+                target.observed,
+                f"remoto={target.observed}",
+            ),
+            True,
+        )
+    message_id, reasons = _first_valid_consumed(records, target, authority, store)
+    if message_id is not None:
+        return _green_push_entry(target, message_id), False
+    for record in records:
+        if record.get("state") != "INTENTO" or not _push_record_is_complete(record):
+            continue
+        reconcile_push(
+            record,
+            target.observed,
+            ledger=ledger,
+            motor_root=context.motor_root,
+        )
+        records = _matching_push_records(ledger, target)
+        message_id, reasons = _first_valid_consumed(records, target, authority, store)
+        if message_id is not None:
+            return _green_push_entry(target, message_id), False
+    if any(record.get("state") == "CONSUMIDO" for record in records):
+        detail = ",".join(reasons) or "sin-motivo"
+        return (
+            _push_entry(
+                target.repo,
+                "NO_VERIFICABLE",
+                "push-autorizacion-no-verificada",
+                target.sha,
+                target.observed,
+                detail,
+            ),
+            False,
+        )
+    return (
+        _push_entry(
+            target.repo,
+            "NO_VERIFICABLE",
+            "push-sin-registro",
+            target.sha,
+            target.observed,
+        ),
+        False,
+    )
+
+
+def _resume_command(context: PhaseContext) -> str:
+    """Forma el comando final de reanudacion.
+
+    Before: ``context`` contiene las mismas raices del cierre bloqueado.
+    During: ordena ``--cierre-vuelo`` antes del subcomando ``resume``.
+    After: devuelve un comando autocontenido para continuar el vuelo.
+    """
+
+    script = context.motor_root / "scripts" / "flight" / "close_pipeline.py"
+    return (
+        f'"{sys.executable}" "{script}" --project-root "{context.project_root}" '
+        f'--motor-root "{context.motor_root}" --pipeline "{context.pipeline_id}" '
+        "--cierre-vuelo resume"
+    )
+
+
+def _run_push_verification(
+    context: PhaseContext, state: dict[str, Any]
+) -> dict[str, Any]:
+    """Comprueba P para motor y destino sin ejecutar ningun push.
+
+    Before: ``context`` apunta a las mismas raices y estado que el cierre.
+    During: carga autoridad, evalua ambos objetivos y agrega sus veredictos.
+    After: devuelve P GREEN solo cuando ambos repos son GREEN, con plantillas
+        de ayuda cuando falta publicar y una linea de resume al final.
+    """
+
+    entries: dict[str, dict[str, Any]] = {}
+    pending: list[str] = []
+    try:
+        authority, store = _load_push_authority(context.motor_root)
+    except ImportError:
+        for repo in REPOS:
+            entries[repo] = _push_entry(
+                repo,
+                "NO_VERIFICABLE",
+                "push-verificador-ausente",
+                state.get("sha_by_repo", {}).get(repo),
+                None,
+            )
+    else:
+        for repo, root in context.repo_roots.items():
+            target, reason, detail = _push_target(repo, root, state, authority)
+            if target is None:
+                entries[repo] = _push_entry(
+                    repo,
+                    "NO_VERIFICABLE",
+                    reason,
+                    state.get("sha_by_repo", {}).get(repo),
+                    None,
+                    detail,
+                )
+                continue
+            try:
+                entries[repo], wants_template = _evaluate_push_target(
+                    context, target, authority, store
+                )
+            except authority.InfraError as exc:
+                entries[repo] = _push_entry(
+                    repo,
+                    "NO_VERIFICABLE",
+                    "push-ledger-ilegible",
+                    target.sha,
+                    target.observed,
+                    exc.cause,
+                )
+                wants_template = False
+            if wants_template:
+                pending.append(_push_pending_template(context, target))
+    green = all(_is_green(entry) for entry in entries.values())
+    first_non_green = next(
+        (entry for entry in entries.values() if not _is_green(entry)), None
+    )
+    aggregate_verdict = (
+        "GREEN"
+        if green
+        else "FAIL"
+        if any(entry.get("verdict") == "FAIL" for entry in entries.values())
+        else "NO_VERIFICABLE"
+    )
+    output = "\n".join(entry["output"] for entry in entries.values())
+    if pending:
+        output = "\n".join(part for part in (output, *pending) if part)
+    if not green:
+        output = "\n".join(
+            part for part in (output, f"resume: {_resume_command(context)}") if part
+        )
+    return {
+        "verdict": aggregate_verdict,
+        "rc": 0 if green else 1,
+        "repos": entries,
+        "output": output,
+        "reason": "push-verificado" if green else first_non_green["reason"],
+    }
 
 
 def _run_obligations_barrier(  # noqa: C901 - gate legacy + opt-in explicito
@@ -1265,35 +1802,7 @@ def _execute_plan(
             state.setdefault("diagnostico", {})["indexador"] = indexer_label
         _write_state(context.state_path, state)
         if not _is_satisfied(result, phase):
-            if phase == "S":
-                _record_failure(
-                    state,
-                    phase,
-                    result.get("reason", "suite-failed"),
-                    cls="suite",
-                    repo="motor",
-                    sha=state.get("sha_by_repo", {}).get("motor"),
-                )
-                state["current_phase"] = "PS_PENDIENTE"
-            elif phase == "PP" and _phase_green(state, "PS"):
-                failed_repo = "motor"
-                failed_sha = state.get("sha_by_repo", {}).get(failed_repo)
-                for candidate, candidate_result in result.get("repos", {}).items():
-                    if not _is_green(candidate_result):
-                        failed_repo = candidate
-                        failed_sha = state.get("sha_by_repo", {}).get(candidate)
-                        break
-                _record_failure(
-                    state,
-                    phase,
-                    result.get("reason", "pp-failed"),
-                    cls="hueco-PS",
-                    repo=failed_repo,
-                    sha=failed_sha,
-                )
-                state["current_phase"] = "PS_PENDIENTE"
-            state["status"] = "BLOCKED"
-            _write_state(context.state_path, state)
+            _block_failed_phase(state, context, phase, result)
             return PipelineResult(1, context.state_path, state)
     missing = [phase for phase in PHASE_ORDER if not _phase_green(state, phase)]
     if missing:
@@ -1301,6 +1810,14 @@ def _execute_plan(
         state["current_phase"] = missing[0]
         _write_state(context.state_path, state)
         return PipelineResult(1, context.state_path, state)
+    moved_after_push = _head_moved_after_push(state, context)
+    if moved_after_push:
+        state["status"] = "BLOCKED"
+        state["current_phase"] = "P"
+        state["blocked_reason"] = "head-moved-after-P: " + ", ".join(moved_after_push)
+        _write_state(context.state_path, state)
+        return PipelineResult(1, context.state_path, state)
+    state.pop("blocked_reason", None)
     state["status"] = "CERRADO"
     state["current_phase"] = "CERRADO"
     _finalize_declared_receipts(state, context)
@@ -1320,6 +1837,8 @@ def _phase_green(state: dict[str, Any], phase: str) -> bool:
     if phase in {"PS", "PP"} and not all(
         isinstance(result.get(repo), dict) and _is_green(result[repo]) for repo in REPOS
     ):
+        return False
+    if phase == "P" and not _push_phase_matches_state(result, state):
         return False
     if "verdict" in result:
         if phase in {"K", "L2"} and result.get("verdict") == "DECLARADO":
@@ -1418,6 +1937,56 @@ def _changed_remotes(state: dict[str, Any], context: PhaseContext) -> set[str]:
     return changed
 
 
+def _absorb_own_pushes(state: dict[str, Any], context: PhaseContext) -> None:
+    """Absorbe solo remotos movidos por un push propio ya consumido.
+
+    Before: el estado conserva una linea base remota y los dos HEAD esperados.
+    During: observa HEAD/remoto y consulta el ledger unicamente cuando la
+        linea base difiere; nunca revalida ni ejecuta un push.
+    After: actualiza ``remote_sha_by_repo`` solo para registros CONSUMIDO que
+        casan con repo, ref y SHA.
+    """
+
+    candidates: list[tuple[str, Path, str, str, str]] = []
+    remote = str(state.get("remote", "origin"))
+    branch = str(state.get("branch", "main"))
+    baselines = state.get("remote_sha_by_repo", {})
+    expected_shas = state.get("sha_by_repo", {})
+    for repo, root in context.repo_roots.items():
+        expected = expected_shas.get(repo)
+        baseline = baselines.get(repo) if isinstance(baselines, dict) else None
+        head = _head(root)
+        observed = _remote_sha(root, remote, branch)
+        if (
+            not isinstance(expected, str)
+            or head != expected
+            or observed != expected
+            or baseline == observed
+        ):
+            continue
+        candidates.append((repo, root, expected, remote, branch))
+    if not candidates:
+        return
+    try:
+        authority, _store = _load_push_authority(context.motor_root)
+    except ImportError:
+        return
+    for repo, root, sha, remote, branch in candidates:
+        repository = _push_repository(root, remote, authority)
+        if repository is None:
+            continue
+        try:
+            ledger = authority.PushAuthorityLedger.default(root)
+            records = ledger.attempts_for(f"refs/heads/{branch}", sha)
+        except authority.InfraError:
+            continue
+        if any(
+            record.get("repo") == repository and record.get("state") == "CONSUMIDO"
+            for record in records
+        ):
+            state.setdefault("remote_sha_by_repo", {})[repo] = sha
+
+
 def _union_missing_phases(state: dict[str, Any], plan: list[str]) -> list[str]:
     """Before: a rollback plan and the durable phase state are available.
     During: add every currently non-green phase and order the union by the fixed
@@ -1434,23 +2003,18 @@ def _union_missing_phases(state: dict[str, Any], plan: list[str]) -> list[str]:
 
 
 def _resume_plan(state: dict[str, Any], changed: set[str]) -> list[str]:
-    """Before: state may be interrupted, stale or contain a push attempt.
+    """Before: state may be interrupted or stale.
     During: derive the smallest fail-closed plan permitted by v3 rollbacks.
     After: return a deterministic ordered recovery plan.
     """
 
-    motor_push = state.get("p", {}).get("motor", {})
-    if motor_push.get("status") == "P_CONFLICTO":
-        return ["PS", "S", "PP", "PS", "PP", "L2"]
-    if motor_push.get("status") == "INTENTO":
-        return ["P", "L2"]
     if {"remote_motor", "remote_destino", "motor", "destino"} & changed:
         state["rollback_count"] += 1
-        plan = ["PS", "S", "PP", "L2"]
+        plan = ["PS", "S", "PP", "P", "OB", "L2"]
     else:
         current = state.get("current_phase")
         if current in {"PS_PENDIENTE", "PS"}:
-            plan = ["PS", "S", "PP", "P", "L2"]
+            plan = ["PS", "S", "PP", "P", "OB", "L2"]
         elif current == "CERRADO":
             plan = []
         elif current in PHASE_ORDER:
@@ -1481,9 +2045,14 @@ def resume_pipeline(
     if not state_path.exists():
         raise ClosePipelineError(f"RESUME_NOT_FOUND: {pipeline_id}")
     state = _read_json(state_path)
+    state.pop("blocked_reason", None)
     state["cierre_vuelo"] = bool(cierre_vuelo)
     context = _make_context(project, motor, pipeline_id, state_path)
+    cerrado = (
+        state.get("status") == "CERRADO" and state.get("current_phase") == "CERRADO"
+    )
     changed_repos = _changed_repos(state, context)
+    _absorb_own_pushes(state, context)
     changed_remotes = _changed_remotes(state, context)
     for repo in changed_repos:
         current_sha = _head(context.repo_roots[repo])
@@ -1505,6 +2074,9 @@ def resume_pipeline(
         invalidated_repos.add("destino")
     invalidated_repos.update(changed_remotes)
     state["invalidated_repos"] = sorted(invalidated_repos)
+    if not cerrado or changed_repos or changed_remotes:
+        state.setdefault("phases", {}).pop("P", None)
+        state.setdefault("phases", {}).pop("OB", None)
     plan = _resume_plan(state, changed)
     state["resume_plan"] = list(plan)
     _write_state(state_path, state)
@@ -1623,6 +2195,14 @@ def main(argv: list[str] | None = None) -> int:
             f"{args.command.upper()} BLOCKED {result.state.get('current_phase', 'UNKNOWN')}",
             file=sys.stderr,
         )
+        if result.state.get("current_phase") == "P":
+            blocked_detail = result.state.get("blocked_reason")
+            if not blocked_detail:
+                blocked_detail = (
+                    result.state.get("phases", {}).get("P", {}).get("output", "")
+                )
+            if blocked_detail:
+                print(blocked_detail, file=sys.stderr)
     return result.rc
 
 
