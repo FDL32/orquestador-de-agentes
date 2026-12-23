@@ -409,10 +409,15 @@ def test_246e_e02_dos_loops_sin_loop_id(_eq_repo, tmp_path):
     assert accepted["ok"] is True
 
 
-@pytest.mark.parametrize("missing", [None, ""], ids=["none", "empty"])
-def test_246e_e02_fila_sin_loop_id(_eq_repo, tmp_path, missing):
+@pytest.mark.parametrize(
+    ("missing", "count"),
+    [(None, 1), ("", 1), (None, 2), ("", 2)],
+    ids=["none", "empty", "none_todas", "empty_todas"],
+)
+def test_246e_e02_fila_sin_loop_id(_eq_repo, tmp_path, missing, count):
     rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07")
-    rows[0]["loop_id"] = missing
+    for row in rows[:count]:
+        row["loop_id"] = missing
     dest = _eq_dest(tmp_path, rows, [_eq_emit(_eq_repo.sha["S"])])
     verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
     assert (
@@ -502,6 +507,54 @@ def test_246e_e03_clon_shallow(_eq_repo, tmp_path):
         and rejected["equivalentes"] == []
         and rejected["per_nonce"] == []
     )
+
+
+def test_246g_sustituto_de_git_replace_no_cuenta(_eq_repo, tmp_path):
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(_eq_repo.root), str(clone)], check=True)
+    t, t_blob = _eq_repo.sha["T"], _eq_repo.sha["T_blob"]
+    subprocess.run(["git", "-C", str(clone), "replace", t_blob, t], check=True)
+
+    def raw(sha, *options):
+        return subprocess.run(
+            ["git", "-C", str(clone), *options, "cat-file", "commit", sha],
+            capture_output=True,
+            check=True,
+        ).stdout
+
+    assert raw(t_blob) == raw(t) != raw(t_blob, "--no-replace-objects")
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    assert _eq_audit(clone, dest, t)["ok"] is True
+    rejected = _eq_audit(clone, dest, t_blob)
+    assert (
+        rejected["ok"] is False
+        and rejected["equivalentes"] == []
+        and rejected["per_nonce"] == []
+    )
+
+
+def test_246g_git_dir_ajeno_no_desvia(_eq_repo, tmp_path, monkeypatch):
+    monkeypatch.delenv("GIT_DIR", raising=False)
+    other = tmp_path / "other"
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    dest = _eq_dest(
+        tmp_path,
+        _eq_rows(_eq_repo.sha["S"], "BA03", "BA07"),
+        [_eq_emit(_eq_repo.sha["S"])],
+    )
+    probe = ["git", "-C", str(_eq_repo.root), "cat-file", "-e", _eq_repo.sha["T"]]
+    assert subprocess.run(probe, capture_output=True).returncode == 0
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    assert subprocess.run(probe, capture_output=True).returncode != 0
+    verdict = _eq_audit(_eq_repo.root, dest, _eq_repo.sha["T"])
+    assert verdict["ok"] is True
+    assert [item["commit_sha"] for item in verdict["equivalentes"]] == [
+        _eq_repo.sha["S"]
+    ]
 
 
 def test_246e_e03_asunto_antiguo_con_bytes_raros(_eq_repo, tmp_path):
@@ -723,6 +776,9 @@ def test_246e_t_rojo_por_si_mismo_con_s_contaminado_sigue_rojo(_eq_repo, tmp_pat
         _eq_repo.root, _eq_dest(tmp_path, rows, emitted), _eq_repo.sha["T"]
     )
     assert verdict["ok"] is False
+    assert [row["equivalent_of"] for row in verdict.get("level_failures", [])] == [
+        _eq_repo.sha["S"]
+    ]
 
 
 def test_246e_counted_lenses_con_y_sin_equivalencias(_eq_repo, tmp_path):
