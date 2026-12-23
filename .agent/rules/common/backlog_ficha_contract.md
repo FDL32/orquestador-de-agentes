@@ -11,7 +11,7 @@ La clave `redactada_por` usa el vocabulario `tr`, `co`, `im`.
 Valores permitidos: `tr`, `co`, `im`
 
 - `tr`: ficha redactada por una sesion de triaje TR. Exige `triador_modelo` y lineas `lente_N` con APPROVE de otras familias.
-- `co`: ficha redactada o admitida por una sesion coordinadora CO.
+- `co`: ficha redactada o admitida por una sesion coordinadora CO. Si es ficha ligera, cumple la seccion 8.
 - `im`: ficha redactada o dirigida por una sesion implantadora IM.
 
 El valor es el rol de la sesion que admitio o dirigio la ficha; no decide mas que eso.
@@ -99,3 +99,14 @@ medición IM.
 NORMA: un rc distinto de cero conocido de un hook de push no se difiere como residual sin ticket y dueno.
 El informe del push debe nombrar ticket y dueno; si no existen, se abren antes de diferir.
 La comprobacion automatica queda pendiente de ticket posterior.
+
+## 8. Ficha ligera (P42)
+
+Ficha ligera: la escribe la coordinadora, sin sesion de triaje. No es el camino corto: aqui la revision del codigo es la completa. Por eso admite un cambio que solo anade un rechazo; ese cambio NO puede ir por el corto (816b891a, respuesta 2).
+
+- Condiciones, TODAS: FLT de hasta 6 rutas, pruebas incluidas; no afloja un control; no toca permisos, seguridad (credenciales, sandbox, hooks) ni borrado o reescritura de estado. **Aflojar** es hacer aceptar algo que hoy se rechaza, eximir, tolerar, callar o rebajar un aviso, subir un umbral, quitar un cableado o una prueba de rechazo, o cambiar que modelos, permisos, altas o evidencias valen. Un control que se anade conserva la prueba de que rechaza. Corregir un aviso falso tambien es callar un aviso: triaje completo; hacer configurable un umbral es duda. Duda: triaje completo.
+- Revision: una, de familia de modelo distinta a la de quien escribe la ficha (P33), APPROVE sobre el sha12 final. Despues solo se anaden `revisor:`, `evidencia_revisor:`, `admision_recibo:` y la linea de Estado; cualquier otro cambio pide otra revision.
+- Declaracion: `redactada_por: co`, `revisor: backend|modelo|APPROVE`, `evidencia_revisor: <informe> (sha12); ficha escrita por backend|modelo; ficha vista sha12 <x>`. `autor_modelo` y `revisor_modelo` siguen describiendo el codigo.
+- La revision del codigo NO cambia. Si el ticket deja de cumplir, pasa a triaje completo.
+- Medida de los 10 primeros (por orden de sello) en `<repo_destino>/.agent/collaboration/MEDIDA_FICHA_LIGERA.md`, una fila: id; inicio y sello de la ficha; alta del IM; hallazgos de la revision del codigo por culpa de la ficha (premisa o DoD falso u omitido), con numero y una linea, `0` o `NO MEDIDO`. La coordinadora anota horas al sellar y dar de alta, y hallazgos al integrar. Con 10 filas completas entrega al usuario la tabla, las medianas inicio-sello y sello-alta y el total de hallazgos, y pregunta si se mantiene; la regla sigue hasta que responda.
+- LIMITE: es NORMA. Ningun control comprueba que hubo esa revision ni que se cumplen las condiciones; la admision acepta una ficha `co` sin `revisor:`.

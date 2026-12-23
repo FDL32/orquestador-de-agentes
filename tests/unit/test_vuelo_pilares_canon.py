@@ -1128,7 +1128,9 @@ EXPECTED_CONFIRMED_PHRASES = {
         "escribir, un ESCRITOR hijo delegado y un REVISOR en hilo "
         "propio, dueno unico de la matriz P28; sus dos lentes de P34 son lector y "
         "verificador, distintos de triador, escritor y revisor. Asignacion vigente: "
-        "ver la tabla de lentes y celdas (panel unico, 229a)."
+        "ver la tabla de lentes y celdas (panel unico, 229a). La ficha ligera de "
+        "P42 no abre sesion ni celda de TR; una sesion TR o IM que si se abra "
+        "sigue con sus dos lentes."
     ),
 }
 
@@ -1303,12 +1305,12 @@ def test_m09_canon_pointers_resolve_against_motor() -> None:
 
 
 def test_m14_carril_pillar_is_consistent_across_public_surfaces() -> None:
-    """m-14: P42 and all four carril causes agree across public surfaces.
+    """m-14: P42 and carril plus ficha ligera causes agree across surfaces.
 
     Before: canon, template, guard, and contract are versioned independently.
     During: read the P42 row and the corresponding public references.
-    After: the same pillar and every mecanized cause are present everywhere
-        required by the ficha contract.
+    After: the same pillar, mecanized causes, and ficha ligera conditions are
+        present everywhere required by the ficha contract.
     """
     canon = CANON_PATH.read_text(encoding="utf-8")
     template = TEMPLATE_PATH.read_text(encoding="utf-8")
@@ -1321,6 +1323,19 @@ def test_m14_carril_pillar_is_consistent_across_public_surfaces() -> None:
     assert "502c4e02-cbe5-4e8a-addc-0c41f710bf13" in p42[0]
     assert "scripts/check_backlog_admission.py --check-ficha" in p42[0]
     assert "scripts/backlog_db_compare.py --emit-recibo" in p42[0]
+    assert "816b891a-01a5-4597-b763-8702f3531309" in p42[0]
+    sections = contract.split("## 8. ")
+    assert len(sections) >= 2, "falta la seccion 8 de ficha ligera"
+    section_8 = sections[1]
+    conditions = (
+        "FLT de hasta 6 rutas, pruebas incluidas; no afloja un control; "
+        "no toca permisos, seguridad (credenciales, sandbox, hooks) ni "
+        "borrado o reescritura de estado."
+    )
+    assert conditions in section_8
+    assert conditions not in sections[0]
+    assert all(conditions not in rest for rest in sections[2:])
+    assert "aqui la revision del codigo es la completa" in section_8
     assert "P42" in template
     assert "vista_TR.md" in template
     assert "--check-ficha <ficha>" in template
