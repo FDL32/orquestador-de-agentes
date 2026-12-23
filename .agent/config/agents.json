@@ -4331,6 +4331,37 @@
       "orden": {
         "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
       }
+    },
+    "analisis": {
+      "candidatos": [
+        {
+          "tipo": "t3_session",
+          "familia": "claude",
+          "nivel": "alto",
+          "instanceId": "claudeAgent",
+          "model": "claude-fable-5-2",
+          "effort": "max",
+          "cuenta": "brabander",
+          "registro_backend_key": "BA282",
+          "orden": {
+            "messageId": "816b891a-01a5-4597-b763-8702f3531309"
+          }
+        }
+      ],
+      "nivel": "alto",
+      "refugio": [
+        {
+          "backend_key": "BA05",
+          "cuenta": "codex"
+        },
+        {
+          "backend_key": "BA269",
+          "cuenta": "brabander"
+        }
+      ],
+      "orden": {
+        "messageId": "816b891a-01a5-4597-b763-8702f3531309"
+      }
     }
   },
   "skill_allowlists": {

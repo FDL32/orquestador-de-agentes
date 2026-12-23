@@ -435,8 +435,18 @@ def test_render_block_counts_hidden_reserves_without_losing_any():
     )
     visible = render.MAX_CANDIDATOS_VISIBLES
     compacted = 0
+    lines = [line for line in block.splitlines() if line.startswith("- ")]
+    resolver = _resolver()
+    alias_lines = {
+        f"- {alias}={canonical}" for alias, canonical in resolver.PUESTO_ALIASES.items()
+    }
+    for line in alias_lines:
+        assert lines.count(line) == 1
+    assert len(lines) == len(resolver.PUESTOS)
     for line in block.splitlines():
         if not line.startswith("- "):
+            continue
+        if line in alias_lines:
             continue
         post = line[2:].split("[", 1)[0]
         total = len(assignments[post]["candidatos"])

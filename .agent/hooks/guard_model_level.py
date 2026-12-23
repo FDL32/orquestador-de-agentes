@@ -42,12 +42,12 @@ CELL_HEADER_RE = re.compile(
 VALID_RECEIPT_REASONS = {"sin_cupo", "caida", "gate", "familia_autor"}
 RECEIPT_EXPIRY_SECONDS = 7200
 # Kept identical to check_cell_conformance.ALTA_ACCOUNT_POSTS: an alta role is
-# the mother/reviewer session, not the child builder/triador session.
+# the mother session: reviewer in IM and triador in TR.
 ALTA_ACCOUNT_POSTS = {
     "orquestadora": "co",
     "supervisora": "supervisora",
     "implantacion": "im.revisor",
-    "triaje": "tr.revisor",
+    "triaje": "tr.triador",
 }
 REVIEWER_POSTS_REQUIRING_AUTHOR = {
     "im.revisor",
@@ -66,6 +66,7 @@ NON_REVIEWER_POSTS = {
     "tr.triador",
     "tr.escritor",
     "tr.subagentes",
+    "analisis",
 }
 
 

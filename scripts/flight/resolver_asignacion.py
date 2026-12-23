@@ -42,6 +42,7 @@ PUESTOS = (
     "lentes_p34",
     "lente_de_cierre",
     "bucle_retro",
+    "analisis",
 )
 CLAVES_NO_DERIVADAS = {
     "role_models.REVISOR": "mimo lo fija test_agents_json_model_levels y role_mapping.revisor lo ata (test_loop_registry_coherence) y luna chocaria con check_role_models_distinct",

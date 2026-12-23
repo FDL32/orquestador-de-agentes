@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -12,6 +13,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / ".agent" / "hooks" / "guard_model_level.py"
+CHECKER = ROOT / "scripts" / "flight" / "check_cell_conformance.py"
+RESOLVER = ROOT / "scripts" / "flight" / "resolver_asignacion.py"
 SETTINGS = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
 TOOL = "mcp__t3-code__t3_thread_configure"
 
@@ -243,7 +246,6 @@ def _configure_alta(
     )
     post = {
         "implantacion": "im.revisor",
-        "triaje": "tr.revisor",
         "supervisora": "supervisora",
         "orquestadora": "co",
     }[role]
@@ -316,6 +318,84 @@ def _configure_alta(
         registry.write_text(json.dumps(data), encoding="utf-8")
 
 
+def _synthetic_configure_fixture(tmp_path: Path, role: str):
+    """Before: hay un vuelo temporal. During: declara A/B en la madre y otro puesto. After: devuelve árbol, vuelo y modelos."""
+    tree = _tree(tmp_path, model="placeholder", levels=["medio"], backend="claude")
+    _flight(tree)
+    resolver_path = tree / "scripts" / "flight" / "resolver_asignacion.py"
+    shutil.copy2(RESOLVER, resolver_path)
+    config_path = tree / ".agent" / "config" / "agents.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    keys = config["ensemble_registry"]["backend_keys"]
+    keys.clear()
+    keys.update(
+        {
+            "A": {
+                "backend": "claude",
+                "model": "synthetic-a-229u",
+                "family": "claude",
+                "familia": "claude",
+                "status": "active",
+                "nivel": "medio",
+                "niveles": ["medio"],
+                "esfuerzo": "medio",
+                "acceso": "cuenta_propia",
+            },
+            "B": {
+                "backend": "claude",
+                "model": "synthetic-b-229u",
+                "family": "claude",
+                "familia": "claude",
+                "status": "active",
+                "nivel": "medio",
+                "niveles": ["medio"],
+                "esfuerzo": "medio",
+                "acceso": "cuenta_propia",
+            },
+        }
+    )
+    mother = "tr.triador" if role == "triaje" else "im.revisor"
+    other = "tr.revisor" if role == "triaje" else "tr.triador"
+    refuge = [{"backend_key": "A", "cuenta": "brabander"}]
+    config["asignaciones"] = {
+        mother: {
+            "candidatos": [{"backend_key": "A"}],
+            "nivel": "medio",
+            "refugio": refuge,
+            "orden": {"messageId": "9c01c011-e0c0-414e-87a7-df5b5c02f32c"},
+        },
+        other: {
+            "candidatos": [{"backend_key": "B"}],
+            "nivel": "medio",
+            "refugio": refuge,
+            "orden": {"messageId": "9c01c011-e0c0-414e-87a7-df5b5c02f32c"},
+        },
+    }
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    flight = tree / ".agent" / "runtime" / "flight" / "f1"
+    author_post = "tr.triador" if role == "triaje" else "im.builder"
+    (flight / "session_registry.json").write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {
+                        "role": role,
+                        "threadId": "thread-229u-configure",
+                        "status": "ACTIVE",
+                        "celda_asignacion": {
+                            "resolucion": {
+                                "puestos": {author_post: {"familia": "codex"}}
+                            }
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return tree, flight, mother, other, "synthetic-a-229u", "synthetic-b-229u"
+
+
 def test_configure_rejects_author_self_review(tmp_path):
     tree = _tree(tmp_path, model="gpt-5.6-luna", levels=["base"], backend="codex")
     _flight(tree)
@@ -360,3 +440,50 @@ def test_configure_non_reviewer_without_author_family_allows_model(tmp_path, rol
     payload["tool_input"]["threadId"] = "thread-configure-183l"
     result = _run(payload, tree)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("role", "puesto_madre", "otro_puesto"),
+    [
+        ("triaje", "tr.triador", "tr.revisor"),
+        ("implantacion", "im.revisor", "tr.triador"),
+    ],
+)
+def test_configure_registered_cell_uses_mother_ladder(
+    tmp_path, role, puesto_madre, otro_puesto
+):
+    """Configure admite A de la madre y rechaza B ajeno; mapas erróneos dejan pasar B."""
+    tree, flight, mother, other, model_a, model_b = _synthetic_configure_fixture(
+        tmp_path, role
+    )
+    assert mother == puesto_madre
+    assert other == otro_puesto
+    for model, expected_rc in ((model_a, 0), (model_b, 2)):
+        payload = _payload(model)
+        payload["tool_input"]["modelSelection"]["provider"] = "claude_synthetic"
+        payload["tool_input"]["threadId"] = "thread-229u-configure"
+        result = _run(payload, tree)
+        assert result.returncode == expected_rc, result.stderr
+        if expected_rc == 2:
+            assert f"no pertenece a la escalera de {puesto_madre}" in (
+                result.stdout + result.stderr
+            )
+    assert not any(
+        (flight / name).exists()
+        for name in (
+            "reserve-receipts.jsonl",
+            "reserve_receipts.jsonl",
+            "registry_changes.jsonl",
+        )
+    )
+
+
+def test_alta_account_posts_match_guard_and_checker():
+    """Los dos mapas de alta son idénticos; cambiar uno solo rompe esta aserción."""
+    modules = []
+    for path, name in ((HOOK, "guard_alta_posts"), (CHECKER, "checker_alta_posts")):
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        modules.append(module)
+    assert modules[0].ALTA_ACCOUNT_POSTS == modules[1].ALTA_ACCOUNT_POSTS

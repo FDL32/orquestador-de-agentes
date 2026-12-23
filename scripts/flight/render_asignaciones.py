@@ -54,7 +54,7 @@ def _common_refuge(asignaciones, resolver):
 
 
 def render_block(asignaciones, backend_keys):
-    """Before: asignaciones y backends cumplen el contrato. During: compone la vista determinista. After: devuelve el bloque compacto, con las reservas que exceden MAX_CANDIDATOS_VISIBLES contadas como +k."""
+    """Before: asignaciones y backends cumplen el contrato. During: compone la vista determinista y resume los puestos alias como alias=canonico. After: devuelve el bloque compacto, con las reservas que exceden MAX_CANDIDATOS_VISIBLES contadas como +k y sin candidatos repetidos para aliases."""
     resolver = _resolver()
     lines = ["**Asignaciones del vuelo**:"]
     common_refuge_data = _common_refuge(asignaciones, resolver)
@@ -63,6 +63,10 @@ def render_block(asignaciones, backend_keys):
     )
     lines.append("refugio:" + common_refuge)
     for post in resolver.PUESTOS:
+        alias_target = resolver.PUESTO_ALIASES.get(post)
+        if alias_target is not None:
+            lines.append(f"- {post}={alias_target}")
+            continue
         data = asignaciones[post]
         candidates = []
         for candidate in data["candidatos"]:

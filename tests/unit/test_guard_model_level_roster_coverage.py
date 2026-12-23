@@ -15,6 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / ".agent" / "hooks" / "guard_model_level.py"
 AGENTS = ROOT / ".agent" / "config" / "agents.json"
+RESOLVER = ROOT / "scripts" / "flight" / "resolver_asignacion.py"
 SETTINGS = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
 DELEGATE = "mcp__t3-code__delegate_task"
 LAUNCH = "mcp__t3-code__t3_thread_launch"
@@ -388,6 +389,70 @@ def _real_cell_fixture(tmp_path: Path, *, registered: bool = False):
             encoding="utf-8",
         )
     return tree, flight
+
+
+def _copy_cell_resolver(tree: Path) -> None:
+    """Before: el guard necesita resolver local. During: copia el resolvedor al fixture. After: la escalera se lee del árbol probado."""
+    target = tree / "scripts" / "flight" / "resolver_asignacion.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(RESOLVER, target)
+
+
+def _synthetic_cell_panel(tmp_path: Path):
+    """Before: existe el panel real copiado. During: añade tres candidatos claude sintéticos. After: devuelve árbol, vuelo y modelos aislados."""
+    tree, flight = _real_cell_fixture(tmp_path)
+    _copy_cell_resolver(tree)
+    config_path = tree / ".agent" / "config" / "agents.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    backend_keys = config["ensemble_registry"]["backend_keys"]
+    models = {"X": "synthetic-x-229u", "Y": "synthetic-y-229u", "T": "synthetic-t-229u"}
+    for key, model in models.items():
+        backend_keys[key] = {
+            "backend": "claude",
+            "model": model,
+            "status": "active",
+            "family": "claude",
+            "familia": "claude",
+            "nivel": "medio",
+            "niveles": ["medio"],
+            "esfuerzo": "medio",
+            "acceso": "cuenta_propia",
+        }
+    assignments = config["asignaciones"]
+    assignments["analisis"] = {
+        **assignments["analisis"],
+        "candidatos": [{"backend_key": "X"}],
+    }
+    assignments["tr.triador"] = {
+        **assignments["tr.triador"],
+        "candidatos": [{"backend_key": "T"}],
+    }
+    assignments["tr.escritor"] = {
+        **assignments["tr.escritor"],
+        "candidatos": [{"backend_key": "T"}],
+    }
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    return tree, flight, models
+
+
+def _cell_payload(tool_name: str, puesto: str, model: str) -> dict:
+    """Before: tool, puesto y modelo son válidos. During: forma la cabecera de celda de la vía. After: devuelve un payload ejecutable."""
+    header = f"CELDA puesto={puesto} familia_autor=ninguna"
+    if tool_name == LAUNCH:
+        return {
+            "tool_name": tool_name,
+            "tool_input": {
+                "modelSelection": {"instanceId": "claude_synthetic", "model": model},
+                "title": header,
+            },
+        }
+    return {
+        "tool_name": tool_name,
+        "tool_input": {
+            "target": {"providerInstanceId": "claude_synthetic", "model": model},
+            "task": header,
+        },
+    }
 
 
 def _real_env(flight: Path) -> dict:
@@ -1042,7 +1107,9 @@ def test_real_co_model_outside_ladder_is_rejected(tmp_path):
     assert "no pertenece a la escalera de co" in output
 
 
-@pytest.mark.parametrize("puesto", ["im.revisor", "tr.triador", "tr.escritor"])
+@pytest.mark.parametrize(
+    "puesto", ["im.revisor", "tr.triador", "tr.escritor", "analisis"]
+)
 def test_real_im_tr_panel_first_candidate_and_outside_ladder_negative(tmp_path, puesto):
     """IM/TR admiten el primer candidato declarado y rechazan un modelo ajeno."""
     tree, flight = _real_cell_fixture(tmp_path)
@@ -1083,4 +1150,94 @@ def test_real_im_tr_panel_first_candidate_and_outside_ladder_negative(tmp_path, 
     assert rejected.returncode == 2
     assert f"no pertenece a la escalera de {puesto}" in (
         rejected.stdout + rejected.stderr
+    )
+
+
+@pytest.mark.parametrize("tool_name", [LAUNCH, DELEGATE])
+def test_real_analisis_first_candidate_and_missing_panel_negative(tmp_path, tool_name):
+    """El puesto analisis lee su candidato en ambas vías; quitarlo cae con ningún modelo admitido."""
+    tree, flight = _real_cell_fixture(tmp_path)
+    _copy_cell_resolver(tree)
+    config_path = tree / ".agent" / "config" / "agents.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    model = config["asignaciones"]["analisis"]["candidatos"][0]["model"]
+    payload = _cell_payload(tool_name, "analisis", model)
+    accepted = _run(payload, tree, tool_name, env=_real_env(flight))
+    assert accepted.returncode == 0, accepted.stderr
+    assert not any(
+        (flight / name).exists()
+        for name in (
+            "reserve-receipts.jsonl",
+            "reserve_receipts.jsonl",
+            "registry_changes.jsonl",
+        )
+    )
+    config["asignaciones"].pop("analisis")
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    rejected = _run(payload, tree, tool_name, env=_real_env(flight))
+    assert rejected.returncode == 2
+    assert "Modelos admitidos: ninguno" in rejected.stdout + rejected.stderr
+
+
+@pytest.mark.parametrize("tool_name", [LAUNCH, DELEGATE])
+def test_synthetic_cell_ladders_are_isolated_per_post(tmp_path, tool_name):
+    """Cada puesto admite solo su escalera sintética; unirlas deja pasar los negativos."""
+    tree, flight, models = _synthetic_cell_panel(tmp_path)
+    cases = (
+        ("analisis", "X", 0),
+        ("tr.triador", "T", 0),
+        ("tr.triador", "X", 2),
+        ("analisis", "T", 2),
+        ("analisis", "Y", 2),
+    )
+    for puesto, key, expected_rc in cases:
+        result = _run(
+            _cell_payload(tool_name, puesto, models[key]),
+            tree,
+            tool_name,
+            env=_real_env(flight),
+        )
+        assert result.returncode == expected_rc, result.stderr
+        if expected_rc == 2:
+            assert f"no pertenece a la escalera de {puesto}" in (
+                result.stdout + result.stderr
+            )
+
+
+def test_synthetic_analysis_second_candidate_is_not_eligible(tmp_path):
+    """Analisis solo admite el primer candidato; dejar pasar el segundo tumba la aserción de elegibilidad."""
+    tree, flight, models = _synthetic_cell_panel(tmp_path)
+    config_path = tree / ".agent" / "config" / "agents.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["ensemble_registry"]["backend_keys"]["X2"] = {
+        **config["ensemble_registry"]["backend_keys"]["X"],
+        "model": "synthetic-x2-229u",
+    }
+    config["asignaciones"]["analisis"]["candidatos"] = [
+        {"backend_key": "X"},
+        {"backend_key": "X2"},
+    ]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    accepted = _run(
+        _cell_payload(LAUNCH, "analisis", models["X"]),
+        tree,
+        LAUNCH,
+        env=_real_env(flight),
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    rejected = _run(
+        _cell_payload(LAUNCH, "analisis", "synthetic-x2-229u"),
+        tree,
+        LAUNCH,
+        env=_real_env(flight),
+    )
+    assert rejected.returncode == 2
+    assert "modelo no elegible para analisis" in rejected.stdout + rejected.stderr
+    assert not any(
+        (flight / name).exists()
+        for name in (
+            "reserve-receipts.jsonl",
+            "reserve_receipts.jsonl",
+            "registry_changes.jsonl",
+        )
     )
