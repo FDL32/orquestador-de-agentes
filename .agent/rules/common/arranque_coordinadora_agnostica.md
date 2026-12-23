@@ -97,11 +97,11 @@ Cumplimiento estricto de los protocolos P33/P34 de revision y triaje adversarial
 <!-- ACTIVIDAD: A-04 | fases A/B, ACK y roster | TIPIFICADA | dueno=docs/protocol/flight_supervision.md:93 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-05 | traspaso R6 | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
 <!-- ACTIVIDAD: A-06 | asiento, alta y nota en registry | PARCIAL | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=pendiente -->
-<!-- ACTIVIDAD: A-07 | settle P24 | PARCIAL | dueno=prompts/t3_role_session_relief.md:523 | deuda=pendiente -->
+<!-- ACTIVIDAD: A-07 | settle P24 | PARCIAL | dueno=prompts/t3_role_session_relief.md:530 | deuda=pendiente -->
 <!-- ACTIVIDAD: A-08 | lanzar un IM | PARCIAL | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=pendiente -->
 <!-- ACTIVIDAD: A-09 | lanzar un TR | PARCIAL | dueno=.agent/rules/common/t3_lanzamiento_hilos_vuelo.md:3 | deuda=pendiente -->
 <!-- ACTIVIDAD: A-10 | brief IM desde el borrador de un TR | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
-<!-- ACTIVIDAD: A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | PARCIAL | dueno=prompts/t3_role_session_relief.md:497 | deuda=pendiente -->
+<!-- ACTIVIDAD: A-11 | verificar LISTO / LISTO_PARA_INTEGRAR | PARCIAL | dueno=prompts/t3_role_session_relief.md:504 | deuda=pendiente -->
 <!-- ACTIVIDAD: A-13 | alta de backlog con recibo | TIPIFICADA | dueno=prompts/backlog_admit.md:88 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-14 | archivar fila y enmendar ficha | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
 <!-- ACTIVIDAD: A-15 | bucle de lentes P34, cierre, V1 | PARCIAL | dueno=prompts/ensemble_loop.md:40 | deuda=pendiente -->

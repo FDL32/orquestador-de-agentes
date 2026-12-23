@@ -281,15 +281,13 @@ def test_q07_ba260_no_se_reintroduce_en_asignaciones():
 
 
 def test_q08_p35_y_vistas_regeneradas():
-    """q-08: P35 conserva los literales del contrato y las vistas estan frescas."""
+    """q-08: P35 remite al panel unico y las vistas estan frescas."""
     canon = (ROOT / ".agent" / "rules" / "common" / "vuelo_pilares.md").read_text(
         encoding="utf-8"
     )
     phrase = next(line for line in canon.splitlines() if line.startswith("| P35 |"))
     phrase_text = phrase.split("|")[2].strip()
     assert "ver la tabla de lentes y celdas (panel unico, 229a)" in phrase
-    assert "Builder y V1 = codex luna" in phrase
-    assert "tr.escritor" in phrase
     assert "|" not in phrase_text
     assert ".agent/" not in phrase_text
     result = subprocess.run(

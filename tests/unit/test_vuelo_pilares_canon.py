@@ -642,12 +642,12 @@ def test_m01_real_canon_has_43_rows_with_eight_columns() -> None:
 
 
 def test_m10_ratified_rows_have_nonempty_operational_ambito() -> None:
-    """m-10: all 37 RATIFICADA rows use only operational ambito tokens."""
+    """m-10: all 36 RATIFICADA rows use only operational ambito tokens."""
     _assert_operational_ambito(load_canon(_real_canon_text()))
 
 
 def test_m11_superseded_rows_have_exact_historic_ambito() -> None:
-    """m-11: P4, P5, P6, P14, P16, and P39 are the only SUPERADA rows and are HISTORICO."""
+    """m-11: the seven SUPERADA rows are historical and use HISTORICO scope."""
     _assert_historic_ambito(load_canon(_real_canon_text()))
 
 
@@ -1112,10 +1112,9 @@ EXPECTED_CONFIRMED_PHRASES = {
     ),
     "P30": (
         "Celda del IM: cada IM es una celda formada por una sesion revisora y un "
-        "builder codex hijo lanzado con delegate_task; un IM NUNCA se lanza como "
+        "builder hijo lanzado con delegate_task; un IM NUNCA se lanza como "
         "sesion unica Manager+Builder. Asignacion vigente: ver la tabla de lentes y "
-        "celdas (panel unico, 229a), conservando las excepciones con messageId "
-        "(Builder y V1 = codex luna, orden 2026-11-21)."
+        "celdas (panel unico, 229a)."
     ),
     "P32": (
         "Cascada de fuentes ante una actividad o un conflicto (dueno: AGENTS.md "
@@ -1126,11 +1125,10 @@ EXPECTED_CONFIRMED_PHRASES = {
     ),
     "P35": (
         "Celda del TR: cada TR es una celda formada por un TRIADOR que dirige sin "
-        "escribir, un ESCRITOR hijo delegado (tr.escritor) y un REVISOR en hilo "
+        "escribir, un ESCRITOR hijo delegado y un REVISOR en hilo "
         "propio, dueno unico de la matriz P28; sus dos lentes de P34 son lector y "
         "verificador, distintos de triador, escritor y revisor. Asignacion vigente: "
-        "ver la tabla de lentes y celdas (panel unico, 229a), conservando las "
-        "excepciones con messageId (Builder y V1 = codex luna, orden 2026-11-21)."
+        "ver la tabla de lentes y celdas (panel unico, 229a)."
     ),
 }
 
@@ -1172,7 +1170,7 @@ def _assert_operational_ambito(rows: list[dict[str, str]]) -> None:
     After: return only when all ratified rows satisfy the DoD invariant.
     """
     ratified = [row for row in rows if row["state"] == "RATIFICADA"]
-    assert len(ratified) == 37
+    assert len(ratified) == 36
     for row in ratified:
         assert row["ambito"]
         assert {
@@ -1181,14 +1179,14 @@ def _assert_operational_ambito(rows: list[dict[str, str]]) -> None:
 
 
 def _assert_historic_ambito(rows: list[dict[str, str]]) -> None:
-    """Require the six superseded pillars to be marked historical.
+    """Require the seven superseded pillars to be marked historical.
 
     Before: ``rows`` are parsed rows from the canonical index.
     During: select superseded rows and compare both their identity and scope.
-    After: return only when P4, P5, P6, P14, P16, and P39 are exactly historical.
+    After: return only when the seven expected pillars are exactly historical.
     """
     superseded = [row for row in rows if row["state"] == "SUPERADA"]
-    assert len(superseded) == 6
+    assert len(superseded) == 7
     assert {row["pillar"] for row in superseded} == {
         "P4",
         "P5",
@@ -1196,6 +1194,7 @@ def _assert_historic_ambito(rows: list[dict[str, str]]) -> None:
         "P14",
         "P16",
         "P39",
+        "P23",
     }
     assert all(row["ambito"] == "HISTORICO" for row in superseded)
 
@@ -1248,12 +1247,11 @@ def test_m03_p16_superada_token_and_column() -> None:
 
 
 def test_m04_p30_p35_remit_to_panel_unico() -> None:
-    """m-04: P30 and P35 remit to the single panel and retain codex luna exception."""
+    """m-04: P30 and P35 remit to the single panel."""
     rows = _real_rows()
     for pillar in ("P30", "P35"):
         phrase = rows[pillar]["phrase"]
         assert "ver la tabla de lentes y celdas (panel unico, 229a)" in phrase
-        assert "Builder y V1 = codex luna" in phrase
 
 
 def test_m05_p33_sha256_is_unchanged() -> None:

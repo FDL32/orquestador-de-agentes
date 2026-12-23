@@ -1383,7 +1383,7 @@ def main():
     )
     ap.add_argument(
         "--reason",
-        default="relevo planificado de la coordinadora por contexto agotado (ventana de no-relevo medida abierta), acordado con la supervisora",
+        default="relevo planificado de la coordinadora por contexto agotado, acordado con la supervisora",
     )
     ap.add_argument(
         "--force-rotacion-con-suite-viva",

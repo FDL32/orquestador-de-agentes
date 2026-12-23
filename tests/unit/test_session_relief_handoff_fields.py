@@ -597,20 +597,13 @@ def test_dod_6_cadencia_multipaso():
     )
 
 
-def test_dod_7_ventana_no_relevo():
-    """Test 22 (DoD 7): ventana de no-relevo en seccion 9."""
+def test_dod_7_ventana_no_relevo_no_vuelve_al_prompt():
+    """Test 22 (DoD 7): el encabezado retirado no vuelve al prompt."""
     text = T3_RELIEF.read_text(encoding="utf-8")
-    section = _extract_section(text, "9. Self-hop")
-    assert len(section) > 0, "Control positivo: seccion '9. Self-hop' no encontrada."
-    # Las tres condiciones de la ventana de no-relevo, una asercion cada una
-    assert "Builder vivo" in section, (
-        "DoD 7: seccion 9 no contiene 'Builder vivo' en ventana de no-relevo."
-    )
-    assert "CONTRACT_AUDIT" in section, (
-        "DoD 7: seccion 9 no contiene 'CONTRACT_AUDIT' en ventana de no-relevo."
-    )
-    assert "LISTO_PARA_INTEGRAR" in section, (
-        "DoD 7: seccion 9 no contiene 'LISTO_PARA_INTEGRAR' en ventana de no-relevo."
+    assert "### Ventana de no-relevo (relevo planificado o self-hop)" not in text
+    assert (
+        "En un relevo forzado por fallo (Clase A), el sucesor hereda el campo de"
+        in text
     )
 
 
@@ -773,17 +766,6 @@ def test_dod_7c_frase_escape_eliminada():
     text = T3_RELIEF.read_text(encoding="utf-8")
     assert "Si el vuelo define otra fuente para alguna condicion" not in text, (
         "La frase de escape 'Si el vuelo define otra fuente...' debe haber sido eliminada."
-    )
-
-
-def test_dod_7b_encabezado_coherente():
-    """DoD 7b (136g): el encabezado de la ventana dice 'relevo planificado o self-hop'.
-
-    El cuerpo ya menciona self-hop; el encabezado debe ser coherente.
-    """
-    text = T3_RELIEF.read_text(encoding="utf-8")
-    assert "### Ventana de no-relevo (relevo planificado o self-hop)" in text, (
-        "El encabezado debe ser '### Ventana de no-relevo (relevo planificado o self-hop)'."
     )
 
 

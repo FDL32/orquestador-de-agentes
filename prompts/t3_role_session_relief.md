@@ -255,6 +255,9 @@ Cada entrada de checkpoint incluye:
   memoria del agente tras compactar. Tras compactar, toda verificacion sin
   salida en fichero se rehace.
 
+En un relevo forzado por fallo (Clase A), el sucesor hereda el campo de
+operación en curso.
+
 ### Prueba de lectura por el sucesor
 
 El sucesor **verifica que puede leer** el checkpoint al arrancar. Si no puede leerlo,
@@ -460,19 +463,6 @@ Mecanismo: `t3_thread_read` paginado sobre el propio hilo desde `afterPosition`
 igual a la ultima posicion leida antes de compactar (o los ultimos 20 items si
 se desconoce) mas el checkpoint mas reciente. Desempate: gana el hilo salvo
 que el checkpoint se declare expresamente autoritativo para ese campo.
-
-### Ventana de no-relevo (relevo planificado o self-hop)
-
-No se releva (relevo planificado o self-hop) en ninguna de estas cuatro
-condiciones, todas declarativas y verificables por el sucesor sin script nuevo:
-- **Builder vivo:** el proceso del Builder responde por su PID o su log crece.
-- **CONTRACT_AUDIT abierto:** una ronda lanzada sin veredicto escrito.
-- **Aviso de listo para integrar sin merge:** el ultimo mensaje de tipo
-  "LISTO_PARA_INTEGRAR" a la coordinadora sin merge posterior registrado.
-- **Nonce o lente de revision en vuelo:** existe un nonce de ronda emitido sin integrar o una lente de revision lanzada sin veredicto.
-
-Un relevo forzado por fallo (Clase A, no planificado) no espera a la ventana:
-el sucesor hereda el campo de operacion en curso.
 
 ### Alarma de contexto (sintoma)
 

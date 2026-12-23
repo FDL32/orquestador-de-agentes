@@ -1,6 +1,6 @@
 | messageId | pilares |
 |---|---|
-| 009ca4b5-8878-4d12-aeab-890cb19ac912 | ["P17", "P18", "P23"] |
+| 009ca4b5-8878-4d12-aeab-890cb19ac912 | ["P17", "P18"] |
 | 04c3a8c5-2b42-4b4d-ac8b-ee572321cbc6 | ["P33"] |
 | 0a62eaf3-b688-46a9-967f-80c745e9fa62 | ["P36"] |
 | 0c6b4e16-2fc0-4ec9-96d0-a12cf7bfc45c | ["P2", "P10"] |

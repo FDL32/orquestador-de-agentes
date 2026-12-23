@@ -281,32 +281,6 @@ def _outside_markers(path: Path) -> list[str]:
     return findings
 
 
-# Exclusion ACOTADA (A5, CO-283): lineas exactas, no prefijos. Cada una es
-# prosa RATIFICADA o historica pre-existente a 088z que el ticket no toca
-# (pilares RATIFICADOS solo se editan con confirmacion del usuario). Una
-# igualdad EXACTA, no un ``startswith``, evita que la exclusion absorba un
-# literal NUEVO anadido mas adelante en la misma fila.
-_P35_ROW = (
-    "| P35 | Celda del TR: cada TR es una celda formada por un TRIADOR que "
-    "dirige sin escribir, un ESCRITOR hijo delegado (tr.escritor) y un "
-    "REVISOR en hilo propio, dueno unico de la matriz P28; sus dos lentes de "
-    "P34 son lector y verificador, distintos de triador, escritor y revisor. "
-    "Asignacion vigente: ver la tabla de lentes y celdas (panel unico, 229a), "
-    "conservando las excepciones con messageId (Builder y V1 = codex luna, "
-    "orden 2026-11-21). | RATIFICADA | fae5e1cd-04af-4a40-bc18-1ad8f432c98f | "
-    "docs/protocol/sistema_agnostico_celdas_y_lentes.md | cableada: "
-    "scripts/flight/check_cell_conformance.py --check-tr --check-lenses "
-    "(WOT-2026-161l); remite a P34 para el panel de dos revisiones | "
-    "coordinadora activa | TR |"
-)
-_KNOWN_PRE_EXISTING_LINES = {
-    # El canon (sistema_agnostico_celdas_y_lentes.md) ya no tiene excepciones:
-    # su tabla 8.1 se actualizo el 2026-12-08 sin los literales de puesto TR.
-    "vuelo_pilares.md": (_P35_ROW,),
-    "vista_TR.md": (_P35_ROW,),
-}
-
-
 def test_z07_z08_panel_literals_are_derived_and_mutant_is_detected(tmp_path):
     """Las cuatro superficies no introducen nomenclatura TR fuera de vistas."""
     surfaces = (
@@ -317,8 +291,6 @@ def test_z07_z08_panel_literals_are_derived_and_mutant_is_detected(tmp_path):
     )
     for path in surfaces:
         findings = _outside_markers(path)
-        allowed = _KNOWN_PRE_EXISTING_LINES.get(path.name, ())
-        findings = [line for line in findings if line not in allowed]
         assert findings == [], f"literal fuera de vista derivada en {path}: {findings}"
 
     mutant = tmp_path / "mutant.md"
@@ -329,20 +301,12 @@ def test_z07_z08_panel_literals_are_derived_and_mutant_is_detected(tmp_path):
     assert _outside_markers(mutant)
 
 
-def test_z07_z08_exclusion_es_exacta_no_por_prefijo(tmp_path):
-    """Control positivo de A5: alterar una linea pre-existente deja de excluirla."""
+def test_z07_z08_control_positivo_detecta_literal_tr_fuera_del_bloque(tmp_path):
+    """Un literal tr.* fuera del bloque derivado sigue detectandose."""
     surface = ROOT / "prompts/vuelo_pilares_views/vista_TR.md"
-    allowed = _KNOWN_PRE_EXISTING_LINES["vista_TR.md"]
-    real_findings = [line for line in _outside_markers(surface) if line not in allowed]
-    assert real_findings == []
-
     mutant = tmp_path / "vista_TR_mutada.md"
-    original = surface.read_text(encoding="utf-8")
-    mutated_row = _P35_ROW + " tr.escritor literal nuevo anadido aqui"
-    assert _P35_ROW in original
-    mutant.write_text(original.replace(_P35_ROW, mutated_row), encoding="utf-8")
-
-    mutated_findings = [
-        line for line in _outside_markers(mutant) if line not in allowed
-    ]
-    assert mutated_findings == [mutated_row]
+    mutant.write_text(
+        surface.read_text(encoding="utf-8") + "\ntr.escritor = literal nuevo\n",
+        encoding="utf-8",
+    )
+    assert _outside_markers(mutant) == ["tr.escritor = literal nuevo"]

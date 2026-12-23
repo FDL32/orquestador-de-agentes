@@ -140,7 +140,6 @@ def build_plan(
     quota: Any = None,
     read_at: str,
     p40_active: bool = False,
-    p23_active: bool = False,
     top_n: int = DEFAULT_TOP_N,
     registry_reader: Callable[[Path], Any] = _read_json,
     quota_measure: Callable[[], Any] | None = None,
@@ -156,7 +155,7 @@ def build_plan(
         except quota_gate.NoMedidoError:
             quota = None
     quota_status = _quota_state(quota)
-    frozen = bool(p40_active or p23_active)
+    frozen = bool(p40_active)
     expiry = datetime.fromisoformat(read_at.replace("Z", "+00:00")) + timedelta(
         hours=EXPIRY_HOURS
     )
@@ -198,7 +197,7 @@ def build_plan(
         "comandos_dry_run": [
             "python scripts/flight/plan_reposicion.py --thread-id <THREAD_ID>"
         ],
-        "caducable_por": {"P40": p40_active, "P23": p23_active},
+        "caducable_por": {"P40": p40_active},
         "asignacion": assignment_result,
     }
 
