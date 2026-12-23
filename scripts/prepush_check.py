@@ -150,6 +150,10 @@ class CheckResult(NamedTuple):
     cierre los mostraba identicos (`[OK] <nombre>`), asi que un gate saltado
     era indistinguible de uno cumplido -- incluido en gates BLOQUEANTES.
 
+    `skip_cause` declara por que un gate saltado no pudo medir: `NO_MEDIDO` si
+    la medicion no fue posible, o `SIN_MATERIA` si no habia superficie que
+    medir.
+
     Es un campo y no una convencion de texto a proposito: detectarlo con
     `output.startswith("SKIP")` dejaba fuera los saltos redactados de otra
     forma ("No backlog.md at ... (skipped)") y dependia de mayusculas y del
@@ -161,6 +165,7 @@ class CheckResult(NamedTuple):
     output: str
     is_blocking: bool = True
     skipped: bool = False
+    skip_cause: str | None = None
 
 
 def _configure_stdio() -> None:
@@ -215,6 +220,7 @@ def run_subprocess_check(
                 output=output,
                 is_blocking=True,
                 skipped=True,
+                skip_cause="SIN_MATERIA",
             )
         passed = result.returncode == 0
     except FileNotFoundError as e:
@@ -397,6 +403,7 @@ def run_ruff_format_check(project_root: Path) -> CheckResult:
             ),
             is_blocking=True,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     return run_subprocess_check(
         cmd=["uv", "run", "--isolated", "ruff", "format", "--check", "."],
@@ -490,6 +497,8 @@ def run_git_status_check(project_root: Path) -> CheckResult:
                 passed=True,
                 output=f"Workspace no-repo (git exit {result.returncode}): {result.stderr.strip() or result.stdout.strip()}",
                 is_blocking=False,
+                skipped=True,
+                skip_cause="NO_MEDIDO",
             )
 
         output = result.stdout.strip()
@@ -508,6 +517,8 @@ def run_git_status_check(project_root: Path) -> CheckResult:
             passed=True,
             output="Comando 'git' no encontrado en PATH (workspace no-repo tolerado)",
             is_blocking=False,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
         )
 
 
@@ -586,6 +597,7 @@ def run_dod_metric_freshness_check(project_root: Path) -> CheckResult:
             output=f"No backlog.md at {backlog} (skipped)",
             is_blocking=False,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     try:
         from scripts.check_backlog_contract import _extract_active_table
@@ -626,6 +638,7 @@ def run_dod_metric_freshness_check(project_root: Path) -> CheckResult:
                 output=f"dod-metric informe no ejecutable: {prefix_err}",
                 is_blocking=False,
                 skipped=True,
+                skip_cause="NO_MEDIDO",
             )
         bind_ticket_prefix(alternation)
         content = backlog.read_text(encoding="utf-8-sig")
@@ -638,6 +651,7 @@ def run_dod_metric_freshness_check(project_root: Path) -> CheckResult:
             output=f"dod-metric informe no ejecutable: {type(exc).__name__}: {exc}",
             is_blocking=False,
             skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     output = f"dod-metric violaciones={len(violations)}"
     if violations:
@@ -687,6 +701,7 @@ def run_backlog_contract_check(project_root: Path) -> CheckResult:
             output=f"No backlog.md at {backlog} (skipped)",
             is_blocking=True,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     try:
         from scripts.check_backlog_contract import (
@@ -850,6 +865,7 @@ def run_ghost_ticket_ids_check(project_root: Path) -> CheckResult:
             output=f"No {collab} (skipped)",
             is_blocking=False,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     cited = collect_cited_ids(Path.cwd(), 400)
     if cited is None:
@@ -860,6 +876,7 @@ def run_ghost_ticket_ids_check(project_root: Path) -> CheckResult:
             output="git unavailable; cannot measure (skipped)",
             is_blocking=False,
             skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     rows = collect_row_ids(collab)
     ghosts = sorted(t for t in cited if t not in rows and t not in GHOST_BASELINE)
@@ -931,6 +948,7 @@ def run_contract_formation_check(project_root: Path) -> CheckResult:
             output="motor CF triple not materialized (skipped)",
             is_blocking=True,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     try:
         from scripts.validate_contract_formation import main as validate_cf_main
@@ -993,6 +1011,8 @@ def run_workspace_contract_formation_check(project_root: Path) -> CheckResult:
             passed=True,
             output="project_root is the motor itself (covered by motor triple); skip",
             is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     tickets = project_root / ".agent" / "planning" / "ticket_contracts.md"
     if not tickets.exists():
@@ -1001,6 +1021,8 @@ def run_workspace_contract_formation_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"no workspace ticket_contracts.md at {tickets} (skip)",
             is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     try:
         from scripts.validate_contract_formation import main as validate_cf_main
@@ -1059,6 +1081,7 @@ def run_hook_delivery_check(project_root: Path) -> CheckResult:
         output=f"{status}: {message}",
         is_blocking=False,
         skipped=status == "SKIP",
+        skip_cause="NO_MEDIDO" if status == "SKIP" else None,
     )
 
 
@@ -1117,6 +1140,7 @@ def run_settings_canonical_drift_check(project_root: Path) -> CheckResult:
             output=output,
             is_blocking=evaluation.is_blocking,
             skipped=evaluation.skipped,
+            skip_cause="SIN_MATERIA" if evaluation.skipped else None,
         )
     except Exception as exc:
         return CheckResult(
@@ -1153,6 +1177,8 @@ def run_arranque_budget_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"no {script} in this destino (skip)",
             is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     try:
         result = subprocess.run(
@@ -1211,12 +1237,33 @@ def run_suite_regression_check(project_root: Path) -> CheckResult:
     try:
         payload = json.loads(artifact.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, TypeError, ValueError):
-        return CheckResult(name=name, passed=True, output="", is_blocking=False)
+        return CheckResult(
+            name=name,
+            passed=True,
+            output="",
+            is_blocking=False,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
+        )
     if not isinstance(payload, dict):
-        return CheckResult(name=name, passed=True, output="", is_blocking=False)
+        return CheckResult(
+            name=name,
+            passed=True,
+            output="",
+            is_blocking=False,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
+        )
     regression = payload.get("suite_regression")
     if not isinstance(regression, dict) or regression.get("present") is not True:
-        return CheckResult(name=name, passed=True, output="", is_blocking=False)
+        return CheckResult(
+            name=name,
+            passed=True,
+            output="",
+            is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
+        )
 
     info = regression.get("info")
     warnings = regression.get("warnings")
@@ -1284,6 +1331,8 @@ def run_batch_run_accounting_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"no {reports_dir} (skip)",
             is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     flight_plans_dir = project_root / "orchestrator_pipeline" / "flight_plans"
 
@@ -1423,6 +1472,8 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
                 "adjudicacion de rondas de gobierno"
             ),
             is_blocking=True,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
         )
 
     scorecard = project_root / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl"
@@ -1436,6 +1487,8 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
                 "(no ensembles)"
             ),
             is_blocking=True,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     if scorecard_state == "unreadable":
         return CheckResult(
@@ -1446,6 +1499,8 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
                 "(NO se afirma ausencia de rondas)"
             ),
             is_blocking=True,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     if scorecard_state == "empty":
         return CheckResult(
@@ -1453,6 +1508,8 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"no hubo rondas de gobierno en la sesion {sid} (no ensembles)",
             is_blocking=True,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     if scorecard_state == "corrupt":
         return CheckResult(
@@ -1463,6 +1520,8 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
                 "adjudicacion (NO se afirma ausencia de rondas)"
             ),
             is_blocking=True,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
         )
 
     # _adjudicated_cells auto-resuelve las filas ronda con outcome=="no-aportacion"
@@ -1499,6 +1558,8 @@ def run_gov_rounds_adjudication_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"no hubo rondas de gobierno en la sesion {sid} (no ensembles)",
             is_blocking=True,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
 
     unadj = [
@@ -1619,6 +1680,8 @@ def run_seal_staleness_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"no {reports_dir} (skip)",
             is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
 
     findings: dict[str, list[str]] = {}
@@ -1967,6 +2030,7 @@ def run_sibling_audit_check(project_root: Path) -> CheckResult:
             output=f"SKIP: no {reports_dir} (sin vuelos auditables)",
             is_blocking=False,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
 
     done_runs: list[tuple[Path, dict]] = []
@@ -1987,6 +2051,7 @@ def run_sibling_audit_check(project_root: Path) -> CheckResult:
             ),
             is_blocking=False,
             skipped=True,
+            skip_cause="NO_MEDIDO",
         )
 
     failures: dict[str, list[str]] = {}
@@ -2232,6 +2297,8 @@ def run_guard_wiring_orphan_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"SKIP: {err}",
             is_blocking=False,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     policy = _load_policy()
     known = policy["known_unwired"]
@@ -2302,7 +2369,12 @@ def run_backlog_debt_ownership_check(project_root: Path) -> CheckResult:
     live, err = _strict_live_ticket_ids(project_root)
     if live is None:
         return CheckResult(
-            name=name, passed=True, output=f"SKIP: {err}", is_blocking=False
+            name=name,
+            passed=True,
+            output=f"SKIP: {err}",
+            is_blocking=False,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     policy = _load_debt_policy()
     if not policy:
@@ -2311,6 +2383,8 @@ def run_backlog_debt_ownership_check(project_root: Path) -> CheckResult:
             passed=True,
             output="no declared debt registered",
             is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     baseline = _load_debt_baseline()
     fails, warns = debt_findings(policy, baseline, live)
@@ -2416,6 +2490,8 @@ def run_agent_write_enforced_check(project_root: Path) -> CheckResult:
             passed=True,
             output="SKIP: check_agent_write_enforced no importable",
             is_blocking=False,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     cfg_path = _MOTOR_ROOT / ".agent" / "config" / "agents.json"
     try:
@@ -2426,6 +2502,8 @@ def run_agent_write_enforced_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"SKIP: no se pudo leer {cfg_path}: {exc}",
             is_blocking=False,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     pairs = find_unenforced_pairs(config)
     if pairs:
@@ -2622,6 +2700,8 @@ def run_principal_freshness_check(project_root: Path) -> CheckResult:
                 "SKIP nombrado para no dejar un verde mudo."
             ),
             is_blocking=False,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     action = plan.get("action")
     if action == "already_current":
@@ -2648,6 +2728,8 @@ def run_principal_freshness_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"SKIP: {plan.get('reason', 'no se pudo resolver el plan')}",
             is_blocking=False,
+            skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     return CheckResult(
         name=name,
@@ -3013,6 +3095,7 @@ def run_loop_execution_check(project_root: Path) -> CheckResult:
             ),
             is_blocking=False,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     try:
         (
@@ -3031,6 +3114,7 @@ def run_loop_execution_check(project_root: Path) -> CheckResult:
             output=f"SKIP: no se pudo leer {targets_file}: {exc}",
             is_blocking=False,
             skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     if not commit_shas:
         return CheckResult(
@@ -3039,6 +3123,7 @@ def run_loop_execution_check(project_root: Path) -> CheckResult:
             output=f"SKIP: {targets_file.name} no declara ningun commit.",
             is_blocking=False,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
 
     # La resolucion de raiz es POR ORIGEN (_unresolvable_target_shas via
@@ -3278,6 +3363,8 @@ def run_flight_plan_collision_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"SKIP: no existe {queued_dir} (sin planes en cola).",
             is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     collisions = find_collisions(queued_dir)
     if collisions:
@@ -3340,6 +3427,8 @@ def run_flight_plans_index_check(project_root: Path) -> CheckResult:
             passed=True,
             output="SKIP: [OK] sin INDEX.md ni planes en queued/ (nada que reconciliar)",
             is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
 
     discrepancies = find_discrepancies(flight_plans_dir)
@@ -3409,6 +3498,8 @@ def run_launch_prompt_paths_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"SKIP: no existe {planning} (sin prompts de arranque).",
             is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     findings, prompts = audit(project_root)
     denom = f"{len(prompts)} prompt(s) auditado(s)"
@@ -3515,6 +3606,8 @@ def run_builder_prompt_obligations_check(project_root: Path) -> CheckResult:
                 "(sin prompts que declaren el contract_id)."
             ),
             is_blocking=False,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     if findings:
         detail = "\n".join(f"  - {f.render()}" for f in findings)
@@ -3651,6 +3744,8 @@ def run_arranques_index_check(project_root: Path) -> CheckResult:
                 "(sin historico archivado)."
             ),
             is_blocking=True,
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     findings = check_index_consistency(arranques_dir)
     if findings:
@@ -4009,6 +4104,7 @@ def run_state_integrity_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"SKIP: {report.get('skip_reason', 'sin estado operativo')}",
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     if verdict == "fail":
         findings = "; ".join(report["findings"])
@@ -4086,6 +4182,7 @@ def run_audit_skips_check(project_root: Path) -> CheckResult:
             passed=True,
             output=f"SKIP: {report.get('skip_reason', 'sin sello')}",
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     if verdict == "fail":
         findings = "; ".join(report["findings"])
@@ -4154,6 +4251,8 @@ def run_landed_evidence_shape_check(project_root: Path) -> CheckResult:
             name=name,
             passed=True,
             output=f"SKIP: no {archive.name} in the destino (nothing archived yet)",
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     try:
         census = census_archived(archive.read_text(encoding="utf-8-sig"))
@@ -4225,6 +4324,8 @@ def run_backlog_live_landed_check(
             name=name,
             passed=True,
             output=f"SKIP: no {backlog.name} in the destino (no live queue yet)",
+            skipped=True,
+            skip_cause="SIN_MATERIA",
         )
 
     if motor_root is None:
@@ -4507,6 +4608,7 @@ def run_dec_receipt_ticket_contracts_check(project_root: Path) -> CheckResult:
             output=f"No ticket_contracts.md at {contract_file} (skipped)",
             is_blocking=True,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
 
     motor_root = _MOTOR_ROOT
@@ -4795,6 +4897,7 @@ def run_unblock_trace_check(project_root: Path) -> CheckResult:
             ),
             is_blocking=False,
             skipped=True,
+            skip_cause="NO_MEDIDO",
         )
 
     return run_subprocess_check(
@@ -4855,6 +4958,7 @@ def run_last_run_untracked_check(project_root: Path) -> CheckResult:
             ),
             is_blocking=False,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     return result
 
@@ -4938,6 +5042,7 @@ def run_backlog_admission_check(project_root: Path) -> CheckResult:
             output=f"No backlog.md at {backlog} (skipped)",
             is_blocking=True,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
     try:
         extra_recibos: list[dict] = []
@@ -4967,6 +5072,7 @@ def run_backlog_admission_check(project_root: Path) -> CheckResult:
             output="\n".join(lines),
             is_blocking=True,
             skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     return CheckResult(
         name=name,
@@ -5305,6 +5411,7 @@ def run_sibling_commit_parity_check(
             ),
             is_blocking=False,
             skipped=True,
+            skip_cause="NO_MEDIDO",
         )
 
     declarations, malformed, scan_incomplete = _sibling_declarations(roots)
@@ -5319,6 +5426,7 @@ def run_sibling_commit_parity_check(
                 ),
                 is_blocking=False,
                 skipped=True,
+                skip_cause="NO_MEDIDO",
             )
         return CheckResult(
             name=name,
@@ -5331,6 +5439,7 @@ def run_sibling_commit_parity_check(
             ),
             is_blocking=False,
             skipped=True,
+            skip_cause="SIN_MATERIA",
         )
 
     failures, unverifiable, audited_pairs = _audit_sibling_pairs(roots, declarations)
@@ -5371,6 +5480,7 @@ def run_sibling_commit_parity_check(
             ),
             is_blocking=False,
             skipped=True,
+            skip_cause="NO_MEDIDO",
         )
     return CheckResult(
         name=name,
@@ -5448,6 +5558,7 @@ def run_pilares_views_fresh_check(project_root: Path) -> CheckResult:  # noqa: C
                 ),
                 is_blocking=False,
                 skipped=True,
+                skip_cause="NO_MEDIDO",
             )
 
         is_fresh = verify_views_fresh(project_root=target_root)

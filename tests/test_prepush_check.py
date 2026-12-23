@@ -12,6 +12,8 @@ No test mutates the real filesystem.
 
 from __future__ import annotations
 
+import ast
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -26,12 +28,14 @@ from scripts.prepush_check import (
     run_dec_receipt_check,
     run_delivery_hygiene_check,
     run_git_status_check,
+    run_hook_delivery_check,
     run_pilares_views_fresh_check,
     run_portable_memory_archive_check,
     run_preflight_check,
     run_ruff_check,
     run_ruff_format_check,
     run_subprocess_check,
+    run_suite_regression_check,
     run_unblock_trace_check,
     run_validate_all,
 )
@@ -1287,3 +1291,252 @@ class TestDecReceiptCheck:
         )
         assert con_skip.passed is True
         assert con_skip.skipped is True
+
+
+_EXPECTED_SKIP_CAUSES = {
+    "run_subprocess_check": ["SIN_MATERIA"],
+    "run_ruff_format_check": ["SIN_MATERIA"],
+    "run_git_status_check": ["NO_MEDIDO", "NO_MEDIDO"],
+    "run_dod_metric_freshness_check": ["SIN_MATERIA", "NO_MEDIDO", "NO_MEDIDO"],
+    "run_backlog_contract_check": ["SIN_MATERIA"],
+    "run_ghost_ticket_ids_check": ["SIN_MATERIA", "NO_MEDIDO"],
+    "run_contract_formation_check": ["SIN_MATERIA"],
+    "run_workspace_contract_formation_check": ["SIN_MATERIA", "SIN_MATERIA"],
+    "run_hook_delivery_check": ["NO_MEDIDO"],
+    "run_settings_canonical_drift_check": ["SIN_MATERIA"],
+    "run_arranque_budget_check": ["SIN_MATERIA"],
+    "run_suite_regression_check": ["NO_MEDIDO", "NO_MEDIDO", "SIN_MATERIA"],
+    "run_batch_run_accounting_check": ["SIN_MATERIA"],
+    "run_gov_rounds_adjudication_check": [
+        "NO_MEDIDO",
+        "SIN_MATERIA",
+        "NO_MEDIDO",
+        "SIN_MATERIA",
+        "NO_MEDIDO",
+        "SIN_MATERIA",
+    ],
+    "run_seal_staleness_check": ["SIN_MATERIA"],
+    "run_sibling_audit_check": ["SIN_MATERIA", "NO_MEDIDO"],
+    "run_guard_wiring_orphan_check": ["NO_MEDIDO"],
+    "run_backlog_debt_ownership_check": ["NO_MEDIDO", "SIN_MATERIA"],
+    "run_agent_write_enforced_check": ["NO_MEDIDO", "NO_MEDIDO"],
+    "run_principal_freshness_check": ["NO_MEDIDO", "NO_MEDIDO"],
+    "run_loop_execution_check": ["SIN_MATERIA", "NO_MEDIDO", "SIN_MATERIA"],
+    "run_flight_plan_collision_check": ["SIN_MATERIA"],
+    "run_flight_plans_index_check": ["SIN_MATERIA"],
+    "run_launch_prompt_paths_check": ["SIN_MATERIA"],
+    "run_builder_prompt_obligations_check": ["SIN_MATERIA"],
+    "run_arranques_index_check": ["SIN_MATERIA"],
+    "run_state_integrity_check": ["SIN_MATERIA"],
+    "run_audit_skips_check": ["SIN_MATERIA"],
+    "run_landed_evidence_shape_check": ["SIN_MATERIA"],
+    "run_backlog_live_landed_check": ["SIN_MATERIA"],
+    "run_dec_receipt_ticket_contracts_check": ["SIN_MATERIA"],
+    "run_unblock_trace_check": ["NO_MEDIDO"],
+    "run_last_run_untracked_check": ["SIN_MATERIA"],
+    "run_backlog_admission_check": ["SIN_MATERIA", "NO_MEDIDO"],
+    "run_sibling_commit_parity_check": [
+        "NO_MEDIDO",
+        "NO_MEDIDO",
+        "SIN_MATERIA",
+        "NO_MEDIDO",
+    ],
+    "run_pilares_views_fresh_check": ["NO_MEDIDO"],
+}
+
+_SKIP_CAUSE_VALUES = {"NO_MEDIDO", "SIN_MATERIA"}
+_DYNAMIC_SKIP_CAUSE_FUNCTIONS = {
+    "run_hook_delivery_check",
+    "run_settings_canonical_drift_check",
+}
+_SKIP_CAUSE_GUIDANCE = (
+    'Declara skipped=True y skip_cause="NO_MEDIDO"|"SIN_MATERIA" en la '
+    "llamada: NO_MEDIDO significa que la medicion no fue posible y SIN_MATERIA "
+    "que no habia superficie que medir; despues anade el sitio a "
+    "_EXPECTED_SKIP_CAUSES, nombrando la funcion y manteniendo el orden de codigo."
+)
+
+
+def _prepush_checkresult_calls() -> list[tuple[str, ast.Call]]:
+    """Return every production CheckResult call with its enclosing function."""
+    source_path = Path(__file__).resolve().parents[1] / "scripts" / "prepush_check.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    functions = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    calls = sorted(
+        (
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "CheckResult"
+        ),
+        key=lambda node: node.lineno,
+    )
+    result = []
+    for call in calls:
+        enclosing = [
+            function
+            for function in functions
+            if function.lineno
+            <= call.lineno
+            <= getattr(function, "end_lineno", call.lineno)
+        ]
+        assert enclosing, f"CheckResult sin funcion contenedora en linea {call.lineno}"
+        result.append((max(enclosing, key=lambda function: function.lineno).name, call))
+    return result
+
+
+def _keyword(call: ast.Call, name: str) -> ast.keyword | None:
+    """Return a named keyword from a CheckResult call, if present."""
+    return next((keyword for keyword in call.keywords if keyword.arg == name), None)
+
+
+def _map_cause_value(value: ast.AST) -> str:
+    """Render a mapped cause without assuming a valid AST shape."""
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return value.value
+    if (
+        isinstance(value, ast.IfExp)
+        and isinstance(value.body, ast.Constant)
+        and isinstance(value.body.value, str)
+        and isinstance(value.orelse, ast.Constant)
+        and value.orelse.value is None
+    ):
+        return value.body.value
+    return f"<causa invalida: {ast.dump(value, include_attributes=False)}>"
+
+
+class TestSkipCauseContract:
+    """AST and behavior checks for structured skip causes."""
+
+    def test_skip_cause_ast_contract(self) -> None:
+        """Every declared skipped result has one valid structured cause."""
+        failures = []
+        for function_name, call in _prepush_checkresult_calls():
+            skipped = _keyword(call, "skipped")
+            cause = _keyword(call, "skip_cause")
+            skipped_is_false = (
+                skipped is not None
+                and isinstance(skipped.value, ast.Constant)
+                and skipped.value.value is False
+            )
+            must_have_cause = skipped is not None and not skipped_is_false
+            if (cause is not None) != must_have_cause:
+                failures.append(
+                    f"{function_name}:{call.lineno}: skip_cause "
+                    f"{'ausente' if cause is None else 'sobrante'}"
+                )
+                continue
+            if cause is None:
+                continue
+            value = cause.value
+            if isinstance(value, ast.Constant):
+                if value.value not in _SKIP_CAUSE_VALUES:
+                    failures.append(
+                        f"{function_name}:{call.lineno}: causa literal invalida {value.value!r}"
+                    )
+                continue
+            if not isinstance(value, ast.IfExp):
+                failures.append(
+                    f"{function_name}:{call.lineno}: causa debe ser literal o "
+                    "literal if condicion else None"
+                )
+                continue
+            if (
+                not isinstance(value.body, ast.Constant)
+                or value.body.value not in _SKIP_CAUSE_VALUES
+                or not isinstance(value.orelse, ast.Constant)
+                or value.orelse.value is not None
+            ):
+                failures.append(
+                    f"{function_name}:{call.lineno}: condicional de causa invalido"
+                )
+            elif skipped is None or ast.dump(value.test) != ast.dump(skipped.value):
+                failures.append(
+                    f"{function_name}:{call.lineno}: condicion de skip_cause no "
+                    "coincide con la de skipped"
+                )
+
+        assert not failures, "\n".join([*failures, _SKIP_CAUSE_GUIDANCE])
+
+    def test_skip_cause_map_matches_code_order(self) -> None:
+        """The named cause map covers all sites and directs new sites clearly."""
+        actual: dict[str, list[tuple[int, str]]] = {}
+        for function_name, call in _prepush_checkresult_calls():
+            cause = _keyword(call, "skip_cause")
+            if cause is None:
+                continue
+            cause_value = _map_cause_value(cause.value)
+            actual.setdefault(function_name, []).append((call.lineno, cause_value))
+
+        failures = []
+        for function_name in sorted(set(_EXPECTED_SKIP_CAUSES) | set(actual)):
+            expected = _EXPECTED_SKIP_CAUSES.get(function_name, [])
+            found = actual.get(function_name, [])
+            found_causes = [cause_value for _line, cause_value in found]
+            if found_causes != expected:
+                missing = max(len(expected) - len(found), 0)
+                surplus = max(len(found) - len(expected), 0)
+                failures.append(
+                    f"funcion {function_name}: esperada={expected!r} en orden; "
+                    f"encontrada={found!r}; faltan={missing}, sobran={surplus}. "
+                    f"{_SKIP_CAUSE_GUIDANCE}"
+                )
+
+        for function_name, call in _prepush_checkresult_calls():
+            if _keyword(call, "skip_cause") is None:
+                continue
+            if function_name in _DYNAMIC_SKIP_CAUSE_FUNCTIONS:
+                continue
+            skipped = _keyword(call, "skipped")
+            if not (
+                skipped is not None
+                and isinstance(skipped.value, ast.Constant)
+                and skipped.value.value is True
+            ):
+                failures.append(
+                    f"sitio {function_name}, linea real actual {call.lineno}: "
+                    "causa declarada sin skipped=True literal; "
+                    f"{_SKIP_CAUSE_GUIDANCE}"
+                )
+
+        assert not failures, "\n".join(failures)
+
+    def test_suite_regression_without_last_run_is_no_medido(
+        self, tmp_path: Path
+    ) -> None:
+        """A missing last-run artifact means the regression was not measured."""
+        result = run_suite_regression_check(tmp_path)
+
+        assert result.skipped is True
+        assert result.skip_cause == "NO_MEDIDO"
+
+    def test_suite_regression_without_suite_regression_is_sin_materia(
+        self, tmp_path: Path
+    ) -> None:
+        """A last-run payload without suite regression has no measured subject."""
+        artifact = tmp_path / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text(json.dumps({}), encoding="utf-8")
+
+        result = run_suite_regression_check(tmp_path)
+
+        assert result.skipped is True
+        assert result.skip_cause == "SIN_MATERIA"
+
+    def test_hook_delivery_measured_result_has_no_skip_cause(
+        self, tmp_path: Path
+    ) -> None:
+        """A measured dynamic hook result keeps the cause empty."""
+        with patch(
+            "scripts.check_hook_delivery.evaluate",
+            return_value=("OK", "hook entregado"),
+        ):
+            result = run_hook_delivery_check(tmp_path)
+
+        assert result.skipped is False
+        assert result.skip_cause is None
