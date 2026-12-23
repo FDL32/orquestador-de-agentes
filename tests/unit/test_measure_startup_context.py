@@ -879,3 +879,626 @@ test_m4_cache_separado = test_d4_cache_separado
 test_m5_rol_regex = test_d5_rol_regex
 test_m6_warn_rc0 = test_d6_warn_rc0
 test_m7_calidad = test_d7_calidad
+
+
+# --- WOT-2026-259c: dimensiones declaradas -----------------------------------
+
+
+def _session_259c(
+    tmp_path: Path,
+    session_id: str,
+    cwd: str,
+    input_tokens: int,
+    model: str = "claude-opus-5-6",
+) -> Path:
+    """Before: recibe la identidad, el worktree y el uso de una sesion Claude.
+
+    During: escribe el primer assistant con la forma real (sessionId y cwd).
+
+    After: devuelve el transcript creado.
+    """
+    return _make_claude_fixture(
+        tmp_path / f"{session_id}.jsonl",
+        [
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-09T10:00:00Z",
+                "cwd": cwd,
+                "sessionId": session_id,
+                "message": {
+                    "id": f"msg-{session_id}",
+                    "model": model,
+                    "usage": {
+                        "input_tokens": input_tokens,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                    },
+                },
+            }
+        ],
+    )
+
+
+def _manifest_259c(path: Path, entregas: list[dict]) -> Path:
+    """Before: recibe las entregas declaradas.
+
+    During: las escribe como manifiesto JSON.
+
+    After: devuelve la ruta del manifiesto.
+    """
+    path.write_text(json.dumps({"entregas": entregas}), encoding="utf-8")
+    return path
+
+
+def _report_259c(capsys: pytest.CaptureFixture, argv: list[str]) -> str:
+    """Before: recibe los argumentos de una ejecucion que debe salir bien.
+
+    During: ejecuta la CLI y fija la unica linea que depende del reloj.
+
+    After: devuelve el informe emitido.
+    """
+    capsys.readouterr()
+    assert msc.main(argv) == 0
+    lines = capsys.readouterr().out.split("\n")
+    return "\n".join(
+        "Fecha: -" if line.startswith("Fecha: ") else line for line in lines
+    )
+
+
+def _rows_259c(report: str, title: str) -> list[str]:
+    """Before: recibe un informe y el titulo de una seccion de reparto.
+
+    During: toma las lineas de tabla hasta la siguiente seccion.
+
+    After: devuelve solo las filas de datos.
+    """
+    section = report.split(f"## {title}\n", 1)[1].split("\n## ", 1)[0]
+    return [line for line in section.splitlines() if line.startswith("| ")][1:]
+
+
+_WINDOW_259C = "2026-12-09T10:00:00Z .. 2026-12-09T10:00:00Z"
+
+
+def _legacy_report_259c() -> str:
+    """Before: una unica sesion Claude IM de 100 tokens y HEAD "cabeza".
+
+    During: compone el texto que emitia el medidor antes del ticket.
+
+    After: devuelve ese texto con la fecha fijada.
+    """
+    components = "".join(
+        f"| IM | {name} | NO MEDIDO | 0 | 1 | Claude attachment no medido |\n"
+        for name in ("sistema", "instrucciones", "memoria", "skills", "herramientas")
+    )
+    return (
+        "# Medicion de contexto de arranque por rol (WOT-2026-192b)\n"
+        "Fecha: -\n"
+        "HEAD: cabeza\n"
+        "\n"
+        "| Rol | Mediana | Input | Cache Creation | Cache Read | Ventana | N |\n"
+        "|---|---|---|---|---|---|---|\n"
+        f"| IM | 100 | 100 | 0 | 0 | {_WINDOW_259C} | 1 |\n"
+        "## Perfil de lanzamiento por rol\n"
+        "Unidad: total_tokens; estimacion de categorias: ceil(chars/4).\n"
+        "Estadistico: suma sobre la poblacion medida.\n"
+        'Las categorias "instrucciones" y "memoria" siguen la frontera del registro '
+        "(puede haber memoria dentro de instrucciones o de mensajes developer).\n"
+        "\n"
+        "| Rol | Categoria | Tokens estimados | Sesiones medidas | "
+        "Sesiones NO MEDIDO | Origen |\n"
+        "|---|---|---:|---:|---:|---|\n"
+        f"{components}"
+        "| IM | resto | 0 | 0 | - | total exacto - suma estimada |\n"
+        "| IM | sin perfil | 1 | - | - | total exacto excluido del resto |\n"
+        "\n"
+        "Cota declarada del resto: por sesion es total_tokens - suma de categorias "
+        "medidas; puede ser negativo y se conserva visible.\n"
+    )
+
+
+def test_259c_d01_sin_opciones_el_informe_es_el_de_siempre(
+    tmp_path: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """D01: sin opciones nuevas el texto completo es el anterior al ticket."""
+    monkeypatch.setattr(msc, "get_current_head", lambda: "cabeza")
+    transcript = _session_259c(tmp_path, "s1", "/work/implantador-1", 100)
+
+    report = _report_259c(capsys, ["--claude-jsonl", str(transcript)])
+
+    assert report == _legacy_report_259c()
+
+
+def test_259c_d02_reparto_por_rol_intacto_con_dimensiones_nuevas(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """D02: IM, TR y CO siguen como tres filas, con o sin las opciones nuevas."""
+    argv: list[str] = []
+    for session_id, cwd, tokens in (
+        ("s-im", "/work/implantador-1", 100),
+        ("s-tr", "/work/triaje-a", 200),
+        ("s-co", "/work/orquestadora-2", 300),
+    ):
+        argv += [
+            "--claude-jsonl",
+            str(_session_259c(tmp_path, session_id, cwd, tokens)),
+        ]
+    manifest = _manifest_259c(
+        tmp_path / "entregas.json",
+        [{"id": "E1", "estado": "cerrada", "sesiones": [{"id": "s-im", "fase": "A"}]}],
+    )
+
+    legacy = _report_259c(capsys, argv)
+    extended = _report_259c(
+        capsys, [*argv, "--entregas", str(manifest), "--por-backend"]
+    )
+
+    role_table = legacy.split("## Perfil")[0]
+    assert [line for line in role_table.splitlines() if line.startswith("| ")][1:] == [
+        f"| CO | 300 | 300 | 0 | 0 | {_WINDOW_259C} | 1 |",
+        f"| IM | 100 | 100 | 0 | 0 | {_WINDOW_259C} | 1 |",
+        f"| TRclaude | 200 | 200 | 0 | 0 | {_WINDOW_259C} | 1 |",
+    ]
+    assert extended.startswith(legacy)
+
+
+def test_259c_d03_filtra_por_el_worktree_declarado(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """D03: solo el worktree declarado; un hermano con el mismo prefijo no entra."""
+    inside = _session_259c(tmp_path, "s1", "C:\\Work\\wt\\implantador-1", 100)
+    sibling = _session_259c(tmp_path, "s2", "C:\\Work\\wt\\implantador-10", 900)
+    other = _make_codex_fixture(
+        tmp_path / "cx.jsonl",
+        [
+            {
+                "type": "session_meta",
+                "payload": {
+                    "id": "cx1",
+                    "cwd": "C:\\Work\\wt\\orquestadora-2",
+                    "timestamp": "2026-12-09T10:00:00Z",
+                },
+            },
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {"last_token_usage": {"input_tokens": 5000}},
+                },
+            },
+        ],
+    )
+
+    report = _report_259c(
+        capsys,
+        [
+            "--claude-jsonl",
+            str(inside),
+            "--claude-jsonl",
+            str(sibling),
+            "--codex-jsonl",
+            str(other),
+            "--worktree",
+            "c:/work/wt/implantador-1/",
+        ],
+    )
+
+    role_table = report.split("## Perfil")[0]
+    assert [line for line in role_table.splitlines() if line.startswith("| ")][1:] == [
+        f"| IM | 100 | 100 | 0 | 0 | {_WINDOW_259C} | 1 |"
+    ]
+    assert "| CO |" not in report
+
+
+def test_259c_d04_agrupa_por_entrega_cerrada_declarada(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """D04: dos entregas cerradas con fila propia; la abierta queda fuera."""
+    argv: list[str] = []
+    for session_id, tokens in (("s1", 100), ("s2", 300), ("s3", 500)):
+        transcript = _session_259c(tmp_path, session_id, "/work/implantador-1", tokens)
+        argv += ["--claude-jsonl", str(transcript)]
+    manifest = _manifest_259c(
+        tmp_path / "entregas.json",
+        [
+            {"id": "E-1", "estado": "cerrada", "sesiones": [{"id": "s1"}]},
+            {"id": "E-2", "estado": "cerrada", "sesiones": [{"id": "s2"}]},
+            {"id": "E-3", "estado": "abierta", "sesiones": [{"id": "s3"}]},
+        ],
+    )
+
+    report = _report_259c(capsys, [*argv, "--entregas", str(manifest)])
+
+    assert _rows_259c(report, "Reparto por entrega cerrada") == [
+        f"| E-1 | 100 | 100 | 0 | 0 | {_WINDOW_259C} | 1 |",
+        f"| E-2 | 300 | 300 | 0 | 0 | {_WINDOW_259C} | 1 |",
+    ]
+    ambiguous = _manifest_259c(
+        tmp_path / "ambiguo.json",
+        [
+            {"id": "E-1", "estado": "cerrada", "sesiones": [{"id": "s1"}]},
+            {"id": "E-2", "estado": "cerrada", "sesiones": [{"id": "s1"}]},
+        ],
+    )
+    with pytest.raises(ValueError, match="dos veces"):
+        msc.load_deliveries(ambiguous)
+
+
+def test_259c_d05_las_fases_del_im_son_una_dimension(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """D05: cada fase declarada es un grupo; una fase ajena al vocabulario falla."""
+    argv: list[str] = []
+    for session_id, tokens in (("s1", 100), ("s2", 300), ("s3", 500)):
+        transcript = _session_259c(tmp_path, session_id, "/work/implantador-1", tokens)
+        argv += ["--claude-jsonl", str(transcript)]
+    manifest = _manifest_259c(
+        tmp_path / "entregas.json",
+        [
+            {
+                "id": "E-1",
+                "estado": "abierta",
+                "sesiones": [
+                    {"id": "s1", "fase": "B"},
+                    {"id": "s2", "fase": "D"},
+                    {"id": "s3"},
+                ],
+            }
+        ],
+    )
+
+    report = _report_259c(capsys, [*argv, "--entregas", str(manifest)])
+
+    assert _rows_259c(report, "Reparto por fase del IM") == [
+        f"| B | 100 | 100 | 0 | 0 | {_WINDOW_259C} | 1 |",
+        f"| D | 300 | 300 | 0 | 0 | {_WINDOW_259C} | 1 |",
+    ]
+    unknown = _manifest_259c(
+        tmp_path / "fase-ajena.json",
+        [{"id": "E-1", "estado": "cerrada", "sesiones": [{"id": "s1", "fase": "Z"}]}],
+    )
+    with pytest.raises(ValueError, match="fase del IM invalida"):
+        msc.load_deliveries(unknown)
+
+
+def test_259c_d06_nan_y_codex_separados(tmp_path: Path, capsys: pytest.CaptureFixture):
+    """D06: dos backends, cada uno con su consumo."""
+    codex_argv: list[str] = []
+    for name, context in (
+        ("cx-con-modelo", [{"type": "turn_context", "payload": {"model": "gpt-5.6"}}]),
+        ("cx-sin-modelo", []),
+    ):
+        rollout = _make_codex_fixture(
+            tmp_path / f"{name}.jsonl",
+            [
+                {
+                    "type": "session_meta",
+                    "payload": {
+                        "id": name,
+                        "cwd": "/work/orquestadora-1",
+                        "timestamp": "2026-12-09T10:00:00Z",
+                        "model_provider": "openai",
+                    },
+                },
+                *context,
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {"last_token_usage": {"input_tokens": 700}},
+                    },
+                },
+            ],
+        )
+        codex_argv += ["--codex-jsonl", str(rollout)]
+    database = _make_opencode_db(
+        tmp_path / "oc.db",
+        [
+            {
+                "id": "oc1",
+                "directory": "/work/implantador-1",
+                "time_created": "2026-12-09T10:00:00Z",
+            }
+        ],
+        [
+            {
+                "session_id": "oc1",
+                "time_created": "2026-12-09T10:00:00Z",
+                "data": {
+                    "role": "assistant",
+                    "providerID": "nan",
+                    "modelID": "qwen4-35b-a3b",
+                    "tokens": {"input": 100},
+                },
+            }
+        ],
+    )
+
+    report = _report_259c(
+        capsys, [*codex_argv, "--opencode-db", str(database), "--por-backend"]
+    )
+
+    assert _rows_259c(report, "Reparto por backend") == [
+        f"| codex | 700 | 700 | 0 | 0 | {_WINDOW_259C} | 2 |",
+        f"| nan | 100 | 100 | 0 | 0 | {_WINDOW_259C} | 1 |",
+    ]
+
+
+def test_259c_d08_entradas_intactas_y_salida_estable(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """D08: dos ejecuciones iguales y ni un byte cambiado en las entradas."""
+    transcript = _session_259c(tmp_path, "s1", "/work/implantador-1", 100)
+    manifest = _manifest_259c(
+        tmp_path / "entregas.json",
+        [{"id": "E-1", "estado": "cerrada", "sesiones": [{"id": "s1", "fase": "A"}]}],
+    )
+    before = (_sha256(transcript), _sha256(manifest))
+    argv = [
+        "--claude-jsonl",
+        str(transcript),
+        "--entregas",
+        str(manifest),
+        "--worktree",
+        "/work/implantador-1",
+        "--por-backend",
+    ]
+
+    first = _report_259c(capsys, argv)
+    second = _report_259c(capsys, argv)
+
+    assert first == second
+    assert (_sha256(transcript), _sha256(manifest)) == before
+
+
+def test_259c_d09_rc0_valido_y_rc2_invalido(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """D09: una entrada valida sale con 0 y cada declaracion invalida con 2."""
+    transcript = _session_259c(tmp_path, "s1", "/work/implantador-1", 100)
+    source = ["--claude-jsonl", str(transcript)]
+    valid = _manifest_259c(tmp_path / "ok.json", [])
+    broken = tmp_path / "roto.json"
+    broken.write_text("{", encoding="utf-8")
+    state = _manifest_259c(
+        tmp_path / "estado.json",
+        [{"id": "E-1", "estado": "pendiente", "sesiones": []}],
+    )
+
+    assert msc.main([*source, "--entregas", str(valid)]) == 0
+    for extra in (
+        ["--entregas", str(broken)],
+        ["--entregas", str(state)],
+        ["--entregas", str(tmp_path / "no-existe.json")],
+        ["--worktree", "relativo/implantador-1"],
+    ):
+        capsys.readouterr()
+        assert msc.main([*source, *extra]) == 2, extra
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.startswith("ERROR: ")
+
+
+def _shape_259c(shape_hash: str, shape: dict) -> dict:
+    """Before: recibe el hash y el contenido de una forma de peticion.
+
+    During: compone el registro api-request-shape con su forma real.
+
+    After: devuelve el registro.
+    """
+    return {
+        "type": "api-request-shape",
+        "sessionId": "s1",
+        "shapeHash": shape_hash,
+        "timestamp": "2026-01-01T10:00:00.000Z",
+        "version": "2.1.0",
+        "shape": shape,
+    }
+
+
+def _request_259c(
+    shape_hash: str | None, stamp: str = "2026-01-01T10:00:01.000Z"
+) -> dict:
+    """Before: recibe el hash declarado (o ninguno) y la marca de tiempo.
+
+    During: compone el registro api-request con su forma real.
+
+    After: devuelve el registro.
+    """
+    record = {
+        "type": "api-request",
+        "sessionId": "s1",
+        "id": "r1",
+        "timestamp": stamp,
+        "querySource": "sdk",
+    }
+    if shape_hash is not None:
+        record["shapeHash"] = shape_hash
+    return record
+
+
+def _answer_259c(session_id: str, cwd: str = "/work/implantador-1") -> dict:
+    """Before: recibe la sesion y su worktree.
+
+    During: compone la primera respuesta con usage.
+
+    After: devuelve el registro assistant.
+    """
+    return {
+        "type": "assistant",
+        "sessionId": session_id,
+        "cwd": cwd,
+        "timestamp": "2026-12-09T10:00:00Z",
+        "message": {
+            "usage": {
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 20,
+                "cache_read_input_tokens": 30,
+            }
+        },
+    }
+
+
+def _table_259c(report: str, header: str) -> list[str]:
+    """Before: recibe un informe y la cabecera de una tabla.
+
+    During: salta el separador y toma las filas contiguas.
+
+    After: devuelve las filas de datos.
+    """
+    rows: list[str] = []
+    for line in report.split(f"{header}\n", 1)[1].split("\n")[1:]:
+        if not line.startswith("| "):
+            break
+        rows.append(line)
+    return rows
+
+
+_SUMMARY_259C = "| Rol | Sesiones medidas | Sesiones NO MEDIDO |"
+_DETAIL_259C = "| Rol | Herramienta | Caracteres | Sesiones |"
+_PRESENCE_259C = "| Rol | Declarada | Presente | Ausente | NO MEDIDO |"
+_SECTION_259C = "## Arranque por herramienta"
+
+
+def test_259c_d11_caracteres_por_herramienta_de_la_forma_pedida(
+    tmp_path: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """D11: fixtures (a) a (e) de la enmienda."""
+    monkeypatch.setattr(msc, "get_current_head", lambda: "cabeza")
+    read_first = {
+        "name": "Read",
+        "description": "uno",
+        "input_schema": {"type": "object"},
+        "eager_input_streaming": True,
+    }
+    read_again = {"name": "Read", "description": "dos"}
+    server = {"name": "servidor", "type": "t", "model": "m", "defer_loading": True}
+    accented = {
+        "name": "mcp__srv__op",
+        "description": "señal",
+        "input_schema": {},
+        "defer_loading": True,
+    }
+    first_shape = _shape_259c(
+        "h1", {"tools": [{"name": "Vieja", "description": "x", "input_schema": {}}]}
+    )
+    second_shape = _shape_259c(
+        "h2",
+        {
+            "system": [{"type": "text", "text": "x"}],
+            "tools": [
+                read_first,
+                read_again,
+                server,
+                accented,
+                {"type": "sin_nombre", "description": "x"},
+            ],
+        },
+    )
+    attachment = {
+        "type": "attachment",
+        "attachment": {"type": "deferred_tools_delta", "addedLines": "abcdefgh"},
+    }
+    requests = [
+        _request_259c("h1", "2026-01-01T10:00:09.000Z"),
+        _request_259c("h2", "2026-01-01T10:00:01.000Z"),
+    ]
+    with_shapes = _make_claude_fixture(
+        tmp_path / "a.jsonl",
+        [attachment, first_shape, second_shape, *requests, _answer_259c("sa")],
+    )
+    without_shapes = _make_claude_fixture(
+        tmp_path / "a-sin.jsonl", [attachment, *requests, _answer_259c("sa")]
+    )
+
+    def chars(*definitions: dict) -> int:
+        return sum(len(json.dumps(item, ensure_ascii=False)) for item in definitions)
+
+    report = _report_259c(capsys, ["--claude-jsonl", str(with_shapes)])
+    base = _report_259c(capsys, ["--claude-jsonl", str(without_shapes)])
+
+    assert _table_259c(report, _SUMMARY_259C) == ["| IM | 1 | 0 |"]
+    assert _table_259c(report, _DETAIL_259C) == [
+        f"| IM | Read | {chars(read_first, read_again)} | 1 |",
+        f"| IM | mcp__srv__op | {chars(accented)} | 1 |",
+        f"| IM | servidor | {chars(server)} | 1 |",
+    ]
+    assert _SECTION_259C not in base
+    assert report.startswith(base)
+    assert (
+        msc.parse_claude_jsonl(with_shapes)[0].component_profile
+        == msc.parse_claude_jsonl(without_shapes)[0].component_profile
+    )
+
+    unmeasured_cases = {
+        "b": [second_shape],
+        "c": [second_shape, _request_259c(None)],
+        "d": [
+            _shape_259c("h2", {"system": [{"type": "text", "text": "x"}]}),
+            _request_259c("h2"),
+        ],
+    }
+    paths = {}
+    for name, records in unmeasured_cases.items():
+        cwd = "/work/otro" if name == "b" else "/work/implantador-1"
+        paths[name] = _make_claude_fixture(
+            tmp_path / f"{name}.jsonl",
+            [*records, _answer_259c(f"s{name}", cwd)],
+        )
+        unmeasured = _report_259c(capsys, ["--claude-jsonl", str(paths[name])])
+        role = "DESCONOCIDO" if name == "b" else "IM"
+        assert _table_259c(unmeasured, _SUMMARY_259C) == [f"| {role} | 0 | 1 |"], name
+        assert _table_259c(unmeasured, _DETAIL_259C) == [], name
+
+    both = _report_259c(
+        capsys,
+        ["--claude-jsonl", str(paths["b"]), "--claude-jsonl", str(with_shapes)],
+    )
+    assert _table_259c(both, _SUMMARY_259C) == [
+        "| IM | 1 | 0 |",
+        "| DESCONOCIDO | 0 | 1 |",
+    ]
+
+    answer = _answer_259c("se")
+    answer["message"]["usage"] = {"input_tokens": 100}
+    answer["timestamp"] = "2026-12-09T10:00:00Z"
+    plain = _make_claude_fixture(tmp_path / "e.jsonl", [_request_259c("h2"), answer])
+    assert _report_259c(capsys, ["--claude-jsonl", str(plain)]) == _legacy_report_259c()
+
+
+def test_259c_d12_presencia_de_herramientas_declaradas(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """D12: presente, ausente o NO MEDIDO; el * solo vale al final."""
+    argv: list[str] = []
+    for session_id, names in (
+        ("s1", ["Read", "mcp__srv__op"]),
+        ("s2", ["mcp__srv__list"]),
+        ("s3", None),
+    ):
+        records = [_answer_259c(session_id)]
+        if names is not None:
+            tools = [{"name": name, "input_schema": {}} for name in names]
+            records = [
+                _shape_259c("h1", {"tools": tools}),
+                _request_259c("h1"),
+                *records,
+            ]
+        transcript = _make_claude_fixture(tmp_path / f"{session_id}.jsonl", records)
+        argv += ["--claude-jsonl", str(transcript)]
+    declared: list[str] = []
+    for name in ("mcp__srv__*", "ead", "Read", "Read"):
+        declared += ["--herramienta-declarada", name]
+
+    report = _report_259c(capsys, [*argv, *declared])
+
+    assert _table_259c(report, _PRESENCE_259C) == [
+        "| IM | Read | 1 | 1 | 1 |",
+        "| IM | ead | 0 | 2 | 1 |",
+        "| IM | mcp__srv__* | 2 | 0 | 1 |",
+    ]
+    for invalid in ("mcp__*__op", "*op", "Read**", "*", ""):
+        capsys.readouterr()
+        assert msc.main([*argv, "--herramienta-declarada", invalid]) == 2, invalid
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "herramienta declarada invalida" in captured.err

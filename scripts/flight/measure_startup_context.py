@@ -10,6 +10,14 @@ Soporta 3 formatos de entrada en modo solo lectura:
 - Codex JSONL (--codex-jsonl)
 - OpenCode SQLite (--opencode-db)
 
+Dimensiones opcionales (WOT-2026-259c), aditivas y solo si se piden:
+- --worktree: limita el universo a las sesiones de un worktree declarado.
+- --entregas: manifiesto read-only; reparto por entrega cerrada y fase del IM.
+- --por-backend: reparto por backend (nan, codex, claude, otro, desconocido).
+- --herramienta-declarada: presencia por rol de un nombre o prefijo.
+Sin ellas el informe es el de siempre. La seccion de caracteres por herramienta
+sale ademas cuando alguna sesion trae registros api-request-shape.
+
 Contrato de salida:
 - rc=0: informe emitido con exito (incluyendo avisos WARN).
 - rc=2: entrada totalmente ilegible, fichero inexistente o error fatal de argumentos.
@@ -22,12 +30,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import posixpath
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
@@ -40,6 +49,108 @@ class StartupContextError(Exception):
 COMPONENTS = ("sistema", "instrucciones", "memoria", "skills", "herramientas")
 FRAC_ATRIB_MIN = 0.5
 """Umbral derivado del fixture sintetico completo: cubre al menos la mitad del total."""
+IM_PHASES = ("A", "B", "C", "D")
+"""Vocabulario de fases del IM que ya declara check_cell_conformance.py."""
+DELIVERY_STATES = ("cerrada", "abierta")
+
+
+def normalize_worktree(value: str) -> str:
+    """Normaliza la ruta absoluta de un worktree para compararla.
+
+    Before: recibe una ruta declarada o registrada, con cualquier separador.
+    During: exige que sea absoluta, unifica separadores y colapsa redundancias;
+    las rutas con unidad de Windows se comparan sin distinguir mayusculas.
+    After: devuelve la forma canonica o lanza ValueError si es relativa.
+    """
+    text = str(value).replace("\\", "/")
+    has_drive = re.match(r"^[A-Za-z]:/", text) is not None
+    if not (has_drive or text.startswith("/")):
+        raise ValueError(f"worktree no es una ruta absoluta: {value!r}")
+    normalized = posixpath.normpath(text)
+    return normalized.casefold() if has_drive else normalized
+
+
+def matches_worktree(directory: str, wanted: str) -> bool:
+    """Indica si el directorio registrado de una sesion es el worktree pedido.
+
+    Before: recibe el directorio de la sesion y un worktree ya normalizado.
+    During: normaliza el directorio; uno vacio o relativo no puede demostrar
+    que pertenece.
+    After: devuelve True solo si ambas formas canonicas son iguales.
+    """
+    try:
+        return normalize_worktree(directory) == wanted
+    except ValueError:
+        return False
+
+
+def load_deliveries(path: Path) -> dict[str, tuple[str | None, str | None]]:
+    """Lee el manifiesto declarado de entregas, sin escribirlo.
+
+    Before: recibe un JSON {"entregas": [{"id", "estado": "cerrada"|"abierta",
+    "sesiones": [{"id", "fase" opcional}]}]}.
+    During: valida la forma, los estados y las fases; rechaza una entrega o una
+    sesion declaradas dos veces, porque su atribucion seria ambigua.
+    After: devuelve {id_de_sesion: (entrega_cerrada o None, fase o None)} o
+    lanza ValueError.
+    """
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"entregas invalido: {exc}") from exc
+    if not isinstance(value, dict) or not isinstance(value.get("entregas"), list):
+        raise ValueError("entregas requiere la lista entregas")
+    attribution: dict[str, tuple[str | None, str | None]] = {}
+    seen: set[str] = set()
+    for item in value["entregas"]:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("id"), str)
+            or not item["id"]
+            or item.get("estado") not in DELIVERY_STATES
+            or not isinstance(item.get("sesiones"), list)
+        ):
+            raise ValueError("entrega invalida")
+        if item["id"] in seen:
+            raise ValueError(f"entrega declarada dos veces: {item['id']}")
+        seen.add(item["id"])
+        label = item["id"] if item["estado"] == "cerrada" else None
+        for session in item["sesiones"]:
+            if (
+                not isinstance(session, dict)
+                or not isinstance(session.get("id"), str)
+                or not session["id"]
+            ):
+                raise ValueError("sesion de entrega invalida")
+            phase = session.get("fase")
+            if phase is not None and phase not in IM_PHASES:
+                raise ValueError(f"fase del IM invalida: {phase!r}")
+            if session["id"] in attribution:
+                raise ValueError(f"sesion declarada dos veces: {session['id']}")
+            attribution[session["id"]] = (label, phase)
+    return attribution
+
+
+def classify_backend(model: object, provider: object = None) -> str:
+    """Clasifica el backend con un conjunto cerrado de etiquetas.
+
+    Before: recibe el modelo y, si el registro lo trae, el proveedor.
+    During: el proveedor nan o el prefijo nan/ mandan sobre el nombre del
+    modelo; despues se reconocen las familias codex y claude.
+    After: devuelve nan, codex, claude, otro o desconocido; nunca devuelve el
+    texto de entrada.
+    """
+    model_name = str(model or "").lower()
+    provider_name = str(provider or "").lower()
+    if provider_name == "nan" or model_name.startswith("nan/"):
+        return "nan"
+    if model_name.startswith("gpt-") or "codex" in model_name:
+        return "codex"
+    if model_name.startswith("claude-"):
+        return "claude"
+    if model_name in ("", "desconocido") and not provider_name:
+        return "desconocido"
+    return "otro"
 
 
 @dataclass(frozen=True)
@@ -91,6 +202,9 @@ class SessionStartup:
     component_profile: dict[str, ComponentMeasurement] = field(
         default_factory=lambda: _empty_component_profile("no medido")
     )
+    backend: str = "desconocido"
+    has_shape: bool = False
+    tool_chars: dict[str, int] | None = None
 
     @property
     def total_tokens(self) -> int:
@@ -195,6 +309,7 @@ def _extract_claude_usage(data: dict, path: Path) -> SessionStartup | None:
         input_tokens=input_tokens,
         cache_creation=cache_creation,
         cache_read=cache_read,
+        backend=classify_backend(msg.get("model") if isinstance(msg, dict) else None),
     )
 
 
@@ -257,6 +372,49 @@ def _claude_component_update(
     component_origins[key] = origin
 
 
+def _tool_definition_chars(shape: object) -> dict[str, int] | None:
+    """Cuenta los caracteres de cada definicion de herramienta de una forma.
+
+    Before: recibe el campo shape de un registro api-request-shape.
+    During: toma los objetos de shape.tools con name de texto no vacio, tengan o
+    no input_schema, y suma los que repiten nombre.
+    After: devuelve {nombre: caracteres}, o None (NO MEDIDO) si no hay lista.
+    """
+    tools = shape.get("tools") if isinstance(shape, dict) else None
+    if not isinstance(tools, list):
+        return None
+    sizes: dict[str, int] = {}
+    for definition in tools:
+        if not isinstance(definition, dict):
+            continue
+        name = definition.get("name")
+        if isinstance(name, str) and name:
+            size = len(json.dumps(definition, ensure_ascii=False))
+            sizes[name] = sizes.get(name, 0) + size
+    return sizes
+
+
+def _startup_tool_chars(
+    shapes: dict[str, object], requests: list[dict]
+) -> dict[str, int] | None:
+    """Mide la forma con que se hizo la primera peticion, sin alternativas.
+
+    Before: recibe, en orden de linea y anteriores a la primera respuesta con
+    usage, las formas por shapeHash (gana la ultima) y los api-request.
+    During: manda el ultimo api-request por linea y solo su shapeHash.
+    After: devuelve los caracteres por herramienta o None (NO MEDIDO) si falta
+    la peticion, su shapeHash, la forma que case o su lista de herramientas.
+    """
+    if not requests:
+        return None
+    request_hash = requests[-1].get("shapeHash")
+    if not isinstance(request_hash, str) or not request_hash:
+        return None
+    if request_hash not in shapes:
+        return None
+    return _tool_definition_chars(shapes[request_hash])
+
+
 def parse_claude_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
     """Parsea una transcripcion Claude JSONL extrayendo el arranque del primer assistant."""
     if not path.is_file():
@@ -268,6 +426,9 @@ def parse_claude_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
     component_chars: dict[str, int] = {}
     component_origins: dict[str, str] = {}
     valid_lines = 0
+    has_shape = False
+    shapes: dict[str, object] = {}
+    requests: list[dict] = []
 
     try:
         with open(path, encoding="utf-8") as f:
@@ -276,6 +437,13 @@ def parse_claude_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
                 if data is None:
                     continue
                 valid_lines += 1
+
+                if data.get("type") == "api-request-shape":
+                    has_shape = True
+                    if not found_startup and isinstance(data.get("shapeHash"), str):
+                        shapes[data["shapeHash"]] = data.get("shape")
+                elif data.get("type") == "api-request" and not found_startup:
+                    requests.append(data)
 
                 if not saw_assistant:
                     _claude_component_update(data, component_chars, component_origins)
@@ -290,10 +458,12 @@ def parse_claude_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
                             )
                             for key, chars in component_chars.items():
                                 profile[key] = _measured(chars, component_origins[key])
+                            tool_chars = _startup_tool_chars(shapes, requests)
                             startup = SessionStartup(
                                 **{
                                     **startup.__dict__,
                                     "component_profile": profile,
+                                    "tool_chars": tool_chars,
                                 }
                             )
                             sessions.append(startup)
@@ -312,7 +482,8 @@ def parse_claude_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
     except (OSError, UnicodeDecodeError) as exc:
         raise StartupContextError(f"Error al leer Claude JSONL {path}: {exc}") from exc
 
-    return sessions
+    # Any shape record counts for the section, even one after the first response.
+    return [replace(session, has_shape=has_shape) for session in sessions]
 
 
 def _extract_codex_token_count(
@@ -440,6 +611,28 @@ def _extract_codex_record_usage(data: dict) -> dict | None:
     return None
 
 
+def _codex_backend(data: dict, seen: dict[str, str]) -> str:
+    """Acumula proveedor y modelo de un registro Codex y clasifica la sesion.
+
+    Before: recibe un registro y lo ya visto de la misma sesion.
+    During: conserva el primer model_provider y el primer model declarados.
+    After: devuelve el backend; un rollout de Codex sin proveedor ajeno cuenta
+    como codex aunque no declare modelo.
+    """
+    payload = data.get("payload")
+    if data.get("type") in ("session_meta", "turn_context") and isinstance(
+        payload, dict
+    ):
+        for key in ("model_provider", "model"):
+            if payload.get(key):
+                seen.setdefault(key, str(payload[key]))
+    provider = seen.get("model_provider", "").lower()
+    backend = classify_backend(seen.get("model"), provider)
+    if backend in ("otro", "desconocido") and provider in ("", "openai"):
+        return "codex"
+    return backend
+
+
 def parse_codex_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
     """Parsea una sesion Codex JSONL extrayendo el primer token_count."""
     if not path.is_file():
@@ -453,6 +646,7 @@ def parse_codex_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
     cwd = str(path.parent)
     session_id = path.stem
     session_ts: datetime | None = None
+    backend_seen: dict[str, str] = {}
 
     try:
         with open(path, encoding="utf-8") as f:
@@ -465,6 +659,7 @@ def parse_codex_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
                 cwd, session_id, session_ts = _update_codex_state(
                     data, cwd, session_id, session_ts, str(path.parent)
                 )
+                backend = _codex_backend(data, backend_seen)
 
                 if not saw_assistant:
                     saw_assistant = _codex_component_update(data, component_profile)
@@ -481,6 +676,7 @@ def parse_codex_jsonl(path: Path) -> list[SessionStartup]:  # noqa: C901
                                 **{
                                     **st.__dict__,
                                     "component_profile": component_profile,
+                                    "backend": backend,
                                 }
                             )
                             sessions.append(st)
@@ -544,6 +740,7 @@ def _extract_opencode_tokens(
         component_profile=_empty_component_profile(
             "OpenCode DB: tablas instruction_* vacias"
         ),
+        backend=classify_backend(data.get("modelID"), data.get("providerID")),
     )
 
 
@@ -632,40 +829,144 @@ def format_table(sessions: list[SessionStartup], head: str | None = None) -> str
         "|---|---|---|---|---|---|---|",
     ]
 
+    for role, role_sessions in _by_role(sessions):
+        lines.append(_stats_row(role, role_sessions))
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _by_role(sessions: list[SessionStartup]) -> list[tuple[str, list[SessionStartup]]]:
+    """Agrupa las sesiones por rol en el orden de la tabla por rol.
+
+    Before: recibe las sesiones medidas.
+    During: agrupa y ordena CO, IM, TRclaude, DESCONOCIDO y despues el resto.
+    After: devuelve los pares (rol, sesiones).
+    """
     by_role: dict[str, list[SessionStartup]] = {}
     for s in sessions:
         by_role.setdefault(s.role, []).append(s)
 
-    # Orden predecible: CO, IM, TRclaude, DESCONOCIDO o alfabetico
     known_order = ["CO", "IM", "TRclaude", "DESCONOCIDO"]
-    roles = sorted(
-        by_role.keys(),
-        key=lambda r: known_order.index(r) if r in known_order else 99,
+    return sorted(
+        by_role.items(),
+        key=lambda item: known_order.index(item[0]) if item[0] in known_order else 99,
     )
 
-    for role in roles:
-        role_sessions = by_role[role]
-        n_count = len(role_sessions)
 
-        totals = [s.total_tokens for s in role_sessions]
-        inputs = [s.input_tokens for s in role_sessions]
-        creations = [s.cache_creation for s in role_sessions]
-        reads = [s.cache_read for s in role_sessions]
+def normalize_declared_tools(names: list[str]) -> list[str]:
+    """Valida los nombres de herramienta declarados.
 
-        med_total = round(median(totals)) if totals else 0
-        med_input = round(median(inputs)) if inputs else 0
-        med_creation = round(median(creations)) if creations else 0
-        med_read = round(median(reads)) if reads else 0
+    Before: recibe nombres exactos o prefijos con un unico * final.
+    During: rechaza el nombre vacio, el * solo y cualquier * que no sea final.
+    After: devuelve los nombres ordenados y sin repetidos o lanza ValueError.
+    """
+    for name in names:
+        stem = name[:-1] if name.endswith("*") else name
+        if not stem or "*" in stem:
+            raise ValueError(f"herramienta declarada invalida: {name!r}")
+    return sorted(set(names))
 
-        dates = [s.timestamp for s in role_sessions]
-        min_date = min(dates).strftime("%Y-%m-%dT%H:%M:%SZ")
-        max_date = max(dates).strftime("%Y-%m-%dT%H:%M:%SZ")
-        ventana = f"{min_date} .. {max_date}"
 
-        lines.append(
-            f"| {role} | {med_total} | {med_input} | {med_creation} | {med_read} | {ventana} | {n_count} |"
-        )
+def _declared_tool_present(declared: str, tools: dict[str, int]) -> bool:
+    """Indica si la forma medida trae el nombre o el prefijo declarado.
 
+    Before: recibe un nombre ya validado y las herramientas de una sesion.
+    During: con * final compara el prefijo; sin el, el nombre entero.
+    After: devuelve True si alguna herramienta casa.
+    """
+    if declared.endswith("*"):
+        return any(name.startswith(declared[:-1]) for name in tools)
+    return declared in tools
+
+
+def format_tool_breakdown(sessions: list[SessionStartup], declared: list[str]) -> str:
+    """Emite el arranque por herramienta y la presencia de las declaradas.
+
+    Before: recibe las sesiones medidas y los nombres declarados ya validados.
+    During: por rol cuenta sesiones medidas y NO MEDIDO, suma caracteres por
+    herramienta y clasifica cada declarada en presente, ausente o NO MEDIDO.
+    After: devuelve la seccion markdown; no modifica ninguna otra medicion.
+    """
+    summary = [
+        "",
+        "## Arranque por herramienta",
+        "Caracteres de la definicion guardada en la forma de la primera peticion "
+        "(no son tokens).",
+        "",
+        "| Rol | Sesiones medidas | Sesiones NO MEDIDO |",
+        "|---|---:|---:|",
+    ]
+    detail = [
+        "",
+        "| Rol | Herramienta | Caracteres | Sesiones |",
+        "|---|---|---:|---:|",
+    ]
+    presence = [
+        "",
+        "| Rol | Declarada | Presente | Ausente | NO MEDIDO |",
+        "|---|---|---:|---:|---:|",
+    ]
+    for role, role_sessions in _by_role(sessions):
+        measured = [s.tool_chars for s in role_sessions if s.tool_chars is not None]
+        unmeasured = len(role_sessions) - len(measured)
+        summary.append(f"| {role} | {len(measured)} | {unmeasured} |")
+        for name in sorted({name for tools in measured for name in tools}):
+            sizes = [tools[name] for tools in measured if name in tools]
+            detail.append(f"| {role} | {name} | {sum(sizes)} | {len(sizes)} |")
+        for wanted in declared:
+            present = sum(_declared_tool_present(wanted, tools) for tools in measured)
+            absent = len(measured) - present
+            presence.append(
+                f"| {role} | {wanted} | {present} | {absent} | {unmeasured} |"
+            )
+    lines = summary + detail + (presence if declared else []) + [""]
+    return "\n".join(lines)
+
+
+def _stats_row(label: str, group: list[SessionStartup]) -> str:
+    """Construye la fila de medianas, ventana y N de un grupo de sesiones.
+
+    Before: recibe una etiqueta y al menos una sesion.
+    During: calcula las medianas de total y componentes de uso y el rango de
+    fechas.
+    After: devuelve la fila markdown, igual para rol y para grupos declarados.
+    """
+    med_total = round(median(s.total_tokens for s in group))
+    med_input = round(median(s.input_tokens for s in group))
+    med_creation = round(median(s.cache_creation for s in group))
+    med_read = round(median(s.cache_read for s in group))
+
+    dates = [s.timestamp for s in group]
+    min_date = min(dates).strftime("%Y-%m-%dT%H:%M:%SZ")
+    max_date = max(dates).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ventana = f"{min_date} .. {max_date}"
+
+    return f"| {label} | {med_total} | {med_input} | {med_creation} | {med_read} | {ventana} | {len(group)} |"
+
+
+def format_group_table(
+    title: str, column: str, keyed: list[tuple[str | None, SessionStartup]]
+) -> str:
+    """Emite el reparto por una dimension declarada.
+
+    Before: recibe pares (clave, sesion); la clave None no pertenece a ningun
+    grupo.
+    During: agrupa por clave y ordena las claves.
+    After: devuelve la seccion markdown con las columnas de la tabla por rol.
+    """
+    groups: dict[str, list[SessionStartup]] = {}
+    for key, session in keyed:
+        if key is not None:
+            groups.setdefault(key, []).append(session)
+    lines = [
+        "",
+        f"## {title}",
+        "",
+        f"| {column} | Mediana | Input | Cache Creation | Cache Read | Ventana | N |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    lines.extend(_stats_row(key, groups[key]) for key in sorted(groups))
     lines.append("")
     return "\n".join(lines)
 
@@ -732,11 +1033,29 @@ def measure_startup(
     claude_paths: list[str] | None = None,
     codex_paths: list[str] | None = None,
     opencode_paths: list[str] | None = None,
+    worktree: str | None = None,
+    entregas: str | None = None,
+    por_backend: bool = False,
+    herramientas: list[str] | None = None,
 ) -> tuple[int, str]:
-    """Mide arranque sobre las fuentes provistas. Devuelve (rc, salida_markdown)."""
+    """Mide arranque sobre las fuentes provistas. Devuelve (rc, salida_markdown).
+
+    Before: recibe las fuentes y, opcionales, un worktree absoluto, la ruta del
+    manifiesto de entregas, la peticion del reparto por backend y las
+    herramientas declaradas.
+    During: valida lo declarado antes de leer nada, mide, filtra por worktree y
+    anade las secciones pedidas detras del informe de siempre.
+    After: devuelve el informe; lanza StartupContextError ante entrada invalida.
+    """
     claude_paths = claude_paths or []
     codex_paths = codex_paths or []
     opencode_paths = opencode_paths or []
+    try:
+        wanted = None if worktree is None else normalize_worktree(worktree)
+        attribution = None if entregas is None else load_deliveries(Path(entregas))
+        declared_tools = normalize_declared_tools(herramientas or [])
+    except ValueError as exc:
+        raise StartupContextError(str(exc)) from exc
 
     if not claude_paths and not codex_paths and not opencode_paths:
         sys.stderr.write("WARN: No se especificaron fuentes de entrada.\n")
@@ -758,8 +1077,34 @@ def measure_startup(
         sessions = parse_opencode_db(oc)
         all_sessions.extend(sessions)
 
+    if wanted is not None:
+        all_sessions = [
+            s for s in all_sessions if matches_worktree(s.directory, wanted)
+        ]
+
     table_md = format_table(all_sessions)
-    return 0, table_md + format_component_profile(all_sessions)
+    report = table_md + format_component_profile(all_sessions)
+    if declared_tools or any(s.has_shape for s in all_sessions):
+        report += format_tool_breakdown(all_sessions, declared_tools)
+    if attribution is not None:
+        declared = [
+            (attribution.get(s.session_id, (None, None)), s) for s in all_sessions
+        ]
+        report += format_group_table(
+            "Reparto por entrega cerrada",
+            "Entrega",
+            [(keys[0], s) for keys, s in declared],
+        )
+        report += format_group_table(
+            "Reparto por fase del IM",
+            "Fase",
+            [(keys[1], s) for keys, s in declared],
+        )
+    if por_backend:
+        report += format_group_table(
+            "Reparto por backend", "Backend", [(s.backend, s) for s in all_sessions]
+        )
+    return 0, report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -790,6 +1135,27 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Ruta opcional para guardar el informe emitido",
     )
+    parser.add_argument(
+        "--worktree",
+        default=None,
+        help="Ruta absoluta del worktree al que limitar las sesiones",
+    )
+    parser.add_argument(
+        "--entregas",
+        default=None,
+        help="Manifiesto JSON de entregas: reparto por entrega cerrada y fase",
+    )
+    parser.add_argument(
+        "--por-backend",
+        action="store_true",
+        help="Anade el reparto por backend",
+    )
+    parser.add_argument(
+        "--herramienta-declarada",
+        action="append",
+        default=[],
+        help="Nombre, o prefijo con * final, cuya presencia informar (repetible)",
+    )
 
     try:
         args = parser.parse_args(argv)
@@ -801,6 +1167,10 @@ def main(argv: list[str] | None = None) -> int:
             claude_paths=args.claude_jsonl,
             codex_paths=args.codex_jsonl,
             opencode_paths=args.opencode_db,
+            worktree=args.worktree,
+            entregas=args.entregas,
+            por_backend=args.por_backend,
+            herramientas=args.herramienta_declarada,
         )
     except StartupContextError as exc:
         sys.stderr.write(f"ERROR: {exc}\n")

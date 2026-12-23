@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
-from scripts.flight.measure_tick_cost import _inventory, main
+from scripts.flight.measure_tick_cost import METRICS, _inventory, main
 
 
 def _write_jsonl(
@@ -760,3 +761,329 @@ def test_m06_inventory_counts_launch_and_lowercase_legacy_ids(tmp_path: Path) ->
     inventory = _inventory(path)
 
     assert inventory["referencias"] == {"total": 2, "unicas": 2}
+
+
+# --- WOT-2026-259c: dimensiones declaradas -----------------------------------
+
+
+def _session_259c(
+    folder: Path,
+    session_id: str,
+    *,
+    co: int = 1,
+    model: str = "claude-opus-5-6",
+    cwd: str = "/work/orquestadora-1",
+    usage: dict | None = None,
+) -> Path:
+    """Before: receive the identity, worktree, model, and usage of one session.
+
+    During: write one pulse with the real per-record sessionId and cwd.
+
+    After: return the created transcript path.
+    """
+    records = _turn(co, [usage or _usage(100)], model=model)
+    for record in records:
+        record["sessionId"] = session_id
+        record["cwd"] = cwd
+    return _write_jsonl(folder, records, name=f"{session_id}.jsonl")
+
+
+def _manifest_259c(path: Path, entregas: list[dict]) -> Path:
+    """Before: receive declared deliveries.
+
+    During: write them as the JSON manifest.
+
+    After: return the manifest path.
+    """
+    path.write_text(json.dumps({"entregas": entregas}), encoding="utf-8")
+    return path
+
+
+def test_259c_d01_sin_opciones_las_claves_son_las_de_siempre(tmp_path: Path) -> None:
+    """Before: measure a transcript that carries cwd and sessionId.
+
+    During: run without any of the new options.
+
+    After: every legacy key is present, in order, and no optional one appears.
+    """
+    folder = tmp_path / "cuenta"
+    _session_259c(folder, "s1")
+    result = _measure(tmp_path, [folder])
+
+    assert list(result) == ["meta", "pulsos", "agregados", "cache_fria"]
+    legacy_meta = [
+        "carpetas_leidas",
+        "rango_co",
+        "modelos",
+        "n",
+        "n_sin_respuesta",
+        "n_compactados",
+        "cuenta",
+        "sesiones",
+        "pesos_coste",
+    ]
+    assert [key for key in result["meta"] if key in legacy_meta] == legacy_meta
+    assert list(result["agregados"]) == [
+        "global",
+        "por_co",
+        "por_cuenta",
+        "por_modelo",
+        "por_cuenta_modelo",
+        "m11",
+    ]
+    assert list(result["pulsos"][0]) == [
+        "co",
+        "cuenta",
+        "modelo",
+        "llamadas",
+        "vueltas",
+        "salida",
+        "ctx0",
+        "ctx1",
+        "crecimiento",
+        "fresco",
+        "cache_read",
+        "coste_ponderado",
+        "timestamp",
+        "estado",
+        "compact_boundary",
+        "estado_tick",
+        "ordenes",
+        "segundos_desde_pulso_anterior",
+        "segundos_desde_llamada_anterior",
+        "compactacion_previa",
+    ]
+
+
+def test_259c_s2_filtra_por_el_worktree_declarado(tmp_path: Path) -> None:
+    """Before: two sessions launched from sibling worktrees.
+
+    During: measure with one of them declared, using another separator style.
+
+    After: pulses and session accounting cover only that worktree.
+    """
+    folder = tmp_path / "cuenta"
+    inside = _session_259c(folder, "s1", co=1, cwd="C:\\Work\\wt\\orquestadora-1")
+    _session_259c(folder, "s2", co=2, cwd="C:\\Work\\wt\\orquestadora-10")
+
+    result = _measure(tmp_path, [folder], "--worktree", "c:/work/wt/orquestadora-1/")
+
+    assert [pulse["co"] for pulse in result["pulsos"]] == [1]
+    assert result["meta"]["n"] == 1
+    assert [item["fichero"] for item in result["meta"]["sesiones"]] == [str(inside)]
+
+
+def test_259c_d04_agrupa_por_entrega_cerrada_declarada(tmp_path: Path) -> None:
+    """Before: two sessions of closed deliveries and one of an open delivery.
+
+    During: measure with the manifest.
+
+    After: only the closed deliveries form groups; the global universe is whole.
+    """
+    folder = tmp_path / "cuenta"
+    for co, session_id in enumerate(("s1", "s2", "s3"), 1):
+        _session_259c(folder, session_id, co=co)
+    manifest = _manifest_259c(
+        tmp_path / "entregas.json",
+        [
+            {"id": "E-1", "estado": "cerrada", "sesiones": [{"id": "s1"}]},
+            {"id": "E-2", "estado": "cerrada", "sesiones": [{"id": "s2"}]},
+            {"id": "E-3", "estado": "abierta", "sesiones": [{"id": "s3"}]},
+        ],
+    )
+
+    result = _measure(tmp_path, [folder], "--entregas", str(manifest))
+
+    groups = result["agregados"]["por_entrega"]
+    assert {
+        key: (value["n"], value["alcance"]["co"]) for key, value in groups.items()
+    } == {"E-1": (1, [1]), "E-2": (1, [2])}
+    assert result["agregados"]["global"]["n"] == 3
+
+
+def test_259c_d05_las_fases_del_im_son_una_dimension(tmp_path: Path) -> None:
+    """Before: sessions declared in two different IM phases.
+
+    During: measure with the manifest.
+
+    After: each phase keeps its own group and consumption.
+    """
+    folder = tmp_path / "cuenta"
+    _session_259c(folder, "s1", co=1, usage=_usage(100))
+    _session_259c(folder, "s2", co=2, usage=_usage(700))
+    manifest = _manifest_259c(
+        tmp_path / "entregas.json",
+        [
+            {
+                "id": "E-1",
+                "estado": "abierta",
+                "sesiones": [{"id": "s1", "fase": "A"}, {"id": "s2", "fase": "C"}],
+            }
+        ],
+    )
+
+    result = _measure(tmp_path, [folder], "--entregas", str(manifest))
+
+    groups = result["agregados"]["por_fase_im"]
+    assert {key: value["fresco"]["mediana"] for key, value in groups.items()} == {
+        "A": 100,
+        "C": 700,
+    }
+
+
+def test_259c_d06_nan_y_codex_separados(tmp_path: Path) -> None:
+    """Before: one NaN pulse and one Codex pulse in the same account.
+
+    During: ask for the backend split.
+
+    After: two backend groups carry their own consumption.
+    """
+    folder = tmp_path / "cuenta"
+    _session_259c(
+        folder, "s1", co=1, model="nan/qwen4-35b-a3b", usage=_usage(100, output=3)
+    )
+    _session_259c(folder, "s2", co=2, model="gpt-5.6-luna", usage=_usage(700, output=9))
+
+    result = _measure(tmp_path, [folder], "--por-backend")
+
+    groups = result["agregados"]["por_backend"]
+    assert {
+        key: (value["fresco"]["mediana"], value["salida"]["mediana"])
+        for key, value in groups.items()
+    } == {"codex": (700, 9), "nan": (100, 3)}
+
+
+def test_259c_d07_metrics_y_pesos_se_conservan(tmp_path: Path) -> None:
+    """Before: one pulse with fresh, creation, and cache-read tokens.
+
+    During: measure it with every new option active and default weights.
+
+    After: metrics, weights, and weighted cost are the previous ones.
+    """
+    folder = tmp_path / "cuenta"
+    _session_259c(folder, "s1", usage=_usage(100, cache_read=80, creation=20))
+    manifest = _manifest_259c(
+        tmp_path / "entregas.json",
+        [{"id": "E-1", "estado": "cerrada", "sesiones": [{"id": "s1"}]}],
+    )
+
+    result = _measure(
+        tmp_path,
+        [folder],
+        "--entregas",
+        str(manifest),
+        "--por-backend",
+        "--worktree",
+        "/work/orquestadora-1",
+    )
+
+    assert METRICS == (
+        "llamadas",
+        "vueltas",
+        "salida",
+        "ctx0",
+        "ctx1",
+        "crecimiento",
+        "fresco",
+        "cache_read",
+    )
+    assert result["meta"]["pesos_coste"] == {"cache_read": 0.1, "fresco": 1.0}
+    assert result["pulsos"][0]["coste_ponderado"] == pytest.approx(128)
+    group = result["agregados"]["por_entrega"]["E-1"]
+    assert list(group) == ["n", "alcance", *METRICS]
+
+
+def test_259c_d08_entradas_intactas_y_salida_estable(tmp_path: Path) -> None:
+    """Before: hash a transcript and a manifest.
+
+    During: measure twice with every new option.
+
+    After: both outputs are identical and both inputs are byte-identical.
+    """
+    folder = tmp_path / "entrada"
+    source = _session_259c(folder, "s1")
+    manifest = _manifest_259c(
+        tmp_path / "entregas.json",
+        [{"id": "E-1", "estado": "cerrada", "sesiones": [{"id": "s1", "fase": "A"}]}],
+    )
+    before = [hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, manifest)]
+    outputs = []
+    for name in ("uno.json", "dos.json"):
+        out = tmp_path / name
+        argv = [
+            "--project-dir",
+            str(folder),
+            "--entregas",
+            str(manifest),
+            "--worktree",
+            "/work/orquestadora-1",
+            "--por-backend",
+            "--out",
+            str(out),
+        ]
+        assert main(argv) == 0
+        outputs.append(out.read_bytes())
+
+    assert outputs[0] == outputs[1]
+    after = [hashlib.sha256(p.read_bytes()).hexdigest() for p in (source, manifest)]
+    assert after == before
+
+
+def test_259c_d09_rc0_valido_y_rc2_invalido(tmp_path: Path) -> None:
+    """Before: a valid transcript plus invalid declarations.
+
+    During: invoke the public CLI with each of them.
+
+    After: valid input returns 0; each invalid one returns 2 and writes nothing.
+    """
+    folder = tmp_path / "cuenta"
+    _session_259c(folder, "s1")
+    valid = _manifest_259c(tmp_path / "ok.json", [])
+    broken = tmp_path / "roto.json"
+    broken.write_text("{", encoding="utf-8")
+    measure = ["--project-dir", str(folder)]
+
+    assert (
+        main([*measure, "--entregas", str(valid), "--out", str(tmp_path / "v.json")])
+        == 0
+    )
+    invalid = [
+        [*measure, "--entregas", str(broken)],
+        [*measure, "--entregas", str(tmp_path / "no-existe.json")],
+        [*measure, "--worktree", "relativo/orquestadora-1"],
+        ["--inventario", str(valid), "--por-backend"],
+        ["--comparar", "a", "b", "--worktree", "/work/orquestadora-1"],
+    ]
+    for index, argv in enumerate(invalid):
+        out = tmp_path / f"mal-{index}.json"
+        assert main([*argv, "--out", str(out)]) == 2, argv
+        assert not out.exists()
+
+
+def test_259c_d10_no_hay_modulo_de_medicion_nuevo() -> None:
+    """Before: the flight scripts of this repository.
+
+    During: take the census of measurement modules and of sibling modules that
+    the two meters load by path.
+
+    After: no new meter module exists and the meters only share each other.
+    """
+    flight = Path(__file__).resolve().parents[2] / "scripts" / "flight"
+    assert sorted(path.name for path in flight.glob("measure_*.py")) == [
+        "measure_retention_inventory.py",
+        "measure_startup_context.py",
+        "measure_tick_cost.py",
+    ]
+    loaded = {
+        name: set(
+            re.findall(
+                r'with_name\("([^"]+)"\)',
+                (flight / name).read_text(encoding="utf-8"),
+            )
+        )
+        for name in ("measure_startup_context.py", "measure_tick_cost.py")
+    }
+    assert loaded == {
+        "measure_startup_context.py": set(),
+        "measure_tick_cost.py": {"thread_id.py", "measure_startup_context.py"},
+    }

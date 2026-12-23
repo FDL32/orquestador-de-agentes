@@ -363,6 +363,48 @@ def _fingerprint(folder: Path) -> tuple[tuple[str, int], ...]:
     )
 
 
+def _shared() -> Any:
+    """Before: a declared dimension (worktree, deliveries, backend) was requested.
+
+    During: load the sibling startup meter by path, so both meters apply the same
+    rules whether this file runs as a script or is imported.
+
+    After: return the loaded sibling module, cached for the process.
+    """
+    path = Path(__file__).resolve().with_name("measure_startup_context.py")
+    name = "_flt_measure_startup_" + str(path).replace("\\", "_").replace(":", "_")
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError("no se pudo cargar measure_startup_context.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            del sys.modules[name]
+            raise
+    return module
+
+
+def _first_text(records: list[dict[str, Any]], key: str) -> str:
+    """Before: receive the ordered records of one transcript.
+
+    During: look for the first non-empty string stored under ``key``.
+
+    After: return it, or an empty string when the transcript never declares it.
+    """
+    return next(
+        (
+            record[key]
+            for record in records
+            if isinstance(record.get(key), str) and record[key]
+        ),
+        "",
+    )
+
+
 def _read_measurement(  # noqa: C901
     folders: list[Path],
     co_from: int | None,
@@ -370,6 +412,9 @@ def _read_measurement(  # noqa: C901
     windows: list[tuple[dt.datetime, dt.datetime, str]],
     cache_read_weight: float = DEFAULT_CACHE_READ_WEIGHT,
     fresh_weight: float = DEFAULT_FRESH_WEIGHT,
+    worktree: str | None = None,
+    attribution: dict[str, tuple[str | None, str | None]] | None = None,
+    by_backend: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], bool, int, int]:
     """Before: receive validated folders and filters.
 
@@ -396,9 +441,16 @@ def _read_measurement(  # noqa: C901
     identical = len(fingerprints) > 1 and len(set(fingerprints)) == 1
     if identical:
         notices.append("carpetas con identico contenido: no sumar")
+    wanted = None if worktree is None else _shared().normalize_worktree(worktree)
     for folder in actual:
         for path in sorted(folder.rglob("*.jsonl")):
             records = _deduplicate_records(_json_lines(path))
+            # The launch directory (first cwd) decides; a later cd does not.
+            if wanted is not None and not _shared().matches_worktree(
+                _first_text(records, "cwd"), wanted
+            ):
+                continue
+            session_id = _first_text(records, "sessionId") or path.stem
             boundaries = [
                 index
                 for index, record in enumerate(records)
@@ -502,6 +554,12 @@ def _read_measurement(  # noqa: C901
                     )
                 )
                 pulse["compactacion_previa"] = compactation_before
+                if attribution is not None:
+                    pulse["entrega"], pulse["fase_im"] = attribution.get(
+                        session_id, (None, None)
+                    )
+                if by_backend:
+                    pulse["backend"] = _shared().classify_backend(pulse["modelo"])
                 previous_stamp = stamp
                 compactation_before = compactation_before or pulse["compact_boundary"]
                 pulses.append(pulse)
@@ -590,6 +648,20 @@ def _group_aggregates(pulses: list[dict[str, Any]]) -> dict[str, Any]:
         )
         for name, group in groups.items()
     }
+
+
+def _declared_groups(pulses: list[dict[str, Any]], field: str) -> dict[str, Any]:
+    """Before: receive pulses already labelled with an optional dimension.
+
+    During: partition by ``field``; pulses without a label join no group.
+
+    After: return one aggregate per label, in stable label order.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for pulse in pulses:
+        if pulse.get(field) is not None:
+            groups.setdefault(pulse[field], []).append(pulse)
+    return {key: _aggregate(groups[key]) for key in sorted(groups)}
 
 
 def _inventory(path: Path) -> dict[str, Any]:
@@ -739,6 +811,9 @@ def _parser() -> argparse.ArgumentParser:
         "--cache-fria-umbral", type=int, default=DEFAULT_CACHE_COLD_THRESHOLD
     )
     parser.add_argument("--out")
+    parser.add_argument("--worktree")
+    parser.add_argument("--entregas")
+    parser.add_argument("--por-backend", action="store_true")
     return parser
 
 
@@ -768,6 +843,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             args.co_from is not None or args.co_to is not None or args.estados
         ):
             raise ValueError("opciones de medida fuera de modo comparador")
+        if args.project_dir is None and (
+            args.worktree is not None or args.entregas is not None or args.por_backend
+        ):
+            raise ValueError("opciones de medida fuera de modo medida")
         if (
             args.co_from is not None
             and args.co_to is not None
@@ -788,6 +867,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             if not all(folder.is_dir() for folder in folders):
                 raise ValueError("carpeta inexistente")
             windows = _state_windows(Path(args.estados) if args.estados else None)
+            attribution = (
+                None
+                if args.entregas is None
+                else _shared().load_deliveries(Path(args.entregas))
+            )
             pulses, sessions, notices, identical, total_candidates, no_response = (
                 _read_measurement(
                     folders,
@@ -796,6 +880,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                     windows,
                     args.peso_cache_read,
                     args.peso_fresco,
+                    args.worktree,
+                    attribution,
+                    args.por_backend,
                 )
             )
             compacted = sum(1 for pulse in pulses if pulse["compact_boundary"])
@@ -864,6 +951,17 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 if len(qualifying) >= 5
                 else None,
             }
+            if args.entregas is not None:
+                artifact["agregados"]["por_entrega"] = _declared_groups(
+                    pulses, "entrega"
+                )
+                artifact["agregados"]["por_fase_im"] = _declared_groups(
+                    pulses, "fase_im"
+                )
+            if args.por_backend:
+                artifact["agregados"]["por_backend"] = _declared_groups(
+                    pulses, "backend"
+                )
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(
             json.dumps(artifact, ensure_ascii=False, indent=2), encoding="utf-8"
