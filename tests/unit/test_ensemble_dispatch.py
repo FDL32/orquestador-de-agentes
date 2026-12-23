@@ -1862,6 +1862,267 @@ def test_047y_model_without_backend_template_fails_loud_not_silent(monkeypatch):
         )
 
 
+def test_088r_variant_by_provider_is_before_prompt_and_stdin_sentinel(monkeypatch):
+    """r-01a: el mapa inyecta la variante en ambas ramas del transporte."""
+    backend = {
+        "executable": "cli",
+        "args": ["run"],
+        "model_flag": ["--model", "{model}"],
+        "variant_flag": ["--variant", "{variant}"],
+        "variant_por_proveedor": {"nan": "variante inventada"},
+    }
+    captured = _capture_argv(
+        monkeypatch,
+        {"backend": "synthetic", "channel": "agent", "model": "nan/sintetico"},
+        backend,
+        prompt="PROMPT-088R-ARGV",
+    )
+    assert captured["cmd"] == [
+        "cli",
+        "run",
+        "--model",
+        "nan/sintetico",
+        "--variant",
+        "variante inventada",
+        "PROMPT-088R-ARGV",
+    ]
+
+    backend["prompt_via_stdin"] = True
+    captured = _capture_argv(
+        monkeypatch,
+        {"backend": "synthetic", "channel": "agent", "model": "nan/sintetico"},
+        backend,
+        prompt="PROMPT-088R-STDIN",
+    )
+    assert captured["cmd"] == [
+        "cli",
+        "run",
+        "--model",
+        "nan/sintetico",
+        "--variant",
+        "variante inventada",
+        "-",
+    ]
+    assert captured["input"] == "PROMPT-088R-STDIN"
+
+
+def test_088r_other_provider_and_model_without_prefix_are_unchanged(monkeypatch):
+    """r-01b: solo coincide el prefijo antes de la primera barra."""
+    backend = {
+        "executable": "cli",
+        "args": ["run"],
+        "model_flag": ["--model", "{model}"],
+        "variant_flag": ["--variant", "{variant}"],
+        "variant_por_proveedor": {"nan": "variante inventada"},
+    }
+    captured = _capture_argv(
+        monkeypatch,
+        {"backend": "synthetic", "channel": "agent", "model": "otro/sintetico"},
+        backend,
+        prompt="PROMPT-088R-OTHER",
+    )
+    assert captured["cmd"] == [
+        "cli",
+        "run",
+        "--model",
+        "otro/sintetico",
+        "PROMPT-088R-OTHER",
+    ]
+
+    captured = _capture_argv(
+        monkeypatch,
+        {"backend": "synthetic", "channel": "agent", "model": "sintetico"},
+        backend,
+        prompt="PROMPT-088R-NOPREFIX",
+    )
+    assert captured["cmd"] == [
+        "cli",
+        "run",
+        "--model",
+        "sintetico",
+        "PROMPT-088R-NOPREFIX",
+    ]
+
+
+def test_088r_live_config_declares_variant_wiring():
+    """r-01c: la configuracion viva cablea plantilla y mapa sin fijar valor."""
+    config = ed.load_motor_config()
+    backend = config["backends"]["opencode"]
+    assert isinstance(backend.get("variant_flag"), list)
+    assert backend["variant_flag"]
+    assert all(isinstance(part, str) for part in backend["variant_flag"])
+    assert any("{variant}" in part for part in backend["variant_flag"])
+    variants = backend.get("variant_por_proveedor")
+    assert isinstance(variants, dict)
+    assert isinstance(variants.get("nan"), str) and variants["nan"]
+
+
+def test_088r_declared_variant_wins_and_applies_without_map_entry(monkeypatch):
+    """r-02a: la declaracion del perfil tiene precedencia sobre el mapa."""
+    backend = {
+        "executable": "cli",
+        "args": ["run"],
+        "model_flag": ["--model", "{model}"],
+        "variant_flag": ["--variant", "{variant}"],
+        "variant_por_proveedor": {"nan": "mapa sintetico"},
+    }
+    for model in ("nan/sintetico", "otro/sintetico"):
+        captured = _capture_argv(
+            monkeypatch,
+            {
+                "backend": "synthetic",
+                "channel": "agent",
+                "model": model,
+                "reasoning_variant": "variante inventada",
+            },
+            backend,
+            prompt="PROMPT-088R-DECLARED",
+        )
+        assert captured["cmd"] == [
+            "cli",
+            "run",
+            "--model",
+            model,
+            "--variant",
+            "variante inventada",
+            "PROMPT-088R-DECLARED",
+        ]
+
+
+def test_088r_variant_and_esfuerzo_do_not_change_resolution(monkeypatch):
+    """r-02b: las claves de registro no son una declaracion de variante."""
+    backend = {
+        "executable": "cli",
+        "args": ["run"],
+        "model_flag": ["--model", "{model}"],
+        "variant_flag": ["--variant", "{variant}"],
+        "variant_por_proveedor": {"nan": "mapa sintetico"},
+    }
+    captured = _capture_argv(
+        monkeypatch,
+        {
+            "backend": "synthetic",
+            "channel": "agent",
+            "model": "nan/sintetico",
+            "variant": "registro ajeno",
+            "esfuerzo": "registro ajeno",
+        },
+        backend,
+        prompt="PROMPT-088R-MAP",
+    )
+    assert captured["cmd"] == [
+        "cli",
+        "run",
+        "--model",
+        "nan/sintetico",
+        "--variant",
+        "mapa sintetico",
+        "PROMPT-088R-MAP",
+    ]
+    captured = _capture_argv(
+        monkeypatch,
+        {
+            "backend": "synthetic",
+            "channel": "agent",
+            "model": "otro/sintetico",
+            "variant": "registro ajeno",
+            "esfuerzo": "registro ajeno",
+        },
+        backend,
+        prompt="PROMPT-088R-NOMAP",
+    )
+    assert captured["cmd"] == [
+        "cli",
+        "run",
+        "--model",
+        "otro/sintetico",
+        "PROMPT-088R-NOMAP",
+    ]
+
+
+@pytest.mark.parametrize(
+    "profile, backend, match",
+    (
+        pytest.param(
+            {
+                "backend": "synthetic",
+                "channel": "agent",
+                "model": "otro/sintetico",
+                "reasoning_variant": "variante inventada",
+            },
+            {
+                "executable": "cli",
+                "args": [],
+                "model_flag": ["--model", "{model}"],
+            },
+            "variant_flag",
+            id="declared-without-variant-flag",
+        ),
+        pytest.param(
+            {"backend": "synthetic", "channel": "agent", "model": "nan/sintetico"},
+            {
+                "executable": "cli",
+                "args": [],
+                "model_flag": ["--model", "{model}"],
+                "variant_por_proveedor": {"nan": "variante inventada"},
+            },
+            "variant_flag",
+            id="mapped-without-variant-flag",
+        ),
+        pytest.param(
+            {
+                "backend": "synthetic",
+                "channel": "agent",
+                "model": "otro/sintetico",
+                "reasoning_variant": "",
+            },
+            {
+                "executable": "cli",
+                "args": [],
+                "model_flag": ["--model", "{model}"],
+                "variant_flag": ["--variant", "{variant}"],
+            },
+            "reasoning_variant",
+            id="declared-empty",
+        ),
+        pytest.param(
+            {
+                "backend": "synthetic",
+                "channel": "agent",
+                "model": "otro/sintetico",
+                "reasoning_variant": 7,
+            },
+            {
+                "executable": "cli",
+                "args": [],
+                "model_flag": ["--model", "{model}"],
+                "variant_flag": ["--variant", "{variant}"],
+            },
+            "reasoning_variant",
+            id="declared-non-text",
+        ),
+        pytest.param(
+            {"backend": "synthetic", "channel": "agent", "model": "nan/sintetico"},
+            {
+                "executable": "cli",
+                "args": [],
+                "model_flag": ["--model", "{model}"],
+                "variant_flag": ["--variant", "{variant}"],
+                "variant_por_proveedor": {"nan": None},
+            },
+            "variant",
+            id="mapped-null-value",
+        ),
+    ),
+)
+def test_088r_untransmittable_variant_fails_loudly(
+    monkeypatch, profile, backend, match
+):
+    """r-02c: una variante declarada o mapeada no se pierde en silencio."""
+    with pytest.raises(RuntimeError, match=match):
+        _capture_argv(monkeypatch, profile, backend)
+
+
 def test_047y_real_config_opencode_profile_renders_its_model(monkeypatch):
     """ANTI FIXTURE DRIFT: la CONFIG REAL, no un dict inline (patron de 027k).
 
@@ -2118,6 +2379,136 @@ def test_047y_schema_rejects_model_flag_without_placeholder(tmp_path):
     cfg["backends"]["fake"]["model_flag"] = "--model {model}"
     with pytest.raises(AgentsConfigError, match="list of"):
         _validate_ensemble(cfg, tmp_path / "agents.json")
+
+
+def _088r_agent_profile(cfg, *, backend="fake", **extra):
+    profile = {
+        "backend": backend,
+        "channel": "agent",
+        "model": None,
+        "data_sensitivity": "public",
+        "write": False,
+        "lens_class": "texto",
+    }
+    profile.update(extra)
+    cfg["ensemble_profiles"]["p_prop"] = profile
+
+
+@pytest.mark.parametrize(
+    "field, mutate",
+    (
+        pytest.param(
+            "variant_flag",
+            lambda cfg: cfg["backends"]["fake"].update(variant_flag="x"),
+            id="variant-flag-not-list",
+        ),
+        pytest.param(
+            "variant_flag",
+            lambda cfg: cfg["backends"]["fake"].update(variant_flag=[]),
+            id="variant-flag-empty",
+        ),
+        pytest.param(
+            "variant_flag",
+            lambda cfg: cfg["backends"]["fake"].update(variant_flag=["{variant}", 7]),
+            id="variant-flag-non-text-item",
+        ),
+        pytest.param(
+            "variant_flag",
+            lambda cfg: cfg["backends"]["fake"].update(variant_flag=["--other"]),
+            id="variant-flag-no-placeholder",
+        ),
+        pytest.param(
+            "variant_por_proveedor",
+            lambda cfg: cfg["backends"]["fake"].update(
+                variant_flag=["--variant", "{variant}"],
+                variant_por_proveedor="x",
+            ),
+            id="variant-map-not-object",
+        ),
+        pytest.param(
+            "variant_por_proveedor",
+            lambda cfg: cfg["backends"]["fake"].update(
+                variant_flag=["--variant", "{variant}"],
+                variant_por_proveedor={"": "x"},
+            ),
+            id="variant-map-empty-key",
+        ),
+        pytest.param(
+            "variant_por_proveedor",
+            lambda cfg: cfg["backends"]["fake"].update(
+                variant_flag=["--variant", "{variant}"],
+                variant_por_proveedor={"synthetic": ""},
+            ),
+            id="variant-map-empty-value",
+        ),
+        pytest.param(
+            "variant_por_proveedor",
+            lambda cfg: cfg["backends"]["fake"].update(
+                variant_flag=["--variant", "{variant}"],
+                variant_por_proveedor={"synthetic": 7},
+            ),
+            id="variant-map-non-text-value",
+        ),
+        pytest.param(
+            "variant_por_proveedor",
+            lambda cfg: cfg["backends"]["fake"].update(
+                variant_por_proveedor={"synthetic": "x"}
+            ),
+            id="variant-map-without-flag",
+        ),
+        pytest.param(
+            "reasoning_variant",
+            lambda cfg: (
+                cfg["backends"]["fake"].update(variant_flag=["--variant", "{variant}"]),
+                _088r_agent_profile(cfg, reasoning_variant=""),
+            ),
+            id="reasoning-variant-empty",
+        ),
+        pytest.param(
+            "reasoning_variant",
+            lambda cfg: (
+                cfg["backends"]["fake"].update(variant_flag=["--variant", "{variant}"]),
+                _088r_agent_profile(cfg, reasoning_variant=7),
+            ),
+            id="reasoning-variant-non-text",
+        ),
+        pytest.param(
+            "reasoning_variant",
+            lambda cfg: _088r_agent_profile(
+                cfg, reasoning_variant="variante inventada"
+            ),
+            id="reasoning-variant-without-flag",
+        ),
+        pytest.param(
+            "reasoning_variant",
+            lambda cfg: (
+                cfg["backends"]["fake"].update(variant_flag=["--variant", "{variant}"]),
+                cfg["ensemble_profiles"]["p_prop"].update(
+                    reasoning_variant="variante inventada"
+                ),
+            ),
+            id="reasoning-variant-api-channel",
+        ),
+    ),
+)
+def test_088r_schema_rejects_each_bad_new_key(tmp_path, field, mutate):
+    """r-02d: cada caso introduce un solo defecto y nombra su campo."""
+    cfg = _schema_config()
+    mutate(cfg)
+    with pytest.raises(AgentsConfigError, match=field):
+        _validate_ensemble(cfg, tmp_path / "agents.json")
+
+
+def test_088r_schema_accepts_new_keys_and_legacy_config(tmp_path):
+    """r-02d: pasan una configuracion completa y otra sin las claves nuevas."""
+    cfg = _schema_config()
+    cfg["backends"]["fake"].update(
+        variant_flag=["--variant", "{variant}"],
+        variant_por_proveedor={"synthetic": "variante inventada"},
+    )
+    _088r_agent_profile(cfg, reasoning_variant="variante inventada")
+    assert _validate_ensemble(cfg, tmp_path / "agents.json") is None
+    assert _validate_ensemble(_schema_config(), tmp_path / "agents.json") is None
 
 
 def test_schema_retrocompatible_without_ensemble_keys(tmp_path):

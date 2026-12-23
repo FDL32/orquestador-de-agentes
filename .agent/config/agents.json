@@ -95,6 +95,13 @@
         "--model",
         "{model}"
       ],
+      "variant_flag": [
+        "--variant",
+        "{variant}"
+      ],
+      "variant_por_proveedor": {
+        "nan": "medium"
+      },
       "readonly_agent": "auditor",
       "discovery": {
         "method": "path_only"

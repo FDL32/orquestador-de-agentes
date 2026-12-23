@@ -602,6 +602,52 @@ def _validate_backend_key_context(
         )
 
 
+def _validate_ensemble_variant_fields(backend_name: str, backend: dict) -> None:
+    """Valida las plantillas y el mapa opcionales de variantes del backend.
+
+    Before: `backend` puede declarar `variant_flag` y
+        `variant_por_proveedor`.
+    During: comprueba tipos, valores no vacios, placeholders y la dependencia
+        entre el mapa y la plantilla.
+    After: retorna sin valor si las claves son validas; en otro caso lanza
+        AgentsConfigError nombrando el campo defectuoso.
+    """
+    if "variant_flag" in backend:
+        template = backend["variant_flag"]
+        if (
+            not isinstance(template, list)
+            or not template
+            or not all(isinstance(part, str) for part in template)
+        ):
+            raise AgentsConfigError(
+                f"Backend '{backend_name}': 'variant_flag' must be a non-empty "
+                "list of strings"
+            )
+        if not any("{variant}" in part for part in template):
+            raise AgentsConfigError(
+                f"Backend '{backend_name}': 'variant_flag' must contain the "
+                "'{variant}' placeholder in at least one element"
+            )
+    if "variant_por_proveedor" in backend:
+        variants = backend["variant_por_proveedor"]
+        if not isinstance(variants, dict) or not all(
+            isinstance(provider, str)
+            and provider.strip()
+            and isinstance(value, str)
+            and value.strip()
+            for provider, value in variants.items()
+        ):
+            raise AgentsConfigError(
+                f"Backend '{backend_name}': 'variant_por_proveedor' must be an "
+                "object of non-empty string keys to non-empty string values"
+            )
+        if "variant_flag" not in backend:
+            raise AgentsConfigError(
+                f"Backend '{backend_name}': 'variant_por_proveedor' requires "
+                "'variant_flag'"
+            )
+
+
 def _validate_ensemble_backend_extras(backend_name: str, backend: dict) -> None:
     """Chequeos de backend introducidos por 1.3: `trusted` bool + ban de credenciales."""
     if "trusted" in backend and not isinstance(backend["trusted"], bool):
@@ -634,6 +680,38 @@ def _validate_ensemble_backend_extras(backend_name: str, backend: dict) -> None:
                 "'{model}' placeholder in at least one element, otherwise the "
                 "profile model is never rendered into the argv"
             )
+    _validate_ensemble_variant_fields(backend_name, backend)
+
+
+def _validate_ensemble_profile_variant(
+    prof_name: str, prof: dict, backends: dict
+) -> None:
+    """Valida la declaracion opcional de variante de un perfil.
+
+    Before: `prof` ya tiene un backend y un canal validos.
+    During: exige texto no vacio, canal agent y plantilla en el backend.
+    After: retorna sin valor si la declaracion es transmisible; en otro caso
+        lanza AgentsConfigError con `reasoning_variant` en el mensaje.
+    """
+    if "reasoning_variant" not in prof:
+        return
+    reasoning_variant = prof["reasoning_variant"]
+    if not isinstance(reasoning_variant, str) or not reasoning_variant.strip():
+        raise AgentsConfigError(
+            f"Ensemble profile '{prof_name}': 'reasoning_variant' must be a "
+            "non-empty string"
+        )
+    backend_cfg = backends[prof["backend"]]
+    if prof["channel"] == "api":
+        raise AgentsConfigError(
+            f"Ensemble profile '{prof_name}': 'reasoning_variant' is not "
+            "allowed for channel: api"
+        )
+    if "variant_flag" not in backend_cfg:
+        raise AgentsConfigError(
+            f"Ensemble profile '{prof_name}': 'reasoning_variant' requires "
+            f"backend '{prof['backend']}' to declare 'variant_flag'"
+        )
 
 
 def _validate_ensemble_profile(
@@ -668,6 +746,7 @@ def _validate_ensemble_profile(
             f"Ensemble profile '{prof_name}': 'channel' must be one "
             f"of {sorted(_ENSEMBLE_CHANNELS)}, got '{prof.get('channel')}'"
         )
+    _validate_ensemble_profile_variant(prof_name, prof, backends)
     sensitivity = prof.get("data_sensitivity")
     if sensitivity is not None and sensitivity not in _ENSEMBLE_SENSITIVITIES:
         raise AgentsConfigError(

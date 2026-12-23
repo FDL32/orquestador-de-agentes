@@ -2421,6 +2421,58 @@ def _render_model_flag(profile: dict, backend_cfg: dict) -> list[str]:
     return [part.replace("{model}", model) for part in template]
 
 
+def _render_variant_flag(profile: dict, backend_cfg: dict) -> list[str]:
+    """Renderiza la variante declarada o la del proveedor en el argv.
+
+    Before: `profile` puede declarar `reasoning_variant` y/o un modelo con
+        prefijo de proveedor; `backend_cfg` puede declarar el mapa y la
+        plantilla `variant_flag`.
+    During: prioriza `reasoning_variant`; si falta, busca el prefijo del modelo
+        en `variant_por_proveedor` y exige una plantilla utilizable cuando hay
+        una variante resuelta.
+    After: retorna los argumentos renderizados, o `[]` si no hay variante.
+        Una declaracion invalida o una variante que no puede transmitirse lanza
+        RuntimeError para no perderla en silencio.
+    """
+    if "reasoning_variant" in profile:
+        variant = profile["reasoning_variant"]
+        if not isinstance(variant, str) or not variant.strip():
+            raise RuntimeError(
+                "reasoning_variant debe ser texto no vacio para renderizar"
+            )
+        variant_resolved = True
+    else:
+        variant = None
+        variant_resolved = False
+        model = profile.get("model")
+        if isinstance(model, str) and "/" in model:
+            provider = model.split("/", 1)[0]
+            variants = backend_cfg.get("variant_por_proveedor")
+            if isinstance(variants, dict) and provider in variants:
+                variant = variants[provider]
+                variant_resolved = True
+    if not variant_resolved:
+        return []
+    template = backend_cfg.get("variant_flag")
+    if not isinstance(variant, str) or not variant.strip():
+        raise RuntimeError(
+            f"la variante resuelta '{variant}' no es texto no vacio y se perderia"
+        )
+    if not (
+        isinstance(template, list)
+        and template
+        and all(isinstance(part, str) for part in template)
+        and any("{variant}" in part for part in template)
+    ):
+        raise RuntimeError(
+            f"el perfil declara la variante '{variant}' pero el backend "
+            f"'{profile.get('backend')}' no declara una plantilla utilizable "
+            "'variant_flag': la variante se perderia y el CLI correria su "
+            "default en silencio (WOT-2026-088r)"
+        )
+    return [part.replace("{variant}", variant) for part in template]
+
+
 def _render_readonly_agent_flag(profile: dict, backend_cfg: dict) -> list[str]:
     """Traduce `write: false` del PERFIL a `--agent <readonly>` del BACKEND.
 
@@ -2546,6 +2598,10 @@ def _transport_agent(
     - `_transport_api` NO se toca: los `channel: api` pasan el modelo en el
       body JSON y estaban sanos.
 
+    WOT-2026-088r -- inyeccion de la variante de razonamiento:
+    - `reasoning_variant` tiene prioridad; si falta, se resuelve por el prefijo
+      del modelo y el mapa del backend, siempre antes del prompt o sentinel.
+
     WOT-2026-048k -- inyeccion del agente read-only:
     - `profile["write"]` tampoco entraba en argv, asi que `write: false` era
       DECORATIVO y el CLI caia en su `default_agent` (aqui `builder`, con
@@ -2559,11 +2615,13 @@ def _transport_agent(
     prompt = "\n\n".join(m["content"] for m in messages)
     via_stdin = bool(backend_cfg.get("prompt_via_stdin"))
     model_args = _render_model_flag(profile, backend_cfg)
+    variant_args = _render_variant_flag(profile, backend_cfg)
     agent_args = _render_readonly_agent_flag(profile, backend_cfg)
     base = [
         backend_cfg["executable"],
         *backend_cfg.get("args", []),
         *model_args,
+        *variant_args,
         *agent_args,
     ]
     if via_stdin:
