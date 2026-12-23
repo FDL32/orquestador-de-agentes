@@ -26,9 +26,9 @@ from pathlib import Path
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-render_handoff_template = importlib.import_module(
-    "scripts.flight.render_latido"
-).render_handoff_template
+_render_latido = importlib.import_module("scripts.flight.render_latido")
+render_handoff_template = _render_latido.render_handoff_template
+_resolve_handoff_dynamic_markers = _render_latido._resolve_handoff_dynamic_markers
 
 
 _role_key_load_error: Exception | None = None
@@ -1234,6 +1234,106 @@ def _format_handoff_command(parts):
     return " ".join(quoted)
 
 
+def _causa_valores_arranque(package, fl_dir) -> str:  # noqa: C901
+    """Compare the ARRANQUE dynamic values with the live flight values.
+
+    Before: ``package`` identifies an ARRANQUE rendered from the canonical
+        template and ``fl_dir`` identifies the isolated or live flight.
+    During: resolve the current dynamic markers, extract their declarations
+        from the template-derived package lines, and compare the three values.
+    After: return ``"ok"`` for an exact match or one single-line cause that
+        names every missing, duplicated, or differing value.
+    """
+    package_path = Path(package)
+    if not package_path.is_absolute():
+        package_path = Path(fl_dir) / package_path
+    marker_names = ("CONSULT_MODE", "MANIFEST_PATH", "MANIFEST_SHA256")
+
+    try:
+        current, problems = _resolve_handoff_dynamic_markers(
+            Path(fl_dir), sys.executable
+        )
+    except (OSError, ValueError) as exc:
+        return f"no se pudieron resolver los valores vigentes: {exc}".replace(
+            "\r", " "
+        ).replace("\n", " ")
+    if problems:
+        return " ".join(
+            str(problem).replace("\r", " ").replace("\n", " ") for problem in problems
+        )
+
+    template_path = (
+        Path(MOTOR) / "prompts" / "vuelo_pilares_templates" / "ARRANQUE_PLANTILLA.md"
+    )
+    try:
+        template_text = template_path.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError) as exc:
+        return f"no se pudo leer la plantilla de ARRANQUE: {exc}".replace(
+            "\r", " "
+        ).replace("\n", " ")
+    try:
+        package_text = package_path.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError) as exc:
+        return f"no se pudo leer el ARRANQUE: {exc}".replace("\r", " ").replace(
+            "\n", " "
+        )
+
+    marker_re = re.compile(r"\{\{([^{}]+)\}\}")
+    declared = {}
+    package_lines = package_text.splitlines()
+    for marker in marker_names:
+        template_lines = [
+            line
+            for line in template_text.splitlines()
+            if marker_re.findall(line) == [marker]
+        ]
+        if len(template_lines) != 1:
+            return (
+                f"plantilla de ARRANQUE ambigua para {marker}: "
+                f"{len(template_lines)} lineas"
+            )
+        literal = template_lines[0]
+        prefix, suffix = literal.split(f"{{{{{marker}}}}}", 1)
+        value_re = re.compile(re.escape(prefix) + r"(.+?)" + re.escape(suffix))
+        values = {
+            match.group(1)
+            for line in package_lines
+            if (match := re.fullmatch(value_re, line)) is not None
+        }
+        if len(values) != 1:
+            values_text = ", ".join(repr(value) for value in sorted(values))
+            return (
+                f"{marker}: se requiere exactamente un valor distinto; "
+                f"encontrados {len(values)} ({values_text})"
+            )
+        declared[marker] = values.pop()
+
+    if any(marker not in current for marker in marker_names):
+        missing = ", ".join(marker for marker in marker_names if marker not in current)
+        return f"valores vigentes incompletos: {missing}"
+
+    differences = []
+    if declared["CONSULT_MODE"] != current["CONSULT_MODE"]:
+        differences.append(
+            "modo declarado "
+            f"{declared['CONSULT_MODE']!r}, vigente {current['CONSULT_MODE']!r}"
+        )
+    declared_path = declared["MANIFEST_PATH"].replace("\\", "/")
+    current_path = current["MANIFEST_PATH"].replace("\\", "/")
+    if declared_path != current_path:
+        differences.append(
+            "ruta del MANIFIESTO declarada "
+            f"{declared['MANIFEST_PATH']!r}, vigente {current['MANIFEST_PATH']!r}"
+        )
+    if declared["MANIFEST_SHA256"] != current["MANIFEST_SHA256"]:
+        differences.append(
+            "sha256 declarado "
+            f"{declared['MANIFEST_SHA256']!r}, vigente "
+            f"{current['MANIFEST_SHA256']!r}"
+        )
+    return "; ".join(differences) or "ok"
+
+
 def _validar_paquete_relevo(fl_dir, args, *, abortar_si_falla):  # noqa: C901
     """Validate the handoff package before a CLI phase-A rotation.
 
@@ -1241,7 +1341,7 @@ def _validar_paquete_relevo(fl_dir, args, *, abortar_si_falla):  # noqa: C901
         the package and optional handoff paths supplied by the CLI.
     During: read the handoff, run the real startup-parity checker, and verify the
         real signed-state file with a filtered subprocess environment.
-    After: print the three ordered results and return ``True`` only when every
+    After: print the four ordered results and return ``True`` only when every
         check passes; rehearsal callers never abort on a failed check.
     """
     package = Path(args.package)
@@ -1332,6 +1432,8 @@ def _validar_paquete_relevo(fl_dir, args, *, abortar_si_falla):  # noqa: C901
     print(f"PARIDAD ARRANQUE: rc {parity_rc}")
     print(f"ESTADO FIRMADO: rc {verify_rc}")
     print(f"HANDOFF: {handoff_cause}")
+    arranque_cause = _causa_valores_arranque(package, fl_dir)
+    print(f"ARRANQUE VALORES: {arranque_cause}")
 
     causes = []
     if parity_rc != 0:
@@ -1340,6 +1442,8 @@ def _validar_paquete_relevo(fl_dir, args, *, abortar_si_falla):  # noqa: C901
         causes.append(f"ESTADO FIRMADO rc {verify_rc}")
     if handoff_cause != "ok":
         causes.append(f"HANDOFF: {handoff_cause}")
+    if arranque_cause != "ok":
+        causes.append(f"ARRANQUE VALORES: {arranque_cause}")
     if abortar_si_falla and causes:
         for cause in causes:
             print(f"RECHAZO: {cause}")

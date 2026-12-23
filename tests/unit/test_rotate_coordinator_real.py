@@ -1219,6 +1219,72 @@ def _apply_phase_a(
     return _run_cli(*args)
 
 
+def _mutate_369f_arranque(package: Path, fl_dir: Path, kind: str) -> str:
+    """Alter one dynamic ARRANQUE value through one exact replacement.
+
+    Before: ``package`` is the valid fixture ARRANQUE and ``fl_dir`` contains
+        its materialized daily manifest.
+    During: replace exactly one complete value for mode, path, or SHA-256.
+    After: write the changed UTF-8 package and return the expected cause text.
+    """
+    original = package.read_text(encoding="utf-8")
+    manifest = next((fl_dir / "diseno").glob("MANIFIESTO_ARRANQUE_ROLES_*.md"))
+    current_path = str(manifest).replace("\\", "/")
+    current_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    if kind == "mode":
+        old, new = "`off`", "`observe`"
+        expected = "modo declarado 'observe', vigente 'off'"
+    elif kind == "path":
+        old, new = (
+            f"`{current_path}`",
+            "`"
+            + current_path.replace(
+                datetime.now(timezone.utc).strftime("%Y%m%d"), "20261222"
+            )
+            + "`",
+        )
+        expected = (
+            f"ruta del MANIFIESTO declarada '{new[1:-1]}', vigente '{current_path}'"
+        )
+    elif kind == "sha":
+        old, new = f"`{current_sha}`", "`" + "0" * 64 + "`"
+        expected = f"sha256 declarado '{new[1:-1]}', vigente '{current_sha}'"
+    else:
+        raise AssertionError(f"alteracion desconocida: {kind}")
+    assert original.count(old) == 1
+    updated = original.replace(old, new, 1)
+    assert updated != original
+    package.write_text(updated, encoding="utf-8", newline="\n")
+    assert package.read_text(encoding="utf-8") == updated
+    return expected
+
+
+def _snapshot_369f_tree(fl_dir: Path) -> dict[Path, bytes]:
+    """Snapshot every file under an isolated flight directory."""
+    return {
+        path.relative_to(fl_dir): path.read_bytes()
+        for path in fl_dir.rglob("*")
+        if path.is_file()
+    }
+
+
+def _assert_369f_value_rejection(
+    result: subprocess.CompletedProcess[str],
+    fl_dir: Path,
+    before: dict[str, bytes],
+    expected: str,
+) -> None:
+    """Assert a value-only rejection without rotation side effects."""
+    assert result.returncode != 0
+    assert "PARIDAD ARRANQUE: rc 0" in result.stdout
+    assert "ESTADO FIRMADO: rc 0" in result.stdout
+    assert "HANDOFF: ok" in result.stdout
+    assert "RECHAZO: ARRANQUE VALORES:" in result.stdout
+    assert expected in result.stdout
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+    assert not (fl_dir / "relevo_journal.json").exists()
+
+
 def test_apply_phase_a_validates_real_package_and_writes(tmp_path: Path) -> None:
     fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
     before = {
@@ -1232,11 +1298,127 @@ def test_apply_phase_a_validates_real_package_and_writes(tmp_path: Path) -> None
     assert "PARIDAD ARRANQUE: rc 0" in result.stdout
     assert "ESTADO FIRMADO: rc 0" in result.stdout
     assert "HANDOFF: ok" in result.stdout
+    assert "ARRANQUE VALORES: ok" in result.stdout
     after = {
         name: (fl_dir / name).read_bytes()
         for name in ("flight_roster.json", "session_registry.json")
     }
     assert after != before
+
+
+@pytest.mark.parametrize("kind", ["mode", "path", "sha"])
+def test_369f_apply_rejects_stale_arranque_value_without_writing(
+    tmp_path: Path, kind: str
+) -> None:
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    expected = _mutate_369f_arranque(package, fl_dir, kind)
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+
+    result = _apply_phase_a(fl_dir, package, tmp_path / "backups", handoff=handoff)
+
+    _assert_369f_value_rejection(result, fl_dir, before, expected)
+
+
+@pytest.mark.parametrize("kind", ["mode", "path", "sha"])
+def test_369f_rehearsal_reports_stale_arranque_value_without_writing(
+    tmp_path: Path, kind: str
+) -> None:
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    expected = _mutate_369f_arranque(package, fl_dir, kind)
+    before = _snapshot_369f_tree(fl_dir)
+
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(tmp_path / "backups"),
+        "--out-code",
+        OUT_CODE,
+        "--out-thread",
+        OUT_THREAD,
+        "--in-code",
+        IN_CODE,
+        "--in-thread",
+        REAL_IN_THREAD,
+        "--package",
+        str(package.relative_to(fl_dir)),
+        "--handoff",
+        str(handoff),
+        "--rehearsal",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ARRANQUE VALORES:" in result.stdout
+    assert expected in result.stdout
+    assert "RECHAZO:" not in result.stdout
+    assert "FICHEROS REALES INTACTOS: True" in result.stdout
+    assert _snapshot_369f_tree(fl_dir) == before
+
+
+def test_369f_resolver_failure_rejects_missing_manifest_without_writing(
+    tmp_path: Path,
+) -> None:
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    manifest = next((fl_dir / "diseno").glob("MANIFIESTO_ARRANQUE_ROLES_*.md"))
+    manifest.unlink()
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+
+    result = _apply_phase_a(fl_dir, package, tmp_path / "backups", handoff=handoff)
+
+    assert result.returncode != 0
+    assert "ARRANQUE VALORES:" in result.stdout
+    assert "MANIFIESTO_ARRANQUE_ROLES_*.md" in result.stdout
+    assert "encontradas 0" in result.stdout
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+    assert not (fl_dir / "relevo_journal.json").exists()
+
+
+def test_369f_arranque_manifest_path_accepts_backslashes(tmp_path: Path) -> None:
+    fl_dir, package, handoff = _make_relevo_fixtures(tmp_path)
+    manifest = next((fl_dir / "diseno").glob("MANIFIESTO_ARRANQUE_ROLES_*.md"))
+    current_path = str(manifest).replace("\\", "/")
+    backslash_path = current_path.replace("/", "\\")
+    original = package.read_text(encoding="utf-8")
+    updated = original.replace(f"`{current_path}`", f"`{backslash_path}`", 1)
+    assert updated != original
+    package.write_text(updated, encoding="utf-8", newline="\n")
+
+    result = _apply_phase_a(fl_dir, package, tmp_path / "backups", handoff=handoff)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "ARRANQUE VALORES: ok" in result.stdout
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty", "duplicate"])
+def test_369f_arranque_extractor_fails_closed(tmp_path: Path, kind: str) -> None:
+    module = _load_module_under_test()
+    module.MOTOR = MOTOR_ROOT
+    fl_dir, package, _handoff = _make_relevo_fixtures(tmp_path)
+    if kind == "missing":
+        package.unlink()
+    elif kind == "empty":
+        package.write_text("", encoding="utf-8", newline="\n")
+    else:
+        template = (
+            MOTOR_ROOT / "prompts" / "vuelo_pilares_templates" / "ARRANQUE_PLANTILLA.md"
+        ).read_text(encoding="utf-8")
+        marker_line = next(
+            line
+            for line in template.splitlines()
+            if line.count("{{CONSULT_MODE}}") == 1 and line.count("{{") == 1
+        )
+        with package.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(
+                "\n" + marker_line.replace("{{CONSULT_MODE}}", "observe") + "\n"
+            )
+
+    cause = module._causa_valores_arranque(package, fl_dir)
+
+    assert cause != "ok"
+    if kind == "duplicate":
+        assert "CONSULT_MODE" in cause
 
 
 @pytest.mark.parametrize(
