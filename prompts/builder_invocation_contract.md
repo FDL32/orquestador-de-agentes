@@ -568,6 +568,8 @@ igual que los prompts de gobierno citan `ensemble_loop.md`. Un prompt que solo d
 decir COMO se invoca, deja a la sesion que lo recibe sin saber si debe usar `ensemble_dispatch.py` o el
 CLI directo -- ese fue exactamente el fallo que origina este contrato.
 
+El encargo a un Builder de vuelo se redacta con `prompts/vuelo_builder_templates/builder_spec_plantilla.md`. Quien recibe la entrega cuenta los tests por nombre contra la Matriz DoD ANTES de aceptarla o de pedir turno de pytest; el campo NO HECHO no sustituye ese recuento. Si faltan tests, los pide con una lista cerrada de nombres, un encargo por fichero.
+
 ## 3. Guard bloqueante durante la ejecucion => DETENTE, nunca lo parchees ni borres su evidencia
 
 **Incidente que origina esta norma (WOT-2026-104n, 2026-10-19):** un Builder despachado via

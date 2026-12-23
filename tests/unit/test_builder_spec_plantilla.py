@@ -22,6 +22,9 @@ TEMPLATE_PATH = (
     / "vuelo_builder_templates"
     / "builder_spec_plantilla.md"
 )
+INVOCATION_CONTRACT_PATH = (
+    Path(__file__).parents[2] / "prompts" / "builder_invocation_contract.md"
+)
 ABSOLUTE_ROUTE_RE = re.compile(
     r"(?:[A-Za-z]:[\\/]|/home/|/Users/|\\\\[^\\/\s]+[\\/][^\\/\s]+)"
 )
@@ -68,6 +71,8 @@ RULE_LINES_REQUIRED = (
     "- Si el FLT toca scripts/ o prompts/, el focal lista "
     "tests/unit/test_152b2_link_readers_bom.py y "
     "tests/unit/test_check_prompt_line_budget.py.",
+    "- Un test por clausula de la matriz, con el id de la clausula en el nombre. "
+    "Una clausula sin test cuenta como no entregada.",
     "Un solo informe por hito, con estos campos fijos, en este orden exacto:",
     "Pega aqui el DoD LITERAL completo de la fila (sin resumir ni parafrasear):",
 )
@@ -275,7 +280,7 @@ def assert_has_dod_literal_and_matrix_sections(text: str) -> None:
 
 
 def assert_informe_unico_fields_fixed_and_ordered(text: str) -> None:
-    """Require the seven Informe UNICO fields in their fixed order.
+    """Require the eight Informe UNICO fields in their fixed order.
 
     Before: ``text`` is a candidate Builder specification.
     During: locate the report heading and then find each literal field label in
@@ -295,6 +300,7 @@ def assert_informe_unico_fields_fixed_and_ordered(text: str) -> None:
         "5. Decisiones por confirmar",
         "6. Autoria (por fichero: quien escribio que, IM o builder)",
         "7. Matriz DoD (clausula, test citado por nombre, conteo esperado, conteo medido, control positivo)",
+        "8. NO HECHO (clausulas sin test, tests no ejecutados, desviaciones, o `nada`)",
     )
     position = start + len(heading)
     for field in fields:
@@ -313,6 +319,23 @@ def assert_mentions_pythonioencoding_for_run_and_exit(text: str) -> None:
     """
     if "PYTHONIOENCODING=utf-8" not in text or "run_and_exit.py" not in text:
         raise ValueError("missing PYTHONIOENCODING instruction")
+
+
+def assert_invocation_contract_mandates_template(text: str) -> None:
+    """Require the Builder invocation contract to mandate the template and count.
+
+    Before: ``text`` is the candidate Builder invocation contract.
+    During: check the exact template path and the exact Matriz DoD test-name
+    counting fragment required by the flight contract.
+    After: return silently when both fragments are present; otherwise raise
+    the corresponding contract error.
+    """
+    template_path = "prompts/vuelo_builder_templates/builder_spec_plantilla.md"
+    if template_path not in text:
+        raise ValueError("missing invocation contract template path")
+    count_fragment = "cuenta los tests por nombre contra la Matriz DoD"
+    if count_fragment not in text:
+        raise ValueError("missing invocation contract test-name count")
 
 
 def assert_mentions_exact_coauthor_trailer(text: str) -> None:
@@ -497,6 +520,18 @@ def test_real_template_mentions_exact_diff_precommit() -> None:
 def test_real_template_has_all_rule_lines_exact() -> None:
     """The real template contains every required hard-rule line verbatim."""
     assert_rule_lines_present(TEMPLATE_PATH.read_text(encoding="utf-8"))
+
+
+def test_104w_w01_one_test_per_clause_rule_line_removed_fails() -> None:
+    """Removing the one-test-per-clause rule is rejected explicitly."""
+    text = TEMPLATE_PATH.read_text(encoding="utf-8")
+    rule = (
+        "- Un test por clausula de la matriz, con el id de la clausula en el "
+        "nombre. Una clausula sin test cuenta como no entregada."
+    )
+    candidate = mutate_once(text, rule, "")
+    with pytest.raises(ValueError, match="missing exact rule line"):
+        assert_rule_lines_present(candidate)
 
 
 def test_real_template_requires_counter_tests_for_scripts_or_prompts() -> None:
@@ -738,6 +773,35 @@ def test_informe_unico_heading_missing_fails_explicitly() -> None:
         assert_informe_unico_fields_fixed_and_ordered(candidate)
 
 
+def test_104w_w03_invocation_contract_mandates_template_on_real_file() -> None:
+    """The real invocation contract mandates the template and name count."""
+    assert_invocation_contract_mandates_template(
+        INVOCATION_CONTRACT_PATH.read_text(encoding="utf-8")
+    )
+
+
+def test_104w_w03_contract_without_template_path_fails() -> None:
+    """Removing the template path is rejected with its exact message."""
+    text = INVOCATION_CONTRACT_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(
+        text, "prompts/vuelo_builder_templates/builder_spec_plantilla.md", ""
+    )
+    with pytest.raises(ValueError) as exc_info:
+        assert_invocation_contract_mandates_template(candidate)
+    assert str(exc_info.value) == "missing invocation contract template path"
+
+
+def test_104w_w03_contract_without_count_by_name_fails() -> None:
+    """Removing the name-count fragment is rejected with its exact message."""
+    text = INVOCATION_CONTRACT_PATH.read_text(encoding="utf-8")
+    candidate = mutate_once(
+        text, "cuenta los tests por nombre contra la Matriz DoD", ""
+    )
+    with pytest.raises(ValueError) as exc_info:
+        assert_invocation_contract_mandates_template(candidate)
+    assert str(exc_info.value) == "missing invocation contract test-name count"
+
+
 @pytest.mark.parametrize(
     "absolute_route",
     [
@@ -794,6 +858,7 @@ def test_real_template_encoding_guard_negation_removed_fails_explicitly() -> Non
         "5. Decisiones por confirmar",
         "6. Autoria (por fichero: quien escribio que, IM o builder)",
         "7. Matriz DoD (clausula, test citado por nombre, conteo esperado, conteo medido, control positivo)",
+        "8. NO HECHO (clausulas sin test, tests no ejecutados, desviaciones, o `nada`)",
     ],
 )
 def test_informe_field_missing_fails_explicitly(field: str) -> None:
@@ -817,6 +882,7 @@ def test_informe_fields_out_of_order_fails_explicitly() -> None:
         "5. Decisiones por confirmar\n"
         "6. Autoria (por fichero: quien escribio que, IM o builder)\n"
         "7. Matriz DoD (clausula, test citado por nombre, conteo esperado, conteo medido, control positivo)\n"
+        "8. NO HECHO (clausulas sin test, tests no ejecutados, desviaciones, o `nada`)\n"
     )
     assert_informe_unico_fields_fixed_and_ordered(fixture)
     candidate = mutate_once(

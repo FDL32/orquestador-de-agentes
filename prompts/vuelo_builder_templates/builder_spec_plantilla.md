@@ -28,6 +28,7 @@ Matriz DoD (clausula, test citado POR NOMBRE, conteo esperado, conteo medido, co
 - Si el FLT toca scripts/ o prompts/, el focal lista tests/unit/test_152b2_link_readers_bom.py y tests/unit/test_check_prompt_line_budget.py.
 - Antes de invocar `scripts/tools/run_and_exit.py`, fija `PYTHONIOENCODING=utf-8` en la consola: sin eso falla con UnicodeEncodeError en consola cp1252 y el rc reportado deja de ser el real.
 - Cada commit lleva el trailer EXACTO `Co-Authored-By: Claude <noreply@anthropic.com>`, SIN version de modelo (un trailer con version de modelo lo rechaza el hook).
+- Un test por clausula de la matriz, con el id de la clausula en el nombre. Una clausula sin test cuenta como no entregada.
 
 ## Informe UNICO por hito
 
@@ -39,3 +40,4 @@ Un solo informe por hito, con estos campos fijos, en este orden exacto:
 5. Decisiones por confirmar
 6. Autoria (por fichero: quien escribio que, IM o builder)
 7. Matriz DoD (clausula, test citado por nombre, conteo esperado, conteo medido, control positivo)
+8. NO HECHO (clausulas sin test, tests no ejecutados, desviaciones, o `nada`)
