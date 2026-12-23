@@ -1,8 +1,8 @@
 """Validate the post-cut P13 retro and emit its single-source template.
 
 Before: the caller provides a destination, motor, and pipeline identifier.
-During: the validator reads only the retro after the last declared marker and
-        checks its structural, state, and lens-round evidence.
+During: the validator validates the retro after the last declared marker and,
+        throughout the log, the declared destination of each improvisation.
 After: the CLI emits a stable template or a fail-closed verdict with one final
        ``VERDICT`` line.
 """
@@ -45,6 +45,18 @@ _K_ROUND_FAILURES = {
     "nonce no emitido",
     "evaluacion de lentes no disponible",
 }
+
+_DESVIACION_RE = re.compile(r"desviacion", re.IGNORECASE)
+_HEADING_RE = re.compile(r"^#{1,6}\s")
+_DESTINO_LINE_RE = re.compile(
+    r"^\s*(?:- )?Destino: (PROMOVER|CADUCA)(?:\s+(.*\S))?\s*$"
+)
+_REF_COMMIT_RE = re.compile(r"^commit:([0-9a-f]{7,40})$")
+_REF_TICKET_RE = re.compile(r"^ticket:(WOT-\S+)$")
+_BACKLOG_RELS = (
+    ".agent/collaboration/backlog.md",
+    ".agent/collaboration/_archive/backlog_done.md",
+)
 
 
 def _load_loop_execution(motor_root: Path):
@@ -188,6 +200,154 @@ def _result(causes: list[str], extra: list[str] | None = None) -> int:
         print(line)
     print("VERDICT: FAIL" if causes else "VERDICT: GREEN")
     return 1 if causes else 0
+
+
+def _ascii(text: str) -> str:
+    """Keep close_pipeline output safe for the console code page.
+
+    Before: ``text`` may contain Unicode from a retro title.
+    During: encode with backslash replacement and decode as ASCII.
+    After: return text that cannot fail the guard's console capture.
+
+    close_pipeline captures the output with the console code page, so a title
+    with an arrow would make the guard fail.
+    """
+
+    return text.encode("ascii", "backslashreplace").decode("ascii")
+
+
+def _improvisaciones(lines: list[str]) -> list[tuple[str, list[str]]]:
+    """Collect improvisation entries and their body lines in source order.
+
+    Before: ``lines`` contains the complete flight log.
+    During: identify headings or top-level bullets containing DESVIACION and
+            retain their following body lines.
+    After: return ``(title, body)`` pairs in log order.
+    """
+
+    entradas: list[tuple[str, list[str]]] = []
+    current: tuple[str, list[str]] | None = None
+    under_heading = False
+    for line in lines:
+        heading = _HEADING_RE.match(line) is not None
+        bullet = line.startswith("- ") and _DESTINO_LINE_RE.match(line) is None
+        if heading or (bullet and not under_heading):
+            current = None
+            is_entry = _DESVIACION_RE.search(line) is not None
+            under_heading = heading and is_entry
+            if is_entry:
+                current = (line.lstrip("#- ").strip(), [])
+                entradas.append(current)
+        elif current is not None:
+            current[1].append(line)
+    return entradas
+
+
+def _is_ancestor(root: Path, sha: str) -> bool:
+    """Return whether ``sha`` is an ancestor of the repository HEAD.
+
+    Before: ``root`` is a Git repository and ``sha`` resolves to a commit.
+    During: ask Git whether the commit is an ancestor of HEAD.
+    After: return true only for a successful ancestry check.
+    """
+
+    completed = subprocess.run(  # noqa: S603
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", sha, "HEAD"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return completed.returncode == 0
+
+
+def _ticket_en_backlog(project_root: Path, ticket: str) -> bool:
+    """Return whether ``ticket`` appears as an exact backlog row cell.
+
+    Before: ``project_root`` is the destination containing the backlog files.
+    During: read each supported backlog as UTF-8 and inspect pipe-delimited
+            rows, ignoring unreadable files.
+    After: return true only when the ticket occupies the second cell of a row.
+    """
+
+    for relative in _BACKLOG_RELS:
+        try:
+            text = (project_root / relative).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        for line in text.splitlines():
+            if not line.strip().startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.split("|")]
+            if len(cells) > 2 and cells[2] == ticket:
+                return True
+    return False
+
+
+def _resolver_ref(ref: str, motor_root: Path, project_root: Path) -> tuple[bool, str]:
+    """Resolve a promotion reference against Git ancestry or backlog rows.
+
+    Before: ``ref`` is a candidate commit or ticket reference.
+    During: verify commit existence and ancestry, or exact ticket-row presence.
+    After: return a boolean result and a stable human-readable explanation.
+    """
+
+    commit = _REF_COMMIT_RE.fullmatch(ref)
+    if commit is not None:
+        sha = commit.group(1)
+        exists = False
+        for repo, root in (("motor", motor_root), ("destino", project_root)):
+            if not _commit_exists(root, sha):
+                continue
+            exists = True
+            if _is_ancestor(root, sha):
+                return True, f"{ref} integrado en {repo}"
+        if exists:
+            return False, f"{ref} no es ancestro de HEAD"
+        return False, f"{ref} no existe en motor ni en destino"
+    ticket = _REF_TICKET_RE.fullmatch(ref)
+    if ticket is not None:
+        if _ticket_en_backlog(project_root, ticket.group(1)):
+            return True, f"{ref} con fila en el backlog"
+        return False, f"{ref} sin fila en el backlog"
+    return False, f"referencia no valida: {ref or 'vacia'}"
+
+
+def _check_destino(
+    lines: list[str], args: argparse.Namespace, causes: list[str]
+) -> None:
+    """Validate promotion destinations declared by improvisation entries.
+
+    Before: ``lines`` is the full log and ``args`` names both repositories.
+    During: resolve every PROMOVER destination and append failures once.
+    After: print destination evidence without changing unrelated K criteria.
+    """
+
+    entradas = _improvisaciones(lines)
+    evaluadas = 0
+    for title, body in entradas:
+        marks = [
+            mark for line in body if (mark := _DESTINO_LINE_RE.match(line)) is not None
+        ]
+        refs = [mark.group(2) or "" for mark in marks if mark.group(1) == "PROMOVER"]
+        if not refs:
+            continue
+        evaluadas += 1
+        for ref in refs:
+            vale, detalle = _resolver_ref(ref, args.motor_root, args.project_root)
+            if vale:
+                print(_ascii(f"DESTINO: {title[:80]}: {detalle}"))
+            else:
+                _fail(
+                    causes,
+                    _ascii(
+                        f"PROMOVER sin integrar ni fichar: {title[:80]} ({detalle})"
+                    ),
+                )
+    if entradas:
+        print(
+            f"DESTINO: {evaluadas} evaluadas; "
+            f"{len(entradas) - evaluadas} no bloqueantes"
+        )
 
 
 def _emit_template(args: argparse.Namespace) -> int:
@@ -383,6 +543,8 @@ def _validate(args: argparse.Namespace) -> int:  # noqa: C901 - ordered contract
             _fail(causes, f"{item_id} sin cita")
         if not missing:
             print(f"K-DELTA: {len(cited)} pendientes citados")
+
+    _check_destino(lines, args, causes)
 
     warnings = [
         f"AVISO USUARIO: K sin ronda valida de lentes ({cause}); K queda en FAIL, sin estado degradado."

@@ -205,6 +205,274 @@ def _run_direct(
     return rc
 
 
+def _improvisacion(*body: str, title: str = "### K-1 DESVIACION uno") -> str:
+    return "\n".join((title, "- Hecho: x", *body, ""))
+
+
+def _corte(out: list[str]) -> list[str]:
+    return [line for line in out if line.startswith(("HEAD_AT_RETRO ", "K_CUT "))]
+
+
+def _backlogs(destino: Path) -> None:
+    backlog = destino / ".agent" / "collaboration" / "backlog.md"
+    backlog.parent.mkdir(parents=True, exist_ok=True)
+    backlog.write_text(
+        "| Media | WOT-2026-901a | menciona WOT-2026-902b | x | pending | - | - | - |\n",
+        encoding="utf-8",
+    )
+    archived = destino / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
+    archived.parent.mkdir(parents=True, exist_ok=True)
+    archived.write_text(
+        "| Media | WOT-2026-903c | hecho | x | completed | - | - | - |\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(
+    "case, ref, detail",
+    [
+        ("sin_ref", "", "referencia no valida: vacia"),
+        ("texto_libre", "(ficha 402a)", "referencia no valida: (ficha 402a)"),
+        (
+            "commit_inexistente",
+            "commit:" + "0" * 40,
+            "commit:" + "0" * 40 + " no existe en motor ni en destino",
+        ),
+        (
+            "commit_otra_rama",
+            None,
+            None,
+        ),
+        (
+            "ticket_ausente",
+            "ticket:WOT-2026-999z",
+            "ticket:WOT-2026-999z sin fila en el backlog",
+        ),
+        (
+            "ticket_solo_mencionado",
+            "ticket:WOT-2026-902b",
+            "ticket:WOT-2026-902b sin fila en el backlog",
+        ),
+    ],
+    ids=[
+        "sin_ref",
+        "texto_libre",
+        "commit_inexistente",
+        "commit_otra_rama",
+        "ticket_ausente",
+        "ticket_solo_mencionado",
+    ],
+)
+def test_promover_sin_integrar_ni_fichar_bloquea_k(
+    tmp_path, monkeypatch, capsys, case, ref, detail
+):
+    motor, destino, _motor_sha, _destino_sha, nonce = _fixture(tmp_path)
+    retro_text = _emit(motor, destino, nonce)
+    _backlogs(destino)
+    if case == "commit_otra_rama":
+        _git(motor, "checkout", "-qb", "side")
+        side_sha = _commit(motor, "side-only")
+        _git(motor, "checkout", "main")
+        ref = f"commit:{side_sha}"
+        detail = f"{ref} no es ancestro de HEAD"
+    assert ref is not None
+    if case == "sin_ref":
+        destination = "Destino: PROMOVER"
+    else:
+        destination = f"Destino: PROMOVER {ref}"
+    bitacora = _log(destino, _improvisacion(destination) + retro_text)
+
+    rc = _run_direct(monkeypatch, motor, destino, bitacora)
+    out = capsys.readouterr().out.splitlines()
+    assert rc == 1
+    assert [line for line in out if line.startswith("FAIL: ")] == [
+        f"FAIL: PROMOVER sin integrar ni fichar: K-1 DESVIACION uno ({detail})"
+    ]
+    assert _corte(out) == []
+    assert any(line == "VERDICT: FAIL" for line in out)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["commit_motor", "commit_destino", "ticket_vivo", "ticket_archivado"],
+    ids=["commit_motor", "commit_destino", "ticket_vivo", "ticket_archivado"],
+)
+def test_promover_integrado_o_fichado_es_verde(tmp_path, monkeypatch, capsys, case):
+    motor, destino, motor_sha, destino_sha, nonce = _fixture(tmp_path)
+    retro_text = _emit(motor, destino, nonce)
+    _backlogs(destino)
+    if case == "commit_motor":
+        ref = f"commit:{motor_sha[:12]}"
+        _commit(motor, "motor-after-retro")
+        detail = f"{ref} integrado en motor"
+    elif case == "commit_destino":
+        ref = f"commit:{destino_sha[:12]}"
+        _commit(destino, "destino-after-retro")
+        detail = f"{ref} integrado en destino"
+    elif case == "ticket_vivo":
+        ref = "ticket:WOT-2026-901a"
+        detail = f"{ref} con fila en el backlog"
+    else:
+        ref = "ticket:WOT-2026-903c"
+        detail = f"{ref} con fila en el backlog"
+    bitacora = _log(destino, _improvisacion(f"Destino: PROMOVER {ref}") + retro_text)
+
+    rc = _run_direct(monkeypatch, motor, destino, bitacora)
+    out = capsys.readouterr().out.splitlines()
+    assert rc == 0
+    assert [line for line in out if line.startswith("FAIL: ")] == []
+    assert len(_corte(out)) == 2
+    assert any(line == f"DESTINO: K-1 DESVIACION uno: {detail}" for line in out)
+
+
+def test_entrada_sin_destino_es_caduca(tmp_path, monkeypatch, capsys):
+    motor, destino, _motor_sha, _destino_sha, nonce = _fixture(tmp_path)
+    _backlogs(destino)
+    retro_text = _emit(motor, destino, nonce)
+    text = (
+        _improvisacion("Destino: PROMOVER ticket:WOT-2026-901a")
+        + _improvisacion("Destino: CADUCA", title="### K-2 DESVIACION dos")
+        + "### Otras\n- K-3 DESVIACION tres\n"
+        + retro_text
+    )
+    bitacora = _log(destino, text)
+
+    rc = _run_direct(monkeypatch, motor, destino, bitacora)
+    out = capsys.readouterr().out.splitlines()
+    assert rc == 0
+    assert [line for line in out if line.startswith("FAIL: ")] == []
+    assert len(_corte(out)) == 2
+    assert any(line == "DESTINO: 1 evaluadas; 2 no bloqueantes" for line in out)
+
+
+def test_caduca_y_destino_mal_escrito_no_bloquean(tmp_path, monkeypatch, capsys):
+    motor, destino, _motor_sha, _destino_sha, nonce = _fixture(tmp_path)
+    retro_text = _emit(motor, destino, nonce)
+    text = (
+        _improvisacion("Destino: CADUCA")
+        + _improvisacion("- Hecho: y", title="### K-2 DESVIACION dos")
+        + _improvisacion(
+            "Destino: promover ticket:WOT-2026-999z", title="### K-3 DESVIACION tres"
+        )
+        + _improvisacion(
+            "Destino: PROMOVERX ticket:WOT-2026-999z", title="### K-4 DESVIACION cuatro"
+        )
+        + retro_text
+    )
+    bitacora = _log(destino, text)
+
+    rc = _run_direct(monkeypatch, motor, destino, bitacora)
+    out = capsys.readouterr().out.splitlines()
+    assert rc == 0
+    assert [line for line in out if line.startswith("FAIL: ")] == []
+    assert len(_corte(out)) == 2
+    assert any(line == "DESTINO: 0 evaluadas; 4 no bloqueantes" for line in out)
+
+
+def test_sin_improvisaciones_la_salida_no_cambia(tmp_path, monkeypatch, capsys):
+    motor, destino, _motor_sha, _destino_sha, nonce = _fixture(tmp_path)
+    retro_text = _emit(motor, destino, nonce)
+    bitacora = _log(destino, retro_text)
+    rc_without = _run_direct(monkeypatch, motor, destino, bitacora)
+    without_entry = capsys.readouterr().out
+    assert rc_without == 0
+
+    _log(destino, "- K-0 otra cosa. destino: PROMOVER (texto)\n" + retro_text)
+    rc_with = _run_direct(monkeypatch, motor, destino, bitacora)
+    with_entry = capsys.readouterr().out
+    assert rc_with == 0
+    assert with_entry == without_entry
+    assert "DESTINO:" not in with_entry
+
+
+def test_destino_no_tapa_los_criterios_previos(tmp_path, monkeypatch, capsys):
+    motor, destino, _motor_sha, _destino_sha, nonce = _fixture(tmp_path)
+    _backlogs(destino)
+    retro_text = _emit(motor, destino, nonce)
+    retro_without_decision = (
+        "\n".join(
+            line
+            for line in retro_text.splitlines()
+            if not line.startswith(retro.DECISION_LINE_PREFIX)
+        )
+        + "\n"
+    )
+    bitacora = _log(
+        destino,
+        _improvisacion("Destino: PROMOVER ticket:WOT-2026-901a")
+        + retro_without_decision,
+    )
+
+    rc = _run_direct(monkeypatch, motor, destino, bitacora)
+    out = capsys.readouterr().out.splitlines()
+    assert rc == 1
+    assert [line for line in out if line.startswith("FAIL: ")] == [
+        "FAIL: entrada sin Decision: E1 (<titulo>)"
+    ]
+    assert _corte(out) == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["vineta", "tras_la_retro", "fuera_de_la_entrada"],
+    ids=["vineta", "tras_la_retro", "fuera_de_la_entrada"],
+)
+def test_destino_reconoce_las_formas_de_entrada(tmp_path, monkeypatch, capsys, case):
+    motor, destino, _motor_sha, _destino_sha, nonce = _fixture(tmp_path)
+    retro_text = _emit(motor, destino, nonce)
+    destination = "- Destino: PROMOVER ticket:WOT-2026-999z"
+    if case == "vineta":
+        text = "### Otras\n- K-4 DESVIACION cuatro\n" + destination + "\n" + retro_text
+    elif case == "tras_la_retro":
+        text = retro_text + _improvisacion(destination, title="## K-5 DESVIACION cinco")
+    else:
+        text = retro_text + (
+            "- K-4 DESVIACION cuatro\n- otra nota\n" + destination + "\n"
+        )
+    bitacora = _log(destino, text)
+
+    rc = _run_direct(monkeypatch, motor, destino, bitacora)
+    out = capsys.readouterr().out.splitlines()
+    if case == "fuera_de_la_entrada":
+        assert rc == 0
+        assert [line for line in out if line.startswith("FAIL: ")] == []
+        assert len(_corte(out)) == 2
+    else:
+        assert rc == 1
+        assert [line for line in out if line.startswith("FAIL: ")] == [
+            "FAIL: PROMOVER sin integrar ni fichar: "
+            f"K-{4 if case == 'vineta' else 5} DESVIACION "
+            f"{'cuatro' if case == 'vineta' else 'cinco'} "
+            "(ticket:WOT-2026-999z sin fila en el backlog)"
+        ]
+        assert _corte(out) == []
+
+
+def test_destino_salida_solo_ascii(tmp_path, monkeypatch, capsys):
+    motor, destino, _motor_sha, _destino_sha, nonce = _fixture(tmp_path)
+    _backlogs(destino)
+    retro_text = _emit(motor, destino, nonce)
+    text = (
+        _improvisacion(
+            "Destino: PROMOVER ticket:WOT-2026-901a",
+            title="### K-6 DESVIACION \u2192 buena",
+        )
+        + _improvisacion(
+            "Destino: PROMOVER ticket:WOT-2026-999z",
+            title="### K-7 DESVIACION \u2192 mala",
+        )
+        + retro_text
+    )
+    bitacora = _log(destino, text)
+
+    rc = _run_direct(monkeypatch, motor, destino, bitacora)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert out.isascii()
+    assert "DESTINO: K-6 DESVIACION \\u2192 buena: " in out
+    assert "FAIL: PROMOVER sin integrar ni fichar: K-7 DESVIACION \\u2192 mala (" in out
+
+
 def _eq_motor(tmp_path) -> tuple[Path, Path, str, str]:
     motor, _base = _repo(tmp_path / "motor", "WOT-2026-901a: base")
     base = _git(motor, "rev-parse", "HEAD").stdout.strip()
