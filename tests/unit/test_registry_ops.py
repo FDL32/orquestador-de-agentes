@@ -5994,9 +5994,25 @@ def test_wot_2026_241a_alta_account_warning_never_changes_rc(
 ):
     """Before: alta no observa la cuenta real del hilo.
 
-    During: usa un almacen de prueba con cuenta preferente, refugio o ilegible.
+    During: usa un almacen de prueba con cuenta preferente, refugio o ilegible,
+        y una copia del panel que fija ella misma quien es titular y refugio.
     After: los tres diagnosticos se emiten y todos conservan rc 0.
     """
+    document = json.loads(
+        (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    post = _REGISTRY_OPS_MODULE._load_cell_checker().ALTA_ACCOUNT_POSTS["implantacion"]
+    document["asignaciones"][post]["candidatos"] = [
+        {
+            "tipo": "t3_session",
+            "familia": "claude",
+            "instanceId": instance_id,
+            "cuenta": document["cuentas_claude"][instance_id],
+        }
+        for instance_id in ("claudeAgent_alvarovans", "claudeAgent")
+    ]
+    agents = tmp_path / "agents-refugio.json"
+    agents.write_text(json.dumps(document), encoding="utf-8")
     store = tmp_path / "account-state.sqlite"
     connection = sqlite3.connect(store)
     connection.execute(
@@ -6031,6 +6047,8 @@ def test_wot_2026_241a_alta_account_warning_never_changes_rc(
         result = run_cli(
             registry,
             *_wot_183c_alta_args(),
+            "--agents-json",
+            str(agents),
             "--lentes-previstas",
             _wot_183c_lenses_json(),
             *(["--apply"] if apply else []),

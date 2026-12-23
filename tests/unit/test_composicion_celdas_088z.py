@@ -153,24 +153,49 @@ def _fake_store(tmp_path, provider_instance_id):
     return store, lookup
 
 
+# Candidatos sinteticos por rol: el test fija ELLOS y su orden, no el panel vivo.
+_CANDIDATOS_Z09 = {
+    # Sin t3_session: solo cotejo por backend, sin jerarquia titular/refugio.
+    "triaje": [{"backend_key": "Z-CODEX"}, {"backend_key": "Z-OPENCODE"}],
+    # El ultimo t3_session es el refugio; la reserva por backend va detras.
+    "implantacion": [
+        {"tipo": "t3_session", "instanceId": "claudeAgent_alvarovans"},
+        {"tipo": "t3_session", "instanceId": "claudeAgent"},
+        {"backend_key": "Z-OPENCODE"},
+    ],
+}
+
+
+def _panel_z09(tmp_path, role):
+    """Antes: ``role`` tiene candidatos en ``_CANDIDATOS_Z09``. Durante: los
+    cuelga del puesto que el comprobador asigna al rol, sin fijarlo aqui.
+    Despues: devuelve la ruta de un agents.json minimo e independiente."""
+    path = tmp_path / "agents-z09.json"
+    document = {
+        "ensemble_registry": {
+            "backend_keys": {
+                "Z-CODEX": {"backend": "codex"},
+                "Z-OPENCODE": {"backend": "opencode"},
+            }
+        },
+        "asignaciones": {
+            checker.ALTA_ACCOUNT_POSTS[role]: {"candidatos": _CANDIDATOS_Z09[role]}
+        },
+    }
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
 @pytest.mark.parametrize(
     ("role", "provider_instance_id", "expected"),
     [
-        # triaje -> tr.revisor (inversion 295188af, CO-283): candidatos [BA05/codex,
-        # BA05/gamsgo, BA273, BA259, BA261, BA258], sin t3_session -- BA256/opencode
-        # paso a tr.triador/tr.escritor y ya no es candidato DIRECTO de tr.revisor.
         # Las dos cuentas de codex ALTERNAN por consumo (no es jerarquia
         # titular/refugio): ambas deben dar "coincide" via el mismo backend "codex"
-        # (exacto o con sufijo de instancia). "opencode" SIGUE dando "coincide" --no
-        # "no-coincide" como se asumio al redactar el encargo-- porque BA273/BA259/
-        # BA261/BA258 (reservas de tr.revisor tras BA05) son TAMBIEN backend
-        # "opencode"; medido contra agents.json, no contra la suposicion inicial.
+        # (exacto o con sufijo de instancia).
         ("triaje", "codex", "coincide"),
         ("triaje", "codex_e402540e-2540-42c0-a95a-9ab7f35d08af", "coincide"),
         ("triaje", "mistral", "no-coincide"),
         ("triaje", "opencode", "coincide"),
-        # implantacion -> im.revisor (sin cambios tras la inversion): candidatos
-        # [claudeAgent_alvarovans, claudeAgent, BA256(opencode)].
         ("implantacion", "claudeAgent_alvarovans", "coincide"),
         ("implantacion", "claudeAgent", "refugio"),
         ("implantacion", "opencode", "coincide"),
@@ -183,17 +208,16 @@ def test_z09_alta_mide_desde_el_director_con_asercion_exacta(
     """check_alta_cuenta distingue titular/refugio/no-coincide, no un floor set.
 
     A2 (CO-283): cada caso tiene un resultado EXACTO (no ``in {...}``). Cubre
-    tanto el director de TR (tr.revisor, codex con dos cuentas tras la
-    inversion 295188af) como el de IM (im.revisor, cuya reserva BA256 es
-    opencode, sin cambios) -- adenda de CO-283 verificada por lectura de MiMo:
-    un IM con hilo opencode daria el mismo AVISO que el TR antes de A1.
+    un puesto con solo candidatos por backend (codex con dos cuentas) y otro
+    con titular, refugio y reserva opencode. La declaracion es sintetica: que
+    cuenta es refugio lo fija el test, no el orden del panel vivo.
     """
     store, lookup = _fake_store(tmp_path, provider_instance_id)
     monkeypatch.setattr(checker, "_store_lookup", lookup)
     session = {"role": role, "code": "Z-test", "threadId": "thread-z"}
     messages = []
     result = checker.check_alta_cuenta(
-        session, CONFIG_PATH, tmp_path / "unused", messages.append
+        session, _panel_z09(tmp_path, role), tmp_path / "unused", messages.append
     )
     assert result == expected
     store.close()
