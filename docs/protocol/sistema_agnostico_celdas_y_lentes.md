@@ -96,6 +96,10 @@ con:
 
     python scripts/flight/record_t3_lens.py record --project-root <destino> --ticket <ticket> --commit-sha <sha> --loop-id UNI-2 --nonce <nonce> --candidato <clave-del-panel> --veredicto <APPROVE|CHANGES|BLOQUEA> --salida <fichero-salida> --thread-id <hilo-T3>
 
+El encargo a la lente DEBE pedir que la salida incluya una linea
+`VEREDICTO: <APPROVE|CHANGES|BLOQUEA>` (tambien puede usar `DECISION:` con el
+mismo valor). Sin una linea declarada no se puede registrar `APPROVE`.
+
 En `lentes_p34`, `<clave-del-panel>` es el `backend_key` literal (por ejemplo,
 `BA273`). `registro_backend_key` se usa en otro bloque de `.agent/config/agents.json`,
 el de candidatos con `"tipo": "t3_session"`, fuera de `lentes_p34`.

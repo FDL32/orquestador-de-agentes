@@ -34,6 +34,7 @@ from scripts.ensemble_dispatch import (  # noqa: E402
 )
 from scripts.filter_lens_output import (  # noqa: E402
     classify_verdict,
+    declared_verdicts,
     detect_self_declared_utc,
     has_substantive_remainder,
 )
@@ -261,8 +262,10 @@ def _level_receipt(config: dict, backend_key: str, candidate: dict) -> dict:
 
 def record(args: argparse.Namespace) -> int:
     """Before: todos los argumentos del subcomando están presentes.
-    During: valida nonce, shape, salida, candidato y nivel antes del append.
-    After: añade una sola fila conforme o devuelve rc 1/2 sin escribir.
+    During: valida nonce, shape, salida, candidato y nivel, y contrasta el
+        veredicto solicitado con el declarado por la salida antes del append.
+    After: añade una sola fila conforme o devuelve rc 1/2 sin escribir; un
+        rechazo de veredicto nombra lo declarado, lo pedido y la forma valida.
     """
     project_root = args.project_root.resolve()
     try:
@@ -298,6 +301,21 @@ def record(args: argparse.Namespace) -> int:
         if not backend_key:
             raise RecordError("el candidato no tiene backend_key de registro")
         receipt = _level_receipt(config, backend_key, candidate)
+        declared = declared_verdicts(content)
+        declared_without_other = declared - {"OTRO"}
+        verdict_matches = (
+            declared == {"APPROVE"}
+            if args.veredicto == "APPROVE"
+            else not declared_without_other or args.veredicto in declared_without_other
+        )
+        if not verdict_matches:
+            declared_label = ", ".join(sorted(declared)) if declared else "ninguno"
+            raise RecordError(
+                "veredicto declarado: "
+                f"{declared_label}; veredicto pedido: {args.veredicto}; "
+                "la salida debe declarar la forma "
+                "VEREDICTO: <APPROVE|CHANGES|BLOQUEA>"
+            )
         row = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "event": "ronda",

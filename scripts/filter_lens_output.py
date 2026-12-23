@@ -219,6 +219,71 @@ def classify_verdict(text: str) -> str:
     return "neutral"
 
 
+_DECLARATION_RE = re.compile(
+    r"^[\s#*>_`\-]*(?:VEREDICTO|DECISION)[#*>_`\s]*:",
+    re.IGNORECASE,
+)
+_DECLARATION_TOKEN_RE = re.compile(
+    r"(?<![^\W_])(APPROVE|CHANGES|BLOQUEA)(?![^\W_])",
+    re.IGNORECASE,
+)
+_BARE_VERDICT_RE = re.compile(
+    r"^[\s#*>_`\-]*(APPROVE|CHANGES|BLOQUEA)[\s#*>_`\-]*$",
+    re.IGNORECASE,
+)
+
+
+def declared_verdicts(text: str) -> set[str]:
+    """Extrae el conjunto de veredictos declarados en la salida de una lente.
+
+    Before: ``text`` es la salida completa y puede empezar con BOM, decoracion
+        Markdown o una linea de veredicto desnudo.
+    During: lee lineas que empiezan por ``VEREDICTO:`` o ``DECISION:`` y la
+        primera linea no vacia si es un veredicto desnudo; APPROVE solo cuenta
+        al inicio del valor, mientras CHANGES y BLOQUEA cuentan en cualquier
+        posicion con frontera de token. Si el valor no empieza por ningun token,
+        aporta OTRO ademas de los tokens que pueda contener; sin token, aporta
+        OTRO.
+    After: devuelve un conjunto con APPROVE, CHANGES, BLOQUEA y/o OTRO.
+        LIMITE DECLARADO: no juzga el contenido; un informe multi-ticket con
+        veredictos mezclados no puede registrar APPROVE (un fichero por ticket);
+        una linea citada o plantilla copiada que empiece por VEREDICTO: cuenta;
+        cualquier linea declarante sin token (OTRO), aunque sea prosa, impide
+        registrar APPROVE; la negacion DESPUES de un APPROVE inicial (APPROVE?
+        no) no se interpreta; un veredicto bajo un encabezado sin :, en lista
+        numerada, con Decision acentuada o en otro idioma no se lee; el fichero
+        es editable por quien registra; las filas de loop-round y las ya
+        escritas no se revisan.
+    """
+    normalized = text[1:] if text.startswith("\ufeff") else text
+    lines = normalized.split("\n")
+    lines = [line[:-1] if line.endswith("\r") else line for line in lines]
+    declared: set[str] = set()
+    first_nonempty_seen = False
+    for line in lines:
+        if not first_nonempty_seen and line.strip():
+            first_nonempty_seen = True
+            bare = _BARE_VERDICT_RE.fullmatch(line)
+            if bare:
+                declared.add(bare.group(1).upper())
+                continue
+        match = _DECLARATION_RE.match(line)
+        if not match:
+            continue
+        value = line[match.end() :]
+        value_start = value.lstrip(" \t#*>_`")
+        value_prefix_length = len(value) - len(value_start)
+        tokens = {
+            token.group(1).upper()
+            for token in _DECLARATION_TOKEN_RE.finditer(value)
+            if token.group(1).upper() != "APPROVE"
+            or token.start() == value_prefix_length
+        }
+        first = _DECLARATION_TOKEN_RE.match(value, value_prefix_length)
+        declared.update(tokens if first else tokens | {"OTRO"})
+    return declared
+
+
 _SELF_DECLARED_UTC_RE = re.compile(
     r"^\s*(?:[-*>#\s]*)?(Inicio UTC|Fin UTC)\s*:",
     re.IGNORECASE | re.MULTILINE,

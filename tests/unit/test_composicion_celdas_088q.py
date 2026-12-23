@@ -111,6 +111,7 @@ def _record_candidate(
     output = tmp_path / "lens.txt"
     output.write_text(
         f"Confirmado: la resolucion de nivel aplica segun el registro.\n\n"
+        "VEREDICTO: APPROVE\n\n"
         f"{nonce}\n\n"
         "```cite\npath: scripts/filter_lens_output.py\nline: 1\n"
         'quote: """Filtro de RUIDO sobre la SALIDA de una lente del ensemble (WOT-2026-027o).\n'

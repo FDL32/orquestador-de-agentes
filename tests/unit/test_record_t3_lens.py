@@ -163,7 +163,359 @@ def _scorecard_bytes(project_root: Path) -> bytes | None:
 
 def _substantive_output(nonce: str) -> str:
     """Construye una salida mínima que aporta prosa y conserva el nonce."""
-    return f"Incorrecto: hallazgo sustantivo para {nonce}."
+    return f"Incorrecto: hallazgo sustantivo para {nonce}.\nVEREDICTO: APPROVE"
+
+
+def _matrix_output(
+    nonce: str, declaration: str | None = None, *, first_line_bare: bool = False
+) -> str:
+    """Construye la fixture base comun de la matriz 580a."""
+    prose = f"Fixture base: analisis sustantivo y verificable para {nonce}."
+    if first_line_bare:
+        return f"{declaration}\n{prose}"
+    return prose if declaration is None else f"{prose}\n{declaration}"
+
+
+_M03_FORMS = (
+    ("VEREDICTO: APPROVE", False),
+    ("DECISION: APPROVE", False),
+    ("veredicto: approve", False),
+    ("  VEREDICTO: APPROVE", False),
+    ("## VEREDICTO: APPROVE", False),
+    ("> VEREDICTO: APPROVE", False),
+    ("- VEREDICTO: APPROVE", False),
+    ("- **VEREDICTO:** APPROVE", False),
+    ("> ## VEREDICTO: APPROVE", False),
+    ("* _VEREDICTO_: APPROVE", False),
+    ("## **Veredicto**: approve", False),
+    ("**VEREDICTO:** APPROVE", False),
+    ("VEREDICTO : APPROVE", False),
+    ("VEREDICTO #: APPROVE", False),
+    ("VEREDICTO**: APPROVE", False),
+    ("VEREDICTO>: APPROVE", False),
+    ("VEREDICTO__: APPROVE", False),
+    ("__VEREDICTO__: APPROVE", False),
+    ("`VEREDICTO`: APPROVE", False),
+    ("\ufeffVEREDICTO: APPROVE", True),
+    ("VEREDICTO: **APPROVE**", False),
+    ("APPROVE", True),
+    ("VEREDICTO: _APPROVE_", False),
+    ("\n\napprove", True),
+    ("VEREDICTO: APPROVE\r\n", False),
+    ("approve", True),
+    ("**APPROVE**", True),
+)
+_M03_FORM_IDS = (
+    "veredicto",
+    "decision",
+    "minusculas",
+    "espacios-delante",
+    "hash",
+    "mayor",
+    "guion",
+    "guion-decorado",
+    "mayor-hash",
+    "asterisco-guion-bajo",
+    "hash-asteriscos",
+    "decorado",
+    "espacio-entre",
+    "hash-entre",
+    "asteriscos-entre",
+    "mayor-entre",
+    "guion-bajo-entre",
+    "guion-bajo-delante",
+    "grave",
+    "bom",
+    "valor-decorado",
+    "desnudo-primera-linea",
+    "guion-bajo-no-letra",
+    "blancos-antes-del-desnudo",
+    "crlf",
+    "desnudo-minusculas",
+    "desnudo-decorado",
+)
+
+
+def _m03_content(nonce: str, line: str, first_line_bare: bool) -> str:
+    """Construye una salida m-03, colocando BOM solo al inicio del fichero."""
+    if line.startswith("\ufeff"):
+        return "\ufeff" + _matrix_output(nonce, line[1:], first_line_bare=True)
+    return _matrix_output(nonce, line, first_line_bare=first_line_bare)
+
+
+def test_580a_m01_rechaza_approve_si_declara_changes(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-580a-m01")
+    output = tmp_path / "m01.txt"
+    output.write_text(_matrix_output(nonce, "VEREDICTO: CHANGES"), encoding="utf-8")
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(tmp_path, output, nonce=nonce, veredicto="APPROVE")
+
+    assert result.returncode == 1
+    assert _scorecard_bytes(tmp_path) == before
+    assert "veredicto declarado: CHANGES; veredicto pedido: APPROVE;" in result.stderr
+    assert "veredicto declarado" in result.stderr
+    assert "VEREDICTO: <APPROVE|CHANGES|BLOQUEA>" in result.stderr
+
+
+def test_580a_m01_control_accepts_matching_changes(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-580a-m01-control")
+    output = tmp_path / "m01-control.txt"
+    output.write_text(_matrix_output(nonce, "VEREDICTO: CHANGES"), encoding="utf-8")
+
+    assert _run(tmp_path, output, nonce=nonce, veredicto="CHANGES").returncode == 0
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        None,
+        "VEREDICTO: desconocido",
+        "VEREDICTO: APPROVE\nVEREDICTO: BLOQUEA",
+        "VEREDICTO: APPROVE CHANGES BLOQUEA",
+        "DECISION: CHANGES",
+        "VEREDICTO: APPROVE\nVeredicto: favorable",
+    ],
+    ids=[
+        "sin-linea",
+        "valor-desconocido",
+        "dos-lineas",
+        "plantilla",
+        "decision",
+        "otro",
+    ],
+)
+def test_580a_m02_approve_exige_declaracion_exacta(tmp_path, declaration):
+    nonce = _emit(tmp_path, nonce=f"nonce-580a-m02-{declaration is None}")
+    output = tmp_path / "m02.txt"
+    output.write_text(_matrix_output(nonce, declaration), encoding="utf-8")
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(tmp_path, output, nonce=nonce, veredicto="APPROVE")
+
+    assert result.returncode == 1
+    assert _scorecard_bytes(tmp_path) == before
+    assert "veredicto declarado" in result.stderr
+
+
+def test_580a_m02_control_accepts_only_approve(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-580a-m02-control")
+    output = tmp_path / "m02-control.txt"
+    output.write_text(_matrix_output(nonce, "VEREDICTO: APPROVE"), encoding="utf-8")
+
+    assert _run(tmp_path, output, nonce=nonce, veredicto="APPROVE").returncode == 0
+
+
+def test_580a_m02_non_initial_changes_also_declares_otro(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-580a-m02-otro-changes")
+    output = tmp_path / "m02-otro-changes.txt"
+    output.write_text(
+        _matrix_output(nonce, "VEREDICTO: no hay CHANGES"), encoding="utf-8"
+    )
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(tmp_path, output, nonce=nonce, veredicto="APPROVE")
+
+    assert result.returncode == 1
+    assert _scorecard_bytes(tmp_path) == before
+    assert (
+        "veredicto declarado: CHANGES, OTRO; veredicto pedido: APPROVE;"
+        in result.stderr
+    )
+
+
+@pytest.mark.parametrize("line, first_line_bare", _M03_FORMS, ids=_M03_FORM_IDS)
+def test_580a_m03_lee_todas_las_formas_declaradas(tmp_path, line, first_line_bare):
+    nonce = _emit(tmp_path, nonce=f"nonce-580a-m03-{len(line)}")
+    output = tmp_path / "m03.txt"
+    output.write_text(_m03_content(nonce, line, first_line_bare), encoding="utf-8")
+
+    assert _run(tmp_path, output, nonce=nonce, veredicto="APPROVE").returncode == 0
+
+
+@pytest.mark.parametrize("line, first_line_bare", _M03_FORMS, ids=_M03_FORM_IDS)
+def test_580a_m03_control_rechaza_forms_que_no_son_approve(
+    tmp_path, line, first_line_bare
+):
+    nonce = _emit(tmp_path, nonce=f"nonce-580a-m03-control-{len(line)}")
+    output = tmp_path / "m03-control.txt"
+    changes_line = line.replace("APPROVE", "CHANGES").replace("approve", "changes")
+    output.write_text(
+        _m03_content(nonce, changes_line, first_line_bare), encoding="utf-8"
+    )
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(tmp_path, output, nonce=nonce, veredicto="APPROVE")
+
+    assert result.returncode == 1
+    assert _scorecard_bytes(tmp_path) == before
+    assert "veredicto declarado" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("label", "declaration", "expected_success"),
+    [
+        (
+            "propio",
+            "VEREDICTO: APPROVE\nla ronda anterior dio VEREDICTO: CHANGES",
+            True,
+        ),
+        (
+            "mitad",
+            "la salida menciona VEREDICTO: APPROVE en mitad de linea",
+            False,
+        ),
+        (
+            "separador-no-linea",
+            "la salida menciona\x0bVEREDICTO: APPROVE en mitad de linea",
+            False,
+        ),
+        ("desnudo-posterior", "APPROVE", False),
+    ],
+    ids=["propio", "mitad", "separador-no-linea", "desnudo-posterior"],
+)
+def test_580a_m04_ignora_mencion_a_mitad_y_desnudo_posterior(
+    tmp_path, label, declaration, expected_success
+):
+    nonce = f"nonce-580a-m04-{label}"
+    _emit(tmp_path, nonce=nonce)
+    output = tmp_path / f"m04-{label}.txt"
+    output.write_text(_matrix_output(nonce, declaration), encoding="utf-8")
+    before = _scorecard_bytes(tmp_path)
+    result = _run(tmp_path, output, nonce=nonce, veredicto="APPROVE")
+    assert (result.returncode == 0) is expected_success
+    if expected_success:
+        assert _scorecard_bytes(tmp_path) != before
+    else:
+        assert _scorecard_bytes(tmp_path) == before
+        assert "veredicto declarado" in result.stderr
+
+
+def test_580a_m04_control_accepts_bare_only_on_first_nonempty_line(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-580a-m04-control")
+    output = tmp_path / "m04-control.txt"
+    output.write_text(
+        _matrix_output(nonce, "APPROVE", first_line_bare=True), encoding="utf-8"
+    )
+
+    assert _run(tmp_path, output, nonce=nonce, veredicto="APPROVE").returncode == 0
+
+
+@pytest.mark.parametrize(
+    "declaration, requested, expected_success",
+    [
+        (None, "CHANGES", True),
+        ("Veredicto: favorable", "BLOQUEA", True),
+        ("VEREDICTO: APPROVE", "CHANGES", False),
+        ("VEREDICTO: CHANGES", "BLOQUEA", False),
+    ],
+    ids=["sin-linea", "otro", "approve-vs-changes", "changes-vs-bloquea"],
+)
+def test_580a_m05_changes_y_bloquea_respetan_la_matriz(
+    tmp_path, declaration, requested, expected_success
+):
+    nonce = _emit(tmp_path, nonce=f"nonce-580a-m05-{requested}")
+    output = tmp_path / "m05.txt"
+    output.write_text(_matrix_output(nonce, declaration), encoding="utf-8")
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(tmp_path, output, nonce=nonce, veredicto=requested)
+
+    assert (result.returncode == 0) is expected_success
+    if expected_success:
+        assert _scorecard_bytes(tmp_path) != before
+    else:
+        assert _scorecard_bytes(tmp_path) == before
+        assert "veredicto declarado" in result.stderr
+
+
+def test_580a_m05_control_accepts_matching_changes_and_bloquea(tmp_path):
+    for requested in ("CHANGES", "BLOQUEA"):
+        nonce = _emit(tmp_path, nonce=f"nonce-580a-m05-control-{requested}")
+        output = tmp_path / f"m05-control-{requested}.txt"
+        output.write_text(
+            _matrix_output(nonce, f"VEREDICTO: {requested}"), encoding="utf-8"
+        )
+
+        assert _run(tmp_path, output, nonce=nonce, veredicto=requested).returncode == 0
+
+
+def test_580a_m06_level_rejection_keeps_its_original_cause(
+    tmp_path, monkeypatch, capsys
+):
+    config = json.loads(
+        (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    ba268 = next(
+        item
+        for item in config["asignaciones"]["lentes_p34"]["candidatos"]
+        if item.get("backend_key") == "BA268"
+    )
+    ba268.pop("orden")
+    monkeypatch.setattr(rtl, "_load_config", lambda: config)
+    nonce = _emit(tmp_path, nonce="nonce-580a-m06")
+    output = tmp_path / "m06.txt"
+    output.write_text(_matrix_output(nonce), encoding="utf-8")
+    before = _scorecard_bytes(tmp_path)
+
+    assert rtl.record(_record_args(tmp_path, output, nonce, "BA268")) == 1
+    assert "nivel" in capsys.readouterr().err
+    assert _scorecard_bytes(tmp_path) == before
+
+
+def test_580a_m06_control_reaches_verdict_after_authorized_level(tmp_path, capsys):
+    nonce = _emit(tmp_path, nonce="nonce-580a-m06-control")
+    output = tmp_path / "m06-control.txt"
+    output.write_text(_matrix_output(nonce), encoding="utf-8")
+
+    assert rtl.record(_record_args(tmp_path, output, nonce, "BA273")) == 1
+    assert "veredicto declarado" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "DECISION: cannot APPROVE",
+        "VEREDICTO: NO APPROVE",
+        "VEREDICTO: APPROVED",
+        "VEREDICTO: DISAPPROVE",
+        "VEREDICTO: APPROVED, no APPROVE",
+        "VEREDICTO: APPROVE2",
+        "VEREDICTO APPROVE",
+        "VEREDICTO-: APPROVE",
+        "VEREDICTO: - APPROVE",
+    ],
+    ids=[
+        "negado",
+        "no-approve",
+        "approved",
+        "disapprove",
+        "approved-no-approve",
+        "cifra-pegada",
+        "sin-dos-puntos",
+        "guion-entre",
+        "guion-valor",
+    ],
+)
+def test_580a_m09_no_acepta_approve_negado_o_embebido(tmp_path, declaration):
+    nonce = _emit(tmp_path, nonce=f"nonce-580a-m09-{len(declaration)}")
+    output = tmp_path / "m09.txt"
+    output.write_text(_matrix_output(nonce, declaration), encoding="utf-8")
+    before = _scorecard_bytes(tmp_path)
+
+    result = _run(tmp_path, output, nonce=nonce, veredicto="APPROVE")
+
+    assert result.returncode == 1
+    assert _scorecard_bytes(tmp_path) == before
+    assert "veredicto declarado" in result.stderr
+
+
+def test_580a_m09_control_accepts_plain_approve(tmp_path):
+    nonce = _emit(tmp_path, nonce="nonce-580a-m09-control")
+    output = tmp_path / "m09-control.txt"
+    output.write_text(_matrix_output(nonce, "VEREDICTO: APPROVE"), encoding="utf-8")
+
+    assert _run(tmp_path, output, nonce=nonce, veredicto="APPROVE").returncode == 0
 
 
 def _read_rows(project_root: Path) -> list[dict]:
@@ -296,6 +648,7 @@ def test_record_registers_panel_identity_and_level_receipt(tmp_path):
     output = tmp_path / "lente.txt"
     content = (
         f"Incorrecto: la salida aporta una objecion sustantiva para {nonce}.\n\n"
+        "VEREDICTO: APPROVE\n\n"
         "```cite\npath: scripts/real_module.py\nline: 1\nquote: import os\n```"
     )
     output.write_text(content, encoding="utf-8")
@@ -433,6 +786,7 @@ def test_record_warns_on_self_declared_utc_but_registers(tmp_path):
     output = tmp_path / "lente.txt"
     output.write_text(
         f"Inicio UTC: 2026-12-09T10:00Z\nIncorrecto: hallazgo sustantivo para {nonce}.\n\n"
+        "VEREDICTO: APPROVE\n\n"
         "```cite\npath: scripts/real_module.py\nline: 1\nquote: import os\n```",
         encoding="utf-8",
     )
