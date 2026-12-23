@@ -7,6 +7,7 @@ After: Format tests fail loudly when their fixture is not actually inspected.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -72,20 +73,24 @@ def assert_ruff_reads_fixture(root: Path) -> None:
 def test_fixture_under_excluded_path_is_detected(tmp_path: Path) -> None:
     """Expose the excluded-path false green and verify the barrier detects it.
 
-    Before: The temporary root is under the repository's excluded
-    ``tests/sandbox`` path and has no local Ruff configuration.
+    Before: The fixture is under the excluded ``tests/sandbox`` path of a tree
+    with the repository's Ruff configuration. It is a copy: ``tmp_path`` is
+    outside the repository in a parallel rehearsal (WOT-2026-069k).
     During: Ruff reports no Python files, then the positive helper is required
     to raise instead of accepting that result.
     After: The known false green is documented by a useful failing assertion.
     """
-    write_unformatted_fixture(tmp_path)
-    probe = ruff_format_probe(tmp_path)
+    shutil.copy2(Path(__file__).resolve().parents[2] / "pyproject.toml", tmp_path)
+    excluded = tmp_path / "tests" / "sandbox" / "case"
+    excluded.mkdir(parents=True)
+    write_unformatted_fixture(excluded)
+    probe = ruff_format_probe(excluded)
     output = f"{probe.stdout}\n{probe.stderr}"
 
     assert probe.returncode == 0
     assert "No Python files found" in output
     try:
-        assert_ruff_reads_fixture(tmp_path)
+        assert_ruff_reads_fixture(excluded)
     except AssertionError:
         pass
     else:

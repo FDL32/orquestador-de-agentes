@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import importlib.metadata
 import inspect
 import json
 import subprocess
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -278,6 +281,11 @@ def _serial_dry_run(
     def set_value(name, value):
         monkeypatch.setattr(module, name, value)
 
+    # The real preflight runs the changed tests and writes the canonical
+    # last-preflight.json (WOT-2026-069k, k-11). BASE has no such step.
+    monkeypatch.setattr(
+        module, "emit_suite_preflight_report", lambda *_args: {}, raising=False
+    )
     set_value("RUNTIME_DIR", runtime)
     set_value("LAST_RUN_JSON", last_run)
     set_value("LAST_RUN_LOG", runtime / "last-run.log")
@@ -436,6 +444,277 @@ def _acceptance_registry(**overrides: object) -> dict[str, object]:
     }
     registry.update(overrides)
     return registry
+
+
+def test_extended_acceptance_registry_requires_three_hashed_rehearsals() -> None:
+    payload = _acceptance_registry(
+        modo="loadfile",
+        procesos=4,
+        lista_serie=[],
+        huellas={
+            "tests/conftest.py": "a" * 64,
+            "scripts/run_pytest_safe.py": "b" * 64,
+            "lista_serie": "c" * 64,
+            "pytest_xdist_version": "3.8.0",
+        },
+        medido_en={"sha": "d3dd4e417913", "fecha": "2026-12-22"},
+        ensayos=[
+            {"id": "ensayo-1", "ruta": "ensayo-1.json", "sha256": "e" * 64},
+            {"id": "ensayo-2", "ruta": "ensayo-2.json", "sha256": "f" * 64},
+            {"id": "ensayo-3", "ruta": "ensayo-3.json", "sha256": "0" * 64},
+        ],
+    )
+
+    accepted, reason = rps.validate_shard_acceptance_registry(payload)
+    assert accepted, reason
+
+    payload["ensayos"] = payload["ensayos"][:2]
+    accepted, reason = rps.validate_shard_acceptance_registry(payload)
+    assert not accepted
+    assert "tres" in reason
+
+
+_XDIST_VERSION = importlib.metadata.version("pytest-xdist")
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _trial_measurement(sha: str, *, parallel: bool) -> dict[str, object]:
+    nodeids = ["tests/test_x.py::test_x"]
+    return {
+        "tested_commit_sha": sha,
+        "interpreter_kind": "venv-local",
+        "status": "finished",
+        "exit_code": 0,
+        "passed": 1,
+        "skipped": 0,
+        "failed_count": 0,
+        "errors": 0,
+        "collection_hash": rps.collection_hash(nodeids),
+        "nodeids": nodeids,
+        "statuses": {nodeids[0]: "passed"},
+        "xdist": {
+            "requested": parallel,
+            "requested_value": "4" if parallel else None,
+            "enabled": parallel,
+            "workers": 4 if parallel else None,
+            "dist": "loadfile" if parallel else "serial",
+        },
+    }
+
+
+class _ExtendedAcceptance:
+    """A consistent repository, registry and three trials that a test can mutate."""
+
+    def __init__(self, base: Path) -> None:
+        self.repo = base / "repo"
+        self.path = base / "acceptance" / "registry.json"
+        self.path.parent.mkdir()
+        for name in ("tests/conftest.py", "scripts/run_pytest_safe.py"):
+            (self.repo / name).parent.mkdir(parents=True)
+            (self.repo / name).write_bytes(name.encode())
+        self.pin(f"=={_XDIST_VERSION}")
+        self.payload = _acceptance_registry(
+            modo="loadfile",
+            procesos=4,
+            lista_serie=[],
+            huellas={
+                "tests/conftest.py": _sha256(b"tests/conftest.py"),
+                "scripts/run_pytest_safe.py": _sha256(b"scripts/run_pytest_safe.py"),
+                "lista_serie": _sha256(b"[]"),
+                "pytest_xdist_version": _XDIST_VERSION,
+            },
+            medido_en={"sha": "sha-3", "fecha": "2026-12-22"},
+            ensayos=[{"id": f"e{n}", "ruta": f"e{n}.json"} for n in (1, 2, 3)],
+        )
+        for number in (1, 2, 3):
+            self.trial(number, lambda _artifact: None)
+
+    def pin(self, specifier: str) -> None:
+        (self.repo / "pyproject.toml").write_text(
+            f'[dependency-groups]\ndev = ["pytest", "pytest-xdist{specifier}"]\n',
+            encoding="utf-8",
+        )
+
+    def trial(self, number: int, mutate: Callable[[dict], None]) -> None:
+        """Write one mutated artifact and declare its REAL hash."""
+        artifact = {
+            "serie": _trial_measurement(f"sha-{number}", parallel=False),
+            "paralelo": _trial_measurement(f"sha-{number}", parallel=True),
+            "fugas": [],
+        }
+        mutate(artifact)
+        self.raw_trial(number, json.dumps(artifact).encode())
+
+    def raw_trial(self, number: int, data: bytes) -> None:
+        (self.path.parent / f"e{number}.json").write_bytes(data)
+        self.payload["ensayos"][number - 1]["sha256"] = _sha256(data)
+
+    def verdict(self) -> str:
+        """Load the registry through the production entry point."""
+        self.path.write_text(json.dumps(self.payload), encoding="utf-8")
+        registry, reason, _path = rps._load_shard_acceptance_registry(self.path)
+        assert (registry is not None) == (reason == "ok")
+        return reason
+
+
+@pytest.fixture
+def extended(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _ExtendedAcceptance:
+    acceptance = _ExtendedAcceptance(tmp_path)
+    monkeypatch.setattr(rps, "PROJECT_ROOT", acceptance.repo)
+    return acceptance
+
+
+def test_consistent_extended_registry_is_accepted(
+    extended: _ExtendedAcceptance,
+) -> None:
+    """Positive control: without it every mutant below could fail for free."""
+    assert extended.verdict() == "ok"
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        (
+            lambda x: (x.repo / "tests/conftest.py").write_bytes(b"changed"),
+            "huella divergente: tests/conftest.py",
+        ),
+        (
+            lambda x: (x.repo / "scripts/run_pytest_safe.py").write_bytes(b"changed"),
+            "huella divergente: scripts/run_pytest_safe.py",
+        ),
+        (
+            lambda x: (x.repo / "tests/conftest.py").unlink(),
+            "fichero huellado ilegible: tests/conftest.py",
+        ),
+        (
+            lambda x: x.payload["huellas"].update(lista_serie="c" * 64),
+            "huella divergente: lista_serie",
+        ),
+        (
+            lambda x: x.payload["huellas"].update(pytest_xdist_version="0.0.1"),
+            "huella divergente: pytest-xdist",
+        ),
+        (
+            lambda x: x.payload["huellas"].update(pytest_xdist_version=">=3.6"),
+            "debe ser una version exacta",
+        ),
+    ],
+)
+def test_divergent_fingerprint_rejects_the_registry(
+    mutate, reason: str, extended: _ExtendedAcceptance
+) -> None:
+    mutate(extended)
+    assert reason in extended.verdict()
+
+
+def _set(side: str, field: str, value: object) -> Callable[[dict], None]:
+    return lambda artifact: artifact[side].update({field: value})
+
+
+def _both_sha(value: str) -> Callable[[dict], None]:
+    def mutate(artifact: dict) -> None:
+        artifact["serie"]["tested_commit_sha"] = value
+        artifact["paralelo"]["tested_commit_sha"] = value
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        (lambda a: a.update(fugas=[{"kind": "cwd"}]), "ensayo con fugas"),
+        (lambda a: a.pop("fugas"), "ensayo con fugas"),
+        (lambda a: a.pop("serie"), "ensayo sin mediciones"),
+        (lambda a: a.update(paralelo="e1.json"), "ensayo sin mediciones"),
+        (_set("paralelo", "tested_commit_sha", "other"), "ensayo divergente"),
+        (_set("paralelo", "passed", 0), "ensayo divergente"),
+        (_set("serie", "xdist", {}), "ensayo divergente"),
+        (_both_sha(" "), "SHA serie/paralelo divergente"),
+        (_both_sha("sha-1"), "ensayos no tienen SHA distintos"),
+    ],
+)
+def test_defective_trial_rejects_the_registry(
+    mutate: Callable[[dict], None], reason: str, extended: _ExtendedAcceptance
+) -> None:
+    """The hash is the real one: only the content of the trial is defective."""
+    extended.trial(2, mutate)
+    assert reason in extended.verdict()
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (b"{", "artefacto de ensayo ilegible"),
+        (b"\xff\xfe", "artefacto de ensayo ilegible"),
+        (b"[]", "artefacto de ensayo no es objeto"),
+    ],
+)
+def test_unreadable_trial_rejects_the_registry(
+    data: bytes, reason: str, extended: _ExtendedAcceptance
+) -> None:
+    extended.raw_trial(3, data)
+    assert reason in extended.verdict()
+
+
+def test_trial_must_exist_match_its_hash_and_be_distinct(
+    extended: _ExtendedAcceptance,
+) -> None:
+    trials = extended.payload["ensayos"]
+    artifact = extended.path.parent / "e2.json"
+    original = artifact.read_bytes()
+
+    artifact.write_bytes(original + b"\n")
+    assert "sha256 de ensayo divergente" in extended.verdict()
+    artifact.unlink()
+    assert "artefacto de ensayo ilegible" in extended.verdict()
+    artifact.write_bytes(original)
+    trials[1]["id"] = "e1"
+    assert "ensayos no tienen id distintos" in extended.verdict()
+
+
+@pytest.mark.parametrize("route", ["../e2.json", "/e2.json", "a/../e2.json"])
+def test_unsafe_trial_route_is_rejected(
+    route: str, extended: _ExtendedAcceptance
+) -> None:
+    """Both layers reject it: the schema and the reader that opens the file."""
+    extended.payload["ensayos"][1]["ruta"] = route
+    assert "ruta de ensayo debe ser relativa" in extended.verdict()
+    assert (
+        rps._validate_rehearsal_trials(extended.payload, extended.path)
+        == "ruta de ensayo insegura"
+    )
+
+
+def test_repository_pins_the_installed_xdist() -> None:
+    """Positive control over the real sources, with no version written here."""
+    assert rps._declared_xdist_pin(ROOT) == (_XDIST_VERSION, "ok")
+    assert rps._validate_xdist_version(ROOT, _XDIST_VERSION) is None
+
+
+@pytest.mark.parametrize(
+    "specifier", [">={v}", "~={v}", "=={v},<99", "==3.*", "", "[psutil]>={v}"]
+)
+def test_xdist_range_is_rejected_even_if_the_installed_version_matches(
+    specifier: str, extended: _ExtendedAcceptance
+) -> None:
+    extended.pin(specifier.format(v=_XDIST_VERSION))
+    assert "pytest-xdist sin version exacta" in extended.verdict()
+
+
+def test_xdist_pin_must_exist_and_match_the_installation(
+    extended: _ExtendedAcceptance, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rps.importlib.metadata, "version", lambda _name: "0.0.1")
+    assert "pytest-xdist instalado 0.0.1 difiere" in extended.verdict()
+
+    extended.pin("-other==1.0")  # another distribution, not pytest-xdist
+    assert "no declara pytest-xdist" in extended.verdict()
+
+    (extended.repo / "pyproject.toml").unlink()
+    assert "pyproject.toml ilegible" in extended.verdict()
 
 
 def test_valid_acceptance_registry_allows_shards_past_this_guard(

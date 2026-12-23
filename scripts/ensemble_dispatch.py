@@ -4017,6 +4017,10 @@ def _scorecard_snapshot_rows_attempt(
     active_path: Path, ensemble_dir: Path
 ) -> list[dict]:
     """UN intento del protocolo D11 (cuerpo de `_scorecard_snapshot_rows`)."""
+    # Listar ANTES de leer el activo (WOT-2026-069k): una rotacion entre ambos
+    # pasos cambia el listado final y fuerza el reintento. Al reves, sus filas
+    # salian dos veces si el activo nuevo ya superaba el tamano del leido.
+    archives1 = [p.name for p in _list_scorecard_archives(ensemble_dir)]
     id1 = _active_scorecard_identity(active_path)
     try:
         active_raw = _read_scorecard_source_bytes(active_path) if id1 else b""
@@ -4030,7 +4034,6 @@ def _scorecard_snapshot_rows_attempt(
         if active_raw is not None and id1
         else []
     )
-    archives1 = [p.name for p in _list_scorecard_archives(ensemble_dir)]
     archived_rows: list[dict] = []
     for archive_name in archives1:
         archive_path = ensemble_dir / archive_name
@@ -4132,12 +4135,13 @@ def _scorecard_sha256_unified(project_root: Path) -> str:
 
 def _scorecard_sha256_attempt(active_path: Path, ensemble_dir: Path) -> str:
     """UN intento del sha combinado (cuerpo de `_scorecard_sha256_unified`)."""
+    # Mismo orden que `_scorecard_snapshot_rows_attempt`, por la misma razon.
+    archives1 = [p.name for p in _list_scorecard_archives(ensemble_dir)]
     id1 = _active_scorecard_identity(active_path)
     try:
         active_raw = _read_scorecard_source_bytes(active_path) if id1 else b""
     except FileNotFoundError:
         active_raw = None
-    archives1 = [p.name for p in _list_scorecard_archives(ensemble_dir)]
     archive_raws = [
         _read_scorecard_source_bytes(ensemble_dir / name) for name in archives1
     ]

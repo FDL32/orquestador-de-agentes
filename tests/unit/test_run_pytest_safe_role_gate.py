@@ -51,6 +51,9 @@ def _stub_for_pass_through(mod, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(mod, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(mod, "_PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(mod, "_PROJECT_ROOT_BOOTSTRAP", tmp_path)
+    # Admission log and machine lock: never the real ones (WOT-2026-069k, k-11).
+    monkeypatch.setattr(mod, "RUNTIME_DIR", base)
+    monkeypatch.setattr(mod, "CROSS_WORKTREE_LOCK_DIR", tmp_path / "agent-runtime")
     monkeypatch.setattr(mod, "LAST_RUN_JSON", base / "last-run.json")
     monkeypatch.setattr(mod, "LAST_RUN_LOG", base / "last-run.log")
     monkeypatch.setattr(mod, "RUN_HISTORY_JSONL", base / "run_history.jsonl")
@@ -111,6 +114,9 @@ def test_level_all_proceeds_past_gate_when_role_is_manager(
     code = mod.main()
 
     assert code == 0
+    # The admission was recorded, and in the sandbox: not in the canonical log.
+    log = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    assert (log / "cross_worktree_admission.jsonl").is_file()
 
 
 def test_level_all_proceeds_past_gate_when_turn_file_absent(

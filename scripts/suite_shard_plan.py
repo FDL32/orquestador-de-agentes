@@ -121,7 +121,15 @@ def capture(
         raise CaptureError(f"collect-only failed with exit {result.returncode}{suffix}")
     nodeids = _parse_collect_only(result.stdout)
     if not nodeids:
-        raise CaptureError("collect-only returned no nodeids")
+        output = result.stdout.strip().splitlines()
+        # Exit 0 with output is a format we cannot read, not an empty suite.
+        suffix = (
+            f": unreadable output, {len(output)} lines, starts with "
+            f"{' | '.join(output[:3])[:300]!r}"
+            if output
+            else ""
+        )
+        raise CaptureError(f"collect-only returned no nodeids{suffix}")
     return {
         "head_sha": head,
         "nodeids": nodeids,

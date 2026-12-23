@@ -485,7 +485,9 @@ def test_delivery_hygiene_holds_for_final_tree_after_ruff_checks(tmp_path):
     redirige `UV_CACHE_DIR` a un directorio FUERA del snapshot durante las dos
     invocaciones (misma clase de neutralizacion de entorno que
     `test_unformatted_code_still_blocks`), para que el snapshot pueda seguir
-    excluyendo EXACTAMENTE `.git/` como fija el contrato.
+    excluyendo EXACTAMENTE `.git/` como fija el contrato. Lo mismo con
+    `RUFF_CACHE_DIR` (WOT-2026-069k): en el ensayo paralelo el fixture cuelga
+    fuera del motor, ruff no hereda su raiz y crearia `.ruff_cache` dentro.
 
     MUTACION: retirar `--isolated` del cmd de `run_ruff_check` -> .venv/uv.lock
     aparecen DESPUES de que la higiene midio -> snapshot_b != snapshot_a -> cae.
@@ -500,7 +502,11 @@ def test_delivery_hygiene_holds_for_final_tree_after_ruff_checks(tmp_path):
     ultima_cache = tmp_path.parent / f"{tmp_path.name}-uvcache"
 
     snapshot_a = _snapshot_tree(tmp_path)
-    with patch.dict(os.environ, {"UV_CACHE_DIR": str(ultima_cache)}):
+    caches = {
+        "UV_CACHE_DIR": str(ultima_cache),
+        "RUFF_CACHE_DIR": str(tmp_path.parent / f"{tmp_path.name}-ruffcache"),
+    }
+    with patch.dict(os.environ, caches):
         pc_module.run_ruff_check(tmp_path)
         pc_module.run_ruff_format_check(tmp_path)
     snapshot_b = _snapshot_tree(tmp_path)

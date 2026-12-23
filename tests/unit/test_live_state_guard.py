@@ -46,14 +46,23 @@ def _run_child_probe(mode: str, script_path: Path) -> subprocess.CompletedProces
     """Run a tiny pytest child with the requested guard mode.
 
     Before: ``script_path`` contains one test that writes under ``~/.codex``.
-    During: execute the real pytest configuration in this repository.
+    During: execute the real pytest configuration in this repository. In a
+        serial run the script is inside it and pytest finds ``tests/conftest.py``
+        by ascent; under parallel isolation ``tmp_path`` is outside
+        (WOT-2026-069k), so the same conftest is loaded explicitly. Without it
+        the child would run with no guard at all.
     After: return the child's stdout/stderr and real return code.
     """
+    outside_repo: list[str] = []
+    if guard.PROJECT_ROOT not in script_path.resolve().parents:
+        outside_repo = ["--rootdir", str(guard.PROJECT_ROOT), "-p", "tests.conftest"]
+        outside_repo += ["-c", str(guard.PROJECT_ROOT / "pytest.ini")]
     return subprocess.run(
         [
             sys.executable,
             "-m",
             "pytest",
+            *outside_repo,
             str(script_path),
             "-q",
             "--override-ini",

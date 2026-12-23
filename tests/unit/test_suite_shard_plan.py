@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -188,3 +189,33 @@ def test_capture_rejects_collect_failure(
     monkeypatch.setattr(sp.subprocess, "run", lambda *args, **kwargs: Result())
     with pytest.raises(sp.CaptureError, match="collect-only"):
         sp.capture(tmp_path, ["-m", "not eval", "tests"])
+
+
+@pytest.mark.parametrize(
+    ("stdout", "message"),
+    [
+        ("", "collect-only returned no nodeids"),
+        (
+            "tests/test_x.py: 2\n",
+            "collect-only returned no nodeids: unreadable output, 1 lines, "
+            "starts with 'tests/test_x.py: 2'",
+        ),
+    ],
+    # The shard tests run this file: its nodeids must survive a JUnit round trip.
+    ids=["empty", "unreadable"],
+)
+def test_unreadable_collection_is_not_reported_as_an_empty_one(
+    stdout: str, message: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Exit 0 without nodeids must show what pytest printed."""
+
+    def fake_run(command, **_kwargs):
+        output = "abc123\n" if command[0] == "git" else stdout
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+
+    with pytest.raises(sp.CaptureError) as error:
+        sp.capture(tmp_path, ["tests"])
+
+    assert str(error.value) == message

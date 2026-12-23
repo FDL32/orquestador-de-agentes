@@ -21,10 +21,12 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import importlib.metadata
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -137,6 +139,8 @@ class ShardAcceptanceRegistry:
     protocol: str
     parallel_files: tuple[str, ...]
     guarantees: frozenset[str]
+    mode: str | None = None
+    processes: int | None = None
 
 
 def shard_acceptance_registry_path(path: str | Path | None = None) -> Path:
@@ -205,6 +209,224 @@ def _validate_acceptance_lane(payload: dict) -> tuple[bool, str]:
     return True, "ok"
 
 
+_EXACT_VERSION = re.compile(r"\d+(?:\.\d+)+")
+
+
+def _declared_xdist_pin(root: Path) -> tuple[str | None, str]:
+    """Read the exact pytest-xdist version that ``pyproject.toml`` pins.
+
+    Before: ``root`` is the repository whose dependencies are being accepted.
+    During: look at every requirement list (project, extras, dependency groups)
+        and accept only one ``==X.Y.Z``. A range is rejected even when the
+        installed version satisfies it: the next sync could change it.
+    After: return ``(version, "ok")`` or ``(None, reason)``.
+    """
+    try:
+        try:  # stdlib on 3.11+; the motor supports 3.10 via the tomli dep.
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib  # type: ignore[no-redef]
+        text = (Path(root) / "pyproject.toml").read_text(encoding="utf-8")
+        data = tomllib.loads(text)
+    except (ImportError, OSError, ValueError):
+        return None, "pyproject.toml ilegible"
+    project = data.get("project", {})
+    groups = [
+        project.get("dependencies", []),
+        *project.get("optional-dependencies", {}).values(),
+        *data.get("dependency-groups", {}).values(),
+    ]
+    specifiers: set[str] = set()
+    for requirement in (item for group in groups for item in group):
+        match = re.match(r"(?i)pytest[-_.]xdist(?![\w.-])(.*)", str(requirement))
+        if match:
+            extras_free = re.sub(r"^\s*\[[^\]]*\]", "", match.group(1))
+            specifiers.add(extras_free.split(";", 1)[0].strip())
+    if not specifiers:
+        return None, "pyproject.toml no declara pytest-xdist"
+    pins = {
+        value[2:].strip()
+        for value in specifiers
+        if value.startswith("==") and _EXACT_VERSION.fullmatch(value[2:].strip())
+    }
+    if len(specifiers) != 1 or len(pins) != 1:
+        return None, (
+            "pytest-xdist sin version exacta en pyproject.toml: "
+            + ", ".join(sorted(value or "<sin especificador>" for value in specifiers))
+        )
+    return pins.pop(), "ok"
+
+
+def _validate_extended_acceptance_registry(payload: dict) -> tuple[bool, str]:  # noqa: C901
+    """Validate WOT-2026-069k rehearsal provenance fields."""
+    if "modo" not in payload:
+        return True, "ok"
+    mode = payload.get("modo")
+    if mode not in {"loadfile", "dos_sesiones"}:
+        return False, "modo no soportado"
+    processes = payload.get("procesos")
+    if not isinstance(processes, int) or isinstance(processes, bool) or processes < 2:
+        return False, "procesos debe ser un entero >= 2"
+    serial_files = payload.get("lista_serie")
+    if not isinstance(serial_files, list) or not all(
+        isinstance(value, str) for value in serial_files
+    ):
+        return False, "lista_serie ausente o invalida"
+    if mode == "loadfile" and serial_files:
+        return False, "lista_serie debe estar vacia en modo loadfile"
+    fingerprints = payload.get("huellas")
+    if not isinstance(fingerprints, dict):
+        return False, "huellas ausentes o invalidas"
+    for key in ("tests/conftest.py", "scripts/run_pytest_safe.py", "lista_serie"):
+        value = fingerprints.get(key)
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            return False, f"huella sha256 invalida: {key}"
+    # Only the shape: the value is contrasted with pyproject.toml and with the
+    # installed distribution by _validate_current_extended_fingerprints.
+    xdist_version = fingerprints.get("pytest_xdist_version")
+    if not isinstance(xdist_version, str) or not _EXACT_VERSION.fullmatch(
+        xdist_version
+    ):
+        return False, "huella pytest_xdist_version debe ser una version exacta"
+    measured = payload.get("medido_en")
+    if not isinstance(measured, dict) or not isinstance(measured.get("sha"), str):
+        return False, "medido_en debe declarar sha"
+    if not isinstance(measured.get("fecha"), str) or not measured["fecha"].strip():
+        return False, "medido_en debe declarar fecha"
+    trials = payload.get("ensayos")
+    if not isinstance(trials, list) or len(trials) != 3:
+        return False, "ensayos requiere tres cierres"
+    for trial in trials:
+        if not isinstance(trial, dict):
+            return False, "ensayo invalido"
+        if not isinstance(trial.get("id"), str) or not trial["id"].strip():
+            return False, "ensayo sin id"
+        route = trial.get("ruta")
+        if not isinstance(route, str) or _normalise_test_file(route) is None:
+            return False, "ruta de ensayo debe ser relativa"
+        digest = trial.get("sha256")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return False, "sha256 de ensayo invalido"
+    return True, "ok"
+
+
+def _validate_rehearsal_trials(payload: dict, registry_path: Path) -> str | None:  # noqa: C901
+    """Verify three hashed serial/parallel trial artifacts."""
+    if "modo" not in payload:
+        return None
+    try:
+        from scripts.compare_suite_measurements import compare_measurements
+
+        trial_ids: set[str] = set()
+        trial_shas: set[str] = set()
+        for trial in payload["ensayos"]:
+            route = Path(str(trial["ruta"]))
+            if route.is_absolute() or any(part == ".." for part in route.parts):
+                return "ruta de ensayo insegura"
+            base = registry_path.parent.resolve()
+            artifact_path = (base / route).resolve()
+            # Also catches drive-relative routes and links, which carry no "..".
+            if base not in artifact_path.parents:
+                return "ruta de ensayo insegura"
+            artifact_bytes = artifact_path.read_bytes()
+            if hashlib.sha256(artifact_bytes).hexdigest() != trial["sha256"]:
+                return "sha256 de ensayo divergente"
+            artifact = json.loads(artifact_bytes.decode("utf-8"))
+            if not isinstance(artifact, dict):
+                return "artefacto de ensayo no es objeto"
+            if artifact.get("fugas") != []:
+                return "ensayo con fugas"
+            serial, parallel = artifact.get("serie"), artifact.get("paralelo")
+            # A string would be loaded as a path: evidence outside the hash.
+            if not isinstance(serial, dict) or not isinstance(parallel, dict):
+                return "ensayo sin mediciones serie/paralelo"
+            reasons = compare_measurements(
+                serial,
+                parallel,
+                declared_parallel=(int(payload["procesos"]), "loadfile"),
+            )
+            if reasons:
+                return "ensayo divergente"
+            serial_sha = serial.get("tested_commit_sha")
+            parallel_sha = parallel.get("tested_commit_sha")
+            if (
+                not isinstance(serial_sha, str)
+                or not serial_sha.strip()
+                or not isinstance(parallel_sha, str)
+                or not parallel_sha.strip()
+                or serial_sha != parallel_sha
+            ):
+                return "SHA serie/paralelo divergente"
+            trial_ids.add(str(trial["id"]))
+            trial_shas.add(serial_sha)
+        if len(trial_ids) != 3:
+            return "ensayos no tienen id distintos"
+        if len(trial_shas) != 3:
+            return "ensayos no tienen SHA distintos"
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        return "artefacto de ensayo ilegible"
+    return None
+
+
+def _validate_xdist_version(root: Path, declared: object) -> str | None:
+    """Require one same version in the pin, the installation and the registry.
+
+    Before: ``declared`` is the fingerprint of the acceptance registry.
+    During: read the pin of ``root`` first, so a range fails on its own.
+    After: return ``None`` or the first source that disagrees.
+    """
+    pin, pin_reason = _declared_xdist_pin(root)
+    if pin is None:
+        return pin_reason
+    try:
+        installed = importlib.metadata.version("pytest-xdist")
+    except importlib.metadata.PackageNotFoundError:
+        return "pytest-xdist no esta instalado"
+    if installed != pin:
+        return f"pytest-xdist instalado {installed} difiere del pin {pin}"
+    if declared != pin:
+        return "huella divergente: pytest-xdist"
+    return None
+
+
+def _validate_current_extended_fingerprints(payload: dict) -> str | None:
+    """Require extended acceptance fingerprints to match this repository.
+
+    Before: ``payload`` has passed the structural extended-registry checks.
+    During: hashes the two guarded source files and the canonical serial lane,
+        and requires one same pytest-xdist version in ``pyproject.toml`` (exact
+        pin), in the installed distribution and in the registry.
+    After: returns ``None`` only when every fingerprint matches the current
+        tree and dependency version.
+    """
+    fingerprints = payload.get("huellas")
+    if not isinstance(fingerprints, dict):
+        return "huellas ausentes o invalidas"
+    root = Path(PROJECT_ROOT).resolve()
+    for relative in ("tests/conftest.py", "scripts/run_pytest_safe.py"):
+        target = root / relative
+        try:
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        except OSError:
+            return f"fichero huellado ilegible: {relative}"
+        if digest != fingerprints.get(relative):
+            return f"huella divergente: {relative}"
+
+    serial_files = payload.get("lista_serie")
+    if not isinstance(serial_files, list) or not all(
+        isinstance(value, str) for value in serial_files
+    ):
+        return "lista_serie ausente o invalida"
+    serial_payload = json.dumps(
+        sorted(serial_files), ensure_ascii=False, separators=(",", ":")
+    )
+    serial_digest = hashlib.sha256(serial_payload.encode("utf-8")).hexdigest()
+    if serial_digest != fingerprints.get("lista_serie"):
+        return "huella divergente: lista_serie"
+
+    return _validate_xdist_version(root, fingerprints.get("pytest_xdist_version"))
+
+
 def validate_shard_acceptance_registry(payload: object) -> tuple[bool, str]:
     """Validate the versioned six-guarantee acceptance schema.
 
@@ -225,7 +447,11 @@ def validate_shard_acceptance_registry(payload: object) -> tuple[bool, str]:
     valid, reason = _validate_acceptance_guarantees(payload)
     if not valid:
         return False, reason
-    return _validate_acceptance_lane(payload)
+    valid, reason = _validate_acceptance_lane(payload)
+    if not valid:
+        return False, reason
+
+    return _validate_extended_acceptance_registry(payload)
 
 
 def _load_shard_acceptance_registry(
@@ -243,6 +469,13 @@ def _load_shard_acceptance_registry(
     valid, reason = validate_shard_acceptance_registry(raw)
     if not valid:
         return None, f"invalido ({reason})", registry_path
+    if "modo" in raw:
+        fingerprint_error = _validate_current_extended_fingerprints(raw)
+        if fingerprint_error:
+            return None, f"invalido ({fingerprint_error})", registry_path
+    trial_error = _validate_rehearsal_trials(raw, registry_path)
+    if trial_error:
+        return None, f"invalido ({trial_error})", registry_path
     lane = tuple(_normalise_test_file(item) for item in raw["parallel_lane"])
     return (
         ShardAcceptanceRegistry(
@@ -251,6 +484,8 @@ def _load_shard_acceptance_registry(
             protocol=raw["protocol"],
             parallel_files=lane,
             guarantees=frozenset(raw["guarantees"]),
+            mode=raw.get("modo"),
+            processes=raw.get("procesos"),
         ),
         "ok",
         registry_path,
@@ -1625,6 +1860,20 @@ def _collect_verdict_env() -> dict[str, str | bool | None]:
     return snapshot
 
 
+def _external_test_runtime_root() -> Path:
+    """Mirror the sandbox root that ``tests/conftest`` will use in the child.
+
+    Before: the environment probe needs a path-length estimate for ``tmp_path``.
+    During: apply the conftest rule without importing pytest fixtures here.
+    After: return the root inside ``PYTEST_SAFE_REHEARSAL_ROOT`` for a
+        rehearsal, or the historical in-repository path for a serial run.
+    """
+    rehearsal_root = os.environ.get("PYTEST_SAFE_REHEARSAL_ROOT", "").strip()
+    if rehearsal_root:
+        return Path(rehearsal_root).resolve() / "sandbox" / "test_runtime"
+    return _PROJECT_ROOT / "tests" / "sandbox" / "test_runtime"
+
+
 def _collect_environment() -> dict:
     """Collect a snapshot of the machine environment at startup.
 
@@ -1683,14 +1932,7 @@ def _collect_environment() -> dict:
         "probe_errors": all_errors if all_errors else [],
         "cwd_chars": len(str(Path.cwd())),
         "tmp_base_chars": len(
-            str(
-                _PROJECT_ROOT
-                / "tests"
-                / "sandbox"
-                / "test_runtime"
-                / f"session_{os.getpid()}"
-                / "factory"
-            )
+            str(_external_test_runtime_root() / f"session_{os.getpid()}" / "factory")
         ),
     }
 
@@ -2667,6 +2909,43 @@ def select_test_runner(
     return command, "unittest"
 
 
+def _xdist_measurement_from_command(command: Iterable[object]) -> dict[str, object]:
+    """Derive the xdist regime from the command actually handed to pytest.
+
+    Before: ``command`` is the fully assembled child command from
+        :func:`select_test_runner`.
+    During: parse ``-n``/``--numprocesses`` and ``--dist`` in their split or
+        equals forms without consulting a requested-options constant.
+    After: return the regime that the measurement can prove from the launch
+        line; a missing ``-n`` is therefore serial rather than claimed as
+        parallel.
+    """
+    tokens = [str(value) for value in command]
+    requested_value: str | None = None
+    dist = "serial"
+    for index, option in enumerate(tokens):
+        if option in {"-n", "--numprocesses"} and index + 1 < len(tokens):
+            requested_value = tokens[index + 1]
+        elif option.startswith("--numprocesses="):
+            requested_value = option.split("=", 1)[1]
+        elif option == "--dist" and index + 1 < len(tokens):
+            dist = tokens[index + 1]
+        elif option.startswith("--dist="):
+            dist = option.split("=", 1)[1]
+    workers: int | None
+    try:
+        workers = int(requested_value) if requested_value is not None else None
+    except (TypeError, ValueError):
+        workers = None
+    return {
+        "requested": requested_value is not None,
+        "requested_value": requested_value,
+        "enabled": workers is not None and workers >= 2,
+        "workers": workers,
+        "dist": dist,
+    }
+
+
 def _print_console_safe(line: str) -> None:
     """Print one line; a console that cannot encode it gets an ASCII rendering."""
     try:
@@ -2675,8 +2954,39 @@ def _print_console_safe(line: str) -> None:
         print(line.encode("ascii", "replace").decode("ascii"))
 
 
+def _terminate_process_tree(process: subprocess.Popen) -> None:
+    """Terminate a pytest process and all descendants without touching siblings.
+
+    Before: ``process`` is the coordinator child launched for one runner
+        invocation.
+    During: use the platform process-tree primitive and then wait briefly for
+        the coordinator to exit.
+    After: no descendant of ``process.pid`` is intentionally left alive; all
+        failures are contained so cancellation can still return its evidence.
+    """
+    try:
+        if os.name == "nt":
+            subprocess.run(  # noqa: S603
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],  # noqa: S607
+                capture_output=True,
+                check=False,
+            )
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        with contextlib.suppress(Exception):
+            process.terminate()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        process.wait(timeout=10)
+
+
 def stream_pytest(  # noqa: C901
     command: list[str],
+    *,
+    log_path: Path | None = None,
+    env_overrides: dict[str, str] | None = None,
+    cwd: Path | None = None,
+    terminate_tree: bool = False,
 ) -> tuple[int, list[str], list[str], bool]:
     """Run pytest, stream output, and return (returncode, failed_test_ids,
     error_test_ids, timed_out).
@@ -2700,6 +3010,8 @@ def stream_pytest(  # noqa: C901
 
     # Ensure .agent is in PYTHONPATH for the subprocess
     env = _git_env_without_repo_identity()
+    if env_overrides:
+        env.update(env_overrides)
     # governance loop UNI-7 (2026-10-21): PYTHONUTF8=1 inherited from the
     # parent forces UTF-8 as the default text encoding for every subprocess
     # the pytest child spawns (e.g. a test decoding `tasklist`/PowerShell
@@ -2734,7 +3046,7 @@ def stream_pytest(  # noqa: C901
 
     process = subprocess.Popen(  # noqa: S603
         command,
-        cwd=PROJECT_ROOT,
+        cwd=cwd or PROJECT_ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -2765,7 +3077,10 @@ def stream_pytest(  # noqa: C901
             stdout_output, _ = process.communicate(timeout=_max_runtime)
         except subprocess.TimeoutExpired:
             timed_out = True
-            process.terminate()
+            if terminate_tree:
+                _terminate_process_tree(process)
+            else:
+                process.terminate()
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -2801,7 +3116,10 @@ def stream_pytest(  # noqa: C901
         for line in _cap_durations_table_echo(all_lines):
             _print_console_safe(line)
     except KeyboardInterrupt:
-        process.terminate()
+        if terminate_tree:
+            _terminate_process_tree(process)
+        else:
+            process.terminate()
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -2809,7 +3127,7 @@ def stream_pytest(  # noqa: C901
             process.wait(timeout=5)
         raise
     finally:
-        LAST_RUN_LOG.write_text("\n".join(lines), encoding="utf-8")
+        (log_path or LAST_RUN_LOG).write_text("\n".join(lines), encoding="utf-8")
 
     failed_ids: list[str] = []
     for line in lines:
@@ -3743,6 +4061,14 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--parallel-rehearsal",
+        action="store_true",
+        help=(
+            "Ejecuta el ensayo paralelo aislado de la suite all con 4 workers "
+            "loadfile; no escribe artefactos canonicos."
+        ),
+    )
+    parser.add_argument(
         "--shards",
         type=int,
         default=1,
@@ -4355,6 +4681,42 @@ def normalize_pytest_args(raw_args: list[str], level: str) -> list[str]:
     return args
 
 
+def _without_verbosity(pytest_args: list[str]) -> list[str]:
+    """Drop the inherited verbosity flags of a pytest command line.
+
+    Before: ``pytest_args`` are normalized gate arguments.
+    During: remove ``-q``/``-v`` in any repetition and their long forms; every
+        other argument, including option values, keeps its place.
+    After: return a new list; the caller's arguments are untouched.
+    """
+    kept: list[str] = []
+    skip_value = False
+    for arg in pytest_args:
+        if skip_value:
+            skip_value = False
+        elif arg == "--verbosity":
+            skip_value = True
+        elif not re.fullmatch(r"-[qv]+|--quiet|--verbose|--verbosity=.*", arg):
+            kept.append(arg)
+    return kept
+
+
+def _capture_collection(
+    project_root: Path, pytest_args: list[str], *, interpreter: str
+) -> dict[str, object]:
+    """Capture the live collection of the gate, whatever its verbosity.
+
+    WOT-2026-069k. Before: ``pytest_args`` are the arguments of the real run,
+        whose defaults already carry ``-q``.
+    During: the planner adds its own ``-q``. Two of them make pytest print
+        ``file: count`` instead of nodeids, so the inherited ones are dropped.
+    After: return the planner's capture, or let its ``CaptureError`` through.
+    """
+    return _capture_shard_collection(
+        project_root, _without_verbosity(pytest_args), interpreter=interpreter
+    )
+
+
 def collection_hash(nodeids: Iterable[str]) -> str:
     """Return the canonical collection identity used by shard seals.
 
@@ -4795,7 +5157,11 @@ def _run_shard_child(
         project_root=project_root,
     )
     environment = _git_env_without_repo_identity()
+    system_temp = Path(
+        os.environ.get("TEMP", os.environ.get("TMP", tempfile.gettempdir()))
+    ).resolve()
     environment.update(shard_child_environment(paths, project_root))
+    environment["PYTEST_SAFE_SYSTEM_TEMP"] = str(system_temp)
     inherited_pythonpath = os.environ.get("PYTHONPATH")
     if inherited_pythonpath:
         environment["PYTHONPATH"] = (
@@ -5006,7 +5372,7 @@ def _run_shards_calibration(args) -> int:
         lane = load_shard_lane(lane_path)
         pytest_args, focal_reason, args_mode, project_root = _prepare_shard_inputs(args)
         interpreter = resolve_test_interpreter()
-        collection = _capture_shard_collection(
+        collection = _capture_collection(
             Path(project_root), pytest_args, interpreter=interpreter
         )
         plans = _build_shard_plans(collection, lane, max(args.shards, 2))
@@ -5115,7 +5481,7 @@ def _run_shard_coordinator(args, acceptance: ShardAcceptanceRegistry) -> int:
     artifact_dir: Path | None = None
     try:
         artifact_dir = _shard_artifact_dir()
-        collection = _capture_shard_collection(
+        collection = _capture_collection(
             Path(project_root), pytest_args, interpreter=interpreter
         )
         plans = _build_shard_plans(collection, acceptance.parallel_files, args.shards)
@@ -5174,6 +5540,359 @@ def _run_shard_coordinator(args, acceptance: ShardAcceptanceRegistry) -> int:
         remove_tree(run_dir)
         release_lock()
         release_cross_worktree_lock()
+
+
+def _rehearsal_artifact_root() -> Path:
+    """Create the isolated artifact root for one parallel rehearsal.
+
+    Before: the caller has validated the rehearsal-only CLI contract.
+    During: create one unique directory below ``.agent/runtime`` and reserve
+        an audit lock owned by this process.
+    After: return the directory; no canonical pytest-safe artifact is touched.
+    """
+    root = Path(RUNTIME_DIR).resolve().parent / "pytest-rehearsal"
+    root.mkdir(parents=True, exist_ok=True)
+    run_id = (
+        f"run-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')}-{os.getpid()}"
+    )
+    directory = root / run_id
+    directory.mkdir()
+    write_json(
+        directory / "rehearsal.lock",
+        {"pid": os.getpid(), "started_at": iso_now(), "run_id": run_id},
+        fsync=True,
+    )
+    return directory
+
+
+def _create_rehearsal_sandbox_root() -> Path:
+    """Create the per-run sandbox root of a rehearsal, outside the repository.
+
+    Before: the evidence directory lives under ``.agent/runtime``, inside the
+        repository, so it cannot host the sandboxes (``tests/conftest`` rejects
+        a root that a test walking the tree could read).
+    During: remove the roots of dead rehearsals of this checkout, then create
+        one named after this process and a random token.
+    After: return the new directory; the caller removes it when the run ends.
+    """
+    key = hashlib.sha256(str(_PROJECT_ROOT).encode("utf-8")).hexdigest()[:10]
+    base = Path(os.environ.get("TEMP", tempfile.gettempdir())).resolve()
+    base = base / f"orq-rehearsal-{key}"
+    base.mkdir(parents=True, exist_ok=True)
+    for stale in base.iterdir():
+        owner = stale.name.split("-", 1)[0]
+        if owner.isdigit() and not is_pid_running(int(owner)):
+            _remove_rehearsal_sandbox_root(stale)
+    root = base / f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    root.mkdir()
+    return root
+
+
+def _remove_rehearsal_sandbox_root(root: Path) -> None:
+    """Remove a sandbox root, clearing the read-only bit git sets on objects."""
+
+    def _clear_readonly(func, path, _exc) -> None:
+        with contextlib.suppress(OSError):
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+
+    shutil.rmtree(root, onerror=_clear_readonly)
+
+
+def _rehearsal_sandbox_mismatches(
+    directory: Path, sandbox_root: Path
+) -> list[dict[str, object]]:
+    """Return the processes whose sandbox was not under the rehearsal root.
+
+    Before: every process of the rehearsal has written its state report.
+    During: compare the root each process says it used, not the one requested.
+    After: a non-empty list means the run is not evidence of isolation.
+    """
+    mismatches: list[dict[str, object]] = []
+    for path in sorted(directory.glob("state-*.json")):
+        try:
+            used = json.loads(path.read_text(encoding="utf-8")).get("runtime_root")
+        except (OSError, UnicodeError, ValueError, AttributeError):
+            continue  # already reported as unreadable by _rehearsal_leaks
+        if not isinstance(used, str) or sandbox_root not in Path(used).parents:
+            mismatches.append(
+                {"kind": "sandbox_root", "report": path.name, "observed": used}
+            )
+    return mismatches
+
+
+def _rehearsal_live_lock(path: Path) -> bool:
+    """Read one canonical lock and report whether its owner is alive."""
+    try:
+        payload = read_json(path)
+        return is_pid_running(int(payload.get("pid", 0) or 0))
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+
+def _wait_for_rehearsal_admission(wait_lock: int | None) -> int | None:
+    """Reject or wait for live canonical locks without writing canonical state.
+
+    Before: ``wait_lock`` is the caller's explicit wait budget.
+    During: inspect only the existing pytest-safe and cross-worktree locks.
+    After: return ``None`` when the rehearsal may proceed, otherwise the
+        canonical temporary-failure exit code.
+    """
+    deadline = None if wait_lock is None else time.monotonic() + max(wait_lock, 0)
+    while True:
+        blockers = [
+            path
+            for path in (Path(LOCK_FILE), Path(CROSS_WORKTREE_LOCK_FILE))
+            if path.exists() and _rehearsal_live_lock(path)
+        ]
+        if not blockers:
+            return None
+        if deadline is None or time.monotonic() >= deadline:
+            print(
+                "[pytest-safe] FALLO CERRADO: ensayo bloqueado por lock vivo: "
+                + ", ".join(str(path) for path in blockers),
+                file=sys.stderr,
+            )
+            return EX_TEMPFAIL
+        time.sleep(min(10.0, max(0.1, deadline - time.monotonic())))
+
+
+def _canonical_runtime_files() -> dict[str, tuple[int, int]]:
+    """Return size and mtime of every file under the canonical pytest-safe."""
+    root = Path(RUNTIME_DIR).resolve()
+    files: dict[str, tuple[int, int]] = {}
+    for folder, _folders, names in os.walk(root):
+        for path in (Path(folder) / name for name in names):
+            with contextlib.suppress(OSError):  # removed between walk and stat
+                info = path.stat()
+                key = path.relative_to(root).as_posix()
+                files[key] = (info.st_size, info.st_mtime_ns)
+    return files
+
+
+def _canonical_runtime_writes(
+    before: dict[str, tuple[int, int]],
+) -> list[dict[str, object]]:
+    """Report every canonical pytest-safe file touched since ``before``.
+
+    WOT-2026-069k. Before: the snapshot was taken before the first child.
+    During: compare the WHOLE directory, not a list of known names, so a child
+        that lost its rehearsal environment is caught whatever it writes.
+    After: a non-empty list makes the rehearsal fail. A canonical run started
+        meanwhile in this checkout is reported too: it contended with it.
+    """
+    after = _canonical_runtime_files()
+    return [
+        {"kind": "canonical_runtime_write", "path": name}
+        for name in sorted(before.keys() | after.keys())
+        if before.get(name) != after.get(name)
+    ]
+
+
+def _rehearsal_evidence(directory: Path, field: str) -> list[dict[str, object]]:
+    """Collect the xdist inheritance attempts of every state report.
+
+    Before: the processes of the rehearsal have written their reports.
+    During: add the report name to each ``nodeid``/``variables`` record.
+    After: return evidence, not leaks: the attempt was cut before the child
+        started. Reports without the field are leaks (:func:`_rehearsal_leaks`).
+    """
+    attempts: list[dict[str, object]] = []
+    for path in sorted(directory.glob("state-*.json")):
+        try:
+            values = json.loads(path.read_text(encoding="utf-8")).get(field)
+        except (OSError, UnicodeError, ValueError, AttributeError):
+            continue  # already reported as unreadable by _rehearsal_leaks
+        if isinstance(values, list):
+            attempts.extend(
+                {"report": path.name, **value}
+                for value in values
+                if isinstance(value, dict)
+            )
+    return attempts
+
+
+def _rehearsal_leaks(directory: Path) -> list[dict[str, object]]:  # noqa: C901
+    """Aggregate per-process leak reports emitted by conftest."""
+    leaks: list[dict[str, object]] = []
+    reports = sorted(directory.glob("state-*.json"))
+    roles: set[str] = set()
+    for path in reports:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            leaks.append({"report": str(path), "kind": "unreadable"})
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("process_role"), str):
+            roles.add(payload["process_role"])
+        if not isinstance(payload, dict) or not isinstance(
+            payload.get("xdist_inherit_attempts"), list
+        ):
+            leaks.append({"report": path.name, "kind": "missing_xdist_evidence"})
+        for record in payload.get("tests", []) if isinstance(payload, dict) else []:
+            if not isinstance(record, dict):
+                continue
+            for leak in record.get("leaks", []):
+                if isinstance(leak, dict):
+                    leaks.append(  # noqa: PERF401 - add report attribution
+                        {
+                            "report": path.name,
+                            "nodeid": record.get("nodeid"),
+                            **leak,
+                        }
+                    )
+    if "controller" not in roles:
+        leaks.append({"kind": "missing_state_report", "process_role": "controller"})
+    if "worker" not in roles:
+        leaks.append({"kind": "missing_state_report", "process_role": "worker"})
+    return leaks
+
+
+def _run_parallel_rehearsal(args) -> int:
+    """Run the four-worker loadfile rehearsal without canonical side effects.
+
+    Before: ``--parallel-rehearsal`` has been parsed and its incompatible
+        options have been rejected before any lock or runtime write.
+    During: collect the canonical all-level nodeids, execute them with exactly
+        four xdist workers and ``loadfile``, and write all evidence below the
+        rehearsal run directory.
+    After: return pytest's result code (or a fail-closed diagnostic code). Any
+        file written under the canonical ``pytest-safe`` meanwhile is a leak.
+    """
+    if args.level != "all":
+        print("--parallel-rehearsal requiere --level all", file=sys.stderr)
+        return 2
+    if args.shards != 1 or args.xdist_workers is not None:
+        print(
+            "--parallel-rehearsal es incompatible con --shards y --xdist-workers",
+            file=sys.stderr,
+        )
+        return 2
+    raw_args = strip_pytest_separator(list(args.pytest_args))
+    if explicit_test_files(raw_args):
+        print(
+            "--parallel-rehearsal no admite ficheros pytest explicitos",
+            file=sys.stderr,
+        )
+        return 2
+
+    lock_exit = _wait_for_rehearsal_admission(args.wait_lock)
+    if lock_exit is not None:
+        return lock_exit
+
+    canonical_before = _canonical_runtime_files()
+    directory = _rehearsal_artifact_root()
+    interpreter = resolve_test_interpreter()
+    pytest_args = normalize_pytest_args([], "all")
+    command: list[str] = []
+    sandbox_root = _create_rehearsal_sandbox_root()
+    # pytest EMPTIES --basetemp when it starts: it must never be the evidence
+    # directory, where the lock, the heartbeats and the reports already live.
+    run_dir = sandbox_root / "run"
+    env_overrides = {
+        "PYTEST_SAFE_REHEARSAL_ROOT": str(sandbox_root),
+        "PYTEST_SAFE_GIT_GUARD_RUN_ID": uuid.uuid4().hex,
+        "PYTEST_SAFE_HEARTBEAT_DIR": str(directory / "heartbeats"),
+        "PYTEST_SAFE_PROCESS_ROLE": "controller",
+        "PYTEST_SAFE_STATE_REPORT": str(directory / "state.json"),
+        "PYTEST_SAFE_LIVE_STATE_GUARD_DIR": str(directory / "live-state-guard"),
+    }
+    try:
+        captured_environment = {name: os.environ.get(name) for name in env_overrides}
+        os.environ.update(env_overrides)
+        try:
+            collection = _capture_collection(
+                Path(PROJECT_ROOT).resolve(), pytest_args, interpreter=interpreter
+            )
+        finally:
+            for name, value in captured_environment.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        write_json(directory / "collection.json", collection, fsync=True)
+        command, runner = select_test_runner(
+            interpreter,
+            pytest_args,
+            ["-n", "4", "--dist", "loadfile"],
+            run_dir,
+        )
+        if runner != "pytest":
+            raise RuntimeError("parallel rehearsal requires pytest, not unittest")
+        exit_code, failed_ids, error_ids, timed_out = stream_pytest(
+            command,
+            log_path=directory / "pytest.log",
+            env_overrides=env_overrides,
+            terminate_tree=True,
+        )
+        metrics = parse_run_metrics(
+            (directory / "pytest.log").read_text(encoding="utf-8")
+        )
+        safe_xml, _junit_nodes, statuses = _sanitized_junit_payload(
+            run_dir / "junit.xml", Path(PROJECT_ROOT)
+        )
+        if safe_xml is not None:
+            (directory / "junit-sanitized.xml").write_bytes(safe_xml)
+        leaks = [
+            *_rehearsal_leaks(directory),
+            *_rehearsal_sandbox_mismatches(directory, sandbox_root),
+            *_canonical_runtime_writes(canonical_before),
+        ]
+        inherit_attempts = _rehearsal_evidence(directory, "xdist_inherit_attempts")
+        restored = _rehearsal_evidence(directory, "sys_path_restored")
+        measurement = {
+            "tested_commit_sha": collection["head_sha"],
+            "interpreter_kind": classify_interpreter_kind(
+                interpreter, Path(PROJECT_ROOT)
+            ),
+            "collection_hash": collection["collection_hash"],
+            "nodeids": collection["nodeids"],
+            "statuses": statuses,
+            "test_statuses": statuses,
+            "status": "aborted" if timed_out else "finished",
+            "exit_code": exit_code,
+            "passed": metrics.get("passed"),
+            "skipped": metrics.get("skipped"),
+            "failed_count": metrics.get("failed_count"),
+            "errors": metrics.get("errors"),
+            # pytest.ini sets ``-rs``: no FAILED/ERROR line reaches the stream.
+            "failed_test_ids": failed_ids
+            or sorted(node for node, state in statuses.items() if state == "failed"),
+            "error_test_ids": error_ids
+            or sorted(node for node, state in statuses.items() if state == "error"),
+            "xdist": _xdist_measurement_from_command(command),
+            "leaks": leaks,
+            "xdist_inherit_attempts": inherit_attempts,
+            "sys_path_restored_total": len(restored),
+            "sys_path_restored": restored,
+        }
+        write_json(directory / "measurement.json", measurement, fsync=True)
+        write_json(directory / "fugas.json", leaks, fsync=True)
+        write_json(
+            directory / "intentos-herencia-xdist.json", inherit_attempts, fsync=True
+        )
+        restored_files = {str(r.get("nodeid")).split("::")[0] for r in restored}
+        print(
+            f"[pytest-safe] ensayo paralelo: {len(leaks)} fugas; sys.path restaurado "
+            f"tras {len(restored)} tests de {len(restored_files)} ficheros"
+        )
+        print(f"[pytest-safe] ensayo paralelo: evidencia en {directory}")
+        return int(exit_code or (1 if leaks else 0))
+    except (_ShardCaptureError, OSError, RuntimeError, ValueError) as exc:
+        write_json(
+            directory / "measurement.json",
+            {
+                "status": "aborted",
+                "exit_code": 1,
+                "error": str(exc),
+                "xdist": _xdist_measurement_from_command(command),
+            },
+            fsync=True,
+        )
+        print(f"[pytest-safe] ensayo no verificable: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        _remove_rehearsal_sandbox_root(sandbox_root)
 
 
 _RUNTIME_SNAPSHOT_EXCLUDED_DIRS: frozenset[str] = frozenset({"pytest-safe"})
@@ -5360,6 +6079,11 @@ def main() -> int:  # noqa: C901
         real run proceeds.
     """
     args = parse_args()
+    # This branch must run before any canonical registry, lock, preflight or
+    # last-run operation: incompatible rehearsal invocations are rejected with
+    # zero effects on pytest-safe state.
+    if getattr(args, "parallel_rehearsal", False):
+        return _run_parallel_rehearsal(args)
     # Calibration is a separate pilot path. It must not load/reconcile the
     # canonical run state before deciding whether its bounded invocation is
     # legal, and it never emits a closing seal.

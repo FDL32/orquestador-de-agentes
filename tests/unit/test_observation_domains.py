@@ -44,10 +44,10 @@ from bus.observation_domains import (  # noqa: E402
 
 
 _AP_SCHEMA = _MOTOR_ROOT / "skills" / "_shared" / "ap-schema.md"
-# WOT-2026-025w: subarbol volatil gitignored (.gitignore:93) donde viven los
-# tmp_path de la sesion (re-enraizados ahi por tests/conftest.py) y las caches
-# que los fixtures dejan dentro (p.ej. .agent/runtime/uv-cache de `uv run`).
-_TEST_RUNTIME_ROOT = _MOTOR_ROOT / "tests" / "sandbox" / "test_runtime"
+# WOT-2026-069k: sandbox gitignored donde viven los tmp_path de una corrida en
+# serie (en paralelo estan fuera del repo). El podado se prueba en un arbol
+# sintetico para que muerda en los dos regimenes.
+_TEST_RUNTIME_REL = Path("tests") / "sandbox" / "test_runtime"
 # WOT-2026-059n: mismo tipo de superficie que lo de arriba (gitignored,
 # .gitignore:17) pero por el OTRO lado -- scratch de TRABAJO del agente, no de
 # fixtures de test. MEDIDO 2026-10-07: scripts auxiliares de una sesion previa
@@ -65,7 +65,7 @@ _DIRS_EXCLUIDOS = frozenset(
 )
 _SUBARBOLES_PODADOS = frozenset(
     {
-        _TEST_RUNTIME_ROOT.relative_to(_MOTOR_ROOT).parts,
+        _TEST_RUNTIME_REL.parts,
         _RUNTIME_TMP_ROOT.relative_to(_MOTOR_ROOT).parts,
         # Caches de `uv run` (codigo de terceros): MEDIDO 2026-10-21 que 2014 de
         # los 2663 .py parseados por el scan (76%) vivian aqui.
@@ -301,8 +301,8 @@ class TestSinDuplicados:
 
         FAIL-sin / PASS-con el podado de `tests/sandbox/test_runtime` en
         `_infractores_en_el_arbol`. Before (sin el podado): este test planta
-        una copia literal del enum dentro de `tmp_path` (re-enraizado en el
-        sandbox volatil por `conftest.py`) y el scan la PARSEA como si fuera
+        una copia literal del enum dentro de un arbol sintetico bajo
+        `tests/sandbox/test_runtime` y el scan la PARSEA como si fuera
         fuente del proyecto -- el test falla con `infractores` apuntando al
         fichero plantado. After (con el podado): el subarbol gitignored se
         ignora y el test pasa.
@@ -315,11 +315,15 @@ class TestSinDuplicados:
         tests/sandbox/test_runtime` -> 0 ficheros trackeados.
         """
         muestra = sorted(VALID_DOMAINS)[:5]
-        (tmp_path / "copia_enum.py").write_text(
+        raiz = tmp_path / "repo"
+        raiz.mkdir()
+        volatile_root = raiz / _TEST_RUNTIME_REL
+        volatile_root.mkdir(parents=True)
+        (volatile_root / "copia_enum.py").write_text(
             "LISTA_COPIADA = [" + ", ".join(f'"{d}"' for d in muestra) + "]\n",
             encoding="utf-8",
         )
-        infractores = _infractores_en_el_arbol()
+        infractores = _infractores_en_el_arbol(raiz)
         assert infractores == [], (
             "el scan del arbol NO debe leer el sandbox volatil "
             "tests/sandbox/test_runtime (WOT-2026-025w); fichero que lo "

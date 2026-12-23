@@ -965,9 +965,9 @@ class TestCheckReviewPacketDiffEmpty:
 class TestEvidenceHermeticity020r:
     """resolve_evidence() must ignore roots that carry no .git of their own.
 
-    Git resolves a repo by walking UP from cwd. `tmp_path` lands INSIDE this repo
-    (tests/sandbox/test_runtime/), so a root without its own .git answers for the
-    REAL repo: the gate reports whatever the developer's tree happens to contain.
+    Git resolves a repo by walking UP from cwd. A subdirectory without its own
+    `.git` must not answer for its enclosing test repo: the gate reports only
+    evidence from a root that owns the checkout.
     A single dirty file in .agent/collaboration/ turned 6 bridge tests red while
     the code under test was untouched.
 
@@ -979,7 +979,11 @@ class TestEvidenceHermeticity020r:
         """Both roots. project_root is the one that actually carried the dirt:
         _resolve_motor_root() returns None under tmp_path, so the motor block never
         ran and the real tree entered through project_root."""
-        ev = resolve_evidence(tmp_path, tmp_path)
+        repo = tmp_path / "repo"
+        init_git_repo(repo)
+        nested = repo / "sandbox" / "run"
+        nested.mkdir(parents=True)
+        ev = resolve_evidence(nested, nested)
 
         assert ev["motor_files"] == [], (
             "motor_root without .git leaked the real repo's files: "

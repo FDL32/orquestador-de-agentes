@@ -415,6 +415,13 @@ def analyze(
     # Comparable history = prior green level=all runs, excluding the current one.
     history = [r for r in level_all[:-1] if _is_pair_comparable(current, r)][-window:]
     if len(history) < MIN_HISTORY:
+        current_regime = _xdist_signature(current.get("xdist"))
+        if current_regime[1] == "loadfile" and not history:
+            return [], (
+                "sin linea base paralela comparable para la ultima corrida "
+                "loadfile; las corridas serie no se usan como baseline; "
+                "denominador=0 corridas comparadas"
+            )
         return [], (
             f"historico comparable insuficiente ({len(history)} < {MIN_HISTORY}) "
             f"-> se necesitan mas corridas verdes level=all; "

@@ -74,8 +74,15 @@ def _env_without_ceiling() -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def test_global_ceiling_blocks_ascent_to_real_motor(tmp_path: Path) -> None:
-    """A plain dir under tmp_path must not resolve to the motor's .git."""
+def test_global_ceiling_blocks_ascent_to_real_motor(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    """A plain dir under tmp_path must not resolve to an enclosing .git.
+
+    In a serial run that repository is the real motor. Under parallel isolation
+    (WOT-2026-069k) the sandbox is outside it, so the ancestor is a repository
+    planted in ``tmp_path.parent``: the damage must stay real in both.
+    """
     # The barrier EXISTS. If the global fixture loses its autouse or gets renamed
     # (or shadowed by a same-named module fixture), this says so directly instead
     # of letting us infer it from an exit code.
@@ -104,14 +111,21 @@ def test_global_ceiling_blocks_ascent_to_real_motor(tmp_path: Path) -> None:
     # the ceiling (measured: the two stderrs differ).
     assert plain.is_dir()
 
+    enclosing_git = Path(control.stdout.strip())
+    if PROJECT_ROOT not in tmp_path.parents:
+        enclosing_git = tmp_path.parent / ".git"
+        request.addfinalizer(lambda: shutil.rmtree(enclosing_git, ignore_errors=True))
+        setup = _run_git("init", cwd=tmp_path.parent)
+        assert setup.returncode == 0, setup.stderr
+
     # THE COUNTERFACTUAL -- this is what makes the barrier assert LOAD-BEARING.
     # Without it, the test would only prove "the env var is set" plus "a dir with
     # no repo above it is not a repo", and it would stay GREEN even if the damage
     # it guards against no longer existed (e.g. once TEST_RUNTIME_ROOT moves out of
     # the tree, which is a separate ticket). Here we PIN THE DAMAGE: with the
     # ceiling removed from the subprocess env, this very dir resolves to the SAME
-    # git dir as the real motor. If this ever fails, the premise of this barrier is
-    # dead and the test must be reconsidered -- loudly, not silently.
+    # git dir as the enclosing repo. If this ever fails, the premise of this barrier
+    # is dead and the test must be reconsidered -- loudly, not silently.
     damage = _run_git(
         "-C",
         str(plain),
@@ -122,8 +136,8 @@ def test_global_ceiling_blocks_ascent_to_real_motor(tmp_path: Path) -> None:
         env=_env_without_ceiling(),
     )
     assert damage.returncode == 0, damage.stderr
-    assert Path(damage.stdout.strip()) == Path(control.stdout.strip()), (
-        f"expected the sandbox to ascend into the motor ({control.stdout.strip()}), "
+    assert Path(damage.stdout.strip()) == enclosing_git, (
+        f"expected the sandbox to ascend into the enclosing repo ({enclosing_git}), "
         f"got {damage.stdout.strip()!r}"
     )
 

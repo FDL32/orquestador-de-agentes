@@ -277,6 +277,30 @@ def test_xdist_regime_is_part_of_report_comparability(tmp_path: Path) -> None:
     assert any("[total]" in warning for warning in warns), warns
 
 
+def test_parallel_current_names_missing_parallel_baseline(tmp_path: Path) -> None:
+    serial = {
+        "requested": False,
+        "enabled": False,
+        "workers": None,
+        "dist": "serial",
+        "requested_value": None,
+    }
+    parallel = {
+        "requested": True,
+        "enabled": True,
+        "workers": 4,
+        "dist": "loadfile",
+        "requested_value": "4",
+    }
+    records = [_rec(250.0, xdist=serial) for _ in range(5)]
+    records.append(_rec(260.0, xdist=parallel))
+
+    warns, info = csr.analyze(records, window=5, threshold_pct=20.0)
+
+    assert warns == []
+    assert "sin linea base paralela" in info
+
+
 def test_legacy_rows_without_interpreter_are_accepted(tmp_path: Path) -> None:
     records = [*_STABLE[:3], _rec(360.0, interpreter_kind="venv-local")]
     hist = _write(tmp_path / "h.jsonl", records)

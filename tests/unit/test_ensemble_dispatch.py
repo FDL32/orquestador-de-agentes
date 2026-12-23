@@ -12049,6 +12049,40 @@ def test_protocol_detects_real_rename_via_directory_relisting(
     )
 
 
+@pytest.mark.parametrize("read", ["rows", "sha"])
+def test_rotation_after_reading_the_active_is_not_a_benign_append(
+    read: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WOT-2026-069k: el activo nuevo ya supera el tamano del que se leyo.
+
+    Determinista: rota justo DESPUES de leer el activo. Por tamano parece un
+    append, asi que solo el listado previo de archivados delata la rotacion.
+    """
+    stamps = [f"2026-10-01T00:00:0{i}Z" for i in range(5)]
+    path = _write_active(tmp_path, [_sc_row(ts) for ts in stamps[:2]])
+    real_read = ed._read_scorecard_source_bytes
+    rotated: list[bool] = []
+
+    def read_then_rotate(source: Path) -> bytes:
+        raw = real_read(source)
+        if source == path and not rotated:
+            rotated.append(True)
+            os.rename(path, path.with_name("scorecard.20261001-000000.jsonl"))
+            _write_active(tmp_path, [_sc_row(ts) for ts in stamps[2:]])
+        return raw
+
+    monkeypatch.setattr(ed, "_read_scorecard_source_bytes", read_then_rotate)
+    during = (
+        [row["ts"] for row in ed.read_scorecard_unified(tmp_path)]
+        if read == "rows"
+        else ed._scorecard_sha256_unified(tmp_path)
+    )
+
+    assert rotated
+    quiet = stamps if read == "rows" else ed._scorecard_sha256_unified(tmp_path)
+    assert during == quiet
+
+
 def test_reader_never_sees_partial_or_duplicated_sets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -307,6 +307,9 @@ class TestIsBlockedCommand:
 
 
 HOOK_SCRIPT = Path(__file__).parent.parent / ".agent" / "hooks" / "guard_paths.py"
+# The hook also blocks what is outside the repository, and ``tmp_path`` is
+# outside in a parallel rehearsal (WOT-2026-069k). It is only asked, not written.
+SAFE_REPO_PATH = HOOK_SCRIPT.parents[2] / "tests" / "sandbox" / "src" / "main.py"
 
 
 def _run_hook(
@@ -376,7 +379,7 @@ class TestGuardHookProfiles:
         # Claude Code PreToolUse format: {"tool_name": "Write", "tool_input": {...}}
         payload = {
             "tool_name": "Write",
-            "tool_input": {"file_path": str(tmp_path / "src" / "main.py")},
+            "tool_input": {"file_path": str(SAFE_REPO_PATH)},
         }
         rc, _ = _run_hook(payload, cfg)
         assert rc == 0
@@ -1385,7 +1388,7 @@ class TestProtectedPathPatterns:
         # Non-protected route -> exit 0
         payload_safe = {
             "tool_name": "Write",
-            "tool_input": {"file_path": str(tmp_path / "src" / "main.py")},
+            "tool_input": {"file_path": str(SAFE_REPO_PATH)},
         }
         rc, _ = _run_hook(payload_safe, cfg)
         assert rc == 0

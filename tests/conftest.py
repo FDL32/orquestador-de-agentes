@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import faulthandler
 import hashlib
@@ -10,11 +11,13 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 import pytest
@@ -35,10 +38,91 @@ for _git_environment_name in _GIT_REPO_SUBSTITUTING_ENV:
 # Controlled by FAULTHANDLER_WATCHDOG_SECONDS env var; disabled by default
 # to avoid spurious dumps in the real suite (DoD-6 STOP condition).
 
+
+def _parallel_isolation_active() -> bool:
+    """Return whether this process belongs to a rehearsal or is an xdist worker.
+
+    WOT-2026-069k. Before: the environment is the one inherited at launch.
+    During: a declared but blank ``PYTEST_SAFE_REHEARSAL_ROOT`` is rejected; it
+        would otherwise run the serial route while claiming to be a rehearsal.
+    After: ``False`` selects the historical serial behaviour everywhere below.
+    """
+    declared = os.environ.get("PYTEST_SAFE_REHEARSAL_ROOT")
+    if declared is not None and not declared.strip():
+        raise RuntimeError("PYTEST_SAFE_REHEARSAL_ROOT is declared but empty")
+    return bool(declared or os.environ.get("PYTEST_XDIST_WORKER", "").strip())
+
+
+# Decided once, at import: a test that patches the environment cannot flip the
+# isolation regime of the process that is running it.
+_PARALLEL_ISOLATION = _parallel_isolation_active()
+
+
+def _parallel_env(name: str) -> str:
+    """Return a rehearsal override, or ``""`` when the route is serial."""
+    return os.environ.get(name, "").strip() if _PARALLEL_ISOLATION else ""
+
+
+_SHARD_PROCESS_ROLE = (
+    "worker"
+    if os.environ.get("PYTEST_XDIST_WORKER")
+    else _parallel_env("PYTEST_SAFE_PROCESS_ROLE") or "process"
+)
+# True for the controller and the workers of a parallel run, false for a pytest
+# that one of their tests launches. That child keeps the historical heartbeat
+# FILE NAME and state report, the contracts of tests/unit/test_heartbeat.py and
+# of the --shards reader; its directory is never the canonical one.
+_PARALLEL_RUN_MEMBER = _PARALLEL_ISOLATION and _SHARD_PROCESS_ROLE != "process"
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# WOT-2026-021b: captured at import-time, BEFORE _project_temp_environment
+# (session-scoped autouse fixture below) hijacks os.environ["TEMP"/"TMP"] to
+# SESSION_RUNTIME_ROOT. pytest imports this module fully before collecting or
+# running any fixture, so this is the real system temp, not the sandboxed one.
+# WOT-2026-069k: a --shards child starts with TEMP already redirected to its
+# private directory; its coordinator hands over the real one by name.
+REAL_SYSTEM_TEMP = Path(
+    os.environ.get("PYTEST_SAFE_SYSTEM_TEMP", "").strip()
+    or os.environ.get("TEMP", os.environ.get("TMP", tempfile.gettempdir()))
+).resolve()
+_PROJECT_KEY = hashlib.sha256(str(PROJECT_ROOT).encode("utf-8")).hexdigest()[:10]
+
+
+def _parallel_runtime_base() -> Path:
+    """Return the directory that owns every runtime file of a parallel process.
+
+    Before: ``_PARALLEL_ISOLATION`` is true. During: use the declared rehearsal
+    root, or derive one from the real system temp for a plain xdist worker.
+    After: return an absolute path, or raise if the declared one is relative.
+    """
+    declared = _parallel_env("PYTEST_SAFE_REHEARSAL_ROOT")
+    if not declared:
+        return REAL_SYSTEM_TEMP / f"orquestador-test-runtime-{_PROJECT_KEY}"
+    if not Path(declared).is_absolute():
+        raise RuntimeError("PYTEST_SAFE_REHEARSAL_ROOT must be an absolute path")
+    return Path(declared).resolve()
+
+
+def _runtime_output_dir(override: str, leaf: str, serial: Path) -> Path:
+    """Resolve one runtime directory without ever leaking to the canonical one.
+
+    WOT-2026-069k. Before: the regime is fixed. During: serial keeps ``serial``;
+    a parallel process uses its override and, if a launcher dropped that
+    variable, a directory under its own runtime base.
+    After: no parallel process can resolve the canonical directory by omission.
+    """
+    if not _PARALLEL_ISOLATION:
+        return serial
+    declared = _parallel_env(override)
+    return Path(declared).resolve() if declared else _parallel_runtime_base() / leaf
+
+
 # Where the hang dump lands. Same directory and per-PID convention as the
 # heartbeat, so a dead run leaves its position AND its stack side by side.
-HEARTBEAT_RUNTIME_DIR = (
-    Path(__file__).resolve().parents[1] / ".agent" / "runtime" / "pytest-safe"
+HEARTBEAT_RUNTIME_DIR = _runtime_output_dir(
+    "PYTEST_SAFE_HEARTBEAT_DIR",
+    "heartbeats",
+    PROJECT_ROOT / ".agent" / "runtime" / "pytest-safe",
 )
 _watchdog_file = None
 
@@ -80,7 +164,12 @@ def _watchdog_dump_target():
     if _watchdog_file is not None:
         return _watchdog_file
     try:
-        target = HEARTBEAT_RUNTIME_DIR / f"hang-{os.getpid()}.txt"
+        filename = (
+            f"hang-{_SHARD_PROCESS_ROLE}-{os.getpid()}.txt"
+            if _PARALLEL_RUN_MEMBER
+            else f"hang-{os.getpid()}.txt"
+        )
+        target = HEARTBEAT_RUNTIME_DIR / filename
         target.parent.mkdir(parents=True, exist_ok=True)
         _watchdog_file = open(target, "w", encoding="utf-8")
     except Exception:
@@ -98,27 +187,109 @@ def _arm_watchdog(seconds: int) -> None:
     faulthandler.dump_traceback_later(seconds, repeat=False, file=target)
 
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 AGENT_DIR = PROJECT_ROOT / ".agent"
-TEST_RUNTIME_ROOT = PROJECT_ROOT / "tests" / "sandbox" / "test_runtime"
-SESSION_RUNTIME_ROOT = TEST_RUNTIME_ROOT / f"session_{os.getpid()}"
 MAX_PATH_BUDGET = 240
-# WOT-2026-021b: captured at import-time, BEFORE _project_temp_environment
-# (session-scoped autouse fixture below) hijacks os.environ["TEMP"/"TMP"] to
-# SESSION_RUNTIME_ROOT. pytest imports this module fully before collecting or
-# running any fixture, so this is the real system temp, not the sandboxed one.
-REAL_SYSTEM_TEMP = Path(
-    os.environ.get("TEMP", os.environ.get("TMP", tempfile.gettempdir()))
-).resolve()
+
+
+def _resolve_test_runtime_root() -> Path:
+    """Return the directory that holds every ``session_<pid>`` sandbox.
+
+    WOT-2026-069k. Before: ``_PARALLEL_ISOLATION`` has fixed the regime.
+    During: serial keeps the historical in-repository path. A rehearsal uses
+        the root it was given; a plain xdist worker derives one from the real
+        system temp. Both must be outside the repository, so that no sibling
+        walking ``tests/`` can read a live sandbox, and within the path budget.
+    After: return the root, or raise. There is no fallback to the serial path.
+    """
+    if not _PARALLEL_ISOLATION:
+        return PROJECT_ROOT / "tests" / "sandbox" / "test_runtime"
+    root = _parallel_runtime_base() / "sandbox" / "test_runtime"
+    if PROJECT_ROOT in root.parents:
+        raise RuntimeError(f"parallel test runtime must be outside the repo: {root}")
+    used = len(str(root / f"session_{os.getpid()}" / "factory"))
+    if used > MAX_PATH_BUDGET:
+        raise RuntimeError(
+            f"parallel test runtime exceeds its path budget: {used} > {MAX_PATH_BUDGET}"
+        )
+    return root
+
+
+TEST_RUNTIME_ROOT = _resolve_test_runtime_root()
+SESSION_RUNTIME_ROOT = TEST_RUNTIME_ROOT / f"session_{os.getpid()}"
 
 
 # WOT-2026-370g: direct shard children opt into a per-worker state detector.
 # The ordinary test process does not set this variable, so these hooks are
 # inert for the serial suite and for existing xdist invocations.
 _SHARD_STATE_REPORT = os.environ.get("PYTEST_SAFE_STATE_REPORT")
+
+
+def _state_report_path(
+    base: str | Path | None,
+    *,
+    process_role: str,
+    worker_id: str | None,
+    pid: int,
+) -> str | None:
+    """Return a collision-free state report path for one process."""
+    if not base:
+        return None
+    if worker_id or process_role == "controller":
+        path = Path(base)
+        suffix = worker_id or process_role
+        return str(path.with_name(f"{path.stem}-{suffix}-{pid}{path.suffix}"))
+    return str(base)
+
+
+_SHARD_STATE_REPORT = _state_report_path(
+    _SHARD_STATE_REPORT,
+    process_role=_SHARD_PROCESS_ROLE,
+    worker_id=os.environ.get("PYTEST_XDIST_WORKER"),
+    pid=os.getpid(),
+)
 _SHARD_STATE_ENV_NAMES = ("TMP", "TEMP", "TMPDIR", "PYTHONPATH", "COVERAGE_FILE")
 _SHARD_STATE_BASELINES: dict[str, dict[str, object]] = {}
 _SHARD_STATE_RECORDS: list[dict[str, object]] = []
+# WOT-2026-069k: every subprocess of this session that would have inherited the
+# xdist worker identity, with its nodeid. Travels in the state report.
+_PYTEST_XDIST_INHERIT_ATTEMPTS: list[dict[str, object]] = []
+# WOT-2026-069k: tests that left ``sys.path`` changed. ``loadfile`` deals whole
+# files, so the change is undone before the next file: evidence, not a leak.
+_SYS_PATH_RESTORED: list[dict[str, object]] = []
+_SESSION_SYS_PATH: list[str] = []
+_SYS_PATH_FILE = ""
+
+
+def _isolate_sys_path_between_files(nodeid: str) -> None:
+    """Start each file of a parallel run with the ``sys.path`` of the session.
+
+    Before: ``nodeid`` is about to start; a previous file may have left entries.
+    During: act only on a change of file. Within a file the path is shared, as
+        in a serial run, because its own fixtures may depend on that.
+    After: what a file adds never reaches another one. Serial runs are inert.
+    """
+    global _SYS_PATH_FILE
+    file_name = nodeid.split("::", 1)[0]
+    if not _PARALLEL_RUN_MEMBER or file_name == _SYS_PATH_FILE:
+        return
+    if _SYS_PATH_FILE:
+        _restore_session_sys_path()
+    else:
+        _SESSION_SYS_PATH[:] = sys.path
+    if sys.path != _SESSION_SYS_PATH:
+        # Checked, not assumed: what does reach another file is a leak.
+        leak = {
+            "kind": "sys.path",
+            "from_file": _SYS_PATH_FILE,
+            "before": list(_SESSION_SYS_PATH),
+            "after": list(sys.path),
+        }
+        _SHARD_STATE_RECORDS.append({"nodeid": nodeid, "leaks": [leak]})
+    _SYS_PATH_FILE = file_name
+
+
+def _restore_session_sys_path() -> None:
+    sys.path[:] = _SESSION_SYS_PATH
 
 
 def _shard_state_snapshot() -> dict[str, object]:
@@ -179,16 +350,21 @@ def _write_shard_state_report() -> None:
     try:
         target = Path(_SHARD_STATE_REPORT)
         target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "worker_id": os.environ.get("PYTEST_XDIST_WORKER", "master"),
+            "pid": os.getpid(),
+            "tests": _SHARD_STATE_RECORDS,
+        }
+        if _PARALLEL_ISOLATION:
+            payload["worker_id"] = os.environ.get(
+                "PYTEST_XDIST_WORKER", _SHARD_PROCESS_ROLE
+            )
+            payload["process_role"] = _SHARD_PROCESS_ROLE
+            payload["runtime_root"] = str(TEST_RUNTIME_ROOT)
+            payload["xdist_inherit_attempts"] = _PYTEST_XDIST_INHERIT_ATTEMPTS
+            payload["sys_path_restored"] = _SYS_PATH_RESTORED
         target.write_text(
-            json.dumps(
-                {
-                    "worker_id": os.environ.get("PYTEST_XDIST_WORKER", "master"),
-                    "pid": os.getpid(),
-                    "tests": _SHARD_STATE_RECORDS,
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            ),
+            json.dumps(payload, ensure_ascii=False, sort_keys=True),
             encoding="utf-8",
         )
     except (OSError, TypeError, ValueError):
@@ -196,23 +372,56 @@ def _write_shard_state_report() -> None:
         return
 
 
-@pytest.hookimpl(tryfirst=True)
-def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> None:
-    """Check state before pytest restores fixtures and append worker evidence."""
+@pytest.hookimpl(tryfirst=True, hookwrapper=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None):
+    """Check state before pytest restores fixtures and append worker evidence.
+
+    A member of a parallel run looks again AFTER the fixtures were torn down and
+    keeps only what survived: a ``monkeypatch.chdir`` is undone there and cannot
+    reach the next test, so counting it would make every rehearsal fail. A
+    surviving ``sys.path`` is published apart: it ends with the file
+    (``_isolate_sys_path_between_files``).
+    """
     del nextitem
     if not _SHARD_STATE_REPORT:
+        yield
         return
     before = _SHARD_STATE_BASELINES.pop(item.nodeid, _shard_state_snapshot())
     after = _shard_state_snapshot()
-    _SHARD_STATE_RECORDS.append(
-        {
-            "nodeid": item.nodeid,
-            "baseline": before,
-            "observed": after,
-            "leaks": _shard_state_diff(before, after),
-        }
-    )
-    _write_shard_state_report()
+    leaks = _shard_state_diff(before, after)
+    record = {
+        "nodeid": item.nodeid,
+        "baseline": before,
+        "observed": after,
+        "leaks": leaks,
+    }
+    _SHARD_STATE_RECORDS.append(record)
+    if not _PARALLEL_RUN_MEMBER:
+        _write_shard_state_report()
+        yield
+        return
+    yield
+    if leaks:
+        survived = _shard_state_diff(before, _shard_state_snapshot())
+        leaks = [leak for leak in leaks if leak in survived]
+        record["leaks"] = [leak for leak in leaks if leak["kind"] != "sys.path"]
+        if len(record["leaks"]) != len(leaks):
+            old, new = before["sys_path"], _shard_state_snapshot()["sys_path"]
+            _SYS_PATH_RESTORED.append(
+                {
+                    "nodeid": item.nodeid,
+                    "added": sorted(set(new) - set(old)),
+                    "entries_before": len(old),
+                    "entries_after": len(new),
+                }
+            )
+    if record["leaks"]:
+        _write_shard_state_report()
+    else:
+        # The report is rewritten whole on every call. Over thousands of tests
+        # per worker that is quadratic, so a clean test keeps a minimal record
+        # and is flushed by pytest_sessionfinish.
+        del record["baseline"], record["observed"]
 
 
 class LiveStateGuardError(RuntimeError):
@@ -224,8 +433,10 @@ class LiveStateGuardError(RuntimeError):
     """
 
 
-_LIVE_STATE_GUARD_OUTPUT_DIR = (
-    PROJECT_ROOT / ".agent" / "runtime" / "pytest-safe" / "live_state_guard"
+_LIVE_STATE_GUARD_OUTPUT_DIR = _runtime_output_dir(
+    "PYTEST_SAFE_LIVE_STATE_GUARD_DIR",
+    "live-state-guard",
+    PROJECT_ROOT / ".agent" / "runtime" / "pytest-safe" / "live_state_guard",
 )
 _LIVE_STATE_GUARD_ALLOWLIST_PATH = (
     PROJECT_ROOT / "tests" / "live_state_guard_allowlist.txt"
@@ -723,6 +934,69 @@ def _restore_cwd() -> None:
         os.chdir(original_cwd)
 
 
+# Identity of THIS process in a rehearsal. A pytest launched by a test is not
+# the controller and must not add its report to the evidence of the rehearsal.
+# The heartbeat DIRECTORY is not identity: a child must keep it, or it would
+# write in the canonical one.
+_REHEARSAL_IDENTITY = {
+    name: os.environ[name]
+    for name in ("PYTEST_SAFE_PROCESS_ROLE", "PYTEST_SAFE_STATE_REPORT")
+    if _PARALLEL_ISOLATION and name in os.environ
+}
+
+
+@pytest.fixture(autouse=True)
+def _strip_xdist_from_test_subprocesses(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Keep nested subprocesses independent from the parent xdist worker.
+
+    Before: a test process may inherit ``PYTEST_XDIST_*`` from its worker.
+    During: replace ``subprocess.Popen`` by a subclass (``isinstance`` and
+        subclassing keep working) that removes those variables, and the
+        inherited rehearsal identity, from the child environment. Each
+        inheritance attempt is recorded with the nodeid of its test.
+    After: the original ``subprocess.Popen`` is restored. Serial runs are inert.
+    """
+    if not _PARALLEL_ISOLATION:
+        yield
+        return
+
+    nodeid = request.node.nodeid
+
+    class _PopenWithoutXdist(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            env = kwargs.get("env")
+            source = os.environ if env is None else env
+            inherited = sorted(n for n in source if str(n).startswith("PYTEST_XDIST_"))
+            if inherited:
+                _PYTEST_XDIST_INHERIT_ATTEMPTS.append(
+                    {"nodeid": nodeid, "variables": inherited}
+                )
+            kwargs["env"] = {
+                name: value
+                for name, value in _without_pytest_xdist_environment(env).items()
+                if name not in _REHEARSAL_IDENTITY or value != _REHEARSAL_IDENTITY[name]
+            }
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _PopenWithoutXdist)
+    yield
+
+
+def _without_pytest_xdist_environment(
+    environment: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Copy an environment while removing every pytest-xdist marker."""
+    source = environment if environment is not None else os.environ
+    return {
+        name: value
+        for name, value in source.items()
+        if not str(name).startswith("PYTEST_XDIST_")
+    }
+
+
 @pytest.fixture(scope="session")
 def tmp_path_factory() -> ProjectTmpPathFactory:
     """Project-local tmp_path factory."""
@@ -743,11 +1017,13 @@ def _isolate_git_discovery_global(
 ) -> None:
     """WOT-2026-021k: cut git's ascent from the sandbox INTO THE REAL MOTOR.
 
-    ``tmp_path`` is re-rooted INSIDE this repo's tree (TEST_RUNTIME_ROOT above),
-    so a test fixture whose ``.git`` is incomplete makes git's discovery walk
-    ASCEND into the motor: ``check_worktree_topology`` then answers exit 0
-    ("topology correct") for a topology that is not its own -- a guard APPROVING
-    what it cannot verify. This fixture stops that walk for every test.
+    In a serial run ``tmp_path`` is re-rooted INSIDE this repo's tree
+    (TEST_RUNTIME_ROOT above), so a test fixture whose ``.git`` is incomplete
+    makes git's discovery walk ASCEND into the motor: ``check_worktree_topology``
+    then answers exit 0 ("topology correct") for a topology that is not its own --
+    a guard APPROVING what it cannot verify. Under parallel isolation the sandbox
+    is outside the repo (WOT-2026-069k) and the same ceiling keeps the walk away
+    from any unrelated ancestor. This fixture stops it for every test.
 
     THE REAL RULE (measured, git 2.53.0.windows.1): GIT_CEILING_DIRECTORIES only
     truncates the walk ABOVE the ceiling, so it must be a STRICT ancestor of the
@@ -758,16 +1034,15 @@ def _isolate_git_discovery_global(
     EXACT SCOPE -- do not describe it as more than it is (an optimistic docstring
     is the very defect this ticket exists to kill):
       COVERS     git invoked from tmp_path OR any descendant, INCLUDING cwd ==
-                 tmp_path exactly -> it cannot see the motor's .git. WOT-2026-023p:
+                 tmp_path exactly -> it cannot see an ancestor repository. WOT-2026-023p:
                  the ceiling is tmp_path.PARENT (SESSION_RUNTIME_ROOT/factory, a
                  STRICT ancestor of every tmp_path, far below PROJECT_ROOT), so a
                  git invoked AT tmp_path is below the ceiling and the walk is cut.
                  This CLOSES the cwd == tmp_path residue that 021k scoped as a
                  follow-up (value tmp_path left scanned-dir == ceiling -> ignored;
                  tmp_path.parent is a strict ancestor -> it cuts).
-      DOES NOT   fixtures built OUTSIDE tmp_path (REAL_SYSTEM_TEMP,
-                 tempfile.mkdtemp(), fixed paths): the ceiling is not their
-                 ancestor.
+      DOES NOT   fixtures built OUTSIDE tmp_path (a separate tempfile root,
+                 fixed paths): the ceiling is not their ancestor.
 
     The ``_global`` suffix is deliberate: tests/unit/test_check_worktree_topology.py
     defines a MODULE-level autouse fixture named ``_isolate_git_discovery``. A
@@ -803,6 +1078,10 @@ try:
 except Exception:
     heartbeat = None  # type: ignore
 else:
+    if _PARALLEL_ISOLATION:
+        heartbeat.HEARTBEAT_DIR = HEARTBEAT_RUNTIME_DIR
+    if _PARALLEL_RUN_MEMBER:
+        heartbeat.HEARTBEAT_PATTERN = f"heartbeat-{_SHARD_PROCESS_ROLE}-{{pid}}.jsonl"
     # WOT-2026-070i DoD-2: marker emitted at IMPORT time. ``pytest_collection``
     # only fires once collection starts, so a death before that point would
     # leave no trace at all.
@@ -869,6 +1148,7 @@ def pytest_runtest_logstart(
     global _LIVE_STATE_CURRENT_NODEID, _LIVE_STATE_CURRENT_PHASE
     _LIVE_STATE_CURRENT_NODEID = nodeid
     _LIVE_STATE_CURRENT_PHASE = "test"
+    _isolate_sys_path_between_files(nodeid)
     if heartbeat is not None:  # type: ignore
         with contextlib.suppress(Exception):
             heartbeat.test_start(nodeid)
@@ -926,14 +1206,69 @@ def _clear_runtime_project_root_cache() -> None:
 _MOTOR_EVENTS_FILE = AGENT_DIR / "runtime" / "events" / "events.jsonl"
 
 
+def _owned_real_motor_event_id(bus: object, record: object) -> str | None:
+    """Return an event id only when ``bus`` writes the guarded motor file."""
+    event_path = getattr(bus, "events_path", None)
+    event_id = getattr(record, "event_id", None)
+    if event_path is None or not isinstance(event_id, str):
+        return None
+    try:
+        same_file = Path(event_path).resolve() == _MOTOR_EVENTS_FILE.resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+    return event_id if same_file else None
+
+
+def _bus_event_id(line: bytes) -> str:
+    """Return the ``event_id`` of one bus line, or ``""`` if it has none."""
+    try:
+        return str(json.loads(line.decode("utf-8")).get("event_id", ""))
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        return ""
+
+
+def _remove_owned_bus_events(events_file: Path, owned_event_ids: set[str]) -> None:
+    """Remove only the given events, under the lock every bus writer takes.
+
+    Before: the caller emitted ``owned_event_ids`` into ``events_file``.
+    During: hold the EventBus process lock, so a sibling's append cannot land
+        between the read and the write and be lost.
+    After: every other line survives byte for byte, wherever it was.
+    """
+    from bus.event_bus import _EventBusLock
+
+    with _EventBusLock(events_file.parent / "events.lock"):
+        if not events_file.exists():
+            return
+        lines = events_file.read_bytes().splitlines(keepends=True)
+        kept = [line for line in lines if _bus_event_id(line) not in owned_event_ids]
+        if len(kept) != len(lines):
+            events_file.write_bytes(b"".join(kept))
+
+
 def _restore_motor_bus_if_changed(
     events_file: Path,
     before: bytes | None,
+    owned_event_ids: set[str] | None = None,
 ) -> bool:
-    """Restore a mutated motor bus snapshot and report whether it changed."""
+    """Restore a mutated motor bus and report whether THIS test mutated it.
+
+    Before: ``before`` is the test's byte snapshot. ``owned_event_ids`` is
+        ``None`` in a serial run; under parallel isolation it holds the ids the
+        test emitted into the guarded file.
+    During: serial restores the snapshot, since nobody else writes. Parallel
+        removes only the owned events: the snapshot may already be stale.
+    After: serial reports any change. Parallel reports only owned events; a
+        change with no owner is left as evidence for the end-of-run barrier
+        (``_enforce_parallel_run_isolation``), never blamed on this test.
+    """
     after = events_file.read_bytes() if events_file.exists() else None
     if before == after:
         return False
+    if owned_event_ids is not None:
+        if owned_event_ids:
+            _remove_owned_bus_events(events_file, owned_event_ids)
+        return bool(owned_event_ids)
     if before is None:
         events_file.unlink(missing_ok=True)
     else:
@@ -946,9 +1281,10 @@ def _enforce_motor_bus_isolation(
     events_file: Path,
     before: bytes | None,
     nodeid: str,
+    owned_event_ids: set[str] | None = None,
 ) -> None:
     """Restore a leaked motor bus and fail with the contaminating test id."""
-    if _restore_motor_bus_if_changed(events_file, before):
+    if _restore_motor_bus_if_changed(events_file, before, owned_event_ids):
         pytest.fail(
             "Test mutated the real motor event bus and was isolated: "
             f"{nodeid}. Patch agent_controller.event_bus or "
@@ -989,6 +1325,82 @@ def _read_motor_git_identity() -> tuple[str | None, str | None]:
         return value if value else None
 
     return _read_one("user.email"), _read_one("user.name")
+
+
+_GIT_IDENTITY_KEYS = frozenset({"user.email", "user.name"})
+_GIT_OPTIONS_WITH_VALUE = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+)
+_GIT_CONFIG_READS = frozenset(
+    {"get", "list", "-l", "--list", "--get", "--get-all", "--get-regexp"}
+)
+_GIT_CONFIG_OTHER_FILES = frozenset(
+    {"--global", "--system", "--worktree", "--file", "-f", "--blob"}
+)
+
+
+def _belongs_to_motor_checkout(directory: Path) -> bool:
+    """Return whether git, launched in ``directory``, would find the motor.
+
+    A repository nested in the motor's tree has its own ``.git`` and is not the
+    motor, so the nearest ``.git`` decides, not the path prefix.
+    """
+    for candidate in (directory, *directory.parents):
+        if (candidate / ".git").exists():
+            return candidate == PROJECT_ROOT
+    return False
+
+
+def _git_identity_write_keys(
+    command: object,
+    cwd: str | os.PathLike[str] | None = None,
+) -> tuple[str, ...]:
+    """Extract the motor identity keys that one subprocess command writes.
+
+    Before: ``command`` is one ``Popen`` invocation and ``cwd`` its directory.
+    During: skip git's global options (following ``-C``), require the ``config``
+        subcommand on the local file, which is also git's default, and recognize
+        set and unset in both the classic and the subcommand syntax.
+    After: return the sorted keys written to the motor. Anything this parser
+        cannot see (a compound shell line, a script) returns empty and is left
+        to the end-of-run barrier.
+    """
+    if isinstance(command, str):
+        try:
+            tokens = shlex.split(command, posix=os.name != "nt")
+        except ValueError:
+            return ()
+        tokens = [token.strip("\"'") for token in tokens]
+    elif isinstance(command, (list, tuple)):
+        tokens = [str(value) for value in command]
+    else:
+        return ()
+    if not tokens or Path(tokens[0]).name.lower() not in {"git", "git.exe"}:
+        return ()
+    directory = Path(cwd or Path.cwd()).resolve()
+    index = 1
+    while index < len(tokens) and tokens[index].startswith("-"):
+        option = tokens[index]
+        if option == "-C" and index + 1 < len(tokens):
+            directory = (directory / tokens[index + 1]).resolve()
+        index += 2 if option in _GIT_OPTIONS_WITH_VALUE else 1
+    if tokens[index : index + 1] != ["config"]:
+        return ()
+    args = tokens[index + 1 :]
+    if any(
+        arg in _GIT_CONFIG_OTHER_FILES or arg.startswith(("--file=", "--blob="))
+        for arg in args
+    ) or _GIT_CONFIG_READS.intersection(args):
+        return ()
+    unset = bool({"unset", "--unset", "--unset-all"}.intersection(args))
+    keys = {
+        arg.lower()
+        for position, arg in enumerate(args)
+        if arg.lower() in _GIT_IDENTITY_KEYS and (unset or position + 1 < len(args))
+    }
+    if not keys or not _belongs_to_motor_checkout(directory):
+        return ()
+    return tuple(sorted(keys))
 
 
 def _write_motor_git_identity_key(key: str, value: str | None) -> None:
@@ -1098,6 +1510,21 @@ def _isolate_motor_git_identity_session() -> None:
     fixture teardown failure is reported as a session error and yields a
     non-zero exit code.
     """
+    if _PARALLEL_ISOLATION:
+        # Several processes guard the same resource: only the last one to finish
+        # may compare and restore (see _enforce_parallel_run_isolation).
+        marker = _write_run_guard_marker("session")
+        baseline = _run_guard_baseline()
+        try:
+            yield
+        finally:
+            # Withdraw BEFORE looking for siblings: two processes finishing
+            # together would otherwise each defer to the other and neither check.
+            marker.unlink(missing_ok=True)
+            if not _live_run_guard_siblings("session"):
+                _enforce_parallel_run_isolation(baseline)
+        return
+
     before = _read_motor_git_identity()
     try:
         yield
@@ -1105,6 +1532,231 @@ def _isolate_motor_git_identity_session() -> None:
         _enforce_motor_git_identity_isolation(
             before, "<session>: some test mutated the motor git identity"
         )
+
+
+# WOT-2026-069k: state shared by the processes of ONE parallel run. The token is
+# unique per run and never derived from a pid, which the OS reuses.
+_RUN_GUARD_TOKEN = hashlib.sha256(
+    (
+        _parallel_env("PYTEST_SAFE_GIT_GUARD_RUN_ID")
+        or _parallel_env("PYTEST_XDIST_TESTRUNUID")
+        or uuid.uuid4().hex
+    ).encode("utf-8")
+).hexdigest()[:16]
+_RUN_GUARD_ROOT = (
+    Path(_parallel_env("PYTEST_SAFE_REHEARSAL_ROOT") or REAL_SYSTEM_TEMP).resolve()
+    / f"orquestador-run-guard-{_PROJECT_KEY}-{_RUN_GUARD_TOKEN}"
+)
+_RUN_GUARD_BASELINE = _RUN_GUARD_ROOT / "baseline.json"
+
+
+def _motor_git_config_bytes() -> bytes | None:
+    """Return the motor's local git config, or ``None`` if it cannot be read.
+
+    Reading the file replaces four ``git config`` processes per test. Handles a
+    linked worktree, whose local config lives in the common git directory.
+    """
+    try:
+        git_dir = PROJECT_ROOT / ".git"
+        if git_dir.is_file():
+            pointer = git_dir.read_text(encoding="utf-8").split("gitdir:", 1)[1]
+            git_dir = (PROJECT_ROOT / pointer.strip()).resolve()
+            common = (git_dir / "commondir").read_text(encoding="utf-8").strip()
+            git_dir = (git_dir / common).resolve()
+        return (git_dir / "config").read_bytes()
+    except (OSError, UnicodeError, IndexError):
+        return None
+
+
+def _write_run_guard_marker(kind: str, suffix: str = "") -> Path:
+    """Announce this process to the other processes of the same run.
+
+    The pid travels in the NAME: on Windows a marker cannot be deleted while a
+    sibling holds it open, so nobody may need to open one.
+    """
+    _RUN_GUARD_ROOT.mkdir(parents=True, exist_ok=True)
+    marker = _RUN_GUARD_ROOT / f"{kind}-{os.getpid()}{suffix}.marker"
+    marker.touch()
+    return marker
+
+
+def _live_run_guard_siblings(kind: str) -> list[Path]:
+    """Return the markers of other live processes and remove the dead ones."""
+    siblings: list[Path] = []
+    for path in _RUN_GUARD_ROOT.glob(f"{kind}-*.marker"):
+        sibling_pid = int(path.stem.split("-")[1])
+        if sibling_pid == os.getpid():
+            continue
+        if _pid_is_alive(sibling_pid):
+            siblings.append(path)
+        else:
+            path.unlink(missing_ok=True)
+    return siblings
+
+
+def _run_guard_baseline() -> dict[str, object]:
+    """Return the snapshot taken once, before any test of this run.
+
+    Before: the session marker already announces this process.
+    During: the first process publishes the motor identity and bus atomically
+        (hard link of a complete file, which fails if one exists); the rest read
+        it. A baseline with no live owner belongs to a dead run and is discarded.
+    After: every process of the run holds the same snapshot.
+    """
+    if not _live_run_guard_siblings("session"):
+        _RUN_GUARD_BASELINE.unlink(missing_ok=True)
+    if not _RUN_GUARD_BASELINE.exists():
+        bus = _MOTOR_EVENTS_FILE.read_bytes() if _MOTOR_EVENTS_FILE.exists() else None
+        draft = _RUN_GUARD_ROOT / f"draft-{os.getpid()}.tmp"
+        draft.write_text(
+            json.dumps(
+                {
+                    "identity": _read_motor_git_identity(),
+                    "bus": None if bus is None else base64.b64encode(bus).decode(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        with contextlib.suppress(FileExistsError):
+            os.link(draft, _RUN_GUARD_BASELINE)
+        draft.unlink()
+    payload = json.loads(_RUN_GUARD_BASELINE.read_text(encoding="utf-8"))
+    bus_text = payload["bus"]
+    return {
+        "identity": tuple(payload["identity"]),
+        "bus": None if bus_text is None else base64.b64decode(bus_text),
+    }
+
+
+def _enforce_parallel_run_isolation(baseline: dict[str, object]) -> None:
+    """Restore what no test owned up to, and fail the run for it.
+
+    Before: this is the last live process of the run and ``baseline`` is the
+        run's initial snapshot.
+    During: identity keys already attributed to a failed test are restored
+        without a second accusation. Per-test barriers only see what the test
+        did in its own process; a write from a subprocess surfaces here.
+    After: the motor is as it was at the start. An unattributed change fails,
+        naming no test because none can be proven.
+    """
+    attributed: set[str] = set()
+    for path in _RUN_GUARD_ROOT.glob("attributed-*.json"):
+        attributed.update(json.loads(path.read_text(encoding="utf-8")))
+        path.unlink(missing_ok=True)
+    problems: list[str] = []
+
+    identity = baseline["identity"]
+    current = _read_motor_git_identity()
+    changed = {
+        key
+        for key, old, new in zip(
+            ("user.email", "user.name"), identity, current, strict=True
+        )
+        if old != new
+    }
+    if changed:
+        _restore_motor_git_identity_if_changed(identity)
+        if changed - attributed:
+            problems.append(f"git identity {sorted(changed - attributed)}")
+
+    bus_before = baseline["bus"]
+    bus_after = _MOTOR_EVENTS_FILE.read_bytes() if _MOTOR_EVENTS_FILE.exists() else None
+    if bus_after != bus_before:
+        known = {_bus_event_id(line) for line in (bus_before or b"").splitlines()}
+        foreign = [
+            _bus_event_id(line) or "<no event_id>"
+            for line in (bus_after or b"").splitlines()
+            if _bus_event_id(line) not in known
+        ]
+        _restore_motor_bus_if_changed(_MOTOR_EVENTS_FILE, bus_before)
+        # Owned events removed one by one may leave an empty file behind.
+        if bus_after or bus_before:
+            problems.append(f"event bus, new events {foreign}")
+
+    _RUN_GUARD_BASELINE.unlink(missing_ok=True)
+    if problems:
+        pytest.fail(
+            "<session>: the real motor was mutated in this parallel run and no "
+            f"test can be proven responsible: {'; '.join(problems)}. It was "
+            "restored. Look for a test whose SUBPROCESS writes to the motor.",
+            pytrace=False,
+        )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_motor_git_identity_test(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Attribute concurrent real-motor git identity writes to their tests.
+
+    Inert in a serial run, where the session barrier has no competitors.
+
+    Before: a marker announces this test to the other workers of the run.
+    During: record the identity writes that this test launches.
+    After: a writer fails with its own nodeid. It restores the run's baseline
+        only when no sibling test is alive; otherwise the last process of the
+        run does. A change this test did not launch is never blamed on it.
+    """
+    if not _PARALLEL_ISOLATION:
+        yield
+        return
+
+    nodeid = request.node.nodeid
+    digest = hashlib.sha256(nodeid.encode("utf-8")).hexdigest()[:16]
+    marker = _write_run_guard_marker("guard", f"-{digest}")
+    config_before = _motor_git_config_bytes()
+    own_writes: set[str] = set()
+
+    class _PopenTrackingIdentity(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            command = args[0] if args else kwargs.get("args")
+            own_writes.update(_git_identity_write_keys(command, kwargs.get("cwd")))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _PopenTrackingIdentity)
+    try:
+        yield
+    finally:
+        # Snapshot now: restoring below launches git.
+        written = sorted(own_writes)
+        # The test may still forbid Path.read_bytes or Path.unlink: the guard
+        # must neither fail nor blame an innocent test for that.
+        monkeypatch.undo()
+        config_after = _motor_git_config_bytes()
+        changed = config_after is None or config_after != config_before
+        marker.unlink(missing_ok=True)
+        if written and changed:
+            (_RUN_GUARD_ROOT / f"attributed-{os.getpid()}-{digest}.json").write_text(
+                json.dumps(written), encoding="utf-8"
+            )
+            if not _live_run_guard_siblings("guard"):
+                payload = json.loads(_RUN_GUARD_BASELINE.read_text(encoding="utf-8"))
+                _restore_motor_git_identity_if_changed(tuple(payload["identity"]))
+            pytest.fail(
+                "Test mutated the real motor git identity and was isolated: "
+                f"{nodeid} ({', '.join(written)})",
+                pytrace=False,
+            )
+
+
+def _track_real_bus_emissions(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """Collect the ids that this process emits into the real motor bus."""
+    owned: set[str] = set()
+    try:
+        from bus.event_bus import EventBus
+    except Exception:
+        return owned  # a write would surface in the end-of-run barrier
+    original_emit = EventBus.emit
+
+    def _tracked_emit(self, *args, **kwargs):
+        record = original_emit(self, *args, **kwargs)
+        event_id = _owned_real_motor_event_id(self, record)
+        if event_id is not None:
+            owned.add(event_id)
+        return record
+
+    monkeypatch.setattr(EventBus, "emit", _tracked_emit)
+    return owned
 
 
 @pytest.fixture(autouse=True)
@@ -1128,6 +1780,13 @@ def _isolate_controller_event_bus(request: pytest.FixtureRequest) -> None:
     Verified barrier: with this fixture active, a full suite run leaves
     ``git status`` clean on ``.agent/runtime/events/events.jsonl``.
     """
+    owned_event_ids: set[str] | None = None
+    if _PARALLEL_ISOLATION:
+        # WOT-2026-069k: siblings share the file, so record what THIS test emits.
+        owned_event_ids = _track_real_bus_emissions(
+            request.getfixturevalue("monkeypatch")
+        )
+
     ac = sys.modules.get("agent_controller")
     if ac is not None:
         ac.event_bus = None
@@ -1143,6 +1802,7 @@ def _isolate_controller_event_bus(request: pytest.FixtureRequest) -> None:
             _MOTOR_EVENTS_FILE,
             before,
             request.node.nodeid,
+            owned_event_ids,
         )
 
 

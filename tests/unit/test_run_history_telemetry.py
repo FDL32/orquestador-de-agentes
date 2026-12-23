@@ -62,6 +62,21 @@ def test_unit_parallel_effective_regime_is_loadfile() -> None:
     assert meta["dist"] == "loadfile"
 
 
+def test_declared_parallel_comparison_requires_serial_left_and_four_workers() -> None:
+    serial = _measurement(parallel=False)
+    parallel = _measurement(parallel=True)
+    assert (
+        compare_measurements(serial, parallel, declared_parallel=(4, "loadfile")) == []
+    )
+
+    wrong_workers = _measurement(parallel=True)
+    wrong_workers["xdist"] = {**wrong_workers["xdist"], "workers": 2}
+    reasons = compare_measurements(
+        serial, wrong_workers, declared_parallel=(4, "loadfile")
+    )
+    assert any("declared parallel regime" in reason for reason in reasons)
+
+
 def test_unit_clock_gap_monitor_is_active_and_non_null(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -181,10 +196,11 @@ def test_persisted_telemetry_is_sanitized_and_sha_bound(tmp_path: Path) -> None:
     assert (Path(telemetry["artifact_dir"]) / "telemetry.json").is_file()
 
 
-def _measurement(**overrides: object) -> dict[str, object]:
+def _measurement(*, parallel: bool = False, **overrides: object) -> dict[str, object]:
     """Build the smallest complete comparison measurement."""
     measurement: dict[str, object] = {
         "tested_commit_sha": "abc123",
+        "interpreter_kind": "venv-local",
         "status": "finished",
         "exit_code": 0,
         "passed": 2,
@@ -199,13 +215,23 @@ def _measurement(**overrides: object) -> dict[str, object]:
             "tests/test_a.py::test_a": "passed",
             "tests/test_b.py::test_b": "passed",
         },
-        "xdist": {
-            "requested": False,
-            "requested_value": None,
-            "enabled": False,
-            "workers": None,
-            "dist": "serial",
-        },
+        "xdist": (
+            {
+                "requested": True,
+                "requested_value": "4",
+                "enabled": True,
+                "workers": 4,
+                "dist": "loadfile",
+            }
+            if parallel
+            else {
+                "requested": False,
+                "requested_value": None,
+                "enabled": False,
+                "workers": None,
+                "dist": "serial",
+            }
+        ),
     }
     measurement.update(overrides)
     return measurement

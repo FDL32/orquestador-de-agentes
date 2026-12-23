@@ -309,16 +309,16 @@ def test_168b_tool_usage_without_identity_is_not_an_orphan_but_real_lesson_is(
     assert "leccion-real-sin-id" in with_real_lesson.stdout
 
 
-def test_non_repo_root_is_a_tool_error_not_a_finding(tmp_path: Path) -> None:
+def test_nested_repo_root_is_a_tool_error_not_a_finding(tmp_path: Path) -> None:
     """Exit 1 (tool failure) must NOT be confused with exit 4 (there are orphans).
 
-    REFUTED PREMISE (found while writing this test): `tmp_path` lives INSIDE the motor
-    tree (tests/sandbox/test_runtime/...), so a plain directory there still answers
-    `git rev-parse --git-dir` with the MOTOR's .git. "Being inside a git repo" is not
-    enough: the guard requires --project-root to BE the toplevel, otherwise it would
-    happily audit a non-repo path and call it clean.
+    The guard requires --project-root to BE the git toplevel. Passing a real
+    repository subdirectory must therefore fail closed instead of auditing the
+    enclosing repository as if it were the requested root.
     """
-    not_a_repo = tmp_path / "plain"
+    repo = _make_repo(tmp_path)
+    not_a_repo = repo / "plain"
+    not_a_repo.mkdir()
     (not_a_repo / OBS_REL).parent.mkdir(parents=True)
     _write(not_a_repo / OBS_REL, [_obs("x", "WOT-2026-555e")])
 

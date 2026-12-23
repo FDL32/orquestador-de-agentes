@@ -116,7 +116,7 @@ class TestPositioningByPhase:
         at all. This drives a real pytest subprocess and asserts the marker is
         the FIRST physical record of the resulting artifact.
         """
-        from tests.conftest import REAL_SYSTEM_TEMP
+        from tests.conftest import HEARTBEAT_RUNTIME_DIR, REAL_SYSTEM_TEMP
 
         work = pathlib.Path(
             tempfile.mkdtemp(prefix="hb_procstart_", dir=str(REAL_SYSTEM_TEMP))
@@ -156,6 +156,10 @@ class TestPositioningByPhase:
             # pytest process (a live canonical suite) may be writing at the
             # same time, and we would assert against a stranger's file.
             hb_dir = _MOTOR_ROOT / ".agent" / "runtime" / "pytest-safe"
+            if os.environ.get("PYTEST_SAFE_REHEARSAL_ROOT"):
+                # WOT-2026-069k: a rehearsal never writes the canonical directory.
+                assert hb_dir != HEARTBEAT_RUNTIME_DIR
+                hb_dir = HEARTBEAT_RUNTIME_DIR
             child_pid = int(
                 next(
                     line.split("=", 1)[1].strip()

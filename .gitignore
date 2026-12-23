@@ -42,6 +42,7 @@ temp_output.txt
 
 # Runtime/logs generados
 .agent/runtime/pytest-safe/
+.agent/runtime/pytest-rehearsal/
 .agent/logs/*.log
 .agent/test_logs/
 tests/.test_workspace/

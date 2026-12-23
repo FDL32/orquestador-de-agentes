@@ -196,15 +196,16 @@ def test_mutation_removing_broken_entry_flips_finding_to_clean(tmp_path: Path) -
     )
 
 
-def test_non_repo_root_is_a_tool_error_not_a_finding(tmp_path: Path) -> None:
+def test_nested_repo_root_is_a_tool_error_not_a_finding(tmp_path: Path) -> None:
     """Exit 1 (tool failure) must NOT be confused with exit 4 (schema finding).
 
-    `tmp_path` lives inside the motor tree, so a plain directory there still
-    answers `git rev-parse --show-toplevel` with the MOTOR's root. The guard
-    requires --motor-root to BE the toplevel (assert_git_repo), otherwise it
-    would audit the wrong repository and call it clean.
+    A real repository subdirectory still answers git with its enclosing root.
+    The guard requires --motor-root to BE the toplevel (assert_git_repo), so it
+    must reject the nested path instead of auditing the wrong repository.
     """
-    not_a_repo = tmp_path / "plain"
+    repo = _make_repo(tmp_path)
+    not_a_repo = repo / "plain"
+    not_a_repo.mkdir()
     (not_a_repo / ARCHIVE_DIR_REL).mkdir(parents=True)
     _write(
         not_a_repo / ARCHIVE_DIR_REL / "observations.2026-07.jsonl",

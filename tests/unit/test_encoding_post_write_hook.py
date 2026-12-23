@@ -21,6 +21,19 @@ SCRIPTS = ROOT / "scripts"
 HOOK = SCRIPTS / "encoding_post_write_hook.py"
 
 
+@pytest.fixture(autouse=True)
+def _tmp_path_is_an_allowed_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep ``tmp_path`` under an allowed root of the hook.
+
+    A serial run already has it inside the repository. A parallel rehearsal
+    does not (WOT-2026-069k): there the hook would skip every file, unread.
+    """
+    if ROOT not in tmp_path.resolve().parents:
+        monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path))
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
