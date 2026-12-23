@@ -1087,3 +1087,488 @@ def test_259c_d10_no_hay_modulo_de_medicion_nuevo() -> None:
         "measure_startup_context.py": set(),
         "measure_tick_cost.py": {"thread_id.py", "measure_startup_context.py"},
     }
+
+
+# --- WOT-2026-236c: latidos de tarea programada y todas sus herramientas ------
+
+T3_236C = (
+    '[T3 Code: scheduled task "s" sent this prompt, not the user typing in this chat.]'
+)
+FILLER_236C = "x" * 700
+STAMP_236C = "2026-01-01T00:00:00Z"
+
+
+def _opening_236c(content: str | list) -> dict:
+    """Before: receive the content of an opening, as text or as blocks.
+
+    During: wrap it in the real shape of a user record.
+
+    After: return the opening record.
+    """
+    return {
+        "type": "user",
+        "timestamp": STAMP_236C,
+        "message": {"role": "user", "content": content},
+    }
+
+
+def _tool_236c(tool_id: str | None = None, name: str = "Bash") -> dict:
+    """Before: receive an optional block id and the tool name.
+
+    During: build a tool_use block, leaving the id out when there is none.
+
+    After: return the block.
+    """
+    block = {"type": "tool_use", "name": name, "input": {}}
+    if tool_id is not None:
+        block["id"] = tool_id
+    return block
+
+
+def _reply_236c(message_id: str, *blocks: dict) -> list[dict]:
+    """Before: receive one response id and its content blocks.
+
+    During: store one block per record, all with the same message.id and usage,
+    as real transcripts do.
+
+    After: return the assistant records.
+    """
+    return [
+        {
+            "type": "assistant",
+            "timestamp": STAMP_236C,
+            "message": {
+                "id": message_id,
+                "model": "modelo-x",
+                "content": [block],
+                "usage": _usage(1, cache_read=80, creation=2, output=5),
+            },
+        }
+        for block in blocks
+    ]
+
+
+def _result_236c(tool_id: str, content: str = "salida") -> dict:
+    """Before: receive a tool id and its output.
+
+    During: build the user record that returns it.
+
+    After: return the tool result record.
+    """
+    return {
+        "type": "user",
+        "timestamp": STAMP_236C,
+        "message": {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": tool_id, "content": content}
+            ],
+        },
+    }
+
+
+def _beat_236c(number: int, content: str | list) -> list[dict]:
+    """Before: receive a unique number and an opening content.
+
+    During: follow the opening with one response spread over three records and
+    the results of its two tools.
+
+    After: return the records of one turn.
+    """
+    first, second = f"tu_{number}a", f"tu_{number}b"
+    return [
+        _opening_236c(content),
+        *_reply_236c(
+            f"msg_{number}",
+            {"type": "text", "text": "mido"},
+            _tool_236c(first),
+            _tool_236c(second),
+        ),
+        _result_236c(first),
+        _result_236c(second),
+    ]
+
+
+def _spread_reply_236c() -> list[dict]:
+    """Before: no inputs.
+
+    During: spread one response over four records (text, tu_1, tu_2 and tu_1
+    again) and add the two results.
+
+    After: return response A of the ticket.
+    """
+    return [
+        *_reply_236c(
+            "msg_A",
+            {"type": "text", "text": "mido"},
+            _tool_236c("tu_1"),
+            _tool_236c("tu_2", name="Read"),
+            _tool_236c("tu_1"),
+        ),
+        _result_236c("tu_1", "áé\nsegunda"),
+        _result_236c("tu_2"),
+    ]
+
+
+def _measure_openings_236c(
+    tmp_path: Path, contents: list[str | list], *extra: str
+) -> dict:
+    """Before: receive opening contents and CLI options.
+
+    During: write one answered turn per content into one transcript and measure.
+
+    After: return the parsed measurement artifact.
+    """
+    folder = tmp_path / "cuenta"
+    records: list[dict] = []
+    for number, content in enumerate(contents):
+        records += _beat_236c(number, content)
+    _write_jsonl(folder, records)
+    return _measure(tmp_path, [folder], *extra)
+
+
+def test_236c_d01_las_tres_senales_hacen_un_pulso(tmp_path: Path) -> None:
+    """Before: scheduled tasks carrying each signal, as text and as blocks.
+
+    During: measure them.
+
+    After: every one is a pulse of its own CO.
+    """
+    blocks = [
+        {"type": "text", "text": T3_236C},
+        {"type": "text", "text": "Eres CO-10. Toca"},
+        {"type": "image", "source": {"type": "base64", "data": ""}},
+        {"type": "text", "text": "latido."},
+    ]
+
+    result = _measure_openings_236c(
+        tmp_path,
+        [
+            f"{T3_236C}\n\nSigue ENTERO C:/x/LATIDO_CO-7_v1.md",
+            f"  {T3_236C}\n\n   latido de control de CO-8",
+            f"{T3_236C}\nEres CO-9, coordinadora. LATIDO de relevo.",
+            blocks,
+            f"{T3_236C}\nAviso. {FILLER_236C} LATIDO_CO-11",
+        ],
+    )
+
+    assert [pulse["co"] for pulse in result["pulsos"]] == [7, 8, 9, 10, 11]
+    assert result["meta"]["n"] == 5
+
+
+def test_236c_d02_lo_que_no_es_latido_no_se_mide(tmp_path: Path) -> None:
+    """Before: six scheduled tasks that only look like heartbeats, and one
+    message from another agent.
+
+    During: measure them.
+
+    After: there is no pulse; the six tasks are counted and none is a heartbeat.
+    """
+    result = _measure_openings_236c(
+        tmp_path,
+        [
+            f"{T3_236C}\nRevisa la cola.",
+            f"{T3_236C}\nAviso de retorno de cuenta (CO-7): el latido sigue igual.",
+            f"{T3_236C}\nLatidos: resumen de CO-7.",
+            f"{T3_236C}\nEres CO-7, revisa los latidos.",
+            f"{T3_236C}\nEres CO-7. {FILLER_236C} latido",
+            T3_236C,
+            '[T3 Code: the agent in T3 thread "x" sent this message, not the user.]'
+            "\n\nSigue ENTERO LATIDO_CO-7_v1.md",
+        ],
+    )
+
+    assert result["pulsos"] == []
+    assert result["meta"]["n"] == 0
+    assert result["meta"]["n_tareas_programadas"] == 6
+    assert result["meta"]["n_latidos_programados"] == 0
+
+
+def test_236c_d04_la_co_se_atribuye_por_orden(tmp_path: Path) -> None:
+    """Before: heartbeats whose signals name different COs.
+
+    During: measure them.
+
+    After: "Eres" wins over the file, the file over a mention, and the first
+    mention over a later one.
+    """
+    result = _measure_openings_236c(
+        tmp_path,
+        [
+            f"{T3_236C}\nEres CO-7, supervisora. LATIDO: sigue ENTERO "
+            "C:/x/LATIDO_CO-9_v1.md",
+            f"{T3_236C}\nLatido de vigilancia de CO-8. Sigue ENTERO "
+            "C:/x/LATIDO_CO-9_v1.md",
+            f"{T3_236C}\nLatido de CO-8, releva a CO-9.",
+        ],
+    )
+
+    assert [pulse["co"] for pulse in result["pulsos"]] == [7, 9, 8]
+
+
+def test_236c_d05_un_latido_sin_numero_se_cuenta(tmp_path: Path) -> None:
+    """Before: one heartbeat that names no CO.
+
+    During: measure it without filters and with a CO range.
+
+    After: it is no pulse in either case, it is counted, and rc stays 0.
+    """
+    content = f"{T3_236C}\n\nlatido de vigilancia sin numero."
+    for extra in ((), ("--co-from", "1", "--co-to", "9")):
+        result = _measure_openings_236c(tmp_path, [content], *extra)
+
+        assert result["pulsos"] == []
+        assert result["meta"]["n"] == 0
+        assert result["meta"]["n_latidos_programados"] == 1
+        assert result["meta"]["n_latidos_sin_co"] == 1
+
+
+def test_236c_d06_todas_las_herramientas_y_los_tokens_una_vez(
+    tmp_path: Path,
+) -> None:
+    """Before: a response spread over records that repeats one tool id, two
+    equal tools without id, and a later pulse reusing an earlier id.
+
+    During: measure them.
+
+    After: tools are unique by id inside each pulse and usage is counted once.
+    """
+    folder = tmp_path / "cuenta"
+    _write_jsonl(
+        folder,
+        [
+            _opening_236c(f"{T3_236C}\nSigue ENTERO C:/x/LATIDO_CO-7_v1.md"),
+            *_spread_reply_236c(),
+            _opening_236c(f"{T3_236C}\nSigue ENTERO C:/x/LATIDO_CO-8_v1.md"),
+            *_reply_236c("msg_B", _tool_236c(), _tool_236c()),
+            _opening_236c(f"{T3_236C}\nSigue ENTERO C:/x/LATIDO_CO-9_v1.md"),
+            *_reply_236c("msg_C", _tool_236c("tu_1")),
+        ],
+    )
+
+    first, second, third = _measure(tmp_path, [folder])["pulsos"]
+
+    assert first["llamadas"] == 2
+    assert first["ordenes"] == [
+        {
+            "tool": "Bash",
+            "bytes_totales": len("áé\nsegunda".encode()),
+            "bytes_primera_linea": len("áé".encode()),
+        },
+        {"tool": "Read", "bytes_totales": 6, "bytes_primera_linea": 6},
+    ]
+    assert (first["vueltas"], first["cache_read"]) == (1, 80)
+    assert second["llamadas"] == 2
+    assert third["llamadas"] == 1
+
+
+def test_236c_d07_la_regla_de_estado_tick_no_cambia(tmp_path: Path) -> None:
+    """Before: pulses with two tools, one tool, none, and no response.
+
+    During: measure them.
+
+    After: the states are activo, quieto, quieto and despierta.
+    """
+    folder = tmp_path / "cuenta"
+    opening = f"{T3_236C}\nSigue ENTERO C:/x/LATIDO_CO-7_v1.md"
+    _write_jsonl(
+        folder,
+        [
+            _opening_236c(opening),
+            *_spread_reply_236c(),
+            _opening_236c(opening),
+            *_reply_236c(
+                "msg_one", {"type": "text", "text": "mido"}, _tool_236c("tu_3")
+            ),
+            _result_236c("tu_3"),
+            _opening_236c(opening),
+            *_reply_236c("msg_none", {"type": "text", "text": "sin cambios"}),
+            _opening_236c(opening),
+        ],
+    )
+
+    pulses = _measure(tmp_path, [folder])["pulsos"]
+
+    assert [pulse["estado_tick"] for pulse in pulses] == [
+        "activo",
+        "quieto",
+        "quieto",
+        "despierta",
+    ]
+
+
+def test_236c_d08_cero_latidos_avisa_sin_cambiar_el_rc(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: a folder without heartbeats and a folder with one.
+
+    During: measure each one capturing stderr.
+
+    After: only the first warns, naming the three counts; both return 0.
+    """
+    silent = tmp_path / "sin"
+    _write_jsonl(
+        silent,
+        [
+            _opening_236c(f"{T3_236C}\nRevisa la cola."),
+            _opening_236c(f"{T3_236C}\nRevisa el reloj."),
+        ],
+    )
+    _measure(tmp_path, [silent])
+    warning = capsys.readouterr().err
+
+    assert "n_tareas_programadas=2" in warning
+    assert "n_latidos_programados=0" in warning
+    assert "n_latidos_sin_co=0" in warning
+
+    beating = tmp_path / "con"
+    _write_jsonl(beating, _beat_236c(0, f"{T3_236C}\nLatido de CO-8."))
+    _measure(tmp_path, [beating])
+
+    assert capsys.readouterr().err == ""
+
+
+def test_236c_d09_el_json_solo_gana_tres_claves_de_meta(tmp_path: Path) -> None:
+    """Before: one heartbeat.
+
+    During: measure it without options.
+
+    After: the key sets are the previous ones plus the three new meta counts.
+    """
+    result = _measure_openings_236c(tmp_path, [f"{T3_236C}\nLatido de CO-8."])
+
+    assert set(result) == {"meta", "pulsos", "agregados", "cache_fria"}
+    assert set(result["meta"]) == {
+        "carpetas_leidas",
+        "rango_co",
+        "modelos",
+        "n",
+        "n_sin_respuesta",
+        "n_compactados",
+        "cuenta",
+        "sesiones",
+        "pesos_coste",
+        "n_tareas_programadas",
+        "n_latidos_programados",
+        "n_latidos_sin_co",
+    }
+    assert set(result["pulsos"][0]) == {
+        "co",
+        "cuenta",
+        "modelo",
+        "llamadas",
+        "vueltas",
+        "salida",
+        "ctx0",
+        "ctx1",
+        "crecimiento",
+        "fresco",
+        "cache_read",
+        "coste_ponderado",
+        "timestamp",
+        "estado",
+        "compact_boundary",
+        "estado_tick",
+        "ordenes",
+        "segundos_desde_pulso_anterior",
+        "segundos_desde_llamada_anterior",
+        "compactacion_previa",
+    }
+
+
+def test_236c_d05_una_mencion_fuera_de_la_ventana_no_atribuye(
+    tmp_path: Path,
+) -> None:
+    """Before: a heartbeat whose only CO mention lies beyond 600 characters.
+
+    During: measure it.
+
+    After: it is no pulse and it is counted as a heartbeat without CO.
+    """
+    result = _measure_openings_236c(
+        tmp_path,
+        [f"{T3_236C}\nlatido de vigilancia. {FILLER_236C} releva a CO-9."],
+    )
+
+    assert result["pulsos"] == []
+    assert result["meta"]["n_latidos_programados"] == 1
+    assert result["meta"]["n_latidos_sin_co"] == 1
+
+
+def test_236c_d04_eres_co_solo_vale_al_principio_del_cuerpo(tmp_path: Path) -> None:
+    """Before: two tasks with "Eres CO-n" in the middle of the body.
+
+    During: measure them.
+
+    After: it neither makes a heartbeat nor attributes one.
+    """
+    result = _measure_openings_236c(
+        tmp_path,
+        [
+            f"{T3_236C}\nAviso. Eres CO-7 y el latido sigue.",
+            f"{T3_236C}\nLatido de CO-8. Eres CO-7.",
+        ],
+    )
+
+    assert [pulse["co"] for pulse in result["pulsos"]] == [8]
+    assert result["meta"]["n_tareas_programadas"] == 2
+    assert result["meta"]["n_latidos_programados"] == 1
+
+
+def test_236c_d05_un_latido_sin_numero_cierra_el_pulso_anterior(
+    tmp_path: Path,
+) -> None:
+    """Before: a numbered heartbeat followed by one without number, each with
+    its own response and tools.
+
+    During: measure them.
+
+    After: the pulse keeps only its own response and tools.
+    """
+    result = _measure_openings_236c(
+        tmp_path,
+        [
+            f"{T3_236C}\nLatido de CO-7.",
+            f"{T3_236C}\nlatido de vigilancia sin numero.",
+        ],
+    )
+
+    [pulse] = result["pulsos"]
+    assert pulse["co"] == 7
+    assert (pulse["llamadas"], len(pulse["ordenes"])) == (2, 2)
+    assert (pulse["vueltas"], pulse["cache_read"]) == (1, 80)
+    assert result["meta"]["n_latidos_sin_co"] == 1
+
+
+def test_236c_d02_la_ventana_acaba_en_el_caracter_600(tmp_path: Path) -> None:
+    """Before: the word "latido" ending at body character 600 and at 601.
+
+    During: measure both.
+
+    After: only the one ending at 600 is a heartbeat.
+    """
+    bodies = []
+    for head, end in (("Eres CO-7. ", 600), ("Eres CO-8. ", 601)):
+        body = head + "x" * (end - len(head) - len(" latido")) + " latido"
+        assert len(body) == end
+        bodies.append(f"{T3_236C}\n{body}")
+
+    result = _measure_openings_236c(tmp_path, bodies)
+
+    assert [pulse["co"] for pulse in result["pulsos"]] == [7]
+    assert result["meta"]["n_tareas_programadas"] == 2
+    assert result["meta"]["n_latidos_programados"] == 1
+
+
+def test_236c_d01_la_s2_no_distingue_mayusculas(tmp_path: Path) -> None:
+    """Before: a task starting with "LATIDO " and carrying no other signal.
+
+    During: measure it.
+
+    After: it is a pulse of the mentioned CO.
+    """
+    result = _measure_openings_236c(
+        tmp_path, [f"{T3_236C}\nLATIDO de vigilancia de CO-8."]
+    )
+
+    assert [pulse["co"] for pulse in result["pulsos"]] == [8]

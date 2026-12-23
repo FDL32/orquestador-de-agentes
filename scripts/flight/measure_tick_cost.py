@@ -43,6 +43,15 @@ except Exception as exc:
 
 
 PULSE_RE = re.compile(r"^\s*LATIDO (?:SUPERVISION )?CO-(\d+)\b")
+# T3 prepends this line to every scheduled task.
+SCHEDULED_RE = re.compile(r"^\s*\[T3 Code: scheduled task [^\]\n]*\]")
+HEARTBEAT_FILE_RE = re.compile(r"LATIDO_CO-(\d+)")
+LEADING_WORD_RE = re.compile(r"latido\b", re.IGNORECASE)
+YOU_ARE_RE = re.compile(r"Eres CO-(\d+)(?!\d)", re.IGNORECASE)
+HEARTBEAT_WORD_RE = re.compile(r"\blatido\b", re.IGNORECASE)
+CO_MENTION_RE = re.compile(r"\bCO-(\d+)(?!\d)")
+# Prose (the loose word and the loose CO mention) only counts this far in.
+PROSE_WINDOW = 600
 DEFAULT_CACHE_READ_WEIGHT = 0.1
 DEFAULT_FRESH_WEIGHT = 1.0
 DEFAULT_CACHE_COLD_THRESHOLD = 100_000
@@ -238,29 +247,121 @@ def _deduplicate_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return unique
 
 
+def _opening_text(content: Any) -> str:
+    """Before: receive the content of one opening user record.
+
+    During: keep a string as it is, or join the text blocks of a list with line
+    breaks, ignoring every other block.
+
+    After: return the text used to decide whether the opening is a heartbeat.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(block.get("text", ""))
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+    return ""
+
+
+def _in_window(pattern: re.Pattern[str], body: str) -> re.Match[str] | None:
+    """Before: receive a prose pattern and the body of a scheduled task.
+
+    During: search the whole body, so word and digit boundaries are judged
+    against the real text instead of against a cut copy.
+
+    After: return the first match only when it ends inside the prose window.
+    """
+    match = pattern.search(body)
+    return match if match is not None and match.end() <= PROSE_WINDOW else None
+
+
+def _classify_opening(content: Any) -> tuple[bool, bool, int | None]:
+    """Before: receive the content of one opening user record.
+
+    During: try the legacy format first; otherwise require the T3 scheduled task
+    line and one of the three heartbeat signals, then attribute the CO by
+    "Eres CO-n", heartbeat file name, and loose mention, in that order.
+
+    After: return (is scheduled task, is heartbeat, CO number or None).
+    """
+    if isinstance(content, str):
+        legacy = PULSE_RE.match(content)
+        if legacy is not None:
+            return False, True, int(legacy.group(1))
+    text = _opening_text(content)
+    scheduled = SCHEDULED_RE.match(text)
+    if scheduled is None:
+        return False, False, None
+    body = text[scheduled.end() :].lstrip()
+    you_are = YOU_ARE_RE.match(body)
+    heartbeat_file = HEARTBEAT_FILE_RE.search(body)
+    if not (
+        heartbeat_file
+        or LEADING_WORD_RE.match(body)
+        or (you_are and _in_window(HEARTBEAT_WORD_RE, body))
+    ):
+        return True, False, None
+    number = you_are or heartbeat_file or _in_window(CO_MENTION_RE, body)
+    return True, True, None if number is None else int(number.group(1))
+
+
+def _tool_uses(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Before: receive every raw record of one pulse, one block per record or more.
+
+    During: collect the assistant tool_use blocks, dropping a block id already
+    seen in this pulse; a block without id cannot be proven repeated.
+
+    After: return the tool_use blocks in transcript order.
+    """
+    seen: set[str] = set()
+    tools: list[dict[str, Any]] = []
+    for record in records:
+        if record.get("type") != "assistant":
+            continue
+        content = record.get("message", {}).get("content", [])
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            block_id = block.get("id")
+            if block_id is not None:
+                if str(block_id) in seen:
+                    continue
+                seen.add(str(block_id))
+            tools.append(block)
+    return tools
+
+
 def _pulse(  # noqa: C901
     records: list[dict[str, Any]],
     folder: Path,
     windows: list[tuple[dt.datetime, dt.datetime, str]],
     cache_read_weight: float = DEFAULT_CACHE_READ_WEIGHT,
     fresh_weight: float = DEFAULT_FRESH_WEIGHT,
+    raw_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Before: receive one pulse's bounded records.
+    """Before: receive one pulse's bounded records and, when the caller already
+    deduplicated them by message, the raw records of the same span.
 
-    During: calculate usage, tool sizes, model, timestamps, and compact state.
+    During: calculate usage from one record per message, and tools and their
+    sizes from every raw record; also model, timestamps, and compact state.
 
     After: return one complete pulse mapping, including nulls for absent data.
     """
+    tool_records = records if raw_records is None else raw_records
     records = _deduplicate_records(records)
     opening = records[0]
     message = opening.get("message", {})
     stamp = _timestamp(opening.get("timestamp"))
-    match = PULSE_RE.match(message.get("content", ""))
-    if match is None:
+    _, _, co = _classify_opening(message.get("content", ""))
+    if co is None:
         raise ValueError("pulso sin CO")
-    co = int(match.group(1))
     usages: list[tuple[str, dict[str, int]]] = []
-    tools: list[dict[str, Any]] = []
+    tools = _tool_uses(tool_records)
     results: dict[str, Any] = {}
     compact = any(
         record.get("type") == "system" and record.get("subtype") == "compact_boundary"
@@ -271,13 +372,7 @@ def _pulse(  # noqa: C901
             used = _usage(record)
             if used is not None:
                 usages.append(used)
-            content = record.get("message", {}).get("content", [])
-            if isinstance(content, list):
-                tools.extend(
-                    block
-                    for block in content
-                    if isinstance(block, dict) and block.get("type") == "tool_use"
-                )
+    for record in tool_records:
         if record.get("type") == "user":
             content = record.get("message", {}).get("content")
             if isinstance(content, list):
@@ -415,14 +510,28 @@ def _read_measurement(  # noqa: C901
     worktree: str | None = None,
     attribution: dict[str, tuple[str | None, str | None]] | None = None,
     by_backend: bool = False,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], bool, int, int]:
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[str],
+    bool,
+    int,
+    int,
+    dict[str, int],
+]:
     """Before: receive validated folders and filters.
 
     During: deduplicate real paths, read JSONL sessions, and bound pulses by user openings.
 
     After: return pulses, session accounting, notices, identical-content status,
-    and pulse/no-response denominators.
+    pulse/no-response denominators, and the scheduled task counts taken before
+    the CO filters.
     """
+    scheduled_counts = {
+        "n_tareas_programadas": 0,
+        "n_latidos_programados": 0,
+        "n_latidos_sin_co": 0,
+    }
     pulses: list[dict[str, Any]] = []
     sessions: list[dict[str, Any]] = []
     notices: list[str] = []
@@ -444,7 +553,8 @@ def _read_measurement(  # noqa: C901
     wanted = None if worktree is None else _shared().normalize_worktree(worktree)
     for folder in actual:
         for path in sorted(folder.rglob("*.jsonl")):
-            records = _deduplicate_records(_json_lines(path))
+            raw_records = _json_lines(path)
+            records = _deduplicate_records(raw_records)
             # The launch directory (first cwd) decides; a later cd does not.
             if wanted is not None and not _shared().matches_worktree(
                 _first_text(records, "cwd"), wanted
@@ -463,12 +573,18 @@ def _read_measurement(  # noqa: C901
                     )
                 )
             ]
-            starts = [
-                index
-                for index in boundaries
-                if isinstance(records[index].get("message", {}).get("content"), str)
-                and PULSE_RE.match(records[index]["message"]["content"])
-            ]
+            starts: list[tuple[int, int]] = []
+            for index in boundaries:
+                scheduled, heartbeat, co = _classify_opening(
+                    records[index].get("message", {}).get("content")
+                )
+                scheduled_counts["n_tareas_programadas"] += scheduled
+                scheduled_counts["n_latidos_programados"] += scheduled and heartbeat
+                scheduled_counts["n_latidos_sin_co"] += heartbeat and co is None
+                if co is not None:
+                    starts.append((index, co))
+            # Deduplication keeps the same objects, so identity gives the raw span.
+            position = {id(record): index for index, record in enumerate(raw_records)}
             session_total = 0
             session_pulse = 0
             usage_pulses = 0
@@ -490,17 +606,17 @@ def _read_measurement(  # noqa: C901
                 used = _usage(record)
                 if used is not None:
                     session_total += used[1]["cache_read_input_tokens"]
-            for start in starts:
+            for start, co in starts:
                 end = next(
                     (boundary for boundary in boundaries if boundary > start),
                     len(records),
                 )
                 pulse_records = records[start:end]
-                opening_content = records[start]["message"]["content"]
-                opening_match = PULSE_RE.match(opening_content)
-                if opening_match is None:
-                    raise ValueError("pulso sin CO")
-                co = int(opening_match.group(1))
+                raw_end = (
+                    position[id(records[end])]
+                    if end < len(records)
+                    else len(raw_records)
+                )
                 if (co_from is not None and co < co_from) or (
                     co_to is not None and co > co_to
                 ):
@@ -525,6 +641,7 @@ def _read_measurement(  # noqa: C901
                     windows,
                     cache_read_weight,
                     fresh_weight,
+                    raw_records[position[id(records[start])] : raw_end],
                 )
                 stamp = _timestamp(pulse["timestamp"])
                 pulse["segundos_desde_pulso_anterior"] = (
@@ -574,7 +691,15 @@ def _read_measurement(  # noqa: C901
                     "pulsos": usage_pulses,
                 }
             )
-    return pulses, sessions, notices, identical, total_candidates, no_response
+    return (
+        pulses,
+        sessions,
+        notices,
+        identical,
+        total_candidates,
+        no_response,
+        scheduled_counts,
+    )
 
 
 def _percentile(values: list[int], minimum: int = 5) -> int | None:
@@ -872,18 +997,24 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 if args.entregas is None
                 else _shared().load_deliveries(Path(args.entregas))
             )
-            pulses, sessions, notices, identical, total_candidates, no_response = (
-                _read_measurement(
-                    folders,
-                    args.co_from,
-                    args.co_to,
-                    windows,
-                    args.peso_cache_read,
-                    args.peso_fresco,
-                    args.worktree,
-                    attribution,
-                    args.por_backend,
-                )
+            (
+                pulses,
+                sessions,
+                notices,
+                identical,
+                total_candidates,
+                no_response,
+                scheduled_counts,
+            ) = _read_measurement(
+                folders,
+                args.co_from,
+                args.co_to,
+                windows,
+                args.peso_cache_read,
+                args.peso_fresco,
+                args.worktree,
+                attribution,
+                args.por_backend,
             )
             compacted = sum(1 for pulse in pulses if pulse["compact_boundary"])
             accounts = [folder for folder in folders]
@@ -906,6 +1037,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 "n": total_candidates,
                 "n_sin_respuesta": no_response,
                 "n_compactados": compacted,
+                "n_tareas_programadas": scheduled_counts["n_tareas_programadas"],
+                "n_latidos_programados": scheduled_counts["n_latidos_programados"],
+                "n_latidos_sin_co": scheduled_counts["n_latidos_sin_co"],
                 "cuenta": account,
                 "sesiones": sessions,
                 "pesos_coste": {
@@ -969,6 +1103,15 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         print(
             f"n={artifact.get('meta', {}).get('n', 'n/a')} alcance={artifact.get('meta', {}).get('carpetas_leidas', 'n/a')}"
         )
+        measured = artifact.get("meta")
+        if measured is not None and measured["n"] == 0:
+            print(
+                "aviso: 0 latidos medidos: "
+                f"n_tareas_programadas={measured['n_tareas_programadas']} "
+                f"n_latidos_programados={measured['n_latidos_programados']} "
+                f"n_latidos_sin_co={measured['n_latidos_sin_co']}",
+                file=sys.stderr,
+            )
         return 0
     except SystemExit as exc:
         return int(exc.code)
