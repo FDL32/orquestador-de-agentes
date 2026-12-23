@@ -1,7 +1,9 @@
 """Pruebas de la declaracion y resolucion de asignaciones del vuelo."""
 
+import contextlib
 import datetime
 import importlib.util
+import io
 import json
 import sqlite3
 from pathlib import Path
@@ -1235,6 +1237,438 @@ def _round3_fixture(tmp_path):
     return agents, registry, roster
 
 
+def _synthetic_agents(tmp_path, module):
+    """Before: existe un fixture de agentes. During: anade una entrada sintetica literal y tres candidatos. After: devuelve rutas, candidato y registro aislados."""
+    agents, registry, roster = _round3_fixture(tmp_path)
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    accounts = document["cuentas_claude"]
+    instance_id, account = next(
+        (instance, value)
+        for instance, value in accounts.items()
+        if value != "alvarovans"
+    )
+    backend_key = "BA999"
+    entry = {
+        "backend": "claude",
+        "family": "claude",
+        "model": "claude-sintetico",
+        "nivel": "base",
+        "niveles": ["base"],
+        "esfuerzo": "medio",
+        "status": "active",
+        "canal": "t3_session",
+    }
+    candidate = {
+        "tipo": "t3_session",
+        "familia": "claude",
+        "nivel": "medio",
+        "instanceId": instance_id,
+        "model": "claude-sintetico",
+        "effort": "high",
+        "cuenta": account,
+        "registro_backend_key": backend_key,
+        "orden": {"messageId": "1a2b3c4d-1111-4111-8111-111111111111"},
+    }
+    assert candidate["nivel"] not in entry["niveles"]
+    for post in ("im.revisor", "tr.triador", "tr.escritor"):
+        assert any(
+            module.NIVELES.index(item)
+            <= module.NIVELES.index(document["asignaciones"][post]["nivel"])
+            for item in entry["niveles"]
+        )
+    assert module.normalize_effort(candidate["effort"]) != entry["esfuerzo"]
+    assert candidate["effort"] != entry["esfuerzo"]
+    assert module.normalize_effort(candidate["effort"]) != candidate["effort"]
+    document["ensemble_registry"]["backend_keys"][backend_key] = entry
+    for post in ("im.revisor", "tr.triador", "tr.escritor"):
+        document["asignaciones"][post]["candidatos"].insert(
+            0, json.loads(json.dumps(candidate))
+        )
+    agents.write_text(json.dumps(document), encoding="utf-8")
+    return agents, registry, roster, candidate, entry
+
+
+def _declared_level(module, candidate, backend_keys):
+    """Before: candidate e info de backend estan disponibles. During: lee la declaracion del candidato. After: devuelve el nivel que debe imprimir la resolucion."""
+    if candidate.get("tipo") == "t3_session":
+        return candidate["nivel"]
+    entry = backend_keys[candidate["backend_key"]]
+    levels = entry.get("niveles", [entry["nivel"]])
+    return min(levels, key=module.NIVELES.index)
+
+
+def _declared_cell_effort(module, candidate, backend_keys):
+    """Before: candidate e info de backend estan disponibles. During: deriva el esfuerzo de celda sin usar info circular. After: devuelve el esfuerzo normalizado declarado."""
+    if candidate.get("tipo") == "t3_session":
+        return module.normalize_effort(candidate["effort"])
+    entry = backend_keys[candidate["backend_key"]]
+    return module.normalize_effort(entry["esfuerzo"])
+
+
+def _assert_t01_candidate_info(module, assignments, backend_keys):
+    """Before: hay una alta sintetica en tres puestos. During: compara declaracion e identidad. After: lanza AssertionError si la rama con clave pisa nivel o esfuerzo."""
+    candidate = assignments["im.revisor"]["candidatos"][0]
+    info = module.candidate_info(candidate, backend_keys)
+    entry = backend_keys[candidate["registro_backend_key"]]
+    assert info["esfuerzo"] == candidate["effort"], "t01 esfuerzo declarado"
+    assert info["nivel_min"] == candidate["nivel"], "t01 nivel declarado"
+    assert info["lanzamiento"]["effort"] == candidate["effort"], (
+        "t01 lanzamiento effort declarado"
+    )
+    for field in ("familia", "model", "backend", "status"):
+        key = "family" if field == "familia" else field
+        assert info[field] == entry[key], f"t01 identidad de registro: {field}"
+    assert info["niveles"] == entry["niveles"], "t01 capacidad del registro"
+
+    backend_info = module.candidate_info(
+        {"backend_key": candidate["registro_backend_key"]}, backend_keys
+    )
+    assert backend_info["esfuerzo"] == entry["esfuerzo"], "t01 control esfuerzo backend"
+    assert backend_info["nivel_min"] == entry["nivel"], "t01 control nivel backend"
+
+
+def _assert_t02_alta_and_cli(module, agents, kind, registry_ops=None):
+    """Before: agents contiene el candidato sintetico. During: mide alta y CLI. After: exige esfuerzo y nivel declarados."""
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    post = "im.revisor" if kind == "im" else "tr.triador"
+    candidate = document["asignaciones"][post]["candidatos"][0]
+    entry = backend_keys[candidate["registro_backend_key"]]
+    expected_effort = module.normalize_effort(candidate["effort"])
+    expected_raw_effort = candidate["effort"]
+    expected_level = candidate["nivel"]
+    registry_ops = registry_ops or _load_registry_ops(
+        name=f"registry_ops_t02_{kind}_{id(module)}"
+    )
+    registry = agents.parent / f"registry-t02-{kind}.json"
+    roster = agents.parent / f"roster-t02-{kind}.json"
+    registry.write_text(json.dumps({"sessions": []}), encoding="utf-8")
+    roster.write_text(
+        json.dumps({"active_roles": {"orquestador": {"estado": "ACTIVO"}}}),
+        encoding="utf-8",
+    )
+    args = _alta_args(
+        registry_ops,
+        agents,
+        registry,
+        kind,
+        apply=True,
+        started=(
+            "2026-12-10T10:00:00+01:00" if kind == "tr" else "2026-11-24T10:00:00+01:00"
+        ),
+    )
+    args.extend(["--roster", str(roster)])
+    assert registry_ops.main(args) == 0, "t02 alta real debe aplicar"
+    saved = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    cell = saved["celda"]
+    receipt = saved["celda_asignacion"]
+    if kind == "im":
+        assert cell["esfuerzo"] == expected_effort, "t02 esfuerzo normalizado de celda"
+        assert receipt["resolucion"]["parametros"]["esfuerzo"] == expected_effort, (
+            "t02 esfuerzo normalizado de parametros"
+        )
+        assert (
+            receipt["resolucion"]["puestos"]["im.revisor"]["esfuerzo"]
+            == expected_raw_effort
+        ), "t02 esfuerzo declarado del puesto IM"
+        assert cell["esfuerzo"] != entry["esfuerzo"], "t02 celda no usa registro"
+    else:
+        assert (
+            receipt["resolucion"]["puestos"]["tr.triador"]["esfuerzo"]
+            == expected_raw_effort
+        ), "t02 esfuerzo declarado del triador"
+        assert (
+            receipt["resolucion"]["puestos"]["tr.escritor"]["esfuerzo"]
+            == expected_raw_effort
+        ), "t02 esfuerzo declarado del escritor"
+        assert receipt["resolucion"]["parametros"] == {}, "t02 parametros TR vacios"
+        assert "esfuerzo" not in cell, "t02 celda TR sin esfuerzo"
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        assert module.main([post, "--agents-json", str(agents), "--json"]) == 0
+    payload = json.loads(output.getvalue())
+    assert payload["nivel"] == expected_level, "t02 nivel declarado en CLI"
+    assert payload["nivel"] != entry["nivel"], "t02 CLI no usa registro"
+
+
+def _copy_flight_modules(tmp_path, resolver_source, registry_source=None):
+    """Before: tmp_path es una carpeta de mutacion. During: copia los tres modulos vecinos. After: devuelve sus rutas."""
+    resolver_path = tmp_path / "resolver_asignacion.py"
+    checker_path = tmp_path / "check_cell_conformance.py"
+    registry_path = tmp_path / "registry_ops.py"
+    resolver_path.write_text(resolver_source, encoding="utf-8")
+    checker_path.write_text(
+        (MODULE_PATH.parents[0] / "check_cell_conformance.py").read_text(
+            encoding="utf-8"
+        ),
+        encoding="utf-8",
+    )
+    registry_path.write_text(
+        registry_source
+        or (MODULE_PATH.parents[0] / "registry_ops.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return resolver_path, checker_path, registry_path
+
+
+def test_t02_alta_and_cli_reflect_declared_effort_and_level(tmp_path):
+    """Before: tres puestos usan un registro sintetico contradictorio. During: ejecuta alta IM/TR y CLI. After: celda, recibo y salida reflejan la declaracion."""
+    module = _load_module()
+    for kind in ("im", "tr"):
+        agents, _registry, _roster, _candidate, _entry = _synthetic_agents(
+            tmp_path / kind, module
+        )
+        _assert_t02_alta_and_cli(module, agents, kind)
+
+
+def test_t02_mutation_cell_must_normalize_declared_effort(tmp_path):
+    """Before: la celda debe usar vocabulario de registro. During: compara copia intacta y mutante. After: quitar la normalizacion tumba t-02."""
+    module = _load_module()
+    agents, _registry, _roster, _candidate, _entry = _synthetic_agents(
+        tmp_path / "fixture", module
+    )
+    source = (MODULE_PATH.parents[0] / "registry_ops.py").read_text(encoding="utf-8")
+    needle = (
+        '        esfuerzo = resolver.normalize_effort(revisor["info"]["esfuerzo"])\n'
+    )
+    assert source.count(needle) == 1
+    mutant_source = source.replace(
+        needle, '        esfuerzo = revisor["info"]["esfuerzo"]\n'
+    )
+    control_folder = tmp_path / "modules_control"
+    mutant_folder = tmp_path / "modules_mutant"
+    control_folder.mkdir()
+    mutant_folder.mkdir()
+    control_resolver, _control_checker, control_registry = _copy_flight_modules(
+        control_folder, MODULE_PATH.read_text(encoding="utf-8"), source
+    )
+    _mutant_resolver, _mutant_checker, mutant_registry = _copy_flight_modules(
+        mutant_folder, MODULE_PATH.read_text(encoding="utf-8"), mutant_source
+    )
+    control = _load_registry_ops(
+        control_registry, name="registry_ops_t02_effort_control"
+    )
+    _assert_t02_alta_and_cli(
+        _load_module_from(control_resolver, "resolver_t02_effort_control"),
+        agents,
+        "im",
+        registry_ops=control,
+    )
+    with pytest.raises(AssertionError, match="t02 esfuerzo normalizado de celda"):
+        _assert_t02_alta_and_cli(
+            _load_module_from(_mutant_resolver, "resolver_t02_effort_mutant_resolver"),
+            agents,
+            "im",
+            registry_ops=_load_registry_ops(
+                mutant_registry, name="registry_ops_t02_effort_mutant"
+            ),
+        )
+
+
+def test_t02_mutation_cli_must_print_declared_level(tmp_path):
+    """Before: el CLI imprime el nivel declarado. During: sustituye solo la salida del puesto. After: el mutante queda rojo por t-02."""
+    module = _load_module()
+    agents, _registry, _roster, _candidate, _entry = _synthetic_agents(
+        tmp_path / "fixture", module
+    )
+    source = MODULE_PATH.read_text(encoding="utf-8")
+    needle = (
+        '        "puesto": result["puesto"],\n'
+        '        "candidato": result["candidato"],\n'
+        '        "familia": result["info"]["familia"],\n'
+        '        "nivel": result["info"]["nivel_min"],\n'
+    )
+    assert source.count(needle) == 1
+    mutant_source = source.replace(
+        needle,
+        needle.replace(
+            '"nivel": result["info"]["nivel_min"]',
+            '"nivel": min(result["info"]["niveles"], key=NIVELES.index)',
+        ),
+    )
+    control_folder = tmp_path / "modules_control"
+    mutant_folder = tmp_path / "modules_mutant"
+    control_folder.mkdir()
+    mutant_folder.mkdir()
+    resolver_path, _control_checker, _control_registry = _copy_flight_modules(
+        control_folder, source
+    )
+    mutant_path, _mutant_checker, mutant_registry = _copy_flight_modules(
+        mutant_folder, mutant_source
+    )
+    _assert_t02_alta_and_cli(
+        _load_module_from(resolver_path, "resolver_t02_level_control"),
+        agents,
+        "im",
+    )
+    with pytest.raises(AssertionError, match="t02 nivel declarado en CLI"):
+        _assert_t02_alta_and_cli(
+            _load_module_from(mutant_path, "resolver_t02_level_mutant"),
+            agents,
+            "im",
+            registry_ops=_load_registry_ops(
+                mutant_registry, name="registry_ops_t02_level_mutant"
+            ),
+        )
+
+
+def _assert_t05_panel_declares_candidate_values(module, document):
+    """Before: document es el panel vivo. During: recorre todos los t3_session. After: cada info conserva esfuerzo y nivel declarados."""
+    assignments = document["asignaciones"]
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    seen = 0
+    for data in assignments.values():
+        for candidate in data.get("candidatos", []):
+            if candidate.get("tipo") != "t3_session":
+                continue
+            seen += 1
+            info = module.candidate_info(candidate, backend_keys)
+            assert info["esfuerzo"] == candidate["effort"], "t05 esfuerzo del panel"
+            assert info["nivel_min"] == candidate["nivel"], "t05 nivel del panel"
+            assert info["lanzamiento"]["effort"] == candidate["effort"], (
+                "t05 lanzamiento del panel"
+            )
+    assert seen > 0, "t05 debe haber t3_session en el panel"
+
+
+def _assert_t05_registry_metadata_cannot_override(module, document):
+    """Before: document tiene candidatos registrados. During: sustituye metadatos de registro por centinelas. After: la declaracion t3 sigue mandando."""
+    assignments = document["asignaciones"]
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    for data in assignments.values():
+        for candidate in data.get("candidatos", []):
+            key = candidate.get("registro_backend_key")
+            if candidate.get("tipo") != "t3_session" or not key:
+                continue
+            isolated = json.loads(json.dumps(backend_keys))
+            entry = isolated[key]
+            entry["esfuerzo"] = "centinela"
+            entry["niveles"] = [
+                level for level in module.NIVELES if level != candidate["nivel"]
+            ][:1]
+            assert entry["niveles"]
+            info = module.candidate_info(candidate, isolated)
+            assert info["esfuerzo"] == candidate["effort"], "t05 esfuerzo no pisado"
+            assert info["nivel_min"] == candidate["nivel"], "t05 nivel no pisado"
+
+
+def test_t05_real_panel_uses_declared_effort_and_level():
+    """Before: existe el agents.json vivo. During: recorre todos los candidatos t3_session. After: la resolucion coincide con sus declaraciones."""
+    module = _load_module()
+    document, _assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    _assert_t05_panel_declares_candidate_values(module, document)
+    _assert_t05_registry_metadata_cannot_override(module, document)
+
+
+def test_t05_mutation_without_key_must_not_normalize_effort(tmp_path):
+    """Before: la rama sin clave conserva effort textual. During: compara copia intacta y mutante. After: normalizarla tumba t-05."""
+    module = _load_module()
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    source = MODULE_PATH.read_text(encoding="utf-8")
+    needle = (
+        '        "nivel_min": level,\n'
+        '        "niveles": [level],\n'
+        '        "esfuerzo": effort,\n'
+        '        "model": model,\n'
+        '        "backend_key": None,\n'
+    )
+    assert source.count(needle) == 1
+    document, _assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    document = json.loads(json.dumps(document))
+    instance_id, account = next(
+        (instance, value)
+        for instance, value in document["cuentas_claude"].items()
+        if value != "alvarovans"
+    )
+    no_key_candidate = {
+        "tipo": "t3_session",
+        "familia": "claude",
+        "nivel": "medio",
+        "instanceId": instance_id,
+        "model": "claude-sintetico-sin-clave",
+        "effort": "high",
+        "cuenta": account,
+    }
+    assert (
+        module.normalize_effort(no_key_candidate["effort"])
+        != no_key_candidate["effort"]
+    )
+    document["asignaciones"]["im.revisor"]["candidatos"].insert(0, no_key_candidate)
+    control_path = tmp_path / "resolver_asignacion_t05_control.py"
+    mutant_path = tmp_path / "resolver_asignacion_t05_mutant.py"
+    control_path.write_text(source, encoding="utf-8")
+    mutant_path.write_text(
+        source.replace(
+            needle,
+            needle.replace(
+                '"esfuerzo": effort', '"esfuerzo": normalize_effort(effort)'
+            ),
+        ),
+        encoding="utf-8",
+    )
+    _assert_t05_panel_declares_candidate_values(
+        _load_module_from(control_path, "resolver_t05_control"), document
+    )
+    with pytest.raises(AssertionError, match="t05 esfuerzo del panel"):
+        _assert_t05_panel_declares_candidate_values(
+            _load_module_from(mutant_path, "resolver_t05_mutant"), document
+        )
+
+
+def test_t01_candidate_info_uses_declared_effort_and_level(tmp_path):
+    """Before: el registro sintetico contradice al candidato. During: resuelve la rama con clave y el control backend. After: cada fuente conserva su contrato."""
+    module = _load_module()
+    agents, _registry, _roster, _candidate, _entry = _synthetic_agents(tmp_path, module)
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    _assert_t01_candidate_info(
+        module, document["asignaciones"], document["ensemble_registry"]["backend_keys"]
+    )
+
+
+def test_t01_mutation_registry_levels_cannot_replace_declared_level(tmp_path):
+    """Before: una copia del resolvedor puede mutar la capacidad. During: compara copia intacta y mutante. After: solo el mutante cae por t-01."""
+    module = _load_module()
+    agents, _registry, _roster, _candidate, _entry = _synthetic_agents(
+        tmp_path / "fixture", module
+    )
+    source = MODULE_PATH.read_text(encoding="utf-8")
+    needle = (
+        '        levels = entry.get("niveles", [entry.get("nivel")])\n'
+        "        _require(\n"
+        "            isinstance(levels, list)\n"
+        "            and levels\n"
+        "            and all(item in NIVELES for item in levels),\n"
+        '            f"niveles invalidos: {registration_key}",\n'
+        "        )\n"
+    )
+    assert source.count(needle) == 1
+    control_path = tmp_path / "resolver_asignacion_t01_control.py"
+    control_path.write_text(source, encoding="utf-8")
+    mutant_path = tmp_path / "resolver_asignacion_t01_mutant.py"
+    mutant_path.write_text(
+        source.replace(
+            needle,
+            needle.replace(
+                'levels = entry.get("niveles", [entry.get("nivel")])',
+                "levels = [level]",
+            ),
+        ),
+        encoding="utf-8",
+    )
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    backends = document["ensemble_registry"]["backend_keys"]
+    assignments = document["asignaciones"]
+    _assert_t01_candidate_info(
+        _load_module_from(control_path, "resolver_t01_control"), assignments, backends
+    )
+    with pytest.raises(AssertionError, match="t01 capacidad del registro"):
+        _assert_t01_candidate_info(
+            _load_module_from(mutant_path, "resolver_t01_mutant_red"),
+            assignments,
+            backends,
+        )
+
+
 def _alta_args(
     registry_ops,
     agents,
@@ -1246,6 +1680,7 @@ def _alta_args(
     builder_thread=None,
     order_id="9c01c011-e0c0-414e-87a7-df5b5c02f32c",
     motivo="orden de prueba",
+    started="2026-11-24T10:00:00+01:00",
 ):
     """Before: existe un fixture de alta. During: compone los argumentos productivos. After: devuelve argv."""
     legacy_pair = [
@@ -1270,7 +1705,7 @@ def _alta_args(
         "--thread-id",
         f"thread-{kind}",
         "--started",
-        "2026-11-24T10:00:00+01:00",
+        started,
         "--status",
         "ACTIVE",
         "--by",
@@ -1400,9 +1835,19 @@ def test_celdas_edit_does_not_change_hashed_alta(tmp_path):
             == right["celda_asignacion"]["resolucion"]
         )
         if kind == "im":
-            assert right["celda"]["nivel"] == "medio"
-            # El panel declara el nivel de esfuerzo vigente para IM.
-            assert right["celda"]["esfuerzo"] == "medio"
+            document = json.loads(base_agents.read_text(encoding="utf-8"))
+            module = _load_module()
+            backend_keys = document["ensemble_registry"]["backend_keys"]
+            resolved_candidate = module.resolve(
+                document["asignaciones"], "im.revisor", backend_keys
+            )["candidato"]
+            assert (
+                right["celda"]["nivel"]
+                == document["asignaciones"]["im.revisor"]["nivel"]
+            )
+            assert right["celda"]["esfuerzo"] == _declared_cell_effort(
+                module, resolved_candidate, backend_keys
+            )
 
 
 def test_mutation_alta_reading_celdas_nivel_changes_cell(tmp_path):
@@ -1427,7 +1872,12 @@ def test_mutation_alta_reading_celdas_nivel_changes_cell(tmp_path):
     _base_agents, _, _ = _round3_fixture(tmp_path / "base")
     edited_agents, _, _ = _round3_fixture(tmp_path / "edited")
     edited = json.loads(edited_agents.read_text(encoding="utf-8"))
-    edited["celdas"]["im"]["nivel"] = "premium"
+    document = json.loads(edited_agents.read_text(encoding="utf-8"))
+    declared = document["asignaciones"]["im.revisor"]["nivel"]
+    module = _load_module()
+    edited["celdas"]["im"]["nivel"] = next(
+        level for level in module.NIVELES if level != declared
+    )
     edited_agents.write_text(json.dumps(edited), encoding="utf-8")
 
     def run(module, agents, root):
@@ -1450,8 +1900,8 @@ def test_mutation_alta_reading_celdas_nivel_changes_cell(tmp_path):
         tmp_path / "control",
     )
     mutant_result = run(mutant, edited_agents, tmp_path / "mutant")
-    assert control["celda"]["nivel"] == "medio"
-    assert mutant_result["celda"]["nivel"] == "premium"
+    assert control["celda"]["nivel"] == declared
+    assert mutant_result["celda"]["nivel"] == edited["celdas"]["im"]["nivel"]
 
 
 def test_hashed_alta_default_agents_json_and_resolution_error(tmp_path):
@@ -2202,9 +2652,8 @@ def test_cli_main_success_pending_and_unreadable(tmp_path, capsys):
     backends = document["ensemble_registry"]["backend_keys"]
     familia = module.candidate_info(primero, backends)["familia"]
     orden = primero.get("orden", co_subagentes["orden"])["messageId"]
-    # El nivel impreso no se comprueba: difiere del declarado por un defecto conocido.
-    assert output.out.startswith(f"co_subagentes: {familia} ")
-    assert output.out.rstrip().endswith(f"({orden})")
+    expected_level = _declared_level(module, primero, backends)
+    assert output.out.strip() == f"co_subagentes: {familia} {expected_level} ({orden})"
     assert not output.err
     pendiente = json.loads(json.dumps(document))
     puesto = pendiente["asignaciones"]["co_subagentes"]

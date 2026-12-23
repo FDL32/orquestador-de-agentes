@@ -69,6 +69,8 @@ EFFORT_RANK = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 REGISTRO_A_TOPE = {"bajo": "low", "medio": "medium", "alto": "high", "maximo": "max"}
 CADUCIDAD_RECIBO_S = 7200
 MOTIVOS_RECIBO = frozenset({"sin_cupo", "caida", "gate", "familia_autor"})
+# Se sube cuando cambia como se deriva un recibo sin cambiar el panel.
+REGLA_RESOLUCION = 2
 
 
 def normalize_effort(value):
@@ -266,9 +268,12 @@ def load_declaration(path=DEFAULT_AGENTS_JSON):
 
 
 def subtree_hash(asignaciones):
-    """Before: asignaciones es un objeto serializable. During: serializa canonicamente y calcula SHA-256. After: devuelve el hash hexadecimal completo."""
+    """Before: asignaciones es un objeto serializable. During: serializa la regla y el panel canonicamente y calcula SHA-256. After: devuelve el hash hexadecimal completo."""
     payload = json.dumps(
-        asignaciones, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        {"regla": REGLA_RESOLUCION, "asignaciones": asignaciones},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
     ).encode("ascii")
     return hashlib.sha256(payload).hexdigest()
 
@@ -306,7 +311,7 @@ def _has_explicit_lens_coverage(candidate):
 
 
 def candidate_info(candidate, backend_keys):
-    """Before: candidate es backend_key o t3_session. During: normaliza familia, nivel y lanzamiento. After: devuelve metadatos publicos."""
+    """Before: candidate es backend_key o t3_session. During: conserva esfuerzo y nivel declarados por t3_session con registro y deriva identidad y capacidad del registro. After: devuelve metadatos publicos."""
     _require(isinstance(candidate, dict), "candidato invalido")
     if "backend_key" in candidate:
         key = candidate["backend_key"]
@@ -370,13 +375,13 @@ def candidate_info(candidate, backend_keys):
             and all(item in NIVELES for item in levels),
             f"niveles invalidos: {registration_key}",
         )
-        effort = _nonempty_string(entry.get("esfuerzo"), "esfuerzo")
+        _nonempty_string(entry.get("esfuerzo"), "esfuerzo")
         model = _nonempty_string(entry.get("model"), "model")
         backend = _nonempty_string(entry.get("backend"), "backend")
         return {
             "tipo": "t3_session",
             "familia": family,
-            "nivel_min": min(levels, key=NIVELES.index),
+            "nivel_min": level,
             "niveles": list(levels),
             "esfuerzo": effort,
             "model": model,

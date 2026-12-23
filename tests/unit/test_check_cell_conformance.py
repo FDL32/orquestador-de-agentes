@@ -87,6 +87,368 @@ def _write_agents(path, mutate=None):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def _synthetic_agents(tmp_path):
+    """Before: tmp_path es un fixture de agentes. During: anade BA999 y tres candidatos identicos. After: devuelve la declaracion sintetica aislada."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    agents = tmp_path / "agents.json"
+    _write_agents(agents)
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    instance_id, account = next(
+        (instance, value)
+        for instance, value in document["cuentas_claude"].items()
+        if value != "alvarovans"
+    )
+    entry = {
+        "backend": "claude",
+        "family": "claude",
+        "model": "claude-sintetico",
+        "nivel": "base",
+        "niveles": ["base"],
+        "esfuerzo": "medio",
+        "status": "active",
+        "canal": "t3_session",
+    }
+    candidate = {
+        "tipo": "t3_session",
+        "familia": "claude",
+        "nivel": "medio",
+        "instanceId": instance_id,
+        "model": "claude-sintetico",
+        "effort": "high",
+        "cuenta": account,
+        "registro_backend_key": "BA999",
+        "orden": {"messageId": "1a2b3c4d-1111-4111-8111-111111111111"},
+    }
+    assert candidate["nivel"] not in entry["niveles"]
+    assert entry["niveles"] == ["base"]
+    resolver = checker._load_assignment_resolver()
+    for post in ("im.revisor", "tr.triador", "tr.escritor"):
+        assert any(
+            resolver.NIVELES.index(item)
+            <= resolver.NIVELES.index(document["asignaciones"][post]["nivel"])
+            for item in entry["niveles"]
+        )
+    assert resolver.normalize_effort(candidate["effort"]) != entry["esfuerzo"]
+    assert candidate["effort"] != entry["esfuerzo"]
+    assert resolver.normalize_effort(candidate["effort"]) != candidate["effort"]
+    document["ensemble_registry"]["backend_keys"]["BA999"] = entry
+    for post in ("im.revisor", "tr.triador", "tr.escritor"):
+        document["asignaciones"][post]["candidatos"].insert(
+            0, json.loads(json.dumps(candidate))
+        )
+    agents.write_text(json.dumps(document), encoding="utf-8")
+    return agents, candidate, entry
+
+
+def _copy_flight_modules(tmp_path, resolver_source, checker_source=None):
+    """Before: tmp_path es una carpeta temporal. During: copia los tres modulos vecinos. After: devuelve sus rutas."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    resolver_path = tmp_path / "resolver_asignacion.py"
+    checker_path = tmp_path / "check_cell_conformance.py"
+    registry_path = tmp_path / "registry_ops.py"
+    resolver_path.write_text(resolver_source, encoding="utf-8")
+    checker_path.write_text(
+        checker_source or Path(checker.__file__).read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    registry_path.write_text(
+        Path(checker.__file__).with_name("registry_ops.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return resolver_path, checker_path, registry_path
+
+
+def _rule1_session(tmp_path, kind):
+    """Before: hay una declaracion sintetica. During: crea alta regla 2 y la reescribe como recibo regla 1. After: devuelve registro, agentes, sesion y hash antiguo."""
+    agents, candidate, entry = _synthetic_agents(tmp_path / "fixture")
+    started = (
+        "2026-12-10T10:00:00+01:00" if kind == "tr" else "2026-11-24T10:00:00+01:00"
+    )
+    _registry, current = _r3_hashed_session(
+        tmp_path / "alta", kind, agents, started=started
+    )
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    assignments = document["asignaciones"]
+    old_hash = hashlib.sha256(
+        json.dumps(
+            assignments,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")
+    ).hexdigest()[:16]
+    old_session = json.loads(json.dumps(current))
+    posts = ("im.revisor",) if kind == "im" else ("tr.triador", "tr.escritor")
+    for post in posts:
+        old_session["celda_asignacion"]["resolucion"]["puestos"][post]["esfuerzo"] = (
+            entry["esfuerzo"]
+        )
+    product_resolver = checker._load_assignment_resolver()
+    product_document, product_assignments = product_resolver.load_declaration(agents)
+    product_backends = product_document["ensemble_registry"]["backend_keys"]
+    for post in posts:
+        expected = product_resolver.resolve(
+            product_assignments, post, product_backends
+        )["info"]["esfuerzo"]
+        assert (
+            old_session["celda_asignacion"]["resolucion"]["puestos"][post]["esfuerzo"]
+            == entry["esfuerzo"]
+        )
+        assert expected != entry["esfuerzo"]
+        assert (
+            old_session["celda_asignacion"]["resolucion"]["puestos"][post]["esfuerzo"]
+            != expected
+        )
+    if kind == "im":
+        old_session["celda_asignacion"]["resolucion"]["parametros"]["esfuerzo"] = entry[
+            "esfuerzo"
+        ]
+        old_session["celda"]["esfuerzo"] = entry["esfuerzo"]
+    old_session["celda_asignacion"]["hash"] = old_hash
+    assert old_hash != current["celda_asignacion"]["hash"]
+    assert (
+        old_session["celda_asignacion"]["resolucion"]["puestos"][posts[0]]["esfuerzo"]
+        != candidate["effort"]
+    )
+    old_registry = tmp_path / f"rule1-{kind}.json"
+    _write_registry(old_registry, [old_session])
+    return old_registry, agents, old_session, entry
+
+
+def _assert_t03_old_rule_conforms(module, tmp_path, kind):
+    """Before: existe un recibo regla 1 con esfuerzo de registro. During: ejecuta el checker por tipo. After: rc 0 y hash antiguo distinto al vivo."""
+    registry, agents, session, _entry = _rule1_session(tmp_path, kind)
+    store = tmp_path / f"store-{kind}.sqlite"
+    _write_store(store, [])
+    assert (
+        module.main(
+            [
+                "--registry",
+                str(registry),
+                "--store",
+                str(store),
+                "--agents-json",
+                str(agents),
+                f"--check-{kind}",
+            ]
+        )
+        == 0
+    ), "t03 el recibo de regla 1 debe conformar"
+
+    document = json.loads(agents.read_text(encoding="utf-8"))
+    product_resolver = checker._load_assignment_resolver()
+    live_hash = product_resolver.short_hash(document["asignaciones"])
+    assert session["celda_asignacion"]["hash"] != live_hash
+    if kind == "tr":
+        assert session["celda_asignacion"]["resolucion"]["parametros"] == {}
+        assert "esfuerzo" not in session["celda"]
+
+
+def _assert_t04_changed_field_is_violation(module, tmp_path, kind, field):
+    """Before: existe un alta nueva sintetica. During: altera solo esfuerzo o nivel del puesto. After: el checker devuelve rc 2 con hash y celda intactos."""
+    agents, candidate, entry = _synthetic_agents(tmp_path / "fixture")
+    started = (
+        "2026-12-10T10:00:00+01:00" if kind == "tr" else "2026-11-24T10:00:00+01:00"
+    )
+    _registry, session = _r3_hashed_session(
+        tmp_path / "alta", kind, agents, started=started
+    )
+    broken = json.loads(json.dumps(session))
+    post = "im.revisor" if kind == "im" else "tr.triador"
+    original_cell = json.dumps(broken["celda"], sort_keys=True)
+    if field == "esfuerzo":
+        broken["celda_asignacion"]["resolucion"]["puestos"][post][field] = entry[
+            "esfuerzo"
+        ]
+        assert entry["esfuerzo"] != candidate["effort"]
+    else:
+        current_level = broken["celda_asignacion"]["resolucion"]["puestos"][post][
+            "nivel"
+        ]
+        broken["celda_asignacion"]["resolucion"]["puestos"][post][field] = next(
+            level
+            for level in ("base", "medio", "alto", "premium")
+            if level != current_level
+        )
+    assert broken["celda_asignacion"]["hash"] == session["celda_asignacion"]["hash"]
+    assert json.dumps(broken["celda"], sort_keys=True) == original_cell
+    bad_registry = tmp_path / f"broken-{kind}-{field}.json"
+    _write_registry(bad_registry, [broken])
+    store = tmp_path / f"store-{kind}-{field}.sqlite"
+    _write_store(store, [])
+    assert (
+        module.main(
+            [
+                "--registry",
+                str(bad_registry),
+                "--store",
+                str(store),
+                "--agents-json",
+                str(agents),
+                f"--check-{kind}",
+            ]
+        )
+        == 2
+    ), f"t04 la mutacion {field} debe dar rc 2"
+
+
+def _assert_t04_new_alta_conforms(module, tmp_path, kind):
+    """Before: existe un alta sintetica sin mutar. During: ejecuta el checker por tipo. After: la alta nueva devuelve rc 0."""
+    agents, _candidate, _entry = _synthetic_agents(tmp_path / "fixture")
+    started = (
+        "2026-12-10T10:00:00+01:00" if kind == "tr" else "2026-11-24T10:00:00+01:00"
+    )
+    registry, _session_value = _r3_hashed_session(
+        tmp_path / "alta", kind, agents, started=started
+    )
+    store = tmp_path / f"store-{kind}.sqlite"
+    _write_store(store, [])
+    assert (
+        module.main(
+            [
+                "--registry",
+                str(registry),
+                "--store",
+                str(store),
+                "--agents-json",
+                str(agents),
+                f"--check-{kind}",
+            ]
+        )
+        == 0
+    )
+
+
+def test_t03_rule1_receipts_conform_by_type(tmp_path):
+    """Before: hay recibos regla 1 sinteticos. During: monta IM y TR con serializacion calculada en el test. After: ambos siguen conformes."""
+    for kind in ("im", "tr"):
+        _assert_t03_old_rule_conforms(checker, tmp_path / kind, kind)
+
+
+def test_t03_mutation_hash_rule_is_required_for_old_receipts(tmp_path):
+    """Before: una copia sin mutar acepta regla 1. During: quita la regla del hash. After: el mutante cae por t-03."""
+    source = (
+        Path(checker.__file__)
+        .with_name("resolver_asignacion.py")
+        .read_text(encoding="utf-8")
+    )
+    needle = '        {"regla": REGLA_RESOLUCION, "asignaciones": asignaciones},\n'
+    assert source.count(needle) == 1
+    mutant_source = source.replace(needle, "        asignaciones,\n")
+    control_folder = tmp_path / "control"
+    mutant_folder = tmp_path / "mutant"
+    _control_resolver, control_checker_path, _control_registry = _copy_flight_modules(
+        control_folder, source
+    )
+    _mutant_resolver, mutant_checker_path, _mutant_registry = _copy_flight_modules(
+        mutant_folder, mutant_source
+    )
+    control = _load_checker_copy(control_checker_path, "checker_t03_control")
+    mutant = _load_checker_copy(mutant_checker_path, "checker_t03_mutant")
+    for kind in ("im", "tr"):
+        _assert_t03_old_rule_conforms(control, tmp_path / f"control-run-{kind}", kind)
+        with pytest.raises(
+            AssertionError, match="t03 el recibo de regla 1 debe conformar"
+        ):
+            _assert_t03_old_rule_conforms(mutant, tmp_path / f"mutant-run-{kind}", kind)
+
+
+def test_t04_new_alta_rejects_effort_and_level_mutations(tmp_path):
+    """Before: altas sinteticas nuevas estan congeladas. During: cambia esfuerzo o nivel por tipo. After: cada alteracion devuelve rc 2."""
+    for kind in ("im", "tr"):
+        _assert_t04_new_alta_conforms(checker, tmp_path / f"positive-{kind}", kind)
+        _assert_t04_changed_field_is_violation(
+            checker, tmp_path / f"effort-{kind}", kind, "esfuerzo"
+        )
+        _assert_t04_changed_field_is_violation(
+            checker, tmp_path / f"level-{kind}", kind, "nivel"
+        )
+
+
+def test_t04_mutation_effort_tolerance_must_be_rejected(tmp_path):
+    """Before: el checker rechaza esfuerzo de registro en alta nueva. During: muta la comparacion. After: la copia intacta pasa y el mutante falla t-04."""
+    source = Path(checker.__file__).read_text(encoding="utf-8")
+    needle = '                    "esfuerzo": info["esfuerzo"],\n'
+    assert source.count(needle) == 1
+    mutant_source = source.replace(
+        needle,
+        """                    "esfuerzo": (
+                        stored[post]["esfuerzo"]
+                        if current["candidato"].get("registro_backend_key")
+                        and stored[post]["esfuerzo"]
+                        == backend_keys[current["candidato"]["registro_backend_key"]][
+                            "esfuerzo"
+                        ]
+                        else info["esfuerzo"]
+                    ),
+""",
+    )
+    control_folder = tmp_path / "control"
+    mutant_folder = tmp_path / "mutant"
+    _control_resolver, control_checker_path, _control_registry = _copy_flight_modules(
+        control_folder,
+        Path(checker.__file__)
+        .with_name("resolver_asignacion.py")
+        .read_text(encoding="utf-8"),
+        source,
+    )
+    _mutant_resolver, mutant_checker_path, _mutant_registry = _copy_flight_modules(
+        mutant_folder,
+        Path(checker.__file__)
+        .with_name("resolver_asignacion.py")
+        .read_text(encoding="utf-8"),
+        mutant_source,
+    )
+    control = _load_checker_copy(control_checker_path, "checker_t04_effort_control")
+    mutant = _load_checker_copy(mutant_checker_path, "checker_t04_effort_mutant")
+    for kind in ("im", "tr"):
+        _assert_t04_changed_field_is_violation(
+            control, tmp_path / f"control-run-{kind}", kind, "esfuerzo"
+        )
+        with pytest.raises(
+            AssertionError, match="t04 la mutacion esfuerzo debe dar rc 2"
+        ):
+            _assert_t04_changed_field_is_violation(
+                mutant, tmp_path / f"mutant-run-{kind}", kind, "esfuerzo"
+            )
+
+
+def test_t04_mutation_level_tolerance_must_be_rejected(tmp_path):
+    """Before: el checker compara el nivel resuelto. During: muta la comparacion. After: la copia intacta pasa y el mutante falla t-04."""
+    source = Path(checker.__file__).read_text(encoding="utf-8")
+    needle = '                    "nivel": current["nivel_puesto"],\n'
+    assert source.count(needle) == 1
+    mutant_source = source.replace(
+        needle, '                    "nivel": stored[post]["nivel"],\n'
+    )
+    control_folder = tmp_path / "control"
+    mutant_folder = tmp_path / "mutant"
+    _control_resolver, control_checker_path, _control_registry = _copy_flight_modules(
+        control_folder,
+        Path(checker.__file__)
+        .with_name("resolver_asignacion.py")
+        .read_text(encoding="utf-8"),
+        source,
+    )
+    _mutant_resolver, mutant_checker_path, _mutant_registry = _copy_flight_modules(
+        mutant_folder,
+        Path(checker.__file__)
+        .with_name("resolver_asignacion.py")
+        .read_text(encoding="utf-8"),
+        mutant_source,
+    )
+    control = _load_checker_copy(control_checker_path, "checker_t04_level_control")
+    mutant = _load_checker_copy(mutant_checker_path, "checker_t04_level_mutant")
+    for kind in ("im", "tr"):
+        _assert_t04_changed_field_is_violation(
+            control, tmp_path / f"control-run-{kind}", kind, "nivel"
+        )
+        with pytest.raises(AssertionError, match="t04 la mutacion nivel debe dar rc 2"):
+            _assert_t04_changed_field_is_violation(
+                mutant, tmp_path / f"mutant-run-{kind}", kind, "nivel"
+            )
+
+
 def _expected_lens_pair(document, author_family):
     """Before: ``document`` contiene la declaracion viva de la escalera.
 
@@ -177,6 +539,14 @@ def _load_checker_from(path, name):
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def _load_checker_copy(path, name):
+    """Before: path contiene un checker aislado. During: conserva loaders auxiliares productivos y el resolvedor vecino. After: devuelve el checker aislado ejecutable."""
+    module = _load_checker_from(path, name)
+    module._load_account_cycle_module = checker._load_account_cycle_module
+    module._load_store_module = checker._load_store_module
     return module
 
 
@@ -1719,6 +2089,7 @@ def _r3_hashed_session(
     planned_lenses=None,
     planned_motive=None,
     expected_rc=0,
+    started="2026-11-24T10:00:00+01:00",
 ):
     """Produce una sesion hashada mediante el CLI productivo de altas."""
     from scripts.flight import registry_ops
@@ -1760,7 +2131,7 @@ def _r3_hashed_session(
         "--thread-id",
         f"thread-{kind}",
         "--started",
-        "2026-11-24T10:00:00+01:00",
+        started,
         "--status",
         "ACTIVA",
         "--by",
