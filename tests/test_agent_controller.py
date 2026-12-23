@@ -14,8 +14,12 @@ request_*, get_rejection_*, publish_*) can be restored when those
 functions are implemented.
 """
 
+import ast
 import hashlib
+import inspect
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -413,7 +417,6 @@ class TestDetermineNextAction:
         """determine_next_action returns proper action dict."""
         with (
             patch("agent_controller.read_file", return_value=""),
-            patch("agent_controller.HOOKS_AVAILABLE", False),
         ):
             action = determine_next_action(skip_gates=True)
 
@@ -6575,7 +6578,6 @@ class TestPiiSafeExceptionSites:
 
         code = ac._handle_main_action(
             skip_gates=False,
-            strict_mode=False,
             json_output=True,
             reset_turn_mode=False,
         )
@@ -7426,3 +7428,287 @@ class TestTurnSupervisorSync:
         assert len(errors) == 1
         assert "WOT-2026-060a" in errors[0]
         assert "42" in errors[0]
+
+
+class TestWot2026074b:
+    """Pruebas de retirada de hooks y compatibilidad de --strict (WOT-2026-074b)."""
+
+    @staticmethod
+    def _missing_hook_modules(source: str, hooks_dir: Path) -> list[str]:
+        """Detecta imports de hooks que no tienen modulo local correspondiente."""
+        modules: set[str] = set()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "hooks":
+                    candidates = [alias.name for alias in node.names]
+                elif node.module.startswith("hooks."):
+                    candidates = [node.module.split(".")[1]]
+                else:
+                    candidates = []
+                modules.update(candidates)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("hooks."):
+                        modules.add(alias.name.split(".")[1])
+        return sorted(
+            module for module in modules if not (hooks_dir / f"{module}.py").exists()
+        )
+
+    def test_h1_01_ast_finds_missing_hooks_in_nested_imports(self, tmp_path: Path):
+        """El detector recorre imports anidados y respeta modulos existentes."""
+        hooks_dir = tmp_path / "hooks"
+        hooks_dir.mkdir()
+        (hooks_dir / "existing.py").write_text("", encoding="utf-8")
+
+        synthetic = """
+try:
+    from hooks import missing_from, missing_alias as alias
+    from hooks.missing_sub import symbol
+    import hooks.missing_import as import_alias, hooks.missing_other
+    from hooks import existing
+except ImportError:
+    pass
+"""
+        assert self._missing_hook_modules(synthetic, hooks_dir) == [
+            "missing_alias",
+            "missing_from",
+            "missing_import",
+            "missing_other",
+            "missing_sub",
+        ]
+        controller_source = Path(agent_controller.__file__).read_text(encoding="utf-8")
+        real_hooks_dir = PROJECT_ROOT / ".agent" / "hooks"
+        assert self._missing_hook_modules(controller_source, real_hooks_dir) == []
+
+    def test_h1_02_removed_hooks_and_strict_parameter_are_absent(self):
+        """El modulo retirado y strict_mode ya no forman parte del controller."""
+        for name in (
+            "HOOKS_AVAILABLE",
+            "hook_registry",
+            "_run_pre_action_hooks",
+            "_check_completion_verification",
+        ):
+            assert not hasattr(agent_controller, name)
+        assert (
+            "strict_mode"
+            not in inspect.signature(agent_controller.determine_next_action).parameters
+        )
+        assert (
+            "strict_mode"
+            not in inspect.signature(agent_controller._handle_main_action).parameters
+        )
+        assert (
+            "pre_action_type"
+            not in agent_controller.determine_next_action.__code__.co_varnames
+        )
+
+    def test_h1_03_base_routing_actions_remain_identical(self, monkeypatch):
+        """La tabla de acciones conserva los resultados literales de la base."""
+        plan = "**ID:** WOT-2026-074b\n**Tipo:** IMPLEMENTATION\n**Estado:** APPROVED\n"
+
+        def fake_read(path):
+            return plan if str(path).endswith("work_plan.md") else self.log_content
+
+        monkeypatch.setattr(agent_controller, "read_file", fake_read)
+        monkeypatch.setattr(
+            agent_controller, "_inject_graph_context", lambda value: value
+        )
+        monkeypatch.setattr(
+            agent_controller, "run_quality_gates", lambda **kwargs: {"passed": False}
+        )
+        monkeypatch.setattr(agent_controller, "update_log_status", lambda *args: True)
+
+        self.log_content = "**Estado:** READY_FOR_REVIEW\n"
+        assert determine_next_action(skip_gates=True) == {
+            "role": "MANAGER",
+            "context_file": ".manager_rules",
+            "workflow_file": ".agent/workflows/manager_workflow.md",
+            "instruction": "Builder completo WOT-2026-074b. Revisa el trabajo.",
+            "plan_id": "WOT-2026-074b",
+            "plan_status": "APPROVED",
+            "log_status": "READY_FOR_REVIEW",
+            "action_type": "REVIEW_WORK",
+            "plan_type": "IMPLEMENTATION",
+        }
+        assert determine_next_action(skip_gates=False) == {
+            "plan_type": "IMPLEMENTATION",
+            "role": "BUILDER",
+            "context_file": "",
+            "workflow_file": "",
+            "instruction": (
+                "PLAN WOT-2026-074b AUTO-REJECTED: Quality Gates fallaron. "
+                "Corrige errores de linter o tests antes de marcar como listo."
+            ),
+            "plan_id": "WOT-2026-074b",
+            "plan_status": "APPROVED",
+            "log_status": "AUTO-REJECTED",
+            "action_type": "FIX_QUALITY_ISSUES",
+        }
+        self.log_content = "**Estado:** IN_PROGRESS\n"
+        assert determine_next_action(skip_gates=False) == {
+            "role": "BUILDER",
+            "context_file": ".builder_rules",
+            "workflow_file": ".agent/workflows/builder_workflow.md",
+            "instruction": "Plan WOT-2026-074b aprobado. Implementa segun work_plan.md",
+            "plan_id": "WOT-2026-074b",
+            "plan_status": "APPROVED",
+            "log_status": "IN_PROGRESS",
+            "action_type": "IMPLEMENT",
+            "plan_type": "IMPLEMENTATION",
+        }
+
+    @staticmethod
+    def _run_controller(root: Path, *args: str) -> subprocess.CompletedProcess:
+        """Ejecuta el controller real sobre un destino temporal aislado."""
+        env = os.environ.copy()
+        env["AGENT_PROJECT_ROOT"] = str(root)
+        return subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(PROJECT_ROOT / ".agent" / "agent_controller.py"),
+                *args,
+                "--project-root",
+                str(root),
+            ],
+            cwd=PROJECT_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    @staticmethod
+    def _normalise_root(output: str, root: Path) -> str:
+        """Normaliza solo la ruta temporal que el controller puede publicar."""
+        return output.replace(str(root.resolve()), "<PROJECT_ROOT>")
+
+    @staticmethod
+    def _seed_validate_root(root: Path, invalid: bool) -> None:
+        """Crea el mismo estado inicial de validacion en una ruta dada."""
+        if root.exists():
+            shutil.rmtree(root)
+        root.mkdir(parents=True)
+        (root / ".git").mkdir()
+        if invalid:
+            collab = root / ".agent" / "collaboration"
+            collab.mkdir(parents=True)
+            (collab / "work_plan.md").write_text(
+                "**ID:** WOT-2026-074b\n**Estado:** INVALID\n", encoding="utf-8"
+            )
+
+    def test_h1_04_action_strict_warns_without_changing_result(self, tmp_path: Path):
+        """--strict no altera la accion principal ni su salida JSON."""
+        warning = (
+            "[WARN] --strict no tiene efecto y esta en retirada; quitalo de la orden."
+        )
+
+        action_plain_root = tmp_path / "action-plain"
+        action_strict_root = tmp_path / "action-strict"
+        action_plain_root.mkdir()
+        action_strict_root.mkdir()
+        plain = self._run_controller(action_plain_root, "--json")
+        strict = self._run_controller(action_strict_root, "--json", "--strict")
+        assert plain.returncode == 0
+        assert '"action_type": "MANUAL_INTERVENTION"' in plain.stdout
+        assert strict.returncode == plain.returncode
+        assert self._normalise_root(
+            strict.stdout, action_strict_root
+        ) == self._normalise_root(plain.stdout, action_plain_root)
+        assert warning not in plain.stderr
+        assert strict.stderr.count(warning) == 1
+
+    @pytest.mark.parametrize("invalid, expected_rc", [(False, 0), (True, 1)])
+    def test_h1_04_validate_strict_warns_without_changing_result(
+        self, tmp_path: Path, invalid: bool, expected_rc: int
+    ):
+        """--validate --json conserva rc y stdout tras resetear la misma ruta."""
+        warning = (
+            "[WARN] --strict no tiene efecto y esta en retirada; quitalo de la orden."
+        )
+        root = tmp_path / ("validate-invalid" if invalid else "validate-valid")
+        self._seed_validate_root(root, invalid)
+        plain = self._run_controller(root, "--validate", "--json")
+        self._seed_validate_root(root, invalid)
+        strict = self._run_controller(root, "--validate", "--json", "--strict")
+        assert plain.returncode == expected_rc
+        assert strict.returncode == expected_rc
+        assert strict.stdout == plain.stdout
+        assert warning not in plain.stderr
+        assert strict.stderr.count(warning) == 1
+
+    def test_h1_04_code_only_strict_warns_before_guard(self, monkeypatch, capsys):
+        """El aviso aparece antes del guard code-only sin tocar el motor."""
+        warning = (
+            "[WARN] --strict no tiene efecto y esta en retirada; quitalo de la orden."
+        )
+        monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+        monkeypatch.setattr(agent_controller, "is_motor_code_only", lambda: True)
+        monkeypatch.setattr(
+            sys, "argv", ["agent_controller.py", "--mark-ready", "--strict"]
+        )
+        ensure_mock = MagicMock(
+            side_effect=AssertionError("_ensure_runtime_dirs called")
+        )
+        bus_mock = MagicMock(side_effect=AssertionError("_get_event_bus called"))
+        monkeypatch.setattr(agent_controller, "_ensure_runtime_dirs", ensure_mock)
+        monkeypatch.setattr(agent_controller, "_get_event_bus", bus_mock)
+
+        exit_code = agent_controller.main()
+        captured = capsys.readouterr()
+        assert exit_code == 1
+        assert captured.out == ""
+        assert captured.err.count(warning) == 1
+        ensure_mock.assert_not_called()
+        bus_mock.assert_not_called()
+
+    def test_h1_04_help_strict_exits_before_warning(self, tmp_path: Path):
+        """--help --strict conserva la salida de ayuda sin emitir el aviso."""
+        warning = (
+            "[WARN] --strict no tiene efecto y esta en retirada; quitalo de la orden."
+        )
+        root = tmp_path / "help"
+        root.mkdir()
+        result = self._run_controller(root, "--help", "--strict")
+        assert result.returncode == 0
+        assert warning not in result.stderr
+
+    def test_h1_05_texts_describe_strict_as_deprecated(self, capsys):
+        """Ayuda, docstring, panel y CHANGELOG reflejan la retirada."""
+        help_line = next(
+            line
+            for line in agent_controller.HELP_TEXT.splitlines()
+            if "--strict" in line
+        )
+        doc_line = next(
+            line for line in agent_controller.__doc__.splitlines() if "--strict" in line
+        )
+        for line in (help_line, doc_line):
+            assert "no tiene efecto" in line
+            assert "en retirada" in line
+            assert "Modo estricto (bloquea si falla)" not in line
+            assert "Run strict validation mode." not in line
+        assert "Modo estricto (bloquea si falla)" not in agent_controller.__doc__
+        assert "Run strict validation mode." not in agent_controller.HELP_TEXT
+
+        agent_controller.print_human_readable(
+            {
+                "role": "BUILDER",
+                "plan_id": "WOT-2026-074b",
+                "plan_status": "APPROVED",
+                "log_status": "IN_PROGRESS",
+                "instruction": "Continua.",
+                "action_type": "IMPLEMENT",
+            }
+        )
+        output = capsys.readouterr().out
+        assert "COMANDOS" in output
+        assert "--strict" not in output
+
+        changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        section = changelog.split("# 2026-12-23 - WOT-2026-074b:", 1)[1]
+        section = section.split("\n# ", 1)[0]
+        deprecated = section.split("### Deprecated", 1)[1]
+        assert "### Removed" in section
+        assert "--strict" in deprecated

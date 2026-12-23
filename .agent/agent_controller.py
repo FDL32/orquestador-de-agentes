@@ -3,9 +3,7 @@
 Agent Controller v5 - Sistema Multi-Agente
 ==========================================
 Orquestador con:
-- Hook System (pre-action, post-tool y stop hooks)
 - Native Claude Code hooks (PostToolUse, PreCompact, Stop, SubagentStop)
-- Completion Verification antes de review
 - Quality Gates extendidos
 - Session Recovery
 - Project Map y estado del workflow
@@ -16,7 +14,7 @@ Uso:
     python .agent/agent_controller.py --skip-gates # Saltar Quality Gates
     python .agent/agent_controller.py --archive    # Archivar notificaciones antiguas
     python .agent/agent_controller.py --validate   # Solo validar archivos de estado
-    python .agent/agent_controller.py --strict     # Modo estricto (bloquea si falla)
+    python .agent/agent_controller.py --strict     # no tiene efecto; en retirada
     python .agent/agent_controller.py --bootstrap-ticket # Emitir STATE_CHANGED inicial para el ticket activo
     python .agent/agent_controller.py --project-root /path/to/destino  # Operar sobre workspace externo
 """
@@ -65,22 +63,8 @@ from runtime.project_root import (  # noqa: E402
 
 
 # ============================================================================
-# IMPORTS: HOOK SYSTEM, SESSION TRACKER & COMPLETION CHECKER
+# IMPORTS: SESSION TRACKER & COMPLETION CHECKER
 # ============================================================================
-try:
-    from hooks import registry as hook_registry
-    from hooks.post_tool_hook import post_tool_hook
-    from hooks.pre_action_hook import pre_action_hook
-    from hooks.stop_hook import stop_hook
-
-    HOOKS_AVAILABLE = True
-    hook_registry.register("pre_action", pre_action_hook)
-    hook_registry.register("post_tool", post_tool_hook)
-    hook_registry.register("stop", stop_hook)
-except ImportError:
-    HOOKS_AVAILABLE = False
-    hook_registry = None
-
 try:
     from session_tracker import (
         clear_session,
@@ -2592,22 +2576,6 @@ def create_findings_file(plan_id: str = "N/A") -> Path:
     return findings_path
 
 
-def _run_pre_action_hooks(
-    plan_id: str, plan_status: str, log_status: str, action_type: str
-) -> None:
-    """Run pre-action hooks if available."""
-    if HOOKS_AVAILABLE and hook_registry:
-        hook_registry.execute(
-            "pre_action",
-            {
-                "action_type": action_type,
-                "plan_id": plan_id,
-                "plan_status": plan_status,
-                "log_status": log_status,
-            },
-        )
-
-
 def _check_quality_gates(
     plan_id: str, plan_type: str, plan_status: str, skip_gates: bool
 ) -> dict | None:
@@ -2636,35 +2604,6 @@ def _check_quality_gates(
             "log_status": "AUTO-REJECTED",
             "action_type": "FIX_QUALITY_ISSUES",
         }
-    return None
-
-
-def _check_completion_verification(
-    plan_id: str, plan_status: str, log_status: str, plan_type: str, strict_mode: bool
-) -> dict | None:
-    """Check completion verification in strict mode and return action if failed."""
-    if HOOKS_AVAILABLE and hook_registry:
-        stop_result = stop_hook(
-            {
-                "plan_status": plan_status,
-                "plan_type": plan_type,
-                "mode": "strict" if strict_mode else "normal",
-            }
-        )
-        if strict_mode and not stop_result.get("can_complete", True):
-            return {
-                "role": "BUILDER",
-                "context_file": ".builder_rules",
-                "workflow_file": ".agent/workflows/builder_workflow.md",
-                "instruction": (
-                    f"Plan {plan_id} no supera Completion Verification. "
-                    "Corrige advertencias antes de review."
-                ),
-                "plan_id": plan_id,
-                "plan_status": plan_status,
-                "log_status": log_status,
-                "action_type": "FIX_QUALITY_ISSUES",
-            }
     return None
 
 
@@ -2851,7 +2790,7 @@ def _inject_scanner_context(instruction: str) -> str:
     return instruction
 
 
-def determine_next_action(skip_gates: bool = False, strict_mode: bool = False) -> dict:
+def determine_next_action(skip_gates: bool = False) -> dict:
     """Analiza el estado y determina la siguiente accion."""
     plan_content = read_file(WORK_PLAN)
     log_content = read_file(EXEC_LOG)
@@ -2860,17 +2799,6 @@ def determine_next_action(skip_gates: bool = False, strict_mode: bool = False) -
     log_status = get_status(log_content, "**Estado:**")
     plan_id = get_plan_id(plan_content)
     plan_type = get_plan_type(plan_content)
-
-    # Determine pre-action type for hooks
-    pre_action_type = "CHECK_STATUS"
-    if not plan_content.strip() or "COMPLETED" in plan_status or "N/A" in plan_status:
-        pre_action_type = "CREATE_PLAN"
-    elif "APPROVED" in plan_status and "READY_FOR_REVIEW" in log_status:
-        pre_action_type = "REVIEW_WORK"
-    elif "APPROVED" in plan_status:
-        pre_action_type = "IMPLEMENT"
-
-    _run_pre_action_hooks(plan_id, plan_status, log_status, pre_action_type)
 
     # Check quality gates for review state
     if (
@@ -2881,14 +2809,6 @@ def determine_next_action(skip_gates: bool = False, strict_mode: bool = False) -
         gate_action = _check_quality_gates(plan_id, plan_type, plan_status, skip_gates)
         if gate_action:
             return {"plan_type": plan_type, **gate_action}
-
-    # Check completion verification in strict mode
-    if "APPROVED" in plan_status and "READY_FOR_REVIEW" in log_status:
-        verification_action = _check_completion_verification(
-            plan_id, plan_status, log_status, plan_type, strict_mode
-        )
-        if verification_action:
-            return {"plan_type": plan_type, **verification_action}
 
     # Handle finalization instruction variation
     if "APPROVED" in plan_status and plan_type == "FINALIZATION":
@@ -3078,7 +2998,6 @@ def print_human_readable(action: dict) -> None:
     print(f"     {next_msg}")
     print("\n  COMANDOS:")
     print("     python .agent/agent_controller.py")
-    print("     python .agent/agent_controller.py --strict")
     print("=" * 70 + "\n")
 
 
@@ -7426,7 +7345,7 @@ def _handle_session_close(  # noqa: C901 - delegation handler with flag building
 
 
 def _handle_main_action(  # noqa: C901 - WOT-2026-019d: +1 branch from except OSError split
-    skip_gates: bool, strict_mode: bool, json_output: bool, reset_turn_mode: bool
+    skip_gates: bool, json_output: bool, reset_turn_mode: bool
 ) -> int:
     """Handle main action determination and output."""
     if SESSION_TRACKER_AVAILABLE:
@@ -7486,7 +7405,7 @@ def _handle_main_action(  # noqa: C901 - WOT-2026-019d: +1 branch from except OS
     except Exception:  # noqa: S110 - sync is best-effort and must not block status path
         pass
 
-    action = determine_next_action(skip_gates=skip_gates, strict_mode=strict_mode)
+    action = determine_next_action(skip_gates=skip_gates)
 
     if should_overwrite_turn(TURN_FILE, force_reset=reset_turn_mode):
         update_turn_file(action)
@@ -7603,7 +7522,7 @@ Usage:
 Mode flags:
   --json              Print machine-readable JSON where supported.
   --force             Continue when local safety checks would otherwise stop.
-  --strict            Run strict validation mode.
+  --strict            Aceptado por compatibilidad; no tiene efecto y esta en retirada.
   --dry-run           Preview the operation without applying changes.
   --no-heal           With --validate: report bus drift read-only, never write
                       the tracked STATE.md (WOT-2026-024a; for read-only callers).
@@ -7680,6 +7599,12 @@ def main():
 
 def _main_dispatch():  # noqa: C901 - CLI dispatch intentionally centralizes flag handling
     """Funcion principal del controller."""
+    if "--strict" in sys.argv:
+        print(
+            "[WARN] --strict no tiene efecto y esta en retirada; quitalo de la orden.",
+            file=sys.stderr,
+        )
+
     # WP-2026-176: Motor code-only guard. Block write operations when no
     # external workspace is configured (no AGENT_PROJECT_ROOT / --project-root).
     # Read-only operations (--validate, --json, --archive, etc.) are NOT blocked.
@@ -7721,7 +7646,6 @@ def _main_dispatch():  # noqa: C901 - CLI dispatch intentionally centralizes fla
     skip_gates = "--skip-gates" in sys.argv
     json_output = "--json" in sys.argv
     force_mode = "--force" in sys.argv
-    strict_mode = "--strict" in sys.argv
     reset_turn_mode = "--reset-turn" in sys.argv
 
     # Parse --scope-override
@@ -7881,7 +7805,7 @@ def _main_dispatch():  # noqa: C901 - CLI dispatch intentionally centralizes fla
         return 1
 
     # Main action
-    return _handle_main_action(skip_gates, strict_mode, json_output, reset_turn_mode)
+    return _handle_main_action(skip_gates, json_output, reset_turn_mode)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,11 @@
+# 2026-12-23 - WOT-2026-074b: retirada del sistema de hooks interno
+
+### Removed
+- El sistema de hooks interno de `agent_controller.py`, que no cargaba.
+
+### Deprecated
+- `--strict` no tiene efecto, avisa por stderr y conserva sin cambios el rc y stdout.
+
 # 2026-12-23 - WOT-2026-235e: gitleaks sin exclusiones por ruta
 
 ### Changed
