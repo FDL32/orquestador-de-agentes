@@ -245,3 +245,12 @@ productores:
     ticket_deuda:
       ticket: "T-e"
       criterio_salida: "politica de retencion y archivado aplicada a los registros de autorizacion, uso.jsonl y locks temporales; sin rotacion propia hasta entonces, sin alta de backlog"
+
+  - ruta_o_patron: "<--out-base del llamador>.{launch.json,state.json,lock,out,err,alert} (sin ruta por defecto; el llamador decide)"
+    script_linea: "scripts/flight/launch_suite_detached.py:94"
+    script_contiene: "os.replace(temporary, path)"
+    dueno: "launch_suite_detached.py (WOT-2026-584a)"
+    clase: efimero
+    ticket_deuda:
+      ticket: "T-e"
+      criterio_salida: "un juego por out-base, se reemplaza al relanzar; sin rotacion propia"
