@@ -2348,18 +2348,29 @@ def test_a9_el_porcentaje_es_el_ultimo_token_y_no_la_ventana_cruda(
     assert f'"cupo_max": {cupo_max}' in r.out
 
 
-@pytest.mark.parametrize("pct", [None, float("nan"), float("inf"), float("-inf")])
-def test_a9_ventana_con_porcentaje_y_cuenta_sin_el_suyo_sigue_siendo_ilegible(box, pct):
-    """La ventana '97%' no sustituye a un pct None%/nan%/inf%: cuenta sin porcentaje, nunca cupo-97."""
+@pytest.mark.parametrize("pct", [None, float("nan"), float("-inf")])
+def test_a9_ventana_con_porcentaje_no_sustituye_al_de_una_cuenta_sin_medida(box, pct):
+    """La ventana '97%' no sustituye a un pct None%/nan%/-inf%: aviso de cuenta, no ceguera."""
     linea = _linea_real_de_quota_tick(
         box,
         {"alvarovans": _cuenta(pct, ventana="97%"), "brabander": _cuenta(30)},
     )
     _con_cupo(box, linea)
     r = box.tick()
+    assert "cupo-97" not in r.keys and "cupo-cuenta-sin-medida" in r.keys
+    assert "cupo-no-medido" not in r.keys and "ciego_cupo" not in r.out
+
+
+def test_a9_infinito_positivo_sigue_ilegible(box):
+    """+inf conserva la salida de quota_tick y sigue siendo ilegible para el detector."""
+    linea = _linea_real_de_quota_tick(
+        box,
+        {"alvarovans": _cuenta(float("inf"), ventana="97%"), "brabander": _cuenta(30)},
+    )
+    _con_cupo(box, linea)
+    r = box.tick()
+    assert "cupo-ilegible" in r.keys and "cupo-cuenta-sin-medida" not in r.keys
     assert "cupo-97" not in r.keys
-    # +inf: quota_tick da HARD y el detector cupo-ilegible (deliberado, diferido D9); el resto, no-medido
-    assert {"cupo-no-medido", "cupo-ilegible"} & set(r.keys)
 
 
 def test_a9_ventana_con_porcentaje_y_cuenta_stale_conserva_el_aviso_stale(box):
@@ -2372,7 +2383,9 @@ def test_a9_ventana_con_porcentaje_y_cuenta_stale_conserva_el_aviso_stale(box):
     )
     _con_cupo(box, linea)
     r = box.tick()
-    assert "cupo-no-medido" in r.keys and "cupo-97" not in r.keys
+    assert "cupo-cuenta-sin-medida" in r.keys
+    assert "cupo-no-medido" not in r.keys and "cupo-97" not in r.keys
+    assert "STALE" in r.sent[0][1] and "ciego_cupo" not in r.out
 
 
 def test_a8_un_exponente_alto_no_deja_que_el_reconcile_borre_cupo_97(box):
@@ -2425,13 +2438,21 @@ def test_a8_nan_e_infinito_siguen_siendo_cuenta_sin_porcentaje(box, crudo):
     assert "cupo-no-medido" in r.keys and "cupo-97" not in r.keys
 
 
-def test_a2_cabecera_no_medido_con_otra_cuenta_baja_es_ciega_y_no_borra_claves(box):
-    """A2: 40 % + None% (cabecera real NO_MEDIDO) no es una medicion valida."""
+def test_a2_lectura_nula_con_cuenta_baja_es_ciega_y_no_borra_claves(box):
+    """A2: una lectura NULA con una cuenta stale y otra sin porcentaje conserva claves."""
     box.ca.mark_seen("cupo-97", "URGENTE", "stall")
     linea = _linea_real_de_quota_tick(
-        box, {"alvarovans": _cuenta(40), "brabander": _cuenta(None)}
+        box,
+        {
+            "alvarovans": _cuenta(40, stale=True),
+            "brabander": _cuenta(None),
+        },
     )
-    assert linea.startswith("QUOTA NO_MEDIDO") and "None%" in linea
+    assert (
+        linea.startswith("QUOTA NO_MEDIDO")
+        and "lectura=NULA" in linea
+        and "None%" in linea
+    )
     _con_cupo(box, linea)
     r = box.tick()
     assert ("cupo-no-medido", "AVISO", "stall") in r.events
@@ -2443,7 +2464,7 @@ def test_a2_cuenta_stale_con_porcentaje_bajo_es_ciega_y_no_borra_claves(box):
     box.ca.mark_seen("cupo-92", "AVISO", "stall")
     _con_cupo(
         box,
-        "QUOTA OK (soft 92/hard 97) | alvarovans weekly 40% STALE | brabander weekly 30%",
+        "QUOTA OK (soft 92/hard 97) | alvarovans weekly 40% STALE | brabander weekly 30% STALE",
     )
     r = box.tick()
     assert ("cupo-no-medido", "AVISO", "stall") in r.events
@@ -2453,7 +2474,11 @@ def test_a2_cuenta_stale_con_porcentaje_bajo_es_ciega_y_no_borra_claves(box):
 
 def test_a2_stale_real_de_quota_tick_es_ciego(box):
     linea = _linea_real_de_quota_tick(
-        box, {"alvarovans": _cuenta(40, stale=True), "brabander": _cuenta(30)}
+        box,
+        {
+            "alvarovans": _cuenta(40, stale=True),
+            "brabander": _cuenta(30, stale=True),
+        },
     )
     _con_cupo(box, linea)
     assert ("cupo-no-medido", "AVISO", "stall") in box.tick().events
@@ -2483,7 +2508,162 @@ def test_a2_no_medido_no_oculta_un_corte_duro_visible(box):
     )
     _con_cupo(box, linea)
     claves = {k for k in box.tick().keys if k.startswith("cupo-")}
-    assert claves == {"cupo-97", "cupo-no-medido"}
+    assert claves == {"cupo-97", "cupo-cuenta-sin-medida"}
+
+
+LINEA_243B = (
+    "QUOTA NO_MEDIDO (soft 101/hard 101) | alvarovans weekly 100% STALE | "
+    "brabander weekly 85% | codex primary 11% weekly 58%"
+)
+
+
+def test_243b_linea_literal_no_deja_ciego(box):
+    """Before: la linea literal tiene una cuenta stale y otra valida.
+
+    During: ejecuta el detector, una cuenta desconocida y un numero que desborda float.
+    After: la lectura reciente no ciega y solo avisa las cuentas marcadas.
+    """
+    literal = LINEA_243B
+    _con_cupo(box, literal)
+    r = box.tick()
+    account_events = [
+        event for event in r.events if event[0] == "cupo-cuenta-sin-medida"
+    ]
+    assert account_events == [("cupo-cuenta-sin-medida", "AVISO", "stall")]
+    assert 'cupo_max": 85' in r.out
+    assert "cupo-no-medido" not in r.keys and "cupo-97" not in r.keys
+    assert "ciego_cupo" not in r.out
+    assert "alvarovans STALE" in r.sent[0][1]
+
+    _con_cupo(box, literal + " | cuenta-desconocida weekly 22%")
+    r = box.tick()
+    assert "cupo-cuenta-desconocida" in r.keys
+    assert "cupo-cuenta-sin-medida" in r.keys and "ciego_cupo" not in r.out
+
+    enorme = "9" * 1000
+    _con_cupo(
+        box,
+        "QUOTA OK (soft 92/hard 97) lectura=PARCIAL | "
+        f"alvarovans weekly {enorme}% STALE | brabander weekly 85%",
+    )
+    r = box.tick()
+    assert "detector-roto" not in r.keys
+    assert "cupo-cuenta-sin-medida" in r.keys and "cupo-97" not in r.keys
+    assert '"cupo_max": 85' in r.out
+
+
+def test_243b_lectura_nula_sigue_ciega(box):
+    """Before: ninguna cuenta del segmento es valida.
+
+    During: conserva una clave cupo previa y procesa una lectura NULA reciente.
+    After: ceguera, cupo-no-medido, cupo_max 100 y cupo-97 siguen visibles.
+    """
+    box.ca.mark_seen("cupo-92", "AVISO", "stall")
+    linea = _linea_real_de_quota_tick(
+        box,
+        {
+            "alvarovans": _cuenta(100, stale=True),
+            "brabander": _cuenta(None),
+        },
+    )
+    assert linea.startswith("QUOTA NO_MEDIDO") and "lectura=NULA" in linea
+    _con_cupo(box, linea)
+    r = box.tick()
+    assert "ciego_cupo" in r.out
+    assert "cupo-no-medido" in r.keys and "cupo-cuenta-sin-medida" not in r.keys
+    assert 'cupo_max": 100' in r.out and "cupo-97" in r.keys
+    assert "event:cupo-92" in box.ca_state()
+
+    _con_cupo(
+        box,
+        _linea_real_de_quota_tick(
+            box,
+            {
+                "alvarovans": _cuenta(92.5, stale=True),
+                "brabander": _cuenta(None),
+            },
+        ),
+    )
+    assert '"cupo_max": 92.5' in box.tick().out
+
+
+def test_243b_mal_formado_sigue_ilegible(box):
+    """Before: hay una cuenta valida, una marcada y un tramo conocido mal formado.
+
+    During: procesa la linea sin depender de la cabecera de lectura.
+    After: la cuenta mal formada conserva ciego y cupo-ilegible, sin aviso parcial.
+    """
+    _con_cupo(
+        box,
+        "QUOTA OK (soft 92/hard 97) lectura=PARCIAL | "
+        "alvarovans weekly 85% | brabander weekly 30% STALE | alvarovans weekly ???",
+    )
+    r = box.tick()
+    assert "cupo-ilegible" in r.keys and "ciego_cupo" in r.out
+    assert "cupo-cuenta-sin-medida" not in r.keys
+
+
+def test_243b_parcial_vieja_sigue_ciega(box):
+    """Before: la linea parcial tiene 60 minutos de antiguedad.
+
+    During: mide con una cuenta valida a 85 y otra marcada stale a 100.
+    After: la antiguedad mantiene ceguera y cupo-no-medido, sin aviso de cuenta parcial.
+    """
+    _con_cupo(
+        box,
+        LINEA_243B,
+        edad_min=60,
+    )
+    r = box.tick()
+    assert "ciego_cupo" in r.out and "cupo-no-medido" in r.keys
+    assert "cupo-cuenta-sin-medida" not in r.keys
+    assert 'cupo_max": 85' in r.out
+
+
+def test_243b_ocio_evalua_con_la_cuenta_valida(box):
+    """Before: el fixture de ocio tiene cola apta y una cuota parcial reciente.
+
+    During: vuelve a medir la linea literal y avanza el reloj 600 segundos.
+    After: el ocio no queda ciego por cuota y emite en el segundo tick.
+    """
+    _ocio_fixture(box)
+    _con_cupo(
+        box,
+        LINEA_243B,
+    )
+    out = {"cola_abiertas": 0, "git_marcadores": []}
+    box.m.check_quota(out)
+    assert "ciego_cupo" not in out
+    state = {}
+    assert box.m.check_ocio_con_cola(out, state) == []
+    box.clock.now += 600
+    assert [item[0] for item in box.m.check_ocio_con_cola(dict(out), state)] == [
+        "ocio-con-cola"
+    ]
+
+
+def test_243b_reconcile_de_claves(box):
+    """Before: existen claves previas de ceguera y de cuenta sin medida.
+
+    During: encadena lineas reales parcial y completa de quota_tick.
+    After: la parcial resuelve cupo-no-medido y la completa resuelve la cuenta marcada.
+    """
+    box.ca.mark_seen("cupo-no-medido", "AVISO", "stall")
+    parcial = _linea_real_de_quota_tick(
+        box,
+        {"alvarovans": _cuenta(100, stale=True), "brabander": _cuenta(85)},
+    )
+    _con_cupo(box, parcial)
+    box.tick()
+    assert "event:cupo-no-medido" not in box.ca_state()
+
+    box.ca.mark_seen("cupo-cuenta-sin-medida", "AVISO", "stall")
+    completa = _linea_real_de_quota_tick(
+        box, {"alvarovans": _cuenta(40), "brabander": _cuenta(30)}
+    )
+    _con_cupo(box, completa)
+    box.tick()
+    assert "event:cupo-cuenta-sin-medida" not in box.ca_state()
 
 
 def test_a2_antiguedad_y_no_medido_se_dicen_en_un_solo_aviso(box):

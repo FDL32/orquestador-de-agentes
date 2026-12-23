@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Medidor de cupo del tick. Solo lectura. Fail-closed: lectura stale, nula o ilegible => NO_MEDIDO.
+"""Medidor de cupo del tick. Solo lectura. Una lectura stale, nula o ilegible conserva rc 9.
 
 Before: un directorio del vuelo (``--flight-dir`` o ``FLIGHT_DIR``, absoluto y existente) con
     ``flight_roster.json``; el monitor de uso de cuentas (``--monitor`` o ``CC_USAGE_MONITOR_PS1``,
@@ -11,10 +11,13 @@ During: lee los umbrales del roster (``quota.soft_freeze_block_pct``, ``quota.ha
     ``umbrales-roster-invalidos``; en particular, un ``hard_stop_block_pct`` invalido cae a 97
     y puede resultar menos severo que el umbral pretendido por el roster. La sonda de codex es
     informativa. Un ``+inf`` del monitor se conserva como HARD rc 5 deliberadamente.
-After: UNA linea ``QUOTA <ESTADO> (soft S/hard H) | <cuenta> <ventana> <pct>% | codex ...`` y rc 0 OK,
+After: UNA linea ``QUOTA <ESTADO> (soft S/hard H) lectura=<X> | <cuenta> <ventana> <pct>% | codex ...`` y rc 0 OK,
     3 AVISO (>= 90), 4 FREEZE (>= soft), 5 HARD (>= hard), 9 NO_MEDIDO. Cualquier fallo interno
     (roster o monitor ausentes o ilegibles, cuentas vacias, porcentaje NaN, booleano o cadena)
     es rc 9 con la causa; nunca un traceback con rc 1 ni un OK sin haber medido nada.
+    ``STALE`` y ``NO_MEDIDO`` marcan cada cuenta sin medida utilizable; ESTADO y rc pueden
+    diferir (por ejemplo, rc 9 con ESTADO OK en una lectura PARCIAL). La lectura stale
+    conserva rc 9 aunque el estado use solo las cuentas validas.
     Las cuentas con ``consume_to_exhaustion`` literal ``true`` se excluyen del worst global y
     reciben la marca textual ``AGOTAR``. Cuando el roster declara ``sessions``, el fichero fijo
     ``session_registry.json`` del mismo directorio aporta el censo de sesiones y la celda de
@@ -28,9 +31,10 @@ Schema JSON v2 congelado: ``QUOTA_JSON_SCHEMA``; cada cuenta lleva ``cuenta``,
 ``primary_pct``, ``weekly_pct``, ``resets`` y ``medido``. ``rc_info`` copia exclusivamente el
 rc de cuentas y ``fallbacks`` declara los defaults: un hueco dimensional no degrada la severidad
 de cuenta ni la linea ``QUOTA``. ``sesiones`` y ``subagentes`` anaden el detalle de atribucion y
-``dimensions`` declara su estado y causas de forma visible. La unica extension compatible es
-``fuentes_cupo`` cuando el roster declara ``quota.account_policy.account_sources``; sus entradas
-declaran ``fuente`` y, si procede, ``causa``. Un registro v1 de tick_trace omite
+``dimensions`` declara su estado y causas de forma visible. Las extensiones compatibles son
+``fuentes_cupo`` cuando el roster declara ``quota.account_policy.account_sources``; las entradas
+de ``fuentes_cupo`` declaran ``fuente`` y, si procede, ``causa``; y, aparte, las claves de
+primer nivel ``lectura`` y ``cuentas_sin_medida`` van siempre. Un registro v1 de tick_trace omite
 los campos de cola y por tanto ``cola_despachable`` se interpreta como no declarado.
 """
 
@@ -296,11 +300,13 @@ def _source_plan(policy, census, codex_item=None):  # noqa: C901
 
 
 def _measure(accounts, census, ignored_names=()):
-    """Resume porcentajes and stale states for the measured accounts.
+    """Resume porcentajes y estados stale de las cuentas medidas.
 
     Before: ``accounts`` is the validated monitor map and ``census`` is the roster census.
     During: retain every account in text while calculating severity only from the census
         when it is non-empty; an empty census preserves the legacy all-account behavior.
+        Stale values stay visible but never enter ``worst``; non-stale unusable values get
+        the ``NO_MEDIDO`` segment mark.
     After: return ``(worst, parts, bad)`` without allowing an extra account to raise rc.
     """
     worst, parts, bad = 0, [], False
@@ -316,11 +322,55 @@ def _measure(accounts, census, ignored_names=()):
             if name in measured_names:
                 bad = True
         parts.append(
-            f"{name} {v.get('block_window')} {pct}%{' STALE' if stale else ''}"
+            f"{name} {v.get('block_window')} {pct}%"
+            f"{' STALE' if stale else ''}{'' if ok or stale else ' NO_MEDIDO'}"
         )
-        if name in measured_names and ok:
+        if name in measured_names and ok and not stale:
             worst = max(worst, pct)
     return worst, parts, bad
+
+
+def _lectura(accounts, census, source_records):
+    """Clasifica la cobertura efectiva de la medicion de cuentas.
+
+    Before: ``accounts`` es el mapa validado del monitor, ``census`` el censo ordenado y
+        ``source_records`` los registros opcionales de ``account_sources``.
+    During: construye C en el orden del censo (o con todas las cuentas del monitor si el
+        censo esta vacio), excluye fuentes no monitor sin causa o con ``SIN_FUENTE_CUPO``
+        y separa las cuentas con fuente ``monitor``, presentes, no stale y con porcentaje
+        real distinto de ``-inf``.
+    After: devuelve ``(lectura, validas, sin_medida)``; la lectura es ``COMPLETA``,
+        ``PARCIAL`` o ``NULA`` y las listas conservan el orden de C.
+    """
+    records = source_records or {}
+    candidates = list(census) if census else list(accounts)
+    contables = []
+    for name in candidates:
+        record = records.get(name, {})
+        source = record.get("fuente", "monitor")
+        cause = record.get("causa")
+        if source != "monitor" and (not cause or cause == "SIN_FUENTE_CUPO"):
+            continue
+        contables.append(name)
+
+    validas = []
+    for name in contables:
+        if records.get(name, {}).get("fuente", "monitor") != "monitor":
+            continue
+        measured = accounts.get(name)
+        if not isinstance(measured, dict) or measured.get("stale"):
+            continue
+        pct = measured.get("block_pct")
+        if _is_real(pct) and pct != -math.inf:
+            validas.append(name)
+    sin_medida = [name for name in contables if name not in validas]
+    if not validas:
+        lectura = "NULA"
+    elif sin_medida:
+        lectura = "PARCIAL"
+    else:
+        lectura = "COMPLETA"
+    return lectura, validas, sin_medida
 
 
 def _codex(probe, home):
@@ -867,6 +917,8 @@ def _json_payload(
     subagents=None,
     dimensions=None,
     source_records=None,
+    lectura="NULA",
+    cuentas_sin_medida=(),
 ):
     """Build the single stdout JSON object for an opt-in quota tick."""
     entries = []
@@ -898,6 +950,8 @@ def _json_payload(
         "codex": [codex_item],
         "rc_info": rc,
         "fallbacks": list(dict.fromkeys(fallbacks)),
+        "lectura": lectura,
+        "cuentas_sin_medida": list(cuentas_sin_medida),
     }
     if source_records is not None:
         payload["fuentes_cupo"] = {
@@ -929,7 +983,7 @@ def _tick(a):
     ignored = {
         name
         for name, record in source_records.items()
-        if name in census and record.get("fuente") != "monitor"
+        if (not census or name in census) and record.get("fuente") != "monitor"
     }
     if ignored:
         worst, parts, bad = _measure(accounts, census, ignored)
@@ -957,8 +1011,10 @@ def _tick(a):
             f"{part} AGOTAR" if part.split(maxsplit=1)[0] in agotar else part
             for part in parts
         ]
+    lectura, validas, sin_medida = _lectura(accounts, census, source_records)
+    parts.extend(f"{name} NO_MEDIDO" for name in sin_medida if name not in accounts)
     parts.append(codex_text)
-    state = _state(worst, bad, soft, hard)
+    state = _state(worst, bool(sin_medida) and not validas, soft, hard)
     mark = " umbrales-roster-invalidos" if invalid else ""
     missing = [
         name
@@ -982,7 +1038,12 @@ def _tick(a):
             )
         )
     process_rc = 9 if missing else RC[state]
-    text = f"QUOTA {state} (soft {soft}/hard {hard}){mark} | " + " | ".join(parts)
+    if bad:
+        process_rc = RC["NO_MEDIDO"]
+    text = (
+        f"QUOTA {state} (soft {soft}/hard {hard}){mark} lectura={lectura} | "
+        + " | ".join(parts)
+    )
     if a.json:
         print(
             json.dumps(
@@ -997,6 +1058,8 @@ def _tick(a):
                     subagents,
                     dimensions,
                     source_records if sources_declared else None,
+                    lectura,
+                    sin_medida,
                 ),
                 ensure_ascii=False,
                 separators=(",", ":"),

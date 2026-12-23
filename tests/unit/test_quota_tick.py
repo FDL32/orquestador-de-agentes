@@ -419,6 +419,7 @@ def test_stale_cualquier_valor_verdadero_es_no_medido(rig):
 
 
 def test_una_cuenta_mala_entre_buenas_es_no_medido_y_se_listan_todas(rig):
+    """Una cuenta sin medida conserva rc 9 y queda marcada dentro de la linea."""
     rig.monitor_out = json.dumps(accounts(a=acct(40), b=acct(None), c=acct(30)))
     rc, out = rig.tick()
     assert (
@@ -430,7 +431,7 @@ def test_una_cuenta_mala_entre_buenas_es_no_medido_y_se_listan_todas(rig):
 
 
 def test_el_peor_porcentaje_manda_aunque_haya_otra_cuenta_mala(rig):
-    """Una cuenta mala no oculta un HARD: NO_MEDIDO prima en el estado pero la linea muestra los porcentajes."""
+    """Una cuenta mala conserva rc 9 sin ocultar el maximo medido de la linea."""
     rig.monitor_out = json.dumps(accounts(a=acct(99), b=acct(None)))
     rc, out = rig.tick()
     assert rc == 9 and "a weekly 99%" in out
@@ -458,7 +459,7 @@ def test_formato_de_la_linea_es_el_que_parsean_los_latidos(rig):
     assert rc == 0
     assert (
         out
-        == "QUOTA OK (soft 92/hard 97) | brabander session 40% | alvarovans weekly 30% | codex PROBE-OK"
+        == "QUOTA OK (soft 92/hard 97) lectura=COMPLETA | brabander session 40% | alvarovans weekly 30% | codex PROBE-OK"
     )
 
 
@@ -626,7 +627,7 @@ def test_varias_cuentas_mayor_porcentaje_manda_any_order(rig, cuentas):
 
 
 def test_varias_cuentas_hay_mayor_que_umbrales_y_se_muestra_ninguna_mala(rig):
-    """Una cuenta mala entre buenas => NO_MEDIDO, pero worst sigue siendo el mayor de las validas."""
+    """Una cuenta mala conserva rc 9 y el worst sigue siendo el mayor de las validas."""
     rig.monitor_out = json.dumps(accounts(c=acct(80), a=acct(None), b=acct(40)))
     rc, out = rig.tick()
     assert rc == 9  # bad=True => NO_MEDIDO
@@ -1534,7 +1535,7 @@ def test_m14_alvarovans_marcada_stale_es_no_medido(rig):
     """Before: marked alvarovans is stale while brabander is fresh.
 
     During: run the text tick and then clear stale on the same monitor input.
-    After: stale remains NO_MEDIDO and fresh marked input remains OK.
+    After: stale remains marked and fresh input returns a complete reading.
     """
     policy = {
         "provider_map": {"p": "alvarovans", "h": "brabander"},
@@ -1597,3 +1598,221 @@ def test_m15_json_v2_sin_cambios_con_marca(rig):
     )
     assert set(payloads[0]) == set(payloads[1])
     assert payloads[1]["rc_info"] == 0
+
+
+def test_243b_caducada_no_entra_en_el_maximo(rig):
+    """Before: una cuenta stale supera a otra valida.
+
+    During: mide con el censo de las dos cuentas.
+    After: el estado usa solo 85, la lectura es parcial y el rc conserva 9.
+    """
+    policy = {
+        "provider_map": {"p": "alvarovans", "h": "brabander"},
+        "preferred_account": "alvarovans",
+        "harbor_account": "brabander",
+    }
+    rig.roster(raw=json.dumps({"quota": {"account_policy": policy}}))
+    rig.monitor_out = json.dumps(
+        accounts(alvarovans=acct(100, stale=True), brabander=acct(85))
+    )
+    rc, out = rig.tick()
+    assert rc == 9
+    assert out.startswith("QUOTA OK (soft 92/hard 97) lectura=PARCIAL")
+    assert "alvarovans weekly 100% STALE" in out
+
+
+def test_243b_lectura_completa_parcial_y_nula(rig):
+    """Before: el censo alterna entre cuentas completas, stale y fuentes excluidas.
+
+    During: ejecuta ticks con las cinco formas de cobertura del contrato.
+    After: COMPLETA, PARCIAL y NULA conservan estado y rc independientes.
+    """
+    policy = {
+        "provider_map": {"p": "alvarovans", "h": "brabander"},
+        "preferred_account": "alvarovans",
+        "harbor_account": "brabander",
+    }
+    rig.roster(raw=json.dumps({"quota": {"account_policy": policy}}))
+    rig.monitor_out = json.dumps(accounts(alvarovans=acct(40), brabander=acct(30)))
+    rc, out = rig.tick()
+    assert rc == 0 and "lectura=COMPLETA" in out
+
+    rig.monitor_out = json.dumps(
+        accounts(alvarovans=acct(40, stale=True), brabander=acct(30))
+    )
+    rc, out = rig.tick()
+    assert rc == 9 and "lectura=PARCIAL" in out
+
+    rig.monitor_out = json.dumps(
+        accounts(alvarovans=acct(40, stale=True), brabander=acct(30, stale=True))
+    )
+    rc, out = rig.tick()
+    assert rc == 9 and out.startswith("QUOTA NO_MEDIDO") and "lectura=NULA" in out
+
+    excluded = {
+        "provider_map": {"p": "alvarovans", "h": "brabander"},
+        "preferred_account": "alvarovans",
+        "harbor_account": "brabander",
+        "account_sources": {"alvarovans": "ninguna", "brabander": "ninguna"},
+    }
+    rig.roster(raw=json.dumps({"quota": {"account_policy": excluded}}))
+    rig.monitor_out = json.dumps(accounts(alvarovans=acct(40), brabander=acct(30)))
+    rc, out = rig.tick()
+    assert rc == 0 and out.startswith("QUOTA OK") and "lectura=NULA" in out
+
+    sonda = {
+        "provider_map": {"p": "codex"},
+        "preferred_account": "codex",
+        "account_sources": {"codex": "sonda_codex"},
+    }
+    rig.roster(raw=json.dumps({"quota": {"account_policy": sonda}}))
+    rig.monitor_out = json.dumps(accounts(codex=acct(20)))
+    rc, out = rig.tick()
+    assert rc == 9 and out.startswith("QUOTA NO_MEDIDO") and "lectura=NULA" in out
+
+
+def test_243b_sin_porcentaje_y_ausente_llevan_marca(rig):
+    """Before: el monitor entrega valores no utilizables o deja una cuenta del censo ausente.
+
+    During: inspecciona segmentos completos del productor para cada frontera.
+    After: solo stale y +inf quedan sin la marca NO_MEDIDO exigida.
+    """
+    for pct in (None, "texto", True, float("nan"), float("-inf"), 10**400):
+        rig.monitor_out = json.dumps(accounts(a=acct(pct)))
+        rc, out = rig.tick()
+        segmento = next(part for part in out.split(" | ") if part.startswith("a "))
+        assert rc == 9 and segmento.endswith(" NO_MEDIDO")
+
+    rig.monitor_out = json.dumps(accounts(a=acct(40, stale=True)))
+    rc, out = rig.tick()
+    segmento = next(part for part in out.split(" | ") if part.startswith("a "))
+    assert rc == 9 and segmento == "a weekly 40% STALE"
+
+    rc, out = _pct(rig, float("inf"))
+    segmento = next(part for part in out.split(" | ") if part.startswith("a "))
+    assert rc == 5 and segmento == "a weekly inf%"
+
+    policy = {
+        "provider_map": {"p": "alvarovans", "h": "brabander"},
+        "preferred_account": "alvarovans",
+        "harbor_account": "brabander",
+        "alvarovans": {"consume_to_exhaustion": True},
+    }
+    rig.roster(raw=json.dumps({"quota": {"account_policy": policy}}))
+    rig.monitor_out = json.dumps(accounts(brabander=acct(30)))
+    rc, out = rig.tick()
+    segmentos = out.split(" | ")
+    assert rc == 9
+    assert "alvarovans NO_MEDIDO" in segmentos
+    assert segmentos.index("alvarovans NO_MEDIDO") < next(
+        i for i, part in enumerate(segmentos) if part.startswith("codex ")
+    )
+    assert "AGOTAR" not in segmentos[segmentos.index("alvarovans NO_MEDIDO")]
+
+    rig.roster(
+        raw=json.dumps(
+            {"quota": {"account_policy": {"account_sources": {"extra": "gasto_local"}}}}
+        )
+    )
+    rig.monitor_out = json.dumps(accounts(extra=acct(40)))
+    rc, out = rig.tick()
+    assert rc == 9 and "lectura=NULA" in out
+    assert "extra NO_MEDIDO" in out.split(" | ")
+
+
+def test_243b_json_lectura_y_cuentas_sin_medida(rig):
+    """Before: el JSON contiene una cuenta stale y otra valida.
+
+    During: compara las claves top-level y el orden del censo antes y despues de completar.
+    After: solo se anaden lectura y cuentas_sin_medida, con rc_info coherente.
+    """
+    policy = {
+        "provider_map": {"p": "alvarovans", "h": "brabander"},
+        "preferred_account": "alvarovans",
+        "harbor_account": "brabander",
+    }
+    rig.roster(raw=json.dumps({"quota": {"account_policy": policy}}))
+    rig.monitor_out = json.dumps(
+        accounts(alvarovans=acct(100, stale=True), brabander=acct(85))
+    )
+    rc, encoded = rig.tick("--json")
+    payload = json.loads(encoded)
+    expected = {
+        "QUOTA_JSON_SCHEMA",
+        "accounts",
+        "sesiones",
+        "subagentes",
+        "dimensions",
+        "codex",
+        "rc_info",
+        "fallbacks",
+        "lectura",
+        "cuentas_sin_medida",
+    }
+    assert rc == 9 and payload["rc_info"] == 9
+    assert set(payload) == expected
+    assert payload["lectura"] == "PARCIAL"
+    assert payload["cuentas_sin_medida"] == ["alvarovans"]
+    assert all(
+        set(entry)
+        == {
+            "cuenta",
+            "en_censo",
+            "estado_operativo",
+            "calidad_medida",
+            "block_pct",
+            "ventana_peor",
+            "ventanas",
+        }
+        for entry in payload["accounts"]
+    )
+
+    rig.monitor_out = json.dumps(
+        accounts(brabander=acct(30, stale=True), alvarovans=acct(40, stale=True))
+    )
+    rc, encoded = rig.tick("--json")
+    payload = json.loads(encoded)
+    assert rc == 9
+    assert payload["lectura"] == "NULA"
+    assert payload["cuentas_sin_medida"] == ["alvarovans", "brabander"]
+
+    rig.monitor_out = json.dumps(accounts(alvarovans=acct(40), brabander=acct(85)))
+    rc, encoded = rig.tick("--json")
+    payload = json.loads(encoded)
+    assert rc == 0 and payload["lectura"] == "COMPLETA"
+    assert payload["cuentas_sin_medida"] == []
+
+
+def test_243b_parcial_conserva_rc9(rig):
+    """Before: una cuenta stale acompana a una cuenta valida en tres configuraciones.
+
+    During: cubre agotamiento, censo vacio y un maximo valido duro.
+    After: siempre queda lectura PARCIAL y rc 9 aunque el estado sea OK o HARD.
+    """
+    policy = {
+        "provider_map": {"p": "alvarovans", "h": "brabander"},
+        "preferred_account": "alvarovans",
+        "harbor_account": "brabander",
+        "alvarovans": {"consume_to_exhaustion": True},
+    }
+    rig.roster(raw=json.dumps({"quota": {"account_policy": policy}}))
+    rig.monitor_out = json.dumps(
+        accounts(alvarovans=acct(100, stale=True), brabander=acct(85))
+    )
+    rc, out = rig.tick()
+    assert rc == 9 and out.startswith("QUOTA OK") and "lectura=PARCIAL" in out
+
+    rig.monitor_out = json.dumps(
+        accounts(alvarovans=acct(100, stale=True), brabander=acct(99))
+    )
+    rc, out = rig.tick()
+    assert rc == 9 and out.startswith("QUOTA HARD") and "lectura=PARCIAL" in out
+
+    rig.roster(raw=json.dumps({"quota": {}}))
+    rig.monitor_out = json.dumps(accounts(a=acct(85), b=acct(100, stale=True)))
+    rc, out = rig.tick()
+    assert rc == 9 and out.startswith("QUOTA OK") and "lectura=PARCIAL" in out
+
+    rig.monitor_out = json.dumps(accounts(a=acct(99), b=acct(100, stale=True)))
+    rc, out = rig.tick()
+    assert rc == 9 and out.startswith("QUOTA HARD") and "lectura=PARCIAL" in out

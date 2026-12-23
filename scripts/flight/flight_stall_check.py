@@ -1094,18 +1094,22 @@ def _git(path, *args):
 
 
 def _quota_accounts(text):
-    """Cuentas de quota_tick: porcentajes, ilegible, STALE y cuenta desconocida.
+    """Parsea las cuentas de quota_tick y separa validas de cuentas marcadas.
 
     Before: ``text`` es la salida de una linea ``QUOTA ... | <cuenta> <ventana> <pct>%[ STALE] | ...``.
     During: por cuenta (hasta el siguiente ``|``) toma el ULTIMO token ``<algo>%`` (el productor
         imprime ``<cuenta> <ventana> <pct>%`` y la ventana va cruda, puede contener ``N%``) y lo
         lee ENTERO como imprime Python el ``block_pct`` crudo: entero, decimal (97.0, 92.5), con
         signo y con exponente (1e+20, 1e-05, 1.5e+300, 1E5); un valor entero exacto se devuelve int.
-    After: ``(pcts, sin_pct, stale, desconocida)``; ``None%``, ``inf%`` o ausencia de ``%``
-        cuentan como sin porcentaje; un segmento ajeno con ``N%`` marca ``desconocida``.
+        ``STALE`` y ``NO_MEDIDO`` marcan una cuenta; una cuenta marcada no entra en las validas.
+    After: ``(pcts, sin_pct, stale, desconocida, account_pcts, validas, marcadas, mal_formada)``;
+        las cinco primeras posiciones conservan su semantica historica, ``validas`` contiene
+        ``(cuenta, pct)`` sin marca y finitos, ``marcadas`` contiene ``(cuenta, marca)`` y
+        ``mal_formada`` indica una cuenta conocida sin marca y sin ultimo token finito.
         El segmento codex se excluye por prefijo y quota_tick sanea ``|`` dentro de su parte informativa.
     """
     pcts, sin_pct, stale, desconocida, account_pcts = [], False, False, False, []
+    validas, marcadas, mal_formada = [], [], False
     for segment in text.split("|")[1:]:
         if re.match(r"\s*codex(?:\s|$)", segment):
             continue
@@ -1115,6 +1119,9 @@ def _quota_accounts(text):
             continue
         rest = m.group(1)
         stale = stale or re.search(r"\bSTALE\b", rest) is not None
+        marca_match = re.search(r"\b(STALE|NO_MEDIDO)\b", rest)
+        marca = marca_match.group(1) if marca_match else None
+        cuenta = m.group(0).split()[0]
         # el pct es el ULTIMO token: la ventana se imprime cruda y puede contener "N%"
         toks = re.findall(r"\S+%", rest)
         num = (
@@ -1126,21 +1133,39 @@ def _quota_accounts(text):
         if math.isfinite(value):
             normalized = int(value) if value.is_integer() else value
             pcts.append(normalized)
-            account_pcts.append((m.group(0).split()[0], normalized))
+            account_pcts.append((cuenta, normalized))
+            if marca:
+                marcadas.append((cuenta, marca))
+            else:
+                validas.append((cuenta, normalized))
         else:
             sin_pct = True
-    return pcts, sin_pct, stale, desconocida, account_pcts
+            if marca:
+                marcadas.append((cuenta, marca))
+            else:
+                mal_formada = True
+    return (
+        pcts,
+        sin_pct,
+        stale,
+        desconocida,
+        account_pcts,
+        validas,
+        marcadas,
+        mal_formada,
+    )
 
 
-def check_quota(out):
+def check_quota(out):  # noqa: C901 - source gates stay explicit
     """Detector de cupo: lee ``quota_last.txt`` (salida de quota_tick.py).
 
     Before: ``CFG.quota`` apunta al fichero (o es None si la configuracion era invalida).
     During: lee como mucho ``QUOTA_READ_MAX + 1`` caracteres; si la lectura supera la cota,
         queda ciego + ``cupo-no-medido`` sin truncar en silencio. Ausente = ciego + ``cupo-no-medido``;
-        sin porcentajes (o una cuenta sin el suyo) =
-        ciego + ``cupo-ilegible``; mas de 40 min, cabecera ``QUOTA NO_MEDIDO`` o una cuenta
-        ``STALE`` = ciego + ``cupo-no-medido``; maximo >= 97 URGENTE, >= 92 AVISO.
+        sin porcentajes (o una cuenta sin el suyo) = ciego + ``cupo-ilegible``; una lectura
+        parcial reciente no queda ciega y emite un unico ``cupo-cuenta-sin-medida`` por sus
+        cuentas marcadas; mas de 40 min, cabecera ``QUOTA NO_MEDIDO`` o una cuenta ``STALE``
+        conserva el comportamiento ciego; maximo >= 97 URGENTE, >= 92 AVISO.
     After: lista de (clave, nivel, texto); ``out`` recibe ``ciego_cupo`` y ``cupo_max``. Un cupo
         ciego no borra las claves ``cupo-*`` ya avisadas (lo impide el reconcile).
     """
@@ -1172,10 +1197,25 @@ def check_quota(out):
                 f"La salida del cupo supera la cota de lectura de {QUOTA_READ_MAX} caracteres",
             )
         ]
-    pcts, sin_pct, stale, desconocida, account_pcts = _quota_accounts(text)
+    (
+        pcts,
+        sin_pct,
+        stale,
+        desconocida,
+        account_pcts,
+        validas,
+        marcadas,
+        mal_formada,
+    ) = _quota_accounts(text)
     declara = re.search(r"\bNO_MEDIDO\b", text.split("|", 1)[0]) is not None
     razones = _quota_reasons(age_min, declara, stale)
     ilegible = (not pcts or sin_pct) and not declara
+    parcial = (
+        bool(validas and marcadas and not mal_formada) and age_min <= QUOTA_STALE_MIN
+    )
+    if parcial:
+        razones = []
+        ilegible = False
     found = []
     if razones or ilegible:
         out["ciego_cupo"] = True
@@ -1189,6 +1229,11 @@ def check_quota(out):
         )
     if razones:
         found.append(("cupo-no-medido", "AVISO", "; ".join(razones)))
+    if parcial:
+        cuentas = "; ".join(f"{account} {mark}" for account, mark in marcadas)
+        found.append(
+            ("cupo-cuenta-sin-medida", "AVISO", f"Cuentas sin medida: {cuentas}")
+        )
     if desconocida:
         found.append(
             (
@@ -1197,8 +1242,11 @@ def check_quota(out):
                 "La salida del cupo contiene una cuenta no reconocida",
             )
         )
-    found += _quota_levels(account_pcts)
-    out["cupo_max"] = max(pcts) if pcts else None
+    found += _quota_levels(validas if validas else account_pcts)
+    if validas:
+        out["cupo_max"] = max(pct for _, pct in validas)
+    else:
+        out["cupo_max"] = max(pcts) if pcts else None
     return found
 
 
