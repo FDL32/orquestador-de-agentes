@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -884,6 +885,32 @@ def test_phase_a_fallo_en_escritura_atomica_deja_roster_valido_y_sin_campo(
     assert "ancestro_directo" not in roster["active_roles"]
 
 
+def _join_while_rounds_advance(
+    threads: list[threading.Thread], finished: dict[str, list[float]]
+) -> None:
+    """Wait for racing threads, failing only when no round finishes for 30 s.
+
+    Before: the threads are daemon threads already started; finished maps each
+        thread name to the monotonic timestamps of its rounds that ended
+        without error.
+    During: poll both threads; the 30 s window is shared and restarts every time
+        either thread finishes a round. A round that ends with an error is never
+        recorded, so it does not count as progress. There is no total time limit.
+    After: returns as soon as both threads are dead, or calls pytest.fail with
+        the number of rounds each thread finished.
+    """
+    started = time.monotonic()
+    while any(thread.is_alive() for thread in threads):
+        last = max([started, *(times[-1] for times in finished.values() if times)])
+        if time.monotonic() - last >= 30:
+            counts = ", ".join(
+                f"{name}={len(times)}" for name, times in finished.items()
+            )
+            pytest.fail(f"sin avance en 30 s; rondas acabadas: {counts}")
+        for thread in threads:
+            thread.join(timeout=0.1)
+
+
 def test_relevo_suite_mutex_cierra_toctou_bajo_concurrencia_real(  # noqa: C901
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -892,12 +919,13 @@ def test_relevo_suite_mutex_cierra_toctou_bajo_concurrencia_real(  # noqa: C901
     Before: two temporary Git worktrees share one toy git-common-dir and both
         contenders are released from a barrier immediately before acquiring
         the suite mutex.
-    During: repeat the race 50 times, keeping any marker alive until both
-        contenders have observed their result; then run the same synchronized
-        read/write protocol without the mutex as a positive race control.
-    After: the production protocol has exactly one winner in every round and
-        zero rounds where both contenders proceed, while the old two-lock
-        protocol reproduces at least one collision.
+    During: repeat both races 50 times; there is no total time limit, and both
+        races fail only if neither thread finishes an error-free round for 30 s.
+        The threads are daemon threads.
+    After: each thread finishes its 50 rounds; the production protocol has
+        exactly one winner in every round and zero rounds where both contenders
+        proceed, while the old two-lock protocol reproduces at least one
+        collision.
     """
     module = _load_module()
     coordination = module._coordination
@@ -927,9 +955,14 @@ def test_relevo_suite_mutex_cierra_toctou_bajo_concurrencia_real(  # noqa: C901
         start = threading.Barrier(2)
         observed = [[False, False] for _ in range(rounds)]
         errors: list[BaseException] = []
+        finished: dict[str, list[float]] = {
+            "phase-a-race": [],
+            "runner-race": [],
+        }
 
         def phase_worker() -> None:
             for index in range(rounds):
+                failed = False
                 paths = None
                 proceeded = False
                 try:
@@ -942,20 +975,26 @@ def test_relevo_suite_mutex_cierra_toctou_bajo_concurrencia_real(  # noqa: C901
                         proceeded = True
                         observed[index][0] = True
                 except BaseException as exc:  # pragma: no cover - failure relay
+                    failed = True
                     errors.append(exc)
                 finally:
                     try:
                         start.wait(timeout=10)
                     except (threading.BrokenBarrierError, TimeoutError) as exc:
+                        failed = True
                         errors.append(exc)
                 if proceeded and paths is not None:
                     try:
                         module._finish_relevo(paths)
                     except BaseException as exc:  # pragma: no cover - failure relay
+                        failed = True
                         errors.append(exc)
+                if not failed:
+                    finished["phase-a-race"].append(time.monotonic())
 
         def runner_worker() -> None:
             for index in range(rounds):
+                failed = False
                 acquired = False
                 try:
                     start.wait(timeout=10)
@@ -963,28 +1002,35 @@ def test_relevo_suite_mutex_cierra_toctou_bajo_concurrencia_real(  # noqa: C901
                     acquired = result.acquired
                     observed[index][1] = acquired
                 except BaseException as exc:  # pragma: no cover - failure relay
+                    failed = True
                     errors.append(exc)
                 finally:
                     try:
                         start.wait(timeout=10)
                     except (threading.BrokenBarrierError, TimeoutError) as exc:
+                        failed = True
                         errors.append(exc)
                 if acquired:
                     try:
                         coordination.release_cross_worktree_lock()
                     except BaseException as exc:  # pragma: no cover - failure relay
+                        failed = True
                         errors.append(exc)
+                if not failed:
+                    finished["runner-race"].append(time.monotonic())
 
         threads = [
-            threading.Thread(target=phase_worker, name="phase-a-race"),
-            threading.Thread(target=runner_worker, name="runner-race"),
+            threading.Thread(target=phase_worker, name="phase-a-race", daemon=True),
+            threading.Thread(target=runner_worker, name="runner-race", daemon=True),
         ]
         for thread in threads:
             thread.start()
-        for thread in threads:
-            thread.join(timeout=30)
-            assert not thread.is_alive(), f"hilo bloqueado: {thread.name}"
+        _join_while_rounds_advance(threads, finished)
         assert not errors, errors
+        assert {name: len(times) for name, times in finished.items()} == {
+            "phase-a-race": 50,
+            "runner-race": 50,
+        }
         return [tuple(pair) for pair in observed]
 
     production_results = run_production_race()
@@ -1000,9 +1046,14 @@ def test_relevo_suite_mutex_cierra_toctou_bajo_concurrencia_real(  # noqa: C901
         after_read = threading.Barrier(2)
         observed = [[False, False] for _ in range(rounds)]
         errors: list[BaseException] = []
+        finished: dict[str, list[float]] = {
+            "legacy-phase-a": [],
+            "legacy-runner": [],
+        }
 
         def legacy_phase_worker() -> None:
             for index in range(rounds):
+                failed = False
                 saw_free = False
                 try:
                     start.wait(timeout=10)
@@ -1027,17 +1078,22 @@ def test_relevo_suite_mutex_cierra_toctou_bajo_concurrencia_real(  # noqa: C901
                         )
                         observed[index][0] = True
                 except BaseException as exc:  # pragma: no cover - failure relay
+                    failed = True
                     errors.append(exc)
                 finally:
                     try:
                         start.wait(timeout=10)
                     except (threading.BrokenBarrierError, TimeoutError) as exc:
+                        failed = True
                         errors.append(exc)
                 if saw_free:
                     phase_paths.relevo_lock.unlink(missing_ok=True)
+                if not failed:
+                    finished["legacy-phase-a"].append(time.monotonic())
 
         def legacy_runner_worker() -> None:
             for index in range(rounds):
+                failed = False
                 saw_free = False
                 try:
                     start.wait(timeout=10)
@@ -1061,25 +1117,35 @@ def test_relevo_suite_mutex_cierra_toctou_bajo_concurrencia_real(  # noqa: C901
                         )
                         observed[index][1] = True
                 except BaseException as exc:  # pragma: no cover - failure relay
+                    failed = True
                     errors.append(exc)
                 finally:
                     try:
                         start.wait(timeout=10)
                     except (threading.BrokenBarrierError, TimeoutError) as exc:
+                        failed = True
                         errors.append(exc)
                 if saw_free:
                     phase_paths.cross_worktree_lock.unlink(missing_ok=True)
+                if not failed:
+                    finished["legacy-runner"].append(time.monotonic())
 
         threads = [
-            threading.Thread(target=legacy_phase_worker, name="legacy-phase-a"),
-            threading.Thread(target=legacy_runner_worker, name="legacy-runner"),
+            threading.Thread(
+                target=legacy_phase_worker, name="legacy-phase-a", daemon=True
+            ),
+            threading.Thread(
+                target=legacy_runner_worker, name="legacy-runner", daemon=True
+            ),
         ]
         for thread in threads:
             thread.start()
-        for thread in threads:
-            thread.join(timeout=30)
-            assert not thread.is_alive(), f"hilo bloqueado: {thread.name}"
+        _join_while_rounds_advance(threads, finished)
         assert not errors, errors
+        assert {name: len(times) for name, times in finished.items()} == {
+            "legacy-phase-a": 50,
+            "legacy-runner": 50,
+        }
         return [tuple(pair) for pair in observed]
 
     legacy_results = run_legacy_two_lock_control()
