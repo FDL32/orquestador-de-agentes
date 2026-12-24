@@ -1165,3 +1165,207 @@ def test_validate_schema_legacy_still_valid() -> None:
     is_valid, errors = validate_schema(entry)
     assert is_valid is True
     assert errors == []
+
+
+# WOT-2026-127v
+
+
+def _session_world_127v(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Crear tres raices: motor con par y raiz activa independiente."""
+    motor = tmp_path / "motor"
+    paired = tmp_path / "par"
+    active = tmp_path / "activa"
+    (motor / ".agent" / "config").mkdir(parents=True)
+    (paired / ".agent").mkdir(parents=True)
+    (active / ".agent").mkdir(parents=True)
+    (motor / ".agent" / "config" / "motor_workspace.txt").write_text(
+        "par\n", encoding="utf-8", newline="\n"
+    )
+    return motor, paired, active
+
+
+def _session_candidate_127v(ticket: str, **extra: object) -> dict:
+    """Construir un candidato canonico con relaciones opcionales."""
+    candidate: dict[str, object] = {
+        "timestamp": "2026-10-14T00:00:00Z",
+        "signal": f"senal canonica de {ticket} con longitud suficiente",
+        "domain": "delivery-hygiene",
+        "confidence": 0.9,
+        "applies_to": "code",
+        "impact": "medium",
+        "source_ticket": ticket,
+        "topic": "ticket-completion",
+        "source": "session-close",
+    }
+    candidate.update(extra)
+    return candidate
+
+
+def _prepare_session_127v(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Preparar el mundo temporal de session-close."""
+    return _session_world_127v(tmp_path)
+
+
+def _execute_session_127v(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    candidates: list[dict],
+    roots: tuple[Path, Path, Path],
+) -> tuple[int, list[str], str, Path, Path, Path]:
+    """Ejecutar main y devolver rc, L1, informe y las tres raices."""
+    import json
+
+    import scripts.session_close_observations as sco
+
+    motor, paired, active = roots
+    candidates_file = tmp_path / "candidates.json"
+    candidates_file.write_text(json.dumps(candidates), encoding="utf-8", newline="\n")
+    memory = active / ".agent" / "runtime" / "memory"
+    memory.mkdir(parents=True, exist_ok=True)
+    obs = memory / "observations.jsonl"
+    report = memory / "session_close_report.md"
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    monkeypatch.setattr(sco, "_MOTOR_ROOT_BOOTSTRAP", motor)
+    monkeypatch.setattr(sco, "AGENT_DIR", active / ".agent")
+    monkeypatch.setattr(sco, "MEMORY_DIR", memory)
+    monkeypatch.setattr(sco, "OBS_FILE", obs)
+    monkeypatch.setattr(sco, "REPORT_FILE", report)
+    monkeypatch.setattr(
+        sco.sys,
+        "argv",
+        ["session_close_observations.py", "--candidates", str(candidates_file)],
+    )
+    rc = sco.main()
+    lines = obs.read_text(encoding="utf-8").splitlines() if obs.exists() else []
+    report_text = report.read_text(encoding="utf-8") if report.exists() else ""
+    return rc, lines, report_text, motor, paired, active
+
+
+def _run_session_127v(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    candidates: list[dict],
+) -> tuple[int, list[str], str, Path, Path, Path]:
+    """Preparar y ejecutar la ruta comun de session-close."""
+    roots = _prepare_session_127v(tmp_path)
+    return _execute_session_127v(tmp_path, monkeypatch, candidates, roots)
+
+
+@pytest.mark.parametrize("relation", ["supersedes", "refutes"])
+def test_session_close_missing_relation_127v(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relation: str
+) -> None:
+    """b1/b2: candidato sin id y objetivo ausente no llega a L1."""
+    rc, lines, report, *_roots = _run_session_127v(
+        tmp_path,
+        monkeypatch,
+        [
+            _session_candidate_127v(
+                "WOT-2026-127v-b1", **{relation: ["obs-127v-missing"]}
+            )
+        ],
+    )
+    assert rc == 0
+    assert lines == []
+    assert "obs-127v-missing" in report
+
+
+@pytest.mark.parametrize("site", ["active_archive", "active_l1", "paired_archive"])
+def test_session_close_known_relation_sites_127v(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    """b3/b4/b10: objetivo admitido en archive/L1 activo o archive pareado."""
+    target = {"id": "obs-127v-known"}
+    candidate = _session_candidate_127v(
+        "WOT-2026-127v-known", supersedes=[target["id"]]
+    )
+    roots = _prepare_session_127v(tmp_path)
+    _motor, paired, active = roots
+    memory = active / ".agent" / "runtime" / "memory"
+    if site == "active_archive":
+        _write_session_jsonl_127v(
+            memory / "archive" / "observations.2026-01.jsonl", [target]
+        )
+    elif site == "active_l1":
+        _write_session_jsonl_127v(memory / "observations.jsonl", [target])
+    else:
+        _write_session_jsonl_127v(
+            paired
+            / ".agent"
+            / "runtime"
+            / "memory"
+            / "archive"
+            / "observations.2026-01.jsonl",
+            [target],
+        )
+    rc, lines, _report, *_ = _execute_session_127v(
+        tmp_path, monkeypatch, [candidate], roots
+    )
+    assert rc == 0
+    assert len(lines) == (2 if site == "active_l1" else 1)
+
+
+def _write_session_jsonl_127v(path: Path, entries: list[dict]) -> None:
+    """Escribir JSONL de fixtures de session-close."""
+    import json
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(json.dumps(entry) + "\n" for entry in entries),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def test_session_close_two_candidates_127v_both_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """b5: B sustituye a A y ambos candidatos se escriben."""
+    a = _session_candidate_127v("WOT-2026-127v-a", id="obs-127v-a")
+    b = _session_candidate_127v(
+        "WOT-2026-127v-b", id="obs-127v-b", supersedes=["obs-127v-a"]
+    )
+    rc, lines, _report, *_ = _run_session_127v(tmp_path, monkeypatch, [a, b])
+    assert rc == 0
+    assert len(lines) == 2
+
+
+@pytest.mark.parametrize("order", [("c", "b"), ("b", "c")])
+def test_session_close_relation_fixed_point_127v(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: tuple[str, str]
+) -> None:
+    """b6: retirar B tambien retira C, en ambos ordenes de entrada."""
+    c = _session_candidate_127v(
+        "WOT-2026-127v-c", id="obs-127v-c", supersedes=["obs-127v-b"]
+    )
+    b = _session_candidate_127v(
+        "WOT-2026-127v-b", id="obs-127v-b", supersedes=["obs-127v-missing"]
+    )
+    by_name = {"b": b, "c": c}
+    rc, lines, report, *_ = _run_session_127v(
+        tmp_path, monkeypatch, [by_name[order[0]], by_name[order[1]]]
+    )
+    assert rc == 0
+    assert lines == []
+    assert "obs-127v-missing" in report
+    assert "obs-127v-b" in report
+
+
+@pytest.mark.parametrize("related", [False, True])
+def test_session_close_corrupt_archive_127v(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, related: bool
+) -> None:
+    """b8/b9: archive roto solo bloquea candidatos relacionales."""
+    roots = _prepare_session_127v(tmp_path)
+    _motor, _paired, active = roots
+    memory = active / ".agent" / "runtime" / "memory"
+    broken = memory / "archive" / "observations.2026-12.jsonl"
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("{ roto\n", encoding="utf-8", newline="\n")
+    extra = {"supersedes": ["obs-127v-missing"]} if related else {}
+    candidate = _session_candidate_127v("WOT-2026-127v-b9", **extra)
+    rc, lines, _report, *_ = _execute_session_127v(
+        tmp_path, monkeypatch, [candidate], roots
+    )
+    assert rc == (1 if related else 0)
+    assert len(lines) == (0 if related else 1)

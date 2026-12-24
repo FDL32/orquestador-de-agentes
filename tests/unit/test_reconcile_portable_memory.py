@@ -29,6 +29,7 @@ The three load-bearing properties:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
@@ -45,6 +46,70 @@ SCRIPT = (
 )
 OBS_REL = Path(".agent/runtime/memory/observations.jsonl")
 ARCHIVE_DIR_REL = Path(".agent/runtime/memory/archive")
+
+
+def _write_destination(call: ast.Call) -> str | None:
+    """Destino (texto) de una llamada que escribe, o None si no escribe."""
+    func = call.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+    owner = ast.unparse(func.value) if isinstance(func, ast.Attribute) else ""
+    if name in {"write_text", "write_bytes"}:
+        return owner
+    if (owner == "os" and name in {"replace", "rename"}) or (
+        owner == "shutil" and name in {"copy", "copy2", "copyfile", "move"}
+    ):
+        return ast.unparse(call.args[1]) if len(call.args) > 1 else ""
+    if name == "open":
+        positional = call.args if owner else call.args[1:]
+        mode = next(
+            (keyword.value for keyword in call.keywords if keyword.arg == "mode"),
+            positional[0] if positional else None,
+        )
+        if isinstance(mode, ast.Constant) and set(str(mode.value)) & set("wax"):
+            return owner or ast.unparse(call.args[0])
+    if name in {"rename", "replace"} and owner and len(call.args) == 1:
+        return ast.unparse(call.args[0])
+    return None
+
+
+def _archive_writers(root: Path) -> set[tuple[str, str]]:
+    """Censar escritores de archive por contenido AST.
+
+    Before: ``root`` contiene el arbol del motor que se va a inspeccionar.
+    During: recorre modulos relacionados con ``observations`` y detecta las
+        formas de escritura definidas por el contrato, sin ejecutar codigo.
+    After: devuelve pares ruta relativa/funcion; nombres completamente neutros
+        quedan fuera del censo por limitacion deliberada de este control.
+    """
+    writers: set[tuple[str, str]] = set()
+    for folder in ("scripts", "bus", ".agent/hooks"):
+        for path in sorted((root / folder).rglob("*.py")):
+            source = path.read_text(encoding="utf-8-sig")
+            if "observations" not in source:
+                continue
+            for func in ast.walk(ast.parse(source)):
+                if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                calls = [node for node in ast.walk(func) if isinstance(node, ast.Call)]
+                targets = [
+                    destination
+                    for call in calls
+                    if (destination := _write_destination(call)) is not None
+                ]
+                if targets and "archive" in " ".join((func.name, *targets)).lower():
+                    writers.add((path.relative_to(root).as_posix(), func.name))
+    return writers
+
+
+def _assert_archive_writers(root: Path) -> None:
+    """Exigir el censo exacto; el control no cubre nombres completamente neutros."""
+    expected = {
+        ("scripts/reconcile_portable_memory.py", "append_records_atomically"),
+        ("scripts/memory_consolidate.py", "_archive_new_entries"),
+        ("scripts/migrate_observations_schema.py", "_atomic_write_archive"),
+    }
+    actual = _archive_writers(root)
+    assert actual == expected, f"escritores de archive inesperados: {actual ^ expected}"
 
 
 def _archive_rel(month: str | None = None) -> Path:
@@ -1033,3 +1098,382 @@ def test_promote_id_rollback_when_archive_did_not_exist_before(
         "si el archive no existia antes, el rollback debe dejarlo AUSENTE, "
         "no crear un fichero vacio"
     )
+
+
+# WOT-2026-127v
+
+
+def _setup_127v_reconcile(
+    tmp_path: Path, *, motor_backlog: bool = False
+) -> tuple[Path, Path, Path, Path, dict]:
+    """Preparar motor, par y destino sin usar memoria real del repositorio."""
+    canon, _linked = _make_worktree_pair(tmp_path)
+    motor = tmp_path / "motor"
+    par = tmp_path / "par"
+    motor.mkdir()
+    (motor / ".agent" / "config").mkdir(parents=True)
+    (par / ".agent").mkdir(parents=True)
+    (motor / ".agent" / "config" / "motor_workspace.txt").write_text(
+        "par\n", encoding="utf-8", newline="\n"
+    )
+    if motor_backlog:
+        _write_127v_backlog(motor)
+    _write_127v_backlog(par)
+    target = _obs_id("obs-127v-target", "old-target", "WOT-2026-127v")
+    _write(par / ARCHIVE_DIR_REL / "observations.2026-01.jsonl", [target])
+    candidate = _obs_id("obs-127v-b", "new-b", "WOT-2026-127v")
+    candidate["supersedes"] = [target["id"]]
+    _write(canon / OBS_REL, [candidate])
+    return canon, motor, par, target, candidate
+
+
+def _write_127v_backlog(root: Path) -> Path:
+    """Crear el backlog local de una raiz temporal."""
+    backlog = root / ".agent" / "collaboration" / "backlog.md"
+    backlog.parent.mkdir(parents=True, exist_ok=True)
+    backlog.write_text(
+        "| Ticket | Titulo |\n|---|---|\n", encoding="utf-8", newline="\n"
+    )
+    return backlog
+
+
+def _admit_127v(
+    module: object,
+    motor: Path,
+    args: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[int, str]:
+    """Obtener ficha en dry-run y aplicar con ella."""
+    from tests.unit.test_memory_admission_barrier import _run_from_isolated_motor
+
+    dry_rc = _run_from_isolated_motor(module, motor, args)
+    captured = capsys.readouterr()
+    dry_out = captured.out + captured.err
+    assert dry_rc == 0, dry_out
+    match = re.search(r"\| ficha: ([0-9a-f]{12})", dry_out)
+    assert match, dry_out
+    apply_rc = _run_from_isolated_motor(
+        module,
+        motor,
+        [*args, "--apply", "--nivel", "portable-destino", "--ficha", match.group(1)],
+    )
+    return apply_rc, dry_out
+
+
+@pytest.mark.parametrize("via", ["flag", "variable"])
+@pytest.mark.parametrize("motor_con_backlog", [False, True])
+def test_127v_override_al_motor_se_ignora(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    via: str,
+    motor_con_backlog: bool,
+) -> None:
+    """El override al motor usa el backlog y archive del par."""
+    from scripts import reconcile_portable_memory as module
+
+    from tests.unit.test_memory_admission_barrier import _isolated_motor
+
+    canon, motor_root, _par, _target, candidate = _setup_127v_reconcile(
+        tmp_path, motor_backlog=motor_con_backlog
+    )
+    isolated_motor = _isolated_motor(tmp_path)
+    # El fixture de memoria aislado vive en otra raiz; copiar la topologia al
+    # mismo motor que usa el CLI conserva el contrato del destino pareado.
+    (isolated_motor / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    (isolated_motor / ".agent" / "config" / "motor_workspace.txt").write_text(
+        "par\n", encoding="utf-8", newline="\n"
+    )
+    motor_root = isolated_motor
+    monkeypatch.setattr(module, "validate_strict", lambda _root, _target: 0)
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    if via == "flag":
+        args = [
+            "--source",
+            str(canon),
+            "--promote-id",
+            candidate["id"],
+            "--project-root",
+            str(motor_root),
+        ]
+    else:
+        monkeypatch.setenv("AGENT_PROJECT_ROOT", str(motor_root))
+        args = ["--source", str(canon), "--promote-id", candidate["id"]]
+    # Recreate the pair relative to the isolated motor used by the module.
+    paired = motor_root.parent / "par"
+    paired.mkdir(exist_ok=True)
+    (paired / ".agent").mkdir(exist_ok=True)
+    _write_127v_backlog(paired)
+    _write(paired / ARCHIVE_DIR_REL / "observations.2026-01.jsonl", [_target])
+    rc, sheet = _admit_127v(module, motor_root, args, capsys)
+    assert rc == 0
+    assert str(paired / ".agent" / "collaboration" / "backlog.md") in sheet
+    if motor_con_backlog:
+        assert str(motor_root / ".agent" / "collaboration" / "backlog.md") not in sheet
+    assert _load(canon / _archive_rel())[-1]["id"] == candidate["id"]
+
+
+@pytest.mark.parametrize("via", ["flag", "variable"])
+def test_127v_tercera_raiz_se_respeta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    via: str,
+) -> None:
+    """Una tercera raiz con backlog conserva prioridad sobre el par."""
+    from scripts import reconcile_portable_memory as module
+
+    from tests.unit.test_memory_admission_barrier import _isolated_motor
+
+    canon, _motor, par, target, candidate = _setup_127v_reconcile(tmp_path)
+    motor = _isolated_motor(tmp_path)
+    (motor / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    (motor / ".agent" / "config" / "motor_workspace.txt").write_text(
+        "par\n", encoding="utf-8", newline="\n"
+    )
+    _write(par / ARCHIVE_DIR_REL / "observations.2026-01.jsonl", [target])
+    third = tmp_path / "third"
+    third_backlog = _write_127v_backlog(third)
+    monkeypatch.setattr(module, "validate_strict", lambda _root, _target: 0)
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    if via == "flag":
+        args = [
+            "--source",
+            str(canon),
+            "--promote-id",
+            candidate["id"],
+            "--project-root",
+            str(third),
+        ]
+    else:
+        monkeypatch.setenv("AGENT_PROJECT_ROOT", str(third))
+        args = ["--source", str(canon), "--promote-id", candidate["id"]]
+    rc, sheet = _admit_127v(module, motor, args, capsys)
+    assert rc == 0
+    assert str(third_backlog) in sheet
+    assert str(par / ".agent" / "collaboration" / "backlog.md") not in sheet
+    assert _load(canon / _archive_rel())[-1]["id"] == candidate["id"]
+
+
+def test_127v_reconcile_all_admite_objetivo_del_par(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """La via automatica tambien resuelve el objetivo del par."""
+    from scripts import reconcile_portable_memory as module
+
+    from tests.unit.test_memory_admission_barrier import (
+        _isolated_motor,
+        _make_worktree_pair,
+        _run_from_isolated_motor,
+    )
+
+    canon, linked = _make_worktree_pair(tmp_path)
+    motor = _isolated_motor(tmp_path)
+    par = motor.parent / "par"
+    (motor / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    (par / ".agent").mkdir(parents=True, exist_ok=True)
+    (motor / ".agent" / "config" / "motor_workspace.txt").write_text(
+        "par\n", encoding="utf-8"
+    )
+    _write_127v_backlog(par)
+    target = _obs_id("obs-127v-auto-target", "old-auto", "WOT-2026-127v")
+    _write(par / ARCHIVE_DIR_REL / "observations.2026-01.jsonl", [target])
+    candidate = _obs("auto-b", "WOT-2026-127v")
+    candidate["id"] = "obs-127v-auto-b"
+    candidate["supersedes"] = [target["id"]]
+    _write(linked / OBS_REL, [candidate])
+    monkeypatch.setattr(module, "validate_strict", lambda _root, _target: 0)
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(motor))
+    args = ["--source", str(linked)]
+    assert _run_from_isolated_motor(module, motor, args) == 0
+    sheet = capsys.readouterr().out
+    match = re.search(r"\| ficha: ([0-9a-f]{12})", sheet)
+    assert match, sheet
+    assert (
+        _run_from_isolated_motor(
+            module,
+            motor,
+            [
+                *args,
+                "--apply",
+                "--nivel",
+                "portable-destino",
+                "--ficha",
+                match.group(1),
+            ],
+        )
+        == 0
+    )
+    assert _load(canon / _archive_rel())[-1]["id"] == candidate["id"]
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_127v_objetivo_ausente_no_se_escribe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    automatic: bool,
+) -> None:
+    """Una relacion ausente falla en dry-run y deja el archive intacto."""
+    from scripts import reconcile_portable_memory as module
+
+    from tests.unit.test_memory_admission_barrier import (
+        _isolated_motor,
+        _make_worktree_pair,
+        _run_from_isolated_motor,
+    )
+
+    canon, linked = _make_worktree_pair(tmp_path)
+    motor = _isolated_motor(tmp_path)
+    (motor / ".agent" / "config").mkdir(parents=True, exist_ok=True)
+    par = motor.parent / "par"
+    (par / ".agent").mkdir(parents=True, exist_ok=True)
+    (motor / ".agent" / "config" / "motor_workspace.txt").write_text(
+        "par\n", encoding="utf-8"
+    )
+    _write_127v_backlog(par)
+    candidate = _obs_id("obs-127v-missing-b", "missing-b", "WOT-2026-127v")
+    candidate["supersedes"] = ["obs-127v-absent"]
+    source = linked if automatic else canon
+    _write(source / OBS_REL, [candidate])
+    monkeypatch.setattr(module, "validate_strict", lambda _root, _target: 0)
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(motor))
+    args = ["--source", str(source)]
+    if not automatic:
+        args += ["--promote-id", candidate["id"]]
+    before = (
+        (canon / _archive_rel()).read_bytes()
+        if (canon / _archive_rel()).exists()
+        else None
+    )
+    assert _run_from_isolated_motor(module, motor, args) == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "obs-127v-absent" in output
+    after_path = canon / _archive_rel()
+    assert (
+        not after_path.exists() if before is None else after_path.read_bytes() == before
+    )
+
+
+def test_127v_variable_sin_backlog_cae_al_destino(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Un AGENT_PROJECT_ROOT invalido vuelve al destino con backlog."""
+    from scripts.reconcile_portable_memory import _project_with_backlog
+
+    motor = tmp_path / "motor"
+    dest = tmp_path / "dest"
+    bad = tmp_path / "bad"
+    _write_127v_backlog(dest)
+    bad.mkdir()
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(bad))
+    assert _project_with_backlog(None, dest, motor) == dest.resolve()
+
+
+def test_archive_promotion_is_append_only_127v(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Una promocion relacional conserva bytes historicos y anade una linea B."""
+    from scripts import reconcile_portable_memory as module
+
+    from tests.unit.test_memory_admission_barrier import (
+        _isolated_motor,
+        _run_from_isolated_motor,
+    )
+
+    canon, _linked = _make_worktree_pair(tmp_path)
+    motor = _isolated_motor(tmp_path)
+    monkeypatch.setattr(module, "validate_strict", lambda _root, _target: 0)
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    old = _obs_id("obs-127v-a", "archive-a", "WOT-2026-127v")
+    _write(canon / _archive_rel(), [old])
+    new = _obs_id("obs-127v-b", "archive-b", "WOT-2026-127v")
+    new["supersedes"] = [old["id"]]
+    _write(canon / OBS_REL, [new])
+    args = [
+        "--source",
+        str(canon),
+        "--promote-id",
+        new["id"],
+        "--project-root",
+        str(_project(canon)),
+    ]
+    assert _run_from_isolated_motor(module, motor, args) == 0
+    ficha_match = re.search(r"\| ficha: ([0-9a-f]{12})", capsys.readouterr().out)
+    assert ficha_match
+    archive = canon / _archive_rel()
+    before = archive.read_bytes()
+    assert (
+        _run_from_isolated_motor(
+            module,
+            motor,
+            [
+                *args,
+                "--apply",
+                "--nivel",
+                "portable-destino",
+                "--ficha",
+                ficha_match.group(1),
+            ],
+        )
+        == 0
+    )
+    after = archive.read_bytes()
+    assert after.startswith(before)
+    assert len(after.splitlines()) == len(before.splitlines()) + 1
+    assert json.loads(after[len(before) :])["id"] == new["id"]
+
+
+def test_relation_errors_127v_reports_missing_id_without_memory_read_for_unrelated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """La comprobacion usa ids estables y es perezosa si no hay relaciones."""
+    from scripts import reconcile_portable_memory as module
+
+    called = {"count": 0}
+
+    def fail_if_read(*_args, **_kwargs):
+        called["count"] += 1
+        raise AssertionError("no debe leer memoria")
+
+    monkeypatch.setattr(module, "load_reference_universe", fail_if_read)
+    plain = _obs("plain", "WOT-2026-127v")
+    assert module.relation_errors([plain], motor_root=tmp_path) == []
+    assert called["count"] == 0
+    monkeypatch.setattr(module, "load_reference_universe", lambda *_args, **_kwargs: [])
+    related = dict(plain, supersedes=["obs-127v-absent"])
+    assert (
+        "obs-127v-absent" in module.relation_errors([related], motor_root=tmp_path)[0]
+    )
+
+
+def test_archive_writer_census_127v_control_positive(tmp_path: Path) -> None:
+    """El censo real es exacto y un cuarto escritor plantado da rojo."""
+    import shutil
+
+    root = Path(__file__).resolve().parents[2]
+    _assert_archive_writers(root)
+    copied = tmp_path / "motor"
+    for relative in (
+        Path("scripts/reconcile_portable_memory.py"),
+        Path("scripts/memory_consolidate.py"),
+        Path("scripts/migrate_observations_schema.py"),
+    ):
+        target = copied / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / relative, target)
+    _assert_archive_writers(copied)
+    planted = copied / "scripts" / "planted.py"
+    planted.write_text(
+        "import os\n"
+        "def planted_archive_writer(tmp, archive_destination):\n"
+        "    os.replace(tmp, archive_destination)\n"
+        "# observations\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    with pytest.raises(AssertionError, match="planted"):
+        _assert_archive_writers(copied)

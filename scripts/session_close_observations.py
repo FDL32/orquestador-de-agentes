@@ -28,6 +28,7 @@ if str(_MOTOR_ROOT_BOOTSTRAP) not in sys.path:
 from bus import observation_domains  # noqa: E402  # origen: LEA-2026-002o
 from bus.portable_memory_archive import generate_stable_id  # noqa: E402
 from bus.redact import redact  # noqa: E402
+from scripts.reconcile_portable_memory import relation_errors  # noqa: E402
 from scripts.validate_observations import (  # noqa: E402
     VALID_APPLIES_TO as _VALID_APPLIES_TO,
 )
@@ -397,7 +398,8 @@ def process_candidates(
     """Process candidate observations through filters.
 
     Before: Requires list of candidate observations and existing observations.
-    During: Validates schema, applies curation filters, checks duplicates.
+    During: Validates schema, applies curation filters, checks duplicates and
+            removes candidates whose relations are not admitted.
             Maintains a ``seen`` set of ``(source_ticket, signal)`` keys for
             candidates appended in THIS SAME call; a candidate whose key is
             already in ``seen`` is rejected with reason
@@ -439,7 +441,44 @@ def process_candidates(
 
         appended.append(candidate)
 
+    appended, relation_rejections = _drop_dangling_relations(appended, existing)
+    rejected_reasons.extend(relation_rejections)
     return appended, rejected_reasons
+
+
+def _drop_dangling_relations(
+    accepted: list[dict[str, Any]], existing: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Retirar relaciones colgantes hasta alcanzar un punto fijo.
+
+    Before: ``accepted`` contiene candidatos ya filtrados y ``existing`` el L1
+        conocido; ninguna entrada debe ser mutada por este ayudante.
+    During: comprueba cada candidato contra el universo actual y repite la
+        ronda cuando la retirada de un candidato puede dejar otro colgando.
+    After: devuelve los candidatos admitidos y los motivos de cada retirada;
+        ``AdmissionError`` se propaga al llamador para fallar cerrado.
+    """
+    current = list(accepted)
+    rejected: list[str] = []
+    while True:
+        kept: list[dict[str, Any]] = []
+        removed = False
+        for candidate in current:
+            warnings = relation_errors(
+                [candidate],
+                motor_root=_MOTOR_ROOT_BOOTSTRAP,
+                roots=(AGENT_DIR.parent,),
+                known=[*existing, *current],
+            )
+            if warnings:
+                removed = True
+                source_ticket = candidate.get("source_ticket", "unknown")
+                rejected.extend(f"[{source_ticket}] {warning}" for warning in warnings)
+            else:
+                kept.append(candidate)
+        current = kept
+        if not removed:
+            return current, rejected
 
 
 # WOT-2026-089f: deliverable_type (work_plan vocabulary: code, documentation,

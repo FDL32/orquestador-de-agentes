@@ -45,8 +45,50 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from bus import observation_domains  # noqa: E402  # origen: LEA-2026-002o
+from bus.paired_destination import resolve_paired_destination  # noqa: E402
 from bus.ticket_id import TICKET_ID_PATTERN  # noqa: E402  # WT-2026-251a
 from runtime.project_root import get_agent_dir  # noqa: E402
+from scripts.reconcile_portable_memory import (  # noqa: E402
+    AdmissionError,
+    relation_errors,
+)
+
+
+def _relations_admitted(entries: list[dict[str, Any]], observations_path: Path) -> bool:
+    """Comprobar relaciones antes de crear backup o escribir.
+
+    Before: ``entries`` son las observaciones que la migracion va a persistir y
+        ``observations_path`` es su fichero de destino.
+    During: identifica una L1 bajo ``.agent/runtime/memory`` y consulta el
+        universo compartido; un fichero suelto sin par puede degradar a WARN.
+    After: devuelve ``True`` solo cuando la escritura queda admitida o cuando
+        el contrato permite la advertencia controlada del fichero suelto.
+    """
+    resolved = observations_path.resolve()
+    memory_dir = resolved.parent
+    roots: tuple[Path, ...] = ()
+    if (
+        memory_dir.name == "memory"
+        and memory_dir.parent.name == "runtime"
+        and memory_dir.parent.parent.name == ".agent"
+    ):
+        roots = (memory_dir.parents[2],)
+
+    try:
+        errors = relation_errors(entries, motor_root=_PROJECT_ROOT, roots=roots)
+    except AdmissionError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return False
+
+    if not errors:
+        return True
+    if not roots and resolve_paired_destination(_PROJECT_ROOT) is None:
+        for error in errors:
+            print(f"WARN: {error}", file=sys.stderr)
+        return True
+    for error in errors:
+        print(f"ERROR: {error}", file=sys.stderr)
+    return False
 
 
 # --- Constants ---
@@ -722,6 +764,10 @@ def run_migration(  # noqa: C901
         return 0
 
     # --- Apply phase ---
+
+    if not _relations_admitted(migrated_entries, observations_path):
+        print("Migration aborted: relaciones no admitidas.", file=sys.stderr)
+        return 1
 
     # Rule 1: Create backup
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")

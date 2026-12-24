@@ -429,3 +429,139 @@ class TestRollbackOnValidationFailure:
         assert run_migration(observations_path, apply=True) == 1
         backups = list(observations_path.parent.glob("observations.jsonl.bak.*"))
         assert backups, "a .bak.<timestamp> backup must exist (reversibility)"
+
+
+# WOT-2026-127v
+
+
+def _migration_entry_127v(*, with_id: bool) -> dict:
+    """Entrada canonica completa cuyo unico dato variable es ``id``."""
+    entry = {
+        "timestamp": "2026-10-14T00:00:00Z",
+        "topic": "ticket-completion",
+        "signal": "senal canonica de migracion con longitud suficiente",
+        "source": "migration",
+        "source_ticket": "WOT-2026-127v-migrate",
+        "applies_to": "code",
+        "confidence": 0.9,
+        "domain": "delivery-hygiene",
+        "recommended_followup": "n/a",
+        "supersedes": ["obs-127v-missing"],
+    }
+    if with_id:
+        entry["id"] = "obs-127v-entry"
+    return entry
+
+
+def _migration_roots_127v(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Crear motor, par y raiz activa distintos."""
+    motor = tmp_path / "motor"
+    paired = tmp_path / "par"
+    active = tmp_path / "activa"
+    (motor / ".agent" / "config").mkdir(parents=True)
+    (paired / ".agent").mkdir(parents=True)
+    (active / ".agent").mkdir(parents=True)
+    (motor / ".agent" / "config" / "motor_workspace.txt").write_text(
+        "par\n", encoding="utf-8", newline="\n"
+    )
+    return motor, paired, active
+
+
+def test_md_to_observation_drops_relations_127v() -> None:
+    """El mirror no reconstruye relaciones desde metadata exportada."""
+    from scripts.claude_memory_mirror import _md_to_observation
+
+    result = _md_to_observation(
+        {
+            "name": "obs-127v-md",
+            "metadata": {
+                "supersedes": ["obs-127v-old"],
+                "refutes": ["obs-127v-refuted"],
+            },
+        },
+        "El cuerpo habla de supersedes y refutes, pero sigue siendo signal.",
+    )
+    assert result["signal"].startswith("El cuerpo habla")
+    assert "supersedes" not in result
+    assert "refutes" not in result
+
+
+@pytest.mark.parametrize("with_id", [False, True])
+def test_migration_relations_fail_before_backup_127v(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_id: bool
+) -> None:
+    """Una L1 activa con relacion ausente queda intacta y sin backup."""
+    import scripts.migrate_observations as migrate
+
+    motor, _paired, active = _migration_roots_127v(tmp_path)
+    observations_path = active / ".agent" / "runtime" / "memory" / "observations.jsonl"
+    observations_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_observations(observations_path, [_migration_entry_127v(with_id=with_id)])
+    before = observations_path.read_bytes()
+    monkeypatch.setattr(migrate, "_PROJECT_ROOT", motor)
+    monkeypatch.setattr(migrate, "_run_strict_validation", lambda _path: True)
+    assert migrate.run_migration(observations_path, apply=True) == 1
+    assert observations_path.read_bytes() == before
+    assert not list(observations_path.parent.glob("observations.jsonl.bak.*"))
+
+
+def test_migration_archive_target_127v(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Una relacion cuyo objetivo vive en el archive de la raiz activa admite."""
+    import scripts.migrate_observations as migrate
+
+    motor, _paired, active = _migration_roots_127v(tmp_path)
+    monkeypatch.setattr(migrate, "_PROJECT_ROOT", motor)
+    monkeypatch.setattr(migrate, "_run_strict_validation", lambda _path: True)
+    archive = (
+        active
+        / ".agent"
+        / "runtime"
+        / "memory"
+        / "archive"
+        / "observations.2026-01.jsonl"
+    )
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    _write_observations(archive, [{"id": "obs-127v-missing"}])
+    l1 = active / ".agent" / "runtime" / "memory" / "observations.jsonl"
+    _write_observations(l1, [_migration_entry_127v(with_id=True)])
+    assert migrate.run_migration(l1, apply=True) == 0
+
+
+def test_migration_loose_file_without_pair_warns_127v(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Un fichero suelto sin par degrada a WARN y se reescribe con backup."""
+    import scripts.migrate_observations as migrate
+
+    motor = tmp_path / "motor-suelto"
+    motor.mkdir()
+    loose = tmp_path / "loose.jsonl"
+    entry = _migration_entry_127v(with_id=True)
+    entry["supersedes"] = ["obs-127v-loose-missing"]
+    _write_observations(loose, [entry])
+    monkeypatch.setattr(migrate, "_PROJECT_ROOT", motor)
+    monkeypatch.setattr(migrate, "_run_strict_validation", lambda _path: True)
+    assert migrate.run_migration(loose, apply=True) == 0
+    assert "WARN:" in capsys.readouterr().err
+    assert list(loose.parent.glob("observations.jsonl.bak.*"))
+
+
+def test_migration_loose_file_with_pair_rejects_127v(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Un fichero suelto con par no degrada y no crea backup."""
+    import scripts.migrate_observations as migrate
+
+    motor, _paired, _active = _migration_roots_127v(tmp_path)
+    loose = tmp_path / "paired-loose.jsonl"
+    entry = _migration_entry_127v(with_id=True)
+    entry["supersedes"] = ["obs-127v-paired-missing"]
+    _write_observations(loose, [entry])
+    before = loose.read_bytes()
+    monkeypatch.setattr(migrate, "_PROJECT_ROOT", motor)
+    monkeypatch.setattr(migrate, "_run_strict_validation", lambda _path: True)
+    assert migrate.run_migration(loose, apply=True) == 1
+    assert loose.read_bytes() == before
+    assert not list(loose.parent.glob("observations.jsonl.bak.*"))
