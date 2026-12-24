@@ -1417,7 +1417,9 @@ def _router_header(adopted: int, total: int, exempt: list[str]) -> list[str]:
         "> Fuente: frontmatter `role` / `cycle_phase` / `route_kind` + `PROMPT-SUMMARY` de cada prompt.",
         "> Regenera con `python scripts/discover_skills.py --generate-index`; `--check-index` detecta deriva.",
         f"> Adoptados: {adopted} de {total}{exempt_note}. Los no adoptados aun NO aparecen"
-        " aqui: si tu fase no esta, busca en `docs/registry/INDEX.md`.",
+        " aqui: si tu fase no esta, busca en `docs/registry/INDEX.md`."
+        " Para lanzar, dar de alta, asentar o relevar una sesion del vuelo, abre"
+        " `prompts/vuelo_pilares_views/ACTIVITY_MAP.md`.",
         "",
     ]
 

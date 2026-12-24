@@ -61,6 +61,10 @@ prompts/vuelo_pilares_templates/BRIEF_TR_PLANTILLA.md
 prompts/vuelo_pilares_templates/BRIEF_IM_PLANTILLA.md
 prompts/_shared/encargo_corto_template.md
 prompts/vuelo_pilares_templates/HANDOFF_PLANTILLA.md
+# WOT-2026-585a: mapa de acciones del vuelo citado desde docs/registry/ROUTER.md.
+prompts/vuelo_pilares_views/ACTIVITY_MAP.md
+# WOT-2026-585a: plantilla de arranque citada desde ACTIVITY_MAP.md.
+prompts/vuelo_pilares_templates/ARRANQUE_PLANTILLA.md
 prompts/vuelo_pilares_views/vista_CO.md
 prompts/vuelo_pilares_views/vista_IM.md
 prompts/vuelo_pilares_views/vista_TR.md

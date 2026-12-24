@@ -12,6 +12,7 @@ Every check here goes through the SAME functions production uses
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -62,6 +63,22 @@ def _seed(root: Path, files: dict[str, str], agents: str = "") -> Path:
         path.write_text(text, encoding="utf-8")
     (root / "AGENTS.md").write_text(agents, encoding="utf-8")
     return root
+
+
+ACTIVITY_MAP_REL_PATH = "prompts/vuelo_pilares_views/ACTIVITY_MAP.md"
+
+
+def _router_header_text(text: str) -> str:
+    """Extract the generated ROUTER header.
+
+    Before: ``text`` is the complete generated ROUTER text.
+    During: split at the first markdown section heading.
+    After: return the header, or raise when no section heading exists.
+    """
+    header, found, _ = text.partition("\n## ")
+    if not found:
+        raise AssertionError("el ROUTER no tiene ninguna seccion")
+    return header
 
 
 class TestReadPromptParts:
@@ -646,6 +663,43 @@ class TestRouterRendering:
         files["_shared/gate.md"] = _prompt({"route_kind": "modulo"}, "Gate")
         root = _seed(tmp_path, files)
         assert "transversal (6)" in build_router(root)
+
+    def test_585a_b01_header_names_the_activity_map(self, tmp_path: Path) -> None:
+        """Check that the generated header names the activity map.
+
+        Before: the router is rendered from a minimal prompt tree.
+        During: inspect only the generated header.
+        After: the activity map path is present in that header.
+        """
+        header = _router_header_text(build_router(self._tree(tmp_path)))
+        assert f"`{ACTIVITY_MAP_REL_PATH}`" in header
+
+    def test_585a_b02_header_prompt_paths_exist_in_the_real_tree(self) -> None:
+        """Check that every prompt path named by the live header exists.
+
+        Before: the live motor bundle is available.
+        During: extract markdown prompt paths from the generated header.
+        After: the exact activity map path is present and exists on disk.
+        """
+        root = _get_live_bundle_root()
+        header = _router_header_text(build_router(root))
+        paths = re.findall(r"`(prompts/[^`\s]+\.md)`", header)
+        assert paths == [ACTIVITY_MAP_REL_PATH]
+        missing = [path for path in paths if not (root / path).is_file()]
+        assert missing == []
+
+    @pytest.mark.parametrize("action", ["lanzar", "dar de alta", "asentar", "relevar"])
+    def test_585a_b03_header_names_each_flight_action(
+        self, tmp_path: Path, action: str
+    ) -> None:
+        """Check that the generated header names each flight action.
+
+        Before: the router is rendered from a minimal prompt tree.
+        During: inspect only the generated header for the parametrized action.
+        After: the requested action is present in that header.
+        """
+        header = _router_header_text(build_router(self._tree(tmp_path)))
+        assert action in header
 
 
 class TestRouterGate:
