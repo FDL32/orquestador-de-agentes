@@ -6245,9 +6245,255 @@ def test_traspaso_apply_changes_only_live_rows_and_logs_each(tmp_path):
     assert len(changes) == 2
     assert all(row["change"] == "traspaso" for row in changes)
     assert {row["detail"] for row in changes} == {
+        "code=IM-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LIVE-CO-B aviso=EXENTO",
+        "code=TR-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-LIVE-CO-B aviso=EXENTO",
+    }
+
+
+def test_530a_t01_exempt_session_is_written_in_the_log(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    comms.write_text("", encoding="utf-8")
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        "--sin-aviso",
+        "IM-LIVE",
+        "--sin-aviso",
+        "TR-LIVE",
+        ledger=ledger,
+        comms_ledger=comms,
+        roster=roster,
+    )
+
+    assert result.returncode == 0, result.stderr
+    changes = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert {row["detail"] for row in changes} == {
+        "code=IM-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LIVE-CO-B aviso=EXENTO",
+        "code=TR-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-LIVE-CO-B aviso=EXENTO",
+    }
+
+
+def test_530a_t02_notified_session_keeps_todays_detail(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    sessions = _transfer_fixture_sessions()
+    write_registry(registry, sessions)
+    write_roster(roster)
+    _write_transfer_comms_ledger(comms, sessions)
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+        roster=roster,
+    )
+
+    assert result.returncode == 0, result.stderr
+    changes = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert {row["detail"] for row in changes} == {
         "code=IM-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LIVE-CO-B",
         "code=TR-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-LIVE-CO-B",
     }
+
+
+def test_530a_t03_mixed_each_session_gets_its_own(tmp_path):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    sessions = _transfer_fixture_sessions()
+    write_registry(registry, sessions)
+    write_roster(roster)
+    comms.write_text(
+        json.dumps(
+            {
+                "resultado": "enviado",
+                "mensaje_id": "traspaso-TR-LIVE-CO-B",
+                "a": "thread-tr-live",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        "--sin-aviso",
+        "IM-LIVE",
+        ledger=ledger,
+        comms_ledger=comms,
+        roster=roster,
+    )
+
+    assert result.returncode == 0, result.stderr
+    changes = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert {row["detail"] for row in changes} == {
+        "code=IM-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LIVE-CO-B aviso=EXENTO",
+        "code=TR-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-LIVE-CO-B",
+    }
+
+
+def test_530a_t04_session_appearing_inside_the_lock_has_no_mark(tmp_path, monkeypatch):
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    comms.write_text(
+        json.dumps(
+            {
+                "resultado": "enviado",
+                "mensaje_id": "traspaso-TR-LIVE-CO-B",
+                "a": "thread-tr-live",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    real_states = _REGISTRY_OPS_MODULE._traspaso_aviso_states
+
+    def wrapped_states(*args, **kwargs):
+        states = real_states(*args, **kwargs)
+        data = json.loads(registry.read_text(encoding="utf-8"))
+        data["sessions"].append(
+            {
+                "code": "IM-LATE",
+                "role": "implantacion",
+                "threadId": "thread-im-late",
+                "started": "2026-11-20T10:05:00+00:00",
+                "status": "ACTIVA",
+                "reporta_a": "CO-A",
+            }
+        )
+        write_registry(registry, data["sessions"])
+        return states
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_traspaso_aviso_states", wrapped_states)
+    result = _REGISTRY_OPS_MODULE.main(
+        [
+            "traspaso",
+            "--de",
+            "CO-A",
+            "--a",
+            "CO-B",
+            "--by",
+            "tester",
+            "--reason",
+            "handoff",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--comms-ledger",
+            str(comms),
+            "--roster",
+            str(roster),
+            "--apply",
+            "--sin-aviso",
+            "IM-LIVE",
+        ]
+    )
+
+    assert result == 0
+    changes = [json.loads(line) for line in ledger.read_text().splitlines()]
+    details = {row["detail"] for row in changes}
+    assert (
+        "code=IM-LATE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LATE-CO-B"
+        in details
+    )
+    assert (
+        "code=IM-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LIVE-CO-B aviso=EXENTO"
+        in details
+    )
+    assert (
+        "code=TR-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-LIVE-CO-B"
+        in details
+    )
+
+
+def test_530a_t05_dry_run_is_unchanged(tmp_path):
+    registry = tmp_path / "registry.json"
+    changes = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms_ledger.jsonl"
+    write_registry(registry, _transfer_fixture_sessions())
+    comms.write_text(
+        json.dumps(
+            {
+                "resultado": "enviado",
+                "mensaje_id": "traspaso-IM-LIVE-CO-B",
+                "a": "thread-im-live",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    before = registry.read_bytes()
+
+    result = run_cli(
+        registry,
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--sin-aviso",
+        "TR-LIVE",
+        ledger=changes,
+        comms_ledger=comms,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        "codigo\tthreadId\treporta_a\tstatus\tmensaje_id\taviso\n"
+        "IM-LIVE\tthread-im-live\tCO-A\tACTIVA (trabajando)\t"
+        "traspaso-IM-LIVE-CO-B\tok\n"
+        "TR-LIVE\tthread-tr-live\tCO-A\tACTIVA\t"
+        "traspaso-TR-LIVE-CO-B\tEXENTO\n"
+    )
+    assert registry.read_bytes() == before
+    assert not changes.exists()
 
 
 def test_traspaso_apply_blocks_live_canonical_suite(tmp_path):

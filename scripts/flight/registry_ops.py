@@ -2083,6 +2083,7 @@ def _handle_traspaso(args, forced_suite_override=None):
     During: select only canonical live IM/TR rows reporting to ``--de``. A
         dry-run prints a tabular inventory; apply mutates every selected row in
         one registry write and emits one registry ledger line per row.
+        Exempt sessions are marked in their transfer detail.
     After: dry-run leaves every byte untouched; apply stores ``--a`` as a CO
         code (never a threadId), preserving settled and foreign rows.
     """
@@ -2135,10 +2136,13 @@ def _handle_traspaso(args, forced_suite_override=None):
         for item in current:
             code = item["code"]
             item["reporta_a"] = args.a
-            details.append(
+            detail = (
                 f"code={code} reporta_a {args.de} -> {args.a} "
                 f"mensaje_id=traspaso-{code}-{args.a}"
             )
+            if aviso_states.get(code) == "EXENTO":
+                detail += " aviso=EXENTO"
+            details.append(detail)
 
     _apply_change(
         path,

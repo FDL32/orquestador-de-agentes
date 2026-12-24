@@ -1867,3 +1867,328 @@ def test_alert_dry_run_forwards_dry_to_every_event(tmp_path, monkeypatch):
 
     assert module._alert("dry-key", "dry-message", ops, "CO-IN", dry=True) == 0
     assert events[0][0][5] is True
+
+
+def _530a_detail(code, *, incoming="CO-IN", outgoing="CO-OUT", exempt=False):
+    detail = (
+        f"code={code} reporta_a {outgoing} -> {incoming} "
+        f"mensaje_id=traspaso-{code}-{incoming}"
+    )
+    return detail + (" aviso=EXENTO" if exempt else "")
+
+
+def _530a_post_fixture(tmp_path, monkeypatch, store, details, notice_codes=()):
+    """Build the 530a fixture and remove the legacy helper duplicate row."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    module = _load_module()
+    flight, ops, backlog, registry = _fixture(tmp_path)
+    _add_relevo_rows(registry)
+    _prepare_transferred_inherited(flight, registry, store)
+    unique_sessions = []
+    seen_codes = set()
+    for item in registry["sessions"]:
+        code = item.get("code")
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        unique_sessions.append(item)
+    registry["sessions"] = unique_sessions
+    _write_json(flight / "session_registry.json", registry)
+    _write_jsonl(
+        flight / "registry_changes.jsonl",
+        [{"change": "traspaso", "detail": detail} for detail in details],
+    )
+    _write_jsonl(
+        ops / "comms_ledger.jsonl",
+        [
+            {
+                "mensaje_id": f"traspaso-{code}-CO-IN",
+                "a": f"thread-{code.lower()}",
+                "resultado": "enviado",
+            }
+            for code in notice_codes
+        ],
+    )
+    calls = []
+    monkeypatch.setattr(
+        module, "_alert", lambda *args, **kwargs: calls.append((args, kwargs)) or 0
+    )
+    return module, flight, ops, backlog, registry, calls
+
+
+def test_530a_t06_exempt_for_incoming_is_not_reported(tmp_path, monkeypatch, _t3_store):
+    module, flight, ops, backlog, _registry, calls = _530a_post_fixture(
+        tmp_path,
+        monkeypatch,
+        _t3_store,
+        [
+            _530a_detail("IM-HEREDADO-1", exempt=True),
+            _530a_detail("IM-HEREDADO-2"),
+        ],
+        ["IM-HEREDADO-2"],
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 0
+    assert result.reasons == ()
+    assert calls == []
+
+
+def test_530a_t07_mark_for_another_incoming_does_not_count(
+    tmp_path, monkeypatch, _t3_store
+):
+    module, flight, ops, backlog, _registry, _calls = _530a_post_fixture(
+        tmp_path,
+        monkeypatch,
+        _t3_store,
+        [
+            _530a_detail("IM-HEREDADO-1", incoming="CO-B", exempt=True),
+            _530a_detail("IM-HEREDADO-2"),
+        ],
+        ["IM-HEREDADO-2"],
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 1
+    assert result.reasons == ("traspaso-sin-aviso: IM-HEREDADO-1",)
+
+
+def test_530a_t08_exempt_before_and_transferred_today_without_mark(
+    tmp_path, monkeypatch, _t3_store
+):
+    module, flight, ops, backlog, _registry, _calls = _530a_post_fixture(
+        tmp_path,
+        monkeypatch,
+        _t3_store,
+        [
+            _530a_detail("IM-HEREDADO-1", incoming="CO-B", exempt=True),
+            _530a_detail("IM-HEREDADO-1"),
+            _530a_detail("IM-HEREDADO-2"),
+        ],
+        ["IM-HEREDADO-2"],
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 1
+    assert result.reasons == ("traspaso-sin-aviso: IM-HEREDADO-1",)
+
+
+def test_530a_t09_back_to_the_same_incoming_without_mark(
+    tmp_path, monkeypatch, _t3_store
+):
+    module, flight, ops, backlog, _registry, _calls = _530a_post_fixture(
+        tmp_path,
+        monkeypatch,
+        _t3_store,
+        [
+            _530a_detail("IM-HEREDADO-1", exempt=True),
+            _530a_detail("IM-HEREDADO-1", incoming="CO-B"),
+            _530a_detail("IM-HEREDADO-1"),
+            _530a_detail("IM-HEREDADO-2"),
+        ],
+        ["IM-HEREDADO-2"],
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 1
+    assert result.reasons == ("traspaso-sin-aviso: IM-HEREDADO-1",)
+
+
+def test_530a_t10_old_line_without_mark_nor_notice(tmp_path, monkeypatch, _t3_store):
+    module, flight, ops, backlog, _registry, _calls = _530a_post_fixture(
+        tmp_path,
+        monkeypatch,
+        _t3_store,
+        [_530a_detail("IM-HEREDADO-1"), _530a_detail("IM-HEREDADO-2")],
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 1
+    assert result.reasons == ("traspaso-sin-aviso: IM-HEREDADO-1, IM-HEREDADO-2",)
+
+
+def test_530a_t11_im_1_is_not_im_10(tmp_path, monkeypatch, _t3_store):
+    module, flight, ops, backlog, registry, _calls = _530a_post_fixture(
+        tmp_path,
+        monkeypatch,
+        _t3_store,
+        [],
+    )
+    first = next(
+        item for item in registry["sessions"] if item["code"] == "IM-HEREDADO-1"
+    )
+    second = next(
+        item for item in registry["sessions"] if item["code"] == "IM-HEREDADO-2"
+    )
+    first.update({"code": "IM-1", "threadId": "thread-im-1"})
+    second.update({"code": "IM-10", "threadId": "thread-im-10"})
+    _write_json(flight / "session_registry.json", registry)
+    _write_jsonl(
+        flight / "registry_changes.jsonl",
+        [
+            {"change": "traspaso", "detail": _530a_detail("IM-1")},
+            {"change": "traspaso", "detail": _530a_detail("IM-10", exempt=True)},
+        ],
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 1
+    assert result.reasons == ("traspaso-sin-aviso: IM-1",)
+
+
+def test_530a_t12_rc0_names_the_exempt_sessions(tmp_path, monkeypatch, _t3_store):
+    module, flight, ops, backlog, _registry, calls = _530a_post_fixture(
+        tmp_path,
+        monkeypatch,
+        _t3_store,
+        [
+            _530a_detail("IM-HEREDADO-2", exempt=True),
+            _530a_detail("IM-HEREDADO-1", exempt=True),
+        ],
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 0
+    assert (
+        result.message
+        == "OK: relevo atendido; exentas de aviso: IM-HEREDADO-1, IM-HEREDADO-2"
+    )
+    assert calls == []
+
+
+def test_530a_t13_rc1_names_exempt_outside_reasons_and_alerts(
+    tmp_path, monkeypatch, _t3_store
+):
+    module, flight, ops, backlog, _registry, calls = _530a_post_fixture(
+        tmp_path,
+        monkeypatch,
+        _t3_store,
+        [_530a_detail("IM-HEREDADO-1", exempt=True), _530a_detail("IM-HEREDADO-2")],
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 1
+    assert result.reasons == ("traspaso-sin-aviso: IM-HEREDADO-2",)
+    assert "; exentas de aviso: IM-HEREDADO-1; comando: " in result.message
+    assert result.message.count("IM-HEREDADO-1") == 1
+    assert all("IM-HEREDADO-1" not in reason for reason in result.reasons)
+    assert calls
+    alert_text = " ".join(args[1] for args, _kwargs in calls)
+    assert "IM-HEREDADO-1" not in alert_text
+    assert "exentas" not in alert_text
+
+
+def test_530a_t14_without_exempt_the_message_is_todays(
+    tmp_path, monkeypatch, _t3_store
+):
+    ok_module, ok_flight, ok_ops, ok_backlog, _registry, _calls = _530a_post_fixture(
+        tmp_path / "ok",
+        monkeypatch,
+        _t3_store,
+        [_530a_detail("IM-HEREDADO-1"), _530a_detail("IM-HEREDADO-2")],
+        ["IM-HEREDADO-1", "IM-HEREDADO-2"],
+    )
+    ok_result = ok_module.evaluate(
+        ok_flight, ok_ops, ok_backlog, now="2026-11-16T17:20:00+00:00"
+    )
+    assert ok_result.rc == 0
+    assert ok_result.message == "OK: relevo atendido"
+
+    missing_module, missing_flight, missing_ops, missing_backlog, _registry, _calls = (
+        _530a_post_fixture(
+            tmp_path / "missing",
+            monkeypatch,
+            _t3_store,
+            [_530a_detail("IM-HEREDADO-1"), _530a_detail("IM-HEREDADO-2")],
+        )
+    )
+    missing_result = missing_module.evaluate(
+        missing_flight,
+        missing_ops,
+        missing_backlog,
+        now="2026-11-16T17:20:00+00:00",
+    )
+    assert missing_result.rc == 1
+    assert missing_result.message == (
+        "post-relevo-CO-IN; traspaso-sin-aviso: IM-HEREDADO-1, IM-HEREDADO-2; "
+        f"CO-IN: traspaso-sin-aviso: IM-HEREDADO-1, IM-HEREDADO-2; comando: "
+        f"python scripts/flight/post_relevo_check.py --flight-dir {missing_flight} "
+        f"--ops-dir {missing_ops} --backlog {missing_backlog} --store {_t3_store} "
+        "--now 2026-11-16T17:20:00+00:00"
+    )
+
+
+def test_530a_t15_unreadable_change_log_is_rc_2(tmp_path, monkeypatch, _t3_store):
+    module, flight, ops, backlog, _registry, _calls = _530a_post_fixture(
+        tmp_path,
+        monkeypatch,
+        _t3_store,
+        [_530a_detail("IM-HEREDADO-1")],
+    )
+    valid = json.dumps({"change": "traspaso", "detail": _530a_detail("IM-HEREDADO-1")})
+    (flight / "registry_changes.jsonl").write_bytes(
+        (valid + "\nnot-json\n").encode("utf-8")
+    )
+
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+
+    assert result.rc == 2
+    assert "registry_changes ilegible" in result.message
+
+
+def test_530a_t16_what_the_transfer_writes_the_check_reads(
+    tmp_path, monkeypatch, _t3_store
+):
+    module, flight, ops, backlog, registry, _calls = _530a_post_fixture(
+        tmp_path,
+        monkeypatch,
+        _t3_store,
+        [_530a_detail("IM-HEREDADO-1"), _530a_detail("IM-HEREDADO-2")],
+        ["IM-HEREDADO-2"],
+    )
+    for item in registry["sessions"]:
+        if item["code"] in {"IM-HEREDADO-1", "IM-HEREDADO-2"}:
+            item["reporta_a"] = "CO-OUT"
+    _write_json(flight / "session_registry.json", registry)
+    (flight / "registry_changes.jsonl").unlink()
+    command = [
+        sys.executable,
+        str(
+            Path(__file__).resolve().parents[2]
+            / "scripts"
+            / "flight"
+            / "registry_ops.py"
+        ),
+        "traspaso",
+        "--de",
+        "CO-OUT",
+        "--a",
+        "CO-IN",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+        "--apply",
+        "--sin-aviso",
+        "IM-HEREDADO-1",
+        "--registry",
+        str(flight / "session_registry.json"),
+        "--roster",
+        str(flight / "flight_roster.json"),
+        "--comms-ledger",
+        str(ops / "comms_ledger.jsonl"),
+    ]
+    transfer = subprocess.run(command, capture_output=True, text=True, check=False)
+
+    assert transfer.returncode == 0, transfer.stderr
+    result = module.evaluate(flight, ops, backlog, now="2026-11-16T17:20:00+00:00")
+    assert result.rc == 0
+    assert result.message == "OK: relevo atendido; exentas de aviso: IM-HEREDADO-1"

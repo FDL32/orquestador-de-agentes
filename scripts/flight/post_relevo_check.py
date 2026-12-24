@@ -466,13 +466,25 @@ def _transferred_codes_from_registry_changes(path: Path) -> set[str]:
         written by ``registry_ops.py``; malformed rows fail closed.
     After: return the set of transferred session codes without writing.
     """
+    return {code for code, _detail in _traspaso_rows_from_registry_changes(path)}
+
+
+def _traspaso_rows_from_registry_changes(path: Path) -> list[tuple[str, str]]:
+    """Read valid transfer rows from the flight registry-change ledger.
+
+    Before: ``path`` is the explicit ``registry_changes.jsonl`` route for a
+        flight, which may be absent on a pre-transfer heartbeat.
+    During: decode ``traspaso`` rows and extract the stable ``code=...`` token
+        written by ``registry_ops.py``; malformed rows fail closed.
+    After: return code/detail pairs in file order without writing.
+    """
     if not path.exists():
-        return set()
+        return []
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as exc:
         raise ValueError(f"registry_changes ilegible: {path}") from exc
-    result = set()
+    result = []
     for line_number, raw in enumerate(lines, start=1):
         if not raw.strip():
             continue
@@ -491,8 +503,28 @@ def _transferred_codes_from_registry_changes(path: Path) -> set[str]:
         match = re.search(r"(?:^|\s)code=([^\s]+)", detail)
         code = code or (match.group(1) if match else None)
         if isinstance(code, str) and code.strip():
-            result.add(code.strip())
+            result.append((code.strip(), detail))
     return result
+
+
+def _exempt_codes_from_registry_changes(path: Path, incoming: str) -> set[str]:
+    """Read transfer sessions exempted for the current incoming coordinator.
+
+    Before: ``path`` is the flight registry-change ledger and ``incoming`` is
+        the active coordinator code.
+    During: keep the last transfer detail for each code, then require whole
+        ``mensaje_id`` and ``aviso=EXENTO`` words for that incoming coordinator.
+    After: return the exempt session codes without mutating any input.
+    """
+    latest = {
+        code: detail for code, detail in _traspaso_rows_from_registry_changes(path)
+    }
+    return {
+        code
+        for code, detail in latest.items()
+        if f"mensaje_id=traspaso-{code}-{incoming}" in detail.split()
+        and "aviso=EXENTO" in detail.split()
+    }
 
 
 def _outgoing_code(registry: dict, incoming: dict, roster: dict) -> str | None:
@@ -737,6 +769,8 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             suffix, detail = latido_result
             urgent_items.append((f"{key}-{suffix}", f"{suffix}: {detail}"))
         transferred_codes = _transferred_codes_from_registry_changes(changes_path)
+        exempt_codes: list[str] = []
+        exempt_code_set = _exempt_codes_from_registry_changes(changes_path, incoming)
         if outgoing is not None:
             outgoing_session = _session(registry, outgoing)
             outgoing_thread = (
@@ -790,6 +824,9 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
                     or item.get("role") not in ("implantacion", "triaje")
                     or item.get("reporta_a") != incoming
                 ):
+                    continue
+                if code in exempt_code_set:
+                    exempt_codes.append(str(code))
                     continue
                 message_id = f"traspaso-{code}-{incoming}"
                 if not any(
@@ -867,7 +904,12 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
             state["active"] = sorted(active_keys)
             if owned_keys:
                 _write_state(state_path, state)
-            return CheckResult(0, "OK: relevo atendido")
+            exempt_suffix = (
+                "; exentas de aviso: " + ", ".join(sorted(exempt_codes))
+                if exempt_codes
+                else ""
+            )
+            return CheckResult(0, "OK: relevo atendido" + exempt_suffix)
         command = _reproduction_command(
             flight_dir, ops_dir, backlog, observed, store_path
         )
@@ -903,9 +945,16 @@ def evaluate(  # noqa: C901 - detector branches mirror contract clauses
         messages = " | ".join(
             f"{incoming}: {alert_reason}" for _, alert_reason in alert_items
         )
+        exempt_suffix = (
+            "; exentas de aviso: " + ", ".join(sorted(exempt_codes))
+            if exempt_codes
+            else ""
+        )
         return CheckResult(
             1,
-            f"{key}; " + "; ".join(reasons) + f"; {messages}; comando: {command}",
+            f"{key}; "
+            + "; ".join(reasons)
+            + f"; {messages}{exempt_suffix}; comando: {command}",
             tuple(reasons),
         )
     except (
