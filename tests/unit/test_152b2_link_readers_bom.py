@@ -620,6 +620,17 @@ NOT_THE_LINK = {
             "ticket_contracts.md; the link is only tested for existence with is_file()"
         ),
     },
+    "scripts/check_push_authority.py::install_commit_admission_hook": {
+        "commit_msg": (
+            'commit_msg = hooks / "commit-msg": reads the git hook managed by '
+            "pre-commit to check it is there; the function names the link only "
+            "through COMMIT_ADMISSION_SHIM, the text it writes (false positive)"
+        ),
+        "legacy": (
+            'legacy = hooks / "commit-msg.legacy": reads the installed git hook to '
+            "look for its sentinel before replacing it; same false positive"
+        ),
+    },
     "scripts/install_agent_system.py::ensure_destination_projections_ignored": {
         "gitignore": (
             'gitignore = project_root / ".gitignore": reads and appends to the destino '
@@ -888,12 +899,13 @@ def test_census_finds_an_injected_strict_read_and_ignores_the_rest():
 
 
 def test_no_strict_utf8_read_of_the_link_remains_in_scripts():
-    """DoD (2) as a census: only the TWO named non-link READS are left (heuristic).
+    """DoD (2) as a census: only the non-link READS named in NOT_THE_LINK are left.
 
-    The reads are ``contracts_path`` in ``census_destinations`` (ticket_contracts.md) and
-    ``gitignore`` in ``ensure_destination_projections_ignored`` (.gitignore; a false
-    positive of the heuristic). Neither reads the link. The exemption is per read: any
-    other strict read in those two functions would still be a hit.
+    They are ``contracts_path`` in ``census_destinations`` (ticket_contracts.md),
+    ``commit_msg`` and ``legacy`` in ``install_commit_admission_hook`` (git hooks) and
+    ``gitignore`` in ``ensure_destination_projections_ignored`` (.gitignore). The last
+    three are false positives of the heuristic. None reads the link. The exemption is per
+    read: any other strict read in those functions would still be a hit.
     """
     files = _census_files()
     assert len(files) == CENSUS_DENOMINATOR, (
