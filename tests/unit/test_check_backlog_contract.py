@@ -1481,46 +1481,26 @@ def test_048g_new_row_with_deliverable_type_passes(tmp_path) -> None:
     assert dt_errors == [], f"Row with deliverable_type should pass, got: {dt_errors}"
 
 
-def test_048g_legacy_row_without_deliverable_type_passes(tmp_path) -> None:
-    """DoD (c) mutation: a legacy baseline row without deliverable_type -> VERDE."""
+def test_048g_formerly_exempt_row_without_deliverable_type_fails(tmp_path) -> None:
+    """DoD (c) mutation: a formerly exempt row without deliverable_type -> ROJO."""
     collab = tmp_path / ".agent" / "collaboration"
     collab.mkdir(parents=True, exist_ok=True)
-    # Use a known legacy id from _DELIVERABLE_TYPE_LEGACY_BASELINE
     content = (
         _HEADER + "| Alta | WOT-2026-002c | test | s | pending | - | x | - |\n" + "\n"
     )
     (collab / "backlog.md").write_text(content, encoding="utf-8")
     errors = cbc.validate_backlog(collab / "backlog.md")
     dt_errors = [e for e in errors if "deliverable_type" in e]
-    assert dt_errors == [], f"Legacy row should be exempt, got: {dt_errors}"
+    assert len(dt_errors) == 1
+    assert "missing 'deliverable_type'" in dt_errors[0]
+    assert "INVALID" not in dt_errors[0]
 
 
 def test_048g_new_row_with_invalid_type_fails(tmp_path) -> None:
-    """DoD (c) mutation: a NEW row with an invalid deliverable_type -> ROJO.
+    """DoD (c) mutation: an invalid deliverable_type value -> ROJO.
 
-    The regex only accepts code|mixed|documentation|research|analysis.
-    An invalid value like 'invalid_type' should fail.
-
-    RENAMED and re-documented (2026-08-11, cross-session loop). It used to be
-    called `..._legacy_row_...` and its docstring said "a legacy row", but its
-    fixture is `WOT-2026-999z`, which is NOT in
-    `_DELIVERABLE_TYPE_LEGACY_BASELINE`. The name promised the legacy branch and
-    the body exercised the NEW-row branch -- the same one the test right above
-    already covers.
-
-    Why the id was NOT swapped for a baseline one (measured, both sessions
-    reproduced it): the check at `check_backlog_contract.py:392-396` is an `and`
-    that SHORT-CIRCUITS -- `ticket not in BASELINE and not REGEX.search(row)`.
-    A baseline id exits before the value is ever inspected, so a legacy row with
-    an INVALID value can never raise. Swapping `999z` for `002c` yields 0 errors
-    against an assertion demanding 1, i.e. it breaks the test. The premise
-    "legacy row with invalid type -> ROJO" is UNSATISFIABLE under this code; the
-    honest fix is to name what the test actually does.
-
-    Coverage of the legacy branch lives in
-    `test_048g_legacy_row_without_deliverable_type_passes`, whose fixture IS a
-    baseline id (`WOT-2026-002c`) and which DOES discriminate: measured, with
-    the real baseline it yields 0 errors and with an emptied baseline, 1.
+    The regex only accepts code|mixed|documentation|research|analysis, so an
+    invalid value like 'invalid_type' produces an INVALID error.
     """
     collab = tmp_path / ".agent" / "collaboration"
     collab.mkdir(parents=True, exist_ok=True)
@@ -1535,6 +1515,8 @@ def test_048g_new_row_with_invalid_type_fails(tmp_path) -> None:
     assert len(dt_errors) == 1, (
         f"Expected 1 deliverable_type error for invalid value, got {len(dt_errors)}: {errors}"
     )
+    assert "INVALID" in dt_errors[0]
+    assert "missing" not in dt_errors[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1748,22 +1730,18 @@ def test_027a_mutation_guard_reactivation_only(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# WOT-2026-056b: el censo deliverable_type consulta por VALOR, no por pertenencia.
-# Un id censado con valor compensado ('absent') excusa la AUSENCIA del campo,
-# pero NO un valor corrupto (garbage/typo/vacuo): un id censado + dtype invalido
-# = ERROR; censado + absent = EXENTO; censado + valido = pasa.
+# WOT-2026-054h: deliverable_type es obligatorio y ya no hay ids exentos.
 # ---------------------------------------------------------------------------
-_LEGACY_CENSUSED_ID = "WOT-2026-002c"  # primer id de _DELIVERABLE_TYPE_LEGACY_BASELINE
+_FORMERLY_EXEMPT_ID = "WOT-2026-002c"  # exento hasta WOT-2026-054h; ya no
 
 
 def test_056b_censored_id_with_invalid_dtype_is_error(tmp_path: Path) -> None:
-    """DoD (a): id CENSADO + dict value 'absent' + deliverable_type garbage ->
-    ERROR. El baseline excusa la ausencia, no corrompe el valor."""
+    """DoD (a): an invalid deliverable_type value is an ERROR."""
     collab = tmp_path / ".agent" / "collaboration"
     collab.mkdir(parents=True, exist_ok=True)
     content = (
         _HEADER
-        + f"| Alta | {_LEGACY_CENSUSED_ID} | old row deliverable_type: garbage | s | pending | - | x | - |\n"
+        + f"| Alta | {_FORMERLY_EXEMPT_ID} | old row deliverable_type: garbage | s | pending | - | x | - |\n"
         + "\n"
     )
     (collab / "backlog.md").write_text(content, encoding="utf-8")
@@ -1775,35 +1753,134 @@ def test_056b_censored_id_with_invalid_dtype_is_error(tmp_path: Path) -> None:
     assert "INVALID" in dt_errors[0]
 
 
-def test_056b_censored_id_absent_field_still_exempt(tmp_path: Path) -> None:
-    """DoD CONTROL NEGATIVO: id censado + campo AUSENTE -> sigue EXENTO (no se
-    convierte deuda legacy en regresion)."""
+def test_056b_absent_field_is_error_without_exemption(tmp_path: Path) -> None:
+    """DoD CONTROL NEGATIVO: an absent deliverable_type field is an ERROR."""
     collab = tmp_path / ".agent" / "collaboration"
     collab.mkdir(parents=True, exist_ok=True)
     content = (
         _HEADER
-        + f"| Alta | {_LEGACY_CENSUSED_ID} | old row sin field | s | pending | - | x | - |\n"
+        + f"| Alta | {_FORMERLY_EXEMPT_ID} | old row sin field | s | pending | - | x | - |\n"
         + "\n"
     )
     (collab / "backlog.md").write_text(content, encoding="utf-8")
     errors = cbc.validate_backlog(collab / "backlog.md")
     dt_errors = [e for e in errors if "deliverable_type" in e]
-    assert dt_errors == [], f"Censored row without field must stay exempt: {dt_errors}"
+    assert len(dt_errors) == 1
+    assert "missing 'deliverable_type'" in dt_errors[0]
+    assert "INVALID" not in dt_errors[0]
 
 
 def test_056b_censored_id_valid_dtype_still_passes(tmp_path: Path) -> None:
-    """Censored + deliverable_type: code -> 0 errors (value read, valid)."""
+    """A formerly exempt row with deliverable_type: code still passes."""
     collab = tmp_path / ".agent" / "collaboration"
     collab.mkdir(parents=True, exist_ok=True)
     content = (
         _HEADER
-        + f"| Alta | {_LEGACY_CENSUSED_ID} | old row deliverable_type: code | s | pending | - | x | - |\n"
+        + f"| Alta | {_FORMERLY_EXEMPT_ID} | old row deliverable_type: code | s | pending | - | x | - |\n"
         + "\n"
     )
     (collab / "backlog.md").write_text(content, encoding="utf-8")
     errors = cbc.validate_backlog(collab / "backlog.md")
     dt_errors = [e for e in errors if "deliverable_type" in e]
     assert dt_errors == [], f"Censored row with valid dtype must pass: {dt_errors}"
+
+
+# ---------------------------------------------------------------------------
+# WOT-2026-054h: CTL rows and the always-on deliverable_type census.
+
+
+def test_054h_ctl_row_without_field_fails(tmp_path: Path) -> None:
+    """A CTL row without deliverable_type is rejected as missing."""
+    _write_backlog(tmp_path, "| Alta | CTL-2026-900a | t | s | pending | - | x | - |")
+    _write_ctl_link(tmp_path)
+    errors = cbc.validate_backlog(tmp_path / ".agent" / "collaboration" / "backlog.md")
+    assert len(errors) == 1
+    assert "CTL-2026-900a" in errors[0]
+    assert "missing 'deliverable_type'" in errors[0]
+    assert "(code|mixed|documentation|research|analysis)" in errors[0]
+    assert "INVALID" not in errors[0]
+
+
+def test_054h_ctl_row_with_invalid_value_fails(tmp_path: Path) -> None:
+    """A CTL row with an invalid deliverable_type is rejected as INVALID."""
+    _write_backlog(
+        tmp_path,
+        "| Alta | CTL-2026-900a | t | deliverable_type: banana | pending | - | x | - |",
+    )
+    _write_ctl_link(tmp_path)
+    errors = cbc.validate_backlog(tmp_path / ".agent" / "collaboration" / "backlog.md")
+    assert len(errors) == 1
+    assert "CTL-2026-900a" in errors[0]
+    assert "INVALID" in errors[0]
+    assert "(code|mixed|documentation|research|analysis)" in errors[0]
+    assert "missing" not in errors[0]
+
+
+def test_054h_ctl_row_with_valid_value_passes(tmp_path: Path) -> None:
+    """A CTL row with deliverable_type: code passes."""
+    _write_backlog(
+        tmp_path,
+        "| Alta | CTL-2026-900a | t | deliverable_type: code | pending | - | x | - |",
+    )
+    _write_ctl_link(tmp_path)
+    errors = cbc.validate_backlog(tmp_path / ".agent" / "collaboration" / "backlog.md")
+    assert errors == []
+
+
+def test_054h_census_two_good_rows(tmp_path: Path, capsys) -> None:
+    """The census counts two full rows as checked."""
+    _write_backlog(
+        tmp_path,
+        "| Alta | WOT-2026-900a | t | deliverable_type: code | pending | - | x | - |\n"
+        "| Media | WOT-2026-900b | t | deliverable_type: code | pending | - | x | - |",
+    )
+    rc = cbc.main(["--project-root", str(tmp_path)])
+    out = capsys.readouterr().out
+    census_lines = [
+        line
+        for line in out.splitlines()
+        if line.startswith("[backlog-contract] deliverable_type: ")
+    ]
+    assert rc == 0
+    assert census_lines == [
+        "[backlog-contract] deliverable_type: comprobadas=2 sin_comprobar=0"
+    ]
+
+
+def test_054h_census_counts_split_row_as_unchecked(tmp_path: Path, capsys) -> None:
+    """The census counts a seven-column row as unchecked."""
+    _write_backlog(
+        tmp_path,
+        "| Alta | WOT-2026-900a | t | deliverable_type: code | pending | - | x | - |\n"
+        "| Media | WOT-2026-900b | t | deliverable_type: code | pending | - | x |",
+    )
+    rc = cbc.main(["--project-root", str(tmp_path)])
+    out = capsys.readouterr().out
+    census_lines = [
+        line
+        for line in out.splitlines()
+        if line.startswith("[backlog-contract] deliverable_type: ")
+    ]
+    assert rc == 1
+    assert census_lines == [
+        "[backlog-contract] deliverable_type: comprobadas=1 sin_comprobar=1"
+    ]
+
+
+def test_054h_census_reports_empty_queue(tmp_path: Path, capsys) -> None:
+    """The census reports zero checked and unchecked rows for an empty queue."""
+    _write_backlog(tmp_path, "")
+    rc = cbc.main(["--project-root", str(tmp_path)])
+    out = capsys.readouterr().out
+    census_lines = [
+        line
+        for line in out.splitlines()
+        if line.startswith("[backlog-contract] deliverable_type: ")
+    ]
+    assert rc == 0
+    assert census_lines == [
+        "[backlog-contract] deliverable_type: comprobadas=0 sin_comprobar=0"
+    ]
 
 
 # ---------------------------------------------------------------------------

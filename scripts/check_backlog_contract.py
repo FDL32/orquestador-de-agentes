@@ -152,34 +152,9 @@ _FICHA_HEADER_HINT_RE: re.Pattern[str] | None = None
 # test and stays out of the census.
 _PRIORIDAD_WORDS = frozenset({"Alta", "Media", "Baja"})
 
-# WOT-2026-048g: legacy baseline of live-queue rows that lack deliverable_type.
-# Anchored by PAIR (id, absence) following _ARCHIVE_ARITY_LEGACY_BASELINE pattern.
-# CENSUSED 2026-08-10 from the real workspace backlog. Any ticket id NOT in this
-# mapping must carry a deliverable_type substring; a NEW row without it fails.
-_DELIVERABLE_TYPE_LEGACY_BASELINE: dict[str, str] = {
-    "WOT-2026-002c": "absent",
-    "WT-2026-256a": "absent",
-    "WOT-2026-016q": "absent",
-    "WOT-2026-016r": "absent",
-    "WOT-2026-016v": "absent",
-    "WOT-2026-019t": "absent",
-    "WOT-2026-023j": "absent",
-    "WOT-2026-023k": "absent",
-    "WOT-2026-024p": "absent",
-    "WOT-2026-021j": "absent",
-    "WOT-2026-021a": "absent",
-    "WOT-2026-040v": "absent",
-    "WOT-2026-040w": "absent",
-    "WOT-2026-040z": "absent",
-    "WOT-2026-041d": "absent",
-    "WOT-2026-041e": "absent",
-}
-
 # WOT-2026-056b: DISTINGUE la PRESENCIA de un token `deliverable_type:` de su
-# VALIDEZ. El baseline excusa la AUSENCIA del campo en filas legacy; NO excusa
-# un valor corrupto (`garbage`, typo, vacio). Este regex detecta el token por
-# si MISMO (cualquier valor) para poder decir "presente pero invalido" frente
-# a "ausente".
+# VALIDEZ. Este regex detecta el token por si MISMO (cualquier valor) para poder
+# decir "presente pero invalido" frente a "ausente".
 _DELIVERABLE_TYPE_RAW_RE = re.compile(r"deliverable_type\s*[:=]\s*\S*")
 
 # Extrae ids de la celda `Depende de`, que admite PROSA junto al id (caso real:
@@ -630,38 +605,26 @@ def _validate_reactivation(status: str, reactivation: str) -> str | None:
 def _deliverable_type_errors(ticket: str, row: str) -> list[str]:
     """Return deliverable_type contract violations for one live-queue row.
 
-    WOT-2026-048g + WOT-2026-056b. The legacy baseline censes ids whose rows
-    historically lack `deliverable_type`; its per-id VALUE is the contract:
-    ``'absent'`` excuses the field's ABSENCE only. A censored row that now
-    carries a corrupt value (garbage/typo/empty) is an error, and a NEW row
-    (id not censused) must declare a valid value.
+    WOT-2026-048g + WOT-2026-056b + WOT-2026-054h. Every live-queue row must
+    declare a valid `deliverable_type`; a present but invalid value is reported
+    separately from a missing field.
 
     Before: ``ticket`` is the row's id; ``row`` the raw backlog line.
     During: pure string matching -- no I/O, no git.
     After: at most one error per row.
     """
-    baseline_state = _DELIVERABLE_TYPE_LEGACY_BASELINE.get(ticket)
     dtype_match = _DELIVERABLE_TYPE_RE.search(row)
-    if baseline_state is None:
-        if not dtype_match:
-            return [
-                f"{ticket}: live-queue row missing 'deliverable_type' "
-                f"(code|mixed|documentation|research|analysis). New rows "
-                f"must declare it. If this is a legacy row, add its id to "
-                f"_DELIVERABLE_TYPE_LEGACY_BASELINE."
-            ]
-    elif (
-        baseline_state == "absent"
-        and _DELIVERABLE_TYPE_RAW_RE.search(row)
-        and not dtype_match
-    ):
+    if dtype_match:
+        return []
+    if _DELIVERABLE_TYPE_RAW_RE.search(row):
         return [
-            f"{ticket}: censored legacy row carries an INVALID "
-            f"'deliverable_type' value (baseline excuses the field's "
-            f"absence, not a corrupt value). Use one of "
+            f"{ticket}: INVALID 'deliverable_type' value. Use one of "
             f"(code|mixed|documentation|research|analysis)."
         ]
-    return []
+    return [
+        f"{ticket}: live-queue row missing 'deliverable_type' "
+        f"(code|mixed|documentation|research|analysis)."
+    ]
 
 
 def validate_backlog(backlog_path: Path) -> list[str]:
@@ -1630,8 +1593,7 @@ _STATES_REQUIRING_LANDING = frozenset(
 # require evidence; the other 216 comply).
 #
 # ANCHORED BY PAIR (id, censused cell) -- deliberately the dict form of
-# _ARCHIVE_ARITY_LEGACY_BASELINE, NOT the frozenset-of-ids form of
-# _DELIVERABLE_TYPE_LEGACY_BASELINE. The reason is the one already measured and
+# _ARCHIVE_ARITY_LEGACY_BASELINE, NOT a frozenset-of-ids form. The reason is the one already measured and
 # documented at _ARCHIVE_ARITY_LEGACY_BASELINE: a bare id would exempt that
 # ticket FOREVER, so replacing a legacy row with a brand-new broken one under
 # the same id would pass silently. Here that risk is live, not theoretical: a
@@ -2776,6 +2738,15 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         f"(id en celda 1, layout '| Ticket | Estado | Nota |'); excluidas desde "
         f"WOT-2026-027i para no doble-contar un ticket que aparece a la vez en "
         f"un closure-log y en un snapshot archivado."
+    )
+    # WOT-2026-054h: publica el censo de filas con aridad comprobable.
+    deliverable_type_checked = sum(
+        len(row.strip().strip("|").split("|")) == len(_TABLE_HEADER_COLS)
+        for row in backlog_rows
+    )
+    print(
+        f"[backlog-contract] deliverable_type: comprobadas={deliverable_type_checked} "
+        f"sin_comprobar={len(backlog_rows) - deliverable_type_checked}"
     )
     # WOT-2026-068m: la red anti-fragmentacion (027t) publica SU denominador,
     # siempre (un recibo que solo aparece cuando hay daño vuelve a ser silencio:
