@@ -108,6 +108,7 @@ if str(_MOTOR_ROOT) not in sys.path:
 try:
     from scripts.backlog_db_compare import load_backlog_rows
     from scripts.check_process_decision_search import (
+        _read_delivery_authority,
         check_artifact,
         has_decision_marker,
     )
@@ -115,6 +116,7 @@ try:
 except ImportError:  # pragma: no cover - ejecucion directa fuera del motor
     from backlog_db_compare import load_backlog_rows  # type: ignore[no-redef]
     from check_process_decision_search import (  # type: ignore[no-redef]
+        _read_delivery_authority,
         check_artifact,
         has_decision_marker,
     )
@@ -233,6 +235,9 @@ GRANDFATHER_CUTOFF_SHA_DEFAULT = "6d341ff3d40dfbeb468859f0ccba312f10f5f1cc"
 LENSES_CUTOFF_SHA = "3411db5f2fb130dcc39fd537eaefaf9370be6a10"
 # WOT-2026-231c: commit HEAD del repo_destino medido justo antes de implementar.
 PRIMARY_SOURCE_CUTOFF_SHA = "b64df7a007161d908e2e2834022e201917392719"
+# WOT-2026-231u: corte por sha del destino. A las altas que descienden de el se
+# les exige `revision_motor`. Lo fija la coordinadora antes del commit.
+REVISION_MOTOR_CUTOFF_SHA = "1d7137016e4d0960c75c0332c1524ba7c51eef1a"
 LENSES_VERDICTS = frozenset({"APPROVE"})
 LENTES_TR_CONFORME = "LENTES_TR_CONFORME"
 LENTES_TR_NO_CONFORME = "LENTES_TR_NO_CONFORME"
@@ -1451,7 +1456,9 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
     Before: ``alta`` procede de ``audit_range`` y el cutoff apunta al HEAD
         medido del repo_destino al implementar.
     During: lee la ficha del commit de alta, aplica solo los disparadores
-        contractuales y valida el recibo contra el mismo repo versionado.
+        contractuales y valida el recibo contra el mismo repo versionado;
+        las altas descendientes de ``REVISION_MOTOR_CUTOFF_SHA`` exigen
+        ``revision_motor`` cuando miden ``repo_motor``.
     After: devuelve un hallazgo verificable o ``None`` si la alta es anterior
         al cutoff o no activa (borrado permitido por contrato).
     """
@@ -1474,6 +1481,8 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
         mandatory=True,
         revision=commit,
         expected_candidate_id=alta["id"],
+        require_motor_revision=commit != REVISION_MOTOR_CUTOFF_SHA
+        and _is_ancestor(repo, REVISION_MOTOR_CUTOFF_SHA, commit),
     )
     if defect is None:
         verdict = VER_PRIMARY_SOURCE_CONFORME
@@ -2194,6 +2203,25 @@ def check_commit_local(  # noqa: C901
                 f"{_recibo_generation_hint(candidate_id, candidate_rows[candidate_id])}"
             )
             continue
+        if (
+            _is_ancestor(repo, PRIMARY_SOURCE_CUTOFF_SHA, "HEAD")
+            and _primary_source_trigger(ficha_text) is not None
+            and _read_delivery_authority(ficha_text) == "repo_motor"
+        ):
+            defect = check_artifact(
+                ficha_text,
+                base_dir=repo,
+                mandatory=True,
+                expected_candidate_id=candidate_id,
+                require_motor_revision=True,
+                require_ancestor=False,
+            )
+            if defect is not None:
+                failures.append(
+                    f"VEREDICTO: {VER_PRIMARY_SOURCE_NO_CONFORME} para "
+                    f"{candidate_id}: {defect}"
+                )
+                continue
         print(f"VEREDICTO: {VER_COHERENTE} (commit-local) para {candidate_id}")
 
     if failures:

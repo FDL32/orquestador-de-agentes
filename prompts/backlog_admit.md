@@ -117,7 +117,7 @@ acumuladas>` o equivalente).
 3. **Si el resultado es ALTA** (fila nueva en `backlog.md`):
    a. Escribe primero en disco, junto al backlog, la ficha
       `.agent/collaboration/FICHA_<ID>.md` con su contrato conforme; la ficha
-      debe existir antes de emitir el recibo.
+      debe existir antes de emitir el recibo. Si la ficha es de `repo_motor` y dispara `PRIMARY_SOURCE_CHECK`, su recibo lleva `revision_motor`: el sha completo (40 caracteres, entre comillas) que da `git rev-parse HEAD` en el arbol del motor donde se midio, y tiene que ser un commit ya integrado en el motor, no el de una entrega pendiente.
    b. Genera despues el recibo con `backlog_db_compare.py --emit-recibo
       --corpus-rev HEAD --out <ruta>` (el recibo mecanico lo emite ESTE
       generador, no `find_similar_signals`). El recibo describe la

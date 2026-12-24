@@ -23,6 +23,8 @@ y declara:
 - universo: mapeo de raices declaradas a su conteo respectivo.
 - conteo_total: suma entera de los conteos declarados.
 - comando, cwd, root, fecha, rc: metadatos obligatorios de ejecucion.
+- revision_motor (opcional en el recibo): sha completo del motor en que se midio;
+  solo cuenta con delivery_authority: repo_motor.
 - citas: lista de {ruta, linea, texto} comprobadas sobre ficheros versionados.
 En caso de NO TIPIFICADA:
 - conflicto: descripcion explicita del motivo.
@@ -281,6 +283,69 @@ def _has_motor_link(base_dir: Path) -> bool:
     return (base_dir / ".agent" / "config" / "motor_destination_link.json").exists()
 
 
+def _motor_revision_from_receipt(
+    receipt: dict, motor: Path, require: bool, require_ancestor: bool
+) -> tuple[str | None, str | None]:
+    """Resuelve y valida la revision del motor declarada por un recibo.
+
+    Before: ``receipt`` contiene opcionalmente ``revision_motor`` y ``motor``
+        es el arbol Git que se va a medir.
+    During: valida el SHA completo, comprueba que sea un commit del motor y,
+        cuando se solicita, que sea ancestro de su ``HEAD``.
+    After: devuelve ``(revision, None)`` si la revision es valida, o
+        ``(None, defecto)`` si falta cuando es obligatoria o no supera un gate.
+    """
+    sha = receipt.get("revision_motor")
+    if sha is None:
+        if require:
+            return (
+                None,
+                "falta 'revision_motor' en PRIMARY_SOURCE_CHECK: el sha completo "
+                "del motor en que se midio",
+            )
+        return None, None
+    if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+        return (
+            None,
+            "'revision_motor' debe ser un sha completo de 40 caracteres, entre comillas",
+        )
+
+    motor_display = str(motor.resolve())
+    try:
+        exists = subprocess.run(  # noqa: S603
+            ["git", "cat-file", "-e", f"{sha}^{{commit}}"],  # noqa: S607
+            cwd=motor,
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        exists = None
+    if exists is None or exists.returncode != 0:
+        return (
+            None,
+            f"'revision_motor' {sha[:12]} no existe en el motor '{motor_display}'",
+        )
+
+    if require_ancestor:
+        try:
+            ancestor = subprocess.run(  # noqa: S603
+                ["git", "merge-base", "--is-ancestor", sha, "HEAD"],  # noqa: S607
+                cwd=motor,
+                capture_output=True,
+                check=False,
+            )
+        except OSError:
+            ancestor = None
+        if ancestor is None or ancestor.returncode != 0:
+            return (
+                None,
+                f"'revision_motor' {sha[:12]} no es ancestro del HEAD del motor "
+                f"'{motor_display}'",
+            )
+
+    return sha, None
+
+
 def _resolve_measurement_scope(
     text: str,
     receipt: dict,
@@ -289,6 +354,8 @@ def _resolve_measurement_scope(
     revision: str | None,
     *,
     allow_base_dir_fallback: bool = False,
+    require_motor_revision: bool = False,
+    require_ancestor: bool = True,
 ) -> tuple[Path | None, str | None, str | None]:
     """Resuelve raiz y revision efectivos para validar un recibo.
 
@@ -305,9 +372,9 @@ def _resolve_measurement_scope(
         cazado por las dos lentes P34). La ADMISION no activa el fallback, asi que
         jamas mide el destino.
 
-    Limite declarado: con ``--motor-dir`` (o con el motor resuelto por link) se
-    mide el HEAD del motor, no la ``revision`` del recibo -- esa revision apunta
-    al repo del destino y no existe en el motor (WOT-2026-231t).
+    Con ``revision_motor`` en el recibo se miden citas y conteos en esa revision
+    del motor; sin el campo se mide el HEAD (disco) del motor como hasta ahora.
+    La ``revision`` del recibo apunta al destino y no se usa en el motor.
     """
     authority = _read_delivery_authority(text)
     if authority is None:
@@ -320,16 +387,29 @@ def _resolve_measurement_scope(
     if authority != "repo_motor":
         return base_dir, revision, None
     if motor_dir is not None:
-        return motor_dir, None, None
+        motor_revision, defect = _motor_revision_from_receipt(
+            receipt, motor_dir, require_motor_revision, require_ancestor
+        )
+        if defect:
+            return None, None, defect
+        return motor_dir, motor_revision, None
     resolved = _resolve_motor_root(base_dir)
     if resolved is not None:
-        return resolved, None, None
-    if (
-        allow_base_dir_fallback
-        and not _has_motor_link(base_dir)
-        and _roots_present_in(base_dir, receipt.get("universo"), revision)
-    ):
-        return base_dir, revision, None
+        motor_revision, defect = _motor_revision_from_receipt(
+            receipt, resolved, require_motor_revision, require_ancestor
+        )
+        if defect:
+            return None, None, defect
+        return resolved, motor_revision, None
+    if allow_base_dir_fallback and not _has_motor_link(base_dir):
+        motor_revision, defect = _motor_revision_from_receipt(
+            receipt, base_dir, require_motor_revision, require_ancestor
+        )
+        if defect:
+            return None, None, defect
+        effective_revision = motor_revision or revision
+        if _roots_present_in(base_dir, receipt.get("universo"), effective_revision):
+            return base_dir, effective_revision, None
     return (
         None,
         None,
@@ -407,7 +487,18 @@ def _validate_citation(
 
     texto = str(cita["texto"])
     if texto not in lines[linea - 1]:
-        return f"la linea {linea} de '{ruta}' no contiene el texto citado '{texto}'"
+        matching_lines = [
+            str(index + 1) for index, line in enumerate(lines) if texto in line
+        ][:3]
+        suffix = (
+            f"; el texto esta en la linea {', '.join(matching_lines)}"
+            if matching_lines
+            else "; el texto no aparece en el fichero"
+        )
+        return (
+            f"la linea {linea} de '{ruta}' no contiene el texto citado '{texto}'"
+            f"{suffix}"
+        )
 
     return None
 
@@ -601,6 +692,8 @@ def check_artifact(
     expected_candidate_id: str | None = None,
     motor_dir: Path | None = None,
     allow_base_dir_fallback: bool = False,
+    require_motor_revision: bool = False,
+    require_ancestor: bool = True,
 ) -> str | None:
     """None si OK/no-aplica; str con el defecto exacto si bloquea.
 
@@ -608,6 +701,8 @@ def check_artifact(
     pasa explicitamente (via que hace ``rc 0`` con ``--base-dir M`` en m-01);
     por defecto (admision y auto-deteccion) un ``repo_motor`` sin motor
     resoluble falla cerrado y jamas mide ``base_dir``.
+    ``require_motor_revision`` y ``require_ancestor`` controlan la revision del
+    motor declarada en el recibo.
     """
     if base_dir is None:
         base_dir = Path(".")
@@ -628,6 +723,8 @@ def check_artifact(
             motor_dir,
             revision,
             allow_base_dir_fallback=allow_base_dir_fallback,
+            require_motor_revision=require_motor_revision,
+            require_ancestor=require_ancestor,
         )
         if scope_error:
             return scope_error

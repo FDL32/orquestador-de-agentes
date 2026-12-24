@@ -7511,3 +7511,309 @@ def test_402a_emit_recibo_rejects_double_letter_without_json(tmp_path: Path) -> 
     accepted = emit("WOT-2026-401a")
     assert accepted.returncode == 0
     assert json.loads(accepted.stdout)["candidato_id"] == "WOT-2026-401a"
+
+
+def _231u_motor(tmp_path: Path) -> tuple[Path, str]:
+    """Create a motor with measurement commit A followed by current commit B.
+
+    Before: ``tmp_path`` is an isolated temporary directory.
+    During: creates a real Git motor, commits the one-line file, then moves its
+        cited line in a second commit.
+    After: returns ``(motor, sha_a)`` with B checked out on main.
+    """
+    motor = tmp_path / "motor"
+    motor.mkdir()
+    git(motor, "init", "-b", "main")
+    git(motor, "config", "user.email", "test@example.com")
+    git(motor, "config", "user.name", "Test")
+    source = motor / "motor_src" / "evidencia.md"
+    source.parent.mkdir()
+    source.write_text("linea uno\n", encoding="utf-8")
+    git(motor, "add", "motor_src/evidencia.md")
+    git(motor, "commit", "-m", "evidencia A")
+    revision_a = git(motor, "rev-parse", "HEAD").strip()
+    source.write_text("linea nueva\nlinea uno\n", encoding="utf-8")
+    git(motor, "add", "motor_src/evidencia.md")
+    git(motor, "commit", "-m", "evidencia B")
+    return motor, revision_a
+
+
+def _231u_pending_commit(motor: Path, base_sha: str) -> str:
+    """Create an unintegrated motor commit from ``base_sha``.
+
+    Before: ``motor`` has main checked out and ``base_sha`` is reachable.
+    During: creates branch ``pendiente``, commits a root file, and returns to main.
+    After: returns the pending commit SHA.
+    """
+    git(motor, "switch", "-c", "pendiente", base_sha)
+    (motor / "otro.md").write_text("pendiente\n", encoding="utf-8")
+    git(motor, "add", "otro.md")
+    git(motor, "commit", "-m", "commit pendiente")
+    pending = git(motor, "rev-parse", "HEAD").strip()
+    git(motor, "switch", "main")
+    return pending
+
+
+def _231u_link(repo: Path, motor: Path) -> None:
+    """Point the destination link at the temporary motor without committing it.
+
+    Before: ``repo`` has its destination config and ``motor`` is a Git root.
+    During: replaces the link JSON with the motor root.
+    After: the destination link is ready for scope resolution.
+    """
+    link = repo / ".agent" / "config" / "motor_destination_link.json"
+    link.write_text(json.dumps({"motor_root": str(motor)}) + "\n", encoding="utf-8")
+
+
+def _231u_receipt(ticket: str, *, sha: str | None, linea: int) -> str:
+    """Build a repo_motor primary-source receipt for the motor evidence file.
+
+    Before: ``ticket`` identifies the staged or committed admission.
+    During: adds ``revision_motor`` only when ``sha`` is supplied.
+    After: returns an ASCII YAML receipt with the requested citation line.
+    """
+    revision_line = f"  revision_motor: '{sha}'\n" if sha is not None else ""
+    return (
+        "delivery_authority: repo_motor\n"
+        "PRIMARY_SOURCE_CHECK:\n"
+        f"{revision_line}"
+        "  estado: TIPIFICADA-FORMA\n"
+        f"  candidato_id: {ticket}\n"
+        "  semantica_certificada: false\n"
+        "  comando: git ls-tree\n"
+        "  cwd: .\n"
+        "  root: .\n"
+        "  fecha: 2026-12-24\n"
+        "  rc: 0\n"
+        "  universo:\n"
+        "    motor_src: 1\n"
+        "  conteo_total: 1\n"
+        "  citas:\n"
+        "    - ruta: motor_src/evidencia.md\n"
+        f"      linea: {linea}\n"
+        '      texto: "linea uno"\n'
+    )
+
+
+def _231u_stage(repo: Path, ticket: str, ficha_text: str) -> Path:
+    """Stage a local admission with the supplied ficha and valid backlog message.
+
+    Before: ``repo`` is an initialized destination and ``ticket`` is new.
+    During: stages the backlog row and ficha, then writes the local receipt
+        message expected by ``check_commit_local``.
+    After: returns the commit message path.
+    """
+    message_file = _stage_local_admission(repo, ticket, "pendiente\n", with_ficha=False)
+    ficha = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha.write_text(ficha_text, encoding="utf-8", newline="\n")
+    git(repo, "add", str(ficha.relative_to(repo)))
+    message_file.write_text(
+        _local_valid_receipt_message(repo, ticket), encoding="utf-8", newline="\n"
+    )
+    return message_file
+
+
+def test_231u_u08_missing_revision_after_cutoff_is_red(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Before the cutoff is fixed; during three altas are checked; after only complete receipts pass."""
+    repo = init_repo(tmp_path / "repo")
+    motor, revision_a = _231u_motor(tmp_path)
+    _231u_link(repo, motor)
+    base = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", base)
+    monkeypatch.setattr(cba, "REVISION_MOTOR_CUTOFF_SHA", base)
+
+    missing_ticket = "WOT-2026-901a"
+    missing_commit = commit_alta_with_ficha(
+        repo,
+        row(missing_ticket),
+        "alta sin revision",
+        missing_ticket,
+        _primary_trigger_ficha(_231u_receipt(missing_ticket, sha=None, linea=2)),
+    )
+    missing = cba._primary_source_finding(
+        repo, {"id": missing_ticket, "commit": missing_commit}, []
+    )
+    assert missing is not None
+    assert missing["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+    assert "revision_motor" in missing["motivos"][0]
+
+    good_ticket = "WOT-2026-901b"
+    good_commit = commit_alta_with_ficha(
+        repo,
+        row(good_ticket),
+        "alta con revision",
+        good_ticket,
+        _primary_trigger_ficha(_231u_receipt(good_ticket, sha=revision_a, linea=1)),
+    )
+    good = cba._primary_source_finding(
+        repo, {"id": good_ticket, "commit": good_commit}, []
+    )
+    assert good is not None
+    assert good["veredicto"] == cba.VER_PRIMARY_SOURCE_CONFORME
+
+    pending = _231u_pending_commit(motor, revision_a)
+    pending_ticket = "WOT-2026-901c"
+    pending_commit = commit_alta_with_ficha(
+        repo,
+        row(pending_ticket),
+        "alta con revision pendiente",
+        pending_ticket,
+        _primary_trigger_ficha(_231u_receipt(pending_ticket, sha=pending, linea=1)),
+    )
+    rejected = cba._primary_source_finding(
+        repo, {"id": pending_ticket, "commit": pending_commit}, []
+    )
+    assert rejected is not None
+    assert rejected["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+    assert "no es ancestro" in rejected["motivos"][0]
+
+
+@pytest.mark.parametrize("quality", ["good", "bad"])
+def test_231u_u09_cutoff_and_earlier_keep_old_rule(
+    tmp_path: Path, monkeypatch, quality: str
+) -> None:
+    """Before the second alta becomes the cutoff; during both use old rules; after verdicts match the citation."""
+    repo = init_repo(tmp_path / "repo")
+    motor, _revision_a = _231u_motor(tmp_path)
+    _231u_link(repo, motor)
+    base = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", base)
+    linea = 2 if quality == "good" else 1
+
+    first_ticket = "WOT-2026-902a"
+    first_commit = commit_alta_with_ficha(
+        repo,
+        row(first_ticket),
+        "alta primera",
+        first_ticket,
+        _primary_trigger_ficha(_231u_receipt(first_ticket, sha=None, linea=linea)),
+    )
+    second_ticket = "WOT-2026-902b"
+    second_commit = commit_alta_with_ficha(
+        repo,
+        row(second_ticket),
+        "alta segunda",
+        second_ticket,
+        _primary_trigger_ficha(_231u_receipt(second_ticket, sha=None, linea=linea)),
+    )
+    monkeypatch.setattr(cba, "REVISION_MOTOR_CUTOFF_SHA", second_commit)
+
+    first = cba._primary_source_finding(
+        repo, {"id": first_ticket, "commit": first_commit}, []
+    )
+    second = cba._primary_source_finding(
+        repo, {"id": second_ticket, "commit": second_commit}, []
+    )
+    assert first is not None
+    assert second is not None
+    expected = (
+        cba.VER_PRIMARY_SOURCE_CONFORME
+        if quality == "good"
+        else cba.VER_PRIMARY_SOURCE_NO_CONFORME
+    )
+    assert first["veredicto"] == expected
+    assert second["veredicto"] == expected
+    if quality == "bad":
+        assert "no contiene el texto citado" in first["motivos"][0]
+        assert "revision_motor" not in first["motivos"][0]
+
+
+def test_231u_u10_revision_before_cutoff_is_honored(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Before the alta is made with A; during an empty cutoff commit follows; after the alta remains conforming."""
+    repo = init_repo(tmp_path / "repo")
+    motor, revision_a = _231u_motor(tmp_path)
+    _231u_link(repo, motor)
+    base = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", base)
+    ticket = "WOT-2026-903a"
+    alta = commit_alta_with_ficha(
+        repo,
+        row(ticket),
+        "alta anterior al corte",
+        ticket,
+        _primary_trigger_ficha(_231u_receipt(ticket, sha=revision_a, linea=1)),
+    )
+    git(repo, "commit", "--allow-empty", "-m", "corte revision motor")
+    cutoff_sha = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "REVISION_MOTOR_CUTOFF_SHA", cutoff_sha)
+
+    finding = cba._primary_source_finding(repo, {"id": ticket, "commit": alta}, [])
+    assert finding is not None
+    assert finding["veredicto"] == cba.VER_PRIMARY_SOURCE_CONFORME
+
+
+def test_231u_u11_commit_msg_requires_revision(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Before the local cutoff is active; during a staged ficha omits the field; after commit-msg rejects it."""
+    repo = init_repo(tmp_path / "repo")
+    motor, _revision_a = _231u_motor(tmp_path)
+    _231u_link(repo, motor)
+    base = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", base)
+    ticket = "WOT-2026-904a"
+    message_file = _231u_stage(
+        repo,
+        ticket,
+        _primary_trigger_ficha(_231u_receipt(ticket, sha=None, linea=2)),
+    )
+
+    assert cba.check_commit_local(repo, message_file) == 1
+    output = capsys.readouterr().out
+    assert cba.VER_PRIMARY_SOURCE_NO_CONFORME in output
+    assert "revision_motor" in output
+
+
+@pytest.mark.parametrize("revision_kind", ["ancestor", "pending"])
+def test_231u_u12_commit_msg_accepts_revision_without_ancestry(
+    tmp_path: Path, monkeypatch, capsys, revision_kind: str
+) -> None:
+    """Before local validation is active; during either SHA exists; after commit-msg accepts both."""
+    repo = init_repo(tmp_path / "repo")
+    motor, revision_a = _231u_motor(tmp_path)
+    _231u_link(repo, motor)
+    pending = _231u_pending_commit(motor, revision_a)
+    base = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", base)
+    revision = revision_a if revision_kind == "ancestor" else pending
+    ticket = "WOT-2026-905a"
+    message_file = _231u_stage(
+        repo,
+        ticket,
+        _primary_trigger_ficha(_231u_receipt(ticket, sha=revision, linea=1)),
+    )
+
+    assert cba.check_commit_local(repo, message_file) == 0
+    assert "RECIBO_COHERENTE" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind", ["no_trigger", "destination"])
+def test_231u_u13_commit_msg_does_not_apply(
+    tmp_path: Path, monkeypatch, capsys, kind: str
+) -> None:
+    """Before local validation is active; during the ficha is outside one scope; after both pass unchanged."""
+    repo = init_repo(tmp_path / "repo")
+    motor, _revision_a = _231u_motor(tmp_path)
+    _231u_link(repo, motor)
+    base = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", base)
+    ticket = "WOT-2026-906a"
+    receipt = _231u_receipt(ticket, sha=None, linea=1)
+    if kind == "no_trigger":
+        ficha = "redactada_por: co\n" + receipt
+    else:
+        ficha = _primary_trigger_ficha(
+            receipt.replace(
+                "delivery_authority: repo_motor\n",
+                "delivery_authority: repo_destino\n",
+                1,
+            )
+        )
+    message_file = _231u_stage(repo, ticket, ficha)
+
+    assert cba.check_commit_local(repo, message_file) == 0
+    assert "RECIBO_COHERENTE" in capsys.readouterr().out

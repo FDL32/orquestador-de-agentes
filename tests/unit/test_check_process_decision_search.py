@@ -13,10 +13,12 @@ WOT-2026-231a extiende con:
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 
@@ -628,6 +630,281 @@ def test_motor_scope_resolves_link_and_explicit_motor_dir(tmp_path):
         "esta vacia (0 ficheros encontrados)" in wrong.stderr
         or "no existe" in wrong.stderr
     )
+
+
+def _231u_move_line(motor: Path) -> str:
+    """Create motor commit B with the cited line moved down.
+
+    Before: ``motor`` is the repository returned by ``_init_motor`` at A.
+    During: rewrites the evidence file and commits the changed content.
+    After: returns the full SHA of commit B.
+    """
+    source = motor / "motor_src" / "evidencia.md"
+    source.write_text("linea nueva\nlinea uno\n", encoding="utf-8")
+    subprocess.run(["git", "add", "motor_src/evidencia.md"], cwd=motor, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "mover evidencia"],
+        cwd=motor,
+        check=True,
+        capture_output=True,
+    )
+    return subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=motor, text=True
+    ).strip()
+
+
+def _231u_pending_commit(motor: Path, base_sha: str) -> str:
+    """Create a motor commit on a branch that is not integrated into main.
+
+    Before: ``motor`` has branch ``main`` and ``base_sha`` is an existing commit.
+    During: commits ``otro.md`` on branch ``pendiente`` and returns to main.
+    After: returns the full SHA of the unintegrated commit.
+    """
+    subprocess.run(
+        ["git", "switch", "-c", "pendiente", base_sha],
+        cwd=motor,
+        check=True,
+        capture_output=True,
+    )
+    (motor / "otro.md").write_text("pendiente\n", encoding="utf-8")
+    subprocess.run(["git", "add", "otro.md"], cwd=motor, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "commit pendiente"],
+        cwd=motor,
+        check=True,
+        capture_output=True,
+    )
+    pending = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=motor, text=True
+    ).strip()
+    subprocess.run(
+        ["git", "switch", "main"], cwd=motor, check=True, capture_output=True
+    )
+    return pending
+
+
+def _231u_with_revision(text: str, sha: str) -> str:
+    """Insert a quoted motor revision immediately after the receipt marker.
+
+    Before: ``text`` contains one ``PRIMARY_SOURCE_CHECK:`` marker.
+    During: inserts the complete SHA as the first indented receipt field.
+    After: returns the receipt text with ``revision_motor`` present.
+    """
+    return text.replace(
+        "PRIMARY_SOURCE_CHECK:\n",
+        f"PRIMARY_SOURCE_CHECK:\n  revision_motor: '{sha}'\n",
+        1,
+    )
+
+
+def _231u_linked_destination(tmp_path: Path, motor: Path) -> Path:
+    """Create a destination whose motor link points to ``motor``.
+
+    Before: ``motor`` is an initialized temporary Git repository.
+    During: writes the destination link using JSON serialization.
+    After: returns the destination path.
+    """
+    destination = tmp_path / "destino"
+    config = destination / ".agent" / "config"
+    config.mkdir(parents=True)
+    payload = json.dumps({"motor_root": str(motor)})
+    (config / "motor_destination_link.json").write_text(
+        payload + "\n", encoding="utf-8"
+    )
+    return destination
+
+
+def test_231u_u01_moved_line_with_revision_is_conforming(tmp_path: Path) -> None:
+    """Before A is measured; during B moves the cited line; after A remains valid."""
+    motor, revision_a = _init_motor(tmp_path)
+    _231u_move_line(motor)
+    destination = _231u_linked_destination(tmp_path, motor)
+    text = _motor_receipt("WOT-2026-231u")
+
+    assert guard.check_artifact(text, base_dir=destination) is not None
+    assert (
+        guard.check_artifact(
+            _231u_with_revision(text, revision_a), base_dir=destination
+        )
+        is None
+    )
+
+
+def test_231u_u02_grown_root_with_revision_is_conforming(tmp_path: Path) -> None:
+    """Before A has one file; during B grows the root; after A still measures one."""
+    motor, revision_a = _init_motor(tmp_path)
+    _231u_move_line(motor)
+    (motor / "motor_src" / "otro.md").write_text("otro\n", encoding="utf-8")
+    subprocess.run(["git", "add", "motor_src/otro.md"], cwd=motor, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "crecer raiz"],
+        cwd=motor,
+        check=True,
+        capture_output=True,
+    )
+    destination = _231u_linked_destination(tmp_path, motor)
+    text = _motor_receipt("WOT-2026-231u")
+
+    defect = guard.check_artifact(text, base_dir=destination)
+    assert defect is not None
+    assert "no coincide con el medido" in defect
+    assert (
+        guard.check_artifact(
+            _231u_with_revision(text, revision_a), base_dir=destination
+        )
+        is None
+    )
+
+
+def test_231u_u03_false_citation_at_revision_is_red(tmp_path: Path) -> None:
+    """Before A is fixed; during the cited text is false; after validation is red."""
+    motor, revision_a = _init_motor(tmp_path)
+    destination = _231u_linked_destination(tmp_path, motor)
+    text = _motor_receipt("WOT-2026-231u").replace(
+        'texto: "linea uno"', 'texto: "no esta en ningun sitio"'
+    )
+
+    defect = guard.check_artifact(
+        _231u_with_revision(text, revision_a), base_dir=destination
+    )
+    assert defect is not None
+    assert "no contiene el texto citado" in defect
+
+
+def test_231u_u04_false_count_at_revision_is_red(tmp_path: Path) -> None:
+    """Before A has one file; during B adds one; after A rejects the false count."""
+    motor, revision_a = _init_motor(tmp_path)
+    _231u_move_line(motor)
+    (motor / "motor_src" / "otro.md").write_text("otro\n", encoding="utf-8")
+    subprocess.run(["git", "add", "motor_src/otro.md"], cwd=motor, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "crecer raiz"],
+        cwd=motor,
+        check=True,
+        capture_output=True,
+    )
+    destination = _231u_linked_destination(tmp_path, motor)
+    text = (
+        _motor_receipt("WOT-2026-231u")
+        .replace("motor_src: 1", "motor_src: 2")
+        .replace("conteo_total: 1", "conteo_total: 2")
+    )
+
+    defect = guard.check_artifact(
+        _231u_with_revision(text, revision_a), base_dir=destination
+    )
+    assert defect is not None
+    assert "no coincide con el medido" in defect
+
+
+def test_231u_u05_unintegrated_sha_is_red(tmp_path: Path) -> None:
+    """Before A is main; during a pending branch is made; after ancestry is red."""
+    motor, revision_a = _init_motor(tmp_path)
+    pending = _231u_pending_commit(motor, revision_a)
+    destination = _231u_linked_destination(tmp_path, motor)
+    text = _231u_with_revision(_motor_receipt("WOT-2026-231u"), pending)
+
+    defect = guard.check_artifact(text, base_dir=destination)
+    assert defect is not None
+    assert "no es ancestro" in defect
+    assert str(motor.resolve()) in defect
+
+
+def test_231u_u06_unknown_sha_is_red(tmp_path: Path) -> None:
+    """Before the motor exists; during an unknown SHA is declared; after it is red."""
+    motor, _revision_a = _init_motor(tmp_path)
+    destination = _231u_linked_destination(tmp_path, motor)
+    unknown = "0" * 39 + "1"
+    text = _231u_with_revision(_motor_receipt("WOT-2026-231u"), unknown)
+
+    defect = guard.check_artifact(text, base_dir=destination)
+    assert defect is not None
+    assert "no existe en el motor" in defect
+    assert str(motor.resolve()) in defect
+
+
+@pytest.mark.parametrize(
+    "revision_field", ["'{short}'", "1234567890123456789012345678901234567890"]
+)
+def test_231u_u07_malformed_revision_is_red(
+    tmp_path: Path, revision_field: str
+) -> None:
+    """Before the receipt is valid; during its revision form is bad; after it is red."""
+    motor, revision_a = _init_motor(tmp_path)
+    destination = _231u_linked_destination(tmp_path, motor)
+    field = revision_field.format(short=revision_a[:12])
+    text = _motor_receipt("WOT-2026-231u").replace(
+        "PRIMARY_SOURCE_CHECK:\n",
+        f"PRIMARY_SOURCE_CHECK:\n  revision_motor: {field}\n",
+        1,
+    )
+
+    defect = guard.check_artifact(text, base_dir=destination)
+    assert defect is not None
+    assert "sha completo de 40 caracteres" in defect
+
+
+@pytest.mark.parametrize("case", ["moved", "absent"])
+def test_231u_u14_red_says_where_the_text_is(tmp_path: Path, case: str) -> None:
+    """Before the receipt is checked; during its text is moved or absent; after the red explains why."""
+    motor, _revision_a = _init_motor(tmp_path)
+    destination = _231u_linked_destination(tmp_path, motor)
+    if case == "moved":
+        source = motor / "motor_src" / "evidencia.md"
+        source.write_text(
+            "linea nueva\nlinea uno\nlinea uno\nlinea uno\nlinea uno\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "add", "motor_src/evidencia.md"], cwd=motor, check=True)
+        subprocess.run(
+            ["git", "commit", "-m", "repetir linea"],
+            cwd=motor,
+            check=True,
+            capture_output=True,
+        )
+        text = _motor_receipt("WOT-2026-231u")
+        expected = "el texto esta en la linea 2, 3, 4"
+    else:
+        text = _motor_receipt("WOT-2026-231u").replace(
+            'texto: "linea uno"', 'texto: "no esta en ningun sitio"'
+        )
+        expected = "el texto no aparece en el fichero"
+
+    defect = guard.check_artifact(text, base_dir=destination)
+    assert defect is not None
+    assert defect.endswith(expected)
+
+
+@pytest.mark.parametrize("route", ["link", "motor_dir", "base_dir"])
+def test_231u_u19_three_cli_paths_honor_revision(tmp_path: Path, route: str) -> None:
+    """Before B is current; during each CLI route is selected; after A passes and pending fails."""
+    motor, revision_a = _init_motor(tmp_path)
+    _231u_move_line(motor)
+    pending = _231u_pending_commit(motor, revision_a)
+    destination = _231u_linked_destination(tmp_path, motor)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    if route == "link":
+        args = ("--base-dir", str(destination))
+    elif route == "motor_dir":
+        args = ("--base-dir", str(empty), "--motor-dir", str(motor))
+    else:
+        args = ("--base-dir", str(motor))
+
+    good = _run_scoped(
+        tmp_path,
+        _231u_with_revision(_motor_receipt("WOT-2026-231u"), revision_a),
+        *args,
+    )
+    bad = _run_scoped(
+        tmp_path,
+        _231u_with_revision(_motor_receipt("WOT-2026-231u"), pending),
+        *args,
+    )
+
+    assert good.returncode == 0
+    assert bad.returncode == 1
+    assert "no es ancestro" in bad.stderr
 
 
 def test_motor_scope_without_link_fails_closed(tmp_path):
