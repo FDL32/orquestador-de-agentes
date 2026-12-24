@@ -957,33 +957,27 @@ def test_reconcile_all_both_sides_without_id_distinct_content_fails_closed(
     )
 
 
-def test_append_observations_assigns_stable_id_when_missing(tmp_path: Path) -> None:
+def test_append_observations_assigns_stable_id_when_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """DoD (d): `append_observations` genera un `id` estable para una entrada
     que no lo trae, ANTES de escribirla a `observations.jsonl`.
 
     Mutation: si se quitara la asignacion de `id` en `append_observations`,
     `"id" in written` seria False -> RED.
     """
-    import importlib
-    import sys as _sys
-
-    motor_root = Path(__file__).resolve().parents[2]
     agent_dir = tmp_path / ".agent"
     memory_dir = agent_dir / "runtime" / "memory"
     memory_dir.mkdir(parents=True)
     obs_file = memory_dir / "observations.jsonl"
 
-    monkeypatch_path = str(motor_root)
-    if monkeypatch_path not in _sys.path:
-        _sys.path.insert(0, monkeypatch_path)
     import scripts.session_close_observations as sco
 
-    importlib.reload(sco)
-    original_memory_dir = sco.MEMORY_DIR
-    original_obs_file = sco.OBS_FILE
-    try:
-        sco.MEMORY_DIR = memory_dir
-        sco.OBS_FILE = obs_file
+    original_module_vars = dict(vars(sco))
+    original_sys_path = list(sys.path)
+    with monkeypatch.context() as context:
+        context.setattr(sco, "MEMORY_DIR", memory_dir)
+        context.setattr(sco, "OBS_FILE", obs_file)
         entry = {
             "timestamp": "2026-07-12T10:00:00Z",
             "topic": "sin-id-append",
@@ -998,9 +992,9 @@ def test_append_observations_assigns_stable_id_when_missing(tmp_path: Path) -> N
         written = _load(obs_file)
         assert len(written) == 1
         assert written[0].get("id"), "debe asignarse un id estable antes de escribir"
-    finally:
-        sco.MEMORY_DIR = original_memory_dir
-        sco.OBS_FILE = original_obs_file
+    for name, value in original_module_vars.items():
+        assert vars(sco)[name] is value
+    assert sys.path == original_sys_path
 
 
 # ---- WOT-2026-026p rollback tests ----

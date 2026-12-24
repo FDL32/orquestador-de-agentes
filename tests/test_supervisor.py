@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import importlib
 import os
 import sys
@@ -82,11 +83,10 @@ def test_supervisor_main_clears_project_root_cache_after_restore(monkeypatch, tm
 
 
 def test_supervisor_import_does_not_leave_project_root_override(monkeypatch, tmp_path):
-    """Keep the defensive property documented while the pre-parser branch is dead.
+    """Before: capture the supervisor module and import path state.
 
-    Regression note: this currently passes trivially because the pre-parser has
-    never registered ``--project-root`` since WOT-2026-070g. The assertion
-    protects the property if that branch is reactivated in a future ticket.
+    During: reload with a producer project-root argument and inspect restoration.
+    After: restore the original module objects and import path exactly.
     """
     previous = str(tmp_path / "previous")
     producer = tmp_path / "producer"
@@ -97,14 +97,41 @@ def test_supervisor_import_does_not_leave_project_root_override(monkeypatch, tmp
         "argv",
         ["ticket_supervisor.py", "--project-root", str(producer)],
     )
+    original_module_vars = dict(vars(_ticket_supervisor))
+    original_sys_path = list(sys.path)
+
+    def parse_known_args(_self, *args, **kwargs):
+        """Before: receive the pre-parser invocation.
+
+        During: return the requested producer root as parsed arguments.
+        After: let the import exercise its project-root restoration path.
+        """
+        return argparse.Namespace(project_root=str(producer)), []
 
     try:
-        importlib.reload(_ticket_supervisor)
-        assert getattr(_ticket_supervisor._pre_args, "project_root", None) is None
+        with monkeypatch.context() as context:
+            context.setattr(
+                argparse.ArgumentParser, "parse_known_args", parse_known_args
+            )
+            importlib.reload(_ticket_supervisor)
+        assert _ticket_supervisor._pre_args.project_root == str(producer)
+        assert producer.resolve() == _ticket_supervisor._PROJECT_ROOT
         assert os.environ["AGENT_PROJECT_ROOT"] == previous
+        assert _ticket_supervisor.resolve_project_root() == Path(previous).resolve()
+        assert _ticket_supervisor.resolve_project_root() != producer.resolve()
     finally:
-        monkeypatch.setattr(sys, "argv", ["pytest"])
-        importlib.reload(_ticket_supervisor)
+        clear_cache()
+        module_vars = vars(_ticket_supervisor)
+        for name in set(module_vars) - set(original_module_vars):
+            del module_vars[name]
+        for name, value in original_module_vars.items():
+            module_vars[name] = value
+        sys.path[:] = original_sys_path
+
+    assert set(vars(_ticket_supervisor)) == set(original_module_vars)
+    for name, value in original_module_vars.items():
+        assert vars(_ticket_supervisor)[name] is value
+    assert sys.path == original_sys_path
 
 
 def _write_work_plan(path):
