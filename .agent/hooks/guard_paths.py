@@ -9,6 +9,7 @@ import os
 import re
 import sys
 from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -17,7 +18,8 @@ DEFAULT_ALLOWLIST: dict[str, list[str]] = {
     "blocked_command_patterns": [],
 }
 
-SECURITY_LOG_PATH = Path.home() / ".kilo" / "security.log"
+SECURITY_LOG_PATH: Path | None = None
+SECURITY_LOG_RELATIVE_PATH = Path(".agent/runtime/security/guard_paths_blocks.jsonl")
 
 PROTECTED_PATH_PATTERNS = (
     r"privada",
@@ -66,12 +68,64 @@ DANGEROUS_COMMAND_PATTERNS = (
 )
 
 
-def _log_security_event(event_type: str, path: str, reason: str) -> None:
-    """Log a security event to the security log file."""
-    with suppress(OSError):
-        SECURITY_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with SECURITY_LOG_PATH.open("a", encoding="utf-8") as f:
-            f.write(f"{event_type}: {path} - {reason}\n")
+def _ensure_self_ignored(directory: Path) -> None:
+    """Ensure the security log directory ignores its own generated files.
+
+    Before: ``directory`` identifies the directory whose ``.gitignore`` must
+    protect the local security log.
+    During: reads and writes the ignore file as bytes, preserving all existing
+    content and appending an exact ``*`` rule only when it is absent.
+    After: the directory contains a ``.gitignore`` with an effective ``*``
+    rule, or an I/O exception is propagated to the caller for containment.
+    """
+    ignore_path = directory / ".gitignore"
+    if not ignore_path.exists():
+        with ignore_path.open("ab") as handle:
+            handle.write(b"*\n")
+        return
+
+    content = ignore_path.read_bytes()
+    if any(line.rstrip() == b"*" for line in content.splitlines()):
+        return
+    suffix = b"*\n" if not content or content.endswith(b"\n") else b"\n*\n"
+    with ignore_path.open("ab") as handle:
+        handle.write(suffix)
+
+
+def _log_security_event(
+    event_type: str,
+    path: str,
+    reason: str,
+    repo_root: Path | None = None,
+) -> None:
+    """Append one JSON security event without affecting the verdict.
+
+    Before: receives the tool, optional raw payload path, blocking reason and
+    the evaluated repository root.
+    During: resolves the repository-local JSONL destination unless an explicit
+    override is configured, then appends one ASCII JSON object.
+    After: the event is appended when possible; every exception is suppressed
+    so logging can never turn a block into a permission.
+    """
+    with suppress(Exception):
+        if SECURITY_LOG_PATH is None:
+            root = (repo_root or Path.cwd()).resolve()
+            log_path = root / SECURITY_LOG_RELATIVE_PATH
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_self_ignored(log_path.parent)
+        else:
+            log_path = SECURITY_LOG_PATH
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "tool": event_type,
+            "reason": reason,
+        }
+        if path:
+            event["path"] = path
+        with log_path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(event) + "\n")
 
 
 def _normalize(path: str) -> str:
@@ -546,21 +600,77 @@ def _is_blocked_command(command: str, config: dict[str, object]) -> tuple[bool, 
     return False, ""
 
 
+def _allowed_roots_hint(repo_root: Path | None) -> str:
+    """Compose the authorized-root suffix for an outside-repo denial.
+
+    Before: receives the root used for the current evaluation and may inspect
+    the configured project or flight topology.
+    During: resolves at most one additional authorized root, respecting the
+    environment-variable fail-closed behavior of ``_resolve_extra_root``.
+    After: returns the exact human-readable authorized-roots suffix.
+    """
+    evaluated_root = (repo_root or Path.cwd()).resolve()
+    second_root = _resolve_extra_root(evaluated_root)
+    if second_root is None and not os.environ.get("AGENT_PROJECT_ROOT", "").strip():
+        second_root = _resolve_destino_via_flight_registration(evaluated_root)
+
+    roots = [evaluated_root]
+    if second_root is not None and second_root != evaluated_root:
+        roots.append(second_root)
+    return "; raices autorizadas (entre otras): " + ", ".join(
+        str(root) for root in roots
+    )
+
+
+def _deny(
+    data: object,
+    reason: str,
+    repo_root: Path | None,
+    path: str = "",
+) -> tuple[int, str]:
+    """Return a block verdict and best-effort security evidence.
+
+    Before: receives the already-decided blocking reason, payload and optional
+    raw path; no permission decision is made by logging or message formatting.
+    During: composes the outside-root hint under exception protection and
+    records the event through the logger's independent exception boundary.
+    After: always returns ``(2, message)`` with the original blocking reason.
+    """
+    message = f"guard_paths: {reason}"
+    if reason == "fuera del repo":
+        with suppress(Exception):
+            message += _allowed_roots_hint(repo_root)
+
+    tool = data.get("tool_name") if isinstance(data, dict) else None
+    herramienta = tool if isinstance(tool, str) else ""
+    _log_security_event(herramienta, path, reason, repo_root)
+    return 2, message
+
+
 def evaluate_tool_request(
     data: dict[str, object],
     config: dict[str, object],
     repo_root: Path | None = None,
 ) -> tuple[int, str | None]:
-    """Evaluate a PreToolUse payload in-process."""
+    """Evaluate a PreToolUse payload in-process.
+
+    Before: receives the payload, guard configuration and evaluated repository
+    root.
+    During: validates the selected profile, then evaluates paths and commands
+    while preserving each blocking reason before emitting evidence.
+    After: returns zero for an allowed request or routes every block through
+    ``_deny`` with return code two.
+    """
     profile_name = config.get("strictness_profile")
     profiles = config.get("profiles")
 
     if profile_name is not None and profiles is not None:
         profile_config = profiles.get(profile_name)
         if not isinstance(profile_config, dict):
-            return (
-                2,
-                f"guard_paths: perfil '{profile_name}' no encontrado en profiles - config invalida",
+            return _deny(
+                data,
+                f"perfil '{profile_name}' no encontrado en profiles - config invalida",
+                repo_root,
             )
     else:
         profile_config = {}
@@ -578,13 +688,13 @@ def evaluate_tool_request(
                 path, allowlist, config, repo_root=repo_root
             )
             if blocked:
-                return 2, f"guard_paths: {reason}"
+                return _deny(data, reason, repo_root, path)
 
         command = tool_input.get("command", "")
         if command:
             blocked, reason = _is_blocked_command(command, allowlist)
             if blocked:
-                return 2, f"guard_paths: {reason}"
+                return _deny(data, reason, repo_root)
 
     return 0, None
 

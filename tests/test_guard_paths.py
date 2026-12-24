@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -1818,3 +1819,407 @@ class TestFlightRegistrationTopology:
         )
         assert legacy_rc == 0
         assert legacy_reason is None
+
+
+class TestSecurityBlockEvidence:
+    """WOT-2026-052d: every block has safe JSONL evidence and precise hints."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_security_logging(self, monkeypatch):
+        """Keep each case on the repository-local logger configuration."""
+        monkeypatch.setattr(guard_paths_module, "SECURITY_LOG_PATH", None)
+        monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+
+    @staticmethod
+    def _root(path: Path) -> Path:
+        """Create a temporary repository root marker."""
+        path.mkdir(parents=True, exist_ok=True)
+        (path / ".claude").mkdir()
+        return path
+
+    @staticmethod
+    def _log(root: Path) -> Path:
+        """Return the repository-local JSONL security log path."""
+        return root / ".agent/runtime/security/guard_paths_blocks.jsonl"
+
+    @staticmethod
+    def _outside(tmp_path: Path, name: str = "outside") -> Path:
+        """Create a separate marked root for an outside-repo target."""
+        return TestSecurityBlockEvidence._root(tmp_path / name)
+
+    def test_c01_each_blocking_branch_returns_two_and_logs(self, tmp_path):
+        """Invalid profile, outside path and dangerous command each block."""
+        repo = self._root(tmp_path / "repo")
+        outside = self._outside(tmp_path)
+        cases = [
+            (
+                {"strictness_profile": "x", "profiles": {}},
+                {"tool_name": "Write", "tool_input": {}},
+            ),
+            (
+                {},
+                {
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": str(outside / "x.py")},
+                },
+            ),
+            (
+                {},
+                {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}},
+            ),
+        ]
+        for config, payload in cases:
+            rc, _reason = guard_paths_module.evaluate_tool_request(
+                payload, config, repo_root=repo
+            )
+            assert rc == 2
+        assert len(self._log(repo).read_text(encoding="utf-8").splitlines()) == 3
+
+    def test_c02_jsonl_schema_and_optional_path(self, tmp_path):
+        """JSONL has the exact schema and omits path when no raw path exists."""
+        repo = self._root(tmp_path / "repo")
+        outside = self._outside(tmp_path)
+        requested = str(outside / "requested.py")
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": requested},
+        }
+        guard_paths_module.evaluate_tool_request(payload, {}, repo_root=repo)
+        guard_paths_module.evaluate_tool_request(
+            {"tool_input": {"file_path": requested}}, {}, repo_root=repo
+        )
+        guard_paths_module.evaluate_tool_request(
+            {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}},
+            {},
+            repo_root=repo,
+        )
+        guard_paths_module.evaluate_tool_request(
+            {"tool_name": "Write", "tool_input": {}},
+            {"strictness_profile": "x", "profiles": {}},
+            repo_root=repo,
+        )
+        records = [
+            json.loads(line)
+            for line in self._log(repo).read_text(encoding="utf-8").splitlines()
+        ]
+        assert set(records[0]) == {"timestamp", "tool", "reason", "path"}
+        datetime.fromisoformat(records[0]["timestamp"])
+        assert records[0]["path"] == requested
+        assert records[0]["tool"] == "Write"
+        assert records[1]["tool"] == ""
+        assert "path" not in records[2]
+        assert "path" not in records[3]
+
+    def test_c03_sensitive_payload_content_is_not_logged(self, tmp_path):
+        """Content and command text never appear in the evidence file."""
+        repo = self._root(tmp_path / "repo")
+        outside = self._outside(tmp_path)
+        path_marker = "PATH_CONTENT_SECRET"
+        command_marker = "COMMAND_TEXT_SECRET"
+        guard_paths_module.evaluate_tool_request(
+            {
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": str(outside / "x.py"),
+                    "content": path_marker,
+                },
+            },
+            {},
+            repo_root=repo,
+        )
+        guard_paths_module.evaluate_tool_request(
+            {
+                "tool_name": "Bash",
+                "tool_input": {"command": f"rm -rf / {command_marker}"},
+            },
+            {},
+            repo_root=repo,
+        )
+        logged = self._log(repo).read_text(encoding="utf-8")
+        assert path_marker not in logged
+        assert command_marker not in logged
+
+    def test_c04_allowed_write_and_command_do_not_create_log(self, tmp_path):
+        """Allowed operations return zero and leave no security log."""
+        repo = self._root(tmp_path / "repo")
+        write_rc, write_reason = guard_paths_module.evaluate_tool_request(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(repo / "src" / "main.py")},
+            },
+            {},
+            repo_root=repo,
+        )
+        command_rc, command_reason = guard_paths_module.evaluate_tool_request(
+            {"tool_name": "Bash", "tool_input": {"command": "echo allowed"}},
+            {},
+            repo_root=repo,
+        )
+        assert (write_rc, write_reason) == (0, None)
+        assert (command_rc, command_reason) == (0, None)
+        assert not self._log(repo).exists()
+
+    @pytest.mark.parametrize(
+        "payload, config",
+        [
+            (
+                {"tool_name": "Write", "tool_input": {"file_path": "OUTSIDE"}},
+                {},
+            ),
+            (
+                {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}},
+                {},
+            ),
+            (
+                {"tool_name": "Write", "tool_input": {}},
+                {"strictness_profile": "x", "profiles": {}},
+            ),
+        ],
+        ids=["path", "command", "profile"],
+    )
+    def test_c05a_logging_failure_never_changes_block(
+        self, tmp_path, monkeypatch, payload, config
+    ):
+        """Logger failures are contained for all three denial branches."""
+        repo = self._root(tmp_path / "repo")
+        if payload["tool_input"].get("file_path") == "OUTSIDE":
+            outside = self._outside(tmp_path)
+            payload = {
+                **payload,
+                "tool_input": {"file_path": str(outside / "x.py")},
+            }
+
+        def fail(_directory):
+            raise RuntimeError("logging failed")
+
+        monkeypatch.setattr(guard_paths_module, "_ensure_self_ignored", fail)
+        rc, _reason = guard_paths_module.evaluate_tool_request(
+            payload, config, repo_root=repo
+        )
+        assert rc == 2
+
+    def test_c05b_hint_failure_and_non_dict_payload_are_fail_closed(
+        self, tmp_path, monkeypatch
+    ):
+        """Hint failures preserve the exact block and invalid data stays blocked."""
+        repo = self._root(tmp_path / "repo")
+        outside = self._outside(tmp_path)
+        original = guard_paths_module._resolve_extra_root
+
+        def fail_without_path(root, path_obj=None):
+            if path_obj is None:
+                raise RuntimeError("hint failed")
+            return original(root, path_obj)
+
+        monkeypatch.setattr(
+            guard_paths_module, "_resolve_extra_root", fail_without_path
+        )
+        rc, reason = guard_paths_module.evaluate_tool_request(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(outside / "x.py")},
+            },
+            {},
+            repo_root=repo,
+        )
+        assert (rc, reason) == (2, "guard_paths: fuera del repo")
+
+        profile_rc, _ = guard_paths_module.evaluate_tool_request(
+            [],
+            {"strictness_profile": "x", "profiles": {}},
+            repo_root=repo,
+        )
+        assert profile_rc == 2
+
+    def test_c06_repository_log_is_ignored_and_self_ignore_is_preserved(
+        self, tmp_path, monkeypatch
+    ):
+        """The repository log is ignored without polluting runtime's top level."""
+        repo = self._root(tmp_path / "repo")
+        other = self._root(tmp_path / "other")
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        monkeypatch.chdir(other)
+        outside = self._outside(tmp_path)
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(outside / "x.py")},
+        }
+        guard_paths_module.evaluate_tool_request(payload, {}, repo_root=repo)
+        status = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "-c",
+                f"core.excludesFile={repo / 'missing-excludes'}",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert status.stdout == ""
+        runtime = repo / ".agent/runtime"
+        assert not any(path.is_file() for path in runtime.iterdir())
+        assert self._log(repo).exists()
+        assert not (other / ".agent/runtime").exists()
+
+        second = self._root(tmp_path / "second")
+        security = second / ".agent/runtime/security"
+        security.mkdir(parents=True)
+        (security / ".gitignore").write_bytes(b"foo")
+        guard_paths_module.evaluate_tool_request(
+            payload,
+            {},
+            repo_root=second,
+        )
+        assert (security / ".gitignore").read_bytes() == b"foo\n*\n"
+
+    def test_c07_explicit_log_path_does_not_create_repository_security_dir(
+        self, tmp_path, monkeypatch
+    ):
+        """An explicit logger override is used without repository gitignore work."""
+        repo = self._root(tmp_path / "repo")
+        outside = self._outside(tmp_path)
+        override = tmp_path / "override" / "events.jsonl"
+        monkeypatch.setattr(guard_paths_module, "SECURITY_LOG_PATH", override)
+        guard_paths_module.evaluate_tool_request(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(outside / "x.py")},
+            },
+            {},
+            repo_root=repo,
+        )
+        assert override.exists()
+        assert not (repo / ".agent/runtime/security").exists()
+
+    def test_c08_hint_names_only_the_authorized_roots(self, tmp_path, monkeypatch):
+        """Hints cover the evaluated root, env/link root and registered flight root."""
+        repo = self._root(tmp_path / "evaluated")
+        outside = self._outside(tmp_path)
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(outside / "x.py")},
+        }
+        _rc, only_root = guard_paths_module.evaluate_tool_request(
+            payload, {}, repo_root=repo
+        )
+        assert only_root == (
+            f"guard_paths: fuera del repo; raices autorizadas (entre otras): {repo}"
+        )
+
+        env_root = self._root(tmp_path / "env-root")
+        monkeypatch.setenv("AGENT_PROJECT_ROOT", str(env_root))
+        _rc, env_message = guard_paths_module.evaluate_tool_request(
+            payload, {}, repo_root=repo
+        )
+        assert str(repo) in env_message
+        assert str(env_root) in env_message
+
+        monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+        link_root = self._root(tmp_path / "link-root")
+        link = repo / ".agent/config/motor_destination_link.json"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.write_text(
+            json.dumps({"destination_root": str(link_root)}), encoding="utf-8"
+        )
+        _rc, link_message = guard_paths_module.evaluate_tool_request(
+            payload, {}, repo_root=repo
+        )
+        assert str(link_root) in link_message
+
+        _principal, worktree, destino, _flight = _flight_registration_topology(
+            tmp_path / "flight"
+        )
+        flight_outside = self._outside(tmp_path / "flight-outside", "outside")
+        _rc, flight_message = guard_paths_module.evaluate_tool_request(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(flight_outside / "x.py")},
+            },
+            {},
+            repo_root=worktree,
+        )
+        assert str(worktree) in flight_message
+        assert str(destino) in flight_message
+
+    def test_c09_invalid_or_present_env_blocks_link_hint(self, tmp_path, monkeypatch):
+        """A set environment value suppresses link and flight fallback hints."""
+        repo = self._root(tmp_path / "motor-root")
+        outside = self._outside(tmp_path, "unrelated-root")
+        link_root = self._root(tmp_path / "linked-root")
+        link = repo / ".agent/config/motor_destination_link.json"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.write_text(
+            json.dumps({"destination_root": str(link_root)}), encoding="utf-8"
+        )
+        payload = {
+            "tool_name": "Write",
+            "tool_input": {"file_path": str(outside / "x.py")},
+        }
+
+        env_root = self._root(tmp_path / "chosen-root")
+        monkeypatch.setenv("AGENT_PROJECT_ROOT", str(env_root))
+        _rc, env_message = guard_paths_module.evaluate_tool_request(
+            payload, {}, repo_root=repo
+        )
+        assert str(env_root) in env_message
+        assert str(link_root) not in env_message
+
+        monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path / "missing-root"))
+        _rc, invalid_message = guard_paths_module.evaluate_tool_request(
+            payload, {}, repo_root=repo
+        )
+        assert str(link_root) not in invalid_message
+
+        _principal, worktree, destino, _flight = _flight_registration_topology(
+            tmp_path / "flight"
+        )
+        flight_outside = self._outside(tmp_path, "flight-unrelated-root")
+        monkeypatch.setenv(
+            "AGENT_PROJECT_ROOT", str(tmp_path / "missing-flight-project")
+        )
+        flight_rc, flight_message = guard_paths_module.evaluate_tool_request(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(flight_outside / "x.py")},
+            },
+            {},
+            repo_root=worktree,
+        )
+        assert flight_rc == 2
+        assert str(destino) not in flight_message
+
+    def test_c10_block_messages_remain_exact(self, tmp_path):
+        """Non-outside denial messages stay byte-for-byte unchanged."""
+        repo = self._root(tmp_path / "repo")
+        path_rc, path_message = guard_paths_module.evaluate_tool_request(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(repo / ".env")},
+            },
+            {},
+            repo_root=repo,
+        )
+        profile_rc, profile_message = guard_paths_module.evaluate_tool_request(
+            {"tool_name": "Write", "tool_input": {}},
+            {"strictness_profile": "x", "profiles": {}},
+            repo_root=repo,
+        )
+        command_rc, command_message = guard_paths_module.evaluate_tool_request(
+            {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}},
+            {},
+            repo_root=repo,
+        )
+        assert (path_rc, path_message) == (2, "guard_paths: archivo protegido: .env")
+        assert (profile_rc, profile_message) == (
+            2,
+            "guard_paths: perfil 'x' no encontrado en profiles - config invalida",
+        )
+        assert (command_rc, command_message) == (
+            2,
+            r"guard_paths: comando destructivo bloqueado: rm\s+-rf\s+/",
+        )
