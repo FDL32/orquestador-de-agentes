@@ -11,6 +11,7 @@ After: Reports pass/fail per test case.
 from pathlib import Path
 
 import pytest
+import scripts.validate_contract_formation as _validator
 from scripts.validate_contract_formation import (
     TICKET_REQUIRED,
     VResult,
@@ -758,7 +759,9 @@ class TestNewRequiredTicketFields:
 
     def test_complete_ticket_passes(self, tmp_path):
         res = VResult()
-        f = self._write(tmp_path, _COMPLETE_TICKET)
+        sample_sha = next(iter(_real_archive_shas().values()))
+        content = _COMPLETE_TICKET.replace("2844b3a", sample_sha)
+        f = self._write(tmp_path, content)
         validate_ticket_contracts(str(f), res)
         assert res.ok, (
             f"complete ticket must pass, got {[e.field_ for e in res.errors]}"
@@ -1017,9 +1020,9 @@ class TestFrozenMemoryConsultation055e:
         assert any("memory_matrix" in e for e in errors), errors
 
     def test_frozen_con_matriz_y_hash_valido_pasa(self, tmp_path):
-        errors = _errors_for(
-            tmp_path, _ticket_block("WOT-2026-900v", "frozen", _MATRIX_OK)
-        )
+        sample_sha = next(iter(_real_archive_shas().values()))
+        matrix = _MATRIX_OK.replace("2844b3a", sample_sha)
+        errors = _errors_for(tmp_path, _ticket_block("WOT-2026-900v", "frozen", matrix))
         assert errors == [], errors
 
     def test_frozen_con_hash_truncado_es_error(self, tmp_path):
@@ -1061,38 +1064,82 @@ class TestFrozenMemoryConsultation055e:
 
 
 def _real_archive_shas():
-    """Return a dict mapping filename -> short sha for real archives, or empty
-    dict if the motor archive is not accessible."""
+    """Before: locate the current motor archive and its validator module.
+
+    During: read the current Git commit and the latest archive commit per file.
+    After: return twelve-character archive SHAs or skip without Git history.
+    """
     import subprocess
     from pathlib import Path
 
-    motor = (
-        Path(__file__).resolve().parents[2]
-        / ".."
-        / ".."
-        / ".."
-        / "orquestador_de_agentes_dev_wt_loteM_grupoD"
+    motor = Path(__file__).resolve().parents[2]
+    validator_file = Path(_validator.__file__).resolve()
+    assert validator_file.is_relative_to(motor), (
+        f"validator is outside the expected motor root: {validator_file}"
     )
-    if not motor.exists():
-        return {}
     archive_dir = motor / ".agent" / "runtime" / "memory" / "archive"
-    if not archive_dir.is_dir():
-        return {}
     result = {}
-    for f in archive_dir.glob("observations.*.jsonl"):
-        try:
-            rel = f.relative_to(motor)
-            out = subprocess.run(
-                ["git", "-C", str(motor), "log", "-1", "--format=%H", "--", str(rel)],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if out.returncode == 0 and out.stdout.strip():
-                result[f.name] = out.stdout.strip()[:12]
-        except Exception:  # noqa: S110,PERF203
-            pass
+    try:
+        history = subprocess.run(
+            ["git", "-C", str(motor), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except FileNotFoundError:
+        pytest.skip("git is not available")
+    if history.returncode != 0:
+        pytest.skip("the motor has no accessible Git history")
+
+    for archive_file in archive_dir.glob("observations.*.jsonl"):
+        relative = archive_file.relative_to(motor)
+        output = subprocess.run(
+            ["git", "-C", str(motor), "log", "-1", "--format=%H", "--", str(relative)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if output.returncode == 0 and output.stdout.strip():
+            result[archive_file.name] = output.stdout.strip()[:12]
+    assert result, "Git history has no archive SHA"
     return result
+
+
+def test_real_archive_shas_handles_git_history_outcomes(monkeypatch):
+    """Before: replace Git calls with controlled history outcomes.
+
+    During: require skips only for missing or failed Git history and a red
+        assertion for successful Git calls with empty archive output.
+    After: verify that empty history cannot silently pass or skip.
+    """
+    import subprocess
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=""),
+    )
+    with pytest.raises(pytest.skip.Exception):
+        _real_archive_shas()
+
+    def missing_git(*args, **kwargs):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(subprocess, "run", missing_git)
+    with pytest.raises(pytest.skip.Exception):
+        _real_archive_shas()
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=""),
+    )
+    try:
+        with pytest.raises(AssertionError):
+            _real_archive_shas()
+    except pytest.skip.Exception as exc:
+        pytest.fail(f"empty Git output must fail instead of skip: {exc}")
 
 
 class TestFrozenMemoryArchiveHashReal(TestFrozenMemoryConsultation055e):
@@ -1118,16 +1165,12 @@ class TestFrozenMemoryArchiveHashReal(TestFrozenMemoryConsultation055e):
         assert any("memory_archive_hash" in e for e in errors), errors
 
     def test_frozen_con_hash_real_pasa(self, tmp_path):
-        """MUTACION: un hash real del archive -> VERDE (control negativo).
+        """A real archive hash is accepted by the frozen ticket validator.
 
-        Se usa un SHA real de los archives del motor (resuelto via git log).
-        Si el motor no tiene git accesible, el test se salta (WARN declarado).
+        The SHA comes from Git history in the current motor. Missing Git
+        history is skipped by the helper with an explicit reason.
         """
         shas = _real_archive_shas()
-        if not shas:
-            assert True  # WARN: motor sin git accesible, test no bloqueante
-            return
-        # usar el primer sha disponible
         sample_name, sample_sha = next(iter(shas.items()))
         matrix = (
             f"\n| DoD-item | consulta | hits | conclusion |\n"

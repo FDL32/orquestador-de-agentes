@@ -782,10 +782,6 @@ allowlist:
     match: "\"python C:/Users/principal/scripts/run_pytest_safe.py\""
     needle: user_profile_root
     reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
-  - file: "tests/unit/test_validate_contract_formation.py"
-    match: "/ \"orquestador_de_agentes_dev_wt_loteM_grupoD\""
-    needle: worktree_dev
-    reason: "deuda declarada: ruta/nombre de maquina preexistente en fixture o test, limpieza propuesta como follow-up, WOT-2026-070n"
   - file: "tests/unit/test_verify_user_authorization.py"
     match: "path = Path(raw) if raw else Path(r\"C:\\Users\\fdl\\.t3\\userdata\\statev2.sqlite\")"
     needle: user_profile_root
