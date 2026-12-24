@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Check that all declared deliverables in work_plan.md exist on disk.
 
-Exits 0 if all exist, 1 if any are missing.
+Exits 0 if all exist, 1 if any are missing, and 2 if a derived root is launched
+outside the script tree or a declared root is not a directory.
 
 WP-2026-122: Uses runtime.project_root for dynamic project root resolution.
 """
@@ -351,15 +352,18 @@ def extract_paths_from_work_plan(content: str) -> set[Path]:
     return paths
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:  # noqa: C901
     """Check deliverables selected by the current project/work-plan context.
 
     Before: The default project root and work plan are resolved at import time,
         and callers may invoke ``main()`` without arguments.
     During: Parses optional explicit work-plan and project-root overrides while
         retaining the import-time defaults for the no-flag invocation.
-    After: Returns the same content-verdict codes as the legacy invocation;
-        ``--help`` is handled by argparse before any work-plan inspection.
+    After: Returns 0 when all deliverables exist or no plan is present, 1 when
+        any deliverable is missing, and 2 when a derived root (without
+        --project-root, AGENT_PROJECT_ROOT, or TEST_PROJECT_ROOT) is launched
+        outside the script tree, or when a declared root is not a directory;
+        ``--help`` is handled by argparse before inspection.
     """
     global PROJECT_ROOT
 
@@ -384,6 +388,32 @@ def main(argv: list[str] | None = None) -> int:
         project_root = args.project_root.expanduser().resolve()
         PROJECT_ROOT = project_root
         work_plan = project_root / ".agent" / "collaboration" / "work_plan.md"
+
+    root_is_derived = (
+        args.project_root is None
+        and not os.environ.get("AGENT_PROJECT_ROOT", "").strip()
+        and "TEST_PROJECT_ROOT" not in os.environ
+    )
+    if root_is_derived:
+        cwd = Path.cwd().resolve()
+        if (
+            cwd != _PROJECT_ROOT_BOOTSTRAP
+            and _PROJECT_ROOT_BOOTSTRAP not in cwd.parents
+        ):
+            print(
+                f"[check-deliverables] NO MEDIBLE: raiz derivada {project_root}, "
+                f"lanzado desde {cwd}; indica el proyecto con --project-root o "
+                "AGENT_PROJECT_ROOT",
+                file=sys.stderr,
+            )
+            return 2
+    elif not project_root.is_dir():
+        print(
+            "[check-deliverables] NO MEDIBLE: la raiz declarada no es un "
+            f"directorio: {project_root}",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.work_plan is not None:
         work_plan = args.work_plan.expanduser().resolve()
