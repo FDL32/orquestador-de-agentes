@@ -467,6 +467,11 @@ def _header(tool_name: str, tool_input: object) -> tuple[str, str, str | None] |
     return None
 
 
+def _is_usable_thread_id(thread_id: object) -> bool:
+    """Return whether thread_id can name a thread: a non-blank string."""
+    return isinstance(thread_id, str) and bool(thread_id.strip())
+
+
 def _registry_entry(flight: Path, thread_id: object) -> tuple[dict | None, bool]:
     """Return the alta row and whether an existing registry is unreadable."""
     path = flight / "session_registry.json"
@@ -481,6 +486,8 @@ def _registry_entry(flight: Path, thread_id: object) -> tuple[dict | None, bool]
             return None, True
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
         return None, True
+    if not _is_usable_thread_id(thread_id):
+        return None, False
     return next(
         (item for item in sessions if item.get("threadId") == thread_id), None
     ), False
@@ -1074,6 +1081,14 @@ def _main_impl() -> int:  # noqa: C901
             )
         except ValueError:
             return _inactive("registro de alta ilegible")
+        if not _is_usable_thread_id(payload.get("tool_input", {}).get("threadId")):
+            return _reject_cell_without_receipt(
+                "threadId ausente o no utilizable en t3_thread_configure; repite la "
+                "llamada con el de tu hilo (campo parentThreadId de "
+                "orchestrator_capabilities)",
+                "configurar el modelo",
+                target["model"],
+            )
     elif is_cell:
         if header is None:
             return _reject_cell_metadata(

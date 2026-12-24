@@ -111,6 +111,42 @@ def _payload(model: str) -> dict:
     }
 
 
+def _foreign_row_tree_183m(tmp_path: Path) -> Path:
+    """Before: parte de un vuelo temporal. During: añade un alta ajena. After: devuelve el árbol preparado."""
+    tree = _tree(tmp_path, model="synthetic-183m", levels=["base"])
+    config_path = tree / ".agent" / "config" / "agents.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["ensemble_registry"]["backend_keys"]["BA_TEST"]["familia"] = "opencode"
+    config["asignaciones"] = {
+        "im.revisor": {"candidatos": [{"backend_key": "BA_TEST"}]}
+    }
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    _flight(
+        tree,
+        json.dumps(
+            {
+                "sessions": [
+                    {
+                        "role": "implantacion",
+                        "status": "COMPLETED",
+                        "celda_asignacion": {
+                            "resolucion": {
+                                "puestos": {"im.builder": {"familia": "codex"}}
+                            }
+                        },
+                    },
+                    {
+                        "role": "triaje",
+                        "threadId": "thread-183m-own",
+                        "status": "ACTIVE",
+                    },
+                ]
+            }
+        ),
+    )
+    return tree
+
+
 def _expected_lens_pair(document, author_family):
     """Derive the first two eligible lens families from the live declaration.
 
@@ -230,8 +266,47 @@ def test_configure_corrupt_flight_registry_is_inactive(tmp_path):
 def test_configure_missing_flight_registry_is_ordinary_allow(tmp_path):
     tree = _tree(tmp_path, model="opencode-go/base-model", levels=["base"])
     _flight(tree)
-    result = _run(_payload("opencode-go/base-model"), tree)
+    payload = _payload("opencode-go/base-model")
+    payload["tool_input"]["threadId"] = "thread-183m-missing-registry"
+    result = _run(payload, tree)
     assert result.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "tool_fields",
+    [{}, {"threadId": None}, {"threadId": ""}, {"threadId": "  "}, {"threadId": 7}],
+    ids=["ausente", "null", "vacio", "espacios", "numero"],
+)
+def test_183m_modelo_sin_thread_id_utilizable_se_rechaza(tmp_path, tool_fields):
+    tree = _foreign_row_tree_183m(tmp_path)
+    payload = _payload("synthetic-183m")
+    payload["tool_input"].update(tool_fields)
+    result = _run(payload, tree)
+    assert result.returncode == 2, result.stderr
+    output = result.stdout + result.stderr
+    assert "threadId" in output
+    assert "parentThreadId" in output
+    assert "orchestrator_capabilities" in output
+
+
+def test_183m_consulta_sin_modelo_no_hereda_alta_ajena(tmp_path):
+    tree = _foreign_row_tree_183m(tmp_path)
+    result = _run({"tool_name": TOOL, "tool_input": {}}, tree)
+    assert result.returncode == 0
+
+
+@pytest.mark.parametrize("with_model", [True, False], ids=["con_modelo", "sin_modelo"])
+def test_183m_registro_ilegible_sin_thread_id_sigue_inactivo(tmp_path, with_model):
+    tree = _tree(tmp_path, model="synthetic-183m", levels=["base"])
+    _flight(tree, "{corrupt")
+    payload = (
+        _payload("synthetic-183m")
+        if with_model
+        else {"tool_name": TOOL, "tool_input": {}}
+    )
+    result = _run(payload, tree)
+    assert result.returncode == 2
+    assert "registro de alta ilegible" in result.stdout + result.stderr
 
 
 def _configure_alta(
