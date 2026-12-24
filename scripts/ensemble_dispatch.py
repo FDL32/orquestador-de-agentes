@@ -304,6 +304,8 @@ SCORECARD_FIELDS = [
     # al perfil realmente ejecutado.
     "requested_profile",
     "requested_backend_key",
+    # WOT-2026-580c: distingue rondas de ficha de revisiones de codigo.
+    "objeto",
 ]
 
 _LEVEL_ORDER = {"base": 0, "medio": 1, "alto": 2, "premium": 3}

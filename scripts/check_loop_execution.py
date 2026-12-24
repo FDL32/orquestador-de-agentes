@@ -1743,6 +1743,9 @@ def structurally_valid_rounds(
         # excluye POR TIPO, antes (no en vez de) del filtro de nonce.
         if row.get("task_type") == "exploracion":
             continue
+        # Las fichas no acreditan codigo; se mira objeto, no task_type, para conservar historicas.
+        if row.get("objeto") == "ficha":
+            continue
         if row.get("commit_sha") != commit_sha:
             continue
         bk = row.get("backend_key")
@@ -1961,7 +1964,8 @@ def orphan_nonces(
     work was done and lost without detection.
 
     Returns a list of dicts with nonce, loop_id, and issued_before_ts for each
-    orphan. Empty list means all emitted nonces have at least one round.
+    orphan. Empty list means all emitted nonces have at least one round; una
+    fila de ficha del mismo commit y nonce es una excepcion no huerfana.
     """
     valid_nonces = _valid_nonces_for(emitted, commit_sha, loop_id)
     if not valid_nonces:
@@ -1976,9 +1980,20 @@ def orphan_nonces(
         if nonce:
             rounds_with_nonce.add(nonce)
 
+    ficha_nonces = {
+        row.get("challenge_nonce")
+        for row in scorecard_rows
+        if (
+            row.get("event") == "ronda"
+            and row.get("commit_sha") == commit_sha
+            and row.get("objeto") == "ficha"
+            and row.get("challenge_nonce")
+        )
+    }
+
     orphans = []
     for nonce, ts in valid_nonces.items():
-        if nonce not in rounds_with_nonce:
+        if nonce not in rounds_with_nonce and nonce not in ficha_nonces:
             # Find the loop_id from the emitted record
             emitted_loop = None
             for row in emitted:

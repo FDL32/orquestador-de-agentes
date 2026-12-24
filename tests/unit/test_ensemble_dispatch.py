@@ -896,6 +896,7 @@ def test_scorecard_fields_prefix_is_frozen():
         "procedencia_stall",
         "requested_profile",
         "requested_backend_key",
+        "objeto",
     ], "los campos nuevos deben ir DESPUES del prefijo frozen (D1)"
     # WOT-2026-037b review (mimo lens): append_scorecard normaliza via
     # {k: row.get(k) for k in SCORECARD_FIELDS}; una clave DUPLICADA se

@@ -5310,3 +5310,80 @@ def _eq_audit(repo_root, dest, sha, **kw):
         git_root=repo_root,
         **kw,
     )[0]
+
+
+def test_580c_c04_orphan_nonces_exige_las_tres_cosas() -> None:
+    """Before: un nonce puede tener rondas de ficha completas o incompletas.
+    During: cambia por separado evento, commit y objeto de cada fila candidata.
+    After: solo la fila con las tres cosas evita el diagnostico de huerfano.
+    """
+    emitted = [_emitted(nonce="N-FICHA", commit="abc")]
+    ficha = {
+        "event": "ronda",
+        "commit_sha": "abc",
+        "objeto": "ficha",
+        "challenge_nonce": "N-FICHA",
+    }
+    assert cle.orphan_nonces([ficha], emitted, commit_sha="abc") == []
+    assert cle.orphan_nonces([], emitted, commit_sha="abc")
+    assert cle.orphan_nonces(
+        [{**ficha, "commit_sha": "otro"}], emitted, commit_sha="abc"
+    )
+    assert cle.orphan_nonces(
+        [{**ficha, "event": "otro-evento"}], emitted, commit_sha="abc"
+    )
+    assert cle.orphan_nonces(
+        [{key: value for key, value in ficha.items() if key != "objeto"}],
+        emitted,
+        commit_sha="abc",
+    )
+
+
+def test_580c_c05_equivalencia_no_recupera_rondas_de_ficha(_eq_repo, tmp_path) -> None:
+    """Before: el checkout equivalente solo tiene rondas marcadas como ficha.
+    During: audita primero esa evidencia y despues anade una ronda de codigo.
+    After: la ficha no recupera equivalencia; la ronda de codigo si la acredita.
+    """
+    rows = _eq_rows(_eq_repo.sha["S"], "BA03", "BA07", objeto="ficha")
+    emitted = [_eq_emit(_eq_repo.sha["S"])]
+    destination = _eq_dest(tmp_path, rows, emitted)
+    first = _eq_audit(_eq_repo.root, destination, _eq_repo.sha["T"])
+    assert first["ok"] is False
+
+    code_nonce = "N-CODE"
+    with (destination / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl").open(
+        "a", encoding="ascii"
+    ) as handle:
+        handle.write(
+            "".join(
+                json.dumps(row, ensure_ascii=True) + "\n"
+                for row in _eq_rows(_eq_repo.sha["S"], "BA03", "BA07", nonce=code_nonce)
+            )
+        )
+    with (
+        destination / ".agent" / "runtime" / "ensemble" / "emitted_nonces.jsonl"
+    ).open("a", encoding="ascii") as handle:
+        handle.write(
+            json.dumps(_eq_emit(_eq_repo.sha["S"], nonce=code_nonce), ensure_ascii=True)
+            + "\n"
+        )
+    second = _eq_audit(_eq_repo.root, destination, _eq_repo.sha["T"])
+    assert second["ok"] is True
+    assert len(second["equivalentes"]) == 1
+
+
+def test_580c_c06_contract_audit_sin_objeto_sigue_acreditando() -> None:
+    """Before: dos filas contract-audit difieren solo en el nuevo objeto.
+    During: pasa ambas por el filtro estructural con el mismo nonce emitido.
+    After: la fila historica cuenta y la fila marcada como ficha queda fuera.
+    """
+    emitted = [_emitted(nonce="N-CONTRACT", commit="abc")]
+    historical = {
+        **_ronda("BA11", nonce="N-CONTRACT", commit="abc"),
+        "task_type": "contract-audit",
+    }
+    ficha = {**historical, "objeto": "ficha"}
+    assert (
+        len(cle.structurally_valid_rounds([historical], emitted, commit_sha="abc")) == 1
+    )
+    assert cle.structurally_valid_rounds([ficha], emitted, commit_sha="abc") == []

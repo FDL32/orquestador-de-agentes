@@ -65,6 +65,7 @@ def _record_command(
     output: Path,
     *,
     commit: str = COMMIT,
+    ticket: str = "WOT-2026-143e",
     nonce: str = "nonce-143e",
     candidato: str = "BA273",
     veredicto: str = "APPROVE",
@@ -81,7 +82,7 @@ def _record_command(
         "--project-root",
         str(project_root),
         "--ticket",
-        "WOT-2026-143e",
+        ticket,
         "--commit-sha",
         commit,
         "--loop-id",
@@ -123,6 +124,7 @@ def _run(
     output: Path,
     *,
     commit: str = COMMIT,
+    ticket: str = "WOT-2026-143e",
     nonce: str = "nonce-143e",
     candidato: str = "BA273",
     veredicto: str = "APPROVE",
@@ -139,6 +141,7 @@ def _run(
             project_root,
             output,
             commit=commit,
+            ticket=ticket,
             nonce=nonce,
             candidato=candidato,
             veredicto=veredicto,
@@ -527,6 +530,259 @@ def _read_rows(project_root: Path) -> list[dict]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _git_destination(root: Path, subject: str) -> str:
+    """Before: `root` es una carpeta temporal vacia y `subject` el asunto deseado.
+    During: crea un repositorio y un commit con identidad local por comando.
+    After: devuelve el SHA40 del commit sin tocar la configuracion global de Git.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / "payload.txt").write_text("contenido\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "payload.txt"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=580c",
+            "-c",
+            "user.email=580c@example.invalid",
+            "commit",
+            "-qm",
+            subject,
+        ],
+        check=True,
+    )
+    return subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _audit_record(project_root: Path, commit_sha: str) -> dict:
+    """Before: el destino contiene rondas y nonces persistidos para `commit_sha`.
+    During: ejecuta la auditoria canonica con fase y autoridad del registrador.
+    After: devuelve el veredicto de ese commit.
+    """
+    return cle.audit(
+        project_root,
+        commit_shas=[commit_sha],
+        phase="MANAGER_REVIEW",
+        delivery_authority="repo_motor",
+        git_root=project_root,
+    )[0]
+
+
+def _record_round(
+    project_root: Path,
+    commit_sha: str,
+    ticket: str,
+    candidatos: tuple[str, ...],
+    nonce: str,
+) -> list[subprocess.CompletedProcess[str]]:
+    """Before: el destino tiene un commit y candidatos del panel.
+    During: emite un nonce y registra con el mismo nonce todas las lentes de la ronda.
+    After: devuelve los resultados observables de cada registro APPROVE.
+    """
+    _emit(project_root, commit=commit_sha, nonce=nonce)
+    results = []
+    for index, candidato in enumerate(candidatos, start=1):
+        output = project_root / f"{nonce}-{index}.txt"
+        output.write_text(_substantive_output(nonce), encoding="utf-8")
+        results.append(
+            _run(
+                project_root,
+                output,
+                commit=commit_sha,
+                ticket=ticket,
+                nonce=nonce,
+                candidato=candidato,
+            )
+        )
+    return results
+
+
+def test_580c_c01_ficha_ajena_no_acredita(tmp_path: Path) -> None:
+    """Before: el asunto del commit pertenece a una ficha distinta.
+    During: registra dos lentes APPROVE con el ticket ajeno y observa sus avisos.
+    After: las filas son de ficha y la auditoria no acredita ninguna lente.
+    """
+    destination = tmp_path / "destination"
+    subject = "WOT-2026-701a: codigo"
+    commit_sha = _git_destination(destination, subject)
+    second_key = _distinct_registered_lens_key(rtl._load_config())
+    results = _record_round(
+        destination,
+        commit_sha,
+        "WOT-2026-702a",
+        ("BA273", second_key),
+        "nonce-580c-c01",
+    )
+
+    expected = (
+        f"AVISO: ronda de FICHA: WOT-2026-702a no esta en el asunto de "
+        f"{commit_sha[:12]} ({subject}); no acredita el codigo de ese commit"
+    )
+    for result in results:
+        assert result.returncode == 0
+        assert expected in result.stdout
+        assert result.stdout.index(expected) < result.stdout.index("ronda registrada")
+    rows = _read_rows(destination)
+    assert [row["objeto"] for row in rows] == ["ficha", "ficha"]
+    assert [row["task_type"] for row in rows] == ["contract-audit", "contract-audit"]
+    verdict = _audit_record(destination, commit_sha)
+    assert verdict["ok"] is False
+    assert verdict["distinct_backends"] == []
+    assert verdict["orphan_nonces"] == []
+
+
+@pytest.mark.parametrize(
+    "subject,ticket,is_ficha",
+    [
+        ("WOT-2026-703a: codigo", "WOT-2026-703a", False),
+        ("WOT-2026-704a: codigo", "WOT-2026-704aR1", False),
+        ("WOT-2026-712: codigo", "WOT-2026-712R1", False),
+        ("WOT-2026-705a: codigo", "WOT-2026-705aa", True),
+        ("cambio sin identificador", "WOT-2026-706a", True),
+    ],
+)
+def test_580c_c02_clasifica_por_ticket_y_asunto(
+    tmp_path: Path, subject: str, ticket: str, is_ficha: bool
+) -> None:
+    """Before: el caso parametrizado combina asunto y forma del ticket.
+    During: registra dos lentes y comprueba la clasificacion persistida y visible.
+    After: los tickets de codigo acreditan dos lentes; los ajenos quedan como ficha.
+    """
+    destination = tmp_path / "destination"
+    commit_sha = _git_destination(destination, subject)
+    second_key = _distinct_registered_lens_key(rtl._load_config())
+    results = _record_round(
+        destination,
+        commit_sha,
+        ticket,
+        ("BA273", second_key),
+        "nonce-580c-c02",
+    )
+    rows = _read_rows(destination)
+    assert len(rows) == 2
+    if is_ficha:
+        assert all(row["objeto"] == "ficha" for row in rows)
+        assert all(row["task_type"] == "contract-audit" for row in rows)
+        assert all("AVISO: ronda de FICHA:" in result.stdout for result in results)
+        verdict = _audit_record(destination, commit_sha)
+        assert verdict["ok"] is False
+        assert verdict["distinct_backends"] == []
+    else:
+        assert all(row["objeto"] is None for row in rows)
+        assert all(row["task_type"] == "code-review" for row in rows)
+        assert all("AVISO:" not in result.stdout for result in results)
+        verdict = _audit_record(destination, commit_sha)
+        assert verdict["ok"] is True
+        assert len(verdict["distinct_backends"]) == 2
+
+
+def test_580c_c03_no_clasificable_queda_como_hoy(tmp_path: Path) -> None:
+    """Before: hay un ticket no canonico y otro commit que no se puede resolver.
+    During: registra ambas rondas con dos lentes y conserva sus recibos de codigo.
+    After: el primero no avisa y el segundo solo avisa la falta de commit.
+    """
+    destination = tmp_path / "destination"
+    commit_sha = _git_destination(destination, "WOT-2026-707a: codigo")
+    second_key = _distinct_registered_lens_key(rtl._load_config())
+    real_results = _record_round(
+        destination,
+        commit_sha,
+        "RETRO-P13-CO-303",
+        ("BA273", second_key),
+        "nonce-580c-c03-real",
+    )
+    assert all(result.returncode == 0 for result in real_results)
+    assert all("AVISO:" not in result.stdout for result in real_results)
+    real_rows = _read_rows(destination)
+    assert all(row["objeto"] is None for row in real_rows)
+    assert _audit_record(destination, commit_sha)["ok"] is True
+
+    missing_sha = "a" * 40
+    missing_results = _record_round(
+        destination,
+        missing_sha,
+        "WOT-2026-707a",
+        ("BA273", second_key),
+        "nonce-580c-c03-missing",
+    )
+    assert all(result.returncode == 0 for result in missing_results)
+    assert all(
+        f"AVISO: commit {missing_sha[:12]} no resoluble; ronda registrada como de codigo"
+        in result.stdout
+        for result in missing_results
+    )
+    assert _read_rows(destination)[-1]["task_type"] == "code-review"
+    assert _audit_record(destination, missing_sha)["ok"] is True
+
+
+def test_580c_c04_ficha_y_codigo_conviven(tmp_path: Path) -> None:
+    """Before: dos lentes responden al mismo commit, una ajena y otra propia.
+    During: persiste primero la ronda de ficha y despues la ronda de codigo.
+    After: solo las dos lentes de codigo acreditan y ningun nonce queda huerfano.
+    """
+    destination = tmp_path / "destination"
+    subject = "WOT-2026-708a: codigo"
+    commit_sha = _git_destination(destination, subject)
+    second_key = _distinct_registered_lens_key(rtl._load_config())
+    ficha = _record_round(
+        destination,
+        commit_sha,
+        "WOT-2026-709a",
+        ("BA273", second_key),
+        "nonce-580c-c04-ficha",
+    )
+    codigo = _record_round(
+        destination,
+        commit_sha,
+        "WOT-2026-708a",
+        ("BA273", second_key),
+        "nonce-580c-c04-codigo",
+    )
+    assert all(result.returncode == 0 for result in ficha)
+    assert all(result.returncode == 0 for result in codigo)
+    verdict = _audit_record(destination, commit_sha)
+    assert verdict["ok"] is True
+    assert len(verdict["distinct_backends"]) == 2
+    assert verdict["orphan_nonces"] == []
+
+
+def test_580c_c02_motor_root_y_ids_raros(tmp_path: Path, monkeypatch) -> None:
+    """Before: el commit puede vivir en el motor o solo en el destino.
+    During: cambia el MOTOR_ROOT y prueba ambos lugares junto al ID corto raro.
+    After: resuelve cada commit sin reventar y clasifica el ID segun su asunto.
+    """
+    motor = tmp_path / "motor"
+    motor_sha = _git_destination(motor, "WOT-2026-710a: motor")
+    destination = tmp_path / "destination"
+    destination_sha = _git_destination(destination, "WOT-2026-711a: destino")
+    non_repo = tmp_path / "non-repo"
+    non_repo.mkdir()
+    monkeypatch.setattr(rtl, "MOTOR_ROOT", motor)
+
+    assert rtl._objeto_ronda(non_repo, "WOT-2026-710a", motor_sha) == (None, "")
+    assert rtl._objeto_ronda(destination, "WOT-2026-711a", destination_sha) == (
+        None,
+        "",
+    )
+    ficha, aviso = rtl._objeto_ronda(destination, "WOT-2026-a123", destination_sha)
+    assert ficha == "ficha"
+    assert "AVISO: ronda de FICHA: WOT-2026-a123" in aviso
+    rare_root = tmp_path / "rare"
+    rare_sha = _git_destination(rare_root, "WOT-2026-a123: raro")
+    assert rtl._objeto_ronda(rare_root, "WOT-2026-a123", rare_sha) == (
+        None,
+        "",
+    )
 
 
 def _record_args(project_root: Path, output: Path, nonce: str, candidato: str):

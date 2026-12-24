@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,8 +21,11 @@ if str(_AGENT_DIR) not in sys.path:
     sys.path.append(str(_AGENT_DIR))
 
 from agents_config import AgentsConfigError  # noqa: E402
+from bus.ticket_id import TICKET_ID_RE  # noqa: E402
 from scripts.check_loop_execution import (  # noqa: E402
     LEVEL_GATE_VERSION,
+    _read_commits,
+    _subject_mentions_ticket,
     effective_eligible,
     load_eligible_coverage,
 )
@@ -57,6 +61,63 @@ class UnreadableError(OSError):
     During: distingue falta de medibilidad de rechazo semántico.
     After: el CLI devuelve rc 2 sin escribir.
     """
+
+
+def _objeto_ronda(
+    project_root: Path, ticket: str, commit_sha: str
+) -> tuple[str | None, str]:
+    """Before: `ticket` y `commit_sha` identifican la ronda que se va a guardar.
+    During: si el ticket es canonico, compara su forma completa y la forma base
+        con el asunto, buscando primero en `MOTOR_ROOT` y luego en el destino.
+        Un ticket con sufijo `R1` cuenta como su ticket base, tambien en sus
+        rondas de ficha, a proposito.
+    After: devuelve `(None, "")` si el ticket no es canonico o aparece en el
+        asunto; `("ficha", aviso)` si el commit se lee y no lo lleva; o
+        `(None, aviso)` si el commit no se resuelve.
+    """
+    match = TICKET_ID_RE.match(ticket)
+    if match is None:
+        return None, ""
+
+    complete_id = match.group(0)
+    shortened_id = None
+    shortened_match = re.match(r"(?:WP|WT|[A-Z]{3})-\d{4}-\d+[a-z]*", complete_id)
+    if shortened_match is not None:
+        shortened_id = shortened_match.group(0)
+
+    commit_info = None
+    for root in (MOTOR_ROOT, project_root):
+        commits = _read_commits(root, [commit_sha])
+        if commit_sha in commits:
+            commit_info = commits[commit_sha]
+            break
+
+    sha12 = commit_sha[:12]
+    if commit_info is None:
+        return (
+            None,
+            f"AVISO: commit {sha12} no resoluble; ronda registrada como de codigo",
+        )
+
+    subject = commit_info[1]
+    if _subject_mentions_ticket(subject, complete_id) or (
+        shortened_id is not None and _subject_mentions_ticket(subject, shortened_id)
+    ):
+        return None, ""
+    return (
+        "ficha",
+        f"AVISO: ronda de FICHA: {ticket} no esta en el asunto de {sha12} ({subject}); "
+        "no acredita el codigo de ese commit",
+    )
+
+
+def _print_record_notice(aviso: str) -> None:
+    """Before: `aviso` es el texto opcional de clasificacion de la ronda.
+    During: imprime el aviso solo cuando existe.
+    After: no emite una linea vacia para rondas sin aviso.
+    """
+    if aviso:
+        print(aviso)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -316,12 +377,14 @@ def record(args: argparse.Namespace) -> int:
                 "la salida debe declarar la forma "
                 "VEREDICTO: <APPROVE|CHANGES|BLOQUEA>"
             )
+        objeto, aviso = _objeto_ronda(project_root, args.ticket, args.commit_sha)
         row = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "event": "ronda",
             "ticket": args.ticket,
             "rol": "challenger",
-            "task_type": "code-review",
+            "task_type": "contract-audit" if objeto == "ficha" else "code-review",
+            "objeto": objeto,
             "phase": "MANAGER_REVIEW",
             "loop_id": args.loop_id,
             "backend": info["backend"],
@@ -345,6 +408,7 @@ def record(args: argparse.Namespace) -> int:
     except (RecordError, KeyError, TypeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    _print_record_notice(aviso)
     print("ronda registrada")
     return 0
 
