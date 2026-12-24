@@ -17,6 +17,7 @@ After: imprime un plan JSON o aplica una mutacion durable frente a un crash del
     3 = gate operativo compartido por todo subcomando --apply;
     4 = conflicto de identidad; 5 = lock no disponible tras reintentos;
     6 = mutacion aplicada pero fallo un paso posterior al commit (cierre del ledger o liberacion del lock).
+    7 = registro ocupado: no se pudo reemplazar tras reintentos; la fila quedo en el libro.
 
 El snapshot de reconcile trae ``cuenta`` ya resuelta por quien lo genera (una
 sesion con acceso MCP); registry_ops no hace esa resolucion, solo consume el
@@ -102,6 +103,7 @@ RC_ROSTER_GATE = 3
 RC_CONFLICT = 4
 RC_LOCK = 5
 RC_LOCK_RELEASE = 6
+RC_REPLACE_BUSY = 7
 CUTOFF_DATE = "2026-11-10"  # espejo de check_cell_conformance.CUTOFF_DATE
 CANONICAL_ROLES = ("implantacion", "triaje", "orquestadora", "supervisora")
 TICKET_RE = re.compile(r"(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}", re.IGNORECASE)
@@ -113,6 +115,8 @@ _CELL_CHECKER = None
 _ASSIGNMENT_RESOLVER = None
 LOCK_ATTEMPTS = 20
 LOCK_DELAY_S = 0.05
+REPLACE_ATTEMPTS = 10
+REPLACE_DELAY_S = 0.05
 MUTABLE_FIELDS = (
     "status",
     "role",
@@ -394,6 +398,25 @@ class CommitFinalizeError(RegistryError):
             f"la mutacion SE APLICO y el registry quedo escrito, pero fallo el "
             f"{step}: {path} ({detail})",
             RC_LOCK_RELEASE,
+        )
+
+
+class RegistryReplaceError(RegistryError):
+    """El registry no pudo reemplazarse tras agotar los reintentos.
+
+    Before: el temporal contiene el registry nuevo y el reemplazo del destino
+        puede fallar por un ``PermissionError`` transitorio.
+    During: se agotan los intentos de reemplazo sin reescribir el temporal.
+    After: retorna rc 7 y deja claro que la fila y la rotacion ya quedaron
+        escritas, mientras el registry no cambio y repetir es seguro.
+    """
+
+    def __init__(self, path, attempts, reason):
+        super().__init__(
+            f"el registro no se pudo reemplazar tras {attempts} intentos: {path} "
+            f"({type(reason).__name__}: {reason}); la fila quedo en el libro, "
+            "el registro no cambio y repetir es seguro: dejara una segunda fila",
+            RC_REPLACE_BUSY,
         )
 
 
@@ -940,9 +963,11 @@ def _write_registry(path, data):
 
     Before: ``data`` es un diccionario serializable y ``path`` es el destino.
     During: escribe ``<suffix>.tmp`` con JSON UTF-8 y newline LF, hace flush y
-        fsync del fichero temporal, y despues lo reemplaza.
+        fsync del fichero temporal, y reintenta el reemplazo ante
+        ``PermissionError``.
     After: ``path`` contiene el JSON nuevo; limpia el temporal si falla I/O.
-        El fsync cubre solo el fichero, no el directorio contenedor.
+        Si se agotan los reintentos, retorna rc 7 y el temporal se limpia. El
+        fsync cubre solo el fichero, no el directorio contenedor.
     """
     tmp = path.with_suffix(path.suffix + ".tmp")
     try:
@@ -951,7 +976,18 @@ def _write_registry(path, data):
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        tmp.replace(path)
+        for attempt in range(REPLACE_ATTEMPTS):
+            try:
+                tmp.replace(path)
+                break
+            except PermissionError as exc:
+                if attempt + 1 == REPLACE_ATTEMPTS:
+                    raise RegistryReplaceError(path, REPLACE_ATTEMPTS, exc) from exc
+                time.sleep(REPLACE_DELAY_S)
+    except RegistryReplaceError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
     except OSError:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -980,7 +1016,9 @@ def _apply_change(
         newline antes de que falle la validacion.
         Si falla _write_registry despues del append y la rotacion, queda la fila
         y la rotacion sin escritura final correspondiente (sobre-auditoria doble,
-        direccion segura, preferible a escribir sin rastro).
+        direccion segura, preferible a escribir sin rastro). Un
+        ``PermissionError`` del replace se reintenta; al agotarse, retorna rc 7
+        y conserva la fila y la rotacion con el registry sin cambiar.
         Tras ``lock.committed`` cualquier fallo (cierre del ledger o liberacion
         del lock) retorna rc 6 con mensaje que nombra el paso y la causa, porque
         la mutacion SI se aplico. Los fallos anteriores al commit conservan su
@@ -2533,12 +2571,14 @@ def main(argv=None):
     Before: ``argv`` contiene un subcomando y ``--registry`` explicito.
     During: exige roster para apply, resuelve el ledger por defecto y despacha
         alta, asiento, nota o reconcile.
-    After: retorna exactamente uno de los seis codigos documentados; imprime
+    After: retorna exactamente uno de los siete codigos documentados; imprime
         los errores operativos en stderr. Args malformados para argparse terminan
         en SystemExit(2) emitido por argparse mismo, antes de este contrato; no
-        es uno de los seis codigos de arriba. El codigo 6 indica que la mutacion
+        es uno de los siete codigos de arriba. El codigo 6 indica que la mutacion
         se aplico y el registry quedo escrito, pero fallo un paso posterior al
         commit (cierre del ledger o liberacion del lock), nombrado en stderr.
+        El codigo 7 indica que el registry no cambio tras agotar reintentos de
+        reemplazo; la fila quedo en el libro y repetir es seguro.
     """
     args = _parser().parse_args(argv)
     if args.apply and not args.roster:

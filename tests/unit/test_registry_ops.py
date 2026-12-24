@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import json
 import os
@@ -7088,3 +7089,378 @@ def test_wot146n_alta_acepta_ticket_sin_letra(tmp_path, brief_ticket, rc_ok):
     assert (result.returncode == 0) is rc_ok, result.stdout + result.stderr
     if not rc_ok:
         assert "no coincide" in result.stdout + result.stderr
+
+
+def _183n_load_module(name):
+    """Carga una copia aislada de registry_ops para una prueba.
+
+    Before: ``SCRIPT`` apunta al modulo de produccion sin ejecutarlo como orden.
+    During: importa el fichero con ``importlib`` en el proceso de pytest.
+    After: devuelve el modulo cargado para aplicar monkeypatches locales.
+    """
+    spec = importlib.util.spec_from_file_location(name, SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _183n_alta_args(registry, ledger, roster):
+    """Construye los argumentos canonicos de la alta de IM-2.
+
+    Before: las tres rutas temporales existen o se crearan por la fixture.
+    During: compone la misma alta solicitada por el encargo.
+    After: devuelve una lista lista para ``module.main``.
+    """
+    return [
+        "alta",
+        "--code",
+        "IM-2",
+        "--role",
+        "orquestadora",
+        "--slot",
+        "slot-2",
+        "--thread-id",
+        "thread-2",
+        "--started",
+        "now",
+        "--status",
+        "ACTIVE",
+        "--by",
+        "b",
+        "--reason",
+        "r",
+        "--registry",
+        str(registry),
+        "--ledger",
+        str(ledger),
+        "--roster",
+        str(roster),
+        "--apply",
+    ]
+
+
+def _183n_patch_replace(monkeypatch, module, registry, failures, error, calls) -> None:
+    """Configura un replace controlado para una prueba aislada.
+
+    Before: ``registry`` existe y ``module.Path.replace`` es el metodo real.
+    During: falla solo el destino del registro el numero solicitado de veces y
+        registra cada llamada, dejando pasar la rotacion de copias.
+    After: el monkeypatch queda instalado hasta que pytest lo revierta.
+    """
+    real_replace = module.Path.replace
+    remaining = [failures]
+
+    def replace(self, target):
+        if str(target) == str(registry):
+            calls.append(1)
+            if len(calls) > 100:
+                raise AssertionError("reintento sin tope")
+            if remaining[0] == -1 or remaining[0] > 0:
+                if remaining[0] > 0:
+                    remaining[0] -= 1
+                raise error
+        return real_replace(self, target)
+
+    monkeypatch.setattr(module.Path, "replace", replace)
+
+
+def test_183n_transient_replace_failure_does_not_fail_alta(
+    tmp_path, monkeypatch
+) -> None:
+    """Reintenta un replace ocupado y completa una alta.
+
+    Before: el registry contiene IM-1 y el replace del registro fallara una vez.
+    During: ejecuta ``alta`` con ``--apply`` en rutas temporales y captura las
+        esperas sin dormir.
+    After: retorna rc 0, conserva ambas sesiones, una fila y ningun temporal.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, [session()])
+    write_roster(roster)
+    module = _183n_load_module("registry_ops_183n_transient_alta")
+    calls = []
+    waits = []
+    _183n_patch_replace(
+        monkeypatch, module, registry, 1, PermissionError("registro ocupado"), calls
+    )
+    monkeypatch.setattr(module.time, "sleep", lambda delay: waits.append(delay))
+
+    result = module.main(_183n_alta_args(registry, ledger, roster))
+
+    assert result == 0
+    assert {row["code"] for row in json.loads(registry.read_text())["sessions"]} == {
+        "IM-1",
+        "IM-2",
+    }
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 1
+    assert waits == [module.REPLACE_DELAY_S]
+    assert not registry.with_name("registry.json.tmp").exists()
+
+
+def test_183n_exhausted_replace_returns_rc7_and_says_what_happened(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Expone rc 7 cuando el registro permanece ocupado.
+
+    Before: el registry contiene IM-1 y todos los reemplazos fallaran.
+    During: ejecuta ``alta`` con ``--apply`` sobre temporales y deja que main
+        convierta RegistryReplaceError en su codigo y diagnostico.
+    After: retorna rc 7, conserva el registro, la fila y el mensaje de reintento
+        seguro, sin dejar el temporal.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, [session()])
+    write_roster(roster)
+    before = registry.read_bytes()
+    module = _183n_load_module("registry_ops_183n_exhausted_alta")
+    calls = []
+    waits = []
+    _183n_patch_replace(
+        monkeypatch, module, registry, -1, PermissionError("registro ocupado"), calls
+    )
+    monkeypatch.setattr(module.time, "sleep", lambda delay: waits.append(delay))
+
+    result = module.main(_183n_alta_args(registry, ledger, roster))
+
+    stderr = capsys.readouterr().err
+    assert result == 7
+    assert registry.read_bytes() == before
+    assert not registry.with_name("registry.json.tmp").exists()
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 1
+    assert "la fila quedo en el libro" in stderr
+    assert "el registro no cambio" in stderr
+    assert "repetir es seguro" in stderr
+    assert "segunda fila" in stderr
+    assert len(calls) == module.REPLACE_ATTEMPTS
+    assert waits == [module.REPLACE_DELAY_S] * (module.REPLACE_ATTEMPTS - 1)
+
+
+def test_183n_replace_retry_is_bounded(tmp_path, monkeypatch) -> None:
+    """Limita el replace a los intentos contratados.
+
+    Before: el registro existe y el destino rechaza cada replace.
+    During: llama directamente a ``_write_registry`` con un payload nuevo y
+        captura RegistryReplaceError sin ejecutar una orden del modulo.
+    After: rc 7, exactamente diez llamadas, nueve esperas y ningun temporal.
+    """
+    registry = tmp_path / "registry.json"
+    write_registry(registry, [session()])
+    before = registry.read_bytes()
+    module = _183n_load_module("registry_ops_183n_bounded")
+    calls = []
+    waits = []
+    _183n_patch_replace(
+        monkeypatch, module, registry, -1, PermissionError("registro ocupado"), calls
+    )
+    monkeypatch.setattr(module.time, "sleep", lambda delay: waits.append(delay))
+
+    with pytest.raises(module.RegistryReplaceError) as caught:
+        module._write_registry(registry, {"sessions": [session("IM-2")]})
+
+    assert caught.value.code == 7
+    assert len(calls) == module.REPLACE_ATTEMPTS
+    assert waits == [module.REPLACE_DELAY_S] * (module.REPLACE_ATTEMPTS - 1)
+    assert not registry.with_name("registry.json.tmp").exists()
+    assert registry.read_bytes() == before
+
+
+def test_183n_other_oserror_is_not_retried(tmp_path, monkeypatch) -> None:
+    """No reintenta errores OSError distintos de PermissionError.
+
+    Before: el registro existe y replace lanzara ENOSPC.
+    During: ejecuta una alta aplicada con la ruta de reemplazo controlada.
+    After: retorna rc 2 con una sola llamada, sin espera ni temporal.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, [session()])
+    write_roster(roster)
+    before = registry.read_bytes()
+    module = _183n_load_module("registry_ops_183n_other_oserror")
+    calls = []
+    waits = []
+    _183n_patch_replace(
+        monkeypatch,
+        module,
+        registry,
+        -1,
+        OSError(errno.ENOSPC, "sin espacio"),
+        calls,
+    )
+    monkeypatch.setattr(module.time, "sleep", lambda delay: waits.append(delay))
+
+    result = module.main(_183n_alta_args(registry, ledger, roster))
+
+    assert result == 2
+    assert len(calls) == 1
+    assert waits == []
+    assert not registry.with_name("registry.json.tmp").exists()
+    assert registry.read_bytes() == before
+
+
+def test_183n_permission_error_before_replace_is_not_retried(
+    tmp_path, monkeypatch
+) -> None:
+    """No reintenta un PermissionError ocurrido en fsync.
+
+    Before: el temporal se podra abrir pero fsync lanzara PermissionError.
+    During: ejecuta una alta aplicada con fsync interceptado y replace contado.
+    After: retorna rc 2, no llama a replace, no espera y limpia el temporal.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, [session()])
+    write_roster(roster)
+    before = registry.read_bytes()
+    module = _183n_load_module("registry_ops_183n_fsync_permission")
+    calls = []
+    waits = []
+    _183n_patch_replace(
+        monkeypatch, module, registry, 0, PermissionError("no reemplazar"), calls
+    )
+
+    def failing_fsync(fd):
+        raise PermissionError("temporal bloqueado")
+
+    monkeypatch.setattr(module.os, "fsync", failing_fsync)
+    monkeypatch.setattr(module.time, "sleep", lambda delay: waits.append(delay))
+
+    result = module.main(_183n_alta_args(registry, ledger, roster))
+
+    assert result == 2
+    assert calls == []
+    assert waits == []
+    assert not registry.with_name("registry.json.tmp").exists()
+    assert registry.read_bytes() == before
+
+
+def test_183n_retries_do_not_repeat_row_or_rotation(tmp_path, monkeypatch) -> None:
+    """No duplica ledger ni rotacion al reintentar el replace.
+
+    Before: el registry tiene un backup previo y el replace fallara dos veces.
+    During: ejecuta una alta aplicada y cuenta las llamadas a la rotacion.
+    After: hay una fila, una rotacion, bak1 contiene el registry previo y bak2
+        conserva el backup anterior, sin bak3.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, [session()])
+    write_roster(roster)
+    before = registry.read_bytes()
+    bak1 = registry.with_name("registry.json.bak1")
+    bak2 = registry.with_name("registry.json.bak2")
+    bak3 = registry.with_name("registry.json.bak3")
+    bak1.write_bytes(b"previous-backup")
+    module = _183n_load_module("registry_ops_183n_no_duplicates")
+    calls = []
+    waits = []
+    rotations = []
+    _183n_patch_replace(
+        monkeypatch, module, registry, 2, PermissionError("registro ocupado"), calls
+    )
+    real_rotate = module._rotate_backups
+
+    def rotate(path, current):
+        rotations.append(1)
+        return real_rotate(path, current)
+
+    monkeypatch.setattr(module, "_rotate_backups", rotate)
+    monkeypatch.setattr(module.time, "sleep", lambda delay: waits.append(delay))
+
+    result = module.main(_183n_alta_args(registry, ledger, roster))
+
+    assert result == 0
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 1
+    assert rotations == [1]
+    assert bak1.read_bytes() == before
+    assert bak2.read_bytes() == b"previous-backup"
+    assert not bak3.exists()
+    assert waits == [module.REPLACE_DELAY_S, module.REPLACE_DELAY_S]
+
+
+def test_183n_replace_wait_is_shorter_than_lock_wait() -> None:
+    """Mantiene el backoff de replace por debajo del backoff del lock.
+
+    Before: el modulo define ambos pares de constantes.
+    During: compara las esperas maximas contratadas sin ejecutar I/O.
+    After: la espera total de replace es estrictamente menor.
+    """
+    module = _183n_load_module("registry_ops_183n_waits")
+
+    assert (module.REPLACE_ATTEMPTS - 1) * module.REPLACE_DELAY_S < (
+        module.LOCK_ATTEMPTS - 1
+    ) * module.LOCK_DELAY_S
+
+
+def test_183n_transient_replace_failure_does_not_fail_nota(
+    tmp_path, monkeypatch
+) -> None:
+    """Reintenta un replace ocupado y completa una nota.
+
+    Before: el registry contiene IM-1 y el replace fallara una vez.
+    During: ejecuta ``nota`` con ``--apply`` en rutas temporales y captura la
+        espera sin dormir.
+    After: retorna rc 0, conserva una fila y deja la nota escrita.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "ledger.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, [session()])
+    write_roster(roster)
+    module = _183n_load_module("registry_ops_183n_transient_nota")
+    calls = []
+    waits = []
+    _183n_patch_replace(
+        monkeypatch, module, registry, 1, PermissionError("registro ocupado"), calls
+    )
+    monkeypatch.setattr(module.time, "sleep", lambda delay: waits.append(delay))
+
+    result = module.main(
+        [
+            "nota",
+            "--code",
+            "IM-1",
+            "--nota",
+            "x",
+            "--by",
+            "b",
+            "--reason",
+            "r",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--roster",
+            str(roster),
+            "--apply",
+        ]
+    )
+
+    data = json.loads(registry.read_text(encoding="utf-8"))
+    assert result == 0
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 1
+    assert data["sessions"][0]["nota"] == "x"
+    assert waits == [module.REPLACE_DELAY_S]
+
+
+def test_183n_both_exit_code_lists_name_rc7() -> None:
+    """Documenta rc 7 en el modulo y en main.
+
+    Before: el modulo contiene la documentacion de codigos de salida.
+    During: carga el modulo y normaliza el docstring de main.
+    After: hay dos menciones de siete codigos, ninguna de seis y la frase rc 7.
+    """
+    module = _183n_load_module("registry_ops_183n_docstrings")
+
+    assert "7 = " in module.__doc__
+    main_doc = " ".join(module.main.__doc__.split())
+    assert main_doc.count("siete codigos") == 2
+    assert "seis codigos" not in main_doc
+    assert "El codigo 7 indica" in main_doc
