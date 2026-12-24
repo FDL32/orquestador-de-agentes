@@ -108,6 +108,28 @@ def _listed_ids(output: str) -> set[str]:
     }
 
 
+def _replace_once(text: str, old: str, new: str) -> str:
+    """Before: receive source text and an expected unique anchor.
+
+    During: assert the anchor occurs exactly once and replace that occurrence.
+    After: return the mutated source text or raise for an invalid anchor.
+    """
+    assert text.count(old) == 1, (
+        f"expected one anchor occurrence, got {text.count(old)}"
+    )
+    return text.replace(old, new)
+
+
+def test_replace_once_rejects_missing_anchor() -> None:
+    """Before: provide source text without the requested anchor.
+
+    During: call the exact-once replacement helper.
+    After: require an assertion failure for the absent anchor.
+    """
+    with pytest.raises(AssertionError):
+        _replace_once("present", "missing", "replacement")
+
+
 def test_d01_families_partition_counts_equal_universe(pyramid_fixture) -> None:
     root, entries = pyramid_fixture
     result = _run_cli(root, "--families")
@@ -257,10 +279,10 @@ def test_d11_mutants_make_reachability_red_and_fresh_copy_restores_green(
         target.write_bytes(source.read_bytes())
     loader_path = mutant / "bus" / "memory_loader.py"
     text = loader_path.read_text(encoding="utf-8")
-    text = text.replace(
+    text = _replace_once(
+        text,
         "if current and used + line_bytes > payload_budget:",
         "if False and current and used + line_bytes > payload_budget:",
-        1,
     )
     loader_path.write_text(text, encoding="utf-8")
     broken = _run_cli(
@@ -276,32 +298,59 @@ def test_d11_mutants_make_reachability_red_and_fresh_copy_restores_green(
     restored = _archive_copy(tmp_path / "restored")
     for relative in ("bus/memory_loader.py", "scripts/memory_context.py"):
         (restored / relative).write_bytes((ROOT / relative).read_bytes())
-    fresh = _run_cli(
-        root,
-        "--family",
-        family,
-        "--page",
-        "2",
-        cli=restored / "scripts" / "memory_context.py",
-    )
-    assert fresh.returncode == 0
+
+    def list_family_ids(cli: Path) -> set[str]:
+        """Before: receive one CLI copy for the target family.
+
+        During: collect every successful page by its ``pagina X de Y`` footer.
+        After: return the complete set of ids listed by the CLI.
+        """
+        ids: set[str] = set()
+        page = 1
+        while True:
+            result = _run_cli(
+                root,
+                "--family",
+                family,
+                "--page",
+                str(page),
+                cli=cli,
+            )
+            assert result.returncode == 0, result.stderr
+            ids.update(_listed_ids(result.stdout))
+            footer = next(
+                line
+                for line in result.stdout.splitlines()
+                if line.startswith("pagina ")
+            )
+            current, total = (int(part) for part in footer.split()[1::2])
+            if current == total:
+                break
+            page += 1
+        return ids
+
+    restored_ids = list_family_ids(restored / "scripts" / "memory_context.py")
+    assert "obs-pyramid-0" in restored_ids
 
     mutant = _archive_copy(tmp_path / "date-cut")
     for relative in ("bus/memory_loader.py", "scripts/memory_context.py"):
         (mutant / relative).write_bytes((ROOT / relative).read_bytes())
     loader_path = mutant / "bus" / "memory_loader.py"
     text = loader_path.read_text(encoding="utf-8")
-    text = text.replace(
-        'return [\n        observation\n        for observation in _dedup_newest(_recallable_observations())\n        if observation.get("status") not in _STALE_STATUSES\n    ]',
-        'return [o for o in _dedup_newest(_recallable_observations()) if str(o.get("timestamp") or "") >= "2026-11-28"]',
-        1,
+    text = _replace_once(
+        text,
+        "        for observation in _dedup_newest([*live, *archived])\n"
+        '        if observation.get("status") not in _STALE_STATUSES',
+        "        for observation in _dedup_newest([*live, *archived])\n"
+        "        if (\n"
+        '            observation.get("status") not in _STALE_STATUSES\n'
+        '            and str(observation.get("timestamp") or "") >= "2026-11-28"\n'
+        "        )",
     )
     loader_path.write_text(text, encoding="utf-8")
-    old = _run_cli(
-        root, "--family", family, cli=mutant / "scripts" / "memory_context.py"
-    )
-    assert old.returncode == 0
-    assert "obs-pyramid-0" not in old.stdout
+    mutant_ids = list_family_ids(mutant / "scripts" / "memory_context.py")
+    assert "obs-pyramid-0" not in mutant_ids
+    assert "obs-pyramid-27" in mutant_ids
     assert entries
 
 
