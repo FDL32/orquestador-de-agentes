@@ -200,11 +200,24 @@ def _candidate_test(content: str | None = None):
     return ("tests/unit/test_diff_428a.py", body, f"{TICKET}: test nuevo verde")
 
 
+def _assert_only_fixture_worktrees(repo: Path) -> None:
+    """Assert that only the repository and its candidate fixture are linked.
+
+    Before: the test repository has one candidate worktree in addition to its
+    main checkout.
+    During: inspect porcelain worktree records and count their entries.
+    After: fail unless exactly those two fixture worktrees are present.
+    """
+    porcelain = _git(repo, "worktree", "list", "--porcelain")
+    entries = [line for line in porcelain.splitlines() if line.startswith("worktree ")]
+    assert len(entries) == 2, entries
+
+
 def _assert_nothing_integrated(w, head_before: str) -> None:
     """Assert that a blocked integration changed neither Git nor receipts."""
     assert _git(w.motor, "rev-parse", "HEAD") == head_before
     assert not (w.destino / it.RECEIPTS_REL).exists()
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
 
 
 @contextmanager
@@ -257,7 +270,7 @@ def test_t01_diff_source_green_candidate_allows_integrate(tmp_path):
     assert rc == 0, lines
     assert any("tests/unit/test_diff_428a.py::test_sentinel" in line for line in lines)
     assert _git(w.motor, "rev-parse", "HEAD") == w.tip
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
 
 
 def test_t02_diff_source_red_candidate_blocks_without_merge_or_receipt(tmp_path):
@@ -276,7 +289,7 @@ def test_t02_diff_source_red_candidate_blocks_without_merge_or_receipt(tmp_path)
     assert any("tests/unit/test_diff_428a.py::test_sentinel" in line for line in lines)
     assert _git(w.motor, "rev-parse", "HEAD") == head_before
     assert not (w.destino / it.RECEIPTS_REL).exists()
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
 
 
 # --- i-03: K-233, consumo textual de un no-.py (agents.json) --------------
@@ -300,7 +313,7 @@ def test_t03_non_py_consumer_green_allows_integrate(tmp_path):
     )
     rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
     assert rc == 0, lines
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
 
 
 def test_t04_non_py_consumer_red_blocks_integrate_k233(tmp_path):
@@ -325,7 +338,7 @@ def test_t04_non_py_consumer_red_blocks_integrate_k233(tmp_path):
     assert rc == 1, lines
     assert _git(w.motor, "rev-parse", "HEAD") == head_before
     assert not (w.destino / it.RECEIPTS_REL).exists()
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
 
 
 # --- i-04: importadores AST (K-234) ---------------------------------------
@@ -355,7 +368,7 @@ def test_t05_importer_red_blocks_integrate_and_proves_resultant_tree_k234(tmp_pa
     assert rc == 1, lines
     assert _git(w.motor, "rev-parse", "HEAD") == head_before
     assert not (w.destino / it.RECEIPTS_REL).exists()
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
 
 
 def test_t14_gate_executes_exactly_derived_candidates_not_entire_suite(
@@ -471,7 +484,7 @@ def test_t06_producer_citation_red_blocks_integrate_k234(tmp_path):
     assert any("test_check_producer_registry" in line for line in lines), lines
     assert _git(w.motor, "rev-parse", "HEAD") == head_before
     assert not (w.destino / it.RECEIPTS_REL).exists()
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
 
 
 # --- i-05: union vacia y fuente obligatoria ilegible ----------------------
@@ -493,7 +506,7 @@ def test_t07_empty_union_integrates_without_invoking_pytest(tmp_path, monkeypatc
     rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
     assert rc == 0, lines
     assert any("0 focales derivados" in line for line in lines), lines
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
 
 
 def test_t13_worktree_cleanup_survives_an_unexpected_exception_mid_gate(
@@ -518,7 +531,7 @@ def test_t13_worktree_cleanup_survives_an_unexpected_exception_mid_gate(
     )
     with pytest.raises(RuntimeError, match="interrupcion simulada"):
         it.integrate(TICKET, "candidate", w.destino, w.motor)
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
     assert not (w.destino / it.RECEIPTS_REL).exists()
 
 
@@ -537,7 +550,7 @@ def test_t08_illegible_producer_registry_is_no_verificable_fail_closed(tmp_path)
     assert any("NO VERIFICABLE" in line for line in lines), lines
     assert _git(w.motor, "rev-parse", "HEAD") == head_before
     assert not (w.destino / it.RECEIPTS_REL).exists()
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
 
 
 # --- AGENT_PROJECT_ROOT no debe filtrarse al subproceso de pytest ---------
@@ -561,7 +574,7 @@ def test_t12_agent_project_root_env_does_not_leak_into_derived_focal_run(
     )
     rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
     assert rc == 0, lines
-    assert "i428-" not in _git(w.motor, "worktree", "list")
+    _assert_only_fixture_worktrees(w.motor)
 
 
 # --- `_resultant_tree_checkout`: arbol RESULTANTE, nunca el HEAD en vivo --
@@ -625,8 +638,7 @@ def test_t11_resultant_tree_checkout_cherry_pick_conflict_returns_none_and_clean
     )
     assert path is None
     assert lines and lines[0].startswith("FAIL"), lines
-    worktrees = _git(repo, "worktree", "list")
-    assert "i428-" not in worktrees
+    _assert_only_fixture_worktrees(repo)
 
 
 @pytest.mark.parametrize("limit, expected_rc", [(4, 1), (5, 0)], ids=["rojo", "verde"])
