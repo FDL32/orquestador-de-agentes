@@ -218,6 +218,7 @@ class Box:
             "STALL_QUOTA_FILE",
             "NAN_OPENCODE_DB",
             "NAN_KILO_DB",
+            "AGENT_PROJECT_ROOT",
         ):
             monkeypatch.delenv(var, raising=False)
         monkeypatch.setenv("NAN_OPENCODE_DB", "")
@@ -2946,9 +2947,10 @@ def test_m03_resto_de_detectores_sigue_registrado_igual(box):
         "indexador",
         "dependientes-elegibles",
         "asiento-generalizado-ciego",
+        "fila-sin-archivar",
     }
     assert set(box.m.DETECTOR_NAMES) == expected
-    assert len(box.m.DETECTOR_NAMES) == len(expected) == 19
+    assert len(box.m.DETECTOR_NAMES) == len(expected) == 20
 
 
 def test_m04_estado_con_eventos_abiertos_retirados_se_resuelven_y_otros_siguen_abiertos(
@@ -4545,6 +4547,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
         "indexador",
         "dependientes-elegibles",
         "asiento-generalizado-ciego",
+        "fila-sin-archivar",
     }
     cases = [
         ("ACTIVO", {"enabled": True, "chat_ids": [111]}, None, []),
@@ -4582,7 +4585,7 @@ def test_wot248a_tick_mide_los_cuatro_estados_reales_del_canal(
             == 0
         )
         assert [call[0][0] for call in calls] == expected_keys
-        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 19
+        assert set(box.m.DETECTOR_NAMES) == expected and len(box.m.DETECTOR_NAMES) == 20
 
 
 def test_wot248a_tick_sin_marcador_es_identico_a_base_real(
@@ -12199,3 +12202,372 @@ def test_wot420a_f05_detector_solo_lectura(box, monkeypatch):
 
     assert writes == []
     assert events == []
+
+
+# WOT-2026-226c
+
+
+def _fila_226c(ticket, titulo):
+    return f"| Alta | {ticket} | {titulo} | tipo | pending | - | x | - |"
+
+
+def _commit_226c(destino, ahora, edad_s, mensaje):
+    stamp = dt.datetime.fromtimestamp(ahora - edad_s, tz=dt.timezone.utc).isoformat()
+    env = os.environ.copy()
+    env["GIT_AUTHOR_DATE"] = stamp
+    env["GIT_COMMITTER_DATE"] = stamp
+    subprocess.run(
+        ["git", "-C", str(destino), "add", ".agent/collaboration/backlog.md"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(destino), *GIT_ID, "commit", "-q", "-m", mensaje],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+
+
+def _destino_226c(raiz, monkeypatch, filas, *, edad_s=3 * 3600, ahora=None):
+    destino = raiz / "destino-226c"
+    (destino / ".agent" / "collaboration").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(destino)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(destino), "config", "core.autocrlf", "false"],
+        check=True,
+        capture_output=True,
+    )
+    backlog = destino / ".agent" / "collaboration" / "backlog.md"
+    backlog.write_bytes(("\n".join(filas) + ("\n" if filas else "")).encode("utf-8"))
+    if ahora is None:
+        ahora = time.time()
+    _commit_226c(destino, ahora, edad_s, "backlog inicial")
+    (destino / ".agent" / "runtime" / "integration_receipts").mkdir(parents=True)
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(destino))
+    return destino
+
+
+def _recibo_226c(destino, nombre, ticket, ts_epoch, merged=True):
+    recibos = destino / ".agent" / "runtime" / "integration_receipts"
+    recibos.joinpath(nombre).write_text(
+        json.dumps(
+            {
+                "ticket": ticket,
+                "merged": merged,
+                "ts": dt.datetime.fromtimestamp(
+                    ts_epoch, tz=dt.timezone.utc
+                ).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_wot226c_c01_fila_igual_pasada_la_gracia_avisa(box) -> None:
+    """Before: dos filas tienen recibos antiguos; During: una cambia; After: avisa solo la intacta."""
+    filas = [
+        _fila_226c("WOT-2026-901a", "primera"),
+        _fila_226c("WOT-2026-901b", "segunda"),
+    ]
+    destino = _destino_226c(box.root, box.monkeypatch, filas, ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+    _recibo_226c(destino, "b.json", "WOT-2026-901b", box.clock.now - 2 * 3600)
+    (destino / ".agent" / "collaboration" / "backlog.md").write_bytes(
+        (filas[0] + "\n" + _fila_226c("WOT-2026-901b", "reducida") + "\n").encode(
+            "utf-8"
+        )
+    )
+    found = box.m.check_fila_sin_archivar({})
+    assert len(found) == 1
+    assert found[0][0] == "fila-sin-archivar-WOT-2026-901a"
+    assert found[0][1] == "AVISO"
+    assert "WOT-2026-901a" in found[0][2]
+    assert (
+        dt.datetime.fromtimestamp(
+            box.clock.now - 2 * 3600, tz=dt.timezone.utc
+        ).strftime("%Y-%m-%d")
+        in found[0][2]
+    )
+    assert "archivala o reducela" in found[0][2]
+
+
+def test_wot226c_c02_fila_reducida_tras_el_recibo_calla(box) -> None:
+    """Before: una fila tiene un recibo antiguo; During: se reduce; After: no avisa."""
+    fila = _fila_226c("WOT-2026-901a", "original")
+    destino = _destino_226c(box.root, box.monkeypatch, [fila], ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+    (destino / ".agent" / "collaboration" / "backlog.md").write_bytes(
+        (_fila_226c("WOT-2026-901a", "solo falta") + "\n").encode("utf-8")
+    )
+    assert box.m.check_fila_sin_archivar({}) == []
+
+
+def test_wot226c_c03_dentro_de_la_gracia_calla(box) -> None:
+    """Before: la fila coincide con el commit; During: el recibo tiene 600 segundos; After: calla."""
+    fila = _fila_226c("WOT-2026-901a", "reciente")
+    destino = _destino_226c(box.root, box.monkeypatch, [fila], ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 600)
+    assert box.m.check_fila_sin_archivar({}) == []
+
+
+def test_wot226c_c04_fila_archivada_retira_la_clave(box) -> None:
+    """Before: un tick avisa; During: se retira la fila y se repite; After: la clave desaparece."""
+    fila = _fila_226c("WOT-2026-901a", "archivar")
+    destino = _destino_226c(box.root, box.monkeypatch, [fila], ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+    primero = box.tick()
+    assert "fila-sin-archivar-WOT-2026-901a" in primero.keys
+    assert "event:fila-sin-archivar-WOT-2026-901a" in box.ca_state()
+    (destino / ".agent" / "collaboration" / "backlog.md").write_bytes(b"")
+    segundo = box.tick()
+    assert "fila-sin-archivar-WOT-2026-901a" not in segundo.keys
+    assert "event:fila-sin-archivar-WOT-2026-901a" not in box.ca_state()
+
+
+def test_wot226c_c05_de_dos_recibos_manda_el_ultimo(box) -> None:
+    """Before: hay dos commits y recibos; During: se prueba el ultimo y luego uno reciente; After: aplica la gracia al ultimo."""
+    fila_v1 = _fila_226c("WOT-2026-901a", "v1")
+    destino = _destino_226c(
+        box.root, box.monkeypatch, [fila_v1], edad_s=4 * 3600, ahora=box.clock.now
+    )
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 3.5 * 3600)
+    fila_v2 = _fila_226c("WOT-2026-901a", "v2")
+    (destino / ".agent" / "collaboration" / "backlog.md").write_bytes(
+        (fila_v2 + "\n").encode("utf-8")
+    )
+    _commit_226c(destino, box.clock.now, 3 * 3600, "backlog v2")
+    _recibo_226c(destino, "b.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+    found = box.m.check_fila_sin_archivar({})
+    assert [item[0] for item in found] == ["fila-sin-archivar-WOT-2026-901a"]
+    _recibo_226c(destino, "c.json", "WOT-2026-901a", box.clock.now - 600)
+    assert box.m.check_fila_sin_archivar({}) == []
+
+
+def test_wot226c_c06_recibo_ilegible_o_sin_integrar_no_cuenta(box) -> None:
+    """Before: hay un recibo bueno, uno no integrado y uno roto; During: se mide; After: solo avisa el bueno."""
+    filas = [
+        _fila_226c("WOT-2026-901a", "primera"),
+        _fila_226c("WOT-2026-901b", "segunda"),
+    ]
+    destino = _destino_226c(box.root, box.monkeypatch, filas, ahora=box.clock.now)
+    _recibo_226c(destino, "a-bueno.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+    _recibo_226c(
+        destino, "b-falso.json", "WOT-2026-901a", box.clock.now - 600, merged=False
+    )
+    _recibo_226c(
+        destino, "c-falso.json", "WOT-2026-901b", box.clock.now - 2 * 3600, merged=False
+    )
+    (
+        destino / ".agent" / "runtime" / "integration_receipts" / "000-roto.json"
+    ).write_bytes(b"{")
+    out = {}
+    found = box.m.check_fila_sin_archivar(out)
+    assert len(found) == 1
+    assert found[0][0] == "fila-sin-archivar-WOT-2026-901a"
+    assert out["fila_sin_archivar_ilegibles"] == 1
+
+
+def test_wot226c_c07_ticket_sin_prefijo_casa_con_su_fila(box) -> None:
+    """Before: el recibo usa solo el sufijo; During: se compara con el id completo; After: avisa."""
+    fila = _fila_226c("WOT-2026-901a", "sufijo")
+    destino = _destino_226c(box.root, box.monkeypatch, [fila], ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "901a", box.clock.now - 2 * 3600)
+    found = box.m.check_fila_sin_archivar({})
+    assert [item[0] for item in found] == ["fila-sin-archivar-WOT-2026-901a"]
+    assert found[0][0] == "fila-sin-archivar-WOT-2026-901a"
+    assert "WOT-2026-901a" in found[0][2]
+
+
+def test_wot226c_c08_tildes_y_crlf_no_fingen_diferencia(box, monkeypatch) -> None:
+    """Before: el commit usa UTF-8 y LF; During: el fichero actual usa CRLF; After: avisa como igual."""
+    fila = _fila_226c("WOT-2026-901a", "\u00c1rea de integraci\u00f3n")
+    destino = _destino_226c(box.root, box.monkeypatch, [fila], ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+    backlog = destino / ".agent" / "collaboration" / "backlog.md"
+    backlog.write_bytes(backlog.read_bytes().replace(b"\n", b"\r\n"))
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+    real_run = subprocess.run
+
+    def run(*args, **kwargs):
+        if kwargs.get("text"):
+            kwargs["encoding"] = "cp1252"
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(
+        box.m,
+        "subprocess",
+        types.SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired),
+    )
+    found = box.m.check_fila_sin_archivar({})
+    assert [item[0] for item in found] == ["fila-sin-archivar-WOT-2026-901a"]
+
+
+@pytest.mark.parametrize(
+    "caso, palabra",
+    [
+        ("git-falla", "git fallo"),
+        ("git-no-responde", "TimeoutExpired"),
+        ("backlog-ilegible", "backlog ilegible"),
+        ("sin-commit-anterior", "sin commit anterior"),
+    ],
+    ids=["git-falla", "git-no-responde", "backlog-ilegible", "sin-commit-anterior"],
+)
+def test_wot226c_c09_si_no_puede_medir_lo_dice(box, caso, palabra) -> None:
+    """Before: una causa impide medir; During: el detector la captura; After: informa ceguera sin romper."""
+    fila = _fila_226c("WOT-2026-901a", caso)
+    edad = 600 if caso == "sin-commit-anterior" else 3 * 3600
+    destino = _destino_226c(
+        box.root, box.monkeypatch, [fila], edad_s=edad, ahora=box.clock.now
+    )
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+    if caso == "git-falla":
+        (destino / ".git").rename(destino / "git-aparte")
+    elif caso == "git-no-responde":
+
+        def no_responde(*_args, **_kwargs):
+            raise subprocess.TimeoutExpired("git", 30)
+
+        box.monkeypatch.setattr(box.m, "_git", no_responde)
+    elif caso == "backlog-ilegible":
+        (destino / ".agent" / "collaboration" / "backlog.md").write_bytes(
+            b"\xff\xfe\xfa"
+        )
+    out = {}
+    found = box.m.check_fila_sin_archivar(out)
+    assert [item[0] for item in found] == ["fila-sin-archivar-no-medido"]
+    assert found[0][1] == "AVISO"
+    assert out["fila_sin_archivar_ciego"]
+    assert palabra in out["fila_sin_archivar_ciego"]
+
+
+def test_wot226c_c09_un_candidato_que_falla_no_tapa_a_los_demas(box) -> None:
+    """Before: dos candidatos son medibles; During: falla el segundo log; After: conserva el primero y anade no medido."""
+    filas = [
+        _fila_226c("WOT-2026-901a", "primera"),
+        _fila_226c("WOT-2026-901b", "segunda"),
+    ]
+    destino = _destino_226c(box.root, box.monkeypatch, filas, ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+    _recibo_226c(destino, "b.json", "WOT-2026-901b", box.clock.now - 2 * 3600)
+    real_git = box.m._git
+    log_calls = 0
+
+    def wrapped_git(path, *args, **kwargs):
+        nonlocal log_calls
+        if args and args[0] == "log":
+            log_calls += 1
+            if log_calls == 1:
+                raise FileNotFoundError("git")
+        return real_git(path, *args, **kwargs)
+
+    box.monkeypatch.setattr(box.m, "_git", wrapped_git)
+    out = {}
+    found = box.m.check_fila_sin_archivar(out)
+    assert [item[0] for item in found] == [
+        "fila-sin-archivar-WOT-2026-901b",
+        "fila-sin-archivar-no-medido",
+    ]
+    assert out["fila_sin_archivar_ciego"]
+
+
+def test_wot226c_c10_ceguera_no_borra_claves_vivas(box) -> None:
+    """Before: una clave esta viva; During: el segundo tick queda ciego; After: conserva la clave."""
+    fila = _fila_226c("WOT-2026-901a", "ceguera")
+    destino = _destino_226c(box.root, box.monkeypatch, [fila], ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+    box.tick()
+    (destino / ".agent" / "collaboration" / "backlog.md").write_bytes(b"\xff\xfe")
+    box.tick()
+    assert "event:fila-sin-archivar-WOT-2026-901a" in box.ca_state()
+
+
+def test_wot226c_c11_sin_carpeta_de_recibos_no_avisa_y_lo_anota(box) -> None:
+    """Before: el destino no tiene carpeta de recibos; During: se ejecuta el detector; After: anota motivo y calla."""
+    fila = _fila_226c("WOT-2026-901a", "sin carpeta")
+    destino = _destino_226c(box.root, box.monkeypatch, [fila], ahora=box.clock.now)
+    (destino / ".agent" / "runtime" / "integration_receipts").rmdir()
+    out = {}
+    assert box.m.check_fila_sin_archivar(out) == []
+    assert out["fila_sin_archivar_motivo"] == "sin carpeta de recibos"
+    assert "fila_sin_archivar_ciego" not in out
+
+
+def test_wot226c_c12_no_escribe_en_el_destino(box) -> None:
+    """Before: se calcula el hash del destino; During: el detector avisa; After: bytes y rutas siguen iguales."""
+    import hashlib
+
+    fila = _fila_226c("WOT-2026-901a", "solo lectura")
+    destino = _destino_226c(box.root, box.monkeypatch, [fila], ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+
+    def digest():
+        value = hashlib.sha256()
+        for path in sorted(destino.rglob("*")):
+            if path.is_file():
+                value.update(path.relative_to(destino).as_posix().encode("utf-8"))
+                value.update(path.read_bytes())
+        return value.digest()
+
+    before = digest()
+    assert [item[0] for item in box.m.check_fila_sin_archivar({})] == [
+        "fila-sin-archivar-WOT-2026-901a"
+    ]
+    assert digest() == before
+
+
+def test_wot226c_c13_corre_en_el_tick_y_no_repite(box) -> None:
+    """Before: hay una fila antigua; During: corren dos ticks; After: el mensaje aparece una vez."""
+    fila = _fila_226c("WOT-2026-901a", "latido")
+    destino = _destino_226c(box.root, box.monkeypatch, [fila], ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", box.clock.now - 2 * 3600)
+    box.tick()
+    box.tick()
+    assert (
+        sum(
+            "WOT-2026-901a" in message and "sigue igual" in message
+            for _title, message in box.sent
+        )
+        == 1
+    )
+
+
+def test_wot226c_c14_git_solo_para_candidatos(box) -> None:
+    """Before: solo hay recibos sin candidato o dentro de gracia; During: se espia git; After: no se llama."""
+    filas = [
+        _fila_226c("WOT-2026-901a", "reciente"),
+        _fila_226c("WOT-2026-901b", "sin recibo"),
+    ]
+    destino = _destino_226c(box.root, box.monkeypatch, filas, ahora=box.clock.now)
+    _recibo_226c(destino, "a.json", "sin-fila-viva", box.clock.now - 2 * 3600)
+    _recibo_226c(destino, "b.json", "WOT-2026-901a", box.clock.now - 600)
+    calls = []
+    real_git = box.m._git
+
+    def spy_git(path, *args, **kwargs):
+        calls.append(args)
+        return real_git(path, *args, **kwargs)
+
+    box.monkeypatch.setattr(box.m, "_git", spy_git)
+    assert box.m.check_fila_sin_archivar({}) == []
+    assert calls == []
+
+
+def test_wot226c_c15_box_no_lee_el_destino_real(tmp_path, monkeypatch) -> None:
+    """Before: AGENT_PROJECT_ROOT apunta a un destino con fila; During: se crea Box; After: Box limpia la variable y no lee ese destino."""
+    fila = _fila_226c("WOT-2026-901a", "destino real")
+    destino = _destino_226c(tmp_path, monkeypatch, [fila], ahora=time.time())
+    _recibo_226c(destino, "a.json", "WOT-2026-901a", time.time() - 2 * 3600)
+    mod = _load()
+    out = {}
+    assert [item[0] for item in mod.check_fila_sin_archivar(out)] == [
+        "fila-sin-archivar-WOT-2026-901a"
+    ]
+    caja = tmp_path / "caja"
+    caja.mkdir()
+    caja_box = Box(caja, monkeypatch)
+    present = "AGENT_PROJECT_ROOT" in os.environ
+    assert not present
+    result = caja_box.tick()
+    assert not any(key.startswith("fila-sin-archivar-") for key in result.keys)

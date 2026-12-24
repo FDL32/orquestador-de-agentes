@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from subprocess import TimeoutExpired
 from types import SimpleNamespace
 
 try:
@@ -271,6 +272,7 @@ OWNED_PREFIXES = (
     "obligaciones-",
     "l6-",
     "im-tr-parado-",
+    "fila-sin-archivar-",
 )
 GIT_MARKERS = ("index.lock", "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD")
 
@@ -297,6 +299,7 @@ DETECTOR_NAMES += ("obligaciones-citadas",)
 DETECTOR_NAMES += ("im-tr-parado",)
 DETECTOR_NAMES += ("dependientes-elegibles",)
 DETECTOR_NAMES += ("asiento-generalizado-ciego",)
+DETECTOR_NAMES += ("fila-sin-archivar",)
 P8_DETECTOR_NAME = "p8-sin-tr"
 RETIRED_EVENT_KEYS = ("tarea-muerta", "celda-no-conforme", "im-ocioso")
 ESPERA_WAIT_THRESHOLD_S = 2 * 60 * 60
@@ -1070,13 +1073,15 @@ def check_p8_sin_tr(out, st):
     return []
 
 
-def _git(path, *args):
+def _git(path, *args, raw=False):
     """Ejecuta git (ruta absoluta de ``shutil.which``) y devuelve (rc, stdout).
 
     Before: ``path`` es un directorio; git esta en el PATH.
-    During: ``git -C path args`` con timeout de 30 s y sin ventana (en Windows).
-    After: (returncode, stdout sin espacios); FileNotFoundError si no hay git y
-        TimeoutExpired si no responde (el llamador los trata como detector roto).
+    During: ``git -C path args`` con timeout de 30 s y sin ventana (en Windows),
+        en texto salvo cuando ``raw`` pide bytes.
+    After: con ``raw=False`` devuelve (returncode, stdout sin espacios), y con
+        ``raw=True`` (returncode, stdout bytes); FileNotFoundError si no hay git
+        y TimeoutExpired si no responde.
     """
     exe = shutil.which("git")
     if exe is None:
@@ -1085,11 +1090,13 @@ def _git(path, *args):
     r = subprocess.run(  # noqa: S603 - ruta absoluta de git, argumentos propios
         [exe, "-C", str(path), *args],
         capture_output=True,
-        text=True,
+        text=not raw,
         timeout=30,
         creationflags=flags,
         check=False,
     )
+    if raw:
+        return r.returncode, r.stdout or b""
     return r.returncode, (r.stdout or "").strip()
 
 
@@ -4846,6 +4853,197 @@ def _generalized_backlog_rows(root):
     return rows
 
 
+FILA_SIN_ARCHIVAR_GRACIA_S = 60 * 60
+
+
+def _fila_sin_archivar_receipts(receipts_dir):
+    """Lee y agrupa recibos validos por ticket.
+
+    Before: ``receipts_dir`` es una carpeta de recibos existente.
+    During: descarta recibos no integrados y cuenta los ilegibles.
+    After: devuelve ``(ticket -> (epoch, instante UTC), ilegibles)``.
+    """
+    latest = {}
+    ilegibles = 0
+    receipt_paths = sorted(receipts_dir.glob("*.json"))
+    for receipt_path in receipt_paths:
+        try:
+            payload = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(payload, dict) or payload.get("merged") is not True:
+                continue
+            ticket = payload.get("ticket")
+            ts = payload.get("ts")
+            if (
+                not isinstance(ticket, str)
+                or not ticket.strip()
+                or not isinstance(ts, str)
+            ):
+                continue
+            instant = dt.datetime.fromisoformat(ts)
+            if instant.tzinfo is None:
+                instant = instant.replace(tzinfo=dt.timezone.utc)
+            instant = instant.astimezone(dt.timezone.utc)
+            epoch = instant.timestamp()
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            OverflowError,
+        ):
+            ilegibles += 1
+            continue
+        previous = latest.get(ticket)
+        if previous is None or epoch > previous[0]:
+            latest[ticket] = (epoch, instant)
+    return latest, ilegibles
+
+
+def _fila_sin_archivar_candidates(rows, latest, now):
+    """Selecciona filas cuyo recibo mas reciente ya supero la gracia.
+
+    Before: ``rows`` son filas vivas y ``latest`` recibos agrupados.
+    During: casa ids completos y tickets sufijo antes de aplicar la gracia.
+    After: devuelve tuplas ``(fila, instante UTC)`` candidatas.
+    """
+    candidates = []
+    for row in rows:
+        matching = [
+            (ticket, receipt)
+            for ticket, receipt in latest.items()
+            if ticket == row["ticket"] or row["ticket"].endswith(f"-{ticket}")
+        ]
+        if not matching:
+            continue
+        _, receipt = max(matching, key=lambda item: item[1][0])
+        if now - receipt[0] > FILA_SIN_ARCHIVAR_GRACIA_S:
+            candidates.append((row, receipt[1]))
+    return candidates
+
+
+def _fila_sin_archivar_compare(root, row, instant, show_cache):
+    """Compara una fila viva con su revision de backlog anterior al recibo.
+
+    Before: ``row`` es candidata y ``instant`` esta en UTC.
+    During: ejecuta solo ``git log`` y ``git show`` y reutiliza shows por commit.
+    After: devuelve ``(igual, causa)`` sin dejar escapar fallos de Git o lectura.
+    """
+    try:
+        rc, commit_output = _git(
+            root,
+            "log",
+            "-1",
+            "--format=%H",
+            f"--before={instant.isoformat()}",
+            "--",
+            ".agent/collaboration/backlog.md",
+            raw=True,
+        )
+        if rc != 0:
+            return False, f"git fallo en log (rc {rc})"
+        commit = commit_output.decode("utf-8-sig").strip()
+        if not commit:
+            return False, "sin commit anterior"
+        if commit not in show_cache:
+            show_rc, show_output = _git(
+                root,
+                "show",
+                f"{commit}:./.agent/collaboration/backlog.md",
+                raw=True,
+            )
+            if show_rc != 0:
+                return False, f"git fallo en show (rc {show_rc})"
+            show_cache[commit] = show_output.decode("utf-8-sig").splitlines()
+        old_lines = show_cache[commit]
+        return row["raw"] in old_lines, None
+    except (OSError, TimeoutExpired, UnicodeDecodeError) as exc:
+        return False, f"{type(exc).__name__} en git"
+
+
+def check_fila_sin_archivar(out):
+    """Detecta filas vivas que siguen intactas despues de integrar un ticket.
+
+    Before: el destino generalizado puede declarar recibos de integracion y un
+        ``backlog.md`` con filas vivas.
+    During: lee recibos y compara cada candidato con el ultimo ``backlog.md``
+        anterior al recibo, sin modificar ningun artefacto del destino.
+    After: devuelve hallazgos de aviso y deja en ``out`` los contadores o la
+        causa corta de cualquier medicion ciega.
+    """
+    root = _generalized_project_root()
+    if root is None:
+        out["fila_sin_archivar_motivo"] = "root no resoluble"
+        return []
+    receipts_dir = Path(root) / ".agent" / "runtime" / "integration_receipts"
+    if not receipts_dir.is_dir():
+        out["fila_sin_archivar_motivo"] = "sin carpeta de recibos"
+        return []
+
+    latest, ilegibles = _fila_sin_archivar_receipts(receipts_dir)
+    out["fila_sin_archivar_ilegibles"] = ilegibles
+
+    now = time.time()
+    old_receipts = [
+        item for item in latest.values() if now - item[0] > FILA_SIN_ARCHIVAR_GRACIA_S
+    ]
+    if not old_receipts:
+        return []
+
+    backlog = Path(root) / ".agent" / "collaboration" / "backlog.md"
+    try:
+        backlog.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        cause = f"backlog ilegible ({type(exc).__name__})"
+        out["fila_sin_archivar_ciego"] = cause[:120]
+        return [
+            (
+                "fila-sin-archivar-no-medido",
+                "AVISO",
+                f"No se pudo comprobar si hay filas sin archivar: {cause}",
+            )
+        ]
+
+    rows = _generalized_backlog_rows(root)
+    candidates = _fila_sin_archivar_candidates(rows, latest, now)
+    if not candidates:
+        return []
+
+    out["fila_sin_archivar"] = {
+        "candidatos": len(candidates),
+        "iguales": 0,
+    }
+    found = []
+    show_cache = {}
+    failure_cause = None
+
+    for row, instant in candidates:
+        equal, cause = _fila_sin_archivar_compare(root, row, instant, show_cache)
+        if cause:
+            failure_cause = failure_cause or cause
+            continue
+        if equal:
+            out["fila_sin_archivar"]["iguales"] += 1
+            fecha = instant.strftime("%Y-%m-%d %H:%M")
+            found.append(
+                (
+                    f"fila-sin-archivar-{row['ticket']}",
+                    "AVISO",
+                    f"{row['ticket']} se integro el {fecha} UTC y su fila de backlog.md sigue igual: archivala o reducela a lo que falta",
+                )
+            )
+
+    if failure_cause:
+        cause = failure_cause[:120]
+        out["fila_sin_archivar_ciego"] = cause
+        found.append(
+            (
+                "fila-sin-archivar-no-medido",
+                "AVISO",
+                f"No se pudo comprobar si hay filas sin archivar: {cause}",
+            )
+        )
+    return found
+
+
 def _residue_element_name(element):
     """Before: elemento declarado en cualquier forma soportada; During: extrae
     su identificador visible; After: devuelve texto estable para diagnósticos."""
@@ -5652,6 +5850,7 @@ def _detect(out, st, only=None):
         "l6": lambda: check_l6(out),
         "p8-sin-tr": lambda: check_p8_sin_tr(out, st),
         "obligaciones-citadas": lambda: check_obligaciones_citadas(out, st),
+        "fila-sin-archivar": lambda: check_fila_sin_archivar(out),
     }
     selected = [only] if only else list(DETECTOR_NAMES)
     for name in selected:
@@ -5743,6 +5942,7 @@ def _reconcile(ca, out, found, a):
         "obligaciones-": out.get("obligaciones_ciego"),
         "dependiente-elegible-": out.get("dependientes_elegibles_ciego"),
         "asiento-generalizado-": out.get("asiento_generalizado_ciego"),
+        "fila-sin-archivar-": out.get("fila_sin_archivar_ciego"),
     }
     if out.get("ocio_con_cola_ciego"):
         blind["ocio-con-cola"] = True
