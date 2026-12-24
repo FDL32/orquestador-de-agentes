@@ -464,6 +464,265 @@ MALAS = [
 LOOP = "L-FAMILY"
 
 
+def _archived_world_157f(
+    tmp_path: Path,
+    *,
+    anterior: bool = True,
+    publicado: bool = False,
+    ref: bool = True,
+    riesgo: bool = False,
+    filas: int = 1,
+    viva: bool = False,
+) -> World:
+    """Build a real integration world with an optional archived ticket row.
+
+    Before: ``tmp_path`` is empty and the shared world fixture is available.
+    During: creates the prior delivery, remote reference, evidence and rows.
+    After: returns a world whose candidate and base match the requested state.
+    """
+    w = _world(tmp_path, evidence=False)
+    base_before_previous = w.base
+    previous = None
+    if anterior:
+        previous = _commit(
+            w.motor,
+            "docs/previo.md",
+            "entrega anterior\n",
+            f"{TICKET}: entrega anterior",
+        )
+        _git(w.cand, "rebase", previous)
+        w.base = previous
+        w.tip = _git(w.cand, "rev-parse", "HEAD")
+    if ref:
+        if anterior:
+            reference = previous if publicado else base_before_previous
+        else:
+            reference = w.base
+        _git(w.motor, "update-ref", "refs/remotes/origin/main", reference)
+    _write_family_evidence(w.destino, w.tip, BUENAS)
+
+    backlog = w.destino / ".agent" / "collaboration" / "backlog.md"
+    if viva:
+        backlog.write_text(f"| Media | {TICKET} | fixture |\n", encoding="utf-8")
+    else:
+        backlog.write_text("", encoding="utf-8")
+    if filas:
+        archive = (
+            w.destino / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
+        )
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        risk = "[RIESGO: alto] " if riesgo else ""
+        archive.write_text(
+            "".join(f"| Media | {TICKET} | {risk}fixture |\n" for _ in range(filas)),
+            encoding="utf-8",
+        )
+    return w
+
+
+def test_157f_a01_archived_row_integrates_as_completo(tmp_path: Path) -> None:
+    """Before: one valid archived row has an unpublished delivery. During: integrate it. After: complete review is recorded."""
+    w = _archived_world_157f(tmp_path)
+
+    rc, _lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    assert rc == 0
+    assert _git(w.motor, "rev-parse", "HEAD") == w.tip
+    receipt = json.loads(it.receipt_path(w.destino, w.tip).read_text(encoding="utf-8"))
+    assert receipt["mode"] == "integrate"
+    assert receipt["level"] == "completo"
+    assert "fila-archivada" in receipt["reasons"]
+
+
+def test_157f_a02_archived_high_risk_token_is_recorded(tmp_path: Path) -> None:
+    """Before: the archived row carries the high-risk token. During: integrate it. After: both risk reasons are recorded."""
+    w = _archived_world_157f(tmp_path, riesgo=True)
+
+    rc, _lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    assert rc == 0
+    assert _git(w.motor, "rev-parse", "HEAD") == w.tip
+    receipt = json.loads(it.receipt_path(w.destino, w.tip).read_text(encoding="utf-8"))
+    assert receipt["level"] == "completo"
+    assert "ficha-riesgo-alto" in receipt["reasons"]
+    assert "fila-archivada" in receipt["reasons"]
+
+
+def test_157f_a03_published_ticket_is_rejected(tmp_path: Path) -> None:
+    """Before: origin/main already contains the prior delivery. During: classify the archived row. After: publication is rejected."""
+    w = _archived_world_157f(tmp_path, publicado=True)
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    assert rc == 2
+    assert lines[0] == (
+        "NO VERIFICABLE review_level ticket-archivado-sin-commits-por-publicar"
+    )
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+def test_157f_a04_first_commit_of_archived_ticket_is_rejected(tmp_path: Path) -> None:
+    """Before: an archived row has no prior ticket delivery. During: integrate it. After: the missing publication window blocks it."""
+    w = _archived_world_157f(tmp_path, anterior=False)
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    assert rc == 2
+    assert lines[0] == (
+        "NO VERIFICABLE review_level ticket-archivado-sin-commits-por-publicar"
+    )
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+@pytest.mark.parametrize(
+    "viva, filas", [(True, 0), (False, 1)], ids=["viva", "archivada"]
+)
+def test_157f_a05_unresolved_origin_main(
+    tmp_path: Path, viva: bool, filas: int
+) -> None:
+    """Before: origin/main is unresolved. During: integrate a live or archived row. After: only the archived row fails on that reference."""
+    w = _archived_world_157f(tmp_path, ref=False, viva=viva, filas=filas)
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    if viva:
+        assert rc == 0
+        assert _git(w.motor, "rev-parse", "HEAD") == w.tip
+        receipt = json.loads(
+            it.receipt_path(w.destino, w.tip).read_text(encoding="utf-8")
+        )
+        assert receipt["mode"] == "integrate"
+    else:
+        assert rc == 2
+        assert lines[0] == (
+            "NO VERIFICABLE review_level ticket-archivado-sin-commits-por-publicar"
+        )
+        assert _git(w.motor, "rev-parse", "HEAD") == w.base
+        assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+def test_157f_a06_row_in_backlog_and_archive_is_rejected(tmp_path: Path) -> None:
+    """Before: the ticket is live and archived. During: integrate it. After: the cross-source duplicate blocks it."""
+    w = _archived_world_157f(tmp_path, viva=True)
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    assert rc == 2
+    assert lines[0] == "NO VERIFICABLE review_level ticket-en-backlog-y-archivo"
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+def test_157f_a07_row_nowhere_keeps_the_current_message(tmp_path: Path) -> None:
+    """Before: the ticket is in neither source. During: integrate it. After: the current fail-closed message remains."""
+    w = _archived_world_157f(tmp_path, filas=0)
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    assert rc == 2
+    assert lines[0] == "NO VERIFICABLE review_level ticket-ausente-o-duplicado"
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+def test_157f_a08_two_archived_rows_keep_the_current_message(tmp_path: Path) -> None:
+    """Before: the archive repeats the ticket. During: integrate it. After: the current duplicate message remains."""
+    w = _archived_world_157f(tmp_path, filas=2)
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    assert rc == 2
+    assert lines[0] == "NO VERIFICABLE review_level ticket-ausente-o-duplicado"
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+def test_157f_a09_missing_archive_file_with_live_row_integrates(tmp_path: Path) -> None:
+    """Before: the live row has no archive file. During: integrate it. After: live behavior is unchanged."""
+    w = _world(tmp_path)
+    archive = w.destino / ".agent" / "collaboration" / "_archive" / "backlog_done.md"
+    assert not archive.exists()
+
+    rc, _lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    assert rc == 0
+    assert _git(w.motor, "rev-parse", "HEAD") == w.tip
+    receipt = json.loads(it.receipt_path(w.destino, w.tip).read_text(encoding="utf-8"))
+    assert receipt["mode"] == "integrate"
+
+
+def test_157f_a11_archived_row_cannot_be_lowered(tmp_path: Path) -> None:
+    """Before: an archived row requests a motivated downgrade. During: integrate it. After: complete remains fixed."""
+    w = _archived_world_157f(tmp_path)
+
+    rc, _lines = it.integrate(
+        TICKET,
+        "candidate",
+        w.destino,
+        w.motor,
+        prev_level="completo",
+        lower_reason="motivo",
+    )
+
+    assert rc == 0
+    assert _git(w.motor, "rev-parse", "HEAD") == w.tip
+    receipt = json.loads(it.receipt_path(w.destino, w.tip).read_text(encoding="utf-8"))
+    assert receipt["level"] == "completo"
+    assert "fila-archivada" in receipt["reasons"]
+    assert not any(
+        reason.startswith("bajada-con-motivo") for reason in receipt["reasons"]
+    )
+
+
+@pytest.mark.parametrize(
+    "control", ["familia", "lentes", "gitleaks"], ids=["familia", "lentes", "gitleaks"]
+)
+def test_157f_a12_other_gates_still_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, control: str
+) -> None:
+    """Before: one independent gate is red. During: integrate the archived world. After: that gate blocks before review output."""
+    w = _archived_world_157f(tmp_path)
+    if control == "familia":
+        _write_family_evidence(w.destino, w.tip, MALAS)
+    elif control == "lentes":
+        (w.destino / ".agent" / "runtime" / "ensemble" / "scorecard.jsonl").unlink()
+    else:
+        monkeypatch.setattr(
+            it,
+            "ticket_window_gitleaks_gate",
+            lambda *args, **kwargs: vua.Decision(False, "gitleaks-findings"),
+        )
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    assert rc != 0
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+    first = lines[0].lower()
+    assert "review_level" not in first
+    if control == "familia":
+        assert "familia" in first
+    elif control == "lentes":
+        assert first.startswith("fail audit del bucle")
+    else:
+        assert first.startswith("fail hallazgo de gitleaks")
+
+
+def test_157f_a13_live_row_small_change_stays_delta(tmp_path: Path) -> None:
+    """Before: a live row has a small ordinary change. During: integrate it. After: the level remains delta."""
+    w = _archived_world_157f(tmp_path, viva=True, filas=0)
+
+    rc, _lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+
+    assert rc == 0
+    assert _git(w.motor, "rev-parse", "HEAD") == w.tip
+    receipt = json.loads(it.receipt_path(w.destino, w.tip).read_text(encoding="utf-8"))
+    assert receipt["mode"] == "integrate"
+    assert receipt["level"] == "delta"
+    assert "fila-archivada" not in receipt["reasons"]
+
+
 def test_246e_e05_integrate_por_equivalencia(tmp_path):
     world, source = _eq_world(tmp_path)
     _write_family_evidence(world.destino, source, BUENAS, loop_id=LOOP, nonce="N-S")

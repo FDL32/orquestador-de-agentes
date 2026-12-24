@@ -331,6 +331,40 @@ def test_reader_rejects_missing_ticket(tmp_path: Path):
     assert parsed.rc == 2
 
 
+def test_157f_a10_unreadable_archive_is_ficha_ilegible(tmp_path: Path) -> None:
+    """Before: the archive is not valid UTF-8. During: read both rows. After: fail closed."""
+    backlog = tmp_path / "backlog.md"
+    backlog.write_text("| Media | WOT-2026-157f | fixture |\n", encoding="utf-8")
+    archive = tmp_path / "backlog_done.md"
+    archive.write_bytes(b"\xff\xfe\xfd")
+
+    parsed = review_level.read_ticket_risk(backlog, "WOT-2026-157f", archive)
+
+    assert parsed.rc == 2
+    assert parsed.reason == "ficha-ilegible"
+
+
+def test_157f_a16_rule_documents_the_archived_row() -> None:
+    """Before: the proportional-review rule is present. During: inspect its paragraphs. After: the archived-row contract is unique and complete."""
+    text = (
+        ROOT / ".agent" / "rules" / "common" / "revision_proporcional.md"
+    ).read_text(encoding="utf-8")
+    paragraphs = text.split("\n\n")
+    archived = [
+        paragraph for paragraph in paragraphs if "_archive/backlog_done.md" in paragraph
+    ]
+
+    assert len(archived) == 1
+    for token in (
+        "origin/main",
+        "completo",
+        "fila-archivada",
+        "ticket-archivado-sin-commits-por-publicar",
+        "ticket-en-backlog-y-archivo",
+    ):
+        assert token in archived[0]
+
+
 def test_cableado_mutante_copia_sin_invocacion(tmp_path: Path):
     """The AST wiring detector rejects a complete copy with its sink removed."""
     from scripts import check_guard_wiring as wiring

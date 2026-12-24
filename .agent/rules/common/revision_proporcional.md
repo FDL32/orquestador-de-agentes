@@ -18,6 +18,14 @@ bloquea sin ff ni recibo; ver el cableado y el contrato operativo por remision.
 La frase historica "NO es una barrera automatica" no forma parte de los cuatro
 tokens negativos de esta actualizacion.
 
+Cuando la fila no esta viva, puede venir de `_archive/backlog_done.md`; solo
+vale mientras haya commits del ticket en `origin/main..<base>` (una vez
+publicado, el cambio lleva ticket propio). En ese caso el nivel es `completo`
+con razon `fila-archivada`. Se rechaza con
+`ticket-archivado-sin-commits-por-publicar` si no puede verificarse o ya esta
+publicado, y con `ticket-en-backlog-y-archivo` si aparece tambien viva.
+`origin/main` es la referencia local y debe estar al dia.
+
 ## Niveles y medicion del diff
 
 La herramienta imprime `NIVEL=completo` o `NIVEL=delta`, junto con razones
@@ -27,8 +35,9 @@ mecanicas. El nivel solo sube:
   la ficha declara riesgo alto, o el cambio de produccion alcanza el umbral.
 - `delta` solo si el cambio no toca una familia de alto riesgo, la ficha no
   declara riesgo alto y las lineas de produccion estan por debajo del umbral.
-- Un rango vacio, una referencia ilegible, una ficha ilegible, un ticket ausente
-  o un ticket duplicado son `completo` fail-closed con rc 2.
+- Un rango vacio, una referencia ilegible, una ficha ilegible, un ticket
+  ausente en las fuentes permitidas o un ticket duplicado son `completo`
+  fail-closed con rc 2.
 - Si `--prev-level completo` y el calculo seria `delta`, el nivel se conserva en
   `completo` salvo que `--lower-reason` contenga texto no vacio. En ese caso se
   permite `delta` y se imprime la razon explicita de la bajada. Un nivel previo
@@ -48,7 +57,7 @@ de `<ticket> | ...`, con la misma semantica de exactamente una fila, y declara r
 alto unicamente con el token literal `[RIESGO: alto]` dentro de esa misma linea;
 no se edita el backlog para anadirlo. Un brief alternativo puede declarar la
 linea exacta `RISK_LEVEL: high`. No se acepta una marca multilinea ni una fila
-ausente o duplicada.
+ausente en las fuentes permitidas o duplicada.
 
 El umbral provisional es **50 lineas**; el snapshot de t-88c4 lo mide como
 evidencia fechada, no como criterio de salida. Se cuentan lineas anadidas mas

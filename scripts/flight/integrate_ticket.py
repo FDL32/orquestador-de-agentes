@@ -431,7 +431,7 @@ def _run_review_level(  # noqa: C901
     """Run the review classifier over the candidate integration window.
 
     Before: ``base`` and ``tip`` resolve in ``motor_root`` and the destination
-        contains the live backlog.
+        contains the live backlog and its optional archive.
     During: executes the canonical script as a subprocess and parses its output.
     After: returns a classification, converting malformed output to rc 2.
     """
@@ -452,6 +452,8 @@ def _run_review_level(  # noqa: C901
         tip,
         "--backlog",
         str(project_root / ".agent" / "collaboration" / "backlog.md"),
+        "--archive",
+        str(project_root / ".agent" / "collaboration" / "_archive" / "backlog_done.md"),
         "--ticket",
         ticket,
         "--repo",

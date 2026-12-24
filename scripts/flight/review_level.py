@@ -15,6 +15,7 @@ import argparse
 import fnmatch
 import re
 import subprocess
+import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,6 +78,7 @@ class FichaRisk:
     high_risk: bool
     rc: int
     reason: str = ""
+    archived: bool = False
 
 
 class ReviewLevelError(RuntimeError):
@@ -193,29 +195,44 @@ def apply_previous_level(
     return Classification(calculated_level, (), 0)
 
 
-def read_ticket_risk(backlog: Path, ticket: str) -> FichaRisk:
-    """Lee exactamente una fila de prioridad Alta, Media o Baja del backlog.
+def read_ticket_risk(
+    backlog: Path, ticket: str, archive: Path | None = None
+) -> FichaRisk:
+    """Lee una fila viva o archivada del backlog.
 
-    Before: ``backlog`` debe ser legible y ``ticket`` no vacío.
-    During: selecciona filas de una sola línea con el id en la segunda columna
-        y busca el token literal ``[RIESGO: alto]``.
-    After: devuelve riesgo alto/rc 0; ausencia, duplicidad o I/O dan rc 2.
+    Before: ``backlog`` debe ser legible, ``ticket`` no vacio y ``archive`` es opcional.
+    During: lee ambas fuentes dentro del mismo control de I/O y aplica el mismo
+        filtro de filas para distinguir una fila viva de una archivada.
+    After: devuelve el riesgo de una unica fila o un resultado fail-closed rc 2.
     """
     try:
-        lines = backlog.read_text(encoding="utf-8").splitlines()
+        backlog_lines = backlog.read_text(encoding="utf-8").splitlines()
+        archive_lines: list[str] = []
+        if archive is not None and archive.exists():
+            archive_lines = archive.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
         return FichaRisk(False, 2, "ficha-ilegible")
-    matches = [
-        line
-        for line in lines
-        if (
-            _BACKLOG_ROW_RE.match(line)
-            and _BACKLOG_ROW_RE.match(line).group("ticket") == ticket
-        )
-    ]
+
+    def matching_rows(lines: list[str]) -> list[str]:
+        return [
+            line
+            for line in lines
+            if (
+                _BACKLOG_ROW_RE.match(line)
+                and _BACKLOG_ROW_RE.match(line).group("ticket") == ticket
+            )
+        ]
+
+    live_matches = matching_rows(backlog_lines)
+    archived_matches = matching_rows(archive_lines)
+    if live_matches and archived_matches:
+        return FichaRisk(False, 2, "ticket-en-backlog-y-archivo")
+    matches = live_matches or archived_matches
     if len(matches) != 1:
         return FichaRisk(False, 2, "ticket-ausente-o-duplicado")
-    return FichaRisk(bool(_RISK_TOKEN_RE.search(matches[0])), 0, "")
+    return FichaRisk(
+        bool(_RISK_TOKEN_RE.search(matches[0])), 0, "", not bool(live_matches)
+    )
 
 
 def read_brief_risk(brief: Path) -> FichaRisk:
@@ -319,6 +336,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--sha", required=True)
     parser.add_argument("--reviewed-sha")
     parser.add_argument("--backlog", type=Path)
+    parser.add_argument("--archive", type=Path)
     parser.add_argument("--ticket")
     parser.add_argument("--brief", type=Path)
     parser.add_argument("--prev-level")
@@ -357,11 +375,29 @@ def _parse_args_or_error(
         return None, _fail("argumentos-invalidos")
 
 
+def _archived_ticket_has_unpublished_commit(repo: Path, ticket: str, base: str) -> bool:
+    """Comprueba si una fila archivada aun tiene una entrega por publicar.
+
+    Before: ``repo`` es el motor y ``base`` es la referencia de la integracion.
+    During: importa el lector de commits solo para filas archivadas y consulta
+        la ventana local ``origin/main..base``.
+    After: devuelve True solo con una lista no vacia; fallos de Git dan False.
+    """
+    motor_root = Path(__file__).resolve().parents[2]
+    if str(motor_root) not in sys.path:
+        sys.path.insert(0, str(motor_root))
+    from scripts.session_closeout import _git_log_shas_for_ticket
+
+    shas, _detail = _git_log_shas_for_ticket(repo, ticket, [f"origin/main..{base}"])
+    return bool(shas)
+
+
 def main(argv: Sequence[str] | None = None) -> int:  # noqa: C901 - fail-closed CLI branches
     """Ejecuta el clasificador CLI fail-closed.
 
     Before: argv contiene dos referencias y al menos una forma de ficha.
-    During: lee la ficha, calcula el diff elegido y aplica el nivel anterior.
+    During: lee la ficha, valida la publicacion archivada si procede, calcula
+        el diff elegido y aplica el nivel anterior.
     After: imprime ``NIVEL``/``RAZON`` y devuelve 0 o 2; nunca lanza lentes.
     """
     args, parse_error = _parse_args_or_error(argv)
@@ -380,31 +416,43 @@ def main(argv: Sequence[str] | None = None) -> int:  # noqa: C901 - fail-closed 
         else:
             risks: list[FichaRisk] = []
             if args.backlog is not None:
-                risks.append(read_ticket_risk(args.backlog, args.ticket))
+                risks.append(read_ticket_risk(args.backlog, args.ticket, args.archive))
             if args.brief is not None:
                 risks.append(read_brief_risk(args.brief))
             if any(risk.rc != 0 for risk in risks):
                 result = _fail(next(risk.reason for risk in risks if risk.rc != 0))
             else:
-                left = args.reviewed_sha or args.base
-                paths = diff_paths(args.repo, left, args.sha)
-                result = classify_paths(
-                    paths,
-                    production_lines=production_line_count(args.repo, left, args.sha),
-                    ficha_high_risk=any(risk.high_risk for risk in risks),
-                    diff_empty=not paths,
-                )
-                if result.rc == 0:
-                    previous = apply_previous_level(
-                        result.level,
-                        previous_level=args.prev_level,
-                        lower_reason=args.lower_reason,
+                archived = any(risk.archived for risk in risks)
+                if archived and not _archived_ticket_has_unpublished_commit(
+                    args.repo, args.ticket, args.base
+                ):
+                    result = _fail("ticket-archivado-sin-commits-por-publicar")
+                else:
+                    left = args.reviewed_sha or args.base
+                    paths = diff_paths(args.repo, left, args.sha)
+                    result = classify_paths(
+                        paths,
+                        production_lines=production_line_count(
+                            args.repo, left, args.sha
+                        ),
+                        ficha_high_risk=any(risk.high_risk for risk in risks),
+                        diff_empty=not paths,
                     )
-                    result = Classification(
-                        previous.level,
-                        result.reasons + previous.reasons,
-                        previous.rc,
-                    )
+                    if archived and result.rc == 0:
+                        result = Classification(
+                            "completo", (*result.reasons, "fila-archivada"), 0
+                        )
+                    if result.rc == 0:
+                        previous = apply_previous_level(
+                            result.level,
+                            previous_level=args.prev_level,
+                            lower_reason=args.lower_reason,
+                        )
+                        result = Classification(
+                            previous.level,
+                            result.reasons + previous.reasons,
+                            previous.rc,
+                        )
     except ReviewLevelError as exc:
         result = _fail(str(exc))
     except Exception:
