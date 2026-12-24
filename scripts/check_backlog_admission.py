@@ -339,6 +339,13 @@ PRIMARY_SOURCE_RETROACTIVE_EXEMPT = frozenset(
         "WOT-2026-568",
         "WOT-2026-568b",
         "WOT-2026-569",
+        # DEC 2026-12-24, messageId e032642c-37f6-4d7c-873b-247010c50aa6
+        # (usuario): alta de 104w, commit 380d42e044f0. Su cita de fuente primaria
+        # (prompts/builder_invocation_contract.md, linea 365) era valida al
+        # admitirse; WOT-2026-127c (530e5a497) desplazo ese texto a la 569 y el
+        # guard la re-mide contra el motor actual. Misma causa que DEC e0f1a909.
+        # Lista cerrada: nunca por fecha ni corte. WOT-2026-397c.
+        "WOT-2026-104w",
     }
 )  # DEC 2026-11-27, messageId ee81f56e-9921-46df-af71-e2e01b6030fd (usuario, '1', opcion 1): exencion retroactiva nombrada, nunca por fecha/corte. WOT-2026-231f.
 # Tabla cerrada de commits de alta que pueden recibir la degradacion
@@ -369,6 +376,9 @@ PRIMARY_SOURCE_RETROACTIVE_EXEMPT_COMMITS = {
     "WOT-2026-568": frozenset({"7f5cf7017fbb"}),
     "WOT-2026-568b": frozenset({"31da3555cf70"}),
     "WOT-2026-569": frozenset({"3e0049890ced"}),
+    # DEC 2026-12-24, messageId e032642c-37f6-4d7c-873b-247010c50aa6
+    # (usuario): lista cerrada, nunca por fecha ni corte. WOT-2026-397c.
+    "WOT-2026-104w": frozenset({"380d42e044f0"}),
 }
 PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909 = frozenset(
     {
@@ -401,6 +411,10 @@ PRIMARY_SOURCE_EXEMPT_DEC_2794A96D = frozenset(
         "WOT-2026-569",
     }
 )  # subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por DEC 2794a96d (WOT-2026-576). Lista cerrada: nunca por fecha ni corte.
+# Subconjunto de PRIMARY_SOURCE_RETROACTIVE_EXEMPT amparado por
+# DEC e032642c-37f6-4d7c-873b-247010c50aa6 (WOT-2026-397c).
+# Lista cerrada: nunca por fecha ni corte.
+PRIMARY_SOURCE_EXEMPT_DEC_104W = frozenset({"WOT-2026-104w"})
 VER_PRIMARY_SOURCE_WARN_RETROACTIVE = "PRIMARY_SOURCE_CHECK_WARN_RETROACTIVE"
 # DEC 2026-11-27, messageId 5ed73b6a-0792-4ec3-82db-614355d13ac5 (usuario): exencion
 # retroactiva del gate 6p (admision) para los 11 hallazgos medidos. Arreglo de fondo:
@@ -1488,7 +1502,11 @@ def _primary_source_finding(repo: Path, alta: dict, lines: list[str]) -> dict | 
                             else (
                                 "DEC e3d47c4b (WOT-2026-397b)"
                                 if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_E3D47C4B
-                                else "DEC ee81f56e (WOT-2026-231f)"
+                                else (
+                                    "DEC e032642c-37f6-4d7c-873b-247010c50aa6 (WOT-2026-397c)"
+                                    if alta["id"] in PRIMARY_SOURCE_EXEMPT_DEC_104W
+                                    else "DEC ee81f56e (WOT-2026-231f)"
+                                )
                             )
                         )
                     )

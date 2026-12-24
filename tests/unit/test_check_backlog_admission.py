@@ -1905,6 +1905,7 @@ def test_wot_2026_231f_exempt_conforming_primary_stays_conforme(monkeypatch, tmp
             "WOT-2026-568",
             "WOT-2026-568b",
             "WOT-2026-569",
+            "WOT-2026-104w",
         }
     )
     assert isinstance(cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT, frozenset)
@@ -1928,7 +1929,7 @@ def test_wot_2026_231f_exempt_conforming_primary_stays_conforme(monkeypatch, tmp
 
 
 def test_primary_source_retroactive_commit_table_is_closed_and_complete():
-    """La tabla tiene exactamente los 22 IDs y los SHA12 documentados."""
+    """La tabla tiene exactamente los 23 IDs y los SHA12 documentados."""
     expected = {
         "WOT-2026-231e": "2ef767a50dcb",
         "WOT-2026-237b": "11416c96d4f7",
@@ -1952,6 +1953,7 @@ def test_primary_source_retroactive_commit_table_is_closed_and_complete():
         "WOT-2026-568": "7f5cf7017fbb",
         "WOT-2026-568b": "31da3555cf70",
         "WOT-2026-569": "3e0049890ced",
+        "WOT-2026-104w": "380d42e044f0",
     }
 
     assert set(expected) == cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT
@@ -6144,6 +6146,118 @@ def test_576_source_contains_message_id_and_closed_list_declaration():
 
     assert "2794a96d-769c-474e-ac6e-28c390639e0c" in source
     assert "Lista cerrada: nunca por fecha ni corte" in source
+
+
+_DEC_104W_LABEL = "DEC e032642c-37f6-4d7c-873b-247010c50aa6 (WOT-2026-397c)"
+
+
+@pytest.mark.parametrize(
+    "commit, expected",
+    [
+        ("380d42e044f0" + "a" * 28, cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE),
+        ("380d42e044f1" + "a" * 28, cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+        ("0" * 40, cba.VER_PRIMARY_SOURCE_NO_CONFORME),
+    ],
+)
+def test_primary_source_104w_canonical_table_only_exempts_its_alta_commit(
+    monkeypatch, tmp_path, commit, expected
+):
+    """Before: una ficha de 104w sin recibo valido y la tabla canonica intacta.
+    During: se simula solo la lectura de git, para usar el SHA12 versionado.
+    After: solo 380d42e044f0 degrada a WARN; otro commit sigue en NO_CONFORME.
+    """
+    monkeypatch.setattr(
+        cba,
+        "_is_ancestor",
+        lambda _repo, ancestor, _commit: ancestor == cba.PRIMARY_SOURCE_CUTOFF_SHA,
+    )
+    monkeypatch.setattr(
+        cba, "rev_content", lambda *_args: _primary_trigger_ficha().encode("utf-8")
+    )
+    lines: list[str] = []
+
+    finding = cba._primary_source_finding(
+        tmp_path, {"id": "WOT-2026-104w", "commit": commit}, lines
+    )
+
+    assert finding is not None
+    assert finding["veredicto"] == expected
+    assert (_DEC_104W_LABEL in lines[-1]) is (
+        expected == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
+    )
+
+
+def test_primary_source_104w_real_repo_label_and_mutants_fail_closed(
+    monkeypatch, tmp_path
+):
+    """Before: 104w tiene un alta autorizada, una realta y hay un id no exento.
+    During: se consulta PRIMARY_SOURCE_CHECK sobre commits reales de git.
+    After: el alta autorizada cita la DEC nueva; los otros dos casos y el
+        veredicto global siguen fallando.
+    """
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    ticket = "WOT-2026-104w"
+    first_commit = commit_alta_with_ficha(
+        repo, row(ticket), "alta historica sintetica", ticket, _primary_trigger_ficha()
+    )
+    _allow_synthetic_primary_source_commit(monkeypatch, ticket, first_commit)
+    lines: list[str] = []
+    exact = cba._primary_source_finding(
+        repo, {"id": ticket, "commit": first_commit}, lines
+    )
+    second_commit = commit_alta_with_ficha(
+        repo, row(ticket), "realta del mismo id", ticket, _primary_trigger_ficha()
+    )
+    different = cba._primary_source_finding(
+        repo, {"id": ticket, "commit": second_commit}, []
+    )
+    new_ticket = "WOT-2026-999z"
+    new_commit = commit_alta_with_ficha(
+        repo, row(new_ticket), "alta no exenta", new_ticket, _primary_trigger_ficha()
+    )
+    new_finding = cba._primary_source_finding(
+        repo, {"id": new_ticket, "commit": new_commit}, []
+    )
+    code, _lines, _findings = cba._apply_lens_and_primary_checks(
+        repo,
+        second_commit,
+        [{"id": ticket, "commit": second_commit}],
+        ["VEREDICTO GLOBAL: RECIBO_COHERENTE"],
+        [],
+        0,
+    )
+
+    assert exact is not None
+    assert exact["veredicto"] == cba.VER_PRIMARY_SOURCE_WARN_RETROACTIVE
+    assert _DEC_104W_LABEL in lines[-1]
+    assert "DEC ee81f56e" not in lines[-1]
+    assert different is not None
+    assert different["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+    assert new_finding is not None
+    assert new_finding["veredicto"] == cba.VER_PRIMARY_SOURCE_NO_CONFORME
+    assert code == 1
+
+
+def test_dec_104w_is_a_closed_traceable_primary_source_subset():
+    """Before: la DEC de 104w ampara una sola alta.
+    During: se leen su subconjunto y el fuente versionado del guard.
+    After: la lista es cerrada, disjunta de las otras DEC y cita su messageId.
+    """
+    source = (
+        Path(__file__).resolve().parents[2] / "scripts" / "check_backlog_admission.py"
+    ).read_text(encoding="utf-8")
+
+    assert frozenset({"WOT-2026-104w"}) == cba.PRIMARY_SOURCE_EXEMPT_DEC_104W
+    assert cba.PRIMARY_SOURCE_EXEMPT_DEC_104W <= cba.PRIMARY_SOURCE_RETROACTIVE_EXEMPT
+    assert cba.PRIMARY_SOURCE_EXEMPT_DEC_104W.isdisjoint(
+        cba.PRIMARY_SOURCE_EXEMPT_DEC_E0F1A909
+        | cba.PRIMARY_SOURCE_EXEMPT_DEC_9556AA2D
+        | cba.PRIMARY_SOURCE_EXEMPT_DEC_E3D47C4B
+        | cba.PRIMARY_SOURCE_EXEMPT_DEC_2794A96D
+    )
+    assert "# DEC 2026-12-24, messageId e032642c-37f6-4d7c-873b-247010c50aa6" in source
 
 
 @pytest.mark.parametrize(
