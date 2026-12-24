@@ -18,6 +18,8 @@ Cobertura del DoD del ticket:
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -217,3 +219,283 @@ def test_040d_cli_missing_command_end_to_end(tmp_path, capsys):
         "el CLI tampoco puede culpar al restore de un fallo del comando: " + err
     )
     assert target.read_bytes() == original
+
+
+_040L_FIXED_MTIME = 1_700_000_000
+
+
+def _040l_prepare_module(tmp_path):
+    """Prepara el fuente bueno con su mutante de igual tamano y fecha fija."""
+    module = tmp_path / "m.py"
+    good = b"def f(a, b):\n    return a > b\n"
+    mutant = b"def f(a, b):\n    return a < b\n"
+    assert len(good) == len(mutant)
+    module.write_bytes(good)
+    os.utime(module, (_040L_FIXED_MTIME, _040L_FIXED_MTIME))
+    return module, good, mutant
+
+
+def _040l_clean_env(overrides=None):
+    """Construye el entorno de los subprocesos sin variables de bytecode."""
+    env = os.environ.copy()
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    if overrides:
+        env.update(overrides)
+    return env
+
+
+def _040l_import_value(tmp_path, env=None):
+    """Importa el modulo en otro proceso y devuelve el valor que imprime."""
+    child_env = _040l_clean_env() if env is None else env
+    result = subprocess.run(
+        [sys.executable, "-c", "import m; print(m.f(2, 1))"],
+        cwd=tmp_path,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def _040l_cli(tmp_path, protected, command, env_overrides=None):
+    """Lanza el CLI real con rutas protegidas relativas y salida capturada."""
+    script = PROJECT_ROOT / "scripts" / "mutation_cycle.py"
+    return subprocess.run(
+        [sys.executable, str(script), "--", *protected, "--", *command],
+        cwd=tmp_path,
+        env=_040l_clean_env(env_overrides),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _040l_import_only_command():
+    """Devuelve un comando que importa el modulo y escribe su resultado."""
+    code = (
+        "import subprocess, sys; "
+        "from pathlib import Path; "
+        "result = subprocess.run([sys.executable, '-c', "
+        "'import m; print(m.f(2, 1))'], capture_output=True, text=True, "
+        "check=True); "
+        "Path('o.txt').write_text(result.stdout, encoding='ascii')"
+    )
+    return [sys.executable, "-c", code]
+
+
+def _040l_mutating_command(mutant):
+    """Devuelve un comando que escribe el mutante y lo importa en otro proceso."""
+    nested = "import m; print(m.f(2, 1))"
+    code = (
+        "import os, subprocess, sys; "
+        "from pathlib import Path; "
+        f"Path('m.py').write_bytes({mutant!r}); "
+        f"os.utime('m.py', ({_040L_FIXED_MTIME}, {_040L_FIXED_MTIME})); "
+        f"result = subprocess.run([sys.executable, '-c', {nested!r}], "
+        "cwd=Path.cwd(), env=dict(os.environ), capture_output=True, "
+        "text=True, check=True); "
+        "Path('o.txt').write_text(result.stdout, encoding='ascii'); "
+        "raise SystemExit(5)"
+    )
+    return [sys.executable, "-c", code]
+
+
+def _040l_noop_command():
+    """Devuelve un comando CLI que termina correctamente sin tocar el fuente."""
+    return [sys.executable, "-c", "pass"]
+
+
+def test_040l_m01_run_cycle_runs_the_mutant_despite_a_previous_pyc(
+    tmp_path, monkeypatch
+):
+    """Protege la limpieza previa cuando run_cycle recibe un pyc del bueno."""
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    module, good, mutant = _040l_prepare_module(tmp_path)
+    assert _040l_import_value(tmp_path) == "True"
+    assert list((tmp_path / "__pycache__").glob("m.*.pyc"))
+
+    snap = snapshot([module])
+    module.write_bytes(mutant)
+    os.utime(module, (_040L_FIXED_MTIME, _040L_FIXED_MTIME))
+    rc = run_cycle(snap, _040l_import_only_command(), cwd=tmp_path)
+
+    assert rc == 0
+    assert (tmp_path / "o.txt").read_text(encoding="ascii").strip() == "False"
+    assert module.read_bytes() == good
+
+
+def test_040l_m02_cli_runs_the_mutant_written_by_the_command(tmp_path):
+    """Protege la limpieza previa en la invocacion CLI con mutacion interna."""
+    module, good, mutant = _040l_prepare_module(tmp_path)
+    assert _040l_import_value(tmp_path) == "True"
+    assert list((tmp_path / "__pycache__").glob("m.*.pyc"))
+
+    result = _040l_cli(tmp_path, ["m.py"], _040l_mutating_command(mutant))
+
+    assert result.returncode == 5
+    assert (tmp_path / "o.txt").read_text(encoding="ascii").strip() == "False"
+    assert module.read_bytes() == good
+
+
+def test_040l_m03_the_good_code_runs_after_the_cycle(tmp_path):
+    """Protege la limpieza posterior despues de restaurar el fuente bueno."""
+    module, good, mutant = _040l_prepare_module(tmp_path)
+    assert not list((tmp_path / "__pycache__").glob("m.*.pyc"))
+
+    result = _040l_cli(tmp_path, ["m.py"], _040l_mutating_command(mutant))
+
+    assert result.returncode == 5
+    assert (tmp_path / "o.txt").read_text(encoding="ascii").strip() == "False"
+    assert module.read_bytes() == good
+    os.utime(module, (_040L_FIXED_MTIME, _040L_FIXED_MTIME))
+    assert _040l_import_value(tmp_path) == "True"
+
+
+def test_040l_m04_removes_other_versions_and_pytest_pycs(tmp_path):
+    """Protege el patron que elimina versiones alternativas y pycs de pytest."""
+    _040l_prepare_module(tmp_path)
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    pycs = [
+        cache / "m.cpython-399.pyc",
+        cache / "m.cpython-312-pytest-8.0.0.pyc",
+        cache / "m.cpython-312.opt-1.pyc",
+    ]
+    for path in pycs:
+        path.write_bytes(b"pyc")
+
+    result = _040l_cli(tmp_path, ["m.py"], _040l_noop_command())
+
+    assert result.returncode == 0
+    assert not any(path.exists() for path in pycs)
+
+
+def test_040l_m05_removes_nothing_else(tmp_path):
+    """Protege que la purga no borre otros modulos ni ficheros no pyc."""
+    _040l_prepare_module(tmp_path)
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    other_module = cache / "m2.cpython-399.pyc"
+    other_file = cache / "m.nota.txt"
+    other_module.write_bytes(b"pyc")
+    other_file.write_bytes(b"nota")
+
+    result = _040l_cli(tmp_path, ["m.py"], _040l_noop_command())
+
+    assert result.returncode == 0
+    assert other_module.exists()
+    assert other_file.exists()
+
+
+def test_040l_m05_module_name_is_matched_literally(tmp_path):
+    """Protege el escape literal de nombres de modulo con metacaracteres."""
+    module = tmp_path / "m[1].py"
+    module.write_bytes(b"pass\n")
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    literal = cache / "m[1].cpython-399.pyc"
+    similar = cache / "m1.cpython-399.pyc"
+    literal.write_bytes(b"pyc")
+    similar.write_bytes(b"pyc")
+
+    result = _040l_cli(tmp_path, ["m[1].py"], _040l_noop_command())
+
+    assert result.returncode == 0
+    assert not literal.exists()
+    assert similar.exists()
+
+
+def test_040l_m06_a_path_that_is_not_python_is_ignored(tmp_path):
+    """Protege que una ruta protegida no Python no active la purga."""
+    module = tmp_path / "m.txt"
+    module.write_bytes(b"texto\n")
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    pyc = cache / "m.cpython-399.pyc"
+    pyc.write_bytes(b"pyc")
+
+    result = _040l_cli(tmp_path, ["m.txt"], _040l_noop_command())
+
+    assert result.returncode == 0
+    assert pyc.exists()
+
+
+def test_040l_m07_a_pyc_that_cannot_be_removed_is_reported(tmp_path):
+    """Protege el aviso por stderr y la continuidad ante un candidato carpeta."""
+    _040l_prepare_module(tmp_path)
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    blocked = cache / "m.cpython-399.pyc"
+    blocked.mkdir()
+    removable = cache / "m.cpython-400.pyc"
+    removable.write_bytes(b"pyc")
+
+    result = _040l_cli(tmp_path, ["m.py"], _040l_noop_command())
+
+    assert result.returncode == 0
+    assert str(blocked) in result.stderr
+    assert "el resultado puede no valer" in result.stderr
+    assert "restaurar" not in result.stderr.lower()
+    assert blocked.is_dir()
+    assert not removable.exists()
+
+
+def test_040l_m08_that_failure_changes_neither_rc_nor_source(tmp_path):
+    """Protege que un borrado fallido no suplante el rc ni impida restaurar."""
+    module, good, mutant = _040l_prepare_module(tmp_path)
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    blocked = cache / "m.cpython-399.pyc"
+    blocked.mkdir()
+    removable = cache / "m.cpython-400.pyc"
+    removable.write_bytes(b"pyc")
+
+    result = _040l_cli(tmp_path, ["m.py"], _040l_mutating_command(mutant))
+
+    assert result.returncode == 5
+    assert (tmp_path / "o.txt").read_text(encoding="ascii").strip() == "False"
+    assert module.read_bytes() == good
+    assert blocked.is_dir()
+
+
+def test_040l_m09_honours_pythonpycacheprefix(tmp_path):
+    """Protege la purga en el prefijo de cache heredado por todos los procesos."""
+    module, good, mutant = _040l_prepare_module(tmp_path)
+    prefix = tmp_path / "cache-prefix"
+    env = {"PYTHONPYCACHEPREFIX": str(prefix)}
+    assert _040l_import_value(tmp_path, _040l_clean_env(env)) == "True"
+    assert list(prefix.rglob("m.*.pyc"))
+    assert not (tmp_path / "__pycache__").exists()
+
+    result = _040l_cli(tmp_path, ["m.py"], _040l_mutating_command(mutant), env)
+
+    assert result.returncode == 5
+    assert (tmp_path / "o.txt").read_text(encoding="ascii").strip() == "False"
+    assert module.read_bytes() == good
+    assert not list(prefix.rglob("m.*.pyc"))
+    assert not (tmp_path / "__pycache__").exists()
+
+
+def test_040l_m10_a_command_that_does_not_start_still_returns_127(
+    tmp_path, monkeypatch
+):
+    """Protege el rc 127 y la restauracion cuando el comando no arranca."""
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    module, good, mutant = _040l_prepare_module(tmp_path)
+    assert _040l_import_value(tmp_path) == "True"
+    snap = snapshot([module])
+    module.write_bytes(mutant)
+    os.utime(module, (_040L_FIXED_MTIME, _040L_FIXED_MTIME))
+
+    missing = tmp_path / "command-that-does-not-exist-040l"
+    rc = run_cycle(snap, [str(missing)], cwd=tmp_path)
+
+    assert rc == 127
+    assert module.read_bytes() == good

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WOT-2026-040d: ciclo de mutation seguro que restaura el arbol PRE-mutacion.
+"""WOT-2026-040d/040l: ciclo de mutation seguro que restaura el arbol PRE-mutacion.
 
 El ciclo historico ``aplicar mutante -> test cae -> revertir`` usaba
 ``git checkout <fichero>`` para revertir, que restaura a HEAD: si el FIX del
@@ -12,6 +12,14 @@ Este helper reemplaza ese revert por SNAPSHOT + RESTORE del working tree: hace
 una copia byte a byte de los ficheros antes de la mutacion y los restaura
 SIEMPRE al terminar el ciclo (en `finally`), de modo que el fix sin commitear y
 cualquier otro cambio del working tree sobreviven intactos.
+
+Python puede dar por valido un `.pyc` cuando coinciden el segundo de
+modificacion y el tamano del fuente. Por eso, antes de ejecutar el comando y
+despues de restaurar se borran los `.pyc` asociados a las rutas protegidas;
+si alguno no se deja borrar, se avisa por stderr porque el resultado puede no
+valer. Este ciclo no cubre los dos limites siguientes: si el comando ejecuta
+primero el codigo bueno y luego escribe el mutante, la herramienta no lo ve;
+si el comando cambia por su cuenta la carpeta de cache, tampoco.
 
 CLI:
 
@@ -37,12 +45,15 @@ Exit codes:
 Contract core exportable (testable sin CLI):
     snapshot(paths) -> dict[Path, bytes]
     restore(snapshot) -> None
+    purge_pyc(paths) -> None
     run_cycle(snapshot, command) -> int   (propaga rc real, restaura en finally)
 """
 
 from __future__ import annotations
 
 import argparse
+import glob
+import importlib.util
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -86,18 +97,68 @@ def restore(snapshot_set: dict[Path, bytes]) -> list[Path]:
     return restored
 
 
+def _unlink_pyc(path: Path) -> None:
+    """Borra un candidato y convierte cualquier fallo en un aviso.
+
+    Before: path es un candidato encontrado en la carpeta de cache de una
+        ruta protegida.
+    During: intenta desvincular solo path.
+    After: path desaparece si se pudo borrar; si no, el ciclo continua y deja
+        un aviso en stderr.
+    """
+    try:
+        path.unlink()
+    except OSError as exc:
+        print(
+            f"warning: no se pudo borrar el pyc {path}: {exc}; "
+            "el resultado puede no valer",
+            file=sys.stderr,
+        )
+
+
+def purge_pyc(paths: Sequence[str | Path]) -> None:
+    """Borra los `.pyc` que corresponden exactamente a rutas Python.
+
+    Before: paths contiene rutas protegidas; cada ruta se convierte a absoluta
+        y solo las que terminan en `.py` se consideran.
+    During: calcula la carpeta con `cache_from_source`, lista todos los
+        candidatos antes de borrar y desvincula solo los que casan con el
+        nombre escapado del modulo y `.*.pyc`.
+    After: ningun error de listado o borrado escapa; cada fallo se avisa por
+        stderr y las rutas no Python o los demas candidatos quedan intactos.
+    """
+    candidates: list[Path] = []
+    for raw in paths:
+        source = Path(raw).absolute()
+        if source.suffix != ".py":
+            continue
+        cache_path = Path(importlib.util.cache_from_source(str(source)))
+        pattern = f"{glob.escape(source.stem)}.*.pyc"
+        try:
+            candidates.extend(cache_path.parent.glob(pattern))
+        except OSError as exc:
+            print(
+                f"warning: no se pudo listar la cache {cache_path.parent}: {exc}; "
+                "el resultado puede no valer",
+                file=sys.stderr,
+            )
+    for candidate in candidates:
+        _unlink_pyc(candidate)
+
+
 def run_cycle(
     snapshot_set: dict[Path, bytes],
     command: Sequence[str],
     *,
     cwd: str | Path | None = None,
 ) -> int:
-    """Ejecuta la parada del ciclo y RESTAURA SIEMPRE el snapshot (en finally).
+    """Limpia cache, ejecuta la parada y RESTAURA SIEMPRE el snapshot.
 
     Before: snapshot_set capturado pre-mutacion; command no vacio.
-    During: ejecuta `command` con `subprocess.run` (cwd opcional); despues, en
-        `finally`, restaura el snapshot. Sin tuberias: el rc que se lee es el
-        del comando real, no el de un pipe.
+    During: borra primero los `.pyc` protegidos, ejecuta `command` con
+        `subprocess.run` (cwd opcional) y, en `finally`, restaura el snapshot y
+        vuelve a borrar esos `.pyc`, en ese orden. Sin tuberias: el rc que se
+        lee es el del comando real, no el de un pipe.
     After: devuelve el rc del comando (>=0), o `EXIT_COMMAND_NOT_LAUNCHABLE`
         (127) si el comando NO SE PUDO LANZAR. Incluso si el comando falla o
         lanza, el working tree queda restaurado al estado pre-mutacion.
@@ -111,6 +172,7 @@ def run_cycle(
     desconfianza que venia a eliminar.
     """
     try:
+        purge_pyc(snapshot_set)
         try:
             proc = subprocess.run(list(command), cwd=str(cwd) if cwd else None)  # noqa: S603
         except OSError as exc:
@@ -124,6 +186,7 @@ def run_cycle(
         return proc.returncode
     finally:
         restore(snapshot_set)
+        purge_pyc(snapshot_set)
 
 
 def _build_parser() -> argparse.ArgumentParser:
