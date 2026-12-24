@@ -31,6 +31,7 @@ ESTADO_PROPUESTA_LINE = "- Estado: PROPUESTA"
 DECISION_LINE_PREFIX = "- Decision:"
 CIERRE_HEADING = "### Cierre de la retro"
 NONCE_FMT = "- Nonce: {nonce} (loop-round)"
+RONDA_FMT = "- Ronda: --ticket {ticket}"
 NONCE_LINE_RE = re.compile(r"^- Nonce: ([0-9a-f]{32}) \(loop-round\)$")
 NONCE_VALUE_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -216,6 +217,46 @@ def _ascii(text: str) -> str:
     return text.encode("ascii", "backslashreplace").decode("ascii")
 
 
+def _retro_ticket(pipeline: str) -> str:
+    """Build the fixed ticket name for one retro pipeline.
+
+    Before: ``pipeline`` identifies the close being validated.
+    During: prefix the pipeline identifier with the P13 retro namespace.
+    After: return the exact ticket expected by the template and validator.
+    """
+
+    return f"RETRO-P13-{pipeline}"
+
+
+def _foreign_round_cause(
+    module: Any, project_root: Path, nonce: str, expected_ticket: str
+) -> str | None:
+    """Return a cause when the nonce has a round for another ticket.
+
+    Before: ``module`` provides the scorecard reader and ``nonce`` identifies
+            the retro round being validated.
+    During: inspect every matching round in scorecard order and deduplicate
+            foreign ticket labels while preserving their first appearance.
+    After: return an ASCII-safe failure cause or ``None`` for an exact match.
+    """
+
+    rows, _sha = module._read_scorecard(project_root)
+    foreign: list[str] = []
+    for row in rows:
+        if row.get("challenge_nonce") != nonce or row.get("event", "ronda") != "ronda":
+            continue
+        ticket = row.get("ticket")
+        label = "(sin ticket)" if ticket is None or ticket == "" else str(ticket)
+        if ticket != expected_ticket and label not in foreign:
+            foreign.append(label)
+    if not foreign:
+        return None
+    return _ascii(
+        f"ronda de otra cosa: nonce {nonce[:12]} pedido para "
+        f"{', '.join(foreign)}; se esperaba {expected_ticket}"
+    )
+
+
 def _improvisaciones(lines: list[str]) -> list[tuple[str, list[str]]]:
     """Collect improvisation entries and their body lines in source order.
 
@@ -380,7 +421,14 @@ def _emit_template(args: argparse.Namespace) -> int:
                 f"{DECISION_LINE_PREFIX} <texto>",
             ]
         )
-    lines.extend(["", CIERRE_HEADING, NONCE_FMT.format(nonce=args.nonce)])
+    lines.extend(
+        [
+            "",
+            CIERRE_HEADING,
+            NONCE_FMT.format(nonce=args.nonce),
+            RONDA_FMT.format(ticket=_retro_ticket(args.pipeline)),
+        ]
+    )
     lines.extend(
         [
             f"- Commit: {motor}",
@@ -515,6 +563,15 @@ def _validate(args: argparse.Namespace) -> int:  # noqa: C901 - ordered contract
             )
             if entry is None:
                 _fail(causes, "nonce no emitido")
+            elif (
+                foreign_cause := _foreign_round_cause(
+                    module,
+                    args.project_root,
+                    nonce,
+                    _retro_ticket(args.pipeline),
+                )
+            ) is not None:
+                _fail(causes, foreign_cause)
             elif not entry.get("ok"):
                 distinct = entry.get("distinct")
                 minimum = verdict.get("min_aplicado", verdict.get("min_distinct"))
@@ -553,6 +610,7 @@ def _validate(args: argparse.Namespace) -> int:  # noqa: C901 - ordered contract
             cause in _K_ROUND_FAILURES
             or cause.endswith("lentes distintas")
             or cause.startswith("evaluacion de lentes no disponible")
+            or cause.startswith("ronda de otra cosa")
         )
     ]
     if causes:
@@ -588,8 +646,16 @@ def main(argv: list[str] | None = None) -> int:
 
     args = _parser().parse_args(argv)
     if args.emit_template:
-        if args.co is None or args.date is None or args.nonce is None:
-            print("--co, --date y --nonce son obligatorios", file=sys.stderr)
+        if (
+            args.co is None
+            or args.date is None
+            or args.nonce is None
+            or not args.pipeline
+        ):
+            print(
+                "--co, --date, --nonce y --pipeline son obligatorios",
+                file=sys.stderr,
+            )
             return 2
         return _emit_template(args)
     if not args.pipeline:

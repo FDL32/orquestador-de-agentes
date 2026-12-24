@@ -185,6 +185,7 @@ def _real_retro_guard_output(tmp_path: Path) -> str:
                 "nivel_clave": "medio",
                 "peticion": None,
                 "techo": 7000,
+                "ticket": "RETRO-P13-bridge",
             },
         )
     emit = subprocess.run(
@@ -203,6 +204,8 @@ def _real_retro_guard_output(tmp_path: Path) -> str:
             "2026-12-21",
             "--nonce",
             nonce,
+            "--pipeline",
+            "bridge",
         ],
         cwd=ROOT.parent,
         text=True,

@@ -92,7 +92,13 @@ def _copy_motor_runtime(root: Path) -> None:
 
 
 def _round(
-    dest: Path, sha: str, nonce: str, backend: str, *, loop_id: str | None = None
+    dest: Path,
+    sha: str,
+    nonce: str,
+    backend: str,
+    *,
+    loop_id: str | None = None,
+    ticket: str | None = "RETRO-P13-p13",
 ) -> None:
     row = {
         "event": "ronda",
@@ -109,6 +115,8 @@ def _round(
     }
     if loop_id is not None:
         row["loop_id"] = loop_id
+    if ticket is not None:
+        row["ticket"] = ticket
     ed.append_scorecard(dest, row)
 
 
@@ -145,6 +153,8 @@ def _emit(motor: Path, destino: Path, nonce: str, *, entries: int = 1) -> str:
             "2026-12-21",
             "--nonce",
             nonce,
+            "--pipeline",
+            "p13",
             "--entries",
             str(entries),
         ],
@@ -608,6 +618,8 @@ def test_246e_p13_motor_sin_equivalentes_no_falla(tmp_path, monkeypatch, capsys)
     path = _log(destino, _old_section() + _emit(motor, destino, nonce))
 
     class LoopModule:
+        _read_scorecard = staticmethod(cle._read_scorecard)
+
         def audit(self, *args, **kwargs):
             verdicts = cle.audit(*args, **kwargs)
             return [
@@ -1172,3 +1184,344 @@ def test_d01_documentation_fallback_is_measurably_two_not_four(tmp_path):
         ).returncode
         == 1
     )
+
+
+def test_401b_t01_ronda_de_esta_retro_pasa(tmp_path, monkeypatch, capsys):
+    """Before: two lenses use this retro ticket.
+    During: validate the emitted section against both scorecard rounds.
+    After: the guard passes and prints both cut markers.
+    """
+
+    motor, destino, motor_sha, destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    _round(destino, motor_sha, nonce, "BA10")
+    _round(destino, motor_sha, nonce, "BA11")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert f"HEAD_AT_RETRO motor={motor_sha} destino={destino_sha}" in out
+    assert f"K_CUT motor={motor_sha} destino={destino_sha}" in out
+
+
+def test_401b_t02_ronda_de_otro_ticket(tmp_path, monkeypatch, capsys):
+    """Before: both lenses belong to another ticket.
+    During: validate the retro nonce and compare the complete ticket name.
+    After: fail with the foreign ticket and no cut markers.
+    """
+
+    motor, destino, motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    for backend in ("BA10", "BA11"):
+        _round(destino, motor_sha, nonce, backend, ticket="WOT-2026-566")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        f"FAIL: ronda de otra cosa: nonce {nonce[:12]} pedido para "
+        "WOT-2026-566; se esperaba RETRO-P13-p13"
+    ) in out
+    assert _corte(out) == []
+
+
+def test_401b_t03_ronda_de_otra_retro(tmp_path, monkeypatch, capsys):
+    """Before: both lenses use a different retro pipeline ticket.
+    During: validate the nonce against the current pipeline.
+    After: fail with the other retro name and no cut markers.
+    """
+
+    motor, destino, motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    for backend in ("BA10", "BA11"):
+        _round(destino, motor_sha, nonce, backend, ticket="RETRO-P13-p13b")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        f"FAIL: ronda de otra cosa: nonce {nonce[:12]} pedido para "
+        "RETRO-P13-p13b; se esperaba RETRO-P13-p13"
+    ) in out
+    assert _corte(out) == []
+
+
+def test_401b_t04_ronda_con_codigo_de_coordinadora(tmp_path, monkeypatch, capsys):
+    """Before: both lenses carry a coordinator ticket.
+    During: validate the exact ticket instead of its ticket family.
+    After: fail with the coordinator code and no cut markers.
+    """
+
+    motor, destino, motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    for backend in ("BA10", "BA11"):
+        _round(destino, motor_sha, nonce, backend, ticket="CO-410")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        f"FAIL: ronda de otra cosa: nonce {nonce[:12]} pedido para "
+        "CO-410; se esperaba RETRO-P13-p13"
+    ) in out
+    assert _corte(out) == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["buena-primero", "ajena-primero"],
+    ids=["buena-primero", "ajena-primero"],
+)
+def test_401b_t05_mezcla(case, tmp_path, monkeypatch, capsys):
+    """Before: one lens is good and one lens is foreign.
+    During: run the two possible scorecard orders.
+    After: fail only with the foreign ticket and no cut markers.
+    """
+
+    motor, destino, motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    rows = [
+        ("BA10", "RETRO-P13-p13"),
+        ("BA11", "WOT-2026-566"),
+    ]
+    if case == "ajena-primero":
+        rows.reverse()
+    for backend, ticket in rows:
+        _round(destino, motor_sha, nonce, backend, ticket=ticket)
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        f"FAIL: ronda de otra cosa: nonce {nonce[:12]} pedido para "
+        "WOT-2026-566; se esperaba RETRO-P13-p13"
+    ) in out
+    assert _corte(out) == []
+
+
+def test_401b_t05b_varios_ajenos_sin_repetir(tmp_path, monkeypatch, capsys):
+    """Before: three lenses contain two repeated and one distinct foreign ticket.
+    During: validate and deduplicate foreign tickets in first-seen order.
+    After: fail with the two unique names and no cut markers.
+    """
+
+    motor, destino, motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    _round(destino, motor_sha, nonce, "BA10", ticket="WOT-2026-566")
+    _round(destino, motor_sha, nonce, "BA11", ticket="WOT-2026-566")
+    _round(destino, motor_sha, nonce, "BA12", ticket="CO-410")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        f"FAIL: ronda de otra cosa: nonce {nonce[:12]} pedido para "
+        "WOT-2026-566, CO-410; se esperaba RETRO-P13-p13"
+    ) in out
+    assert _corte(out) == []
+
+
+def test_401b_t06_sin_ticket(tmp_path, monkeypatch, capsys):
+    """Before: both scorecard rounds omit their ticket field.
+    During: validate missing ticket values as foreign rounds.
+    After: fail with the missing-ticket label and no cut markers.
+    """
+
+    motor, destino, motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    _round(destino, motor_sha, nonce, "BA10", ticket=None)
+    _round(destino, motor_sha, nonce, "BA11", ticket=None)
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        f"FAIL: ronda de otra cosa: nonce {nonce[:12]} pedido para "
+        "(sin ticket); se esperaba RETRO-P13-p13"
+    ) in out
+    assert _corte(out) == []
+
+
+def test_401b_t07_esta_retro_con_una_lente(tmp_path, monkeypatch, capsys):
+    """Before: this retro has one valid lens only.
+    During: validate ticket ownership and the minimum lens count.
+    After: retain the one-of-two failure without a foreign-round cause.
+    """
+
+    motor, destino, motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    _round(destino, motor_sha, nonce, "BA10")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert "FAIL: 1/2 lentes distintas" in out
+    assert not any("ronda de otra cosa" in line for line in out)
+    assert _corte(out) == []
+
+
+def test_401b_t08_nonce_no_emitido(tmp_path, monkeypatch, capsys):
+    """Before: scorecard rounds use a nonce that was never emitted.
+    During: validate nonce emission before checking ticket ownership.
+    After: retain the nonce-not-emitted failure without a foreign-round cause.
+    """
+
+    motor, destino, motor_sha, _destino_sha, _nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    inventado = "0" * 32
+    _round(destino, motor_sha, inventado, "BA10", ticket="WOT-2026-566")
+    _round(destino, motor_sha, inventado, "BA11", ticket="WOT-2026-566")
+    path = _log(destino, _old_section() + _emit(motor, destino, inventado))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert "FAIL: nonce no emitido" in out
+    assert not any("ronda de otra cosa" in line for line in out)
+    assert _corte(out) == []
+
+
+@pytest.mark.parametrize(
+    "ticket, rc_esperado",
+    [("RETRO-P13-p13", 0), ("WOT-2026-566", 1)],
+    ids=["bueno", "ajeno"],
+)
+def test_401b_t09_por_equivalencia(ticket, rc_esperado, tmp_path, monkeypatch, capsys):
+    """Before: the nonce and rounds belong to the source commit.
+    During: validate the retro through the equivalence path.
+    After: accept the good ticket and reject the foreign one.
+    """
+
+    motor, destino, source, target = _eq_motor(tmp_path)
+    nonce = _eq_emit(destino, source, "UNI-2")
+    _round(destino, source, nonce, "BA10", loop_id="UNI-2", ticket=ticket)
+    _round(destino, source, nonce, "BA11", loop_id="UNI-2", ticket=ticket)
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(None, motor, destino, path, load_loop=False) == rc_esperado
+    out = capsys.readouterr().out.splitlines()
+    if ticket == "RETRO-P13-p13":
+        assert "VERDICT: GREEN" in out
+        assert f"EQUIVALENCIA {target} <- {source}: BA10" in out
+    else:
+        assert (
+            f"FAIL: ronda de otra cosa: nonce {nonce[:12]} pedido para "
+            "WOT-2026-566; se esperaba RETRO-P13-p13"
+        ) in out
+        assert _corte(out) == []
+
+
+def test_401b_t10_aviso_al_usuario(tmp_path, monkeypatch, capsys):
+    """Before: both lenses belong to another ticket.
+    During: validate the round and construct the user warning.
+    After: print the exact warning and keep the cut absent.
+    """
+
+    motor, destino, motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    for backend in ("BA10", "BA11"):
+        _round(destino, motor_sha, nonce, backend, ticket="WOT-2026-566")
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert (
+        f"AVISO USUARIO: K sin ronda valida de lentes (ronda de otra cosa: "
+        f"nonce {nonce[:12]} pedido para WOT-2026-566; se esperaba "
+        "RETRO-P13-p13); K queda en FAIL, sin estado degradado."
+    ) in out
+    assert _corte(out) == []
+
+
+def test_401b_t11_ida_y_vuelta(tmp_path, monkeypatch, capsys):
+    """Before: no scorecard rounds exist when the template is emitted.
+    During: extract its sole round ticket and record both lenses with it.
+    After: the generated text validates as green.
+    """
+
+    motor, destino, motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    text = _emit(motor, destino, nonce)
+    round_lines = [
+        line for line in text.splitlines() if line.startswith("- Ronda: --ticket ")
+    ]
+    assert len(round_lines) == 1
+    ticket = round_lines[0][len("- Ronda: --ticket ") :]
+    _round(destino, motor_sha, nonce, "BA10", ticket=ticket)
+    _round(destino, motor_sha, nonce, "BA11", ticket=ticket)
+    path = _log(destino, _old_section() + text)
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "VERDICT: GREEN" in out
+
+
+def test_401b_t12_plantilla_sin_pipeline(tmp_path):
+    """Before: the template command omits its pipeline identifier.
+    During: invoke the CLI in template mode with the required fields except it.
+    After: return status two with no stdout and a pipeline error.
+    """
+
+    motor, destino, _motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPT),
+            "--emit-template",
+            "--project-root",
+            str(destino),
+            "--motor-root",
+            str(motor),
+            "--co",
+            "CO-382",
+            "--date",
+            "2026-12-21",
+            "--nonce",
+            nonce,
+        ],
+        cwd=ROOT.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "--pipeline" in result.stderr
+
+
+def test_401b_ticket_no_ascii_sale_escapado(tmp_path, monkeypatch, capsys):
+    """Before: both lenses carry a ticket with non-ASCII characters.
+    During: validate and render the foreign ticket through the ASCII guard.
+    After: fail with escaped output and ASCII-only captured lines.
+    """
+
+    motor, destino, motor_sha, _destino_sha, nonce = _fixture(
+        tmp_path, target_backends=()
+    )
+    ticket = "CO-\u00e9\u2192"
+    _round(destino, motor_sha, nonce, "BA10", ticket=ticket)
+    _round(destino, motor_sha, nonce, "BA11", ticket=ticket)
+    path = _log(destino, _old_section() + _emit(motor, destino, nonce))
+
+    assert _run_direct(monkeypatch, motor, destino, path) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert any(
+        line.startswith("FAIL: ronda de otra cosa") and r"CO-\xe9\u2192" in line
+        for line in out
+    )
+    assert all(line.isascii() for line in out)
+    assert _corte(out) == []
