@@ -453,12 +453,12 @@ def test_configure_registered_cell_uses_mother_ladder(
     tmp_path, role, puesto_madre, otro_puesto
 ):
     """Configure admite A de la madre y rechaza B ajeno; mapas erróneos dejan pasar B."""
-    tree, flight, mother, other, model_a, model_b = _synthetic_configure_fixture(
+    tree, flight, mother, other, admitido, rechazado = _synthetic_configure_fixture(
         tmp_path, role
     )
     assert mother == puesto_madre
     assert other == otro_puesto
-    for model, expected_rc in ((model_a, 0), (model_b, 2)):
+    for model, expected_rc in ((admitido, 0), (rechazado, 2)):
         payload = _payload(model)
         payload["tool_input"]["modelSelection"]["provider"] = "claude_synthetic"
         payload["tool_input"]["threadId"] = "thread-229u-configure"
