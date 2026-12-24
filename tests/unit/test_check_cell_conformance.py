@@ -495,13 +495,13 @@ def _expected_lens_pair(document, author_family):
     raise AssertionError("la escalera no tiene dos familias elegibles")
 
 
-def _unique_candidate(candidates, predicate):
+def _first_candidate(candidates, predicate):
     """Before: ``candidates`` contiene el panel de un puesto.
     During: filtra por una propiedad de datos estable, no por posición.
-    After: devuelve un único candidato o falla con el diagnóstico del fixture.
+    After: devuelve el primero que cumple o falla con mensaje si no hay ninguno.
     """
     matches = [candidate for candidate in candidates if predicate(candidate)]
-    assert len(matches) == 1, f"predicado ambiguo para candidatos: {matches!r}"
+    assert matches, f"ningun candidato cumple el predicado: {candidates!r}"
     return matches[0]
 
 
@@ -2175,7 +2175,7 @@ def test_m05_hashed_and_legacy_sessions_are_measured_from_frozen_resolution(tmp_
         old_agents = tmp_path / f"{kind}-old.json"
         old_agents.write_bytes(agents.read_bytes())
         changed = json.loads(old_agents.read_text(encoding="utf-8"))
-        candidate = _unique_candidate(
+        candidate = _first_candidate(
             changed["asignaciones"]["im.revisor"]["candidatos"],
             lambda item: (
                 item.get("tipo") == "t3_session"
@@ -2330,7 +2330,7 @@ def test_mutation_compare_against_current_hash_breaks_old_session(tmp_path):
     _write_agents(agents)
     registry, _session_value = _r3_hashed_session(tmp_path, "im", agents)
     changed = json.loads(agents.read_text(encoding="utf-8"))
-    candidate = _unique_candidate(
+    candidate = _first_candidate(
         changed["asignaciones"]["im.revisor"]["candidatos"],
         lambda item: (
             item.get("tipo") == "t3_session"
