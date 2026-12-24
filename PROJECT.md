@@ -1,71 +1,30 @@
 # Project: orquestador_de_agentes
 **Version:** v9.17.1
-**State:** READY (2026-10-12) - 4-layer execution pattern ("personas" vocabulary,
-`prompts/persona_system.md`) formalized; role vocabulary harmonized across
-AGENTS.md and its 3 independent code enums; WOT-2026-098b (revisor role/layer)
-closed; suite focal green
+**State:** READY (2026-12-23) - recent changes cover memory tooling, coordinator and role-session relief, worktree pairs, push checks and secret scanning; the June debt stays open.
 
 ## Current Cycle
 
-- **Vocabulary harmonization (2026-10-12, commit `a2fa2c5`):** `AGENTS.md`'s
-  "Roles canonicos" list was 4 months stale against the real code (it listed
-  5 roles while `.agent/agents_config.py::CANONICAL_ROLES` already had 6, and
-  a THIRD independent enum in `scripts/discover_skills.py` falsely
-  self-attributed as "canonical roles of AGENTS.md" too). Fixed after a
-  3-lens adversarial loop (codex, nan-fs via Kilo, opencode/glm): AGENTS.md
-  now documents 4 explicit categories (pipeline, independent-review layer,
-  governance/ensemble, human actor) with pointers to
-  `prompts/agent_execution_modes.md` and `prompts/persona_system.md`; the 3
-  code enums stay distinct by design (DEC-router-skills-001 Section 7), only
-  their misleading comments were corrected.
-- **`prompts/persona_system.md` formalized (2026-10-12, commit `e83a82e`):**
-  defines the "Persona-0-Orquestador/1-Manager/2-Revisor/3-Builder"
-  vocabulary (integer numbering, never decimals) over the existing 4-layer
-  execution pattern, with an explicit correlation table to
-  `agent_execution_modes.md`'s original Layer numbering ("Layer 1.5"/"Layer
-  2", kept unrenamed).
-- **WOT-2026-098b closed (2026-10-12, commits `84f4da6` + `e83a82e`):**
-  4-layer system role `revisor` added to `agents.json`
-  (`role_mapping.revisor`/`role_models.REVISOR`), mechanical gate
-  `scripts/check_role_models_distinct.py` (Builder != Revisor model_id), and
-  `session_start_hook.py` now exposes the resolved role/backend/model per
-  layer to a cold-starting session. Focal suite 97/97 passed at commit time.
-- Historical cycle (superseded, kept for traceability): E0-E6 audit batch
-  VERIFIED (2026-06-12). Tickets `WT-2026-248b` through `WT-2026-255a` are
-  implemented across `repo_motor` and `repo_destino`.
-- v9.16.0 release consolidation (2026-06-13): chat-driven backlog
-  orchestration now has a canonical pipeline prompt/skill, motor writes are
-  detected with `check_motor_pristine.py`, `/audit-pipeline` provides a
-  read-only meta-audit phase, and `/audit-git-publication` classifies
-  publishable vs excluded vs human-decision files before making a repo public.
-- Chat closeout now converges on the canonical `--session-close` pipeline.
-  `prompts/orchestrator_session_close_chat.md` documents dry-run, real execution, report
-  review and `--force` idempotency for an already completed ticket.
-- Review decisions use a structured decision artifact as the primary channel
-  with parser fallback; `bus/decision_parser.py` is the extracted compatibility
-  boundary.
-- Final closeout hardening makes `prepush_check.py` and
-  `delivery_hygiene_check.py` topology-aware when invoked against an external
-  motor destination (`repo_motor` + `repo_destino`). `--session-close` also resolves its orchestrator script from
-  `repo_motor` instead of assuming that operational scripts are copied into
-  `repo_destino`; dry-run previews remain in ignored runtime and do not dirty
-  the durable workspace report. Child scripts receive `AGENT_PROJECT_ROOT`
-  explicitly so observations and consolidation operate on destination memory.
-- WT-2026-248b IMPLEMENTED (2026-06-11). Bidirectional prompt<->skill contract hardening: `source_prompt:` + `contract_id` in skills, `Skill canonica:` + `contract_id` in prompts, `--check-contract` barrier in gates. No runtime/OpenCode config changes.
-- Local hardening (2026-06-11). `.gitattributes` now normalizes LF for portable docs/config/memory surfaces, with regression coverage to prevent recurring CRLF noise in local updates. Esto no implica cierre canonico de `WT-2026-248b`.
-- Last ticket: WT-2026-249c IMPLEMENTED (2026-06-11). `review_bridge.py` now honors nested OpenCode phase metadata and uses the last matching NDJSON decision when `final_answer` is absent.
-- Last ticket: WT-2026-249b IMPLEMENTED (2026-06-11). `BUILDER_BRIEF_WT-*` / `BUILDER_BRIEF_WP-*` are treated as live handoff surfaces, not workspace residue, in pre-handoff packaging.
-- Last ticket: WT-2026-249a IMPLEMENTED (2026-06-11). CLI contract around `--pre-handoff` / session-close warnings stays exit-0 clean on non-fatal orphan flows.
-- Last ticket: WT-2026-216 COMPLETED (2026-06-02). Launcher reads bus instead of TURN.md for agent decision (`get_launcher_state.py`).
-- Last ticket: WT-2026-212 COMPLETED (2026-06-02). Guarantee durable CHANGES consumer (`_ensure_durable_changes_consumer` in review_bridge.py).
-- Last ticket: WT-2026-211 COMPLETED (2026-06-02). Centralize transition projection writes — controller emits events, supervisor materializes projections.
-- Last ticket: WT-2026-210 COMPLETED (2026-06-02). Bus architecture audit + reconcile_ticket.py for orphaned runtime.
-- Last session closed: WP-2026-175 COMPLETED (2026-05-29). Canonical session closeout and cycle rollover.
-- Open deuda priorizada: endurecer `--check-contract` para toda skill con
-  `role: manager|builder`, normalizar el contrato documental `archive/` frente
-  a `_archive/`, y continuar la extraccion gradual de responsabilidades de
-  `.agent/agent_controller.py`.
-- `validate_ticket_prose.py` TP-06 / TP-07 detection remains active; the canonical TP Check format is still enforced.
+- 2026-12-23 — `WOT-2026-074b`: `agent_controller.py --strict` remains accepted for compatibility, warns on stderr, and leaves the command result and stdout unchanged for callers.
+- 2026-12-23 — `WOT-2026-235e`: the motor `.gitleaks.toml` and installable template no longer exclude paths; an already installed destination keeps its existing path exclusions until it edits its file.
+- 2026-11-30 — `WOT-2026-194b`: coordinator rotation records the previous supervisor in `active_roles.ancestro_directo` and rejects a handoff without a valid previous-supervisor identity.
+- 2026-11-30 — `WOT-2026-124l`: session-close observations publish `stability_status`; `memory_class` is written only for stable observations, and `validate_schema` still does not check `stability_status`.
+- 2026-11-30 — `WOT-2026-124j`: `memory_context.py` exposes `--families` and `--family <domain> --page N`; the index footer reports lessons omitted by family.
+- 2026-10-27 — `WOT-2026-129y`: `check_loop_execution.py` counts lenses declared in `agents.json::ensemble_registry.eligible_coverage` as valid and takes the minimum from that declaration.
+- 2026-10-26 — `WOT-2026-129u`: the canonical session-role relief protocol lives in `prompts/t3_role_session_relief.md`, with the session-hop prompt pointing to it.
+- 2026-10-26 — `WOT-2026-129l`: pre-push lists, without blocking, linked destinations whose `.claude/settings.json` fails the motor control and prints the command to resynchronize them.
+- 2026-10-26 — `WOT-2026-129b`: `create_worktree_pair.py --base-ref` selects the base (default `origin/main`) and reports the pair as created only after verification succeeds.
+- 2026-10-25 — `WOT-2026-127f`: `memory_consolidate.py --list-expelled` is read-only and `--since Nd` is respected by the consolidation cutoff.
+- 2026-10-25 — `WOT-2026-127d/127e`: startup and `memory_context.py --bootstrap` resolve the paired destination automatically (`motor_workspace.txt` first, then a sibling tree whose link points to that motor); memory health measures `MEMORY.md` staleness from its content, with the file date only as fallback; `validate_observations.py` without `--file` and without local observations returns `SKIP` with rc 0.
+- 2026-10-25 — `WOT-2026-049f`: `ruff check` no longer writes through a global fix setting; changes require an explicit `--fix`.
+- 2026-10-22 — `WOT-2026-114c`: canonical vocabulary lives in `.agent/rules/common/vocabulario_canonico.md`, while `AGENTS.md` retains the pointer and rules.
+- 2026-10-22 — `WOT-2026-114b`: the Hermes external context bundle is retired; its builder script and soul prompt are absent.
+- 2026-10-21 — SessionStart warns when distilled memory layers L2/L3 are missing, without running a repair action.
+- 2026-10-12 — `WOT-2026-049c`: `backlog_triage_writer.py write` is the sole triage-DAG writer and preserves the previous DAG before atomically writing the new one.
+- 2026-10-12 — `WOT-2026-098b` (commits `84f4da6` + `e83a82e`): `agents.json` carries the `revisor` role, and `bus/review_bridge.py` uses `scripts/check_role_models_distinct.py` to reject a review when Builder and Revisor share a model; when `agents.json` has `asignaciones`, SessionStart renders the assignment panel.
+- 2026-10-12 — `prompts/persona_system.md` (commit `e83a82e`): Persona-0/1/2/3 naming formalizes the four-layer execution vocabulary and its layer correlation.
+- 2026-10-12 — Vocabulary harmonization (commit `a2fa2c5`): `AGENTS.md` documents four role categories and keeps the three independent code enums distinct.
+- Historical cycle (June): see `CHANGELOG.md` and `git log` for the retained implementation trace.
+- Open prioritized debt: `--check-contract` does not require a contract from every skill with `role: manager|builder`; in `scripts/discover_skills.py`, `_validate_frontmatter_contract_opt_in` lets one without `source_prompt` or `contract_id` pass. Normalize the documented `archive/` versus `_archive/` contract, and continue extracting responsibilities from `.agent/agent_controller.py`.
 
 ## Current readiness
 
