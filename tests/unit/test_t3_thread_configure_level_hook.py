@@ -249,10 +249,11 @@ def test_configure_strict_opencode_go_literal_levels_are_allowed(tmp_path, level
         {"tool_name": TOOL, "tool_input": {"modelSelection": {"model": ""}}},
     ],
 )
-def test_configure_malformed_model_selection_is_not_verified(tmp_path, payload):
+def test_configure_malformed_model_selection_is_rejected(tmp_path, payload):
     tree = _tree(tmp_path, model="opencode-go/high-model", levels=["alto"])
     result = _run(payload, tree)
-    assert result.returncode == 0
+    assert result.returncode == 2
+    assert "modelo explicito ausente" in result.stdout + result.stderr
 
 
 def test_configure_corrupt_flight_registry_is_inactive(tmp_path):

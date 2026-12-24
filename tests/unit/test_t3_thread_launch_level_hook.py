@@ -255,8 +255,11 @@ def test_launch_reads_model_selection_not_target(tmp_path):
     model = "opencode/high-model"
     tree = _tree(tmp_path, model=model, levels=["alto"])
     wrong_shape = {"tool_name": TOOL, "tool_input": {"target": {"model": model}}}
-    not_verified = _run(wrong_shape, tree)
-    assert not_verified.returncode == 0
+    rejected_wrong_shape = _run(wrong_shape, tree)
+    assert rejected_wrong_shape.returncode == 2
+    assert "modelo explicito ausente" in (
+        rejected_wrong_shape.stdout + rejected_wrong_shape.stderr
+    )
     rejected = _run(_payload(model=model), tree)
     assert rejected.returncode == 2
 
@@ -312,7 +315,8 @@ def test_launch_external_paid_roster_candidate_is_exempt_with_own_uuid(tmp_path)
         {"tool_name": TOOL, "tool_input": {"modelSelection": {"model": 7}}},
     ],
 )
-def test_launch_malformed_model_selection_is_not_verified(tmp_path, payload):
+def test_launch_malformed_model_selection_is_rejected(tmp_path, payload):
     tree = _tree(tmp_path, model="opencode/high-model", levels=["alto"])
     result = _run(payload, tree)
-    assert result.returncode == 0
+    assert result.returncode == 2
+    assert "modelo explicito ausente" in result.stdout + result.stderr

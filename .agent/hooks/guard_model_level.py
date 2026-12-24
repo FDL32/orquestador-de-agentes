@@ -2,7 +2,10 @@
 """PreToolUse gate for model dispatches (WOT-2026-221f).
 
 Before: receive one of the project dispatch payloads and its project root.
-During: validate the payload, registry, table authorization, and model policy.
+During: validate the payload, registry, table authorization, and model policy;
+without a flight, reject unregistered models and missing destinations, allow a
+configure query without ``modelSelection``, and consult user authorization for
+high strict-family levels.
 After: return 0 for an accepted or unverified dispatch, otherwise return 2.
 
 The guard reads ``agents.json`` and the flight alta from the root resolved from
@@ -1015,12 +1018,112 @@ def _load_registry(root: Path) -> tuple[dict, dict] | None:
         return None
 
 
+def _load_scope_authorization(root: Path):
+    """Load the first usable out-of-flight authorization query function.
+
+    Before: receive the project root and the optional motor-root environment.
+    During: choose the first existing authorization module, load its sibling
+        imports in an isolated module registration, and resolve the query.
+    After: return ``consultar_autorizacion_por_ambito`` or ``None`` on any
+        missing, invalid, or unloadable source.
+    """
+    try:
+        candidates = [root / "scripts" / "flight" / "autorizacion_fuera_vuelo.py"]
+        motor_env = os.environ.get("AGENT_MOTOR_ROOT", "").strip()
+        if motor_env:
+            candidates.append(
+                Path(motor_env) / "scripts" / "flight" / "autorizacion_fuera_vuelo.py"
+            )
+        link_path = root / ".agent" / "config" / "motor_destination_link.json"
+        if link_path.is_file():
+            link = json.loads(link_path.read_text(encoding="utf-8-sig"))
+            motor_root = link.get("motor_root") if isinstance(link, dict) else None
+            if isinstance(motor_root, str) and motor_root.strip():
+                candidates.append(
+                    Path(motor_root)
+                    / "scripts"
+                    / "flight"
+                    / "autorizacion_fuera_vuelo.py"
+                )
+        module_path = next((path for path in candidates if path.is_file()), None)
+        if module_path is None:
+            return None
+        spec = importlib.util.spec_from_file_location(
+            "guard_autorizacion_fuera_vuelo", module_path
+        )
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        module_name = spec.name
+        module_dir = str(module_path.parent)
+        sys.path.insert(0, module_dir)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            if sys.path and sys.path[0] == module_dir:
+                sys.path.pop(0)
+            sys.modules.pop(module_name, None)
+        query = getattr(module, "consultar_autorizacion_por_ambito", None)
+        return query if callable(query) else None
+    except Exception:
+        return None
+
+
+def _out_of_flight_denial(  # noqa: C901
+    root: Path, provider_instance: object, model: str, entries: list[dict]
+) -> str | None:
+    """Consult the user authorization ledger for a strict high-level model.
+
+    Before: receive the destination, provider instance, model, and active
+        registry entries after the flight path has been ruled out.
+    During: try the matching provider first when unambiguous, recording one
+        successful use at most and retaining the last denial reason otherwise.
+    After: return ``None`` when authorized or the canonical denial reason.
+    """
+    query = _load_scope_authorization(root)
+    if query is None:
+        return "autorizacion-fuera-vuelo-no-cargable"
+    backends = []
+    for entry in entries:
+        backend = entry.get("backend") if isinstance(entry, dict) else None
+        if isinstance(backend, str) and backend and backend not in backends:
+            backends.append(backend)
+    if isinstance(provider_instance, str) and provider_instance:
+        provider_backend = provider_instance.split("_", 1)[0]
+        if provider_backend in backends:
+            backends = [provider_backend]
+    if not backends:
+        return "nivel no autorizado"
+    last_reason = "authorization-missing"
+    for backend in backends:
+        try:
+            decision = query(
+                destino=root,
+                backend=backend,
+                modelo=model,
+                superficie="guard_model_level",
+                ahora=_datetime.datetime.now(_datetime.timezone.utc),
+                store_path=None,
+                registrar_uso=True,
+            )
+        except Exception:
+            return "autorizacion-fuera-vuelo-no-cargable"
+        if getattr(decision, "allowed", False):
+            return None
+        reason = getattr(decision, "reason", None)
+        if isinstance(reason, str) and reason:
+            last_reason = reason
+    return f"nivel no autorizado (fuera de vuelo: {last_reason})"
+
+
 def _main_impl() -> int:  # noqa: C901
     """Run the fail-closed model dispatch policy.
 
     Before: receive the Claude PreToolUse JSON payload on standard input.
     During: validate the matching tool, target, registry, model level, table
-    authorization, and same-provider paid-access rule.
+    authorization, out-of-flight strict-family authorization, and same-provider
+    paid-access rule.
     After: return 0 for accepted or unverified inputs and 2 for rejection.
     """
     root = _root_from_cwd()
@@ -1065,6 +1168,24 @@ def _main_impl() -> int:  # noqa: C901
                     )
             except ValueError:
                 return _inactive("registro de alta ilegible")
+        if flight is None and tool_name in {
+            "mcp__t3-code__delegate_task",
+            "mcp__t3-code__t3_thread_launch",
+        }:
+            return _reject_cell_metadata(
+                "modelo explicito ausente en lanzamiento de dispatch", tool_name
+            )
+        if (
+            flight is None
+            and tool_name == "mcp__t3-code__t3_thread_configure"
+            and (
+                not isinstance(tool_input, dict)
+                or tool_input.get("modelSelection") is not None
+            )
+        ):
+            return _reject_cell_metadata(
+                "modelo explicito ausente en modelSelection", tool_name
+            )
         print(
             json.dumps(
                 {
@@ -1130,12 +1251,20 @@ def _main_impl() -> int:  # noqa: C901
         if cell_result is not None:
             return cell_result
     entries = matching_entries(backend_keys, model)
+    if flight is None and not entries:
+        return _reject("modelo-no-registrado")
     entry_codes = {code for code, entry in backend_keys.items() if entry in entries}
     authorized = table_authorizes(asignaciones, entry_codes)
     if family(model) in STRICT_FAMILIES:
         level = worst_level(entries)
         if level not in {"base", "medio"} and not authorized:
-            return _reject("nivel no autorizado")
+            if flight is not None:
+                return _reject("nivel no autorizado")
+            denial = _out_of_flight_denial(
+                root, target.get("providerInstanceId"), model, entries
+            )
+            if denial is not None:
+                return _reject(denial)
     provider_instance = target.get("providerInstanceId")
     backend = (
         provider_instance.split("_", 1)[0] if isinstance(provider_instance, str) else ""

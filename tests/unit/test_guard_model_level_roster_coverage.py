@@ -170,11 +170,12 @@ def test_flight_branch_worktree_rejects_missing_cell_metadata(tmp_path):
     assert result.returncode == 2
 
 
-def test_principal_main_branch_keeps_legacy_behavior(tmp_path):
+def test_principal_main_branch_rejects_missing_dispatch_model(tmp_path):
     principal, _, _ = _real_topology(tmp_path, "vuelo-1")
     payload = {"tool_name": LAUNCH, "tool_input": {}}
     result = _run(payload, principal, LAUNCH)
-    assert result.returncode == 0
+    assert result.returncode == 2
+    assert "modelo explicito ausente" in result.stdout + result.stderr
 
 
 def test_two_flight_branches_resolve_their_own_rosters(tmp_path):
