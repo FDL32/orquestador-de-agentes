@@ -579,6 +579,433 @@ def test_strict_rejects_relation_that_closes_cycle(tmp_path: Path):
     assert any("ciclo" in error.lower() for error in errors)
 
 
+def _record_127w(suffix: str, **relations: Any) -> dict[str, Any]:
+    """Crear un record valido para los casos de WOT-2026-127w."""
+    return {
+        "id": f"obs-127w-{suffix}",
+        "timestamp": "2026-11-27T12:00:00Z",
+        "topic": "mi-patron",
+        "signal": f"Leccion {suffix}",
+        "source": "manual",
+        "applies_to": "code",
+        "confidence": 0.95,
+        "domain": "testing",
+        "source_ticket": "WP-2026-177",
+        **relations,
+    }
+
+
+def _write_root_127w(
+    tmp_path: Path, files: dict[str, list[dict[str, Any] | str]]
+) -> Path:
+    """Escribir los ficheros de memoria de una raiz temporal 127w."""
+    memory_root = tmp_path / "raiz" / ".agent" / "runtime" / "memory"
+    for relative_path, lines in files.items():
+        path = memory_root / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = "\n".join(
+            line if isinstance(line, str) else json.dumps(line) for line in lines
+        )
+        if lines:
+            content += "\n"
+        path.write_text(content, encoding="utf-8")
+    return memory_root
+
+
+def _pair_127w(monkeypatch: pytest.MonkeyPatch, paired: Path | None) -> None:
+    """Fijar el par 127w en los dos modulos que cargan el universo."""
+    import validate_observations
+    from bus import memory_retirement
+
+    monkeypatch.setattr(
+        validate_observations, "resolve_paired_destination", lambda _: paired
+    )
+    monkeypatch.setattr(
+        memory_retirement, "resolve_paired_destination", lambda _: paired
+    )
+
+
+_W01_CASES_127W = (
+    (
+        {
+            "archive/observations.2026-11.jsonl": [_record_127w("a")],
+            "archive/observations.2026-12.jsonl": [
+                _record_127w("b", supersedes=["obs-127w-a"])
+            ],
+        },
+        "archive/observations.2026-12.jsonl",
+    ),
+    (
+        {
+            "archive/observations.2026-11.jsonl": [_record_127w("a")],
+            "archive/observations.2026-12.jsonl": [
+                _record_127w("b", refutes=["obs-127w-a"])
+            ],
+        },
+        "archive/observations.2026-12.jsonl",
+    ),
+    (
+        {
+            "archive/observations.2026-11.jsonl": [
+                _record_127w("a", superseded_by="obs-127w-b")
+            ],
+            "archive/observations.2026-12.jsonl": [_record_127w("b")],
+        },
+        "archive/observations.2026-11.jsonl",
+    ),
+)
+
+_W02_CASES_127W = (
+    (
+        {
+            "archive/observations.2026-11.jsonl": [_record_127w("a")],
+            "observations.jsonl": [_record_127w("b", supersedes=["obs-127w-a"])],
+        },
+        "observations.jsonl",
+    ),
+    (
+        {
+            "observations.jsonl": [_record_127w("a")],
+            "archive/observations.2026-12.jsonl": [
+                _record_127w("b", supersedes=["obs-127w-a"])
+            ],
+        },
+        "archive/observations.2026-12.jsonl",
+    ),
+)
+
+_W03_CASE_127W = (
+    {
+        "archive/observations.2026-11.jsonl": [_record_127w("a")],
+        "archive/observations.2026-12.jsonl": [
+            _record_127w("x", supersedes=["obs-127w-no-existe"])
+        ],
+    },
+    "archive/observations.2026-12.jsonl",
+)
+
+_W04_CASE_127W = (
+    {
+        "archive/observations.2026-11.jsonl": [
+            _record_127w("a", supersedes=["obs-127w-b"])
+        ],
+        "archive/observations.2026-12.jsonl": [
+            _record_127w("b", supersedes=["obs-127w-a"])
+        ],
+    },
+    "archive/observations.2026-12.jsonl",
+)
+
+_W05_CASE_127W = (
+    {
+        "archive/observations.2026-11.jsonl": [
+            _record_127w("a"),
+            "{roto",
+        ],
+        "archive/observations.2026-12.jsonl": [
+            _record_127w("b", supersedes=["obs-127w-a"])
+        ],
+    },
+    "archive/observations.2026-12.jsonl",
+)
+
+_W06_CASES_127W = (
+    (
+        {
+            "archive/observations.2026-11.jsonl": ["{roto"],
+            "archive/observations.2026-12.jsonl": [_record_127w("b")],
+        },
+        "archive/observations.2026-12.jsonl",
+    ),
+    (
+        {
+            "archive/observations.2026-11.jsonl": ["{roto"],
+            "archive/observations.2026-12.jsonl": [
+                _record_127w("a"),
+                _record_127w("b", supersedes=["obs-127w-a"]),
+            ],
+        },
+        "archive/observations.2026-12.jsonl",
+    ),
+)
+
+_W07_CASE_127W = (
+    {
+        "archive/observations.2026-11.jsonl": [_record_127w("a")],
+        "archive/observations.2026-12.jsonl": [
+            _record_127w("b", supersedes=["obs-127w-a"])
+        ],
+        "observations.jsonl": [_record_127w("x", supersedes=["obs-127w-no-existe"])],
+    },
+    "archive/observations.2026-12.jsonl",
+)
+
+_W08_CASES_127W = (
+    *_W01_CASES_127W,
+    *_W02_CASES_127W,
+    _W03_CASE_127W,
+    _W04_CASE_127W,
+    _W05_CASE_127W,
+    _W07_CASE_127W,
+)
+
+
+@pytest.mark.parametrize(
+    "files, target",
+    _W01_CASES_127W,
+    ids=["w-01-supersedes", "w-01-refutes", "w-01-superseded-by"],
+)
+def test_validate_127w_w01_cross_month_relations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, list[dict[str, Any] | str]],
+    target: str,
+):
+    """w-01 valida relaciones entre meses del mismo destino."""
+    import validate_observations
+
+    paired = tmp_path / "par"
+    (paired / ".agent").mkdir(parents=True)
+    _pair_127w(monkeypatch, paired)
+    memory_root = _write_root_127w(tmp_path, files)
+
+    success, errors = validate_observations.validate_file(
+        memory_root / target, strict=True
+    )
+
+    assert success
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "files, target",
+    _W02_CASES_127W,
+    ids=["w-02-l1-to-november", "w-02-december-to-l1"],
+)
+def test_validate_127w_w02_cross_buffer_archive_relations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, list[dict[str, Any] | str]],
+    target: str,
+):
+    """w-02 valida relaciones entre buffer L1 y archive."""
+    import validate_observations
+
+    paired = tmp_path / "par"
+    (paired / ".agent").mkdir(parents=True)
+    _pair_127w(monkeypatch, paired)
+    memory_root = _write_root_127w(tmp_path, files)
+
+    success, errors = validate_observations.validate_file(
+        memory_root / target, strict=True
+    )
+
+    assert success
+    assert errors == []
+
+
+def test_validate_127w_w03_keeps_unknown_relation_dangling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """w-03 conserva como error una relacion sin objetivo en la raiz."""
+    import validate_observations
+
+    paired = tmp_path / "par"
+    (paired / ".agent").mkdir(parents=True)
+    _pair_127w(monkeypatch, paired)
+    memory_root = _write_root_127w(tmp_path, _W03_CASE_127W[0])
+
+    success, errors = validate_observations.validate_file(
+        memory_root / _W03_CASE_127W[1], strict=True
+    )
+
+    assert not success
+    assert len(errors) == 1
+    assert "relacion colgante ausente del universo" in errors[0]
+    assert "obs-127w-no-existe" in errors[0]
+
+
+def test_validate_127w_w04_rejects_cross_month_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """w-04 rechaza un ciclo de retirada entre dos meses."""
+    import validate_observations
+
+    paired = tmp_path / "par"
+    (paired / ".agent").mkdir(parents=True)
+    _pair_127w(monkeypatch, paired)
+    memory_root = _write_root_127w(tmp_path, _W04_CASE_127W[0])
+
+    success, errors = validate_observations.validate_file(
+        memory_root / _W04_CASE_127W[1], strict=True
+    )
+
+    assert not success
+    assert len(errors) == 1
+    assert errors[0].startswith("ciclo de retirada: ")
+    assert "obs-127w-a, obs-127w-b" in errors[0]
+
+
+def test_validate_127w_w05_rejects_unreadable_memory_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """w-05 rechaza un JSON roto en otro mes de la raiz."""
+    import validate_observations
+
+    paired = tmp_path / "par"
+    (paired / ".agent").mkdir(parents=True)
+    _pair_127w(monkeypatch, paired)
+    memory_root = _write_root_127w(tmp_path, _W05_CASE_127W[0])
+
+    success, errors = validate_observations.validate_file(
+        memory_root / _W05_CASE_127W[1], strict=True
+    )
+
+    assert not success
+    assert len(errors) == 1
+    assert "no se pudo cargar el universo de memoria" in errors[0]
+    assert "observations.2026-11.jsonl:2" in errors[0]
+
+
+@pytest.mark.parametrize(
+    "files, target",
+    _W06_CASES_127W,
+    ids=["w-06-broken-november", "w-06-broken-november-with-relation"],
+)
+def test_validate_127w_w06_ignores_root_when_first_pass_has_no_dangling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, list[dict[str, Any] | str]],
+    target: str,
+):
+    """w-06 no lee la raiz si la primera pasada no deja colgantes."""
+    import validate_observations
+
+    paired = tmp_path / "par"
+    (paired / ".agent").mkdir(parents=True)
+    _pair_127w(monkeypatch, paired)
+    memory_root = _write_root_127w(tmp_path, files)
+
+    success, errors = validate_observations.validate_file(
+        memory_root / target, strict=True
+    )
+
+    assert success
+    assert errors == []
+
+
+def test_validate_127w_w07_ignores_unrelated_l1_dangling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """w-07 no deja que un colgante ajeno del buffer tumbe el archivo."""
+    import validate_observations
+
+    paired = tmp_path / "par"
+    (paired / ".agent").mkdir(parents=True)
+    _pair_127w(monkeypatch, paired)
+    memory_root = _write_root_127w(tmp_path, _W07_CASE_127W[0])
+
+    success, errors = validate_observations.validate_file(
+        memory_root / _W07_CASE_127W[1], strict=True
+    )
+
+    assert success
+    assert errors == []
+
+
+def test_validate_127w_w07_ignores_unrelated_dangling_with_ciclo_in_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Un colgante ajeno no cuenta como ciclo porque su id contenga esa palabra."""
+    import validate_observations
+
+    paired = tmp_path / "par"
+    (paired / ".agent").mkdir(parents=True)
+    _pair_127w(monkeypatch, paired)
+    files = {
+        "archive/observations.2026-11.jsonl": [_record_127w("a")],
+        "archive/observations.2026-12.jsonl": [
+            _record_127w("b", supersedes=["obs-127w-a"])
+        ],
+        "observations.jsonl": [
+            _record_127w("ciclo-ajeno", supersedes=["obs-127w-no-existe"])
+        ],
+    }
+    memory_root = _write_root_127w(tmp_path, files)
+
+    success, errors = validate_observations.validate_file(
+        memory_root / "archive/observations.2026-12.jsonl", strict=True
+    )
+
+    assert success
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "files, target",
+    _W08_CASES_127W,
+    ids=[
+        "w-08-w01-supersedes",
+        "w-08-w01-refutes",
+        "w-08-w01-superseded-by",
+        "w-08-w02-l1-to-november",
+        "w-08-w02-december-to-l1",
+        "w-08-w03",
+        "w-08-w04",
+        "w-08-w05",
+        "w-08-w07",
+    ],
+)
+def test_validate_127w_w08_without_pair_warns_and_accepts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, list[dict[str, Any] | str]],
+    target: str,
+):
+    """w-08 sin par degrada los montajes compartidos a warning."""
+    import validate_observations
+
+    _pair_127w(monkeypatch, None)
+    memory_root = _write_root_127w(tmp_path, files)
+
+    with pytest.warns(UserWarning, match="sin admision resoluble"):
+        success, errors = validate_observations.validate_file(
+            memory_root / target, strict=True
+        )
+
+    assert success
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "files, target",
+    _W06_CASES_127W,
+    ids=["w-08-bis-broken-november", "w-08-bis-broken-november-with-relation"],
+)
+def test_validate_127w_w08_bis_without_pair_has_no_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    files: dict[str, list[dict[str, Any] | str]],
+    target: str,
+):
+    """w-08 bis sin par no avisa cuando no hay relacion colgante."""
+    import warnings
+
+    import validate_observations
+
+    _pair_127w(monkeypatch, None)
+    memory_root = _write_root_127w(tmp_path, files)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        success, errors = validate_observations.validate_file(
+            memory_root / target, strict=True
+        )
+
+    assert success
+    assert errors == []
+
+
 class TestValidateObservation:
     """Tests para validacion de una observacion completa."""
 

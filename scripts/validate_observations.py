@@ -573,10 +573,38 @@ def _has_resolvable_admission(observations_path: Path) -> bool:
     return resolve_paired_destination(motor_root) is not None
 
 
+def _memory_root(path: Path) -> Path | None:
+    """Encontrar la raiz de memoria que contiene un fichero.
+
+    Before: ``path`` apunta a un buffer, un archive o un temporal de memoria.
+    During: recorre los padres resueltos buscando el sufijo
+        ``.agent/runtime/memory``.
+    After: devuelve la carpeta que contiene ese ``.agent`` o ``None`` si no
+        existe una raiz de memoria en la ruta.
+    """
+    for parent in path.resolve().parents:
+        if (
+            parent.name == "memory"
+            and parent.parent.name == "runtime"
+            and parent.parent.parent.name == ".agent"
+        ):
+            return parent.parent.parent.parent
+    return None
+
+
 def _validate_retirement_relations(
     records: list[dict[str, Any]], observations_path: Path, errors: list[str]
 ) -> None:
-    """Validar ciclos y relaciones colgantes contra el universo disponible."""
+    """Validar ciclos y relaciones colgantes contra el universo disponible.
+
+    Before: usa los records del fichero y el universo del motor y su par si
+        hay admision resoluble.
+    During: si queda un colgante admitido, busca la raiz del fichero y deriva
+        una segunda vez tras cargar su universo; conserva todos los ciclos y
+        solo los colgantes que ya existian en la primera pasada.
+    After: anade errores o emite warnings con los textos y el ``stacklevel``
+        canonicos, sin mutar los records.
+    """
     has_admission = _has_resolvable_admission(observations_path)
     universe = list(records)
     if has_admission:
@@ -587,7 +615,26 @@ def _validate_retirement_relations(
             return
 
     result = derive_retirements(universe)
-    for warning in result.warnings:
+    result_warnings = result.warnings
+    first_dangling = {
+        warning for warning in result_warnings if "relacion colgante" in warning.lower()
+    }
+    memory_root = _memory_root(observations_path)
+    if has_admission and first_dangling and memory_root is not None:
+        try:
+            universe.extend(load_reference_universe(memory_root, l1="both"))
+        except (OSError, RuntimeError, ValueError) as exc:
+            errors.append(f"no se pudo cargar el universo de memoria: {exc}")
+            return
+        second_warnings = derive_retirements(universe).warnings
+        result_warnings = [
+            warning
+            for warning in second_warnings
+            if "ciclo de retirada" in warning.lower()
+            or ("relacion colgante" in warning.lower() and warning in first_dangling)
+        ]
+
+    for warning in result_warnings:
         lowered = warning.lower()
         if "ciclo" in lowered:
             errors.append(f"ciclo de retirada: {warning}")
