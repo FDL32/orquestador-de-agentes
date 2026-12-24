@@ -1281,6 +1281,44 @@ def read_json(path: Path) -> dict:
         return {}
 
 
+RELEVO_MUTEX_STREAK = 10
+
+
+def _relevo_mutex_pid(text: str) -> int:
+    """Parse a mutex marker and return only a positive integer PID.
+
+    Before: ``text`` is decoded UTF-8 read from a mutex marker.
+    During: parse JSON and validate an object with an integer PID.
+    After: return the PID when valid, otherwise return zero.
+    """
+    try:
+        owner = json.loads(text)
+    except ValueError:
+        return 0
+    if not isinstance(owner, dict):
+        return 0
+    pid = owner.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return 0
+    return pid
+
+
+def _read_relevo_suite_mutex(path: Path) -> tuple[bool, str | None, int]:
+    """Read and validate the relevo mutex marker.
+
+    Before: the mutex path may be absent, partially written, invalid, or unreadable.
+    During: read UTF-8 text directly and accept only a JSON object with a positive integer PID.
+    After: return presence, the exact readable text (or None), and the validated PID or zero.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return False, None, 0
+    except (OSError, UnicodeError):
+        return True, None, 0
+    return True, text, _relevo_mutex_pid(text)
+
+
 # ---------------------------------------------------------------------------
 # WOT-2026-062e (Pieza A): environment probes — stdlib-only, Windows-first
 # ---------------------------------------------------------------------------
@@ -2261,23 +2299,92 @@ def build_override(motivo: str, actor: str) -> dict:
     return {"motivo": cleaned, "actor": actor, "ts": iso_now()}
 
 
+def _reclaim_relevo_suite_mutex(
+    path: Path, first_text: str | None, first_pid: int
+) -> tuple[str, PermissionError | None]:
+    """Reread a stale marker and unlink it only when its content is unchanged.
+
+    Before: an acquisition attempt has observed a marker eligible for recovery.
+    During: reread immediately before unlinking and retain a PermissionError for the caller.
+    After: return removed, changed, or denied without deleting a changed marker.
+    """
+    present, second_text, second_pid = _read_relevo_suite_mutex(path)
+    if not present or second_text != first_text or second_pid != first_pid:
+        return "changed", None
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError as exc:
+        return "denied", exc
+    return "removed", None
+
+
+def _existing_relevo_suite_attempt(
+    path: Path,
+    blank: int,
+    denied: int,
+) -> tuple[str, int, int, PermissionError | None]:
+    """Process one existing relevo marker and update its two streaks.
+
+    Before: the atomic create already reported that the marker exists.
+    During: handle missing, valid, dead, and no-PID content with the required reread.
+    After: return the next action, updated streaks, and an error only for denied deletion.
+    """
+    present, first_text, pid = _read_relevo_suite_mutex(path)
+    if not present:
+        return "wait", 0, 0, None
+    if pid:
+        blank = 0
+        if is_pid_running(pid):
+            return "wait", blank, 0, None
+        time.sleep(0.05)
+        if is_pid_running(pid):
+            return "wait", blank, 0, None
+        action, error = _reclaim_relevo_suite_mutex(path, first_text, pid)
+        if action == "removed":
+            return "retry", 0, 0, None
+        if action == "denied":
+            return "wait", blank, denied + 1, error
+        return "wait", 0, 0, None
+    blank += 1
+    if blank < RELEVO_MUTEX_STREAK:
+        return "wait", blank, 0, None
+    action, error = _reclaim_relevo_suite_mutex(path, first_text, pid)
+    if action == "removed":
+        return "retry", 0, 0, None
+    if action == "denied":
+        return "wait", blank, denied + 1, error
+    return "wait", 0, 0, None
+
+
 def acquire_relevo_suite_mutex(mutex_file: Path) -> bool:
-    """Acquire the short-lived atomic suite/handoff coordination mutex."""
+    """Acquire the short-lived atomic suite/handoff coordination mutex.
+
+    Before: the mutex can be absent, permission-denied, or owned by a live, dead, or partial writer.
+    During: track ten-attempt permission and unreadable-marker streaks, and reread before unlinking.
+    After: return True on acquisition, False after ordinary contention, or raise the final PermissionError streak.
+    """
     path = Path(mutex_file).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
+    denied = 0
+    blank = 0
+    last_denied: PermissionError | None = None
     for _attempt in range(20):
         try:
             fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except PermissionError as exc:
+            denied += 1
+            last_denied = exc
+            blank = 0
+            time.sleep(0.05)
+            continue
         except FileExistsError:
-            owner = read_json(path)
-            pid = int(owner.get("pid", 0) or 0)
-            first_alive = bool(pid and is_pid_running(pid))
-            if not first_alive:
-                time.sleep(0.05)
-                second_alive = bool(pid and is_pid_running(pid))
-                if not second_alive:
-                    path.unlink(missing_ok=True)
-                    continue
+            action, blank, denied, error = _existing_relevo_suite_attempt(
+                path, blank, denied
+            )
+            if error is not None:
+                last_denied = error
+            if action == "retry":
+                continue
             time.sleep(0.05)
             continue
         try:
@@ -2287,16 +2394,44 @@ def acquire_relevo_suite_mutex(mutex_file: Path) -> bool:
             path.unlink(missing_ok=True)
             raise
         return True
+    if denied >= RELEVO_MUTEX_STREAK and last_denied is not None:
+        raise last_denied
     return False
 
 
 def release_relevo_suite_mutex(mutex_file: Path) -> None:
-    """Release the mutex only when this process owns its PID marker."""
+    """Release the mutex only when this process owns its PID marker.
+
+    Before: the marker may disappear, be unreadable, or belong to another process.
+    During: reread before every unlink and retry PermissionError for up to twenty attempts.
+    After: remove only a marker that still names this process, or raise a persistent permission error.
+    """
     path = Path(mutex_file).resolve()
-    if not path.exists():
+    for attempt in range(20):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+            continue
+        except UnicodeError:
+            return
+        except OSError:
+            raise
+        pid = _relevo_mutex_pid(text)
+        if pid != os.getpid():
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
+            continue
         return
-    if int(read_json(path).get("pid", 0) or 0) == os.getpid():
-        path.unlink(missing_ok=True)
 
 
 CROSS_WORKTREE_MODE_PENDING = "pendiente"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
 import importlib.util
 import json
 import os
@@ -7320,3 +7321,397 @@ def test_370f_green_gate_without_serial_seal_does_not_close(tmp_path: Path):
     accepted, diagnosis = assert_canonical_suite_green(repo, "code")
     assert accepted is False
     assert diagnosis["reason"] == "status_not_finished (None)"
+
+
+class TestRelevoSuiteMutex136r:
+    def test_136r_r01_single_open_permission_failure_recovers(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: the mutex is absent. During: the first open is denied. After: acquisition succeeds."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "r01.mutex").resolve()
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+        real_open = mod.os.open
+        calls = 0
+
+        def flaky_open(path, flags, *args, **kwargs):
+            nonlocal calls
+            if Path(path).resolve() == mutex and calls == 0:
+                calls += 1
+                raise PermissionError(errno.EACCES, "denegado", str(mutex))
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(mod.os, "open", flaky_open)
+        assert mod.acquire_relevo_suite_mutex(mutex) is True
+        assert calls == 1
+        assert json.loads(mutex.read_bytes())["pid"] == os.getpid()
+
+    def test_136r_r02_permanent_open_permission_failure_raises(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: the mutex cannot be opened. During: all twenty opens fail. After: the last PermissionError escapes."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "r02.mutex").resolve()
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+        real_open = mod.os.open
+        calls = 0
+
+        def denied_open(path, flags, *args, **kwargs):
+            nonlocal calls
+            if Path(path).resolve() == mutex:
+                calls += 1
+                raise PermissionError(errno.EACCES, "denegado", str(mutex))
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(mod.os, "open", denied_open)
+        with pytest.raises(PermissionError) as raised:
+            mod.acquire_relevo_suite_mutex(mutex)
+        assert raised.value.errno == errno.EACCES
+        assert raised.value.filename == str(mutex)
+        assert calls == 20
+
+    def test_136r_r03_permission_streak_resets_and_raises_at_ten(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a live owner exists. During: permission streaks are split or reach ten. After: outcomes follow the boundary."""
+        mod = load_runner_module()
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+        real_open = mod.os.open
+
+        nine_mutex = (tmp_path / "r03-nine.mutex").resolve()
+        nine_mutex.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        nine_calls = 0
+        nine_denied = 0
+
+        def nine_open(path, flags, *args, **kwargs):
+            nonlocal nine_calls, nine_denied
+            if Path(path).resolve() == nine_mutex:
+                nine_calls += 1
+                if nine_calls <= 10 or nine_calls >= 12:
+                    nine_denied += 1
+                    raise PermissionError(errno.EACCES, "denegado", str(nine_mutex))
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(mod.os, "open", nine_open)
+        assert mod.acquire_relevo_suite_mutex(nine_mutex) is False
+        assert nine_calls == 20
+        assert nine_denied == 19
+
+        ten_mutex = (tmp_path / "r03-ten.mutex").resolve()
+        ten_mutex.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        ten_calls = 0
+        ten_denied = 0
+
+        def ten_open(path, flags, *args, **kwargs):
+            nonlocal ten_calls, ten_denied
+            if Path(path).resolve() == ten_mutex:
+                ten_calls += 1
+                if ten_calls > 10:
+                    ten_denied += 1
+                    raise PermissionError(errno.EACCES, "denegado", str(ten_mutex))
+            return real_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(mod.os, "open", ten_open)
+        with pytest.raises(PermissionError) as raised:
+            mod.acquire_relevo_suite_mutex(ten_mutex)
+        assert raised.value.errno == errno.EACCES
+        assert raised.value.filename == str(ten_mutex)
+        assert ten_calls == 20
+        assert ten_denied == 10
+
+    def test_136r_r04_dead_owner_unlink_retries_and_raises_when_permanent(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a dead owner is recorded. During: unlink fails once or always. After: recovery or PermissionError is explicit."""
+        mod = load_runner_module()
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: False)
+        real_unlink = Path.unlink
+
+        once_mutex = (tmp_path / "r04-once.mutex").resolve()
+        once_mutex.write_text(json.dumps({"pid": 999999}), encoding="utf-8")
+        unlink_calls = 0
+
+        def once_unlink(path, *args, **kwargs):
+            nonlocal unlink_calls
+            if Path(path).resolve() == once_mutex and unlink_calls == 0:
+                unlink_calls += 1
+                raise PermissionError(errno.EACCES, "denegado", str(once_mutex))
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", once_unlink)
+        assert mod.acquire_relevo_suite_mutex(once_mutex) is True
+        assert unlink_calls == 1
+        assert json.loads(once_mutex.read_bytes())["pid"] == os.getpid()
+
+        always_mutex = (tmp_path / "r04-always.mutex").resolve()
+        always_mutex.write_text(json.dumps({"pid": 999999}), encoding="utf-8")
+        always_calls = 0
+
+        def always_unlink(path, *args, **kwargs):
+            nonlocal always_calls
+            if Path(path).resolve() == always_mutex:
+                always_calls += 1
+                raise PermissionError(errno.EACCES, "denegado", str(always_mutex))
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", always_unlink)
+        with pytest.raises(PermissionError):
+            mod.acquire_relevo_suite_mutex(always_mutex)
+        assert always_calls == 20
+        assert always_mutex.exists()
+
+    def test_136r_r05_release_retries_read_and_unlink_once(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: this process owns the mutex. During: read or unlink fails once. After: release removes it."""
+        mod = load_runner_module()
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+
+        read_mutex = (tmp_path / "r05-read.mutex").resolve()
+        read_mutex.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        real_read_text = Path.read_text
+        read_calls = 0
+
+        def flaky_read(path, *args, **kwargs):
+            nonlocal read_calls
+            if Path(path).resolve() == read_mutex and read_calls == 0:
+                read_calls += 1
+                raise PermissionError(errno.EACCES, "denegado", str(read_mutex))
+            return real_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", flaky_read)
+        mod.release_relevo_suite_mutex(read_mutex)
+        assert read_calls == 1
+        assert not read_mutex.exists()
+
+        unlink_mutex = (tmp_path / "r05-unlink.mutex").resolve()
+        unlink_mutex.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        real_unlink = Path.unlink
+        unlink_calls = 0
+
+        def flaky_unlink(path, *args, **kwargs):
+            nonlocal unlink_calls
+            if Path(path).resolve() == unlink_mutex and unlink_calls == 0:
+                unlink_calls += 1
+                raise PermissionError(errno.EACCES, "denegado", str(unlink_mutex))
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", flaky_unlink)
+        mod.release_relevo_suite_mutex(unlink_mutex)
+        assert unlink_calls == 1
+        assert not unlink_mutex.exists()
+
+    def test_136r_r06_release_permission_failure_is_raised(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: release owns a mutex. During: read or unlink always fails. After: PermissionError and file remain."""
+        mod = load_runner_module()
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+
+        read_mutex = (tmp_path / "r06-read.mutex").resolve()
+        read_mutex.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        real_read_text = Path.read_text
+        read_calls = 0
+
+        def denied_read(path, *args, **kwargs):
+            nonlocal read_calls
+            if Path(path).resolve() == read_mutex:
+                read_calls += 1
+                raise PermissionError(errno.EACCES, "denegado", str(read_mutex))
+            return real_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", denied_read)
+        with pytest.raises(PermissionError):
+            mod.release_relevo_suite_mutex(read_mutex)
+        assert read_calls == 20
+        assert read_mutex.exists()
+
+        unlink_mutex = (tmp_path / "r06-unlink.mutex").resolve()
+        unlink_mutex.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+        real_unlink = Path.unlink
+        unlink_calls = 0
+
+        def denied_unlink(path, *args, **kwargs):
+            nonlocal unlink_calls
+            if Path(path).resolve() == unlink_mutex:
+                unlink_calls += 1
+                raise PermissionError(errno.EACCES, "denegado", str(unlink_mutex))
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", denied_unlink)
+        with pytest.raises(PermissionError):
+            mod.release_relevo_suite_mutex(unlink_mutex)
+        assert unlink_calls == 20
+        assert unlink_mutex.exists()
+
+    def test_136r_r07_blank_live_owner_is_not_recovered(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a writer left an empty marker. During: it writes on the ninth wait. After: the live owner remains."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "r07.mutex").resolve()
+        mutex.write_bytes(b"")
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+        sleep_calls = 0
+
+        def counted_sleep(seconds):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls == 9:
+                mutex.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+
+        monkeypatch.setattr(mod.time, "sleep", counted_sleep)
+        assert mod.acquire_relevo_suite_mutex(mutex) is False
+        assert sleep_calls >= 9
+        assert json.loads(mutex.read_bytes())["pid"] == os.getpid()
+
+    def test_136r_r08_persistent_blank_marker_is_recovered(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: the marker is persistently empty. During: ten blank reads form a streak. After: acquisition succeeds."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "r08.mutex").resolve()
+        mutex.write_bytes(b"")
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+        assert mod.acquire_relevo_suite_mutex(mutex) is True
+        assert json.loads(mutex.read_bytes())["pid"] == os.getpid()
+
+    def test_136r_r09_changed_dead_owner_is_not_unlinked(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a dead PID is recorded. During: the PID probe replaces it with a live owner. After: the new marker remains."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "r09.mutex").resolve()
+        mutex.write_text(json.dumps({"pid": 999999}), encoding="utf-8")
+        probe_calls = 0
+
+        def replace_with_live(pid):
+            nonlocal probe_calls
+            probe_calls += 1
+            if pid == 999999:
+                mutex.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+                return False
+            return True
+
+        monkeypatch.setattr(mod, "is_pid_running", replace_with_live)
+        assert mod.acquire_relevo_suite_mutex(mutex) is False
+        assert probe_calls >= 2
+        assert json.loads(mutex.read_bytes())["pid"] == os.getpid()
+
+    def test_136r_r12_missing_first_read_does_not_delete_new_owner(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: the marker exists. During: the first read reports disappearance after a new owner writes. After: the new owner remains."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "r12.mutex").resolve()
+        mutex.write_text(json.dumps({"pid": 999999}), encoding="utf-8")
+        real_read_text = Path.read_text
+        read_calls = 0
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+
+        def vanishing_read(path, *args, **kwargs):
+            nonlocal read_calls
+            if Path(path).resolve() == mutex and read_calls == 0:
+                read_calls += 1
+                mutex.write_text(json.dumps({"pid": os.getpid()}), encoding="utf-8")
+                raise FileNotFoundError(str(mutex))
+            return real_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", vanishing_read)
+        assert mod.acquire_relevo_suite_mutex(mutex) is False
+        assert read_calls == 1
+        assert json.loads(mutex.read_bytes())["pid"] == os.getpid()
+
+    def test_136r_r12_un_fichero_dado_por_ido_no_se_borra_nunca(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a live owner has a marker. During: every read says it vanished. After: the marker stays unchanged."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "r12-always-missing.mutex").resolve()
+        original = json.dumps({"pid": os.getpid()})
+        mutex.write_text(original, encoding="utf-8")
+        real_read_text = Path.read_text
+        read_calls = 0
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+
+        def always_missing_read(path, *args, **kwargs):
+            nonlocal read_calls
+            if Path(path).resolve() == mutex:
+                read_calls += 1
+                raise FileNotFoundError(str(mutex))
+            return real_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", always_missing_read)
+        assert mod.acquire_relevo_suite_mutex(mutex) is False
+        assert read_calls == 20
+        assert mutex.read_bytes().decode("utf-8") == original
+
+    @pytest.mark.parametrize(
+        "raw",
+        [b"", b"{{{", b"[1]", b'{"pid": "x"}', b'{"pid": 0}', b"\xff\xfe"],
+        ids=["empty", "broken-json", "array", "string-pid", "zero-pid", "bad-utf8"],
+    )
+    def test_136r_contenido_sin_pid_se_recupera(
+        self, raw: bytes, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: the marker has no valid PID. During: the invalid streak reaches ten. After: acquisition succeeds."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "invalid.mutex").resolve()
+        mutex.write_bytes(raw)
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+        assert mod.acquire_relevo_suite_mutex(mutex) is True
+        assert json.loads(mutex.read_bytes())["pid"] == os.getpid()
+
+    def test_136r_lectura_denegada_suelta_no_rompe_la_toma(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: a live owner has a valid marker. During: its first read is denied. After: acquisition reports contention."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "read-denied.mutex").resolve()
+        original = json.dumps({"pid": os.getpid()})
+        mutex.write_text(original, encoding="utf-8")
+        real_read_text = Path.read_text
+        read_calls = 0
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+
+        def first_denied_read(path, *args, **kwargs):
+            nonlocal read_calls
+            if Path(path).resolve() == mutex and read_calls == 0:
+                read_calls += 1
+                raise PermissionError(errno.EACCES, "denegado", str(mutex))
+            return real_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", first_denied_read)
+        assert mod.acquire_relevo_suite_mutex(mutex) is False
+        assert read_calls == 1
+        assert mutex.read_bytes().decode("utf-8") == original
+
+    @pytest.mark.parametrize(
+        "kind",
+        ["other-pid", "broken-json", "bad-utf8", "missing"],
+        ids=["other-pid", "broken-json", "bad-utf8", "missing"],
+    )
+    def test_136r_soltar_no_toca_lo_ajeno(
+        self, kind: str, tmp_path: Path, monkeypatch
+    ) -> None:
+        """Before: release sees a foreign, invalid, unreadable, or absent marker. During: it validates without unlinking. After: bytes stay unchanged."""
+        mod = load_runner_module()
+        mutex = (tmp_path / "foreign.mutex").resolve()
+        monkeypatch.setattr(mod, "is_pid_running", lambda pid: True)
+        if kind == "other-pid":
+            original = json.dumps({"pid": os.getpid() + 1}).encode("utf-8")
+            mutex.write_bytes(original)
+        elif kind == "broken-json":
+            original = b"{{{"
+            mutex.write_bytes(original)
+        elif kind == "bad-utf8":
+            original = b"\xff\xfe"
+            mutex.write_bytes(original)
+        else:
+            original = None
+
+        mod.release_relevo_suite_mutex(mutex)
+        if original is None:
+            assert not mutex.exists()
+        else:
+            assert mutex.read_bytes() == original
