@@ -37,3 +37,13 @@ Las pruebas focales se ejecutan con `scripts/run_pytest_safe.py --level unit -- 
 `prompts/vuelo_pilares_views/vista_IM.md`. `--level unit` sin ficheros
 (nivel entero) NO es un focal; un comando focal nombra al menos un fichero o
 nodeid.
+
+Antes de cada commit, exporta `UV_PROJECT_ENVIRONMENT` con la ruta absoluta de
+una carpeta de fuera del árbol, distinta para cada árbol: nunca una ruta
+relativa, el `.venv` del vuelo ni una carpeta común. Motivo: los hooks llaman a
+`uv run`, que sin la variable crea un `.venv` en el árbol, y los focales pasan a
+usarlo en vez del Python del vuelo. Anota la ruta en la entrega y borra la
+carpeta a mano al retirar el árbol, porque ningún script lo hace. Nunca enlaces
+`.venv` al del vuelo: `uv run` escribe a través del enlace. Si `uv` no puede
+escribir en su cache (`Failed to initialize cache`, por un sandbox), exporta
+`UV_CACHE_DIR` a `.agent/runtime/uv-cache` del árbol.

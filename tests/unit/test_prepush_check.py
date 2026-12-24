@@ -473,21 +473,14 @@ def test_delivery_hygiene_holds_for_final_tree_after_ruff_checks(tmp_path):
     NO se extiende al gate 4 (`run_agent_controller_validate`), escritor
     condicional CONOCIDO fuera de alcance (TT-4).
 
-    Artefacto de entorno NEUTRALIZADO (hallazgo 2026-10-08): el fixture cuelga
-    de `tests/sandbox/` (bajo el arbol del motor), asi que `uv` DESCUBRE el
-    `uv.toml` del motor por walk-up del parent, cuyo `cache-dir` es RELATIVO
-    (`cache-dir = '.agent/runtime/uv-cache'`). uv lo resuelve contra `cwd`, de
-    modo que AMBOS gates `uv run` (incluso el ya aislado `run_ruff_format_check`)
-    escriben `.agent/runtime/uv-cache/` DENTRO del fixture con o sin el fix --
-    una cache gitignored y fuera del alcance operativo (ver
-    `prepush_check._ruff_exclude_args` y `encoding_guard.py`), no la
-    contaminacion productiva (`.venv`/`uv.lock`) que el ticket persigue. Se
-    redirige `UV_CACHE_DIR` a un directorio FUERA del snapshot durante las dos
-    invocaciones (misma clase de neutralizacion de entorno que
-    `test_unformatted_code_still_blocks`), para que el snapshot pueda seguir
-    excluyendo EXACTAMENTE `.git/` como fija el contrato. Lo mismo con
-    `RUFF_CACHE_DIR` (WOT-2026-069k): en el ensayo paralelo el fixture cuelga
-    fuera del motor, ruff no hereda su raiz y crearia `.ruff_cache` dentro.
+    Cache de uv SIN neutralizar, a proposito (WOT-2026-481a): en la corrida en
+    serie el fixture cuelga de `tests/sandbox/`, asi que `uv` descubre el
+    `uv.toml` del motor. Si ese fichero vuelve a declarar un `cache-dir`
+    relativo, uv lo resuelve contra `cwd`, escribe la cache DENTRO del fixture y
+    esta prueba cae. Por eso no se fija `UV_CACHE_DIR`. En el ensayo paralelo el
+    fixture cuelga fuera del motor y la prueba no ve ese fichero.
+    `RUFF_CACHE_DIR` si se redirige (WOT-2026-069k): en ese ensayo ruff no hereda
+    la raiz del motor y crearia `.ruff_cache` dentro.
 
     MUTACION: retirar `--isolated` del cmd de `run_ruff_check` -> .venv/uv.lock
     aparecen DESPUES de que la higiene midio -> snapshot_b != snapshot_a -> cae.
@@ -499,11 +492,8 @@ def test_delivery_hygiene_holds_for_final_tree_after_ruff_checks(tmp_path):
         "verde sin que la higiene hubiera medido nada (falso verde)"
     )
 
-    ultima_cache = tmp_path.parent / f"{tmp_path.name}-uvcache"
-
     snapshot_a = _snapshot_tree(tmp_path)
     caches = {
-        "UV_CACHE_DIR": str(ultima_cache),
         "RUFF_CACHE_DIR": str(tmp_path.parent / f"{tmp_path.name}-ruffcache"),
     }
     with patch.dict(os.environ, caches):
