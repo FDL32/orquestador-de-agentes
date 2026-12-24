@@ -92,11 +92,11 @@ STRICT_ID_CONSUMERS = (
         "attribute": "TICKET_ID_RE",
         "regex": prefix_resolver.TICKET_ID_RE,
         "match": "fullmatch",
-        "accepted": ("WOT-2026-089z", "WOT-2026-089za"),
-        "rejected": ("WOT-2026-275", "WOT-2026-089zab"),
+        "accepted": ("WOT-2026-275", "WOT-2026-089z", "WOT-2026-089za"),
+        "rejected": ("WOT-2026-089zab",),
         "source": _REPO_ROOT / "scripts/prefix_resolver.py",
         "legacy_patterns": (r"\d{3}[a-z]$",),
-        "current_patterns": (r"\d{3}[a-z]{1,2}$",),
+        "current_patterns": (r"\d{3}[a-z]{0,2}$",),
     },
     {
         "module": "scripts.flight.cola_apta",
@@ -491,9 +491,9 @@ def test_277b_b03_id_re_keeps_suffixless_ids():
     assert cba.ID_RE.fullmatch("WOT-2026-275")
 
 
-def test_277b_b04_prefix_resolver_accepts_one_two_and_rejects_zero_and_three():
-    """b-04: prefix_resolver keeps its deliberate one/two-letter contract."""
-    assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-275") is None
+def test_277b_b04_prefix_resolver_accepts_zero_one_two_and_rejects_three():
+    """b-04: WOT-2026-050c expanded the contract to zero, one, or two letters."""
+    assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-275")
     assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-089z")
     assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-089za")
     assert prefix_resolver.TICKET_ID_RE.fullmatch("WOT-2026-089zab") is None

@@ -313,13 +313,26 @@ def test_extract_prefix_from_ticket_id() -> None:
     assert extract_prefix("EXF-2026-010a") == "EXF"
 
 
+def test_050c_c01_extract_prefix_accepts_suffixless_ticket_ids() -> None:
+    """c-01: suffixless ticket IDs return their prefixes."""
+    assert extract_prefix("WOT-2026-275") == "WOT"
+    assert extract_prefix("EXF-2026-010") == "EXF"
+
+
+def test_050c_c02_extract_prefix_accepts_one_or_two_letters() -> None:
+    """c-02: one- and two-letter suffixes still return their prefixes."""
+    assert extract_prefix("WOT-2026-275a") == "WOT"
+    assert extract_prefix("WOT-2026-275ab") == "WOT"
+    assert extract_prefix("EXF-2026-010ab") == "EXF"
+
+
 def test_extract_prefix_project_name_returns_none() -> None:
     assert extract_prefix("Extractor_Facturas_PDF_Seguro") is None
 
 
 def test_extract_prefix_malformed_raises() -> None:
     with pytest.raises(ValueError, match="Malformed"):
-        extract_prefix("WOT-2026-020")
+        extract_prefix("WOT-2026-27")
     with pytest.raises(ValueError, match="Malformed"):
         extract_prefix("wot-2026-020t")
 
@@ -331,16 +344,30 @@ def test_extract_prefix_malformed_short_sequence_raises() -> None:
 
 def test_extract_prefix_malformed_message_states_canonical_form_074p() -> None:
     with pytest.raises(ValueError, match=r"PREFIX-YYYY-NNNx") as exc_info:
-        extract_prefix("WOT-2026-020")
+        extract_prefix("WOT-2026-27")
 
     assert "WOT-2026-020t" in str(exc_info.value)
 
 
 def test_extract_prefix_malformed_message_names_lax_validators_074p() -> None:
     with pytest.raises(ValueError) as exc_info:
-        extract_prefix("WOT-2026-020")
+        extract_prefix("WOT-2026-27")
 
     message = str(exc_info.value)
+    assert "check_backlog_contract.py" in message
+    assert "check_backlog_commits_landed.py" in message
+    assert "check_flight_plan_collision.py" in message
+
+
+def test_050c_c04_malformed_message_lists_canonical_forms_and_validators() -> None:
+    """c-04: the malformed-ID message explains both forms and lax validators."""
+    with pytest.raises(ValueError) as exc_info:
+        extract_prefix("WOT-2026-27")
+
+    message = str(exc_info.value)
+    assert "Malformed ticket ID: WOT-2026-27;" in message
+    assert "WOT-2026-275" in message
+    assert "WOT-2026-020t" in message
     assert "check_backlog_contract.py" in message
     assert "check_backlog_commits_landed.py" in message
     assert "check_flight_plan_collision.py" in message
@@ -535,6 +562,54 @@ def test_guard_wot_cwd_not_git_repo_returns_one_no_crash(tmp_path: Path) -> None
     bare_cwd.mkdir()
     result = guard("WOT-2026-021g", cwd=bare_cwd, motor_root=motor)
     assert result == 1
+
+
+@pytest.mark.parametrize("ticket_id", ["WOT-2026-27", "wot-2026-275", "WOT-2026-2755"])
+def test_050c_c03_guard_rejects_malformed_ids(
+    ticket_id: str, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """c-03: malformed ticket IDs return 2 and report Malformed on stderr."""
+    motor, _, _, _ = _make_tree(tmp_path)
+
+    assert guard(ticket_id, cwd=tmp_path, motor_root=motor) == 2
+    assert "Malformed" in capsys.readouterr().err
+
+
+def test_050c_c05_destination_guard_accepts_suffixless_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """c-05: a suffixless destination ID matches only its destination repo."""
+    monkeypatch.setattr(
+        prefix_resolver, "LOCAL_OVERRIDES", tmp_path / "missing-overrides.json"
+    )
+    motor, exf, ctl, _ = _make_tree(tmp_path)
+
+    assert guard("EXF-2026-010", cwd=exf, motor_root=motor) == 0
+    assert guard("EXF-2026-010", cwd=ctl, motor_root=motor) == 1
+
+
+def test_050c_c05_motor_guard_accepts_suffixless_id(tmp_path: Path) -> None:
+    """c-05: a suffixless WOT ID matches a real motor git repository."""
+    motor, _, _, _ = _make_tree(tmp_path)
+    _git_init_main(motor)
+
+    assert guard("WOT-2026-275", cwd=motor, motor_root=motor) == 0
+
+
+def test_050c_c05_outside_guard_rejects_suffixless_id(
+    tmp_path: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """c-05: a suffixless WOT ID is rejected from another real git repo."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    motor = tmp_path / "motor"
+    motor.mkdir()
+    _git_init_main(motor)
+    other_repo = tmp_path / "not_the_motor"
+    other_repo.mkdir()
+    _git_init_main(other_repo)
+
+    assert guard("WOT-2026-275", cwd=other_repo, motor_root=motor) == 1
+    assert "different git repo" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------

@@ -47,8 +47,8 @@ from typing import NamedTuple
 LINK_REL = Path(".agent") / "config" / "motor_destination_link.json"
 LOCAL_OVERRIDES = Path(__file__).resolve().parent / "prefix_resolver.local.json"
 WOT_PREFIX = "WOT"
-# Canonical ticket ID: PREFIX-YYYY-NNNx (e.g. WOT-2026-020t, EXF-2026-010a)
-TICKET_ID_RE = re.compile(r"^[A-Z]{2,5}-\d{4}-\d{3}[a-z]{1,2}$")
+# Canonical ticket ID: PREFIX-YYYY-NNN with zero, one, or two lowercase letters (e.g. WOT-2026-275, WOT-2026-020t)
+TICKET_ID_RE = re.compile(r"^[A-Z]{2,5}-\d{4}-\d{3}[a-z]{0,2}$")
 # Malformed ticket ID: looks like one but doesn't match canonical pattern
 MALFORMED_ID_RE = re.compile(r"^[A-Za-z]{2,5}-\d{1,4}-\d{1,4}[a-z]{0,2}$")
 PREFIX_RE = re.compile(r"^[A-Z]{2,5}$")
@@ -654,7 +654,7 @@ def resolve_prefix_for_destination(destination_root: Path) -> str | None:
 def extract_prefix(ticket_or_project: str) -> str | None:
     """Extract prefix from a ticket ID, or return None for a project name.
 
-    Before: ticket_or_project may be a ticket ID (WOT-2026-020t) or a
+    Before: ticket_or_project may be a ticket ID (WOT-2026-275 or WOT-2026-020t) or a
             project name (Extractor_Facturas_PDF_Seguro).
     During: matches against TICKET_ID_RE. If it matches, returns the prefix
             (group 1). If it looks malformed (MALFORMED_ID_RE), raises
@@ -665,7 +665,7 @@ def extract_prefix(ticket_or_project: str) -> str | None:
         return ticket_or_project.split("-")[0]
     if MALFORMED_ID_RE.match(ticket_or_project):
         raise ValueError(
-            f"Malformed ticket ID: {ticket_or_project}; expected PREFIX-YYYY-NNNx (e.g. WOT-2026-020t). Note: check_backlog_contract.py, check_backlog_commits_landed.py, and check_flight_plan_collision.py accept this form without the final letter."
+            f"Malformed ticket ID: {ticket_or_project}; expected PREFIX-YYYY-NNNx with an optional letter suffix (zero to two lowercase letters; e.g. WOT-2026-275 or WOT-2026-020t). Note: check_backlog_contract.py, check_backlog_commits_landed.py, and check_flight_plan_collision.py accept forms that this resolver rejects (for example, WOT-2026-27)."
         )
     return None
 
