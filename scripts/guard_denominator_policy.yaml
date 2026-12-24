@@ -501,6 +501,11 @@ guards:
     clase: external_targets
     skip_explicito: si
     nota: SKIP nombrado si no hay triaje candidato salvo --require-artifact
+  scripts/check_worktree_divergence.py:
+    clase: external_targets
+    skip_explicito: 'no'
+    nota: el llamador aporta los dos directorios; ruta inexistente, archivo
+      corrupto o cero elementos fallan cerrado con rc 2; no emite SKIP
   scripts/check_worktree_topology.py:
     clase: no_denominator
     skip_explicito: 'no'

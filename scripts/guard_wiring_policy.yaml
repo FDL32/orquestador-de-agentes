@@ -386,6 +386,10 @@ known_unwired:
     decidir su enganche (pre-commit, closeout o supervisora) es trabajo de
     diseno separado, declarado como NON-GOAL en la ficha FICHA_WOT-2026-550.md
     (clausula L5).
+  check_worktree_divergence: >-
+    BY-DESIGN: CLI manual de diagnostico que exige un PAR de worktrees dado por
+    el operador; con 199 worktrees (snapshot 2026-12-19) no hay par canonico
+    fijo y cablearlo a un ancla automatica es decision de proceso aparte.
 
 extra_guards:
   # Barreras REALES sin prefijo de guard. v3 no podia ni verlas ni contarlas.
