@@ -931,6 +931,53 @@ def _motor_changed_during_gate(
     return None
 
 
+def _candidate_citations_gate(
+    project_root: Path,
+    motor_root: Path,
+    mode: str,
+    head: str,
+    cand: str,
+    merge_base: str | None,
+) -> tuple[int, list[str]]:
+    """Comprueba citas contra el arbol que produciria la integracion.
+
+    Before: ``project_root`` es el destino git, ``motor_root`` el motor y los
+        refs describen la misma integracion que ejecutara ``_finish``.
+    During: prepara el plan sin temporales, crea el checkout resultante solo si
+        hace falta, juzga sus citas y lo retira siempre.
+    After: devuelve el veredicto de citas y conserva avisos de retirada al
+        final; una excepcion del juicio se propaga tras limpiar el checkout.
+    """
+    from scripts import check_backlog_admission as cba
+    from scripts.flight import candidate_citations
+
+    try:
+        plan = candidate_citations.prepare(project_root, motor_root, cand)
+    except (candidate_citations.NotVerifiable, cba.MeasurementError) as exc:
+        return 2, [f"NO VERIFICABLE citas: {exc}"]
+    if not plan.needs_tree:
+        return 0, []
+    result_tree, tree_lines = _resultant_tree_checkout(
+        motor_root, mode, head, cand, merge_base
+    )
+    if result_tree is None:
+        rc = 1 if tree_lines and tree_lines[0].startswith("FAIL") else 2
+        return rc, tree_lines
+    result: tuple[int, list[str]] | None = None
+    try:
+        result = candidate_citations.judge(plan, motor_root, result_tree)
+    finally:
+        removal_lines = _remove_resultant_tree(motor_root, result_tree)
+        if result is None:
+            if removal_lines:
+                print(removal_lines[-1], file=sys.stderr)
+        else:
+            result = (result[0], [*result[1], *removal_lines])
+    if result is None:
+        raise RuntimeError("el juicio de citas no devolvio resultado")
+    return result
+
+
 def integrate(  # noqa: C901
     ticket: str,
     candidate: str,
@@ -946,7 +993,8 @@ def integrate(  # noqa: C901
     Before: ver el docstring del modulo. `candidate` es un ref/SHA que resuelve en `motor_root`.
     During: preflight -> linea de objetivo (ventana `HEAD..candidato`, la ventana
         `merge-base..candidato` en cherry-pick, o la historia del candidato en
-        `--attest`) -> tip == candidato -> audit -> aplicacion -> recibo.
+        `--attest`) -> tip == candidato -> audit -> citas -> focales -> aplicacion.
+        En `--attest`, las citas solo anaden avisos y no bloquean.
     After: `(rc, lineas)`; la primera linea es el contrato. rc 0/1/2 como el modulo.
     """
     if cherry_pick and attest:
@@ -1021,6 +1069,7 @@ def integrate(  # noqa: C901
             return views_rc, _append_equivalence_lines(views_lines, veredictos)
     classification = None
     mode = "cherry-pick" if cherry_pick else "integrate"
+    citation_lines: list[str] = []
     focales_lines: list[str] = []
     if not attest:
         review_base = merge_base if cherry_pick else head
@@ -1054,15 +1103,32 @@ def integrate(  # noqa: C901
                 ],
                 veredictos,
             )
+        citation_rc, citation_lines = _candidate_citations_gate(
+            project_root, motor_root, mode, head, tip, merge_base
+        )
+        if citation_rc != 0:
+            return citation_rc, _append_equivalence_lines(citation_lines, veredictos)
         focales_rc, focales_lines = _ticket_window_focales_gate(
             motor_root, mode, head, tip, merge_base
         )
         if focales_rc != 0:
-            return focales_rc, _append_equivalence_lines(focales_lines, veredictos)
+            return focales_rc, _append_equivalence_lines(
+                [*focales_lines, *citation_lines], veredictos
+            )
         motor_change = _motor_changed_during_gate(project_root, motor_root, head)
         if motor_change is not None:
-            return 2, _append_equivalence_lines([motor_change], veredictos)
-    # --attest queda fuera del alcance de este ticket: no se escanea (NO VERIFICADO).
+            return 2, _append_equivalence_lines(
+                [motor_change, *citation_lines], veredictos
+            )
+    else:
+        from scripts.flight import candidate_citations
+
+        try:
+            citation_lines = candidate_citations.attest_warnings(
+                project_root, motor_root
+            )
+        except Exception as exc:
+            citation_lines = [f"AVISO citas no medibles: {exc!r}"]
     finish_rc, finish_lines = _finish(
         ticket,
         tip,
@@ -1075,7 +1141,7 @@ def integrate(  # noqa: C901
         prev_level,
     )
     return finish_rc, _append_equivalence_lines(
-        [*finish_lines, *family_lines, *focales_lines], veredictos
+        [*finish_lines, *family_lines, *citation_lines, *focales_lines], veredictos
     )
 
 

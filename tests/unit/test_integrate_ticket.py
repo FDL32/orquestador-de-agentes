@@ -8,6 +8,8 @@ rama del wrapper tiene su control: el mismo mundo con evidencia integra, sin ell
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -24,6 +26,7 @@ if str(_MOTOR_ROOT) not in sys.path:
     sys.path.insert(0, str(_MOTOR_ROOT))
 
 from scripts import (  # noqa: E402
+    check_backlog_admission as cba,
     check_loop_execution as cle,
     prepush_check as pp,
 )
@@ -296,6 +299,12 @@ def _world(
         "autor_modelo: codex|gpt-5.6-luna\nrevisor_modelo: claude|sonnet\n",
         encoding="utf-8",
     )
+    _git(destino, "init", "-q")
+    _git(destino, "config", "user.email", "t@e.com")
+    _git(destino, "config", "user.name", "T")
+    _git(destino, "add", "-A")
+    _git(destino, "commit", "-q", "-m", "destino base")
+    _git(destino, "update-ref", "refs/remotes/origin/main", "HEAD")
     if evidence:
         _write_family_evidence(
             destino,
@@ -2186,3 +2195,497 @@ def test_integrate_fails_when_pilares_views_dir_missing(tmp_path):
     assert "vistas de pilares no frescas o ausentes" in lines[0]
     assert _git(w.motor, "rev-parse", "HEAD") == w.base
     assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+def _citation_source(*, include_f2: bool = False) -> str:
+    """Before: se necesita una fuente pequena para recibos de PRIMARY_SOURCE.
+
+    During: construye el contenido ASCII con el ancla en una linea conocida.
+    After: devuelve el fichero de fixture solicitado.
+    """
+    if include_f2:
+        return "f1\nk1\nk2\nk3\nf2\nk4\nk5\nk6\ndef ancla():\n    return 1\n"
+    return "a1\na2\na3\na4\na5\na6\na7\ndef ancla():\n    return 1\n"
+
+
+def _add_alta_231v(
+    w: World,
+    monkeypatch,
+    *,
+    ticket: str = "WOT-2026-998a",
+    linea: int,
+    texto: str = "def ancla():",
+    universo: str | None = None,
+) -> str:
+    """Before: ``w.destino`` es un repo con la fila base del ticket.
+
+    During: fija el corte en HEAD, anade solo fila y ficha y crea el commit de
+        alta con un recibo PRIMARY_SOURCE_CHECK valido.
+    After: devuelve el SHA completo del commit de alta.
+    """
+    cutoff = _git(w.destino, "rev-parse", "HEAD")
+    monkeypatch.setattr(cba, "PRIMARY_SOURCE_CUTOFF_SHA", cutoff)
+    backlog = w.destino / ".agent" / "collaboration" / "backlog.md"
+    backlog.write_text(
+        backlog.read_text(encoding="utf-8") + f"| Media | {ticket} | fixture |\n",
+        encoding="utf-8",
+    )
+    root = universo or "{herramienta: 1}"
+    ficha = (
+        "delivery_authority: repo_motor\n"
+        "autor_modelo: codex|gpt-5.6-luna\n"
+        "revisor_modelo: claude|sonnet\n"
+        "DECISION DE PROCESO: prueba\n"
+        "PRIMARY_SOURCE_CHECK:\n"
+        f"  candidato_id: {ticket}\n"
+        "  estado: TIPIFICADA-FORMA\n"
+        f"  universo: {root}\n"
+        "  conteo_total: 1\n"
+        "  comando: 'git grep'\n"
+        "  cwd: '.'\n"
+        "  root: 'repo_motor'\n"
+        "  fecha: '2026-12-24'\n"
+        "  rc: 0\n"
+        f"  citas: [{{ruta: herramienta/citada.py, linea: {linea}, texto: '{texto}'}}]\n"
+    )
+    ficha_path = w.destino / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    ficha_path.write_text(ficha, encoding="utf-8")
+    _git(w.destino, "add", "--", ".agent/collaboration/backlog.md", str(ficha_path))
+    _git(w.destino, "commit", "-q", "-m", f"alta {ticket}")
+    return _git(w.destino, "rev-parse", "HEAD")
+
+
+def _citation_integrate(w: World, monkeypatch, **kwargs):
+    """Before: ``w`` contiene un caso aislado de la puerta de citas.
+
+    During: desactiva solo focales para mantener la prueba centrada en 231v.
+    After: devuelve el resultado real de ``integrate``.
+    """
+    monkeypatch.setattr(it, "_ticket_window_focales_gate", lambda *args: (0, []))
+    return it.integrate(TICKET, "candidate", w.destino, w.motor, **kwargs)
+
+
+def test_231v_v01_moved_cited_line_blocks_ff(tmp_path, monkeypatch):
+    """Before: una alta valida cita la linea 8 de una fuente del motor.
+
+    During: el candidato inserta una linea antes del ancla y se integra en ff.
+    After: rc 1, sin recibo, con diagnostico de desplazamiento.
+    """
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={"herramienta/citada.py": _citation_source()},
+        candidate_change=(
+            "herramienta/citada.py",
+            "arriba\n" + _citation_source(),
+            f"{TICKET}: mueve ancla",
+        ),
+    )
+    sha = _add_alta_231v(w, monkeypatch, linea=8)
+    rc, lines = _citation_integrate(w, monkeypatch)
+    assert rc == 1
+    assert lines[0].startswith("FAIL citas:")
+    assert lines[0] == "FAIL citas: el candidato rompe 1 cita(s) que en HEAD estan bien"
+    assert f"ALTA WOT-2026-998a (commit {sha[:12]})" in "\n".join(lines)
+    assert "queda en la linea 9" in "\n".join(lines)
+    assert "no desplazar esa linea" in "\n".join(lines)
+    assert "Enmendar la ficha del alta NO lo arregla." in "\n".join(lines)
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+def test_231v_v02_cherry_pick_judges_the_resultant_tree(tmp_path, monkeypatch):
+    """Before: HEAD y candidato conservan el ancla en la linea 8 por separado.
+
+    During: cada rama quita una linea distinta y la vista cherry-pick las quita ambas.
+    After: el arbol resultante queda rojo y bloquea rc 1.
+    """
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={"herramienta/citada.py": _citation_source(include_f2=True)},
+        candidate_change=(
+            "herramienta/citada.py",
+            "k1\nk2\nk3\nf2\nk4\nk5\nk6\ndef ancla():\n    return 1\n",
+            f"{TICKET}: quita f1",
+        ),
+        flight_change=(
+            "herramienta/citada.py",
+            "f1\nk1\nk2\nk3\nk4\nk5\nk6\ndef ancla():\n    return 1\n",
+            "quita f2",
+        ),
+    )
+    sha = _add_alta_231v(w, monkeypatch, linea=8)
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = _citation_integrate(w, monkeypatch, cherry_pick=True)
+    assert rc == 1
+    assert lines[0].startswith("FAIL citas:")
+    assert f"ALTA WOT-2026-998a (commit {sha[:12]})" in "\n".join(lines)
+    assert "queda en la linea 7" in "\n".join(lines)
+    assert _git(w.motor, "rev-parse", "HEAD") == head_before
+
+
+def test_231v_v03_inherited_red_is_only_a_warning(tmp_path, monkeypatch):
+    """Before: HEAD ya no contiene el texto citado por el alta.
+
+    During: el candidato no modifica la fuente.
+    After: la rotura heredada solo genera un aviso y rc 0.
+    """
+    w = _non_ff_world(
+        tmp_path, extra_base_files={"herramienta/citada.py": _citation_source()}
+    )
+    _add_alta_231v(w, monkeypatch, linea=3)
+    rc, lines = _citation_integrate(w, monkeypatch)
+    assert rc == 0
+    assert any(
+        line.startswith("AVISO cita ya rota en HEAD: ALTA WOT-2026-998a")
+        for line in lines
+    )
+
+
+def test_231v_v04_untouched_citation_is_silent(tmp_path, monkeypatch):
+    """Before: la alta cita una linea estable del motor.
+
+    During: el candidato no toca la fuente ni el inventario.
+    After: la puerta queda verde y silenciosa.
+    """
+    w = _non_ff_world(
+        tmp_path, extra_base_files={"herramienta/citada.py": _citation_source()}
+    )
+    _add_alta_231v(w, monkeypatch, linea=8)
+    rc, lines = _citation_integrate(w, monkeypatch)
+    assert rc == 0
+    assert not any(line.startswith("AVISO") for line in lines)
+
+
+@pytest.mark.parametrize("case", ["ambigua", "sin-ancla"], ids=["ambigua", "sin-ancla"])
+def test_231v_v05_inventory_ambiguous_or_missing_anchor_blocks(
+    tmp_path, monkeypatch, case
+):
+    """Before: el inventario cita una ancla de script por ruta y linea.
+
+    During: el candidato vuelve la ancla ambigua o la elimina.
+    After: rc 1 nombra el productor y exige reanclar la cita.
+    """
+    registry = "productores:\n  - script_linea: 'herramienta/citada.py:8'\n    script_contiene: 'def ancla'\n"
+    changed = (
+        "a1\ndef ancla():\ndef ancla():\na2\na3\na4\na5\na6\na7\n"
+        if case == "ambigua"
+        else "a1\na2\na3\na4\na5\na6\na7\ndef otra():\n"
+    )
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "herramienta/citada.py": _citation_source(),
+            ".agent/config/producer_registry.yaml": registry,
+        },
+        candidate_change=(
+            "herramienta/citada.py",
+            changed,
+            f"{TICKET}: rompe productor",
+        ),
+    )
+    rc, lines = _citation_integrate(w, monkeypatch)
+    assert rc == 1
+    assert lines[0].startswith("FAIL citas:")
+    assert any(line.startswith("  PRODUCTOR ") for line in lines)
+    assert "reanclar la cita" in "\n".join(lines)
+
+
+def test_231v_v06_inventory_single_displacement_only_warns(tmp_path, monkeypatch):
+    """Before: el inventario tiene una ancla unica en la linea 8.
+
+    During: el candidato inserta texto sin ancla antes del fichero.
+    After: el desplazamiento unico es aviso y no bloqueo.
+    """
+    registry = "productores:\n  - script_linea: 'herramienta/citada.py:8'\n    script_contiene: 'def ancla'\n"
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "herramienta/citada.py": _citation_source(),
+            ".agent/config/producer_registry.yaml": registry,
+        },
+        candidate_change=(
+            "herramienta/citada.py",
+            "arriba\n" + _citation_source(),
+            f"{TICKET}: desplaza productor",
+        ),
+    )
+    rc, lines = _citation_integrate(w, monkeypatch)
+    assert rc == 0
+    assert any(
+        line.startswith("AVISO productor: cita desactualizada") for line in lines
+    )
+
+
+def test_231v_v07_new_entry_before_inherited_red_stays_a_warning(tmp_path, monkeypatch):
+    """Before: una entrada heredada tiene un ancla ausente.
+
+    During: el candidato inserta delante una entrada valida.
+    After: la entrada vieja sigue siendo aviso y conserva su indice resultante.
+    """
+    old = "productores:\n  - script_linea: 'herramienta/citada.py:8'\n    script_contiene: 'no existe'\n"
+    new = "productores:\n  - script_linea: 'herramienta/citada.py:1'\n    script_contiene: 'a1'\n  - script_linea: 'herramienta/citada.py:8'\n    script_contiene: 'no existe'\n"
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "herramienta/citada.py": _citation_source(),
+            ".agent/config/producer_registry.yaml": old,
+        },
+        candidate_change=(
+            ".agent/config/producer_registry.yaml",
+            new,
+            f"{TICKET}: anade productor",
+        ),
+    )
+    rc, lines = _citation_integrate(w, monkeypatch)
+    assert rc == 0
+    assert any(
+        line.startswith("AVISO cita ya rota en HEAD: PRODUCTOR")
+        and "productores[1]" in line
+        for line in lines
+    )
+    assert not any(line.startswith("FAIL") for line in lines)
+
+
+def test_231v_v08_universe_count_change_blocks_and_names_the_root(
+    tmp_path, monkeypatch
+):
+    """Before: el recibo declara un fichero en la raiz herramienta.
+
+    During: el candidato anade un segundo fichero versionado en esa raiz.
+    After: rc 1 nombra el conteo y la salida de carpeta.
+    """
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={"herramienta/citada.py": _citation_source()},
+        candidate_change=(
+            "herramienta/nueva.py",
+            "x = 1\n",
+            f"{TICKET}: anade fichero",
+        ),
+    )
+    _add_alta_231v(w, monkeypatch, linea=8)
+    rc, lines = _citation_integrate(w, monkeypatch)
+    assert rc == 1
+    assert lines[0].startswith("FAIL citas:")
+    joined = "\n".join(lines)
+    assert "raiz herramienta: 1 ficheros declarados, 2 en el arbol resultante" in joined
+    assert "no cambiar los ficheros de esa carpeta" in joined
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["sin-origin", "arbol-no-creado", "conflicto"],
+    ids=["sin-origin", "arbol-no-creado", "conflicto"],
+)
+def test_231v_v09_integrator_fails_closed(tmp_path, monkeypatch, case):
+    """Before: el caso necesita una comprobacion de citas.
+
+    During: se elimina origin/main o se simula un checkout ilegible/conflictivo.
+    After: rc 2 salvo conflicto rc 1, sin mover HEAD ni dejar recibo.
+    """
+    w = _non_ff_world(
+        tmp_path, extra_base_files={"herramienta/citada.py": _citation_source()}
+    )
+    _add_alta_231v(w, monkeypatch, linea=8)
+    if case == "sin-origin":
+        _git(w.destino, "update-ref", "-d", "refs/remotes/origin/main")
+    elif case == "arbol-no-creado":
+        monkeypatch.setattr(
+            it,
+            "_resultant_tree_checkout",
+            lambda *args: (None, ["NO VERIFICABLE git worktree add de prueba"]),
+        )
+    else:
+        monkeypatch.setattr(
+            it,
+            "_resultant_tree_checkout",
+            lambda *args: (None, ["FAIL conflicto de prueba"]),
+        )
+    rc, lines = _citation_integrate(w, monkeypatch)
+    assert rc == (1 if case == "conflicto" else 2)
+    expected_first = {
+        "sin-origin": "NO VERIFICABLE citas: origin/main",
+        "arbol-no-creado": "NO VERIFICABLE git worktree add de prueba",
+        "conflicto": "FAIL conflicto de prueba",
+    }
+    if case == "sin-origin":
+        assert lines[0].startswith(expected_first[case])
+    else:
+        assert lines[0] == expected_first[case]
+    assert _git(w.motor, "rev-parse", "HEAD") == w.base
+    assert not it.receipt_path(w.destino, w.tip).exists()
+
+
+def test_231v_v11_own_ticket_alta_is_not_exempt(tmp_path, monkeypatch):
+    """Before: el ticket propio aun tiene una fila de backlog base.
+
+    During: se elimina esa fila, se vuelve a dar de alta y se mueve su cita.
+    After: el ticket propio bloquea como cualquier otra alta.
+    """
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={"herramienta/citada.py": _citation_source()},
+        candidate_change=(
+            "herramienta/citada.py",
+            "arriba\n" + _citation_source(),
+            f"{TICKET}: mueve propia cita",
+        ),
+    )
+    backlog = w.destino / ".agent" / "collaboration" / "backlog.md"
+    backlog.write_text("", encoding="utf-8")
+    _git(w.destino, "add", "--", ".agent/collaboration/backlog.md")
+    _git(w.destino, "commit", "-q", "-m", "retira fila base")
+    sha = _add_alta_231v(w, monkeypatch, ticket=TICKET, linea=8)
+    rc, lines = _citation_integrate(w, monkeypatch)
+    assert rc == 1
+    assert lines[0].startswith("FAIL citas:")
+    assert f"ALTA WOT-2026-999z (commit {sha[:12]})" in "\n".join(lines)
+
+
+def test_231v_v12_red_citation_runs_no_focales(tmp_path, monkeypatch):
+    """Before: el candidato rompera una cita de alta.
+
+    During: se espia la puerta de focales despues de la puerta nueva.
+    After: rc 1 y cero llamadas a focales.
+    """
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={"herramienta/citada.py": _citation_source()},
+        candidate_change=(
+            "herramienta/citada.py",
+            "arriba\n" + _citation_source(),
+            f"{TICKET}: rompe cita",
+        ),
+    )
+    _add_alta_231v(w, monkeypatch, linea=8)
+    calls = []
+    monkeypatch.setattr(
+        it, "_ticket_window_focales_gate", lambda *args: calls.append(args) or (0, [])
+    )
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 1
+    assert lines[0].startswith("FAIL citas:")
+    assert len(calls) == 0
+
+
+@pytest.mark.parametrize("case", ["roto", "no-medible"], ids=["roto", "no-medible"])
+def test_231v_v13_attest_warns_without_blocking(tmp_path, monkeypatch, case):
+    """Before: attest debe medir el HEAD sin impedir el cierre.
+
+    During: se deja una cita rota o se hace ilegible origin/main del destino.
+    After: rc 0 conserva OK attest y anade el aviso correspondiente.
+    """
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={"herramienta/citada.py": _citation_source()},
+        candidate_change=(
+            "herramienta/citada.py",
+            "arriba\n" + _citation_source(),
+            f"{TICKET}: mueve propia cita",
+        ),
+    )
+    _add_alta_231v(w, monkeypatch, linea=3)
+    _git(w.motor, "merge", "--ff-only", "candidate")
+    if case == "no-medible":
+        _git(w.destino, "update-ref", "-d", "refs/remotes/origin/main")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor, attest=True)
+    assert rc == 0
+    assert lines[0].startswith("OK attest")
+    if case == "roto":
+        assert any(line.startswith("AVISO cita ya rota en HEAD") for line in lines)
+    else:
+        assert any(line.startswith("AVISO citas no medibles") for line in lines)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["sin-nada", "verde", "rojo", "excepcion"],
+    ids=["sin-nada", "verde", "rojo", "excepcion"],
+)
+def test_231v_v14_temporary_tree_is_only_built_when_needed_and_always_removed(
+    tmp_path, monkeypatch, case
+):
+    """Before: el plan puede no necesitar arbol o puede juzgar verde/rojo.
+
+    During: se espia la construccion y se fuerza una excepcion en el juicio.
+    After: el arbol solo se crea cuando hace falta y siempre desaparece.
+    """
+    candidate_change = None
+    if case in {"rojo", "excepcion"}:
+        candidate_change = (
+            "herramienta/citada.py",
+            "arriba\n" + _citation_source(),
+            f"{TICKET}: caso rojo",
+        )
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={"herramienta/citada.py": _citation_source()},
+        candidate_change=candidate_change,
+    )
+    if case != "sin-nada":
+        _add_alta_231v(w, monkeypatch, linea=8)
+    monkeypatch.setattr(it, "_ticket_window_focales_gate", lambda *args: (0, []))
+    seen = []
+    real_checkout = it._resultant_tree_checkout
+
+    def spy_checkout(*args):
+        result = real_checkout(*args)
+        if result[0] is not None:
+            seen.append(result[0])
+        return result
+
+    monkeypatch.setattr(it, "_resultant_tree_checkout", spy_checkout)
+    if case == "excepcion":
+        from scripts.flight import candidate_citations
+
+        monkeypatch.setattr(
+            candidate_citations,
+            "judge",
+            lambda *args: (_ for _ in ()).throw(RuntimeError("prueba")),
+        )
+        with pytest.raises(RuntimeError):
+            it.integrate(TICKET, "candidate", w.destino, w.motor)
+    else:
+        rc, _lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert rc == (1 if case == "rojo" else 0)
+        if case == "rojo":
+            assert _lines[0].startswith("FAIL citas:")
+    assert len(seen) == (0 if case == "sin-nada" else 1)
+    assert all(not path.exists() for path in seen)
+    assert _git(w.motor, "worktree", "list", "--porcelain").count("worktree ") == 2
+
+
+def test_231v_v15_warnings_go_after_the_contract_line(tmp_path, monkeypatch):
+    """Before: el inventario del motor ya tiene una cita rota.
+
+    During: se ejecuta el wrapper como subproceso de integracion.
+    After: la primera linea sigue siendo OK integrate y el aviso queda despues.
+    """
+    registry = "productores:\n  - ruta_o_patron: 'herramienta/citada.py'\n    script_linea: 'herramienta/citada.py:8'\n    script_contiene: 'no existe'\n"
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "herramienta/citada.py": _citation_source(),
+            ".agent/config/producer_registry.yaml": registry,
+        },
+    )
+    salida = io.StringIO()
+    with contextlib.redirect_stdout(salida):
+        rc = it.main(
+            [
+                "--ticket",
+                TICKET,
+                "--candidate",
+                "candidate",
+                "--project-root",
+                str(w.destino),
+                "--motor-root",
+                str(w.motor),
+            ]
+        )
+    assert rc == 0
+    output = salida.getvalue().splitlines()
+    assert output[0].startswith("OK integrate")
+    assert any(
+        line.startswith("AVISO cita ya rota en HEAD: PRODUCTOR") for line in output[1:]
+    )
