@@ -1,0 +1,1230 @@
+"""WOT-2026-428a: `integrate_ticket.integrate()` ejecuta como gate, antes de
+`_finish`, los focales que `suite_preflight.py` deriva del diff del ticket
+(tests del diff, importadores AST, consumo textual no-.py bajo `.agent/` y
+citas del registro de productores) sobre el arbol RESULTANTE (ff: el
+candidato; cherry-pick: HEAD con los commits aplicados), nunca sobre el HEAD
+actual de `motor_root`.
+
+Sin mocks de Git: repos reales por test (motor + worktree candidato +
+destino), igual que `test_integrate_ticket.py`, de donde se reutilizan
+`_world`/`_non_ff_world`/`_commit`/`_git`. Cubre K-233 (agents.json),
+K-234 (importador/productor) y las filas i-01..i-05 de la matriz P29 de la
+    ficha. La admision del turno compartido queda aislada por prueba y se cubren
+    tambien las negativas, restauracion y retirada exigidas por i-07..i-21.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+
+_MOTOR_ROOT = Path(__file__).resolve().parents[2]
+if str(_MOTOR_ROOT) not in sys.path:
+    sys.path.insert(0, str(_MOTOR_ROOT))
+
+from scripts import run_pytest_safe as runner  # noqa: E402
+from scripts.flight import (  # noqa: E402
+    integrate_ticket as it,
+    suite_preflight as sp,
+    verify_user_authorization as vua,
+)
+
+from tests.unit.test_integrate_ticket import (  # noqa: E402
+    TICKET,
+    WRAPPER,
+    _commit,
+    _git,
+    _non_ff_world,
+    _write_default_gitleaks_config,
+)
+
+
+_RUNNER_COORDINATION_GLOBALS = (
+    "PROJECT_ROOT",
+    "CROSS_WORKTREE_LOCK_FILE",
+    "CROSS_WORKTREE_LOCK_DIR",
+    "RELEVO_LOCK_FILE",
+    "RELEVO_SUITE_MUTEX",
+    "CROSS_WORKTREE_ADMISSION_JSONL",
+)
+
+
+def _agent_runtime(motor: Path) -> Path:
+    """Create and return the isolated common coordination directory."""
+    runtime = motor / ".git" / "agent-runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    return runtime
+
+
+@pytest.fixture(autouse=True)
+def _isolate_runner_coordination(tmp_path, monkeypatch):
+    """Keep every derived-focal test away from real pytest coordination files."""
+    isolated = tmp_path / "turno-aislado"
+    isolated.mkdir(parents=True, exist_ok=True)
+    values = {
+        "PROJECT_ROOT": isolated,
+        "CROSS_WORKTREE_LOCK_FILE": isolated / "pytest-canonical.lock",
+        "CROSS_WORKTREE_LOCK_DIR": isolated,
+        "RELEVO_LOCK_FILE": isolated / "relevo.lock",
+        "RELEVO_SUITE_MUTEX": isolated / "relevo_suite.mutex",
+        "CROSS_WORKTREE_ADMISSION_JSONL": isolated / "admission.jsonl",
+    }
+    for name in _RUNNER_COORDINATION_GLOBALS:
+        monkeypatch.setattr(runner, name, values[name])
+
+
+@pytest.fixture(autouse=True)
+def _stub_ticket_gitleaks_for_derived_focales_tests(monkeypatch):
+    """Aisla estos tests del binario y de la configuracion Gitleaks reales."""
+    monkeypatch.setattr(
+        it,
+        "ticket_window_gitleaks_gate",
+        lambda *_args, **_kwargs: vua.Decision(True, "gitleaks-clean"),
+        raising=False,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _short_tempdir_for_resultant_tree_checkout(monkeypatch):
+    """`tests/conftest.py::_project_temp_environment` redirige TEMP/TMP/TMPDIR y
+    `tempfile.tempdir` a `tests/sandbox/test_runtime/session_<pid>` (hermetico,
+    pero >53 chars) para TODA la sesion de pytest. `_resultant_tree_checkout`
+    exige un checkout de prefijo corto (WOT-2026-109d); fuera de pytest (uso
+    real, `integrate_ticket.py` como subproceso) `tempfile.gettempdir()` ya es
+    corto. Restauramos ese valor real solo para la duracion de cada test de
+    este fichero, sin tocar la sandboxing de los demas.
+    """
+    from tests.conftest import REAL_SYSTEM_TEMP
+
+    real_temp = str(REAL_SYSTEM_TEMP)
+    monkeypatch.setattr(tempfile, "tempdir", real_temp)
+    monkeypatch.setenv("TEMP", real_temp)
+    monkeypatch.setenv("TMP", real_temp)
+    monkeypatch.setenv("TMPDIR", real_temp)
+
+
+def _minimal_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@e.com")
+    _git(repo, "config", "user.name", "T")
+    return repo
+
+
+def _process_is_alive(pid: int) -> bool:
+    """Probe a child process without sending a signal on Windows."""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return False
+    try:
+        exit_code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return exit_code.value == 259
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+@contextmanager
+def _live_holder():
+    """Yield a real sleeping process and always terminate and reap it."""
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+def _write_holder_lock(
+    motor: Path,
+    process: subprocess.Popen,
+    *,
+    worktree: Path,
+    level="all",
+) -> Path:
+    """Write a canonical lock payload owned by a live process."""
+    lock = _agent_runtime(motor) / "pytest-canonical.lock"
+    resolved_worktree = str(worktree.resolve())
+    lock.write_text(
+        json.dumps(
+            {
+                "pid": process.pid,
+                "started_at": "2026-12-24T00:00:00+00:00",
+                "cwd": resolved_worktree,
+                "worktree": resolved_worktree,
+                "level": level,
+                "mode": "unit",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return lock
+
+
+def _spy_run_candidates(monkeypatch, calls, result=None):
+    """Spy on candidate execution while returning a structured runner result."""
+    original_result = result or {"status": "green", "first_red": None}
+
+    def _capture(_root, candidates, **_kwargs):
+        calls.append(list(candidates))
+        return original_result
+
+    monkeypatch.setattr(sp, "_run_candidates", _capture)
+    return _capture
+
+
+def _candidate_test(content: str | None = None):
+    """Return the standard green test-file candidate change for D3."""
+    body = content or "def test_sentinel():\n    assert True\n"
+    return ("tests/unit/test_diff_428a.py", body, f"{TICKET}: test nuevo verde")
+
+
+def _assert_nothing_integrated(w, head_before: str) -> None:
+    """Assert that a blocked integration changed neither Git nor receipts."""
+    assert _git(w.motor, "rev-parse", "HEAD") == head_before
+    assert not (w.destino / it.RECEIPTS_REL).exists()
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+
+
+@contextmanager
+def _releasing_holder(signal_path: Path, lock_path: Path, released_path: Path):
+    """Yield a real process that releases its own lock after a signal."""
+    code = (
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "signal_path, lock_path, released_path = map(Path, sys.argv[1:])\n"
+        "while not signal_path.exists():\n"
+        "    time.sleep(0.05)\n"
+        "time.sleep(1)\n"
+        "lock_path.unlink()\n"
+        "tmp_path = released_path.with_name(released_path.name + '.tmp')\n"
+        "tmp_path.write_text(str(time.time()), encoding='ascii')\n"
+        "os.replace(tmp_path, released_path)\n"
+        "time.sleep(120)\n"
+    )
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            code,
+            str(signal_path),
+            str(lock_path),
+            str(released_path),
+        ]
+    )
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+# --- i-01/i-02/i-05: fuente diff (test nuevo en el diff) ------------------
+
+
+def test_t01_diff_source_green_candidate_allows_integrate(tmp_path):
+    w = _non_ff_world(
+        tmp_path,
+        candidate_change=(
+            "tests/unit/test_diff_428a.py",
+            "def test_sentinel():\n    assert True\n",
+            f"{TICKET}: test nuevo verde",
+        ),
+    )
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 0, lines
+    assert any("tests/unit/test_diff_428a.py::test_sentinel" in line for line in lines)
+    assert _git(w.motor, "rev-parse", "HEAD") == w.tip
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+
+
+def test_t02_diff_source_red_candidate_blocks_without_merge_or_receipt(tmp_path):
+    w = _non_ff_world(
+        tmp_path,
+        candidate_change=(
+            "tests/unit/test_diff_428a.py",
+            "def test_sentinel():\n    assert False\n",
+            f"{TICKET}: test nuevo rojo",
+        ),
+    )
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 1, lines
+    assert any("focal" in line.lower() for line in lines), lines
+    assert any("tests/unit/test_diff_428a.py::test_sentinel" in line for line in lines)
+    assert _git(w.motor, "rev-parse", "HEAD") == head_before
+    assert not (w.destino / it.RECEIPTS_REL).exists()
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+
+
+# --- i-03: K-233, consumo textual de un no-.py (agents.json) --------------
+
+
+def test_t03_non_py_consumer_green_allows_integrate(tmp_path):
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            ".agent/config/agents.json": '{"k": 1}\n',
+            "tests/unit/test_agents_428a.py": (
+                "# consumo textual: agents.json\n"
+                "def test_consumer():\n    assert True\n"
+            ),
+        },
+        candidate_change=(
+            ".agent/config/agents.json",
+            '{"k": 2}\n',
+            f"{TICKET}: cambia agents.json (consumidor verde)",
+        ),
+    )
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 0, lines
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+
+
+def test_t04_non_py_consumer_red_blocks_integrate_k233(tmp_path):
+    """Reproduce la clase de 4f20d812d -> 3d8546c27 (K-233, BITACORA:1393)."""
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            ".agent/config/agents.json": '{"k": 1}\n',
+            "tests/unit/test_agents_428a.py": (
+                "# consumo textual: agents.json\n"
+                "def test_consumer():\n    assert False\n"
+            ),
+        },
+        candidate_change=(
+            ".agent/config/agents.json",
+            '{"k": 2}\n',
+            f"{TICKET}: cambia agents.json (consumidor rojo)",
+        ),
+    )
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 1, lines
+    assert _git(w.motor, "rev-parse", "HEAD") == head_before
+    assert not (w.destino / it.RECEIPTS_REL).exists()
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+
+
+# --- i-04: importadores AST (K-234) ---------------------------------------
+
+
+def test_t05_importer_red_blocks_integrate_and_proves_resultant_tree_k234(tmp_path):
+    """Si el gate probase el HEAD en vez del candidato, `doble` seguiria
+    siendo correcto y esto pasaria en verde por error: prueba la ventana
+    RESULTANTE (ff), no solo la deteccion de importadores."""
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "lib/calc.py": "def doble(x):\n    return x * 2\n",
+            "tests/unit/test_importer_428a.py": (
+                "from lib.calc import doble\n\n\n"
+                "def test_doble():\n    assert doble(2) == 4\n"
+            ),
+        },
+        candidate_change=(
+            "lib/calc.py",
+            "def doble(x):\n    return x * 3\n",
+            f"{TICKET}: rompe doble",
+        ),
+    )
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 1, lines
+    assert _git(w.motor, "rev-parse", "HEAD") == head_before
+    assert not (w.destino / it.RECEIPTS_REL).exists()
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+
+
+def test_t14_gate_executes_exactly_derived_candidates_not_entire_suite(
+    tmp_path, monkeypatch
+):
+    captured: list[str] = []
+
+    def _capture(_root, candidates, **_kwargs):
+        captured.extend(candidates)
+        return {"status": "green", "first_red": None}
+
+    monkeypatch.setattr(sp, "_run_candidates", _capture)
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "lib/calc.py": "def doble(x):\n    return x * 2\n",
+            "tests/unit/test_importer_428a.py": (
+                "from lib.calc import doble\n\n\n"
+                "def test_doble():\n    assert doble(2) == 4\n"
+            ),
+            "tests/unit/test_unrelated_428a.py": (
+                "def test_unrelated():\n    assert True\n"
+            ),
+        },
+        candidate_change=(
+            "lib/calc.py",
+            "def doble(x):\n    return x * 3\n",
+            f"{TICKET}: mide solo focal derivado",
+        ),
+    )
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 0, lines
+    assert captured == ["tests/unit/test_importer_428a.py::test_doble"]
+
+
+def test_t15_timeout_kills_focal_process_descendants_and_names_unfinished(
+    tmp_path, monkeypatch
+):
+    child_pid_path = tmp_path / "focal-child.pid"
+    monkeypatch.setenv("WOT428A_CHILD_PID", str(child_pid_path))
+    monkeypatch.setattr(it, "DERIVED_FOCALES_TIMEOUT_SECONDS", 2.0)
+    w = _non_ff_world(
+        tmp_path,
+        candidate_change=(
+            "tests/unit/test_timeout_428a.py",
+            (
+                "import os\n"
+                "import subprocess\n"
+                "import sys\n"
+                "import time\n"
+                "from pathlib import Path\n\n\n"
+                "def test_timeout_tree():\n"
+                "    child = subprocess.Popen([sys.executable, '-c', "
+                "'import time; time.sleep(60)'])\n"
+                "    Path(os.environ['WOT428A_CHILD_PID']).write_text("
+                "str(child.pid), encoding='ascii')\n"
+                "    time.sleep(60)\n"
+            ),
+            f"{TICKET}: limita el arbol de procesos del gate",
+        ),
+    )
+    started = time.monotonic()
+    child_pid = None
+    try:
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert rc == 2, lines
+        assert any("Focales sin terminar" in line for line in lines), lines
+        assert child_pid_path.exists(), lines
+        child_pid = int(child_pid_path.read_text(encoding="ascii"))
+        assert time.monotonic() - started < 10
+        assert not _process_is_alive(child_pid), (
+            "el mutante que solo mata el proceso directo deja vivo al descendiente"
+        )
+        assert not (w.destino / it.RECEIPTS_REL).exists()
+    finally:
+        if child_pid is None and child_pid_path.exists():
+            child_pid = int(child_pid_path.read_text(encoding="ascii"))
+        if child_pid is not None and _process_is_alive(child_pid):
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(child_pid), "/T", "/F"],
+                    capture_output=True,
+                    check=False,
+                )
+            else:
+                os.kill(child_pid, signal.SIGKILL)
+
+
+def test_t06_producer_citation_red_blocks_integrate_k234(tmp_path):
+    registry = (
+        "productores:\n"
+        '  - ruta_o_patron: "herramienta/productor.py"\n'
+        '    script_linea: "tests/unit/test_check_producer_registry.py:1"\n'
+    )
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            ".agent/config/producer_registry.yaml": registry,
+            "herramienta/productor.py": "VALOR = 1\n",
+            "tests/unit/test_check_producer_registry.py": (
+                "def test_registro():\n    assert False\n"
+            ),
+        },
+        candidate_change=(
+            "herramienta/productor.py",
+            "VALOR = 2\n",
+            f"{TICKET}: cambia productor citado",
+        ),
+    )
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 1, lines
+    assert any("test_check_producer_registry" in line for line in lines), lines
+    assert _git(w.motor, "rev-parse", "HEAD") == head_before
+    assert not (w.destino / it.RECEIPTS_REL).exists()
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+
+
+# --- i-05: union vacia y fuente obligatoria ilegible ----------------------
+
+
+def test_t07_empty_union_integrates_without_invoking_pytest(tmp_path, monkeypatch):
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("pytest no debe invocarse con 0 focales derivados")
+
+    monkeypatch.setattr(sp, "_run_candidates", _boom)
+    w = _non_ff_world(
+        tmp_path,
+        candidate_change=(
+            "docs/fuente.md",
+            "# fuente cambiada sin focales\n",
+            f"{TICKET}: cambio sin focales derivados",
+        ),
+    )
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 0, lines
+    assert any("0 focales derivados" in line for line in lines), lines
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+
+
+def test_t13_worktree_cleanup_survives_an_unexpected_exception_mid_gate(
+    tmp_path, monkeypatch
+):
+    """ "se interrumpe": una excepcion inesperada DENTRO del gate (no un rojo
+    de pytest, sino un fallo del propio mecanismo) no debe dejar el worktree
+    temporal registrado; el `finally` de `_ticket_window_focales_gate` debe
+    limpiar incluso cuando la excepcion se propaga hacia integrate()."""
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("interrupcion simulada durante la ejecucion de focales")
+
+    monkeypatch.setattr(sp, "_run_candidates", _boom)
+    w = _non_ff_world(
+        tmp_path,
+        candidate_change=(
+            "tests/unit/test_diff_428a.py",
+            "def test_sentinel():\n    assert True\n",
+            f"{TICKET}: fuerza candidatos no vacios",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="interrupcion simulada"):
+        it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+    assert not (w.destino / it.RECEIPTS_REL).exists()
+
+
+def test_t08_illegible_producer_registry_is_no_verificable_fail_closed(tmp_path):
+    w = _non_ff_world(
+        tmp_path,
+        candidate_change=(
+            ".agent/config/producer_registry.yaml",
+            "productores: 5\n",
+            f"{TICKET}: corrompe el registro de productores",
+        ),
+    )
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 2, lines
+    assert any("NO VERIFICABLE" in line for line in lines), lines
+    assert _git(w.motor, "rev-parse", "HEAD") == head_before
+    assert not (w.destino / it.RECEIPTS_REL).exists()
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+
+
+# --- AGENT_PROJECT_ROOT no debe filtrarse al subproceso de pytest ---------
+
+
+def test_t12_agent_project_root_env_does_not_leak_into_derived_focal_run(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(tmp_path / "ruta-ajena-sin-relacion"))
+    w = _non_ff_world(
+        tmp_path,
+        candidate_change=(
+            "tests/unit/test_diff_428a.py",
+            (
+                "import os\n\n\n"
+                "def test_no_agent_project_root():\n"
+                "    assert os.environ.get('AGENT_PROJECT_ROOT') is None\n"
+            ),
+            f"{TICKET}: detecta fuga de AGENT_PROJECT_ROOT",
+        ),
+    )
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 0, lines
+    assert "i428-" not in _git(w.motor, "worktree", "list")
+
+
+# --- `_resultant_tree_checkout`: arbol RESULTANTE, nunca el HEAD en vivo --
+
+
+def test_t09_resultant_tree_checkout_ff_uses_candidate_not_head(tmp_path):
+    repo = _minimal_repo(tmp_path)
+    _commit(repo, "marker.txt", "head\n", "base")
+    head = _git(repo, "rev-parse", "HEAD")
+    cand_wt = tmp_path / "cand"
+    _git(repo, "worktree", "add", "-q", "-b", "candidate", str(cand_wt))
+    cand = _commit(cand_wt, "marker.txt", "cand\n", "candidate change")
+
+    path, lines = it._resultant_tree_checkout(repo, "integrate", head, cand, None)
+    try:
+        assert path is not None, lines
+        assert (path / "marker.txt").read_text(encoding="utf-8") == "cand\n"
+    finally:
+        if path is not None:
+            _git(repo, "worktree", "remove", "--force", str(path))
+
+
+def test_t10_resultant_tree_checkout_cherry_pick_applies_onto_head(tmp_path):
+    repo = _minimal_repo(tmp_path)
+    _commit(repo, "base.txt", "base\n", "base")
+    merge_base = _git(repo, "rev-parse", "HEAD")
+    cand_wt = tmp_path / "cand"
+    _git(repo, "worktree", "add", "-q", "-b", "candidate", str(cand_wt))
+    cand = _commit(cand_wt, "cand_only.txt", "candidate\n", "candidate change")
+    head = _commit(repo, "flight_only.txt", "present\n", "flight-only change")
+
+    path, lines = it._resultant_tree_checkout(
+        repo, "cherry-pick", head, cand, merge_base
+    )
+    try:
+        assert path is not None, lines
+        assert (path / "flight_only.txt").read_text(encoding="utf-8") == "present\n"
+        assert (path / "cand_only.txt").read_text(encoding="utf-8") == "candidate\n"
+    finally:
+        if path is not None:
+            _git(repo, "worktree", "remove", "--force", str(path))
+
+
+def test_t11_resultant_tree_checkout_cherry_pick_conflict_returns_none_and_cleans_up(
+    tmp_path,
+):
+    repo = _minimal_repo(tmp_path)
+    _commit(repo, "shared.txt", "linea 1\nlinea 2\nlinea 3\n", "base")
+    merge_base = _git(repo, "rev-parse", "HEAD")
+    cand_wt = tmp_path / "cand"
+    _git(repo, "worktree", "add", "-q", "-b", "candidate", str(cand_wt))
+    cand = _commit(
+        cand_wt, "shared.txt", "linea 1\nCANDIDATO\nlinea 3\n", "candidate change"
+    )
+    head = _commit(
+        repo, "shared.txt", "linea 1\nVUELO\nlinea 3\n", "flight change conflictivo"
+    )
+
+    path, lines = it._resultant_tree_checkout(
+        repo, "cherry-pick", head, cand, merge_base
+    )
+    assert path is None
+    assert lines and lines[0].startswith("FAIL"), lines
+    worktrees = _git(repo, "worktree", "list")
+    assert "i428-" not in worktrees
+
+
+@pytest.mark.parametrize("limit, expected_rc", [(4, 1), (5, 0)], ids=["rojo", "verde"])
+def test_i01_cherry_pick_runs_on_resultant_tree(
+    tmp_path, monkeypatch, limit, expected_rc
+):
+    """i-01 ejecuta el cherry-pick sobre el arbol resultante, no sobre HEAD."""
+    test_body = (
+        "from lib.a import A\n"
+        "from lib.b import B\n\n"
+        "def test_resultant_sum():\n"
+        "    assert A + B < int(__import__('os').environ['WOT428A_LIMIT'])\n"
+    )
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "lib/a.py": "A = 1\n",
+            "lib/b.py": "B = 1\n",
+            "tests/unit/test_resultant_428a.py": test_body,
+        },
+        candidate_change=("lib/b.py", "B = 2\n", f"{TICKET}: cambia b"),
+        flight_change=("lib/a.py", "A = 2\n", "cambia a en el vuelo"),
+    )
+    monkeypatch.setenv("WOT428A_LIMIT", str(limit))
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor, cherry_pick=True)
+    assert rc == expected_rc, lines
+    if expected_rc == 1:
+        _assert_nothing_integrated(w, head_before)
+    else:
+        assert _git(w.motor, "rev-parse", "HEAD") != head_before
+        assert (w.destino / it.RECEIPTS_REL).exists()
+
+
+def test_i06_attest_skips_gate_and_turn(tmp_path, monkeypatch):
+    """i-06 attest no ejecuta la puerta focal ni solicita turno."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    _git(w.motor, "merge", "--ff-only", "candidate")
+    gate_calls = []
+    turn_calls = []
+    monkeypatch.setattr(
+        it, "_ticket_window_focales_gate", lambda *a: gate_calls.append(a)
+    )
+    monkeypatch.setattr(
+        runner,
+        "ensure_cross_worktree_slot",
+        lambda *a, **k: turn_calls.append((a, k)),
+    )
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor, attest=True)
+    assert rc == 0, lines
+    assert gate_calls == []
+    assert turn_calls == []
+
+
+def test_i07_no_candidates_never_asks_for_turn(tmp_path, monkeypatch):
+    """i-07 no solicita turno ni ejecuta pytest cuando solo cambia documentación."""
+    w = _non_ff_world(
+        tmp_path,
+        candidate_change=("docs/fuente.md", "# solo docs\n", f"{TICKET}: docs"),
+    )
+    other = tmp_path / "otro-arbol"
+    other.mkdir()
+    with _live_holder() as holder:
+        lock = _write_holder_lock(w.motor, holder, worktree=other)
+        before = lock.read_bytes()
+        ensure_calls = []
+        run_calls = []
+        monkeypatch.setattr(
+            runner,
+            "ensure_cross_worktree_slot",
+            lambda *a, **k: ensure_calls.append((a, k)),
+        )
+        _spy_run_candidates(monkeypatch, run_calls)
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert rc == 0, lines
+        assert lines.count("OK 0 focales derivados") == 1
+        assert ensure_calls == []
+        assert run_calls == []
+        assert lock.read_bytes() == before
+        lock.unlink(missing_ok=True)
+
+
+def test_i09_foreign_holder_timeout_blocks(tmp_path, monkeypatch):
+    """i-09 un titular ajeno vivo y timeout bloquea sin lanzar focales."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    other = tmp_path / "otro-arbol"
+    other.mkdir()
+    monkeypatch.setattr(it, "DERIVED_FOCALES_TURN_WAIT_SECONDS", 2)
+    calls = []
+    _spy_run_candidates(monkeypatch, calls)
+    with _live_holder() as holder:
+        lock = _write_holder_lock(w.motor, holder, worktree=other, level="all")
+        before = lock.read_bytes()
+        head = _git(w.motor, "rev-parse", "HEAD")
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert rc == 2
+        assert lines[0] == (
+            f"NO VERIFICABLE turno de pytest no concedido en 2s: titular "
+            f"pid={holder.pid} arbol={other.resolve()} nivel=all"
+        )
+        assert calls == []
+        _assert_nothing_integrated(w, head)
+        assert lock.read_bytes() == before
+        lock.unlink(missing_ok=True)
+
+
+def test_i10_holder_in_flight_tree_also_waits(tmp_path, monkeypatch):
+    """i-10 un titular que declara el motor también es ajeno al checkout temporal."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    monkeypatch.setattr(it, "DERIVED_FOCALES_TURN_WAIT_SECONDS", 2)
+    calls = []
+    _spy_run_candidates(monkeypatch, calls)
+    with _live_holder() as holder:
+        lock = _write_holder_lock(w.motor, holder, worktree=w.motor, level="all")
+        before = lock.read_bytes()
+        head = _git(w.motor, "rev-parse", "HEAD")
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert rc == 2
+        assert lines[0] == (
+            f"NO VERIFICABLE turno de pytest no concedido en 2s: titular "
+            f"pid={holder.pid} arbol={w.motor.resolve()} nivel=all"
+        )
+        assert calls == []
+        _assert_nothing_integrated(w, head)
+        assert lock.read_bytes() == before
+        lock.unlink(missing_ok=True)
+
+
+def test_i11_holder_releases_in_time(tmp_path, monkeypatch):
+    """i-11 espera a que el titular suelte y ejecuta después de su liberación."""
+    signal_path = tmp_path / "release.signal"
+    released_path = tmp_path / "released.at"
+    observed_path = tmp_path / "observed.at"
+    body = (
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "Path(os.environ['WOT428A_OBSERVED']).write_text(str(time.time()), encoding='ascii')\n"
+        "def test_after_release():\n    assert True\n"
+    )
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test(body))
+    monkeypatch.setenv("WOT428A_OBSERVED", str(observed_path))
+    monkeypatch.setattr(it, "DERIVED_FOCALES_TURN_WAIT_SECONDS", 6)
+    lock = _agent_runtime(w.motor) / "pytest-canonical.lock"
+    original = runner.ensure_cross_worktree_slot
+
+    def _signal_then_ensure(*args, **kwargs):
+        signal_path.write_text("go", encoding="ascii")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "ensure_cross_worktree_slot", _signal_then_ensure)
+    with _releasing_holder(signal_path, lock, released_path) as holder:
+        _write_holder_lock(w.motor, holder, worktree=tmp_path / "otro-arbol")
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert holder.poll() is None
+    assert rc == 0, lines
+    assert observed_path.exists() and released_path.exists()
+    assert float(observed_path.read_text()) > float(released_path.read_text())
+    assert (w.destino / it.RECEIPTS_REL).exists()
+
+
+def test_i12_relevo_in_progress_blocks(tmp_path, monkeypatch):
+    """i-12 un relevo de coordinadora vivo bloquea antes de ejecutar."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    calls = []
+    _spy_run_candidates(monkeypatch, calls)
+    with _live_holder() as holder:
+        relevo = _agent_runtime(w.motor) / "relevo.lock"
+        relevo.write_text(
+            json.dumps(
+                {
+                    "pid": holder.pid,
+                    "started_at": "2026-12-24T00:00:00+00:00",
+                    "phase": "traspaso",
+                }
+            ),
+            encoding="utf-8",
+        )
+        head = _git(w.motor, "rev-parse", "HEAD")
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert rc == 2
+        assert lines[0] == (
+            "NO VERIFICABLE turno de pytest no concedido: relevo de coordinadora "
+            f"en curso (pid={holder.pid} fase=traspaso)"
+        )
+        assert calls == []
+        _assert_nothing_integrated(w, head)
+        assert relevo.exists()
+        relevo.unlink(missing_ok=True)
+
+
+def test_i13_busy_mutex_blocks(tmp_path, monkeypatch):
+    """i-13 un mutex de coordinación ocupado bloquea sin borrar el mutex ajeno."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    calls = []
+    _spy_run_candidates(monkeypatch, calls)
+    with _live_holder() as holder:
+        mutex = _agent_runtime(w.motor) / "relevo_suite.mutex"
+        mutex.write_text(
+            json.dumps({"pid": holder.pid, "started_at": "2026-12-24T00:00:00+00:00"}),
+            encoding="utf-8",
+        )
+        head = _git(w.motor, "rev-parse", "HEAD")
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert rc == 2
+        assert lines[0] == (
+            "NO VERIFICABLE turno de pytest no concedido: mutex de coordinacion ocupado"
+        )
+        assert calls == []
+        _assert_nothing_integrated(w, head)
+        assert mutex.exists()
+        mutex.unlink(missing_ok=True)
+
+
+def test_i13_rc_none_without_acquired_blocks(tmp_path, monkeypatch):
+    """i-13 solo acquired=True concede el turno aunque rc sea None."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    calls = []
+    _spy_run_candidates(monkeypatch, calls)
+    monkeypatch.setattr(
+        runner,
+        "ensure_cross_worktree_slot",
+        lambda *args, **kwargs: (
+            None,
+            runner.CrossWorktreeLockResult(acquired=False),
+        ),
+    )
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 2
+    assert lines[0] == (
+        "NO VERIFICABLE turno de pytest no concedido: respuesta sin turno (rc=None)"
+    )
+    assert calls == []
+    _assert_nothing_integrated(w, head)
+
+
+@pytest.mark.parametrize(
+    "kind, expected_rc",
+    [("verde", 0), ("rojo", 1), ("timeout", 2), ("excepcion", None)],
+    ids=["verde", "rojo", "timeout", "excepcion"],
+)
+def test_i14_own_turn_is_always_released(tmp_path, monkeypatch, kind, expected_rc):
+    """i-14 libera el turno propio en verde, rojo, timeout y excepción."""
+    results = {
+        "verde": {"status": "green", "first_red": None},
+        "rojo": {"status": "red", "first_red": "x"},
+        "timeout": {
+            "status": "timeout",
+            "first_red": None,
+            "budget_exceeded_after": [],
+        },
+    }
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    seen = []
+
+    def _run(_root, _candidates, **_kwargs):
+        lock = w.motor / ".git" / "agent-runtime" / "pytest-canonical.lock"
+        assert lock.exists()
+        seen.append(True)
+        if kind == "excepcion":
+            raise RuntimeError("i14")
+        return results[kind]
+
+    monkeypatch.setattr(sp, "_run_candidates", _run)
+    if kind == "excepcion":
+        with pytest.raises(RuntimeError, match="i14"):
+            it.integrate(TICKET, "candidate", w.destino, w.motor)
+    else:
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert rc == expected_rc, lines
+    assert seen == [True]
+    assert not (w.motor / ".git" / "agent-runtime" / "pytest-canonical.lock").exists()
+
+
+def test_i15_turn_lives_in_motor_repo(tmp_path, monkeypatch):
+    """i-15 guarda turno y admisión en el motor aunque AGENT_PROJECT_ROOT sea otro."""
+    other = _minimal_repo(tmp_path)
+    _commit(other, "README.md", "other\n", "other init")
+    copied = tmp_path / "copied-lock.json"
+    own_root = tmp_path / "own-root.txt"
+    body = (
+        "import json, os, subprocess\n"
+        "from pathlib import Path\n"
+        "common = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], capture_output=True, text=True, check=True).stdout.strip()\n"
+        "lock = Path(common) / 'agent-runtime' / 'pytest-canonical.lock'\n"
+        "Path(os.environ['WOT428A_COPIED']).write_text(lock.read_text(), encoding='utf-8')\n"
+        "Path(os.environ['WOT428A_ROOT']).write_text(str(Path.cwd().resolve()), encoding='utf-8')\n"
+        "def test_turn_location():\n    assert True\n"
+    )
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test(body))
+    monkeypatch.setenv("AGENT_PROJECT_ROOT", str(other))
+    monkeypatch.setenv("WOT428A_COPIED", str(copied))
+    monkeypatch.setenv("WOT428A_ROOT", str(own_root))
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 0, lines
+    payload = json.loads(copied.read_text(encoding="utf-8"))
+    assert payload["worktree"] == own_root.read_text(encoding="utf-8")
+    assert payload["level"] == "unit"
+    assert payload["pid"] == os.getpid()
+    admissions = (
+        w.motor
+        / ".agent"
+        / "runtime"
+        / "pytest-safe"
+        / "cross_worktree_admission.jsonl"
+    )
+    rows = [json.loads(line) for line in admissions.read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["outcome"] == "adquirido"
+    forbidden = {
+        "agent-runtime",
+        "pytest-canonical.lock",
+        "relevo.lock",
+        "relevo_suite.mutex",
+        "cross_worktree_admission.jsonl",
+    }
+    assert not any(path.name in forbidden for path in other.rglob("*"))
+    isolated = tmp_path / "turno-aislado"
+    assert list(isolated.rglob("*")) == []
+
+
+@pytest.mark.parametrize(
+    "kind", ["verde", "rechazo", "excepcion"], ids=["verde", "rechazo", "excepcion"]
+)
+def test_i16_globals_are_restored(tmp_path, monkeypatch, kind):
+    """i-16 restaura por identidad las seis globales tras cada salida."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    before = {name: getattr(runner, name) for name in _RUNNER_COORDINATION_GLOBALS}
+    process = None
+    relevo = _agent_runtime(w.motor) / "relevo.lock"
+    try:
+        if kind == "rechazo":
+            process = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(120)"]
+            )
+            relevo.write_text(
+                json.dumps(
+                    {
+                        "pid": process.pid,
+                        "started_at": "2026-12-24T00:00:00+00:00",
+                        "phase": "traspaso",
+                    }
+                ),
+                encoding="utf-8",
+            )
+        elif kind == "excepcion":
+            monkeypatch.setattr(
+                sp,
+                "_run_candidates",
+                lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("i16")),
+            )
+        if kind == "excepcion":
+            with pytest.raises(RuntimeError, match="i16"):
+                it.integrate(TICKET, "candidate", w.destino, w.motor)
+        else:
+            rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+            if kind == "verde":
+                assert rc == 0, lines
+            else:
+                assert rc == 2, lines
+    finally:
+        if process is not None:
+            process.kill()
+            process.wait()
+        relevo.unlink(missing_ok=True)
+    for name, value in before.items():
+        assert getattr(runner, name) is value
+
+
+def test_i17_unresolved_common_dir_blocks(tmp_path, monkeypatch):
+    """i-17 una carpeta común no resuelta bloquea sin pedir turno."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    calls = []
+    _spy_run_candidates(monkeypatch, calls)
+    ensure_calls = []
+    monkeypatch.setattr(
+        runner,
+        "_resolve_coordination_git_root",
+        lambda root: (None, Path(root).resolve()),
+    )
+    monkeypatch.setattr(
+        runner,
+        "ensure_cross_worktree_slot",
+        lambda *a, **k: ensure_calls.append((a, k)),
+    )
+    head = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 2
+    assert lines[0].startswith(
+        "NO VERIFICABLE turno de pytest no pedido: carpeta comun de git no resuelta para "
+    )
+    assert calls == []
+    assert ensure_calls == []
+    _assert_nothing_integrated(w, head)
+
+
+@pytest.mark.parametrize("variant", ["head-ff", "head-cherry-pick", "arbol-sucio"])
+def test_i18_motor_changed_during_gate_blocks(tmp_path, monkeypatch, variant):
+    """i-18 un HEAD o arbol cambiado durante la puerta bloquea la integración."""
+    w = _non_ff_world(
+        tmp_path,
+        candidate_change=_candidate_test(),
+        flight_change=("flight.txt", "flight\n", "cambio del vuelo")
+        if variant == "head-cherry-pick"
+        else None,
+    )
+    mode_cherry = variant == "head-cherry-pick"
+    left_head = []
+
+    def _move_motor(_root, _candidates, **_kwargs):
+        if variant == "arbol-sucio":
+            (w.motor / "README.md").write_text("dirty\n", encoding="utf-8")
+        else:
+            _commit(w.motor, "during.txt", "during\n", "movimiento durante gate")
+        left_head.append(_git(w.motor, "rev-parse", "HEAD"))
+        return {"status": "green", "first_red": None}
+
+    monkeypatch.setattr(sp, "_run_candidates", _move_motor)
+    rc, lines = it.integrate(
+        TICKET, "candidate", w.destino, w.motor, cherry_pick=mode_cherry
+    )
+    assert rc == 2
+    if variant == "arbol-sucio":
+        assert lines[0].startswith(
+            "NO VERIFICABLE el arbol del motor cambio durante la puerta de focales: "
+        )
+    else:
+        assert lines[0].startswith(
+            "NO VERIFICABLE el HEAD del motor cambio durante la puerta de focales: "
+        )
+    assert left_head and _git(w.motor, "rev-parse", "HEAD") == left_head[0]
+    assert not (w.destino / it.RECEIPTS_REL).exists()
+
+
+def test_i19_same_candidate_gets_two_checkouts(tmp_path):
+    """i-19 dos integraciones simultáneas reciben carpetas temporales distintas."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    head = _git(w.motor, "rev-parse", "HEAD")
+    first, first_lines = it._resultant_tree_checkout(
+        w.motor, "integrate", head, w.tip, None
+    )
+    second, second_lines = it._resultant_tree_checkout(
+        w.motor, "integrate", head, w.tip, None
+    )
+    try:
+        assert first is not None, first_lines
+        assert second is not None, second_lines
+        assert first != second
+        assert first.exists() and second.exists()
+        assert first.name.startswith("i428-") and second.name.startswith("i428-")
+        assert len(str(first)) <= 53 and len(str(second)) <= 53
+    finally:
+        assert it._remove_resultant_tree(w.motor, first) == []
+        assert it._remove_resultant_tree(w.motor, second) == []
+
+
+def test_i20_unremovable_checkout_is_reported(tmp_path, monkeypatch):
+    """i-20 avisa cuando el checkout temporal no puede retirarse."""
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+    original_git = it._git
+    created = []
+    original_mkdtemp = it.tempfile.mkdtemp
+
+    def _mkdtemp(*args, **kwargs):
+        path = original_mkdtemp(*args, **kwargs)
+        created.append(Path(path))
+        return path
+
+    def _git_remove_fails(repo, *args):
+        if args[:2] == ("worktree", "remove"):
+            return 1, ""
+        return original_git(repo, *args)
+
+    monkeypatch.setattr(it.tempfile, "mkdtemp", _mkdtemp)
+    monkeypatch.setattr(it, "_git", _git_remove_fails)
+    monkeypatch.setattr(it.shutil, "rmtree", lambda *_a, **_k: None)
+    try:
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        warnings = [
+            line
+            for line in lines
+            if line.startswith("AVISO checkout temporal no retirado: ")
+        ]
+        assert rc == 0
+        assert len(warnings) == 1
+        path = Path(warnings[0].split(": ", 1)[1])
+        assert created and path == created[0]
+        assert path.exists()
+    finally:
+        monkeypatch.undo()
+        if created:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(w.motor),
+                    "worktree",
+                    "remove",
+                    "--force",
+                    str(created[0]),
+                ],
+                capture_output=True,
+                check=False,
+            )
+
+
+@pytest.mark.parametrize(
+    "variant", ["ruta-larga", "add-fallido"], ids=["ruta-larga", "add-fallido"]
+)
+def test_i20_early_exit_removes_or_reports(tmp_path, monkeypatch, variant):
+    """i-20 retira el directorio incluso en las cuatro salidas tempranas."""
+    repo = _minimal_repo(tmp_path)
+    _commit(repo, "README.md", "base\n", "base")
+    head = _git(repo, "rev-parse", "HEAD")
+    created = []
+    original_mkdtemp = it.tempfile.mkdtemp
+
+    def _mkdtemp(*args, **kwargs):
+        path = original_mkdtemp(*args, **kwargs)
+        created.append(Path(path))
+        return path
+
+    monkeypatch.setattr(it.tempfile, "mkdtemp", _mkdtemp)
+    if variant == "ruta-larga":
+        monkeypatch.setattr(it, "_RESULTANT_TREE_CHECKOUT_MAX_CHARS", 1)
+    else:
+        original_git = it._git
+
+        def _add_fails(root, *args):
+            if args[:2] == ("worktree", "add"):
+                return 1, "fallo"
+            return original_git(root, *args)
+
+        monkeypatch.setattr(it, "_git", _add_fails)
+    path, lines = it._resultant_tree_checkout(repo, "integrate", head, head, None)
+    assert path is None
+    assert lines
+    assert created and not created[0].exists()
+
+
+def test_i21_cli_first_stdout_line_is_contract_after_waiting(tmp_path):
+    """i-21 la espera queda en stderr y stdout conserva el contrato CLI."""
+    signal_path = tmp_path / "cli.signal"
+    released_path = tmp_path / "cli.released"
+    body = "def test_cli_candidate():\n    assert True\n"
+    w = _non_ff_world(tmp_path, candidate_change=_candidate_test(body))
+    _write_default_gitleaks_config(w.motor)
+    stdout_path = tmp_path / "stdout.txt"
+    stderr_path = tmp_path / "stderr.txt"
+    process = None
+    out_handle = stdout_path.open("w", encoding="utf-8")
+    err_handle = stderr_path.open("w", encoding="utf-8")
+    try:
+        with _releasing_holder(
+            signal_path,
+            _agent_runtime(w.motor) / "pytest-canonical.lock",
+            released_path,
+        ) as holder:
+            _write_holder_lock(w.motor, holder, worktree=tmp_path / "otro-arbol")
+            env = dict(os.environ)
+            env["PYTHONUNBUFFERED"] = "1"
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(WRAPPER),
+                    "--ticket",
+                    TICKET,
+                    "--candidate",
+                    "candidate",
+                    "--project-root",
+                    str(w.destino),
+                ],
+                cwd=w.motor,
+                env=env,
+                stdout=out_handle,
+                stderr=err_handle,
+            )
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                out_handle.flush()
+                err_handle.flush()
+                text = stdout_path.read_text(encoding="utf-8") + stderr_path.read_text(
+                    encoding="utf-8"
+                )
+                if "Esperando lock cross-worktree" in text:
+                    signal_path.write_text("go", encoding="ascii")
+                    break
+                time.sleep(0.05)
+            process.wait(timeout=120)
+            assert holder.poll() is None
+            stdout = stdout_path.read_text(encoding="utf-8")
+            stderr = stderr_path.read_text(encoding="utf-8")
+            assert process.returncode == 0, stdout + stderr
+            assert stdout.splitlines()[0].startswith("OK integrate")
+            assert "Esperando lock cross-worktree" in stderr
+            assert "Esperando lock cross-worktree" not in stdout
+    finally:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
+        out_handle.close()
+        err_handle.close()

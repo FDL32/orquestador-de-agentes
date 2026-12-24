@@ -1100,6 +1100,68 @@ def test_run_candidates_budget_expiry_before_chunk_does_not_invoke_process(
     assert calls == []
 
 
+def test_run_candidates_timeout_names_remaining_chunks_in_same_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A timeout reports later chunks of the current file, not just its chunk."""
+    monkeypatch.setattr(sp, "CMDLINE_BUDGET", 180)
+    monkeypatch.setattr(
+        sp.sys, "executable", "python"
+    )  # el tamaño no depende del intérprete
+    candidates = [
+        f"tests/test_chunks.py::test_{index}_{'x' * 40}" for index in range(3)
+    ]
+    commands = []
+
+    def _timeout(command: object, *_args: object, **_kwargs: object) -> object:
+        commands.append(command)
+        raise subprocess.TimeoutExpired(["pytest"], 1)
+
+    monkeypatch.setattr(sp, "_run_candidate_with_tree_timeout", _timeout)
+    execution = sp._run_candidates(
+        tmp_path,
+        candidates,
+        budget_seconds=10,
+        kill_process_tree=True,
+    )
+
+    assert execution["status"] == "timeout"
+    assert execution["unfinished_candidates"] == candidates
+    assert [arg for arg in commands[0] if arg in candidates] == candidates[:1]
+
+
+def test_run_candidate_with_tree_timeout_kills_on_base_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unexpected communicate exceptions still clean the process tree."""
+    killed: list[object] = []
+
+    class _FakeProcess:
+        pid = 12345
+
+        def communicate(self, *, timeout: float) -> tuple[str, str]:
+            raise KeyboardInterrupt
+
+        def poll(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            raise AssertionError("the tree helper should own cleanup")
+
+    monkeypatch.setattr(sp.subprocess, "Popen", lambda *_a, **_k: _FakeProcess())
+    monkeypatch.setattr(
+        sp, "_kill_process_tree", lambda process: killed.append(process)
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        sp._run_candidate_with_tree_timeout(
+            ["pytest"],
+            {"cwd": Path("."), "capture_output": True, "text": True},
+            1.0,
+        )
+    assert len(killed) == 1
+
+
 def test_d04_find_runtime_text_consumers_detects_non_py_literal_reference(
     tmp_path: Path,
 ) -> None:
@@ -1903,3 +1965,86 @@ def test_working_tree_parsing_preserves_unstaged_path_and_rename_tokens(
     rename_paths = sp._working_tree_files(repo)
     assert "new_file.py" in rename_paths
     assert "_file.py" not in rename_paths
+
+
+def _stub_428a_sources(monkeypatch, *, producer_status="green", tests=None):
+    """Install deterministic four-source fixtures for the 428a turn tests."""
+    selected = (
+        tests if tests is not None else ["tests/unit/test_turn_428a.py::test_turn"]
+    )
+    payload = {"status": "green", "tests": selected}
+    for name in (
+        "_source_diff",
+        "_source_importers",
+        "_source_non_py_consumers",
+    ):
+        monkeypatch.setattr(sp, name, lambda *_args, _payload=payload: _payload)
+    producer = {"status": producer_status, "tests": selected}
+    if producer_status == "partial":
+        producer["cause"] = "fuente ilegible"
+    monkeypatch.setattr(sp, "_source_producer_citations", lambda *_args: producer)
+
+
+def test_428a_turn_not_requested_without_candidates(tmp_path, monkeypatch):
+    """i-07 no solicita turno con union vacia ni fuente obligatoria ilegible."""
+    _stub_428a_sources(monkeypatch, tests=[])
+    calls = []
+    result = sp.derive_and_run_ticket_focales(
+        tmp_path, [], [], turn=lambda: calls.append(True)
+    )
+    assert result["status"] == "empty"
+    assert calls == []
+
+    _stub_428a_sources(monkeypatch, producer_status="partial")
+    result = sp.derive_and_run_ticket_focales(
+        tmp_path, [], [], turn=lambda: calls.append(True)
+    )
+    assert result["status"] == "unverifiable"
+    assert calls == []
+
+
+def test_428a_turn_refusal_runs_nothing(tmp_path, monkeypatch):
+    """i-12 una negativa del turno bloquea antes de ejecutar candidatos."""
+    _stub_428a_sources(monkeypatch)
+    executions = []
+    monkeypatch.setattr(
+        sp, "_run_candidates", lambda *_a, **_k: executions.append(True)
+    )
+
+    class Turn:
+        def __enter__(self):
+            return "causa"
+
+        def __exit__(self, *_args):
+            return False
+
+    result = sp.derive_and_run_ticket_focales(tmp_path, [], [], turn=lambda: Turn())
+    assert result["status"] == "no_turn"
+    assert result["cause"] == "causa"
+    assert executions == []
+
+
+def test_428a_turn_wraps_execution(tmp_path, monkeypatch):
+    """i-14 ejecuta dentro del turno y respeta el orden de entrada y salida."""
+    _stub_428a_sources(monkeypatch)
+    events = []
+    monkeypatch.setattr(
+        sp,
+        "_run_candidates",
+        lambda *_a, **_k: (
+            events.append("ejecuta") or {"status": "green", "first_red": None}
+        ),
+    )
+
+    class Turn:
+        def __enter__(self):
+            events.append("entra")
+            return None
+
+        def __exit__(self, *_args):
+            events.append("sale")
+            return False
+
+    result = sp.derive_and_run_ticket_focales(tmp_path, [], [], turn=lambda: Turn())
+    assert events == ["entra", "ejecuta", "sale"]
+    assert result["status"] == "green"

@@ -18,14 +18,17 @@ Before: `--project-root` es el destino (donde viven scorecard, emitted_nonces y 
 During: `_process_ticket_targets` (el del escritor, con `HEAD..candidato` como ventana) da
     la linea de objetivo; `_parse_loop_execution_targets` + `_loop_accreditation_failures`
     (las de prepush) la auditan. El tip debe ser el HEAD del candidato: un commit posterior
-    sin auditar no se integra. Solo con OK corre `git merge --ff-only`. `--attest` no
+    sin auditar no se integra. La puerta de focales derivados deriva y ejecuta las pruebas
+    implicadas sobre el arbol resultante, pide su turno compartido y vuelve a leer el motor
+    antes de finalizar. Solo con OK corre `git merge --ff-only`. `--attest` no
     fusiona y no ejecuta la puerta `review_level`: audita un tip que YA esta
     integrado a mano (debe ser ancestro del HEAD).
 After: rc 0 integrado (o atestado) y recibo escrito de forma atomica en
     `<project-root>/.agent/runtime/integration_receipts/<tip40>.json` (fuera del repo motor;
     el destino lo ignora por `.agent/runtime/*`); rc 1 audit/ff/linealidad en rojo, sin merge
     y sin recibo; rc 2 no verificable (project-root ausente, arbol tracked sucio, git
-    ilegible), sin merge y sin recibo: fail-closed. Primera linea de stdout = contrato.
+    ilegible), sin merge y sin recibo: fail-closed. rc 1 incluye focal en rojo; rc 2
+    incluye turno no concedido o motor cambiado. Primera linea de stdout = contrato.
 
 El recibo es OPERACIONAL, no criptografico: quien puede escribir `.agent/runtime/` puede
 fabricarlo. La barrera es por AUSENCIA: saltarse el wrapper deja un objetivo sin recibo y el
@@ -35,10 +38,13 @@ cierre lo caza; no impide un `git merge` a mano, lo hace visible.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -52,9 +58,18 @@ MOTOR_ROOT = Path(__file__).resolve().parents[2]
 if str(MOTOR_ROOT) not in sys.path:
     sys.path.insert(0, str(MOTOR_ROOT))
 
-from scripts.flight.verify_user_authorization import (  # noqa: E402, I001
+from scripts.flight.suite_preflight import (  # noqa: E402, I001
+    _diff_files,
+    derive_and_run_ticket_focales,
+)
+from scripts.flight.verify_user_authorization import (  # noqa: E402
     ticket_window_gitleaks_gate,
 )
+
+_RESULTANT_TREE_CHECKOUT_MAX_CHARS = 53
+DERIVED_FOCALES_TIMEOUT_SECONDS = 3600
+# Tope de ESPERA del turno, distinto del techo de EJECUCION.
+DERIVED_FOCALES_TURN_WAIT_SECONDS = 3600
 
 RECEIPT_SCHEMA = 1
 RECEIPT_MODES = ("integrate", "attest", "cherry-pick")
@@ -604,6 +619,316 @@ def check_pilares_views(motor_root: Path) -> tuple[int, list[str]]:
         return 2, [f"NO VERIFICABLE error comprobando vistas de pilares: {exc}"]
 
 
+def _resultant_tree_checkout(
+    motor_root: Path, mode: str, head: str, cand: str, merge_base: str | None
+) -> tuple[Path | None, list[str]]:
+    """Build a short-path detached checkout of the tree integrate() would produce.
+
+    Before: `mode` is ``"integrate"`` or ``"cherry-pick"``; `head`, `cand` and
+        `merge_base` are the same SHAs `integrate()` already resolved.
+        `motor_root` is only read (`git worktree add`), never mutated.
+    During: creates a unique ``i428-`` temporary directory before checking its
+        length, then ff checks out `cand` directly; cherry-pick checks out `head` and
+        replays `merge_base..cand` INSIDE the temp checkout, never touching
+        `motor_root`'s real HEAD (that happens later, in `_finish`, only if
+        this gate and the ones before it pass). The checkout lives under a
+        short root (<= 53 chars, WOT-2026-109d) and is never linked to the
+        shared `.venv` junction: pytest runs via `sys.executable` from
+        `_run_candidates`, so there is nothing to retire but the worktree
+        itself (a `--force` remove that followed a `.venv` junction would
+        delete the real, shared environment).
+    After: returns `(path, [])` on success, or `(None, [reason, aviso?])` after
+        removing the temporary tree on a long path, add failure, missing
+        merge-base or cherry-pick preview conflict. A `reason` starting with
+        ``FAIL`` is a conflict (the same class `_finish` would hit later),
+        anything else is NO VERIFICABLE. The caller owns removing a successful
+        worktree.
+    """
+    tmp_path = Path(tempfile.mkdtemp(prefix="i428-"))
+    if len(str(tmp_path)) > _RESULTANT_TREE_CHECKOUT_MAX_CHARS:
+        lines = [
+            "NO VERIFICABLE ruta de checkout temporal excede "
+            f"{_RESULTANT_TREE_CHECKOUT_MAX_CHARS} chars: {tmp_path}"
+        ]
+        return None, [*lines, *_remove_resultant_tree(motor_root, tmp_path)]
+    checkout_ref = head if mode == "cherry-pick" else cand
+    rc, out = _git(
+        motor_root, "worktree", "add", "--detach", str(tmp_path), checkout_ref
+    )
+    if rc != 0:
+        lines = [
+            f"NO VERIFICABLE git worktree add del checkout temporal fallo: {out[:200]}"
+        ]
+        return None, [*lines, *_remove_resultant_tree(motor_root, tmp_path)]
+    if mode == "cherry-pick":
+        if merge_base is None:
+            lines = [
+                "NO VERIFICABLE cherry-pick sin merge-base para el checkout temporal"
+            ]
+            return None, [*lines, *_remove_resultant_tree(motor_root, tmp_path)]
+        rc, out = _git(tmp_path, "cherry-pick", f"{merge_base}..{cand}")
+        if rc != 0:
+            _git(tmp_path, "cherry-pick", "--abort")
+            lines = [
+                "FAIL conflicto al previsualizar el cherry-pick en el checkout temporal: "
+                f"{out[:200]}"
+            ]
+            return None, [*lines, *_remove_resultant_tree(motor_root, tmp_path)]
+    return tmp_path, []
+
+
+def _remove_resultant_tree(motor_root: Path, tmp_path: Path) -> list[str]:
+    """Remove a resultant-tree worktree and report an unrecoverable residue.
+
+    Before: ``tmp_path`` is the unique temporary checkout created for one
+        integration attempt, and ``motor_root`` owns its Git worktree registry.
+    During: asks Git to remove the worktree, removes any remaining directory,
+        then prunes stale worktree metadata.
+    After: returns one exact warning line only when the path still exists.
+    """
+    _git(motor_root, "worktree", "remove", "--force", str(tmp_path))
+    if tmp_path.exists():
+        shutil.rmtree(tmp_path, ignore_errors=True)
+    _git(motor_root, "worktree", "prune")
+    if tmp_path.exists():
+        return [f"AVISO checkout temporal no retirado: {tmp_path}"]
+    return []
+
+
+def _turn_refusal(rc, result) -> str:
+    """Convert a failed runner admission into the contract's exact cause.
+
+    Before: ``rc`` and ``result`` are the raw values returned by
+        ``run_pytest_safe.ensure_cross_worktree_slot``.
+    During: classifies foreign holders, coordinator handoffs, the handoff mutex,
+        and all remaining non-acquired responses without trusting ``rc`` alone.
+    After: returns the Spanish ``NO VERIFICABLE`` cause for the focal gate.
+    """
+    holder = getattr(result, "holder", None)
+    relevo_holder = getattr(result, "relevo_holder", None)
+    if holder is not None:
+        level = holder.level or "desconocido"
+        return (
+            f"NO VERIFICABLE turno de pytest no concedido en "
+            f"{DERIVED_FOCALES_TURN_WAIT_SECONDS}s: titular pid={holder.pid} "
+            f"arbol={holder.worktree} nivel={level}"
+        )
+    if relevo_holder is not None and relevo_holder.phase == "mutex":
+        # El pid de este resultado es el nuestro, no el del titular del mutex.
+        return (
+            "NO VERIFICABLE turno de pytest no concedido: mutex de coordinacion ocupado"
+        )
+    if relevo_holder is not None:
+        return (
+            "NO VERIFICABLE turno de pytest no concedido: relevo de coordinadora "
+            f"en curso (pid={relevo_holder.pid} fase={relevo_holder.phase})"
+        )
+    return f"NO VERIFICABLE turno de pytest no concedido: respuesta sin turno (rc={rc})"
+
+
+@contextlib.contextmanager
+def _pytest_turn(motor_root: Path, tmp_path: Path):
+    """Acquire the shared pytest turn for the temporary resultant tree.
+
+    Before: ``tmp_path`` is a Git worktree whose common coordination directory
+        must be resolvable, and ``motor_root`` is the motor repository where
+        admission telemetry belongs.
+    During: points all six runner coordination globals at the temporary tree's
+        shared paths, waits up to ``DERIVED_FOCALES_TURN_WAIT_SECONDS`` and
+        yields ``None`` only when the runner reports ``acquired is True``.
+    After: always releases first and restores the exact prior global objects;
+        exceptions from admission or the guarded body propagate unchanged.
+    """
+    from scripts import run_pytest_safe as runner
+
+    paths = runner.resolve_coordination_paths(tmp_path)
+    fallback_common = (Path(tmp_path).resolve() / "agent-runtime").resolve()
+    if paths.cross_worktree_lock.parent.resolve() == fallback_common:
+        yield (
+            "NO VERIFICABLE turno de pytest no pedido: carpeta comun de git no "
+            f"resuelta para {tmp_path}"
+        )
+        return
+
+    names = (
+        "PROJECT_ROOT",
+        "CROSS_WORKTREE_LOCK_FILE",
+        "CROSS_WORKTREE_LOCK_DIR",
+        "RELEVO_LOCK_FILE",
+        "RELEVO_SUITE_MUTEX",
+        "CROSS_WORKTREE_ADMISSION_JSONL",
+    )
+    previous = {name: getattr(runner, name) for name in names}
+    try:
+        runner.PROJECT_ROOT = Path(tmp_path)
+        runner.CROSS_WORKTREE_LOCK_FILE = paths.cross_worktree_lock
+        runner.CROSS_WORKTREE_LOCK_DIR = paths.cross_worktree_lock.parent
+        runner.RELEVO_LOCK_FILE = paths.relevo_lock
+        runner.RELEVO_SUITE_MUTEX = paths.relevo_suite_mutex
+        runner.CROSS_WORKTREE_ADMISSION_JSONL = (
+            Path(motor_root)
+            / ".agent"
+            / "runtime"
+            / "pytest-safe"
+            / "cross_worktree_admission.jsonl"
+        )
+        rc, result = runner.ensure_cross_worktree_slot(
+            force_parallel=False,
+            wait_lock=DERIVED_FOCALES_TURN_WAIT_SECONDS,
+            level="unit",
+        )
+        yield None if result.acquired is True else _turn_refusal(rc, result)
+    finally:
+        try:
+            runner.release_cross_worktree_lock()
+        finally:
+            for name, value in previous.items():
+                setattr(runner, name, value)
+
+
+def _ticket_window_focales_gate(
+    motor_root: Path,
+    mode: str,
+    head: str,
+    cand: str,
+    merge_base: str | None,
+) -> tuple[int, list[str]]:
+    """Derive the diff's focales and run them on the RESULTANT tree (WOT-2026-428a).
+
+    Before: called only inside `integrate()`'s `if not attest:` branch, after
+        gitleaks and before `_finish`; `head`/`cand`/`merge_base` are the same
+        values `integrate()` already resolved. Covers K-233 (a changed
+        `agents.json` derives its textual consumers) and K-234 (a changed
+        producer/importer derives its tests) in one mechanism.
+    During: derives changed/deleted paths for the ticket window with
+        `suite_preflight._diff_files` and builds a short-path detached
+        checkout of the tree the merge/cherry-pick WOULD produce (never
+        `motor_root`'s live HEAD); runs `derive_and_run_ticket_focales` there
+        with `AGENT_PROJECT_ROOT` stripped from the subprocess environment,
+        acquiring the shared pytest turn with a separate 3600-second wait
+        ceiling. All output inside the gate goes to stderr.
+    After: rc 0 ("0 focales derivados" or all green); rc 1 FAIL naming the red
+        candidate or the cherry-pick preview conflict, no merge/recibo; rc 2
+        NO VERIFICABLE for an illegible mandatory source, a
+        timeout/command_too_long execution, a turn refusal or a checkout
+        failure, no merge/recibo. The temp worktree is always removed; a
+        removal failure adds an exact warning line.
+    """
+    base_for_diff = merge_base if mode == "cherry-pick" else head
+    changed = _diff_files(motor_root, base_for_diff, cand)
+    deleted = _diff_files(motor_root, base_for_diff, cand, diff_filter="D")
+    tmp_path, checkout_lines = _resultant_tree_checkout(
+        motor_root, mode, head, cand, merge_base
+    )
+    if tmp_path is None:
+        rc = 1 if checkout_lines and checkout_lines[0].startswith("FAIL") else 2
+        return rc, checkout_lines
+    result_rc = 2
+    result_lines: list[str] = []
+    try:
+        env = dict(os.environ)
+        env.pop("AGENT_PROJECT_ROOT", None)
+        with contextlib.redirect_stdout(sys.stderr):
+            result = derive_and_run_ticket_focales(
+                tmp_path,
+                changed,
+                deleted,
+                budget_seconds=DERIVED_FOCALES_TIMEOUT_SECONDS,
+                env=env,
+                turn=lambda: _pytest_turn(motor_root, tmp_path),
+            )
+        status = result["status"]
+        candidates = result.get("candidates", [])
+        focales_text = ", ".join(candidates) if candidates else "(ninguno)"
+        if status == "unverifiable":
+            result_rc, result_lines = (
+                2,
+                [f"NO VERIFICABLE fuente obligatoria ilegible: {result['cause']}"],
+            )
+        elif status == "no_turn":
+            result_rc, result_lines = (
+                2,
+                [
+                    result["cause"],
+                    f"Focales derivados ({len(candidates)}): {focales_text}",
+                ],
+            )
+        elif status == "empty":
+            result_rc, result_lines = 0, ["OK 0 focales derivados"]
+        elif status == "green":
+            result_rc, result_lines = (
+                0,
+                [f"OK {len(candidates)} focal(es) derivados en verde: {focales_text}"],
+            )
+        elif status == "red":
+            culprit = result["execution"]["first_red"]
+            result_rc, result_lines = (
+                1,
+                [
+                    f"FAIL focal derivado en rojo: {culprit}",
+                    f"Focales derivados ({len(candidates)}): {focales_text}",
+                ],
+            )
+        elif status == "timeout":
+            unfinished = result["execution"].get("unfinished_candidates", candidates)
+            unfinished_text = ", ".join(unfinished) if unfinished else "(ninguno)"
+            result_rc, result_lines = (
+                2,
+                [
+                    "NO VERIFICABLE ejecucion de focales derivados: timeout "
+                    f"({DERIVED_FOCALES_TIMEOUT_SECONDS}s)",
+                    f"Focales derivados ({len(candidates)}): {focales_text}",
+                    f"Focales sin terminar: {unfinished_text}",
+                ],
+            )
+        else:
+            result_rc, result_lines = (
+                2,
+                [
+                    f"NO VERIFICABLE ejecucion de focales derivados: {result['execution']}"
+                ],
+            )
+    finally:
+        removal_lines = _remove_resultant_tree(motor_root, tmp_path)
+        if removal_lines:
+            if result_lines:
+                result_lines.extend(removal_lines)
+            else:
+                print(removal_lines[-1], file=sys.stderr)
+    return result_rc, result_lines
+
+
+def _motor_changed_during_gate(
+    project_root: Path, motor_root: Path, head: str
+) -> str | None:
+    """Verify that the motor stayed at the evaluated clean state.
+
+    Before: ``head`` is the motor HEAD captured before the focal gate, and
+        ``project_root``/``motor_root`` are the same roots used by integration.
+    During: reads HEAD again and re-runs the normal non-attest preflight.
+    After: returns an exact ``NO VERIFICABLE`` reason when HEAD or cleanliness
+        changed, otherwise ``None``.
+    """
+    rc, now = _git(motor_root, "rev-parse", "HEAD")
+    if rc != 0 or not now:
+        return (
+            "NO VERIFICABLE el HEAD del motor cambio durante la puerta de focales: "
+            f"evaluado {head[:12]}, actual ilegible"
+        )
+    if now != head:
+        return (
+            "NO VERIFICABLE el HEAD del motor cambio durante la puerta de focales: "
+            f"evaluado {head[:12]}, actual {now[:12]}"
+        )
+    bad = _preflight(project_root, motor_root, False)
+    if bad is not None:
+        return (
+            "NO VERIFICABLE el arbol del motor cambio durante la puerta de focales: "
+            f"{bad[1]}"
+        )
+    return None
+
+
 def integrate(  # noqa: C901
     ticket: str,
     candidate: str,
@@ -693,6 +1018,8 @@ def integrate(  # noqa: C901
         if views_rc != 0:
             return views_rc, _append_equivalence_lines(views_lines, veredictos)
     classification = None
+    mode = "cherry-pick" if cherry_pick else "integrate"
+    focales_lines: list[str] = []
     if not attest:
         review_base = merge_base if cherry_pick else head
         classification = _run_review_level(
@@ -725,11 +1052,19 @@ def integrate(  # noqa: C901
                 ],
                 veredictos,
             )
+        focales_rc, focales_lines = _ticket_window_focales_gate(
+            motor_root, mode, head, tip, merge_base
+        )
+        if focales_rc != 0:
+            return focales_rc, _append_equivalence_lines(focales_lines, veredictos)
+        motor_change = _motor_changed_during_gate(project_root, motor_root, head)
+        if motor_change is not None:
+            return 2, _append_equivalence_lines([motor_change], veredictos)
     # --attest queda fuera del alcance de este ticket: no se escanea (NO VERIFICADO).
     finish_rc, finish_lines = _finish(
         ticket,
         tip,
-        "attest" if attest else ("cherry-pick" if cherry_pick else "integrate"),
+        "attest" if attest else mode,
         project_root,
         motor_root,
         head,
@@ -738,7 +1073,7 @@ def integrate(  # noqa: C901
         prev_level,
     )
     return finish_rc, _append_equivalence_lines(
-        [*finish_lines, *family_lines], veredictos
+        [*finish_lines, *family_lines, *focales_lines], veredictos
     )
 
 

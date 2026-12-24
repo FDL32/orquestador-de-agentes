@@ -7,11 +7,14 @@ import ast
 import fnmatch
 import hashlib
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
 
 import yaml
@@ -734,11 +737,82 @@ def _group_candidates_by_file(candidates: list[str]) -> dict[str, list[str]]:
     return groups
 
 
+def _kill_process_tree(process: subprocess.Popen[str]) -> None:
+    """Terminate a pytest process and every child it spawned.
+
+    Before: ``process`` is the bounded focal pytest process, possibly with
+        descendants still alive after its timeout.
+    During: kill the process group on POSIX or ask Windows ``taskkill`` to
+        recurse through the process tree, then fall back to the direct handle.
+    After: the process tree has been asked to terminate and the caller can
+        reap the root process without leaving focal descendants behind.
+    """
+    if os.name == "nt":
+        subprocess.run(  # noqa: S603 - fixed Windows process-tree cleanup command
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    else:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    if process.poll() is None:
+        process.kill()
+
+
+def _run_candidate_with_tree_timeout(
+    command: list[str], run_kwargs: dict[str, object], timeout: float
+) -> subprocess.CompletedProcess[str]:
+    """Run one focal command with timeout cleanup for its whole process tree.
+
+    Before: ``command`` is the fixed pytest argv and ``run_kwargs`` contains
+        the cwd, capture, text and optional environment used by the gate.
+    During: launch a new process group, wait up to ``timeout``, and terminate
+        the complete tree when the budget expires.
+    After: return a completed process or raise ``TimeoutExpired`` after the
+        descendants have been terminated and the root has been reaped.
+    """
+    popen_kwargs = dict(run_kwargs)
+    popen_kwargs.pop("check", None)
+    popen_kwargs.pop("timeout", None)
+    if popen_kwargs.pop("capture_output", False):
+        popen_kwargs["stdout"] = subprocess.PIPE
+        popen_kwargs["stderr"] = subprocess.PIPE
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    process = subprocess.Popen(  # noqa: S603 - fixed pytest command
+        command, **popen_kwargs
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_tree(process)
+        try:
+            stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            stdout, stderr = process.communicate()
+        raise subprocess.TimeoutExpired(
+            command, timeout, output=stdout, stderr=stderr
+        ) from exc
+    except BaseException:
+        _kill_process_tree(process)
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
 def _run_candidates(  # noqa: C901
     project_root: Path,
     candidates: list[str],
     *,
     budget_seconds: float | None = None,
+    env: dict[str, str] | None = None,
+    kill_process_tree: bool = False,
 ) -> dict:
     """Run candidates in bounded, contiguous pytest chunks per file.
 
@@ -748,6 +822,10 @@ def _run_candidates(  # noqa: C901
         the first red, timeout, OS error, or unrepresentable node-id.
     After: return a structured result without raising for execution failures;
         the default ``None`` budget preserves unbounded execution behavior.
+        ``env`` defaults to ``None``, which keeps inheriting the caller's
+        environment unchanged (``run_preflight``'s existing semantics); a
+        caller testing a different tree (e.g. a resultant-tree checkout) may
+        pass an explicit filtered mapping instead.
     """
     pytest_prefix = [
         sys.executable,
@@ -759,8 +837,12 @@ def _run_candidates(  # noqa: C901
         "--maxfail=1",
     ]
     started = time.monotonic()
+    ordered_candidates = (
+        list(dict.fromkeys(candidates)) if kill_process_tree else list(candidates)
+    )
+    groups = list(_group_candidates_by_file(ordered_candidates).items())
     executed_files: list[str] = []
-    for file_path, nodeids in _group_candidates_by_file(candidates).items():
+    for group_index, (file_path, nodeids) in enumerate(groups):
         chunks: list[list[str]] = []
         chunk: list[str] = []
         for nodeid in nodeids:
@@ -793,32 +875,64 @@ def _run_candidates(  # noqa: C901
             "text": True,
             "check": False,
         }
+        if env is not None:
+            run_kwargs["env"] = env
 
         for chunk in chunks:
             if budget_seconds is not None:
                 remaining = budget_seconds - (time.monotonic() - started)
                 if remaining <= 0:
-                    return {
+                    result = {
                         "status": "timeout",
                         "first_red": None,
                         "budget_exceeded_after": executed_files,
                     }
+                    if kill_process_tree:
+                        unfinished = list(chunk)
+                        if chunk:
+                            unfinished.extend(nodeids[nodeids.index(chunk[-1]) + 1 :])
+                        else:
+                            unfinished.extend(nodeids)
+                        unfinished.extend(
+                            candidate
+                            for _path, later_nodes in groups[group_index + 1 :]
+                            for candidate in later_nodes
+                        )
+                        result["unfinished_candidates"] = unfinished
+                    return result
                 run_kwargs["timeout"] = remaining
             if file_path not in executed_files:
                 executed_files.append(file_path)
             command = [*pytest_prefix, *chunk]
             try:
-                result = subprocess.run(  # noqa: S603 - fixed pytest invocation
-                    command,
-                    **run_kwargs,
+                result = (
+                    _run_candidate_with_tree_timeout(command, run_kwargs, remaining)
+                    if kill_process_tree
+                    else subprocess.run(  # noqa: S603 - fixed pytest invocation
+                        command,
+                        **run_kwargs,
+                    )
                 )
             except subprocess.TimeoutExpired:
                 print(f"[suite-preflight] TIMEOUT: {file_path}")
-                return {
+                timeout_result = {
                     "status": "timeout",
                     "first_red": None,
                     "budget_exceeded_after": executed_files,
                 }
+                if kill_process_tree:
+                    unfinished = list(chunk)
+                    if chunk:
+                        unfinished.extend(nodeids[nodeids.index(chunk[-1]) + 1 :])
+                    else:
+                        unfinished.extend(nodeids)
+                    unfinished.extend(
+                        candidate
+                        for _path, later_nodes in groups[group_index + 1 :]
+                        for candidate in later_nodes
+                    )
+                    timeout_result["unfinished_candidates"] = unfinished
+                return timeout_result
             except OSError as exc:
                 error_code = getattr(exc, "winerror", None)
                 if not isinstance(error_code, int):
@@ -845,6 +959,99 @@ def _run_candidates(  # noqa: C901
                 print(f"[suite-preflight] PRIMER ROJO: {file_path}")
                 return {"status": "red", "first_red": first_red}
     return {"status": "green", "first_red": None}
+
+
+def derive_and_run_ticket_focales(
+    project_root: Path,
+    changed_files: list[str],
+    deleted_files: list[str],
+    *,
+    budget_seconds: float | None = None,
+    env: dict[str, str] | None = None,
+    turn: Callable[[], object] | None = None,
+) -> dict:
+    """Union the diff/importer/non-py/producer sources and run their candidates.
+
+    Before: ``project_root`` is the tree to TEST (a resultant-tree checkout
+        for ``integrate_ticket.py``'s pre-merge gate, never a live HEAD that a
+        caller is about to mutate); ``changed_files``/``deleted_files`` are the
+        ticket window's diff (``ACMR``/``D``), never the suite-wide
+        ``previous_failures``/``tests_since_green`` sources that ``run_preflight``
+        also unions for its own informational gate.
+    During: unions ``_source_diff``, ``_source_importers``,
+        ``_source_non_py_consumers`` and ``_source_producer_citations`` without
+        reimplementing their detection; only the producer-citations source can
+        report a genuine read failure (``status == "partial"`` there means the
+        registry is unreadable, unlike the benign "no match" ``"partial"`` the
+        other three sources report). A genuine read failure is fail-closed
+        before any candidate runs. An empty union never invokes pytest. When
+        ``turn`` is supplied, it is called once after derivation and its context
+        must yield ``None`` before candidates execute.
+    After: return ``{"status": ..., "candidates": [...], "sources": {...}}``
+        with ``status`` one of ``"unverifiable"`` (mandatory source illegible,
+        declared via ``cause``), ``"empty"`` (0 focales derivados, no pytest
+        invoked), ``"no_turn"`` (the shared pytest turn was refused), or whatever
+        ``_run_candidates`` reports (``"green"``,
+        ``"red"``, ``"timeout"``, ``"command_too_long"``) when candidates exist;
+        on execution, an ``"execution"`` key carries its full result.
+    """
+    diff_source = _source_diff(changed_files, project_root)
+    importers = _source_importers(changed_files, project_root)
+    non_py_consumers = _source_non_py_consumers(changed_files, project_root)
+    producer_citations = _source_producer_citations(
+        changed_files, deleted_files, project_root
+    )
+    sources = {
+        "diff": diff_source,
+        "importers": importers,
+        "non_py_consumers": non_py_consumers,
+        "producer_citations": producer_citations,
+    }
+    if producer_citations["status"] == "partial":
+        return {
+            "status": "unverifiable",
+            "candidates": [],
+            "sources": sources,
+            "cause": producer_citations["cause"],
+        }
+    candidates = sorted(
+        set(diff_source["tests"])
+        | set(importers["tests"])
+        | set(non_py_consumers["tests"])
+        | set(producer_citations["tests"])
+    )
+    if not candidates:
+        return {"status": "empty", "candidates": [], "sources": sources}
+    if turn is None:
+        execution = _run_candidates(
+            project_root,
+            candidates,
+            budget_seconds=budget_seconds,
+            env=env,
+            kill_process_tree=budget_seconds is not None,
+        )
+    else:
+        with turn() as cause:
+            if cause is not None:
+                return {
+                    "status": "no_turn",
+                    "candidates": candidates,
+                    "sources": sources,
+                    "cause": cause,
+                }
+            execution = _run_candidates(
+                project_root,
+                candidates,
+                budget_seconds=budget_seconds,
+                env=env,
+                kill_process_tree=budget_seconds is not None,
+            )
+    return {
+        "status": execution["status"],
+        "candidates": candidates,
+        "sources": sources,
+        "execution": execution,
+    }
 
 
 def _write_report(report: dict, output_path: Path) -> None:

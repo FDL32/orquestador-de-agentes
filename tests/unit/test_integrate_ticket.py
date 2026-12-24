@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,25 @@ def _stub_ticket_gitleaks_for_legacy_tests(request, monkeypatch):
         lambda *_args, **_kwargs: vua.Decision(True, "gitleaks-clean"),
         raising=False,
     )
+
+
+@pytest.fixture(autouse=True)
+def _short_tempdir_for_resultant_tree_checkout(monkeypatch):
+    """`tests/conftest.py::_project_temp_environment` redirige TEMP/TMP/TMPDIR y
+    `tempfile.tempdir` a `tests/sandbox/test_runtime/session_<pid>` (hermetico,
+    pero >53 chars) para TODA la sesion de pytest. `_resultant_tree_checkout`
+    (WOT-2026-428a) exige un checkout de prefijo corto (WOT-2026-109d); fuera
+    de pytest (`integrate_ticket.py` como subproceso real) `tempfile.gettempdir()`
+    ya es corto. Restauramos ese valor real -- para el proceso Y para el
+    subproceso que `_run()` lanza -- solo durante cada test de este fichero.
+    """
+    from tests.conftest import REAL_SYSTEM_TEMP
+
+    real_temp = str(REAL_SYSTEM_TEMP)
+    monkeypatch.setattr(tempfile, "tempdir", real_temp)
+    monkeypatch.setenv("TEMP", real_temp)
+    monkeypatch.setenv("TMP", real_temp)
+    monkeypatch.setenv("TMPDIR", real_temp)
 
 
 def _derive_evidence_backend_keys() -> tuple[str, str]:
@@ -197,6 +217,7 @@ def _world(
     ticket_payload: str | None = None,
     base_secret: str | None = None,
     source_content: str = "# fuente\n",
+    extra_base_files: dict[str, str] | None = None,
 ) -> World:
     """Motor (rama del vuelo) + worktree candidato con 2 commits del ticket + destino."""
     motor = tmp_path / "motor"
@@ -242,6 +263,19 @@ def _world(
             (views_dir / "vista_CO.md").read_text(encoding="utf-8"),
             "vistas pilares",
         )
+    # WOT-2026-428a: un registro de productores AUSENTE es indistinguible de uno
+    # ilegible para `_load_producer_registry` (ambos dan status="partial"); sin
+    # este commit, el gate nuevo de focales derivados bloquearia con NO
+    # VERIFICABLE cada test existente de este fichero.
+    base = _commit(
+        motor,
+        ".agent/config/producer_registry.yaml",
+        "productores: []\n",
+        "registro de productores vacio",
+    )
+    if extra_base_files:
+        for rel, content in extra_base_files.items():
+            base = _commit(motor, rel, content, f"fixture base: {rel}")
     cand = tmp_path / "cand"
     _git(motor, "worktree", "add", "-q", "-b", "candidate", str(cand))
     _commit(cand, "src/a.py", "x = 1", f"{TICKET}: paso 1")
@@ -320,6 +354,7 @@ def _non_ff_world(
     flight_change: tuple[str, str, str] | None = None,
     ticket_payload: str | None = None,
     source_content: str = "# fuente\n",
+    extra_base_files: dict[str, str] | None = None,
 ) -> World:
     """Construye ramas divergentes para ejercitar el modo cherry-pick real."""
     w = _world(
@@ -327,6 +362,7 @@ def _non_ff_world(
         evidence=evidence,
         ticket_payload=ticket_payload,
         source_content=source_content,
+        extra_base_files=extra_base_files,
     )
     if candidate_change is not None:
         rel, content, message = candidate_change

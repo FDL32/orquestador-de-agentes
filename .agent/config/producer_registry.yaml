@@ -87,7 +87,7 @@ productores:
       parametro: "sobrescritura completa por ejecucion (write_text sin append; 1 fichero vigente, sin acumulacion)"
 
   - ruta_o_patron: ".agent/runtime/integration_receipts/*.json"
-    script_linea: "scripts/flight/integrate_ticket.py:99"
+    script_linea: "scripts/flight/integrate_ticket.py:114"
     script_contiene: "tmp.write_text"
     dueno: "integrate_ticket.py"
     clase: efimero
@@ -179,12 +179,12 @@ productores:
       parametro: "sobrescritura atomica completa por ejecucion (temporal + os.replace; 1 fichero vigente, sin acumulacion)"
 
   - ruta_o_patron: ".agent/runtime/pytest-safe/last-preflight.json"
-    script_linea: "scripts/flight/suite_preflight.py:858"
+    script_linea: "scripts/flight/suite_preflight.py:1065"
     script_contiene: "output_path.write_text("
     dueno: "suite_preflight.py (WOT-2026-370e)"
     clase: rotacion
     rotacion:
-      herramienta_linea: "scripts/flight/suite_preflight.py:853"
+      herramienta_linea: "scripts/flight/suite_preflight.py:1060"
       herramienta_contiene: "last-run.json"
       parametro: "sobrescritura completa por ejecucion (1 fichero vigente, sin acumulacion; el guard impide escribir los artefactos canonicos del runner)"
 
