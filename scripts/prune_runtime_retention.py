@@ -34,7 +34,7 @@ never a candidate.
 Usage:
     python scripts/prune_runtime_retention.py --project-root <repo_destino> \
         (--dry-run | --apply) \
-        [--keep-reviews N] [--keep-packets N] [--keep-observation-baks N]
+        [--keep-reviews N] [--keep-packets N] [--keep-observation-baks N] [--heartbeat-days N] [--heartbeat-list FILE]
 
 Exactly one of --dry-run / --apply is required: the script never deletes unless
 --apply is explicitly declared.
@@ -48,7 +48,7 @@ During:
   - --apply: removes the selected candidates (rmtree for review dirs, unlink for
     packet/bak files).
 After:
-  - Returns 0 on success, 1 on usage/path errors. dry-run NEVER deletes.
+  - Returns 0 on success, 1 on usage/path errors. dry-run NEVER deletes. The heartbeat-days flag never deletes; it lists for P7.
 """
 
 from __future__ import annotations
@@ -229,6 +229,183 @@ def select_all(project_root: Path, keeps: dict[str, int]) -> dict[str, list[Path
     return result
 
 
+# --- Suite artifact listing --------------------------------------------------
+
+
+def _suite_artifact_pid(name: str) -> int | None:
+    """Before: ``name`` is a direct runtime entry name.
+    During: accept only the two exact PID-based suite artifact families.
+    After: return the ASCII-decimal PID, or ``None`` for every other name.
+    """
+    for prefix, suffix in (("heartbeat-", ".jsonl"), ("hang-", ".txt")):
+        if not name.startswith(prefix) or not name.endswith(suffix):
+            continue
+        pid_text = name[len(prefix) : -len(suffix)]
+        if not pid_text or not all("0" <= char <= "9" for char in pid_text):
+            continue
+        return int(pid_text)
+    return None
+
+
+def _alive_pids(pids: set[int]) -> set[int]:
+    """Before: ``pids`` contains PIDs found in old suite artifacts.
+    During: query the platform once and fail closed whenever liveness is uncertain.
+    After: return the subset that is known alive, or all input PIDs on doubt.
+    """
+    import os
+
+    if not pids:
+        return set()
+    if os.name == "nt":
+        return _alive_pids_windows(pids)
+    return _alive_pids_posix(pids)
+
+
+def _alive_pids_windows(pids: set[int]) -> set[int]:
+    """Before: ``pids`` is non-empty and Windows is the active platform.
+    During: query one CSV tasklist and validate that the result includes this process.
+    After: return known-alive PIDs, or all input PIDs whenever the query is doubtful.
+    """
+    import csv
+    import os
+    import subprocess
+
+    tasklist = shutil.which("tasklist")
+    if tasklist is None:
+        return set(pids)
+    try:
+        result = subprocess.run(  # noqa: S603
+            [tasklist, "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set(pids)
+    if result.returncode != 0:
+        return set(pids)
+    seen: set[int] = set()
+    rows = list(csv.reader(result.stdout.splitlines()))
+    if not rows:
+        return set(pids)
+    for row in rows:
+        if not row:
+            return set(pids)
+        if len(row) < 2 or not row[1] or not all("0" <= char <= "9" for char in row[1]):
+            return set(pids)
+        seen.add(int(row[1]))
+    if os.getpid() not in seen:
+        return set(pids)
+    return {pid for pid in pids if pid in seen}
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Before: ``pid`` is an integer process identifier on POSIX.
+    During: probe the process without sending a terminating signal.
+    After: return false only for a confirmed missing process; doubt is alive.
+    """
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True
+    return True
+
+
+def _alive_pids_posix(pids: set[int]) -> set[int]:
+    """Before: ``pids`` is non-empty and POSIX is the active platform.
+    During: probe each PID with the non-destructive zero signal.
+    After: return PIDs that are alive or cannot be proven dead.
+    """
+    return {pid for pid in pids if _pid_is_alive(pid)}
+
+
+def select_suite_artifacts(project_root: Path, days: int) -> list[Path]:
+    """Before: ``project_root`` is a project root and ``days`` is a retention age.
+    During: scan only direct regular, non-reparse suite artifacts older than age.
+    After: return old artifacts whose PIDs are not known alive, sorted by name.
+    """
+    import stat
+    import time
+
+    if days < 1:
+        raise ValueError("heartbeat-days must be >= 1")
+    root = project_root / ".agent" / "runtime" / "pytest-safe"
+    if not root.is_dir():
+        return []
+    now = time.time()
+    max_age = days * 86400
+    dated: list[tuple[Path, int]] = []
+    for entry in root.iterdir():
+        pid = _suite_artifact_pid(entry.name)
+        if pid is None:
+            continue
+        try:
+            info = entry.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if getattr(info, "st_file_attributes", 0) & 0x400:
+            continue
+        if now - info.st_mtime > max_age:
+            dated.append((entry, pid))
+    alive = _alive_pids({pid for _, pid in dated})
+    return sorted(
+        (entry for entry, pid in dated if pid not in alive),
+        key=lambda path: path.name,
+    )
+
+
+def write_retirement_list(
+    candidates: list[Path], root: Path, destination: Path
+) -> list[Path]:
+    """Before: ``candidates`` are selected suite artifacts and destination is P7 output.
+    During: hash readable candidates and write one exact JSON object per line.
+    After: return unreadable candidates; never overwrite an existing list.
+    """
+    import hashlib
+    import json
+
+    root_resolved = root.resolve()
+    destination_resolved = destination.resolve()
+    if (
+        destination_resolved == root_resolved
+        or root_resolved in destination_resolved.parents
+    ):
+        raise ValueError("heartbeat-list must be outside pytest-safe")
+    if destination.exists():
+        raise ValueError(f"heartbeat-list already exists: {destination}")
+    records: list[tuple[str, str]] = []
+    unreadable: list[Path] = []
+    for path in candidates:
+        digest = hashlib.sha256()
+        try:
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        except OSError:
+            unreadable.append(path)
+            continue
+        records.append((path.relative_to(root).as_posix(), digest.hexdigest()))
+    with destination.open("x", encoding="utf-8", newline="\n") as handle:
+        for rel, digest in records:
+            handle.write(
+                json.dumps(
+                    {"rel": rel, "sha256": digest},
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+    return unreadable
+
+
 # --- Removal ----------------------------------------------------------------
 
 
@@ -318,12 +495,98 @@ def _build_parser() -> argparse.ArgumentParser:
             "notifications.md or other archive files."
         ),
     )
+    parser.add_argument(
+        "--heartbeat-days",
+        type=int,
+        help=(
+            "List old heartbeat-<pid>.jsonl and hang-<pid>.txt files older than N "
+            "days, only with --dry-run; never deletes; retirement is separate via P7."
+        ),
+    )
+    parser.add_argument(
+        "--heartbeat-list",
+        type=Path,
+        help=(
+            "Write the heartbeat-<pid>.jsonl and hang-<pid>.txt P7 list here; "
+            "only with --heartbeat-days and --dry-run."
+        ),
+    )
     return parser
+
+
+def _validate_suite_flags(args: argparse.Namespace) -> str | None:
+    """Before: ``args`` contains parsed CLI options.
+    During: reject heartbeat listing combinations that could be ambiguous or mutating.
+    After: return an error message, or ``None`` for a valid request.
+    """
+    if args.heartbeat_list is not None and args.heartbeat_days is None:
+        return "--heartbeat-list requires --heartbeat-days"
+    if args.heartbeat_days is not None and args.apply:
+        return "--heartbeat-days and --heartbeat-list require --dry-run"
+    if args.heartbeat_days is not None and args.heartbeat_days < 1:
+        return "--heartbeat-days must be >= 1"
+    return None
+
+
+def _collect_suite_artifacts(
+    project_root: Path, days: int | None, destination: Path | None
+) -> tuple[list[Path], list[Path]]:
+    """Before: heartbeat options have already passed CLI validation.
+    During: select the requested family and optionally write its P7 list.
+    After: return selected and unreadable paths without deleting any artifact.
+    """
+    if days is None:
+        return [], []
+    candidates = select_suite_artifacts(project_root, days)
+    unreadable = (
+        write_retirement_list(
+            candidates,
+            project_root / ".agent" / "runtime" / "pytest-safe",
+            destination,
+        )
+        if destination is not None
+        else []
+    )
+    return candidates, unreadable
+
+
+def _collect_suite_artifacts_checked(
+    project_root: Path, days: int | None, destination: Path | None
+) -> tuple[list[Path], list[Path]] | None:
+    """Before: heartbeat options are ready for the family-only operation.
+    During: catch only family ValueError and OSError failures and report them.
+    After: return the family result, or ``None`` after writing a stderr error.
+    """
+    try:
+        return _collect_suite_artifacts(project_root, days, destination)
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return None
+
+
+def _print_suite_artifact_report(
+    candidates: list[Path], destination: Path | None
+) -> None:
+    """Before: suite artifacts were selected for an explicit dry-run request.
+    During: print every selected artifact and the optional P7 list location.
+    After: stdout records that the family was listed separately, never removed.
+    """
+    print("  suite artifacts: LISTED for P7, not removed")
+    print(f"  suite artifacts: listed {len(candidates)}")
+    for path in candidates:
+        print(f"    - {path}")
+    if destination is not None:
+        print(f"  suite artifacts P7 list: {destination}")
 
 
 def run(argv: list[str] | None = None) -> int:
     """Entry point. Returns process exit code."""
     args = _build_parser().parse_args(argv)
+
+    flag_error = _validate_suite_flags(args)
+    if flag_error is not None:
+        print(f"Error: {flag_error}", file=sys.stderr)
+        return 1
 
     project_root: Path = args.project_root
     if not _agent_dir(project_root).is_dir():
@@ -344,13 +607,22 @@ def run(argv: list[str] | None = None) -> int:
     except (ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    suite_result = _collect_suite_artifacts_checked(
+        project_root, args.heartbeat_days, args.heartbeat_list
+    )
+    if suite_result is None:
+        return 1
+    suite_candidates, unreadable = suite_result
 
     apply = bool(args.apply)
     mode = "APPLY" if apply else "DRY-RUN"
     report = prune(selection, apply=apply)
 
     total = sum(len(v) for v in report.values())
-    print(f"[{mode}] retention over 4 gitignored local surfaces")
+    print(
+        f"[{mode}] retention over 4 gitignored local surfaces; heartbeats and dumps "
+        "are listed separately only on request"
+    )
     print("  (reviews recency = DIRECTORY mtime, not the newest file inside the dir)")
     for surface in SURFACES:
         paths = report[surface.key]
@@ -359,6 +631,12 @@ def run(argv: list[str] | None = None) -> int:
         for p in paths:
             print(f"    - {p}")
     print(f"[{mode}] total {'removed' if apply else 'would remove'}: {total}")
+    if args.heartbeat_days is not None:
+        _print_suite_artifact_report(suite_candidates, args.heartbeat_list)
+        for path in unreadable:
+            print(f"Error: could not read suite artifact {path}", file=sys.stderr)
+        if unreadable:
+            return 1
     return 0
 
 

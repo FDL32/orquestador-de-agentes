@@ -6,7 +6,7 @@ so nothing depends on the live dogfooding workspace.
 
 Contract under test:
 - The selector considers ONLY reviews/, review_packets/ and
-  observations.jsonl.bak.* — never versioned/history surfaces.
+  observations.jsonl.bak.* -- never versioned/history surfaces.
 - Retention keeps the newest N per surface (deterministic by mtime then name).
 - --dry-run never deletes; --apply removes only the selected candidates.
 """
@@ -526,6 +526,484 @@ def test_cli_subprocess_dry_run_is_hermetic(workspace: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "[DRY-RUN]" in result.stdout
     assert _surface_snapshot(workspace) == before
+
+
+# ===========================================================================
+# WOT-2026-070j: suite heartbeat and watchdog dump listing for P7
+# ===========================================================================
+
+
+def _070j_root(tmp_path: Path) -> Path:
+    """Return the toy runtime root used by the WOT-2026-070j tests."""
+    root = tmp_path / ".agent" / "runtime" / "pytest-safe"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _070j_old(path: Path, age_days: int = 8) -> Path:
+    """Create a toy artifact older than the requested number of days."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("old", encoding="utf-8")
+    stamp = time.time() - age_days * 86400
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def _070j_disk_snapshot(root: Path) -> list[str]:
+    """Return a stable recursive snapshot for no-write assertions."""
+    return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+
+
+def _070j_cli(root: Path, *extra: str) -> int:
+    """Run the real in-process CLI against a toy project root."""
+    return run(["--project-root", str(root.parents[2]), *extra])
+
+
+def test_070j_c01_without_the_flag_nothing_participates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Protects the no-flag compatibility path and the four existing surfaces."""
+    import scripts.prune_runtime_retention as mod
+
+    root = _070j_root(tmp_path)
+    heartbeat = _070j_old(root / "heartbeat-999999999.jsonl")
+    hang = _070j_old(root / "hang-999999999.txt")
+
+    def fail_if_called(_pids: set[int]) -> set[int]:
+        raise AssertionError("process lookup must not run without heartbeat-days")
+
+    monkeypatch.setattr(mod, "_alive_pids", fail_if_called)
+    assert (
+        _070j_cli(
+            root,
+            "--apply",
+            "--keep-reviews",
+            "0",
+            "--keep-packets",
+            "0",
+            "--keep-observation-baks",
+            "0",
+            "--keep-notification-archives",
+            "0",
+        )
+        == 0
+    )
+    assert heartbeat.exists() and hang.exists()
+    selection = select_all(tmp_path, {"keep_notification_archives": 10})
+    assert set(selection) == {
+        "reviews",
+        "review_packets",
+        "observation_baks",
+        "notification_archives",
+    }
+    assert all(
+        "heartbeat-" not in str(path) and "hang-" not in str(path)
+        for paths in selection.values()
+        for path in paths
+    )
+
+
+def test_070j_c02_only_direct_heartbeats_and_hangs(tmp_path: Path) -> None:
+    """Protects exact direct-family matching, regular-file checks, and link rejection."""
+    from scripts.prune_runtime_retention import select_suite_artifacts
+
+    root = _070j_root(tmp_path)
+    for name in (
+        "last-run.json",
+        "run_history.jsonl",
+        "pytest.lock",
+        "heartbeat-gw0-999999999.jsonl",
+        "hang-gw0-999999999.txt",
+        "heartbeat-999999999.jsonl.bak",
+        "heartbeat-.jsonl",
+        "hang-999999999.jsonl",
+    ):
+        _070j_old(root / name)
+    _070j_old(root / "heartbeat-999999999.jsonl")
+    _070j_old(root / "hang-999999999.txt")
+    _070j_old(root / "telemetry" / "heartbeat-999999999.jsonl")
+    folder = root / "heartbeat-999999997.jsonl"
+    folder.mkdir()
+    _070j_old(folder / "inside.txt")
+    folder_stamp = time.time() - 8 * 86400
+    os.utime(folder, (folder_stamp, folder_stamp))
+    outside = _070j_old(tmp_path / "outside.jsonl")
+    try:
+        (root / "heartbeat-999999998.jsonl").symlink_to(outside)
+    except OSError:
+        print("symlink unavailable; link case omitted")
+
+    selected = select_suite_artifacts(tmp_path, 1)
+    assert [path.name for path in selected] == [
+        "hang-999999999.txt",
+        "heartbeat-999999999.jsonl",
+    ]
+
+
+def test_070j_c03_age_decides_not_count(tmp_path: Path) -> None:
+    """Protects age-based selection instead of count-based retention."""
+    from scripts.prune_runtime_retention import select_suite_artifacts
+
+    root = _070j_root(tmp_path)
+    for name in ("heartbeat-999999999.jsonl", "hang-999999999.txt"):
+        _070j_old(root / name, age_days=6)
+    for name in ("heartbeat-999999998.jsonl", "hang-999999998.txt"):
+        _070j_old(root / name, age_days=8)
+    folder = root / "heartbeat-999999997.jsonl"
+    folder.mkdir()
+    _070j_old(folder / "one-old-file.txt", age_days=8)
+    second_root = _070j_root(tmp_path / "second")
+    second = _070j_old(second_root / "heartbeat-999999997.jsonl", age_days=8)
+    assert {path.name for path in select_suite_artifacts(tmp_path, 7)} == {
+        "heartbeat-999999998.jsonl",
+        "hang-999999998.txt",
+    }
+    assert select_suite_artifacts(tmp_path / "second", 7) == [second]
+
+
+def test_070j_c04_a_live_process_is_never_a_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Protects live-PID exclusion and the Windows no-os.kill invariant."""
+    import scripts.prune_runtime_retention as mod
+
+    root = _070j_root(tmp_path)
+    _070j_old(root / f"heartbeat-{os.getpid()}.jsonl")
+    _070j_old(root / f"hang-{os.getpid()}.txt")
+    _070j_old(root / "heartbeat-999999999.jsonl")
+    _070j_old(root / "hang-999999999.txt")
+    if os.name == "nt":
+        monkeypatch.setattr(
+            os,
+            "kill",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("os.kill is forbidden on Windows")
+            ),
+        )
+    selected = mod.select_suite_artifacts(tmp_path, 1)
+    assert {path.name for path in selected} == {
+        "heartbeat-999999999.jsonl",
+        "hang-999999999.txt",
+    }
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows tasklist contract")
+@pytest.mark.parametrize(
+    "kind", ["missing", "oserror", "timeout", "status", "empty", "no-self"]
+)
+def test_070j_c05_any_doubt_means_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Protects fail-closed Windows tasklist handling for every doubt case."""
+    import shutil
+    import subprocess as child_subprocess
+
+    root = _070j_root(tmp_path)
+    _070j_old(root / "heartbeat-999999999.jsonl")
+    if kind == "missing":
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+    else:
+        monkeypatch.setattr(shutil, "which", lambda _name: "tasklist")
+
+        def fake_run(*_args, **_kwargs):
+            if kind == "oserror":
+                raise OSError("tasklist unavailable")
+            if kind == "timeout":
+                raise child_subprocess.TimeoutExpired("tasklist", 30)
+            if kind == "status":
+                return child_subprocess.CompletedProcess(
+                    [], 1, f'"x","{os.getpid()}"', ""
+                )
+            if kind == "empty":
+                return child_subprocess.CompletedProcess([], 0, "", "")
+            if kind == "no-self":
+                return child_subprocess.CompletedProcess([], 0, '"x","123456789"', "")
+            return child_subprocess.CompletedProcess([], 0, f'"x","{os.getpid()}"', "")
+
+        monkeypatch.setattr(child_subprocess, "run", fake_run)
+    from scripts.prune_runtime_retention import select_suite_artifacts
+
+    assert select_suite_artifacts(tmp_path, 1) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows tasklist contract")
+def test_070j_c05_windows_good_output_keeps_dead_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Protects the positive Windows tasklist result when the current PID is present."""
+    import shutil
+    import subprocess as child_subprocess
+
+    root = _070j_root(tmp_path)
+    _070j_old(root / "heartbeat-999999999.jsonl")
+    monkeypatch.setattr(shutil, "which", lambda _name: "tasklist")
+    output = f'"python","{os.getpid()}"'
+    monkeypatch.setattr(
+        child_subprocess,
+        "run",
+        lambda *_args, **_kwargs: child_subprocess.CompletedProcess([], 0, output, ""),
+    )
+    from scripts.prune_runtime_retention import select_suite_artifacts
+
+    assert [path.name for path in select_suite_artifacts(tmp_path, 1)] == [
+        "heartbeat-999999999.jsonl"
+    ]
+
+
+def test_070j_c05_posix_doubt_means_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Protects POSIX PermissionError-as-alive and ProcessLookupError-as-dead."""
+    if os.name == "nt":
+        pytest.skip("POSIX os.kill contract")
+    from scripts.prune_runtime_retention import _alive_pids
+
+    def fake_kill(pid: int, _signal: int) -> None:
+        if pid == 1:
+            raise PermissionError(pid)
+        raise ProcessLookupError(pid)
+
+    monkeypatch.setattr(os, "kill", fake_kill)
+    assert _alive_pids({1, 2}) == {1}
+
+
+def test_070j_c06_a_failed_stat_keeps_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Protects preservation when lstat or stat cannot inspect one candidate."""
+    from scripts.prune_runtime_retention import select_suite_artifacts
+
+    root = _070j_root(tmp_path)
+    failed = _070j_old(root / "heartbeat-999999999.jsonl")
+    kept = _070j_old(root / "hang-999999998.txt")
+    original_lstat = Path.lstat
+    original_stat = Path.stat
+
+    def fail_one(path: Path, *args, **kwargs):
+        if path == failed:
+            raise OSError("simulated stat failure")
+        return original_lstat(path, *args, **kwargs)
+
+    def fail_one_stat(path: Path, *args, **kwargs):
+        if path == failed:
+            raise OSError("simulated stat failure")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", fail_one)
+    monkeypatch.setattr(Path, "stat", fail_one_stat)
+    assert select_suite_artifacts(tmp_path, 1) == [kept]
+
+
+def test_070j_c07_the_script_never_deletes_the_family(
+    workspace: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """Protects no-delete behavior for both dry-run and rejected apply requests."""
+    root = workspace / ".agent" / "runtime" / "pytest-safe"
+    root.mkdir(parents=True, exist_ok=True)
+    _070j_old(root / "heartbeat-999999999.jsonl")
+    _070j_old(root / "hang-999999998.txt")
+    before = _070j_disk_snapshot(workspace)
+    assert (
+        run(
+            [
+                "--project-root",
+                str(workspace),
+                "--dry-run",
+                "--heartbeat-days",
+                "7",
+                "--keep-reviews",
+                "0",
+                "--keep-packets",
+                "0",
+                "--keep-observation-baks",
+                "0",
+                "--keep-notification-archives",
+                "0",
+            ]
+        )
+        == 0
+    )
+    assert "heartbeat-999999999.jsonl" in capsys.readouterr().out
+    assert _070j_disk_snapshot(workspace) == before
+    assert (
+        run(
+            [
+                "--project-root",
+                str(workspace),
+                "--apply",
+                "--heartbeat-days",
+                "7",
+                "--keep-reviews",
+                "0",
+                "--keep-packets",
+                "0",
+                "--keep-observation-baks",
+                "0",
+                "--keep-notification-archives",
+                "0",
+            ]
+        )
+        != 0
+    )
+    assert _070j_disk_snapshot(workspace) == before
+
+
+def test_070j_c08_p7_accepts_the_list(tmp_path: Path) -> None:
+    """Protects P7 list format, approved-list verification, and content hashes."""
+    from scripts.flight.p7_common import (
+        ArchiveError,
+        load_approved_list,
+        sha256_file,
+        verify_list_entries,
+    )
+
+    root = _070j_root(tmp_path)
+    first = _070j_old(root / "heartbeat-999999999.jsonl")
+    second = _070j_old(root / "hang-999999998.txt")
+    list_path = tmp_path / "approved.jsonl"
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            str(list_path),
+        )
+        == 0
+    )
+    entries = load_approved_list(list_path, sha256_file(list_path))
+    assert len(entries) == 2
+    assert all(set(entry) == {"rel", "sha256"} for entry in entries)
+    verify_list_entries(entries, root)
+    first.write_text(first.read_text(encoding="utf-8") + "changed", encoding="utf-8")
+    with pytest.raises(ArchiveError):
+        verify_list_entries(entries, root)
+    assert {entry["rel"] for entry in entries} == {first.name, second.name}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--dry-run", "--heartbeat-days", "0"),
+        ("--dry-run", "--heartbeat-days", "-1"),
+        ("--dry-run", "--heartbeat-days", "7", "--heartbeat-list", "inside.jsonl"),
+        ("--dry-run", "--heartbeat-days", "7", "--heartbeat-list", "nested/list.jsonl"),
+        (
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            "nested/../inside.jsonl",
+        ),
+        ("--dry-run", "--heartbeat-list", "outside.jsonl"),
+        ("--apply", "--heartbeat-days", "7", "--heartbeat-list", "outside.jsonl"),
+    ],
+)
+def test_070j_c09_invalid_requests_write_nothing(
+    tmp_path: Path, extra: tuple[str, ...]
+) -> None:
+    """Protects invalid heartbeat requests from writing or deleting anything."""
+    root = _070j_root(tmp_path)
+    (root / "nested").mkdir()
+    args = list(extra)
+    target = tmp_path / "outside.jsonl"
+    if "--heartbeat-list" in args:
+        position = args.index("--heartbeat-list") + 1
+        raw = args[position]
+        if raw in {"inside.jsonl", "nested/list.jsonl", "nested/../inside.jsonl"}:
+            target = root / raw
+        else:
+            target = tmp_path / raw
+        args[position] = str(target)
+    before = _070j_disk_snapshot(tmp_path)
+    assert _070j_cli(root, *args) != 0
+    assert _070j_disk_snapshot(tmp_path) == before
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("days", [0, -1])
+def test_070j_c09_invalid_days_raise_directly(tmp_path: Path, days: int) -> None:
+    """Protects direct selector rejection of zero and negative ages."""
+    from scripts.prune_runtime_retention import select_suite_artifacts
+
+    with pytest.raises(ValueError):
+        select_suite_artifacts(tmp_path, days)
+
+
+def test_070j_c09_an_existing_list_is_not_overwritten(tmp_path: Path) -> None:
+    """Protects an existing approved-list file from overwrite."""
+    root = _070j_root(tmp_path)
+    list_path = tmp_path / "approved.jsonl"
+    list_path.write_bytes(b"keep these bytes\n")
+    before = list_path.read_bytes()
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            str(list_path),
+        )
+        != 0
+    )
+    assert list_path.read_bytes() == before
+
+
+def test_070j_c11_a_failed_notification_removal_still_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Protects propagation of notification removal failures from prune."""
+    import scripts.prune_runtime_retention as mod
+
+    archive = tmp_path / ".agent" / "collaboration" / "archive"
+    archive.mkdir(parents=True)
+    notification = archive / "notifications_test.md"
+    notification.write_text("notification", encoding="utf-8")
+    selection = mod.select_all(tmp_path, {"keep_notification_archives": 0})
+
+    def fail(_path: Path, *_args, **_kwargs) -> None:
+        raise PermissionError("simulated notification removal failure")
+
+    monkeypatch.setattr(Path, "unlink", fail)
+    with pytest.raises(PermissionError):
+        mod.prune(selection, apply=True)
+    assert notification.exists()
+
+
+def test_070j_c13_an_unreadable_candidate_is_left_out_and_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """Protects omission, naming, and nonzero status for an unreadable candidate."""
+    from scripts.flight.p7_common import load_approved_list, sha256_file
+
+    root = _070j_root(tmp_path)
+    unreadable = _070j_old(root / "heartbeat-999999999.jsonl")
+    readable = _070j_old(root / "hang-999999998.txt")
+    list_path = tmp_path / "approved.jsonl"
+    original_open = Path.open
+
+    def fail_one(path: Path, *args, **kwargs):
+        if path == unreadable and args and args[0] == "rb":
+            raise PermissionError("simulated unreadable candidate")
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_one)
+    assert (
+        _070j_cli(
+            root,
+            "--dry-run",
+            "--heartbeat-days",
+            "7",
+            "--heartbeat-list",
+            str(list_path),
+        )
+        != 0
+    )
+    captured = capsys.readouterr()
+    assert unreadable.name in captured.err
+    entries = load_approved_list(list_path, sha256_file(list_path))
+    assert {entry["rel"] for entry in entries} == {readable.name}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
