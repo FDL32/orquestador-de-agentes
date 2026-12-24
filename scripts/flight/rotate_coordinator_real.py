@@ -71,6 +71,7 @@ class RotationRejectedError(ValueError):
 
 
 ACTOR_ROLE_SUPERVISOR = "supervisor"
+REHEARSAL_IN_THREAD = "mcp:00000000-0000-0000-0000-00000000c011"
 _UUID36_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -189,6 +190,46 @@ def _validate_approved_by(value: str, flight_dir: Path) -> str:
     if not order_file.is_file():
         raise RotationRejectedError("--approved-by order source inexistente")
     return value
+
+
+def _require_supervisor_actor(flight_dir: Path, actor: str) -> None:
+    """Require the executing actor to match the flight roster supervisor.
+
+    Before: ``flight_dir`` identifies a flight directory and ``actor`` names
+        the session attempting a rehearsal or phase A rotation.
+    During: read the roster and compare the supervisor session code exactly.
+    After: return only when the roster supervisor matches ``actor``; otherwise
+        raise RotationRejectedError before any rotation artifact is written.
+    """
+    try:
+        roster = W._read_roster(flight_dir / "flight_roster.json")
+    except W.RosterMalformed as exc:
+        raise RotationRejectedError(
+            f"--actor no verificable, supervisora ilegible en el roster: {exc}"
+        ) from exc
+    active_roles = roster.get("active_roles")
+    if not isinstance(active_roles, dict):
+        raise RotationRejectedError(
+            "--actor no verificable, supervisora ilegible en el roster: "
+            "active_roles ausente o no es un mapping"
+        )
+    supervisor = active_roles.get(ACTOR_ROLE_SUPERVISOR)
+    if not isinstance(supervisor, dict):
+        raise RotationRejectedError(
+            "--actor no verificable, supervisora ilegible en el roster: "
+            "active_roles.supervisor ausente o no es un mapping"
+        )
+    code = supervisor.get("session_code")
+    if not isinstance(code, str) or not code:
+        raise RotationRejectedError(
+            "--actor no verificable, supervisora ilegible en el roster: "
+            "active_roles.supervisor.session_code ausente o vacio"
+        )
+    if code != actor:
+        raise RotationRejectedError(
+            f"--actor '{actor}' no coincide con la supervisora del roster "
+            f"'{code}' (active_roles.supervisor.session_code)"
+        )
 
 
 _JOURNAL_STATES = frozenset({"A_DONE", "B_INTENT", "B_DONE", "RB_INTENT", "RB_DONE"})
@@ -1455,25 +1496,29 @@ def _validar_paquete_relevo(fl_dir, args, *, abortar_si_falla):  # noqa: C901
     return True
 
 
-def main():
+def main():  # noqa: C901
     ap = argparse.ArgumentParser()
     ap.add_argument("--motor-root", default=Path(__file__).resolve().parents[2])
     ap.add_argument("--fl-dir", required=True)
     ap.add_argument("--backups-dir", required=True)
-    ap.add_argument("--out-code", default="CO-10")
-    ap.add_argument("--out-thread", default="mcp:faa4a4cd-6d32-4bb1-a936-ee99a5925c39")
-    ap.add_argument("--in-code", default="CO-11")
-    ap.add_argument("--in-thread", default="mcp:00000000-0000-0000-0000-00000000c011")
-    ap.add_argument("--slot", default="coordinadora-11")
-    ap.add_argument("--package", default="diseno/ARRANQUE_CO-11_20261030.md")
+    ap.add_argument("--out-code", required=True, help="codigo del saliente")
+    ap.add_argument("--out-thread", required=True, help="hilo del saliente")
+    ap.add_argument("--in-code", required=True, help="codigo de la entrante")
+    ap.add_argument("--in-thread", required=True, help="hilo de la entrante")
+    ap.add_argument("--slot", required=True, help="slot de la entrante")
+    ap.add_argument(
+        "--package",
+        required=True,
+        help="ARRANQUE de la entrante (absoluto o relativo a --fl-dir)",
+    )
     ap.add_argument("--handoff", default=None)
     ap.add_argument("--scheduled-task-id", default="reset-coordinadora")
     ap.add_argument("--reset-account", default="<cuenta-coordinadora>")
     ap.add_argument("--reset-cache", default="<cache-uso>")
     ap.add_argument(
         "--actor",
-        default="CO-9",
-        help="quien ejecuta el script (la supervisora), no el saliente",
+        required=True,
+        help="quien ejecuta el script: la supervisora del roster de --fl-dir",
     )
     ap.add_argument(
         "--actor-thread",
@@ -1513,6 +1558,8 @@ def main():
     real = Path(a.fl_dir)
     try:
         a.approved_by = _validate_approved_by(a.approved_by, real)
+        if a.rehearsal or a.apply_phase == "A":
+            _require_supervisor_actor(real, a.actor)
     except RotationRejectedError as exc:
         print(str(exc), file=sys.stderr)
         return 3
@@ -1637,7 +1684,7 @@ def main():
         print("FICHEROS REALES INTACTOS:", before == after, after)
         print("tmp", tmp)
         return
-    if a.in_thread.endswith("c011"):
+    if a.in_thread == REHEARSAL_IN_THREAD:
         sys.exit(
             "--in-thread es el marcador de ensayo: pasa el threadId real de la entrante"
         )

@@ -402,12 +402,25 @@ def _run_cli(
 ) -> subprocess.CompletedProcess[str]:
     """Run the delivered module as a real subprocess.
 
-    Before: args contains a complete CLI invocation after the module path.
-    During: executes the module with the current test interpreter.
+    Before: args contains a CLI invocation after the module path.
+    During: injects omitted identity and authority defaults when requested,
+        then executes the module with the current test interpreter.
     After: returns captured stdout, stderr, and the literal process return code.
     """
     cli_args = list(args)
     if inject_defaults:
+        identity_defaults = (
+            ("--out-code", OUT_CODE),
+            ("--out-thread", OUT_THREAD),
+            ("--in-code", IN_CODE),
+            ("--in-thread", IN_THREAD),
+            ("--slot", "coordinadora-11"),
+            ("--package", "diseno/ARRANQUE_CO-11_20261030.md"),
+            ("--actor", "SUP-1"),
+        )
+        for flag, value in identity_defaults:
+            if flag not in cli_args:
+                cli_args.extend([flag, value])
         if "--actor-thread" not in cli_args:
             cli_args.extend(["--actor-thread", "mcp:supervisor-thread"])
         if "--approved-by" not in cli_args:
@@ -2060,3 +2073,284 @@ def test_phase_a_pre_guard_isolates_supervisor_role_from_orquestador(
         module.phase_a(fl_dir, args, backups_dir, "TEST")
 
     assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "--out-code",
+        "--out-thread",
+        "--in-code",
+        "--in-thread",
+        "--slot",
+        "--package",
+        "--actor",
+    ],
+)
+@pytest.mark.parametrize(
+    "mode",
+    [("--rehearsal",), ("--apply-phase", "A"), ("--apply-phase", "B"), ("--rollback",)],
+)
+def test_586a_missing_identity_flag_is_rejected_in_every_mode(
+    tmp_path: Path, missing: str, mode: tuple[str, ...]
+) -> None:
+    """Reject every missing identity flag before opening rotation artifacts.
+
+    Before: a valid isolated flight fixture and a complete CLI identity are
+        available, except for the parameterized flag.
+    During: invoke each supported mode with exactly one identity flag removed.
+    After: argparse returns rc 2, names only that flag, and leaves files and
+        the backups directory untouched.
+    """
+    fl_dir = _make_fixtures(tmp_path)
+    backups_dir = tmp_path / "backups"
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+    args = [
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(backups_dir),
+        "--actor-thread",
+        "mcp:supervisor-thread",
+        "--approved-by",
+        "order:fixture#anchor",
+        "--out-code",
+        OUT_CODE,
+        "--out-thread",
+        OUT_THREAD,
+        "--in-code",
+        IN_CODE,
+        "--in-thread",
+        IN_THREAD,
+        "--slot",
+        "coordinadora-11",
+        "--package",
+        "diseno/ARRANQUE_CO-11_20261030.md",
+        "--actor",
+        "SUP-1",
+        *mode,
+    ]
+    index = args.index(missing)
+    del args[index : index + 2]
+
+    result = _run_cli(*args, inject_defaults=False)
+
+    assert result.returncode == 2
+    required = result.stderr.split("the following arguments are required: ", 1)[1]
+    required = required.splitlines()[0]
+    assert {item.strip() for item in required.split(",")} == {missing}
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+    assert not backups_dir.exists()
+
+
+@pytest.mark.parametrize("mode", [("--rehearsal",), ("--apply-phase", "A")])
+def test_586a_actor_other_than_supervisor_is_rejected_without_writing(
+    tmp_path: Path, mode: tuple[str, ...]
+) -> None:
+    """Reject an actor that is not the supervisor recorded in the roster.
+
+    Before: a valid fixture identifies SUP-1 as its active supervisor.
+    During: run rehearsal or phase A as the outgoing coordinator.
+    After: rc 3 identifies both session codes and no flight or backup artifact
+        changes.
+    """
+    fl_dir = _make_fixtures(tmp_path)
+    backups_dir = tmp_path / "backups"
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(backups_dir),
+        "--actor",
+        OUT_CODE,
+        "--in-thread",
+        REAL_IN_THREAD,
+        *mode,
+    )
+
+    assert result.returncode == 3
+    assert "'CO-10'" in result.stderr
+    assert "'SUP-1'" in result.stderr
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+    assert not backups_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "form, fixture_kwargs",
+    [
+        ("sin-supervisor", {"omit_supervisor": True}),
+        ("supervisor-no-dict", {"supervisor_override": "no-es-un-dict"}),
+        (
+            "session-code-vacio",
+            {
+                "supervisor_override": {
+                    "threadId": "mcp:supervisor-thread",
+                    "session_code": "",
+                }
+            },
+        ),
+        ("roster-roto", {}),
+    ],
+)
+@pytest.mark.parametrize("mode", [("--rehearsal",), ("--apply-phase", "A")])
+def test_586a_unreadable_supervisor_is_rejected_without_writing(
+    tmp_path: Path,
+    form: str,
+    fixture_kwargs: dict[str, object],
+    mode: tuple[str, ...],
+) -> None:
+    """Reject missing or malformed supervisor roster data without writes.
+
+    Before: the fixture uses one parameterized unreadable supervisor shape.
+    During: optionally corrupt the roster and run rehearsal or phase A.
+    After: rc 3 reports an illegible supervisor and preserves all flight bytes
+        and the absent backups directory.
+    """
+    fl_dir = _make_fixtures(tmp_path, **fixture_kwargs)
+    if form == "roster-roto":
+        (fl_dir / "flight_roster.json").write_bytes(b"{")
+    backups_dir = tmp_path / "backups"
+    before = {name: (fl_dir / name).read_bytes() for name in FILES}
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(backups_dir),
+        "--in-thread",
+        REAL_IN_THREAD,
+        *mode,
+    )
+
+    assert result.returncode == 3
+    assert "supervisora ilegible" in result.stderr
+    assert {name: (fl_dir / name).read_bytes() for name in FILES} == before
+    assert not backups_dir.exists()
+
+
+def test_586a_rehearsal_ledger_is_signed_by_the_roster_supervisor(
+    tmp_path: Path,
+) -> None:
+    """Record every rehearsal ledger entry under the roster supervisor code.
+
+    Before: the isolated fixture names SUP-7 as its supervisor.
+    During: execute the rehearsal with actor SUP-7 and inspect its temporary
+        copied flight ledger.
+    After: the rehearsal succeeds and every ledger entry is signed by SUP-7.
+    """
+    fl_dir = _make_fixtures(
+        tmp_path,
+        supervisor_override={
+            "threadId": "mcp:supervisor-thread",
+            "session_code": "SUP-7",
+            "since": "2026-10-28T10:00:00+00:00",
+            "set_by": "fixture",
+            "predecessor_threadId": None,
+            "version": 1,
+            "status": "active",
+            "approved_by": "fixture",
+        },
+    )
+    registry_path = fl_dir / "session_registry.json"
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    supervisor_session = next(
+        session for session in registry["sessions"] if session["code"] == "SUP-1"
+    )
+    supervisor_session["code"] = "SUP-7"
+    _write_json(registry_path, registry)
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(tmp_path / "backups"),
+        "--actor",
+        "SUP-7",
+        "--rehearsal",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    tmp_line = next(
+        line for line in result.stdout.splitlines() if line.startswith("tmp ")
+    )
+    rehearsal_dir = Path(tmp_line[4:].strip())
+    entries = [
+        json.loads(line)
+        for line in (rehearsal_dir / "fl" / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line
+    ]
+    assert entries
+    assert {entry["by"] for entry in entries} == {"SUP-7"}
+
+
+@pytest.mark.parametrize(
+    "mode", [("--apply-phase", "A"), ("--apply-phase", "B"), ("--rollback",)]
+)
+def test_586a_rehearsal_marker_is_rejected_outside_rehearsal(
+    tmp_path: Path, mode: tuple[str, ...]
+) -> None:
+    """Reject the exact rehearsal marker in live modes.
+
+    Before: a valid fixture is ready with the rehearsal marker as in-thread.
+    During: invoke phase A, phase B, or rollback.
+    After: every live mode returns rc 1 with the rehearsal-marker diagnostic.
+    """
+    fl_dir = _make_fixtures(tmp_path)
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(tmp_path / "backups"),
+        "--in-thread",
+        IN_THREAD,
+        *mode,
+    )
+
+    assert result.returncode == 1
+    assert "es el marcador de ensayo" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "mode", [("--apply-phase", "A"), ("--apply-phase", "B"), ("--rollback",)]
+)
+def test_586a_real_thread_ending_in_c011_is_not_the_marker(
+    tmp_path: Path, mode: tuple[str, ...]
+) -> None:
+    """Allow a real thread ending in c011 past the marker check.
+
+    Before: a valid fixture is ready with a distinct real thread ending in
+        c011.
+    During: invoke phase A, phase B, or rollback with that thread identity.
+    After: the marker diagnostic is absent; phase A reaches parity output and
+        later modes reach their journal validation.
+    """
+    fl_dir = _make_fixtures(tmp_path)
+    result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(tmp_path / "backups"),
+        "--in-thread",
+        "mcp:11111111-2222-3333-4444-55555555c011",
+        *mode,
+    )
+
+    output = result.stdout + result.stderr
+    assert "es el marcador de ensayo" not in output
+    if mode == ("--apply-phase", "A"):
+        assert "PARIDAD ARRANQUE:" in result.stdout
+    else:
+        assert "journal de relevo ausente" in result.stderr
