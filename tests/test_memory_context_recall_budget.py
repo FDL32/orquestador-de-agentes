@@ -445,6 +445,8 @@ def test_057b_cli_anchors_the_same_root_as_the_hook(tmp_path, monkeypatch, capsy
     MUTACION ALCANZABLE: quitar el anclaje del CLI -> el id del workspace deja
     de resolverse desde el motor y el rc vuelve a 1.
     """
+    import bus.memory_loader as ml
+    import runtime.project_root as pr
     import scripts.memory_context as memory_context
 
     motor = tmp_path / "motor"
@@ -495,6 +497,11 @@ def test_057b_cli_anchors_the_same_root_as_the_hook(tmp_path, monkeypatch, capsy
     # aislado -- un state-leak clasico, y de los caros: el sintoma aparece en un
     # fichero que no toque.
     monkeypatch.setattr(memory_context, "_MOTOR_ROOT", motor)
+    # Keep the loader aligned with the root resolved by the test on each call.
+    # This avoids a stale function captured before the project root patch.
+    monkeypatch.setattr(
+        ml, "get_agent_dir", lambda: pr.resolve_project_root.__wrapped__() / ".agent"
+    )
     monkeypatch.setattr(
         "sys.argv", ["memory_context.py", "--recall", "--id", "obs-solo-workspace"]
     )

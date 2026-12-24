@@ -12,6 +12,8 @@ Tests cover:
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +21,29 @@ import pytest
 from runtime.project_root import (
     clear_cache,
 )
+
+
+@contextmanager
+def _restored_project_root_module() -> Iterator[None]:
+    """Before: Snapshot module state; During: allow changes; After: restore and clear caches."""
+    import runtime.project_root as pr
+
+    snapshot = dict(vars(pr))
+    try:
+        yield
+    finally:
+        namespace = vars(pr)
+        for name in set(namespace) - set(snapshot):
+            del namespace[name]
+        namespace.update(snapshot)
+        pr.clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def _restore_project_root_module() -> Iterator[None]:
+    """Before: Capture module state; During: isolate the test; After: restore and clear caches."""
+    with _restored_project_root_module():
+        yield
 
 
 class TestResolveProjectRoot:
@@ -303,3 +328,34 @@ class TestMangledRootGuard:
         with patch.dict(os.environ, {"AGENT_PROJECT_ROOT": str(clean)}):
             assert pr.resolve_project_root() == clean
         clear_cache()
+
+
+class TestModuleRestore:
+    """Before: Observe module state; During: reload and mutate it; After: verify restoration."""
+
+    def test_reload_is_undone_and_cache_cleared(
+        self, request: pytest.FixtureRequest
+    ) -> None:
+        """Before: Keep original functions; During: reload and mutate; After: restore state and caches."""
+        import importlib
+
+        import runtime.project_root as pr
+
+        assert "_restore_project_root_module" in request.fixturenames
+        original_resolve = pr.resolve_project_root
+        original_agent_dir = pr.get_agent_dir
+
+        with _restored_project_root_module():
+            # Fill the cache of the ORIGINAL functions before reloading.
+            original_agent_dir()
+            assert original_resolve.cache_info().currsize == 1
+            importlib.reload(pr)
+            assert pr.resolve_project_root is not original_resolve
+            assert pr.get_agent_dir is not original_agent_dir
+            vars(pr)["_added_inside_context"] = True
+
+        assert pr.resolve_project_root is original_resolve
+        assert pr.get_agent_dir is original_agent_dir
+        assert "_added_inside_context" not in vars(pr)
+        assert original_resolve.cache_info().currsize == 0
+        assert original_agent_dir.cache_info().currsize == 0

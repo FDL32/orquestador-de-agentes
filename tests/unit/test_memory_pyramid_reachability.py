@@ -77,7 +77,7 @@ def pyramid_fixture(
         encoding="utf-8",
     )
     monkeypatch.setenv("AGENT_PROJECT_ROOT", str(root))
-    monkeypatch.setattr(memory_loader, "_recallable_observations", lambda: entries)
+    monkeypatch.setattr(memory_loader, "get_agent_dir", lambda: root / ".agent")
     return root, entries
 
 
@@ -109,7 +109,7 @@ def _listed_ids(output: str) -> set[str]:
 
 
 def test_d01_families_partition_counts_equal_universe(pyramid_fixture) -> None:
-    root, _ = pyramid_fixture
+    root, entries = pyramid_fixture
     result = _run_cli(root, "--families")
     assert result.returncode == 0, result.stderr
     counts = {
@@ -119,7 +119,7 @@ def test_d01_families_partition_counts_equal_universe(pyramid_fixture) -> None:
         and ":" in line
         and line.split(":", 1)[1].lstrip()[:1].isdigit()
     }
-    assert sum(counts.values()) == len(vigent_universe())
+    assert sum(counts.values()) == len(vigent_universe()) == len(entries)
     assert all(domain in counts for domain in sorted(VALID_DOMAINS))
     assert counts["sin-dominio"] == 1
 
