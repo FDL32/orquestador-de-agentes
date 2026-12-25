@@ -604,19 +604,38 @@ def review_level_gate(classification: Classification) -> tuple[bool, dict[str, o
     }
 
 
-def check_pilares_views(motor_root: Path) -> tuple[int, list[str]]:
-    """Comprueba que las vistas del canon de pilares estan frescas antes de integrar (WOT-2026-219b)."""
-    canon_path = motor_root / ".agent" / "rules" / "common" / "vuelo_pilares.md"
+PILARES_CANON_REL = Path(".agent/rules/common/vuelo_pilares.md")
+_PILARES_VIEWS_FAILURE = (
+    "FAIL vistas de pilares no frescas o ausentes. Ejecutar `python "
+    "scripts/flight/check_pilares_views_fresh.py --generate` sobre el HEAD del "
+    "motor no basta; rebasa el candidato sobre HEAD, regenera ahi las vistas, "
+    "commitealas, repite el bucle de lentes sobre el nuevo tip y reintenta."
+)
+
+
+def check_pilares_views(
+    tree: Path, canon_required: bool = False
+) -> tuple[int, list[str]]:
+    """Comprueba la frescura de las vistas del canon en el arbol juzgado.
+
+    Before: ``tree`` es el checkout cuyo estado se va a integrar; ``canon_required``
+        indica si el motor de origen tenia canon y por tanto exige encontrarlo.
+    During: importa perezosamente el verificador y lo ejecuta sobre ``tree``.
+        El generador que juzga es el del checkout desde el que corre el wrapper,
+        no el de ``tree``.
+    After: devuelve rc 0 si no hay canon opcional o si las vistas son frescas,
+        rc 1 para ausencia o desfase exigible y rc 2 si no puede verificar.
+    """
+    canon_path = tree / PILARES_CANON_REL
     if not canon_path.exists():
+        if canon_required:
+            return 1, [_PILARES_VIEWS_FAILURE]
         return 0, []
     try:
         from scripts.flight.check_pilares_views_fresh import verify_views_fresh
 
-        if not verify_views_fresh(project_root=motor_root):
-            return 1, [
-                "FAIL vistas de pilares no frescas o ausentes en motor. "
-                "Ejecuta `python scripts/flight/check_pilares_views_fresh.py --generate` antes de integrar."
-            ]
+        if not verify_views_fresh(project_root=tree):
+            return 1, [_PILARES_VIEWS_FAILURE]
         return 0, []
     except Exception as exc:
         return 2, [f"NO VERIFICABLE error comprobando vistas de pilares: {exc}"]
@@ -789,7 +808,7 @@ def _pytest_turn(motor_root: Path, tmp_path: Path):
                 setattr(runner, name, value)
 
 
-def _ticket_window_focales_gate(
+def _ticket_window_focales_gate(  # noqa: C901
     motor_root: Path,
     mode: str,
     head: str,
@@ -806,17 +825,19 @@ def _ticket_window_focales_gate(
     During: derives changed/deleted paths for the ticket window with
         `suite_preflight._diff_files` and builds a short-path detached
         checkout of the tree the merge/cherry-pick WOULD produce (never
-        `motor_root`'s live HEAD); runs `derive_and_run_ticket_focales` there
+        `motor_root`'s live HEAD); checks pillar-view freshness there and then
+        runs `derive_and_run_ticket_focales` there
         with project and pytest selection variables stripped from the subprocess
         environment and the resultant tree's ``.agent`` first on ``PYTHONPATH``,
         acquiring the shared pytest turn with a separate 3600-second wait
         ceiling. All output inside the gate goes to stderr.
     After: rc 0 ("0 focales derivados" or all green); rc 1 FAIL naming the red
-        candidate or the cherry-pick preview conflict, no merge/recibo; rc 2
-        NO VERIFICABLE for an illegible mandatory source, a
-        timeout/command_too_long execution, a turn refusal or a checkout
-        failure, no merge/recibo. The temp worktree is always removed; a
-        removal failure adds an exact warning line.
+        candidate, the cherry-pick preview conflict, or stale/missing pillar
+        views (or a missing canon) in the resultant tree, without running
+        focales; rc 2 NO VERIFICABLE for an error checking those views, an
+        illegible mandatory source, a timeout/command_too_long execution, a
+        turn refusal or a checkout failure, no merge/recibo. The temp worktree
+        is always removed; a removal failure adds an exact warning line.
     """
     base_for_diff = merge_base if mode == "cherry-pick" else head
     changed = _diff_files(motor_root, base_for_diff, cand)
@@ -830,6 +851,14 @@ def _ticket_window_focales_gate(
     result_rc = 2
     result_lines: list[str] = []
     try:
+        views_rc, views_lines = check_pilares_views(
+            tmp_path, canon_required=(motor_root / PILARES_CANON_REL).exists()
+        )
+        if views_rc != 0:
+            result_rc = views_rc
+            result_lines = [*views_lines]
+            # El finally anade avisos de retirada a esta misma lista devuelta.
+            return result_rc, result_lines
         env = focal_gate_env(tmp_path)
         with contextlib.redirect_stdout(sys.stderr):
             result = derive_and_run_ticket_focales(
@@ -994,7 +1023,7 @@ def integrate(  # noqa: C901
     Before: ver el docstring del modulo. `candidate` es un ref/SHA que resuelve en `motor_root`.
     During: preflight -> linea de objetivo (ventana `HEAD..candidato`, la ventana
         `merge-base..candidato` en cherry-pick, o la historia del candidato en
-        `--attest`) -> tip == candidato -> audit -> citas -> focales -> aplicacion.
+        `--attest`) -> tip == candidato -> audit -> citas -> vistas -> focales -> aplicacion.
         En `--attest`, las citas solo anaden avisos y no bloquean.
     After: `(rc, lineas)`; la primera linea es el contrato. rc 0/1/2 como el modulo.
     """
@@ -1065,9 +1094,6 @@ def integrate(  # noqa: C901
         )
         if family_rc != 0:
             return family_rc, _append_equivalence_lines(family_lines, veredictos)
-        views_rc, views_lines = check_pilares_views(motor_root)
-        if views_rc != 0:
-            return views_rc, _append_equivalence_lines(views_lines, veredictos)
     classification = None
     mode = "cherry-pick" if cherry_pick else "integrate"
     citation_lines: list[str] = []

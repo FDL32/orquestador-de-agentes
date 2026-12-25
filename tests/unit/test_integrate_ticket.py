@@ -229,6 +229,9 @@ def _world(
     motor = tmp_path / "motor"
     motor.mkdir()
     _git(motor, "init", "-q")
+    # La vista guarda el digest de los BYTES del canon y el checkout temporal debe
+    # reproducirlos en cualquier plataforma.
+    _git(motor, "config", "core.autocrlf", "false")
     _git(motor, "config", "user.email", "t@e.com")
     _git(motor, "config", "user.name", "T")
     initial = "# vuelo"
@@ -2904,3 +2907,344 @@ def test_200b_g08_r1_sin_modelos_conserva_la_comparacion_por_familia():
     assert any("SIN_MODELO" in line for line in violations)
     assert not any("QWEN" in line for line in violations)
     assert it.family_unverifiable("codex", "claude", lenses) == []
+
+
+def _545_set_tip(w: World, sha: str) -> None:
+    """Before: a candidate tip changed; During: refresh family evidence; After: tip and evidence agree."""
+    w.tip = sha
+    _write_family_evidence(
+        w.destino,
+        sha,
+        [("nan_api", "deepseek-v4-flash"), ("kilo", "nan/glm5.3-flash")],
+    )
+
+
+def _545_commit_document(
+    repo: Path, relative: str, content: str, message: str | None = None
+) -> str:
+    """Before: ``relative`` is a document path; During: commit it with a ticket subject; After: return its SHA."""
+    return _commit(repo, relative, content, message or f"{TICKET}: {relative}")
+
+
+def _545_regenerate(repo: Path, message: str | None = None, amend: bool = False) -> str:
+    """Before: the canon document is tracked; During: regenerate and commit all views; After: return the new tip."""
+    from scripts.flight.check_pilares_views_fresh import generate_views_and_indices
+
+    generate_views_and_indices(
+        repo / it.PILARES_CANON_REL,
+        repo / "prompts" / "vuelo_pilares_views",
+        project_root=repo,
+    )
+    _git(repo, "add", "--", "prompts/vuelo_pilares_views")
+    if amend:
+        _git(repo, "commit", "-q", "--amend", "--no-edit")
+    else:
+        _git(repo, "commit", "-q", "-m", message or f"{TICKET}: regenera vistas")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _545_freshness(repo: Path) -> int:
+    """Before: ``repo`` has a canon or not; During: run the freshness checker; After: return only its rc."""
+    from scripts.flight.check_pilares_views_fresh import run_pilares_views_fresh_check
+
+    return run_pilares_views_fresh_check(project_root=repo)[0]
+
+
+def _545_assert_rejection(
+    w: World, rc: int, lines: list[str], head_before: str
+) -> None:
+    """Before: an integration was rejected; During: check the shared refusal contract; After: no state changed."""
+    assert rc == 1, lines
+    assert "vistas de pilares no frescas o ausentes" in lines[0]
+    joined = "\n".join(lines)
+    assert "no basta" in joined
+    assert "rebasa" in joined
+    assert "regenera" in joined
+    assert _git(w.motor, "rev-parse", "HEAD") == head_before
+    receipts = w.destino / it.RECEIPTS_REL
+    assert not receipts.exists() or not any(receipts.glob("*.json"))
+    assert _git(w.motor, "status", "--porcelain") == ""
+
+
+def test_545_ff_rejects_document_without_regenerated_views(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: the candidate adds an activity document without new views.
+
+    During: reject it, then regenerate on the candidate and integrate again.
+    After: only the regenerated candidate runs focales and receives a receipt.
+    """
+    w = _world(tmp_path)
+    _545_set_tip(w, _545_commit_document(w.cand, "docs/protocol/nuevo.md", "# nuevo\n"))
+    focal_calls: list[object] = []
+    real_focales = it.derive_and_run_ticket_focales
+
+    def spy_focales(*args, **kwargs):
+        focal_calls.append(None)
+        return real_focales(*args, **kwargs)
+
+    monkeypatch.setattr(it, "derive_and_run_ticket_focales", spy_focales)
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    _545_assert_rejection(w, rc, lines, head_before)
+    assert focal_calls == []
+
+    _545_set_tip(w, _545_regenerate(w.cand))
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 0, lines
+    assert _git(w.motor, "rev-parse", "HEAD") == w.tip
+    assert it.receipt_path(w.destino, w.tip).is_file()
+    assert len(list((w.destino / it.RECEIPTS_REL).glob("*.json"))) == 1
+    assert _545_freshness(w.motor) == 0
+    assert len(focal_calls) == 1
+
+
+def test_545_cherry_pick_rejects_when_only_the_resultant_tree_is_stale(
+    tmp_path: Path,
+) -> None:
+    """Before: each branch has fresh views for its own activity universe.
+
+    During: preview their cherry-pick result, which contains both documents.
+    After: the resultant tree is rejected before focales or application.
+    """
+    w = _non_ff_world(tmp_path)
+    _545_commit_document(
+        w.motor,
+        "docs/protocol/vuelo.md",
+        "# vuelo\n",
+        message="vuelo: documento",
+    )
+    _545_regenerate(w.motor, message="vuelo: regenera vistas", amend=True)
+    _545_commit_document(w.cand, "docs/protocol/nuevo.md", "# nuevo\n")
+    _545_set_tip(w, _545_regenerate(w.cand, amend=True))
+    assert _545_freshness(w.cand) == 0
+    assert _545_freshness(w.motor) == 0
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor, cherry_pick=True)
+    _545_assert_rejection(w, rc, lines, head_before)
+
+
+def test_545_cherry_pick_accepts_stale_tip_when_the_resultant_tree_is_fresh(
+    tmp_path: Path,
+) -> None:
+    """Before: the candidate starts stale because the base has an activity document.
+
+    During: regenerate views only on the flight branch and preview the cherry-pick.
+    After: the resultant tree stays fresh and integrates successfully.
+    """
+    w = _non_ff_world(
+        tmp_path,
+        extra_base_files={"docs/protocol/base.md": "# base\n"},
+        candidate_change=("src/c.py", "x = 3\n", f"{TICKET}: src change"),
+    )
+    _545_regenerate(w.motor, message="vuelo: regenera vistas")
+    assert _545_freshness(w.cand) == 1
+    assert _545_freshness(w.motor) == 0
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor, cherry_pick=True)
+    assert rc == 0, lines
+    head_after = _git(w.motor, "rev-parse", "HEAD")
+    assert head_after != head_before
+    assert it.receipt_path(w.destino, head_after).is_file()
+    assert len(list((w.destino / it.RECEIPTS_REL).glob("*.json"))) == 1
+    assert _545_freshness(w.motor) == 0
+
+
+def test_545_ff_accepts_document_outside_the_activity_universe(tmp_path: Path) -> None:
+    """Before: the candidate adds a document outside the declared activity universe.
+
+    During: integrate it through the resultant-tree gate without regeneration.
+    After: the merge succeeds and the resulting views remain fresh.
+    """
+    w = _world(tmp_path)
+    _545_set_tip(w, _545_commit_document(w.cand, "docs/otro.md", "# otro\n"))
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 0, lines
+    assert _git(w.motor, "rev-parse", "HEAD") == w.tip
+    assert it.receipt_path(w.destino, w.tip).is_file()
+    assert len(list((w.destino / it.RECEIPTS_REL).glob("*.json"))) == 1
+    assert _545_freshness(w.motor) == 0
+
+
+@pytest.mark.parametrize("case", ["exito", "rechazo", "excepcion"])
+def test_545_no_worktree_is_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Before: integration may succeed, reject stale views or become unverifiable.
+
+    During: spy on the real resultant checkout and exercise the selected case.
+    After: exactly one temporary checkout was removed and Git's worktree list is unchanged.
+    """
+    w = _world(tmp_path, stale_views=case == "rechazo")
+    before = [
+        line
+        for line in _git(w.motor, "worktree", "list", "--porcelain").splitlines()
+        if line.startswith("worktree ")
+    ]
+    seen: list[Path] = []
+    real_checkout = it._resultant_tree_checkout
+
+    def spy_checkout(*args):
+        result = real_checkout(*args)
+        if result[0] is not None:
+            seen.append(result[0])
+        return result
+
+    monkeypatch.setattr(it, "_resultant_tree_checkout", spy_checkout)
+    if case == "excepcion":
+        from scripts.flight import check_pilares_views_fresh
+
+        verify_calls: list[object] = []
+
+        def fail_verify(*args, **kwargs):
+            verify_calls.append(None)
+            raise RuntimeError("prueba")
+
+        monkeypatch.setattr(
+            check_pilares_views_fresh, "verify_views_fresh", fail_verify
+        )
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert rc == 2
+        assert lines[0].startswith("NO VERIFICABLE")
+        assert len(verify_calls) >= 1
+        assert _git(w.motor, "rev-parse", "HEAD") == w.base
+        assert not it.receipt_path(w.destino, w.tip).exists()
+    else:
+        rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+        assert rc == (1 if case == "rechazo" else 0), lines
+        if case == "exito":
+            assert len(list((w.destino / it.RECEIPTS_REL).glob("*.json"))) == 1
+    assert len(seen) == 1
+    assert all(not path.exists() for path in seen)
+    after = [
+        line
+        for line in _git(w.motor, "worktree", "list", "--porcelain").splitlines()
+        if line.startswith("worktree ")
+    ]
+    assert after == before
+
+
+def test_545_rejection_keeps_the_removal_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: a resultant checkout will reject stale views.
+
+    During: make its real removal return an additional warning.
+    After: the view failure stays first and the removal warning is preserved.
+    """
+    w = _world(tmp_path, stale_views=True)
+    real_remove = it._remove_resultant_tree
+
+    def remove_with_warning(motor_root, tmp_path):
+        real_remove(motor_root, tmp_path)
+        return ["AVISO checkout temporal no retirado: juguete"]
+
+    monkeypatch.setattr(it, "_remove_resultant_tree", remove_with_warning)
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 1
+    assert "vistas de pilares no frescas o ausentes" in lines[0]
+    assert "AVISO checkout temporal no retirado: juguete" in lines
+
+
+@pytest.mark.parametrize("operation", ["borrado", "movido"])
+def test_545_candidate_without_canon_is_rejected(
+    tmp_path: Path, operation: str
+) -> None:
+    """Before: the candidate removes or moves the canon while the motor still has it.
+
+    During: integrate through the resultant tree with canon_required enabled.
+    After: the candidate is rejected without changing the motor.
+    """
+    w = _world(tmp_path)
+    canon = str(it.PILARES_CANON_REL)
+    if operation == "borrado":
+        _git(w.cand, "rm", "-q", "--", canon)
+        message = f"{TICKET}: borra canon"
+    else:
+        _git(w.cand, "mv", "--", canon, "docs/canon_movido.md")
+        message = f"{TICKET}: mueve canon"
+    _git(w.cand, "commit", "-q", "-m", message)
+    _545_set_tip(w, _git(w.cand, "rev-parse", "HEAD"))
+    head_before = _git(w.motor, "rev-parse", "HEAD")
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    _545_assert_rejection(w, rc, lines, head_before)
+
+
+def test_545_gate_without_canon_on_both_sides_is_green(tmp_path: Path) -> None:
+    """Before: a toy repository has no canon and has an empty producer registry.
+
+    During: run the focales gate directly on a real candidate worktree.
+    After: the optional canon is skipped and the repository HEAD is untouched.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "core.autocrlf", "false")
+    _git(repo, "config", "user.email", "t@e.com")
+    _git(repo, "config", "user.name", "T")
+    _commit(repo, "README.md", "# toy\n", "init")
+    _commit(
+        repo,
+        ".agent/config/producer_registry.yaml",
+        "productores: []\n",
+        "registry vacio",
+    )
+    cand = tmp_path / "cand"
+    _git(repo, "worktree", "add", "-q", "-b", "candidate", str(cand))
+    candidate_sha = _545_commit_document(cand, "src/a.py", "x = 1\n")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    rc, lines = it._ticket_window_focales_gate(
+        repo, "integrate", head, candidate_sha, None
+    )
+    assert rc == 0, lines
+    assert _git(repo, "rev-parse", "HEAD") == head
+
+
+def test_545_attest_and_check_family_skip_the_views(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: the motor has stale views but valid family evidence.
+
+    During: run check-family, normal integration and then attest while counting freshness checks.
+    After: only normal integration checks views; check-family and attest do not.
+    """
+    w = _world(tmp_path, stale_views=True)
+    from scripts.flight import check_pilares_views_fresh
+
+    real_verify = check_pilares_views_fresh.verify_views_fresh
+    verify_calls: list[object] = []
+
+    def spy_verify(*args, **kwargs):
+        verify_calls.append(None)
+        return real_verify(*args, **kwargs)
+
+    monkeypatch.setattr(check_pilares_views_fresh, "verify_views_fresh", spy_verify)
+    rc = it.main(
+        [
+            "--ticket",
+            TICKET,
+            "--candidate",
+            "candidate",
+            "--project-root",
+            str(w.destino),
+            "--motor-root",
+            str(w.motor),
+            "--check-family",
+        ]
+    )
+    assert rc == 0
+    assert verify_calls == []
+
+    rc, lines = it.integrate(TICKET, "candidate", w.destino, w.motor)
+    assert rc == 1, lines
+    assert len(verify_calls) >= 1
+    calls_after_integrate = len(verify_calls)
+
+    _git(w.motor, "merge", "--ff-only", "candidate")
+    rc, lines = it.integrate(TICKET, w.tip, w.destino, w.motor, attest=True)
+    assert rc == 0, lines
+    assert len(verify_calls) == calls_after_integrate
