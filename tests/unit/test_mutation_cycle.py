@@ -23,6 +23,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPTS_DIR = PROJECT_ROOT / "scripts"
@@ -499,3 +501,169 @@ def test_040l_m10_a_command_that_does_not_start_still_returns_127(
 
     assert rc == 127
     assert module.read_bytes() == good
+
+
+def test_592a_d01_successful_cycle_clears_the_mutant_pyc(tmp_path):
+    """Un ciclo exitoso limpia el bytecode mutante antes de importar el bueno."""
+    module, good, mutant = _040l_prepare_module(tmp_path)
+    command_code = (
+        "import os, subprocess, sys; "
+        "from pathlib import Path; "
+        f"Path('m.py').write_bytes({mutant!r}); "
+        f"os.utime('m.py', ({_040L_FIXED_MTIME}, {_040L_FIXED_MTIME})); "
+        "result = subprocess.run([sys.executable, '-c', 'import m; print(m.f(2, 1))'], "
+        "capture_output=True, text=True, check=True); "
+        "Path('o.txt').write_text(result.stdout, encoding='ascii')"
+    )
+
+    result = _040l_cli(tmp_path, ["m.py"], [sys.executable, "-c", command_code])
+
+    assert result.returncode == 0
+    assert (tmp_path / "o.txt").read_text(encoding="ascii").strip() == "False"
+    assert module.read_bytes() == good
+    os.utime(module, (_040L_FIXED_MTIME, _040L_FIXED_MTIME))
+    assert _040l_import_value(tmp_path) == "True"
+
+
+def test_592a_d02_restore_failure_still_purges_after_restore(tmp_path):
+    """Si restore falla en la segunda ruta, la primera queda con el bueno y sin pyc."""
+    module, good, mutant = _040l_prepare_module(tmp_path)
+    other = tmp_path / "z.py"
+    other.write_bytes(b"value = 1\n")
+    command_code = (
+        "import os, subprocess, sys; "
+        "from pathlib import Path; "
+        f"Path('m.py').write_bytes({mutant!r}); "
+        f"os.utime('m.py', ({_040L_FIXED_MTIME}, {_040L_FIXED_MTIME})); "
+        "result = subprocess.run([sys.executable, '-c', 'import m; print(m.f(2, 1))'], "
+        "capture_output=True, text=True, check=True); "
+        "Path('o.txt').write_text(result.stdout, encoding='ascii'); "
+        "Path('z.py').unlink(); Path('z.py').mkdir()"
+    )
+
+    result = _040l_cli(tmp_path, ["m.py", "z.py"], [sys.executable, "-c", command_code])
+
+    assert result.returncode == 126
+    assert (tmp_path / "o.txt").read_text(encoding="ascii").strip() == "False"
+    assert module.read_bytes() == good
+    os.utime(module, (_040L_FIXED_MTIME, _040L_FIXED_MTIME))
+    assert _040l_import_value(tmp_path) == "True"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["absolute", "overlap", "parent_alias"],
+    ids=["absolute", "overlap", "parent_alias"],
+)
+def test_592a_d03_overlapping_protected_paths_do_not_warn(tmp_path, case):
+    """Las rutas solapadas no generan avisos al borrar dos veces el mismo pyc."""
+    module = tmp_path / "a.py"
+    sibling = tmp_path / "a.b.py"
+    module.write_bytes(b"value = 1\n")
+    sibling.write_bytes(b"value = 2\n")
+    (tmp_path / "sub").mkdir()
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    own_pyc = cache / "a.cpython-399.pyc"
+    sibling_pyc = cache / "a.b.cpython-399.pyc"
+    own_pyc.write_bytes(b"pyc")
+    sibling_pyc.write_bytes(b"pyc")
+    protected = {
+        "absolute": ["a.py", str(module.absolute())],
+        "overlap": ["a.py", "a.b.py"],
+        "parent_alias": ["a.py", "sub/../a.py"],
+    }[case]
+
+    result = _040l_cli(tmp_path, protected, _040l_noop_command())
+
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert not own_pyc.exists()
+
+
+def test_592a_d04_listing_permission_failure_is_reported(monkeypatch, tmp_path, capsys):
+    """Un fallo de listado se avisa, no escapa, y conserva el pyc."""
+    from mutation_cycle import purge_pyc
+
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    module, _, _ = _040l_prepare_module(tmp_path)
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    pyc = cache / "m.cpython-399.pyc"
+    pyc.write_bytes(b"pyc")
+    original_listdir = os.listdir
+    original_scandir = os.scandir
+
+    def blocked_listdir(path):
+        if Path(path) == cache:
+            raise PermissionError("denegado")
+        return original_listdir(path)
+
+    def blocked_scandir(path):
+        if Path(path) == cache:
+            raise PermissionError("denegado")
+        return original_scandir(path)
+
+    monkeypatch.setattr(os, "listdir", blocked_listdir)
+    monkeypatch.setattr(os, "scandir", blocked_scandir)
+    purge_pyc([module])
+
+    err = capsys.readouterr().err
+    assert str(cache) in err
+    assert "el resultado puede no valer" in err
+    assert pyc.exists()
+
+
+def test_592a_d05_missing_or_file_cache_is_silent(tmp_path):
+    """Una cache ausente o sustituida por fichero no produce error ni aviso."""
+    module, _, _ = _040l_prepare_module(tmp_path)
+
+    missing = _040l_cli(tmp_path, ["m.py"], _040l_noop_command())
+    assert missing.returncode == 0
+    assert missing.stderr == ""
+
+    cache = tmp_path / "__pycache__"
+    cache.write_bytes(b"not a directory")
+    file_cache = _040l_cli(tmp_path, ["m.py"], _040l_noop_command())
+    assert file_cache.returncode == 0
+    assert file_cache.stderr == ""
+    assert module.exists()
+
+
+def test_592a_d06_only_the_protected_module_pyc_is_removed(tmp_path):
+    """El CLI mantiene modulos vecinos, sufijos distintos y subcarpetas."""
+    _module, _, _ = _040l_prepare_module(tmp_path)
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    own = cache / "m.cpython-399.pyc"
+    other_module = cache / "m2.cpython-399.pyc"
+    other_suffix = cache / "m.nota-pyc"
+    nested = cache / "sub" / "m.cpython-399.pyc"
+    for path in (own, other_module, other_suffix, nested):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"pyc")
+
+    result = _040l_cli(tmp_path, ["m.py"], _040l_noop_command())
+
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert not own.exists()
+    assert other_module.exists()
+    assert other_suffix.exists()
+    assert nested.exists()
+
+
+def test_592a_d07_fnmatch_preserves_platform_case_behavior(tmp_path):
+    """El nombre con mayuscula sigue la semantica de fnmatch del sistema."""
+    _module, _, _ = _040l_prepare_module(tmp_path)
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    upper = cache / "M.cpython-399.pyc"
+    upper.write_bytes(b"pyc")
+
+    result = _040l_cli(tmp_path, ["m.py"], _040l_noop_command())
+
+    assert result.returncode == 0
+    assert result.stderr == ""
+    assert upper.exists() is not (os.name == "nt")

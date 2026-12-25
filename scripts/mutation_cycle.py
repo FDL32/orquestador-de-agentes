@@ -52,8 +52,10 @@ Contract core exportable (testable sin CLI):
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import glob
 import importlib.util
+import os
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -103,11 +105,11 @@ def _unlink_pyc(path: Path) -> None:
     Before: path es un candidato encontrado en la carpeta de cache de una
         ruta protegida.
     During: intenta desvincular solo path.
-    After: path desaparece si se pudo borrar; si no, el ciclo continua y deja
-        un aviso en stderr.
+    After: path desaparece si existe; si ya fue borrado, `missing_ok=True`
+        evita el aviso. Cualquier otro fallo se avisa y el ciclo continua.
     """
     try:
-        path.unlink()
+        path.unlink(missing_ok=True)
     except OSError as exc:
         print(
             f"warning: no se pudo borrar el pyc {path}: {exc}; "
@@ -121,11 +123,12 @@ def purge_pyc(paths: Sequence[str | Path]) -> None:
 
     Before: paths contiene rutas protegidas; cada ruta se convierte a absoluta
         y solo las que terminan en `.py` se consideran.
-    During: calcula la carpeta con `cache_from_source`, lista todos los
-        candidatos antes de borrar y desvincula solo los que casan con el
-        nombre escapado del modulo y `.*.pyc`.
-    After: ningun error de listado o borrado escapa; cada fallo se avisa por
-        stderr y las rutas no Python o los demas candidatos quedan intactos.
+    During: calcula la carpeta con `cache_from_source`, la lista sin
+        recursion y desvincula solo los nombres que casan con `fnmatch.fnmatch`,
+        el nombre escapado del modulo y `.*.pyc`.
+    After: los fallos de listado no escapan; los de ausencia se ignoran y los
+        demas se avisan por stderr. Las rutas no Python y los demas candidatos
+        quedan intactos.
     """
     candidates: list[Path] = []
     for raw in paths:
@@ -135,7 +138,13 @@ def purge_pyc(paths: Sequence[str | Path]) -> None:
         cache_path = Path(importlib.util.cache_from_source(str(source)))
         pattern = f"{glob.escape(source.stem)}.*.pyc"
         try:
-            candidates.extend(cache_path.parent.glob(pattern))
+            candidates.extend(
+                cache_path.parent / name
+                for name in os.listdir(cache_path.parent)
+                if fnmatch.fnmatch(name, pattern)
+            )
+        except (FileNotFoundError, NotADirectoryError):
+            continue
         except OSError as exc:
             print(
                 f"warning: no se pudo listar la cache {cache_path.parent}: {exc}; "
@@ -157,11 +166,12 @@ def run_cycle(
     Before: snapshot_set capturado pre-mutacion; command no vacio.
     During: borra primero los `.pyc` protegidos, ejecuta `command` con
         `subprocess.run` (cwd opcional) y, en `finally`, restaura el snapshot y
-        vuelve a borrar esos `.pyc`, en ese orden. Sin tuberias: el rc que se
-        lee es el del comando real, no el de un pipe.
+        vuelve a borrar esos `.pyc`, tambien si `restore` falla. Sin tuberias:
+        el rc que se lee es el del comando real, no el de un pipe.
     After: devuelve el rc del comando (>=0), o `EXIT_COMMAND_NOT_LAUNCHABLE`
         (127) si el comando NO SE PUDO LANZAR. Incluso si el comando falla o
-        lanza, el working tree queda restaurado al estado pre-mutacion.
+        lanza, el working tree queda restaurado al estado pre-mutacion. El
+        error de `restore` sigue subiendo a quien llama.
 
     WOT-2026-040d (follow-up del bucle L950): el fallo de LANZAMIENTO se captura
     AQUI, que es donde consta que el OSError vino de arrancar el proceso y no de
@@ -185,8 +195,10 @@ def run_cycle(
             return EXIT_COMMAND_NOT_LAUNCHABLE
         return proc.returncode
     finally:
-        restore(snapshot_set)
-        purge_pyc(snapshot_set)
+        try:
+            restore(snapshot_set)
+        finally:
+            purge_pyc(snapshot_set)
 
 
 def _build_parser() -> argparse.ArgumentParser:
