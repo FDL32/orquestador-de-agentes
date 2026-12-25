@@ -1466,6 +1466,105 @@ def test_check_ficha_disk_check_uses_real_tree(tmp_path: Path, capsys) -> None:
     assert "flt_scripts_sin_contador" not in capsys.readouterr().out
 
 
+def test_532_nested_script_does_not_warn(tmp_path: Path, capsys) -> None:
+    """Nested scripts are ignored while first-level scripts are checked."""
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(
+        _flt_script_ficha("scripts/flight/zz_532_nuevo.py"), encoding="utf-8"
+    )
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.count("AVISO: flt_scripts_sin_contador:") == 0
+
+    ficha.write_text(_flt_script_ficha("scripts/zz_532_nuevo.py"), encoding="utf-8")
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.count("AVISO: flt_scripts_sin_contador:") == 1
+
+
+def test_532_script_existing_only_in_motor_does_not_warn(
+    tmp_path: Path, capsys
+) -> None:
+    """A script present in the motor is not a new destination script."""
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(
+        _flt_script_ficha("scripts/check_backlog_admission.py"), encoding="utf-8"
+    )
+
+    assert (tmp_path / "scripts" / "check_backlog_admission.py").exists() is False
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.count("AVISO: flt_scripts_sin_contador:") == 0
+
+
+def test_532_script_existing_only_in_root_does_not_warn(tmp_path: Path, capsys) -> None:
+    """A script present only in root is not a new script candidate."""
+    script = tmp_path / "scripts" / "zz_532_solo_root.py"
+    script.parent.mkdir()
+    script.write_text("# existing\n", encoding="utf-8")
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(_flt_script_ficha("scripts/zz_532_solo_root.py"), encoding="utf-8")
+
+    assert (cba._MOTOR_ROOT / "scripts" / "zz_532_solo_root.py").exists() is False
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.count("AVISO: flt_scripts_sin_contador:") == 0
+
+
+def test_532_script_absent_in_both_roots_warns_once(tmp_path: Path, capsys) -> None:
+    """Only scripts absent from both roots emit the warning."""
+    ficha = tmp_path / "ficha.md"
+    ficha.write_text(
+        _flt_script_ficha(
+            "scripts/check_backlog_admission.py", "scripts/zz_532_ausente.py"
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.count("AVISO: flt_scripts_sin_contador:") == 1
+    assert [
+        line
+        for line in out.splitlines()
+        if line.startswith("AVISO: flt_scripts_sin_contador:")
+    ] == [
+        (
+            "AVISO: flt_scripts_sin_contador: scripts/zz_532_ausente.py declarado "
+            "en FLT sin tests/unit/test_152b2_link_readers_bom.py"
+        )
+    ]
+
+    ficha.write_text(
+        _flt_script_ficha(
+            "scripts/check_backlog_admission.py",
+            "scripts/zz_532_ausente.py",
+            "tests/unit/test_152b2_link_readers_bom.py",
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cba.main(["--git-root", str(tmp_path), "--check-ficha", str(ficha)])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.count("AVISO: flt_scripts_sin_contador:") == 0
+
+
 def test_wot_2026_231f_explicit_range_applies_primary_source(
     monkeypatch, tmp_path, capsys
 ):

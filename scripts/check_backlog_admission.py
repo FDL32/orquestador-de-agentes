@@ -1546,13 +1546,18 @@ def _primary_source_trigger(ficha_text: str) -> str | None:
     return None
 
 
+_FLT_SCRIPT_RE = re.compile(r"^scripts/[^/]+\.py$")
+# Repite SCRIPT_RE de check_counter_budget_gate.py.
+
+
 def check_flt_scripts_counter(ficha_text: str, root: Path) -> list[str]:
     """Detecta scripts nuevos declarados en FLT sin su contador de pruebas.
 
     Before: ``ficha_text`` contiene una ficha y ``root`` es la raíz del árbol
         donde debe comprobarse la existencia de las rutas declaradas.
     During: recorre únicamente la sección ``Files Likely Touched`` y recoge
-        bullets de ``scripts/*.py`` inexistentes, junto con el contador exacto.
+        bullets de scripts Python del primer nivel de ``scripts/`` inexistentes
+        en el motor y en ``root``, junto con el contador exacto.
     After: devuelve avisos informativos para candidatos sin contador, sin
         producir nunca un código de salida ni validar otras secciones.
     """
@@ -1580,8 +1585,8 @@ def check_flt_scripts_counter(ficha_text: str, root: Path) -> list[str]:
     return [
         f"AVISO: flt_scripts_sin_contador: {path} declarado en FLT sin {counter_path}"
         for path in flt_paths
-        if path.startswith("scripts/")
-        and path.endswith(".py")
+        if _FLT_SCRIPT_RE.match(path)
+        and not (_MOTOR_ROOT / path).exists()
         and not (root / path).exists()
     ]
 
