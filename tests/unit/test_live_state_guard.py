@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -42,36 +43,51 @@ def _live_path() -> Path:
     return Path.home() / ".codex" / "wot-2026-176h-probe.txt"
 
 
-def _run_child_probe(mode: str, script_path: Path) -> subprocess.CompletedProcess[str]:
+def _run_child_probe(
+    mode: str, script_path: Path, plugin_path: Path
+) -> subprocess.CompletedProcess[str]:
     """Run a tiny pytest child with the requested guard mode.
 
     Before: ``script_path`` contains one test that writes under ``~/.codex``.
-    During: execute the real pytest configuration in this repository. In a
-        serial run the script is inside it and pytest finds ``tests/conftest.py``
-        by ascent; under parallel isolation ``tmp_path`` is outside
-        (WOT-2026-069k), so the same conftest is loaded explicitly. Without it
-        the child would run with no guard at all.
+    During: execute the real pytest configuration in this repository. The
+        script may be outside the repository (WOT-2026-069k), so the child
+        always uses an explicit root, config, collection cut, and
+        ``tests.conftest`` plugin. With the cut, ``tests/conftest.py`` is not
+        loaded by ascent; it is loaded explicitly, or the child would run with
+        no guard at all. The collection cut is the WOT-2026-176l boundary that
+        prevents sibling temporary directories from being scanned.
     After: return the child's stdout/stderr and real return code.
     """
-    outside_repo: list[str] = []
-    if guard.PROJECT_ROOT not in script_path.resolve().parents:
-        outside_repo = ["--rootdir", str(guard.PROJECT_ROOT), "-p", "tests.conftest"]
-        outside_repo += ["-c", str(guard.PROJECT_ROOT / "pytest.ini")]
+    env = os.environ.copy()
+    previous_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(plugin_path.parent) + (
+        os.pathsep + previous_pythonpath if previous_pythonpath else ""
+    )
     return subprocess.run(
         [
             sys.executable,
             "-m",
             "pytest",
-            *outside_repo,
             str(script_path),
             "-q",
             "--override-ini",
             f"live_state_guard={mode}",
+            "--rootdir",
+            str(guard.PROJECT_ROOT),
+            "-c",
+            str(guard.PROJECT_ROOT / "pytest.ini"),
+            "--confcutdir",
+            str(script_path.parent),
+            "-p",
+            "tests.conftest",
+            "-p",
+            plugin_path.stem,
         ],
         cwd=guard.PROJECT_ROOT,
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
 
 
@@ -286,8 +302,24 @@ def test_reentrancy_guard_prevents_recursive_classification(
 
 
 def test_block_and_record_modes_work_in_real_pytest_children(tmp_path: Path) -> None:
-    """The ini option controls real child sessions without changing pytest.ini."""
-    script = tmp_path / "test_live_state_probe.py"
+    """The ini option controls isolated child sessions without changing pytest.ini.
+
+    Before: create sibling probe, trap, and plugin directories under ``tmp_path``.
+        The trap is beside the script directory, so an uncapped child collection
+        scans it and fails before record mode can return zero.
+    During: run exactly one record child and one block child with the same probe
+        and a plugin that rejects collection of the uniquely named trap.
+    After: verify record succeeds and block reports both the guard event and
+        the probe test when the collection boundary is active.
+    """
+    probe_dir = tmp_path / "probe"
+    trap_dir = tmp_path / f"trap_176l_{uuid.uuid4().hex[:8]}"
+    plugin_dir = tmp_path / "plugin"
+    probe_dir.mkdir()
+    trap_dir.mkdir()
+    plugin_dir.mkdir()
+
+    script = probe_dir / "test_live_state_probe.py"
     script.write_text(
         "from pathlib import Path\n"
         "def test_probe():\n"
@@ -297,13 +329,27 @@ def test_block_and_record_modes_work_in_real_pytest_children(tmp_path: Path) -> 
         "    target.unlink()\n",
         encoding="utf-8",
     )
+    plugin_path = plugin_dir / "wot_176l_trap_plugin.py"
+    plugin_path.write_text(
+        "import pytest\n"
+        "\n"
+        f"TRAP_NAME = {trap_dir.name!r}\n"
+        "\n"
+        "@pytest.hookimpl(tryfirst=True)\n"
+        "def pytest_ignore_collect(collection_path):\n"
+        "    if collection_path.name == TRAP_NAME:\n"
+        "        raise PermissionError(f'live-state trap: {collection_path}')\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
 
-    record = _run_child_probe("record", script)
+    record = _run_child_probe("record", script, plugin_path)
     assert record.returncode == 0, record.stdout + record.stderr
-    block = _run_child_probe("block", script)
-    assert block.returncode != 0
-    assert "wot-2026-176h-child.txt" in block.stdout + block.stderr
-    assert "test_probe" in block.stdout + block.stderr
+    block = _run_child_probe("block", script, plugin_path)
+    block_output = block.stdout + block.stderr
+    assert block.returncode != 0, block_output
+    assert "wot-2026-176h-child.txt" in block_output, block_output
+    assert "test_probe" in block_output, block_output
 
 
 def test_allowlist_format_and_control_nodeid_are_independent() -> None:
