@@ -78,6 +78,7 @@ telemetria en ``<flight>/stop_consult_observations.jsonl``. Una excepcion,
 un transcript ilegible, un roster ambiguo o un store de T3 no verificable dejan
 pasar el Stop; la barrera nunca escribe en ``.agent/runtime`` del motor fuera
 del directorio de vuelo y nunca modifica el store.
+La identidad se mide por el hilo del roster y el turno se delimita por posicion.
 """
 
 from __future__ import annotations
@@ -205,7 +206,6 @@ CONSULT_MODE_RELPATH = Path("stop_consult_mode.json")
 CONSULT_PAUSE_RELPATH = Path("stop_consult_pause.json")
 CONSULT_OBSERVATIONS_RELPATH = Path("stop_consult_observations.jsonl")
 CONSULT_TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024
-CONSULT_TRANSCRIPT_HEAD_BYTES = 128 * 1024
 CONSULT_OBSERVATIONS_MAX_BYTES = 8 * 1024 * 1024
 CONSULT_OBSERVATIONS_TAIL_BYTES = 512 * 1024
 CONSULT_OBSERVATIONS_KEEP_BYTES = 4 * 1024 * 1024
@@ -213,7 +213,6 @@ CONSULT_BLOCK_WINDOW_S = 60 * 60
 CONSULT_LIVE_WINDOW_S = 10 * 60
 CONSULT_ESCAPE_WINDOW_S = 15 * 60
 CONSULT_MAX_MINUTES = 60
-_CONSULT_ID_RE = re.compile(r"^Eres (CO-\d+),")
 _CONSULT_CANONICAL_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 
 
@@ -832,17 +831,13 @@ def _consult_blocks(row: dict, block_type: str) -> list[dict]:
     ]
 
 
-def _consult_read_transcript(
-    path: Path, prompt_id: str
-) -> tuple[list[dict], dict, dict]:
-    """Before: readable JSONL transcript and prompt id; During: reads bounded tail/head; After: turn rows, first user and opener."""
+def _consult_read_transcript(path: Path, prompt_id: str) -> tuple[list[dict], dict]:
+    """Before: readable JSONL transcript and prompt id; During: reads the bounded tail and delimits by position; After: returns turn rows and its opening user row."""
     try:
         size = path.stat().st_size
         with path.open("rb") as handle:
             handle.seek(max(0, size - CONSULT_TRANSCRIPT_MAX_BYTES))
             tail = handle.read(CONSULT_TRANSCRIPT_MAX_BYTES)
-            handle.seek(0)
-            head = handle.read(CONSULT_TRANSCRIPT_HEAD_BYTES)
     except (OSError, ValueError) as exc:
         raise ValueError("transcript_ilegible") from exc
 
@@ -857,14 +852,29 @@ def _consult_read_transcript(
                 result.append(item)
         return result
 
-    tail_rows = decode_rows(tail)
-    turn = [row for row in tail_rows if row.get("promptId") == prompt_id]
-    all_head = decode_rows(head)
-    first_user = next((row for row in all_head if row.get("type") == "user"), None)
-    opener = next((row for row in turn if row.get("type") == "user"), None)
-    if not turn or first_user is None or opener is None:
+    rows = [row for row in decode_rows(tail) if row.get("isSidechain") is not True]
+    start = next(
+        (index for index, row in enumerate(rows) if row.get("promptId") == prompt_id),
+        None,
+    )
+    if start is None:
         raise ValueError("turno_no_delimitado")
-    return turn, first_user, opener
+    end = len(rows)
+    for index in range(start + 1, len(rows)):
+        row = rows[index]
+        row_prompt_id = row.get("promptId")
+        if (
+            row.get("type") == "user"
+            and isinstance(row_prompt_id, str)
+            and row_prompt_id != prompt_id
+        ):
+            end = index
+            break
+    turn = rows[start:end]
+    opening = next((row for row in turn if row.get("type") == "user"), None)
+    if not turn or opening is None:
+        raise ValueError("turno_no_delimitado")
+    return turn, opening
 
 
 def _consult_roster(flight_dir: Path) -> tuple[dict, dict]:
@@ -1034,7 +1044,91 @@ def _consult_tool_respondedor(  # noqa: C901
     return None
 
 
-def _consult_origin_user(  # noqa: C901
+def _consult_open_store():
+    """Before: T3 store location is available; During: registers the module in sys.modules before exec_module because loading fails without it, opens read-only, and intentionally skips schema checks because identity does not depend on the messages table; After: returns the verifier module and connection."""
+    module_path = _MOTOR_ROOT / "scripts" / "flight" / "verify_user_authorization.py"
+    spec = importlib.util.spec_from_file_location(
+        "_consult_verify_user_authorization", module_path
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError("verify_user_authorization.py no disponible")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
+    db_path = os.environ.get("T3_STATE_DB") or str(
+        Path.home() / ".t3" / "userdata" / "statev2.sqlite"
+    )
+    return module, module.open_store_ro(db_path, timeout=1.0)
+
+
+def _consult_thread_ids(thread_id: str) -> list[str]:
+    """Before: non-empty roster thread id; During: loads the canonical prefix; After: returns both stored thread id forms."""
+    thread_spec = importlib.util.spec_from_file_location(
+        "_consult_thread_id",
+        _MOTOR_ROOT / "scripts" / "flight" / "thread_id.py",
+    )
+    if thread_spec is None or thread_spec.loader is None:
+        raise ImportError("thread_id.py no disponible")
+    thread_module = importlib.util.module_from_spec(thread_spec)
+    thread_spec.loader.exec_module(thread_module)
+    prefix = str(thread_module.MCP_PREFIX)
+    if thread_id.startswith(prefix):
+        return [thread_id, thread_id[len(prefix) :]]
+    return [thread_id, prefix + thread_id]
+
+
+def _consult_is_coordinator(  # noqa: C901
+    session_id: object, roster_entry: dict
+) -> bool | None:
+    """Before: session id and roster entry; During: reads every provider-thread identity; After: returns True when any row has that nativeId, False when the whole thread was readable and had a nativeId but none matched, and None for every other case."""
+    connection = None
+    try:
+        if not isinstance(session_id, str) or not session_id:
+            return None
+        thread_id = roster_entry.get("threadId")
+        if not isinstance(thread_id, str) or not thread_id:
+            return None
+        _module, connection = _consult_open_store()
+        thread_ids = _consult_thread_ids(thread_id)
+        placeholders = ",".join("?" for _ in thread_ids)
+        sql = f"SELECT payload_json FROM orchestration_v2_projection_provider_threads WHERE thread_id IN ({placeholders})"  # noqa: S608
+        native_ids: list[str] = []
+        unreadable = False
+        for row in connection.execute(sql, thread_ids):
+            payload_json = row[0]
+            if not isinstance(payload_json, str):
+                unreadable = True
+                continue
+            try:
+                payload = json.loads(payload_json)
+            except (TypeError, ValueError):
+                unreadable = True
+                continue
+            if not isinstance(payload, dict):
+                unreadable = True
+                continue
+            native_ref = payload.get("nativeThreadRef")
+            native_id = (
+                native_ref.get("nativeId") if isinstance(native_ref, dict) else None
+            )
+            if isinstance(native_id, str) and native_id:
+                native_ids.append(native_id)
+                if native_id == session_id:
+                    return True
+        if unreadable or not native_ids:
+            return None
+        return False
+    except Exception:
+        return None
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def _consult_origin_user(
     flight_dir: Path, opening: dict, roster_entry: dict
 ) -> tuple[bool, bool]:
     """Before: opening user row and orchestrator roster entry; During: reads T3 store RO and matches normalized text/time; After: (is_user, no_medido).
@@ -1061,40 +1155,10 @@ def _consult_origin_user(  # noqa: C901
             or not isinstance(thread_id, str)
         ):
             raise ValueError("origen_no_extraible")
-        module_path = (
-            _MOTOR_ROOT / "scripts" / "flight" / "verify_user_authorization.py"
-        )
-        spec = importlib.util.spec_from_file_location(
-            "_consult_verify_user_authorization", module_path
-        )
-        if spec is None or spec.loader is None:
-            raise ImportError("verify_user_authorization.py no disponible")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        try:
-            spec.loader.exec_module(module)
-        finally:
-            sys.modules.pop(spec.name, None)
-        db_path = os.environ.get("T3_STATE_DB") or str(
-            Path.home() / ".t3" / "userdata" / "statev2.sqlite"
-        )
-        connection = module.open_store_ro(db_path, timeout=1.0)
+        module, connection = _consult_open_store()
         try:
             module.check_schema(connection)
-            thread_spec = importlib.util.spec_from_file_location(
-                "_consult_thread_id",
-                _MOTOR_ROOT / "scripts" / "flight" / "thread_id.py",
-            )
-            if thread_spec is None or thread_spec.loader is None:
-                raise ImportError("thread_id.py no disponible")
-            thread_module = importlib.util.module_from_spec(thread_spec)
-            thread_spec.loader.exec_module(thread_module)
-            prefix = str(thread_module.MCP_PREFIX)
-            thread_ids = [thread_id]
-            if thread_id.startswith(prefix):
-                thread_ids.append(thread_id[len(prefix) :])
-            else:
-                thread_ids.append(prefix + thread_id)
+            thread_ids = _consult_thread_ids(thread_id)
             placeholders = ",".join("?" for _ in thread_ids)
             sql = (
                 f"SELECT message_id, thread_id, created_at, updated_at, streaming, payload_json "  # noqa: S608
@@ -1287,7 +1351,7 @@ def _consult_branch(root: Path, payload: dict) -> dict:  # noqa: C901
             )
             return {"block_reason": None}
         try:
-            rows, first_user, opening = _consult_read_transcript(transcript, prompt_id)
+            rows, opening = _consult_read_transcript(transcript, prompt_id)
         except ValueError as exc:
             _consult_record(
                 flight_dir,
@@ -1299,21 +1363,6 @@ def _consult_branch(root: Path, payload: dict) -> dict:  # noqa: C901
                 decision="no_medido",
                 motivo=str(exc),
                 has_transcript_path=has_transcript,
-            )
-            return {"block_reason": None}
-        identity_text = _consult_text(first_user)
-        identity = _CONSULT_ID_RE.match(identity_text or "")
-        if identity is None:
-            _consult_record(
-                flight_dir,
-                payload,
-                mode,
-                es_orquestadora=False,
-                respondedor=None,
-                pausa=False,
-                decision="continue",
-                motivo="no_orquestadora",
-                has_transcript_path=True,
             )
             return {"block_reason": None}
         try:
@@ -1331,6 +1380,33 @@ def _consult_branch(root: Path, payload: dict) -> dict:  # noqa: C901
                 has_transcript_path=True,
             )
             return {"block_reason": None}
+        identity = _consult_is_coordinator(payload.get("session_id"), entry)
+        if identity is None:
+            _consult_record(
+                flight_dir,
+                payload,
+                mode,
+                es_orquestadora=None,
+                respondedor=None,
+                pausa=False,
+                decision="no_medido",
+                motivo="identidad_no_medida",
+                has_transcript_path=True,
+            )
+            return {"block_reason": None}
+        if identity is False:
+            _consult_record(
+                flight_dir,
+                payload,
+                mode,
+                es_orquestadora=False,
+                respondedor=None,
+                pausa=False,
+                decision="continue",
+                motivo="no_orquestadora",
+                has_transcript_path=True,
+            )
+            return {"block_reason": None}
         if entry.get("estado") != "ACTIVO":
             _consult_record(
                 flight_dir,
@@ -1341,19 +1417,6 @@ def _consult_branch(root: Path, payload: dict) -> dict:  # noqa: C901
                 pausa=False,
                 decision="no_medido",
                 motivo="orquestadora_no_activa",
-                has_transcript_path=True,
-            )
-            return {"block_reason": None}
-        if entry.get("session_code") != identity.group(1):
-            _consult_record(
-                flight_dir,
-                payload,
-                mode,
-                es_orquestadora=False,
-                respondedor=None,
-                pausa=False,
-                decision="continue",
-                motivo="identidad_no_casa",
                 has_transcript_path=True,
             )
             return {"block_reason": None}

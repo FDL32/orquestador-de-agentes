@@ -136,6 +136,8 @@ def _status(args: argparse.Namespace) -> int:  # noqa: C901
         return 0
     now = _parse_now(args.now)
     counts = {"no_medido": 0, "topes": 0, "escapes": 0}
+    paradas = 0
+    paradas_coordinadora = 0
     corrupt = 0
     try:
         raw = (flight / "stop_consult_observations.jsonl").read_text(encoding="utf-8")
@@ -161,6 +163,9 @@ def _status(args: argparse.Namespace) -> int:  # noqa: C901
                 or stamp > now
             ):
                 continue
+            paradas += 1
+            if row.get("es_orquestadora") is True:
+                paradas_coordinadora += 1
             if row.get("decision") == "no_medido":
                 counts["no_medido"] += 1
             if row.get("decision") == "tope":
@@ -174,11 +179,18 @@ def _status(args: argparse.Namespace) -> int:  # noqa: C901
             f"stop_consult_mode: {corrupt} linea(s) corrupta(s) omitida(s)",
             file=sys.stderr,
         )
-    print(
-        json.dumps(
-            {"modo": mode, **counts, "ventana_h": 24, "rc": 0}, ensure_ascii=False
-        )
-    )
+    report = {
+        "modo": mode,
+        **counts,
+        "paradas": paradas,
+        "paradas_coordinadora": paradas_coordinadora,
+        "ventana_h": 24,
+        "rc": 0,
+    }
+    if paradas > 0 and paradas_coordinadora == 0:
+        report["aviso"] = "0 coordinadoras reconocidas"
+        print("stop_consult_mode: 0 coordinadoras reconocidas", file=sys.stderr)
+    print(json.dumps(report, ensure_ascii=False))
     return 0
 
 
