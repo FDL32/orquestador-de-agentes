@@ -1,22 +1,27 @@
-"""WOT-2026-136d: end-to-end test for roster adoption in agent_controller.py --session-close.
+"""WOT-2026-136d: roster adoption and closeout gate coverage.
 
-This test exercises the product path: agent_controller.py --session-close with
-FLIGHT_ROSTER_PATH exported and --acting-thread passed, verifying that the roster
-gate returns PASS/FAIL/SKIP as expected.
+The two hermetic real closes cover one PASS and one roster cut; the marked
+``eval`` case is a third real close. The remaining roster and latido cases
+invoke their individual closeout steps in an isolated child process, while the
+``run_closeout`` tests verify the roster and latido steps.
 """
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import time
 from pathlib import Path
 
 import pytest
+import scripts.session_closeout as sc
 
 
 MOTOR_ROOT = Path(__file__).resolve().parents[2]
@@ -25,9 +30,12 @@ _SESSION_CLOSE_TIMEOUT_S = 180
 
 @pytest.fixture(scope="module")
 def hermetic_project_root(tmp_path_factory):
-    """Minimal project-root skeleton to exercise agent_controller.py --session-close
-    hermetically. Built ONCE per module (reused across the 4 cases of this file);
-    each test writes its OWN fixture_roster inside to avoid sharing mutable state.
+    """Build a minimal project root for isolated roster-step cases.
+
+    Before: the module needs a temporary destination with a motor link and
+    runtime skeleton. During: creates the shared fixture once and each case
+    writes its own roster below it. After: yields a root that child processes
+    can use without changing the real project.
     """
     root = tmp_path_factory.mktemp("wot136d_hermetic")
     subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -434,8 +442,7 @@ def _run_hermetic_session_close(
 ):
     """Run the real session close against the copied motor and linked target.
 
-    Before: the temporary motor and fixture paths are valid; callers may
-    intentionally dirty the temporary motor for negative cases.
+    Before: the temporary motor and fixture paths are valid.
     During: launches ``agent_controller.py`` from the copied motor, injecting
     roster, latido, and Python variables only into the child environment; no
     ``--alert`` flag is passed. The 180-second subprocess timeout is a guard
@@ -515,18 +522,6 @@ def _assert_only_blocking_failures(report: str, expected: list[str]) -> None:
     assert actual == expected, report
 
 
-def _assert_close_stops_after(report: str, step_name: str) -> None:
-    """Require the blocking close report stops immediately after a gate.
-
-    Before: ``report`` contains the complete table from a close expected to
-    abort at ``step_name``. During: parses the anchored rows. After: the final
-    parsed row is exactly ``step_name``; later execution caused by a removed
-    return is reported with the complete report.
-    """
-    rows, _denominator = _parse_step_table(report)
-    assert rows and rows[-1][0] == step_name, report
-
-
 def _assert_parent_latido_env_absent() -> None:
     """Require the pytest process itself has no flight latido override.
 
@@ -535,6 +530,102 @@ def _assert_parent_latido_env_absent() -> None:
     After: raises an assertion if ``FLIGHT_LATIDO_FILES`` leaked into pytest.
     """
     assert "FLIGHT_LATIDO_FILES" not in os.environ
+
+
+def _run_closeout_step_in_child(
+    motor_root: Path,
+    project_root: Path,
+    step_name: str,
+    *,
+    variables: dict[str, str] | None = None,
+    acting_thread: str | None = None,
+) -> dict[str, object]:
+    """Run one closeout step in a hermetic child and return its JSON result.
+
+    Before: ``motor_root`` is the motor that must be imported and
+    ``project_root`` is the case destination; optional variables describe the
+    flight inputs. During: launches ``session_closeout`` with a clean flight
+    environment, an explicit project root, and only the acting thread for the
+    roster step. After: requires a successful child exit and an exact module
+    path under ``motor_root``, then returns the serialized step result.
+    """
+    child_code = textwrap.dedent(
+        """
+        import json
+        import sys
+        from pathlib import Path
+
+        import scripts.session_closeout as sc
+
+        project_root = Path(sys.argv[1])
+        step_name = sys.argv[2]
+        step = getattr(sc, step_name)
+        if step_name == "_step_roster_matches_acting_thread":
+            acting_thread = sys.argv[3] if len(sys.argv) > 3 else None
+            result = step(project_root, False, acting_thread=acting_thread)
+        else:
+            result = step(project_root, False)
+        print(json.dumps({
+            "module": str(Path(sc.__file__).resolve()),
+            "name": result.name,
+            "status": result.status,
+            "blocking": result.blocking,
+            "detail": result.detail,
+        }, ensure_ascii=True))
+        """
+    )
+    env = os.environ.copy()
+    for key in (
+        "FLIGHT_ROSTER_PATH",
+        "FLIGHT_LATIDO_FILES",
+        "FLIGHT_PYTHON",
+        "FLIGHT_DIR",
+        "FLIGHT_OPS_DIR",
+        "T3_STATE_DB",
+    ):
+        env.pop(key, None)
+    env["AGENT_PROJECT_ROOT"] = str(project_root)
+    env["PYTHONPATH"] = os.pathsep.join([str(motor_root), str(motor_root / ".agent")])
+    env.update(variables or {})
+    command = [
+        sys.executable,
+        "-B",
+        "-c",
+        child_code,
+        str(project_root),
+        step_name,
+    ]
+    if acting_thread is not None:
+        command.append(acting_thread)
+    completed = subprocess.run(
+        command,
+        cwd=str(motor_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert completed.returncode == 0, (
+        f"child rc={completed.returncode}\nstdout={completed.stdout}\n"
+        f"stderr={completed.stderr}"
+    )
+    payload = json.loads(completed.stdout)
+    expected_module = (motor_root / "scripts" / "session_closeout.py").resolve()
+    assert Path(payload["module"]).resolve() == expected_module, (
+        f"se cargo el motor {payload['module']}; se esperaba {expected_module}"
+    )
+    return payload
+
+
+def _latido_step_variables(roster: Path, latidos: dict[str, Path]) -> dict[str, str]:
+    """Build the child-only environment used by each latido-step case."""
+    return {
+        "FLIGHT_ROSTER_PATH": str(roster),
+        "FLIGHT_LATIDO_FILES": ";".join(
+            f"{role}={path}" for role, path in latidos.items()
+        ),
+        "FLIGHT_PYTHON": sys.executable,
+    }
 
 
 class TestStepTableParser:
@@ -715,53 +806,65 @@ def test_run_session_close_discards_stale_report_when_subprocess_writes_nothing(
 
 
 def test_roster_step_fail_when_acting_thread_mismatches(hermetic_project_root):
-    report_path = (
-        hermetic_project_root
-        / ".agent"
-        / "runtime"
-        / "memory"
-        / "session_close_report.md"
-    )
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(
-        "| 5 | roster_matches_acting_thread | PASS | Yes | stale |\n",
-        encoding="utf-8",
-    )
+    """The roster step fails when the acting thread does not match.
+
+    Before: the isolated destination contains a roster owned by
+    ``test-thread-1``. During: runs only the roster step in a child against the
+    real motor with a different acting thread. After: the step is a blocking
+    FAIL and preserves the identity diagnostics.
+    """
     roster_path = _write_fixture_roster(hermetic_project_root)
-    result, _elapsed, report = _run_session_close(
-        hermetic_project_root, roster_path, "otro-hilo-distinto"
+    result = _run_closeout_step_in_child(
+        MOTOR_ROOT,
+        hermetic_project_root,
+        "_step_roster_matches_acting_thread",
+        variables={"FLIGHT_ROSTER_PATH": str(roster_path)},
+        acting_thread="otro-hilo-distinto",
     )
-    steps, denominator = _parse_step_table(report)
-    assert [row for row in steps if row[0] == "roster_matches_acting_thread"] == [
-        ("roster_matches_acting_thread", "FAIL", "Yes")
-    ], report
-    assert denominator >= 1, report
-    assert not _has_step(steps, "latido_alert_wiring"), report
-    assert result.returncode == 1
+    assert result["name"] == "roster_matches_acting_thread"
+    assert result["status"] == "FAIL"
+    assert result["blocking"] is True
+    assert "(a) identidad:" in result["detail"]
+    assert "otro-hilo-distinto" in result["detail"]
 
 
 def test_roster_step_skip_without_flight_roster_path(hermetic_project_root):
-    result, _elapsed, report = _run_session_close(
-        hermetic_project_root, None, "test-thread-1"
+    """The roster step skips explicitly when no roster path is available.
+
+    Before: the isolated destination has no flight-roster environment input.
+    During: runs only the roster step in a child with the acting thread set.
+    After: it returns a non-blocking SKIP with the existing N/A detail.
+    """
+    result = _run_closeout_step_in_child(
+        MOTOR_ROOT,
+        hermetic_project_root,
+        "_step_roster_matches_acting_thread",
+        acting_thread="test-thread-1",
     )
-    steps, _denominator = _parse_step_table(report)
-    assert [row for row in steps if row[0] == "roster_matches_acting_thread"] == [
-        ("roster_matches_acting_thread", "SKIP", "No")
-    ], report
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result["name"] == "roster_matches_acting_thread"
+    assert result["status"] == "SKIP"
+    assert result["blocking"] is False
+    assert "No roster found (N/A)" in result["detail"]
 
 
 def test_roster_step_fail_without_acting_thread(hermetic_project_root):
+    """The roster step fails closed when no acting thread is supplied.
+
+    Before: the isolated destination has a valid roster. During: runs only the
+    roster step in a child without an acting-thread argument. After: it returns
+    a blocking FAIL naming the missing identity input.
+    """
     roster_path = _write_fixture_roster(hermetic_project_root)
-    result, _elapsed, report = _run_session_close(
-        hermetic_project_root, roster_path, None
+    result = _run_closeout_step_in_child(
+        MOTOR_ROOT,
+        hermetic_project_root,
+        "_step_roster_matches_acting_thread",
+        variables={"FLIGHT_ROSTER_PATH": str(roster_path)},
     )
-    steps, _denominator = _parse_step_table(report)
-    assert [row for row in steps if row[0] == "roster_matches_acting_thread"] == [
-        ("roster_matches_acting_thread", "FAIL", "Yes")
-    ], report
-    assert not _has_step(steps, "latido_alert_wiring"), report
-    assert result.returncode == 1
+    assert result["name"] == "roster_matches_acting_thread"
+    assert result["status"] == "FAIL"
+    assert result["blocking"] is True
+    assert "--acting-thread no suministrado" in result["detail"]
 
 
 @pytest.mark.skipif(
@@ -803,33 +906,29 @@ def test_hermetic_close_passes_roster_and_latido_gates(
     reason="el cierre hermetico requiere Windows y PowerShell del sistema",
 )
 def test_hermetic_close_rejects_uncommitted_latido_script(hermetic_close_case):
-    """Reject a copied script changed after the hermetic commit.
+    """The latido step rejects a copied script changed after its commit.
 
     Before: the copied motor is clean and valid latidos would pass. During:
-    appends one byte-level mutation to ``tick_trace.py`` and runs the close.
-    After: rc is nonzero, the latido row is blocking FAIL with the exact
-    script-diff detail, and the report proves the copied motor path.
+    appends one byte-level mutation to ``tick_trace.py`` and runs only the
+    latido step in a child. After: the step is a blocking FAIL with the exact
+    script-diff detail and the copied motor path.
     """
     motor_root, destination_root = hermetic_close_case
     roster = _write_hermetic_roster(destination_root)
     latidos = _write_hermetic_latidos(motor_root, destination_root)
     target = motor_root / "scripts" / "flight" / "tick_trace.py"
     target.write_bytes(target.read_bytes() + b"\n# WOT-2026-160b mutation\n")
-    result, _elapsed, report = _run_hermetic_session_close(
-        motor_root, destination_root, roster, latidos, "test-thread-1"
+    result = _run_closeout_step_in_child(
+        motor_root,
+        destination_root,
+        "_step_latido_alert_wiring",
+        variables=_latido_step_variables(roster, latidos),
     )
-    assert result.returncode != 0, report
-    _assert_hermetic_rows(
-        report,
-        {
-            "roster_matches_acting_thread": ("PASS", "Yes"),
-            "latido_alert_wiring": ("FAIL", "Yes"),
-        },
-    )
-    _assert_only_blocking_failures(report, ["latido_alert_wiring"])
-    _assert_close_stops_after(report, "latido_alert_wiring")
-    assert "el script es distinto de HEAD" in report, report
-    assert f"--motor-root {motor_root}" in report, report
+    assert result["name"] == "latido_alert_wiring"
+    assert result["status"] == "FAIL"
+    assert result["blocking"] is True
+    assert "el script es distinto de HEAD" in result["detail"]
+    assert f"--motor-root {motor_root}" in result["detail"]
 
 
 @pytest.mark.skipif(
@@ -837,12 +936,12 @@ def test_hermetic_close_rejects_uncommitted_latido_script(hermetic_close_case):
     reason="el cierre hermetico requiere Windows y PowerShell del sistema",
 )
 def test_hermetic_close_rejects_staged_latido_script(hermetic_close_case):
-    """Reject a copied script whose mutation is staged but uncommitted.
+    """The latido step rejects a staged but uncommitted copied script.
 
     Before: the copied motor is clean and its valid latidos pass. During:
-    changes ``tick_trace.py`` once, stages that same change, and runs close.
-    After: rc is nonzero, the exact blocking latido row fails, and the report
-    names both the HEAD mismatch and staged-index violation.
+    changes ``tick_trace.py`` once, stages that same change, and runs only the
+    latido step. After: the exact blocking step fails and names both the HEAD
+    mismatch and staged-index violation.
     """
     motor_root, destination_root = hermetic_close_case
     roster = _write_hermetic_roster(destination_root)
@@ -853,21 +952,17 @@ def test_hermetic_close_rejects_staged_latido_script(hermetic_close_case):
         ["git", "-C", str(motor_root), "add", "scripts/flight/tick_trace.py"],
         check=True,
     )
-    result, _elapsed, report = _run_hermetic_session_close(
-        motor_root, destination_root, roster, latidos, "test-thread-1"
+    result = _run_closeout_step_in_child(
+        motor_root,
+        destination_root,
+        "_step_latido_alert_wiring",
+        variables=_latido_step_variables(roster, latidos),
     )
-    assert result.returncode != 0, report
-    _assert_hermetic_rows(
-        report,
-        {
-            "roster_matches_acting_thread": ("PASS", "Yes"),
-            "latido_alert_wiring": ("FAIL", "Yes"),
-        },
-    )
-    _assert_only_blocking_failures(report, ["latido_alert_wiring"])
-    _assert_close_stops_after(report, "latido_alert_wiring")
-    assert "el script es distinto de HEAD" in report, report
-    assert "cambios preparados en el indice sin commit" in report, report
+    assert result["name"] == "latido_alert_wiring"
+    assert result["status"] == "FAIL"
+    assert result["blocking"] is True
+    assert "el script es distinto de HEAD" in result["detail"]
+    assert "cambios preparados en el indice sin commit" in result["detail"]
 
 
 @pytest.mark.skipif(
@@ -875,12 +970,12 @@ def test_hermetic_close_rejects_staged_latido_script(hermetic_close_case):
     reason="el cierre hermetico requiere Windows y PowerShell del sistema",
 )
 def test_hermetic_close_rejects_coordinator_latido_without_event(hermetic_close_case):
-    """Reject valid-looking latidos when the mandatory event order is absent.
+    """The latido step rejects a coordinator file without the mandatory event.
 
     Before: the copied motor, roster, and both valid latidos form the positive
     control. During: removes only the coordinator ``comms_alert.py --event``
-    order and runs the real close. After: rc is nonzero and only the exact
-    blocking latido row fails for the missing mandatory order.
+    order and runs only the latido step. After: the exact blocking step fails
+    for the missing mandatory order.
     """
     motor_root, destination_root = hermetic_close_case
     roster = _write_hermetic_roster(destination_root)
@@ -895,20 +990,16 @@ def test_hermetic_close_rejects_coordinator_latido_without_event(hermetic_close_
         + "\n",
         encoding="utf-8",
     )
-    result, _elapsed, report = _run_hermetic_session_close(
-        motor_root, destination_root, roster, latidos, "test-thread-1"
+    result = _run_closeout_step_in_child(
+        motor_root,
+        destination_root,
+        "_step_latido_alert_wiring",
+        variables=_latido_step_variables(roster, latidos),
     )
-    assert result.returncode != 0, report
-    _assert_hermetic_rows(
-        report,
-        {
-            "roster_matches_acting_thread": ("PASS", "Yes"),
-            "latido_alert_wiring": ("FAIL", "Yes"),
-        },
-    )
-    _assert_only_blocking_failures(report, ["latido_alert_wiring"])
-    _assert_close_stops_after(report, "latido_alert_wiring")
-    assert "falta una orden VALIDA de comms_alert.py --event" in report, report
+    assert result["name"] == "latido_alert_wiring"
+    assert result["status"] == "FAIL"
+    assert result["blocking"] is True
+    assert "falta una orden VALIDA de comms_alert.py --event" in result["detail"]
 
 
 @pytest.mark.skipif(
@@ -916,31 +1007,27 @@ def test_hermetic_close_rejects_coordinator_latido_without_event(hermetic_close_
     reason="el cierre hermetico requiere Windows y PowerShell del sistema",
 )
 def test_hermetic_close_rejects_absent_supervisor_latido(hermetic_close_case):
-    """Reject a close when one required role has no latido file.
+    """The latido step rejects a missing supervisor latido file.
 
     Before: the copied motor, roster, and both valid latidos form the positive
     control. During: removes only the supervisor entry from the child-only
-    ``FLIGHT_LATIDO_FILES`` mapping and runs the real close. After: rc is
-    nonzero, only the blocking latido row fails, and the close stops there.
+    ``FLIGHT_LATIDO_FILES`` mapping and runs only the latido step. After: the
+    blocking step fails with the missing supervisor detail.
     """
     motor_root, destination_root = hermetic_close_case
     roster = _write_hermetic_roster(destination_root)
     latidos = _write_hermetic_latidos(motor_root, destination_root)
     latidos.pop("supervisora")
-    result, _elapsed, report = _run_hermetic_session_close(
-        motor_root, destination_root, roster, latidos, "test-thread-1"
+    result = _run_closeout_step_in_child(
+        motor_root,
+        destination_root,
+        "_step_latido_alert_wiring",
+        variables=_latido_step_variables(roster, latidos),
     )
-    assert result.returncode != 0, report
-    _assert_hermetic_rows(
-        report,
-        {
-            "roster_matches_acting_thread": ("PASS", "Yes"),
-            "latido_alert_wiring": ("FAIL", "Yes"),
-        },
-    )
-    _assert_only_blocking_failures(report, ["latido_alert_wiring"])
-    _assert_close_stops_after(report, "latido_alert_wiring")
-    assert "supervisora: sin latido" in report, report
+    assert result["name"] == "latido_alert_wiring"
+    assert result["status"] == "FAIL"
+    assert result["blocking"] is True
+    assert "supervisora: sin latido" in result["detail"]
 
 
 @pytest.mark.skipif(
@@ -969,6 +1056,145 @@ def test_hermetic_close_roster_failure_cuts_before_latido(hermetic_close_case):
     _assert_only_blocking_failures(report, ["roster_matches_acting_thread"])
     rows, _denominator = _parse_step_table(report)
     assert not _has_step(rows, "latido_alert_wiring"), report
+
+
+def _closeout_step_names() -> list[str]:
+    """Discover annotated closeout steps called by ``run_closeout``."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(sc.run_closeout)))
+    called_names: list[str] = []
+
+    class _CallCollector(ast.NodeVisitor):
+        def visit_Call(self, node):
+            if isinstance(node.func, ast.Name):
+                called_names.append(node.func.id)
+            self.generic_visit(node)
+
+    _CallCollector().visit(tree)
+    names: list[str] = []
+    for name in called_names:
+        function = getattr(sc, name, None)
+        if not inspect.isfunction(function):
+            continue
+        annotation = inspect.get_annotations(function, eval_str=False).get("return")
+        normalized = str(annotation).replace(" ", "")
+        if normalized not in {
+            "StepResult",
+            "list[StepResult]",
+            "StepResult|None",
+        }:
+            continue
+        if name not in names:
+            names.append(name)
+    missing_annotations = sorted(
+        {name for name in called_names if name.startswith("_step_")} - set(names)
+    )
+    assert not missing_annotations, (
+        f"run_closeout llama pasos sin anotacion StepResult: {missing_annotations}"
+    )
+    return names
+
+
+def _patch_closeout_steps(monkeypatch, step_names, statuses=None):
+    """Replace discovered closeout steps with ordered StepResult doubles."""
+    statuses = statuses or {}
+    called: list[str] = []
+    list_steps = {
+        name
+        for name in step_names
+        if str(
+            inspect.get_annotations(getattr(sc, name), eval_str=False).get("return")
+        ).replace(" ", "")
+        == "list[StepResult]"
+    }
+
+    def make_step(name: str):
+        def replacement(*args, **kwargs):
+            del args, kwargs
+            called.append(name)
+            status, blocking = statuses.get(name, ("PASS", True))
+            result = sc.StepResult(
+                name=name,
+                status=status,
+                detail="stubbed closeout step",
+                blocking=blocking,
+            )
+            return [result] if name in list_steps else result
+
+        return replacement
+
+    for name in step_names:
+        monkeypatch.setattr(sc, name, make_step(name))
+    return called
+
+
+@pytest.mark.parametrize(
+    "failing_step",
+    [
+        pytest.param(
+            "_step_roster_matches_acting_thread", id="roster-fail-stops-closeout"
+        ),
+        pytest.param("_step_latido_alert_wiring", id="latido-fail-stops-closeout"),
+    ],
+)
+def test_run_closeout_stops_at_the_failing_gate(tmp_path, monkeypatch, failing_step):
+    """A blocking roster or latido failure stops later closeout steps.
+
+    Before: the step inventory is derived from the annotated calls in
+    ``run_closeout``. During: replaces every discovered step and makes only the
+    parametrized gate FAIL. After: the close returns 1 and the failing gate is
+    the final, single recorded step, catching a removed early return.
+    """
+    step_names = _closeout_step_names()
+    assert step_names
+    assert failing_step in step_names
+    statuses = {failing_step: ("FAIL", True)}
+    if failing_step == "_step_latido_alert_wiring":
+        statuses["_step_roster_matches_acting_thread"] = ("PASS", True)
+    called = _patch_closeout_steps(monkeypatch, step_names, statuses)
+
+    result = sc.run_closeout(
+        project_root=tmp_path,
+        dry_run=False,
+        explicit_tickets=["WOT-9999-999z"],
+        acting_thread="test-thread-1",
+    )
+
+    assert result == 1
+    assert called[-1] == failing_step
+    assert called.count(failing_step) == 1
+
+
+def test_run_closeout_roster_skip_does_not_cut(tmp_path, monkeypatch):
+    """A non-blocking roster SKIP allows the latido and later steps to run.
+
+    Before: every annotated closeout step is identified from source. During:
+    replaces all steps with PASS doubles except the roster SKIP. After: the
+    latido step and at least one later step run, and the report-producing close
+    returns 0.
+    """
+    step_names = _closeout_step_names()
+    assert step_names
+    roster_name = "_step_roster_matches_acting_thread"
+    latido_name = "_step_latido_alert_wiring"
+    assert roster_name in step_names
+    assert latido_name in step_names
+    statuses = {
+        roster_name: ("SKIP", False),
+        latido_name: ("PASS", True),
+    }
+    called = _patch_closeout_steps(monkeypatch, step_names, statuses)
+
+    result = sc.run_closeout(
+        project_root=tmp_path,
+        dry_run=False,
+        explicit_tickets=["WOT-9999-999z"],
+        acting_thread="test-thread-1",
+    )
+
+    assert result == 0
+    assert called.index(latido_name) > called.index(roster_name)
+    assert called[-1] != latido_name
+    assert called[called.index(latido_name) + 1 :]
 
 
 def test_roster_step_mutation_m2_retirar_acting_thread_forwarding():

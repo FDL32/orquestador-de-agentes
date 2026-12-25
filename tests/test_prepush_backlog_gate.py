@@ -1,4 +1,4 @@
-"""Regression: WOT-2026-015g — backlog contract gate in closeout-mode.
+"""Regression: WOT-2026-015g -- backlog contract gate in closeout-mode.
 
 Background: check_backlog_contract.validate_backlog already detected terminal
 tickets (completed/done/closed/absorbed) in the live backlog, but --session-close
@@ -12,7 +12,10 @@ mode MUST fail; without the gate (or outside closeout) it must not.
 
 from __future__ import annotations
 
+import ast
+import inspect
 import os
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -32,6 +35,32 @@ def _write_backlog(root: Path, rows: str) -> None:
     p = root / ".agent" / "collaboration" / "backlog.md"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(LIVE_HEADER + rows, encoding="utf-8")
+
+
+def _preflight_run_names() -> list[str]:
+    """Return direct ``run_*`` calls declared by ``run_preflight_check``."""
+    import scripts.prepush_check as pc
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(pc.run_preflight_check)))
+    return [
+        node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id.startswith("run_")
+    ]
+
+
+def _preflight_report_names(output: str) -> list[str]:
+    """Extract top-level check names from the preflight report."""
+    names = []
+    for line in output.splitlines():
+        if line.startswith(("[OK] ", "[FAIL] ", "[WARN] ")):
+            name = line.split(" ", 1)[1]
+            if name.endswith(" (informacional)"):
+                name = name[: -len(" (informacional)")]
+            names.append(name)
+    return names
 
 
 def test_clean_live_queue_passes(tmp_path: Path) -> None:
@@ -59,7 +88,9 @@ def test_missing_backlog_does_not_block(tmp_path: Path) -> None:
     assert "skipped" in result.output.lower()
 
 
-def test_preflight_closeout_mode_includes_gate(tmp_path: Path, monkeypatch) -> None:
+def test_preflight_closeout_mode_includes_gate(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
     """run_preflight_check en closeout_mode ejecuta el gate; sin el flag, no.
 
     Aislamos los otros gates (que tocan ruff/git/subprocess) para probar solo que
@@ -67,32 +98,49 @@ def test_preflight_closeout_mode_includes_gate(tmp_path: Path, monkeypatch) -> N
     """
     import scripts.prepush_check as pc
 
-    ok = pc.CheckResult(name="stub", passed=True, output="", is_blocking=True)
-    for fn in (
-        "run_unblock_trace_check",
-        "run_handoff_committed_check",
-        "run_delivery_hygiene_check",
-        "run_portable_memory_archive_check",
-        "run_ruff_check",
-        "run_ruff_format_check",
-        "run_agent_controller_validate",
-        "run_git_status_check",
-        "run_validate_all",
-        # WOT-2026-024w: dos gates nuevos de closeout que leen bus/git; se aislan
-        # aqui como los demas para probar SOLO la inclusion del backlog gate.
-        "run_closeout_reconciliation_check",
-        "run_motor_destination_integration_check",
-        # WOT-2026-023m(c): CF gate reads the real motor CF triple; isolate it here
-        # so this test probes ONLY the backlog gate's inclusion.
-        "run_contract_formation_check",
-    ):
-        monkeypatch.setattr(pc, fn, lambda *a, **k: ok)
-
     # backlog con completed: en closeout-mode debe bloquear (exit 1)
     _write_backlog(tmp_path, ROW_COMPLETED)
+    watched = run_backlog_contract_check(tmp_path)
+    run_names = _preflight_run_names()
+    watched_function = "run_backlog_contract_check"
+    assert run_names, "run_preflight_check debe llamar algun run_*"
+    assert watched_function in run_names
+
+    def _stub(name: str):
+        def replacement(*args, **kwargs):
+            return pc.CheckResult(
+                name=f"stub:{name}",
+                passed=True,
+                output="",
+                is_blocking=True,
+            )
+
+        return replacement
+
+    for fn in run_names:
+        if fn != watched_function:
+            monkeypatch.setattr(pc, fn, _stub(fn))
+
+    allowed_names = {f"stub:{fn}" for fn in run_names if fn != watched_function} | {
+        watched.name
+    }
+
     assert pc.run_preflight_check(tmp_path, closeout_mode=True) == 1
+    closeout_names = _preflight_report_names(capsys.readouterr().out)
+    assert closeout_names
+    assert set(closeout_names) <= allowed_names, (
+        f"nombre sobra en el informe de closeout: {sorted(set(closeout_names) - allowed_names)}"
+    )
+    assert watched.name in closeout_names
+
     # fuera de closeout-mode, el gate de backlog NO corre -> exit 0
     assert pc.run_preflight_check(tmp_path, closeout_mode=False) == 0
+    normal_names = _preflight_report_names(capsys.readouterr().out)
+    assert normal_names
+    assert set(normal_names) <= allowed_names, (
+        f"nombre sobra en el informe normal: {sorted(set(normal_names) - allowed_names)}"
+    )
+    assert watched.name not in normal_names
 
 
 def test_closeout_gate_catches_archived_row_with_live_state(tmp_path: Path) -> None:
