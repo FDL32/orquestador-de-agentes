@@ -58,7 +58,11 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from scripts.prefix_resolver import _git_env_without_repo_identity  # noqa: E402, I001
 
 # Ruta CORTA a proposito: un arbol profundo hace que `git init` muera con
 # "Filename too long" al escribir los hooks de ejemplo.
@@ -79,9 +83,11 @@ def _force_rmtree(path: Path) -> None:
 
 
 def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    """Run git with an environment without repo-substituting variables."""
     return subprocess.run(  # noqa: S603
         [shutil.which("git") or "git", *args],
         cwd=str(cwd),
+        env=_git_env_without_repo_identity(),
         capture_output=True,
         text=True,
         check=False,

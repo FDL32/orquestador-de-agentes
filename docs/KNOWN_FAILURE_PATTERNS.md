@@ -860,3 +860,45 @@ hueco ni crea la barrera.
 - `WOT-2026-161d` (diagnostico; cierra como NO-DEFECTO del enunciado)
 - Ficha derivada pendiente (TR-25): pre-push verifica el working tree, no los
   blobs del rango.
+
+## FP-016: Git hereda un repositorio sustituto en guiones de vuelo
+
+### Sintoma observable
+
+- `git init <nuevo>` devuelve rc 0, no crea `<nuevo>/.git` y deja otro repo
+  con `core.bare=true`.
+- Commits o configuracion aparecen en otro repo, y un HEAD ajeno queda suelto.
+- Con solo `GIT_INDEX_FILE`, un `git clone` sobrescribe el indice del otro repo.
+- Medido con repos de juguete, git 2.53.0 en Windows.
+
+### Causa raiz
+
+Variables `GIT_*` heredadas, exportadas por un gancho de git, sustituyen la
+identidad del repositorio. `-C <ruta>` y `cwd=` NO anulan `GIT_DIR`; las
+lecturas devuelven el arbol ajeno con rc 0.
+
+### Arreglo aplicado
+
+- Python pasa `env=_git_env_without_repo_identity()` de
+  `scripts/prefix_resolver.py` a cada llamada de git.
+- PowerShell retira y repone las variables con `try/finally`.
+
+### Barrera y limite
+
+`tests/unit/test_git_env_isolation_census.py` ve `init` y `clone` literales
+en `scripts/`, `bus/` y `.agent/`; no ve un verbo guardado en una variable o
+montado a trozos, ni los demas verbos con `-C` o `cwd=`. El `.ps1` solo se
+comprueba leyendo. `tests/conftest.py` quita esas variables, asi que la suite
+por si sola no reproduce el fallo.
+
+### Contencion temporal
+
+El gancho `pre-commit` comun lleva a mano un bloque que restaura `core.bare`
+al salir y deja aviso en `config.bare-restore.log`. Se retira, bloque y aviso,
+cuando `git branch --no-contains 045cad60d` no liste ramas. `pre-commit install`
+lo borraria antes de tiempo: no reinstalar.
+
+### Tickets relacionados
+
+- `WOT-2026-201b`
+- `WOT-2026-201c`

@@ -22,6 +22,17 @@ from pathlib import Path
 from typing import Any
 
 
+_repo_root = Path(__file__).resolve()
+while _repo_root != _repo_root.parent and not (_repo_root / "scripts").is_dir():
+    _repo_root = _repo_root.parent
+if str(_repo_root) not in sys.path:
+    sys.path.insert(0, str(_repo_root))
+
+from scripts.prefix_resolver import (  # noqa: E402
+    _git_env_without_repo_identity,
+)
+
+
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 CURRENT_TICKET_RE = re.compile(r"^WOT-\d{4}-\d+[a-z]{0,2}(?:-[0-9]+)?$")
 FOREIGN_TICKET_RE = re.compile(r"\bWOT-\d{4}-\d+[a-z]{0,2}(?:-[0-9]+)?\b")
@@ -50,7 +61,7 @@ def _run(
     *,
     cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run one argv command without a shell.
+    """Run one argv command without a shell and without repo-substituting environment variables.
 
     Before: ``command`` contains a real executable and separate arguments.
     During: calls the injected runner with text capture and no shell parsing.
@@ -61,6 +72,7 @@ def _run(
     return runner(
         list(command),
         cwd=cwd,
+        env=_git_env_without_repo_identity(),
         capture_output=True,
         text=True,
         encoding="utf-8",

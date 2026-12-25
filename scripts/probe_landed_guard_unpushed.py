@@ -48,11 +48,22 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GUARD = REPO_ROOT / "scripts" / "check_backlog_commits_landed.py"
 TICKET = "WOT-2026-0QQQ"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.prefix_resolver import (  # noqa: E402
+    _git_env_without_repo_identity,
+)
 
 
 def run(args: list[str]) -> subprocess.CompletedProcess:
+    """Run a subprocess with an environment without repo-substituting variables."""
     return subprocess.run(  # noqa: S603
-        args, capture_output=True, text=True, check=False
+        args,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_git_env_without_repo_identity(),
     )
 
 

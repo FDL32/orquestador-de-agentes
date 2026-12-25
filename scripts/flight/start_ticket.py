@@ -11,6 +11,17 @@ from pathlib import Path
 from typing import Any
 
 
+_repo_root = Path(__file__).resolve()
+while _repo_root != _repo_root.parent and not (_repo_root / "scripts").is_dir():
+    _repo_root = _repo_root.parent
+if str(_repo_root) not in sys.path:
+    sys.path.insert(0, str(_repo_root))
+
+from scripts.prefix_resolver import (  # noqa: E402
+    _git_env_without_repo_identity,
+)
+
+
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -19,10 +30,11 @@ class StartError(ValueError):
 
 
 def _run(runner: Runner, command: Sequence[str], *, cwd: Path | None = None):
-    """Run one argv-only subprocess with an explicit cwd."""
+    """Run one argv-only subprocess with an explicit cwd and repo-neutral environment."""
     return runner(
         list(command),
         cwd=cwd,
+        env=_git_env_without_repo_identity(),
         capture_output=True,
         text=True,
         encoding="utf-8",

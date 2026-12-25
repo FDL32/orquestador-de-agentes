@@ -47,6 +47,20 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# Copia de la tupla _GIT_REPO_SUBSTITUTING_ENV; una prueba las compara.
+$GitRepoSubstitutingEnv = @(
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+  'GIT_CONFIG',
+  'GIT_IMPLICIT_WORK_TREE'
+)
+
 Add-Type -TypeDefinition @'
 using System;
 using System.Text;
@@ -210,6 +224,24 @@ function Set-CleanEnv($letter) {
   if ($pass.Count -gt 0) { Say ("variables pasadas al hijo (solo nombres): " + ($pass.Keys -join ', ')) }
 }
 
+function Remove-GitRepoEnv {
+  $saved = @{}
+  foreach ($name in $GitRepoSubstitutingEnv) {
+    $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+    if ($null -ne $value) {
+      $saved[$name] = $value
+      [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    }
+  }
+  return $saved
+}
+
+function Restore-GitRepoEnv($saved) {
+  foreach ($name in $saved.Keys) {
+    [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')
+  }
+}
+
 # ---------------------------------------------------------------- canario fail-closed
 # WOT-2026-089n (sesion piloto sandbox): sincroniza la credencial de Claude Code de
 # la cuenta ACTIVA (cc-watch, intercambio externo via CLAUDE_CONFIG_DIR) dentro del
@@ -330,7 +362,12 @@ function Cmd-Clone {
   $null = Cmd-Up
   $dst = Join-Path $Root "work\$Name"
   if (Test-Path $dst) { throw "ya existe $dst" }
-  & git clone --no-hardlinks -q $Source $dst
+  $savedGitEnv = Remove-GitRepoEnv
+  try {
+    & git clone --no-hardlinks -q $Source $dst
+  } finally {
+    Restore-GitRepoEnv $savedGitEnv
+  }
   if ($LASTEXITCODE -ne 0) { throw 'git clone fallo' }
   Say "clon en $dst (el contenedor ve solo este clon, no el repo original)"
 }
@@ -346,7 +383,12 @@ function Cmd-Snapshot {
   $tar = Join-Path $env:TEMP ('sbx_' + [guid]::NewGuid().ToString('N') + '.tar')
   $gitArgs = @('-C', $Source, 'archive', '--format=tar', '-o', $tar, $Ref)
   if ($Paths.Count -gt 0) { $gitArgs += '--'; $gitArgs += $Paths }
-  & git @gitArgs
+  $savedGitEnv = Remove-GitRepoEnv
+  try {
+    & git @gitArgs
+  } finally {
+    Restore-GitRepoEnv $savedGitEnv
+  }
   if ($LASTEXITCODE -ne 0) { throw 'git archive fallo' }
   & (Join-Path (Join-Path $env:SystemRoot 'System32') 'tar.exe') -x -f $tar -C $dst
   $rc = $LASTEXITCODE
