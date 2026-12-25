@@ -8,7 +8,8 @@ Before: ``comms_alert.py`` y ``notify_user.ps1`` viven junto a este fichero (nun
     estado ``stall_state.json`` y el ultimo cupo ``quota_last.txt``; el directorio del
     vuelo (``--flight-dir`` o ``FLIGHT_DIR``) aporta la cola del usuario: sin resolver el
     detector de cola queda ciego y se AVISA (``detector-sin-config``).
-During: solo lectura (git status, ficheros, disco); avisa con ``comms_alert.event()`` y
+During: solo lectura (git status, ficheros, disco), salvo la fila diaria de espacio libre
+    en ``flight_coordination/disk_free_log.csv`` o en ``STALL_DISK_FREE_LOG``; avisa con ``comms_alert.event()`` y
     limita por clave. No llama a T3: lo que necesita estado de hilos lo mide el LLM del tick.
     Un detector ciego (cola ausente, git que no responde, configuracion invalida) avisa
     con AVISO (``detector-ciego-cola``, ``detector-ciego-git``, ``detector-sin-config``) y
@@ -189,8 +190,10 @@ OPS_DIR_ENV = "FLIGHT_OPS_DIR"
 FLIGHT_DIR_ENV = "FLIGHT_DIR"
 ENCARGOS_TR_ENV = "ENCARGOS_TR_FILE"
 T3_NEW_ROWS_ENV = "T3_NEW_ROWS"
+DISK_LOG_ENV = "STALL_DISK_FREE_LOG"
 NO_WINDOW = 0x08000000
-FREE_GB_DEFAULT = 5.0
+FREE_GB_DEFAULT = 40.0
+DISK_LOG_HEADER = "ts_local,free_gb,used_gb,total_gb,by"
 QUOTA_STALE_MIN = 40
 QUOTA_SOFT_FALLBACK = 92
 QUOTA_HARD_FALLBACK = 97
@@ -2383,6 +2386,84 @@ def check_disk(out):
         label = str(anchor).rstrip("\\/") or str(anchor)
         return [("disco", "AVISO", f"Quedan {free_gb:.1f} GB libres en {label}")]
     return []
+
+
+def _disk_log_path(ops):
+    """Resuelve la ruta del registro diario del disco desde el entorno actual.
+
+    Before: ``ops`` es el directorio operativo resuelto y el entorno puede contener
+        ``STALL_DISK_FREE_LOG``.
+    During: lee la variable en cada llamada y deriva la ruta hermana por defecto.
+    After: devuelve la ruta configurada o ``flight_coordination/disk_free_log.csv``.
+    """
+    raw = os.environ.get(DISK_LOG_ENV)
+    return (
+        Path(raw)
+        if raw
+        else Path(ops).parent / "flight_coordination" / "disk_free_log.csv"
+    )
+
+
+def _disk_log_measure():
+    """Mide el disco del registro en bytes, separado del detector de umbral.
+
+    Before: ``CFG.disk_anchor`` identifica la unidad que vigila el tick.
+    During: consulta una vez el uso del disco mediante ``shutil.disk_usage``.
+    After: devuelve ``(libre, total)`` en bytes para formatear el registro.
+    """
+    usage = shutil.disk_usage(CFG.disk_anchor)
+    return usage.free, usage.total
+
+
+def _record_disk_free(ca, ops):
+    """Registra como maximo una fila diaria de espacio libre sin afectar al tick.
+
+    Before: ``ca`` expone ``_try_lock``/``_unlock`` y ``ops`` es el directorio operativo.
+    During: crea la ruta, toma una vez el lock, lee UTF-8 estricto y anade una fila LF.
+    After: devuelve ``None``; cualquier fallo normal se convierte en una advertencia ASCII.
+    """
+    try:
+        path = _disk_log_path(ops)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(path) + ".lock", "a+b") as lock_fh:
+            ca._try_lock(lock_fh)
+            try:
+                try:
+                    with open(path, "rb") as handle:
+                        raw = handle.read()
+                except FileNotFoundError:
+                    raw = b""
+                text = raw.decode("utf-8", errors="strict")
+                now = dt.datetime.fromtimestamp(time.time())
+                today = now.strftime("%Y-%m-%d")
+                if any(line.startswith(today) for line in text.splitlines()):
+                    return None
+                free_bytes, total_bytes = _disk_log_measure()
+                used_bytes = total_bytes - free_bytes
+                row = (
+                    f"{now.strftime('%Y-%m-%dT%H:%M:%S')},{free_bytes / 1e9:.2f},"
+                    f"{used_bytes / 1e9:.2f},{total_bytes / 1e9:.2f},flight_stall_check\n"
+                ).encode("ascii")
+                prefix = b""
+                if raw and not raw.endswith(b"\n"):
+                    prefix = b"\n"
+                if not raw:
+                    prefix += (DISK_LOG_HEADER + "\n").encode("ascii")
+                with open(path, "ab") as handle:
+                    handle.write(prefix + row)
+            finally:
+                with contextlib.suppress(Exception):
+                    ca._unlock(lock_fh)
+    except Exception as exc:
+        detail = (
+            str(exc)
+            .replace("\r", r"\r")
+            .replace("\n", r"\n")
+            .encode("ascii", errors="backslashreplace")
+            .decode("ascii")[:120]
+        )
+        print(f"STALL_CHECK_WARNING: registro de disco: {type(exc).__name__}: {detail}")
+    return None
 
 
 def check_indexer(out):
@@ -6699,8 +6780,8 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
         ``_detect``; esa rama lee ``ts_latido`` (o el ``ts`` de transicion), avisa y
         solo escribe ``ts_tarea`` fuera de ``--dry-run``.
     After: rc 0/1/2; ``--heartbeat-check`` no escribe ``ts_latido``; en la rama
-        normal, ``--dry-run`` no escribe estado y ``ts_latido`` se escribe en cada
-        ejecucion no-dry, tambien con ``--baseline``.
+        normal, ``--dry-run`` no escribe estado, ``ts_latido`` se escribe en cada
+        ejecucion no-dry, tambien con ``--baseline``, y el tick real anota el disco.
     """
     global CFG
     try:
@@ -6781,6 +6862,7 @@ def run(a):  # noqa: C901 - detector legacy mas el modo heartbeat aislado
         if not a.baseline and not a.test_detector:
             with contextlib.suppress(Exception):
                 _drain_digest_tick(ops)
+            _record_disk_free(ca, ops)
     print("resumen:", json.dumps(out, ensure_ascii=False), f"hallazgos={len(found)}")
     if broke:
         print(

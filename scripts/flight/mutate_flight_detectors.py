@@ -455,8 +455,8 @@ m(
 m(
     "P1",
     "2A",
-    "FREE_GB_DEFAULT = 5.0",
-    'FREE_GB_DEFAULT = 5.0\n_X = "/opt/ejemplo/ruta-neutra"',
+    "FREE_GB_DEFAULT = 40.0",
+    'FREE_GB_DEFAULT = 40.0\n_X = "/opt/ejemplo/ruta-neutra"',
 )
 m(
     "P2",
@@ -735,7 +735,7 @@ m(
     "    if free_gb < CFG.free_gb_min:",
     "    if free_gb <= CFG.free_gb_min:",
 )
-m("A6b", "2A", "FREE_GB_DEFAULT = 5.0", "FREE_GB_DEFAULT = 9.0")
+m("A6b", "2A", "FREE_GB_DEFAULT = 40.0", "FREE_GB_DEFAULT = 9.0")
 m("A7a", "2A", "    if raw and _is_unc(Path(raw)):", "    if False:")
 m("A7b", "2A", 'r"\\\\\\\\\\?\\\\[A-Za-z]:", cand.drive', 'r"NOPE", cand.drive')
 m(

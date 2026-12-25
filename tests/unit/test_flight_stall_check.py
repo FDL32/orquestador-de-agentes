@@ -216,6 +216,7 @@ class Box:
             "FLIGHT_DIR",
             "STALL_MOTOR_WT",
             "STALL_QUOTA_FILE",
+            "STALL_DISK_FREE_LOG",
             "NAN_OPENCODE_DB",
             "NAN_KILO_DB",
             "AGENT_PROJECT_ROOT",
@@ -2693,7 +2694,11 @@ def test_a5_self_check_con_umbral_de_disco_invalido_no_dice_ok(box, monkeypatch)
 
 def _disco(box, monkeypatch, free_bytes):
     monkeypatch.setattr(
-        box.m.shutil, "disk_usage", lambda p: types.SimpleNamespace(free=free_bytes)
+        box.m.shutil,
+        "disk_usage",
+        lambda p: types.SimpleNamespace(
+            free=free_bytes, total=free_bytes + 1_000_000_000
+        ),
     )
 
 
@@ -2705,9 +2710,11 @@ def test_a6_el_umbral_exacto_de_disco_no_avisa(box, monkeypatch, libre, avisa):
     assert ("disco" in box.tick().keys) is avisa
 
 
-@pytest.mark.parametrize(("libre", "avisa"), [(4.9e9, True), (5.1e9, False)])
-def test_a6_el_umbral_de_disco_por_defecto_es_5_gb(box, monkeypatch, libre, avisa):
-    """A6: sin STALL_FREE_GB_MIN manda el defecto de produccion (5 GB)."""
+@pytest.mark.parametrize(
+    ("libre", "avisa"), [(39.9e9, True), (40.0e9, False), (40.1e9, False)]
+)
+def test_a6_el_umbral_de_disco_por_defecto_es_40_gb(box, monkeypatch, libre, avisa):
+    """A6: sin STALL_FREE_GB_MIN manda el defecto de produccion (40 GB)."""
     monkeypatch.delenv("STALL_FREE_GB_MIN")
     _disco(box, monkeypatch, libre)
     assert ("disco" in box.tick().keys) is avisa
@@ -12945,3 +12952,403 @@ def test_230c_tick_prints_list_and_cause(box) -> None:
     assert '"nan_excluded_providers": ["cohere", "mistral"]' in second.out
     ledger = (box.ops / "comms_ledger.jsonl").read_text(encoding="utf-8")
     assert "modelo-no-tarifado:nan/modelo-fantasma" in ledger
+
+
+# --- WOT-2026-161p: registro diario del disco libre
+
+
+def _disk_path_161p(box):
+    return box.ops.parent / "flight_coordination" / "disk_free_log.csv"
+
+
+def _disk_usage_161p(box, monkeypatch, free=123_456_000_000, total=500_004_000_000):
+    paths = []
+
+    def usage(path):
+        paths.append(Path(path))
+        return types.SimpleNamespace(free=free, total=total)
+
+    monkeypatch.setattr(box.m.shutil, "disk_usage", usage)
+    return paths
+
+
+def _disk_row_161p(box, free="123.46", used="376.55", total="500.00"):
+    stamp = dt.datetime.fromtimestamp(box.clock.now).strftime("%Y-%m-%dT%H:%M:%S")
+    return f"{stamp},{free},{used},{total},flight_stall_check\n".encode("ascii")
+
+
+def test_161p_d01_primer_tick_escribe_fila_en_gb_decimales(box, monkeypatch) -> None:
+    """Before: no hay registro; During: un tick mide y anade una fila; After: bytes exactos y ancla del motor (d-01)."""
+    paths = _disk_usage_161p(box, monkeypatch)
+
+    box.tick()
+
+    assert _disk_path_161p(box).read_bytes() == (
+        b"ts_local,free_gb,used_gb,total_gb,by\n" + _disk_row_161p(box)
+    )
+    assert paths and all(path == Path(box.wt.anchor) for path in paths)
+
+
+@pytest.mark.parametrize(
+    "previous",
+    [
+        "{today}T10:00:00,1.00,2.00,3.00,manual\n",
+        "{today} 10:00:00,1.00,2.00,3.00,manual\n",
+        "{today}T10:00:00,1.00,2.00,3.00,manual\n{old}T10:00:00,1.00,2.00,3.00,old\n",
+    ],
+)
+def test_161p_d02_fila_de_hoy_en_cualquier_formato_y_posicion_no_duplica(
+    box, monkeypatch, previous
+) -> None:
+    """Before: el registro ya contiene hoy; During: dos ticks lo inspeccionan; After: los bytes no cambian (d-02)."""
+    _disk_usage_161p(box, monkeypatch)
+    today = dt.datetime.fromtimestamp(box.clock.now).strftime("%Y-%m-%d")
+    old = (dt.datetime.fromtimestamp(box.clock.now) - dt.timedelta(days=1)).strftime(
+        "%Y-%m-%d"
+    )
+    path = _disk_path_161p(box)
+    raw = previous.format(today=today, old=old).encode("ascii")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(raw)
+
+    box.tick()
+    box.tick()
+
+    assert path.read_bytes() == raw
+
+
+def test_161p_d02_dos_ticks_mismo_dia_y_otro_dia_anaden_una_fila(
+    box, monkeypatch
+) -> None:
+    """Before: el registro esta vacio; During: se repite el dia y avanza 30 horas; After: hay dos filas (d-02)."""
+    _disk_usage_161p(box, monkeypatch)
+    path = _disk_path_161p(box)
+
+    box.tick()
+    first = path.read_bytes()
+    box.tick()
+    assert path.read_bytes() == first
+    box.clock.now += 30 * 60 * 60
+    box.tick()
+
+    assert path.read_bytes() == first + _disk_row_161p(box)
+
+
+def test_161p_d02_fecha_en_by_no_cuenta_como_fila_de_hoy(box, monkeypatch) -> None:
+    """Before: una fila vieja nombra hoy solo en by; During: corre un tick; After: hoy se anade (d-02)."""
+    _disk_usage_161p(box, monkeypatch)
+    today = dt.datetime.fromtimestamp(box.clock.now).strftime("%Y-%m-%d")
+    old = (dt.datetime.fromtimestamp(box.clock.now) - dt.timedelta(days=3)).strftime(
+        "%Y-%m-%d"
+    )
+    path = _disk_path_161p(box)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(f"{old}T10:00:00,1.00,2.00,3.00,manual-{today}\n".encode("ascii"))
+
+    box.tick()
+
+    assert path.read_bytes().count(b"flight_stall_check") == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "marker"),
+    [
+        (("--dry-run",), "resumen:"),
+        (("--baseline",), "resumen:"),
+        (("--test-detector",), "test-detector: todos"),
+        (("--self-check",), "self-check: OK"),
+        (("--heartbeat-check",), "heartbeat-check:"),
+        (("--vigilance-check",), "ts_vigilancia"),
+        (("--p8-gaps", "--t3-new-rows", "0"), "p8-gaps:"),
+    ],
+)
+def test_161p_d03_modos_no_escriben_y_tick_normal_si_escribe(
+    box, monkeypatch, mode, marker
+) -> None:
+    """Before: no existe flight_coordination; During: corre cada modo y un tick normal; After: solo este ultimo escribe (d-03)."""
+    _disk_usage_161p(box, monkeypatch)
+    if mode == ("--heartbeat-check",):
+        (box.ops / "stall_state.json").write_text(
+            json.dumps({"ts_latido": box.clock.now}), encoding="utf-8"
+        )
+    if mode == ("--vigilance-check",):
+        monkeypatch.setattr(
+            box.m,
+            "_load_t3_delivery",
+            lambda: types.SimpleNamespace(
+                wake=lambda *args, **kwargs: {"status": "ENTREGADO"}
+            ),
+        )
+
+    result = box.tick(*mode)
+
+    if mode == ("--vigilance-check",):
+        assert marker in json.loads(
+            (box.ops / "watchdog_state.json").read_text(encoding="utf-8")
+        )
+    else:
+        assert marker in result.out
+    assert not (box.root / "flight_coordination").exists()
+    box.tick()
+    assert _disk_path_161p(box).read_bytes().count(b"flight_stall_check") == 1
+
+
+def test_161p_d04_ruta_por_ops_y_variable_sustitutiva(box, monkeypatch) -> None:
+    """Before: hay dos destinos posibles; During: cambia la variable entre ticks; After: cada fila queda en su ruta elegida (d-04)."""
+    _disk_usage_161p(box, monkeypatch)
+    default_path = _disk_path_161p(box)
+    box.tick()
+    custom_path = box.root / "otra" / "carpeta" / "registro.csv"
+    default_bytes = default_path.read_bytes()
+    default_path.unlink()
+    monkeypatch.setenv("STALL_DISK_FREE_LOG", str(custom_path))
+
+    result = box.tick()
+
+    assert result.rc == 0
+    assert not default_path.exists()
+    assert custom_path.read_bytes().count(b"flight_stall_check") == 1
+    assert default_bytes.count(b"flight_stall_check") == 1
+
+
+@pytest.mark.parametrize("initial_kind", ["absent", "empty", "with_nl", "without_nl"])
+def test_161p_d05_conserva_bytes_y_solo_usa_lf(box, monkeypatch, initial_kind) -> None:
+    """Before: el registro tiene una de cuatro formas; During: se anade una fila; After: bytes previos y LF se conservan (d-05)."""
+    _disk_usage_161p(box, monkeypatch)
+    path = _disk_path_161p(box)
+    old = (dt.datetime.fromtimestamp(box.clock.now) - dt.timedelta(days=3)).strftime(
+        "%Y-%m-%dT%H:%M:%S"
+    )
+    if initial_kind == "absent":
+        initial = None
+    elif initial_kind == "empty":
+        initial = b""
+    else:
+        initial = (
+            b"ts_local,free_gb,used_gb,total_gb,by\n"
+            + f"{old},1.00,2.00,3.00,old".encode("ascii")
+        )
+        if initial_kind == "with_nl":
+            initial += b"\n"
+    if initial is not None:
+        path.parent.mkdir(parents=True)
+        path.write_bytes(initial)
+
+    box.tick()
+
+    raw = path.read_bytes()
+    expected_before = initial or b"ts_local,free_gb,used_gb,total_gb,by\n"
+    if initial is None or initial == b"":
+        expected_before = b"ts_local,free_gb,used_gb,total_gb,by\n"
+    elif not initial.endswith(b"\n"):
+        expected_before += b"\n"
+    assert raw == expected_before + _disk_row_161p(box)
+    assert b"\r" not in raw and not raw.startswith(b"\xef\xbb\xbf")
+
+
+def _mount_161p_record_failure(box, monkeypatch, failure, path):
+    """Before: path is the record target; During: mount the selected failure; After: the next tick reaches that failure."""
+    if failure == "medida":
+        monkeypatch.setattr(
+            box.m,
+            "_disk_log_measure",
+            lambda: (_ for _ in ()).throw(OSError("linea uno\nlinea dos \u2603")),
+        )
+    elif failure == "carpeta":
+        bad = box.root / "no-es-carpeta"
+        bad.write_bytes(b"x")
+        monkeypatch.setenv("STALL_DISK_FREE_LOG", str(bad / "registro.csv"))
+        path = bad / "registro.csv"
+    elif failure == "apertura":
+        path.unlink(missing_ok=True)
+        path.mkdir(parents=True, exist_ok=True)
+    elif failure == "bytes":
+        path.write_bytes(b"\xff\xfe")
+    elif failure == "escritura":
+        real_open = builtins.open
+
+        def fail_open(file, mode="r", *args, **kwargs):
+            if Path(file) == path and mode == "ab":
+                raise OSError("no se puede escribir")
+            return real_open(file, mode, *args, **kwargs)
+
+        monkeypatch.setattr(box.m, "open", fail_open, raising=False)
+    elif failure == "generico":
+        monkeypatch.setattr(
+            box.m,
+            "_disk_log_measure",
+            lambda: (_ for _ in ()).throw(RuntimeError("fallo generico")),
+        )
+    return path
+
+
+def _run_161p_record_failure(box, monkeypatch, failure):
+    """Before: box is configured; During: mount one record failure; After: return reference and failed ticks."""
+    _disk_usage_161p(box, monkeypatch)
+    reference = box.tick()
+    path = _disk_path_161p(box)
+    if path.is_file():
+        path.write_bytes(b"old\n")
+    path = _mount_161p_record_failure(box, monkeypatch, failure, path)
+    ledger_before = (
+        (box.ops / "comms_ledger.jsonl").read_bytes()
+        if (box.ops / "comms_ledger.jsonl").exists()
+        else None
+    )
+    failed = box.tick()
+    warnings = [
+        line
+        for line in failed.out.splitlines()
+        if line.startswith("STALL_CHECK_WARNING: registro de disco: ")
+    ]
+    return reference, failed, warnings, path, ledger_before
+
+
+@pytest.mark.parametrize(
+    "failure", ["medida", "carpeta", "apertura", "bytes", "escritura", "generico"]
+)
+def test_161p_d06_fallo_de_registro_no_tumba_tick_ni_muta_datos(
+    box, monkeypatch, failure
+) -> None:
+    """Before: un tick de referencia funciona; During: falla una fase del registro; After: rc y estado del tick sobreviven (d-06)."""
+    reference, failed, warnings, path, _ledger_before = _run_161p_record_failure(
+        box, monkeypatch, failure
+    )
+
+    assert reference.rc == 0
+    assert failed.rc == reference.rc
+    assert len(warnings) == 1
+    assert all(ord(char) < 128 for char in warnings[0])
+    assert box.stall_state()["ts_latido"] == box.clock.now
+    if failure == "bytes":
+        assert path.read_bytes() == b"\xff\xfe"
+    if failure == "apertura":
+        assert path.is_dir()
+    if failure in {"medida", "escritura", "generico"}:
+        assert path.read_bytes() == b"old\n"
+    if failure == "carpeta":
+        assert (box.root / "no-es-carpeta").read_bytes() == b"x"
+
+
+def test_161p_d06_fallo_de_registro_no_cambia_rc_con_hallazgo(box, monkeypatch) -> None:
+    """Before: el umbral produce hallazgo; During: falla la medida del registro; After: rc permanece en uno (d-06)."""
+    monkeypatch.setenv("STALL_FREE_GB_MIN", "999")
+    _disk_usage_161p(box, monkeypatch)
+    reference = box.tick()
+    path = _disk_path_161p(box)
+    path.unlink()
+    monkeypatch.setattr(
+        box.m,
+        "_disk_log_measure",
+        lambda: (_ for _ in ()).throw(OSError("registro roto")),
+    )
+    failed = box.tick()
+    warnings = [
+        line
+        for line in failed.out.splitlines()
+        if line.startswith("STALL_CHECK_WARNING: registro de disco: ")
+    ]
+
+    assert reference.rc == 1
+    assert failed.rc == reference.rc == 1
+    assert len(warnings) == 1
+    assert not path.exists()
+
+
+def test_161p_d07_lock_tomado_no_escribe_y_siguiente_tick_si(box, monkeypatch) -> None:
+    """Before: otro descriptor tiene el lock; During: un tick falla y otro lo libera; After: solo el segundo escribe (d-07)."""
+    _disk_usage_161p(box, monkeypatch)
+    path = _disk_path_161p(box)
+    lock_path = Path(str(path) + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as holder:
+        box.ca._try_lock(holder)
+        try:
+            locked = box.tick()
+        finally:
+            box.ca._unlock(holder)
+    assert not path.exists()
+    assert (
+        sum(
+            line.startswith("STALL_CHECK_WARNING: registro de disco: ")
+            for line in locked.out.splitlines()
+        )
+        == 1
+    )
+
+    written = box.tick()
+
+    assert locked.rc == written.rc == 0
+    assert path.read_bytes().count(b"flight_stall_check") == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "medida",
+        "carpeta",
+        "apertura",
+        "bytes",
+        "escritura",
+        "generico",
+        "bloqueo",
+    ],
+)
+def test_161p_d08_fallos_y_lock_no_emiten_al_canal(box, monkeypatch, failure) -> None:
+    """Before: el canal y ledger estan observados; During: el registro falla bajo lock; After: no hay eventos ni envios nuevos (d-08)."""
+    _disk_usage_161p(box, monkeypatch)
+    if failure == "bloqueo":
+        path = _disk_path_161p(box)
+        lock_path = Path(str(path) + ".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        ledger_before = None
+        with open(lock_path, "a+b") as holder:
+            box.ca._try_lock(holder)
+            try:
+                failed = box.tick()
+            finally:
+                box.ca._unlock(holder)
+    else:
+        _reference, failed, _unused, path, ledger_before = _run_161p_record_failure(
+            box, monkeypatch, failure
+        )
+    warnings = [
+        line
+        for line in failed.out.splitlines()
+        if line.startswith("STALL_CHECK_WARNING: registro de disco: ")
+    ]
+
+    assert len(warnings) == 1
+    assert failed.events == [] and failed.sent == []
+    current = (
+        (box.ops / "comms_ledger.jsonl").read_bytes()
+        if (box.ops / "comms_ledger.jsonl").exists()
+        else None
+    )
+    assert current == ledger_before
+
+
+def test_161p_d11_main_con_ops_y_flight_y_motor_en_entorno(box, monkeypatch) -> None:
+    """Before: solo ops y flight llegan por argumentos; During: motor llega por entorno; After: el tick anota una fila (d-11)."""
+    _disk_usage_161p(box, monkeypatch)
+    monkeypatch.setenv("STALL_MOTOR_WT", str(box.wt))
+
+    result = box.tick(motor=False)
+
+    assert result.rc == 0
+    assert _disk_path_161p(box).read_bytes().count(b"flight_stall_check") == 1
+
+
+def test_161p_box_no_usa_la_variable_del_registro(tmp_path, monkeypatch) -> None:
+    """Before: la variable apunta a un destino externo antes de crear Box; During: se crea y corre Box; After: solo escribe su raiz (aislamiento)."""
+    external = tmp_path / "externo.csv"
+    monkeypatch.setenv("STALL_DISK_FREE_LOG", str(external))
+    root = tmp_path / "box"
+    root.mkdir()
+    box = Box(root, monkeypatch)
+    _disk_usage_161p(box, monkeypatch)
+
+    box.tick()
+
+    assert not external.exists()
+    assert _disk_path_161p(box).exists()
