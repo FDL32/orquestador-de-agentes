@@ -10,17 +10,23 @@ Before:
 
 During:
     Runs argv as a single process (no shell, no pipe), capturing stdout+stderr.
-    Prints the LAST N lines of the combined output for the human, then the REAL
-    exit code of the command on its own line, and exits with that same code.
+    Saves the complete combined output when requested, prints the LAST N lines
+    of the combined output for the human, reports omitted lines when applicable,
+    then prints the REAL exit code of the command on its own line, and exits
+    with that same code.
 
 After:
     - stdout: the last N lines of the command output, then
       ``[run-and-exit] exit_code: <n>``.
+    - stdout: when output is omitted, one ``omitted_lines`` line precedes the
+      printed tail.
+    - ``--save`` writes the complete captured output in UTF-8 before the tail
+      is emitted; save failures are warnings and do not change the command rc.
     - process exit code == the command's real exit code (never the consumer's).
     - Exit 127 if the command cannot be launched (not found).
 
 Usage:
-    python scripts/tools/run_and_exit.py [--tail N] -- <cmd> [args...]
+    python scripts/tools/run_and_exit.py [--tail N] [--save FILE] -- <cmd> [args...]
 
 Bare ``python``, ``python.exe``, ``python3``, and ``python3.exe`` commands run
 with the same interpreter as this wrapper (``sys.executable``). To use a
@@ -35,6 +41,7 @@ import argparse
 import contextlib
 import subprocess
 import sys
+from pathlib import Path
 
 
 _PYTHON_ALIASES = frozenset({"python", "python.exe", "python3", "python3.exe"})
@@ -100,13 +107,21 @@ def _emit_line(stream, text):
             stream.write(encoded.decode(encoding))
 
 
-def run_and_exit(cmd: list[str], tail: int = 20) -> int:
-    """Run cmd as one process; print tail lines + real exit code; return it.
+def run_and_exit(cmd: list[str], tail: int = 20, save: str | None = None) -> int:
+    """Run cmd, optionally save complete output, and report its real exit code.
 
-    Bare Python aliases use ``sys.executable``; use a path containing a
-    separator when a different interpreter is required.
-    Never reads a downstream consumer's exit: the returned code is the command's
-    own ``returncode``.
+    Before:
+        A caller needs the command's complete captured output and/or a short
+        human-readable tail without losing the command's real exit code.
+
+    During:
+        Run argv without a shell, optionally save stdout followed by stderr in
+        UTF-8, report omitted lines, and print the selected tail.
+
+    After:
+        Return the command's own ``returncode``. Save failures become one
+        warning and do not change that return code; the exit-code line remains
+        the final line emitted for an existing command.
     """
     if not cmd:
         print("[run-and-exit] ERROR: no command given", file=sys.stderr)
@@ -127,6 +142,21 @@ def run_and_exit(cmd: list[str], tail: int = 20) -> int:
     combined = (proc.stdout or "") + (proc.stderr or "")
     lines = combined.splitlines()
     try:
+        if save is not None:
+            try:
+                with Path(save).open("w", encoding="utf-8", newline="") as output_file:
+                    output_file.write(combined)
+            except (OSError, ValueError) as error:
+                warning = (
+                    f"[run-and-exit] WARNING: could not save output to {save}: {error}"
+                )
+                warning = warning.replace("\r", r"\r").replace("\n", r"\n")
+                _emit_line(
+                    sys.stderr,
+                    warning,
+                )
+        if tail > 0 and len(lines) > tail:
+            _emit_line(sys.stdout, f"[run-and-exit] omitted_lines: {len(lines) - tail}")
         for line in lines[-tail:] if tail > 0 else lines:
             _emit_line(sys.stdout, line)
     finally:
@@ -143,7 +173,13 @@ def main(argv: list[str] | None = None) -> int:
         "--tail",
         type=int,
         default=20,
-        help="Print the last N lines of output (0 = all). Default 20.",
+        help="Print the last N lines; report omitted lines when applicable (0 = all). Default 20.",
+    )
+    parser.add_argument(
+        "--save",
+        default=None,
+        metavar="FILE",
+        help="Save the complete captured output to FILE (UTF-8). Put it before --.",
     )
     parser.add_argument(
         "cmd",
@@ -156,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     # argparse.REMAINDER keeps a leading "--"; strip one if present.
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
-    return run_and_exit(cmd, tail=args.tail)
+    return run_and_exit(cmd, tail=args.tail, save=args.save)
 
 
 if __name__ == "__main__":

@@ -108,8 +108,200 @@ def test_tail_limits_output(capsys):
     code = "for i in range(100): print(i)"
     run_and_exit.run_and_exit([sys.executable, "-c", code], tail=3)
     out_lines = capsys.readouterr().out.splitlines()
-    # last 3 command lines (97,98,99) + the exit_code line = 4 lines total
-    assert out_lines == ["97", "98", "99", "[run-and-exit] exit_code: 0"]
+    # omitted count + last 3 command lines (97,98,99) + exit_code = 5 lines
+    assert out_lines == [
+        "[run-and-exit] omitted_lines: 97",
+        "97",
+        "98",
+        "99",
+        "[run-and-exit] exit_code: 0",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tail", "line_count", "expected"),
+    [
+        (
+            3,
+            4,
+            [
+                "[run-and-exit] omitted_lines: 1",
+                "1",
+                "2",
+                "3",
+                "[run-and-exit] exit_code: 0",
+            ],
+        ),
+        (3, 3, ["0", "1", "2", "[run-and-exit] exit_code: 0"]),
+        (3, 2, ["0", "1", "[run-and-exit] exit_code: 0"]),
+        (0, 4, ["0", "1", "2", "3", "[run-and-exit] exit_code: 0"]),
+    ],
+    ids=["more", "equal", "fewer", "zero"],
+)
+def test_120e_f01_omission_count_only_when_tail_discards_lines(
+    tail, line_count, expected
+):
+    """Check exact process output for more, equal, fewer, and zero tail limits."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-u",
+            str(PROJECT_ROOT / "scripts" / "tools" / "run_and_exit.py"),
+            "--tail",
+            str(tail),
+            "--",
+            sys.executable,
+            "-c",
+            f"for i in range({line_count}): print(i)",
+        ],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert result.returncode == 0
+    assert result.stdout.splitlines() == expected
+
+
+def test_120e_f02_save_keeps_complete_utf8_output_in_capture_order(tmp_path):
+    """Check that save contains every UTF-8 line, stdout first and stderr second."""
+    destination = tmp_path / "captured.txt"
+    child_code = (
+        "import sys; "
+        "sys.stdout.buffer.write('stdout-✓\\nstdout-ñ\\n'.encode('utf-8')); "
+        "sys.stderr.buffer.write('stderr-€\\nstderr-ø\\n'.encode('utf-8'))"
+    )
+
+    rc = run_and_exit.run_and_exit(
+        [sys.executable, "-c", child_code], tail=1, save=str(destination)
+    )
+
+    assert rc == 0
+    with destination.open("r", encoding="utf-8", newline="") as output_file:
+        assert output_file.read() == "stdout-✓\nstdout-ñ\nstderr-€\nstderr-ø\n"
+
+
+def test_120e_f03_save_warning_preserves_rc_and_missing_command_behavior(
+    tmp_path, capsys
+):
+    """Check one save warning, unchanged rc, and no file for a missing command."""
+    destination = tmp_path / "existing-folder"
+    destination.mkdir()
+    rc = run_and_exit.run_and_exit(
+        [sys.executable, "-c", "import sys; sys.exit(9)"], save=str(destination)
+    )
+    captured = capsys.readouterr()
+    warning = f"[run-and-exit] WARNING: could not save output to {destination}: "
+    assert rc == 9
+    assert captured.err.count(warning) == 1
+    assert len(captured.err.splitlines()) == 1
+    assert captured.err.startswith(warning)
+    assert captured.out.splitlines()[-1] == "[run-and-exit] exit_code: 9"
+
+    nul_destination = "bad\0name"
+    rc = run_and_exit.run_and_exit(
+        [sys.executable, "-c", "import sys; sys.exit(8)"], save=nul_destination
+    )
+    nul_captured = capsys.readouterr()
+    assert rc == 8
+    assert (
+        nul_captured.err.count("[run-and-exit] WARNING: could not save output to bad")
+        == 1
+    )
+    assert len(nul_captured.err.splitlines()) == 1
+
+    missing_destination = tmp_path / "not-created.txt"
+    rc = run_and_exit.run_and_exit(
+        ["this_command_does_not_exist_xyz"], save=str(missing_destination)
+    )
+    missing_captured = capsys.readouterr()
+    assert rc == 127
+    assert not missing_destination.exists()
+    assert "could not save" not in (missing_captured.out + missing_captured.err)
+
+
+def test_120e_f04_process_output_ends_once_with_exit_code(tmp_path):
+    """Check final exit-code ordering with combined process stdout and stderr."""
+    wrapper = PROJECT_ROOT / "scripts" / "tools" / "run_and_exit.py"
+
+    def invoke(*arguments):
+        return subprocess.run(
+            [sys.executable, "-u", str(wrapper), *arguments],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+    omitted = invoke(
+        "--tail",
+        "1",
+        "--",
+        sys.executable,
+        "-c",
+        "print(1); print(2); print(3); print(4)",
+    )
+    assert omitted.stdout.splitlines() == [
+        "[run-and-exit] omitted_lines: 3",
+        "4",
+        "[run-and-exit] exit_code: 0",
+    ]
+    assert omitted.returncode == 0
+
+    equal = invoke(
+        "--tail",
+        "3",
+        "--",
+        sys.executable,
+        "-c",
+        "print(1); print(2); print(3)",
+    )
+    assert equal.returncode == 0
+    assert equal.stdout.splitlines() == ["1", "2", "3", "[run-and-exit] exit_code: 0"]
+
+    zero = invoke("--tail", "0", "--", sys.executable, "-c", "print(1); print(2)")
+    assert zero.returncode == 0
+    assert zero.stdout.splitlines() == ["1", "2", "[run-and-exit] exit_code: 0"]
+
+    saved = invoke(
+        "--tail",
+        "1",
+        "--save",
+        str(tmp_path / "saved.txt"),
+        "--",
+        sys.executable,
+        "-c",
+        "print(1); print(2)",
+    )
+    assert saved.returncode == 0
+    assert saved.stdout.splitlines() == [
+        "[run-and-exit] omitted_lines: 1",
+        "2",
+        "[run-and-exit] exit_code: 0",
+    ]
+    assert saved.stdout.count("[run-and-exit] exit_code:") == 1
+
+    failed_save = tmp_path / "folder"
+    failed_save.mkdir()
+    failed = invoke(
+        "--tail",
+        "1",
+        "--save",
+        str(failed_save),
+        "--",
+        sys.executable,
+        "-c",
+        "print(1); print(2); print(3); import sys; sys.exit(6)",
+    )
+    failed_lines = failed.stdout.splitlines()
+    assert failed.returncode == 6
+    assert failed_lines[-1] == "[run-and-exit] exit_code: 6"
+    assert failed_lines.count("[run-and-exit] exit_code: 6") == 1
+    assert any(
+        line.startswith("[run-and-exit] WARNING: could not save output to ")
+        for line in failed_lines
+    )
+    assert "[run-and-exit] omitted_lines: 2" in failed_lines
 
 
 def test_missing_command_returns_127(capsys):
