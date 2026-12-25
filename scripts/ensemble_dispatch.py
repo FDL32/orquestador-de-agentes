@@ -324,10 +324,14 @@ def derive_usage(phase: object, task_type: str | None = None) -> str:
 
 def _level_rejection(reason: str, detail: str = "", **context) -> LevelGateError:
     instruction = (
-        "Revalida con una peticion de usuario UUID36 verificable y repite la ronda; "
-        "si aplica, anade --peticion-store-path <almacen de mensajes> y "
-        "--peticion-anchor <messageId ancla> con FLIGHT_DIR apuntando al vuelo "
-        "(registro autorizacion_cadena.json); verifica con "
+        "Revalida con --peticion-usuario <messageId> de usuario UUID36 verificable "
+        "y repite la ronda; en vuelo usa --peticion-store-path <almacen de mensajes>, "
+        "--peticion-anchor <messageId ancla> y FLIGHT_DIR apuntando al vuelo "
+        "(registro autorizacion_cadena.json). Fuera de vuelo (FLIGHT_DIR "
+        "ausente o en blanco), el registro "
+        "<destino>/.agent/runtime/authorizations/<messageId>.json se emite con "
+        "scripts/flight/autorizacion_fuera_vuelo.py desde el mensaje del usuario "
+        "y no exige ancla; verifica con "
         "scripts/flight/verify_user_authorization.py; un plan, brief o decision "
         "de agente no sustituye la peticion."
     )
@@ -422,6 +426,57 @@ def _authorize_level_request(
         return False
 
 
+def _authorize_outside_flight(
+    *,
+    message_id: str,
+    backend: object,
+    model: object,
+    project_root: Path | None,
+    store_path: Path | None,
+    consume: bool,
+) -> bool:
+    """Consulta la autorizacion del usuario cuando no hay vuelo activo.
+
+    Before: ``message_id`` identifica la peticion y el backend/modelo aportan
+        el ambito completo que se debe revalidar.
+    During: importa perezosamente el registro fuera de vuelo y consulta el
+        store y el registro del destino, consumiendo solo si ``consume`` es
+        verdadero.
+    After: devuelve True solo para una decision explicitamente permitida y
+        devuelve False ante cualquier ambito incompleto o fallo de consulta.
+    """
+    if (
+        not isinstance(backend, str)
+        or not isinstance(model, str)
+        or not backend
+        or not model
+    ):
+        return False
+    try:
+        from scripts.flight.autorizacion_fuera_vuelo import (
+            consultar_autorizacion_fuera_vuelo,
+        )
+
+        destino = (
+            Path(project_root).resolve()
+            if project_root is not None
+            else Path.cwd().resolve()
+        )
+        decision = consultar_autorizacion_fuera_vuelo(
+            destino=destino,
+            message_id=message_id,
+            backend=backend,
+            modelo=model,
+            superficie="ensemble_dispatch",
+            ahora=datetime.now(timezone.utc),
+            store_path=store_path,
+            registrar_uso=consume,
+        )
+        return decision.allowed is True
+    except Exception:
+        return False
+
+
 def _stall_receipt(project_root: Path | None) -> tuple[object | None, bool]:
     """Lee solo el recibo T1 desde ``FLIGHT_OPS_DIR``; ausente permite."""
     del project_root
@@ -457,8 +512,11 @@ def evaluate_level_gate(  # noqa: C901
 ) -> dict:
     """Evalua nivel, acceso, techo y recibo T1 antes de gastar una llamada.
 
-    Las peticiones de nivel superior se revalidan y consumen contra el vuelo;
-    sin store, ancla o ``FLIGHT_DIR`` el camino permanece fail-closed.
+    Before: el perfil, la clave y la peticion identifican el nivel solicitado.
+    During: con ``FLIGHT_DIR`` revalida contra la cadena y el ancla del vuelo;
+        sin ``FLIGHT_DIR`` (ausente o en blanco) consulta el registro fuera de
+        vuelo usando una peticion_usuario UUID36, sin exigir ancla.
+    After: devuelve el recibo del nivel autorizado o rechaza antes del gasto.
     """
     registry = config.get("ensemble_registry")
     profile = (config.get("ensemble_profiles") or {}).get(profile_name, {})
@@ -548,26 +606,37 @@ def evaluate_level_gate(  # noqa: C901
             techo=ceiling,
             uso=usage,
         )
-    if _LEVEL_ORDER.get(effective, 3) > _LEVEL_ORDER[max_level] and (
-        not validate_message_id(peticion_usuario)
-        or not _authorize_level_request(
-            message_id=peticion_usuario,
-            step=ronda,
-            out_code=ticket or "ticket",
-            in_code=profile_name,
-            store_path=peticion_store_path,
-            anchor_message_id=peticion_anchor,
-            consume=consume_authorization,
-        )
-    ):
-        raise _level_rejection(
-            "nivel-no-autorizado",
-            f"{effective}>{max_level}",
-            nivel_clave=effective,
-            nivel_max_uso=max_level,
-            techo=ceiling,
-            uso=usage,
-        )
+    if _LEVEL_ORDER.get(effective, 3) > _LEVEL_ORDER[max_level]:
+        authorized = False
+        if validate_message_id(peticion_usuario):
+            if os.environ.get("FLIGHT_DIR", "").strip():
+                authorized = _authorize_level_request(
+                    message_id=peticion_usuario,
+                    step=ronda,
+                    out_code=ticket or "ticket",
+                    in_code=profile_name,
+                    store_path=peticion_store_path,
+                    anchor_message_id=peticion_anchor,
+                    consume=consume_authorization,
+                )
+            else:
+                authorized = _authorize_outside_flight(
+                    message_id=peticion_usuario,
+                    backend=profile.get("backend"),
+                    model=key.get("model"),
+                    project_root=project_root,
+                    store_path=peticion_store_path,
+                    consume=consume_authorization,
+                )
+        if not authorized:
+            raise _level_rejection(
+                "nivel-no-autorizado",
+                f"{effective}>{max_level}",
+                nivel_clave=effective,
+                nivel_max_uso=max_level,
+                techo=ceiling,
+                uso=usage,
+            )
     stall, sanctioned = _stall_receipt(project_root)
     if sanctioned:
         raise _level_rejection(
@@ -8152,6 +8221,13 @@ def _plan_ledger_state(
         return "unreadable"
 
 
+_PLAN_AUTH_MISSING = (
+    "faltante (usa --peticion-usuario UUID --peticion-store-path P "
+    "--peticion-anchor A con FLIGHT_DIR; sin vuelo basta --peticion-usuario "
+    "con el registro <destino>/.agent/runtime/authorizations/)"
+)
+
+
 def _plan_family(profile: dict, backend_key: dict) -> str:
     return str(
         backend_key.get("family")
@@ -8318,14 +8394,12 @@ def build_plan_rows(
                     "unreadable": "ledger-ilegible",
                 }.get(state, exc.detail)
                 row["autorizacion"] = (
-                    "valida-no-consumida"
-                    if state == "free"
-                    else "faltante (usa --peticion-usuario UUID --peticion-store-path P --peticion-anchor A con FLIGHT_DIR)"
+                    "valida-no-consumida" if state == "free" else _PLAN_AUTH_MISSING
                 )
                 row["veredicto"] = f"{exc.reason}: {detail}"
             else:
                 row["autorizacion"] = (
-                    "faltante (usa --peticion-usuario UUID --peticion-store-path P --peticion-anchor A con FLIGHT_DIR)"
+                    _PLAN_AUTH_MISSING
                     if exc.reason == "nivel-no-autorizado"
                     else "no requerida"
                 )
