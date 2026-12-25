@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import sys
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -20,6 +21,10 @@ DEFAULT_ALLOWLIST: dict[str, list[str]] = {
 
 SECURITY_LOG_PATH: Path | None = None
 SECURITY_LOG_RELATIVE_PATH = Path(".agent/runtime/security/guard_paths_blocks.jsonl")
+
+SESSION_ID_PATTERN = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 
 PROTECTED_PATH_PATTERNS = (
     r"privada",
@@ -179,6 +184,162 @@ def _tool_paths(tool_call: dict[str, object]) -> list[str]:
         ):
             paths.append(value)
     return paths
+
+
+def _session_temp_base() -> Path | None:
+    """Resolve the Windows LocalAppData Temp directory.
+
+    Before: runs only on Windows and asks the shell for LocalAppData.
+    During: releases the shell-owned path with ``CoTaskMemFree``.
+    After: returns ``LocalAppData/Temp`` or ``None`` for every failure.
+    """
+    if sys.platform != "win32":
+        return None
+
+    ole32 = None
+    path_pointer = None
+    try:
+        import ctypes
+
+        class _Guid(ctypes.Structure):
+            _fields_ = [
+                ("data1", ctypes.c_ulong),
+                ("data2", ctypes.c_ushort),
+                ("data3", ctypes.c_ushort),
+                ("data4", ctypes.c_ubyte * 8),
+            ]
+
+        known_folder = _Guid(
+            0xF1B32785,
+            0x6FBA,
+            0x4FCF,
+            (ctypes.c_ubyte * 8)(0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91),
+        )
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        shell32.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_Guid),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_wchar_p),
+        ]
+        shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+        path_pointer = ctypes.c_wchar_p()
+        result = shell32.SHGetKnownFolderPath(
+            ctypes.byref(known_folder), 0, None, ctypes.byref(path_pointer)
+        )
+        if result != 0 or not path_pointer.value:
+            return None
+        return Path(path_pointer.value) / "Temp"
+    except Exception:
+        return None
+    finally:
+        with suppress(Exception):
+            if path_pointer is not None and path_pointer.value is not None:
+                ole32.CoTaskMemFree(path_pointer)
+
+
+def _component_lstat(path: Path) -> os.stat_result:
+    """Read one path component without following links.
+
+    Before: receives the component to inspect.
+    During: calls ``os.lstat`` exactly once.
+    After: returns the component metadata or propagates its I/O error.
+    """
+    return os.lstat(path)
+
+
+def _is_link_component(path: Path) -> bool:
+    """Detect symbolic links and Windows reparse-point components.
+
+    Before: receives one component on the candidate traversal.
+    During: inspects it with the replaceable lstat helper.
+    After: returns whether it is link-like; a missing component is safe.
+    """
+    try:
+        metadata = _component_lstat(path)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(metadata.st_mode):
+        return True
+    reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(metadata, "st_file_attributes", 0) & reparse_point)
+
+
+def _session_scratchpad_base(session_id: object, write_roots: object) -> Path | None:
+    """Return the temporary root eligible for one session scratchpad.
+
+    Before: receives the untrusted session id and configured write roots.
+    During: validates the UUID and obtains the system Temp base safely.
+    After: returns the base only for an empty write-root policy, else ``None``.
+    """
+    if not isinstance(session_id, str) or not SESSION_ID_PATTERN.fullmatch(session_id):
+        return None
+    if write_roots:
+        return None
+    try:
+        return _session_temp_base()
+    except Exception:
+        return None
+
+
+def _is_own_session_scratchpad(
+    path: str,
+    resolved: Path,
+    session_id: object,
+    write_roots: object,
+) -> bool:
+    """Check whether a resolved target is strictly inside its session scratchpad.
+
+    Before: receives the raw requested path, its resolved form, session id and policy.
+    During: validates components without following links before resolving the allowed folder.
+    After: returns true only for a non-folder descendant of the session scratchpad.
+    """
+    try:
+        base = _session_scratchpad_base(session_id, write_roots)
+        if base is None:
+            return False
+
+        normalized = Path(os.path.abspath(path))
+        try:
+            relative = normalized.relative_to(base)
+        except ValueError:
+            try:
+                relative = resolved.relative_to(base.resolve())
+            except (OSError, ValueError):
+                return False
+
+        parts = relative.parts
+        if len(parts) < 5:
+            return False
+        if (
+            os.path.normcase(parts[0]) != os.path.normcase("claude")
+            or os.path.normcase(parts[2]) != os.path.normcase(session_id)
+            or os.path.normcase(parts[3]) != os.path.normcase("scratchpad")
+        ):
+            return False
+
+        allowed = base / "claude" / parts[1] / session_id / "scratchpad"
+        components = (
+            base,
+            base / "claude",
+            base / "claude" / parts[1],
+            base / "claude" / parts[1] / session_id,
+            allowed,
+        )
+        if any(_is_link_component(component) for component in components):
+            return False
+
+        resolved_allowed = allowed.resolve()
+        try:
+            inside = resolved.relative_to(resolved_allowed)
+        except (OSError, ValueError):
+            return False
+        return bool(inside.parts)
+    except Exception:
+        return False
 
 
 def _is_within_repo(path_obj: Path, repo_root: Path) -> bool:
@@ -525,13 +686,43 @@ def _is_allowed_write_root(
     return any(path_obj.is_relative_to(repo_root / root) for root in write_roots)
 
 
+def _effective_root_for_path(
+    path: str,
+    path_obj: Path,
+    repo_root: Path,
+    allowlist: dict[str, list[str]],
+    session_id: object,
+) -> Path | None:
+    """Resolve the root that authorizes a path, including one session grant.
+
+    Before: receives the already resolved target and current authorization inputs.
+    During: checks existing extra roots before the session scratchpad exception.
+    After: returns the applicable root or ``None`` when the target is outside.
+    """
+    if _is_within_repo(path_obj, repo_root):
+        return repo_root
+    extra_root = _resolve_extra_root(repo_root, path_obj)
+    if extra_root is not None and _is_within_repo(path_obj, extra_root):
+        return extra_root
+    write_roots = allowlist.get("write_roots", [])
+    if _is_own_session_scratchpad(path, path_obj, session_id, write_roots):
+        return repo_root
+    return None
+
+
 def _is_protected_path(
     path: str,
     allowlist: dict[str, list[str]],
     config: dict[str, object],
     repo_root: Path | None = None,
+    session_id: object = None,
 ) -> tuple[bool, str]:
-    """Check if a path is protected and should be blocked."""
+    """Check if a path is protected and should be blocked.
+
+    Before: receives the path, policy, configuration and optional session id.
+    During: evaluates repository roots, the session scratchpad and protections.
+    After: returns the existing block reason or permission for the full request.
+    """
     try:
         path_obj = Path(path).resolve()
     except (OSError, ValueError) as e:
@@ -548,12 +739,11 @@ def _is_protected_path(
         except (OSError, ValueError):
             return True, "directorio actual no accesible"
 
-    effective_root = repo_root
-    if not _is_within_repo(path_obj, repo_root):
-        extra_root = _resolve_extra_root(repo_root, path_obj)
-        if extra_root is None or not _is_within_repo(path_obj, extra_root):
-            return True, "fuera del repo"
-        effective_root = extra_root
+    effective_root = _effective_root_for_path(
+        path, path_obj, repo_root, allowlist, session_id
+    )
+    if effective_root is None:
+        return True, "fuera del repo"
 
     filename = path_obj.name.lower()
     if filename in PROTECTED_FILENAMES:
@@ -627,6 +817,8 @@ def _deny(
     reason: str,
     repo_root: Path | None,
     path: str = "",
+    session_id: object = None,
+    write_roots: object = None,
 ) -> tuple[int, str]:
     """Return a block verdict and best-effort security evidence.
 
@@ -640,6 +832,9 @@ def _deny(
     if reason == "fuera del repo":
         with suppress(Exception):
             message += _allowed_roots_hint(repo_root)
+        with suppress(Exception):
+            if _session_scratchpad_base(session_id, write_roots) is not None:
+                message += "; tambien la carpeta scratchpad de esta sesion"
 
     tool = data.get("tool_name") if isinstance(data, dict) else None
     herramienta = tool if isinstance(tool, str) else ""
@@ -680,15 +875,27 @@ def evaluate_tool_request(
         "blocked_command_patterns": profile_config.get("blocked_command_patterns", []),
         "protected_path_patterns": profile_config.get("protected_path_patterns", []),
     }
+    session_id = data.get("session_id")
 
     tool_input = data.get("tool_input", {})
     if isinstance(tool_input, dict):
         for path in _tool_paths(tool_input):
             blocked, reason = _is_protected_path(
-                path, allowlist, config, repo_root=repo_root
+                path,
+                allowlist,
+                config,
+                repo_root=repo_root,
+                session_id=session_id,
             )
             if blocked:
-                return _deny(data, reason, repo_root, path)
+                return _deny(
+                    data,
+                    reason,
+                    repo_root,
+                    path,
+                    session_id=session_id,
+                    write_roots=allowlist.get("write_roots", []),
+                )
 
         command = tool_input.get("command", "")
         if command:
@@ -699,7 +906,13 @@ def evaluate_tool_request(
     return 0, None
 
 
-if __name__ == "__main__":
+def main() -> int:
+    """Run the hook protocol on stdin and return its process status.
+
+    Before: receives one JSON PreToolUse payload from standard input.
+    During: loads the configured profile and evaluates it against the cwd.
+    After: prints a blocking reason to stderr and returns zero or two.
+    """
     try:
         data = json.loads(sys.stdin.read())
     except json.JSONDecodeError:
@@ -716,4 +929,8 @@ if __name__ == "__main__":
     exit_code, reason = evaluate_tool_request(data, config, repo_root=Path.cwd())
     if exit_code != 0 and reason:
         print(reason, file=sys.stderr)
-    sys.exit(exit_code)
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

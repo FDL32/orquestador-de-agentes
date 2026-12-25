@@ -5,10 +5,14 @@ import importlib.util
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -2223,3 +2227,662 @@ class TestSecurityBlockEvidence:
             2,
             r"guard_paths: comando destructivo bloqueado: rm\s+-rf\s+/",
         )
+
+
+SESSION_TEST_ID = "12345678-1234-4abc-8def-1234567890ab"
+SESSION_MISSING = object()
+
+
+def _session_setup(tmp_path, monkeypatch):
+    """Create the isolated repo and replace the system Temp resolver."""
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    base = tmp_path / "base"
+    base.mkdir()
+    monkeypatch.setattr(guard_paths_module, "_session_temp_base", lambda: base)
+    monkeypatch.delenv("AGENT_PROJECT_ROOT", raising=False)
+    return repo, base
+
+
+def _session_result(
+    path,
+    repo,
+    session_id=SESSION_TEST_ID,
+    config=None,
+):
+    """Evaluate one Write payload for the session guard."""
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {"file_path": str(path)},
+    }
+    if session_id is not SESSION_MISSING:
+        payload["session_id"] = session_id
+    return guard_paths_module.evaluate_tool_request(
+        payload, config or {}, repo_root=repo
+    )
+
+
+@contextmanager
+def _junction(union, destination):
+    """Create and remove one Windows directory junction."""
+    result = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(union), str(destination)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr or result.stdout)
+    try:
+        yield union
+    finally:
+        os.rmdir(union)
+
+
+class TestSessionScratchpad052e:
+    """WOT-2026-052e session scratchpad boundary checks."""
+
+    def test_052e_t01_real_hook_accepts_both_tramo_forms(self, tmp_path, monkeypatch):
+        """The real hook accepts both supported Claude path tramo forms."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        config_path = _make_agents_json(tmp_path, "minimal")
+        wrapper = (
+            "import importlib.util,sys\n"
+            "spec=importlib.util.spec_from_file_location('guard_under_test',sys.argv[1])\n"
+            "module=importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "module._session_temp_base=lambda: __import__('pathlib').Path(sys.argv[2])\n"
+            "sys.exit(module.main())"
+        )
+        environment = os.environ.copy()
+        environment.pop("AGENT_PROJECT_ROOT", None)
+        environment["GUARD_PATHS_CONFIG"] = str(config_path)
+        for tramo in ("0123456789abcdef", "C--Users-x-proyecto"):
+            target = base / "claude" / tramo / SESSION_TEST_ID / "scratchpad" / "f.py"
+            target.parent.mkdir(parents=True)
+            payload = {
+                "tool_name": "Write",
+                "session_id": SESSION_TEST_ID,
+                "tool_input": {"file_path": str(target)},
+            }
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    wrapper,
+                    str(HOOK_SCRIPT),
+                    str(base),
+                ],
+                cwd=repo,
+                env=environment,
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert result.returncode == 0
+            if tramo == "0123456789abcdef":
+                nested_target = target.parent / "sub" / "f.py"
+                nested_target.parent.mkdir(parents=True)
+                payload["tool_input"]["file_path"] = str(nested_target)
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        wrapper,
+                        str(HOOK_SCRIPT),
+                        str(base),
+                    ],
+                    cwd=repo,
+                    env=environment,
+                    input=json.dumps(payload),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert result.returncode == 0
+
+        payload.pop("session_id")
+        result = subprocess.run(
+            [sys.executable, "-c", wrapper, str(HOOK_SCRIPT), str(base)],
+            cwd=repo,
+            env=environment,
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 2
+        assert "fuera del repo" in result.stderr
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "base",
+            "claude",
+            "tramo",
+            "session",
+            "tasks",
+            "started",
+            "scratchpad-x",
+            "nested",
+            "no-tramo",
+            "claude-x",
+            "folder-itself",
+        ],
+        ids=[
+            "base",
+            "claude",
+            "tramo",
+            "session",
+            "tasks",
+            "started",
+            "scratchpad-x",
+            "nested",
+            "no-tramo",
+            "claude-x",
+            "folder-itself",
+        ],
+    )
+    def test_052e_t02_only_deep_scratchpad_descendants_are_open(
+        self, tmp_path, monkeypatch, case
+    ):
+        """Every temporary location outside the exact descendant shape blocks."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        tramo = "tramo"
+        root = base / "claude" / tramo / SESSION_TEST_ID
+        targets = {
+            "base": base / "f.py",
+            "claude": base / "claude" / "f.py",
+            "tramo": base / "claude" / tramo / "f.py",
+            "session": root / "f.py",
+            "tasks": root / "tasks" / "f.py",
+            "started": root / "started" / "f.py",
+            "scratchpad-x": root / "scratchpad-x" / "f.py",
+            "nested": base
+            / "claude"
+            / "a"
+            / "b"
+            / SESSION_TEST_ID
+            / "scratchpad"
+            / "f.py",
+            "no-tramo": base / "claude" / SESSION_TEST_ID / "scratchpad" / "f.py",
+            "claude-x": base
+            / "claude-x"
+            / tramo
+            / SESSION_TEST_ID
+            / "scratchpad"
+            / "f.py",
+            "folder-itself": root / "scratchpad",
+        }
+        target = targets[case]
+        if target != root / "scratchpad":
+            target.parent.mkdir(parents=True, exist_ok=True)
+        rc, reason = _session_result(target, repo)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+    def test_052e_t03_other_session_in_same_tramo_blocks(self, tmp_path, monkeypatch):
+        """A different UUID in the same tramo remains outside the grant."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        own = base / "claude" / "tramo" / SESSION_TEST_ID / "scratchpad"
+        own.mkdir(parents=True)
+        control_rc, control_reason = _session_result(own / "normal.py", repo)
+        assert control_rc == 0
+        assert control_reason is None
+        other = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        target = base / "claude" / "tramo" / other / "scratchpad" / "f.py"
+        target.parent.mkdir(parents=True)
+        rc, reason = _session_result(target, repo)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        [
+            SESSION_MISSING,
+            "",
+            None,
+            12345,
+            True,
+            [],
+            {},
+            "..",
+            "a/b",
+            "texto",
+            "{12345678-1234-4abc-8def-1234567890ab}",
+            "1234567812344abc8def1234567890ab",
+            SESSION_TEST_ID + "\n",
+            "12345678-1234-4abc-8def-1234567890a",
+        ],
+        ids=[
+            "missing",
+            "empty",
+            "none",
+            "number",
+            "boolean",
+            "list",
+            "mapping",
+            "dots",
+            "slash",
+            "plain",
+            "braces",
+            "unglued",
+            "newline",
+            "short",
+        ],
+    )
+    def test_052e_t04_invalid_session_ids_block_without_exception(
+        self, tmp_path, monkeypatch, bad_id
+    ):
+        """Non-canonical or non-string session ids never open a path."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        folder_name = SESSION_TEST_ID if bad_id is SESSION_MISSING else str(bad_id)
+        candidate = base / "claude" / "tramo" / folder_name / "scratchpad" / "f.py"
+        try:
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            candidate = (
+                base / "claude" / "tramo" / SESSION_TEST_ID / "scratchpad" / "f.py"
+            )
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+        rc, reason = _session_result(candidate, repo, bad_id)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="Windows uses directory junctions"
+    )
+    def test_052e_t05_symlink_inside_scratchpad_blocks(self, tmp_path, monkeypatch):
+        """A symbolic link inside scratchpad cannot escape its resolved folder."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        scratchpad = base / "claude" / "tramo" / SESSION_TEST_ID / "scratchpad"
+        scratchpad.mkdir(parents=True)
+        control_rc, control_reason = _session_result(scratchpad / "normal.py", repo)
+        assert control_rc == 0
+        assert control_reason is None
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        joined = scratchpad / "joined"
+        os.symlink(outside, joined, target_is_directory=True)
+        rc, reason = _session_result(joined / "f.py", repo)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="Directory junctions require Windows"
+    )
+    def test_052e_t05_junction_inside_scratchpad_blocks(self, tmp_path, monkeypatch):
+        """A directory junction inside scratchpad cannot escape its resolved folder."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        scratchpad = base / "claude" / "tramo" / SESSION_TEST_ID / "scratchpad"
+        scratchpad.mkdir(parents=True)
+        control_rc, control_reason = _session_result(scratchpad / "normal.py", repo)
+        assert control_rc == 0
+        assert control_reason is None
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        with _junction(scratchpad / "joined", outside):
+            rc, reason = _session_result(scratchpad / "joined" / "f.py", repo)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="Directory junctions require Windows"
+    )
+    @pytest.mark.parametrize(
+        "component", ["scratchpad", "session"], ids=["scratchpad", "session"]
+    )
+    def test_052e_t06_allowed_components_cannot_be_junctions(
+        self, tmp_path, monkeypatch, component
+    ):
+        """The allowed scratchpad path components themselves cannot be junctions."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        branch = base / "claude" / "tramo"
+        branch.mkdir(parents=True)
+        control = base / "claude" / "control-tramo" / SESSION_TEST_ID / "scratchpad"
+        control.mkdir(parents=True)
+        control_rc, control_reason = _session_result(control / "normal.py", repo)
+        assert control_rc == 0
+        assert control_reason is None
+        outside = tmp_path / f"elsewhere-{component}"
+        outside.mkdir()
+        if component == "scratchpad":
+            union = branch / SESSION_TEST_ID / "scratchpad"
+            union.parent.mkdir()
+            target = union / "f.py"
+        else:
+            union = branch / SESSION_TEST_ID
+            target = union / "scratchpad" / "f.py"
+        with _junction(union, outside):
+            if component == "session":
+                (outside / "scratchpad").mkdir()
+            rc, reason = _session_result(target, repo)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+    @pytest.mark.parametrize(
+        "suffix", ["scratchpad/../../x/f.py", "scratchpad/../tasks/f.py"]
+    )
+    def test_052e_t07_dotdot_escape_blocks(self, tmp_path, monkeypatch, suffix):
+        """Dot-dot traversal cannot turn a scratchpad descendant into permission."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        scratchpad = base / "claude" / "tramo" / SESSION_TEST_ID / "scratchpad"
+        scratchpad.mkdir(parents=True)
+        control_rc, control_reason = _session_result(scratchpad / "normal.py", repo)
+        assert control_rc == 0
+        assert control_reason is None
+        route = base / "claude" / "tramo" / SESSION_TEST_ID / suffix
+        route.parent.mkdir(parents=True, exist_ok=True)
+        rc, reason = _session_result(route, repo)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+    @pytest.mark.parametrize(
+        "case",
+        ["filename", "global-pattern", "profile-pattern"],
+        ids=["filename", "global", "profile"],
+    )
+    def test_052e_t08_protected_rules_still_apply_inside(
+        self, tmp_path, monkeypatch, case
+    ):
+        """Protected filenames and patterns remain blocked in the grant."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        scratchpad = base / "claude" / "tramo" / SESSION_TEST_ID / "scratchpad"
+        scratchpad.mkdir(parents=True)
+        config = {}
+        if case == "filename":
+            target = scratchpad / ".env"
+        elif case == "global-pattern":
+            target = scratchpad / "mi_token.txt"
+        else:
+            target = scratchpad / "guarded_name.txt"
+            config = {
+                "strictness_profile": "custom",
+                "profiles": {
+                    "custom": {
+                        "write_roots": [],
+                        "blocked_command_patterns": [],
+                        "protected_path_patterns": [r"guarded_name"],
+                    }
+                },
+            }
+        rc, reason = _session_result(target, repo, config=config)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" not in reason
+        safe_rc, safe_reason = _session_result(
+            scratchpad / "normal.py", repo, config=config
+        )
+        assert safe_rc == 0
+        assert safe_reason is None
+
+    def test_052e_t09_nonempty_write_roots_block(self, tmp_path, monkeypatch):
+        """A profile with write roots does not open the temporary grant."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        scratchpad = base / "claude" / "tramo" / SESSION_TEST_ID / "scratchpad"
+        scratchpad.mkdir(parents=True)
+        config = {
+            "strictness_profile": "limited",
+            "profiles": {
+                "limited": {
+                    "write_roots": ["src"],
+                    "blocked_command_patterns": [],
+                }
+            },
+        }
+        control_rc, control_reason = _session_result(scratchpad / "normal.py", repo)
+        assert control_rc == 0
+        assert control_reason is None
+        rc, reason = _session_result(scratchpad / "f.py", repo, config=config)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+    def test_052e_t10_base_is_system_only_and_failures_block(
+        self, tmp_path, monkeypatch
+    ):
+        """The real resolver ignores environment variables and failures stay closed."""
+        if sys.platform == "win32":
+            original = guard_paths_module._session_temp_base()
+            assert original is not None
+            assert original.name.lower() == "temp"
+            for variable in (
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "LOCALAPPDATA",
+                "USERPROFILE",
+                "HOME",
+                "HOMEDRIVE",
+                "HOMEPATH",
+            ):
+                monkeypatch.setenv(variable, str(tmp_path / "redirected"))
+            assert guard_paths_module._session_temp_base() == original
+        else:
+            assert guard_paths_module._session_temp_base() is None
+
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        scratchpad = base / "claude" / "tramo" / SESSION_TEST_ID / "scratchpad"
+        scratchpad.mkdir(parents=True)
+        monkeypatch.setattr(tempfile, "tempdir", str(base))
+        expected = (
+            f"guard_paths: fuera del repo; raices autorizadas (entre otras): {repo}"
+        )
+        monkeypatch.setattr(guard_paths_module, "_session_temp_base", lambda: None)
+        rc, reason = _session_result(scratchpad / "f.py", repo)
+        assert (rc, reason) == (2, expected)
+
+        def _broken_base():
+            raise OSError("broken")
+
+        monkeypatch.setattr(guard_paths_module, "_session_temp_base", _broken_base)
+        rc, reason = _session_result(scratchpad / "f.py", repo)
+        assert (rc, reason) == (2, expected)
+
+    @pytest.mark.parametrize(
+        "component", ["base", "claude", "tramo", "session", "scratchpad"]
+    )
+    def test_052e_t13_reparse_attribute_on_any_component_blocks(
+        self, tmp_path, monkeypatch, component
+    ):
+        """A reparse-point attribute on any allowed component blocks."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        tramo = base / "claude" / "tramo"
+        scratchpad = tramo / SESSION_TEST_ID / "scratchpad"
+        scratchpad.mkdir(parents=True)
+        control_rc, control_reason = _session_result(scratchpad / "normal.py", repo)
+        assert control_rc == 0
+        assert control_reason is None
+        components = {
+            "base": base,
+            "claude": base / "claude",
+            "tramo": tramo,
+            "session": tramo / SESSION_TEST_ID,
+            "scratchpad": scratchpad,
+        }
+        marked = components[component].resolve()
+
+        def _marked_lstat(path):
+            if path.resolve() == marked:
+                return SimpleNamespace(
+                    st_mode=stat.S_IFDIR,
+                    st_file_attributes=getattr(
+                        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400
+                    ),
+                )
+            return os.lstat(path)
+
+        monkeypatch.setattr(guard_paths_module, "_component_lstat", _marked_lstat)
+        rc, reason = _session_result(scratchpad / "f.py", repo)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="Directory junctions require Windows"
+    )
+    def test_052e_t13_tramo_junction_blocks(self, tmp_path, monkeypatch):
+        """A real junction in the tramo component blocks."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        claude = base / "claude"
+        claude.mkdir()
+        union = claude / "tramo"
+        outside = tmp_path / "other-tramo"
+        (outside / SESSION_TEST_ID / "scratchpad").mkdir(parents=True)
+        with _junction(union, outside):
+            rc, reason = _session_result(
+                union / SESSION_TEST_ID / "scratchpad" / "f.py", repo
+            )
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+    def test_052e_t14_lstat_link_error_and_missing_cases(self, tmp_path, monkeypatch):
+        """Symbolic links and lstat errors block, while a missing component is safe."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        scratchpad = base / "claude" / "tramo" / SESSION_TEST_ID / "scratchpad"
+        scratchpad.mkdir(parents=True)
+        component = scratchpad.resolve()
+
+        def _symbolic_lstat(path):
+            if path.resolve() == component:
+                return SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0)
+            return os.lstat(path)
+
+        monkeypatch.setattr(guard_paths_module, "_component_lstat", _symbolic_lstat)
+        rc, reason = _session_result(scratchpad / "f.py", repo)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+        def _permission_lstat(path):
+            if path.resolve() == component:
+                raise PermissionError("denied")
+            return os.lstat(path)
+
+        monkeypatch.setattr(guard_paths_module, "_component_lstat", _permission_lstat)
+        rc, reason = _session_result(scratchpad / "f.py", repo)
+        assert rc == 2
+        assert reason is not None
+        assert "fuera del repo" in reason
+
+        def _missing_lstat(path):
+            if path.resolve() == component:
+                raise FileNotFoundError("gone")
+            return os.lstat(path)
+
+        monkeypatch.setattr(guard_paths_module, "_component_lstat", _missing_lstat)
+        rc, reason = _session_result(scratchpad / "f.py", repo)
+        assert rc == 0
+        assert reason is None
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Short paths require Windows")
+    def test_052e_t15_uppercase_path_is_allowed(self, tmp_path, monkeypatch):
+        """An uppercase path remains inside the grant before scratchpad exists."""
+        repo, _base = _session_setup(tmp_path, monkeypatch)
+        long_base = tmp_path / "carpeta larga de la base"
+        long_base.mkdir()
+        monkeypatch.setattr(guard_paths_module, "_session_temp_base", lambda: long_base)
+        route = (
+            long_base
+            / "claude"
+            / "tramo"
+            / SESSION_TEST_ID
+            / "scratchpad"
+            / "normal.py"
+        )
+        rc, reason = _session_result(Path(str(route).upper()), repo)
+        assert rc == 0
+        assert reason is None
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Short paths require Windows")
+    def test_052e_t15_short_path_is_allowed(self, tmp_path, monkeypatch):
+        """An 8.3 base path remains inside the grant."""
+        repo, _base = _session_setup(tmp_path, monkeypatch)
+        long_base = tmp_path / "carpeta larga de la base"
+        long_base.mkdir()
+        monkeypatch.setattr(guard_paths_module, "_session_temp_base", lambda: long_base)
+        route = (
+            long_base
+            / "claude"
+            / "tramo"
+            / SESSION_TEST_ID
+            / "scratchpad"
+            / "normal.py"
+        )
+        route.parent.mkdir(parents=True)
+
+        import ctypes
+
+        get_short = ctypes.windll.kernel32.GetShortPathNameW
+        get_short.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+        get_short.restype = ctypes.c_uint32
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = get_short(str(long_base), buffer, len(buffer))
+        if not length or Path(buffer.value) == long_base:
+            pytest.skip("Windows volume did not provide an 8.3 short path")
+        short_base = Path(buffer.value)
+        short_route = (
+            short_base
+            / "claude"
+            / "tramo"
+            / SESSION_TEST_ID
+            / "scratchpad"
+            / "normal.py"
+        )
+        rc, reason = _session_result(short_route, repo)
+        assert rc == 0
+        assert reason is None
+
+    def test_052e_notice_suffix_requires_all_conditions(self, tmp_path, monkeypatch):
+        """The outside hint names the session scratchpad only when eligible."""
+        repo, base = _session_setup(tmp_path, monkeypatch)
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        target = outside / "f.py"
+        expected = (
+            f"guard_paths: fuera del repo; raices autorizadas (entre otras): {repo}"
+        )
+        rc, message = _session_result(target, repo)
+        assert rc == 2
+        assert message.endswith("; tambien la carpeta scratchpad de esta sesion")
+        assert str(base) not in message
+        assert SESSION_TEST_ID not in message
+
+        cases = [
+            (SESSION_MISSING, lambda: base),
+            ("texto", lambda: base),
+            (SESSION_TEST_ID, lambda: None),
+        ]
+        for session_id, resolver in cases:
+            monkeypatch.setattr(guard_paths_module, "_session_temp_base", resolver)
+            rc, message = _session_result(target, repo, session_id)
+            assert (rc, message) == (2, expected)
+
+        def _broken_base():
+            raise OSError("broken")
+
+        monkeypatch.setattr(guard_paths_module, "_session_temp_base", _broken_base)
+        rc, message = _session_result(target, repo, SESSION_TEST_ID)
+        assert (rc, message) == (2, expected)
+
+        monkeypatch.setattr(guard_paths_module, "_session_temp_base", lambda: base)
+        config = {
+            "strictness_profile": "limited",
+            "profiles": {
+                "limited": {
+                    "write_roots": ["src"],
+                    "blocked_command_patterns": [],
+                }
+            },
+        }
+        rc, message = _session_result(target, repo, SESSION_TEST_ID, config=config)
+        assert (rc, message) == (2, expected)
