@@ -33,10 +33,13 @@ from scripts import (  # noqa: E402
 from scripts.closeout_steps import gates  # noqa: E402
 from scripts.flight import (  # noqa: E402
     integrate_ticket as it,
+    resolver_asignacion as resolver,
     review_level,
     verify_user_authorization as vua,
 )
 from scripts.session_closeout import StepResult  # noqa: E402
+
+from tests.unit.test_resolver_asignacion import panel_con_sonnet_200b  # noqa: E402
 
 
 TICKET = "WOT-2026-999z"
@@ -969,7 +972,7 @@ def test_check_family_cli_accepts_distinct_families_and_rejects_author_mutant(
 def test_d04_real_ticket_family_contract_and_author_mutant(tmp_path, capsys):
     w = _family_world(
         tmp_path,
-        [("opencode", "nan/mimo-v2.6-flash"), ("nan_api", "mimo-v2.6-flash")],
+        [("opencode", "nan/mimo-v2.6-flash"), ("nan_api", "deepseek-v4-flash")],
     )
     ficha = w.destino / ".agent" / "collaboration" / "FICHA_WOT-2026-221d.md"
     ficha.write_text(
@@ -2689,3 +2692,215 @@ def test_231v_v15_warnings_go_after_the_contract_line(tmp_path, monkeypatch):
     assert any(
         line.startswith("AVISO cita ya rota en HEAD: PRODUCTOR") for line in output[1:]
     )
+
+
+def _family_case(
+    tmp_path,
+    lenses,
+    reviewer="claude|claude-opus-5-6",
+    author="codex|gpt-5.6-luna",
+):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    world = _family_world(tmp_path, lenses)
+    (world.destino / ".agent" / "collaboration" / f"FICHA_{TICKET}.md").write_text(
+        f"autor_modelo: {author}\nrevisor_modelo: {reviewer}\n",
+        encoding="utf-8",
+    )
+    return world
+
+
+def test_200b_g12_check_family_modelos_claude_y_opus(tmp_path):
+    cases = (
+        (
+            [("opencode", "nan/qwen4-35b-a3b"), ("claude", "claude-sonnet-5-6")],
+            "claude|claude-sonnet-5-6",
+            1,
+        ),
+        (
+            [
+                ("opencode", "nan/qwen4-35b-a3b"),
+                ("anthropic_api", "claude-sonnet-5-5"),
+            ],
+            "anthropic_api|claude-sonnet-5-6",
+            1,
+        ),
+        (
+            [("opencode", "nan/qwen4-35b-a3b"), ("claude", "claude-opus-5-6")],
+            "claude|claude-opus-5-6",
+            1,
+        ),
+        (
+            [("opencode", "nan/qwen4-35b-a3b"), ("claude", "opus")],
+            "claude|claude-opus-5-6",
+            1,
+        ),
+        (
+            [("opencode", "nan/qwen4-35b-a3b"), ("claude", "claude-sonnet-5-6")],
+            "claude|claude-opus-5-6",
+            0,
+        ),
+    )
+    for index, (lenses, reviewer, expected) in enumerate(cases):
+        world = _family_case(tmp_path / str(index), lenses, reviewer)
+        rc, lines = it.check_family(TICKET, "candidate", world.destino, world.motor)
+        assert rc == expected, lines
+        if expected:
+            assert any("revisor" in line for line in lines)
+
+
+def test_200b_g13_check_family_no_identificable_precede_verde(tmp_path):
+    cases = (
+        (
+            [("claude", None), ("opencode", "nan/qwen4-35b-a3b")],
+            "claude|claude-opus-5-6",
+            2,
+        ),
+        (
+            [
+                ("claude", None),
+                ("claude", "claude-opus-5-6"),
+                ("opencode", "nan/qwen4-35b-a3b"),
+            ],
+            "claude|claude-opus-5-6",
+            1,
+        ),
+        (
+            [("claude", None), ("opencode", "nan/qwen4-35b-a3b")],
+            "nan_api|deepseek-v4-flash",
+            0,
+        ),
+        (
+            [("claude", "claude-otra-9"), ("claude", "claude-sonnet-5-6")],
+            "nan_api|deepseek-v4-flash",
+            2,
+        ),
+    )
+    for index, (lenses, reviewer, expected) in enumerate(cases):
+        world = _family_case(tmp_path / str(index), lenses, reviewer)
+        rc, _lines = it.check_family(TICKET, "candidate", world.destino, world.motor)
+        assert rc == expected
+
+
+def test_200b_g14_check_family_dos_deepseek_es_un_voto(tmp_path):
+    duplicate = _family_case(
+        tmp_path / "duplicate",
+        [("nan_api", "deepseek-v4-flash"), ("opencode", "nan/deepseek-v4-flash")],
+    )
+    rc, lines = it.check_family(TICKET, "candidate", duplicate.destino, duplicate.motor)
+    assert rc == 1 and any("un solo voto" in line for line in lines)
+    distinct = _family_case(
+        tmp_path / "distinct",
+        [
+            ("nan_api", "deepseek-v4-flash"),
+            ("opencode", "nan/deepseek-v4-flash"),
+            ("opencode", "nan/qwen4-35b-a3b"),
+        ],
+    )
+    rc, _lines = it.check_family(TICKET, "candidate", distinct.destino, distinct.motor)
+    assert rc == 0
+    single = _family_case(
+        tmp_path / "single",
+        [("nan_api", "deepseek-v4-flash")],
+    )
+    rc, _lines = it.check_family(TICKET, "candidate", single.destino, single.motor)
+    assert rc == 0
+
+
+def test_200b_g15_check_family_laboratorio_externo_y_desconocido(tmp_path, monkeypatch):
+    internal = _family_case(
+        tmp_path / "internal",
+        [("groq_api", "openai/gpt-oss-120b"), ("nan_api", "gemma4")],
+        reviewer="gemini|gemini-3.8-flash-high",
+    )
+    rc, lines = it.check_family(TICKET, "candidate", internal.destino, internal.motor)
+    assert rc == 1 and any("laboratorio" in line for line in lines)
+    external = _family_case(
+        tmp_path / "external",
+        [("groq_api", "openai/gpt-oss-120b"), ("opencode", "nan/qwen4-35b-a3b")],
+        reviewer="gemini|gemini-3.8-flash-high",
+    )
+    rc, _lines = it.check_family(TICKET, "candidate", external.destino, external.motor)
+    assert rc == 0
+    from scripts import ensemble_dispatch
+
+    original = ensemble_dispatch.load_motor_config
+    monkeypatch.setattr(
+        ensemble_dispatch,
+        "load_motor_config",
+        lambda: {"ensemble_registry": {"backend_keys": {}}},
+    )
+    try:
+        rc, lines = it.check_family(
+            TICKET, "candidate", external.destino, external.motor
+        )
+    finally:
+        monkeypatch.setattr(ensemble_dispatch, "load_motor_config", original)
+    assert rc == 2 and any("laboratorio" in line for line in lines)
+
+
+def test_200b_g16_panel_real_llega_a_check_family_y_a_integrate(tmp_path):
+    document, _assignments = resolver.load_declaration(resolver.DEFAULT_AGENTS_JSON)
+    document = panel_con_sonnet_200b(document)
+    panel = resolver.resolve_panel_lentes_p34(
+        document["asignaciones"],
+        document["ensemble_registry"]["backend_keys"],
+        "codex",
+        "claude",
+        autor_modelo="gpt-5.6-luna",
+        revisor_modelo="claude-opus-5-6",
+    )
+    lenses = [
+        (panel[key]["info"]["backend"], panel[key]["info"]["model"])
+        for key in ("revision_1", "revision_2")
+    ]
+    assert lenses[0][1] == "nan/qwen4-35b-a3b"
+    assert lenses[1][1] == "claude-sonnet-5-6"
+    world = _family_case(tmp_path, lenses)
+    _write_family_evidence(world.destino, world.tip, lenses)
+    ficha_path = world.destino / ".agent" / "collaboration" / f"FICHA_{TICKET}.md"
+    ficha_path.write_text(
+        "autor_modelo: codex|gpt-5.6-luna\nrevisor_modelo: claude|claude-sonnet-5-6\n",
+        encoding="utf-8",
+    )
+    rc, _lines = it.check_family(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 1
+    ficha_path.write_text(
+        "autor_modelo: codex|gpt-5.6-luna\nrevisor_modelo: claude|claude-opus-5-6\n",
+        encoding="utf-8",
+    )
+    rc, lines = it.check_family(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0, lines
+    _write_default_gitleaks_config(world.motor)
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    assert rc == 0, lines
+    assert _git(world.cand, "rev-parse", "HEAD") == world.tip
+    assert _git(world.motor, "rev-parse", "HEAD") == world.tip
+
+
+def test_200b_g08_r1_sin_modelos_conserva_la_comparacion_por_familia():
+    lenses = [
+        {
+            "backend_key": "SONNET",
+            "backend": "claude",
+            "model": "claude-sonnet-5-6",
+            "family": "claude",
+        },
+        {
+            "backend_key": "SIN_MODELO",
+            "backend": "claude",
+            "model": None,
+            "family": "claude",
+        },
+        {
+            "backend_key": "QWEN",
+            "backend": "opencode",
+            "model": "nan/qwen4-35b-a3b",
+            "family": "qwen",
+        },
+    ]
+    violations = it.family_violations("codex", "claude", lenses)
+    assert len(violations) == 2
+    assert any("SONNET" in line for line in violations)
+    assert any("SIN_MODELO" in line for line in violations)
+    assert not any("QWEN" in line for line in violations)
+    assert it.family_unverifiable("codex", "claude", lenses) == []

@@ -112,16 +112,25 @@ o por --cherry-pick del wrapper; nunca se ejecuta git cherry-pick manual.
 ### 4.2 Papeles fijos del panel P34
 
 El esquema aprobado de P34 resuelve dos revisiones con papel, no solo por
-familia. La fuente unica de los ordenes por papel y celda es
+modelo. La fuente unica de los ordenes por papel y celda es
 `asignaciones.lentes_p34.papeles` en `.agent/config/agents.json`; el resolvedor,
 el alta y el guard consumen esa misma declaracion y no mantienen listas
 paralelas. La revision 1 es el lector qwen4 (BA273), con gemma4 (BA259) como
 reserva de su mismo papel. La revision 2 es el verificador deepseek (BA256),
 con MiMo V2.6 nan (BA257) como reserva de su mismo papel. En ambos casos se
-excluyen las familias ya usadas y las del autor y del revisor. Si una lente
+excluye todo candidato que sea el mismo modelo que el autor, el revisor o la
+otra lente (P33): Sonnet y Opus son modelos distintos, y dos versiones de
+Sonnet, el mismo. Si el modelo del autor o del revisor no consta, se excluye su
+familia entera. Al menos una de las dos lentes es de un laboratorio distinto al
+del autor y al del revisor. Si una lente
 queda sin actividad durante 15 minutos, se cancela sin relanzarla, se registra un
 recibo `motivo=caida` y se propone la siguiente reserva declarada del mismo
 papel; no se cambia al otro papel ni se recicla la lente colgada.
+
+Una lente de la familia del revisor lleva en la cabecera el modelo que revisa de
+verdad, por ejemplo `CELDA puesto=lentes_p34 familia_autor=codex celda=im
+revisor=claude-opus-5-6`. `revisor=` solo endurece: se suma al revisor de la
+celda registrada y nunca lo sustituye. Las demas lentes no lo necesitan.
 
 ## 5. Riesgos y limites
 - Un selector demasiado flexible esconde cambios: el plan resuelto se imprime y se guarda en el ledger del vuelo con su hash.
@@ -187,7 +196,7 @@ dominio unico de la matriz en ambos casos.
 
 - Las revisiones y la pasada de paquete se lanzan a la vez sobre el MISMO commit y nonce; se corrige una vez; si hay
   cambios, ronda nueva completa. El tope de 3 rondas con CHANGES (P38) es por ticket.
-- No se repite familia en una entrega (P33).
+- No se repite modelo en una entrega (P33): dos lentes del mismo modelo cuentan como una.
 - BA268 (GLM 5.3 completo) YA NO es verificador de la celda IM: es solo reserva manual de riesgo
   (`auto_select: false`, premium, solo por peticion expresa del usuario). La orden `0574d35f-e884-4f69-9ced-ee44bc0a9e35`
   que lo puso como verificador del IM (celda vigente desde 2026-12-05, usuario `48b44271`, `ef0b212e`, `b908cc8a`,

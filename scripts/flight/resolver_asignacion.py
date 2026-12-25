@@ -72,6 +72,64 @@ CADUCIDAD_RECIBO_S = 7200
 MOTIVOS_RECIBO = frozenset({"sin_cupo", "caida", "gate", "familia_autor"})
 # Se sube cuando cambia como se deriva un recibo sin cambiar el panel.
 REGLA_RESOLUCION = 2
+LINEAS_POR_FAMILIA = {
+    "claude": ("sonnet", "opus", "haiku", "fable"),
+}
+
+
+def linea_modelo(familia, modelo):
+    """Before: familia y modelo proceden del registro de identidades.
+    During: normaliza un prefijo de transporte y casa el nombre completo contra
+        la tabla cerrada de lineas, admitiendo solo sufijos numericos.
+    After: devuelve ``""`` para una familia sin tabla, la linea canonica para
+        un modelo conocido o ``None`` cuando la linea no se puede identificar.
+    """
+    lineas = LINEAS_POR_FAMILIA.get(
+        familia.casefold() if isinstance(familia, str) else ""
+    )
+    if lineas is None:
+        return ""
+    if not isinstance(modelo, str) or not modelo.strip():
+        return None
+    nombre = modelo.strip().split("/", 1)[-1].casefold()
+    patron = rf"(?:claude-)?({'|'.join(lineas)})(?:-\d+)*"
+    match = re.fullmatch(patron, nombre)
+    return match.group(1) if match else None
+
+
+def relacion_modelos(a, b):
+    """Before: ``a`` y ``b`` son parejas ``(familia, modelo)``.
+    During: compara primero familias y despues la linea declarada, sin usar
+        subcadenas ni el backend de transporte.
+    After: devuelve ``distinto``, ``mismo`` o ``no_verificable``.
+    """
+    familia_a = a[0].casefold() if isinstance(a[0], str) else ""
+    familia_b = b[0].casefold() if isinstance(b[0], str) else ""
+    if familia_a != familia_b:
+        return "distinto"
+    linea_a = linea_modelo(familia_a, a[1])
+    linea_b = linea_modelo(familia_b, b[1])
+    if linea_a is None or linea_b is None:
+        return "no_verificable"
+    return "mismo" if linea_a == linea_b else "distinto"
+
+
+def laboratorio(familia, backend_keys):
+    """Before: ``backend_keys`` contiene el registro de backends.
+    During: recoge los laboratorios declarados para una familia normalizada.
+    After: devuelve el laboratorio unico o ``None`` si falta o es ambiguo.
+    """
+    wanted = familia.casefold() if isinstance(familia, str) else ""
+    labs = {
+        entry.get("lab")
+        for entry in backend_keys.values()
+        if isinstance(entry, dict)
+        and isinstance(entry.get("family"), str)
+        and entry["family"].casefold() == wanted
+        and isinstance(entry.get("lab"), str)
+        and entry["lab"].strip()
+    }
+    return next(iter(labs)) if len(labs) == 1 else None
 
 
 def normalize_effort(value):
@@ -653,8 +711,15 @@ def derive_eligible(asignaciones, config):
     return result
 
 
-def resolve_panel_lentes_p34(
-    asignaciones, backend_keys, autor_familia, revisor_familia, celda="im"
+def resolve_panel_lentes_p34(  # noqa: C901
+    asignaciones,
+    backend_keys,
+    autor_familia,
+    revisor_familia,
+    celda="im",
+    autor_modelo=None,
+    revisor_modelo=None,
+    otros_revisores=(),
 ):
     """Resuelve el panel P34 por el orden declarado en ``papeles``.
 
@@ -663,6 +728,9 @@ def resolve_panel_lentes_p34(
     During: valida ``asignaciones.lentes_p34.papeles`` y recorre el orden del
         lector y del verificador declarado para la celda, reutilizando los
         filtros y la forma de ``resolve``.
+    During: cada ``otros_revisores`` con familia ``None`` se expande a todas
+        las familias que tienen tabla en ``LINEAS_POR_FAMILIA``; no se inventa
+        la familia primaria ni se usa como sustituto silencioso.
     After: devuelve dos resoluciones con las claves ``revision_1`` y
         ``revision_2`` o lanza ``AsignacionError``/``SinCandidatoError`` sin
         aplicar un valor por defecto silencioso.
@@ -677,15 +745,60 @@ def resolve_panel_lentes_p34(
         "familia de revisor no verificable",
     )
     panel_orders = _panel_orders(asignaciones, celda)
-    excluded = {autor_familia.casefold(), revisor_familia.casefold()}
+    reviewer_pairs = [(revisor_familia, revisor_modelo)]
+    for family, model in otros_revisores:
+        if family is None:
+            reviewer_pairs.extend(
+                (table_family, model) for table_family in LINEAS_POR_FAMILIA
+            )
+        else:
+            reviewer_pairs.append((family, model))
+    author_pair = (autor_familia, autor_modelo)
+    author_lab = laboratorio(autor_familia, backend_keys)
+    primary_reviewer_lab = laboratorio(revisor_familia, backend_keys)
+    other_reviewer_labs = {
+        lab
+        for family, _model in reviewer_pairs[1:]
+        if (lab := laboratorio(family, backend_keys)) is not None
+    }
+    lab_condition_known = author_lab is not None and primary_reviewer_lab is not None
+    forbidden_labs = (
+        {author_lab, primary_reviewer_lab, *other_reviewer_labs}
+        if lab_condition_known
+        else set()
+    )
 
-    def resolve_role(role, candidates, extra_excluded=()):
+    def rejection_reason(candidate_pair, used_pairs):
+        """Return the first independence collision for one candidate."""
+        for other in (author_pair, *reviewer_pairs, *used_pairs):
+            relation = relacion_modelos(candidate_pair, other)
+            if relation != "distinto":
+                return "modelo" if relation == "mismo" else "familia"
+        return None
+
+    def is_other_lab(info):
+        """Return whether a candidate has a known external laboratory."""
+        lab = laboratorio(info["familia"], backend_keys)
+        return lab is not None and lab not in forbidden_labs
+
+    def resolve_role(role, candidates, used_pairs=(), require_other_lab=False):
         """Before: candidates está ordenado por preferencia.
         During: restringe el panel y delega todos los filtros a ``resolve``.
         After: devuelve la primera resolución válida o conserva los descartes.
         """
         skipped = []
         for backend_key in candidates:
+            candidate = next(
+                (
+                    item
+                    for item in asignaciones["lentes_p34"].get("candidatos", [])
+                    if item.get("backend_key") == backend_key
+                ),
+                None,
+            )
+            if candidate is None:
+                skipped.append({"candidato": backend_key, "motivo": "ausente"})
+                continue
             panel = dict(asignaciones)
             data = dict(asignaciones["lentes_p34"])
             data["candidatos"] = [
@@ -695,25 +808,36 @@ def resolve_panel_lentes_p34(
             ]
             panel["lentes_p34"] = data
             try:
-                return resolve(
+                resolved = resolve(
                     panel,
                     "lentes_p34",
                     backend_keys,
-                    excluir_familias=tuple(
-                        excluded | {family.casefold() for family in extra_excluded}
-                    ),
                 )
             except SinCandidatoError as exc:
                 skipped.extend(exc.saltados)
+                continue
             except AsignacionError as exc:
                 skipped.append({"candidato": backend_key, "motivo": str(exc)})
+                continue
+            info = resolved["info"]
+            candidate_pair = (info["familia"], info.get("model"))
+            reason = rejection_reason(candidate_pair, used_pairs)
+            if reason is not None:
+                skipped.append({"candidato": candidate, "motivo": reason})
+                continue
+            if require_other_lab and not is_other_lab(info):
+                skipped.append({"candidato": candidate, "motivo": "laboratorio"})
+                continue
+            return resolved
         raise SinCandidatoError(f"sin candidato valido para papel {role}", skipped)
 
     revision_1 = resolve_role("lector", panel_orders["lector"])
+    first_is_other_lab = lab_condition_known and is_other_lab(revision_1["info"])
     revision_2 = resolve_role(
         "verificador",
         panel_orders["verificador"],
-        (revision_1["info"]["familia"],),
+        ((revision_1["info"]["familia"], revision_1["info"].get("model")),),
+        require_other_lab=lab_condition_known and not first_is_other_lab,
     )
     return {"revision_1": revision_1, "revision_2": revision_2}
 

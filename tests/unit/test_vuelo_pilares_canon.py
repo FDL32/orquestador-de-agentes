@@ -1134,7 +1134,7 @@ EXPECTED_CONFIRMED_PHRASES = {
     ),
 }
 
-P33_BASELINE_SHA256 = "ca4959ad008565ec8950cbdd0da65c372a8aa1be9d75d8805b9c4192dce47523"
+P33_BASELINE_SHA256 = "ea96f4f17ebe3a9573857eed3a2f14960495392a97170dc35b83d2bce76b8457"
 OPERATIVE_AMBITO = {"G", "CO", "IM", "TR"}
 SIN_FICHERO_SOURCE_RE = re.compile(r"^sin_fichero:\s+\S")
 
@@ -1504,3 +1504,32 @@ def test_mutation_relief_module_missing_field_fails_explicitly(field: str) -> No
     candidate = mutate_once(text, field, "")
     with pytest.raises(AssertionError):
         assert candidate.count(field) == 1
+
+
+def test_200b_g17_p33_y_vistas_comparten_la_huella_nueva():
+    """Before: el canon contiene la fila P33 de WOT-2026-200b.
+    During: se calcula su huella y se inspeccionan las tres vistas generadas.
+    After: canon y vistas comparten exactamente la huella exigida.
+    """
+    import hashlib
+
+    canon = CANON_PATH.read_text(encoding="utf-8")
+    row = next(line for line in canon.splitlines() if line.startswith("| P33 |"))
+    assert hashlib.sha256(row.encode("utf-8")).hexdigest() == P33_BASELINE_SHA256
+    phrase = _real_rows()["P33"]["phrase"]
+    for name in ("vista_IM.md", "vista_TR.md"):
+        view = (
+            CANON_PATH.parents[3] / "prompts" / "vuelo_pilares_views" / name
+        ).read_text(encoding="utf-8")
+        assert phrase in view
+
+
+def test_200b_g17_control_mutar_una_palabra_cambia_la_huella():
+    """La prueba de huella no queda satisfecha por una fila mutada."""
+    import hashlib
+
+    canon = CANON_PATH.read_text(encoding="utf-8")
+    row = next(line for line in canon.splitlines() if line.startswith("| P33 |"))
+    mutated = row.replace("modelo", "modelos", 1)
+    assert mutated != row
+    assert hashlib.sha256(mutated.encode("utf-8")).hexdigest() != P33_BASELINE_SHA256

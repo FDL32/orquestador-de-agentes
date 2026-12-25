@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit.test_resolver_asignacion import panel_con_sonnet_200b
+
 
 _REAL_OS_FSYNC = os.fsync
 ROOT = Path(__file__).resolve().parents[2]
@@ -7731,3 +7733,95 @@ def test_183n_both_exit_code_lists_name_rc7() -> None:
     assert main_doc.count("siete codigos") == 2
     assert "seis codigos" not in main_doc
     assert "El codigo 7 indica" in main_doc
+
+
+def test_200b_g08_alta_usa_modelos_congelados_en_panel_y_opciones(tmp_path):
+    """Before: la celda congela autor y revisor con modelos concretos.
+    During: se calcula el panel y sus opciones desde un agents.json aislado.
+    After: Opus permite Sonnet, Sonnet fuerza DeepSeek y una celda sin modelos
+        conserva el rechazo por familia.
+    """
+    module = _183n_load_module("registry_ops_200b_g08")
+    real = json.loads(
+        module._load_assignment_resolver().DEFAULT_AGENTS_JSON.read_text(
+            encoding="utf-8"
+        )
+    )
+    document = panel_con_sonnet_200b(real)
+    agents_path = tmp_path / "agents.json"
+    agents_path.write_text(json.dumps(document), encoding="utf-8")
+
+    def item(reviewer_model):
+        posts = {
+            "im.builder": {"familia": "codex", "model": "gpt-5.6-luna"},
+            "im.revisor": {"familia": "claude", "model": reviewer_model},
+        }
+        return {"celda_asignacion": {"resolucion": {"puestos": posts}}}
+
+    expected_opus = module._validate_lentes_previstas(
+        "implantacion",
+        "2026-12-20",
+        None,
+        item=item("claude-opus-5-6"),
+        agents_json=agents_path,
+    )
+    assert expected_opus == ["opencode|nan/qwen4-35b-a3b", "claude|claude-sonnet-5-6"]
+    _document, _assignments, _panel, options = module._resolve_lens_panel(
+        agents_path, item("claude-opus-5-6"), "implantacion"
+    )
+    assert any(
+        option["model"] == "claude-sonnet-5-6" for option in options["verificador"]
+    )
+    accepted = module._validate_lentes_previstas(
+        "implantacion",
+        "2026-12-20",
+        json.dumps(expected_opus),
+        item=item("claude-opus-5-6"),
+        agents_json=agents_path,
+        skip_reason="gate",
+    )
+    assert accepted == expected_opus
+
+    expected_sonnet = module._validate_lentes_previstas(
+        "implantacion",
+        "2026-12-20",
+        None,
+        item=item("claude-sonnet-5-6"),
+        agents_json=agents_path,
+    )
+    assert expected_sonnet == [
+        "opencode|nan/qwen4-35b-a3b",
+        "opencode|nan/deepseek-v4-flash",
+    ]
+    _document, _assignments, _panel, options = module._resolve_lens_panel(
+        agents_path, item("claude-sonnet-5-6"), "implantacion"
+    )
+    assert all(
+        option["model"] != "claude-sonnet-5-6" for option in options["verificador"]
+    )
+    with pytest.raises(module.RegistryError):
+        module._validate_lentes_previstas(
+            "implantacion",
+            "2026-12-20",
+            json.dumps(["opencode|nan/qwen4-35b-a3b", "claude|claude-sonnet-5-6"]),
+            item=item("claude-sonnet-5-6"),
+            agents_json=agents_path,
+            skip_reason="gate",
+        )
+
+    old_row = item(None)
+    _document, _assignments, _panel, old_options = module._resolve_lens_panel(
+        agents_path, old_row, "implantacion"
+    )
+    assert all(
+        option["model"] != "claude-sonnet-5-6" for option in old_options["verificador"]
+    )
+    with pytest.raises(module.RegistryError):
+        module._validate_lentes_previstas(
+            "implantacion",
+            "2026-12-20",
+            json.dumps(["opencode|nan/qwen4-35b-a3b", "claude|claude-sonnet-5-6"]),
+            item=old_row,
+            agents_json=agents_path,
+            skip_reason="gate",
+        )

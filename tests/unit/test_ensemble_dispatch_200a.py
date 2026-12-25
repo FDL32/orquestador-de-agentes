@@ -77,8 +77,31 @@ def _config() -> dict:
             "roles": {"U4": {"nivel": "medio"}, "U8": {"nivel": "alto"}},
             "uso_maximo_por_tipo": {"medio": 7000, "alto": 7000},
             "backend_keys": {
-                key: {"status": "active", "nivel": "medio"}
-                for key in ("BA02", "BA03", "BA05", "BA07", "BA99")
+                "BA02": {
+                    "status": "active",
+                    "nivel": "medio",
+                    "family": "qwen",
+                    "lab": "Alibaba",
+                },
+                "BA03": {
+                    "status": "active",
+                    "nivel": "medio",
+                    "family": "glm",
+                    "lab": "Zhipu",
+                },
+                "BA05": {
+                    "status": "active",
+                    "nivel": "medio",
+                    "family": "codex",
+                    "lab": "OpenAI",
+                },
+                "BA07": {
+                    "status": "active",
+                    "nivel": "medio",
+                    "family": "deepseek",
+                    "lab": "DeepSeek",
+                },
+                "BA99": {"status": "active", "nivel": "medio"},
             },
         },
     }
@@ -599,3 +622,86 @@ def test_m17_ficha_no_utf8_avisa_y_sigue(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert len(_rows(world.dest)) == 1 and len(transport.calls) == 1
     assert "familia no verificable" in err and "ficha ilegible" in err
+
+
+def test_200b_g11_cli_bloquea_antes_del_transporte_y_avisa_sin_ficha(
+    tmp_path, monkeypatch, capsys
+):
+    """La ruta CLI real no gasta transporte en colisiones o identidad ausente."""
+    config = _config()
+    config["backends"]["claude"] = config["backends"]["kilo"]
+    profiles = config["ensemble_profiles"]
+    for name, backend_key, model in (
+        ("challenger_claude_opus", "BA_CLAUDE_OPUS", "claude-opus-5-6"),
+        ("challenger_claude_sonnet", "BA_CLAUDE_SONNET", "claude-sonnet-5-6"),
+        ("challenger_claude_unknown", "BA01", None),
+    ):
+        profiles[name] = {
+            "backend": "claude",
+            "channel": "agent",
+            "model": model,
+            "backend_key": backend_key,
+            "family": "claude",
+            "lab": "Anthropic",
+            "data_sensitivity": "public",
+            "write": False,
+        }
+        config["ensemble_registry"]["backend_keys"][backend_key] = {
+            "status": "active",
+            "nivel": "medio",
+            "family": "claude",
+            "lab": "Anthropic",
+        }
+    ficha = "autor_modelo: codex|gpt-5.6-luna\nrevisor_modelo: claude|claude-opus-5-6\n"
+    world = _world(tmp_path, ficha=ficha)
+    sonnet_transport = _FakeTransport()
+    assert (
+        _cli(
+            monkeypatch,
+            _argv(world, "challenger_claude_sonnet", "BA_CLAUDE_SONNET"),
+            sonnet_transport,
+            config,
+        )
+        == 0
+    )
+    assert len(sonnet_transport.calls) == 1
+    opus_world = _world(tmp_path / "opus", ficha=ficha)
+    opus_transport = _FakeTransport()
+    assert (
+        _cli(
+            monkeypatch,
+            _argv(opus_world, "challenger_claude_opus", "BA_CLAUDE_OPUS"),
+            opus_transport,
+            config,
+        )
+        == 1
+    )
+    assert not opus_transport.calls
+    assert not _rows(opus_world.dest)
+    unknown_world = _world(tmp_path / "unknown", ficha=ficha)
+    unknown_transport = _FakeTransport()
+    assert (
+        _cli(
+            monkeypatch,
+            _argv(unknown_world, "challenger_claude_unknown", "BA01"),
+            unknown_transport,
+            config,
+        )
+        == 1
+    )
+    assert not unknown_transport.calls
+    assert not _rows(unknown_world.dest)
+    assert "no se puede identificar" in capsys.readouterr().err
+
+    no_ficha = _world(tmp_path / "sin-ficha", ficha=None)
+    warning_transport = _FakeTransport()
+    assert (
+        _cli(
+            monkeypatch,
+            _argv(no_ficha, "challenger_claude_opus", "BA_CLAUDE_OPUS"),
+            warning_transport,
+            config,
+        )
+        == 0
+    )
+    assert len(warning_transport.calls) == 1

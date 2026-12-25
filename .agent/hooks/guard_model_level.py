@@ -40,7 +40,8 @@ UUID36_RE = re.compile(
 CELL_HEADER_RE = re.compile(
     r"(?m)^CELDA\s+puesto=(?P<puesto>[^\s]+)\s+"
     r"familia_autor=(?P<familia>[^\s]+)"
-    r"(?:\s+celda=(?P<celda>im|tr))?\s*$"
+    r"(?:\s+celda=(?P<celda>im|tr))?"
+    r"(?:\s+revisor=(?P<revisor>[^\s]+))?\s*$"
 )
 VALID_RECEIPT_REASONS = {"sin_cupo", "caida", "gate", "familia_autor"}
 RECEIPT_EXPIRY_SECONDS = 7200
@@ -470,6 +471,26 @@ def _header(tool_name: str, tool_input: object) -> tuple[str, str, str | None] |
     return None
 
 
+def _header_reviewer(tool_name: str, tool_input: object) -> str | None:
+    """Return the optional reviewer model from a valid cell header."""
+    if not isinstance(tool_input, dict):
+        return None
+    fields = {
+        "mcp__t3-code__delegate_task": ("task", "title"),
+        "mcp__t3-code__t3_thread_launch": ("message", "title"),
+    }.get(tool_name)
+    if fields is None:
+        return None
+    for field in fields:
+        value = tool_input.get(field)
+        if not isinstance(value, str):
+            continue
+        match = CELL_HEADER_RE.search(value)
+        if match:
+            return match.group("revisor")
+    return None
+
+
 def _is_usable_thread_id(thread_id: object) -> bool:
     """Return whether thread_id can name a thread: a non-blank string."""
     return isinstance(thread_id, str) and bool(thread_id.strip())
@@ -572,9 +593,9 @@ def _configure_cell(
     return post, normalized_family, cell
 
 
-def _registered_cell_for_worktree(
+def _registered_cell_for_worktree(  # noqa: C901
     flight: Path, cwd: Path, root: Path | None = None
-) -> tuple[str | None, str] | None:
+) -> tuple[str | None, str, str | None, str | None, str | None] | None:
     """Derive P34 identity from the active registry row owning ``cwd``."""
     path = flight / "session_registry.json"
     try:
@@ -604,7 +625,42 @@ def _registered_cell_for_worktree(
                 continue
             family_name, _reason = module._familia_autor(item, role)
             family_name = family_name.strip() if isinstance(family_name, str) else None
-            return family_name, {"implantacion": "im", "triaje": "tr"}[role]
+            cell = {"implantacion": "im", "triaje": "tr"}[role]
+            posts = (
+                item.get("celda_asignacion", {})
+                .get("resolucion", {})
+                .get("puestos", {})
+            )
+            author_post = "im.builder" if role == "implantacion" else "tr.escritor"
+            if role == "triaje" and author_post not in posts:
+                author_post = "tr.triador"
+            reviewer_post = {"implantacion": "im.revisor", "triaje": "tr.revisor"}[role]
+            author_data = posts.get(author_post)
+            reviewer_data = posts.get(reviewer_post)
+            author_data = author_data if isinstance(author_data, dict) else {}
+            reviewer_data = reviewer_data if isinstance(reviewer_data, dict) else {}
+
+            def clean_model(data):
+                """Normalize an optional frozen post model."""
+                value = data.get("model")
+                return (
+                    value.strip() if isinstance(value, str) and value.strip() else None
+                )
+
+            reviewer_family = reviewer_data.get("familia")
+            reviewer_family = (
+                reviewer_family.strip()
+                if isinstance(reviewer_family, str) and reviewer_family.strip()
+                else None
+            )
+            author_model = clean_model(author_data) if family_name else None
+            return (
+                family_name,
+                cell,
+                author_model,
+                reviewer_family,
+                clean_model(reviewer_data) if reviewer_family else None,
+            )
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
         return None
     return None
@@ -709,6 +765,10 @@ def _eligible_lens_specs(
     backend_keys: dict,
     author_family: str,
     celda: str,
+    author_model: str | None = None,
+    reviewer_family: str | None = None,
+    reviewer_model: str | None = None,
+    otros_revisores: tuple[tuple[str, str | None], ...] = (),
 ):
     """Resolve exactly the two P34 lenses for one author and one cell.
 
@@ -747,18 +807,28 @@ def _eligible_lens_specs(
     panels = []
     for cell in cells:
         reviewer_post = {"im": "im.revisor", "tr": "tr.revisor"}[cell]
-        reviewer = module.resolve(
-            assignments,
-            reviewer_post,
-            backend_keys,
-            excluir_familias=(author_family,),
-        )
+        if cell == celda and reviewer_family:
+            effective_reviewer_family = reviewer_family
+            effective_reviewer_model = reviewer_model
+        else:
+            reviewer = module.resolve(
+                assignments,
+                reviewer_post,
+                backend_keys,
+                excluir_familias=(author_family,),
+            )
+            effective_reviewer_family = reviewer["info"]["familia"]
+            effective_reviewer_model = None
+        effective_others = tuple((family, model) for family, model in otros_revisores)
         panel = module.resolve_panel_lentes_p34(
             assignments,
             backend_keys,
             author_family,
-            reviewer["info"]["familia"],
+            effective_reviewer_family,
             celda=cell,
+            autor_modelo=author_model if cell == celda else None,
+            revisor_modelo=effective_reviewer_model,
+            otros_revisores=effective_others,
         )
         panels.append([panel[role] for role in ("revision_1", "revision_2")])
     if len(panels) == 1:
@@ -796,7 +866,7 @@ def _known_families(root: Path, backend_keys: dict) -> set[str]:
     return known
 
 
-def _cell_gate(
+def _cell_gate(  # noqa: C901
     root: Path,
     flight: Path,
     header: tuple[str, str, str | None] | None,
@@ -805,6 +875,10 @@ def _cell_gate(
     model: str,
     backend_keys: dict,
     assignments: dict,
+    author_model: str | None = None,
+    reviewer_family: str | None = None,
+    reviewer_model: str | None = None,
+    header_reviewer: str | None = None,
 ) -> int | None:
     """Apply cell placement and family policy, returning a rejection if needed."""
     puesto, author_family, celda = cell_identity
@@ -827,7 +901,24 @@ def _cell_gate(
             return None
         try:
             panel = _eligible_lens_specs(
-                root, assignments, backend_keys, author_family, celda
+                root,
+                assignments,
+                backend_keys,
+                author_family,
+                celda,
+                author_model=author_model,
+                reviewer_family=reviewer_family,
+                reviewer_model=reviewer_model,
+                otros_revisores=tuple(
+                    (
+                        (
+                            _semantic_family(root, backend_keys, header_reviewer, None),
+                            header_reviewer,
+                        ),
+                    )
+                    if header_reviewer
+                    else ()
+                ),
             )
         except Exception as exc:
             if "papeles" in str(exc):
@@ -838,10 +929,34 @@ def _cell_gate(
                 )
             raise
         free_models = {spec["info"]["model"] for spec in panel}
+        reviewer_family_key = reviewer_family.casefold() if reviewer_family else None
+        if (
+            reviewer_family_key
+            and reviewer_model
+            and header_reviewer is None
+            and actual_family == reviewer_family_key
+            and model in free_models
+            and not _receipt_valid(flight, puesto, model)
+        ):
+            header_text = (
+                f"CELDA puesto={puesto} familia_autor={author_family}"
+                f" celda={celda} revisor={reviewer_model}"
+            )
+            return _reject_cell_without_receipt(
+                f"la lente {model} es de la familia del revisor: escribe la cabecera "
+                f"{header_text}, donde {reviewer_model} es el modelo con el que "
+                f"corre de verdad la sesion que revisa (la celda pidio {reviewer_model})",
+                puesto,
+                model,
+            )
         needs_receipt = (
             actual_family is None
             or model not in free_models
-            or (author_family_key and actual_family == author_family_key)
+            or (
+                author_model is None
+                and author_family_key
+                and actual_family == author_family_key
+            )
         )
         if needs_receipt and not _receipt_valid(flight, puesto, model):
             reason = (
@@ -1142,6 +1257,7 @@ def _main_impl() -> int:  # noqa: C901
     flight = _flight_from_root(registry_root)
     tool_input = payload.get("tool_input")
     header = _header(tool_name, tool_input)
+    header_reviewer = _header_reviewer(tool_name, tool_input)
     is_cell = False
     if flight is not None and tool_name == "mcp__t3-code__t3_thread_launch":
         is_cell = True
@@ -1195,6 +1311,9 @@ def _main_impl() -> int:  # noqa: C901
         )
         return 0
     cell_identity = None
+    cell_author_model = None
+    cell_reviewer_family = None
+    cell_reviewer_model = None
     if flight is not None and tool_name == "mcp__t3-code__t3_thread_configure":
         try:
             cell_identity = _configure_cell(
@@ -1220,6 +1339,9 @@ def _main_impl() -> int:  # noqa: C901
             row = _registered_cell_for_worktree(flight, Path.cwd(), registry_root)
             if row is not None:
                 cell_identity = (header[0], row[0] or header[1], row[1])
+                cell_author_model = row[2] if row[0] and row[3] and row[4] else None
+                cell_reviewer_family = row[3]
+                cell_reviewer_model = row[4] if row[3] else None
     elif flight is not None and header is not None:
         cell_identity = header
     loaded = _load_registry(registry_root)
@@ -1239,6 +1361,10 @@ def _main_impl() -> int:  # noqa: C901
                 model,
                 backend_keys,
                 asignaciones,
+                author_model=cell_author_model,
+                reviewer_family=cell_reviewer_family,
+                reviewer_model=cell_reviewer_model,
+                header_reviewer=header_reviewer,
             )
         except Exception as exc:
             return _reject_cell(

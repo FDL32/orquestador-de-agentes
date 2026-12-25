@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit.test_resolver_asignacion import panel_con_sonnet_200b
+
 
 ROOT = Path(__file__).resolve().parents[2]
 HOOK = ROOT / ".agent" / "hooks" / "guard_model_level.py"
@@ -20,6 +22,12 @@ SETTINGS = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="u
 DELEGATE = "mcp__t3-code__delegate_task"
 LAUNCH = "mcp__t3-code__t3_thread_launch"
 CONFIGURE = "mcp__t3-code__t3_thread_configure"
+FAMILY_REMEDY = (
+    "la lente claude-sonnet-5-6 es de la familia del revisor: escribe la cabecera "
+    "CELDA puesto=lentes_p34 familia_autor=codex celda=im "
+    "revisor=claude-opus-5-6, donde claude-opus-5-6 es el modelo con el que "
+    "corre de verdad la sesion que revisa (la celda pidio claude-opus-5-6)"
+)
 
 
 def _expected_lens_pair(document, author_family):
@@ -1178,6 +1186,365 @@ def test_real_analisis_first_candidate_and_missing_panel_negative(tmp_path, tool
     rejected = _run(payload, tree, tool_name, env=_real_env(flight))
     assert rejected.returncode == 2
     assert "Modelos admitidos: ninguno" in rejected.stdout + rejected.stderr
+
+
+def _fixture_200b_registered_cell(
+    tmp_path,
+    *,
+    author_family="codex",
+    author_model="gpt-5.6-luna",
+    reviewer_family="claude",
+    reviewer_model="claude-opus-5-6",
+    reviewer_post=True,
+):
+    """Before: existe un fixture de celda real con agentes y resolver local.
+    During: instala el panel Sonnet y congela la fila IM completa.
+    After: devuelve arbol, vuelo y modelos para las pruebas por stdin.
+    """
+    tree, flight = _real_cell_fixture(tmp_path)
+    _copy_cell_resolver(tree)
+    registry_target = tree / "scripts" / "flight" / "registry_ops.py"
+    shutil.copy2(ROOT / "scripts" / "flight" / "registry_ops.py", registry_target)
+    shutil.copy2(
+        ROOT / "scripts" / "flight" / "check_cell_conformance.py",
+        tree / "scripts" / "flight" / "check_cell_conformance.py",
+    )
+    config_path = tree / ".agent" / "config" / "agents.json"
+    document = panel_con_sonnet_200b(
+        json.loads(config_path.read_text(encoding="utf-8"))
+    )
+    config_path.write_text(json.dumps(document), encoding="utf-8")
+    (flight / "session_registry.json").write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {
+                        "role": "implantacion",
+                        "status": "ACTIVA",
+                        "worktree": str(tree.resolve()),
+                        "celda_asignacion": {
+                            "resolucion": {
+                                "puestos": {
+                                    "im.builder": {
+                                        "familia": author_family,
+                                        "model": author_model,
+                                    },
+                                    **(
+                                        {
+                                            "im.revisor": {
+                                                "familia": reviewer_family,
+                                                "model": reviewer_model,
+                                            }
+                                        }
+                                        if reviewer_post
+                                        else {}
+                                    ),
+                                }
+                            }
+                        },
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    return tree, flight
+
+
+def test_200b_g09_gancho_usa_revisor_congelado_y_revisor_header(tmp_path):
+    """Before: la fila IM congela Opus y el panel contiene Sonnet.
+    During: se prueban cabeceras con y sin revisor= por stdin del hook real.
+    After: Sonnet necesita revisor=; la cabecera endurecida la rechaza y
+        Qwen sigue siendo aceptada.
+    """
+    tree, flight = _fixture_200b_registered_cell(tmp_path)
+    base = {
+        "tool_name": DELEGATE,
+        "tool_input": {
+            "target": {
+                "providerInstanceId": "claude_x",
+                "model": "claude-sonnet-5-6",
+            }
+        },
+    }
+    no_header = json.loads(json.dumps(base))
+    no_header["tool_input"]["task"] = (
+        "CELDA puesto=lentes_p34 familia_autor=codex celda=im"
+    )
+    result = _run(no_header, tree, DELEGATE, env=_real_env(flight))
+    assert result.returncode == 2
+    assert FAMILY_REMEDY in result.stderr
+
+    accepted = json.loads(json.dumps(base))
+    accepted["tool_input"]["task"] = (
+        "CELDA puesto=lentes_p34 familia_autor=codex celda=im revisor=claude-opus-5-6"
+    )
+    result = _run(accepted, tree, DELEGATE, env=_real_env(flight))
+    assert result.returncode == 0, result.stderr
+
+    rejected = json.loads(json.dumps(base))
+    rejected["tool_input"]["task"] = (
+        "CELDA puesto=lentes_p34 familia_autor=codex celda=im revisor=claude-sonnet-5-6"
+    )
+    result = _run(rejected, tree, DELEGATE, env=_real_env(flight))
+    assert result.returncode == 2
+
+
+def test_200b_g09b_fila_congelada_gana_al_panel_vivo(tmp_path):
+    """Before: la fila completa fija el revisor aunque la cabecera o el panel cambien.
+    During: se sustituye el panel vivo por una variante Sonnet y se lanza la lente.
+    After: la decisión sigue usando Opus congelado y no se afloja con el panel vivo.
+    """
+    tree, flight = _fixture_200b_registered_cell(tmp_path)
+    config_path = tree / ".agent" / "config" / "agents.json"
+    document = json.loads(config_path.read_text(encoding="utf-8"))
+    document["asignaciones"]["im.revisor"]["candidatos"][0]["backend_key"] = (
+        "BA_SONNET_200B"
+    )
+    config_path.write_text(json.dumps(document), encoding="utf-8")
+    payload = {
+        "tool_name": DELEGATE,
+        "tool_input": {
+            "target": {"providerInstanceId": "claude_x", "model": "claude-sonnet-5-6"},
+            "task": "CELDA puesto=lentes_p34 familia_autor=codex celda=im revisor=claude-opus-5-6",
+        },
+    }
+    result = _run(payload, tree, DELEGATE, env=_real_env(flight))
+    assert result.returncode == 0, result.stderr
+
+
+def test_200b_g10_sin_revisor_header_rechaza_solo_su_familia(tmp_path):
+    """Before: la fila completa tiene revisor Opus y no hay revisor= en la cabecera.
+    During: se compara una lente de la familia del revisor con otra externa.
+    After: Claude Sonnet se rechaza con remedio de cabecera y Qwen pasa.
+    """
+    tree, flight = _fixture_200b_registered_cell(tmp_path)
+    sonnet = {
+        "tool_name": DELEGATE,
+        "tool_input": {
+            "target": {"providerInstanceId": "claude_x", "model": "claude-sonnet-5-6"},
+            "task": "CELDA puesto=lentes_p34 familia_autor=codex celda=im",
+        },
+    }
+    qwen = json.loads(json.dumps(sonnet))
+    qwen["tool_input"]["target"]["providerInstanceId"] = "opencode_x"
+    qwen["tool_input"]["target"]["model"] = "nan/qwen4-35b-a3b"
+    assert _run(sonnet, tree, DELEGATE, env=_real_env(flight)).returncode == 2
+    assert _run(qwen, tree, DELEGATE, env=_real_env(flight)).returncode == 0
+
+
+def _p34_payload(tool_name, model, reviewer=None):
+    header = "CELDA puesto=lentes_p34 familia_autor=codex celda=im"
+    if reviewer is not None:
+        header += f" revisor={reviewer}"
+    if tool_name == LAUNCH:
+        return {
+            "tool_name": tool_name,
+            "tool_input": {
+                "modelSelection": {
+                    "instanceId": "synthetic_p34",
+                    "model": model,
+                },
+                "title": header,
+            },
+        }
+    return {
+        "tool_name": tool_name,
+        "tool_input": {
+            "target": {
+                "providerInstanceId": "synthetic_p34",
+                "model": model,
+            },
+            "task": header,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("row_family", "row_model", "header_reviewer", "model", "expected"),
+    [
+        ("claude", "claude-opus-5-6", "claude-opus-5-6", "claude-sonnet-5-6", 0),
+        ("claude", "claude-opus-5-6", "claude-opus-5-6", "nan/qwen4-35b-a3b", 0),
+        ("claude", "claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-6", 2),
+        ("claude", "claude-opus-5-6", "claude-sonnet-5-6", "nan/deepseek-v4-flash", 0),
+        ("claude", "claude-sonnet-5-6", "claude-opus-5-6", "claude-sonnet-5-6", 2),
+        ("claude", "claude-sonnet-5-6", "claude-opus-5-6", "nan/deepseek-v4-flash", 0),
+        ("claude", "claude-opus-5-6", None, "claude-sonnet-5-6", 2),
+        ("claude", "claude-opus-5-6", None, "nan/qwen4-35b-a3b", 0),
+        ("claude", "claude-opus-5-6", "claude-rare-9", "claude-sonnet-5-6", 2),
+        ("claude", "claude-opus-5-6", "claude-rare-9", "nan/qwen4-35b-a3b", 0),
+        ("claude", "claude-opus-5-6", "claude-sonnet-5-9", "claude-sonnet-5-6", 2),
+        (
+            "deepseek",
+            "nan/deepseek-v4-flash",
+            "claude-sonnet-5-9",
+            "claude-sonnet-5-6",
+            2,
+        ),
+    ],
+)
+def test_200b_g09_matrix_ejercita_fila_y_cabecera(
+    tmp_path, row_family, row_model, header_reviewer, model, expected
+):
+    """La decisión se mide por la fila congelada y el revisor explícito real."""
+    tree, flight = _fixture_200b_registered_cell(
+        tmp_path, reviewer_family=row_family, reviewer_model=row_model
+    )
+    result = _run(
+        _p34_payload(DELEGATE, model, header_reviewer),
+        tree,
+        DELEGATE,
+        env=_real_env(flight),
+    )
+    assert result.returncode == expected, result.stderr
+    if model == "claude-sonnet-5-6" and header_reviewer is None:
+        assert FAMILY_REMEDY in result.stderr
+
+
+@pytest.mark.parametrize("header_reviewer", [None, "claude-opus-5-6"])
+def test_200b_g09_sin_fila_launch_exige_solo_la_cabecera(tmp_path, header_reviewer):
+    tree, flight = _fixture_200b_registered_cell(tmp_path)
+    (flight / "session_registry.json").write_text(
+        json.dumps({"sessions": []}), encoding="utf-8"
+    )
+    for model, expected in (
+        ("claude-sonnet-5-6", 2),
+        ("nan/deepseek-v4-flash", 0),
+        ("nan/qwen4-35b-a3b", 0),
+    ):
+        result = _run(
+            _p34_payload(LAUNCH, model, header_reviewer),
+            tree,
+            LAUNCH,
+            env=_real_env(flight),
+        )
+        assert result.returncode == expected, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("posts", "header_reviewer"),
+    [
+        (None, None),
+        (None, "claude-opus-5-6"),
+        ({"im.revisor": None}, None),
+        ({"im.revisor": {"familia": "claude"}}, None),
+    ],
+)
+def test_200b_g09_sin_puesto_revisor_es_fila_incompleta(
+    tmp_path, posts, header_reviewer
+):
+    tree, flight = _fixture_200b_registered_cell(tmp_path)
+    data = json.loads((flight / "session_registry.json").read_text(encoding="utf-8"))
+    if posts is None:
+        data["sessions"][0]["celda_asignacion"]["resolucion"]["puestos"].pop(
+            "im.revisor"
+        )
+    else:
+        data["sessions"][0]["celda_asignacion"]["resolucion"]["puestos"].update(posts)
+    (flight / "session_registry.json").write_text(json.dumps(data), encoding="utf-8")
+    for model, expected in (
+        ("claude-sonnet-5-6", 2),
+        ("nan/qwen4-35b-a3b", 0),
+        ("nan/deepseek-v4-flash", 0),
+    ):
+        result = _run(
+            _p34_payload(DELEGATE, model, header_reviewer),
+            tree,
+            DELEGATE,
+            env=_real_env(flight),
+        )
+        assert result.returncode == expected, result.stderr
+
+
+def test_200b_g09b_autor_con_modelo_sin_revisor_decide_la_familia(tmp_path):
+    """Before: la fila congela un autor Claude Opus con modelo y ningun revisor.
+    During: se piden una lente Sonnet y las dos de otras familias por stdin.
+    After: con la fila incompleta el modelo del autor no cuenta: su familia
+        entera queda fuera y las otras lentes salen como siempre.
+    """
+    tree, flight = _fixture_200b_registered_cell(
+        tmp_path,
+        author_family="claude",
+        author_model="claude-opus-5-6",
+        reviewer_post=False,
+    )
+    for model, expected in (
+        ("claude-sonnet-5-6", 2),
+        ("nan/qwen4-35b-a3b", 0),
+        ("nan/deepseek-v4-flash", 0),
+    ):
+        payload = _p34_payload(DELEGATE, model)
+        payload["tool_input"]["task"] = (
+            "CELDA puesto=lentes_p34 familia_autor=claude celda=im"
+        )
+        result = _run(payload, tree, DELEGATE, env=_real_env(flight))
+        assert result.returncode == expected, result.stderr
+
+
+def test_200b_g09b_mutacion_real_del_modelo_vivo_no_pisa_la_fila(tmp_path):
+    tree, flight = _fixture_200b_registered_cell(tmp_path)
+    config_path = tree / ".agent" / "config" / "agents.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    candidate = config["asignaciones"]["im.revisor"]["candidatos"][0]
+    key = candidate.get("backend_key") or candidate["registro_backend_key"]
+    config["ensemble_registry"]["backend_keys"][key]["model"] = "claude-sonnet-5-6"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    result = _run(
+        _p34_payload(DELEGATE, "claude-sonnet-5-6", "claude-opus-5-6"),
+        tree,
+        DELEGATE,
+        env=_real_env(flight),
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_200b_g09b_recibo_deja_pasarla_sin_cabecera(tmp_path):
+    tree, flight = _fixture_200b_registered_cell(tmp_path)
+    receipt = {
+        "puesto": "lentes_p34",
+        "fallido": ["claude-sonnet-5-6"],
+        "motivo": "gate",
+        "rc": 0,
+        "hora": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    (flight / "reserve-receipts.jsonl").write_text(
+        json.dumps(receipt) + "\n", encoding="utf-8"
+    )
+    result = _run(
+        _p34_payload(DELEGATE, "claude-sonnet-5-6"),
+        tree,
+        DELEGATE,
+        env=_real_env(flight),
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_200b_g10_a6_autor_con_modelo_no_bloquea_familia_de_autor(tmp_path):
+    """A6: con modelo de autor, la familia del autor no exige recibo."""
+    spec = importlib.util.spec_from_file_location("guard_200b_a6", HOOK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module._eligible_lens_specs = lambda *args, **kwargs: [
+        {"info": {"model": "claude-opus-5-6"}},
+        {"info": {"model": "nan/qwen4-35b-a3b"}},
+    ]
+    module._semantic_family = lambda *args, **kwargs: "claude"
+    flight = tmp_path / "flight"
+    flight.mkdir()
+    result = module._cell_gate(
+        ROOT,
+        flight,
+        None,
+        ("lentes_p34", "claude", "im"),
+        {"providerInstanceId": "claude_x"},
+        "claude-opus-5-6",
+        {},
+        {},
+        author_model="claude-sonnet-5-6",
+        reviewer_family="codex",
+        reviewer_model="gpt-5.6-luna",
+    )
+    assert result is None
 
 
 @pytest.mark.parametrize("tool_name", [LAUNCH, DELEGATE])

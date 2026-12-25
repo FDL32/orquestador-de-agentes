@@ -1,6 +1,7 @@
 """Pruebas de la declaracion y resolucion de asignaciones del vuelo."""
 
 import contextlib
+import copy
 import datetime
 import importlib.util
 import io
@@ -35,6 +36,315 @@ def _load_module_from(path, name="resolver_asignacion_copy"):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def panel_con_sonnet_200b(document):
+    """Before: document es el agents.json real ya cargado.
+    During: clona el registro y anade una lente Claude Sonnet 5.6 con paneles
+        y papeles explicitos, sin depender de la configuracion viva.
+    After: devuelve el documento aislado listo para resolver pruebas WOT-2026-200b.
+    """
+    result = copy.deepcopy(document)
+    registry = result["ensemble_registry"]
+    source = copy.deepcopy(registry["backend_keys"]["BA281"])
+    source.update(
+        {
+            "backend": "claude",
+            "model": "claude-sonnet-5-6",
+            "family": source.get("family", "claude"),
+            "lab": source.get("lab", "Anthropic"),
+            "niveles": ["medio", "alto"],
+            "nivel": "medio",
+            "status": "active",
+        }
+    )
+    registry["backend_keys"]["BA_SONNET_200B"] = source
+    profiles = result["ensemble_profiles"]
+    source_profile = next(
+        profile
+        for profile in profiles.values()
+        if isinstance(profile, dict) and profile.get("backend_key") == "BA281"
+    )
+    sonnet_profile = copy.deepcopy(source_profile)
+    sonnet_profile.update(backend_key="BA_SONNET_200B", model="claude-sonnet-5-6")
+    profiles["challenger_claude_sonnet_200b"] = sonnet_profile
+    assignments = result["asignaciones"]
+    candidates = assignments["lentes_p34"]["candidatos"]
+    candidates.insert(
+        0,
+        {
+            "backend_key": "BA_SONNET_200B",
+            "orden": {"messageId": "ba810079-4580-489c-adf8-83aa84625a2e"},
+        },
+    )
+    assignments["lentes_p34"]["papeles"]["lector"] = ["BA273", "BA259"]
+    assignments["lentes_p34"]["papeles"]["verificador"]["im"] = [
+        "BA_SONNET_200B",
+        "BA256",
+        "BA257",
+    ]
+    return result
+
+
+def test_200b_g01_linea_identifica_modelo_sin_contar_versiones():
+    """Before: hay variantes de Sonnet y Opus en formato de transporte.
+    During: se comparan por linea canonica, no por texto completo.
+    After: las versiones de una linea son iguales y Sonnet/Opus distintos.
+    """
+    module = _load_module()
+    sonnets = ["sonnet", "sonnet-5", "claude-sonnet-5-5", "x/claude-sonnet-5-6"]
+    assert all(
+        module.relacion_modelos(("claude", left), ("claude", right)) == "mismo"
+        for left in sonnets
+        for right in sonnets
+    )
+    assert (
+        module.relacion_modelos(("claude", "opus"), ("claude", "claude-opus-5-6"))
+        == "mismo"
+    )
+    assert (
+        module.relacion_modelos(("claude", "sonnet"), ("claude", "opus-5-6"))
+        == "distinto"
+    )
+
+
+def test_200b_g02_modelo_no_identificable_no_gana_permiso():
+    """Before: una familia con tabla recibe nombres invalidos y un rival externo.
+    During: se consulta la relacion canonica.
+    After: los invalidos son no verificables frente a Claude y distintos frente a Codex.
+    """
+    module = _load_module()
+    for model in (None, "claude-otra-9", "mi-sonnet", "claude-sonnet-x"):
+        assert (
+            module.relacion_modelos(("claude", model), ("claude", "opus"))
+            == "no_verificable"
+        )
+        assert (
+            module.relacion_modelos(("claude", model), ("claude", "sonnet"))
+            == "no_verificable"
+        )
+        assert (
+            module.relacion_modelos(("claude", model), ("codex", "gpt-5.6-luna"))
+            == "distinto"
+        )
+
+
+def test_200b_g03_familia_sin_tabla_es_un_modelo():
+    """Before: deepseek y Codex no tienen tabla de lineas en el resolvedor.
+    During: se comparan nombres diferentes dentro de cada familia.
+    After: cada familia sin tabla se trata como un unico modelo.
+    """
+    module = _load_module()
+    assert (
+        module.relacion_modelos(
+            ("deepseek", "nan/deepseek-v4-flash"),
+            ("deepseek", "opencode/deepseek-v4.1-flash-free"),
+        )
+        == "mismo"
+    )
+    assert (
+        module.relacion_modelos(("codex", "gpt-5.6-luna"), ("codex", "otro-transporte"))
+        == "mismo"
+    )
+
+
+def test_200b_g04_panel_codex_opus_elige_qwen_y_sonnet():
+    """Before: el panel aislado tiene una lente Sonnet adicional.
+    During: se resuelve con autor Codex y revisor Opus congelados.
+    After: lector es Qwen y verificador es Sonnet.
+    """
+    module = _load_module()
+    document, _ = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    document = panel_con_sonnet_200b(document)
+    panel = module.resolve_panel_lentes_p34(
+        document["asignaciones"],
+        document["ensemble_registry"]["backend_keys"],
+        "codex",
+        "claude",
+        celda="im",
+        autor_modelo="gpt-5.6-luna",
+        revisor_modelo="claude-opus-5-6",
+    )
+    assert [panel[key]["info"]["model"] for key in ("revision_1", "revision_2")] == [
+        "nan/qwen4-35b-a3b",
+        "claude-sonnet-5-6",
+    ]
+
+
+def test_200b_g05_revisor_o_autor_sonnet_dejan_deepseek():
+    """Before: el panel contiene Qwen, Sonnet y DeepSeek.
+    During: se cambia el modelo del revisor o del autor entre casos.
+    After: la segunda lente cae a DeepSeek cuando Sonnet choca por modelo.
+    """
+    module = _load_module()
+    document, _ = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    document = panel_con_sonnet_200b(document)
+    assignments = document["asignaciones"]
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    for reviewer_model in (
+        "claude-sonnet-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
+    ):
+        reviewer_sonnet = module.resolve_panel_lentes_p34(
+            assignments,
+            backend_keys,
+            "codex",
+            "claude",
+            autor_modelo="gpt-5.6-luna",
+            revisor_modelo=reviewer_model,
+        )
+        assert reviewer_sonnet["revision_2"]["info"]["familia"] == "deepseek"
+    author_sonnet = module.resolve_panel_lentes_p34(
+        assignments,
+        backend_keys,
+        "claude",
+        "codex",
+        autor_modelo="claude-sonnet-5-6",
+        revisor_modelo="gpt-5.6-luna",
+    )
+    assert author_sonnet["revision_2"]["info"]["familia"] == "deepseek"
+    family_only_author = module.resolve_panel_lentes_p34(
+        assignments,
+        backend_keys,
+        "claude",
+        "codex",
+        autor_modelo=None,
+        revisor_modelo="gpt-5.6-luna",
+    )
+    assert family_only_author["revision_2"]["info"]["familia"] == "deepseek"
+
+
+def test_200b_g06_sin_modelos_conserva_el_panel_historico():
+    """Before: la llamada conserva solo familias, como los consumidores antiguos.
+    During: resuelve sin argumentos de modelo.
+    After: el resultado sigue siendo Qwen y DeepSeek.
+    """
+    module = _load_module()
+    document, _ = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    document = panel_con_sonnet_200b(document)
+    panel = module.resolve_panel_lentes_p34(
+        document["asignaciones"],
+        document["ensemble_registry"]["backend_keys"],
+        "codex",
+        "claude",
+    )
+    assert [panel[key]["info"]["familia"] for key in ("revision_1", "revision_2")] == [
+        "qwen",
+        "deepseek",
+    ]
+
+
+def test_200b_g07_la_segunda_lente_debe_aportar_otro_laboratorio():
+    """Before: todas las lentes del fixture se fuerzan al laboratorio de la celda.
+    During: se resuelve una pareja con Qwen como primera lente.
+    After: no existe verificador externo y el resolvedor falla cerrado.
+    """
+    module = _load_module()
+    document, _ = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    document = panel_con_sonnet_200b(document)
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    for entry in backend_keys.values():
+        if isinstance(entry, dict):
+            entry["lab"] = "Google"
+    backend_keys["BA_SONNET_200B"]["lab"] = "Google"
+    with pytest.raises(module.SinCandidatoError):
+        module.resolve_panel_lentes_p34(
+            document["asignaciones"],
+            backend_keys,
+            "codex",
+            "claude",
+            autor_modelo="gpt-5.6-luna",
+            revisor_modelo="claude-opus-5-6",
+        )
+
+
+def test_200b_g07b_laboratorio_del_verificador_y_otros_revisores_desconocidos():
+    """Comprueba la selección de laboratorio con los papeles reales del panel."""
+    module = _load_module()
+    document, _ = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    document = panel_con_sonnet_200b(document)
+    assignments = document["asignaciones"]
+    backend_keys = document["ensemble_registry"]["backend_keys"]
+    assignments["lentes_p34"]["papeles"]["lector"] = ["BA259"]
+    assignments["lentes_p34"]["papeles"]["verificador"]["im"] = [
+        "BA_SONNET_200B",
+        "BA256",
+    ]
+    panel = module.resolve_panel_lentes_p34(
+        assignments,
+        backend_keys,
+        "claude",
+        "gemini",
+        autor_modelo="claude-opus-5-6",
+        revisor_modelo="gemini-3.8-flash-high",
+    )
+    assert panel["revision_1"]["info"]["backend_key"] == "BA259"
+    assert panel["revision_2"]["info"]["backend_key"] == "BA256"
+    assignments["lentes_p34"]["papeles"]["verificador"]["im"] = ["BA_SONNET_200B"]
+    with pytest.raises(module.SinCandidatoError) as error:
+        module.resolve_panel_lentes_p34(
+            assignments,
+            backend_keys,
+            "claude",
+            "gemini",
+            autor_modelo="claude-opus-5-6",
+            revisor_modelo="gemini-3.8-flash-high",
+        )
+    assert any(item.get("motivo") == "laboratorio" for item in error.value.saltados)
+    with pytest.raises(module.SinCandidatoError):
+        module.resolve_panel_lentes_p34(
+            assignments,
+            backend_keys,
+            "claude",
+            "gemini",
+            autor_modelo="claude-opus-5-6",
+            revisor_modelo="gemini-3.8-flash-high",
+            otros_revisores=(("familia-desconocida", "x"),),
+        )
+    assignments["lentes_p34"]["papeles"]["verificador"]["im"] = [
+        "BA_SONNET_200B",
+        "BA256",
+    ]
+    normal = module.resolve_panel_lentes_p34(
+        assignments,
+        backend_keys,
+        "codex",
+        "deepseek",
+        autor_modelo="gpt-5.6-luna",
+        revisor_modelo="nan/deepseek-v4-flash",
+        otros_revisores=(),
+    )
+    assert normal["revision_2"]["info"]["familia"] == "claude"
+    for rare in ("claude-rare-9", "claude-sonnet-5-9"):
+        with pytest.raises(module.SinCandidatoError) as error:
+            module.resolve_panel_lentes_p34(
+                assignments,
+                backend_keys,
+                "codex",
+                "deepseek",
+                autor_modelo="gpt-5.6-luna",
+                revisor_modelo="nan/deepseek-v4-flash",
+                otros_revisores=((None, rare),),
+            )
+        assert all(
+            item.get("motivo") in {"familia", "modelo"} for item in error.value.saltados
+        )
+
+
+def test_200b_g19_la_tabla_de_lineas_tiene_un_unico_dueno():
+    """Before: la tabla canonica vive en el resolvedor.
+    During: se inspecciona el fichero fuente sin importar tablas vecinas.
+    After: solo hay una definicion de LINEAS_POR_FAMILIA.
+    """
+    root = MODULE_PATH.parents[2]
+    files = [*root.glob("scripts/**/*.py"), *root.glob(".agent/**/*.py")]
+    hits = [
+        path
+        for path in files
+        if "LINEAS_POR_FAMILIA" in path.read_text(encoding="utf-8")
+    ]
+    assert hits == [MODULE_PATH]
 
 
 def _valid_uuid(number="f130d0e9-6480-4a2c-adb0-b68fd31b9fc0"):

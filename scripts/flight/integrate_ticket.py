@@ -1197,26 +1197,142 @@ def canon_p33_status(text: str) -> str | None:
 
 
 def family_violations(
-    author_family: str, reviewer_family: str, lenses: list[dict]
+    author_family: str,
+    reviewer_family: str,
+    lenses: list[dict],
+    author_model: str | None = None,
+    reviewer_model: str | None = None,
 ) -> list[str]:
-    """Nombra cada lente contada que comparte familia con autor o revisor.
+    """Nombra cada lente contada que comparte modelo o familia con un papel.
 
     Before: `author_family` y `reviewer_family` son familias resueltas y cada
         lente tiene backend, model, backend_key y family.
-    During: compara por igualdad y conserva una violacion independiente por
-        cada coincidencia, incluso si coincide con ambos.
+    During: compara por modelo cuando el papel declara modelo y conserva la
+        comprobacion historica por familia cuando no lo declara.
     After: devuelve las lineas de fallo en orden de entrada; no tiene I/O.
     """
+    from scripts.flight.resolver_asignacion import linea_modelo, relacion_modelos
+
     violations: list[str] = []
     for lens in lenses:
-        for role, family in (("autor", author_family), ("revisor", reviewer_family)):
-            if lens["family"] == family:
+        for role, family, model in (
+            ("autor", author_family, author_model),
+            ("revisor", reviewer_family, reviewer_model),
+        ):
+            if model is None:
+                same = lens["family"] == family
+            else:
+                same = (
+                    relacion_modelos(
+                        (lens["family"], lens.get("model")), (family, model)
+                    )
+                    == "mismo"
+                )
+            if not same:
+                continue
+            family_without_table = (
+                model is not None and linea_modelo(family, model) == ""
+            )
+            if model is None or family_without_table:
                 violations.append(
                     f"lente {lens['backend_key']} {lens['backend']}/{lens['model']} "
                     f"(familia {lens['family']}) comparte familia con el {role} "
-                    f"(familia {family})"
+                    f"(familia {family}); lanza una lente de otro modelo; o "
+                    "corrige la ficha si no nombra al que de verdad escribio o reviso"
+                )
+            else:
+                violations.append(
+                    f"lente {lens['backend_key']} {lens['backend']}/{lens['model']} "
+                    f"es el mismo modelo que el {role} ({family}/{model}); lanza "
+                    "una lente de otro modelo; o corrige la ficha si no nombra al "
+                    "que de verdad escribio o reviso"
                 )
     return violations
+
+
+def family_unverifiable(
+    author_family: str,
+    reviewer_family: str,
+    lenses: list[dict],
+    author_model: str | None = None,
+    reviewer_model: str | None = None,
+) -> list[str]:
+    """Nombra las lentes que no pueden identificarse frente a un papel.
+
+    Before: las familias estan resueltas y los modelos pueden ser opcionales.
+    During: solo evalua papeles con modelo declarado y propaga ``no_verificable``.
+    After: devuelve lineas de rechazo sin I/O.
+    """
+    from scripts.flight.resolver_asignacion import relacion_modelos
+
+    result: list[str] = []
+    for lens in lenses:
+        for role, family, model in (
+            ("autor", author_family, author_model),
+            ("revisor", reviewer_family, reviewer_model),
+        ):
+            if model is None:
+                continue
+            relation = relacion_modelos(
+                (lens["family"], lens.get("model")), (family, model)
+            )
+            if relation == "no_verificable":
+                result.append(
+                    f"lente {lens['backend_key']} {lens['backend']}/{lens.get('model')} "
+                    f"no se puede identificar frente al {role} ({family}/{model}); "
+                    "lanza una lente de un modelo identificable; o corrige la ficha "
+                    "si no nombra al que de verdad escribio o reviso"
+                )
+    return result
+
+
+def _display_lab(laboratorio, family: str, backend_keys: dict | None) -> str:
+    """Return a stable laboratory label for a family diagnostic."""
+    if not isinstance(backend_keys, dict):
+        return "desconocido"
+    try:
+        return laboratorio(family, backend_keys) or "desconocido"
+    except (KeyError, TypeError, ValueError):
+        return "desconocido"
+
+
+def _role_detail(
+    family: str,
+    model: str | None,
+    laboratorio,
+    backend_keys: dict | None,
+) -> str:
+    """Render a role identity with its model and laboratory."""
+    model_text = model or "sin-modelo"
+    lab = _display_lab(laboratorio, family, backend_keys)
+    return f"{family}/{model_text}, laboratorio {lab}"
+
+
+def _family_detail_lines(
+    lenses: list[dict],
+    author_family: str,
+    reviewer_family: str,
+    author_model: str | None,
+    reviewer_model: str | None,
+    backend_keys: dict | None,
+    remedy: str,
+) -> list[str]:
+    """Describe every counted lens and both declared roles for a gate failure."""
+    from scripts.flight.resolver_asignacion import laboratorio
+
+    author_detail = _role_detail(author_family, author_model, laboratorio, backend_keys)
+    reviewer_detail = _role_detail(
+        reviewer_family, reviewer_model, laboratorio, backend_keys
+    )
+    return [
+        (
+            f"lente {lens['backend_key']} {lens['backend']}/{lens.get('model')} "
+            f"(laboratorio {_display_lab(laboratorio, lens['family'], backend_keys)}) "
+            f"frente a autor ({author_detail}) y revisor ({reviewer_detail}); "
+            f"{remedy}"
+        )
+        for lens in lenses
+    ]
 
 
 def check_family(  # noqa: C901
@@ -1231,9 +1347,11 @@ def check_family(  # noqa: C901
     Before: `project_root` contiene la ficha y los artefactos del bucle, el
         canon P33 del motor esta disponible y el motor esta limpio.
     During: valida preflight, resuelve el candidato, lee ficha/canon, cuenta
-        rondas sustantivas y resuelve cada familia desde MODEL_FAMILY_MAP.
-    After: devuelve rc 0 conforme, rc 1 por familia compartida o rc 2 si no
-        puede medirse; nunca fusiona ni escribe.
+        rondas sustantivas, resuelve cada familia desde MODEL_FAMILY_MAP y
+        comprueba modelo, laboratorio y trazabilidad declarada de cada lente.
+    After: devuelve rc 0 conforme; rc 1 si una lente es el mismo modelo que el
+        autor o el revisor, si todas son el mismo modelo o si ninguna es de otro
+        laboratorio; rc 2 si no puede medirse. Nunca fusiona ni escribe.
     """
     bad = _preflight(project_root, motor_root, False)
     if bad is not None or project_root is None:
@@ -1304,12 +1422,112 @@ def check_family(  # noqa: C901
         ValueError,
     ) as exc:
         return 2, [f"NO VERIFICABLE familia {ticket}: {exc}"]
-    violations = family_violations(author_family, reviewer_family, lenses)
+    backend_keys = {}
+    try:
+        from scripts.ensemble_dispatch import load_motor_config
+
+        config = load_motor_config()
+        backend_keys = config.get("ensemble_registry", {}).get("backend_keys", {})
+    except (OSError, KeyError, TypeError, ValueError):
+        backend_keys = {}
+    violations = family_violations(
+        author_family,
+        reviewer_family,
+        lenses,
+        author_model=declarations["autor"][1],
+        reviewer_model=declarations["revisor"][1],
+    )
     equivalence_detail = _family_equivalence_lines(candidate_sha, records)
     if violations:
         return 1, [
             f"FAIL familia {ticket}: {len(violations)} violacion(es)",
             *violations,
+            *equivalence_detail,
+        ]
+    unverifiable = family_unverifiable(
+        author_family,
+        reviewer_family,
+        lenses,
+        author_model=declarations["autor"][1],
+        reviewer_model=declarations["revisor"][1],
+    )
+    if unverifiable:
+        return 2, [
+            f"NO VERIFICABLE familia {ticket}: modelo no identificable",
+            *unverifiable,
+            *equivalence_detail,
+        ]
+    from scripts.flight.resolver_asignacion import laboratorio, relacion_modelos
+
+    if len(lenses) >= 2:
+        pair_relations = [
+            relacion_modelos(
+                (left["family"], left.get("model")),
+                (right["family"], right.get("model")),
+            )
+            for index, left in enumerate(lenses)
+            for right in lenses[index + 1 :]
+        ]
+        if "distinto" not in pair_relations:
+            if "no_verificable" in pair_relations:
+                return 2, [
+                    f"NO VERIFICABLE familia {ticket}: lentes sin modelo identificable",
+                    *_family_detail_lines(
+                        lenses,
+                        author_family,
+                        reviewer_family,
+                        declarations["autor"][1],
+                        declarations["revisor"][1],
+                        backend_keys,
+                        "lanza una lente de otro modelo",
+                    ),
+                    *equivalence_detail,
+                ]
+            return 1, [
+                f"FAIL familia {ticket}: un solo voto, todas las lentes son el mismo modelo",
+                *_family_detail_lines(
+                    lenses,
+                    author_family,
+                    reviewer_family,
+                    declarations["autor"][1],
+                    declarations["revisor"][1],
+                    backend_keys,
+                    "lanza una lente de otro modelo",
+                ),
+                *equivalence_detail,
+            ]
+    author_lab = laboratorio(author_family, backend_keys)
+    reviewer_lab = laboratorio(reviewer_family, backend_keys)
+    if author_lab is None or reviewer_lab is None:
+        return 2, [
+            f"NO VERIFICABLE familia {ticket}: laboratorio de autor o revisor desconocido",
+            *_family_detail_lines(
+                lenses,
+                author_family,
+                reviewer_family,
+                declarations["autor"][1],
+                declarations["revisor"][1],
+                backend_keys,
+                "lanza una lente de otro laboratorio",
+            ),
+            *equivalence_detail,
+        ]
+    if not any(
+        (lens_lab := laboratorio(lens["family"], backend_keys)) is not None
+        and lens_lab not in {author_lab, reviewer_lab}
+        for lens in lenses
+    ):
+        return 1, [
+            f"FAIL familia {ticket}: ninguna lente es de otro laboratorio",
+            *_family_detail_lines(
+                lenses,
+                author_family,
+                reviewer_family,
+                declarations["autor"][1],
+                declarations["revisor"][1],
+                backend_keys,
+                "lanza una lente de otro laboratorio",
+            ),
             *equivalence_detail,
         ]
     return 0, [

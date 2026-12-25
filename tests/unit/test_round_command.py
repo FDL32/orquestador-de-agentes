@@ -423,3 +423,283 @@ def test_rondas_validas_y_cuarta_rechazada(tmp_path, monkeypatch, round_number):
     _patch_execution(monkeypatch, round_command)
     assert round_command.main(_args(tmp_path, **{"--round": str(round_number)})) == 0
     assert round_command.main(_args(tmp_path, **{"--round": "4"})) == 2
+
+
+def test_200b_g11b_modelos_validan_familia_y_llegan_a_loop_round(tmp_path, monkeypatch):
+    """Before: la CLI declara familias y modelos compatibles.
+    During: valida antes del nonce y construye la orden de loop-round.
+    After: los flags de modelo llegan solo cuando fueron declarados.
+    """
+    from scripts.flight import round_command
+
+    args = round_command._parser().parse_args(
+        _args(
+            tmp_path,
+            **{
+                "--autor-modelo": "codex|gpt-5.6-luna",
+                "--revisor-modelo": "claude|claude-opus-5-6",
+                "--revisor-familia": "claude",
+            },
+        )
+    )
+    config = {"ensemble_registry": {"loop_shapes": {"L700": {"status": "active"}}}}
+    round_command._validate(args, config)
+    seen = {}
+
+    def fake_run(command, **kwargs):
+        seen["command"] = command
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(round_command.subprocess, "run", fake_run)
+    round_command._launch_lens(
+        profile="p1",
+        backend_key="BA01",
+        bundle=tmp_path / "bundle",
+        ticket="T",
+        task_type="code-review",
+        phase="MANAGER_REVIEW",
+        loop_id="L700",
+        project_root=tmp_path,
+        commit_sha="a" * 40,
+        challenge_nonce=None,
+        autor_modelo=args.autor_modelo,
+        revisor_modelo=args.revisor_modelo,
+        data_sensitivity="public",
+    )
+    assert "--author-model" in seen["command"]
+    assert "codex|gpt-5.6-luna" in seen["command"]
+    assert "--reviewer-model" in seen["command"]
+    assert "claude|claude-opus-5-6" in seen["command"]
+    invalid = round_command._parser().parse_args(
+        _args(tmp_path, **{"--autor-modelo": "claude|claude-opus-5-6"})
+    )
+    with pytest.raises(round_command.RoundInputError):
+        round_command._validate(invalid, config)
+
+
+def test_200b_g11b_resolvedor_real_y_flags_por_cada_lente(tmp_path, monkeypatch):
+    """El resolvedor real conserva los modelos solo cuando la ficha los declara."""
+    from scripts.flight import resolver_asignacion as resolver, round_command
+
+    from tests.unit.test_resolver_asignacion import panel_con_sonnet_200b
+
+    document, assignments = resolver.load_declaration(resolver.DEFAULT_AGENTS_JSON)
+    document = panel_con_sonnet_200b(document)
+    assignments = document["asignaciones"]
+    monkeypatch.setattr(
+        round_command,
+        "load_declaration",
+        lambda: (document, assignments),
+    )
+    config = {
+        "ensemble_registry": {
+            "backend_keys": document["ensemble_registry"]["backend_keys"],
+            "loop_shapes": {"L700": {"status": "active"}},
+        },
+        "ensemble_profiles": {},
+    }
+    panel = resolver.resolve_panel_lentes_p34(
+        assignments,
+        config["ensemble_registry"]["backend_keys"],
+        "codex",
+        "claude",
+        autor_modelo="gpt-5.6-luna",
+        revisor_modelo="claude-opus-5-6",
+    )
+    for role in ("revision_1", "revision_2"):
+        info = panel[role]["info"]
+        config["ensemble_profiles"][f"p-{role}"] = {
+            "backend_key": info["backend_key"],
+            "backend": info["backend"],
+            "model": info["model"],
+        }
+    deepseek = config["ensemble_registry"]["backend_keys"]["BA256"]
+    config["ensemble_profiles"]["p-deepseek"] = {
+        "backend_key": "BA256",
+        "backend": deepseek["backend"],
+        "model": deepseek["model"],
+    }
+    args = round_command._parser().parse_args(
+        _args(
+            tmp_path,
+            **{
+                "--autor-modelo": "codex|gpt-5.6-luna",
+                "--revisor-modelo": "claude|claude-opus-5-6",
+                "--revisor-familia": "claude",
+            },
+        )
+    )
+    profiles = round_command._profiles(config, args)
+    seen = []
+
+    def fake_run(command, **kwargs):
+        seen.append(command)
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(round_command.subprocess, "run", fake_run)
+    for name, profile in profiles:
+        round_command._launch_lens(
+            profile=name,
+            backend_key=profile["backend_key"],
+            bundle=tmp_path / "bundle",
+            ticket="T",
+            task_type="code-review",
+            phase="MANAGER_REVIEW",
+            loop_id="L700",
+            project_root=tmp_path,
+            commit_sha="a" * 40,
+            challenge_nonce=None,
+            autor_modelo=args.autor_modelo,
+            revisor_modelo=args.revisor_modelo,
+            data_sensitivity="public",
+        )
+    assert len(seen) == 2
+    assert all(
+        "--author-model" in command and "--reviewer-model" in command
+        for command in seen
+    )
+
+    args.autor_modelo = None
+    args.revisor_modelo = None
+    plain_profiles = round_command._profiles(config, args)
+    assert [profile["model"] for _name, profile in plain_profiles] == [
+        "nan/qwen4-35b-a3b",
+        "nan/deepseek-v4-flash",
+    ]
+    seen.clear()
+    for name, profile in plain_profiles:
+        round_command._launch_lens(
+            profile=name,
+            backend_key=profile["backend_key"],
+            bundle=tmp_path / "bundle",
+            ticket="T",
+            task_type="code-review",
+            phase="MANAGER_REVIEW",
+            loop_id="L700",
+            project_root=tmp_path,
+            commit_sha="a" * 40,
+            challenge_nonce=None,
+            autor_modelo=None,
+            revisor_modelo=None,
+            data_sensitivity="public",
+        )
+    assert all(
+        "--author-model" not in command and "--reviewer-model" not in command
+        for command in seen
+    )
+
+
+def test_200b_g11b_main_real_resolver_no_lanza_con_identidad_invalida(
+    tmp_path, monkeypatch
+):
+    from scripts.flight import resolver_asignacion as resolver, round_command
+
+    from tests.unit.test_resolver_asignacion import panel_con_sonnet_200b
+
+    document, _assignments = resolver.load_declaration(resolver.DEFAULT_AGENTS_JSON)
+    document = panel_con_sonnet_200b(document)
+    assignments = document["asignaciones"]
+    panel = resolver.resolve_panel_lentes_p34(
+        assignments,
+        document["ensemble_registry"]["backend_keys"],
+        "codex",
+        "claude",
+        autor_modelo="gpt-5.6-luna",
+        revisor_modelo="claude-opus-5-6",
+    )
+    profiles = {}
+    for role in ("revision_1", "revision_2"):
+        info = panel[role]["info"]
+        profiles[f"p-{role}"] = {
+            "backend_key": info["backend_key"],
+            "backend": info["backend"],
+            "model": info["model"],
+        }
+    deepseek = document["ensemble_registry"]["backend_keys"]["BA256"]
+    profiles["p-deepseek"] = {
+        "backend_key": "BA256",
+        "backend": deepseek["backend"],
+        "model": deepseek["model"],
+    }
+    config = {
+        "ensemble_registry": {
+            "backend_keys": document["ensemble_registry"]["backend_keys"],
+            "loop_shapes": {"L700": {"status": "active"}},
+        },
+        "ensemble_profiles": profiles,
+    }
+    monkeypatch.setattr(round_command, "load_motor_config", lambda: config)
+    monkeypatch.setattr(
+        round_command, "load_declaration", lambda: (document, assignments)
+    )
+    nonce_calls = []
+
+    def fake_nonce(*args, **kwargs):
+        nonce_calls.append((args, kwargs))
+        return "nonce-200b", tmp_path / "nonce"
+
+    monkeypatch.setattr(round_command, "emit_nonce", fake_nonce)
+    monkeypatch.setattr(
+        round_command,
+        "read_emitted_nonces",
+        lambda root: [{"challenge_nonce": "nonce-200b"}],
+    )
+    monkeypatch.setattr(round_command, "_run_check", lambda *args: 0)
+    launched = []
+
+    def fake_launch(**kwargs):
+        launched.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(round_command, "_launch_lens", fake_launch)
+    valid = _args(
+        tmp_path,
+        **{
+            "--autor-modelo": "codex|gpt-5.6-luna",
+            "--revisor-modelo": "claude|claude-opus-5-6",
+            "--revisor-familia": "claude",
+        },
+    )
+    assert round_command.main(valid) == 0
+    assert len(launched) == 2
+    assert {item["backend_key"] for item in launched} == {
+        panel["revision_1"]["info"]["backend_key"],
+        panel["revision_2"]["info"]["backend_key"],
+    }
+    assert {
+        config["ensemble_profiles"][item["profile"]]["model"] for item in launched
+    } == {
+        "nan/qwen4-35b-a3b",
+        "claude-sonnet-5-6",
+    }
+    assert all(item["autor_modelo"] and item["revisor_modelo"] for item in launched)
+    assert len(nonce_calls) == 1
+    launched.clear()
+    nonce_calls.clear()
+    plain = _args(tmp_path, **{"--revisor-familia": "claude"})
+    assert round_command.main(plain) == 0
+    assert len(launched) == 2
+    assert {item["backend_key"] for item in launched} == {
+        profiles["p-revision_1"]["backend_key"],
+        "BA256",
+    }
+    assert {
+        config["ensemble_profiles"][item["profile"]]["model"] for item in launched
+    } == {
+        "nan/qwen4-35b-a3b",
+        "nan/deepseek-v4-flash",
+    }
+    assert all(
+        item["autor_modelo"] is None and item["revisor_modelo"] is None
+        for item in launched
+    )
+    for bad in (
+        {"--autor-modelo": "claude|claude-opus-5-6"},
+        {"--autor-modelo": "codex|"},
+        {"--revisor-modelo": "codex|gpt-5.6-luna"},
+    ):
+        launched.clear()
+        nonce_calls.clear()
+        assert round_command.main(_args(tmp_path, **bad)) == 2
+        assert not launched
+        assert not nonce_calls

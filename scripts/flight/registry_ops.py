@@ -1274,12 +1274,13 @@ def _familia_autor(item, role):
 
 
 def _panel_context(item, role):
-    """Extrae las familias y la celda congeladas para resolver el panel.
+    """Extrae familias, modelos y celda congelados para resolver el panel.
 
     Before: ``item`` es una alta IM/TR con ``celda_asignacion`` persistida.
     During: selecciona los puestos autor y revisor de la celda y valida sus
         familias sin confiar en la lista plana de lentes.
-    After: devuelve ``(familia_autor, familia_revisor, celda)`` o lanza
+    After: devuelve ``(familia_autor, modelo_autor, familia_revisor,
+        modelo_revisor, celda)`` o lanza
         ``RegistryError`` si la identidad no es verificable.
     """
     cell_by_role = {
@@ -1293,8 +1294,10 @@ def _panel_context(item, role):
     posts = resolution.get("puestos", {})
     if role == "triaje" and author_post not in posts:
         author_post = "tr.triador"
-    author = posts.get(author_post, {}).get("familia")
-    reviewer = posts.get(reviewer_post, {}).get("familia")
+    author_data = posts.get(author_post, {})
+    reviewer_data = posts.get(reviewer_post, {})
+    author = author_data.get("familia")
+    reviewer = reviewer_data.get("familia")
     if not isinstance(author, str) or not author.strip():
         raise RegistryError(
             "familia de autor no verificable: celda legacy o resolucion incompleta",
@@ -1305,7 +1308,19 @@ def _panel_context(item, role):
             "familia de revisor no verificable: celda legacy o resolucion incompleta",
             RC_INVALID,
         )
-    return author.strip(), reviewer.strip(), cell
+    author_model = author_data.get("model")
+    reviewer_model = reviewer_data.get("model")
+    author_model = (
+        author_model.strip()
+        if isinstance(author_model, str) and author_model.strip()
+        else None
+    )
+    reviewer_model = (
+        reviewer_model.strip()
+        if isinstance(reviewer_model, str) and reviewer_model.strip()
+        else None
+    )
+    return author.strip(), author_model, reviewer.strip(), reviewer_model, cell
 
 
 def _eligible_lens_specs(agents_json, author_family):
@@ -1367,7 +1382,7 @@ def _resolve_lens_panel(agents_json, item, role):
     """
     resolver = _load_assignment_resolver()
     document, assignments = resolver.load_declaration(agents_json)
-    author, reviewer, cell = _panel_context(item, role)
+    author, author_model, reviewer, reviewer_model, cell = _panel_context(item, role)
     backend_keys = document["ensemble_registry"]["backend_keys"]
     panel = resolver.resolve_panel_lentes_p34(
         assignments,
@@ -1375,15 +1390,33 @@ def _resolve_lens_panel(agents_json, item, role):
         author,
         reviewer,
         celda=cell,
+        autor_modelo=author_model,
+        revisor_modelo=reviewer_model,
     )
     options = _panel_paper_options(
-        resolver, document, assignments, backend_keys, author, reviewer, cell
+        resolver,
+        document,
+        assignments,
+        backend_keys,
+        author,
+        author_model,
+        reviewer,
+        reviewer_model,
+        cell,
     )
     return document, assignments, panel, options
 
 
 def _panel_paper_options(
-    resolver, document, assignments, backend_keys, author, reviewer, cell
+    resolver,
+    document,
+    assignments,
+    backend_keys,
+    author,
+    author_model,
+    reviewer,
+    reviewer_model,
+    cell,
 ):
     """Resolve eligible labels independently for each declared panel paper.
 
@@ -1394,7 +1427,6 @@ def _panel_paper_options(
     After: return reader/verifier label metadata for closed-motive jumps.
     """
     orders = resolver._panel_orders(assignments, cell)
-    excluded = (author, reviewer)
     declared = {
         candidate.get("backend_key"): candidate
         for candidate in assignments["lentes_p34"].get("candidatos", [])
@@ -1415,16 +1447,30 @@ def _panel_paper_options(
                     isolated,
                     "lentes_p34",
                     backend_keys,
-                    excluir_familias=excluded,
                 )
             except (resolver.AsignacionError, resolver.SinCandidatoError):
                 continue
             info = resolved["info"]
+            if (
+                resolver.relacion_modelos(
+                    (info["familia"], info.get("model")), (author, author_model)
+                )
+                != "distinto"
+            ):
+                continue
+            if (
+                resolver.relacion_modelos(
+                    (info["familia"], info.get("model")), (reviewer, reviewer_model)
+                )
+                != "distinto"
+            ):
+                continue
             options[paper].append(
                 {
                     "backend_key": key,
                     "label": f"{info['backend']}|{info['model']}",
                     "family": info["familia"].casefold(),
+                    "model": info.get("model"),
                 }
             )
     return options
@@ -1520,9 +1566,16 @@ def _validate_lentes_selection(planned, options, skip_reason, expected):
             "--lentes-previstas debe contener una lente de lector y una de verificador",
             RC_INVALID,
         )
-    if reader_hits[0]["family"] == verifier_hits[0]["family"]:
+    resolver = _load_assignment_resolver()
+    if (
+        resolver.relacion_modelos(
+            (reader_hits[0]["family"], reader_hits[0].get("model")),
+            (verifier_hits[0]["family"], verifier_hits[0].get("model")),
+        )
+        != "distinto"
+    ):
         raise RegistryError(
-            "--lentes-previstas debe contener familias distintas",
+            "--lentes-previstas debe contener modelos distintos",
             RC_INVALID,
         )
 

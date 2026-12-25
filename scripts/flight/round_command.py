@@ -56,13 +56,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--session-id", default="default")
     parser.add_argument("--autor-familia", required=True)
     parser.add_argument("--revisor-familia", required=True)
+    parser.add_argument("--autor-modelo")
+    parser.add_argument("--revisor-modelo")
     parser.add_argument("--exploration-profile")
     parser.add_argument("--data-sensitivity", default="public")
     parser.add_argument("--delivery-authority", default="repo_motor")
     return parser
 
 
-def _validate(args: argparse.Namespace, config: dict[str, Any]) -> None:
+def _validate(args: argparse.Namespace, config: dict[str, Any]) -> None:  # noqa: C901
     """Before: args y config estan cargados.
     During: valida enums, forma registrada y tope P38.
     After: retorna solo si la ronda puede comenzar.
@@ -82,6 +84,25 @@ def _validate(args: argparse.Namespace, config: dict[str, Any]) -> None:
         raise RoundInputError(f"loop-id no registrado o inactivo: {args.loop_id}")
     if args.round < 1 or args.round > MAX_CHANGES_ROUNDS:
         raise RoundInputError("P38: maximo 3 rondas CHANGES")
+    from scripts.check_loop_execution import FamilyResolutionError, model_family
+
+    for role, family, raw in (
+        ("autor", args.autor_familia, args.autor_modelo),
+        ("revisor", args.revisor_familia, args.revisor_modelo),
+    ):
+        if raw is None:
+            continue
+        parts = [part.strip() for part in raw.split("|")]
+        if len(parts) != 2 or any(not part for part in parts):
+            raise RoundInputError(f"--{role}-modelo debe tener forma backend|modelo")
+        try:
+            resolved_family = model_family(parts[0], parts[1])
+        except FamilyResolutionError as exc:
+            raise RoundInputError(f"--{role}-modelo no resoluble: {exc}") from exc
+        if resolved_family.casefold() != family.casefold():
+            raise RoundInputError(
+                f"--{role}-modelo no pertenece a la familia --{role}-familia"
+            )
 
 
 def _profiles(
@@ -102,12 +123,18 @@ def _profiles(
         return [(args.exploration_profile, profile)]
     declaration, assignments = load_declaration()
     registry = declaration.get("ensemble_registry") or {}
+    model_kwargs = {}
+    if args.autor_modelo is not None:
+        model_kwargs["autor_modelo"] = args.autor_modelo.split("|", 1)[1].strip()
+    if args.revisor_modelo is not None:
+        model_kwargs["revisor_modelo"] = args.revisor_modelo.split("|", 1)[1].strip()
     resolved = resolve_panel_lentes_p34(
         assignments,
         registry.get("backend_keys", {}),
         args.autor_familia,
         args.revisor_familia,
         celda="im",
+        **model_kwargs,
     )
     profiles = config.get("ensemble_profiles") or {}
     result: list[tuple[str, dict[str, Any]]] = []
@@ -223,6 +250,10 @@ def _launch_lens(**kwargs: Any) -> subprocess.CompletedProcess[str]:
     ]
     if kwargs.get("challenge_nonce"):
         command.extend(("--challenge-nonce", kwargs["challenge_nonce"]))
+    if kwargs.get("autor_modelo") is not None:
+        command.extend(("--author-model", kwargs["autor_modelo"]))
+    if kwargs.get("revisor_modelo") is not None:
+        command.extend(("--reviewer-model", kwargs["revisor_modelo"]))
     return subprocess.run(  # noqa: S603 - command comes from validated config
         command, capture_output=True, text=True, check=False
     )
@@ -287,6 +318,8 @@ def run(args: argparse.Namespace) -> int:
             project_root=args.project_root,
             commit_sha=args.commit_sha,
             challenge_nonce=challenge_nonce,
+            autor_modelo=args.autor_modelo,
+            revisor_modelo=args.revisor_modelo,
             data_sensitivity=args.data_sensitivity,
         )
         returncode = result if isinstance(result, int) else result.returncode

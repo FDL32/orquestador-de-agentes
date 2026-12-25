@@ -9154,16 +9154,17 @@ def _family_check_before_spend(  # noqa: C901 - WOT-2026-200a role resolution
     author_model: str | None,
     reviewer_model: str | None,
 ) -> None:
-    """Comprueba familias antes de gastar una ronda.
+    """Comprueba modelos y trazabilidad antes de gastar una ronda.
 
     Before: recibe el destino, la ficha opcional, la lente y sus overrides.
-    During: resuelve familias y bloquea solo coincidencias verificables; deja
-        aviso no bloqueante cuando una declaracion no puede verificarse.
+    During: resuelve familias, compara los modelos y bloquea una lente de la
+        familia que no puede identificarse; no comprueba laboratorios.
     After: no escribe ni registra nada; un bloqueo lanza `DispatchBlockedError`.
     """
     from scripts.check_loop_execution import FamilyResolutionError, model_family
     from scripts.flight.integrate_ticket import (
         FamilyCheckError,
+        family_unverifiable,
         family_violations,
         parse_ficha_models,
     )
@@ -9189,6 +9190,7 @@ def _family_check_before_spend(  # noqa: C901 - WOT-2026-200a role resolution
         ficha_reason = "ficha ilegible"
     unresolved: list[str] = []
     resolved: dict[str, str] = {}
+    resolved_models: dict[str, tuple[str, str]] = {}
     overrides = {"autor": author_model, "revisor": reviewer_model}
     keys = {"autor": "autor_modelo", "revisor": "revisor_modelo"}
     for role in ("autor", "revisor"):
@@ -9217,27 +9219,43 @@ def _family_check_before_spend(  # noqa: C901 - WOT-2026-200a role resolution
                 continue
         try:
             resolved[role] = model_family(*declaration, MODEL_FAMILY_MAP)
+            resolved_models[role] = declaration
         except FamilyResolutionError as exc:
             unresolved.append(f"{role}: {exc}")
+    candidate_lens = [
+        {
+            "family": lens_family,
+            "backend_key": backend_key,
+            "backend": profile.get("backend"),
+            "model": profile.get("model"),
+        }
+    ]
     violations = (
         family_violations(
             resolved.get("autor", ""),
             resolved.get("revisor", ""),
-            [
-                {
-                    "family": lens_family,
-                    "backend_key": backend_key,
-                    "backend": profile.get("backend"),
-                    "model": profile.get("model"),
-                }
-            ],
+            candidate_lens,
+            author_model=resolved_models.get("autor", (None, None))[1],
+            reviewer_model=resolved_models.get("revisor", (None, None))[1],
         )
         if resolved
         else []
     )
-    if violations:
+    unverifiable = (
+        family_unverifiable(
+            resolved.get("autor", ""),
+            resolved.get("revisor", ""),
+            candidate_lens,
+            author_model=resolved_models.get("autor", (None, None))[1],
+            reviewer_model=resolved_models.get("revisor", (None, None))[1],
+        )
+        if resolved
+        else []
+    )
+    blocking = [*violations, *unverifiable]
+    if blocking:
         raise DispatchBlockedError(
-            f"familia WOT-2026-200a: {'; '.join(violations)}. "
+            f"familia WOT-2026-200a: {'; '.join(blocking)}. "
             "Usa --author-model backend|model y --reviewer-model backend|model para declarar overrides."
         )
     if unresolved:
