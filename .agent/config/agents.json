@@ -2184,6 +2184,31 @@
         ],
         "nivel_max": "alto"
       },
+      "BA284": {
+        "backend": "codex",
+        "lens_class": "texto",
+        "model": "gpt-6.2-astra",
+        "backend_version": null,
+        "status": "active",
+        "lab": "OpenAI",
+        "family": "codex",
+        "tier": "full",
+        "generation": 3,
+        "variant": "astra",
+        "uso_restringido": true,
+        "uso_restringido_nota": "solo para el puesto analisis, a peticion del usuario; consumo sin medir",
+        "nivel": "alto",
+        "esfuerzo": "medio",
+        "acceso": "cuenta_propia",
+        "presupuesto": "suscripcion_codex",
+        "limite": null,
+        "uso_maximo": "alto",
+        "nivel_decidido_por": "alta provisional para el puesto analisis; el usuario pidio codex 6.2 (messageId 3604d729-8326-4529-9322-57e68dea9965)",
+        "niveles": [
+          "alto"
+        ],
+        "nivel_max": "alto"
+      },
       "BA252": {
         "backend": "claude",
         "lens_class": "texto",
@@ -4472,6 +4497,30 @@
           "registro_backend_key": "BA282",
           "orden": {
             "messageId": "816b891a-01a5-4597-b763-8702f3531309"
+          }
+        },
+        {
+          "backend_key": "BA284",
+          "orden": {
+            "messageId": "3604d729-8326-4529-9322-57e68dea9965"
+          }
+        },
+        {
+          "backend_key": "BA271",
+          "orden": {
+            "messageId": "3604d729-8326-4529-9322-57e68dea9965"
+          }
+        },
+        {
+          "backend_key": "BA276",
+          "orden": {
+            "messageId": "3604d729-8326-4529-9322-57e68dea9965"
+          }
+        },
+        {
+          "backend_key": "BA06",
+          "orden": {
+            "messageId": "3604d729-8326-4529-9322-57e68dea9965"
           }
         }
       ],

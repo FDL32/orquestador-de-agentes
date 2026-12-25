@@ -992,6 +992,7 @@ MODEL_FAMILY_MAP: dict[tuple[str, str | None], str] = {
     ("codex", "gpt-6.1-sol"): "codex",
     # WOT-2026-284a (ronda 2): refresco de modelo, misma familia que BA254.
     ("codex", "gpt-6.2-sol"): "codex",
+    ("codex", "gpt-6.2-astra"): "codex",
     # codex tiene filas HISTORICAS del scorecard (anteriores a la convencion
     # model=None) con el modelo real anotado -- verificado sobre el scorecard
     # real 2026-09-26: 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.5', 'gpt-5.6-luna',

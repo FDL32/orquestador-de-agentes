@@ -1189,7 +1189,7 @@ def _run_family(family: str, page: int) -> list[dict] | None:
     return rendered["entries"]
 
 
-# ASIGNACIONES:BEGIN sha=57e1286be7e73deb
+# ASIGNACIONES:BEGIN sha=3d788b99b232c8fd
 # **Asignaciones del vuelo**:
 # refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 # - co[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
@@ -1206,7 +1206,7 @@ def _run_family(family: str, page: int) -> list[dict] | None:
 # - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>qwen nan/qwen4-35b-a3b>mimo opencode/mimo-v2.6-flash-free>mimo nan/mimo-v2.6-flash>+10
 # - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>+2
 # - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
-# - analisis[alto]:claude:claudeAgent/claude-fable-5-2
+# - analisis[alto]:claude:claudeAgent/claude-fable-5-2>codex gpt-6.2-astra>gemini gemini-4-hydrogen-medium>deepseek opencode-go/deepseek-v4.1-flash>+1
 # cambio:edita candidatos;render_asignaciones.py --apply. +k:reservas en agents.json.
 # no derivados:role_models/role_assignments reservados.
 # ASIGNACIONES:END
