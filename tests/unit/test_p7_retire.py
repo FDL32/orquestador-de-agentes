@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from scripts.flight import archive_tree, p7_common, p7_retire
 
+from tests import _process_probe
 from tests.conftest import _rmtree_robust
 
 
@@ -1095,18 +1096,18 @@ def test_apply_retire_aborta_con_proceso_vivo_en_origin(tmp_path: Path) -> None:
         p7_retire.main(_args(origin, archive, digest, approved, "--apply-archive")) == 0
     )
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"], cwd=origin
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        cwd=origin,
+        stdin=subprocess.PIPE,
     )
     try:
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if child.pid in {pid for pid, _ in archive_tree.active_processes(origin)}:
-                break
-            time.sleep(0.1)
-        else:
-            pytest.fail(
-                "live child was not visible to active_processes within 10 seconds"
-            )
+        _process_probe.wait_until_processes_visible(
+            probe=lambda: archive_tree.active_processes(origin),
+            read_rows=archive_tree._process_rows,
+            children=[child],
+            clock=time.perf_counter,
+            pause=lambda: time.sleep(0.1),
+        )
         assert (
             p7_retire.main(_args(origin, archive, digest, approved, "--apply-retire"))
             != 0
@@ -1117,6 +1118,7 @@ def test_apply_retire_aborta_con_proceso_vivo_en_origin(tmp_path: Path) -> None:
     finally:
         child.terminate()
         child.wait(timeout=10)
+        child.stdin.close()
 
 
 def test_apply_retire_falla_cerrado_si_la_sonda_de_procesos_falla(

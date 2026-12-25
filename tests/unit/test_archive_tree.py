@@ -24,6 +24,8 @@ from typing import Any
 import pytest
 from scripts.flight import archive_tree, p7_common
 
+from tests import _process_probe
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "flight" / "archive_tree.py"
@@ -1385,18 +1387,20 @@ def _kill_process_tree(process: subprocess.Popen[str]) -> None:
     process.wait(timeout=10)
 
 
-def _wait_for_process_references(origin: Path, pids: set[int]) -> None:
+def _wait_for_process_references(
+    origin: Path, children: list[subprocess.Popen[str]]
+) -> None:
     """Before: real fixture processes have just been launched.
-    During: poll the production process probe until every PID is visible.
+    During: poll the production process probe until every child is visible.
     After: the CLI guard can be exercised without a timing race.
     """
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        found = {pid for pid, _ in archive_tree.active_processes(origin)}
-        if pids <= found:
-            return
-        time.sleep(0.1)
-    assert pids <= {pid for pid, _ in archive_tree.active_processes(origin)}
+    _process_probe.wait_until_processes_visible(
+        probe=lambda: archive_tree.active_processes(origin),
+        read_rows=archive_tree._process_rows,
+        children=children,
+        clock=time.perf_counter,
+        pause=lambda: time.sleep(0.1),
+    )
 
 
 def _assert_process_abort_result(
@@ -1857,10 +1861,12 @@ def test_b05_live_process_abort_keeps_origin(tmp_path: Path) -> None:
     before = archive_tree.tree_hash(origin)
     before_archive = archive_tree.tree_hash(archive)
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"], cwd=origin / "clone-a"
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        cwd=origin / "clone-a",
+        stdin=subprocess.PIPE,
     )
     try:
-        _wait_for_process_references(origin, {child.pid})
+        _wait_for_process_references(origin, [child])
         result = _run(
             "--origin",
             str(origin),
@@ -1875,6 +1881,7 @@ def test_b05_live_process_abort_keeps_origin(tmp_path: Path) -> None:
         _assert_process_abort_result(result, origin, archive, before, before_archive)
     finally:
         _kill_process_tree(child)
+        child.stdin.close()
     assert child.pid not in {pid for pid, *_ in archive_tree._process_rows()}
 
 
@@ -1894,11 +1901,12 @@ def test_b03_live_process_commandline_abort_keeps_origin(tmp_path: Path) -> None
     before = archive_tree.tree_hash(origin)
     before_archive = archive_tree.tree_hash(archive)
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)", str(clone)],
+        [sys.executable, "-c", "import sys; sys.stdin.read()", str(clone)],
         cwd=tmp_path,
+        stdin=subprocess.PIPE,
     )
     try:
-        _wait_for_process_references(origin, {child.pid})
+        _wait_for_process_references(origin, [child])
         result = _run(
             "--origin",
             str(origin),
@@ -1913,6 +1921,7 @@ def test_b03_live_process_commandline_abort_keeps_origin(tmp_path: Path) -> None
         _assert_process_abort_result(result, origin, archive, before, before_archive)
     finally:
         _kill_process_tree(child)
+        child.stdin.close()
     assert child.pid not in {pid for pid, *_ in archive_tree._process_rows()}
 
 
@@ -1932,11 +1941,12 @@ def test_b03_real_shell_cwd_abort_keeps_origin(tmp_path: Path) -> None:
     before_archive = archive_tree.tree_hash(archive)
     command_shell = Path(os.environ["COMSPEC"])
     child = subprocess.Popen(
-        [str(command_shell), "/c", "ping 127.0.0.1 -n 30 > nul"],
+        [str(command_shell), "/c", "set /p x="],
         cwd=origin / "clone-a",
+        stdin=subprocess.PIPE,
     )
     try:
-        _wait_for_process_references(origin, {child.pid})
+        _wait_for_process_references(origin, [child])
         result = _run(
             "--origin",
             str(origin),
@@ -1951,6 +1961,7 @@ def test_b03_real_shell_cwd_abort_keeps_origin(tmp_path: Path) -> None:
         _assert_process_abort_result(result, origin, archive, before, before_archive)
     finally:
         _kill_process_tree(child)
+        child.stdin.close()
     assert child.pid not in {pid for pid, *_ in archive_tree._process_rows()}
 
 
@@ -1972,11 +1983,12 @@ def test_b03_claude_exe_fixture_cwd_abort_keeps_origin(tmp_path: Path) -> None:
     claude_fixture = tmp_path / "claude.exe"
     shutil.copy2(command_shell, claude_fixture)
     child = subprocess.Popen(
-        [str(claude_fixture), "/c", "ping 127.0.0.1 -n 30 > nul"],
+        [str(claude_fixture), "/c", "set /p x="],
         cwd=origin / "clone-a",
+        stdin=subprocess.PIPE,
     )
     try:
-        _wait_for_process_references(origin, {child.pid})
+        _wait_for_process_references(origin, [child])
         result = _run(
             "--origin",
             str(origin),
@@ -1991,6 +2003,7 @@ def test_b03_claude_exe_fixture_cwd_abort_keeps_origin(tmp_path: Path) -> None:
         _assert_process_abort_result(result, origin, archive, before, before_archive)
     finally:
         _kill_process_tree(child)
+        child.stdin.close()
     assert child.pid not in {pid for pid, *_ in archive_tree._process_rows()}
 
 
