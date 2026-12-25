@@ -10,7 +10,7 @@ La clave `redactada_por` usa el vocabulario `tr`, `co`, `im`.
 
 Valores permitidos: `tr`, `co`, `im`
 
-- `tr`: ficha redactada por una sesion de triaje TR. Exige `triador_modelo` y lineas `lente_N` con APPROVE de otras familias.
+- `tr`: ficha redactada por una sesion de triaje TR. Exige `triador_modelo` y lineas `lente_N` con APPROVE de otros modelos (P33), una al menos de otro laboratorio.
 - `co`: ficha redactada o admitida por una sesion coordinadora CO. Si es ficha ligera, cumple la seccion 8.
 - `im`: ficha redactada o dirigida por una sesion implantadora IM.
 
@@ -47,7 +47,7 @@ o con lentes no conformes da rc 1 (sin JSON en `--emit-recibo`), mientras una
 familia no resoluble da rc 2 (fail-closed, distinto de un rechazo ordinario).
 Las fichas `co`/`im` no se ven afectadas y `--sin-ficha-contrato` sigue
 cubriendo este caso con AVISO explícito en `stderr`.
-En una ficha `tr`, `revisor:` lleva APPROVE y no comparte familia ni fichero de evidencia con ninguna `lente_N`; si falta el dato, solo hay AVISO. Se comprueba al admitir, no en el pre-push.
+En una ficha `tr`, `revisor:` lleva APPROVE y no es el mismo modelo que ninguna `lente_N` ni comparte con ella fichero de evidencia, y una lente es de un laboratorio distinto al del triador y al del revisor; si falta el dato, solo hay AVISO. Se comprueba al admitir, no en el pre-push.
 La CLI `--check-ficha` sigue disponible para comprobar a mano, y la barrera
 automatica del commit ya integrado sigue siendo closeout/pre-push
 (`prepush_check.run_backlog_admission_check` y el hook del destino).

@@ -1662,3 +1662,60 @@ def test_104v_v05_emit_warns_for_missing_reviewer_and_shared_report(
     assert "[db-compare] AVISO: evidencia_revisor falta" in stderr
     assert "[db-compare] AVISO: evidencia_lente_1 y evidencia_lente_2" in stderr
     assert "admision_recibo:" in ficha.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("triador", "reviewer"),
+    (
+        (("claude", "claude-opus-5-6"), ("codex", "gpt-5.6-luna")),
+        (("codex", "gpt-5.6-luna"), ("claude", "claude-opus-5-6")),
+    ),
+    ids=("opus-codex", "codex-opus"),
+)
+def test_200c_h01_emit_recibo_admits_requested_cell(
+    tmp_path: Path, triador, reviewer
+) -> None:
+    """Emite recibo para las dos celdas reales de h-01.
+
+    Before: triador y revisor se intercambian entre Opus y Codex.
+    During: ``--emit-recibo`` ejecuta admision contra el registro real.
+    After: devuelve rc 0 y persiste el JSON de admision.
+    """
+    text = _admission_tr_ficha(
+        {
+            "triador": triador,
+            "lente_1": ("opencode", "nan/qwen4-35b-a3b"),
+            "lente_2": ("claude", "claude-sonnet-5-6"),
+            "revisor": reviewer,
+        },
+        f"revisor: {reviewer[0]}|{reviewer[1]}|APPROVE\n",
+    )
+    rc, stdout, _stderr, ficha = _emit_admission_case(
+        tmp_path, text, f"WOT-2026-200c-{triador[0]}"
+    )
+    assert rc == 0
+    assert json.loads(stdout)["candidato_id"].startswith("WOT-2026-200c-")
+    assert "admision_recibo:" in ficha.read_text(encoding="utf-8")
+
+
+def test_200c_emit_recibo_unidentified_reviewer_writes_nothing(tmp_path: Path) -> None:
+    """No escribe recibo cuando el revisor X no es identificable.
+
+    Before: la ficha tiene dos lentes validas y un revisor X.
+    During: ``--emit-recibo`` recibe rc 2 de admision.
+    After: stdout queda vacio y la ficha no contiene recibo.
+    """
+    text = _admission_tr_ficha(
+        {
+            "triador": ("codex", "gpt-5.6-luna"),
+            "lente_1": ("claude", "claude-sonnet-5-6"),
+            "lente_2": ("opencode", "nan/qwen4-35b-a3b"),
+            "revisor": ("claude", "claude-otra-9"),
+        },
+        "revisor: claude|claude-otra-9|APPROVE\n",
+    )
+    rc, stdout, _stderr, ficha = _emit_admission_case(
+        tmp_path, text, "WOT-2026-200c-x2"
+    )
+    assert rc == 2 and stdout == ""
+    assert "admision_recibo:" not in ficha.read_text(encoding="utf-8")

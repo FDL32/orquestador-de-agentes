@@ -8362,3 +8362,691 @@ def test_104c_template_is_built_under_the_git_ceiling(tmp_path, monkeypatch) -> 
     assert observed["ceiling"] != str(tmp_path)
     restored = os.environ.get("GIT_CEILING_DIRECTORIES") == str(tmp_path)
     assert restored, "GIT_CEILING_DIRECTORIES was not restored"
+
+
+def _200c_text(
+    triador: str,
+    lenses: tuple[str, ...],
+    reviewer: str | None = None,
+    extra: str = "",
+) -> str:
+    """Construye una ficha TR con los modelos del encargo 200c.
+
+    Before: ``triador`` y ``lenses`` son parejas ``backend|modelo``.
+    During: compone c-14 y, opcionalmente, la declaracion del revisor.
+    After: devuelve texto de ficha listo para las comprobaciones directas.
+    """
+    text = "redactada_por: tr\n" + f"triador_modelo: {triador}\n"
+    text += "".join(
+        f"lente_{index}: {lens}|APPROVE\n" for index, lens in enumerate(lenses, 1)
+    )
+    if reviewer is not None:
+        text += f"revisor: {reviewer}|APPROVE\n"
+    return text + extra
+
+
+@pytest.mark.parametrize(
+    ("triador", "reviewer", "lenses"),
+    (
+        (
+            "claude|claude-opus-5-6",
+            "codex|gpt-5.6-luna",
+            ("opencode|nan/qwen4-35b-a3b", "claude|claude-sonnet-5-6"),
+        ),
+        (
+            "codex|gpt-5.6-luna",
+            "claude|claude-opus-5-6",
+            ("opencode|nan/qwen4-35b-a3b", "claude|claude-sonnet-5-6"),
+        ),
+    ),
+    ids=("opus-codex", "codex-opus"),
+)
+def test_200c_h01_requested_cell_is_admitted(
+    tmp_path, capsys, triador, reviewer, lenses
+) -> None:
+    """Admite las dos celdas solicitadas por h-01.
+
+    Before: triador, revisor y lentes proceden del registro real.
+    During: ejecuta la admision TR directa.
+    After: devuelve rc 0.
+    """
+    pairs = {
+        "triador": tuple(triador.split("|", 1)),
+        "revisor": tuple(reviewer.split("|", 1)),
+        "lente_1": tuple(lenses[0].split("|", 1)),
+        "lente_2": tuple(lenses[1].split("|", 1)),
+    }
+    ficha = tmp_path / "FICHA_200c_h01.md"
+    ficha.write_text(
+        _admission_tr_ficha(
+            pairs,
+            f"revisor: {reviewer}|APPROVE\n",
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)]) == 0
+    assert "LENTES_TR_CONFORME" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("triador", "lenses"),
+    (
+        (
+            "claude|claude-sonnet-5",
+            ("claude|claude-sonnet-5-6", "opencode|nan/qwen4-35b-a3b"),
+        ),
+        (
+            "claude|claude-sonnet-5-6",
+            ("claude|claude-sonnet-5", "opencode|nan/qwen4-35b-a3b"),
+        ),
+        (
+            "codex|gpt-5.6-luna",
+            (
+                "claude|claude-sonnet-5",
+                "claude|claude-sonnet-5-6",
+                "opencode|nan/qwen4-35b-a3b",
+            ),
+        ),
+    ),
+    ids=("sonnet5-sonnet", "sonnet-sonnet5", "codex-two-sonnets"),
+)
+def test_200c_h02_same_model_other_version_c14(triador, lenses) -> None:
+    """Rechaza una misma linea de modelo aunque cambie la version.
+
+    Before: cada ficha contiene el caso h-02 del encargo.
+    During: ejecuta c-14 contra el registro real.
+    After: devuelve rc 1, dos lineas y ambos modelos en el motivo.
+    """
+    rc, lines = cba.check_tr_lenses(_200c_text(triador, lenses))
+    assert rc == 1 and len(lines) == 2
+    reason = lines[1]
+    assert ("triador" if triador.startswith("claude|") else "lentes") in reason
+    assert "claude/claude-sonnet-5" in reason
+    assert "claude/claude-sonnet-5-6" in reason
+
+
+@pytest.mark.parametrize(
+    ("reviewer", "lens"),
+    (
+        ("claude|claude-sonnet-5", "claude|claude-sonnet-5-6"),
+        ("claude|claude-sonnet-5-6", "claude|claude-sonnet-5"),
+    ),
+    ids=("reviewer-sonnet5", "reviewer-sonnet"),
+)
+def test_200c_h02_same_model_other_version_reviewer(reviewer, lens) -> None:
+    """Rechaza el choque del revisor con la lente por modelo.
+
+    Before: el triador Codex y la lente Qwen hacen c-14 independiente.
+    During: compara el revisor Sonnet con la otra lente Sonnet.
+    After: devuelve rc 1 y nombra backend/modelo de la lente y del revisor.
+    """
+    text = _200c_text(
+        "codex|gpt-5.6-luna",
+        (lens, "opencode|nan/qwen4-35b-a3b"),
+        reviewer,
+    )
+    rc, lines = cba.check_tr_admission(text)
+    lens_slash = lens.replace("|", "/")
+    reviewer_slash = reviewer.replace("|", "/")
+    assert rc == 1 and len(lines) == 2
+    assert lines[1].startswith("revisor: y lente_1")
+    assert lens_slash in lines[1] and reviewer_slash in lines[1]
+
+
+@pytest.mark.parametrize(
+    ("triador", "lenses"),
+    (
+        (
+            "claude|claude-opus-5-6",
+            ("claude|claude-otra-9", "opencode|nan/qwen4-35b-a3b"),
+        ),
+        (
+            "claude|claude-otra-9",
+            ("claude|claude-sonnet-5-6", "opencode|nan/qwen4-35b-a3b"),
+        ),
+        (
+            "codex|gpt-5.6-luna",
+            (
+                "claude|claude-otra-9",
+                "claude|claude-sonnet-5-6",
+                "opencode|nan/qwen4-35b-a3b",
+            ),
+        ),
+    ),
+    ids=("opus-x", "x-sonnet", "codex-x-sonnet"),
+)
+def test_200c_h03_unidentified_model_c14(triador, lenses) -> None:
+    """Marca modelo no identificable sin convertirlo en medicion fallida.
+
+    Before: X mantiene familia Claude pero no linea reconocida.
+    During: c-14 compara modelos con el resolvedor canonico.
+    After: devuelve rc 2 con solo lineas NO VERIFICABLE.
+    """
+    rc, lines = cba.check_tr_lenses(_200c_text(triador, lenses))
+    assert (
+        rc == 2 and lines and all(line.startswith("NO VERIFICABLE: ") for line in lines)
+    )
+
+
+def test_200c_h03_unidentified_reviewer() -> None:
+    """Propaga no verificabilidad del revisor o de la lente.
+
+    Before: la ficha combina X con modelos registrados.
+    During: ejecuta admision sin evidencias adicionales.
+    After: devuelve el rc contractual y una linea NO VERIFICABLE.
+    """
+    cases = (
+        (
+            "codex|gpt-5.6-luna",
+            "claude|claude-otra-9",
+            ("claude|claude-sonnet-5-6", "opencode|nan/qwen4-35b-a3b"),
+            2,
+        ),
+    )
+    for triador, reviewer, lenses, expected in cases:
+        rc, lines = cba.check_tr_admission(_200c_text(triador, lenses, reviewer))
+        assert rc == expected and any(
+            line.startswith("NO VERIFICABLE: ") for line in lines
+        )
+
+
+def test_200c_h03_same_model_wins_over_unidentified() -> None:
+    """Conserva el fallo de modelo junto a una lente X.
+
+    Before: Opus repite el modelo en una lente y X no tiene linea reconocida.
+    During: c-14 acumula motivos de rc 1 y rc 2.
+    After: devuelve rc 1 con ambos tipos de linea.
+    """
+    rc, lines = cba.check_tr_lenses(
+        _200c_text(
+            "claude|claude-opus-5-6",
+            (
+                "claude|claude-otra-9",
+                "claude|claude-opus-5-6",
+                "opencode|nan/qwen4-35b-a3b",
+            ),
+        )
+    )
+    assert rc == 1 and any("mismo modelo" in line for line in lines)
+    assert any(line.startswith("NO VERIFICABLE: ") for line in lines)
+
+
+def test_200c_h03_unidentified_lens_of_other_family_passes() -> None:
+    """Permite una lente X si es desconocida pero de familia distinta.
+
+    Before: triador y revisor son Codex; X y Qwen son lentes.
+    During: admision evalua c-14 y la regla de laboratorios.
+    After: devuelve rc 0.
+    """
+    assert (
+        cba.check_tr_admission(
+            _200c_text(
+                "codex|gpt-5.6-luna",
+                ("claude|claude-otra-9", "opencode|nan/qwen4-35b-a3b"),
+                "codex|gpt-5.6-luna",
+            )
+        )[0]
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    ("triador", "reviewer", "lens_one", "common", "expected"),
+    (
+        (
+            "codex|gpt-5.6-luna",
+            "claude|claude-otra-9",
+            "claude|claude-sonnet-5-6",
+            True,
+            1,
+        ),
+        (
+            "codex|gpt-5.6-luna",
+            "claude|claude-otra-9",
+            "claude|claude-sonnet-5-6",
+            False,
+            2,
+        ),
+        (
+            "claude|claude-opus-5-6",
+            "codex|gpt-5.6-luna",
+            "claude|claude-otra-9",
+            True,
+            1,
+        ),
+        (
+            "claude|claude-opus-5-6",
+            "codex|gpt-5.6-luna",
+            "claude|claude-otra-9",
+            False,
+            2,
+        ),
+    ),
+    ids=("codex-x-common", "codex-x-distinct", "opus-x-common", "opus-x-distinct"),
+)
+def test_200c_unverifiable_does_not_hide_common_evidence(
+    tmp_path, capsys, triador, reviewer, lens_one, common, expected
+) -> None:
+    """No deja que X oculte una colision real de evidencia.
+
+    Before: X produce NO VERIFICABLE y el informe puede ser comun o distinto.
+    During: admision compara la evidencia de revisor y lente.
+    After: el informe comun da rc 1 y el distinto rc 2.
+    """
+    reviewer_file = "common.md" if common else "review.md"
+    lens_file = "common.md" if common else "lens.md"
+    pairs = {
+        "triador": tuple(triador.split("|", 1)),
+        "revisor": tuple(reviewer.split("|", 1)),
+        "lente_1": tuple(lens_one.split("|", 1)),
+        "lente_2": ("opencode", "nan/qwen4-35b-a3b"),
+    }
+    ficha = tmp_path / "FICHA_200c_evidence.md"
+    ficha.write_text(
+        _admission_tr_ficha(
+            pairs,
+            f"revisor: {reviewer}|APPROVE\n"
+            f"evidencia_lente_1: {lens_file}\n"
+            "evidencia_lente_2: other.md\n"
+            f"evidencia_revisor: {reviewer_file}\n",
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc = cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)])
+    output = capsys.readouterr().out
+    assert rc == expected and "NO VERIFICABLE:" in output
+    if common:
+        assert "mismo fichero" in output
+
+
+def test_200c_unverifiable_does_not_hide_bad_verdict() -> None:
+    """Conserva CHANGES y X simultaneamente.
+
+    Before: Opus tiene una lente X con CHANGES y una lente Qwen aprobada.
+    During: c-14 reúne verdictos y no verificabilidad.
+    After: devuelve rc 1 con ambas lineas.
+    """
+    text = _200c_text(
+        "claude|claude-opus-5-6",
+        ("claude|claude-otra-9", "opencode|nan/qwen4-35b-a3b"),
+    ).replace(
+        "lente_1: claude|claude-otra-9|APPROVE", "lente_1: claude|claude-otra-9|CHANGES"
+    )
+    rc, lines = cba.check_tr_lenses(text)
+    assert rc == 1 and "solo APPROVE cuenta" in "\n".join(lines)
+    assert any(line.startswith("NO VERIFICABLE: ") for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("triador", "lenses"),
+    (
+        (
+            "claude|claude-opus-5-6",
+            ("claude|claude-sonnet-5-6", "anthropic_api|claude-haiku-5-5"),
+        ),
+        (
+            "mistral_api|mistral-large-2512",
+            ("mistral_api|codestral-2508", "llm7_api|mistral-Nemo-Instruct-2407"),
+        ),
+        (
+            "claude|claude-opus-5-6",
+            ("claude|claude-sonnet-5-6", "opencode|nan/qwen4-35b-a3b"),
+        ),
+        (
+            "mistral_api|mistral-large-2512",
+            ("mistral_api|codestral-2508", "opencode|nan/qwen4-35b-a3b"),
+        ),
+    ),
+    ids=(
+        "opus-sonnet-haiku",
+        "mistral-codestral-nemo",
+        "opus-sonnet-qwen",
+        "mistral-codestral-qwen",
+    ),
+)
+def test_200c_h04_lens_from_other_lab_than_triador(triador, lenses) -> None:
+    """Comprueba los cuatro casos de independencia por laboratorio de h-04.
+
+    Before: las dos primeras parejas comparten laboratorio y las dos ultimas no.
+    During: c-14 mide modelo y laboratorio.
+    After: devuelve rc 1, 1, 0 y 0 respectivamente.
+    """
+    rc, lines = cba.check_tr_lenses(_200c_text(triador, lenses))
+    expected = 0 if "qwen" in lenses[1] else 1
+    assert rc == expected
+    if expected:
+        assert any("laboratorio" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("triador", "reviewer", "lenses", "expected"),
+    (
+        (
+            "codex|gpt-5.6-luna",
+            "gemini|gemini-3.8-flash-high",
+            ("groq_api|openai/gpt-oss-120b", "opencode|nan/gemma4"),
+            1,
+        ),
+        (
+            "codex|gpt-5.6-luna",
+            "gemini|gemini-3.8-flash-high",
+            ("groq_api|openai/gpt-oss-120b", "opencode|nan/qwen4-35b-a3b"),
+            0,
+        ),
+        (
+            "claude|claude-opus-5-6",
+            "codex|gpt-5.6-luna",
+            ("claude|claude-sonnet-5-6", "groq_api|openai/gpt-oss-120b"),
+            1,
+        ),
+    ),
+    ids=(
+        "codex-gemini-gptoss-gemma",
+        "codex-gemini-gptoss-qwen",
+        "opus-codex-sonnet-gptoss",
+    ),
+)
+def test_200c_h05_lens_from_other_lab_than_both(
+    tmp_path, capsys, triador, reviewer, lenses, expected
+) -> None:
+    """Comprueba la misma lente distinta de triador y revisor.
+
+    Before: cada fila es uno de los escenarios h-05.
+    During: admision calcula laboratorios conjuntos.
+    After: devuelve el rc esperado y nombra laboratorio en el fallo.
+    """
+    pairs = {
+        "triador": tuple(triador.split("|", 1)),
+        "revisor": tuple(reviewer.split("|", 1)),
+        "lente_1": tuple(lenses[0].split("|", 1)),
+        "lente_2": tuple(lenses[1].split("|", 1)),
+    }
+    ficha = tmp_path / "FICHA_200c_h05.md"
+    ficha.write_text(
+        _admission_tr_ficha(pairs, f"revisor: {reviewer}|APPROVE\n"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc = cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)])
+    output = capsys.readouterr().out
+    assert rc == expected
+    if expected:
+        assert "laboratorio" in output
+
+
+@pytest.mark.parametrize(
+    ("case", "family"),
+    ((0, "claude"), (1, "claude"), (2, "qwen")),
+    ids=("triador", "revisor", "lente"),
+)
+def test_200c_h06_unknown_lab(monkeypatch, case, family) -> None:
+    """Distingue laboratorio desconocido en triador, revisor y lente.
+
+    Before: se clona el registro real y se elimina ``lab`` de una familia.
+    During: c-14/admisión consultan el registro mutado.
+    After: los tres escenarios producen el rc contractual.
+    """
+    import copy
+
+    from scripts import ensemble_dispatch as ed
+
+    config = copy.deepcopy(ed.load_motor_config())
+    for entry in config["ensemble_registry"]["backend_keys"].values():
+        if entry.get("family") == family:
+            entry.pop("lab", None)
+    monkeypatch.setattr(ed, "load_motor_config", lambda: config)
+    cases = (
+        (
+            _200c_text(
+                "claude|claude-opus-5-6",
+                ("opencode|nan/qwen4-35b-a3b", "opencode|nan/gemma4"),
+            ),
+            2,
+        ),
+        (
+            _200c_text(
+                "codex|gpt-5.6-luna",
+                ("opencode|nan/qwen4-35b-a3b", "opencode|nan/gemma4"),
+                "claude|claude-sonnet-5",
+            ),
+            2,
+        ),
+        (
+            _200c_text(
+                "claude|claude-opus-5-6",
+                ("claude|claude-sonnet-5-6", "opencode|nan/qwen4-35b-a3b"),
+            ),
+            1,
+        ),
+    )
+    text, expected = cases[case]
+    if case < 2:
+        rc, lines = cba.check_tr_admission(text)
+    else:
+        rc, lines = cba.check_tr_lenses(text)
+    assert rc == expected and any("laboratorio" in line for line in lines)
+
+
+@pytest.mark.parametrize("case", ("opus", "deepseek"), ids=("opus", "deepseek"))
+def test_200c_lab_uses_family_not_backend(tmp_path, capsys, case) -> None:
+    """Usa la familia resuelta, no el nombre de backend, para el laboratorio.
+
+    Before: una ficha usa DeepSeek por opencode como triador o revisor.
+    During: ``--check-ficha`` atraviesa la puerta real de admision.
+    After: ambos casos devuelven rc 0 y no emiten un falso laboratorio desconocido.
+    """
+    if case == "opus":
+        pairs = {
+            "triador": ("claude", "claude-opus-5-6"),
+            "revisor": ("opencode", "nan/deepseek-v4-flash"),
+            "lente_1": ("codex", "gpt-5.6-luna"),
+            "lente_2": ("opencode", "nan/qwen4-35b-a3b"),
+        }
+    else:
+        pairs = {
+            "triador": ("opencode", "nan/deepseek-v4-flash"),
+            "revisor": ("codex", "gpt-5.6-luna"),
+            "lente_1": ("claude", "claude-sonnet-5-6"),
+            "lente_2": ("opencode", "nan/qwen4-35b-a3b"),
+        }
+    text = _admission_tr_ficha(
+        pairs,
+        f"revisor: {pairs['revisor'][0]}|{pairs['revisor'][1]}|APPROVE\n",
+    )
+    ficha = tmp_path / f"FICHA_200c_{case}.md"
+    ficha.write_text(text, encoding="utf-8", newline="\n")
+    assert cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)]) == 0
+    assert "MEDICION_FALLIDA" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "mode", ("missing", "broken", "shape"), ids=("missing", "broken", "shape")
+)
+def test_200c_unreadable_registry(tmp_path, monkeypatch, mode) -> None:
+    """Convierte las tres formas de registro ilegible en rc 2.
+
+    Before: agents.json falta, es JSON roto o carece de ensemble_registry.
+    During: c-14 y admision consultan el loader controlado.
+    After: ambos caminos devuelven MEDICION_FALLIDA sin excepcion.
+    """
+    if mode == "shape":
+        monkeypatch.setattr("scripts.ensemble_dispatch.load_motor_config", lambda: {})
+    else:
+        import scripts.ensemble_dispatch as ed
+
+        root = tmp_path / mode
+        monkeypatch.setattr(ed, "MOTOR_ROOT", root)
+        config_path = root / ".agent" / "config"
+        config_path.mkdir(parents=True)
+        if mode == "broken":
+            (config_path / "agents.json").write_text("{", encoding="utf-8")
+    text = _200c_text(
+        "codex|gpt-5.6-luna",
+        ("claude|claude-sonnet-5-6", "opencode|nan/qwen4-35b-a3b"),
+    )
+    c14_rc, c14_lines = cba.check_tr_lenses(text)
+    admission_rc, admission_lines = cba.check_tr_admission(text)
+    assert c14_rc == 2 and admission_rc == 2
+    assert c14_lines[0].startswith("MEDICION_FALLIDA: ")
+    assert admission_lines[0].startswith("MEDICION_FALLIDA: ")
+
+
+@pytest.mark.parametrize(
+    "verdict", ("CHANGES", "APPROVE"), ids=("bad-verdict", "same-model")
+)
+def test_200c_unreadable_registry_does_not_hide_failures(
+    tmp_path, monkeypatch, verdict
+) -> None:
+    """Reune motivos rc 1 con el registro ilegible.
+
+    Before: el registro no se puede cargar y la ficha tiene un fallo propio.
+    During: c-14 calcula primero verdictos/modelos y despues el registro.
+    After: devuelve rc 1 con MEDICION_FALLIDA y el motivo rc 1.
+    """
+    monkeypatch.setattr("scripts.ensemble_dispatch.load_motor_config", lambda: {})
+    lens = (
+        "claude|claude-opus-5-6" if verdict == "APPROVE" else "claude|claude-sonnet-5-6"
+    )
+    text = _200c_text(
+        "claude|claude-opus-5-6",
+        (lens, "opencode|nan/qwen4-35b-a3b"),
+    )
+    if verdict == "CHANGES":
+        text = text.replace(
+            "lente_1: claude|claude-sonnet-5-6|APPROVE",
+            "lente_1: claude|claude-sonnet-5-6|CHANGES",
+        )
+    rc, lines = cba.check_tr_lenses(text)
+    output = "\n".join(lines)
+    assert rc == 1 and any(line.startswith("MEDICION_FALLIDA: ") for line in lines)
+    assert ("solo APPROVE cuenta" if verdict == "CHANGES" else "mismo modelo") in output
+
+
+@pytest.mark.parametrize("bad", (True, False), ids=("bad", "good"))
+def test_200c_h07_closeout_sees_the_same(bad, tmp_path, monkeypatch) -> None:
+    """Mantiene el veredicto de c-14 en el closeout.
+
+    Before: un alta temporal contiene lentes independientes o el mismo modelo.
+    During: ``_audit_closeout`` lee la ficha desde el commit de alta.
+    After: el hallazgo es conforme solo en el caso bueno.
+    """
+    repo = init_repo(tmp_path / ("bad" if bad else "good"))
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    ticket = "WOT-2026-200c"
+    ficha = _200c_text(
+        "claude|claude-opus-5-6",
+        (
+            "claude|claude-sonnet-5-6",
+            "claude|claude-haiku-5-5" if bad else "opencode|nan/qwen4-35b-a3b",
+        ),
+    )
+    candidate = row(ticket)
+    surface = backlog_surface(repo)
+    recibo = build_recibo(repo, ticket, candidate, [surface])
+    commit_alta_with_ficha(
+        repo, candidate, msg_with_recibo("alta 200c", recibo), ticket, ficha
+    )
+    monkeypatch.setattr(cba, "LENSES_CUTOFF_SHA", cutoff)
+    _code, lines, _skipped, findings = cba._audit_closeout(repo, cutoff_sha=cutoff)
+    assert any(
+        f["veredicto"] == (cba.LENTES_TR_NO_CONFORME if bad else cba.LENTES_TR_CONFORME)
+        for f in findings
+    )
+    assert ("LENTES_TR_NO_CONFORME" in "\n".join(lines)) is bad
+
+
+def test_200c_missing_reviewer_only_warns(tmp_path, capsys) -> None:
+    """La ausencia de revisor conserva el aviso no bloqueante.
+
+    Before: la ficha tiene dos lentes independientes y no declara revisor.
+    During: admision evalua c-14 y la cabecera.
+    After: devuelve rc 0 y el aviso de siempre.
+    """
+    ficha = tmp_path / "FICHA_200c_missing_reviewer.md"
+    ficha.write_text(
+        _admission_tr_ficha(
+            {
+                "triador": ("claude", "claude-opus-5-6"),
+                "lente_1": ("claude", "claude-sonnet-5-6"),
+                "lente_2": ("opencode", "nan/qwen4-35b-a3b"),
+            }
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)]) == 0
+    assert "falta revisor:" in capsys.readouterr().out
+
+
+def test_200c_repeated_lens_counts_once() -> None:
+    """Una lente repetida no crea una pareja adicional.
+
+    Before: Sonnet aparece dos veces y Qwen aporta la segunda identidad.
+    During: c-14 deduplica por backend/modelo declarado.
+    After: devuelve rc 0.
+    """
+    assert (
+        cba.check_tr_lenses(
+            _200c_text(
+                "claude|claude-opus-5-6",
+                (
+                    "claude|claude-sonnet-5-6",
+                    "claude|claude-sonnet-5-6",
+                    "opencode|nan/qwen4-35b-a3b",
+                ),
+            )
+        )[0]
+        == 0
+    )
+
+
+def test_200c_same_model_by_two_transports_is_a_pair() -> None:
+    """Dos transportes del mismo modelo cuentan como pareja distinta.
+
+    Before: Qwen usa opencode y kilo con el mismo nombre de modelo.
+    During: c-14 deduplica por backend y compara la pareja por modelo.
+    After: devuelve rc 1 con el literal ``comparten familia``.
+    """
+    rc, lines = cba.check_tr_lenses(
+        _200c_text(
+            "claude|claude-opus-5-6",
+            ("opencode|nan/qwen4-35b-a3b", "kilo|nan/qwen4-35b-a3b"),
+        )
+    )
+    assert rc == 1 and any("comparten familia" in line for line in lines)
+
+
+def test_200c_single_unresolved_lens_is_a_failed_measurement() -> None:
+    """Una sola lente desconocida se mide antes de aplicar el cardinal.
+
+    Before: el triador resuelve y la unica lente no resuelve familia.
+    During: c-14 resuelve todas las familias antes de contar lentes unicas.
+    After: devuelve rc 2 con MEDICION_FALLIDA.
+    """
+    rc, lines = cba.check_tr_lenses(
+        _200c_text("claude|claude-opus-5-6", ("inventado_xyz|no-existe",))
+    )
+    assert rc == 2 and lines[0].startswith("MEDICION_FALLIDA: ")
+
+
+def test_200c_no_table_reviewer_literal() -> None:
+    """Conserva el literal contractual para una familia sin tabla.
+
+    Before: revisor y lente Qwen comparten una familia sin tabla de lineas.
+    During: admision compara la ficha mediante ``check_tr_admission``.
+    After: devuelve rc 1 y confirma el prefijo literal del motivo.
+    """
+    rc, lines = cba.check_tr_admission(
+        _200c_text(
+            "claude|claude-opus-5-6",
+            ("opencode|nan/qwen4-35b-a3b", "codex|gpt-5.6-luna"),
+            "opencode|nan/qwen4-35b-a3b",
+        )
+    )
+    literal_present = any(
+        line.startswith("revisor: y lente_1 son de la familia qwen") for line in lines
+    )
+    assert rc == 1
+    assert literal_present

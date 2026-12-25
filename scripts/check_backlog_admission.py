@@ -619,22 +619,142 @@ def parse_ficha_lenses(text: str) -> dict:
     }
 
 
+def _tr_read_backend_keys() -> dict:
+    """Lee una vez el registro de backends y normaliza sus fallos.
+
+    Before: el motor puede tener un registro ausente, roto o con forma invalida.
+    During: carga ``ensemble_registry.backend_keys`` y valida que sea no vacio.
+    After: devuelve el registro o lanza ``MeasurementError`` sin propagar la
+        excepcion de configuracion original.
+    """
+    from scripts.ensemble_dispatch import load_motor_config
+
+    try:
+        config = load_motor_config()
+        registry = config["ensemble_registry"]
+        backend_keys = registry["backend_keys"]
+        if (
+            not isinstance(registry, dict)
+            or not isinstance(backend_keys, dict)
+            or not backend_keys
+        ):
+            raise TypeError("ensemble_registry.backend_keys no es un registro no vacio")
+    except Exception as exc:
+        # AgentsConfigError hereda de Exception y la CLI no la recoge.
+        raise MeasurementError(f"registro de backends ilegible: {exc}") from exc
+    return backend_keys
+
+
+def _tr_model_failures(
+    triador: tuple[str, str],
+    triador_family: str,
+    resolved: list[tuple[str, str, str, str]],
+    unique_resolved: list[tuple[str, str, str, str]],
+) -> tuple[list[str], list[str]]:
+    """Compara el triador y las parejas de lentes por modelo.
+
+    Before: todas las parejas ya tienen familia resuelta.
+    During: aplica ``relacion_modelos`` al triador, a cada lente y a cada pareja.
+    After: devuelve fallos rc 1 y lineas no verificables rc 2 separadas.
+    """
+    from scripts.flight.resolver_asignacion import LINEAS_POR_FAMILIA, relacion_modelos
+
+    failures: list[str] = []
+    unverifiable: list[str] = []
+    triador_model = (triador_family, triador[1])
+    for backend, model, _verdict, family in resolved:
+        relation = relacion_modelos(triador_model, (family, model))
+        if relation == "mismo":
+            if triador_family in LINEAS_POR_FAMILIA:
+                failures.append(
+                    f"lente {backend}/{model} es el mismo modelo que el triador "
+                    f"{triador[0]}/{triador[1]}; las versiones de una misma linea "
+                    "cuentan como el mismo modelo; usa otro modelo"
+                )
+            else:
+                failures.append(
+                    f"lente {backend}/{model} comparte familia con el triador "
+                    f"{triador[0]}/{triador[1]}; usa una lente de otra familia"
+                )
+        elif relation == "no_verificable":
+            unverifiable.append(
+                f"NO VERIFICABLE: no se puede identificar el modelo de la lente "
+                f"{backend}/{model} frente al triador {triador[0]}/{triador[1]}; "
+                "usa un modelo registrado"
+            )
+    for index, left in enumerate(unique_resolved):
+        for right in unique_resolved[index + 1 :]:
+            relation = relacion_modelos((left[3], left[1]), (right[3], right[1]))
+            if relation == "mismo":
+                if left[3] in LINEAS_POR_FAMILIA:
+                    failures.append(
+                        f"lentes {left[0]}/{left[1]} y {right[0]}/{right[1]} son el "
+                        "mismo modelo; las versiones de una misma linea cuentan "
+                        "como el mismo modelo; usa dos modelos distintos"
+                    )
+                else:
+                    failures.append(
+                        f"lentes {left[0]}/{left[1]} y {right[0]}/{right[1]} "
+                        f"comparten familia {left[3]}; usa dos lentes de familias distintas"
+                    )
+            elif relation == "no_verificable":
+                unverifiable.append(
+                    f"NO VERIFICABLE: no se puede identificar el modelo entre las "
+                    f"lentes {left[0]}/{left[1]} y {right[0]}/{right[1]}; "
+                    "usa modelos registrados"
+                )
+    return failures, unverifiable
+
+
+def _tr_laboratory_failure(
+    triador: tuple[str, str],
+    triador_family: str,
+    unique_resolved: list[tuple[str, str, str, str]],
+    backend_keys: dict,
+) -> tuple[list[str], list[str]]:
+    """Comprueba la lente de laboratorio distinto al del triador.
+
+    Before: ``backend_keys`` es un registro validado y las familias estan
+        resueltas.
+    During: compara laboratorios conocidos de las lentes unicas con el triador.
+    After: devuelve un fallo rc 1 o una no verificabilidad rc 2.
+    """
+    from scripts.flight.resolver_asignacion import laboratorio
+
+    triador_lab = laboratorio(triador_family, backend_keys)
+    if triador_lab is None:
+        return [], [
+            f"NO VERIFICABLE: laboratorio desconocido del triador "
+            f"{triador[0]}/{triador[1]}"
+        ]
+    if any(
+        (lens_lab := laboratorio(family, backend_keys)) is not None
+        and lens_lab.casefold() != triador_lab.casefold()
+        for _backend, _model, _verdict, family in unique_resolved
+    ):
+        return [], []
+    names = ", ".join(
+        f"{backend}/{model}" for backend, model, _v, _f in unique_resolved
+    )
+    return [
+        f"ninguna de las lentes ({names}) tiene un laboratorio distinto al del "
+        f"triador {triador[0]}/{triador[1]}; usa una lente de otro laboratorio"
+    ], []
+
+
 def check_tr_lenses(ficha_text: str) -> tuple[int, list[str]]:
-    """Comprueba c-14: dos lentes registradas fuera de la familia del triador.
+    """Comprueba c-14 por modelo, laboratorio y veredicto.
 
     Before: `ficha_text` contiene las declaraciones planas de la ficha del TR.
-    During: parsea las declaraciones, resuelve familias mediante el mapa
-        canonico y compara cada veredicto registrado con el triador.
-    After: devuelve rc 0 conforme, rc 1 por insuficiencia/colision familiar o
-        rc 2 si la medicion no es posible; no escribe nada.
+    During: resuelve familias, compara modelos y consulta el registro de
+        laboratorios mediante los resolvedores canonicos.
+    After: devuelve rc 0 conforme, rc 1 por incumplimiento, o rc 2 si la
+        medicion no es posible; no escribe nada.
     """
     parsed = parse_ficha_lenses(ficha_text)
     lenses = parsed["lentes"]
     if not lenses:
         return 2, [LENTES_TR_SIN_VEREDICTOS_MSG]
-    unique_lenses = {
-        (backend.casefold(), model.casefold()) for backend, model, _verdict in lenses
-    }
     from scripts.check_loop_execution import FamilyResolutionError, model_family
 
     try:
@@ -642,43 +762,44 @@ def check_tr_lenses(ficha_text: str) -> tuple[int, list[str]]:
         resolved = [(*lens, model_family(lens[0], lens[1])) for lens in lenses]
     except FamilyResolutionError as exc:
         return 2, [f"MEDICION_FALLIDA: {exc}"]
-    unique_resolved = []
+    unique_lenses = {
+        (backend.casefold(), model.casefold()) for backend, model, _verdict in lenses
+    }
+    if len(unique_lenses) < 2:
+        return 1, [
+            "VEREDICTO: LENTES_TR_NO_CONFORME",
+            "una sola lente declarada dos veces; se requieren dos lentes distintas",
+        ]
+    unique_resolved: list[tuple[str, str, str, str]] = []
     seen_resolved: set[tuple[str, str]] = set()
     for lens in resolved:
         identity = (lens[0].casefold(), lens[1].casefold())
         if identity not in seen_resolved:
             seen_resolved.add(identity)
             unique_resolved.append(lens)
-    verdict_violations = [
+    failures = [
         f"lente {backend}/{model} declara veredicto {verdict!r}; solo APPROVE cuenta"
         for backend, model, verdict, _family in resolved
         if verdict not in LENSES_VERDICTS
     ]
-    violations = [
-        f"lente {backend}/{model} (familia {family}) comparte familia con el triador "
-        f"(familia {triador_family})"
-        for backend, model, _verdict, family in resolved
-        if family == triador_family
-    ]
-    if len(unique_lenses) < 2:
-        return 1, [
-            "VEREDICTO: LENTES_TR_NO_CONFORME",
-            "una sola lente declarada dos veces; se requieren dos lentes distintas",
-        ]
-    pairwise = [
-        f"lentes {left[0]}/{left[1]} y {right[0]}/{right[1]} "
-        f"comparten familia {left[3]}"
-        for index, left in enumerate(unique_resolved)
-        for right in unique_resolved[index + 1 :]
-        if left[3] == right[3]
-    ]
-    if verdict_violations or violations or pairwise:
-        return 1, [
-            "VEREDICTO: LENTES_TR_NO_CONFORME",
-            *verdict_violations,
-            *violations,
-            *pairwise,
-        ]
+    model_failures, unverifiable = _tr_model_failures(
+        parsed["triador"], triador_family, resolved, unique_resolved
+    )
+    failures.extend(model_failures)
+    try:
+        backend_keys = _tr_read_backend_keys()
+    except MeasurementError as exc:
+        unverifiable.append(f"MEDICION_FALLIDA: {exc}")
+    else:
+        lab_failures, lab_unverifiable = _tr_laboratory_failure(
+            parsed["triador"], triador_family, unique_resolved, backend_keys
+        )
+        failures.extend(lab_failures)
+        unverifiable.extend(lab_unverifiable)
+    if failures:
+        return 1, ["VEREDICTO: LENTES_TR_NO_CONFORME", *failures, *unverifiable]
+    if unverifiable:
+        return 2, unverifiable
     return 0, [
         "VEREDICTO: LENTES_TR_CONFORME",
         f"veredictos registrados: {len(lenses)}; familia del triador: {triador_family}",
@@ -805,33 +926,119 @@ def _tr_admission_reviewer(
     return pair, verdict, failures, warnings
 
 
+def _tr_admission_lab_failures(
+    triador_family: str,
+    reviewer_family: str,
+    triador_pair: tuple[str, str],
+    reviewer_pair: tuple[str, str],
+    lenses: list[tuple[str, str, str]],
+    families: list[str],
+) -> tuple[int, list[str], list[str]]:
+    """Comprueba la independencia de laboratorio de una admision.
+
+    Before: las familias del triador, revisor y lentes estan resueltas.
+    During: lee el registro una vez y compara los laboratorios conocidos.
+    After: devuelve fallos y no verificables, o la medicion fallida del registro.
+    """
+    from scripts.flight.resolver_asignacion import laboratorio
+
+    try:
+        backend_keys = _tr_read_backend_keys()
+    except MeasurementError as exc:
+        return 2, [f"MEDICION_FALLIDA: {exc}"], []
+    triador_lab = laboratorio(triador_family, backend_keys)
+    reviewer_lab = laboratorio(reviewer_family, backend_keys)
+    unverifiable: list[str] = []
+    if reviewer_lab is None:
+        unverifiable.append(
+            f"NO VERIFICABLE: laboratorio desconocido del revisor "
+            f"{reviewer_pair[0]}/{reviewer_pair[1]}"
+        )
+    if triador_lab is None or reviewer_lab is None:
+        return 0, [], unverifiable
+    if any(
+        (lens_lab := laboratorio(family, backend_keys)) is not None
+        and lens_lab.casefold() not in {triador_lab.casefold(), reviewer_lab.casefold()}
+        for family in families
+    ):
+        return 0, [], unverifiable
+    lens_names = ", ".join(f"{lens[0]} ({lens[1]}/{lens[2]})" for lens in lenses)
+    return (
+        0,
+        [
+            f"ninguna lente ({lens_names}) es a la vez de un laboratorio distinto al del triador "
+            f"{triador_pair[0]}/{triador_pair[1]} y al del revisor "
+            f"{reviewer_pair[0]}/{reviewer_pair[1]}; usa una lente de otro laboratorio"
+        ],
+        unverifiable,
+    )
+
+
 def _tr_admission_family_failures(
+    triador_pair: tuple[str, str],
     reviewer_pair: tuple[str, str] | None,
     reviewer_verdict: str | None,
     lenses: list[tuple[str, str, str]],
-) -> tuple[int, list[str]]:
-    """Compara la familia del revisor con cada lente.
+) -> tuple[int, list[str], list[str]]:
+    """Compara el modelo y el laboratorio del revisor con los de cada lente.
 
-    Before: el revisor ya pasó la validación sintáctica y c-14 es conforme.
-    During: resuelve familias con la misma función canónica de c-14.
-    After: devuelve rc 0 con colisiones, o rc 2 con medición fallida.
+    Before: el revisor ya pasó la validación sintáctica y c-14 puede aportar
+        líneas no verificables.
+    During: resuelve modelos y consulta el registro compartido de backends.
+    After: devuelve rc 0 con fallos separados o rc 2 por medición fallida.
     """
     if reviewer_pair is None or reviewer_verdict not in LENSES_VERDICTS:
-        return 0, []
+        return 0, [], []
     from scripts.check_loop_execution import FamilyResolutionError, model_family
+    from scripts.flight.resolver_asignacion import LINEAS_POR_FAMILIA, relacion_modelos
 
     try:
+        triador_family = model_family(*triador_pair)
         reviewer_family = model_family(*reviewer_pair)
         families = [model_family(lens[1], lens[2]) for lens in lenses]
     except FamilyResolutionError as exc:
-        return 2, [f"MEDICION_FALLIDA: {exc}"]
-    failures = [
-        f"revisor: y {lens[0]} son de la familia {reviewer_family}; "
-        "pasa otra lente de otra familia y cita su informe"
-        for lens, lens_family in zip(lenses, families, strict=True)
-        if lens_family == reviewer_family
-    ]
-    return 0, failures
+        return 2, [f"MEDICION_FALLIDA: {exc}"], []
+    failures: list[str] = []
+    unverifiable: list[str] = []
+    for lens, lens_family in zip(lenses, families, strict=True):
+        relation = relacion_modelos(
+            (reviewer_family, reviewer_pair[1]), (lens_family, lens[2])
+        )
+        if relation == "mismo":
+            if reviewer_family in LINEAS_POR_FAMILIA:
+                failures.append(
+                    f"revisor: y {lens[0]} ({lens[1]}/{lens[2]}) son el mismo "
+                    f"modelo que el revisor {reviewer_pair[0]}/{reviewer_pair[1]}; "
+                    "las versiones de una misma linea cuentan como el mismo modelo; "
+                    "pasa otra lente de otro modelo y cita su informe"
+                )
+            else:
+                failures.append(
+                    f"revisor: y {lens[0]} son de la familia {reviewer_family} "
+                    f"(lente {lens[1]}/{lens[2]}, revisor "
+                    f"{reviewer_pair[0]}/{reviewer_pair[1]}); pasa otra lente de "
+                    "otra familia y cita su informe"
+                )
+        elif relation == "no_verificable":
+            unverifiable.append(
+                f"NO VERIFICABLE: no se puede identificar el modelo de revisor: "
+                f"y {lens[0]} ({lens[1]}/{lens[2]}) frente a "
+                f"{reviewer_pair[0]}/{reviewer_pair[1]}; "
+                "usa un modelo registrado"
+            )
+    lab_code, lab_failures, lab_unverifiable = _tr_admission_lab_failures(
+        triador_family,
+        reviewer_family,
+        triador_pair,
+        reviewer_pair,
+        lenses,
+        families,
+    )
+    if lab_code:
+        return lab_code, lab_failures, lab_unverifiable
+    failures.extend(lab_failures)
+    unverifiable.extend(lab_unverifiable)
+    return 0, failures, unverifiable
 
 
 def _tr_admission_evidence_collisions(
@@ -858,7 +1065,7 @@ def _tr_admission_evidence_collisions(
         if matching_file is not None:
             failures.append(
                 f"{lens_key} y evidencia_revisor citan el mismo fichero "
-                f"{matching_file}; pasa otra lente de otra familia y cita su informe"
+                f"{matching_file}; pasa otra lente de otro modelo y cita su informe"
             )
     for index, (left_key, left_files) in enumerate(lens_groups):
         for right_key, right_files in lens_groups[index + 1 :]:
@@ -884,25 +1091,37 @@ def check_tr_admission(ficha_text: str) -> tuple[int, list[str]]:
 
     Before: ``ficha_text`` contiene una ficha TR con ``triador_modelo`` y sus
         declaraciones de lente.
-    During: exige que el revisor tenga APPROVE y familia distinta, y compara
-        los primeros informes Markdown de la cabecera sin alterar c-14.
-    After: devuelve c-14 intacto si falla; en otro caso devuelve rc 0 con
-        avisos o rc 1/2 con el veredicto y los fallos de admisión.
+    During: conserva fallos medibles de c-14, acumula no verificables y exige
+        modelos y laboratorios independientes para el revisor y las lentes.
+    After: devuelve c-14 intacto por veredicto o medición; en otro caso devuelve
+        rc 0, 1 o 2 con fallos, no verificables y avisos.
     """
     lens_code, lens_lines = check_tr_lenses(ficha_text)
-    if lens_code != 0:
+    if lens_code == 1:
+        return lens_code, lens_lines
+    has_measurement_failure = any(
+        line.startswith("MEDICION_FALLIDA: ") for line in lens_lines
+    )
+    lens_unverifiable = (
+        lens_lines if lens_code == 2 and not has_measurement_failure else []
+    )
+    if lens_code == 2 and not lens_unverifiable:
         return lens_code, lens_lines
 
     header = _header_values(ficha_text)
     lenses = _tr_admission_lenses(ficha_text)
     lens_keys = [lens[0] for lens in lenses]
     reviewer_pair, reviewer_verdict, failures, warnings = _tr_admission_reviewer(header)
-    family_code, family_failures = _tr_admission_family_failures(
-        reviewer_pair, reviewer_verdict, lenses
+    family_code, family_failures, family_unverifiable = _tr_admission_family_failures(
+        parse_ficha_lenses(ficha_text)["triador"],
+        reviewer_pair,
+        reviewer_verdict,
+        lenses,
     )
     if family_code:
         return family_code, family_failures
     failures.extend(family_failures)
+    unverifiable = [*lens_unverifiable, *family_unverifiable]
     reviewer_files, lens_groups, missing_warnings = _tr_admission_evidence(
         header, lens_keys
     )
@@ -914,7 +1133,9 @@ def check_tr_admission(ficha_text: str) -> tuple[int, list[str]]:
     warnings.extend(collision_warnings)
 
     if failures:
-        return 1, [f"VEREDICTO: {LENTES_TR_NO_CONFORME}", *failures]
+        return 1, [f"VEREDICTO: {LENTES_TR_NO_CONFORME}", *failures, *unverifiable]
+    if unverifiable:
+        return 2, unverifiable
     return 0, [*lens_lines, *warnings]
 
 
