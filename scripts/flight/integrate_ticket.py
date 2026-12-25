@@ -61,6 +61,7 @@ if str(MOTOR_ROOT) not in sys.path:
 from scripts.flight.suite_preflight import (  # noqa: E402, I001
     _diff_files,
     derive_and_run_ticket_focales,
+    focal_gate_env,
 )
 from scripts.flight.verify_user_authorization import (  # noqa: E402
     ticket_window_gitleaks_gate,
@@ -806,7 +807,8 @@ def _ticket_window_focales_gate(
         `suite_preflight._diff_files` and builds a short-path detached
         checkout of the tree the merge/cherry-pick WOULD produce (never
         `motor_root`'s live HEAD); runs `derive_and_run_ticket_focales` there
-        with `AGENT_PROJECT_ROOT` stripped from the subprocess environment,
+        with project and pytest selection variables stripped from the subprocess
+        environment and the resultant tree's ``.agent`` first on ``PYTHONPATH``,
         acquiring the shared pytest turn with a separate 3600-second wait
         ceiling. All output inside the gate goes to stderr.
     After: rc 0 ("0 focales derivados" or all green); rc 1 FAIL naming the red
@@ -828,8 +830,7 @@ def _ticket_window_focales_gate(
     result_rc = 2
     result_lines: list[str] = []
     try:
-        env = dict(os.environ)
-        env.pop("AGENT_PROJECT_ROOT", None)
+        env = focal_gate_env(tmp_path)
         with contextlib.redirect_stdout(sys.stderr):
             result = derive_and_run_ticket_focales(
                 tmp_path,

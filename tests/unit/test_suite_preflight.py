@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -1342,12 +1343,15 @@ def test_a05_e0cd26a2_included_case_depends_on_the_new_non_py_source(
 
     # The control measures only the non-Python source.  This test file may
     # itself be part of the diff after WOT-2026-531 added tests/test_guard_paths.py;
-    # exclude it so the ordinary changed-test source cannot mask the control.
+    # exclude it and .agent Python sources so ordinary diff/importer sources
+    # cannot mask the control.
     test_file = nodeid.split("::", 1)[0]
     changed = [
         path
         for path in _git(root, "diff", "--name-only", f"{sha}..HEAD").splitlines()
-        if path and path != test_file
+        if path
+        and path != test_file
+        and not (path.startswith(".agent/") and path.endswith(".py"))
     ]
     monkeypatch.setattr(sp, "find_runtime_text_consumers", lambda *a, **k: [])
     report = sp.run_preflight(
@@ -2048,3 +2052,176 @@ def test_428a_turn_wraps_execution(tmp_path, monkeypatch):
     result = sp.derive_and_run_ticket_focales(tmp_path, [], [], turn=lambda: Turn())
     assert events == ["entra", "ejecuta", "sale"]
     assert result["status"] == "green"
+
+
+@pytest.mark.parametrize(
+    "import_line", ["import toy_mod", "from runtime_x import toy_mod"]
+)
+def test_428c_agent_module_importers_are_derived(
+    tmp_path: Path, import_line: str
+) -> None:
+    """Derive tests importing an ``.agent`` module through either alias.
+
+    Before: a toy Git repository tracks one module under ``.agent`` and one
+        test containing the parametrized absolute import form.
+    During: run the production static-importer selector against that module.
+    After: return exactly the tracked test path for both supported aliases.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    module = repo / ".agent" / "runtime_x" / "toy_mod.py"
+    test_file = repo / "tests" / "unit" / "test_x.py"
+    module.parent.mkdir(parents=True)
+    test_file.parent.mkdir(parents=True)
+    module.write_text("VALUE = 1\n", encoding="ascii")
+    test_file.write_text(
+        f"{import_line}\n\ndef test_x():\n    assert True\n", encoding="ascii"
+    )
+    _init_fixture_git(repo, ".agent/runtime_x/toy_mod.py", "tests/unit/test_x.py")
+
+    assert sp.find_static_importers(repo, [".agent/runtime_x/toy_mod.py"]) == [
+        "tests/unit/test_x.py"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("scripts/flight/x.py", {"scripts.flight.x", "flight.x", "x"}),
+        ("bus/supervisor.py", {"bus.supervisor"}),
+        ("lib/calc.py", {"lib.calc"}),
+        (".agent/a/b.py", {".agent.a.b", "a.b", "b"}),
+    ],
+)
+def test_428c_variants_outside_agent_are_unchanged(
+    path: str, expected: set[str]
+) -> None:
+    """Keep existing module variants and add only the ``.agent`` aliases.
+
+    Before: ``path`` is one of the source paths covered by the selector.
+    During: derive variants with the production helper.
+    After: the exact expected set is returned, including no extra aliases.
+    """
+    assert sp._module_variants(path) == expected
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "AGENT_PROJECT_ROOT",
+        "PYTHONUTF8",
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ],
+)
+def test_428c_focal_gate_env_removes_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Remove each project or pytest selection variable from the gate env.
+
+    Before: one forbidden variable is present in the process environment.
+    During: build the focal-gate environment for a temporary resultant tree.
+    After: the selected variable is absent from the returned child mapping.
+    """
+    monkeypatch.setenv(name, "contaminante")
+
+    assert name not in sp.focal_gate_env(tmp_path)
+
+
+def test_428c_focal_gate_env_removes_repository_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Remove Git repository identity redirection from the gate environment.
+
+    Before: ``GIT_DIR`` points at an unrelated repository.
+    During: build the sanitized focal-gate environment.
+    After: the returned environment cannot redirect Git through ``GIT_DIR``.
+    """
+    monkeypatch.setenv("GIT_DIR", "unrelated.git")
+
+    assert "GIT_DIR" not in sp.focal_gate_env(tmp_path)
+
+
+def test_428c_focal_gate_env_keeps_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserve unrelated variables and the prior Python path segment.
+
+    Before: an unrelated variable and a prior ``PYTHONPATH`` are present.
+    During: build the focal-gate environment for the temporary tree.
+    After: both values remain available and the source process environment is
+        unchanged.
+    """
+    previous = "prior/python"
+    monkeypatch.setenv("WOT428C_KEEP", "yes")
+    monkeypatch.setenv("PYTHONPATH", previous)
+
+    result = sp.focal_gate_env(tmp_path)
+
+    assert result["WOT428C_KEEP"] == "yes"
+    assert previous in result["PYTHONPATH"].split(os.pathsep)
+    assert os.environ["PYTHONPATH"] == previous
+
+
+@pytest.mark.parametrize("previous", [None, "prior/python"])
+def test_428c_focal_gate_env_puts_tree_agent_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous: str | None
+) -> None:
+    """Prepend the tested tree's ``.agent`` directory to ``PYTHONPATH``.
+
+    Before: the process has either no prior Python path or one prior segment.
+    During: build the gate environment for a tree distinct from the process
+        working directory.
+    After: the first segment is exactly ``tree/.agent`` and an absent prior
+        path produces no trailing separator.
+    """
+    tree = tmp_path / "resultant-tree"
+    if previous is None:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONPATH", previous)
+
+    result = sp.focal_gate_env(tree)
+
+    assert result["PYTHONPATH"].split(os.pathsep)[0] == str(tree / ".agent")
+    if previous is None:
+        assert result["PYTHONPATH"] == str(tree / ".agent")
+
+
+def test_428c_direct_cli_still_starts(tmp_path: Path) -> None:
+    """Keep the direct suite-preflight script invocation operational.
+
+    Before: a disposable Git repository contains one committed fixture file.
+    During: invoke the production script directly with ``--no-run`` and no
+        inherited ``PYTHONPATH``.
+    After: the command exits successfully and writes the requested report.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("fixture\n", encoding="ascii")
+    _init_fixture_git(repo, "README.md")
+    output = tmp_path / "salida.json"
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(PROJECT_ROOT / "scripts" / "flight" / "suite_preflight.py"),
+            "--preflight",
+            "--no-run",
+            "--project-root",
+            str(repo),
+            "--output",
+            str(output),
+        ],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output.exists()

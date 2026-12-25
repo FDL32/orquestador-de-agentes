@@ -20,6 +20,11 @@ from pathlib import Path
 import yaml
 
 
+_MOTOR_ROOT = Path(__file__).resolve().parents[2]
+if str(_MOTOR_ROOT) not in sys.path:
+    sys.path.insert(0, str(_MOTOR_ROOT))
+
+
 SCHEMA_VERSION = 1
 CMDLINE_BUDGET = 28000
 DEFAULT_HISTORY = Path(".agent/runtime/pytest-safe/run_history.jsonl")
@@ -233,7 +238,8 @@ def _module_variants(relative_path: str) -> set[str]:
     """Return import names that can statically refer to one source file.
 
     Before: ``relative_path`` is a Python source path from the Git diff.
-    During: derive package-qualified and script-directory-qualified names.
+    During: derive package-qualified names, plus script-directory or ``.agent``
+        compatibility names.
     After: return a finite set used only for exact AST import-token matching.
     """
     path = _normalise_path(relative_path)
@@ -242,6 +248,9 @@ def _module_variants(relative_path: str) -> set[str]:
     parts = path[:-3].split("/")
     variants = {".".join(parts)}
     if parts and parts[0] == "scripts":
+        variants.add(".".join(parts[1:]))
+        variants.add(parts[-1])
+    if parts and parts[0] == ".agent":
         variants.add(".".join(parts[1:]))
         variants.add(parts[-1])
     return {variant for variant in variants if variant}
@@ -648,13 +657,15 @@ def _diff_files(
     """Return changed paths in the explicit ``base..head`` range.
 
     Before: ``base`` and ``head_ref`` are Git revisions in the same repository.
-    During: query names only with a read-only diff and normalize paths.
+    During: query names only with a read-only diff, disable rename folding so
+        old and new names remain visible, and normalize paths.
     After: return sorted unique changed paths selected by ``diff_filter``.
     """
     output = _run_git(
         project_root,
         "diff",
         "--name-only",
+        "--no-renames",
         f"--diff-filter={diff_filter}",
         base,
         head_ref,
@@ -980,7 +991,9 @@ def derive_and_run_ticket_focales(
         also unions for its own informational gate.
     During: unions ``_source_diff``, ``_source_importers``,
         ``_source_non_py_consumers`` and ``_source_producer_citations`` without
-        reimplementing their detection; only the producer-citations source can
+        reimplementing their detection; deleted names join the importer and
+        non-Python consumer sources but never the diff source; only the
+        producer-citations source can
         report a genuine read failure (``status == "partial"`` there means the
         registry is unreadable, unlike the benign "no match" ``"partial"`` the
         other three sources report). A genuine read failure is fail-closed
@@ -996,8 +1009,9 @@ def derive_and_run_ticket_focales(
         on execution, an ``"execution"`` key carries its full result.
     """
     diff_source = _source_diff(changed_files, project_root)
-    importers = _source_importers(changed_files, project_root)
-    non_py_consumers = _source_non_py_consumers(changed_files, project_root)
+    source_files = sorted(set(changed_files) | set(deleted_files))
+    importers = _source_importers(source_files, project_root)
+    non_py_consumers = _source_non_py_consumers(source_files, project_root)
     producer_citations = _source_producer_citations(
         changed_files, deleted_files, project_root
     )
@@ -1052,6 +1066,40 @@ def derive_and_run_ticket_focales(
         "sources": sources,
         "execution": execution,
     }
+
+
+def focal_gate_env(tree: Path) -> dict[str, str]:
+    """Build the hermetic environment used by the derived focal gate.
+
+    Before: ``tree`` is the resultant repository tree that the focal tests will
+        execute, and the current process environment may contain project or
+        pytest control variables.
+    During: copy the Git-sanitized environment, remove only the five variables
+        that can redirect project or pytest selection, and prepend ``tree/.agent``
+        to ``PYTHONPATH``.
+    After: return a new environment mapping without mutating ``os.environ``;
+        unrelated variables, including temporary and WOT coordination names,
+        remain available to child processes.
+    """
+    from scripts.prefix_resolver import _git_env_without_repo_identity
+
+    environment = _git_env_without_repo_identity()
+    for name in (
+        "AGENT_PROJECT_ROOT",
+        "PYTHONUTF8",
+        "PYTEST_ADDOPTS",
+        "PYTEST_PLUGINS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ):
+        environment.pop(name, None)
+    agent_path = str(tree / ".agent")
+    previous_pythonpath = environment.get("PYTHONPATH", "")
+    environment["PYTHONPATH"] = (
+        f"{agent_path}{os.pathsep}{previous_pythonpath}"
+        if previous_pythonpath
+        else agent_path
+    )
+    return environment
 
 
 def _write_report(report: dict, output_path: Path) -> None:

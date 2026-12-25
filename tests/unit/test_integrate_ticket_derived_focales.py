@@ -47,6 +47,7 @@ from tests.unit.test_integrate_ticket import (  # noqa: E402
     _git,
     _non_ff_world,
     _write_default_gitleaks_config,
+    _write_family_evidence,
 )
 
 
@@ -198,6 +199,37 @@ def _candidate_test(content: str | None = None):
     """Return the standard green test-file candidate change for D3."""
     body = content or "def test_sentinel():\n    assert True\n"
     return ("tests/unit/test_diff_428a.py", body, f"{TICKET}: test nuevo verde")
+
+
+def _world_after_file_change(
+    tmp_path: Path,
+    *,
+    extra_base_files: dict[str, str],
+    old_path: str,
+    new_path: str | None = None,
+) -> object:
+    """Create a non-fast-forward fixture and commit a delete or rename.
+
+    Before: the base fixture tracks ``extra_base_files`` and the candidate has
+        the ordinary two ticket commits with family evidence for its tip.
+    During: delete ``old_path`` or move it to ``new_path`` in the candidate,
+        commit with the ticket subject, and refresh evidence for that tip.
+    After: return the fixture world with ``tip`` set to the history-changing
+        candidate commit and the motor branch untouched.
+    """
+    world = _non_ff_world(tmp_path, extra_base_files=extra_base_files)
+    if new_path is None:
+        _git(world.cand, "rm", "--", old_path)
+    else:
+        _git(world.cand, "mv", "--", old_path, new_path)
+    _git(world.cand, "commit", "-q", "-m", f"{TICKET}: cambia {old_path}")
+    world.tip = _git(world.cand, "rev-parse", "HEAD")
+    _write_family_evidence(
+        world.destino,
+        world.tip,
+        [("nan_api", "deepseek-v4-flash"), ("kilo", "nan/glm5.3-flash")],
+    )
+    return world
 
 
 def _assert_only_fixture_worktrees(repo: Path) -> None:
@@ -1240,3 +1272,189 @@ def test_i21_cli_first_stdout_line_is_contract_after_waiting(tmp_path):
             process.wait()
         out_handle.close()
         err_handle.close()
+
+
+def test_428c_deleted_module_blocks_integration(tmp_path: Path) -> None:
+    """Derive an importer when its imported module is deleted.
+
+    Before: a green test imports ``lib.calc`` from a committed base module.
+    During: delete that module in the candidate and run the integration gate.
+    After: integration is blocked, the importer is named, and motor HEAD is
+        unchanged.
+    """
+    world = _world_after_file_change(
+        tmp_path,
+        extra_base_files={
+            "lib/calc.py": "def doble(x):\n    return x * 2\n",
+            "tests/unit/test_deleted_module_428c.py": (
+                "from lib.calc import doble\n\n\n"
+                "def test_doble():\n    assert doble(2) == 4\n"
+            ),
+        },
+        old_path="lib/calc.py",
+    )
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+
+    assert rc == 1, lines
+    assert any(
+        "tests/unit/test_deleted_module_428c.py::test_doble" in line for line in lines
+    )
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428c_renamed_module_old_name_blocks_integration(tmp_path: Path) -> None:
+    """Keep the old importer visible when Git would otherwise fold a rename.
+
+    Before: a green test imports the original ``lib.calc`` module.
+    During: enable Git rename detection and rename the module in the candidate.
+    After: the old name still derives the importer, which blocks integration
+        and leaves motor HEAD unchanged.
+    """
+    world = _world_after_file_change(
+        tmp_path,
+        extra_base_files={
+            "lib/calc.py": "def doble(x):\n    return x * 2\n",
+            "tests/unit/test_renamed_module_428c.py": (
+                "from lib.calc import doble\n\n\n"
+                "def test_doble():\n    assert doble(2) == 4\n"
+            ),
+        },
+        old_path="lib/calc.py",
+        new_path="lib/calc_nuevo.py",
+    )
+    _git(world.motor, "config", "diff.renames", "true")
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+
+    assert rc == 1, lines
+    assert any(
+        "tests/unit/test_renamed_module_428c.py::test_doble" in line for line in lines
+    )
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428c_deleted_agent_data_file_derives_its_consumer(tmp_path: Path) -> None:
+    """Derive a textual consumer when an ``.agent`` data file is deleted.
+
+    Before: a committed test names and checks a JSON file under ``.agent``.
+    During: delete that JSON file in the candidate and run integration.
+    After: the consumer is selected and its missing-file failure blocks the
+        integration without changing motor HEAD.
+    """
+    world = _world_after_file_change(
+        tmp_path,
+        extra_base_files={
+            ".agent/config/datos_428c.json": '{"ok": true}\n',
+            "tests/unit/test_deleted_agent_data_428c.py": (
+                "from pathlib import Path\n\n\n"
+                "def test_agent_data_exists():\n"
+                "    path = Path(__file__).parents[2] / '.agent' / 'config' / "
+                "'datos_428c.json'\n"
+                "    assert path.exists()\n"
+            ),
+        },
+        old_path=".agent/config/datos_428c.json",
+    )
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+
+    assert rc == 1, lines
+    assert any(
+        "tests/unit/test_deleted_agent_data_428c.py::test_agent_data_exists" in line
+        for line in lines
+    )
+    _assert_nothing_integrated(world, head_before)
+
+
+def test_428c_deleted_test_file_is_not_run(tmp_path: Path) -> None:
+    """Exclude a deleted test from the derived focal execution.
+
+    Before: the base tree tracks a green test named ``test_doomed_428c``.
+    During: delete that test file in the candidate and run the integration gate.
+    After: integration succeeds without naming or executing the deleted test.
+    """
+    world = _world_after_file_change(
+        tmp_path,
+        extra_base_files={
+            "tests/unit/test_doomed_428c.py": (
+                "def test_doomed_428c():\n    assert True\n"
+            )
+        },
+        old_path="tests/unit/test_doomed_428c.py",
+    )
+
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+
+    assert rc == 0, lines
+    assert all("test_doomed_428c" not in line for line in lines)
+
+
+def test_428c_child_process_sees_agent_modules(tmp_path: Path) -> None:
+    """Expose the resultant tree's ``.agent`` modules to focal child processes.
+
+    Before: the candidate tree contains a module directly under ``.agent``.
+    During: run a changed test that imports that module in a subprocess.
+    After: the real derived focal runs green and names the test in its output.
+    """
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={".agent/mod_hijo_428c.py": "VALUE = 1\n"},
+        candidate_change=(
+            "tests/unit/test_child_agent_428c.py",
+            (
+                "import subprocess\nimport sys\n\n\n"
+                "def test_child_sees_agent_module():\n"
+                "    result = subprocess.run([sys.executable, '-c', "
+                "'import mod_hijo_428c'], capture_output=True, text=True)\n"
+                "    assert result.returncode == 0, result.stderr\n"
+            ),
+            f"{TICKET}: comprueba modulo hijo de agent",
+        ),
+    )
+
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+
+    assert rc == 0, lines
+    assert any(
+        "tests/unit/test_child_agent_428c.py::test_child_sees_agent_module" in line
+        for line in lines
+    )
+
+
+def test_428c_gate_uses_the_clean_environment(tmp_path: Path, monkeypatch) -> None:
+    """Strip pytest controls and target the resultant tree before focal runs.
+
+    Before: ``PYTEST_ADDOPTS`` requests a selection unrelated to the candidate.
+    During: replace only the focal runner with a capture of its root and
+        environment that returns green.
+    After: integration succeeds, the environment has no ``PYTEST_ADDOPTS``
+        entry, and its first Python path segment is the temporary tree's
+        ``.agent`` directory rather than the motor.
+    """
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k nada_428c")
+    captured_root = None
+    captured_env: dict[str, str] = {}
+
+    def _capture(root, _candidates, **kwargs):
+        nonlocal captured_root
+        captured_root = root
+        captured_env.update(kwargs["env"])
+        return {"status": "green", "first_red": None}
+
+    monkeypatch.setattr(sp, "_run_candidates", _capture)
+    world = _non_ff_world(tmp_path, candidate_change=_candidate_test())
+
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+
+    assert rc == 0, lines
+    assert captured_root is not None
+    assert captured_root != world.motor
+    assert captured_env
+    assert captured_env["PYTHONPATH"].split(os.pathsep)[0] == str(
+        captured_root / ".agent"
+    )
+    assert "PYTEST_ADDOPTS" not in captured_env
