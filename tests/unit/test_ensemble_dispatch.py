@@ -8096,6 +8096,388 @@ def test_088d_tests_viven_antes_del_marcador_025z():
     assert late_tests == []
 
 
+def _210c_agent_config(tmp_path: Path) -> dict:
+    """Build the minimal agent profile used by the WOT-2026-210c tests."""
+    config = _config()
+    config["backends"]["fake"].update(
+        {
+            "executable": "fake-cli",
+            "readonly_agent": "auditor",
+            "repo_root": str(tmp_path),
+        }
+    )
+    config["ensemble_profiles"]["p_chal"].update(
+        {
+            "channel": "agent",
+            "lens_class": "texto",
+            "readonly_agent": "auditor",
+            "write": False,
+        }
+    )
+    config["ensemble_profiles"]["p_chal"].pop("model", None)
+    return config
+
+
+def _210c_patch_subprocess(  # noqa: C901 - dispatches explicit subprocess doubles
+    monkeypatch, outcomes, stderr_values=None
+):
+    """Patch both subprocess entry points and return call records."""
+    from types import SimpleNamespace
+
+    list_calls = []
+    popen_calls = []
+    stderr_values = list(stderr_values or [""])
+
+    def fake_run(command, **kwargs):
+        if command[1:] == ["--version"]:
+            return SimpleNamespace(returncode=0, stdout="fake 1.0", stderr="")
+        if command[1:] != ["agent", "list"]:
+            raise AssertionError(f"unexpected subprocess.run command: {command}")
+        index = len(list_calls)
+        list_calls.append({"command": command, "kwargs": kwargs})
+        if index >= len(outcomes):
+            raise AssertionError("agent list called more than the allowed attempts")
+        outcome = outcomes[index]
+        detail = stderr_values[min(index, len(stderr_values) - 1)]
+        if outcome == "timeout":
+            raise ed.subprocess.TimeoutExpired(
+                command, ed._AGENT_LIST_TIMEOUT_S, stderr=detail
+            )
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if outcome == "missing":
+            return SimpleNamespace(
+                returncode=0, stdout="other (primary)\n", stderr=detail
+            )
+        if outcome == "ok":
+            return SimpleNamespace(
+                returncode=0, stdout="auditor (primary)\n", stderr=detail
+            )
+        return SimpleNamespace(returncode=outcome, stdout="", stderr=detail)
+
+    class FakePopen:
+        pid = 210
+        returncode = 0
+
+        def __init__(self, command, *args, **kwargs):
+            popen_calls.append({"command": command, "args": args, "kwargs": kwargs})
+
+        def communicate(self, input=None, timeout=None):
+            return "respuesta", ""
+
+    monkeypatch.setattr(ed.subprocess, "run", fake_run)
+    monkeypatch.setattr(ed.subprocess, "Popen", FakePopen)
+    return list_calls, popen_calls
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "timeout",
+        1,
+        FileNotFoundError("fake cli ausente"),
+        "missing",
+    ],
+)
+def test_210c_no_launch_without_confirmed_agent(monkeypatch, tmp_path, outcome) -> None:
+    """Before: one of four agent-list failures is selected.
+
+    During: exercise the transport preflight with the selected failure.
+    After: the transport blocks before Popen for every case.
+    """
+    _, popen_calls = _210c_patch_subprocess(monkeypatch, [outcome, outcome])
+    config = _210c_agent_config(tmp_path)
+
+    with pytest.raises(ed.AgentCheckError):
+        ed._transport_agent(
+            config["ensemble_profiles"]["p_chal"],
+            config["backends"]["fake"],
+            [{"role": "user", "content": "audita"}],
+            timeout=10,
+        )
+
+    assert popen_calls == []
+
+
+@pytest.mark.parametrize("outcome", ["timeout", 1])
+def test_210c_transient_failure_is_retried_once(monkeypatch, tmp_path, outcome) -> None:
+    """Before: the first agent-list attempt fails transiently.
+
+    During: the second attempt reports the requested agent.
+    After: exactly two list calls share cwd and the lens reaches Popen.
+    """
+    list_calls, popen_calls = _210c_patch_subprocess(monkeypatch, [outcome, "ok"])
+    config = _210c_agent_config(tmp_path)
+
+    ed._transport_agent(
+        config["ensemble_profiles"]["p_chal"],
+        config["backends"]["fake"],
+        [{"role": "user", "content": "audita"}],
+        timeout=10,
+    )
+
+    assert len(list_calls) == 2
+    assert [call["kwargs"]["cwd"] for call in list_calls] == [
+        str(tmp_path),
+        str(tmp_path),
+    ]
+    assert len(popen_calls) == 1
+
+
+@pytest.mark.parametrize("outcome", ["timeout", 1])
+def test_210c_never_more_than_two_attempts(monkeypatch, tmp_path, outcome) -> None:
+    """Before: every permitted agent-list attempt fails.
+
+    During: install only two outcomes so a third call would assert.
+    After: two calls produce AgentCheckError and no third attempt is made.
+    """
+    list_calls, _ = _210c_patch_subprocess(monkeypatch, [outcome, outcome])
+    config = _210c_agent_config(tmp_path)
+
+    with pytest.raises(ed.AgentCheckError):
+        ed._transport_agent(
+            config["ensemble_profiles"]["p_chal"],
+            config["backends"]["fake"],
+            [{"role": "user", "content": "audita"}],
+            timeout=10,
+        )
+
+    assert len(list_calls) == 2
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "missing",
+        FileNotFoundError("fake cli ausente"),
+        OSError("permiso denegado"),
+        RuntimeError("fallo inesperado"),
+    ],
+)
+def test_210c_no_retry_when_not_transient(monkeypatch, tmp_path, outcome) -> None:
+    """Before: the first result is non-transient or lists no agent.
+
+    During: call the helper with one available subprocess outcome.
+    After: one call returns a blocking reason without retrying.
+    """
+    list_calls, _ = _210c_patch_subprocess(monkeypatch, [outcome])
+    reason = ed._agent_missing_reason("fake-cli", str(tmp_path), "auditor")
+
+    assert len(list_calls) == 1
+    assert reason is not None
+
+
+def test_210c_timeout_per_attempt_is_named_constant(monkeypatch, tmp_path) -> None:
+    """Before: the helper has a timeout constant for agent listing.
+
+    During: make both permitted attempts time out and inspect their kwargs.
+    After: each subprocess call uses the named constant and the limit is ample.
+    """
+    list_calls, _ = _210c_patch_subprocess(monkeypatch, ["timeout", "timeout"])
+
+    with pytest.raises(ed.AgentCheckError):
+        ed._transport_agent(
+            {"write": False},
+            {
+                "executable": "fake-cli",
+                "readonly_agent": "auditor",
+                "repo_root": str(tmp_path),
+            },
+            [{"role": "user", "content": "audita"}],
+            timeout=10,
+        )
+
+    assert ed._AGENT_LIST_TIMEOUT_S >= 90
+    assert [call["kwargs"]["timeout"] for call in list_calls] == [
+        ed._AGENT_LIST_TIMEOUT_S,
+        ed._AGENT_LIST_TIMEOUT_S,
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["timeout", 1, "missing", "file-missing"])
+def test_210c_agent_check_failure_has_its_own_label(
+    monkeypatch, tmp_path, outcome
+) -> None:
+    """Before: an agent-backed round fails during read-only confirmation.
+
+    During: run the real transport path without injecting a transport.
+    After: one no-aportacion row uses the type-specific agent label.
+    """
+    if outcome == "file-missing":
+        subprocess_outcomes = [FileNotFoundError("fake cli ausente")]
+    elif outcome == "timeout":
+        subprocess_outcomes = ["timeout", "timeout"]
+    elif outcome == 1:
+        subprocess_outcomes = [1, 1]
+    else:
+        subprocess_outcomes = ["missing"]
+    _, popen_calls = _210c_patch_subprocess(monkeypatch, subprocess_outcomes)
+    config = _210c_agent_config(tmp_path)
+
+    with pytest.raises(ed.AgentCheckError):
+        ed.run_loop_round(
+            "p_chal",
+            "material",
+            config=config,
+            project_root=tmp_path,
+            ticket="WOT-TEST-210C",
+            task_type="prose",
+            rol="challenger",
+            phase="challenge-fanout",
+            loop_id="L210C",
+            backend_key="BA11",
+            sensitivity="public",
+        )
+
+    rows = _rows(tmp_path)
+    assert len(rows) == 1
+    assert rows[0]["outcome"] == "no-aportacion"
+    assert rows[0]["failure_mode"].startswith("agent_check_failed: ")
+    assert popen_calls == []
+
+
+@pytest.mark.parametrize("mode", ["timeout-bytes", "timeout-text", "rc"])
+def test_210c_cause_fits_and_is_redacted(monkeypatch, tmp_path, mode) -> None:
+    """Before: stderr contains a long prefix, a secret, and fake user paths.
+
+    During: record a timeout or rc failure through run_loop_round.
+    After: the 300-character scorecard cause keeps its cause and safe tail.
+    """
+    repo_root = "C:\\Users\\usuarioficticio\\repo-" + "x" * 170
+    secret = "sk-" + "x" * 24
+    simple_path = "C:\\Users\\usuarioficticio\\a.js"
+    doubled_path = "C:\\\\Users\\\\usuarioficticio\\\\b.js"
+    stderr = "prefix-" * 80 + " " + simple_path + " " + doubled_path
+    stderr += " " + secret + " final-fragment-210c"
+    stderr_tail = stderr[-ed._AGENT_LIST_STDERR_CHARS :]
+    assert secret in stderr_tail
+    assert simple_path in stderr_tail
+    assert doubled_path in stderr_tail
+    if mode.startswith("timeout"):
+        outcomes = ["timeout", "timeout"]
+        stderr_values = [
+            stderr.encode("utf-8") if mode == "timeout-bytes" else stderr,
+        ]
+    else:
+        outcomes = [1, 1]
+        stderr_values = [stderr]
+    _210c_patch_subprocess(monkeypatch, outcomes, stderr_values)
+    config = _210c_agent_config(tmp_path)
+    config["backends"]["fake"]["repo_root"] = repo_root
+
+    with pytest.raises(ed.AgentCheckError):
+        ed.run_loop_round(
+            "p_chal",
+            "material",
+            config=config,
+            project_root=tmp_path,
+            ticket="WOT-TEST-210C-REDACT",
+            task_type="prose",
+            rol="challenger",
+            phase="challenge-fanout",
+            loop_id="L210C-REDACT",
+            backend_key="BA11",
+            sensitivity="public",
+        )
+
+    failure_mode = _rows(tmp_path)[0]["failure_mode"]
+    assert len(failure_mode) <= 300
+    assert "tiempo agotado" in failure_mode or "rc=1" in failure_mode
+    assert "final-fragment-210c" in failure_mode
+    assert secret not in failure_mode
+    assert "usuarioficticio" not in failure_mode
+
+
+def test_210c_secret_cut_by_the_tail_stays_hidden(monkeypatch, tmp_path) -> None:
+    """Before: a secret crosses the raw last-150-character boundary.
+
+    During: redact the complete stderr before applying the bounded tail.
+    After: neither the key nor its visible tail leaks into the reason.
+    """
+    secret = "sk-" + "x" * 24
+    stderr = "a" * 40 + " " + secret + " " + "b" * 131
+    assert stderr[-150:].startswith("x")
+    assert secret[9:] in stderr[-150:]
+    _210c_patch_subprocess(monkeypatch, ["timeout", "timeout"], [stderr, stderr])
+
+    reason = ed._agent_missing_reason("fake-cli", str(tmp_path), "auditor")
+
+    assert reason is not None
+    assert "sk-" not in reason
+    assert "x" * 10 not in reason
+
+
+def test_210c_timeout_row_is_not_counted_as_hang(monkeypatch, tmp_path) -> None:
+    """Before: read-only confirmation times out twice.
+
+    During: register the blocked round through run_loop_round.
+    After: reliability classifies the row as other, not as a backend hang.
+    """
+    _210c_patch_subprocess(monkeypatch, ["timeout", "timeout"])
+    config = _210c_agent_config(tmp_path)
+
+    with pytest.raises(ed.AgentCheckError):
+        ed.run_loop_round(
+            "p_chal",
+            "material",
+            config=config,
+            project_root=tmp_path,
+            ticket="WOT-TEST-210C-TIMEOUT",
+            task_type="prose",
+            rol="challenger",
+            phase="challenge-fanout",
+            loop_id="L210C-TIMEOUT",
+            backend_key="BA11",
+            sensitivity="public",
+        )
+
+    assert cle._reliability_category(_rows(tmp_path)[0]) == "otras"
+
+
+def test_210c_cli_and_smoke_behave_as_before(monkeypatch, tmp_path, capsys) -> None:
+    """Before: AgentCheckError is a specialized DispatchBlockedError.
+
+    During: exercise the CLI branch and the smoke branch independently.
+    After: CLI keeps blocked rc 1 while smoke propagates without a row.
+    """
+    _210c_patch_subprocess(monkeypatch, [FileNotFoundError("fake cli ausente")])
+    monkeypatch.setattr(ed, "load_motor_config", lambda: _config())
+    monkeypatch.setattr(
+        ed,
+        "_cmd_run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            ed.AgentCheckError("agent list: fallo de comprobacion")
+        ),
+    )
+    payload_file = tmp_path / "payload.txt"
+    payload_file.write_text("material", encoding="utf-8")
+    rc = ed.main(
+        [
+            "run",
+            "--pipeline",
+            "pipe",
+            "--ticket",
+            "WOT-TEST-210C-CLI",
+            "--task-type",
+            "audit",
+            "--payload-file",
+            str(payload_file),
+            "--data-sensitivity",
+            "public",
+            "--project-root",
+            str(tmp_path),
+        ]
+    )
+    assert rc == 1
+    assert "[BLOCKED]" in capsys.readouterr().err
+
+    config = _210c_agent_config(tmp_path)
+    _210c_patch_subprocess(monkeypatch, [FileNotFoundError("fake cli ausente")])
+    with pytest.raises(ed.DispatchBlockedError):
+        ed.smoke_profile("p_chal", config=config, project_root=tmp_path)
+    assert not (tmp_path / ed.SCORECARD_REL).exists()
+
+
 _WOT_025Z_SECTION_MARKER = "# === WOT-2026-025z substantive tests start ==="
 
 _NAN_MODELS = {

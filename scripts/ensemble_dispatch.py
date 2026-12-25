@@ -1067,6 +1067,14 @@ class DispatchBlockedError(RuntimeError):
     """El privacy_preflight bloqueo el envio (fail-closed)."""
 
 
+class AgentCheckError(DispatchBlockedError):
+    """No se pudo confirmar el agente read-only.
+
+    Es SUBCLASE a proposito: el CLI (`[BLOCKED]`, rc 1), `smoke` y quien
+    capture `DispatchBlockedError` siguen igual.
+    """
+
+
 def load_motor_config() -> dict:
     """Config del MOTOR, motor-explicita (M9): ignora AGENT_PROJECT_ROOT."""
     return load_agents_config(project_root=MOTOR_ROOT)
@@ -2587,44 +2595,118 @@ def _render_readonly_agent_flag(profile: dict, backend_cfg: dict) -> list[str]:
     return ["--agent", agent_name]
 
 
+# La primera llamada en una carpeta nueva instala dependencias de `.opencode/`
+# (17-26 s en frio, medido el 2026-12-24); las lentes verificadoras corren
+# siempre en una carpeta nueva y la maquina suele ir cargada. Con 30 s se
+# perdieron rondas y el reintento inmediato tampoco pasaba. Dos intentos
+# acotan la comprobacion a 240 s.
+_AGENT_LIST_TIMEOUT_S = 120
+_AGENT_LIST_STDERR_CHARS = 150
+
+
+def _redact_agent_check_text(text: str) -> str:
+    """Redact a complete agent-check message.
+
+    Before: `text` is the complete reason, including paths and diagnostics.
+    During: apply payload redaction and the bus redactor in that order.
+    After: return the same reason with secrets and user names redacted.
+    """
+    from bus.payload_redaction import redact_payload_text
+
+    return redact(redact_payload_text(text))
+
+
+def _agent_list_stderr(value: str | bytes | None) -> str:
+    """Normalize, redact, and bound stderr from an agent-list attempt.
+
+    Before: `value` is stderr as text, bytes, or None.
+    During: normalize slashes, redact the complete value, then tail it.
+    After: return at most `_AGENT_LIST_STDERR_CHARS` single-line characters.
+    """
+    from bus.payload_redaction import redact_payload_text
+
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        value = value.decode(errors="replace")
+    value = value.replace("\\\\", "\\")
+    value = redact_payload_text(value)
+    value = _stderr_tail(value)
+    value = value[-_AGENT_LIST_STDERR_CHARS:]
+    return re.sub(r"[\r\n\t]", " ", value)
+
+
+def _agent_list_exception_text(exc: Exception) -> str:
+    """Normalize backslashes in an agent-list execution exception.
+
+    Before: `exc` is the exception raised by the CLI invocation.
+    During: convert escaped double backslashes to single backslashes.
+    After: return exception text suitable for redaction and diagnostics.
+    """
+    return str(exc).replace("\\\\", "\\")
+
+
 def _agent_missing_reason(executable: str, cwd: str, agent: str) -> str | None:
     """Comprueba que el agente read-only existe desde el cwd final.
 
     Before: `executable` es el CLI del backend, `cwd` la raíz efectiva de la
         lente y `agent` el nombre explícito que se pasará a `run`.
-    During: ejecuta únicamente `<executable> agent list` con el mismo cwd,
-        captura stdout y exige que el primer token de una línea no vacía sea
-        el agente solicitado. Cualquier error es fail-closed.
+    During: ejecuta hasta dos veces `<executable> agent list` con el mismo
+        cwd, reintentando solo timeout o rc distinto de cero; captura stdout
+        y exige que el primer token de una línea no vacía sea el agente
+        solicitado. Cualquier error es fail-closed.
     After: devuelve `None` si el agente aparece; en otro caso devuelve una
-        razón legible que identifica agente y cwd.
+        razon legible y completamente redactada que identifica agente y cwd.
     """
-    try:
-        proc = subprocess.run(
-            [executable, "agent", "list"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            shell=False,
-            check=False,
-        )
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired) as exc:
-        return f"no se pudo listar el agente '{agent}' desde cwd={cwd}: {exc}"
-    except Exception as exc:
-        return f"no se pudo listar el agente '{agent}' desde cwd={cwd}: {exc}"
-    if proc.returncode != 0:
-        return (
-            f"`{executable} agent list` rc={proc.returncode} no pudo resolver "
-            f"el agente '{agent}' desde cwd={cwd}"
-        )
-    names = {
-        line.strip().split(maxsplit=1)[0]
-        for line in (proc.stdout or "").splitlines()
-        if line.strip()
-    }
-    if agent not in names:
-        return f"el agente '{agent}' no aparece desde cwd={cwd}"
-    return None
+
+    failure_cause = f"tiempo agotado tras {_AGENT_LIST_TIMEOUT_S}s"
+    failure_stderr: str | bytes | None = None
+
+    for _attempt in range(2):
+        try:
+            proc = subprocess.run(
+                [executable, "agent", "list"],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=_AGENT_LIST_TIMEOUT_S,
+                shell=False,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            failure_cause = f"tiempo agotado tras {_AGENT_LIST_TIMEOUT_S}s"
+            failure_stderr = exc.stderr
+            continue
+        except Exception as exc:
+            reason = (
+                f"agent list: {type(exc).__name__}: "
+                f"{_agent_list_exception_text(exc)}; "
+                f"agente '{agent}' desde cwd={cwd}"
+            )
+            return _redact_agent_check_text(reason)
+
+        if proc.returncode != 0:
+            failure_cause = f"rc={proc.returncode}"
+            failure_stderr = proc.stderr
+            continue
+
+        names = {
+            line.strip().split(maxsplit=1)[0]
+            for line in (proc.stdout or "").splitlines()
+            if line.strip()
+        }
+        if agent not in names:
+            return _redact_agent_check_text(
+                f"el agente '{agent}' no aparece desde cwd={cwd}"
+            )
+        return None
+
+    reason = (
+        f"agent list: {failure_cause}; 2 intentos; "
+        f"stderr={_agent_list_stderr(failure_stderr)}; agente '{agent}' "
+        f"desde cwd={cwd}"
+    )
+    return _redact_agent_check_text(reason)
 
 
 def _transport_agent(
@@ -2717,7 +2799,7 @@ def _transport_agent(
             backend_cfg["executable"], final_cwd, readonly_agent
         )
         if missing_reason is not None:
-            raise DispatchBlockedError(missing_reason)
+            raise AgentCheckError(missing_reason)
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -7027,7 +7109,8 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
         nivel 0: esta funcion no interpreta ni adjudica). Propaga
         `DispatchBlockedError` con `[BLOCKED]` y rc 1 si la familia bloquea,
         sin fila ni llamada; si el preflight bloquea -- en ese caso SI
-        deja fila con `failure_mode="privacy_preflight_blocked: ..."`,
+        deja fila con `failure_mode="privacy_preflight_blocked: ..."` o
+        `failure_mode="agent_check_failed: ..."` segun el tipo de error,
         registrando la identidad de la lente vetada (backend_key, loop_id).
         Propaga tambien el `ValueError` de WOT-2026-066t cuando el task_type
         es de gobierno y falta el par o no es valido: FALLA ANTES de gastar
@@ -7139,9 +7222,10 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
     # todo lo demas es `unexpected`, para no mandar a buscar una caida de red
     # donde hay un bug de programacion). `DispatchBlockedError` se EXCLUYE a
     # proposito del except Exception generico (no se clasifica como `unexpected`);
-    # el bloque posterior a ese except la registra con
-    # `failure_mode="privacy_preflight_blocked: ..."` ANTES de re-lanzar:
-    # asi la lente vetada queda acreditada en el scorecard con su backend_key.
+    # el bloque posterior a ese except la registra con una etiqueta por TIPO
+    # (`agent_check_failed` para AgentCheckError, `privacy_preflight_blocked`
+    # para el resto) ANTES de re-lanzar: asi la lente vetada queda acreditada
+    # en el scorecard con su backend_key.
     #
     # Se registra y se RE-LANZA (igual que `_cmd_loop_round`): el caller (los
     # scripts de bucle) sigue viendo la excepcion y no puede confundir un
@@ -7167,6 +7251,11 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
         )
     except DispatchBlockedError as _block_exc:
         _latency_ms = round((time.perf_counter() - _t0) * 1000)
+        _block_label = (
+            "agent_check_failed"
+            if isinstance(_block_exc, AgentCheckError)
+            else "privacy_preflight_blocked"
+        )
         _record_round(
             project_root,
             ticket=ticket,
@@ -7178,7 +7267,7 @@ def run_loop_round(  # noqa: C901 - WOT-2026-034a anade el fallback de sintesis 
             reply="",
             input_bytes=len(content.encode("utf-8")),
             context_kind=context_kind,
-            failure_mode=f"privacy_preflight_blocked: {_block_exc}"[:300],
+            failure_mode=f"{_block_label}: {_block_exc}"[:300],
             session_id=session_id,
             latency_ms=_latency_ms,
             phase=phase,
