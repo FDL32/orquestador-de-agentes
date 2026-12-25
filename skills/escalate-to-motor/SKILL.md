@@ -47,4 +47,4 @@ prompt (seccion 0); no se re-declara aqui.
 - Ingesta y fusion: Bloque 8.bis de
   `<MOTOR_ROOT>/prompts/orchestrator_session_close_full_audit.md`.
 - Formato y reglas del buzon:
-  `<destination_root>/.agent/collaboration/backlog_inbox/README.md`.
+  `<workspace>/.agent/collaboration/backlog_inbox/README.md`.

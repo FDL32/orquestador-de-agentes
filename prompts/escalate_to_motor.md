@@ -21,7 +21,7 @@ read-only desde el destino. Este prompt gobierna **como se redacta el sobre** pa
 que el motor pueda juzgarlo sin tener que creerse nada.
 
 **No inventa canal.** El canal ya existe y ya se ha usado: el buzon
-`<destination_root>/.agent/collaboration/backlog_inbox/*.tickets.md`, que consume el
+`<workspace>/.agent/collaboration/backlog_inbox/*.tickets.md`, que consume el
 **Bloque 8.bis** del cierre canonico (`orchestrator_session_close_full_audit.md`).
 Este prompt es la pieza que faltaba: el **contrato de emision**. El 8.bis ya define
 la ingesta (gate de evidencia, DEDUPE de tres superficies, `reserved_ids`, RECIBO
@@ -60,8 +60,11 @@ aplica el fallback de arriba en vez de suponer:
 - `<destination_root>`: la raiz del repo destino desde el que operas. Es el
   directorio que contiene `.agent/`. Si operas con `--project-root <ruta>`, es esa
   ruta; si no, sube desde tu cwd hasta el primer ancestro con `.agent/`.
-- `<workspace>`: en la topologia normal coincide con `<destination_root>` (el buzon
-  y el `backlog.md` que consultas son los del MISMO repo). No son dos sitios.
+- `<workspace>`: es el workspace DEL MOTOR, donde estan el `backlog.md` y el buzon
+  que consultas; es el valor de `motor_workspace_root`, leido con la orden de la
+  seccion 5. Solo es el mismo sitio que `<destination_root>`
+  cuando trabajas desde ese workspace. Si el campo falta, es `null` o la ruta no se
+  puede leer, no lo deduzcas, y dilo.
 - `<MOTOR_ROOT>`: **no lo escribas a mano**. Sale del campo `motor_root` de
   `<destination_root>/.agent/config/motor_destination_link.json`. Si ese fichero no
   existe o no resuelve, el destino no esta enlazado al motor: fallback.
@@ -73,9 +76,9 @@ para acabar en "ya estaba". **Busca primero**, en las superficies canonicas (las
 dos ampliadas por este ticket):
 
 ```bash
-grep -in "<palabra-clave>" <workspace>/.agent/collaboration/backlog.md
-grep -in "<palabra-clave>" <workspace>/.agent/collaboration/_archive/backlog_done.md
-ls <workspace>/.agent/collaboration/backlog_inbox/
+grep -in "<palabra-clave>" "<workspace>/.agent/collaboration/backlog.md"
+grep -in "<palabra-clave>" "<workspace>/.agent/collaboration/_archive/backlog_done.md"
+ls "<workspace>/.agent/collaboration/backlog_inbox/"
 ```
 
 Estas tres superficies no son exhaustivas por si solas. El contrato las declaro
@@ -86,9 +89,12 @@ una **cuarta superficie**, `orchestrator_pipeline/arranques/` (donde reside
 fila en `backlog`). Ambas deben barrerse ademas de las tres originales:
 
 ```bash
-grep -in "<palabra-clave>" <workspace>/orchestrator_pipeline/arranques/
-grep -in "<palabra-clave>" <workspace>/.agent/planning/ticket_contracts.md
+grep -rin "<palabra-clave>" "<workspace>/orchestrator_pipeline/arranques/"
+grep -in "<palabra-clave>" "<workspace>/.agent/planning/ticket_contracts.md"
 ```
+
+Las rutas van entre comillas dobles: sin ellas, bash se come las barras invertidas de
+una ruta de Windows y la orden da rc 2 sin mirar nada.
 
 Si no encuentras un termino en ninguna de las cinco superficies, eso NO prueba que
 no exista: el barrido debe ser por el **DATO** (contenidos relevantes al hallazgo)
@@ -114,6 +120,35 @@ otro repo es evidencia que la ficha original no tenia.
 
 Nunca inventes un `WOT-id` para poder citarlo. Si el hit no tiene id, cita el
 fichero y dilo: *"vinculada a `<fichero>`, pendiente de id"*.
+
+### Antes de citar un `WOT-id`
+
+El id se comprueba en el backlog del motor, no en el tuyo, y lo que decide es el
+DEFECTO de la fila, no que el id exista. Esta orden mira la celda del id, no la
+prosa, en las dos formas de tabla:
+
+```bash
+grep -nE "^\|([^|]*\|)? *<WOT-id> *\|" "<workspace>/.agent/collaboration/backlog.md" "<workspace>/.agent/collaboration/_archive/backlog_done.md"
+```
+
+- hay fila y su DEFECTO, leido entero, es el tuyo: citalo;
+- hay fila y es otro defecto: el id es ajeno; no lo cites;
+- no hay fila en ninguna de las dos (rc 1):
+  no esta asignado a nada que puedas ver. NO significa que este libre: el siguiente
+  id lo pone el fusionador;
+- no hay via (el link no trae el campo; o es `null` o ilegible y la orden da rc 2):
+  SIN COMPROBAR. No lo cites ni lo des por libre.
+
+En los tres ultimos casos, la fila de tu backlog va sin `WOT-id`:
+`ESCALADO-MOTOR-<slug> (sin id WOT asignado)`. Nombra el fichero del sobre,
+y ni su condicion de reactivacion ni su dependencia citan un `WOT-id`. El WARN
+"no auditable" de
+`check_backlog_contract.py` es el esperado. Cuando el motor fusione el sobre
+(seccion 7), el id nuevo pasa por esta misma comprobacion.
+
+Sin via tampoco hay anti-duplicado: el sobre dice
+"dedupe no hecho: sin acceso al backlog del motor", literal; no se presenta
+como hecho.
 
 ## 3. Clasificacion (obligatoria, una sola)
 
