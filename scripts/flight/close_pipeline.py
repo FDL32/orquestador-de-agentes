@@ -2159,9 +2159,10 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None) -> int:  # noqa: C901
     """Before: argv follows the documented run/resume/status interface.
-    During: dispatch one command and convert named failures into non-zero rc.
+    During: dispatch one command, surface L2 sweep warnings, and convert named
+        failures into non-zero rc.
     After: print JSON for status or a concise named result for other commands.
     """
 
@@ -2188,6 +2189,13 @@ def main(argv: list[str] | None = None) -> int:
     except (ClosePipelineError, OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    phases = result.state.get("phases") if isinstance(result.state, dict) else None
+    l2 = phases.get("L2") if isinstance(phases, dict) else None
+    output = l2.get("output") if isinstance(l2, dict) else None
+    if isinstance(output, str):
+        for line in output.splitlines():
+            if line.startswith("AVISO"):
+                print(line, file=sys.stderr)
     if result.rc == 0:
         print(f"{args.command.upper()} GREEN {result.state_path}")
     else:

@@ -21,7 +21,7 @@ import subprocess
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,7 @@ p7_common = importlib.import_module("scripts.flight.p7_common")
 CLASSES = frozenset({"BORRAR", "ARCHIVAR", "CONSERVAR", "DECISION_USUARIO"})
 ALLOWED_BRANCH_PREFIXES = ("triaje/", "builder/", "implantador/")
 CO_NAME_PREFIX = "co"
+DEFAULT_BARRIDOS = Path("D:/flight_archive/worktrees/barridos.jsonl")
 
 
 class NoVerifiableError(ValueError):
@@ -502,6 +503,45 @@ def _print_report(report: dict[str, Any], verdict: str) -> None:
     print(f"VERDICT: {verdict}")
 
 
+def worktree_sweep_warning(path: Path) -> str | None:  # noqa: C901
+    """Before: ``path`` names the optional applied-sweep ledger.
+    During: read UTF-8 JSONL and inspect the last applied pass for failure or age.
+    After: return one warning reason or ``None`` without ever raising.
+    """
+    try:
+        if not path.exists():
+            return "falta el registro de pasadas"
+        if not path.is_file():
+            return "registro de pasadas ilegible"
+        rows: list[dict[str, Any]] = []
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            if not raw.strip():
+                continue
+            value = json.loads(raw)
+            if not isinstance(value, dict):
+                return "registro de pasadas ilegible"
+            rows.append(value)
+        applied = [row for row in rows if row.get("aplicado") is True]
+        if not applied:
+            return "no hay ninguna pasada aplicada"
+        last = applied[-1]
+        stamp = str(last["ts"])
+        if stamp.endswith("Z"):
+            stamp = stamp[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(stamp)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        else:
+            parsed = parsed.astimezone(timezone.utc)
+        if last.get("rc") != 0:
+            return f"la ultima pasada aplicada fallo (rc={last.get('rc')})"
+        if (datetime.now(timezone.utc) - parsed).total_seconds() > 24 * 60 * 60:
+            return "la ultima pasada aplicada tiene mas de 24 h"
+    except Exception:
+        return "registro de pasadas ilegible"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     """Before: the three close-pipeline CLI flags are available.
     During: run the basic read-only census and print its evidence.
@@ -513,7 +553,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-root", required=True, type=Path)
     parser.add_argument("--motor-root", required=True, type=Path)
     parser.add_argument("--pipeline", required=True)
+    parser.add_argument("--barridos", type=Path, default=DEFAULT_BARRIDOS)
     args = parser.parse_args(argv)
+    warning = worktree_sweep_warning(args.barridos)
+    if warning:
+        print(f"AVISO: barrido de worktrees: {warning}")
     try:
         project_root = args.project_root.resolve()
         motor_root = args.motor_root.resolve()

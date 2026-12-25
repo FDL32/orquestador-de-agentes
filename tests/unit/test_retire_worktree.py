@@ -769,3 +769,605 @@ def test_a_15_documents_preserve_anchors_and_declare_c1_c5() -> None:
     assert "P4.worktrees=solo_al_cerrar_ticket" in protocol
     assert "c1" in protocol and "c5" in protocol
     assert "c1" in consent and "c5" in consent
+
+
+def _add_480c_candidate(motor: Path, t3_root: Path, db: Path, name: str) -> Path:
+    """Before: a disposable motor has one settled synthetic thread.
+    During: add a second linked worktree and one settled ownership projection.
+    After: return the new candidate path without touching any real root.
+    """
+    candidate = t3_root / name
+    _git(motor, "worktree", "add", "-b", name, str(candidate))
+    connection = sqlite3.connect(db)
+    payload = {
+        "worktreePath": str(candidate),
+        "settledAt": "2026-12-10T00:00:00Z",
+        "settledOverride": "settled",
+        "unsettledAt": None,
+    }
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)",
+        (f"thread-{name}", json.dumps(payload)),
+    )
+    connection.commit()
+    connection.close()
+    return candidate
+
+
+def _three_480c_candidates(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
+    """Before: ``tmp_path`` is an empty pytest directory.
+    During: create one motor, three linked settled candidates and one archive root.
+    After: return only disposable roots used by the bounded sweep tests.
+    """
+    motor, t3_root, first, db = _make_repo(tmp_path, name="triaje-a-one")
+    _add_480c_candidate(motor, t3_root, db, "triaje-b-two")
+    _add_480c_candidate(motor, t3_root, db, "triaje-c-three")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    return motor, t3_root, first, db, archive
+
+
+def test_480c_d01_conserved_candidate_does_not_consume_maximum(tmp_path: Path) -> None:
+    """Before: the alphabetically first candidate has tracked work changed.
+    During: run one dry-run attempt against two isolated linked candidates.
+    After: the conserved first row is followed by the eligible dry-run row.
+    """
+    motor, t3_root, first, db = _make_repo(tmp_path, name="triaje-a-first")
+    second = _add_480c_candidate(motor, t3_root, db, "triaje-b-second")
+    (first / "tracked.txt").write_text("changed\n", encoding="utf-8")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        maximum=1,
+    )
+    assert [row["status"] for row in result] == ["CONSERVADO", "DRY_RUN"]
+    assert second.exists()
+
+
+@pytest.mark.parametrize(
+    "status", ["DRY_RUN", "RETIRADO", "PARCIAL", "CONSERVADO: reactivado"]
+)
+def test_480c_d02_nonconserved_archive_status_consumes_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    """Before: three settled candidates and one configured maximum are isolated.
+    During: replace only the archive operation with each non-conserved lifecycle status.
+    After: one archive call is made and the statistics record one eligible attempt.
+    """
+    motor, t3_root, _first, db, archive = _three_480c_candidates(tmp_path)
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        retire, "evaluate_candidate", lambda *args, **kwargs: (True, "ok")
+    )
+
+    def archive_candidate(candidate: object, **kwargs: object) -> dict[str, str]:
+        calls.append(str(candidate))
+        return {"status": status}
+
+    monkeypatch.setattr(retire, "_archive_candidate", archive_candidate)
+    stats: dict[str, object] = {}
+    retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        maximum=1,
+        stats=stats,
+    )
+    assert len(calls) == 1
+    assert stats["elegibles"] == 1
+    assert stats["corte"] == "max"
+
+
+def test_480c_d02_conserved_archive_status_does_not_consume_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: three settled candidates are eligible for the substituted archive step.
+    During: return exactly ``CONSERVADO`` from every archive call with maximum one.
+    After: all three candidates are considered and no eligible attempt is counted.
+    """
+    motor, t3_root, _first, db, archive = _three_480c_candidates(tmp_path)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        retire, "evaluate_candidate", lambda *args, **kwargs: (True, "ok")
+    )
+
+    def archive_candidate(candidate: object, **kwargs: object) -> dict[str, str]:
+        calls.append(str(candidate))
+        return {"status": "CONSERVADO"}
+
+    monkeypatch.setattr(retire, "_archive_candidate", archive_candidate)
+    stats: dict[str, object] = {}
+    retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        maximum=1,
+        stats=stats,
+    )
+    assert len(calls) == 3
+    assert stats["elegibles"] == 0
+
+
+@pytest.mark.parametrize("elapsed", [39, 41])
+def test_480c_d03_time_limit_checks_only_between_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed: int
+) -> None:
+    """Before: two candidates are eligible and a monotonic clock is synthetic.
+    During: each archive call advances the clock by the parametrized minutes.
+    After: 41 minutes stops before candidate two, while 39 minutes processes both.
+    """
+    motor, t3_root, _first, db = _make_repo(tmp_path, name="triaje-a-time")
+    _add_480c_candidate(motor, t3_root, db, "triaje-b-time")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    current = [0.0]
+    calls: list[str] = []
+    monkeypatch.setattr(
+        retire, "evaluate_candidate", lambda *args, **kwargs: (True, "ok")
+    )
+    monkeypatch.setattr(retire.time, "monotonic", lambda: current[0])
+
+    def archive_candidate(candidate: object, **kwargs: object) -> dict[str, str]:
+        calls.append(str(candidate))
+        current[0] += elapsed * 60
+        return {"status": "DRY_RUN"}
+
+    monkeypatch.setattr(retire, "_archive_candidate", archive_candidate)
+    stats: dict[str, object] = {}
+    retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        maximum=10,
+        maximum_minutes=40,
+        stats=stats,
+    )
+    assert len(calls) == (1 if elapsed == 41 else 2)
+    assert stats["corte"] == ("tiempo" if elapsed == 41 else None)
+
+
+def test_480c_d04_dry_run_hashes_only_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: the candidate has regenerable virtualenv data and evidence data.
+    During: compare dry-run and applied manifest hashing through the real classifier.
+    After: dry-run hashes only evidence, while apply also sees the regenerable file.
+    """
+    motor, _t3_root, candidate, db = _make_repo(tmp_path, name="triaje-d-manifest")
+    (candidate / ".venv").mkdir()
+    (candidate / ".venv" / "x.py").write_text("x\n", encoding="utf-8")
+    (candidate / "evidencia.txt").write_text("e\n", encoding="utf-8")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    seen: list[str] = []
+    original = p7_common.sha256_file
+    monkeypatch.setattr(
+        p7_common,
+        "sha256_file",
+        lambda path: seen.append(Path(path).name) or original(path),
+    )
+    dry = retire._archive_candidate(
+        next(row for row in retire.list_worktrees(motor) if row.path == candidate),
+        motor_root=motor,
+        archive_root=archive,
+        state_db=db,
+        apply=False,
+    )
+    assert dry["would_archive"] == ["evidencia.txt"]
+    assert seen == ["evidencia.txt"]
+    apply = retire._archive_candidate(
+        next(row for row in retire.list_worktrees(motor) if row.path == candidate),
+        motor_root=motor,
+        archive_root=archive,
+        state_db=db,
+        apply=True,
+    )
+    assert apply["status"] == "RETIRADO"
+    assert "x.py" in seen
+
+
+def test_480c_d05_sweep_registers_success_and_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: all CLI roots are disposable directories under ``tmp_path``.
+    During: record a successful dry-run and an unexpected substituted failure.
+    After: JSONL rows expose typed success fields and null failure counters.
+    """
+    from datetime import datetime, timedelta
+
+    motor, t3_root, _candidate, db = _make_repo(tmp_path, name="triaje-d-register")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    args = [
+        "--sweep",
+        "--motor-root",
+        str(motor),
+        "--t3-root",
+        str(t3_root),
+        "--state-db",
+        str(db),
+        "--archive-root",
+        str(archive),
+    ]
+    assert retire.main(args) == 0
+    first = json.loads(
+        (archive / "barridos.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert first["aplicado"] is False
+    assert first["mirados"] == 1
+    assert first["elegibles"] == 1
+    assert first["retirados"] == 0
+    assert first["rc"] == 0
+    assert datetime.fromisoformat(first["ts"]).utcoffset() == timedelta(0)
+    assert first["corte"] is None
+    original_sweep = retire.sweep
+
+    def fail(**kwargs: object) -> list[dict[str, object]]:
+        raise KeyError("synthetic")
+
+    monkeypatch.setattr(retire, "sweep", fail)
+    assert retire.main(args) == 1
+    second = json.loads(
+        (archive / "barridos.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert second["mirados"] is None
+    assert second["elegibles"] is None
+    assert second["retirados"] is None
+    assert second["corte"] is None
+    assert second["rc"] == 1
+    assert second["aplicado"] is False
+    assert datetime.fromisoformat(second["ts"]).utcoffset() == timedelta(0)
+
+    def fail_retirement(**kwargs: object) -> list[dict[str, object]]:
+        raise retire.RetirementError("synthetic")
+
+    monkeypatch.setattr(retire, "sweep", fail_retirement)
+    assert retire.main(args) == 1
+    third = json.loads(
+        (archive / "barridos.jsonl").read_text(encoding="utf-8").splitlines()[-1]
+    )
+    assert third["mirados"] is None
+    assert third["elegibles"] is None
+    assert third["retirados"] is None
+    assert third["corte"] is None
+    assert third["rc"] == 1
+    assert third["aplicado"] is False
+    assert datetime.fromisoformat(third["ts"]).utcoffset() == timedelta(0)
+
+    apply_root = tmp_path / "apply-case"
+    apply_root.mkdir()
+    monkeypatch.setattr(retire, "sweep", original_sweep)
+    apply_motor, apply_t3, apply_candidate, apply_db = _make_repo(
+        apply_root, name="triaje-d-apply"
+    )
+    apply_archive = apply_root / "archive"
+    apply_archive.mkdir()
+    apply_args = [
+        "--sweep",
+        "--apply",
+        "--motor-root",
+        str(apply_motor),
+        "--t3-root",
+        str(apply_t3),
+        "--state-db",
+        str(apply_db),
+        "--archive-root",
+        str(apply_archive),
+    ]
+    assert retire.main(apply_args) == 0
+    applied = json.loads(
+        (apply_archive / "barridos.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert applied["aplicado"] is True
+    assert applied["retirados"] == 1
+    assert applied["rc"] == 0
+    assert datetime.fromisoformat(applied["ts"]).utcoffset() == timedelta(0)
+    assert applied["corte"] is None
+    assert not apply_candidate.exists()
+
+    absent_root = tmp_path / "absent-case"
+    absent_root.mkdir()
+    absent_motor, absent_t3, _absent_candidate, absent_db = _make_repo(
+        absent_root, name="triaje-d-absent"
+    )
+    absent_archive = absent_root / "missing" / "archive"
+    absent_args = [
+        "--sweep",
+        "--motor-root",
+        str(absent_motor),
+        "--t3-root",
+        str(absent_t3),
+        "--state-db",
+        str(absent_db),
+        "--archive-root",
+        str(absent_archive),
+    ]
+    assert retire.main(absent_args) == 0
+    assert not absent_archive.exists()
+
+    resume_archive = tmp_path / "resume-archive"
+    resume_archive.mkdir()
+    resume_common = [
+        "--motor-root",
+        str(tmp_path / "resume-motor"),
+        "--t3-root",
+        str(tmp_path / "resume-t3"),
+        "--state-db",
+        str(tmp_path / "resume-state.sqlite"),
+        "--archive-root",
+        str(resume_archive),
+    ]
+    assert retire.main(["--resume", *resume_common]) == 0
+    assert not (resume_archive / "barridos.jsonl").exists()
+    assert retire.main(["--sweep", "--resume", *resume_common]) == 0
+    assert not (resume_archive / "barridos.jsonl").exists()
+
+
+def test_480c_d06_real_process_logs_utf8_and_keeps_console_empty(
+    tmp_path: Path,
+) -> None:
+    """Before: a real isolated process has explicit roots and an empty T3 table.
+    During: run the dry-run CLI with a pre-existing UTF-8 log and no encoding env vars.
+    After: rc is zero, stdout is empty, and the log contains the prior line and evidence.
+    """
+    motor, t3_root, _candidate, db = _make_repo(tmp_path, name="triaje-d-process")
+    connection = sqlite3.connect(db)
+    connection.execute("DELETE FROM orchestration_v2_projection_threads")
+    connection.commit()
+    connection.close()
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    log = tmp_path / "barrido.log"
+    log.write_text("previo\n", encoding="utf-8")
+    environment = os.environ.copy()
+    environment.pop("PYTHONUTF8", None)
+    environment.pop("PYTHONIOENCODING", None)
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(ROOT / "scripts" / "flight" / "retire_worktree.py"),
+            "--sweep",
+            "--motor-root",
+            str(motor),
+            "--t3-root",
+            str(t3_root),
+            "--state-db",
+            str(db),
+            "--archive-root",
+            str(archive),
+            "--log",
+            str(log),
+        ],
+        env=environment,
+        cwd=tmp_path,
+        capture_output=True,
+        check=False,
+    )
+    text = log.read_text(encoding="utf-8")
+    assert process.returncode == 0
+    assert process.stdout == b""
+    assert text.startswith("previo")
+    assert "=== " in text
+    assert "due\u00f1o" in text
+
+
+def test_480c_d06_main_logs_unexpected_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: main has only disposable roots and an explicit log path.
+    During: replace sweep with an unexpected ValueError under log redirection.
+    After: rc is one, traceback is logged, and the console remains empty.
+    """
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    log = tmp_path / "unexpected.log"
+
+    def fail(**kwargs: object) -> list[dict[str, object]]:
+        raise ValueError("synthetic")
+
+    monkeypatch.setattr(retire, "sweep", fail)
+    rc = retire.main(
+        [
+            "--sweep",
+            "--motor-root",
+            str(tmp_path / "motor"),
+            "--t3-root",
+            str(tmp_path / "t3"),
+            "--state-db",
+            str(tmp_path / "state.sqlite"),
+            "--archive-root",
+            str(archive),
+            "--log",
+            str(log),
+        ]
+    )
+    captured = capsys.readouterr()
+    logged = log.read_text(encoding="utf-8")
+    assert rc == 1
+    assert "Traceback" in logged
+    assert "ValueError" in logged
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junction requires Windows")
+def test_480c_d10_junction_venv_is_removed_without_external_deletion(
+    tmp_path: Path,
+) -> None:
+    """Before: a Windows candidate contains a junction to a disposable external venv.
+    During: apply the bounded sweep against only tmp_path roots.
+    After: the junction and candidate are gone while all external files survive.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path, name="triaje-d-junction")
+    outside = tmp_path / "outside-venv"
+    (outside / "Lib" / "site-packages").mkdir(parents=True)
+    (outside / "Include").mkdir()
+    (outside / "pyvenv.cfg").write_text("home = python\n", encoding="utf-8")
+    vivo = outside / "Lib" / "site-packages" / "vivo.py"
+    vivo.write_text("vivo\n", encoding="utf-8")
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(candidate / ".venv"), str(outside)],
+        check=True,
+        capture_output=True,
+    )
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+    )
+    assert result[0]["status"] == "RETIRADO"
+    assert not candidate.exists()
+    assert (outside / "pyvenv.cfg").exists()
+    assert vivo.exists()
+    assert (outside / "Include").exists()
+
+
+@pytest.mark.parametrize("scenario", ["own", "cherry", "advanced", "merge"])
+def test_480c_d11_branch_integration_controls_retirement(
+    tmp_path: Path, scenario: str
+) -> None:
+    """Before: one isolated branch candidate and motor are under tmp_path.
+    During: create an unintegrated, patch-equivalent, advanced-base or merge-only head.
+    After: only the fully integrated cases retire; pending or merge-only work conserves.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path, name=f"triaje-d-{scenario}")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    if scenario == "own":
+        (candidate / "own.txt").write_text("own\n", encoding="utf-8")
+        _git(candidate, "add", "own.txt")
+        _git(candidate, "commit", "-m", "own")
+    elif scenario == "cherry":
+        (candidate / "cherry.txt").write_text("cherry\n", encoding="utf-8")
+        _git(candidate, "add", "cherry.txt")
+        _git(candidate, "commit", "-m", "cherry")
+        (motor / "base.txt").write_text("base\n", encoding="utf-8")
+        _git(motor, "add", "base.txt")
+        _git(motor, "commit", "-m", "base")
+        head = _git(candidate, "rev-parse", "HEAD").stdout.strip()
+        _git(motor, "cherry-pick", head)
+    elif scenario == "advanced":
+        (motor / "base.txt").write_text("base\n", encoding="utf-8")
+        _git(motor, "add", "base.txt")
+        _git(motor, "commit", "-m", "base")
+    else:
+        (motor / "base.txt").write_text("base\n", encoding="utf-8")
+        _git(motor, "add", "base.txt")
+        _git(motor, "commit", "-m", "base")
+        _git(candidate, "merge", "--no-ff", "--no-commit", "main")
+        (candidate / "merge.txt").write_text("merge\n", encoding="utf-8")
+        _git(candidate, "add", "merge.txt")
+        _git(candidate, "commit", "-m", "merge")
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+    )
+    if scenario in {"cherry", "advanced"}:
+        assert result[0]["status"] == "RETIRADO"
+    else:
+        assert result[0]["status"] == "CONSERVADO"
+        if scenario == "own":
+            assert "1 commits" in result[0]["reason"]
+        else:
+            assert "merges" in result[0]["reason"]
+    assert candidate.exists() is (scenario in {"own", "merge"})
+
+
+def test_480c_d09_parser_default_matches_guard_and_protocol_command() -> None:
+    """Before: the parser and protocol are available from the repository root.
+    During: inspect the default barrido path and the versioned task command.
+    After: the CLI default and literal protocol invocation remain aligned.
+    """
+    from scripts.flight import check_pipeline_residues as guard
+
+    parsed = retire.build_parser().parse_args(["--sweep"])
+    assert parsed.archive_root / "barridos.jsonl" == guard.DEFAULT_BARRIDOS
+    protocol = (ROOT / "docs" / "protocol" / "rotacion_disco_vuelo.md").read_text(
+        encoding="utf-8"
+    )
+    expected = (
+        '-X utf8 "<repo_motor>\\scripts\\flight\\retire_worktree.py" '
+        "--sweep --apply --max 10 --minutos-max 40 --log "
+        '"D:\\flight_archive\\worktrees\\barrido.log"'
+    )
+    assert expected in protocol
+
+
+@pytest.mark.parametrize(
+    ("order", "failure"),
+    [
+        (order, failure)
+        for order in ("rev-list", "cherry")
+        for failure in ("rc", "exception", "output")
+    ],
+)
+def test_480c_d12_unmeasurable_integration_conserves(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
+    failure: str,
+) -> None:
+    """Before: one branch candidate is safe except for an unmeasurable Git probe.
+    During: substitute a non-zero, raising or malformed integration result.
+    After: sweep conserves the candidate with the required no-medible reason.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path, name="triaje-d-unmeasurable")
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    original = retire._run_git
+
+    def fake_run(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        if args[0] == order:
+            if failure == "rc":
+                return subprocess.CompletedProcess([], 128, "", "bad")
+            if failure == "exception":
+                raise retire.RetirementError("bad")
+            return subprocess.CompletedProcess([], 0, "basura\n", "")
+        return original(root, *args)
+
+    monkeypatch.setattr(retire, "_run_git", fake_run)
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+    )
+    assert result[0]["status"] == "CONSERVADO"
+    assert "no medible" in result[0]["reason"]
+    assert candidate.exists()
+
+
+def test_480c_d13_protocol_has_exact_c4_trunk_clause() -> None:
+    """Before: the m-06 protocol is the versioned rotation contract.
+    During: normalize its whitespace and inspect the c4 trunk wording.
+    After: the new branch-integration clause is present without the old suffix.
+    """
+    protocol = (ROOT / "docs" / "protocol" / "rotacion_disco_vuelo.md").read_text(
+        encoding="utf-8"
+    )
+    compact = " ".join(protocol.split())
+    assert (
+        "(c4) trabajo versionado limpio, punta de rama o detached contenido/anclado y, si hay rama, "
+        "todos sus commits en la troncal del motor que ejecuta el barrido, contenidos o equivalentes por parche;"
+        in compact
+    )
+    assert "anclado;" not in compact

@@ -961,7 +961,10 @@ def _archive_candidate(  # noqa: C901
             "age_hours": None,
         }
     rows = c5["rows"]
-    manifest = _manifest_for_rows(candidate.path, rows)
+    manifest_rows = (
+        rows if apply else [row for row in rows if row.get("disposition") == "evidence"]
+    )
+    manifest = _manifest_for_rows(candidate.path, manifest_rows)
     family = f"{candidate.path.name}_{_now_stamp(now)}"
     if not apply:
         return {
@@ -1090,6 +1093,38 @@ def _archive_candidate(  # noqa: C901
         return {**record, "status": "PARCIAL", "reason": str(exc)}
 
 
+def _unintegrated_reason(motor_root: Path, head: str) -> str | None:
+    """Before: ``motor_root`` is the executing motor and ``head`` is a branch SHA.
+    During: compare merge reachability and patch-equivalent commits from the motor HEAD.
+    After: return a c4 reason when integration is pending or unverifiable, else ``None``.
+    """
+    try:
+        merges = _run_git(
+            motor_root, "rev-list", "--merges", "--count", f"HEAD..{head}"
+        )
+        if merges.returncode != 0:
+            return "c4: integracion no medible"
+        merge_count = merges.stdout.strip()
+        if not merge_count.isdecimal():
+            return "c4: integracion no medible"
+        if int(merge_count) != 0:
+            return f"c4: {merge_count} merges que la troncal no tiene"
+        cherry = _run_git(motor_root, "cherry", "HEAD", head)
+        if cherry.returncode != 0:
+            return "c4: integracion no medible"
+    except RetirementError:
+        return "c4: integracion no medible"
+    pending = 0
+    for line in cherry.stdout.splitlines():
+        if line.startswith("+ "):
+            pending += 1
+        elif not line.startswith("- "):
+            return "c4: integracion no medible"
+    if pending:
+        return f"c4: {pending} commits sin integrar en la troncal"
+    return None
+
+
 def evaluate_candidate(
     candidate: Worktree,
     *,
@@ -1115,11 +1150,20 @@ def evaluate_candidate(
     ok, reason, _ = check_versioned_work(candidate)
     if not ok:
         return False, reason
+    current = next(
+        (row for row in linked if _canonical(row.path) == _canonical(candidate.path)),
+        None,
+    )
+    if (current and current.branch) or candidate.branch:
+        current_head = current.head if current is not None else candidate.head
+        unintegrated = _unintegrated_reason(motor_root, current_head)
+        if unintegrated:
+            return False, unintegrated
     c5 = classify_unversioned(candidate.path)
     return bool(c5["ok"]), str(c5["reason"])
 
 
-def sweep(
+def sweep(  # noqa: C901
     *,
     motor_root: Path,
     t3_root: Path,
@@ -1127,15 +1171,21 @@ def sweep(
     archive_root: Path,
     apply: bool = False,
     maximum: int = 10,
+    maximum_minutes: int = 40,
     now: float | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Before: roots are explicit and ``maximum`` is a positive tick limit.
+    """Before: roots are explicit and both sweep limits are positive.
     During: hold one shared P7 lock, evaluate candidates, and optionally retire
-        no more than ten eligible worktrees; print conserved reasons and >24h warnings.
+        no more than the configured attempts within the configured time; print
+        conserved reasons and >24h warnings.
     After: return one result per considered candidate and release the lock.
     """
+    inicio = time.monotonic()
     if maximum <= 0:
         raise RetirementError("--max debe ser positivo")
+    if maximum_minutes <= 0:
+        raise RetirementError("--minutos-max debe ser positivo")
     candidates = list_worktrees(motor_root)
     selected = [
         candidate
@@ -1144,15 +1194,23 @@ def sweep(
             candidate.path.name.lower().startswith(prefix)
             for prefix in ALLOWED_PREFIXES
         )
-    ][:maximum]
+    ]
     if not archive_root.exists():
         print(f"CONSERVADO: archivo ausente {archive_root}")
         return [{"status": "CONSERVADO", "reason": "D: ausente; no se retira"}]
     lock = archive_root / ".p7.lock"
     p7_common.acquire_lock(lock, pid=os.getpid(), cwd=str(Path.cwd()))
     results: list[dict[str, Any]] = []
+    attempts = 0
+    corte: str | None = None
     try:
         for candidate in selected:
+            if attempts >= maximum:
+                corte = "max"
+                break
+            if time.monotonic() - inicio >= maximum_minutes * 60:
+                corte = "tiempo"
+                break
             eligible, reason = evaluate_candidate(
                 candidate,
                 motor_root=motor_root,
@@ -1190,6 +1248,8 @@ def sweep(
             )
             result["age_hours"] = age_hours
             results.append(result)
+            if result.get("status") != "CONSERVADO":
+                attempts += 1
             if result.get("status") == "DRY_RUN":
                 print(f"ELEGIBLE DRY_RUN {candidate.path}: {reason}")
             elif result.get("status") != "RETIRADO":
@@ -1198,6 +1258,17 @@ def sweep(
             age = result.get("age_hours")
             if age is not None and age > 24:
                 print(f"AVISO: {result.get('worktree')} lleva asentado {age:.1f} horas")
+        if stats is not None:
+            stats.update(
+                {
+                    "mirados": len(results),
+                    "elegibles": attempts,
+                    "retirados": sum(
+                        result.get("status") == "RETIRADO" for result in results
+                    ),
+                    "corte": corte,
+                }
+            )
         return results
     finally:
         p7_common.release_lock(lock)
@@ -1233,40 +1304,110 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--archive-root", type=Path, default=Path("D:/flight_archive/worktrees")
     )
+    parser.add_argument("--minutos-max", type=int, default=40, dest="maximum_minutes")
+    parser.add_argument("--log", type=Path, default=None)
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Before: argv is absent or contains a sweep invocation.
-    During: parse, execute the read-only/default dry-run sweep and print evidence.
-    After: return zero on a completed sweep, one on a fail-closed operational error.
+def main(argv: list[str] | None = None) -> int:  # noqa: C901
+    """Before: argv is absent or contains a sweep/resume invocation.
+    During: optionally redirect one complete pass to an existing log target,
+        execute the read-only/default dry-run sweep, and append sweep evidence.
+    After: return zero on a completed pass, or one on a fail-closed operational error.
     """
+    import contextlib
+    import traceback
+
     args = build_parser().parse_args(argv)
     if not args.sweep and not args.resume:
         build_parser().print_help()
         return 2
-    try:
-        if args.resume:
-            result = resume_partial(args.archive_root, args.state_db)
-            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-            return 0
-        sweep(
-            motor_root=args.motor_root.resolve(),
-            t3_root=args.t3_root,
-            state_db=args.state_db,
-            archive_root=args.archive_root,
-            apply=args.apply,
-            maximum=args.maximum,
-        )
-    except (
-        OSError,
-        RetirementError,
-        p7_common.ArchiveError,
-        archive_tree.ArchiveTreeError,
-    ) as exc:
-        print(f"CONSERVADO: {exc}")
-        return 1
-    return 0
+    stats: dict[str, Any] = {}
+
+    def run_pass() -> int:
+        """Before: parsed arguments and empty sweep statistics are available.
+        During: execute resume or sweep and classify expected versus unexpected errors.
+        After: return the pass rc without allowing an unexpected exception to escape.
+        """
+        try:
+            if args.resume:
+                result = resume_partial(args.archive_root, args.state_db)
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+                return 0
+            sweep(
+                motor_root=args.motor_root.resolve(),
+                t3_root=args.t3_root,
+                state_db=args.state_db,
+                archive_root=args.archive_root,
+                apply=args.apply,
+                maximum=args.maximum,
+                maximum_minutes=args.maximum_minutes,
+                stats=stats,
+            )
+        except (
+            OSError,
+            RetirementError,
+            p7_common.ArchiveError,
+            archive_tree.ArchiveTreeError,
+        ) as exc:
+            print(f"CONSERVADO: {exc}")
+            return 1
+        except Exception:
+            traceback.print_exc()
+            return 1
+        return 0
+
+    def append_sweep_record(rc: int) -> int:
+        """Before: this is a sweep completion or failure with archive root configured.
+        During: append one atomic JSONL pass row only when the archive root exists.
+        After: return the original rc or one when the pass register is not writable.
+        """
+        if not args.archive_root.is_dir():
+            return rc
+        row = {
+            "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "rc": rc,
+            "aplicado": bool(args.apply),
+            "mirados": None if rc != 0 else stats.get("mirados"),
+            "elegibles": None if rc != 0 else stats.get("elegibles"),
+            "retirados": None if rc != 0 else stats.get("retirados"),
+            "corte": None if rc != 0 else stats.get("corte"),
+        }
+        try:
+            p7_common.append_rows_atomic(
+                args.archive_root / "barridos.jsonl",
+                [json.dumps(row, sort_keys=True) + "\n"],
+            )
+        except (OSError, UnicodeError, p7_common.ArchiveError) as exc:
+            print(
+                f"CONSERVADO: registro de pasadas no escribible: {exc}", file=sys.stderr
+            )
+            return 1
+        return rc
+
+    if args.log is not None:
+        try:
+            handle = args.log.open("a", encoding="utf-8", newline="\n")
+        except OSError as exc:
+            print(f"CONSERVADO: log no abrible: {exc}", file=sys.stderr)
+            if args.sweep and not args.resume:
+                return append_sweep_record(1)
+            return 1
+        with (
+            handle,
+            contextlib.redirect_stdout(handle),
+            contextlib.redirect_stderr(handle),
+        ):
+            print(f"=== {dt.datetime.now(dt.timezone.utc).isoformat()}")
+            rc = run_pass()
+            if args.sweep and not args.resume:
+                rc = append_sweep_record(rc)
+        return rc
+
+    rc = run_pass()
+    if args.sweep and not args.resume:
+        rc = append_sweep_record(rc)
+    return rc
 
 
 if __name__ == "__main__":

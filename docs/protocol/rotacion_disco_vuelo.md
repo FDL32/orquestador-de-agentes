@@ -142,13 +142,25 @@ La retirada automatica se limita estrictamente a c1-c5: (c1) nombre permitido,
 worktree enlazado y ruta bajo la raiz T3; (c2) hilos T3 asentados mas de 2 h,
 sin runs, subagentes ni tareas programadas activas; (c3) sin operacion Git,
 lock pytest ni proceso vivo; (c4) trabajo versionado limpio, punta de rama o
-detached contenido/anclado; (c5) regenerables eliminables y evidencia no
-prohibida archivada. E1-E6 obligan reconsulta T3 tras el `git worktree move`,
+detached contenido/anclado y, si hay rama, todos sus commits en la troncal del
+motor que ejecuta el barrido, contenidos o equivalentes por parche; (c5)
+regenerables eliminables y evidencia no prohibida archivada. E1-E6 obligan
+reconsulta T3 tras el `git worktree move`,
 ZIP/manifiesto verificados, registro EN CURSO antes de mutar, retirada sin
 `--force` ni prune global, restauracion/recreacion documentada, dry-run por
-defecto y tope de 10 por tick. Fuera de c1-c5 sigue siendo clase B y queda bajo
+defecto y tope de 10 intentos de retirada y 40 minutos por pasada. Fuera de
+c1-c5 sigue siendo clase B y queda bajo
 P7. Esta remision no edita las ANCLAS (incluida `P4.worktrees=solo_al_cerrar_ticket`);
 esta clausula m-06 es la especificacion vigente para la clase automatica ratificada.
+
+El cierre de pipeline (L2) avisa si la ultima pasada aplicada falta, fallo o
+tiene mas de 24 h.
+Orden versionada de la tarea, sin consola intermedia ni variables de entorno:
+Programa `<python del entorno del vuelo>`; Iniciar en `<repo_motor>`:
+
+```text
+-X utf8 "<repo_motor>\scripts\flight\retire_worktree.py" --sweep --apply --max 10 --minutos-max 40 --log "D:\flight_archive\worktrees\barrido.log"
+```
 
 ### m-07 P5, sesiones (TEXTO LITERAL OBLIGATORIO, N3)
 

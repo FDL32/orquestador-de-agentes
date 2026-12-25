@@ -13,7 +13,7 @@ import json
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -516,3 +516,173 @@ def test_m19_default_phase_invokes_present_guard_instead_of_declaration(tmp_path
     assert result["verdict"] == "GREEN"
     assert result["rc"] == 0
     assert result.get("reason") != "guard-absent"
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        ("missing", "falta el registro de pasadas"),
+        ("folder", "registro de pasadas ilegible"),
+        ("invalid", "registro de pasadas ilegible"),
+        ("old", "la ultima pasada aplicada tiene mas de 24 h"),
+        ("failed", "la ultima pasada aplicada fallo (rc=1)"),
+        ("old_then_dry", "la ultima pasada aplicada tiene mas de 24 h"),
+        ("dry_only", "no hay ninguna pasada aplicada"),
+    ],
+)
+def test_480c_d07_barrido_warning_precedes_verdict(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    expected: str,
+) -> None:
+    """Before: a synthetic green pipeline has one parametrized barrido ledger state.
+    During: invoke the guard CLI directly with the isolated ledger path.
+    After: exactly one warning appears before the single GREEN verdict.
+    """
+    _init_git_repository(tmp_path)
+    _write_pipeline_state(tmp_path, "vuelo-480c", datetime.now(timezone.utc))
+    barridos = tmp_path / "barridos.jsonl"
+    old = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
+    recent = datetime.now(timezone.utc).isoformat()
+    if kind == "folder":
+        barridos.mkdir()
+    elif kind == "invalid":
+        barridos.write_text("no-json\n", encoding="utf-8")
+    elif kind == "old":
+        barridos.write_text(
+            json.dumps({"ts": old, "rc": 0, "aplicado": True}) + "\n",
+            encoding="utf-8",
+        )
+    elif kind == "failed":
+        barridos.write_text(
+            json.dumps({"ts": recent, "rc": 1, "aplicado": True}) + "\n",
+            encoding="utf-8",
+        )
+    elif kind == "old_then_dry":
+        barridos.write_text(
+            "".join(
+                [
+                    json.dumps({"ts": old, "rc": 0, "aplicado": True}) + "\n",
+                    json.dumps({"ts": recent, "rc": 0, "aplicado": False}) + "\n",
+                ]
+            ),
+            encoding="utf-8",
+        )
+    elif kind == "dry_only":
+        barridos.write_text(
+            json.dumps({"ts": recent, "rc": 0, "aplicado": False}) + "\n",
+            encoding="utf-8",
+        )
+    rc = guard.main(
+        [
+            "--project-root",
+            str(tmp_path),
+            "--motor-root",
+            str(tmp_path),
+            "--pipeline",
+            "vuelo-480c",
+            "--barridos",
+            str(barridos),
+        ]
+    )
+    output = capsys.readouterr().out.splitlines()
+    warnings = [line for line in output if line.startswith("AVISO:")]
+    assert rc == 0
+    assert warnings == [f"AVISO: barrido de worktrees: {expected}"]
+    assert output.index(warnings[0]) < output.index("VERDICT: GREEN")
+
+
+@pytest.mark.parametrize("kind", ["recent", "recent_then_dry_failure"])
+def test_480c_d07_recent_success_has_no_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    """Before: the last applied pass is recent and successful.
+    During: optionally append a later dry-run failure and invoke the guard.
+    After: dry-run rows do not turn a healthy applied pass into a warning.
+    """
+    _init_git_repository(tmp_path)
+    _write_pipeline_state(tmp_path, "vuelo-480c", datetime.now(timezone.utc))
+    barridos = tmp_path / "barridos.jsonl"
+    recent = datetime.now(timezone.utc).isoformat()
+    rows = [json.dumps({"ts": recent, "rc": 0, "aplicado": True})]
+    if kind == "recent_then_dry_failure":
+        rows.append(json.dumps({"ts": recent, "rc": 1, "aplicado": False}))
+    barridos.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    assert (
+        guard.main(
+            [
+                "--project-root",
+                str(tmp_path),
+                "--motor-root",
+                str(tmp_path),
+                "--pipeline",
+                "vuelo-480c",
+                "--barridos",
+                str(barridos),
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert "AVISO: barrido de worktrees:" not in output
+    assert "VERDICT: GREEN" in output
+
+
+def test_480c_d08_close_pipeline_surfaces_only_l2_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: run and resume return the same state with one L2 AVISO line.
+    During: replace both pipeline dispatch functions and call the close CLI.
+    After: each command emits only that AVISO on stderr and preserves rc zero.
+    """
+    state_path = tmp_path / "state.json"
+    state = {
+        "phases": {
+            "L2": {
+                "verdict": "GREEN",
+                "output": "STATUS: LIMPIO\nAVISO: barrido de worktrees: x\nVERDICT: GREEN\n",
+            }
+        }
+    }
+    result = cp.PipelineResult(0, state_path, state)
+    monkeypatch.setattr(cp, "run_pipeline", lambda **kwargs: result)
+    monkeypatch.setattr(cp, "resume_pipeline", lambda **kwargs: result)
+    for command in ("run", "resume"):
+        assert (
+            cp.main(
+                [
+                    "--project-root",
+                    str(tmp_path),
+                    "--motor-root",
+                    str(tmp_path),
+                    "--pipeline",
+                    "vuelo-480c",
+                    command,
+                ]
+            )
+            == 0
+        )
+        assert capsys.readouterr().err == "AVISO: barrido de worktrees: x\n"
+
+    without_warning = cp.PipelineResult(
+        0,
+        state_path,
+        {"phases": {"L2": {"output": "STATUS: LIMPIO\nVERDICT: GREEN\n"}}},
+    )
+    monkeypatch.setattr(cp, "run_pipeline", lambda **kwargs: without_warning)
+    assert (
+        cp.main(
+            [
+                "--project-root",
+                str(tmp_path),
+                "--motor-root",
+                str(tmp_path),
+                "--pipeline",
+                "vuelo-480c",
+                "run",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().err == ""
