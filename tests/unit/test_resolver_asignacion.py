@@ -2509,16 +2509,9 @@ def test_m12_real_backends_and_required_assignments():
         key in document["ensemble_registry"]["backend_keys"] for key in im_v1_keys
     )
     assert im_v1["candidato"]["backend_key"] in im_v1_keys
-    # Orden 295188af (2026-12-08): celda TR invertida, Codex es el revisor.
-    assert (
-        tr_revisor["candidato"]["backend_key"],
-        tr_revisor["candidato"]["cuenta"],
-        tr_revisor["orden"],
-    ) == (
-        "BA05",
-        "codex",
-        "295188af-7a79-4f50-bfaf-642e82e90468",
-    )
+    primero_tr = assignments["tr.revisor"]["candidatos"][0]
+    assert tr_revisor["candidato"] == primero_tr
+    assert tr_revisor["orden"] == primero_tr["orden"]["messageId"]
 
 
 def test_panel_lentes_p34_fija_papeles_para_tr_e_im():
@@ -2894,11 +2887,18 @@ def test_real_derived_eligible_and_pending_posts():
         reserva["orden"]
         == primero_sin_mimo.get("orden", data_revisor["orden"])["messageId"]
     )
-    # Orden 295188af (2026-12-08): tr.revisor es Codex con sus dos cuentas
-    # (codex y gamsgo); si una se agota, resuelve la otra.
-    preferred = module.resolve(assignments, "tr.revisor", backends)
+    # Orden 295188af (2026-12-08): codex tiene dos cuentas en tr.revisor (codex
+    # y gamsgo); si una se agota, resuelve la otra. Si cae la familia que va
+    # delante (gemini, orden 9eb75394 de 2026-12-25), entra codex.
+    preferred = module.resolve(
+        assignments, "tr.revisor", backends, excluir_familias=("gemini",)
+    )
     exhausted = module.resolve(
-        assignments, "tr.revisor", backends, cuentas_agotadas=("codex",)
+        assignments,
+        "tr.revisor",
+        backends,
+        excluir_familias=("gemini",),
+        cuentas_agotadas=("codex",),
     )
     assert preferred["candidato"]["cuenta"] == "codex"
     assert exhausted["candidato"]["cuenta"] == "gamsgo"

@@ -539,6 +539,9 @@ def test_real_im_and_tr_mothers_accept_real_launch_headers(tmp_path):
         puesto: config["asignaciones"][puesto]["candidatos"][0]["model"]
         for puesto in ("im.revisor", "co")
     }
+    revisor_tr = config["ensemble_registry"]["backend_keys"][
+        config["asignaciones"]["tr.revisor"]["candidatos"][0]["backend_key"]
+    ]
     cases = [
         (
             LAUNCH,
@@ -554,8 +557,8 @@ def test_real_im_and_tr_mothers_accept_real_launch_headers(tmp_path):
             LAUNCH,
             {
                 "modelSelection": {
-                    "instanceId": "codex_x",
-                    "model": "gpt-5.6-luna",
+                    "instanceId": revisor_tr["backend"],
+                    "model": revisor_tr["model"],
                 },
                 "title": "CELDA puesto=tr.revisor familia_autor=claude",
             },

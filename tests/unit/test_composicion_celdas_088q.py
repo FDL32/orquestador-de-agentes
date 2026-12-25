@@ -178,16 +178,17 @@ def test_q02_tr_escritor_es_tercer_puesto_y_se_exige_en_la_frontera():
     assert checker.check_tr([_tr_session(incomplete)], "2026-12-05", declaration) == 2
 
 
-def test_q03_tr_revisor_es_codex_con_dos_cuentas():
-    """q-03: tras la inversion (orden 295188af, 2026-12-08) el revisor TR es codex BA05 con las dos cuentas (codex y gamsgo) y DeepSeek ya no es su primer candidato."""
+def test_q03_tr_revisor_sigue_el_panel_y_codex_conserva_dos_cuentas():
+    """q-03: el revisor TR es el primero del panel, nunca Claude ni DeepSeek, y codex BA05 conserva sus dos cuentas (codex y gamsgo)."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
     result = resolver.resolve(
         assignments, "tr.revisor", document["ensemble_registry"]["backend_keys"]
     )
-    assert result["info"]["backend_key"] == "BA05"
+    _assert_primer_candidato(result, assignments, "tr.revisor")
+    assert result["info"]["familia"] not in {"claude", "deepseek"}
     candidates = assignments["tr.revisor"]["candidatos"]
-    assert [c.get("backend_key") for c in candidates[:2]] == ["BA05", "BA05"]
-    assert {c.get("cuenta") for c in candidates[:2]} == {"codex", "gamsgo"}
+    codex = [c for c in candidates if c.get("backend_key") == "BA05"]
+    assert [c["cuenta"] for c in codex] == ["codex", "gamsgo"]
     assert all(c.get("backend_key") != "BA256" for c in candidates)
 
 
@@ -398,9 +399,13 @@ def test_q14_canon_s8_esta_vigente():
 
 
 def test_q15_tr_revisor_alterna_cuenta_codex_agotada():
-    """q-15: Codex (ahora revisor del TR) mantiene la norma de dos cuentas: salta la primera agotada (orden del usuario 2026-12-08)."""
+    """q-15: Codex mantiene en el revisor TR la norma de dos cuentas: salta la primera agotada (orden del usuario 2026-12-08), vaya o no por delante."""
     document, assignments = resolver.load_declaration(CONFIG_PATH)
-    candidates = assignments["tr.revisor"]["candidatos"][:2]
+    assignments = copy.deepcopy(assignments)
+    puesto = assignments["tr.revisor"]
+    while puesto["candidatos"][0].get("backend_key") != "BA05":
+        puesto["candidatos"].pop(0)
+    candidates = puesto["candidatos"][:2]
     assert len(candidates) == 2
     assert {candidate["cuenta"] for candidate in candidates} == {"codex", "gamsgo"}
     result = resolver.resolve(
@@ -591,7 +596,7 @@ def test_alta_tr_declara_escritor_solo_desde_el_corte(
     cell = item["celda"]
     assert cell["triador"] == etiquetas["tr.triador"]
     assert cell["revisor"] == etiquetas["tr.revisor"]
-    assert cell["revisor"].startswith("codex ")
+    assert not cell["revisor"].startswith("claude ")
     assert cell.get("escritor") == etiquetas.get("tr.escritor")
     if "tr.escritor" in puestos:
         assert cell["escritor"].startswith("claude ")
@@ -630,7 +635,6 @@ def test_q18_ba261_nivel_medio_y_orden_triador_229k():
     assert assignments["tr.escritor"] == triador
     resolved = resolver.resolve(assignments, "tr.triador", backend_keys)
     _assert_primer_candidato(resolved, assignments, "tr.triador")
-    assert assignments["tr.revisor"]["orden"]["messageId"].startswith("295188af")
 
     coverage = registry["eligible_coverage"]["MANAGER_REVIEW:repo_motor"][
         "backend_keys"

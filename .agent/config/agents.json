@@ -4087,6 +4087,12 @@
     "tr.revisor": {
       "candidatos": [
         {
+          "backend_key": "BA271",
+          "orden": {
+            "messageId": "9eb75394-13fe-4614-ab8a-1ba0d385894e"
+          }
+        },
+        {
           "backend_key": "BA05",
           "cuenta": "codex",
           "orden": {
@@ -4131,7 +4137,7 @@
         }
       ],
       "orden": {
-        "messageId": "295188af-7a79-4f50-bfaf-642e82e90468"
+        "messageId": "9eb75394-13fe-4614-ab8a-1ba0d385894e"
       }
     },
     "tr.subagentes": {

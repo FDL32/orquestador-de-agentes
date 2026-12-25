@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=cc7ba7c30ec6d7e2 -->
+<!-- ASIGNACIONES:BEGIN sha=b189f534f539da32 -->
 **Asignaciones del vuelo**:
 refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - co[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
@@ -53,7 +53,7 @@ refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>claude:claudeAgent/claude-opus-5-6
 - tr.triador[medio]:claude:claudeAgent_alvarovans/claude-opus-5-6>claude:claudeAgent/claude-opus-5-6>claude:claudeAgent_alvarovans/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-6>+4
 - tr.escritor=tr.triador
-- tr.revisor[alto]:codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>+1
+- tr.revisor[alto]:gemini gemini-4-hydrogen-medium>codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>+2
 - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b
 - lentes_p34[medio]:deepseek nan/deepseek-v4-flash>qwen nan/qwen4-35b-a3b>mimo opencode/mimo-v2.6-flash-free>mimo nan/mimo-v2.6-flash>+9
 - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>+2
@@ -63,14 +63,15 @@ cambio:edita candidatos;render_asignaciones.py --apply. +k:reservas en agents.js
 no derivados:role_models/role_assignments reservados.
 <!-- ASIGNACIONES:END -->
 
-**Lanzar un TR (INVERTIDO por orden del usuario 295188af-7a79-4f50-bfaf-642e82e90468, 2026-12-08; antes
-bd5cbee7-ece2-46aa-b187-b1f02a8a384d, 2026-12-04):** la MADRE del TR es el REVISOR, ahora Codex (`gpt-5.6-luna`, BA05,
-alternando las dos cuentas `codex` y `gamsgo` segun consumo semanal), y se lanza con `t3_thread_launch`. El
-triador/escritor es el hijo DeepSeek flash (`delegate_task`, `providerInstanceId` `opencode`, `model`
-`nan/deepseek-v4-flash`, `options` `[{"id": "variant", "value": "medium"}]`; orden del usuario 2026-12-07: DeepSeek
-flash a medium en todas sus intervenciones, por consumo de NaN; el esfuerzo del registro es `medio` en BA256 y BA07).
-Las lentes P34 las lanza la madre (mimo y qwen4; nunca codex ni deepseek: familias distintas de autor y revisor).
-En OpenCode la opcion es `variant`; `effort` es de Claude. Sin opciones queda
+**Lanzar un TR:** la MADRE del TR tria y escribe (primer candidato de triador y escritor en el bloque de arriba) y se
+lanza con `t3_thread_launch`. El REVISOR es un hijo suyo, de otra familia, que lanza con `delegate_task`: el primer
+candidato del revisor en ese mismo bloque. Desde el 2026-12-25 es Gemini por Antigravity (orden del usuario
+9eb75394-13fe-4614-ab8a-1ba0d385894e): `providerInstanceId` `antigravity`, `model` `gemini-4-hydrogen-medium`, el nombre
+del registro. Codex, en sus dos cuentas, queda de reserva y entra con recibo. La celda invertida del 2026-12-08 (madre
+Codex, orden 295188af-7a79-4f50-bfaf-642e82e90468) ya no rige. Las lentes P34 las lanza la madre y su familia no es la
+del autor ni la del revisor. DeepSeek flash va a medium en todas sus intervenciones (`options`
+`[{"id": "variant", "value": "medium"}]`; orden del usuario 2026-12-07, por consumo de NaN; el esfuerzo del registro es
+`medio` en BA256 y BA07). En OpenCode la opcion es `variant`; `effort` es de Claude. Sin opciones queda
 en `t3:default`: T3 no envia nivel y lo decide el servidor de NaN (medido en TR-284 a TR-286: razona igualmente, pero
 no se puede saber a que nivel). Despues del lanzamiento, comprueba las opciones con `t3_thread_configure`.
 
@@ -168,23 +169,20 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 - `d786167c-cc24-41a6-9b14-64aee366068d`: razonamiento medio y registro de consumo por proveedor.
 - `195d31d3-902b-417c-afba-42618754c8e2`: reparto de cuentas.
 - `a33de189-46d8-4ac9-8403-7c2ead5fcb3e`: "Me parece bien tu propuesta de antigravity".
-- Orden vigente de composicion (actualizada el 2026-12-08 por orden del usuario
-  para reflejar el panel real): celda del TR INVERTIDA (ordenes
-  `295188af-7a79-4f50-bfaf-642e82e90468`, `98c758b5-9bcd-4a57-81f5-edf892657789` y
-  `40fd6774-5549-43d8-ac8c-f888f40be2ba`): dirige y revisa Codex gpt-5.6-luna (el
-  hilo madre) y un hijo DeepSeek V4-Flash a medio tria y escribe. IM: dirige y
-  revisa Claude Sonnet 5 y escribe Codex gpt-5.6-luna. P34 mantiene dos lentes
-  separadas de los puestos de la celda. La lente de la familia qwen es SIEMPRE
-  qwen4-35b-a3b: qwen3.6 queda fuera de las listas de lentes (orden del usuario
-  2026-12-07, hilo de CO-283).
+- Composicion vigente: la del bloque ASIGNACIONES de la seccion 1 y la tabla 8.1. TR: la madre Claude tria y escribe
+  y un hijo Gemini revisa, con Codex de reserva (orden `9eb75394-13fe-4614-ab8a-1ba0d385894e`, 2026-12-25). La celda
+  invertida del 2026-12-08 (ordenes `295188af-7a79-4f50-bfaf-642e82e90468`, `98c758b5-9bcd-4a57-81f5-edf892657789` y
+  `40fd6774-5549-43d8-ac8c-f888f40be2ba`: madre Codex e hijo DeepSeek) es historica. IM: dirige y revisa Claude y
+  escribe Codex. P34 mantiene dos lentes separadas de los puestos de la celda. La lente de la familia qwen es SIEMPRE
+  qwen4-35b-a3b: qwen3.6 queda fuera de las listas de lentes (orden del usuario 2026-12-07, hilo de CO-283).
 
 ### 8.1 Composicion de las celdas TR e IM
 
 | Puesto | TR | IM |
 |---|---|---|
 | Escribe la celda | Claude | Codex |
-| Revisa la celda | Codex | Claude |
-| Revisor de la celda, dueño único de la matriz (P28) | la propia madre Codex gpt-5.6-luna | el propio `im.revisor` |
+| Revisa la celda | Gemini por Antigravity (BA271; orden 9eb75394, 2026-12-25), reserva Codex | Claude |
+| Revisor de la celda, dueño único de la matriz (P28) | el hijo revisor de la fila anterior | el propio `im.revisor` |
 | P34 revision 1, lector, con shell | qwen4 (BA273), reserva gemma4 (BA259) | qwen4 (BA273), reserva gemma4 (BA259) |
 | P34 revision 2, verificador, con shell | deepseek (BA256), reserva MiMo V2.6 nan (BA257) | deepseek (BA256), reserva MiMo V2.6 nan (BA257) |
 | Pasada de paquete, no cuenta para P34 | no hay | MiMo, si no actua ya de verificador |
