@@ -21,14 +21,20 @@ tests/test_pre_handoff_guard.py); subprocess de git NUNCA mockeado (D8).
 from __future__ import annotations
 
 import ast
+import hashlib
 import inspect
 import json
+import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from scripts import (
@@ -2200,7 +2206,7 @@ def git(cwd: Path, *args: str) -> str:
     return proc.stdout
 
 
-def init_repo(tmp_path: Path, backlog_extra: str = "", archive_extra: str = "") -> Path:
+def _build_repo(tmp_path: Path, backlog_extra: str, archive_extra: str) -> Path:
     """Repo real con origin/main; las filas `*_extra` viajan en el commit BASE
     (fuera de todo rango auditado: preexisten a la UNION)."""
     repo = tmp_path / "repo"
@@ -2220,6 +2226,81 @@ def init_repo(tmp_path: Path, backlog_extra: str = "", archive_extra: str = "") 
     git(repo, "commit", "-m", "base")
     git(repo, "remote", "add", "origin", str(tmp_path / "origin.git"))
     git(repo, "push", "-u", "origin", "main")
+    return repo
+
+
+class _RepoTemplate(NamedTuple):
+    """Before: no template has been selected. During: store its root and manifest. After: expose immutable template metadata."""
+
+    root: Path
+    manifest: dict[str, str]
+
+
+_REPO_TEMPLATES: dict[tuple[str, str], _RepoTemplate] = {}
+
+
+def _repo_manifest(root: Path) -> dict[str, str]:
+    """Before: root contains a fixture tree. During: hash every file below it. After: return relative POSIX paths and SHA-256 contents."""
+    manifest = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            manifest[path.relative_to(root).as_posix()] = hashlib.sha256(
+                path.read_bytes()
+            ).hexdigest()
+    return manifest
+
+
+def _repo_template(backlog_extra: str, archive_extra: str) -> _RepoTemplate:
+    """Before: the extra-row key may be absent from the cache. During: build and validate one external template. After: return its cached metadata."""
+    key = (backlog_extra, archive_extra)
+    template = _REPO_TEMPLATES.get(key)
+    if template is not None:
+        return template
+
+    root = Path(tempfile.mkdtemp(prefix="backlog-tpl-"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("GIT_CEILING_DIRECTORIES", str(root.parent))
+        _build_repo(root, backlog_extra, archive_extra)
+    template = _RepoTemplate(root, _repo_manifest(root))
+    _REPO_TEMPLATES[key] = template
+    return template
+
+
+def _assert_repo_template_unchanged(template: _RepoTemplate) -> None:
+    """Before: a template manifest was captured. During: compare it with disk. After: raise with every drifted path."""
+    current = _repo_manifest(template.root)
+    missing = sorted(set(template.manifest) - set(current))
+    extra = sorted(set(current) - set(template.manifest))
+    changed = sorted(
+        path
+        for path in set(template.manifest) & set(current)
+        if template.manifest[path] != current[path]
+    )
+    if missing or extra or changed:
+        details = []
+        if missing:
+            details.append(f"missing={missing}")
+        if extra:
+            details.append(f"extra={extra}")
+        if changed:
+            details.append(f"changed={changed}")
+        raise AssertionError("repo template changed: " + ", ".join(details))
+
+
+def init_repo(tmp_path: Path, backlog_extra: str = "", archive_extra: str = "") -> Path:
+    """Repo real con origin/main; las filas `*_extra` viajan en el commit BASE
+    (fuera de todo rango auditado: preexisten a la UNION).
+
+    Llamar antes de parchear subprocess o el entorno de git, porque la primera
+    llamada construye la plantilla compartida.
+    """
+    template = _repo_template(backlog_extra, archive_extra)
+    _assert_repo_template_unchanged(template)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(template.root / "repo", tmp_path / "repo")
+    shutil.copytree(template.root / "origin.git", tmp_path / "origin.git")
+    repo = tmp_path / "repo"
+    git(repo, "remote", "set-url", "origin", str(tmp_path / "origin.git"))
     return repo
 
 
@@ -8071,3 +8152,213 @@ def test_104v_v06_c14_pre_push_path_ignores_admission_only_reviewer(
     path = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
     assert cba.main(["--check-tr-lenses", "--ficha", str(path)]) == 0
     assert "LENTES_TR_CONFORME" in capsys.readouterr().out
+
+
+def _reset_repo_templates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: this test may inherit module state. During: replace the cache. After: the test owns an empty cache."""
+    monkeypatch.setattr(sys.modules[__name__], "_REPO_TEMPLATES", {})
+
+
+def test_104c_each_copy_has_its_own_origin(tmp_path, monkeypatch) -> None:
+    """Before: no repository template is cached. During: create two copies of one key. After: each origin is its own external copy."""
+    _reset_repo_templates(monkeypatch)
+    first = init_repo(tmp_path / "first", "a", "b")
+    second = init_repo(tmp_path / "second", "a", "b")
+
+    first_origin = Path(git(first, "remote", "get-url", "origin").strip()).resolve()
+    second_origin = Path(git(second, "remote", "get-url", "origin").strip()).resolve()
+    template_root = _REPO_TEMPLATES[("a", "b")].root.resolve()
+
+    assert first_origin == (tmp_path / "first" / "origin.git").resolve()
+    assert second_origin == (tmp_path / "second" / "origin.git").resolve()
+    assert first_origin != second_origin
+    assert template_root not in first_origin.parents
+    assert template_root not in second_origin.parents
+
+
+def test_104c_using_a_copy_changes_nothing_else(tmp_path, monkeypatch) -> None:
+    """Before: two repositories share one cached template. During: commit and push only in the first copy. After: the second and template remain unchanged."""
+    _reset_repo_templates(monkeypatch)
+    first = init_repo(tmp_path / "first", "a", "b")
+    second = init_repo(tmp_path / "second", "a", "b")
+    second_origin = Path(git(second, "remote", "get-url", "origin").strip())
+    template = _REPO_TEMPLATES[("a", "b")]
+    second_repo_manifest = _repo_manifest(second)
+    second_origin_manifest = _repo_manifest(second_origin)
+    template_manifest = _repo_manifest(template.root)
+    base = git(second, "rev-parse", "HEAD").strip()
+
+    new_row = row("WOT-2026-991")
+    new_commit = commit_alta(first, new_row, "alta aislada")
+    git(first, "push", "origin", "main")
+
+    assert _repo_manifest(second) == second_repo_manifest
+    assert _repo_manifest(second_origin) == second_origin_manifest
+    assert _repo_manifest(template.root) == template_manifest
+    assert git(first, "rev-parse", "origin/main").strip() == new_commit
+    assert (
+        git(tmp_path / "first" / "origin.git", "rev-parse", "main").strip()
+        == new_commit
+    )
+    assert git(second, "rev-parse", "HEAD").strip() == base
+    assert git(second_origin, "rev-parse", "main").strip() == base
+
+    third = init_repo(tmp_path / "third", "a", "b")
+    assert git(third, "rev-parse", "HEAD").strip() == base
+    assert new_row not in (third / BACKLOG_REL).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected"),
+    [("changed", "README.md"), ("deleted", "README.md"), ("added", "added.txt")],
+)
+def test_104c_modified_template_is_reported(
+    tmp_path, monkeypatch, mutation: str, expected: str
+) -> None:
+    """Before: a clean template is cached. During: change, delete, or add one file. After: the next copy reports that path and is not created."""
+    _reset_repo_templates(monkeypatch)
+    _repo_template("a", "b")
+    template_root = _REPO_TEMPLATES[("a", "b")].root
+    readme = template_root / "repo" / "README.md"
+
+    if mutation == "changed":
+        original = readme.stat()
+        original_bytes = readme.read_bytes()
+        changed_bytes = original_bytes.replace(b"repo", b"test")
+        assert changed_bytes != original_bytes
+        assert len(changed_bytes) == len(original_bytes)
+        readme.write_bytes(changed_bytes)
+        os.utime(readme, ns=(original.st_atime_ns, original.st_mtime_ns))
+    elif mutation == "deleted":
+        readme.unlink()
+    else:
+        (template_root / "repo" / "added.txt").write_text("added\n", encoding="utf-8")
+
+    destination = tmp_path / "copy"
+    with pytest.raises(AssertionError, match=expected):
+        init_repo(destination, "a", "b")
+    assert not destination.exists()
+
+
+def test_104c_extra_rows_stay_in_their_own_base_commit(tmp_path, monkeypatch) -> None:
+    """Before: four keys describe different backlog and archive extras. During: build one copy per key. After: each base commit contains only its own rows."""
+    _reset_repo_templates(monkeypatch)
+    backlog_row = row("WOT-2026-991")
+    archive_row = row("WOT-2026-992")
+    cases = (
+        ("none", "", ""),
+        ("backlog", backlog_row, ""),
+        ("archive", "", backlog_row),
+        ("both", backlog_row, archive_row),
+    )
+
+    for name, backlog_extra, archive_extra in cases:
+        repo = init_repo(tmp_path / name, backlog_extra, archive_extra)
+        assert git(repo, "show", f"HEAD:{BACKLOG_REL}") == HEADER + backlog_extra
+        assert git(repo, "show", f"HEAD:{ARCHIVE_REL}") == "# Archivo\n" + archive_extra
+
+
+def test_104c_failed_template_is_red_and_not_cached(tmp_path, monkeypatch) -> None:
+    """Before: the template cache is empty. During: force two identical build failures, then restore the builder. After: the same exception escapes and a later build caches successfully."""
+    _reset_repo_templates(monkeypatch)
+    real_build = _build_repo
+    seeded = RuntimeError("seeded template failure")
+
+    def failing_build(root: Path, backlog_extra: str, archive_extra: str) -> Path:
+        real_build(root, backlog_extra, archive_extra)
+        raise seeded
+
+    monkeypatch.setattr(sys.modules[__name__], "_build_repo", failing_build)
+    for attempt in range(2):
+        with pytest.raises(BaseException) as caught:
+            init_repo(tmp_path / f"attempt-{attempt}", "a", "b")
+        assert caught.value is seeded
+        assert _REPO_TEMPLATES == {}
+
+    monkeypatch.setattr(sys.modules[__name__], "_build_repo", real_build)
+    repo = init_repo(tmp_path / "success", "a", "b")
+    assert repo.is_dir()
+    assert len(_REPO_TEMPLATES) == 1
+    assert ("a", "b") in _REPO_TEMPLATES
+    assert git(repo, "status", "--porcelain") == ""
+    assert (
+        git(repo, "rev-parse", "HEAD").strip()
+        == git(repo, "rev-parse", "origin/main").strip()
+    )
+
+
+def test_104c_one_build_per_key(tmp_path, monkeypatch) -> None:
+    """Before: the cache is empty. During: request two copies for one key and one for another. After: each key was built once."""
+    _reset_repo_templates(monkeypatch)
+    real_build = _build_repo
+    built_keys = []
+
+    def counting_build(root: Path, backlog_extra: str, archive_extra: str) -> Path:
+        built_keys.append((backlog_extra, archive_extra))
+        return real_build(root, backlog_extra, archive_extra)
+
+    monkeypatch.setattr(sys.modules[__name__], "_build_repo", counting_build)
+    init_repo(tmp_path / "first", "a", "b")
+    init_repo(tmp_path / "second", "a", "b")
+    init_repo(tmp_path / "third", "a", "c")
+
+    assert built_keys == [("a", "b"), ("a", "c")]
+
+
+def test_104c_template_survives_its_first_caller(tmp_path, monkeypatch) -> None:
+    """Before: the cache is empty. During: delete the first nested copy and create a second one. After: one external template still serves a clean clone."""
+    _reset_repo_templates(monkeypatch)
+    real_build = _build_repo
+    build_count = 0
+
+    def counting_build(root: Path, backlog_extra: str, archive_extra: str) -> Path:
+        nonlocal build_count
+        build_count += 1
+        return real_build(root, backlog_extra, archive_extra)
+
+    monkeypatch.setattr(sys.modules[__name__], "_build_repo", counting_build)
+    first_parent = tmp_path / "first"
+    first_parent.mkdir()
+    init_repo(first_parent / "inner", "a", "b")
+    template_root = _REPO_TEMPLATES[("a", "b")].root.resolve()
+    assert not template_root.is_relative_to(first_parent.resolve())
+
+    for path in first_parent.rglob("*"):
+        if path.is_file():
+            path.chmod(path.stat().st_mode | stat.S_IWRITE)
+    shutil.rmtree(first_parent)
+    assert not first_parent.exists()
+
+    second = init_repo(tmp_path / "second", "a", "b")
+    assert git(second, "status", "--porcelain") == ""
+    git(second, "fetch", "origin")
+    assert (
+        git(second, "rev-parse", "HEAD").strip()
+        == git(second, "rev-parse", "origin/main").strip()
+    )
+    assert build_count == 1
+
+
+def test_104c_template_is_built_under_the_git_ceiling(tmp_path, monkeypatch) -> None:
+    """Before: the process ceiling is set to tmp_path. During: record the template root and ceiling while building. After: the template uses its strict parent ceiling and tmp_path is restored."""
+    _reset_repo_templates(monkeypatch)
+    real_build = _build_repo
+    observed: dict[str, object] = {}
+
+    def recording_build(root: Path, backlog_extra: str, archive_extra: str) -> Path:
+        observed["root"] = root
+        observed["ceiling"] = os.environ.get("GIT_CEILING_DIRECTORIES")
+        return real_build(root, backlog_extra, archive_extra)
+
+    monkeypatch.setattr(sys.modules[__name__], "_build_repo", recording_build)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    init_repo(tmp_path / "copy", "a", "b")
+
+    root = observed["root"]
+    ceiling = Path(observed["ceiling"])
+    assert isinstance(root, Path)
+    assert ceiling == root.parent
+    assert ceiling in root.resolve().parents
+    assert observed["ceiling"] != str(tmp_path)
+    restored = os.environ.get("GIT_CEILING_DIRECTORIES") == str(tmp_path)
+    assert restored, "GIT_CEILING_DIRECTORIES was not restored"
