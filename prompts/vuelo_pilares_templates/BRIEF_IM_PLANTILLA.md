@@ -8,6 +8,7 @@
 - Ficha obligatoria: `{{FICHA_SHA12}}`.
 - Coordinadora: `{{CO}}`.
 - Lentes declaradas: {{LENTES}}.
+- Autor de la ficha: antes de lanzar, `autor_modelo` de su cabecera coincide con el Builder real; si no, se corrige la ficha primero.
 
 ## Celda y roles
 

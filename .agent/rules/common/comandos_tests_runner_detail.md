@@ -40,6 +40,11 @@ es la mediana de TODO el historico finalizado (sin recencia) y subestima una ser
   locales) y con variables de entorno fijas: `PYTHONUTF8` cambio entre el 6 y el 7-dic y el runner
   documenta que altera resultados en Windows. El entorno del arranque queda en `run_history.jsonl`.
 - Un `-k` o una corrida parcial NO sustituye a la suite completa (ver `AGENTS.md`).
+- **Un rojo por tiempo no se atribuye a la carga sin repetirlo:** repite la prueba con su tope
+  alargado (en un arbol aparte, sin commitear) y mira que pasa dentro de la espera (excepcion
+  tragada, espera sin avance, dos procesos a la vez). Que pase con tope largo es un dato, no un
+  verde de la suite; y entre la congelacion y la suite final no se lanza (norma 4 de abajo).
+  Medido 2026-12-24: bajo la roja del cerrojo habia dos procesos dentro a la vez (WOT-2026-136r).
 
 ## Normas operativas de cierre y lanzamiento
 

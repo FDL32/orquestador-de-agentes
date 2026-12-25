@@ -36,6 +36,7 @@ PROHIBIDO pasar `runtimeMode` a `delegate_task`; el material de las lentes va de
 Nunca instales ni toques ganchos de un repo real. Sin push, sin suite, sin `--level all`, sin
 `--no-verify`, nunca `git stash` a secas. Evidencia con `scripts/tools/run_and_exit.py`; nunca `$?` tras una tuberia.
 No preguntes al usuario (nunca AskUserQuestion): las decisiones van a {{CO_CODIGO}}.
+PROHIBIDO a triador, escritor, revisor y lentes: `agent_controller.py` con cualquier opcion y cualquier guion de cierre, integracion o registro.
 
 ## 0. Celda
 
@@ -66,6 +67,8 @@ nodeid.
 - El Revisor de la celda se lanza SIEMPRE y revisa fichas antes del LISTO.
 - Ningun literal con forma de clave o token en fichas, filas ni LISTO: usa <marcador> mas ruta, linea y sha256.
 - IDs nuevos: libres a partir de {{ID_LIBRE}} ({{IDS_OCUPADOS}} ocupados). Re-mide antes de usar uno.
+- Cada cifra va con la orden que la midio; sin orden, se escribe NO MEDIDO.
+- Textos y guiones se ejecutan en un clon antes de sellar: leerlos no basta.
 
 ## 3. Salida
 

@@ -95,6 +95,13 @@ recoge `scripts/pre_handoff_guard.py:770`; no hay commits entre esa suite y la f
 los tickets del vuelo, o uno intermedio solo con la frase canonica verificada por
 `scripts/flight/verify_user_authorization.py`. La rama prep/ NUNCA se publica.
 
+**Varias entregas en cola:** antes de integrar la primera se simula la cola en orden con
+`git merge-tree --write-tree` y se cruzan las rutas de todas (`git diff --name-only
+<base>...<rama>`). Un merge limpio no basta: si dos tocan el mismo fichero, la segunda se recoloca
+sobre la primera y se revisa de nuevo antes de su turno. Se integra primero y el turno de pytest
+se concede despues; esa cola cuenta las integraciones y el relevo. En el destino, antes de un plan
+se miran tambien los arboles hermanos: un clon de ensayo no ve sus copias viejas de fichas.
+
 ### 3. Mapa de choques (C1 a C13)
 
 C1. GIT y checkout compartido: prep/ vive en su worktree; nunca se hace checkout en el
