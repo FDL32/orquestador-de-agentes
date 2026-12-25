@@ -80,6 +80,7 @@ reversible, mas en lo irreversible.
 convertir al Builder en un ejecutor asustado que pregunta por todo. Criterio
 operativo: dudas de FORMA -> evidenciar y documentar; dudas de FONDO ->
 bloquear con diagnostico accionable.
+**Limites numericos:** un limite numerico solo rechaza si evita un dano serio y dificil de deshacer, y en lo demas avisa (usuario, b6c329e8-b1cb-4d89-9de6-05bea8ee842d, 2026-12-25).
 **Por que:** `audit_agent_output.md` sección 7; `orchestrate-pipeline/SKILL.md`;
 `orchestrator_pipeline.md` (jerarquia de decision por defecto: 1. preservar
 integridad del repo_destino, 2. minimizar blast radius, 3. duda de forma ->
