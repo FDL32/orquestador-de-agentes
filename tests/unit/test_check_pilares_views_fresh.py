@@ -884,3 +884,141 @@ def test_literal_pipe_in_canon_cell_fails_load_rows(tmp_path: Path) -> None:
     # Also directly verify _cells splits on literal pipe without escape support
     line = "| P1 | regla | con | pipe |"
     assert len(_cells(line)) == 4
+
+
+def test_104y_y08_runtime_folders_are_lazy_and_once_per_execution(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """y-08: runtime folders are loaded once only after the first unresolved row."""
+    monkeypatch.delenv("FLIGHT_DIR", raising=False)
+    flight = tmp_path / "runtime-flight"
+    flight.mkdir()
+    for name in ("one.md", "two.md", "three.md"):
+        (flight / name).write_text(name, encoding="utf-8", newline="\n")
+    rows = [
+        {"pillar": "P1", "source": "one.md"},
+        {"pillar": "P2", "source": "two.md"},
+        {"pillar": "P3", "source": "three.md"},
+        {"pillar": "P4", "source": "absent"},
+    ]
+    calls = []
+
+    def spy(_root: Path) -> list[Path]:
+        calls.append(True)
+        return [flight]
+
+    monkeypatch.setattr(views_fresh, "_flight_runtime_folders", spy)
+    views_fresh._source_index(rows, tmp_path)
+    assert len(calls) == 1
+    views_fresh._source_index(rows, tmp_path)
+    assert len(calls) == 2
+
+    empty_calls = []
+
+    def empty_spy(_root: Path) -> list[Path]:
+        empty_calls.append(True)
+        return []
+
+    monkeypatch.setattr(views_fresh, "_flight_runtime_folders", empty_spy)
+    absent_rows = [
+        {"pillar": "P1", "source": "missing-one"},
+        {"pillar": "P2", "source": "missing-two"},
+        {"pillar": "P3", "source": "missing-three"},
+    ]
+    views_fresh._source_index(absent_rows, tmp_path)
+    assert len(empty_calls) == 1
+    views_fresh._source_index(absent_rows, tmp_path)
+    assert len(empty_calls) == 2
+
+
+def test_104y_y08b_resolved_rows_skip_runtime_folder_search(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """y-08b: tree, FLIGHT_DIR and sin_fichero rows need no runtime scan."""
+    flight = tmp_path / "flight-dir"
+    flight.mkdir()
+    (tmp_path / "tree.md").write_text("tree", encoding="utf-8", newline="\n")
+    (flight / "env.md").write_text("env", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("FLIGHT_DIR", str(flight))
+    calls = []
+    monkeypatch.setattr(
+        views_fresh,
+        "_flight_runtime_folders",
+        lambda _root: calls.append(True) or [],
+    )
+
+    rows = [
+        {"pillar": "P1", "source": "tree.md"},
+        {"pillar": "P2", "source": "env.md"},
+        {"pillar": "P3", "source": "sin_fichero: no aplica"},
+    ]
+    assert views_fresh._source_index(rows, tmp_path) == {
+        "P1": "tree.md",
+        "P2": "env.md",
+        "P3": "sin_fichero: no aplica",
+    }
+    assert calls == []
+
+
+def test_104y_y09_find_source_file_preserves_all_search_locations(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """y-09: source lookup order is tree, FLIGHT_DIR, then ordered folders."""
+    flight_dir = tmp_path / "flight-dir"
+    flight_diseno = flight_dir / "diseno"
+    folder_one = tmp_path / "folder-one"
+    folder_one_diseno = folder_one / "diseno"
+    folder_two = tmp_path / "folder-two"
+    for folder in (
+        flight_dir,
+        flight_diseno,
+        folder_one,
+        folder_one_diseno,
+        folder_two,
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+    locations = [
+        tmp_path / "same.md",
+        flight_dir / "same.md",
+        flight_diseno / "same.md",
+        folder_one / "same.md",
+        folder_one_diseno / "same.md",
+        folder_two / "same.md",
+    ]
+    for location in locations:
+        location.write_text(location.as_posix(), encoding="utf-8", newline="\n")
+    monkeypatch.setenv("FLIGHT_DIR", str(flight_dir))
+    monkeypatch.setattr(
+        views_fresh,
+        "_flight_runtime_folders",
+        lambda _root: [folder_one, folder_two],
+    )
+
+    for location in locations:
+        assert views_fresh._find_source_file("same.md", tmp_path) == location
+        location.unlink()
+    assert views_fresh._find_source_file("same.md", tmp_path) is None
+
+
+def test_104y_y09b_flight_dir_hit_skips_runtime_folder_search(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """y-09b: a FLIGHT_DIR hit does not invoke the neighboring-folder scan."""
+    flight_dir = tmp_path / "flight-dir"
+    flight_dir.mkdir()
+    (flight_dir / "same.md").write_text("env", encoding="utf-8", newline="\n")
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / "same.md").write_text("neighbor", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("FLIGHT_DIR", str(flight_dir))
+    calls = []
+    monkeypatch.setattr(
+        views_fresh,
+        "_flight_runtime_folders",
+        lambda _root: calls.append(True) or [folder],
+    )
+
+    assert views_fresh._source_index(
+        [{"pillar": "P1", "source": "same.md"}], tmp_path
+    ) == {"P1": "same.md"}
+    assert calls == []

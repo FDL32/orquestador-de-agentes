@@ -588,8 +588,12 @@ def _flight_runtime_folders(project_root: Path) -> list[Path]:
     return folders
 
 
-def _find_source_file(primary: str, project_root: Path) -> Path | None:
-    """Locate a long-form source file within the motor or flight directories."""
+def _find_source_file(
+    primary: str,
+    project_root: Path,
+    runtime_folders: list[Path] | None = None,
+) -> Path | None:
+    """Locate a source file; None searches folders now, a list is used as-is."""
     norm = Path(primary)
     if norm.is_absolute() or ".." in norm.parts:
         raise ValueError(f"source path must be relative: {primary}")
@@ -602,7 +606,12 @@ def _find_source_file(primary: str, project_root: Path) -> Path | None:
         for cand in (fpath / primary, fpath / "diseno" / primary):
             if cand.is_file():
                 return cand
-    for folder in _flight_runtime_folders(project_root):
+    folders = (
+        _flight_runtime_folders(project_root)
+        if runtime_folders is None
+        else runtime_folders
+    )
+    for folder in folders:
         for cand in (folder / primary, folder / "diseno" / primary):
             if cand.is_file():
                 return cand
@@ -612,6 +621,7 @@ def _find_source_file(primary: str, project_root: Path) -> Path | None:
 def _source_index(rows: list[dict[str, str]], project_root: Path) -> dict[str, str]:
     """Validate file-form sources and return pillar-to-source mappings."""
     result: dict[str, str] = {}
+    runtime_folders: list[Path] | None = None
     for row in rows:
         source = row["source"].strip()
         if source.lower().startswith("sin_fichero:"):
@@ -619,7 +629,12 @@ def _source_index(rows: list[dict[str, str]], project_root: Path) -> dict[str, s
             continue
         # A semicolon separates a primary relative path from an explanation.
         primary = source.split(";", 1)[0].strip()
-        found = _find_source_file(primary, project_root)
+        # Start with no folders; search them only if tree and FLIGHT_DIR do not resolve.
+        found = _find_source_file(primary, project_root, [])
+        if found is None:
+            if runtime_folders is None:
+                runtime_folders = _flight_runtime_folders(project_root)
+            found = _find_source_file(primary, project_root, runtime_folders)
         if found is None and ("/" in primary or "\\" in primary):
             raise FileNotFoundError(f"source file not found: {primary}")
         result[row["pillar"]] = primary

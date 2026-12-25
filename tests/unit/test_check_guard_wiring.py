@@ -1333,3 +1333,290 @@ def test_integration_receipts_dewiring_is_caught():
     assert _CLOSEOUT_STEP in _names_called_in(closeout, "run_closeout")  # control +
     muted = closeout.replace(call, "(project_root, dry_run)")
     assert _CLOSEOUT_STEP not in _names_called_in(muted, "run_closeout")
+
+
+_SOURCE_104Y = """import subprocess
+import scripts.check_imp
+
+
+def first():
+    def inner():
+        subprocess.run(["python", "scripts/check_deep.py"])
+
+    subprocess.run(["python", "scripts/check_a.py"])
+    inner()
+
+
+def twice():
+    subprocess.run(["python", "scripts/check_old.py"])
+
+
+def last(cmd):
+    subprocess.run(cmd)
+    subprocess.run(["python", "scripts/check_b.py", "scripts/check_a.py"])
+
+
+def twice():
+    first()
+    subprocess.run("python scripts/check_new.py")
+
+
+last("scripts/check_c.py")
+from scripts import check_d
+from scripts.check_e import main
+"""
+
+
+def test_104y_y02_python_invocations_preserves_exact_order_and_repetitions() -> None:
+    """y-02: the optimized walk preserves the measured evidence list exactly."""
+    assert cgw._python_invocations(_SOURCE_104Y) == [
+        ("check_imp.py", 2),
+        ("check_e.py", 29),
+        ("check_c.py", 27),
+        ("check_a.py", 9),
+        ("check_old.py", 14),
+        ("check_b.py", 19),
+        ("check_a.py", 19),
+        ("check_new.py", 24),
+        ("check_deep.py", 7),
+        ("check_a.py", 9),
+        ("check_deep.py", 7),
+        ("check_new.py", 24),
+        ("check_b.py", 19),
+        ("check_a.py", 19),
+        ("check_deep.py", 7),
+    ]
+
+
+def test_104y_y03_ast_walks_are_bounded_per_scope(monkeypatch) -> None:
+    """y-03: the module is walked twice at most and each retained function once."""
+    original = cgw.ast.walk
+    roots = []
+
+    def spy(node):
+        if isinstance(
+            node, (cgw.ast.Module, cgw.ast.FunctionDef, cgw.ast.AsyncFunctionDef)
+        ):
+            roots.append(node)
+        return original(node)
+
+    monkeypatch.setattr(cgw.ast, "walk", spy)
+    cgw._python_invocations(_SOURCE_104Y)
+
+    module_roots = [node for node in roots if isinstance(node, cgw.ast.Module)]
+    function_roots = [
+        node
+        for node in roots
+        if isinstance(node, (cgw.ast.FunctionDef, cgw.ast.AsyncFunctionDef))
+    ]
+    assert len(module_roots) <= 2
+    assert function_roots
+    assert len(function_roots) == len(set(map(id, function_roots)))
+
+
+def test_104y_y04a_same_function_name_in_sequential_sources() -> None:
+    """y-04a: two sequential sources with the same function name stay isolated."""
+    first = 'import subprocess\n\ndef launch():\n    subprocess.run("python scripts/check_old.py")\n\nlaunch()\n'
+    second = 'import subprocess\n\ndef launch():\n    subprocess.run("python scripts/check_new.py")\n\nlaunch()\n'
+
+    assert cgw._python_invocations(first) == [("check_old.py", 4), ("check_old.py", 4)]
+    assert cgw._python_invocations(second) == [("check_new.py", 4), ("check_new.py", 4)]
+
+
+def test_104y_y04b_execution_state_is_recomputed_and_exception_safe(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """y-04b: token and AST state is per execution and survives a failed run cleanly."""
+    first_text = "python scripts/check_state.py"
+    second_text = "python scripts/check_other.py"
+    source = (
+        "import subprocess\n"
+        f'subprocess.run("{first_text}")\n'
+        f'subprocess.run("{second_text}")\n'
+    )
+    target = (
+        _motor(tmp_path, {"scripts/prepush_check.py": source})
+        / "scripts"
+        / "prepush_check.py"
+    )
+    monkeypatch.setattr(cgw, "self_running_paths", lambda _root: [target])
+    before = {
+        p.relative_to(tmp_path).as_posix(): p.read_bytes()
+        for p in tmp_path.rglob("*")
+        if p.is_file()
+    }
+    original = cgw._command_tokens
+    seen: list[str] = []
+
+    def spy(text, depth=0):
+        seen.append(text)
+        return original(text, depth)
+
+    monkeypatch.setattr(cgw, "_command_tokens", spy)
+    clean_collect = cgw.collect_evidence(tmp_path, _EMPTY_POLICY["extra_guards"])
+    clean_collect_texts = list(seen)
+    assert clean_collect_texts == [first_text, second_text]
+    assert cgw._SINK_ARG_TOKEN_CACHE.get() is None
+
+    failure_seen: list[str] = []
+    failed = {"value": False}
+
+    def fail_second(text, depth=0):
+        failure_seen.append(text)
+        if text == second_text and not failed["value"]:
+            failed["value"] = True
+            raise RuntimeError("synthetic token failure")
+        return original(text, depth)
+
+    monkeypatch.setattr(cgw, "_command_tokens", fail_second)
+    with pytest.raises(RuntimeError, match="synthetic token failure"):
+        cgw.collect_evidence(tmp_path, _EMPTY_POLICY["extra_guards"])
+    assert failure_seen == clean_collect_texts
+    assert cgw._SINK_ARG_TOKEN_CACHE.get() is None
+
+    seen.clear()
+    monkeypatch.setattr(cgw, "_command_tokens", spy)
+    retry_collect = cgw.collect_evidence(tmp_path, _EMPTY_POLICY["extra_guards"])
+    assert retry_collect == clean_collect
+    assert seen == clean_collect_texts
+    assert cgw._SINK_ARG_TOKEN_CACHE.get() is None
+
+    seen.clear()
+    monkeypatch.setattr(cgw, "_command_tokens", spy)
+    clean_direct = cgw._python_invocations(source)
+    clean_direct_texts = list(seen)
+    assert clean_direct_texts == [first_text, second_text]
+    assert cgw._SINK_ARG_TOKEN_CACHE.get() is None
+
+    direct_failure_seen: list[str] = []
+    direct_failed = {"value": False}
+
+    def fail_second_direct(text, depth=0):
+        direct_failure_seen.append(text)
+        if text == second_text and not direct_failed["value"]:
+            direct_failed["value"] = True
+            raise RuntimeError("synthetic token failure")
+        return original(text, depth)
+
+    monkeypatch.setattr(cgw, "_command_tokens", fail_second_direct)
+    with pytest.raises(RuntimeError, match="synthetic token failure"):
+        cgw._python_invocations(source)
+    assert direct_failure_seen == clean_direct_texts
+    assert cgw._SINK_ARG_TOKEN_CACHE.get() is None
+
+    seen.clear()
+    monkeypatch.setattr(cgw, "_command_tokens", spy)
+    retry_direct = cgw._python_invocations(source)
+    assert retry_direct == clean_direct
+    assert seen == clean_direct_texts
+    assert cgw._SINK_ARG_TOKEN_CACHE.get() is None
+
+    after = {
+        p.relative_to(tmp_path).as_posix(): p.read_bytes()
+        for p in tmp_path.rglob("*")
+        if p.is_file()
+    }
+    assert before == after
+
+
+def test_104y_y05_dead_branches_do_not_emit_evidence() -> None:
+    """y-05: calls inside literal false branches are pruned before indexing."""
+    source = """import subprocess
+if False:
+    subprocess.run(["python", "scripts/check_dead.py"])
+
+
+def launch():
+    if False:
+        subprocess.run(["python", "scripts/check_dead.py"])
+
+
+launch()
+"""
+    assert cgw._python_invocations(source) == []
+
+
+def test_104y_y06_injected_callable_parameter_is_detected() -> None:
+    """y-06: an injected callable parameter remains an executable sink."""
+    source = 'def launch(cb):\n    cb(["python", "scripts/check_inj.py"])\n'
+
+    assert cgw._python_invocations(source) == [("check_inj.py", 2)]
+
+
+def test_104y_y07_repeated_text_is_tokenized_once_across_frontier_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """y-07: one token calculation serves repetitions across both frontier files."""
+    source = 'import subprocess\nsubprocess.run("python scripts/check_rep.py")\nsubprocess.run("python scripts/check_rep.py")\n'
+    root = _motor(
+        tmp_path,
+        {
+            "scripts/prepush_check.py": source,
+            "scripts/session_closeout.py": source,
+        },
+    )
+    paths = [
+        root / "scripts" / "prepush_check.py",
+        root / "scripts" / "session_closeout.py",
+    ]
+    monkeypatch.setattr(cgw, "self_running_paths", lambda _root: paths)
+    original = cgw._command_tokens
+    calls = []
+
+    def spy(text, depth=0):
+        if text == "python scripts/check_rep.py":
+            calls.append(text)
+        return original(text, depth)
+
+    monkeypatch.setattr(cgw, "_command_tokens", spy)
+    evidence = cgw.collect_evidence(root, _EMPTY_POLICY["extra_guards"])
+
+    assert calls == ["python scripts/check_rep.py"]
+    assert evidence["check_rep"] == [
+        ("scripts/prepush_check.py", 2),
+        ("scripts/prepush_check.py", 3),
+        ("scripts/session_closeout.py", 2),
+        ("scripts/session_closeout.py", 3),
+    ]
+
+
+def test_104y_y07b_reentry_reuses_outer_text_cache(tmp_path: Path, monkeypatch) -> None:
+    """y-07b: nested python-c execution does not discard the outer cache."""
+    source = """import subprocess
+subprocess.run("python scripts/check_rep.py")
+subprocess.run("python -c 'import scripts.check_pay'")
+subprocess.run("python scripts/check_rep.py")
+"""
+    original = cgw._command_tokens
+    calls: list[str] = []
+
+    def spy(text, depth=0):
+        if text == "python scripts/check_rep.py":
+            calls.append(text)
+        return original(text, depth)
+
+    monkeypatch.setattr(cgw, "_command_tokens", spy)
+    evidence = cgw._python_invocations(source)
+
+    assert calls == ["python scripts/check_rep.py"]
+    assert evidence == [
+        ("check_rep.py", 2),
+        ("check_pay.py", 3),
+        ("check_rep.py", 4),
+    ]
+
+    calls.clear()
+    root = _motor(tmp_path, {"scripts/prepush_check.py": source})
+    target = root / "scripts" / "prepush_check.py"
+    monkeypatch.setattr(cgw, "self_running_paths", lambda _root: [target])
+    monkeypatch.setattr(cgw, "_command_tokens", spy)
+    collected = cgw.collect_evidence(root, _EMPTY_POLICY["extra_guards"])
+
+    assert calls == ["python scripts/check_rep.py"]
+    assert collected == {
+        "check_pay": [("scripts/prepush_check.py", 3)],
+        "check_rep": [
+            ("scripts/prepush_check.py", 2),
+            ("scripts/prepush_check.py", 4),
+        ],
+    }

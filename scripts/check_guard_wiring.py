@@ -120,6 +120,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import contextvars
 import datetime
 import json
 import os
@@ -128,6 +130,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import yaml
@@ -302,6 +305,26 @@ def _path_tokens_in(s: str) -> list[str]:
     return out
 
 
+_SINK_ARG_TOKEN_CACHE: contextvars.ContextVar[dict[str, tuple[str, ...]] | None] = (
+    contextvars.ContextVar("sink_arg_token_cache", default=None)
+)
+
+
+@contextlib.contextmanager
+def _sink_token_cache_scope() -> Iterator[None]:
+    """Open a per-execution cache for sink argument tokens.
+
+    Before: the current context may contain a cache owned by an outer execution.
+    During: install an empty cache and yield control to the caller.
+    After: restore the previous context value, including when the caller fails.
+    """
+    token = _SINK_ARG_TOKEN_CACHE.set({})
+    try:
+        yield
+    finally:
+        _SINK_ARG_TOKEN_CACHE.reset(token)
+
+
 def _sink_arg_tokens(s: str) -> list[str]:
     """Tokens de guard de un string que llega como ARGUMENTO de un sink (subprocess,
     etc.). Un elemento de argv es UN token de path aislado (`"scripts/check_x.py"`) o
@@ -317,19 +340,23 @@ def _sink_arg_tokens(s: str) -> list[str]:
     Simetria con el lado config: exigimos que el string sea una linea de comando con
     lanzador reconocido (_command_tokens), O un unico token de path SIN espacios
     (_path_tokens_in sobre un string de un solo token). Una frase no es ninguna cosa.
+    Con un guardado abierto, cada texto se calcula una vez.
     """
-    cmd = _command_tokens(s)
-    if cmd:
-        return cmd
+    cache = _SINK_ARG_TOKEN_CACHE.get()
+    if cache is not None and s in cache:
+        return list(cache[s])
+    result = _command_tokens(s)
     # solo si el string ES un unico token (un elemento de argv), no una frase.
     # 6o agujero (auditoria hermana del fix, 2026-07-15): el gate rechazaba solo por
     # \s, pero _path_tokens_in parte por [\s,;]+ -- una frase unida por COMA o
     # PUNTO-Y-COMA ("revisa,check_x.py,manual") no tiene espacios, pasaba el gate, y el
     # .py se extraia igual (cablaba una lista entera de guards de golpe). El gate DEBE
     # usar los MISMOS separadores que el tokenizador: `_SEP`.
-    if s.strip() and not _SEP.search(s.strip()):
-        return _path_tokens_in(s)
-    return []
+    if not result and s.strip() and not _SEP.search(s.strip()):
+        result = _path_tokens_in(s)
+    if cache is not None:
+        cache[s] = tuple(result)
+    return result
 
 
 def _command_tokens(s: str, depth: int = 0) -> list[str]:  # noqa: C901 - parser de linea de comando: flags/-m/-c/prosa-antes-de-path
@@ -459,7 +486,7 @@ def _prune_dead_branches(tree: ast.AST) -> None:
                     stmt.body = []  # la rama que nunca corre
 
 
-def _python_invocations(src: str) -> list[tuple[str, int]]:  # noqa: C901 - el nucleo del analisis: 3 aristas de 1 salto + sinks + imports en una pasada
+def _python_invocations(src: str) -> list[tuple[str, int]]:
     """(basename, lineno) de cada token de path de un guard en POSICION DE
     EJECUCION de `src`, siguiendo las tres aristas de 1 salto. Los imports cuentan
     (importar ejecuta el cuerpo).
@@ -468,29 +495,44 @@ def _python_invocations(src: str) -> list[tuple[str, int]]:  # noqa: C901 - el n
     una lista de comando en un arg de subprocess; `LINES = ["- check_x.py -manual"]`
     no, porque el string es una frase (sin lanzador) y su lista no es arg de sink.
     """
+    if _SINK_ARG_TOKEN_CACHE.get() is None:
+        with _sink_token_cache_scope():
+            return _python_invocations_body(src)
+    return _python_invocations_body(src)
+
+
+def _python_invocations_body(src: str) -> list[tuple[str, int]]:  # noqa: C901 - el nucleo del analisis: 3 aristas de 1 salto + sinks + imports en una pasada
+    """Analyze Python source using one local node list per AST scope.
+
+    Before: ``src`` contains Python code whose executable guard references must be found.
+    During: prune dead branches, materialize module/function walks, and reuse them.
+    After: return ordered evidence; the output order and repetitions are part of the contract.
+    """
     tree = ast.parse(src)
     _prune_dead_branches(tree)
+    module_nodes = list(ast.walk(tree))
     funcs: dict[str, ast.AST] = {
         n.name: n
-        for n in ast.walk(tree)
+        for n in module_nodes
         if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
     }
+    function_nodes = {name: list(ast.walk(fn)) for name, fn in funcs.items()}
 
-    def _has_sink(fn: ast.AST, depth: int = 2) -> bool:
-        for n in ast.walk(fn):
+    def _has_sink(name: str, depth: int = 2) -> bool:
+        for n in function_nodes[name]:
             if isinstance(n, ast.Call):
                 d = _dotted(n.func)
                 if d in _EXEC_SINKS:
                     return True
-                if depth and d in funcs and _has_sink(funcs[d], depth - 1):
+                if depth and d in funcs and _has_sink(d, depth - 1):
                     return True
         return False
 
-    wrappers = {name for name, fn in funcs.items() if _has_sink(fn)}
+    wrappers = {name for name in funcs if _has_sink(name)}
     sinks = _EXEC_SINKS | wrappers
 
     env: dict[str, list[str]] = {}
-    for n in ast.walk(tree):
+    for n in module_nodes:
         if isinstance(n, ast.Assign):
             for t in n.targets:
                 if isinstance(t, ast.Name):
@@ -499,16 +541,16 @@ def _python_invocations(src: str) -> list[tuple[str, int]]:  # noqa: C901 - el n
             env.setdefault(n.target.id, []).extend(_strings_in(n.value))
 
     returns: dict[str, list[str]] = {}
-    for name, fn in funcs.items():
+    for name in funcs:
         rs: list[str] = []
-        for n in ast.walk(fn):
+        for n in function_nodes[name]:
             if isinstance(n, ast.Return) and n.value is not None:
                 rs += _strings_in(n.value)
                 for sub in ast.walk(n.value):
                     if isinstance(sub, ast.Name) and sub.id in env:
                         rs += env[sub.id]
         returns[name] = rs
-    for n in ast.walk(tree):
+    for n in module_nodes:
         if isinstance(n, ast.Assign):
             for t in n.targets:
                 if isinstance(t, ast.Name):
@@ -520,7 +562,7 @@ def _python_invocations(src: str) -> list[tuple[str, int]]:  # noqa: C901 - el n
 
     # imports = ejecucion. Casar el segmento MODULO, no un symbol importado (una
     # colision de nombres bendeciria `from scripts.check_x import main` como `main`).
-    for n in ast.walk(tree):
+    for n in module_nodes:
         if isinstance(n, ast.Import):
             for a in n.names:
                 for seg in a.name.split("."):
@@ -569,10 +611,10 @@ def _python_invocations(src: str) -> list[tuple[str, int]]:  # noqa: C901 - el n
             return isinstance(first, ast.Name | ast.Attribute | ast.Call)
         return False
 
-    for scope in [tree, *funcs.values()]:
-        sname = getattr(scope, "name", None)
+    scopes = [(None, module_nodes)] + [(name, function_nodes[name]) for name in funcs]
+    for sname, nodes in scopes:
         params = params_of.get(sname, set())
-        for n in ast.walk(scope):
+        for n in nodes:
             if not isinstance(n, ast.Call):
                 continue
             d = _dotted(n.func)
@@ -872,6 +914,19 @@ def collect_evidence(
 ) -> dict[str, list[tuple[str, int]]]:
     """guard -> [(fichero_relativo, linea)] que lo cablean. La ARISTA (que fichero)
     es subproducto: la usa la deteccion de des-cableado."""
+    with _sink_token_cache_scope():
+        return _collect_evidence_body(root, extra_guards)
+
+
+def _collect_evidence_body(
+    root: Path, extra_guards: dict | None = None
+) -> dict[str, list[tuple[str, int]]]:
+    """Collect evidence while the caller owns the per-execution token cache.
+
+    Before: ``root`` and optional extra guards identify the evidence frontier.
+    During: tokenize configuration and Python invocations in their existing order.
+    After: return the complete evidence mapping without retaining execution state.
+    """
     ev: dict[str, list[tuple[str, int]]] = {}
     extra_stems = set(extra_guards or {})
 
