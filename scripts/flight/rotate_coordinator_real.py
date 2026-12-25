@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -397,6 +398,117 @@ def _validate_ack(fl, args, journal, now_value):  # noqa: C901
     return receipt
 
 
+def _find_t3_ack_message_id(args, inicio, fin) -> str | None:
+    """Find the entrant's post-A message in T3 without changing the store.
+
+    Before: ``args`` identifies the entrant and ``inicio``/``fin`` delimit the
+        phase-A window as aware datetimes.
+    During: load the canonical read-only verifier, execute one parameterized
+        query over recently updated threads, and discard unreadable rows.
+    After: return the earliest qualifying message id, or ``None`` when no row
+        satisfies the sender, author, thread, time, and whole-code checks.
+    """
+    user_msgs = _load_user_msgs_module()
+    verifier = user_msgs._load_verifier()
+    database = user_msgs._database_path(None)
+    connection = None
+    try:
+        connection = verifier.open_store_ro(database, timeout=5.0)
+        verifier.check_schema(connection)
+        lower_bound = inicio.astimezone(datetime.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S"
+        )
+        sql = (
+            f"SELECT {verifier._MESSAGE_SELECT} "  # noqa: S608
+            f"FROM {verifier.SCHEMA_MESSAGES} "
+            "WHERE thread_id IN ("
+            f"SELECT thread_id FROM {verifier.SCHEMA_THREADS} WHERE updated_at >= ?"
+            ") AND created_at >= ? AND instr(payload_json, ?) > 0"
+        )
+        rows = verifier._fetch_all(
+            connection, sql, (lower_bound, lower_bound, args.in_thread)
+        )
+    finally:
+        if connection is not None:
+            connection.close()
+
+    code_pattern = re.compile(rf"(?<![\w-]){re.escape(args.in_code)}(?![\w-])")
+    matches = []
+    for row in rows:
+        try:
+            record = verifier._row_to_record(row)
+        except verifier.RowUnreadableError:
+            continue
+        if (
+            record.sender_thread_id == args.in_thread
+            and record.created_by == "agent"
+            and record.thread_id != args.in_thread
+            and inicio <= record.created_dt <= fin
+            and code_pattern.search(record.text) is not None
+        ):
+            matches.append((record.created_dt, record.message_id))
+    if not matches:
+        return None
+    return min(matches)[1]
+
+
+def _t3_ack_note(fl, args) -> dict | None:
+    """Build the T3 acknowledgement note required before live phase B.
+
+    Before: ``fl`` contains a durable A/B journal and ``args`` identifies the
+        entrant; only A_DONE or recoverable B_INTENT may require a T3 read.
+    During: validate the journal identity, inspect the bounded UTC T3 window,
+        and either record the message id or prepare an explicit override note.
+    After: return the durable note, return ``None`` for already-checked or
+        unusable journal states, or raise without writing when the ACK is absent.
+    """
+    try:
+        journal = _read_journal(fl)
+    except RotationRejectedError:
+        return None
+    state = journal.get("state")
+    if state == "B_INTENT" and journal.get("active_ts") is not None:
+        return None
+    if state not in {"A_DONE", "B_INTENT"}:
+        return None
+    if journal.get("in_thread") != getattr(args, "in_thread", None):
+        raise RotationRejectedError("--in-thread no es la entrante del diario")
+
+    inicio = _parse_ts(journal.get("phase_a_ts"))
+    fin = min(
+        inicio + datetime.timedelta(seconds=900),
+        datetime.datetime.now(datetime.timezone.utc),
+    )
+    try:
+        message_id = _find_t3_ack_message_id(args, inicio, fin)
+    except (
+        AttributeError,
+        ImportError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        sqlite3.Error,
+    ) as exc:
+        cause = f"T3 ilegible: {exc}"
+        message_id = None
+    else:
+        cause = (
+            f"no consta en T3: no se encontro envio de {args.in_code} "
+            f"desde {args.in_thread}"
+        )
+    if message_id is not None:
+        return {"ack_message_id": message_id}
+    motive = getattr(args, "ack_sin_t3", None)
+    if motive is not None:
+        return {"ack_sin_t3": {"causa": cause, "motivo": motive}}
+    raise RotationRejectedError(
+        f"{cause}; no se ha escrito nada; repite la fase B cuando la entrante "
+        f"haya enviado, antes de ack_deadline={journal.get('ack_deadline')}, "
+        "o usa --ack-sin-t3 MOTIVO"
+    )
+
+
 def _log_has_change(path, change, relevo_id):
     """Check the append-only ledger for one already-recorded event."""
     try:
@@ -765,8 +877,15 @@ def _phase_a_impl(fl, a, backups, actor):
     )
 
 
-def _phase_b_impl(fl, a, actor):  # noqa: C901
-    """Complete B from an A journal using durable, replayable effects."""
+def _phase_b_impl(fl, a, actor, t3_note=None):  # noqa: C901
+    """Complete B from an A journal using durable, replayable effects.
+
+    Before: phase B has a validated actor and may carry a note from the live
+        T3 check performed by the CLI.
+    During: apply the transition and persist that note with ``active_ts`` when
+        B first becomes intent, without consulting T3.
+    After: return the durable B_DONE journal or raise before an invalid write.
+    """
     try:
         if not a.in_thread or not a.out_thread:
             raise RotationRejectedError("identidad de fase B incompleta: faltan hilos")
@@ -844,6 +963,8 @@ def _phase_b_impl(fl, a, actor):  # noqa: C901
                 },
             }
         )
+        if t3_note:
+            next_journal.update(t3_note)
         _write_journal(_journal_path(fl), next_journal)
         journal = next_journal
     else:
@@ -897,6 +1018,21 @@ def _phase_b_impl(fl, a, actor):  # noqa: C901
                 f"ack_nonce={receipt['nonce']}; activo_ts={active_ts}"
             ),
             reason=f"ACK recibido por {receipt['by']}; {a.reason}",
+        )
+
+    ack_override = journal.get("ack_sin_t3")
+    if isinstance(ack_override, dict) and not _log_has_change(
+        log_path, "ack_sin_t3", journal["relevo_id"]
+    ):
+        W._append_change_line(
+            log_path,
+            by=actor,
+            change="ack_sin_t3",
+            detail=(
+                f"relevo_id={journal['relevo_id']}; entrante={a.in_code}; "
+                f"causa={ack_override.get('causa', '')}"
+            ),
+            reason=ack_override.get("motivo", ""),
         )
 
     done = copy.deepcopy(journal)
@@ -1223,12 +1359,18 @@ def phase_a(fl, a, backups, actor):
         raise
 
 
-def phase_b(fl, a, actor):
-    """Run phase B behind the suite barrier and complete the handoff marker."""
+def phase_b(fl, a, actor, t3_note=None):
+    """Run phase B behind the suite barrier and complete the handoff marker.
+
+    Before: ``fl`` has an A journal and ``actor`` is the executing supervisor;
+        ``t3_note`` is optional and is supplied only by the live CLI path.
+    During: acquire the shared marker and delegate the durable transition.
+    After: return the implementation result while always releasing the marker.
+    """
     _require_actor_thread(a, "B")
     paths, override = _start_relevo(fl, "B", actor, a)
     try:
-        _phase_b_impl(fl, a, actor)
+        _phase_b_impl(fl, a, actor, t3_note=t3_note)
         if override is not None:
             _append_override(Path(fl) / "roster_changes.jsonl", override)
     finally:
@@ -1541,6 +1683,13 @@ def main():  # noqa: C901
         default=None,
         help="Permite rotar con suite viva registrando el motivo.",
     )
+    ap.add_argument(
+        "--ack-sin-t3",
+        type=_non_empty_motive,
+        metavar="MOTIVO",
+        default=None,
+        help="solo fase B, completa sin envio T3 y anota causa y motivo.",
+    )
     ap.add_argument("--ack-receipt", default=None)
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--rehearsal", action="store_true")
@@ -1703,7 +1852,12 @@ def main():  # noqa: C901
             )
         )
     elif a.apply_phase == "B":
-        phase_b(real, a, a.actor)
+        try:
+            t3_note = _t3_ack_note(real, a)
+        except RotationRejectedError as exc:
+            print(str(exc), file=sys.stderr)
+            return 3
+        phase_b(real, a, a.actor, t3_note=t3_note)
         print(f"FASE B aplicada; guard acting={a.in_code}:", guard(real, a.in_thread))
         print(
             reset_rebind_recipe(

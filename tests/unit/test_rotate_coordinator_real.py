@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -2354,3 +2354,866 @@ def test_586a_real_thread_ending_in_c011_is_not_the_marker(
         assert "PARIDAD ARRANQUE:" in result.stdout
     else:
         assert "journal de relevo ausente" in result.stderr
+
+
+@pytest.mark.parametrize("phase_zone", ["same", "+05:30", "-08:00"])
+def test_586b_valid_t3_ack_records_message_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase_zone: str
+) -> None:
+    """Accept a valid entrant send for equivalent UTC phase-A offsets.
+
+    Before: an isolated real-thread phase-A fixture has a valid ACK receipt.
+    During: rewrite only the journal zone, add a qualifying T3 message, and
+        run live phase B in a subprocess.
+    After: rc 0 reaches B_DONE and records the inserted message id.
+    """
+    fl_dir, journal = _prepare_586b_fixture(tmp_path)
+    original = datetime.fromisoformat(journal["phase_a_ts"])
+    if phase_zone == "same":
+        phase_a_ts = journal["phase_a_ts"]
+    else:
+        hours = 5.5 if phase_zone == "+05:30" else -8
+        phase_a_ts = original.astimezone(timezone(timedelta(hours=hours))).isoformat(
+            timespec="seconds"
+        )
+    journal = _rewrite_586b_phase_a(fl_dir, journal, phase_a_ts)
+
+    db_path = tmp_path / "t3-valid.sqlite"
+    connection = _new_586b_store(db_path)
+    try:
+        updated_at = _utc_z_586b(datetime.now(timezone.utc).isoformat())
+        _add_586b_thread(connection, "mcp:receiver", updated_at)
+        _add_586b_message(
+            connection,
+            message_id="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            thread_id="mcp:receiver",
+            created_at=_utc_z_586b(phase_a_ts, 10),
+            sender_thread_id=REAL_IN_THREAD,
+            text="ACK CO-11: fase B lista",
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("T3_STATE_DB", str(db_path))
+
+    result = _run_586b_b(fl_dir, tmp_path)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    stored = json.loads((fl_dir / "relevo_journal.json").read_text())
+    assert stored["state"] == "B_DONE"
+    assert stored["ack_message_id"] == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+
+def test_586b_missing_t3_ack_rejects_without_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject phase B when T3 has no qualifying entrant send.
+
+    Before: the real-thread fixture has a current receiver thread but no ACK
+        message in its synthetic T3 projection.
+    During: run live phase B without the override flag and capture the files.
+    After: rc 3 names T3 and the entrant code while every flight file matches.
+    """
+    fl_dir, _journal = _prepare_586b_fixture(tmp_path)
+    db_path = tmp_path / "t3-empty.sqlite"
+    connection = _new_586b_store(db_path)
+    try:
+        _add_586b_thread(
+            connection,
+            "mcp:receiver",
+            _utc_z_586b(datetime.now(timezone.utc).isoformat()),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("T3_STATE_DB", str(db_path))
+    before = _snapshot_586b_files(fl_dir)
+
+    result = _run_586b_b(fl_dir, tmp_path)
+
+    assert result.returncode == 3
+    assert "no consta en T3" in result.stderr
+    assert "CO-11" in result.stderr
+    assert _snapshot_586b_files(fl_dir) == before
+
+
+@pytest.mark.parametrize("case", ["third", "self"])
+def test_586b_only_entrant_sender_to_other_thread_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Count only the entrant as sender and exclude one invalid sender case.
+
+    Before: the projection has one message carrying the entrant thread in its
+        payload, but either a third-party sender or the entrant's own thread.
+    During: run phase B against that single-message synthetic store.
+    After: rc 3 rejects the ACK and leaves the fixture unchanged.
+    """
+    fl_dir, journal = _prepare_586b_fixture(tmp_path)
+    db_path = tmp_path / "t3-senders.sqlite"
+    connection = _new_586b_store(db_path)
+    try:
+        updated_at = _utc_z_586b(datetime.now(timezone.utc).isoformat())
+        _add_586b_thread(connection, "mcp:receiver", updated_at)
+        _add_586b_thread(connection, REAL_IN_THREAD, updated_at)
+        thread_id = "mcp:receiver" if case == "third" else REAL_IN_THREAD
+        sender_thread_id = "mcp:third-party" if case == "third" else REAL_IN_THREAD
+        text = (
+            f"CO-11 {REAL_IN_THREAD} tercero"
+            if case == "third"
+            else "CO-11 respuesta propia"
+        )
+        _add_586b_message(
+            connection,
+            message_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            thread_id=thread_id,
+            created_at=_utc_z_586b(journal["phase_a_ts"], 10),
+            sender_thread_id=sender_thread_id,
+            text=text,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("T3_STATE_DB", str(db_path))
+    before = _snapshot_586b_files(fl_dir)
+
+    result = _run_586b_b(fl_dir, tmp_path)
+
+    assert result.returncode == 3
+    assert "no consta en T3" in result.stderr
+    assert _snapshot_586b_files(fl_dir) == before
+
+
+def test_586b_entrant_send_to_non_executor_thread_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Accept an entrant send whose receiver is not the executing thread.
+
+    Before: a valid entrant message targets ``mcp:other-receiver`` rather than
+        the actor thread running the phase-B CLI.
+    During: query the synthetic projection through the subprocess CLI.
+    After: rc 0 completes B and records the message id.
+    """
+    fl_dir, journal = _prepare_586b_fixture(tmp_path)
+    db_path = tmp_path / "t3-other-receiver.sqlite"
+    connection = _new_586b_store(db_path)
+    try:
+        _add_586b_thread(
+            connection,
+            "mcp:other-receiver",
+            _utc_z_586b(datetime.now(timezone.utc).isoformat()),
+        )
+        _add_586b_message(
+            connection,
+            message_id="dddddddd-dddd-dddd-dddd-dddddddddddd",
+            thread_id="mcp:other-receiver",
+            created_at=_utc_z_586b(journal["phase_a_ts"], 10),
+            sender_thread_id=REAL_IN_THREAD,
+            text="CO-11 envio a cualquier hilo",
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("T3_STATE_DB", str(db_path))
+
+    result = _run_586b_b(fl_dir, tmp_path)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    stored = json.loads((fl_dir / "relevo_journal.json").read_text())
+    assert stored["ack_message_id"] == "dddddddd-dddd-dddd-dddd-dddddddddddd"
+
+
+@pytest.mark.parametrize("case", ["before", "after"])
+def test_586b_t3_ack_window_is_closed_at_both_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Reject messages before A and more than 900.5 seconds after A.
+
+    Before: the fixture journal can be shifted to make either boundary case
+        representable while keeping the receipt within its ACK window.
+    During: add one otherwise-valid entrant message at the selected boundary.
+    After: rc 3 reports no T3 ACK and no flight file changes.
+    """
+    fl_dir, journal = _prepare_586b_fixture(tmp_path)
+    if case == "before":
+        phase_a_ts = _shift_586b(journal["phase_a_ts"], 0)
+        message_offset = -30
+    else:
+        phase_a_ts = _shift_586b(journal["phase_a_ts"], -1200)
+        message_offset = 900.5
+    journal = _rewrite_586b_phase_a(fl_dir, journal, phase_a_ts)
+
+    db_path = tmp_path / f"t3-window-{case}.sqlite"
+    connection = _new_586b_store(db_path)
+    try:
+        _add_586b_thread(
+            connection,
+            "mcp:receiver",
+            _utc_z_586b(datetime.now(timezone.utc).isoformat()),
+        )
+        _add_586b_message(
+            connection,
+            message_id="eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+            thread_id="mcp:receiver",
+            created_at=_utc_z_586b(phase_a_ts, message_offset),
+            sender_thread_id=REAL_IN_THREAD,
+            text="CO-11 boundary",
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("T3_STATE_DB", str(db_path))
+    before = _snapshot_586b_files(fl_dir)
+
+    result = _run_586b_b(fl_dir, tmp_path)
+
+    assert result.returncode == 3
+    assert "no consta en T3" in result.stderr
+    assert _snapshot_586b_files(fl_dir) == before
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["sin codigo", "CO-11-1", "CO-110", "XCO-11"],
+)
+def test_586b_code_match_requires_an_integer_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    """Reject text where CO-11 is absent or embedded in a larger token.
+
+    Before: the synthetic message otherwise satisfies sender, receiver, author,
+        and time requirements.
+    During: vary only its text and launch the live B subprocess.
+    After: rc 3 rejects every non-whole-code form without writing the flight.
+    """
+    fl_dir, journal = _prepare_586b_fixture(tmp_path)
+    db_path = tmp_path / "t3-code.sqlite"
+    connection = _new_586b_store(db_path)
+    try:
+        _add_586b_thread(
+            connection,
+            "mcp:receiver",
+            _utc_z_586b(datetime.now(timezone.utc).isoformat()),
+        )
+        _add_586b_message(
+            connection,
+            message_id="ffffffff-ffff-ffff-ffff-ffffffffffff",
+            thread_id="mcp:receiver",
+            created_at=_utc_z_586b(journal["phase_a_ts"], 10),
+            sender_thread_id=REAL_IN_THREAD,
+            text=text,
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("T3_STATE_DB", str(db_path))
+    before = _snapshot_586b_files(fl_dir)
+
+    result = _run_586b_b(fl_dir, tmp_path)
+
+    assert result.returncode == 3
+    assert "no consta en T3" in result.stderr
+    assert _snapshot_586b_files(fl_dir) == before
+
+
+def test_586b_user_created_message_does_not_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject a matching message whose payload says it was created by a user.
+
+    Before: the only message has the entrant sender, receiver, code, and time,
+        but ``createdBy`` is ``user``.
+    During: execute the real phase-B CLI against the isolated store.
+    After: rc 3 rejects the message and preserves every flight artifact.
+    """
+    fl_dir, journal = _prepare_586b_fixture(tmp_path)
+    db_path = tmp_path / "t3-user-message.sqlite"
+    connection = _new_586b_store(db_path)
+    try:
+        _add_586b_thread(
+            connection,
+            "mcp:receiver",
+            _utc_z_586b(datetime.now(timezone.utc).isoformat()),
+        )
+        _add_586b_message(
+            connection,
+            message_id="12121212-1212-1212-1212-121212121212",
+            thread_id="mcp:receiver",
+            created_at=_utc_z_586b(journal["phase_a_ts"], 10),
+            sender_thread_id=REAL_IN_THREAD,
+            text="CO-11 user message",
+            created_by="user",
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("T3_STATE_DB", str(db_path))
+    before = _snapshot_586b_files(fl_dir)
+
+    result = _run_586b_b(fl_dir, tmp_path)
+
+    assert result.returncode == 3
+    assert "no consta en T3" in result.stderr
+    assert _snapshot_586b_files(fl_dir) == before
+
+
+@pytest.mark.parametrize("with_override", [False, True])
+def test_586b_in_thread_must_match_journal_even_with_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_override: bool
+) -> None:
+    """Reject an in-thread identity that differs from the durable journal.
+
+    Before: the roster and T3 contain a valid message for the real entrant,
+        while the journal is intentionally rewritten to another entrant thread.
+    During: invoke B with and without ``--ack-sin-t3``.
+    After: both modes return rc 3 with the identity cause and write nothing.
+    """
+    fl_dir, journal = _prepare_586b_fixture(tmp_path)
+    db_path = tmp_path / "t3-thread-mismatch.sqlite"
+    connection = _new_586b_store(db_path)
+    try:
+        _add_586b_thread(
+            connection,
+            "mcp:receiver",
+            _utc_z_586b(datetime.now(timezone.utc).isoformat()),
+        )
+        _add_586b_message(
+            connection,
+            message_id="13131313-1313-1313-1313-131313131313",
+            thread_id="mcp:receiver",
+            created_at=_utc_z_586b(journal["phase_a_ts"], 10),
+            sender_thread_id=REAL_IN_THREAD,
+            text="CO-11 valido",
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    monkeypatch.setenv("T3_STATE_DB", str(db_path))
+    journal["in_thread"] = "mcp:other-entrant"
+    _write_json(fl_dir / "relevo_journal.json", journal)
+    before = _snapshot_586b_files(fl_dir)
+    extras = ("--ack-sin-t3", "motivo") if with_override else ()
+    result = _run_586b_b(fl_dir, tmp_path, *extras)
+
+    assert result.returncode == 3
+    assert "no es la entrante del diario" in result.stderr
+    assert _snapshot_586b_files(fl_dir) == before
+
+
+def _write_586b_schema_missing_column(path: Path) -> None:
+    """Create a projection whose message table omits ``payload_json``.
+
+    Before: ``path`` is unused in the isolated temporary directory.
+    During: create both projection tables while deliberately removing one
+        required message column.
+    After: the verifier opens the file but reports schema-missing-column.
+    """
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT,
+                thread_id TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                streaming INTEGER
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                deleted_at TEXT
+            );
+            """
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _write_586b_read_corrupt_store(path: Path) -> None:
+    """Create a multi-page store and corrupt every page after page one.
+
+    Before: ``path`` is unused in the isolated temporary directory.
+    During: create the canonical schema, force several data pages, read the
+        page size, and overwrite all bytes from the second page with 0xff.
+    After: opening and schema checks can proceed far enough for the data query
+        to expose a named store-read-error.
+    """
+    _create_user_approval_store(path)
+    connection = sqlite3.connect(path)
+    try:
+        connection.executemany(
+            "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    f"{index:08d}-aaaa-bbbb-cccc-{index:012d}",
+                    "mcp:receiver",
+                    "2026-12-25T10:00:00.123Z",
+                    "2026-12-25T10:00:00.123Z",
+                    0,
+                    json.dumps(
+                        {
+                            "createdBy": "agent",
+                            "creationSource": "web",
+                            "senderThreadId": REAL_IN_THREAD,
+                            "text": "CO-11 " + ("x" * 5000),
+                        }
+                    ),
+                )
+                for index in range(20)
+            ],
+        )
+        connection.commit()
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+    finally:
+        connection.close()
+    raw = bytearray(path.read_bytes())
+    assert len(raw) > page_size
+    raw[page_size:] = b"\xff" * (len(raw) - page_size)
+    path.write_bytes(raw)
+
+
+@pytest.mark.parametrize(
+    "store_kind, expected_cause",
+    [
+        ("missing", "store-missing"),
+        ("schema", "schema-missing-column"),
+        ("corrupt", "store-corrupt"),
+        ("read", "store-read-error"),
+    ],
+)
+def test_586b_unreadable_t3_store_rejects_without_writing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    store_kind: str,
+    expected_cause: str,
+) -> None:
+    """Reject absent, incomplete, corrupt, and unreadable T3 stores.
+
+    Before: each case has the same valid phase-A flight and a distinct named
+        infrastructure failure in its synthetic T3 state path.
+    During: run live phase B without the explicit T3 override.
+    After: rc 3 includes the expected cause and the flight bytes are unchanged.
+    """
+    fl_dir, _journal = _prepare_586b_fixture(tmp_path)
+    db_path = tmp_path / f"t3-{store_kind}.sqlite"
+    if store_kind == "schema":
+        _write_586b_schema_missing_column(db_path)
+    elif store_kind == "corrupt":
+        db_path.write_bytes(b"not a sqlite database " * 400)
+    elif store_kind == "read":
+        _write_586b_read_corrupt_store(db_path)
+    monkeypatch.setenv("T3_STATE_DB", str(db_path))
+    before = _snapshot_586b_files(fl_dir)
+
+    result = _run_586b_b(fl_dir, tmp_path)
+
+    assert result.returncode == 3
+    assert expected_cause in result.stderr
+    assert _snapshot_586b_files(fl_dir) == before
+
+
+@pytest.mark.parametrize("store_kind", ["missing", "empty", "valid"])
+def test_586b_ack_without_t3_override_is_durable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store_kind: str
+) -> None:
+    """Persist override causes, while a valid message keeps normal evidence.
+
+    Before: phase A and its receipt are ready; the store is missing, empty, or
+        contains one valid entrant message.
+    During: run B with a non-empty ``--ack-sin-t3`` motive.
+    After: rc 0 persists exactly the applicable journal and ledger evidence.
+    """
+    fl_dir, journal = _prepare_586b_fixture(tmp_path)
+    db_path = tmp_path / f"t3-override-{store_kind}.sqlite"
+    if store_kind in {"empty", "valid"}:
+        connection = _new_586b_store(db_path)
+        try:
+            _add_586b_thread(
+                connection,
+                "mcp:receiver",
+                _utc_z_586b(datetime.now(timezone.utc).isoformat()),
+            )
+            if store_kind == "valid":
+                _add_586b_message(
+                    connection,
+                    message_id="14141414-1414-1414-1414-141414141414",
+                    thread_id="mcp:receiver",
+                    created_at=_utc_z_586b(journal["phase_a_ts"], 10),
+                    sender_thread_id=REAL_IN_THREAD,
+                    text="CO-11 valido",
+                )
+            connection.commit()
+        finally:
+            connection.close()
+    monkeypatch.setenv("T3_STATE_DB", str(db_path))
+    motive = "motivo de prueba"
+
+    result = _run_586b_b(fl_dir, tmp_path, "--ack-sin-t3", motive)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    stored = json.loads((fl_dir / "relevo_journal.json").read_text())
+    lines = [
+        json.loads(line)
+        for line in (fl_dir / "roster_changes.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    override_lines = [line for line in lines if line["change"] == "ack_sin_t3"]
+    if store_kind == "valid":
+        assert stored["ack_message_id"] == "14141414-1414-1414-1414-141414141414"
+        assert "ack_sin_t3" not in stored
+        assert not override_lines
+    else:
+        assert "ack_message_id" not in stored
+        assert stored["ack_sin_t3"]["motivo"] == motive
+        if store_kind == "missing":
+            assert "store-missing" in stored["ack_sin_t3"]["causa"]
+        else:
+            assert "no consta en T3" in stored["ack_sin_t3"]["causa"]
+        assert len(override_lines) == 1
+        assert override_lines[0]["reason"] == motive
+        assert stored["ack_sin_t3"]["causa"] in override_lines[0]["detail"]
+
+
+@pytest.mark.parametrize("motive", ["", "  "])
+def test_586b_empty_ack_override_motive_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, motive: str
+) -> None:
+    """Reject an empty override motive before changing the flight.
+
+    Before: a valid phase-A fixture points at a missing T3 store.
+    During: invoke B with an empty or whitespace-only override argument.
+    After: argparse returns rc 2 and the flight snapshot is unchanged.
+    """
+    fl_dir, _journal = _prepare_586b_fixture(tmp_path)
+    monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "missing.sqlite"))
+    before = _snapshot_586b_files(fl_dir)
+
+    result = _run_586b_b(fl_dir, tmp_path, "--ack-sin-t3", motive)
+
+    assert result.returncode == 2
+    assert _snapshot_586b_files(fl_dir) == before
+
+
+@pytest.mark.parametrize("recovery", ["done", "intent", "override"])
+def test_586b_repeated_phase_b_does_not_reread_t3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery: str
+) -> None:
+    """Replay B_DONE and active B_INTENT without needing a readable T3 store.
+
+    Before: the first phase-B run completes normally, or with an explicit
+        override for the recovery-ledger case.
+    During: remove the T3 store, optionally restore B_INTENT with active_ts,
+        and run the CLI again without any override flag.
+    After: rc 0 reaches B_DONE; a missing override ledger entry is restored
+        exactly once from the durable journal.
+    """
+    fl_dir, journal = _prepare_586b_fixture(tmp_path)
+    db_path = tmp_path / "t3-first-run.sqlite"
+    first_extras: tuple[str, ...]
+    if recovery == "override":
+        first_extras = ("--ack-sin-t3", "first motive")
+        monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "missing-first.sqlite"))
+    else:
+        first_extras = ()
+        connection = _new_586b_store(db_path)
+        try:
+            _add_586b_thread(
+                connection,
+                "mcp:receiver",
+                _utc_z_586b(datetime.now(timezone.utc).isoformat()),
+            )
+            _add_586b_message(
+                connection,
+                message_id="15151515-1515-1515-1515-151515151515",
+                thread_id="mcp:receiver",
+                created_at=_utc_z_586b(journal["phase_a_ts"], 10),
+                sender_thread_id=REAL_IN_THREAD,
+                text="CO-11 valido",
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        monkeypatch.setenv("T3_STATE_DB", str(db_path))
+    first = _run_586b_b(fl_dir, tmp_path, *first_extras)
+    assert first.returncode == 0, first.stdout + first.stderr
+
+    if recovery in {"intent", "override"}:
+        current = json.loads((fl_dir / "relevo_journal.json").read_text())
+        current["state"] = "B_INTENT"
+        _write_json(fl_dir / "relevo_journal.json", current)
+    if recovery == "override":
+        log_path = fl_dir / "roster_changes.jsonl"
+        kept = [
+            line
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+            if line and json.loads(line).get("change") != "ack_sin_t3"
+        ]
+        log_path.write_text("\n".join(kept) + "\n", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "missing-second.sqlite"))
+
+    second = _run_586b_b(fl_dir, tmp_path)
+
+    assert second.returncode == 0, second.stdout + second.stderr
+    stored = json.loads((fl_dir / "relevo_journal.json").read_text())
+    assert stored["state"] == "B_DONE"
+    if recovery == "override":
+        entries = [
+            json.loads(line)
+            for line in (fl_dir / "roster_changes.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line
+        ]
+        assert len([entry for entry in entries if entry["change"] == "ack_sin_t3"]) == 1
+
+
+def test_586b_rehearsal_and_rollback_skip_t3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep rehearsal and rollback independent of the T3 acknowledgement read.
+
+    Before: rehearsal uses the untouched fixture marker, and rollback has a
+        phase-A journal whose deadline is already expired.
+    During: run each CLI mode while T3_STATE_DB points at a nonexistent file.
+    After: rehearsal returns rc 0 and rollback returns rc 0 with RB_DONE.
+    """
+    rehearsal_root = tmp_path / "rehearsal-root"
+    rehearsal_root.mkdir()
+    rehearsal_dir = _make_fixtures(rehearsal_root)
+    monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "missing-rehearsal.sqlite"))
+    rehearsal = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(rehearsal_dir),
+        "--backups-dir",
+        str(tmp_path / "rehearsal-backups"),
+        "--rehearsal",
+    )
+    assert rehearsal.returncode == 0, rehearsal.stdout + rehearsal.stderr
+
+    rollback_root = tmp_path / "rollback-root"
+    rollback_root.mkdir()
+    rollback_dir, journal = _prepare_586b_fixture(rollback_root)
+    journal["ack_deadline"] = "1970-01-01T00:00:00+00:00"
+    _write_json(rollback_dir / "relevo_journal.json", journal)
+    monkeypatch.setenv("T3_STATE_DB", str(tmp_path / "missing-rollback.sqlite"))
+    rollback_result = _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(rollback_dir),
+        "--backups-dir",
+        str(tmp_path / "rollback-backups"),
+        "--in-thread",
+        REAL_IN_THREAD,
+        "--rollback",
+    )
+
+    assert rollback_result.returncode == 0, (
+        rollback_result.stdout + rollback_result.stderr
+    )
+    stored = json.loads((rollback_dir / "relevo_journal.json").read_text())
+    assert stored["state"] == "RB_DONE"
+
+
+def _snapshot_586b_files(fl_dir: Path) -> dict[Path, bytes]:
+    """Snapshot a flight tree while excluding every git administrative file.
+
+    Before: ``fl_dir`` is an isolated flight fixture.
+    During: read every regular file outside ``.git`` into a relative mapping.
+    After: return bytes suitable for asserting that a rejected CLI did not
+        write to the flight.
+    """
+    return {
+        path.relative_to(fl_dir): path.read_bytes()
+        for path in fl_dir.rglob("*")
+        if path.is_file() and ".git" not in path.relative_to(fl_dir).parts
+    }
+
+
+def _utc_z_586b(value: str, seconds: float = 0.0) -> str:
+    """Format an aware timestamp as the millisecond UTC form stored by T3.
+
+    Before: ``value`` is an ISO timestamp with an explicit timezone.
+    During: convert it to UTC, add the requested offset, and retain three
+        fractional digits followed by ``Z``.
+    After: return a canonical T3 timestamp without changing any fixture file.
+    """
+    instant = datetime.fromisoformat(value).astimezone(timezone.utc)
+    whole_seconds = int(seconds)
+    micros = round((seconds - whole_seconds) * 1_000_000)
+    shifted = instant + timedelta(seconds=whole_seconds, microseconds=micros)
+    return shifted.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _shift_586b(value: str, seconds: float) -> str:
+    """Shift a local journal timestamp while preserving its original offset.
+
+    Before: ``value`` is a phase-A or receipt timestamp with an explicit
+        non-UTC timezone offset.
+    During: parse it, add the requested seconds, and serialize to whole
+        seconds without converting the timezone.
+    After: return a Python-3.10-compatible journal timestamp with its offset.
+    """
+    return (datetime.fromisoformat(value) + timedelta(seconds=seconds)).isoformat(
+        timespec="seconds"
+    )
+
+
+def _add_586b_thread(
+    connection: sqlite3.Connection, thread_id: str, updated_at: str
+) -> None:
+    """Insert or refresh one receiver thread in a synthetic T3 projection.
+
+    Before: ``connection`` is the writable setup handle for a test-only store.
+    During: add the receiver row with the supplied current-style update time.
+    After: the query's recent-thread filter can consider messages in that
+        thread.
+    """
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)",
+        (thread_id, updated_at, updated_at, None),
+    )
+
+
+def _add_586b_message(
+    connection: sqlite3.Connection,
+    *,
+    message_id: str,
+    thread_id: str,
+    created_at: str,
+    sender_thread_id: str,
+    text: str,
+    created_by: str = "agent",
+) -> None:
+    """Insert one synthetic projection message with the production payload.
+
+    Before: the test store has the canonical messages table and its receiver
+        thread already exists.
+    During: serialize the four payload fields used by the T3 verifier and
+        insert one message row.
+    After: the message is available to the read-only CLI query after commit.
+    """
+    payload = {
+        "createdBy": created_by,
+        "creationSource": "web",
+        "senderThreadId": sender_thread_id,
+        "text": text,
+    }
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            message_id,
+            thread_id,
+            created_at,
+            created_at,
+            0,
+            json.dumps(payload),
+        ),
+    )
+
+
+def _prepare_586b_fixture(tmp_path: Path) -> tuple[Path, dict]:
+    """Prepare a real-thread phase-A fixture and its supervisor receipt.
+
+    Before: ``tmp_path`` is an empty pytest-owned directory.
+    During: move the entrant registry row to ``REAL_IN_THREAD``, initialize a
+        fixture git repository, run phase A, release its marker, write the
+        receipt expected by the live B CLI, and move the synthetic A instant
+        back one minute so post-A test messages are not future-dated.
+    After: return the isolated flight directory and its A journal mapping.
+    """
+    fl_dir = _make_fixtures(tmp_path)
+    registry_path = fl_dir / "session_registry.json"
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    entrant = next(row for row in registry["sessions"] if row["code"] == IN_CODE)
+    entrant["threadId"] = REAL_IN_THREAD
+    _write_json(registry_path, registry)
+    _init_fixture_git(fl_dir)
+
+    module = _load_module_under_test()
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    args = _make_phase_a_args(in_thread=REAL_IN_THREAD)
+    module.phase_a(fl_dir, args, backups_dir, "SUP-1")
+    module._finish_relevo(module._coordination.resolve_coordination_paths(fl_dir))
+    journal = module._read_journal(fl_dir)
+    _write_json(
+        fl_dir / "diseno" / "RECIBO_ACK_CO-11.json",
+        {
+            "relevo_id": journal["relevo_id"],
+            "out_code": OUT_CODE,
+            "out_thread": OUT_THREAD,
+            "in_code": IN_CODE,
+            "in_thread": REAL_IN_THREAD,
+            "ack_ts": journal["phase_a_ts"],
+            "nonce": "ack-586b",
+            "by": "SUP-1",
+            "actor_thread": journal["actor_thread"],
+            "actor_code": journal["actor_code"],
+        },
+    )
+    journal = _rewrite_586b_phase_a(
+        fl_dir,
+        journal,
+        _shift_586b(journal["phase_a_ts"], -60),
+    )
+    return fl_dir, journal
+
+
+def _rewrite_586b_phase_a(fl_dir: Path, journal: dict, phase_a_ts: str) -> dict:
+    """Rewrite the A timestamp and matching receipt in one test fixture.
+
+    Before: the fixture is in A_DONE with a receipt tied to its original A
+        timestamp.
+    During: replace only the timestamp fields needed by a time-window case.
+    After: return the updated journal mapping persisted to the fixture.
+    """
+    rewritten = dict(journal)
+    rewritten["phase_a_ts"] = phase_a_ts
+    _write_json(fl_dir / "relevo_journal.json", rewritten)
+    receipt_path = fl_dir / "diseno" / "RECIBO_ACK_CO-11.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["ack_ts"] = phase_a_ts
+    _write_json(receipt_path, receipt)
+    return rewritten
+
+
+def _new_586b_store(path: Path) -> sqlite3.Connection:
+    """Create and open a writable synthetic projection for one CLI case.
+
+    Before: ``path`` does not exist in the isolated test directory.
+    During: use the existing measured schema helper and open a setup handle.
+    After: return a caller-owned connection ready for receiver/message rows.
+    """
+    _create_user_approval_store(path)
+    return sqlite3.connect(path)
+
+
+def _run_586b_b(
+    fl_dir: Path, tmp_path: Path, *extras: str
+) -> subprocess.CompletedProcess[str]:
+    """Launch live phase B with the real entrant thread and fixture identity.
+
+    Before: ``fl_dir`` has a phase-A journal and receipt.
+    During: invoke only the delivered CLI's phase-B branch with optional flags.
+    After: return the captured subprocess result without interpreting it.
+    """
+    return _run_cli(
+        "--motor-root",
+        str(MOTOR_ROOT),
+        "--fl-dir",
+        str(fl_dir),
+        "--backups-dir",
+        str(tmp_path / "backups-cli"),
+        "--in-thread",
+        REAL_IN_THREAD,
+        "--apply-phase",
+        "B",
+        *extras,
+    )
