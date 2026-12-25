@@ -737,6 +737,14 @@ def run_bounded(
     )
 
 
+def _ps0a_observation(*_args):
+    return 0, "ok", 0.0
+
+
+def _ps0b_role_gate(*_args):
+    return 0, "ok"
+
+
 if __name__ == "__main__":
     print("VERDICT: GREEN")
 """,

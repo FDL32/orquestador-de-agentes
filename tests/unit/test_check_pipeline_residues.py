@@ -648,6 +648,7 @@ def test_480c_d08_close_pipeline_surfaces_only_l2_warnings(
     result = cp.PipelineResult(0, state_path, state)
     monkeypatch.setattr(cp, "run_pipeline", lambda **kwargs: result)
     monkeypatch.setattr(cp, "resume_pipeline", lambda **kwargs: result)
+    monkeypatch.setattr(cp, "_preflight_run", lambda *_args: None)
     for command in ("run", "resume"):
         assert (
             cp.main(

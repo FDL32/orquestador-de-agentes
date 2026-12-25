@@ -1209,6 +1209,180 @@ def _read_ps_sidecar(  # noqa: C901
     return (sidecar if not reasons else None), reasons
 
 
+def _ps6b_is_canonical(record: dict[str, Any]) -> bool:
+    """Return whether a stamp or history row is a canonical suite record.
+
+    Before: ``record`` is a decoded JSON object from suite evidence.
+    During: check the finished, complete, default-discovery contract.
+    After: return ``True`` only for the one canonical record shape.
+    """
+    return (
+        record.get("status") == "finished"
+        and record.get("level") == "all"
+        and _ps6b_is_default_discovery(record)
+    )
+
+
+def _ps6b_sha_equal(left: Any, right: Any) -> bool:
+    """Compare two SHA values case-insensitively and fail closed on types.
+
+    Before: either value may be absent or a non-string JSON value.
+    During: compare only strings after lower-casing them.
+    After: return ``True`` exactly for equal string SHAs.
+    """
+    return (
+        isinstance(left, str)
+        and isinstance(right, str)
+        and left.lower() == right.lower()
+    )
+
+
+def _ps6b_is_red(record: dict[str, Any]) -> bool:
+    """Classify a suite record as red unless it carries an integer zero.
+
+    Before: ``record`` is a decoded stamp or history row.
+    During: reject missing, boolean, floating-point, and non-zero exit codes.
+    After: return ``True`` for every exit code that is not the integer ``0``.
+    """
+    exit_code = record.get("exit_code")
+    return not (
+        isinstance(exit_code, int)
+        and not isinstance(exit_code, bool)
+        and exit_code == 0
+    )
+
+
+def _ps6b_record_count(record: dict[str, Any]) -> int:
+    """Count failed and error ids available in a canonical stamp.
+
+    Before: a stamp may omit either id list or use a non-list JSON value.
+    During: count each list independently and ignore malformed count fields.
+    After: return the diagnostic number of tests represented by the stamp.
+    """
+    failed = record.get("failed_test_ids")
+    errors = record.get("error_test_ids")
+    return (len(failed) if isinstance(failed, list) else 0) + (
+        len(errors) if isinstance(errors, list) else 0
+    )
+
+
+def _ps6b_history_count(row: dict[str, Any]) -> int:
+    """Count failures in a history row using its measured count when valid.
+
+    Before: a canonical history row may have an integer ``failed_count`` or ids.
+    During: prefer a non-boolean integer and otherwise use the id-list length.
+    After: return a non-negative diagnostic count.
+    """
+    failed_count = row.get("failed_count")
+    if isinstance(failed_count, int) and not isinstance(failed_count, bool):
+        return failed_count
+    failed = row.get("failed_test_ids")
+    return len(failed) if isinstance(failed, list) else 0
+
+
+def _ps6b_read_cached(
+    path: Path, cache: dict[Path, tuple[str, str | None]]
+) -> tuple[str, str | None]:
+    """Read one evidence file once and classify missing versus unreadable.
+
+    Before: ``path`` is one of the three PS6b evidence files.
+    During: read UTF-8 once, cache the result, and distinguish absence from
+        every other operating-system or decoding failure.
+    After: return ``(ok|falta|ilegible, text)`` without repeating the read.
+    """
+    if path in cache:
+        return cache[path]
+    try:
+        result = ("ok", path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, NotADirectoryError):
+        result = ("falta", None)
+    except (OSError, UnicodeError, ValueError):
+        result = ("ilegible", None)
+    cache[path] = result
+    return result
+
+
+def _ps6b_read_stamp(
+    path: Path, cache: dict[Path, tuple[str, str | None]]
+) -> tuple[str, dict[str, Any] | None]:
+    """Decode and validate one cached ``last-run.json`` object.
+
+    Before: the stamp may be absent, malformed JSON, or a non-object.
+    During: reuse the file cache and decode only readable text.
+    After: return a typed status and a dictionary only for a valid object.
+    """
+    status, text = _ps6b_read_cached(path, cache)
+    if status != "ok" or text is None:
+        return status, None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return "ilegible", None
+    return ("ok", value) if isinstance(value, dict) else ("ilegible", None)
+
+
+def _ps6b_read_history(
+    path: Path, cache: dict[Path, tuple[str, str | None]]
+) -> tuple[str, list[dict[str, Any]] | None]:
+    """Decode and validate all non-empty rows in one cached history file.
+
+    Before: the history may be absent, corrupt, or contain non-object rows.
+    During: parse each non-empty line after the one permitted file read.
+    After: return a list of objects for readable history or ``ilegible``.
+    """
+    status, text = _ps6b_read_cached(path, cache)
+    if status != "ok" or text is None:
+        return status, None
+    rows: list[dict[str, Any]] = []
+    try:
+        for line in text.splitlines():
+            if line.strip():
+                value = json.loads(line)
+                if not isinstance(value, dict):
+                    return "ilegible", None
+                rows.append(value)
+    except ValueError:
+        return "ilegible", None
+    return "ok", rows
+
+
+def _ps6b_matching_row(
+    stamp: dict[str, Any], rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Find history rows that exactly match a canonical stamp.
+
+    Before: ``stamp`` and ``rows`` have already passed JSON object validation.
+    During: require canonical status and exact SHA/timestamp equality.
+    After: return all matching rows in their original order.
+    """
+    return [
+        row
+        for row in rows
+        if _ps6b_is_canonical(row)
+        and row.get("tested_commit_sha") == stamp.get("tested_commit_sha")
+        and row.get("started_at") == stamp.get("started_at")
+        and row.get("finished_at") == stamp.get("finished_at")
+    ]
+
+
+def _ps6b_current_history_row(
+    rows: list[dict[str, Any]], current_sha: str | None
+) -> dict[str, Any] | None:
+    """Return the last canonical current-SHA result row.
+
+    Before: history rows are readable objects and ``current_sha`` is the target.
+    During: scan in file order, ignoring focal and live/non-result rows.
+    After: return the last canonical row whose SHA equals the target.
+    """
+    result = None
+    for row in rows:
+        if _ps6b_is_canonical(row) and _ps6b_sha_equal(
+            row.get("tested_commit_sha"), current_sha
+        ):
+            result = row
+    return result
+
+
 def _ps6b_observation(  # noqa: C901
     state: dict[str, Any] | None,
     *,
@@ -1216,17 +1390,14 @@ def _ps6b_observation(  # noqa: C901
     current_sha: str | None = None,
     ancestry_root: Path | None = None,
 ) -> tuple[int, str, float]:
-    """Cruzar la fila canónica de suite con su log de la misma corrida.
+    """Evaluate registered PS6b sources and sweep for current-SHA reds.
 
-    Before: ``state`` es el ``state.json`` recibido por ``--state-json`` y puede
-        contener fuentes ``delivery_tree`` de pipelines anteriores.
-    During: para la fuente del repositorio, exigir una fila ``finished`` de
-        nivel ``all`` cuyos SHA, tiempos y modo de descubrimiento coincidan con
-        ``last-run.json``; después comparar sus node-ids fallidos con
-        ``last-run.log``.
-    After: devolver FAIL para una fuente ilegible, una fila sin pareja exacta o
-        un cruce inconsistente; devolver GREEN para una corrida verde coherente,
-        FAIL para un rojo coherente, y NO_VERIFICABLE solo sin fuentes.
+    Before: ``state`` contains registered delivery-tree sources whose evidence
+        may be absent, stale, canonical, or unreadable.
+    During: deduplicate resolved paths, stop at the first evaluable source, and
+        perform one cached whole-list sweep when required by its verdict.
+    After: return the fail-closed verdict with red, unreadable, and skip
+        precedence plus the count of non-evaluable sources.
     """
     identity = f"repo={repo}"
     if not isinstance(state, dict):
@@ -1235,194 +1406,236 @@ def _ps6b_observation(  # noqa: C901
     if not isinstance(raw_sources, list) or not raw_sources:
         return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
 
-    sources: list[Path] = []
+    source_map: dict[Path, tuple[Path, str]] = {}
     for source in raw_sources:
         if isinstance(source, str) and source.strip():
-            sources.append(Path(source))
-            continue
-        if not isinstance(source, dict):
-            return 1, f"PS6b FAIL ({identity}): fuente anterior ilegible", 0.0
-        tree = source.get("delivery_tree", source)
-        if isinstance(tree, dict):
-            tree = tree.get("motor")
-        if not isinstance(tree, str) or not tree.strip():
-            return (
-                1,
-                f"PS6b FAIL ({identity}): delivery_tree.motor de fuente ilegible",
-                0.0,
-            )
-        sources.append(Path(tree))
+            raw_path = Path(source)
+            display = str(raw_path)
+        else:
+            if not isinstance(source, dict):
+                return 1, f"PS6b FAIL ({identity}): fuente anterior ilegible", 0.0
+            tree = source.get("delivery_tree", source)
+            if isinstance(tree, dict):
+                tree = tree.get("motor")
+            if not isinstance(tree, str) or not tree.strip():
+                return (
+                    1,
+                    f"PS6b FAIL ({identity}): delivery_tree.motor de fuente ilegible",
+                    0.0,
+                )
+            raw_path = Path(tree)
+            display = str(raw_path)
+        resolved = raw_path.resolve()
+        source_map.setdefault(resolved, (resolved, display))
+    sources = list(source_map.values())
     if not sources:
         return 1, f"PS6b FAIL ({identity}): fuentes PS6b ilegibles", 0.0
 
-    for delivery in sources:
-        last_run = delivery / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
-        history = delivery / ".agent" / "runtime" / "pytest-safe" / "run_history.jsonl"
-        log = delivery / ".agent" / "runtime" / "pytest-safe" / "last-run.log"
-        try:
-            stamp = json.loads(last_run.read_text(encoding="utf-8"))
-            rows = [
-                json.loads(line)
-                for line in history.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-            log_text = log.read_text(encoding="utf-8")
-        except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
-            return 1, f"PS6b FAIL ({identity}): fuente ilegible: {delivery}", 0.0
-        if not isinstance(stamp, dict) or not all(
-            isinstance(row, dict) for row in rows
-        ):
-            return 1, f"PS6b FAIL ({identity}): fuente ilegible: {delivery}", 0.0
-        if (
-            stamp.get("status") != "finished"
-            or stamp.get("level") != "all"
-            or not _ps6b_is_default_discovery(stamp)
-        ):
-            return (
-                1,
-                f"PS6b FAIL ({identity}): last-run no es corrida canónica",
-                0.0,
+    cache: dict[Path, tuple[str, str | None]] = {}
+    non_evaluable: set[Path] = set()
+    first_cause: str | None = None
+    first_unreadable: tuple[str, str] | None = None
+    first_verdict: tuple[int, str] | None = None
+
+    def note_unreadable(display: str, filename: str) -> None:
+        """Remember the first unreadable file in traversal or sweep order."""
+        nonlocal first_unreadable
+        if first_unreadable is None:
+            first_unreadable = (display, filename)
+
+    def note_cause(display: str, text: str | None = None) -> None:
+        """Remember the first skipped-source cause without replacing it."""
+        nonlocal first_cause
+        if first_cause is None:
+            first_cause = text or (
+                f"PS6b FAIL ({identity}): fuente ilegible: {display}"
             )
-        matching = [
-            row
-            for row in rows
-            if row.get("status") == "finished"
-            and row.get("level") == "all"
-            and _ps6b_is_default_discovery(row)
-            and row.get("tested_commit_sha") == stamp.get("tested_commit_sha")
-            and row.get("started_at") == stamp.get("started_at")
-            and row.get("finished_at") == stamp.get("finished_at")
-        ]
+
+    for delivery, display in sources:
+        runtime = delivery / ".agent" / "runtime" / "pytest-safe"
+        stamp_path = runtime / "last-run.json"
+        history_path = runtime / "run_history.jsonl"
+        log_path = runtime / "last-run.log"
+        stamp_status, stamp = _ps6b_read_stamp(stamp_path, cache)
+        if stamp_status == "ilegible":
+            note_unreadable(display, "last-run.json")
+            note_cause(display)
+            continue
+        if stamp_status == "falta":
+            note_cause(display)
+            history_status, _ = _ps6b_read_history(history_path, cache)
+            if history_status == "ilegible":
+                note_unreadable(display, "run_history.jsonl")
+            non_evaluable.add(delivery)
+            continue
+        if stamp is None:
+            note_unreadable(display, "last-run.json")
+            note_cause(display)
+            continue
+        if not _ps6b_is_canonical(stamp):
+            history_status, _ = _ps6b_read_history(history_path, cache)
+            if history_status == "ilegible":
+                note_unreadable(display, "run_history.jsonl")
+            elif history_status == "falta":
+                note_cause(display)
+            else:
+                log_status, _ = _ps6b_read_cached(log_path, cache)
+                if log_status in {"ilegible", "falta"}:
+                    note_cause(display)
+                else:
+                    note_cause(
+                        display,
+                        f"PS6b FAIL ({identity}): last-run no es corrida canónica",
+                    )
+            non_evaluable.add(delivery)
+            continue
+
+        history_status, rows = _ps6b_read_history(history_path, cache)
+        if history_status == "ilegible":
+            note_unreadable(display, "run_history.jsonl")
+            note_cause(display)
+            continue
+        if history_status == "falta":
+            log_status, _ = _ps6b_read_cached(log_path, cache)
+            if log_status == "ilegible":
+                note_unreadable(display, "last-run.log")
+            else:
+                note_cause(display)
+            non_evaluable.add(delivery)
+            continue
+        log_status, log_text = _ps6b_read_cached(log_path, cache)
+        if log_status == "ilegible":
+            note_unreadable(display, "last-run.log")
+            note_cause(display)
+            continue
+        if log_status == "falta":
+            note_cause(display)
+            non_evaluable.add(delivery)
+            continue
+        if rows is None or log_text is None:
+            note_unreadable(display, "run_history.jsonl")
+            note_cause(display)
+            continue
+        matching = _ps6b_matching_row(stamp, rows)
         if len(matching) != 1:
-            return (
+            first_verdict = (
                 1,
                 f"PS6b FAIL ({identity}): fila canónica no casa con last-run",
-                0.0,
             )
+            break
         row = matching[0]
         row_failed = row.get("failed_test_ids") or []
         if not isinstance(row_failed, list) or any(
             not isinstance(node_id, str) for node_id in row_failed
         ):
-            return 1, f"PS6b FAIL ({identity}): failed_test_ids ilegible", 0.0
+            first_verdict = (
+                1,
+                f"PS6b FAIL ({identity}): failed_test_ids ilegible",
+            )
+            break
         tested_sha = stamp.get("tested_commit_sha")
-        prior_red = row.get("exit_code") == 1 and bool(row_failed)
-        if prior_red and _ps6b_is_prior_ancestor_red(
+        row_failed_red = row.get("exit_code") == 1 and bool(row_failed)
+        if row_failed_red and _ps6b_is_prior_ancestor_red(
             tested_sha, current_sha, ancestry_root
         ):
-            current_red, current_failed, non_evaluable = _ps6b_find_current_sha_red(
-                sources[1:], current_sha=current_sha
-            )
-            if current_red:
-                return (
-                    1,
-                    f"rojo conocido no resuelto ({identity}): {current_failed} tests",
-                    0.0,
-                )
-            suffix = f" fuentes no evaluables={non_evaluable}" if non_evaluable else ""
-            return (
+            first_verdict = (
                 1,
-                f"rojo conocido anterior sha={tested_sha} tests={len(row_failed)}"
-                f"{suffix}",
-                0.0,
+                f"rojo conocido anterior sha={tested_sha} tests={len(row_failed)}",
             )
-        log_failed = [
-            line.split()[1]
-            for line in log_text.splitlines()
-            if line.startswith("FAILED ") and len(line.split()) >= 2
-        ]
-        if log_failed != row_failed:
-            return (
+            break
+        log_failed = []
+        for line in log_text.splitlines():
+            if line.startswith("FAILED "):
+                fields = line.split()
+                if len(fields) >= 2:
+                    log_failed.append(fields[1])
+        if log_failed and log_failed != row_failed:
+            first_verdict = (
                 1,
                 f"PS6b FAIL ({identity}): last-run.log no casa con la fila canónica",
-                0.0,
             )
-        if row.get("exit_code") == 1 and row_failed:
-            return (
+            break
+        if row_failed_red:
+            first_verdict = (
                 1,
-                f"rojo conocido no resuelto ({identity}): {len(row_failed)} tests",
-                0.0,
+                f"rojo conocido no resuelto ({identity}): "
+                f"{len(row_failed) + (len(stamp.get('error_test_ids')) if isinstance(stamp.get('error_test_ids'), list) else 0)} tests",
             )
+            break
         if row.get("exit_code") != 0:
-            return 1, f"PS6b FAIL ({identity}): fila canónica no verde", 0.0
-        return 0, f"GREEN: {identity}; fila canónica y last-run.log coinciden", 0.0
-    return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
+            first_verdict = (
+                1,
+                f"PS6b FAIL ({identity}): fila canónica no verde",
+            )
+            break
+        first_verdict = (
+            0,
+            f"GREEN: {identity}; fila canónica y last-run.log coinciden",
+        )
+        break
 
+    should_sweep = (
+        first_verdict is None
+        or first_verdict[0] == 0
+        or first_verdict[1].startswith("rojo conocido anterior")
+    )
+    if not should_sweep:
+        if first_verdict is None:
+            return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
+        return first_verdict[0], first_verdict[1], 0.0
 
-def _ps6b_find_current_sha_red(
-    sources: list[Path], *, current_sha: str | None
-) -> tuple[bool, int, int]:
-    """Search later sources only for a canonical red at the current SHA.
-
-    Before: the first PS6b source already yielded a tolerated prior-ancestor
-        red and later sources may contain stale or non-canonical artifacts.
-    During: inspect later sources without letting malformed, non-canonical, or
-        differently targeted records block the original first-source decision.
-    After: return whether a canonical current-SHA red was found, its failure
-        count, and the number of sources that could not be evaluated.
-    """
-    non_evaluable = 0
-    for delivery in sources:
+    current_red: tuple[str, int] | None = None
+    for delivery, display in sources:
         runtime = delivery / ".agent" / "runtime" / "pytest-safe"
-        try:
-            stamp = json.loads((runtime / "last-run.json").read_text(encoding="utf-8"))
-            rows = [
-                json.loads(line)
-                for line in (runtime / "run_history.jsonl")
-                .read_text(encoding="utf-8")
-                .splitlines()
-                if line.strip()
-            ]
-            log_text = (runtime / "last-run.log").read_text(encoding="utf-8")
-        except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
-            non_evaluable += 1
+        stamp_path = runtime / "last-run.json"
+        history_path = runtime / "run_history.jsonl"
+        stamp_status, stamp = _ps6b_read_stamp(stamp_path, cache)
+        if stamp_status == "ilegible":
+            note_unreadable(display, "last-run.json")
+        if stamp_status == "ok" and stamp is not None:
+            stamp_current_canonical = _ps6b_is_canonical(stamp) and _ps6b_sha_equal(
+                stamp.get("tested_commit_sha"), current_sha
+            )
+            if stamp_current_canonical:
+                if _ps6b_is_red(stamp) and current_red is None:
+                    current_red = (display, _ps6b_record_count(stamp))
+                continue
+        history_status, rows = _ps6b_read_history(history_path, cache)
+        if history_status == "ilegible":
+            note_unreadable(display, "run_history.jsonl")
             continue
-        if not isinstance(stamp, dict) or not all(
-            isinstance(row, dict) for row in rows
-        ):
-            non_evaluable += 1
+        if history_status == "falta":
+            note_cause(display)
+            non_evaluable.add(delivery)
             continue
-        if (
-            stamp.get("status") != "finished"
-            or stamp.get("level") != "all"
-            or not _ps6b_is_default_discovery(stamp)
-        ):
-            non_evaluable += 1
+        if rows is None:
+            note_unreadable(display, "run_history.jsonl")
             continue
-        matching = [
-            row
-            for row in rows
-            if row.get("status") == "finished"
-            and row.get("level") == "all"
-            and _ps6b_is_default_discovery(row)
-            and row.get("tested_commit_sha") == stamp.get("tested_commit_sha")
-            and row.get("started_at") == stamp.get("started_at")
-            and row.get("finished_at") == stamp.get("finished_at")
-        ]
-        if len(matching) != 1:
-            non_evaluable += 1
-            continue
-        row = matching[0]
-        row_failed = row.get("failed_test_ids") or []
-        if not isinstance(row_failed, list) or any(
-            not isinstance(node_id, str) for node_id in row_failed
-        ):
-            non_evaluable += 1
-            continue
-        if stamp.get("tested_commit_sha") != current_sha:
-            non_evaluable += 1
-            continue
-        log_failed = [
-            line.split()[1]
-            for line in log_text.splitlines()
-            if line.startswith("FAILED ") and len(line.split()) >= 2
-        ]
-        if log_failed != row_failed:
-            non_evaluable += 1
-            continue
-        if row.get("exit_code") == 1 and row_failed:
-            return True, len(row_failed), non_evaluable
-    return False, 0, non_evaluable
+        if stamp_status != "ok" or stamp is None or not _ps6b_is_canonical(stamp):
+            non_evaluable.add(delivery)
+        row = _ps6b_current_history_row(rows, current_sha)
+        if row is not None and _ps6b_is_red(row) and current_red is None:
+            current_red = (display, _ps6b_history_count(row))
+
+    if current_red is not None:
+        return (
+            1,
+            f"rojo conocido no resuelto (repo={repo}): {current_red[1]} tests",
+            0.0,
+        )
+    if first_unreadable is not None:
+        display, filename = first_unreadable
+        return (
+            1,
+            f"PS6b FAIL ({identity}): fuente ilegible: {display} ({filename})",
+            0.0,
+        )
+    if first_verdict is not None:
+        suffix = f" fuentes no evaluables={len(non_evaluable)}" if non_evaluable else ""
+        return first_verdict[0], first_verdict[1] + suffix, 0.0
+    if first_cause is not None:
+        return 1, first_cause, 0.0
+    return 3, f"{PS6B_NO_SOURCE_MESSAGE} ({identity})", 0.0
 
 
 def _ps6b_is_prior_ancestor_red(

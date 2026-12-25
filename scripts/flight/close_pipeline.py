@@ -2159,16 +2159,48 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _preflight_run(motor: Path) -> None:
+    """Validate the delivery motor before creating a run pipeline.
+
+    Before: ``motor`` is the resolved checkout supplied to the ``run`` command.
+    During: read its HEAD and reuse the sibling presuite's PS0a and Manager
+        role gate without copying either rule into this module.
+    After: return only when both preflight observations are green; otherwise
+        raise a named error before any pipeline state is created.
+    """
+    head = _head(motor)
+    if head is None:
+        raise ClosePipelineError("PREFLIGHT: motor-head-unreadable")
+    path = Path(__file__).with_name("check_" + "presuite.py")
+    spec = importlib.util.spec_from_file_location(
+        "close_pipeline_preflight_presuite", path
+    )
+    if spec is None or spec.loader is None:
+        raise ClosePipelineError(f"PREFLIGHT: presuite-unreadable: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    rc, reason, _ = module._ps0a_observation(
+        "motor", motor, head, {"delivery_tree": {"motor": str(motor)}}
+    )
+    if rc != 0:
+        raise ClosePipelineError(f"PREFLIGHT: {reason}")
+    rc, reason = module._ps0b_role_gate(motor, motor, "motor", None)
+    if rc != 0:
+        raise ClosePipelineError(f"PREFLIGHT: {reason}")
+
+
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
     """Before: argv follows the documented run/resume/status interface.
-    During: dispatch one command, surface L2 sweep warnings, and convert named
-        failures into non-zero rc.
+    During: preflight the motor for ``run``, dispatch one command, surface L2
+        sweep warnings, and convert named failures into non-zero rc.
     After: print JSON for status or a concise named result for other commands.
     """
 
     args = _parser().parse_args(argv)
     try:
         if args.command == "run":
+            _preflight_run(Path(args.motor_root).resolve())
             result = run_pipeline(
                 project_root=args.project_root,
                 motor_root=args.motor_root,

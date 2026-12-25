@@ -28,7 +28,7 @@
 | A-18 | medir el contexto y avisar del relevo | prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:36 | TIPIFICADA | scripts/flight/ctx_tick.py | scripts/flight/flight_stall_check.py#tick-fuera-de-guion | ninguna |
 | A-19 | aviso GO residual, sin puerta | .agent/rules/common/avisos_parada_vuelo.md:224 | TIPIFICADA | scripts/flight/comms_alert.py --event | ninguno | ninguna |
 | A-20 | mensajeria entre sesiones | docs/protocol/flight_supervision.md:371 | TIPIFICADA | scripts/flight/send_with_ledger.py | ninguno | ninguna |
-| A-21 | push, suite y congelacion | .agent/rules/common/flight_push_policy.md:69 | PARCIAL | scripts/flight/close_pipeline.py --cierre-vuelo | scripts/check_push_authority.py#verify_user_authorization | pendiente |
+| A-21 | push, suite y congelacion | .agent/rules/common/flight_push_policy.md:75 | PARCIAL | scripts/flight/close_pipeline.py --cierre-vuelo | scripts/check_push_authority.py#verify_user_authorization | pendiente |
 | A-22 | retirada de disco P7 | docs/protocol/rotacion_disco_vuelo.md:72 | TIPIFICADA | scripts/flight/retire_worktree.py,scripts/flight/p7_retire.py | scripts/flight/guiones_propios.py#guion-propio | ninguna |
 | A-23 | tick_trace, stall y post_relevo | prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:53 | TIPIFICADA | scripts/flight/flight_stall_check.py,scripts/flight/tick_trace.py,scripts/flight/post_relevo_check.py | scripts/flight/flight_stall_check.py#tick-fuera-de-guion | ninguna |
 | A-24 | asentar IM, TR o VP terminada | .agent/rules/common/arranque_coordinadora_agnostica.md:126 | TIPIFICADA | ninguno | ninguno | ninguna |

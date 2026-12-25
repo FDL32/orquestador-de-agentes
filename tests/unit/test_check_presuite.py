@@ -5520,3 +5520,667 @@ def test_state_template_failure_is_red_and_not_cached(tmp_path, monkeypatch):
         assert caught is failure
         assert _STATE_TEMPLATE is None
     assert calls == 2
+
+
+CUR_422B = "b" * 40
+ANC_422B = "a" * 40
+OTH_422B = "c" * 40
+_LOG_422B = "SKIPPED [1] tests/unit/test_x.py:1: motivo\n2 failed, 3 passed in 1.00s\n"
+
+
+def _record_422b(
+    sha: str, code: int | None, failed: int = 0, errors: int = 0, **changes
+) -> dict[str, object]:
+    """Build one canonical-shaped suite stamp with deterministic test ids.
+
+    Before: the caller chooses the SHA, exit code, and number of failures or
+        errors, optionally overriding record fields.
+    During: create the canonical status, discovery mode, timestamps, and id
+        lists; omit ``exit_code`` when ``code`` is ``None``.
+    After: return a JSON-compatible record ready for a stamp or history row.
+    """
+    record: dict[str, object] = {
+        "status": "finished",
+        "level": "all",
+        "args_mode": "default_discovery",
+        "tested_commit_sha": sha,
+        "started_at": f"start-{sha[:2]}",
+        "finished_at": f"finish-{sha[:2]}",
+        "failed_test_ids": [f"tests/unit/test_{i}.py::test_x" for i in range(failed)],
+        "error_test_ids": [f"tests/unit/error_{i}.py::test_x" for i in range(errors)],
+    }
+    if code is not None:
+        record["exit_code"] = code
+    record.update(changes)
+    return record
+
+
+def _row_422b(record: dict[str, object], failed_count: int | None) -> dict[str, object]:
+    """Convert a stamp into the history-row shape used by pytest-safe.
+
+    Before: ``record`` is a stamp containing possible error ids.
+    During: copy it, remove ``error_test_ids``, add nullable ``errors``, and set
+        the supplied measured failed count.
+    After: return an independent JSON-compatible history row.
+    """
+    row = dict(record)
+    row.pop("error_test_ids", None)
+    row["errors"] = None
+    row["failed_count"] = failed_count
+    return row
+
+
+def _tree_422b(
+    root: Path,
+    *,
+    stamp: dict[str, object] | bytes | str | None = None,
+    rows: list[dict[str, object]] | bytes | None = None,
+    log: str | bytes | None = None,
+    make_dir: bool = True,
+) -> None:
+    """Materialize exactly the requested PS6b files and byte shapes.
+
+    Before: ``root`` identifies one synthetic registered source.
+    During: create only requested files, preserving bytes for corruption cases
+        and using JSONL for history dictionaries.
+    After: return with a source that models the selected evidence state.
+    """
+    if not make_dir:
+        return
+    runtime = root / ".agent" / "runtime" / "pytest-safe"
+    runtime.mkdir(parents=True, exist_ok=True)
+    stamp_path = runtime / "last-run.json"
+    if isinstance(stamp, dict):
+        stamp_path.write_text(json.dumps(stamp), encoding="utf-8")
+    elif isinstance(stamp, bytes):
+        stamp_path.write_bytes(stamp)
+    elif stamp == "DIR":
+        stamp_path.mkdir()
+    history_path = runtime / "run_history.jsonl"
+    if isinstance(rows, list):
+        history_path.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+    elif isinstance(rows, bytes):
+        history_path.write_bytes(rows)
+    log_path = runtime / "last-run.log"
+    if isinstance(log, str):
+        log_path.write_text(log, encoding="utf-8")
+    elif isinstance(log, bytes):
+        log_path.write_bytes(log)
+
+
+def _plant_422b(root: Path, kind: str) -> None:  # noqa: C901
+    """Plant one class from the WOT-2026-422b source matrix.
+
+    Before: ``kind`` names a canonical, noncanonical, covered, or corrupt
+        evidence class from the correction sheet.
+    During: compose its stamp, history, and log using the small 422b helpers.
+    After: return with that class represented under ``root``.
+    """
+
+    def own(sha: str, code: int | None, failed: int = 0, errors: int = 0, **changes):
+        """Create the stamp and its own history row for a class."""
+        stamp = _record_422b(sha, code, failed, errors, **changes)
+        return stamp, [_row_422b(stamp, failed)]
+
+    if kind == "ausente":
+        _tree_422b(root, make_dir=False)
+        return
+    if kind == "huerfana":
+        _tree_422b(root)
+        return
+    if kind in {"sello_nojson", "sello_lista", "sello_dir"}:
+        stamp = {"sello_nojson": b"no-json", "sello_lista": b"[]", "sello_dir": "DIR"}[
+            kind
+        ]
+        _tree_422b(root, stamp=stamp)
+        return
+    if kind == "nojson_rojo":
+        _tree_422b(root, stamp=b"no-json", rows=[_roja3_422b()])
+        return
+    if kind in {
+        "focal_hist_linea",
+        "focal_hist_noobj",
+        "otro_hist_linea",
+        "otro_hist_noobj",
+    }:
+        if kind.startswith("focal"):
+            stamp, rows = own(CUR_422B, 0, level="unit")
+        else:
+            stamp, rows = own(OTH_422B, 0)
+        suffix = b"{mal\n" if kind.endswith("linea") else b"[1]\n"
+        valid = (json.dumps(rows[0]) + "\n").encode("utf-8")
+        _tree_422b(root, stamp=stamp, rows=valid + suffix, log=_LOG_422B)
+        return
+    if kind == "act_hist_bytes":
+        stamp, _ = own(CUR_422B, 0)
+        _tree_422b(root, stamp=stamp, rows=b"\xff\xfe\n", log=_LOG_422B)
+        return
+    if kind == "act_log_bytes":
+        stamp, rows = own(CUR_422B, 0)
+        _tree_422b(root, stamp=stamp, rows=rows, log=b"\xff\xfe\n")
+        return
+    if kind == "act_todo_corrupto":
+        stamp, _ = own(CUR_422B, 0)
+        _tree_422b(root, stamp=stamp, rows=b"{mal\n", log=b"\xff\xfe\n")
+        return
+    if kind == "otro_log_corrupto":
+        stamp, rows = own(OTH_422B, 0)
+        _tree_422b(root, stamp=stamp, rows=rows, log=b"\xff\xfe\n")
+        return
+    if kind == "log_ajeno":
+        stamp, rows = own(CUR_422B, 1, failed=1)
+        _tree_422b(
+            root,
+            stamp=stamp,
+            rows=rows,
+            log="FAILED tests/unit/test_otra.py::test_z - AssertionError\n",
+        )
+        return
+    if kind == "tapado_sin_sello":
+        _tree_422b(root, rows=[_roja3_422b()], log=_LOG_422B)
+        return
+    if kind.startswith("tapado_") and kind != "tapado_otro":
+        status = {
+            "tapado_focal": {"level": "unit"},
+            "tapado_started": {"status": "started"},
+            "tapado_aborted": {"status": "aborted"},
+            "tapado_dryrun": {"status": "dry-run"},
+        }[kind]
+        stamp, rows = own(CUR_422B, 0, **status)
+        _tree_422b(root, stamp=stamp, rows=[_roja3_422b(), *rows], log=_LOG_422B)
+        return
+    if kind == "tapado_otro":
+        stamp, rows = own(OTH_422B, 0)
+        _tree_422b(root, stamp=stamp, rows=[_roja3_422b(), *rows], log=_LOG_422B)
+        return
+    if kind in {"cuenta_ids", "cuenta_nada", "fila_sin_exit"}:
+        stamp, _ = own(CUR_422B, 0, level="unit")
+        if kind == "cuenta_ids":
+            row = _row_422b(_record_422b(CUR_422B, 1, failed=2), None)
+        elif kind == "cuenta_nada":
+            row = _row_422b(_record_422b(CUR_422B, 1), None)
+        else:
+            row = _row_422b(_record_422b(CUR_422B, None), None)
+        _tree_422b(root, stamp=stamp, rows=[row], log=_LOG_422B)
+        return
+    if kind == "rojo_y_aborted":
+        stamp, _ = own(CUR_422B, 0, level="unit")
+        aborted, _ = own(CUR_422B, 0, status="aborted")
+        _tree_422b(
+            root,
+            stamp=stamp,
+            rows=[_roja3_422b(), _row_422b(aborted, 0)],
+            log=_LOG_422B,
+        )
+        return
+    if kind == "fila_roja_otro":
+        stamp, _ = own(CUR_422B, 0, level="unit")
+        _tree_422b(
+            root,
+            stamp=stamp,
+            rows=[_row_422b(_record_422b(OTH_422B, 1, failed=2), 3)],
+            log=_LOG_422B,
+        )
+        return
+    if kind == "rojo_y_verde":
+        stamp, _ = own(CUR_422B, 0, level="unit")
+        green, _ = own(CUR_422B, 0)
+        _tree_422b(
+            root, stamp=stamp, rows=[_roja3_422b(), _row_422b(green, 0)], log=_LOG_422B
+        )
+        return
+    if kind == "verde_y_aborted":
+        stamp, _ = own(CUR_422B, 0, level="unit")
+        green, _ = own(CUR_422B, 0)
+        aborted, _ = own(CUR_422B, 1, status="aborted")
+        _tree_422b(
+            root,
+            stamp=stamp,
+            rows=[_row_422b(green, 0), _row_422b(aborted, 3)],
+            log=_LOG_422B,
+        )
+        return
+    if kind == "fila_focal_roja":
+        stamp, _ = own(CUR_422B, 0, level="unit")
+        row = _record_422b(CUR_422B, 1, level="unit", failed=1)
+        _tree_422b(root, stamp=stamp, rows=[_row_422b(row, 3)], log=_LOG_422B)
+        return
+    if kind == "verde_sin_fila":
+        stamp, _ = own(CUR_422B, 0)
+        _tree_422b(root, stamp=stamp, rows=[_roja3_422b()], log=_LOG_422B)
+        return
+    base = kind
+    omit = None
+    if kind.endswith("_sin_log"):
+        base, omit = kind[:-8], "log"
+    elif kind.endswith("_sin_hist"):
+        base, omit = kind[:-9], "hist"
+    specs = {
+        "verde_act": (CUR_422B, 0, 0, 0, {}),
+        "verde_otro": (OTH_422B, 0, 0, 0, {}),
+        "rojo_act": (CUR_422B, 1, 2, 0, {}),
+        "rojo_may": (CUR_422B.upper(), 1, 2, 0, {}),
+        "rojo_otro": (OTH_422B, 1, 2, 0, {}),
+        "rojo_anc": (ANC_422B, 1, 1, 0, {}),
+        "rojo_mixto": (CUR_422B, 1, 1, 1, {}),
+        "anc_errores": (ANC_422B, 1, 0, 2, {}),
+        "anc_exit2": (ANC_422B, 2, 1, 0, {}),
+        "solo_errores": (CUR_422B, 1, 0, 2, {}),
+        "vacio": (CUR_422B, 1, 0, 0, {}),
+        "sin_exit": (CUR_422B, None, 0, 0, {}),
+        "exit2": (CUR_422B, 2, 1, 1, {}),
+    }
+    if base in {"focal", "started", "aborted", "dryrun"}:
+        changes = {"level": "unit"} if base == "focal" else {}
+        if base in {"started", "aborted"}:
+            changes["status"] = base
+        if base == "dryrun":
+            changes["status"] = "dry-run"
+        stamp, rows = own(CUR_422B, 0, **changes)
+    else:
+        sha, code, failed, errors, changes = specs[base]
+        stamp, rows = own(sha, code, failed, errors, **changes)
+    _tree_422b(
+        root,
+        stamp=stamp,
+        rows=None if omit == "hist" else rows,
+        log=None if omit == "log" else _LOG_422B,
+    )
+
+
+def _roja3_422b() -> dict[str, object]:
+    """Return the covered canonical current-SHA row with failed_count three."""
+    return _row_422b(
+        _record_422b(CUR_422B, 1, started_at="r3-start", finished_at="r3-finish"),
+        3,
+    )
+
+
+def _check_422b(
+    tmp_path: Path,
+    monkeypatch,
+    kinds: list[str],
+    expected: tuple[object, ...],
+    source_texts: list[str] | None = None,
+) -> None:
+    """Run one exact PS6b matrix case through the production step map.
+
+    Before: ``kinds`` names planted sources and ``expected`` is the exact
+        correction-sheet verdict.
+    During: isolate every unrelated step without starting a subprocess and run
+        ``_step_commands`` with the real PS6b implementation.
+    After: assert exact PS6b text and the matching PS6c blocking state.
+    """
+    monkeypatch.setattr(check_presuite, "_ps0a_observation", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_ps0b_observations", lambda *_: (0, "ok"))
+    monkeypatch.setattr(check_presuite, "_range_spec", lambda *_: "range")
+    monkeypatch.setattr(
+        check_presuite, "_run_precommit_prepush", lambda *_: (0, "ok", 0.0)
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_receipt_verify",
+        lambda *args, **kwargs: type("R", (), {"ok": True, "reason": "ok"})(),
+    )
+    monkeypatch.setattr(
+        check_presuite,
+        "_load_script",
+        lambda *args: type(
+            "A",
+            (),
+            {
+                "ticket_window_gitleaks_gate": staticmethod(
+                    lambda *_: type("D", (), {"allowed": True, "reason": "ok"})()
+                )
+            },
+        )(),
+    )
+    monkeypatch.setattr(check_presuite, "_run", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_git", lambda *_: (0, "", 0.0))
+    monkeypatch.setattr(check_presuite, "_cold_imports", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_run_prepush_6p", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_ps6a_observation", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(check_presuite, "_ps10_observation", lambda *_: (0, "ok", 0.0))
+    monkeypatch.setattr(
+        check_presuite,
+        "_ps6b_is_prior_ancestor_red",
+        lambda tested, *_: tested == ANC_422B,
+    )
+    roots = []
+    for index, kind in enumerate(kinds):
+        root = tmp_path / f"{index}_{kind}"
+        _plant_422b(root, kind)
+        roots.append(root)
+    registered = (
+        source_texts if source_texts is not None else [str(root) for root in roots]
+    )
+    state = {
+        "ps6b_sources": [{"delivery_tree": {"motor": text}} for text in registered]
+    }
+    observations = check_presuite._step_commands(
+        "motor", tmp_path, ROOT, CUR_422B, state=state
+    )
+    expected_kind = expected[0]
+    if expected_kind == "RED":
+        expected_pair = (
+            1,
+            f"rojo conocido no resuelto (repo=motor): {expected[1]} tests",
+        )
+    elif expected_kind == "GREEN":
+        suffix = f" fuentes no evaluables={expected[1]}" if expected[1] else ""
+        expected_pair = (
+            0,
+            f"GREEN: repo=motor; fila can\u00f3nica y last-run.log coinciden{suffix}",
+        )
+    elif expected_kind == "ANC":
+        suffix = f" fuentes no evaluables={expected[1]}" if expected[1] else ""
+        expected_pair = (1, f"rojo conocido anterior sha={ANC_422B} tests=1{suffix}")
+    elif expected_kind == "ILEG":
+        expected_pair = (
+            1,
+            f"PS6b FAIL (repo=motor): fuente ilegible: {roots[expected[1]]} ({expected[2]})",
+        )
+    elif expected_kind == "CAUSA":
+        expected_pair = (
+            1,
+            f"PS6b FAIL (repo=motor): fuente ilegible: {roots[expected[1]]}",
+        )
+    else:
+        expected_pair = (1, f"PS6b FAIL (repo=motor): {expected[1]}")
+    assert observations["PS6b"][:2] == expected_pair
+    assert observations["PS6c"][0] == (0 if expected_kind in {"GREEN", "ANC"} else 1)
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        (["huerfana", "verde_act"], ("GREEN", 1)),
+        (["verde_act", "huerfana"], ("GREEN", 1)),
+        (["huerfana", "rojo_act", "verde_act"], ("RED", 2)),
+    ],
+)
+def test_422b_f01_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F01 covers skipped sources before and after the first green source."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        ([x, "verde_act"], ("GREEN", 1))
+        for x in ["ausente", "huerfana", "focal", "started", "aborted", "dryrun"]
+    ]
+    + [
+        ([x, "rojo_act"], ("RED", 2))
+        for x in ["ausente", "huerfana", "focal", "started", "aborted", "dryrun"]
+    ],
+)
+def test_422b_f02_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F02 classifies absent, live, and noncanonical sources as skips."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        (["verde_otro", "rojo_act"], ("RED", 2)),
+        (["verde_otro", "rojo_may"], ("RED", 2)),
+        (["verde_otro", "rojo_otro"], ("GREEN", 0)),
+    ],
+)
+def test_422b_f03_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F03 checks current-SHA precedence and case-insensitive stamp SHA."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        (["focal", "sello_nojson"], ("ILEG", 1, "last-run.json")),
+        (["ausente", "tapado_focal"], ("RED", 3)),
+        (["huerfana", "focal"], ("CAUSA", 0)),
+        (["focal", "huerfana"], ("FAIL", "last-run no es corrida can\u00f3nica")),
+    ],
+)
+def test_422b_f04_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F04 covers unreadable evidence, covered history, and skipped causes."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        (["rojo_act"], ("RED", 2)),
+        (["rojo_otro"], ("RED", 2)),
+        (["rojo_mixto"], ("RED", 2)),
+        (
+            ["log_ajeno", "verde_act"],
+            ("FAIL", "last-run.log no casa con la fila can\u00f3nica"),
+        ),
+        (["anc_errores", "verde_act"], ("FAIL", "fila can\u00f3nica no verde")),
+        (["anc_exit2", "verde_act"], ("FAIL", "fila can\u00f3nica no verde")),
+    ],
+)
+def test_422b_f05_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F05 preserves the base red and contradiction rules."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        (["rojo_anc", "rojo_act"], ("RED", 2)),
+        (["rojo_anc", "rojo_anc"], ("ANC", 0)),
+    ],
+)
+def test_422b_f06_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F06 tolerates only the exact ancestor red form."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        ([x, y], ("RED", 2))
+        for x in ["rojo_act_sin_log", "rojo_act_sin_hist"]
+        for y in ["verde_act", "rojo_anc"]
+    ]
+    + [
+        ([x, y], ("GREEN", 1))
+        for x in ["rojo_otro_sin_log", "rojo_otro_sin_hist"]
+        for y in ["verde_act"]
+    ]
+    + [
+        ([x, "rojo_anc"], ("ANC", 1))
+        for x in ["rojo_otro_sin_log", "rojo_otro_sin_hist"]
+    ],
+)
+def test_422b_f11_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F11 lets a canonical stamp decide even when auxiliary files are absent."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        (["verde_otro", "solo_errores"], ("RED", 2)),
+        (["verde_otro", "vacio"], ("RED", 0)),
+        (["verde_otro", "sin_exit"], ("RED", 0)),
+        (["verde_otro", "exit2"], ("RED", 2)),
+        (["verde_otro", "verde_act"], ("GREEN", 0)),
+    ],
+)
+def test_422b_f12_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F12 counts stamp failures and errors with the current red rule."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        (["verde_otro", "verde_otro_sin_hist"], ("GREEN", 1)),
+        (["verde_act_sin_log", "verde_otro"], ("GREEN", 1)),
+        (["verde_otro_sin_log", "verde_act"], ("GREEN", 1)),
+        (["ausente", "ausente", "verde_act"], ("GREEN", 2)),
+        (["verde_otro", "verde_act_sin_hist"], ("GREEN", 0)),
+    ],
+)
+def test_422b_f13_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F13 checks non-evaluable counting and canonical current-stamp dominance."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+def test_422b_f13_repeated_path_counts_once(tmp_path: Path, monkeypatch) -> None:
+    """F13 deduplicates resolved textual registrations while preserving first text."""
+    roots = [
+        tmp_path / "0_ausente",
+        tmp_path / "1_verde_otro",
+        tmp_path / "2_ausente",
+        tmp_path / "3_ausente",
+    ]
+    _check_422b(
+        tmp_path,
+        monkeypatch,
+        ["ausente", "verde_otro", "ausente", "ausente"],
+        ("GREEN", 1),
+        [
+            str(roots[0]),
+            str(roots[1]),
+            str(roots[0]),
+            str(roots[0] / ".." / roots[0].name),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "kinds, expected",
+    [
+        (["verde_otro", "rojo_act"], ("RED", 2)),
+        (["verde_otro", "rojo_otro"], ("GREEN", 0)),
+    ],
+)
+def test_422b_f14_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F14 carries PS6b current-red decisions into PS6c."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+_F16_CASES_422B = (
+    [
+        ([tapado], ("RED", 3))
+        for tapado in [
+            "tapado_focal",
+            "tapado_started",
+            "tapado_aborted",
+            "tapado_dryrun",
+            "tapado_otro",
+            "tapado_sin_sello",
+        ]
+    ]
+    + [
+        ([tapado, "verde_act"], ("RED", 3))
+        for tapado in [
+            "tapado_focal",
+            "tapado_started",
+            "tapado_aborted",
+            "tapado_dryrun",
+            "tapado_otro",
+            "tapado_sin_sello",
+        ]
+    ]
+    + [
+        (["verde_act", tapado], ("RED", 3))
+        for tapado in [
+            "tapado_focal",
+            "tapado_started",
+            "tapado_aborted",
+            "tapado_dryrun",
+            "tapado_otro",
+            "tapado_sin_sello",
+        ]
+    ]
+    + [
+        (["rojo_anc", tapado], ("RED", 3))
+        for tapado in [
+            "tapado_focal",
+            "tapado_started",
+            "tapado_aborted",
+            "tapado_dryrun",
+            "tapado_otro",
+            "tapado_sin_sello",
+        ]
+    ]
+    + [
+        (["verde_act", "cuenta_ids"], ("RED", 2)),
+        (["verde_act", "cuenta_nada"], ("RED", 0)),
+        (["verde_act", "fila_sin_exit"], ("RED", 0)),
+        (["verde_act", "rojo_y_aborted"], ("RED", 3)),
+    ]
+    + [
+        (["verde_act", kind], ("GREEN", 1))
+        for kind in [
+            "fila_roja_otro",
+            "rojo_y_verde",
+            "verde_y_aborted",
+            "fila_focal_roja",
+        ]
+    ]
+    + [(["verde_otro", "verde_sin_fila"], ("GREEN", 0))]
+)
+
+
+@pytest.mark.parametrize("kinds, expected", _F16_CASES_422B)
+def test_422b_f16_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F16 finds covered current reds and ignores non-result later rows."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)
+
+
+_F17_CASES_422B = (
+    [
+        ([kind, "verde_act"], ("ILEG", 0, "last-run.json"))
+        for kind in ["sello_nojson", "sello_lista", "sello_dir"]
+    ]
+    + [
+        (["verde_act", kind], ("ILEG", 1, "last-run.json"))
+        for kind in ["sello_nojson", "sello_lista", "sello_dir"]
+    ]
+    + [
+        ([kind, "verde_act"], ("ILEG", 0, "run_history.jsonl"))
+        for kind in [
+            "focal_hist_linea",
+            "focal_hist_noobj",
+            "otro_hist_linea",
+            "otro_hist_noobj",
+        ]
+    ]
+    + [
+        (["verde_act", kind], ("ILEG", 1, "run_history.jsonl"))
+        for kind in [
+            "focal_hist_linea",
+            "focal_hist_noobj",
+            "otro_hist_linea",
+            "otro_hist_noobj",
+        ]
+    ]
+    + [
+        (["act_hist_bytes", "verde_otro"], ("ILEG", 0, "run_history.jsonl")),
+        (["act_log_bytes", "verde_otro"], ("ILEG", 0, "last-run.log")),
+    ]
+    + [
+        (["verde_otro", "sello_nojson", "rojo_act"], ("RED", 2)),
+        (["verde_act", "nojson_rojo"], ("RED", 3)),
+    ]
+    + [([kind, "verde_act"], ("GREEN", 1)) for kind in ["ausente", "huerfana"]]
+    + [(["verde_act", kind], ("GREEN", 1)) for kind in ["ausente", "huerfana"]]
+    + [
+        (["verde_otro", "act_todo_corrupto"], ("GREEN", 0)),
+        (["verde_act", "otro_log_corrupto"], ("GREEN", 0)),
+    ]
+)
+
+
+@pytest.mark.parametrize("kinds, expected", _F17_CASES_422B)
+def test_422b_f17_matrix(tmp_path: Path, monkeypatch, kinds, expected) -> None:
+    """F17 blocks required corrupt evidence and ignores unneeded later files."""
+    _check_422b(tmp_path, monkeypatch, kinds, expected)

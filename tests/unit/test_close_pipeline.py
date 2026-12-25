@@ -11,13 +11,16 @@ from __future__ import annotations
 import ast
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from datetime import datetime, timedelta, timezone
@@ -3694,6 +3697,7 @@ def test_wot582a_p13_templates_use_both_roots_and_main_reports_blocked(
             {"current_phase": "P", "phases": {"P": {"output": "template-p13"}}},
         ),
     )
+    monkeypatch.setattr(cp, "_preflight_run", lambda *_args: None)
     output = io.StringIO()
     with contextlib.redirect_stderr(output):
         rc = cp.main(
@@ -4038,3 +4042,338 @@ def test_wot582a_m11_intento_unchanged_is_pending_and_ledger_stays_identical(
     assert calls == ["P"]
     assert resumed.state["phases"]["P"]["motor"]["reason"] == "push-pendiente"
     assert ledger.path.read_bytes() == before
+
+
+def _cleanup_422b(path: Path) -> None:
+    """Remove a temporary Git repository, including read-only Git objects.
+
+    Before: ``path`` is an exact temporary sandbox owned by one test.
+    During: retry failed removals after restoring write permission on the
+        object reported by ``shutil.rmtree``.
+    After: return after the sandbox has been removed when it existed.
+    """
+
+    def onerror(function, name, _exc_info):
+        """Restore permission and retry one failed removal."""
+        os.chmod(name, stat.S_IWRITE)
+        function(name)
+
+    if path.exists():
+        shutil.rmtree(path, onerror=onerror)
+
+
+def _make_422b_conforming_motor(motor: Path | None = None) -> tuple[Path, Path]:
+    """Create one short detached motor repository with the Manager marker.
+
+    Before: the preflight needs one real Git repository with its role helper
+        committed and its TURN projection ignored by Git.
+    During: initialize one repository, commit the ignore file and helper, detach
+        HEAD, and only then write ``TURN.md``.
+    After: return ``(sandbox, motor)``; the caller owns cleanup.
+    """
+    short_base = Path(Path.cwd().anchor) / "w"
+    try:
+        short_base.mkdir(parents=True, exist_ok=True)
+        sandbox = Path(tempfile.mkdtemp(prefix="p422b-", dir=short_base))
+    except OSError as exc:
+        pytest.skip(f"no se pudo crear base corta para 422b: {exc}")
+    checkout = sandbox / "m" if motor is None else motor
+    checkout.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "init", "-q", "-b", "main"],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (checkout / ".gitignore").write_text(
+        ".agent/collaboration/\n__pycache__/\n", encoding="utf-8"
+    )
+    manager = checkout / "scripts" / "check_manager_role_for_suite.py"
+    manager.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "scripts" / "check_manager_role_for_suite.py", manager)
+    subprocess.run(
+        ["git", "add", ".gitignore", "scripts"],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "conforming motor",
+        ],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["git", "checkout", "--detach"],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    turn = checkout / ".agent" / "collaboration" / "TURN.md"
+    turn.parent.mkdir(parents=True, exist_ok=True)
+    turn.write_text("| **ROL** | **MANAGER** |\n", encoding="utf-8")
+    return sandbox, checkout
+
+
+def test_422b_f07_conforming_motor_creates_state(tmp_path: Path, monkeypatch) -> None:
+    """Before: a detached clean Manager motor passes preflight. During: run. After: state exists."""
+    monkeypatch.delenv("RUN_PYTEST_SAFE_SELFCHECK_EXEMPT", raising=False)
+    sandbox, motor = _make_422b_conforming_motor()
+    project = tmp_path / "destino"
+    try:
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            cp.main(
+                [
+                    "--project-root",
+                    str(project),
+                    "--motor-root",
+                    str(motor),
+                    "--pipeline",
+                    "p-422b-green",
+                    "run",
+                ]
+            )
+        assert _state(project, "p-422b-green").is_file()
+        assert "PREFLIGHT" not in output.getvalue()
+    finally:
+        if str(Path.cwd()).startswith(str(sandbox)):
+            monkeypatch.chdir(tmp_path)
+        _cleanup_422b(sandbox)
+        assert not sandbox.exists()
+
+
+@pytest.mark.parametrize(
+    "failure,cause",
+    [
+        ("path-too-long", "path-too-long"),
+        ("not-detached", "not-detached-worktree"),
+        ("dirty", "delivery-tree-invalid: dirty"),
+        ("marker-absent", "marker absent"),
+        ("builder-role", "ROL='BUILDER'"),
+        ("head-unreadable", "motor-head-unreadable"),
+    ],
+)
+def test_422b_f07_preflight_failures_create_nothing(  # noqa: C901
+    tmp_path: Path, monkeypatch, failure: str, cause: str
+) -> None:
+    """Before: one preflight invariant is broken. During: call run. After: rc2 and no state directory."""
+    monkeypatch.delenv("RUN_PYTEST_SAFE_SELFCHECK_EXEMPT", raising=False)
+    sandbox: Path | None = None
+    extra: Path | None = None
+    if failure == "head-unreadable":
+        short_base = Path(Path.cwd().anchor) / "w"
+        try:
+            short_base.mkdir(parents=True, exist_ok=True)
+            sandbox = Path(tempfile.mkdtemp(prefix="p422b-", dir=short_base))
+        except OSError as exc:
+            pytest.skip(f"no se pudo crear base corta para 422b: {exc}")
+        motor = sandbox / "m"
+        motor.mkdir()
+        subprocess.run(
+            ["git", "init", "-q", "-b", "main"],
+            cwd=motor,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    elif failure == "path-too-long":
+        motor = tmp_path / ("m" + "x" * 60)
+        sandbox, extra = _make_422b_conforming_motor(motor)
+    else:
+        sandbox, motor = _make_422b_conforming_motor()
+        if failure == "not-detached":
+            subprocess.run(
+                ["git", "checkout", "main"],
+                cwd=motor,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        elif failure == "dirty":
+            (motor / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        elif failure == "marker-absent":
+            (motor / ".agent" / "collaboration" / "TURN.md").unlink()
+        else:
+            (motor / ".agent" / "collaboration" / "TURN.md").write_text(
+                "| **ROL** | **BUILDER** |\n", encoding="utf-8"
+            )
+    project = tmp_path / "destino"
+    pipeline = f"p-422b-{failure}"
+    try:
+        if failure == "path-too-long":
+            monkeypatch.chdir(motor)
+            motor_arg = "."
+        else:
+            motor_arg = str(motor)
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            rc = cp.main(
+                [
+                    "--project-root",
+                    str(project),
+                    "--motor-root",
+                    motor_arg,
+                    "--pipeline",
+                    pipeline,
+                    "run",
+                ]
+            )
+        assert rc == 2
+        assert "PREFLIGHT: " in output.getvalue()
+        assert cause in output.getvalue()
+        assert not (
+            project / ".agent" / "runtime" / "pipeline_close" / pipeline
+        ).exists()
+    finally:
+        if str(Path.cwd()).startswith(str(motor)):
+            monkeypatch.chdir(tmp_path)
+        if extra is not None:
+            _cleanup_422b(extra)
+        if sandbox is not None:
+            _cleanup_422b(sandbox)
+            assert not sandbox.exists()
+
+
+def test_422b_f08_preflight_uses_sibling_rules(tmp_path: Path, monkeypatch) -> None:
+    """Before: a copied checker changes its path rule. During: load both modules. After: only the copy rejects."""
+    monkeypatch.delenv("RUN_PYTEST_SAFE_SELFCHECK_EXEMPT", raising=False)
+    sandbox, motor = _make_422b_conforming_motor()
+    copy_root = tmp_path / "copia"
+    try:
+        shutil.copytree(
+            ROOT / "scripts" / "flight",
+            copy_root / "scripts" / "flight",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        copied_check = copy_root / "scripts" / "flight" / "check_presuite.py"
+        content = copied_check.read_text(encoding="utf-8")
+        assert content.count("> 53:") == 1
+        copied_check.write_text(content.replace("> 53:", "> 5:", 1), encoding="utf-8")
+        copied_close = copy_root / "scripts" / "flight" / "close_pipeline.py"
+        spec = importlib.util.spec_from_file_location(
+            "close_pipeline_422b_copy", copied_close
+        )
+        assert spec is not None and spec.loader is not None
+        copied = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = copied
+        spec.loader.exec_module(copied)
+        with pytest.raises(copied.ClosePipelineError, match="path-too-long"):
+            copied._preflight_run(motor)
+        cp._preflight_run(motor)
+    finally:
+        _cleanup_422b(sandbox)
+        assert not sandbox.exists()
+
+
+def test_422b_f08_resume_keeps_its_route(tmp_path: Path, monkeypatch) -> None:
+    """Before: a pipeline is blocked at PS. During: resume without run preflight. After: PS reaches the real guard."""
+    monkeypatch.delenv("RUN_PYTEST_SAFE_SELFCHECK_EXEMPT", raising=False)
+    motor, destino = _context(tmp_path)
+
+    def phase_runner(phase, _context_value, _state_value):
+        """Return an initial PS failure distinct from the resumed real guard."""
+        if phase in {"K", "L1"}:
+            return {"verdict": "GREEN", "rc": 0, "output": f"{phase}: GREEN"}
+        if phase == "PS":
+            return {
+                "verdict": "FAIL",
+                "rc": 1,
+                "output": "PS: FAIL",
+                "repos": {
+                    "motor": {"verdict": "FAIL", "rc": 1, "reason": "ensayo-inicial"}
+                },
+            }
+        return {"verdict": "GREEN", "rc": 0, "output": f"{phase}: GREEN"}
+
+    initial = cp.run_pipeline(
+        project_root=destino,
+        motor_root=motor,
+        pipeline_id="p-422b-resume",
+        phase_runner=phase_runner,
+    )
+    assert initial.rc != 0
+    output = io.StringIO()
+    with contextlib.redirect_stderr(output):
+        cp.main(
+            [
+                "--project-root",
+                str(destino),
+                "--motor-root",
+                str(motor),
+                "--pipeline",
+                "p-422b-resume",
+                "resume",
+            ]
+        )
+    state = json.loads(_state(destino, "p-422b-resume").read_text(encoding="utf-8"))
+    assert state["phases"]["PS"]["motor"]["reason"] == "guard-absent"
+    assert "PREFLIGHT" not in output.getvalue()
+
+
+def test_422b_f15_real_oserror_returns_127_at_each_call_site(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Before: process starts fail with real OS errors. During: use wrappers. After: all return 127."""
+    monkeypatch.delenv("RUN_PYTEST_SAFE_SELFCHECK_EXEMPT", raising=False)
+    motor, destino = _context(tmp_path / "e15")
+    _write_green_guard(motor, "check_retro_p13.py")
+    _write_green_presuite(motor)
+    context = _bounded_context(motor, destino, "e15")
+    git_result = cp._git(motor / "no-existe", "rev-parse", "HEAD")
+    monkeypatch.setattr(sys, "executable", str(motor / "no-python.exe"))
+    guard = cp._run_guard(
+        name="check_retro_p13.py", phase="K", context=context, state={}
+    )
+    presuite = cp._invoke_presuite(
+        phase="ps",
+        repo="motor",
+        repo_root=motor,
+        motor_root=motor,
+        sha="a" * 40,
+        state_path=context.state_path,
+    )
+    assert git_result[0] == 127 and (
+        "WinError" in git_result[2] or "Errno" in git_result[2]
+    )
+    assert guard["rc"] == 127 and guard["verdict"] == "NO_VERIFICABLE"
+    assert "WinError" in guard["output"] or "Errno" in guard["output"]
+    assert presuite["rc"] == 127 and presuite["verdict"] == "NO_VERIFICABLE"
+    assert "WinError" in presuite["output"] or "Errno" in presuite["output"]
+
+
+def test_422b_f15_real_interpreter_keeps_guards_green(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Before: tiny real guard scripts are executable. During: invoke both. After: both stay green."""
+    monkeypatch.delenv("RUN_PYTEST_SAFE_SELFCHECK_EXEMPT", raising=False)
+    motor, destino = _context(tmp_path / "e15-green")
+    _write_green_guard(motor, "check_retro_p13.py")
+    _write_green_presuite(motor)
+    context = _bounded_context(motor, destino, "e15-green")
+    guard = cp._run_guard(
+        name="check_retro_p13.py", phase="K", context=context, state={}
+    )
+    presuite = cp._invoke_presuite(
+        phase="ps",
+        repo="motor",
+        repo_root=motor,
+        motor_root=motor,
+        sha="a" * 40,
+        state_path=context.state_path,
+    )
+    assert guard["rc"] == 0 and guard["verdict"] == "GREEN"
+    assert presuite["rc"] == 0 and presuite["verdict"] == "GREEN"

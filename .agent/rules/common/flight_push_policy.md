@@ -23,6 +23,12 @@ y `_range_commit_count` rechaza `not-ancestor` en `:1216-1245`.
   En PS6c, un rojo canónico de un SHA anterior, distinto y ancestro verificable
   del SHA actual, se informa con su SHA y número de rojos pero no bloquea S;
   el mismo SHA o cualquier evidencia ilegible sigue bloqueando fail-closed.
+  Un árbol registrado sin suite canónica en su sello, o sin parte de la evidencia que
+  hace falta (retirado, sin corridas, a medias, con una focal posterior), no es
+  evidencia ilegible: se salta y se cuenta a la vista. Sí es un rojo del mismo SHA, esté
+  donde esté, el que dio la última suite canónica de ese SHA según su sello o su
+  historial; y sí es evidencia ilegible el fichero que hace falta para saberlo, si
+  existe y no se puede leer.
 
 - **Sin autorizacion registrada no hay push.** Un vuelo que termina sin decision de
   publicacion queda en estado declarado `PUBLICACION_PENDIENTE_AUTORIZACION`: todo
