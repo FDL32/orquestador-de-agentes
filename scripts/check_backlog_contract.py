@@ -655,6 +655,18 @@ def validate_backlog(backlog_path: Path) -> list[str]:
     # destino LEA, 2026-08-02: rc=1 por haber cumplido el objetivo).
 
     for row in rows:
+        # WOT-2026-041m: live readers split on raw pipes, so an escaped pipe
+        # is invalid input even when the row happens to retain valid arity.
+        if r"\|" in row:
+            ticket_match = _require(_TICKET_ID_IN_TEXT_RE).search(row)
+            prefix = f"{ticket_match.group(0)}: " if ticket_match else "row: "
+            errors.append(
+                f"{prefix}escaped pipe: readers split on the pipe as-is; "
+                "remove the pipe or write it in words. If a cell ends in a "
+                "backslash, add a space before the separator. raw row: "
+                f"{row}"
+            )
+            continue
         cells = [c.strip() for c in row.strip().strip("|").split("|")]
         if len(cells) != len(_TABLE_HEADER_COLS):
             errors.append(f"row has {len(cells)} columns, expected 8: {row}")

@@ -398,3 +398,65 @@ def test_d11_mutant_without_ticket_id_is_reported_as_skipped(tmp_path: Path) -> 
     assert stats.total == 1
     assert stats.inspected == 0
     assert len(stats.skipped) == 1
+
+
+@pytest.mark.parametrize(
+    ("ticket_id", "row"),
+    [
+        (
+            "WOT-2026-903a",
+            r"| Media | WOT-2026-903a | Al\|ta deliverable_type: code; Contrato: ticket_contracts.md#WOT-2026-903a (draft); Historial: ticket_history/WOT-2026-903a.md | motor | pending | - | 2099-01-01 | - |",
+        ),
+        (
+            "WOT-2026-903b",
+            r"| Media | WOT-2026-903b | Al\|ta deliverable_type: code; Contrato: ticket_contracts.md#WOT-2026-903b (draft); Historial: ticket_history/WOT-2026-903b.md | pending | - | 2099-01-01 | - |",
+        ),
+    ],
+)
+def test_041m_admission_rejects_escaped_pipe_without_writing(
+    tmp_path: Path,
+    ticket_id: str,
+    row: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The admission contract protects all destinations from escaped-pipe input."""
+    root = _project(tmp_path)
+    row_file, contract_file, history_file = _payloads(root, ticket_id)
+    row_file.write_text(row + "\n", encoding="utf-8", newline="\n")
+    destinations = _destinations(root, ticket_id)
+    before = {
+        path: path.read_bytes() if path.exists() else None for path in destinations
+    }
+
+    assert (
+        _admit_payloads(root, ticket_id, (row_file, contract_file, history_file)) == 1
+    )
+    stderr = capsys.readouterr().err
+    assert "escaped pipe" in stderr
+    assert ticket_id in stderr
+    assert "remove the pipe" in stderr
+    for path in destinations:
+        if before[path] is None:
+            assert not path.exists()
+        else:
+            assert path.read_bytes() == before[path]
+
+
+def test_041m_admission_accepts_plain_backslashes(tmp_path: Path) -> None:
+    """The admission contract protects ordinary backslashes from false rejection."""
+    root = _project(tmp_path)
+    ticket_id = "WOT-2026-903c"
+    row_file, contract_file, history_file = _payloads(root, ticket_id)
+    title = r"Ruta C:\temp\x x" + "\\"
+    row = (
+        f"| Media | {ticket_id} | {title} | motor deliverable_type: code | "
+        f"pending | - | Contrato: ticket_contracts.md#{ticket_id}; "
+        f"Historial: ticket_history/{ticket_id}.md | - |\n"
+    )
+    row_file.write_text(row, encoding="utf-8", newline="\n")
+
+    assert (
+        _admit_payloads(root, ticket_id, (row_file, contract_file, history_file)) == 0
+    )
+    backlog = root / ".agent" / "collaboration" / "backlog.md"
+    assert row.strip() in backlog.read_text(encoding="utf-8")

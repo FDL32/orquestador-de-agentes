@@ -131,6 +131,12 @@ def _validate_row_payload(ticket_id: str, row: str) -> None:
     """Validate the short backlog row payload."""
     if len(row.splitlines()) != 1 or not row.strip().startswith("|"):
         raise ValueError("row payload must contain exactly one markdown row")
+    if r"\|" in row:
+        raise ValueError(
+            f"{ticket_id}: escaped pipe: readers split on the pipe as-is; "
+            "remove the pipe or write it in words. If a cell ends in a "
+            "backslash, add a space before the separator."
+        )
     for literal in (
         f"| {ticket_id} |",
         f"Contrato: ticket_contracts.md#{ticket_id}",

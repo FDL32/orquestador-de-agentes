@@ -611,6 +611,106 @@ def test_baseline_id_at_other_arity_is_a_fresh_break(tmp_path: Path) -> None:
     assert "9 cells" in errors[0]
 
 
+@pytest.mark.parametrize("cell_index", range(8))
+def test_041m_escaped_pipe_in_any_cell_is_rejected_once(
+    tmp_path: Path, cell_index: int
+) -> None:
+    """The live-queue contract protects every cell from escaped pipes."""
+    cells = [
+        "Alta",
+        "WOT-2026-041m",
+        "Titulo deliverable_type: code",
+        "s",
+        "pending",
+        "-",
+        "x",
+        "-",
+    ]
+    cells[cell_index] = r"WOT-2026-041m \| x" if cell_index == 1 else r"Al\|ta"
+    row = "| " + " | ".join(cells) + " |\n"
+    root = _write_backlog(tmp_path, row)
+
+    errors = cbc.validate_backlog(root / ".agent" / "collaboration" / "backlog.md")
+
+    assert len(errors) == 1, errors
+    assert errors[0].startswith("WOT-2026-041m: ")
+    assert "escaped pipe" in errors[0]
+    assert "remove the pipe" in errors[0]
+    assert row.strip() in errors[0]
+
+
+def test_041m_escaped_pipe_does_not_report_columns(tmp_path: Path) -> None:
+    """The escaped-pipe contract protects its row while preserving arity errors."""
+    escaped = (
+        r"| Alta | WOT-2026-041m | Al\|ta deliverable_type: code | s | pending | - | x | - |"
+        + "\n"
+    )
+    short = "| Alta | WOT-2026-041n | Falta deliverable_type: code | s | pending | - | x |\n"
+    root = _write_backlog(tmp_path, escaped + short)
+
+    errors = cbc.validate_backlog(root / ".agent" / "collaboration" / "backlog.md")
+
+    assert len(errors) == 2, errors
+    assert not any("WOT-2026-041m" in error and "columns" in error for error in errors)
+    assert any(
+        "WOT-2026-041n" in error and "row has 7 columns, expected 8" in error
+        for error in errors
+    )
+
+
+def test_041m_escaped_pipe_with_eight_raw_cells_is_rejected(tmp_path: Path) -> None:
+    """The live-queue contract protects eight-cell escaped-pipe ambiguity."""
+    row = (
+        r"| Alta | WOT-2026-041m | Titulo\|s deliverable_type: code | pending | - | x | - |"
+        + "\n"
+    )
+    assert len(row.strip().strip("|").split("|")) == 8
+    root = _write_backlog(tmp_path, row)
+
+    errors = cbc.validate_backlog(root / ".agent" / "collaboration" / "backlog.md")
+
+    assert len(errors) == 1, errors
+    assert "escaped pipe" in errors[0]
+
+
+def test_041m_plain_backslashes_remain_valid(tmp_path: Path) -> None:
+    """The live-queue contract protects ordinary backslashes from false rejection."""
+    title = r"Ruta C:\temp\x x" + "\\"
+    row = (
+        "| Alta | WOT-2026-041m | "
+        + title
+        + " | z deliverable_type: code | pending | - | x | - |\n"
+    )
+    root = _write_backlog(tmp_path, row)
+
+    assert cbc.validate_backlog(root / ".agent" / "collaboration" / "backlog.md") == []
+
+
+def test_041m_archived_escaped_pipe_is_unchanged(tmp_path: Path) -> None:
+    """The archive contract protects its existing arity behavior unchanged."""
+    _write_backlog(tmp_path, _VALID_ROWS)
+    archived_baseline = (
+        r"| Alta | WOT-2026-004b | fila legacy rota | s | completed | - | x \| y | z | commit:abc |"
+        + "\n"
+    )
+    _write_archive_arity(tmp_path, archived_baseline)
+    assert cbc.validate_archive_row_arity(tmp_path) == []
+    assert (
+        cbc.validate_backlog(tmp_path / ".agent" / "collaboration" / "backlog.md") == []
+    )
+
+    archived_new = (
+        r"| Alta | WOT-2026-088z | rompe grep -qE 'a \| b' aqui | s | completed | - | x | commit:abc |"
+        + "\n"
+    )
+    _write_archive_arity(tmp_path, archived_new)
+    errors = cbc.validate_archive_row_arity(tmp_path)
+    assert len(errors) == 1, errors
+    assert "WOT-2026-088z" in errors[0]
+    assert "cells, expected 8" in errors[0]
+    assert "escaped pipe" not in errors[0]
+
+
 def test_archive_arity_baseline_is_pinned() -> None:
     """Pin the declared census so it cannot be widened in silence.
 
