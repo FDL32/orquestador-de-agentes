@@ -1,7 +1,7 @@
 <!-- ACTIVITY_MAP_GENERATOR: scripts/flight/check_pilares_views_fresh.py -->
 <!-- ACTIVITY_UNIVERSE: mode=git ls-files; files=193 -->
 <!-- ACTIVITY_SOURCE_SHA256: one hash per file containing an anchor -->
-<!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md 4ce4f4a740ffdcf01c97ea2a2561f54f254241ed1e4370bd76e4ae604939fbb0 -->
+<!-- SOURCE_SHA256: .agent/rules/common/arranque_coordinadora_agnostica.md fb8a4db41305b423d4228f7e61f464b4b39e1a014f3f15f952a35da1ef9e6b6f -->
 <!-- SOURCE_SHA256: .agent/rules/common/espera_trabajo_paralelo.md bec10063f96ae8f37f72660eab7205c163c322ee59d8d4a8303c88e0ac806058 -->
 <!-- la etiqueta la declara el ancla; la semantica no se comprueba -->
 
@@ -30,3 +30,4 @@
 | A-21 | push, suite y congelacion | ninguno | NO_TIPIFICADA | pendiente |
 | A-22 | retirada de disco P7 | docs/protocol/rotacion_disco_vuelo.md:72 | TIPIFICADA | ninguna |
 | A-23 | tick_trace, stall y post_relevo | prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:53 | TIPIFICADA | ninguna |
+| A-24 | asentar IM, TR o VP terminada | .agent/rules/common/arranque_coordinadora_agnostica.md:117 | TIPIFICADA | ninguna |

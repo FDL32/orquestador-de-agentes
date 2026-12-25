@@ -112,3 +112,46 @@ Cumplimiento estricto de los protocolos P33/P34 de revision y triaje adversarial
 <!-- ACTIVIDAD: A-21 | push, suite y congelacion | NO_TIPIFICADA | dueno=ninguno | deuda=pendiente -->
 <!-- ACTIVIDAD: A-22 | retirada de disco P7 | TIPIFICADA | dueno=docs/protocol/rotacion_disco_vuelo.md:72 | deuda=ninguna -->
 <!-- ACTIVIDAD: A-23 | tick_trace, stall y post_relevo | TIPIFICADA | dueno=prompts/vuelo_pilares_templates/LATIDO_PLANTILLA.md:53 | deuda=ninguna -->
+
+<!-- ACTIVIDAD: A-24 | asentar IM, TR o VP terminada | TIPIFICADA | dueno=aqui | deuda=ninguna -->
+## Asentar una IM, TR o VP terminada
+
+Es un automatismo (usuario 5462892d-e573-46b3-ac8e-df2fe3d827df y
+6961a723-7867-49bb-95f4-936464764d3b): no se pregunta. Lo hace la coordinadora
+activa en el mismo tick en que se cumplen las condiciones; si aun no, en el
+siguiente. Autorizacion y topes: P10. Las CO no: P24.
+
+Condiciones comunes:
+- A: hilo con el ultimo run completado, sin turno en curso, sin tareas en
+  segundo plano ni programadas, sin preguntas pendientes, sin hijos trabajando
+  y sin mensajes tras el acuse del LISTO.
+- B: arbol propio, si lo tiene, limpio (porcelain vacio) y con el sha12 de HEAD
+  registrado; queda en custodia: no se borra antes del recibo de integracion,
+  tampoco en las limpiezas de temporales.
+- C: lo que falte despues tiene dueno (la coordinadora activa), disparador
+  escrito y viaja en la cola del HANDOFF con su estado exacto.
+
+Por clase:
+- IM: LISTO entregado y P28 cerrado, aunque aun no este integrada. La fila del
+  registry no pasa a ASENTADA hasta verificar, integrar y anotar el backlog
+  (orden de P10); mientras, va en la cola como pendiente de integrar (C). Si la
+  integracion falla, revalidar cupo y cuenta (P1, P10) y reabrir el hilo o
+  lanzar una IM de correccion.
+- TR: LISTO entregado y sus ficheros escritos en la carpeta del vuelo; aplicar
+  sus ordenes queda en la cola de la coordinadora (condicion C).
+- VP: solo cuando esta cerrado: entregas integradas con recibo y backlog al dia.
+  No tiene fila en el registry.
+
+Receta:
+1. Por defecto NINGUN mensaje a la sesion tras su LISTO; si hace falta (orden
+   pendiente), va ANTES del settle.
+2. Esperar a que su turno termine.
+3. Settle.
+4. Releer el hilo y confirmar settled=true.
+5. Asiento en el registry cuando la clase lo permita (IM y TR:
+   t3_lanzamiento_hilos_vuelo.md, "Alta y asiento de IM y TR").
+
+Todo envio posterior al settle obliga a repetir los pasos 2 a 4. Dueno del
+aviso im-sin-asentar-reabierta-<codigo> (o im-sin-asentar-<codigo>, si la fila
+aun no es ASENTADA) de un hilo reabierto: la coordinadora activa; espera fin de
+turno y cola vacia, repite settle, relee y lo anota en su OPERACION.

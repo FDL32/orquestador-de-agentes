@@ -118,6 +118,13 @@
     asienta de respaldo cuando lleva 30 minutos cumpliendo las condiciones. Una
     orden de un detector no basta por si sola.
 
+    Asiento de IM, TR y VP terminadas (automatismo, sin preguntar). En el tick
+    en que una IM o TR cumple las condiciones (normalmente el de su LISTO), la
+    coordinadora activa la asienta siguiendo la
+    seccion "Asentar una IM, TR o VP terminada" de
+    .agent/rules/common/arranque_coordinadora_agnostica.md del motor;
+    un VP, solo cuando ya esta cerrado.
+
 12b. Solo supervisora: a los 6-7 minutos desde el ACTIVO, realiza una sola
     comprobacion, sin esperar un tick y sin cambiar la cadencia
     {{CADENCIA_MIN}} ni ningun umbral. Lee la ultima entrada de la OPERACION
