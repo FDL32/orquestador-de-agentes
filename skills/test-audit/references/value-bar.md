@@ -88,3 +88,30 @@ Ninguno de los tres se retiene "porque es lento" ni "porque es de seguridad":
 se retienen porque, tras leer el owner completo, responden que si a las 4
 preguntas del gate. Aplica el mismo estandar de lectura a cualquier otro
 candidato, sin dar por buena la retencion solo por la carpeta en la que vive.
+
+## Senal de historial (ordena la cola; no decide)
+
+Antes de elegir candidatos (Paso 1 y Paso 2 de `SKILL.md`), saca de
+`.agent/runtime/pytest-safe/run_history.jsonl`, SOLO de las corridas completas
+(`level=all`, `args_mode=default_discovery` y `status=finished`), dos listas con
+los campos `failed_test_ids`, `test_statuses` y `tested_commit_sha`, y publica
+el denominador (corridas completas leidas y cuantas traen esos campos con
+contenido). Las
+corridas parciales no cuentan: en ellas se rompe codigo a proposito (rojo de
+TDD, mutantes) sin que cambie el commit.
+
+1. **Con historial de caza**: tests que fallaron en una corrida completa y que
+   en la de un commit que desciende de aquel constan en `test_statuses`, con el
+   mismo identificador, como `passed`. `skipped`, `error` o no constar no
+   cuentan como pasar. Van al FINAL de la cola. No quedan exentos: su veredicto
+   lo sigue dando el Paso 6.
+2. **Candidatos a inestable**: tests que en corridas completas del MISMO commit
+   constan como `passed` en una y como `failed` o `error` en otra (`skipped` no
+   cuenta). El historial no dice si el arbol estaba limpio: antes de llamarlo
+   inestable, repite ese test en un commit limpio. No son candidatos a
+   eliminar: se diagnostican con `systematic-debugging`.
+
+Sin corridas completas que traigan esos campos no hay senal: ordena por
+lentitud, como hasta ahora. Un test que nunca ha fallado NO es por eso de bajo
+valor: la senal ordena a quien se audita primero y nunca sustituye al gate, a
+los junk patterns ni al mutation-verify.

@@ -102,7 +102,7 @@ Identifica la ultima linea con `"level": "all"` Y `"args_mode":
 corrida COMPLETA (ver AGENTS.md WOT-2026-044o: una corrida filtrada con el
 mismo `level: all` mide un subconjunto y falsea el numero). Extrae su
 `duration_s` y su campo `top_slowest` — son tus candidatos objetivo para modo
-FOCAL.
+FOCAL. Ordenalos con la "Senal de historial" de `references/value-bar.md` (ordena la cola; no decide).
 
 Si el objetivo declarado es un subsistema completo (modo CAMPAIGN), censa su
 denominador ANTES de auditar:

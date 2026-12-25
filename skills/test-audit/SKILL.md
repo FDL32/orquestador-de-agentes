@@ -125,7 +125,7 @@ skill soporta dos escalas de auditoria (decision de diseno 2026-09-24):
     completa (NO una corrida filtrada — ver `WOT-2026-044o` en AGENTS.md);
   - el campo `top_slowest` de esa corrida como lista de candidatos objetivos
     para modo FOCAL (un test lento no es automaticamente de bajo valor, pero
-    es donde el ROI de auditar primero es mayor).
+    es donde el ROI de auditar primero es mayor); ordena esa lista con la "Senal de historial" de `references/value-bar.md`.
 - Si el objetivo es un subsistema (modo CAMPAIGN), listar sus ficheros:
   `find tests/<lane> -name "*.py" | wc -l` y anclar el denominador ANTES de
   auditar (mismo principio que `check_distribution_agnostic.py`: un censo que
