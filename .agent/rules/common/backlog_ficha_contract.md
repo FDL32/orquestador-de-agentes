@@ -47,6 +47,7 @@ o con lentes no conformes da rc 1 (sin JSON en `--emit-recibo`), mientras una
 familia no resoluble da rc 2 (fail-closed, distinto de un rechazo ordinario).
 Las fichas `co`/`im` no se ven afectadas y `--sin-ficha-contrato` sigue
 cubriendo este caso con AVISO explícito en `stderr`.
+En una ficha `tr`, `revisor:` lleva APPROVE y no comparte familia ni fichero de evidencia con ninguna `lente_N`; si falta el dato, solo hay AVISO. Se comprueba al admitir, no en el pre-push.
 La CLI `--check-ficha` sigue disponible para comprobar a mano, y la barrera
 automatica del commit ya integrado sigue siendo closeout/pre-push
 (`prepush_check.run_backlog_admission_check` y el hook del destino).

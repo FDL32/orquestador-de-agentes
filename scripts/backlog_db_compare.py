@@ -1425,6 +1425,19 @@ def _admission_lens_result(
     return lens_code, lens_lines
 
 
+def _emit_admission_warnings(lines: list[str]) -> None:
+    """Emite por stderr los avisos no bloqueantes de admisión.
+
+    Before: ``lines`` contiene la salida de la comprobación TR.
+    During: filtra las líneas que empiezan por ``AVISO`` y las prefija para
+        distinguirlas en ``--emit-recibo``.
+    After: stderr contiene solo los avisos filtrados y no altera stdout.
+    """
+    for line in lines:
+        if line.startswith("AVISO"):
+            print(f"[db-compare] {line}", file=sys.stderr)
+
+
 def _check_recibo_ficha(
     ficha_path: Path, candidato_id: str, sin_ficha_contrato: bool
 ) -> int:
@@ -1434,8 +1447,8 @@ def _check_recibo_ficha(
         validador y las constantes se importan aquí de ``check_backlog_admission``
         (import diferido: evita el import circular y no copia nada).
     During: lee UTF-8 y valida las declaraciones estructurales ``redactada_por``
-        y ``carril``; para TR valida también c-14; todo mensaje va a stderr
-        para que stdout siga siendo solo el JSON del recibo.
+        y ``carril``; para TR valida también la admisión y c-14; todo mensaje
+        va a stderr para que stdout siga siendo solo el JSON del recibo.
         ``sin_ficha_contrato`` convierte el rechazo en un aviso en stderr.
     After: devuelve 0 para continuar, 1 si la ficha falta o no es conforme y 2
         si no se puede leer.
@@ -1447,7 +1460,7 @@ def _check_recibo_ficha(
         MeasurementError,
         check_ficha_carril,
         check_ficha_contract,
-        check_tr_lenses,
+        check_tr_admission,
         persistir_admision_recibo,
     )
 
@@ -1501,7 +1514,7 @@ def _check_recibo_ficha(
     lens_code, lens_lines = _admission_lens_result(
         ficha_text,
         marker,
-        check_lenses=check_tr_lenses,
+        check_lenses=check_tr_admission,
         measurement_error=MeasurementError,
         no_verdict_message=LENTES_TR_SIN_VEREDICTOS_MSG,
     )
@@ -1512,6 +1525,7 @@ def _check_recibo_ficha(
             motivo="c-14 (lentes) de la ficha",
         )
         return result
+    _emit_admission_warnings(lens_lines)
     return _persist("conforme", 0)
 
 

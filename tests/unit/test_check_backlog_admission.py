@@ -7817,3 +7817,257 @@ def test_231u_u13_commit_msg_does_not_apply(
 
     assert cba.check_commit_local(repo, message_file) == 0
     assert "RECIBO_COHERENTE" in capsys.readouterr().out
+
+
+def _admission_model_pairs() -> dict[str, tuple[str, str]]:
+    """Selecciona pares del mapa por familia sin fijar nombres de modelos.
+
+    Before: el mapa canonico de ``ensemble_dispatch`` esta disponible.
+    During: descarta modelos nulos y comprueba cada par con ``model_family``.
+    After: devuelve un triador, dos lentes de familias distintas y un revisor
+        de la familia de la primera lente pero con otro backend.
+    """
+    from scripts import ensemble_dispatch as ed
+    from scripts.check_loop_execution import model_family
+
+    by_family: dict[str, list[tuple[str, str]]] = {}
+    for (backend, model), family in ed.MODEL_FAMILY_MAP.items():
+        if model is None:
+            continue
+        pair = (backend, model)
+        if model_family(*pair) != family:
+            raise AssertionError(f"pareja no resoluble en su familia: {pair}")
+        by_family.setdefault(family, []).append(pair)
+    same_family = next(
+        pairs
+        for pairs in by_family.values()
+        if len({backend for backend, _model in pairs}) >= 2
+    )
+    lens_one = same_family[0]
+    reviewer = next(pair for pair in same_family if pair[0] != lens_one[0])
+    lens_two_family = next(
+        family for family in by_family if family != model_family(*lens_one)
+    )
+    lens_two = by_family[lens_two_family][0]
+    triador_family = next(
+        family
+        for family in by_family
+        if family not in {model_family(*lens_one), lens_two_family}
+    )
+    return {
+        "triador": by_family[triador_family][0],
+        "lente_1": lens_one,
+        "lente_2": lens_two,
+        "revisor": reviewer,
+    }
+
+
+def _admission_tr_ficha(pairs: dict[str, tuple[str, str]], extra: str = "") -> str:
+    """Construye una ficha TR con las parejas seleccionadas del mapa.
+
+    Before: ``pairs`` contiene las cuatro parejas de backend y modelo.
+    During: compone la cabecera de carril y las declaraciones de c-14.
+    After: devuelve texto de ficha listo para una prueba de admision.
+    """
+    return (
+        FICHA_CARRIL_CONFORME.replace("redactada_por: co", "redactada_por: tr")
+        + f"triador_modelo: {pairs['triador'][0]}|{pairs['triador'][1]}\n"
+        + f"lente_1: {pairs['lente_1'][0]}|{pairs['lente_1'][1]}|APPROVE\n"
+        + f"lente_2: {pairs['lente_2'][0]}|{pairs['lente_2'][1]}|APPROVE\n"
+        + extra
+    )
+
+
+def test_104v_v01_same_family_reviewer_rejected_by_both_admission_paths(
+    tmp_path, capsys
+) -> None:
+    """v-01: revisor y lente de la misma familia rechazan la admision TR.
+
+    Before: la ficha declara un revisor de la familia de ``lente_1``.
+    During: ``--check-ficha`` valida la ficha temporal.
+    After: devuelve rc 1 y nombra ``revisor:`` y ``lente_1``.
+    """
+    pairs = _admission_model_pairs()
+    reviewer = f"revisor: {pairs['revisor'][0]}|{pairs['revisor'][1]}|APPROVE\n"
+    ordered = (
+        FICHA_CARRIL_CONFORME.replace("redactada_por: co", "redactada_por: tr")
+        + f"triador_modelo: {pairs['triador'][0]}|{pairs['triador'][1]}\n"
+        + f"lente_2: {pairs['lente_2'][0]}|{pairs['lente_2'][1]}|APPROVE\n"
+        + f"lente_1: {pairs['lente_1'][0]}|{pairs['lente_1'][1]}|APPROVE\n"
+        + reviewer
+    )
+    for index, text in enumerate((_admission_tr_ficha(pairs, reviewer), ordered)):
+        ficha = tmp_path / f"FICHA_v01_{index}.md"
+        ficha.write_text(text, encoding="utf-8", newline="\n")
+        assert cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)]) == 1
+        output = capsys.readouterr().out
+        assert "revisor:" in output and "lente_1" in output
+        assert "revisor: y lente_2" not in output
+
+
+def test_104v_v02_same_evidence_file_rejected_in_all_path_spellings(
+    tmp_path, capsys
+) -> None:
+    """v-02: igualdad de informe rechaza rutas cortas, largas y con barras.
+
+    Before: tres fichas citan un mismo informe con grafias distintas.
+    During: ``--check-ficha`` procesa cada ficha temporal.
+    After: las tres devuelven rc 1 y nombran las dos claves de evidencia.
+    """
+    pairs = _admission_model_pairs()
+    cases = (
+        ("docs/reports/X.md", "X.md"),
+        ("X.md", "docs/reports/X.md"),
+        (r"DOCS\REPORTS\X.MD", "x.md"),
+    )
+    for index, (lens_file, reviewer_file) in enumerate(cases):
+        ficha = tmp_path / f"FICHA_v02_{index}.md"
+        ficha.write_text(
+            _admission_tr_ficha(
+                pairs,
+                f"evidencia_lente_1: {lens_file}\n"
+                f"evidencia_lente_2: other_{index}.md\n"
+                f"revisor: {pairs['triador'][0]}|{pairs['triador'][1]}|APPROVE\n"
+                f"evidencia_revisor: {reviewer_file}\n",
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)]) == 1
+        output = capsys.readouterr().out
+        assert "evidencia_lente_1" in output and "evidencia_revisor" in output
+
+
+def test_104v_v03_reviewer_shape_verdict_and_family_fail_closed(
+    tmp_path, capsys
+) -> None:
+    """v-03: las cuatro formas invalidas de revisor devuelven rc 1 o 2.
+
+    Before: se preparan forma corta, repetida, CHANGES y familia desconocida.
+    During: ``--check-ficha`` ejecuta cada caso temporal.
+    After: los rc son 1, 1, 1 y 2, respectivamente.
+    """
+    pairs = _admission_model_pairs()
+    reviewer = pairs["triador"]
+    cases = (
+        f"revisor: {reviewer[0]}|{reviewer[1]}\n",
+        f"revisor: {reviewer[0]}|{reviewer[1]}|APPROVE\n"
+        f"revisor: {reviewer[0]}|{reviewer[1]}|APPROVE\n",
+        f"revisor: {reviewer[0]}|{reviewer[1]}|CHANGES\n",
+        "revisor: inventado_xyz|no-existe|APPROVE\n",
+    )
+    expected_codes = (1, 1, 1, 2)
+    for index, (extra, expected) in enumerate(zip(cases, expected_codes, strict=True)):
+        ficha = tmp_path / f"FICHA_v03_{index}.md"
+        ficha.write_text(
+            _admission_tr_ficha(pairs, extra), encoding="utf-8", newline="\n"
+        )
+        assert (
+            cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)])
+            == expected
+        )
+        output = capsys.readouterr().out
+        if expected == 2:
+            assert "MEDICION_FALLIDA:" in output
+
+
+def test_104v_v04_valid_and_non_collision_evidence_cases_are_accepted(
+    tmp_path, capsys
+) -> None:
+    """v-04: las colisiones aparentes que no son el mismo fichero no rechazan.
+
+    Before: se preparan informes distintos, ignorados o compartidos.
+    During: ``--check-ficha`` procesa seis fichas temporales.
+    After: todos los casos devuelven rc 0.
+    """
+    pairs = _admission_model_pairs()
+    reviewer = f"revisor: {pairs['triador'][0]}|{pairs['triador'][1]}|APPROVE\n"
+    details = (
+        reviewer
+        + "evidencia_lente_1: lens_one.md\n"
+        + "evidencia_lente_2: lens_two.md\n"
+        + "evidencia_revisor: review.md\n",
+        reviewer
+        + "evidencia_lente_1: a/X.md\n"
+        + "evidencia_lente_2: lens_two.md\n"
+        + "evidencia_revisor: b/X.md\n",
+        reviewer
+        + "evidencia_lente_1: OTRA_X.md\n"
+        + "evidencia_lente_2: lens_two.md\n"
+        + "evidencia_revisor: X.md\n",
+        reviewer
+        + "evidencia_lente_1: APPROVE sobre FICHA_Z.md, informe a.md\n"
+        + "evidencia_lente_2: lens_two.md\n"
+        + "evidencia_revisor: APPROVE sobre FICHA_Z.md, informe b.md\n",
+        reviewer
+        + "evidencia_lente_1: common.md\n"
+        + "evidencia_lente_2: common.md\n"
+        + "evidencia_revisor: review.md\n",
+        reviewer
+        + "evidencia_lente_1: lens_one.md\n"
+        + "evidencia_lente_2: lens_two.md\n"
+        + "evidencia_revisor: review.md\n"
+        + "evidencia_revisor_previo: lens_one.md\n"
+        + "## Cuerpo\n"
+        + f"revisor: {pairs['lente_1'][0]}|{pairs['lente_1'][1]}|APPROVE\n",
+    )
+    for index, details_text in enumerate(details):
+        ficha = tmp_path / f"FICHA_v04_{index}.md"
+        ficha.write_text(
+            _admission_tr_ficha(pairs, details_text), encoding="utf-8", newline="\n"
+        )
+        assert cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)]) == 0
+        capsys.readouterr()
+
+
+def test_104v_v05_missing_reviewer_and_shared_lens_report_only_warn(
+    tmp_path, capsys
+) -> None:
+    """v-05: faltas y un informe comun son avisos no bloqueantes.
+
+    Before: faltan revisor y evidencia propia, y dos lentes comparten informe.
+    During: ``--check-ficha`` procesa ademas una ficha sin evidencias.
+    After: ambos casos devuelven rc 0 y emiten AVISO.
+    """
+    pairs = _admission_model_pairs()
+    text = _admission_tr_ficha(
+        pairs,
+        "evidencia_lente_1: common.md\nevidencia_lente_2: common.md\n",
+    )
+    ficha = tmp_path / "FICHA_v05.md"
+    ficha.write_text(text, encoding="utf-8", newline="\n")
+    assert cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)]) == 0
+    output = capsys.readouterr().out
+    assert "falta revisor:" in output
+    assert "evidencia_revisor falta" in output
+    assert "evidencia_lente_1 y evidencia_lente_2 citan el mismo fichero" in output
+
+    ficha.write_text(_admission_tr_ficha(pairs), encoding="utf-8", newline="\n")
+    assert cba.main(["--check-ficha", str(ficha), "--git-root", str(tmp_path)]) == 0
+    assert "falta revisor:" in capsys.readouterr().out
+
+
+def test_104v_v06_c14_pre_push_path_ignores_admission_only_reviewer(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """v-06: c-14 y el pre-push siguen aceptando la ficha TR de v-01.
+
+    Before: una ficha TR con revisor de familia compartida viaja en un alta.
+    During: c-14 mide el commit y ``--check-tr-lenses`` mide la ficha.
+    After: ambas rutas devuelven ``LENTES_TR_CONFORME``.
+    """
+    pairs = _admission_model_pairs()
+    repo = init_repo(tmp_path)
+    cutoff = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(cba, "LENSES_CUTOFF_SHA", cutoff)
+    ticket = "WOT-2026-104v"
+    ficha = _admission_tr_ficha(
+        pairs,
+        f"revisor: {pairs['revisor'][0]}|{pairs['revisor'][1]}|APPROVE\n",
+    )
+    commit = commit_alta_with_ficha(repo, row(ticket), "alta v-01", ticket, ficha)
+    finding = cba._c14_finding(repo, {"id": ticket, "commit": commit}, cutoff, [])
+    assert finding["veredicto"] == cba.LENTES_TR_CONFORME
+    path = repo / ".agent" / "collaboration" / f"FICHA_{ticket}.md"
+    assert cba.main(["--check-tr-lenses", "--ficha", str(path)]) == 0
+    assert "LENTES_TR_CONFORME" in capsys.readouterr().out

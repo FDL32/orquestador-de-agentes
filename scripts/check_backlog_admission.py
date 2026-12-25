@@ -685,6 +685,239 @@ def check_tr_lenses(ficha_text: str) -> tuple[int, list[str]]:
     ]
 
 
+def _tr_admission_lenses(ficha_text: str) -> list[tuple[str, str, str]]:
+    """Extrae claves y parejas de lente con la misma regla que c-14.
+
+    Before: ``ficha_text`` contiene las declaraciones planas de una ficha TR.
+    During: recorre las líneas, normaliza la clave y conserva solo las claves
+        que hacen ``fullmatch`` de la forma ``lente_N``.
+    After: devuelve ``(clave, backend, modelo)`` en el orden de la ficha.
+    """
+    lenses: list[tuple[str, str, str]] = []
+    for line in ficha_text.splitlines():
+        key, separator, raw_value = line.partition(":")
+        normalized_key = key.strip().casefold()
+        if separator and re.fullmatch(r"lente_\d+", normalized_key):
+            parts = [part.strip() for part in raw_value.split("|")]
+            lenses.append((normalized_key, parts[0], parts[1]))
+    return lenses
+
+
+def _first_admission_evidence_file(values: list[str]) -> list[str]:
+    """Normaliza el primer informe Markdown citado por cada línea.
+
+    Before: ``values`` contiene los valores de una clave de evidencia de la
+        cabecera, posiblemente repetida.
+    During: busca nombres ``.md``, ignora nombres cuyo último componente
+        comienza por ``ficha_`` y normaliza separadores y mayúsculas.
+    After: devuelve un nombre por línea que cita un informe admisible.
+    """
+    pattern = re.compile(r"[^\s`|;,()\[\]\"'=]+\.md\b", re.IGNORECASE)
+    files: list[str] = []
+    for value in values:
+        for match in pattern.finditer(value):
+            normalized = match.group(0).replace("\\", "/").casefold()
+            if not normalized.rsplit("/", 1)[-1].startswith("ficha_"):
+                files.append(normalized)
+                break
+    return files
+
+
+def _same_admission_evidence_file(left: str, right: str) -> bool:
+    """Compara dos rutas de evidencia con coincidencia por sufijo de ruta.
+
+    Before: ``left`` y ``right`` son nombres Markdown normalizados.
+    During: compara igualdad exacta o si una ruta termina en la otra tras una
+        barra, sin confundir nombres parecidos ni carpetas distintas.
+    After: devuelve ``True`` solo cuando ambos nombres representan el mismo
+        fichero según el contrato de admisión.
+    """
+    return left == right or left.endswith(f"/{right}") or right.endswith(f"/{left}")
+
+
+def _tr_admission_evidence(
+    header: dict[str, list[str]], lens_keys: list[str]
+) -> tuple[list[str], list[tuple[str, list[str]]], list[str]]:
+    """Recoge evidencias de revisor y lentes y sus avisos de ausencia.
+
+    Before: ``header`` es la cabecera ya aislada y ``lens_keys`` son las claves
+        de lente declaradas por c-14.
+    During: une las claves derivadas de las lentes con todas las claves
+        ``evidencia_lente_N`` y toma el primer informe de cada línea.
+    After: devuelve evidencias del revisor, grupos de evidencias por lente y
+        avisos para claves ausentes o sin un informe Markdown.
+    """
+    lens_evidence_keys: list[str] = []
+    for lens_key in lens_keys:
+        key = f"evidencia_{lens_key}"
+        if key not in lens_evidence_keys:
+            lens_evidence_keys.append(key)
+    for key in header:
+        if re.fullmatch(r"evidencia_lente_\d+", key) and key not in lens_evidence_keys:
+            lens_evidence_keys.append(key)
+    evidence_keys = ["evidencia_revisor", *lens_evidence_keys]
+    files_by_key: dict[str, list[str]] = {}
+    warnings: list[str] = []
+    for key in evidence_keys:
+        files = _first_admission_evidence_file(header.get(key, []))
+        files_by_key[key] = files
+        if not files:
+            warnings.append(f"AVISO: {key} falta o no cita ningun .md; no se compara")
+    lens_groups = [(key, files_by_key[key]) for key in lens_evidence_keys]
+    return files_by_key["evidencia_revisor"], lens_groups, warnings
+
+
+def _tr_admission_reviewer(
+    header: dict[str, list[str]],
+) -> tuple[tuple[str, str] | None, str | None, list[str], list[str]]:
+    """Valida la declaración de revisor en la cabecera.
+
+    Before: ``header`` contiene los valores normalizados anteriores al cuerpo.
+    During: valida unicidad, forma y el veredicto permitido de ``revisor``.
+    After: devuelve pareja, veredicto, fallos y avisos sin resolver familias.
+    """
+    values = header.get("revisor", [])
+    failures: list[str] = []
+    warnings: list[str] = []
+    if not values:
+        return (
+            None,
+            None,
+            failures,
+            ["AVISO: falta revisor:; no se comprueba su familia"],
+        )
+    malformed = len(values) != 1
+    parts = [part.strip() for part in values[0].split("|")] if not malformed else []
+    malformed = malformed or len(parts) != 3 or any(not part for part in parts)
+    if malformed:
+        failures.append(
+            "revisor: repetido o mal formado; deja una sola linea "
+            "'revisor: backend|modelo|APPROVE'"
+        )
+        return None, None, failures, warnings
+    pair = (parts[0], parts[1])
+    verdict = parts[2]
+    if verdict not in LENSES_VERDICTS:
+        failures.append(
+            f"revisor: declara veredicto {verdict!r}; solo APPROVE "
+            "cuenta; repite la revision hasta APPROVE"
+        )
+    return pair, verdict, failures, warnings
+
+
+def _tr_admission_family_failures(
+    reviewer_pair: tuple[str, str] | None,
+    reviewer_verdict: str | None,
+    lenses: list[tuple[str, str, str]],
+) -> tuple[int, list[str]]:
+    """Compara la familia del revisor con cada lente.
+
+    Before: el revisor ya pasó la validación sintáctica y c-14 es conforme.
+    During: resuelve familias con la misma función canónica de c-14.
+    After: devuelve rc 0 con colisiones, o rc 2 con medición fallida.
+    """
+    if reviewer_pair is None or reviewer_verdict not in LENSES_VERDICTS:
+        return 0, []
+    from scripts.check_loop_execution import FamilyResolutionError, model_family
+
+    try:
+        reviewer_family = model_family(*reviewer_pair)
+        families = [model_family(lens[1], lens[2]) for lens in lenses]
+    except FamilyResolutionError as exc:
+        return 2, [f"MEDICION_FALLIDA: {exc}"]
+    failures = [
+        f"revisor: y {lens[0]} son de la familia {reviewer_family}; "
+        "pasa otra lente de otra familia y cita su informe"
+        for lens, lens_family in zip(lenses, families, strict=True)
+        if lens_family == reviewer_family
+    ]
+    return 0, failures
+
+
+def _tr_admission_evidence_collisions(
+    reviewer_files: list[str], lens_groups: list[tuple[str, list[str]]]
+) -> tuple[list[str], list[str]]:
+    """Detecta colisiones de evidencias del revisor y entre lentes.
+
+    Before: los nombres ya están normalizados y agrupados por clave de lente.
+    During: compara igualdad y coincidencia por sufijo de ruta.
+    After: devuelve fallos de admisión y avisos por informe común entre lentes.
+    """
+    failures: list[str] = []
+    warnings: list[str] = []
+    for lens_key, lens_files in lens_groups:
+        matching_file = next(
+            (
+                lens_file
+                for reviewer_file in reviewer_files
+                for lens_file in lens_files
+                if _same_admission_evidence_file(reviewer_file, lens_file)
+            ),
+            None,
+        )
+        if matching_file is not None:
+            failures.append(
+                f"{lens_key} y evidencia_revisor citan el mismo fichero "
+                f"{matching_file}; pasa otra lente de otra familia y cita su informe"
+            )
+    for index, (left_key, left_files) in enumerate(lens_groups):
+        for right_key, right_files in lens_groups[index + 1 :]:
+            matching_file = next(
+                (
+                    left_file
+                    for left_file in left_files
+                    for right_file in right_files
+                    if _same_admission_evidence_file(left_file, right_file)
+                ),
+                None,
+            )
+            if matching_file is not None:
+                warnings.append(
+                    f"AVISO: {left_key} y {right_key} citan el mismo fichero "
+                    f"{matching_file}"
+                )
+    return failures, warnings
+
+
+def check_tr_admission(ficha_text: str) -> tuple[int, list[str]]:
+    """Comprueba las restricciones de admisión TR adicionales a c-14.
+
+    Before: ``ficha_text`` contiene una ficha TR con ``triador_modelo`` y sus
+        declaraciones de lente.
+    During: exige que el revisor tenga APPROVE y familia distinta, y compara
+        los primeros informes Markdown de la cabecera sin alterar c-14.
+    After: devuelve c-14 intacto si falla; en otro caso devuelve rc 0 con
+        avisos o rc 1/2 con el veredicto y los fallos de admisión.
+    """
+    lens_code, lens_lines = check_tr_lenses(ficha_text)
+    if lens_code != 0:
+        return lens_code, lens_lines
+
+    header = _header_values(ficha_text)
+    lenses = _tr_admission_lenses(ficha_text)
+    lens_keys = [lens[0] for lens in lenses]
+    reviewer_pair, reviewer_verdict, failures, warnings = _tr_admission_reviewer(header)
+    family_code, family_failures = _tr_admission_family_failures(
+        reviewer_pair, reviewer_verdict, lenses
+    )
+    if family_code:
+        return family_code, family_failures
+    failures.extend(family_failures)
+    reviewer_files, lens_groups, missing_warnings = _tr_admission_evidence(
+        header, lens_keys
+    )
+    evidence_failures, collision_warnings = _tr_admission_evidence_collisions(
+        reviewer_files, lens_groups
+    )
+    failures.extend(evidence_failures)
+    warnings.extend(missing_warnings)
+    warnings.extend(collision_warnings)
+
+    if failures:
+        return 1, [f"VEREDICTO: {LENTES_TR_NO_CONFORME}", *failures]
+    return 0, [*lens_lines, *warnings]
+
+
 def check_ficha_contract(
     ficha_text: str,
 ) -> tuple[int, list[str], str | None, str | None]:
@@ -1647,7 +1880,8 @@ def _run_ficha_contract_cli(
     Before: ``ficha`` es la ruta pasada con ``--check-ficha``.
     During: lee UTF-8 y delega en los contratos de ``redactada_por`` y
         ``carril``; si el contrato es conforme y el marcador es ``tr``,
-        valida también c-14 mediante ``check_tr_lenses``.
+        valida c-14 y las restricciones de admisión mediante
+        ``check_tr_admission``.
     After: imprime ambos bloques y devuelve el mayor rc 0/1/2.
     """
     if ficha is None:
@@ -1661,7 +1895,7 @@ def _run_ficha_contract_cli(
         lens_lines: list[str] = []
         if code == 0 and marker == "tr":
             try:
-                lens_code, lens_lines = check_tr_lenses(text)
+                lens_code, lens_lines = check_tr_admission(text)
             except MeasurementError as exc:
                 lens_code, lens_lines = (
                     1,

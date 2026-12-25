@@ -26,7 +26,11 @@ from pathlib import Path
 import pytest
 from scripts import backlog_db_compare as bdc, check_backlog_admission as cba
 
-from tests.unit.test_check_backlog_admission import FICHA_CARRIL_CONFORME
+from tests.unit.test_check_backlog_admission import (
+    FICHA_CARRIL_CONFORME,
+    _admission_model_pairs,
+    _admission_tr_ficha,
+)
 
 
 BACKLOG_REL = ".agent/collaboration/backlog.md"
@@ -386,6 +390,24 @@ def test_m01_to_m05_emit_recibo_applies_c14_and_keeps_bypass_reason(
         + "triador_modelo: kilo|nan/gemma4\n"
         + "lente_1: nan_api|deepseek-v4-flash|APPROVE\n"
         + "lente_2: kilo|nan/glm5.3-flash|APPROVE\n"
+    )
+    from scripts import ensemble_dispatch as ed
+    from scripts.check_loop_execution import model_family
+
+    lens_families = {
+        model_family(backend, model)
+        for backend, model, _verdict in cba.parse_ficha_lenses(conforming)["lentes"]
+    }
+    reviewer_pair = next(
+        (backend, model)
+        for (backend, model), family in ed.MODEL_FAMILY_MAP.items()
+        if model is not None and family not in lens_families
+    )
+    conforming += (
+        f"revisor: {reviewer_pair[0]}|{reviewer_pair[1]}|APPROVE\n"
+        "evidencia_lente_1: lens_one.md\n"
+        "evidencia_lente_2: lens_two.md\n"
+        "evidencia_revisor: review.md\n"
     )
     rc_ok, stdout_ok, stderr_ok = run_emit_recibo_capture(
         repo, *_ficha_args("WOT-2026-262c"), ficha_text=conforming
@@ -1473,3 +1495,170 @@ def test_p29_b07_receta_declara_head_padre_y_reemision(
         assert "working tree" in text
         assert "re-emit" in text or "reemit" in text
         assert "inmediatamente antes del commit" in text
+
+
+def _emit_admission_case(
+    tmp_path: Path, text: str, cid: str
+) -> tuple[int, str, str, Path]:
+    """Ejecuta ``--emit-recibo`` sobre una ficha temporal.
+
+    Before: ``tmp_path`` es un directorio temporal y ``text`` una ficha TR.
+    During: crea un repo temporal y conserva stdout, stderr y la ficha escrita.
+    After: devuelve rc, salidas y la ruta de la ficha sin tocar el repo real.
+    """
+    repo = init_repo(tmp_path)
+    rc, stdout, stderr = run_emit_recibo_capture(
+        repo, *_ficha_args(cid), ficha_text=text
+    )
+    return rc, stdout, stderr, repo / ".agent" / "collaboration" / f"FICHA_{cid}.md"
+
+
+def test_104v_v01_emit_rejects_same_family_reviewer_without_receipt(
+    tmp_path: Path,
+) -> None:
+    """v-01 emit: rechaza familia compartida y no persiste recibo.
+
+    Before: la ficha contiene un revisor de la familia de ``lente_1``.
+    During: ``--emit-recibo`` intenta admitir la ficha en un repo temporal.
+    After: devuelve rc 1, stdout vacío y deja la ficha sin ``admision_recibo``.
+    """
+    pairs = _admission_model_pairs()
+    text = _admission_tr_ficha(
+        pairs,
+        f"revisor: {pairs['revisor'][0]}|{pairs['revisor'][1]}|APPROVE\n",
+    )
+    rc, stdout, _stderr, ficha = _emit_admission_case(
+        tmp_path, text, "WOT-2026-104v-v01"
+    )
+    assert rc == 1 and stdout == ""
+    assert "admision_recibo:" not in ficha.read_text(encoding="utf-8")
+
+
+def test_104v_v02_emit_rejects_same_evidence_file_spellings(tmp_path: Path) -> None:
+    """v-02 emit: rechaza las tres grafías de un mismo fichero.
+
+    Before: cada ficha usa una ruta larga/corta o barras y mayúsculas.
+    During: emite el recibo en un repo temporal independiente por caso.
+    After: todas las variantes devuelven rc 1 y stdout vacío.
+    """
+    pairs = _admission_model_pairs()
+    cases = (
+        ("docs/reports/X.md", "X.md"),
+        ("X.md", "docs/reports/X.md"),
+        (r"DOCS\REPORTS\X.MD", "x.md"),
+    )
+    for index, (lens_file, reviewer_file) in enumerate(cases):
+        text = _admission_tr_ficha(
+            pairs,
+            f"revisor: {pairs['triador'][0]}|{pairs['triador'][1]}|APPROVE\n"
+            f"evidencia_lente_1: {lens_file}\n"
+            f"evidencia_lente_2: other_{index}.md\n"
+            f"evidencia_revisor: {reviewer_file}\n",
+        )
+        rc, stdout, _stderr, _ficha = _emit_admission_case(
+            tmp_path / f"case_{index}", text, f"WOT-2026-104v-v02-{index}"
+        )
+        assert rc == 1 and stdout == ""
+
+
+def test_104v_v03_emit_reviewer_shape_verdict_and_family_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """v-03 emit: valida forma, veredicto y familia desconocida.
+
+    Before: se preparan dos formas de rc 1, CHANGES y una familia inventada.
+    During: cada caso pasa por la puerta ``--emit-recibo`` temporal.
+    After: devuelve 1, 1, 1 y 2, respectivamente, siempre sin JSON.
+    """
+    pairs = _admission_model_pairs()
+    reviewer = pairs["triador"]
+    cases = (
+        f"revisor: {reviewer[0]}|{reviewer[1]}\n",
+        f"revisor: {reviewer[0]}|{reviewer[1]}|APPROVE\n"
+        f"revisor: {reviewer[0]}|{reviewer[1]}|APPROVE\n",
+        f"revisor: {reviewer[0]}|{reviewer[1]}|CHANGES\n",
+        "revisor: inventado_xyz|no-existe|APPROVE\n",
+    )
+    for index, (extra, expected) in enumerate(zip(cases, (1, 1, 1, 2), strict=True)):
+        text = _admission_tr_ficha(pairs, extra)
+        rc, stdout, _stderr, _ficha = _emit_admission_case(
+            tmp_path / f"case_{index}", text, f"WOT-2026-104v-v03-{index}"
+        )
+        assert rc == expected and stdout == ""
+
+
+def test_104v_v04_emit_accepts_non_colliding_evidence_cases(
+    tmp_path: Path,
+) -> None:
+    """v-04 emit: acepta fichas completas y colisiones aparentes inocuas.
+
+    Before: se construyen seis fichas con evidencias válidas o ignoradas.
+    During: cada ficha se emite desde un repo temporal independiente.
+    After: todos los casos devuelven rc 0; la ficha completa no produce stderr.
+    """
+    pairs = _admission_model_pairs()
+    reviewer = f"revisor: {pairs['triador'][0]}|{pairs['triador'][1]}|APPROVE\n"
+    cases = (
+        reviewer
+        + "evidencia_lente_1: lens_one.md\n"
+        + "evidencia_lente_2: lens_two.md\n"
+        + "evidencia_revisor: review.md\n",
+        reviewer
+        + "evidencia_lente_1: a/X.md\n"
+        + "evidencia_lente_2: lens_two.md\n"
+        + "evidencia_revisor: b/X.md\n",
+        reviewer
+        + "evidencia_lente_1: OTRA_X.md\n"
+        + "evidencia_lente_2: lens_two.md\n"
+        + "evidencia_revisor: X.md\n",
+        reviewer
+        + "evidencia_lente_1: APPROVE sobre FICHA_Z.md, informe a.md\n"
+        + "evidencia_lente_2: lens_two.md\n"
+        + "evidencia_revisor: APPROVE sobre FICHA_Z.md, informe b.md\n",
+        reviewer
+        + "evidencia_lente_1: common.md\n"
+        + "evidencia_lente_2: common.md\n"
+        + "evidencia_revisor: review.md\n",
+        reviewer
+        + "evidencia_lente_1: lens_one.md\n"
+        + "evidencia_lente_2: lens_two.md\n"
+        + "evidencia_revisor: review.md\n"
+        + "evidencia_revisor_previo: lens_one.md\n"
+        + "## Cuerpo\n"
+        + f"revisor: {pairs['lente_1'][0]}|{pairs['lente_1'][1]}|APPROVE\n",
+    )
+    for index, text in enumerate(cases):
+        rc, stdout, stderr, _ficha = _emit_admission_case(
+            tmp_path / f"case_{index}",
+            _admission_tr_ficha(pairs, text),
+            f"WOT-2026-104v-v04-{index}",
+        )
+        assert rc == 0
+        assert json.loads(stdout)["candidato_id"]
+        if index == 0:
+            assert stderr == ""
+
+
+def test_104v_v05_emit_warns_for_missing_reviewer_and_shared_report(
+    tmp_path: Path,
+) -> None:
+    """v-05 emit: persiste JSON y avisa sin revisor ni evidencia propia.
+
+    Before: la ficha solo cita un informe común para las dos lentes.
+    During: ``--emit-recibo`` admite la ficha temporal.
+    After: stdout es JSON válido, stderr contiene AVISO y hay recibo persistido.
+    """
+    pairs = _admission_model_pairs()
+    text = _admission_tr_ficha(
+        pairs,
+        "evidencia_lente_1: common.md\nevidencia_lente_2: common.md\n",
+    )
+    rc, stdout, stderr, ficha = _emit_admission_case(
+        tmp_path, text, "WOT-2026-104v-v05"
+    )
+    assert rc == 0
+    assert json.loads(stdout)["candidato_id"]
+    assert "[db-compare] AVISO: falta revisor:" in stderr
+    assert "[db-compare] AVISO: evidencia_revisor falta" in stderr
+    assert "[db-compare] AVISO: evidencia_lente_1 y evidencia_lente_2" in stderr
+    assert "admision_recibo:" in ficha.read_text(encoding="utf-8")
