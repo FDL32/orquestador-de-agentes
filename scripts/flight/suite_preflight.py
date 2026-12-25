@@ -748,6 +748,49 @@ def _group_candidates_by_file(candidates: list[str]) -> dict[str, list[str]]:
     return groups
 
 
+def _order_focal_candidates(
+    candidates: set[str], changed_files: list[str], deleted_files: list[str]
+) -> list[str]:
+    """Order focal candidates by diff priority and then by file and node-id.
+
+    Before: ``candidates`` is the exact union of focal node-ids and paths from
+        the four ticket sources; changed and deleted paths describe the ticket.
+    During: classify each candidate by its file path, prioritizing changed
+        tests, tests named after changed or deleted non-test Python modules,
+        and finally all remaining candidates.
+    After: return every candidate exactly once, ordered by group, file path,
+        and the original string within each file.
+    """
+    changed = {_normalise_path(path) for path in changed_files}
+    module_names = {
+        Path(_normalise_path(path)).stem
+        for path in [*changed_files, *deleted_files]
+        if _normalise_path(path).endswith(".py") and not _is_test_file(path)
+    }
+
+    def _group(candidate: str) -> int:
+        file_path = _normalise_path(candidate.split("::", 1)[0])
+        if file_path in changed:
+            return 0
+        filename = Path(file_path).name
+        for module_name in module_names:
+            prefix = f"test_{module_name}"
+            if filename == f"{prefix}.py" or (
+                filename.startswith(f"{prefix}_") and filename.endswith(".py")
+            ):
+                return 1
+        return 2
+
+    return sorted(
+        candidates,
+        key=lambda candidate: (
+            _group(candidate),
+            _normalise_path(candidate.split("::", 1)[0]),
+            candidate,
+        ),
+    )
+
+
 def _kill_process_tree(process: subprocess.Popen[str]) -> None:
     """Terminate a pytest process and every child it spawned.
 
@@ -824,6 +867,7 @@ def _run_candidates(  # noqa: C901
     budget_seconds: float | None = None,
     env: dict[str, str] | None = None,
     kill_process_tree: bool = False,
+    report_files: bool = False,
 ) -> dict:
     """Run candidates in bounded, contiguous pytest chunks per file.
 
@@ -833,6 +877,8 @@ def _run_candidates(  # noqa: C901
         the first red, timeout, OS error, or unrepresentable node-id.
     After: return a structured result without raising for execution failures;
         the default ``None`` budget preserves unbounded execution behavior.
+        When ``report_files`` is enabled, emit one stderr timing line for each
+        file that actually launches at least one chunk.
         ``env`` defaults to ``None``, which keeps inheriting the caller's
         environment unchanged (``run_preflight``'s existing semantics); a
         caller testing a different tree (e.g. a resultant-tree checkout) may
@@ -854,6 +900,8 @@ def _run_candidates(  # noqa: C901
     groups = list(_group_candidates_by_file(ordered_candidates).items())
     executed_files: list[str] = []
     for group_index, (file_path, nodeids) in enumerate(groups):
+        file_elapsed = 0.0
+        file_started = False
         chunks: list[list[str]] = []
         chunk: list[str] = []
         for nodeid in nodeids:
@@ -910,11 +958,18 @@ def _run_candidates(  # noqa: C901
                             for candidate in later_nodes
                         )
                         result["unfinished_candidates"] = unfinished
+                    if report_files and file_started:
+                        print(
+                            f"[suite-preflight] {file_path} {file_elapsed:.1f}s sin terminar",
+                            file=sys.stderr,
+                        )
                     return result
                 run_kwargs["timeout"] = remaining
             if file_path not in executed_files:
                 executed_files.append(file_path)
+                file_started = True
             command = [*pytest_prefix, *chunk]
+            launch_started = time.monotonic() if report_files else None
             try:
                 result = (
                     _run_candidate_with_tree_timeout(command, run_kwargs, remaining)
@@ -925,7 +980,14 @@ def _run_candidates(  # noqa: C901
                     )
                 )
             except subprocess.TimeoutExpired:
+                if report_files:
+                    file_elapsed += time.monotonic() - launch_started
                 print(f"[suite-preflight] TIMEOUT: {file_path}")
+                if report_files:
+                    print(
+                        f"[suite-preflight] {file_path} {file_elapsed:.1f}s sin terminar",
+                        file=sys.stderr,
+                    )
                 timeout_result = {
                     "status": "timeout",
                     "first_red": None,
@@ -945,6 +1007,8 @@ def _run_candidates(  # noqa: C901
                     timeout_result["unfinished_candidates"] = unfinished
                 return timeout_result
             except OSError as exc:
+                if report_files:
+                    file_elapsed += time.monotonic() - launch_started
                 error_code = getattr(exc, "winerror", None)
                 if not isinstance(error_code, int):
                     error_code = getattr(exc, "errno", None)
@@ -959,7 +1023,14 @@ def _run_candidates(  # noqa: C901
                     "output_tail": message,
                 }
                 print(f"[suite-preflight] PRIMER ROJO: {file_path}")
+                if report_files:
+                    print(
+                        f"[suite-preflight] {file_path} {file_elapsed:.1f}s rojo",
+                        file=sys.stderr,
+                    )
                 return {"status": "red", "first_red": first_red}
+            if report_files:
+                file_elapsed += time.monotonic() - launch_started
             if result.returncode:
                 first_red = {
                     "candidate": file_path,
@@ -968,7 +1039,17 @@ def _run_candidates(  # noqa: C901
                     + result.stderr.splitlines()[-10:],
                 }
                 print(f"[suite-preflight] PRIMER ROJO: {file_path}")
+                if report_files:
+                    print(
+                        f"[suite-preflight] {file_path} {file_elapsed:.1f}s rojo",
+                        file=sys.stderr,
+                    )
                 return {"status": "red", "first_red": first_red}
+        if report_files and file_started:
+            print(
+                f"[suite-preflight] {file_path} {file_elapsed:.1f}s verde",
+                file=sys.stderr,
+            )
     return {"status": "green", "first_red": None}
 
 
@@ -981,7 +1062,7 @@ def derive_and_run_ticket_focales(
     env: dict[str, str] | None = None,
     turn: Callable[[], object] | None = None,
 ) -> dict:
-    """Union the diff/importer/non-py/producer sources and run their candidates.
+    """Derive and run prioritized focal candidates with per-file reporting.
 
     Before: ``project_root`` is the tree to TEST (a resultant-tree checkout
         for ``integrate_ticket.py``'s pre-merge gate, never a live HEAD that a
@@ -999,7 +1080,9 @@ def derive_and_run_ticket_focales(
         other three sources report). A genuine read failure is fail-closed
         before any candidate runs. An empty union never invokes pytest. When
         ``turn`` is supplied, it is called once after derivation and its context
-        must yield ``None`` before candidates execute.
+        must yield ``None`` before candidates execute. Candidates are ordered
+        as changed tests, module-named tests, and the remaining candidates.
+        Execution reports one timing line per launched file on stderr.
     After: return ``{"status": ..., "candidates": [...], "sources": {...}}``
         with ``status`` one of ``"unverifiable"`` (mandatory source illegible,
         declared via ``cause``), ``"empty"`` (0 focales derivados, no pytest
@@ -1028,11 +1111,13 @@ def derive_and_run_ticket_focales(
             "sources": sources,
             "cause": producer_citations["cause"],
         }
-    candidates = sorted(
+    candidates = _order_focal_candidates(
         set(diff_source["tests"])
         | set(importers["tests"])
         | set(non_py_consumers["tests"])
-        | set(producer_citations["tests"])
+        | set(producer_citations["tests"]),
+        changed_files,
+        deleted_files,
     )
     if not candidates:
         return {"status": "empty", "candidates": [], "sources": sources}
@@ -1043,6 +1128,7 @@ def derive_and_run_ticket_focales(
             budget_seconds=budget_seconds,
             env=env,
             kill_process_tree=budget_seconds is not None,
+            report_files=True,
         )
     else:
         with turn() as cause:
@@ -1059,6 +1145,7 @@ def derive_and_run_ticket_focales(
                 budget_seconds=budget_seconds,
                 env=env,
                 kill_process_tree=budget_seconds is not None,
+                report_files=True,
             )
     return {
         "status": execution["status"],

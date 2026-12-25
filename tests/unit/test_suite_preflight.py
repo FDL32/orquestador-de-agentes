@@ -2225,3 +2225,563 @@ def test_428c_direct_cli_still_starts(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert output.exists()
+
+
+def _set_428d_sources(
+    monkeypatch: pytest.MonkeyPatch, source_tests: dict[str, list[str]]
+) -> None:
+    """Install stable included source payloads for WOT-2026-428d.
+
+    Before: source names map to candidate node-ids.
+    During: replace the four ticket source readers with those payloads.
+    After: each reader returns an included payload without filesystem access.
+    """
+    for name in (
+        "_source_diff",
+        "_source_importers",
+        "_source_non_py_consumers",
+        "_source_producer_citations",
+    ):
+        payload = {"status": "included", "tests": source_tests.get(name, [])}
+        monkeypatch.setattr(sp, name, lambda *_args, _payload=payload: _payload)
+
+
+def _stub_428d_runner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace focal execution with a green result for ordering-only tests.
+
+    Before: a derivation would otherwise invoke the real candidate runner.
+    During: install a no-op runner accepting all production keyword arguments.
+    After: callers can assert only the derived candidate order.
+    """
+    monkeypatch.setattr(
+        sp,
+        "_run_candidates",
+        lambda *_args, **_kwargs: {"status": "green", "first_red": None},
+    )
+
+
+def test_428d_diff_tests_run_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Before: an importer path sorts before a changed diff test.
+    During: derive candidates with a captured runner.
+    After: the changed diff test is first.
+    """
+    _set_428d_sources(
+        monkeypatch,
+        {
+            "_source_diff": ["tests/unit/test_zzz_diff.py::test_diff"],
+            "_source_importers": ["tests/unit/test_aaa_importer.py::test_import"],
+        },
+    )
+    captured: list[str] = []
+    monkeypatch.setattr(
+        sp,
+        "_run_candidates",
+        lambda _root, candidates, **_kwargs: (
+            captured.extend(candidates) or {"status": "green", "first_red": None}
+        ),
+    )
+    result = sp.derive_and_run_ticket_focales(
+        tmp_path, ["tests/unit/test_zzz_diff.py"], []
+    )
+    assert result["candidates"] == [
+        "tests/unit/test_zzz_diff.py::test_diff",
+        "tests/unit/test_aaa_importer.py::test_import",
+    ]
+    assert captured == result["candidates"]
+
+
+def test_428d_module_named_tests_follow_the_diff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Before: calc has matching, near-matching, and unrelated test names.
+    During: derive candidates from mixed source order.
+    After: diff, calc matches, then the remaining paths are ordered.
+    """
+    _set_428d_sources(
+        monkeypatch,
+        {
+            "_source_diff": ["tests/unit/test_zzz_diff.py::test_diff"],
+            "_source_importers": [
+                "tests/unit/test_calcx.py::test_x",
+                "tests/unit/test_aaa_ajena.py::test_a",
+            ],
+            "_source_non_py_consumers": [
+                "tests/unit/test_calc_extra.py::test_extra",
+                "tests/unit/test_calc.py::test_calc",
+            ],
+        },
+    )
+    _stub_428d_runner(monkeypatch)
+    result = sp.derive_and_run_ticket_focales(
+        tmp_path, ["lib/calc.py", "tests/unit/test_zzz_diff.py"], []
+    )
+    assert result["candidates"] == [
+        "tests/unit/test_zzz_diff.py::test_diff",
+        "tests/unit/test_calc.py::test_calc",
+        "tests/unit/test_calc_extra.py::test_extra",
+        "tests/unit/test_aaa_ajena.py::test_a",
+        "tests/unit/test_calcx.py::test_x",
+    ]
+
+
+def test_428d_deleted_module_names_its_tests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Before: only a deleted Python module names the test family.
+    During: derive a deleted-module test and an unrelated test.
+    After: the deleted module test is first.
+    """
+    _set_428d_sources(
+        monkeypatch,
+        {
+            "_source_importers": [
+                "tests/unit/test_aaa_unrelated.py::test_a",
+                "tests/unit/test_old.py::test_old",
+            ]
+        },
+    )
+    _stub_428d_runner(monkeypatch)
+    result = sp.derive_and_run_ticket_focales(tmp_path, [], ["lib/old.py"])
+    assert result["candidates"] == [
+        "tests/unit/test_old.py::test_old",
+        "tests/unit/test_aaa_unrelated.py::test_a",
+    ]
+
+
+def test_428d_order_is_total_whatever_the_source_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Before: source lists have two different orders.
+    During: derive twice after reversing and redistributing those lists.
+    After: both results equal the same hand-written order.
+    """
+    first = {
+        "_source_diff": ["tests/unit/test_changed.py::test_b"],
+        "_source_importers": ["tests/unit/test_calc_extra.py::test_a"],
+        "_source_non_py_consumers": ["tests/unit/test_else.py::test_a"],
+        "_source_producer_citations": ["tests/unit/test_calc.py::test_a"],
+    }
+    _set_428d_sources(monkeypatch, first)
+    _stub_428d_runner(monkeypatch)
+    one = sp.derive_and_run_ticket_focales(
+        tmp_path, ["lib/calc.py", "tests/unit/test_changed.py"], []
+    )
+    second = {name: list(reversed(values)) for name, values in first.items()}
+    second["_source_diff"], second["_source_importers"] = (
+        second["_source_importers"],
+        second["_source_diff"],
+    )
+    _set_428d_sources(monkeypatch, second)
+    two = sp.derive_and_run_ticket_focales(
+        tmp_path, ["lib/calc.py", "tests/unit/test_changed.py"], []
+    )
+    expected = [
+        "tests/unit/test_changed.py::test_b",
+        "tests/unit/test_calc.py::test_a",
+        "tests/unit/test_calc_extra.py::test_a",
+        "tests/unit/test_else.py::test_a",
+    ]
+    assert one["candidates"] == expected
+    assert two["candidates"] == expected
+
+
+def test_428d_union_is_complete_without_repeats(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Before: one changed test candidate is repeated across sources.
+    During: derive two ids from that file plus unrelated candidates.
+    After: the exact union contains each candidate once.
+    """
+    repeated = "tests/unit/test_calc.py::test_a"
+    _set_428d_sources(
+        monkeypatch,
+        {
+            "_source_diff": [repeated, "tests/unit/test_z.py::test_z"],
+            "_source_importers": [repeated, "tests/unit/test_calc.py::test_b"],
+            "_source_non_py_consumers": ["tests/unit/test_other.py::test_other"],
+            "_source_producer_citations": [repeated],
+        },
+    )
+    _stub_428d_runner(monkeypatch)
+    result = sp.derive_and_run_ticket_focales(
+        tmp_path, ["lib/calc.py", "tests/unit/test_calc.py"], []
+    )
+    assert result["candidates"] == [
+        "tests/unit/test_calc.py::test_a",
+        "tests/unit/test_calc.py::test_b",
+        "tests/unit/test_other.py::test_other",
+        "tests/unit/test_z.py::test_z",
+    ]
+    assert len(result["candidates"]) == len(set(result["candidates"]))
+
+
+def test_428d_reports_each_executed_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: two files execute and the second returns red.
+    During: advance a fake monotonic clock per launcher call.
+    After: stderr has exact per-file lines and stdout has no status line.
+    """
+    _set_428d_sources(
+        monkeypatch,
+        {"_source_diff": ["tests/test_b.py::test_b", "tests/test_a.py::test_a"]},
+    )
+    now = [0.0]
+    monkeypatch.setattr(sp.time, "monotonic", lambda: now[0])
+    durations = iter([0.4, 1.26])
+
+    def _run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+        now[0] += next(durations)
+        code = 1 if any("tests/test_b.py" in arg for arg in command) else 0
+        return subprocess.CompletedProcess(command, code, "", "")
+
+    monkeypatch.setattr(sp.subprocess, "run", _run)
+    result = sp.derive_and_run_ticket_focales(tmp_path, [], [])
+    captured = capsys.readouterr()
+    assert result["status"] == "red"
+    assert captured.err.splitlines() == [
+        "[suite-preflight] tests/test_a.py 0.4s verde",
+        "[suite-preflight] tests/test_b.py 1.3s rojo",
+    ]
+    assert not any(
+        line.endswith((" verde", " rojo", " sin terminar"))
+        for line in captured.out.splitlines()
+    )
+
+
+def test_428d_oserror_reports_red(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: the first launch raises OSError.
+    During: execute the derived gate with a doubled subprocess launcher.
+    After: the launched file gets one red stderr line.
+    """
+    _set_428d_sources(monkeypatch, {"_source_diff": ["tests/test_a.py::test_a"]})
+    now = [0.0]
+    monkeypatch.setattr(sp.time, "monotonic", lambda: now[0])
+
+    def _run(_command: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+        now[0] += 0.7
+        raise OSError(1, "launcher failed")
+
+    monkeypatch.setattr(sp.subprocess, "run", _run)
+    sp.derive_and_run_ticket_focales(tmp_path, [], [])
+    assert capsys.readouterr().err.splitlines() == [
+        "[suite-preflight] tests/test_a.py 0.7s rojo"
+    ]
+
+
+def test_428d_chunked_file_reports_once_with_the_sum(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: one file is split into two timeout chunks.
+    During: advance the fake clock once per doubled chunk.
+    After: one green line contains the sum of both durations.
+    """
+    monkeypatch.setattr(sp, "CMDLINE_BUDGET", 180)
+    monkeypatch.setattr(sp.sys, "executable", "python")
+    candidates = [
+        f"tests/test_chunks.py::test_{index}_{'x' * 40}" for index in range(2)
+    ]
+    now = [0.0]
+    monkeypatch.setattr(sp.time, "monotonic", lambda: now[0])
+    durations = iter([0.4, 0.7])
+
+    def _run(
+        command: list[str], _kwargs: dict[str, object], _timeout: float
+    ) -> subprocess.CompletedProcess:
+        now[0] += next(durations)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(sp, "_run_candidate_with_tree_timeout", _run)
+    sp._run_candidates(
+        tmp_path,
+        candidates,
+        budget_seconds=10,
+        kill_process_tree=True,
+        report_files=True,
+    )
+    assert capsys.readouterr().err.splitlines() == [
+        "[suite-preflight] tests/test_chunks.py 1.1s verde"
+    ]
+
+
+@pytest.mark.parametrize("cut_mode", ["exception", "budget"])
+def test_428d_cut_file_reports_unfinished(
+    cut_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: a file is cut by timeout or budget expiry.
+    During: execute two chunks with a controllable monotonic clock.
+    After: the launched file has one exact unfinished line.
+    """
+    monkeypatch.setattr(sp, "CMDLINE_BUDGET", 180)
+    monkeypatch.setattr(sp.sys, "executable", "python")
+    candidates = [f"tests/test_cut.py::test_{index}_{'x' * 40}" for index in range(2)]
+    now = [0.0]
+    monkeypatch.setattr(sp.time, "monotonic", lambda: now[0])
+    calls = [0]
+
+    def _run(
+        command: list[str], _kwargs: dict[str, object], _timeout: float
+    ) -> subprocess.CompletedProcess:
+        calls[0] += 1
+        now[0] += 0.6 if cut_mode == "exception" else 1.1
+        if cut_mode == "exception":
+            raise subprocess.TimeoutExpired(command, _timeout)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(sp, "_run_candidate_with_tree_timeout", _run)
+    sp._run_candidates(
+        tmp_path,
+        candidates,
+        budget_seconds=1 if cut_mode == "budget" else 10,
+        kill_process_tree=True,
+        report_files=True,
+    )
+    expected = "0.6s" if cut_mode == "exception" else "1.1s"
+    assert calls[0] == 1
+    assert capsys.readouterr().err.splitlines() == [
+        f"[suite-preflight] tests/test_cut.py {expected} sin terminar"
+    ]
+
+
+@pytest.mark.parametrize("stop_mode", ["red", "too_long", "budget"])
+def test_428d_unexecuted_files_have_no_line(
+    stop_mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: the second file is blocked by red, size, or prior budget use.
+    During: run both paths through the real grouping loop with fakes.
+    After: stderr contains exactly the report for the first file only.
+    """
+    first = "tests/test_first.py::test_first"
+    second = (
+        "tests/test_second.py::test_" + "x" * sp.CMDLINE_BUDGET
+        if stop_mode == "too_long"
+        else "tests/test_second.py::test_second"
+    )
+    now = [0.0]
+    monkeypatch.setattr(sp.time, "monotonic", lambda: now[0])
+
+    def _run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+        now[0] += 2.0
+        return subprocess.CompletedProcess(
+            command, 1 if stop_mode == "red" else 0, "", ""
+        )
+
+    monkeypatch.setattr(sp.subprocess, "run", _run)
+    sp._run_candidates(
+        tmp_path,
+        [first, second],
+        budget_seconds=1 if stop_mode == "budget" else None,
+        report_files=True,
+    )
+    expected_lines = {
+        "red": ["[suite-preflight] tests/test_first.py 2.0s rojo"],
+        "too_long": ["[suite-preflight] tests/test_first.py 2.0s verde"],
+        "budget": ["[suite-preflight] tests/test_first.py 2.0s verde"],
+    }
+    assert capsys.readouterr().err.splitlines() == expected_lines[stop_mode]
+
+
+@pytest.mark.parametrize("budget_seconds,expected_reads", [(None, 1), (10.0, 3)])
+def test_428d_no_extra_clock_reads_when_off(
+    budget_seconds: float | None,
+    expected_reads: int,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Before: reporting is disabled with and without a budget.
+    During: count monotonic reads while two files launch.
+    After: only pre-existing reads occur, without report timing reads.
+    """
+    reads = [0]
+
+    def _clock() -> float:
+        reads[0] += 1
+        return 0.0
+
+    monkeypatch.setattr(sp.time, "monotonic", _clock)
+    monkeypatch.setattr(
+        sp.subprocess,
+        "run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 0, "", ""),
+    )
+    sp._run_candidates(
+        tmp_path,
+        ["tests/test_a.py::test_a", "tests/test_b.py::test_b"],
+        budget_seconds=budget_seconds,
+    )
+    assert reads[0] == expected_reads
+
+
+def test_428d_run_preflight_keeps_alphabetical_order_and_silence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: run_preflight receives candidates from all sources.
+    During: double every source and capture the ordinary runner call.
+    After: alphabetical order and silent output remain unchanged.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    payloads = {
+        "_latest_failure_source": {
+            "status": "included",
+            "tests": ["tests/test_z.py::test_z"],
+        },
+        "_source_diff": {
+            "status": "included",
+            "tests": ["tests/test_diff.py::test_diff"],
+        },
+        "_source_importers": {
+            "status": "included",
+            "tests": ["tests/test_calc.py::test_calc"],
+        },
+        "_source_non_py_consumers": {
+            "status": "included",
+            "tests": ["tests/test_a.py::test_a"],
+        },
+        "_source_producer_citations": {
+            "status": "included",
+            "tests": ["tests/test_p.py::test_p"],
+        },
+        "_source_tests_since_green": {
+            "status": "included",
+            "tests": ["tests/test_s.py::test_s"],
+        },
+    }
+    for name, payload in payloads.items():
+        monkeypatch.setattr(sp, name, lambda *_args, _payload=payload: _payload)
+    launched: list[list[str]] = []
+    real_run = sp.subprocess.run
+
+    def _run(
+        command: list[str], *args: object, **kwargs: object
+    ) -> subprocess.CompletedProcess:
+        if "pytest" in command:
+            launched.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(
+        sp.subprocess,
+        "run",
+        _run,
+    )
+    report = sp.run_preflight(
+        repo,
+        changed_files=["lib/calc.py", "tests/test_diff.py"],
+        history_path=tmp_path / "history.jsonl",
+        last_run_path=tmp_path / "last-run.json",
+        output_path=tmp_path / "last-preflight.json",
+        execute=True,
+    )
+    captured = capsys.readouterr()
+    expected_files = [
+        "tests/test_a.py",
+        "tests/test_calc.py",
+        "tests/test_diff.py",
+        "tests/test_p.py",
+        "tests/test_s.py",
+        "tests/test_z.py",
+    ]
+    expected_candidates = [
+        "tests/test_a.py::test_a",
+        "tests/test_calc.py::test_calc",
+        "tests/test_diff.py::test_diff",
+        "tests/test_p.py::test_p",
+        "tests/test_s.py::test_s",
+        "tests/test_z.py::test_z",
+    ]
+    launched_files = [
+        argument.split("::", 1)[0]
+        for command in launched
+        for argument in command
+        if "::" in argument
+    ]
+    assert launched_files == expected_files
+    assert report["candidates"] == expected_candidates
+    assert "[suite-preflight] " not in captured.err
+    assert "[suite-preflight] " not in captured.out
+
+
+def test_428d_unfinished_follow_the_new_order(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Before: the changed file has priority over an alphabetically earlier file.
+    During: timeout the first candidate in the new order.
+    After: unfinished candidates preserve that order exactly.
+    """
+    _set_428d_sources(
+        monkeypatch,
+        {
+            "_source_diff": ["tests/test_zzz_changed.py::test_z"],
+            "_source_importers": ["tests/test_aaa_other.py::test_a"],
+        },
+    )
+    monkeypatch.setattr(
+        sp,
+        "_run_candidate_with_tree_timeout",
+        lambda command, _kwargs, _timeout: (_ for _ in ()).throw(
+            subprocess.TimeoutExpired(command, _timeout)
+        ),
+    )
+    result = sp.derive_and_run_ticket_focales(
+        tmp_path, ["tests/test_zzz_changed.py"], [], budget_seconds=10
+    )
+    assert result["candidates"] == [
+        "tests/test_zzz_changed.py::test_z",
+        "tests/test_aaa_other.py::test_a",
+    ]
+    assert result["execution"]["unfinished_candidates"] == result["candidates"]
+
+
+def test_428d_turn_path_reports_too(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Before: execution enters a shared turn yielding no cause.
+    During: use the doubled launcher and clock.
+    After: the turn path reports every launched file.
+    """
+    _set_428d_sources(
+        monkeypatch,
+        {"_source_diff": ["tests/test_a.py::test_a", "tests/test_b.py::test_b"]},
+    )
+    now = [0.0]
+    monkeypatch.setattr(sp.time, "monotonic", lambda: now[0])
+
+    def _run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
+        now[0] += 0.2
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(sp.subprocess, "run", _run)
+
+    class _Turn:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    sp.derive_and_run_ticket_focales(tmp_path, [], [], turn=lambda: _Turn())
+    assert capsys.readouterr().err.splitlines() == [
+        "[suite-preflight] tests/test_a.py 0.2s verde",
+        "[suite-preflight] tests/test_b.py 0.2s verde",
+    ]

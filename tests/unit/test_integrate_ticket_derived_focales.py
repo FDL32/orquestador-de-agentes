@@ -1458,3 +1458,77 @@ def test_428c_gate_uses_the_clean_environment(tmp_path: Path, monkeypatch) -> No
         captured_root / ".agent"
     )
     assert "PYTEST_ADDOPTS" not in captured_env
+
+
+def test_428d_gate_runs_the_diff_test_first_and_stops_on_red(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Before: a changed diff test sorts after an importer test.
+
+    During: integrate a ticket while the tree-timeout launcher returns red for
+        the changed diff test and green for every other candidate.
+    After: only the diff test launches, integration is unchanged, and stderr
+        reports that file as red.
+    """
+    world = _non_ff_world(
+        tmp_path,
+        extra_base_files={
+            "lib/calc.py": "def value():\n    return 1\n",
+            "tests/unit/test_aaa_importer_428d.py": (
+                "from lib.calc import value\n\n\n"
+                "def test_importer():\n    assert value() == 1\n"
+            ),
+            "tests/unit/test_zzz_diff_428d.py": ("def test_diff():\n    assert True\n"),
+        },
+    )
+    _commit(
+        world.cand,
+        "lib/calc.py",
+        "def value():\n    return 2\n",
+        f"{TICKET}: change module",
+    )
+    world.tip = _commit(
+        world.cand,
+        "tests/unit/test_zzz_diff_428d.py",
+        "def test_diff():\n    assert False\n",
+        f"{TICKET}: change diff test",
+    )
+    _write_family_evidence(
+        world.destino,
+        world.tip,
+        [("nan_api", "deepseek-v4-flash"), ("kilo", "nan/glm5.3-flash")],
+    )
+    head_before = _git(world.motor, "rev-parse", "HEAD")
+    calls: list[list[str]] = []
+
+    def _run_tree(
+        command: list[str], _run_kwargs: dict[str, object], _timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(command)
+        exit_code = (
+            1
+            if any(
+                argument.startswith("tests/unit/test_zzz_diff_428d.py")
+                for argument in command
+            )
+            else 0
+        )
+        return subprocess.CompletedProcess(command, exit_code, "", "")
+
+    monkeypatch.setattr(sp, "_run_candidate_with_tree_timeout", _run_tree)
+    monkeypatch.setattr(sp.time, "monotonic", lambda: 0.0)
+    rc, lines = it.integrate(TICKET, "candidate", world.destino, world.motor)
+    stderr = capsys.readouterr().err
+
+    assert rc == 1, lines
+    assert len(calls) == 1
+    assert "tests/unit/test_zzz_diff_428d.py::test_diff" in calls[0]
+    status_lines = [
+        line
+        for line in stderr.splitlines()
+        if line.endswith((" verde", " rojo", " sin terminar"))
+    ]
+    assert status_lines == [
+        "[suite-preflight] tests/unit/test_zzz_diff_428d.py 0.0s rojo"
+    ]
+    _assert_nothing_integrated(world, head_before)
