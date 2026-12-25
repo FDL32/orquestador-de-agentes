@@ -110,7 +110,12 @@ TICKET_RE = re.compile(r"(?:WOT|WT)-\d{4}-\d+[a-z]{0,2}", re.IGNORECASE)
 BRIEF_TICKET_RE = re.compile(
     r"BRIEF_IM\d+_(?:(?:WOT|WT)-\d{4}-)?(\d+[a-z]{0,2})_", re.IGNORECASE
 )
-NON_CANONICAL_CLOSURE_PREFIXES = ("settled", "completed", "completada")
+NON_CANONICAL_CLOSURE_PREFIXES = (
+    "settled",
+    "completed",
+    "completada",
+    "terminada",
+)
 _CELL_CHECKER = None
 _ASSIGNMENT_RESOLVER = None
 LOCK_ATTEMPTS = 20

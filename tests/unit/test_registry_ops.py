@@ -4322,6 +4322,273 @@ def test_dod_m11_fallida_post_corte_sin_lentes(tmp_path):
     assert result.returncode == 0
 
 
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+@pytest.mark.parametrize("status", ["TERMINADA", "terminada (detalle)", "Terminada: x"])
+def test_227d_asiento_terminada_post_corte_rechaza_sin_escritura(
+    tmp_path, role, status, apply
+):
+    """Before: IM/TR post-corte tienen una fila activa.
+
+    During: intenta asentar ``status`` en ensayo o apply.
+    After: rechaza el cierre y conserva registry y ledger byte a byte.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    code = "IM-227D" if role == "implantacion" else "TR-227D"
+    write_registry(
+        registry,
+        [
+            {
+                **session(code),
+                "role": role,
+                "started": "2026-11-12T10:00:00+01:00",
+            }
+        ],
+    )
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        code,
+        "--status",
+        status,
+        "--by",
+        "test-227d",
+        "--reason",
+        "cierre no canonico",
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert result.returncode == 2
+    assert status in result.stderr
+    assert "ASENTADA" in result.stderr
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_227d_alta_terminada_rechaza_y_activa_pasa(tmp_path, role, apply):
+    """Before: prepara altas IM/TR completas con lentes previstas.
+
+    During: contrasta ACTIVA en un registry y TERMINADA en otro.
+    After: ACTIVA pasa y TERMINADA devuelve rc 2 sin escribir sus artefactos.
+    """
+    active_registry = tmp_path / "active-registry.json"
+    active_ledger = tmp_path / "active-ledger.jsonl"
+    write_registry(active_registry)
+    active_args = _wot_183c_alta_args(role=role)
+    active_args += ["--lentes-previstas", _wot_183c_lenses_json(role)]
+    active_result = run_cli(
+        active_registry,
+        *active_args,
+        *(["--apply"] if apply else []),
+        ledger=active_ledger,
+    )
+    assert active_result.returncode == 0
+
+    rejected_registry = tmp_path / "terminated-registry.json"
+    rejected_ledger = tmp_path / "terminated-ledger.jsonl"
+    write_registry(rejected_registry)
+    rejected_args = list(active_args)
+    rejected_args[rejected_args.index("--status") + 1] = "TERMINADA"
+    before = rejected_registry.read_bytes()
+    rejected_result = run_cli(
+        rejected_registry,
+        *rejected_args,
+        *(["--apply"] if apply else []),
+        ledger=rejected_ledger,
+    )
+    assert rejected_result.returncode == 2
+    assert "cierre no canonico" in rejected_result.stderr
+    assert rejected_registry.read_bytes() == before
+    assert not rejected_ledger.exists()
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("role", ["implantacion", "triaje"], ids=["im", "tr"])
+def test_227d_asiento_terminada_con_lentes_sigue_rechazado(tmp_path, role, apply):
+    """Before: una fila IM/TR post-corte recibe dos veredictos válidos.
+
+    During: intenta cambiar su status a TERMINADA con ``--lentes``.
+    After: las lentes no eximen el cierre no canónico ni producen escrituras.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    code = "IM-227D-L" if role == "implantacion" else "TR-227D-L"
+    write_registry(
+        registry,
+        [
+            {
+                **session(code),
+                "role": role,
+                "started": "2026-11-12T10:00:00+01:00",
+            }
+        ],
+    )
+    before = registry.read_bytes()
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        code,
+        "--status",
+        "TERMINADA",
+        "--lentes",
+        json.dumps(_canonical_lenses()),
+        "--by",
+        "test-227d",
+        "--reason",
+        "cierre con lentes",
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert result.returncode == 2
+    assert "TERMINADA" in result.stderr
+    assert "ASENTADA" in result.stderr
+    assert registry.read_bytes() == before
+    assert not ledger.exists()
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize(
+    ("role", "started"),
+    [
+        ("orquestadora", "2026-11-12T10:00:00+01:00"),
+        ("supervisora", "2026-11-12T10:00:00+01:00"),
+        ("implantacion", "2026-11-09T23:59:00+01:00"),
+        ("triaje", "2026-11-09T23:59:00+01:00"),
+    ],
+    ids=["orquestadora", "supervisora", "im-pre-corte", "tr-pre-corte"],
+)
+def test_227d_terminada_no_cambia_exenciones_de_rol_y_fecha(
+    tmp_path, role, started, apply
+):
+    """Before: crea una fila fuera del alcance nuevo o anterior al corte.
+
+    During: intenta cambiar su status a TERMINADA en ensayo o apply.
+    After: la excepción existente sigue devolviendo rc 0.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    code = {
+        "orquestadora": "CO-227D",
+        "supervisora": "SU-227D",
+        "implantacion": "IM-227D-PRE",
+        "triaje": "TR-227D-PRE",
+    }[role]
+    write_registry(
+        registry,
+        [{**session(code), "role": role, "started": started}],
+    )
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        code,
+        "--status",
+        "TERMINADA",
+        "--by",
+        "test-227d",
+        "--reason",
+        "exencion de rol o fecha",
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert result.returncode == 0
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_227d_entregada_post_corte_sigue_admitida(tmp_path, apply):
+    """Before: una IM post-corte permanece en ACTIVA.
+
+    During: cambia el status a ENTREGADA en ensayo o apply.
+    After: ENTREGADA no se confunde con un cierre no canónico y pasa.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    write_registry(
+        registry,
+        [
+            {
+                **session("IM-227D-E"),
+                "role": "implantacion",
+                "started": "2026-11-12T10:00:00+01:00",
+            }
+        ],
+    )
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        "IM-227D-E",
+        "--status",
+        "ENTREGADA",
+        "--by",
+        "test-227d",
+        "--reason",
+        "entrega post corte",
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert result.returncode == 0
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize(
+    ("role", "field_args", "field"),
+    [
+        ("implantacion", ("--reporta-a", "CO-1"), "reporta_a"),
+        ("triaje", ("--worktree", "tree-2"), "worktree"),
+    ],
+    ids=["im-reporta-a", "tr-worktree"],
+)
+def test_227d_fila_terminada_admite_asiento_sin_status(
+    tmp_path, role, field_args, field, apply
+):
+    """Before: una fila IM/TR post-corte ya tiene status TERMINADA.
+
+    During: cambia otro campo sin enviar ``--status``.
+    After: el asiento pasa en ensayo y apply, sin revalidar el cierre.
+    """
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    code = "IM-227D-SIN-STATUS" if role == "implantacion" else "TR-227D-SIN-STATUS"
+    write_registry(
+        registry,
+        [
+            {
+                **session(code),
+                "role": role,
+                "started": "2026-11-12T10:00:00+01:00",
+                "status": "TERMINADA",
+            }
+        ],
+    )
+    result = run_cli(
+        registry,
+        "asiento",
+        "--code",
+        code,
+        *field_args,
+        "--by",
+        "test-227d",
+        "--reason",
+        "asiento sobre fila historica",
+        *(["--apply"] if apply else []),
+        ledger=ledger,
+    )
+    assert result.returncode == 0
+    if apply:
+        rows = json.loads(registry.read_text(encoding="utf-8"))["sessions"]
+        assert rows[0][field] == field_args[1]
+        assert ledger.exists()
+    else:
+        assert not ledger.exists()
+
+
 def test_dod_m12_asentada_predicado_sigue_literal_y_prefijos_fuente_unica():
     assert (
         "ASENTADA exige dos veredictos de lentes"
