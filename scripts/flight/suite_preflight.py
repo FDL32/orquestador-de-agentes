@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 import fnmatch
 import hashlib
 import json
@@ -32,6 +33,15 @@ DEFAULT_OUTPUT = Path(".agent/runtime/pytest-safe/last-preflight.json")
 DEFAULT_LAST_RUN = Path(".agent/runtime/pytest-safe/last-run.json")
 EXCLUDED_TEST_DIRECTORIES = frozenset({"sandbox", "debug", "deprecated"})
 _PRODUCER_CITATION = re.compile(r"^(?P<path>.+):(?P<line>[1-9][0-9]*)$")
+_BLOCK_TYPES = (
+    ast.If,
+    ast.For,
+    ast.While,
+    ast.With,
+    ast.Match,
+    ast.Try,
+    getattr(ast, "TryStar", ast.Try),
+)
 
 
 def _normalise_path(value: str) -> str:
@@ -205,17 +215,23 @@ def _test_files(project_root: Path) -> list[str]:
 
 
 def _nodeids_for_file(project_root: Path, relative_path: str) -> list[str]:
-    """Enumerate ordinary pytest function and class-method node-ids with AST.
+    """Enumerate pytest node-ids, or the whole file when collection is uncertain.
 
     Before: ``relative_path`` names a Python test file.
-    During: parse its AST and inspect only definitions beginning with ``test_``;
-        no regular-expression or free-text import heuristic is used.
-    After: return sorted node-ids, or the file path when no definition is found.
+    During: parse its AST, inspect ordinary definitions beginning with ``test_``
+        and return the whole file when an AST construct could make pytest
+        collect something the explicit enumeration cannot name safely.
+    After: return sorted node-ids, or the file path when collection is
+        unreadable, empty or potentially incomplete; running the whole file
+        never runs fewer tests.
     """
     path = project_root / Path(relative_path)
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (OSError, UnicodeError, SyntaxError):
+        return [relative_path]
+
+    if _has_unenumerated_collectable(tree):
         return [relative_path]
 
     nodeids: list[str] = []
@@ -232,6 +248,252 @@ def _nodeids_for_file(project_root: Path, relative_path: str) -> list[str]:
                 and child.name.startswith("test_")
             )
     return sorted(nodeids) or [relative_path]
+
+
+def _strip_subscripts(node: ast.AST) -> ast.AST:
+    """Remove subscription syntax from a class base expression."""
+    while isinstance(node, ast.Subscript):
+        node = node.value
+    return node
+
+
+def _binding_names(target: ast.AST) -> list[str]:
+    """Return names bound by an assignment target, including unpacking."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for child in target.elts for name in _binding_names(child)]
+    if isinstance(target, ast.Starred):
+        return _binding_names(target.value)
+    return []
+
+
+def _class_names_and_unittest_bindings(  # noqa: C901
+    tree: ast.Module,
+) -> tuple[set[str], set[str], set[str]]:
+    """Collect local class names and safe unittest bindings outside functions."""
+    class_names: set[str] = set()
+    unittest_modules: set[str] = set()
+    unittest_names: set[str] = set()
+
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "unittest":
+                    unittest_modules.add(alias.asname or "unittest")
+        elif isinstance(node, ast.ImportFrom) and node.module == "unittest":
+            for alias in node.names:
+                if (
+                    alias.name in {"TestCase", "IsolatedAsyncioTestCase"}
+                    and not alias.asname
+                ):
+                    unittest_names.add(alias.name)
+
+    def visit(statements: list[ast.stmt]) -> None:
+        for node in statements:
+            if isinstance(node, ast.ClassDef):
+                class_names.add(node.name)
+                visit(node.body)
+            elif isinstance(node, _BLOCK_TYPES):
+                for child in _block_children(node):
+                    visit(child)
+
+    visit(tree.body)
+    return class_names, unittest_modules, unittest_names
+
+
+def _block_children(node: ast.AST) -> list[list[ast.stmt]]:
+    """Return statement branches belonging to one supported block."""
+    if isinstance(node, ast.With):
+        return [node.body]
+    if isinstance(node, (ast.If, ast.For, ast.While)):
+        return [node.body, node.orelse]
+    if isinstance(node, ast.Match):
+        return [case.body for case in node.cases]
+    if isinstance(node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
+        branches = [node.body, node.orelse, node.finalbody]
+        branches.extend(handler.body for handler in node.handlers)
+        return branches
+    return []
+
+
+def _is_collectable_name(name: str) -> bool:
+    """Return whether pytest's conventional test-name prefix can collect it."""
+    return name.startswith("test") or name.startswith("Test")
+
+
+def _import_binds_collectable(node: ast.Import | ast.ImportFrom) -> bool:
+    """Return whether an import binds a conventional collectable name."""
+    if isinstance(node, ast.Import):
+        return any(
+            _is_collectable_name(alias.asname or alias.name.split(".", 1)[0])
+            for alias in node.names
+        )
+    return any(
+        alias.name == "*" or _is_collectable_name(alias.asname or alias.name)
+        for alias in node.names
+    )
+
+
+def _dubious_class_base(
+    base: ast.expr,
+    class_names: set[str],
+    unittest_modules: set[str],
+    unittest_names: set[str],
+) -> bool:
+    """Return whether a class base cannot be proven safe to enumerate."""
+    base = _strip_subscripts(base)
+    if isinstance(base, ast.Name):
+        if base.id in class_names:
+            return True
+        return base.id not in dir(builtins) and base.id not in unittest_names
+    if isinstance(base, ast.Attribute):
+        if base.attr in dir(builtins):
+            return False
+        return not (
+            isinstance(base.value, ast.Name)
+            and base.value.id in unittest_modules
+            and base.attr in {"TestCase", "IsolatedAsyncioTestCase"}
+        )
+    return True
+
+
+def _has_unenumerated_collectable(tree: ast.Module) -> bool:  # noqa: C901
+    """Detect collection shapes that the ordinary AST node-id walk cannot name."""
+    class_names, unittest_modules, unittest_names = _class_names_and_unittest_bindings(
+        tree
+    )
+
+    def scan(  # noqa: C901
+        statements: list[ast.stmt], *, in_class: bool, in_block: bool
+    ) -> bool:
+        for node in statements:
+            if isinstance(node, ast.ClassDef):
+                if any(
+                    _dubious_class_base(
+                        base, class_names, unittest_modules, unittest_names
+                    )
+                    for base in node.bases
+                ):
+                    return True
+                if in_block or (
+                    in_class and (node.name.startswith("Test") or node.bases)
+                ):
+                    return True
+                if scan(node.body, in_class=True, in_block=False):
+                    return True
+                continue
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name.startswith("test") and (
+                    in_block or not node.name.startswith("test_")
+                ):
+                    return True
+                continue
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                if any(
+                    _is_collectable_name(name)
+                    for target in targets
+                    for name in _binding_names(target)
+                ):
+                    return True
+                continue
+            if isinstance(
+                node, (ast.Import, ast.ImportFrom)
+            ) and _import_binds_collectable(node):
+                return True
+            if isinstance(node, _BLOCK_TYPES):
+                if isinstance(node, (ast.For, ast.With)):
+                    target = node.target if isinstance(node, ast.For) else None
+                    if target is not None and any(
+                        _is_collectable_name(name) for name in _binding_names(target)
+                    ):
+                        return True
+                    if isinstance(node, ast.With) and any(
+                        item.optional_vars is not None
+                        and any(
+                            _is_collectable_name(name)
+                            for name in _binding_names(item.optional_vars)
+                        )
+                        for item in node.items
+                    ):
+                        return True
+                if any(
+                    scan(branch, in_class=in_class, in_block=True)
+                    for branch in _block_children(node)
+                ):
+                    return True
+                continue
+        return False
+
+    return scan(tree.body, in_class=False, in_block=False)
+
+
+def _repeated_test_aliases(  # noqa: C901
+    project_root: Path, relative_path: str
+) -> list[str]:
+    """Return repeated module-level aliases of uniquely defined test functions.
+
+    Before: ``relative_path`` names a Python test file whose aliases must be
+        reported without executing it.
+    During: parse only the module body, retain assignments whose value is a
+        uniquely defined ``test_`` function and whose direct targets begin
+        with ``test``.
+    After: return aliases in source order, or an empty list for unreadable or
+        ambiguous files.
+    """
+    path = project_root / Path(relative_path)
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, UnicodeError, SyntaxError):
+        return []
+
+    definitions: dict[str, int] = {}
+    assigned: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            definitions[node.name] = definitions.get(node.name, 0) + 1
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                assigned.update(_binding_names(target))
+        elif isinstance(node, ast.AnnAssign):
+            assigned.update(_binding_names(node.target))
+        elif isinstance(node, ast.Import):
+            assigned.update(
+                alias.asname or alias.name.split(".", 1)[0] for alias in node.names
+            )
+        elif isinstance(node, ast.ImportFrom):
+            assigned.update(
+                alias.asname or alias.name for alias in node.names if alias.name != "*"
+            )
+
+    aliases: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+            value = node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+            value = node.value
+        else:
+            continue
+        if not isinstance(value, ast.Name):
+            continue
+        source = value.id
+        if (
+            not source.startswith("test_")
+            or definitions.get(source) != 1
+            or source in assigned
+        ):
+            continue
+        aliases.extend(
+            f"{target.id} = {source}"
+            for target in targets
+            if isinstance(target, ast.Name) and target.id.startswith("test")
+        )
+    return aliases
 
 
 def _module_variants(relative_path: str) -> set[str]:
@@ -1053,43 +1315,24 @@ def _run_candidates(  # noqa: C901
     return {"status": "green", "first_red": None}
 
 
-def derive_and_run_ticket_focales(
+def derive_ticket_focales(
     project_root: Path,
     changed_files: list[str],
     deleted_files: list[str],
-    *,
-    budget_seconds: float | None = None,
-    env: dict[str, str] | None = None,
-    turn: Callable[[], object] | None = None,
 ) -> dict:
-    """Derive and run prioritized focal candidates with per-file reporting.
+    """Derive ticket focal candidates without running any test.
 
-    Before: ``project_root`` is the tree to TEST (a resultant-tree checkout
-        for ``integrate_ticket.py``'s pre-merge gate, never a live HEAD that a
-        caller is about to mutate); ``changed_files``/``deleted_files`` are the
-        ticket window's diff (``ACMR``/``D``), never the suite-wide
-        ``previous_failures``/``tests_since_green`` sources that ``run_preflight``
-        also unions for its own informational gate.
-    During: unions ``_source_diff``, ``_source_importers``,
-        ``_source_non_py_consumers`` and ``_source_producer_citations`` without
-        reimplementing their detection; deleted names join the importer and
-        non-Python consumer sources but never the diff source; only the
-        producer-citations source can
-        report a genuine read failure (``status == "partial"`` there means the
-        registry is unreadable, unlike the benign "no match" ``"partial"`` the
-        other three sources report). A genuine read failure is fail-closed
-        before any candidate runs. An empty union never invokes pytest. When
-        ``turn`` is supplied, it is called once after derivation and its context
-        must yield ``None`` before candidates execute. Candidates are ordered
-        as changed tests, module-named tests, and the remaining candidates.
-        Execution reports one timing line per launched file on stderr.
-    After: return ``{"status": ..., "candidates": [...], "sources": {...}}``
-        with ``status`` one of ``"unverifiable"`` (mandatory source illegible,
-        declared via ``cause``), ``"empty"`` (0 focales derivados, no pytest
-        invoked), ``"no_turn"`` (the shared pytest turn was refused), or whatever
-        ``_run_candidates`` reports (``"green"``,
-        ``"red"``, ``"timeout"``, ``"command_too_long"``) when candidates exist;
-        on execution, an ``"execution"`` key carries its full result.
+    Before: ``project_root`` is the tree to inspect and the two file lists are
+        the ticket diff window.
+    During: call the four canonical source readers; deleted names join the
+        importer and non-Python consumer sources but never the diff source.
+        Only the producer-citations source can report a genuine read failure:
+        ``partial`` there means an illegible registry, while ``partial`` in
+        the other three sources means no match. A genuine failure is
+        fail-closed before any candidate runs. Order candidates as changed
+        tests, module-named tests and the remaining candidates.
+    After: return ``unverifiable``, ``empty`` or ``derived`` with exactly the
+        source and candidate information needed by a caller that may execute.
     """
     diff_source = _source_diff(changed_files, project_root)
     source_files = sorted(set(changed_files) | set(deleted_files))
@@ -1121,6 +1364,44 @@ def derive_and_run_ticket_focales(
     )
     if not candidates:
         return {"status": "empty", "candidates": [], "sources": sources}
+    return {"status": "derived", "candidates": candidates, "sources": sources}
+
+
+def derive_and_run_ticket_focales(
+    project_root: Path,
+    changed_files: list[str],
+    deleted_files: list[str],
+    *,
+    budget_seconds: float | None = None,
+    env: dict[str, str] | None = None,
+    turn: Callable[[], object] | None = None,
+) -> dict:
+    """Derive and run prioritized focal candidates with per-file reporting.
+
+    Before: ``project_root`` is the tree to TEST (a resultant-tree checkout
+        for ``integrate_ticket.py``'s pre-merge gate, never a live HEAD that a
+        caller is about to mutate); ``changed_files``/``deleted_files`` are the
+        ticket window's diff (``ACMR``/``D``), never the suite-wide
+        ``previous_failures``/``tests_since_green`` sources that ``run_preflight``
+        also unions for its own informational gate.
+    During: derive candidates with ``derive_ticket_focales``; if derivation is
+        successful, optionally acquire the shared turn once after derivation.
+        Its context must yield ``None`` before candidates execute. An empty or
+        unverifiable derivation returns before pytest is invoked. Execution
+        reports one timing line per launched file on stderr.
+    After: return ``{"status": ..., "candidates": [...], "sources": {...}}``
+        with ``status`` one of ``"unverifiable"`` (mandatory source illegible,
+        declared via ``cause``), ``"empty"`` (0 focales derivados, no pytest
+        invoked), ``"no_turn"`` (the shared pytest turn was refused), or whatever
+        ``_run_candidates`` reports (``"green"``,
+        ``"red"``, ``"timeout"``, ``"command_too_long"``) when candidates exist;
+        on execution, an ``"execution"`` key carries its full result.
+    """
+    derived = derive_ticket_focales(project_root, changed_files, deleted_files)
+    if derived["status"] != "derived":
+        return derived
+    candidates = derived["candidates"]
+    sources = derived["sources"]
     if turn is None:
         execution = _run_candidates(
             project_root,

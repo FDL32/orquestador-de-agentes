@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
+import builtins
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -654,10 +657,12 @@ def test_a05_real_ancestor_cases_are_included_or_explicitly_partial(
             output_path=tmp_path / f"{sha}.last-preflight.json",
             execute=False,
         )
+        # A case is covered by its own node-id or by its whole file (WOT-2026-428f returns the file when it may hide tests).
+        listed = {nodeid, nodeid.split("::", 1)[0]} & set(report["candidates"])
         if expected == "included":
-            assert nodeid in report["candidates"], (sha, report)
+            assert listed, (sha, report)
         else:
-            assert nodeid not in report["candidates"], (sha, report)
+            assert not listed, (sha, report)
             assert report["verdict"] == "PARCIAL"
             assert report["sources"]["previous_failures"]["status"] == "partial"
 
@@ -2785,3 +2790,404 @@ def test_428d_turn_path_reports_too(
         "[suite-preflight] tests/test_a.py 0.2s verde",
         "[suite-preflight] tests/test_b.py 0.2s verde",
     ]
+
+
+def _428f_nodeids(tmp_path: Path, source: str) -> list[str]:
+    """Before: write one toy test file; During: enumerate it; After: return ids."""
+    path = tmp_path / "tests" / "unit" / "test_toy_428f.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(source, encoding="ascii")
+    return sp._nodeids_for_file(tmp_path, "tests/unit/test_toy_428f.py")
+
+
+_428F_HEADER = "def test_ok():\n    assert True\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(body, id=case)
+        for case, body in [
+            (
+                "f1-heredada",
+                "class Base:\n    def test_a(self): pass\n\nclass TestHija(Base): pass\n",
+            ),
+            ("f1-atributo", "import mod\nclass TestX(mod.Base): pass\n"),
+            ("f1-llamada", "class TestX(fabrica()): pass\n"),
+            (
+                "f1-testcase-propia",
+                "class TestCase:\n    def test_a(self): pass\n\nclass Hija(TestCase): pass\n",
+            ),
+            (
+                "f1-nieta-sin-test",
+                "import unittest\nclass Caso(unittest.TestCase):\n    def test_a(self): pass\n\nclass Hija(Caso): pass\n",
+            ),
+            (
+                "f1-falso-unittest",
+                "import otro as unittest\nclass Caso(unittest.TestCase):\n    def test_a(self): pass\n",
+            ),
+            ("f2-asigna", "test_x = fabrica()\n"),
+            ("f2-anotada", "test_x: object = fabrica()\n"),
+            ("f2-clase", "TestX = fabrica()\n"),
+            ("f2-en-clase", "class TestA:\n    test_x = fabrica()\n"),
+            ("f2-tupla", "test_x, otro = fabrica()\n"),
+            ("f3-from", "from otro import test_x\n"),
+            ("f3-relativo-renombrado", "from .otro import algo as test_x\n"),
+            ("f3-import-as", "import algo as test_x\n"),
+            ("f3-clase", "from otro import TestX\n"),
+            ("f3-estrella", "from otro import *\n"),
+            ("f3-en-clase", "class TestA:\n    from otro import test_x\n"),
+            ("f4-if-def", "if COND:\n    def test_x(): pass\n"),
+            ("f4-else-asigna", "if COND:\n    pass\nelse:\n    test_x = fabrica()\n"),
+            ("f4-if-import", "if COND:\n    from otro import test_x\n"),
+            ("f4-if-clase-cualquiera", "if COND:\n    class Aux: pass\n"),
+            (
+                "f4-except",
+                "try:\n    pass\nexcept ImportError:\n    def test_x(): pass\n",
+            ),
+            ("f4-finally", "try:\n    pass\nfinally:\n    def test_x(): pass\n"),
+            ("f4-with", "with ctx():\n    def test_x(): pass\n"),
+            ("f4-for", "for i in range(2):\n    def test_x(): pass\n"),
+            ("f4-while", "while COND:\n    def test_x(): pass\n"),
+            ("f4-match", "match VALOR:\n    case 1:\n        def test_x(): pass\n"),
+            ("f4-anidado", "if COND:\n    if OTRA:\n        def test_x(): pass\n"),
+            (
+                "f4-bloque-en-clase",
+                "class TestA:\n    if COND:\n        def test_x(self): pass\n",
+            ),
+            (
+                "f4-clase-en-clase",
+                "class TestA:\n    class TestB:\n        def test_x(self): pass\n",
+            ),
+            ("f4-hija-en-clase", "class TestA:\n    class Dentro(dict): pass\n"),
+            ("f5-def", "def testx(): pass\n"),
+            ("f5-async", "async def testx(): pass\n"),
+            ("f5-metodo", "class TestA:\n    def testx(self): pass\n"),
+        ]
+    ],
+)
+def test_428f_hidden_collectables_return_the_whole_file(
+    tmp_path: Path, body: str
+) -> None:
+    """Before: one hidden pytest shape is present; During: enumerate; After: whole file."""
+    assert _428f_nodeids(tmp_path, _428F_HEADER + body) == [
+        "tests/unit/test_toy_428f.py"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            "import unittest\nclass Caso(unittest.TestCase):\n    def test_a(self): pass\n",
+            [
+                "tests/unit/test_toy_428f.py::Caso::test_a",
+                "tests/unit/test_toy_428f.py::test_ok",
+            ],
+            id="unittest-atributo",
+        ),
+        pytest.param(
+            "from unittest import IsolatedAsyncioTestCase\nclass Caso(IsolatedAsyncioTestCase):\n    async def test_a(self): pass\n",
+            [
+                "tests/unit/test_toy_428f.py::Caso::test_a",
+                "tests/unit/test_toy_428f.py::test_ok",
+            ],
+            id="unittest-from",
+        ),
+        pytest.param(
+            "import mod\nclass Fallo(mod.Exception): pass\n",
+            ["tests/unit/test_toy_428f.py::test_ok"],
+            id="atributo-builtin",
+        ),
+        pytest.param(
+            "class Fallo(Exception): pass\n",
+            ["tests/unit/test_toy_428f.py::test_ok"],
+            id="excepcion",
+        ),
+        pytest.param(
+            "class Lista(list[int]): pass\n",
+            ["tests/unit/test_toy_428f.py::test_ok"],
+            id="subindice",
+        ),
+        pytest.param(
+            "def ayuda():\n    from otro import test_x\n    test_y = 1\n    class TestZ(Rara): pass\n",
+            ["tests/unit/test_toy_428f.py::test_ok"],
+            id="dentro-de-funcion",
+        ),
+        pytest.param(
+            'if __name__ == "__main__":\n    print("x")\n',
+            ["tests/unit/test_toy_428f.py::test_ok"],
+            id="main",
+        ),
+    ],
+)
+def test_428f_ordinary_files_keep_their_exact_list(
+    tmp_path: Path, body: str, expected: list[str]
+) -> None:
+    """Before: only safe collection exists; During: enumerate; After: old ids remain exact."""
+    assert _428f_nodeids(tmp_path, _428F_HEADER + body) == expected
+
+
+def test_428f_real_tests_enumeration_only_changes_where_the_rule_says() -> None:  # noqa: C901
+    """Before: inspect tracked tests; During: compare old and guarded enumeration; After: no unexpected change."""
+
+    def flattened(  # noqa: C901
+        tree: ast.Module,
+    ) -> list[tuple[ast.stmt, bool, bool]]:
+        rows: list[tuple[ast.stmt, bool, bool]] = []
+
+        def visit(statements: list[ast.stmt], in_class: bool, in_block: bool) -> None:
+            for node in statements:
+                rows.append((node, in_class, in_block))
+                if isinstance(
+                    node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+                ):
+                    continue
+                if isinstance(node, ast.ClassDef):
+                    visit(node.body, True, False)
+                elif isinstance(node, (ast.If, ast.For, ast.While)):
+                    visit(node.body, in_class, True)
+                    visit(node.orelse, in_class, True)
+                elif isinstance(node, ast.With):
+                    visit(node.body, in_class, True)
+                elif isinstance(node, ast.Match):
+                    for case in node.cases:
+                        visit(case.body, in_class, True)
+                elif isinstance(node, ast.Try) or (
+                    hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)
+                ):
+                    visit(node.body, in_class, True)
+                    visit(node.orelse, in_class, True)
+                    visit(node.finalbody, in_class, True)
+                    for handler in node.handlers:
+                        visit(handler.body, in_class, True)
+
+        visit(tree.body, False, False)
+        return rows
+
+    def names(target: ast.AST) -> list[str]:
+        if isinstance(target, ast.Name):
+            return [target.id]
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return [name for child in target.elts for name in names(child)]
+        if isinstance(target, ast.Starred):
+            return names(target.value)
+        return []
+
+    def whole(tree: ast.Module) -> bool:  # noqa: C901
+        rows = flattened(tree)
+        classes = {node.name for node, _, _ in rows if isinstance(node, ast.ClassDef)}
+        unittest_modules = {
+            alias.asname or "unittest"
+            for node, _, _ in rows
+            if isinstance(node, ast.Import)
+            for alias in node.names
+            if alias.name == "unittest"
+        }
+        unittest_names = {
+            alias.name
+            for node, _, _ in rows
+            if isinstance(node, ast.ImportFrom) and node.module == "unittest"
+            for alias in node.names
+            if alias.name in {"TestCase", "IsolatedAsyncioTestCase"}
+            and not alias.asname
+        }
+
+        def dubious(base: ast.expr) -> bool:
+            while isinstance(base, ast.Subscript):
+                base = base.value
+            if isinstance(base, ast.Name):
+                return base.id in classes or (
+                    base.id not in dir(builtins) and base.id not in unittest_names
+                )
+            if isinstance(base, ast.Attribute):
+                return not (
+                    base.attr in dir(builtins)
+                    or (
+                        isinstance(base.value, ast.Name)
+                        and base.value.id in unittest_modules
+                        and base.attr in {"TestCase", "IsolatedAsyncioTestCase"}
+                    )
+                )
+            return True
+
+        for node, in_class, in_block in rows:
+            if isinstance(node, ast.ClassDef):
+                if any(dubious(base) for base in node.bases):
+                    return True
+                if in_block or (
+                    in_class and (node.name.startswith("Test") or node.bases)
+                ):
+                    return True
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name.startswith("test") and (
+                    in_block or not node.name.startswith("test_")
+                ):
+                    return True
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                if any(
+                    name.startswith(("test", "Test"))
+                    for target in targets
+                    for name in names(target)
+                ):
+                    return True
+            elif isinstance(node, ast.Import):
+                if any(
+                    (alias.asname or alias.name.split(".", 1)[0]).startswith(
+                        ("test", "Test")
+                    )
+                    for alias in node.names
+                ):
+                    return True
+            elif isinstance(node, ast.ImportFrom):
+                if any(
+                    alias.name == "*"
+                    or (alias.asname or alias.name).startswith(("test", "Test"))
+                    for alias in node.names
+                ):
+                    return True
+            elif isinstance(node, ast.For):
+                if any(
+                    name.startswith(("test", "Test")) for name in names(node.target)
+                ):
+                    return True
+            elif isinstance(node, ast.With):
+                if any(
+                    item.optional_vars is not None
+                    and any(
+                        name.startswith(("test", "Test"))
+                        for name in names(item.optional_vars)
+                    )
+                    for item in node.items
+                ):
+                    return True
+        return False
+
+    differences: list[str] = []
+    for relative in sp._test_files(PROJECT_ROOT):
+        path = PROJECT_ROOT / relative
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        old = []
+        for node in tree.body:
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and node.name.startswith("test_"):
+                old.append(f"{relative}::{node.name}")
+            elif isinstance(node, ast.ClassDef):
+                old.extend(
+                    f"{relative}::{node.name}::{child.name}"
+                    for child in node.body
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and child.name.startswith("test_")
+                )
+        old = sorted(old) or [relative]
+        expected = [relative] if whole(tree) else old
+        actual = sp._nodeids_for_file(PROJECT_ROOT, relative)
+        if actual != expected:
+            differences.append(relative)
+    assert differences == []
+    for relative in (
+        "tests/test_pre_handoff_guard.py",
+        "tests/unit/test_quality_gates_workflow.py",
+        "tests/unit/test_validate_contract_formation.py",
+        "tests/unit/test_measure_startup_context.py",
+    ):
+        assert sp._nodeids_for_file(PROJECT_ROOT, relative) == [relative]
+    assert any(
+        "::" in node
+        for relative in sp._test_files(PROJECT_ROOT)
+        for node in sp._nodeids_for_file(PROJECT_ROOT, relative)
+    )
+
+
+def test_428f_aliases_are_whole_and_named() -> None:
+    """Before: the real module has aliases; During: derive names; After: text and whole-file rules agree."""
+    relative = "tests/unit/test_measure_startup_context.py"
+    text = (PROJECT_ROOT / relative).read_text(encoding="utf-8")
+    matches = re.findall(r"^(test_\w+) = (test_\w+)$", text, re.MULTILINE)
+    assert matches
+    assert sp._repeated_test_aliases(PROJECT_ROOT, relative) == [
+        f"{b} = {a}" for b, a in matches
+    ]
+    assert sp._nodeids_for_file(PROJECT_ROOT, relative) == [relative]
+
+
+def test_428f_annotated_and_chained_aliases_are_named(tmp_path: Path) -> None:
+    """Before: aliases use chaining and annotation; During: derive names; After: source order is exact."""
+    relative = "tests/unit/test_toy_428f.py"
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "def test_a(): pass\ntest_c = test_b = test_a\ntest_d: object = test_a\n",
+        encoding="ascii",
+    )
+    assert sp._repeated_test_aliases(tmp_path, relative) == [
+        "test_c = test_a",
+        "test_b = test_a",
+        "test_d = test_a",
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param("def test_a(): pass\ntest_b = fabrica(test_a)\n", id="llamada"),
+        pytest.param(
+            "def test_a(): pass\ndef test_a(): pass\ntest_b = test_a\n",
+            id="definida-dos-veces",
+        ),
+        pytest.param(
+            "def test_a(): pass\ntest_a = marca(test_a)\ntest_b = test_a\n",
+            id="reasignada",
+        ),
+        pytest.param(
+            "def test_a(): pass\ntest_a: object = marca(test_a)\ntest_b = test_a\n",
+            id="reasignada-anotada",
+        ),
+    ],
+)
+def test_428f_ambiguous_assignments_are_whole_but_not_named(
+    tmp_path: Path, body: str
+) -> None:
+    """Before: an alias is ambiguous; During: inspect it; After: whole file and no alias name."""
+    assert _428f_nodeids(tmp_path, _428F_HEADER + body) == [
+        "tests/unit/test_toy_428f.py"
+    ]
+    assert sp._repeated_test_aliases(tmp_path, "tests/unit/test_toy_428f.py") == []
+
+
+def test_428f_derive_ticket_focales_reports_without_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Before: sources are stubbed; During: derive and run paths; After: derivation is separate."""
+    _set_428d_sources(
+        monkeypatch, {"_source_diff": ["tests/unit/test_428f.py::test_x"]}
+    )
+    monkeypatch.setattr(
+        sp,
+        "_run_candidates",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("no run")),
+    )
+    result = sp.derive_ticket_focales(tmp_path, ["tests/unit/test_428f.py"], [])
+    assert result["status"] == "derived"
+    assert result["candidates"] == ["tests/unit/test_428f.py::test_x"]
+    assert set(result) == {"status", "candidates", "sources"}
+
+    _stub_428a_sources(monkeypatch, tests=[])
+    assert sp.derive_ticket_focales(tmp_path, [], [])["status"] == "empty"
+
+    _stub_428a_sources(monkeypatch, producer_status="partial")
+    result = sp.derive_ticket_focales(tmp_path, [], [])
+    assert result["status"] == "unverifiable"
+    assert result["cause"] == "fuente ilegible"
+
+    _set_428d_sources(
+        monkeypatch, {"_source_diff": ["tests/unit/test_428f.py::test_x"]}
+    )
+    _stub_428d_runner(monkeypatch)
+    result = sp.derive_and_run_ticket_focales(tmp_path, [], [])
+    assert result["status"] == "green"
+    assert result["status"] != "derived"
