@@ -7712,3 +7712,267 @@ except ImportError:
         deprecated = section.split("### Deprecated", 1)[1]
         assert "### Removed" in section
         assert "--strict" in deprecated
+
+
+class TestArchivedCommitLanding100c:
+    """WOT-2026-100c: validate blocks only an archived lost commit."""
+
+    @staticmethod
+    def _repo(path: Path) -> Path:
+        """Create a real repository with a pushed ``origin/main`` base."""
+        path.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+        subprocess.run(
+            ["git", "-C", str(path), "config", "user.email", "t@t"], check=True
+        )
+        subprocess.run(["git", "-C", str(path), "config", "user.name", "t"], check=True)
+        (path / "base.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(path), "add", "base.txt"], check=True)
+        subprocess.run(["git", "-C", str(path), "commit", "-qm", "base"], check=True)
+        bare = path.parent / f"{path.name}-origin.git"
+        subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+        subprocess.run(
+            ["git", "-C", str(path), "remote", "add", "origin", str(bare)], check=True
+        )
+        subprocess.run(
+            ["git", "-C", str(path), "push", "-q", "-u", "origin", "main"],
+            check=True,
+        )
+        return path
+
+    @staticmethod
+    def _commit(repo: Path, name: str, message: str, push: bool) -> str:
+        """Create a code commit and optionally publish it to ``origin/main``."""
+        (repo / name).write_text(name + "\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", name], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", message], check=True)
+        sha = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if push:
+            subprocess.run(
+                ["git", "-C", str(repo), "push", "-q", "origin", "main"], check=True
+            )
+            subprocess.run(
+                ["git", "-C", str(repo), "fetch", "-q", "origin"], check=True
+            )
+        return sha
+
+    @staticmethod
+    def _wire_validate(tmp_path: Path, monkeypatch, plan_id: str, archive_text: str):
+        """Wire validate to temporary repos and neutralize unrelated collaborators."""
+        motor = TestArchivedCommitLanding100c._repo(tmp_path / "motor")
+        dest = TestArchivedCommitLanding100c._repo(tmp_path / "dest")
+        collab = dest / ".agent" / "collaboration"
+        archive = collab / "_archive"
+        archive.mkdir(parents=True, exist_ok=True)
+        (archive / "backlog_done.md").write_text(archive_text, encoding="utf-8")
+        plan = dest / "work_plan.md"
+        plan.write_text(f"# Plan\n\n- **ID:** {plan_id}\n", encoding="utf-8")
+        log = dest / "execution_log.md"
+        log.write_text("**Estado:** APPROVED\n", encoding="utf-8")
+        monkeypatch.setattr(agent_controller, "PROJECT_ROOT", dest)
+        monkeypatch.setattr(agent_controller, "_MOTOR_ROOT", motor)
+        monkeypatch.setattr(agent_controller, "WORK_PLAN", plan)
+        monkeypatch.setattr(agent_controller, "EXEC_LOG", log)
+        monkeypatch.setattr(agent_controller, "get_collab_dir", lambda: collab)
+        monkeypatch.setattr(agent_controller, "validate_state_files", lambda: {})
+        monkeypatch.setattr(
+            agent_controller,
+            "read_file",
+            lambda path: (
+                plan.read_text(encoding="utf-8")
+                if path == plan
+                else log.read_text(encoding="utf-8")
+            ),
+        )
+        monkeypatch.setattr(agent_controller, "get_status", lambda *_args: "APPROVED")
+        monkeypatch.setattr(
+            agent_controller, "_collect_deliverable_type_warnings", lambda _content: {}
+        )
+        monkeypatch.setattr(
+            agent_controller, "_check_scope_for_validate", lambda *_args: ([], [])
+        )
+        monkeypatch.setattr(agent_controller, "_check_bus_drift", lambda *_args: [])
+        monkeypatch.setattr(
+            agent_controller,
+            "_check_invariants",
+            lambda *_args: {"errors": [], "warnings": []},
+        )
+        monkeypatch.setattr(
+            agent_controller,
+            "_validate_contract_gap_coherence",
+            lambda _content: ([], []),
+        )
+        monkeypatch.setattr(
+            agent_controller, "_check_bootstrap_mismatch", lambda *_args: []
+        )
+        monkeypatch.setattr(agent_controller, "_check_turn_supervisor_sync", lambda: [])
+        monkeypatch.setattr(
+            agent_controller, "AGENTS_CONFIG_PATH", tmp_path / "missing.json"
+        )
+        flt = type(
+            "Flt",
+            (),
+            {
+                "flt_paths_not_versionable": staticmethod(
+                    lambda _content: {"status": "OK"}
+                ),
+                "gate_errors": staticmethod(lambda _result: []),
+                "format_summary": staticmethod(lambda _result: ""),
+            },
+        )()
+        monkeypatch.setitem(sys.modules, "scripts.check_flt_versionable", flt)
+        prose = type(
+            "Prose",
+            (),
+            {"validate_ticket_prose": staticmethod(lambda *_args: {"warnings": []})},
+        )()
+        monkeypatch.setitem(sys.modules, "scripts.validate_ticket_prose", prose)
+        return motor, dest, collab, plan
+
+    @pytest.mark.parametrize(
+        "kind", ["lost", "subject", "pending", "warn", "published"]
+    )
+    def test_validate_archived_commit_verdicts(
+        self, tmp_path, monkeypatch, kind, capsys
+    ) -> None:
+        """Validate returns one error only for lost or subject-only evidence."""
+        plan_id = "WOT-2026-100c"
+        motor, _dest, _collab, _plan = self._wire_validate(
+            tmp_path, monkeypatch, plan_id, ""
+        )
+        if kind == "lost":
+            subprocess.run(
+                ["git", "-C", str(motor), "checkout", "-qb", "lost"], check=True
+            )
+            sha = self._commit(motor, "lost.py", "lost", False)
+            subprocess.run(
+                ["git", "-C", str(motor), "checkout", "-q", "main"], check=True
+            )
+            subprocess.run(
+                ["git", "-C", str(motor), "branch", "-qD", "lost"], check=True
+            )
+        elif kind == "subject":
+            subprocess.run(
+                ["git", "-C", str(motor), "checkout", "-qb", "lost"], check=True
+            )
+            sha = self._commit(motor, "old.py", "old", False)
+            subprocess.run(
+                ["git", "-C", str(motor), "checkout", "-q", "main"], check=True
+            )
+            landed_sha = self._commit(motor, "new.py", f"{plan_id} landed", True)
+            subprocess.run(
+                ["git", "-C", str(motor), "branch", "-qD", "lost"], check=True
+            )
+        elif kind == "pending":
+            sha = self._commit(motor, "pending.py", "pending", False)
+        elif kind == "warn":
+            sha = "deadbeefcafe"
+        else:
+            sha = self._commit(motor, "published.py", "published", True)
+        archive = agent_controller.get_collab_dir() / "_archive" / "backlog_done.md"
+        archive.write_text(
+            f"| A | {plan_id} | deliverable_type: code | completed | commit:{sha} |\n",
+            encoding="utf-8",
+        )
+        rc = agent_controller._handle_validate(json_output=True, no_heal=True)
+        assert rc == (1 if kind in {"lost", "subject"} else 0)
+        payload = json.loads(capsys.readouterr().out)
+        if kind in {"lost", "subject"}:
+            assert len(payload["errors"]["archived_commit"]) == 1
+            assert sha in payload["errors"]["archived_commit"][0]
+            assert [key for key, values in payload["errors"].items() if values] == [
+                "archived_commit"
+            ]
+            if kind == "subject":
+                assert "landed" in payload["errors"]["archived_commit"][0]
+                assert landed_sha in payload["errors"]["archived_commit"][0]
+        elif kind == "warn":
+            assert "archived_commit" not in payload["errors"]
+            assert sha in payload["warnings"]["archived_commit"][0]
+        else:
+            assert "archived_commit" not in payload["errors"]
+            assert "archived_commit" not in payload["warnings"]
+
+    def test_validate_uses_destination_root_per_pair(
+        self, tmp_path, monkeypatch, capsys
+    ) -> None:
+        """A commit published only in the destination passes its own root audit."""
+        motor, dest, collab, _plan = self._wire_validate(
+            tmp_path, monkeypatch, "WOT-2026-100d", ""
+        )
+        sha = self._commit(dest, "dest.py", "destination", True)
+        (collab / "_archive" / "backlog_done.md").write_text(
+            f"| A | WOT-2026-100d | deliverable_type: code | completed | commit:{sha} |\n",
+            encoding="utf-8",
+        )
+        assert motor != dest
+        assert agent_controller._handle_validate(json_output=True, no_heal=True) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert "archived_commit" not in payload["errors"]
+        assert "archived_commit" not in payload["warnings"]
+
+    @pytest.mark.parametrize("broken_name", ["parse_archived_commits", "audit"])
+    def test_validate_reports_import_or_audit_failure(
+        self, tmp_path, monkeypatch, broken_name, capsys
+    ) -> None:
+        """A parser or audit failure is a named validate error, never silent."""
+        motor, _dest, collab, _plan = self._wire_validate(
+            tmp_path, monkeypatch, "WOT-2026-100e", ""
+        )
+        sha = self._commit(motor, "published.py", "published", True)
+        (collab / "_archive" / "backlog_done.md").write_text(
+            f"| A | WOT-2026-100e | deliverable_type: code | completed | commit:{sha} |\n",
+            encoding="utf-8",
+        )
+        import scripts.check_backlog_commits_landed as landed
+
+        monkeypatch.setattr(
+            landed,
+            broken_name,
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                ValueError(f"bad {broken_name}")
+            ),
+        )
+        assert agent_controller._handle_validate(json_output=True, no_heal=True) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert len(payload["errors"]["archived_commit"]) == 1
+        assert "ValueError" in payload["errors"]["archived_commit"][0]
+        assert f"bad {broken_name}" in payload["errors"]["archived_commit"][0]
+
+    def test_validate_skips_import_when_archive_absent_or_id_absent(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Cheap exits happen before importing the audit script or touching Git."""
+        _motor, _dest, collab, plan = self._wire_validate(
+            tmp_path, monkeypatch, "WOT-2026-100f", ""
+        )
+        archive = collab / "_archive" / "backlog_done.md"
+        archive.unlink()
+        monkeypatch.setitem(sys.modules, "scripts.check_backlog_commits_landed", None)
+        assert agent_controller._check_archived_commit_landing(
+            plan.read_text(encoding="utf-8")
+        ) == (
+            [],
+            [],
+        )
+        archive.write_text(
+            "| A | WOT-2026-100c | completed | commit:abc1234 |\n",
+            encoding="utf-8",
+        )
+        assert agent_controller._check_archived_commit_landing(
+            plan.read_text(encoding="utf-8")
+        ) == ([], [])
+        archive.write_text(
+            "| A | WOT-2026-100f | completed | commit:abc1234 |\n",
+            encoding="utf-8",
+        )
+        errors, warnings = agent_controller._check_archived_commit_landing(
+            plan.read_text(encoding="utf-8")
+        )
+        assert errors and "ModuleNotFoundError" in errors[0]
+        assert warnings == []

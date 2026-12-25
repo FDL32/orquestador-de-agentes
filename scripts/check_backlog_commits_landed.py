@@ -78,17 +78,28 @@ or the workspace's ``motor_destination_link.json``. Each pair is routed per orig
 neither assumed to be any particular worktree)are the two candidate homes, motor
 first,and the audit runs against whichever one holds the commit object.
 
+The archive reader accepts clean ``commit:sha1+sha2`` cells exactly as before. In
+cells containing prose it additionally extracts bounded hexadecimal sequences of
+7--40 characters that contain a digit; when no such sequence exists, the old
+``+`` splitting fallback is retained so the row still produces its WARN. The
+``--only-ids`` mode filters the logical archive rows before counting or auditing,
+disables subject/trailer certification, and returns exit 4 for a lost object,
+exit 5 for an unproven requested ticket, and exit 6 for malformed evidence. A
+pending grouped push is reported but is not a failure.
+
 Exit codes:
-    0 = all audited SHAs OK / OK_BY_SUBJECT / WARN (no lost close) AND the denominator
-        is clean (skipped_required == 0).
+    0 = all audited SHAs OK / OK_BY_SUBJECT / PENDING_GROUPED_PUSH / WARN (no lost
+        close) AND the denominator is clean (skipped_required == 0).
     1 = collector self-failure (backlog unparseable, git missing, etc.).
     2 = argument / topology error (bad --motor-root / --git-repo).
     3 = degraded topology (backlog link unresolved).
     4 = VERDICT: at least one SHA is ERROR (a recorded close did not land).
     5 = DENOMINATOR: at least one REQUIRED row (terminal + code/mixed) carries NO
-        commit evidence -- skipped_required > 0 (WOT-2026-024c). ERROR=0 is only a
-        legitimate exit 0 when the guard actually audited its whole denominator; a row
-        it silently skipped is exposed here, never invented into evidence.
+        commit evidence -- skipped_required > 0 (WOT-2026-024c), or a requested
+        ticket has no positive landing proof. ERROR=0 is only a legitimate exit 0
+        when the guard actually audited its whole denominator; a row it silently
+        skipped is exposed here, never invented into evidence.
+    6 = MALFORMED_EVIDENCE: a row carries commit evidence but no terminal state.
 """
 
 from __future__ import annotations
@@ -574,8 +585,27 @@ def _commit_cell(cells: list[str]) -> str | None:
 def _shas_from_commit_cell(commit_cell: str) -> list[str]:
     """Split a ``commit:``/``commits:`` cell into its individual SHAs (grouped by ``+``).
 
-    Strips whichever prefix is present, then splits the LITERAL ``+`` group so every
-    SHA is emitted (never collapse ``sha1+sha2`` to its first member).
+    Strips whichever prefix is present. Clean cells split the LITERAL ``+`` group
+    exactly as before. Non-clean cells additionally extract bounded hexadecimal
+    sequences, while preserving the old split fallback when no sequence is readable.
+    """
+    token, parts, clean = _commit_cell_parts(commit_cell)
+    if clean:
+        return parts
+    readable = _readable_sha_matches(token)
+    if readable:
+        return readable
+    return parts
+
+
+def _commit_cell_parts(commit_cell: str) -> tuple[str, list[str], bool]:
+    """Remove the evidence prefix and classify the cell using one shared rule.
+
+    Before: ``commit_cell`` is a singular or plural commit evidence cell.
+    During: strips the known prefix, splits on ``+`` and checks whether every
+        non-empty part is hexadecimal and at least one part exists.
+    After: returns ``(token, parts, clean)`` for reuse by SHA reading and cited-group
+        validation. It performs no I/O and never raises.
     """
     for prefix in _COMMIT_CELL_PREFIXES:
         if commit_cell.startswith(prefix):
@@ -583,7 +613,56 @@ def _shas_from_commit_cell(commit_cell: str) -> list[str]:
             break
     else:
         token = commit_cell.strip()
-    return [sha.strip() for sha in token.split("+") if sha.strip()]
+    parts = [part.strip() for part in token.split("+") if part.strip()]
+    clean = bool(parts) and all(re.fullmatch(r"[0-9A-Fa-f]+", part) for part in parts)
+    return token, parts, clean
+
+
+_READABLE_SHA_RE = re.compile(
+    r"(?<![^\W_])(?=[0-9A-Fa-f]{7,40}(?![^\W_]))"
+    r"(?=[0-9A-Fa-f]*[0-9])[0-9A-Fa-f]{7,40}(?![^\W_])"
+)
+
+
+def _readable_sha_matches(token: str) -> list[str]:
+    """Return bounded hexadecimal SHA-like sequences from a non-clean cell.
+
+    Before: ``token`` is the commit cell text after its prefix was removed.
+    During: keeps only 7--40 hexadecimal sequences containing at least one decimal
+        digit.
+    After: returns matches in source order. Underscore and punctuation delimit a
+        sequence; any adjacent letter or digit, including an accented letter,
+        invalidates that sequence.
+    """
+    return [match.group(0) for match in _READABLE_SHA_RE.finditer(token)]
+
+
+def _cited_group(commit_cell: str) -> list[str]:
+    """Return the SHA group whose members are cited together by a cell.
+
+    Before: ``commit_cell`` is a singular/plural commit evidence cell.
+    During: clean cells use every ``+``-separated hexadecimal part; non-clean cells
+        start at the first readable SHA and continue only across whitespace-plus
+        delimiters.
+    After: returns every clean-cell part in source order, including short parts, or
+        an empty list when no SHA-like sequence is readable. It never treats a token
+        such as ``HEAD`` as a cited SHA.
+    """
+    token, parts, clean = _commit_cell_parts(commit_cell)
+    if clean:
+        return parts
+    matches = list(_READABLE_SHA_RE.finditer(token))
+    if not matches:
+        return []
+    group = [matches[0].group(0)]
+    previous = matches[0]
+    for match in matches[1:]:
+        between = token[previous.end() : match.start()]
+        if not re.fullmatch(r"\s*\+\s*", between):
+            break
+        group.append(match.group(0))
+        previous = match
+    return group
 
 
 def parse_archived_commits(content: str) -> list[tuple[str, str]]:
@@ -990,8 +1069,13 @@ def classify(
     repo: Path,
     patch_ids: set[str],
     other_repo: Path | None = None,
+    subject_certifies: bool = True,
 ) -> tuple[str, str]:
     """Return (verdict, detail) for one (ticket_id, sha), layers exact -> lax.
+
+    ``subject_certifies=True`` preserves the historical CAPA 3 subject/trailer
+    certification. With ``False``, CAPA 1, CAPA 2 and grouped-push pending remain
+    active, but a subject/trailer can only explain an ERROR and never certify it.
 
     Precedence is load-bearing, and WOT-2026-023q corrected it. A FACT about the SHA
     recorded in the row always beats a CONVENTION about the ticket's ID:
@@ -1049,7 +1133,11 @@ def classify(
         # the SHA of the LANDED commit (not the cited SHA) is a real git object
         # (ghost SHAs are NOT creditable) AND is a code commit.  For non-HEAD-
         # ancestor SHAs (squash merges), only check existence.
-        if _has_object(sha, repo) and _is_code_commit(landed_sha, repo):
+        if (
+            subject_certifies
+            and _has_object(sha, repo)
+            and _is_code_commit(landed_sha, repo)
+        ):
             return (
                 OK_BY_SUBJECT,
                 (
@@ -1058,7 +1146,15 @@ def classify(
                     if match_kind == "Delivers-Ticket"
                     else "ticket-ID in an origin/main subject "
                     "(CAPA 3, squash/cherry-pick)"
-                ),
+                )
+                + f"; landed commit {landed_sha}",
+            )
+        if not subject_certifies and _has_object(sha, repo):
+            return (
+                ERROR,
+                f"object exists but landed by no layer -- LOST CLOSE (fail-closed); "
+                f"commit {landed_sha} names the ticket but does not prove it; cite "
+                "in the cell the SHA that landed",
             )
         # SHA is a ghost (no git object): do not credit, fall through.
     if _has_object(sha, repo):
@@ -1088,18 +1184,117 @@ def audit(
     ref: str,
     repo: Path,
     other_repo: Path | None = None,
+    subject_certifies: bool = True,
 ) -> list[dict]:
-    """Classify every (ticket_id, sha) pair. Builds the CAPA-2 set once."""
+    """Classify every pair and build the CAPA-2 set once.
+
+    ``subject_certifies=True`` keeps the historical CAPA 3 behavior; ``False``
+    leaves CAPA 1, CAPA 2 and pending unchanged while preventing a subject/trailer
+    from certifying a cited SHA.
+    """
     patch_ids = build_patch_id_set(ref, repo)
     results: list[dict] = []
     for ticket_id, sha in pairs:
         verdict, detail = classify(
-            ticket_id, sha, ref, repo, patch_ids, other_repo=other_repo
+            ticket_id,
+            sha,
+            ref,
+            repo,
+            patch_ids,
+            other_repo=other_repo,
+            subject_certifies=subject_certifies,
         )
         results.append(
             {"ticket_id": ticket_id, "sha": sha, "verdict": verdict, "detail": detail}
         )
     return results
+
+
+def _filtered_archive_content(content: str, only_ids: set[str]) -> str:
+    """Rebuild archive text with only logical rows whose first ticket ID is wanted.
+
+    Before: ``content`` is the complete archive and ``only_ids`` is non-empty.
+    During: parses logical rows without touching disk and reconstructs selected rows
+        as ordinary markdown table lines so existing census/parser functions remain
+        the single source of row semantics.
+    After: returns selected rows in document order, or an empty string. Never raises.
+    """
+    ticket_re = _require_ticket_re()
+    selected: list[str] = []
+    for cells in _logical_rows(content):
+        ticket_id = next((cell for cell in cells if ticket_re.match(cell)), None)
+        if ticket_id in only_ids:
+            selected.append("| " + " | ".join(cells) + " |")
+    return "\n".join(selected) + ("\n" if selected else "")
+
+
+def _unproven_only_ids(  # noqa: C901
+    content: str,
+    only_ids: list[str],
+    census: dict,
+    results: list[dict],
+) -> list[tuple[str, str]]:
+    """List requested ticket IDs whose terminal evidence does not prove landing.
+
+    Before: ``content`` is the filtered archive, ``only_ids`` preserves request order,
+        ``census`` is its census, and ``results`` are its audited SHA verdicts.
+    During: requires a terminal row, a non-empty cited group, SHA lengths from 7 to
+        40, and a verdict in ``OK``, ``PENDING_GROUPED_PUSH`` or ``ERROR`` for every
+        SHA in that group.
+    After: returns ordered ``(ticket_id, reason)`` pairs; positive evidence is never
+        added to the result. It does not inspect SHAs outside cited groups.
+    """
+    ticket_re = _require_ticket_re()
+    requested = set(only_ids)
+    terminal_rows: dict[str, list[list[str]]] = {
+        ticket_id: [] for ticket_id in only_ids
+    }
+    for cells in _logical_rows(content):
+        if not any(cell in _TERMINAL_STATES for cell in cells):
+            continue
+        ticket_id = next((cell for cell in cells if ticket_re.match(cell)), None)
+        if ticket_id in requested:
+            terminal_rows[ticket_id].append(cells)
+
+    malformed = set(census.get("malformed_evidence_tickets", []))
+    verdicts = {(result["ticket_id"], result["sha"]): result for result in results}
+    unproven: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(ticket_id: str, reason: str) -> None:
+        item = (ticket_id, reason)
+        if item not in seen:
+            seen.add(item)
+            unproven.append(item)
+
+    for ticket_id in only_ids:
+        rows = terminal_rows[ticket_id]
+        if not rows:
+            if ticket_id not in malformed:
+                add(ticket_id, "no terminal archived row")
+            continue
+        for cells in rows:
+            commit_cell = _commit_cell(cells)
+            if commit_cell is None:
+                add(ticket_id, "terminal row has no commit evidence")
+                continue
+            group = _cited_group(commit_cell)
+            if not group:
+                add(ticket_id, f"commit cell has no readable cited SHA: {commit_cell}")
+                continue
+            for sha in group:
+                if not 7 <= len(sha) <= 40:
+                    add(ticket_id, f"cited SHA {sha} has no proof (invalid length)")
+                    continue
+                result = verdicts.get((ticket_id, sha))
+                if result is None or result["verdict"] not in {
+                    OK,
+                    PENDING_GROUPED_PUSH,
+                    ERROR,
+                }:
+                    verdict = result["verdict"] if result else "missing"
+                    add(ticket_id, f"cited SHA {sha} has no proof (verdict {verdict})")
+    return unproven
 
 
 def _print_text_report(
@@ -1121,6 +1316,12 @@ def _print_text_report(
         f"WARN={counts[WARN]} ERROR={counts[ERROR]}"
     )
     for r in results:
+        if r["verdict"] == OK_BY_SUBJECT:
+            print(
+                f"[landed]   OK_BY_SUBJECT: {r['ticket_id']} cited {r['sha']} -- "
+                f"only supported by subject/trailer: {r['detail']}"
+            )
+            continue
         if r["verdict"] in (ERROR, WARN, PENDING_GROUPED_PUSH):
             print(
                 f"[landed]   {r['verdict']}: {r['ticket_id']} {r['sha']} -- {r['detail']}"
@@ -1165,13 +1366,37 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch wit
     parser.add_argument(
         "--git-repo",
         default=None,
-        help="repo whose origin/main the SHAs are audited against (default: --motor-root)",
+        help="tree where commits were integrated; if distinct from --motor-root, "
+        "--motor-root is not searched (checks --git-repo and destino)",
     )
     parser.add_argument(
         "--ref", default="origin/main", help="reference to check landing against"
     )
+    parser.add_argument(
+        "--only-ids",
+        nargs="*",
+        action="extend",
+        default=None,
+        help="audit only exact ticket IDs; values may be comma-separated",
+    )
     parser.add_argument("--json", action="store_true", help="emit findings as JSON")
     args = parser.parse_args(argv)
+    only_ids: list[str] | None = None
+    if args.only_ids is not None:
+        only_ids = []
+        seen_ids: set[str] = set()
+        for value in args.only_ids:
+            for ticket_id in value.split(","):
+                ticket_id = ticket_id.strip()
+                if ticket_id and ticket_id not in seen_ids:
+                    seen_ids.add(ticket_id)
+                    only_ids.append(ticket_id)
+        if not only_ids:
+            print(
+                "[landed] ERROR: --only-ids requires at least one non-empty ticket ID",
+                file=sys.stderr,
+            )
+            return EXIT_ARG
 
     motor_root = Path(args.motor_root).resolve()
     if not (motor_root / "MANIFEST.distribute").exists():
@@ -1182,6 +1407,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch wit
         return EXIT_ARG
 
     git_repo = Path(args.git_repo).resolve() if args.git_repo else motor_root
+    if git_repo != motor_root:
+        print(
+            "[landed] NOTICE: --motor-root is not consulted to search commits; "
+            "using --git-repo and the destino tree",
+            file=sys.stderr,
+        )
     # Pin the ref repo explicitly: the ref must resolve here, else topology is wrong.
     if (
         _run(["git", "rev-parse", "--verify", "--quiet", args.ref], git_repo)[
@@ -1224,8 +1455,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch wit
     # WOT-2026-024c: compute the DENOMINATOR before auditing. `census` answers "how
     # many rows OUGHT to carry landing evidence", so ERROR=0 can be told apart from
     # "I skipped the rows that would have failed".
-    census = census_archived(content)
-    pairs = parse_archived_commits(content)
+    audit_content = (
+        _filtered_archive_content(content, set(only_ids))
+        if only_ids is not None
+        else content
+    )
+    census = census_archived(audit_content)
+    pairs = parse_archived_commits(audit_content)
     # WOT-2026-062d: audit each pair against the root that holds its object (motor
     # first, destino second), like the other 3 call-sites (agent_controller.py:4421-4429).
     # Under the old fixed-root audit a destino-citing row answered WARN forever.
@@ -1238,7 +1474,15 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch wit
     for home, home_pairs in by_home.items():
         siblings = [r for r in (git_repo, dest_root) if r != home]
         other = siblings[0] if siblings else None
-        results.extend(audit(home_pairs, args.ref, home, other_repo=other))
+        results.extend(
+            audit(
+                home_pairs,
+                args.ref,
+                home,
+                other_repo=other,
+                subject_certifies=only_ids is None,
+            )
+        )
 
     roots = {"MOTOR_ROOT": motor_root, "DESTINO_ROOT": dest_root, "GIT_REPO": git_repo}
     counts = {
@@ -1247,6 +1491,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch wit
     }
     # Only ERROR blocks. PENDING_GROUPED_PUSH is the expected pre-push state (022x).
     errors = [r for r in results if r["verdict"] == ERROR]
+    unproven = (
+        _unproven_only_ids(audit_content, only_ids, census, results)
+        if only_ids is not None
+        else []
+    )
 
     if args.json:
         payload = {
@@ -1257,9 +1506,21 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch wit
             "counts": counts,
             "results": results,
         }
+        if only_ids is not None:
+            payload["only_ids"] = only_ids
+            payload["unproven"] = [
+                {"ticket_id": ticket_id, "reason": reason}
+                for ticket_id, reason in unproven
+            ]
         print(_relativize(json.dumps(payload, indent=2, ensure_ascii=False), roots))
     else:
         _print_text_report(results, counts, census, args.ref)
+
+    for ticket_id, reason in unproven:
+        print(
+            f"[landed] UNPROVEN: {ticket_id} -- {reason}",
+            file=sys.stderr,
+        )
 
     if errors:
         print(
@@ -1267,6 +1528,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901 - CLI dispatch wit
             file=sys.stderr,
         )
         return EXIT_VERDICT_ERROR
+    if unproven:
+        print(
+            f"[landed] FAIL: {len(unproven)} requested ticket(s) have no landing proof",
+            file=sys.stderr,
+        )
+        return EXIT_SKIPPED_REQUIRED
     # DoD-2: ERROR=0 is a legitimate exit 0 ONLY if the denominator is clean. A row the
     # guard silently skipped (required, no evidence) makes exit 0 a false green.
     if census["skipped_required"] > 0:

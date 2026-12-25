@@ -2459,3 +2459,603 @@ def test_dod_b_positive_squash_code_commit_still_credits(tmp_path):
     assert verdict == gl.OK_BY_SUBJECT, (
         f"a code commit squashed into ref must still credit; got {verdict}"
     )
+
+
+def test_100c_sha_with_attached_text_is_read(tmp_path, capsys) -> None:
+    """Read three published SHAs when punctuation and prose touch the cell."""
+    _origin, work = _make_repo(tmp_path)
+    shas = []
+    for index in range(3):
+        sha = _commit(work, f"f{index}.txt", f"{index}\n", f"WOT-2026-100C-{index}")
+        _g(["push", "-q", "origin", "main"], work)
+        _g(["fetch", "-q", "origin"], work)
+        shas.append(sha)
+    dest = _archive_raw(
+        tmp_path,
+        work,
+        f"| Alta | WOT-2026-100c | deliverable_type: code | completed | "
+        f"commit:foo:{shas[0]} ({shas[1]}, {shas[2]}) |\n",
+    )
+    assert gl.parse_archived_commits(
+        (dest / ".agent/collaboration/_archive/backlog_done.md").read_text(
+            encoding="utf-8"
+        )
+    ) == [("WOT-2026-100c", sha) for sha in shas]
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--ref",
+            "origin/main",
+            "--json",
+        ]
+    )
+    assert rc == gl.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["audited"] == 3
+    assert payload["counts"][gl.OK] == 3
+
+
+def test_100c_words_and_clean_cells_read_as_today() -> None:
+    """Keep clean cells unchanged while rejecting words, fused letters and 41 chars."""
+    assert gl._shas_from_commit_cell("commit:abcdefa+abc1234") == [
+        "abcdefa",
+        "abc1234",
+    ]
+    assert gl._shas_from_commit_cell(
+        "commit: deadbeef texto xabc1234z " + "a" * 41 + " / abcdef1"
+    ) == ["abcdef1"]
+    assert gl._shas_from_commit_cell("commit:abcdefa+sin-digito") == [
+        "abcdefa",
+        "sin-digito",
+    ]
+
+
+def test_100c_number_without_object_only_warns(tmp_path, capsys) -> None:
+    """A dated hexadecimal-looking token remains WARN rather than ERROR."""
+    _origin, work = _make_repo(tmp_path)
+    published = _commit(work, "p.txt", "p\n", "published")
+    _g(["push", "-q", "origin", "main"], work)
+    _g(["fetch", "-q", "origin"], work)
+    dest = _archive_raw(
+        tmp_path,
+        work,
+        "| Alta | WOT-2026-100c | deliverable_type: code | completed | "
+        f"commit:{published} 20261224 recibo 123456789abc |\n",
+    )
+    rc = gl.main(["--motor-root", str(work), "--project-root", str(dest), "--json"])
+    assert rc == gl.EXIT_OK
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    assert payload["counts"][gl.ERROR] == 0
+    assert payload["counts"][gl.WARN] == 2
+    assert "WARN" in output.out
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100c",
+        ]
+    )
+    assert rc == gl.EXIT_OK
+    assert "WARN" in capsys.readouterr().out
+
+
+def test_100c_only_ids_stops_for_its_own_lost_commit(tmp_path, capsys) -> None:
+    """Only the requested lost ticket contributes to the selected audit."""
+    _origin, work = _make_repo(tmp_path)
+    published = _commit(work, "p.txt", "p\n", "published")
+    _g(["push", "-q", "origin", "main"], work)
+    _g(["fetch", "-q", "origin"], work)
+    _g(["checkout", "-q", "-b", "lost"], work)
+    lost = _commit(work, "l.txt", "l\n", "lost")
+    _g(["checkout", "-q", "main"], work)
+    _g(["branch", "-qD", "lost"], work)
+    dest = _archive_raw(
+        tmp_path,
+        work,
+        "\n".join(
+            [
+                f"| A | WOT-2026-100p | deliverable_type: code | completed | commit:{published} |",
+                f"| A | WOT-2026-100l | deliverable_type: code | completed | commit:{lost} |",
+                "| A | WOT-2026-100d | deliverable_type: code | completed | note |",
+                "| A | WOT-2026-100m | deliverable_type: code | typo | commit:abc1234 |",
+            ]
+        )
+        + "\n",
+    )
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100p",
+        ]
+    )
+    assert rc == gl.EXIT_OK
+    output = capsys.readouterr()
+    for other_id in ("WOT-2026-100l", "WOT-2026-100d", "WOT-2026-100m"):
+        assert other_id not in output.out
+        assert other_id not in output.err
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100l",
+        ]
+    )
+    assert rc == gl.EXIT_VERDICT_ERROR
+    output = capsys.readouterr()
+    assert f"ERROR: WOT-2026-100l {lost}" in output.out
+
+
+def test_100c_pending_does_not_stop(tmp_path, capsys) -> None:
+    """A local grouped-push commit is reported and remains non-blocking."""
+    _origin, work = _make_repo(tmp_path)
+    pending = _commit(work, "p.txt", "p\n", "pending")
+    dest = _archive_with(tmp_path, work, [("WOT-2026-100q", pending)])
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100q",
+            "--json",
+        ]
+    )
+    assert rc == gl.EXIT_OK
+    output = capsys.readouterr()
+    assert "PENDING_GROUPED_PUSH" in output.out
+    assert json.loads(output.out)["counts"][gl.OK] == 0
+
+
+@pytest.mark.parametrize(
+    "row_kind",
+    [
+        "missing",
+        "no_commit",
+        "no_sha",
+        "ref",
+        "group",
+        "first_group",
+        "last_group",
+        "prose",
+        "two_rows",
+        "short",
+        "short_in_group",
+    ],
+)
+def test_100c_id_without_proof_is_never_green(  # noqa: C901
+    tmp_path, capsys, row_kind
+) -> None:
+    """Every requested terminal row without a cited proof returns exit 5."""
+    _origin, work = _make_repo(tmp_path)
+    published = _commit(work, "p.txt", "p\n", "published")
+    _g(["push", "-q", "origin", "main"], work)
+    _g(["fetch", "-q", "origin"], work)
+    tid = "WOT-2026-100u"
+    if row_kind == "missing":
+        rows = ""
+    elif row_kind == "no_commit":
+        rows = f"| A | {tid} | documentary | completed |\n"
+    elif row_kind == "no_sha":
+        rows = (
+            f"| A | {tid} | deliverable_type: code | completed | commit:pendiente |\n"
+        )
+    elif row_kind == "ref":
+        rows = f"| A | {tid} | deliverable_type: code | completed | commit:HEAD |\n"
+    elif row_kind == "group":
+        rows = f"| A | {tid} | deliverable_type: code | completed | commit:0ddba11c0ffe+badc0de12345 |\n"
+    elif row_kind == "first_group":
+        rows = f"| A | {tid} | deliverable_type: code | completed | commit:0ddba11c0ffe+{published} |\n"
+    elif row_kind == "last_group":
+        rows = f"| A | {tid} | deliverable_type: code | completed | commit:{published}+0ddba11c0ffe |\n"
+    elif row_kind == "two_rows":
+        rows = (
+            f"| A | {tid} | deliverable_type: code | completed | commit:{published} |\n"
+            f"| A | {tid} | documentary row | completed | no commit |\n"
+        )
+    elif row_kind == "short":
+        _g(["branch", "100c"], work)
+        rows = f"| A | {tid} | deliverable_type: code | completed | commit:100c |\n"
+    elif row_kind == "short_in_group":
+        _g(["branch", "100c"], work)
+        rows = f"| A | {tid} | deliverable_type: code | completed | commit:{published}+100c |\n"
+    else:
+        rows = f"| A | {tid} | deliverable_type: code | completed | commit:0ddba11c0ffe (ver {published}) |\n"
+    dest = _archive_raw(tmp_path, work, rows)
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            tid,
+        ]
+    )
+    assert rc == gl.EXIT_SKIPPED_REQUIRED
+    output = capsys.readouterr()
+    assert tid in output.err
+    if row_kind in {"short", "short_in_group"}:
+        assert "cited SHA 100c" in output.err
+    if row_kind in {"group", "first_group", "last_group", "prose"}:
+        assert "0ddba11c0ffe" in output.err
+    if row_kind == "group":
+        assert "badc0de12345" in output.err
+
+
+def test_100c_shas_outside_the_group(tmp_path, capsys) -> None:
+    """Outside-group warnings do not hide a lost cited group SHA."""
+    _origin, work = _make_repo(tmp_path)
+    published = _commit(work, "p.txt", "p\n", "published")
+    _g(["push", "-q", "origin", "main"], work)
+    _g(["fetch", "-q", "origin"], work)
+    dest = _archive_raw(
+        tmp_path,
+        work,
+        f"| A | WOT-2026-100o | deliverable_type: code | completed | commit:{published} (antes 0ddba11c0ffe) |\n",
+    )
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100o",
+        ]
+    )
+    assert rc == gl.EXIT_OK
+    assert "WARN" in capsys.readouterr().out
+    _g(["checkout", "-q", "-b", "lost"], work)
+    lost = _commit(work, "lost.txt", "lost\n", "lost")
+    _g(["checkout", "-q", "main"], work)
+    _g(["branch", "-qD", "lost"], work)
+    _archive_raw(
+        tmp_path,
+        work,
+        f"| A | WOT-2026-100o | deliverable_type: code | completed | commit:{published} (antes {lost}) |\n",
+    )
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100o",
+        ]
+    )
+    assert rc == gl.EXIT_VERDICT_ERROR
+    assert lost in capsys.readouterr().out
+
+
+def test_100c_only_ids_list_is_never_silently_short(tmp_path, capsys) -> None:
+    """Empty selections fail and repeated/comma selections accumulate exactly."""
+    _origin, work = _make_repo(tmp_path)
+    published = _commit(work, "p.txt", "p\n", "published")
+    _g(["push", "-q", "origin", "main"], work)
+    _g(["fetch", "-q", "origin"], work)
+    _g(["checkout", "-q", "-b", "lost"], work)
+    lost = _commit(work, "l.txt", "l\n", "lost")
+    _g(["checkout", "-q", "main"], work)
+    _g(["branch", "-qD", "lost"], work)
+    dest = _archive_with(
+        tmp_path, work, [("WOT-2026-100b", published), ("WOT-2026-100l", lost)]
+    )
+    for values in ([], [""], [","]):
+        rc = gl.main(
+            [
+                "--motor-root",
+                str(work),
+                "--project-root",
+                str(dest),
+                "--only-ids",
+                *values,
+            ]
+        )
+        assert rc == gl.EXIT_ARG
+        capsys.readouterr()
+    for order in (
+        ("WOT-2026-100b", "WOT-2026-100l"),
+        ("WOT-2026-100l", "WOT-2026-100b"),
+    ):
+        rc = gl.main(
+            [
+                "--motor-root",
+                str(work),
+                "--project-root",
+                str(dest),
+                "--only-ids",
+                order[0],
+                "--only-ids",
+                order[1],
+            ]
+        )
+        assert rc == gl.EXIT_VERDICT_ERROR
+        assert "WOT-2026-100l" in capsys.readouterr().out
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100b,WOT-2026-100l",
+        ]
+    )
+    assert rc == gl.EXIT_VERDICT_ERROR
+    assert "WOT-2026-100l" in capsys.readouterr().out
+
+
+def test_100c_git_repo_notice(tmp_path, capsys) -> None:
+    """A distinct git repo is named in stderr and help explains its role."""
+    _origin, work = _make_repo(tmp_path)
+    other_home = tmp_path / "other"
+    other_home.mkdir()
+    _origin2, other = _make_repo(other_home)
+    dest = _archive_raw(tmp_path, work, "")
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--git-repo",
+            str(other),
+        ]
+    )
+    assert rc == gl.EXIT_OK
+    assert "--motor-root" in capsys.readouterr().err
+    rc = gl.main(["--motor-root", str(work), "--project-root", str(dest)])
+    assert rc == gl.EXIT_OK
+    assert "NOTICE" not in capsys.readouterr().err
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--git-repo",
+            str(work),
+        ]
+    )
+    assert rc == gl.EXIT_OK
+    assert "NOTICE" not in capsys.readouterr().err
+    with pytest.raises(SystemExit) as exc_info:
+        gl.main(["--help"])
+    assert exc_info.value.code == 0
+    help_output = " ".join(capsys.readouterr().out.split())
+    assert "--motor-root is not searched" in help_output
+
+
+def test_100c_subject_does_not_certify_with_only_ids(tmp_path, capsys) -> None:
+    """A subject-only landing is an ERROR when the cited SHA is not landed."""
+    work, original = _squashed(tmp_path)
+    dest = _archive_with(tmp_path, work, [("WOT-2026-0CCC", original)])
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-0CCC",
+        ]
+    )
+    assert rc == gl.EXIT_VERDICT_ERROR
+    output = capsys.readouterr()
+    subject_sha = gl._find_first_subject_sha("WOT-2026-0CCC", "origin/main", work)
+    assert subject_sha in output.out
+
+    (tmp_path / "trailer").mkdir()
+    trailer_work, trailer_original = _cross_ticket_squashed(
+        tmp_path / "trailer", _delivers_message("WOT-2026-100t")
+    )
+    trailer_dest = _archive_with(
+        tmp_path / "trailer", trailer_work, [("WOT-2026-100t", trailer_original)]
+    )
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(trailer_work),
+            "--project-root",
+            str(trailer_dest),
+            "--only-ids",
+            "WOT-2026-100t",
+        ]
+    )
+    assert rc == gl.EXIT_VERDICT_ERROR
+    assert _sha(trailer_work, "origin/main") in capsys.readouterr().out
+
+
+def test_100c_identical_reapply_passes(tmp_path) -> None:
+    """A cherry-picked identical patch passes CAPA 2 without a subject ID."""
+    _origin, work = _make_repo(tmp_path)
+    _g(["checkout", "-q", "-b", "feature"], work)
+    original = _commit(work, "same.txt", "same\n", "feature payload")
+    _g(["checkout", "-q", "main"], work)
+    _commit(work, "advance.txt", "main advances\n", "main advances")
+    _g(["cherry-pick", original], work)
+    new_sha = _sha(work)
+    _g(["commit", "--amend", "-qm", "copy without ticket"], work)
+    new_sha = _sha(work)
+    _g(["push", "-q", "origin", "main"], work)
+    _g(["fetch", "-q", "origin"], work)
+    assert new_sha != original
+    assert not gl._is_ancestor(original, "origin/main", work)
+    dest = _archive_with(tmp_path, work, [("WOT-2026-100r", original)])
+    assert (
+        gl.main(
+            [
+                "--motor-root",
+                str(work),
+                "--project-root",
+                str(dest),
+                "--only-ids",
+                "WOT-2026-100r",
+            ]
+        )
+        == gl.EXIT_OK
+    )
+
+
+def test_100c_full_audit_lists_subject_only_pairs(tmp_path, capsys) -> None:
+    """Full audit prints the cited SHA and the full subject commit SHA."""
+    work, original = _squashed(tmp_path)
+    dest = _archive_with(tmp_path, work, [("WOT-2026-0CCC", original)])
+    assert (
+        gl.main(["--motor-root", str(work), "--project-root", str(dest)]) == gl.EXIT_OK
+    )
+    output = capsys.readouterr().out
+    subject_sha = gl._find_first_subject_sha("WOT-2026-0CCC", "origin/main", work)
+    lines = [
+        line for line in output.splitlines() if "OK_BY_SUBJECT: WOT-2026-0CCC" in line
+    ]
+    assert len(lines) == 1
+    assert original in lines[0]
+    assert subject_sha in lines[0]
+
+
+def test_100c_exit_code_precedence(tmp_path, capsys) -> None:
+    """ERROR wins over unproven, which wins over malformed evidence."""
+    _origin, work = _make_repo(tmp_path)
+    _g(["checkout", "-q", "-b", "lost"], work)
+    lost = _commit(work, "lost.txt", "lost\n", "lost")
+    _g(["checkout", "-q", "main"], work)
+    _g(["branch", "-qD", "lost"], work)
+    dest = _archive_raw(
+        tmp_path,
+        work,
+        f"| A | WOT-2026-100x | deliverable_type: code | completed | commit:{lost} |\n",
+    )
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100x",
+            "--only-ids",
+            "WOT-2026-100missing",
+        ]
+    )
+    assert rc == gl.EXIT_VERDICT_ERROR
+    assert "WOT-2026-100missing" in capsys.readouterr().err
+
+    dest = _archive_raw(
+        tmp_path,
+        work,
+        "| A | WOT-2026-100missing | deliverable_type: code | completed | note |\n"
+        "| A | WOT-2026-100mal | deliverable_type: code | commit:abc1234 |\n",
+    )
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100missing,WOT-2026-100mal",
+        ]
+    )
+    assert rc == gl.EXIT_SKIPPED_REQUIRED
+    capsys.readouterr()
+
+    dest = _archive_raw(
+        tmp_path,
+        work,
+        "| A | WOT-2026-100mal | deliverable_type: code | commit:abc1234 |\n",
+    )
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(work),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100mal",
+        ]
+    )
+    assert rc == gl.EXIT_MALFORMED_EVIDENCE
+    capsys.readouterr()
+
+
+def test_100c_group_across_both_repos(tmp_path, capsys) -> None:
+    """A cited group is audited against the motor and destino roots separately."""
+    motor_home = tmp_path / "motor-home"
+    motor_home.mkdir()
+    _origin_motor, motor = _make_repo(motor_home)
+    (motor / "MANIFEST.distribute").write_text("x\n", encoding="utf-8")
+    destino_home = tmp_path / "destino-home"
+    destino_home.mkdir()
+    _origin_dest, dest = _make_repo(destino_home)
+    motor_sha = _commit(motor, "motor.txt", "motor\n", "motor landed")
+    _g(["push", "-q", "origin", "main"], motor)
+    _g(["fetch", "-q", "origin"], motor)
+    dest_sha = _commit(dest, "dest.txt", "dest\n", "dest landed")
+    _g(["push", "-q", "origin", "main"], dest)
+    _g(["fetch", "-q", "origin"], dest)
+    archive = dest / ".agent" / "collaboration" / "_archive"
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "backlog_done.md").write_text(
+        f"| A | WOT-2026-100g | deliverable_type: code | completed | "
+        f"commit:{motor_sha}+{dest_sha} |\n",
+        encoding="utf-8",
+    )
+    _write_dest_link(dest)
+    rc = gl.main(
+        [
+            "--motor-root",
+            str(motor),
+            "--project-root",
+            str(dest),
+            "--only-ids",
+            "WOT-2026-100g",
+            "--json",
+        ]
+    )
+    assert rc == gl.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["counts"][gl.OK] == 2
+
+
+def test_100c_full_audit_still_stops_for_any_lost_commit(tmp_path, capsys) -> None:
+    """Without filtering, an unrelated lost archived commit still returns rc 4."""
+    _origin, work = _make_repo(tmp_path)
+    _g(["checkout", "-q", "-b", "lost"], work)
+    lost = _commit(work, "lost.txt", "lost\n", "lost")
+    _g(["checkout", "-q", "main"], work)
+    _g(["branch", "-qD", "lost"], work)
+    dest = _archive_with(tmp_path, work, [("WOT-2026-100a", lost)])
+    rc = gl.main(["--motor-root", str(work), "--project-root", str(dest), "--json"])
+    assert rc == gl.EXIT_VERDICT_ERROR
+    assert lost in json.loads(capsys.readouterr().out)["results"][0]["sha"]
+
+
+def test_100c_cited_group() -> None:
+    """Cited groups stop at prose and require readable SHA-like members."""
+    a = "abcdef123456"
+    b = "0123456789ab"
+    c = "deadbeefcafe"
+    assert gl._cited_group(f"commit:{a}+{b}") == [a, b]
+    assert gl._cited_group(f"commit:{a}+{b} (texto {c})") == [a, b]
+    assert gl._cited_group(f"commit:{a}, {b}") == [a]
+    assert gl._cited_group(f"commit:texto {a} + {b}") == [a, b]
+    assert gl._cited_group(f"commit:{a}+100c") == [a, "100c"]
+    assert gl._cited_group("commit:HEAD") == []
+    assert gl._cited_group("commit:pendiente") == []

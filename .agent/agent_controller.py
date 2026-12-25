@@ -4943,6 +4943,71 @@ def _ticket_landed_by_archived_commit(plan_id: str) -> bool:
         return False
 
 
+def _check_archived_commit_landing(  # noqa: C901
+    plan_content: str,
+) -> tuple[list[str], list[str]]:
+    """Audit the active ticket's archived commit evidence fail-closed.
+
+    Before: ``plan_content`` contains the active work plan; an invalid plan ID or a
+        missing archive is a deliberate no-op and must not import the audit script.
+    During: after the cheap checks, reads the archive as UTF-8-SIG, parses the active
+        ticket, resolves each SHA to its owning repo, and audits without subject
+        certification against ``origin/main``.
+    After: returns ``(errors, warnings)`` for ERROR and WARN verdicts. Any exception
+        after the archive existence check becomes an error naming its type/message.
+    """
+    plan_id = get_plan_id(plan_content)
+    if is_invalid_plan_id(plan_id):
+        return [], []
+    archive = get_collab_dir() / "_archive" / "backlog_done.md"
+    if not archive.exists():
+        return [], []
+    try:
+        content = archive.read_text(encoding="utf-8-sig")
+        if plan_id not in content:
+            return [], []
+        from scripts.check_backlog_commits_landed import audit, parse_archived_commits
+
+        pairs = [
+            (ticket_id, sha)
+            for ticket_id, sha in parse_archived_commits(content)
+            if ticket_id == plan_id
+        ]
+        collab_dir = get_collab_dir()
+        collab_parent = getattr(collab_dir, "parent", None)
+        archive_home = getattr(collab_parent, "parent", None)
+        if not isinstance(archive_home, Path):
+            archive_home = None
+        motor_root = None
+        if (_MOTOR_ROOT / ".git").exists():
+            candidate = _MOTOR_ROOT.resolve()
+            if archive_home is None or candidate != archive_home:
+                motor_root = candidate
+        by_home: dict[Path, list[tuple[str, str]]] = {}
+        for pair in pairs:
+            home = _pair_home_root(pair[1], archive_home, motor_root)
+            by_home.setdefault(home, []).append(pair)
+        errors: list[str] = []
+        warnings: list[str] = []
+        for home, home_pairs in by_home.items():
+            siblings = [r for r in (motor_root, archive_home) if r != home]
+            sibling = siblings[0] if siblings else None
+            for result in audit(
+                home_pairs,
+                "origin/main",
+                home,
+                other_repo=sibling,
+                subject_certifies=False,
+            ):
+                if result["verdict"] == "ERROR":
+                    errors.append(f"{plan_id} {result['sha']}: {result['detail']}")
+                elif result["verdict"] == "WARN":
+                    warnings.append(f"{plan_id} {result['sha']}: {result['detail']}")
+        return errors, warnings
+    except Exception as exc:
+        return [f"archived_commit {type(exc).__name__}: {exc}"], []
+
+
 def _check_post_closure_built_exit(
     plan_id: str, log_status: str
 ) -> tuple[list[str], list[str]]:
@@ -6877,6 +6942,11 @@ def _handle_validate(json_output: bool, no_heal: bool = False) -> int:  # noqa: 
 
     plan_content = read_file(WORK_PLAN)
     log_content = read_file(EXEC_LOG)
+    archived_errors, archived_warnings = _check_archived_commit_landing(plan_content)
+    if archived_errors:
+        errors.setdefault("archived_commit", []).extend(archived_errors)
+    if archived_warnings:
+        warnings.setdefault("archived_commit", []).extend(archived_warnings)
     seed_neutral = state_validation.is_seed_neutral_state(plan_content, log_content)
     for file_key, warns in _collect_deliverable_type_warnings(plan_content).items():
         warnings.setdefault(file_key, []).extend(warns)
