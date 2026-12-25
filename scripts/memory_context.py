@@ -1189,14 +1189,14 @@ def _run_family(family: str, page: int) -> list[dict] | None:
     return rendered["entries"]
 
 
-# ASIGNACIONES:BEGIN sha=b302e7bde8263d64
+# ASIGNACIONES:BEGIN sha=64e39e11b6f3e708
 # **Asignaciones del vuelo**:
 # refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 # - co[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
 # - co_subagentes[medio]:claude:claudeAgent/claude-opus-5-6>codex gpt-5.6-luna>codex gpt-5.6-luna>deepseek nan/deepseek-v4-flash
 # - supervisora[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
 # - im.builder[alto]:codex gpt-5.6-luna
-# - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>claude:claudeAgent_alvarovans/claude-sonnet-5>+2
+# - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-opus-5-6>claude:claudeAgent/claude-opus-5-6>claude:claudeAgent_alvarovans/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-6>+4
 # - im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 # - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>claude:claudeAgent/claude-opus-5-6
 # - tr.triador[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5>deepseek opencode/deepseek-v4.1-flash-free>+2
