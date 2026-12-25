@@ -17,6 +17,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -31,12 +33,12 @@ for _git_environment_name in _GIT_REPO_SUBSTITUTING_ENV:
     os.environ.pop(_git_environment_name, None)
 
 
-# WOT-2026-070i: faulthandler watchdog for hang detection.
-# dump_traceback_later is an ABSOLUTE timer, not a "no progress" detector
-# (measured: a process doing work for 4 s with watchdog at 2 s still dumps).
-# Must be cancelled and re-armed per test.
-# Controlled by FAULTHANDLER_WATCHDOG_SECONDS env var; disabled by default
-# to avoid spurious dumps in the real suite (DoD-6 STOP condition).
+# WOT-2026-070o: Python-thread hang watchdog with a long native safety ceiling.
+# The Python thread writes the per-test stack at N seconds; the native
+# dump_traceback_later timer remains armed at 10 x N for GIL/lock deadlocks.
+# The watchdog is cancelled and re-armed at test boundaries and after failures.
+# Controlled by FAULTHANDLER_WATCHDOG_SECONDS; disabled by default to avoid
+# spurious dumps in the real suite (DoD-6 STOP condition).
 
 
 def _parallel_isolation_active() -> bool:
@@ -136,14 +138,48 @@ except (ValueError, TypeError):
 _watchdog_enabled = _watchdog_seconds is not None and hasattr(
     faulthandler, "dump_traceback_later"
 )
+_WATCHDOG_CEILING_FACTOR = 10
+_WATCHDOG_THREAD_NAME = "pytest-hang-watchdog"
+_watchdog_clock = time.monotonic
+_watchdog_sleep = time.sleep
+_watchdog_lock = threading.Lock()
+_watchdog_thread: threading.Thread | None = None
+_watchdog_armed_seconds: int | None = None
+_watchdog_deadline: float | None = None
+_watchdog_nodeid: str | None = None
+
+
+def _arm_watchdog_ceiling_locked(seconds: int) -> None:
+    """Arm the native watchdog ceiling while ``_watchdog_lock`` is held.
+
+    Before: ``seconds`` is the per-test watchdog interval and the dump target
+    is already available. During: arm one non-repeating native timer at the
+    configured ceiling. After: the only call to ``dump_traceback_later`` has
+    been made while the watchdog lock was held.
+    """
+    faulthandler.dump_traceback_later(
+        seconds * _WATCHDOG_CEILING_FACTOR,
+        repeat=False,
+        file=_watchdog_file,
+    )
 
 
 def _cancel_watchdog() -> None:
-    """Cancel any pending ``dump_traceback_later`` timer."""
+    """Cancel the active watchdog and clear its current test state.
+
+    Before: a test may have armed the Python watchdog and native ceiling.
+    During: clear the deadline and nodeid under the shared lock, then cancel
+    the native timer under that same lock. After: no test is considered armed.
+    """
     if not _watchdog_enabled:
         return
-    with contextlib.suppress(Exception):
-        faulthandler.cancel_dump_traceback_later()
+    global _watchdog_armed_seconds, _watchdog_deadline, _watchdog_nodeid
+    with _watchdog_lock:
+        _watchdog_armed_seconds = None
+        _watchdog_deadline = None
+        _watchdog_nodeid = None
+        with contextlib.suppress(Exception):
+            faulthandler.cancel_dump_traceback_later()
 
 
 def _watchdog_dump_target():
@@ -171,20 +207,116 @@ def _watchdog_dump_target():
         )
         target = HEARTBEAT_RUNTIME_DIR / filename
         target.parent.mkdir(parents=True, exist_ok=True)
-        _watchdog_file = open(target, "w", encoding="utf-8")
+        _watchdog_file = open(target, "w", encoding="utf-8", errors="backslashreplace")
     except Exception:
         _watchdog_file = None
     return _watchdog_file
 
 
+def _format_watchdog_dump(nodeid: str | None, seconds: int) -> str:
+    """Format the current Python thread stacks without reading source files.
+
+    Before: ``nodeid`` identifies the test whose deadline expired and
+    ``seconds`` is its configured interval. During: walk the current frames,
+    excluding this watchdog thread, and render each frame from its code object.
+    After: return the faulthandler-compatible text and release frame-related
+    references before returning.
+    """
+    hours, remainder = divmod(max(0, int(seconds)), 3600)
+    minutes, whole_seconds = divmod(remainder, 60)
+    lines = [
+        f"Timeout ({hours}:{minutes:02d}:{whole_seconds:02d})!",
+        f"Test: {nodeid}",
+    ]
+    current_ident = threading.get_ident()
+    frames = sys._current_frames()
+    frame = None
+    code = None
+    try:
+        for ident, frame in frames.items():
+            if ident == current_ident:
+                continue
+            lines.append(f"Thread 0x{ident:016x} (most recent call first):")
+            while frame is not None:
+                code = frame.f_code
+                lines.append(
+                    f'  File "{code.co_filename}", line {frame.f_lineno} '
+                    f"in {code.co_name}"
+                )
+                frame = frame.f_back
+    finally:
+        frames.clear()
+        del frames
+        del frame
+        del code
+    return "\n".join(lines) + "\n"
+
+
+def _watchdog_loop() -> None:
+    """Persistently monitor the armed test and write its Python stack dump.
+
+    Before: the daemon thread has been started by the first armed test.
+    During: under the lock, rearm the native ceiling and capture any due dump;
+    outside it, write and flush the captured text, then sleep until the next
+    deadline or for at most the test interval. After: never return, and never
+    let an exception escape the thread. The text is captured under the lock
+    from the test armed at that instant, but slow I/O happens without the lock;
+    therefore a late ``Test:`` line still identifies the test that timed out.
+    """
+    global _watchdog_deadline
+    while True:
+        wait_seconds = float(_watchdog_seconds or 1)
+        with contextlib.suppress(Exception):
+            dump_text = None
+            with _watchdog_lock:
+                seconds = _watchdog_armed_seconds
+                if seconds is not None and _watchdog_file is not None:
+                    _arm_watchdog_ceiling_locked(seconds)
+                    wait_seconds = seconds
+                    if _watchdog_deadline is not None:
+                        remaining = _watchdog_deadline - _watchdog_clock()
+                        if remaining <= 0:
+                            _watchdog_deadline = None
+                            dump_text = _format_watchdog_dump(_watchdog_nodeid, seconds)
+                        else:
+                            wait_seconds = max(0.01, min(seconds, remaining))
+            if dump_text is not None:
+                _watchdog_file.write(dump_text)
+                _watchdog_file.flush()
+        with contextlib.suppress(Exception):
+            _watchdog_sleep(wait_seconds)
+
+
 def _arm_watchdog(seconds: int) -> None:
-    """Start ``dump_traceback_later`` with the given timeout (seconds)."""
+    """Arm the Python watchdog and its long native ceiling for one test.
+
+    Before: ``seconds`` is the configured interval and the test nodeid has
+    already been set by the log-start hook. During: under the shared lock,
+    record the deadline, arm the native ceiling, and lazily start one daemon
+    watchdog thread. After: the test is armed, or the function has returned
+    unchanged because the feature or destination is unavailable.
+    """
     if not _watchdog_enabled:
         return
     target = _watchdog_dump_target()
     if target is None:
         return
-    faulthandler.dump_traceback_later(seconds, repeat=False, file=target)
+    global _watchdog_armed_seconds, _watchdog_deadline, _watchdog_nodeid
+    global _watchdog_thread
+    with _watchdog_lock:
+        _watchdog_armed_seconds = seconds
+        _watchdog_deadline = _watchdog_clock() + seconds
+        _watchdog_nodeid = _LIVE_STATE_CURRENT_NODEID
+        _arm_watchdog_ceiling_locked(seconds)
+        if _watchdog_thread is None or not _watchdog_thread.is_alive():
+            thread = threading.Thread(
+                target=_watchdog_loop,
+                name=_WATCHDOG_THREAD_NAME,
+                daemon=True,
+            )
+            with contextlib.suppress(Exception):
+                thread.start()
+                _watchdog_thread = thread
 
 
 AGENT_DIR = PROJECT_ROOT / ".agent"
@@ -1156,6 +1288,22 @@ def pytest_runtest_logstart(
             if _watchdog_enabled:
                 _cancel_watchdog()
                 _arm_watchdog(_watchdog_seconds)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_exception_interact() -> None:
+    """Restore the native ceiling after pytest cancels it for a failure.
+
+    Before: pytest has interacted with an exception and may have cancelled the
+    native watchdog timer. During: under the shared lock, rearm the ceiling for
+    the still-active test without exposing an exception through the hook.
+    After: a failing test retains its long native safety timer until teardown.
+    """
+    if not _watchdog_enabled:
+        return
+    with contextlib.suppress(Exception), _watchdog_lock:
+        if _watchdog_armed_seconds is not None and _watchdog_file is not None:
+            _arm_watchdog_ceiling_locked(_watchdog_armed_seconds)
 
 
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:

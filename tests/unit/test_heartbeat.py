@@ -9,6 +9,7 @@ These tests MUST fail without the conftest hooks (Red-first).
 """
 
 import builtins
+import contextlib
 import json
 import os
 import pathlib
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -486,3 +488,360 @@ def test_fast_2():
         """
         text = self._run(env_seconds=None)
         assert text.count("Timeout (") == 0, "el watchdog debe estar OFF por defecto"
+
+
+class TestHangWatchdogThread:
+    """Exercise the Python-thread watchdog through isolated pytest children."""
+
+    def _base_conftest(self, dump_dir, extra=""):
+        """Build the child conftest that delegates the motor hooks."""
+        return (
+            "import pathlib, sys\n"
+            f"sys.path.insert(0, {str(_MOTOR_ROOT)!r})\n"
+            "from tests import heartbeat as motor_heartbeat\n"
+            "motor_heartbeat.HEARTBEAT_DIR = pathlib.Path(__file__).resolve().parent / 'heartbeats'\n"
+            "from tests import conftest as motor_conftest\n"
+            f"motor_conftest.HEARTBEAT_RUNTIME_DIR = pathlib.Path({str(dump_dir)!r})\n"
+            "pytest_runtest_logstart = motor_conftest.pytest_runtest_logstart\n"
+            "pytest_runtest_logreport = motor_conftest.pytest_runtest_logreport\n"
+            "pytest_exception_interact = motor_conftest.pytest_exception_interact\n"
+            + extra
+        )
+
+    def _recorder(self):
+        """Build child code that records native watchdog calls."""
+        return (
+            "import faulthandler, pathlib, threading\n"
+            "_watchdog_events = pathlib.Path(__file__).resolve().parent / 'events.txt'\n"
+            "_watchdog_events.touch()\n"
+            "_original_dump = faulthandler.dump_traceback_later\n"
+            "_original_cancel = faulthandler.cancel_dump_traceback_later\n"
+            "def _record_watchdog_event(kind, timeout):\n"
+            "    with _watchdog_events.open('a', encoding='utf-8') as stream:\n"
+            "        stream.write('%s|%s|%s\\n' % (\n"
+            "            kind, timeout, threading.current_thread().name))\n"
+            "def _recorded_dump(seconds, *args, **kwargs):\n"
+            "    _record_watchdog_event('dump', seconds)\n"
+            "    return _original_dump(seconds, *args, **kwargs)\n"
+            "def _recorded_cancel(*args, **kwargs):\n"
+            "    _record_watchdog_event('cancel', '')\n"
+            "    return _original_cancel(*args, **kwargs)\n"
+            "faulthandler.dump_traceback_later = _recorded_dump\n"
+            "faulthandler.cancel_dump_traceback_later = _recorded_cancel\n"
+        )
+
+    def _clean_env(self, updates=None):
+        """Return a child environment without inherited pytest controls."""
+        removed = {
+            "PYTEST_SAFE_REHEARSAL_ROOT",
+            "PYTEST_SAFE_PROCESS_ROLE",
+            "PYTEST_SAFE_STATE_REPORT",
+            "PYTEST_SAFE_HEARTBEAT_DIR",
+            "PYTEST_ADDOPTS",
+            "FAULTHANDLER_WATCHDOG_SECONDS",
+        }
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in removed and not key.startswith("PYTEST_XDIST_")
+        }
+        from tests.conftest import REAL_SYSTEM_TEMP
+
+        for variable in ("TMPDIR", "TEMP", "TMP"):
+            env[variable] = str(REAL_SYSTEM_TEMP)
+        if updates:
+            env.update(updates)
+        return env
+
+    def _prepare_child(self, test_source, extra="", env_updates=None):
+        """Create one isolated child directory and return its launch context."""
+        from tests.conftest import REAL_SYSTEM_TEMP
+
+        work = pathlib.Path(
+            tempfile.mkdtemp(prefix="wd_thread_probe_", dir=str(REAL_SYSTEM_TEMP))
+        )
+        dump_dir = work / "hangs"
+        dump_dir.mkdir()
+        (work / "conftest.py").write_text(
+            self._base_conftest(dump_dir, extra), encoding="utf-8"
+        )
+        (work / "test_wd.py").write_text(test_source, encoding="utf-8")
+        env = self._clean_env(env_updates)
+        return work, dump_dir, env
+
+    def _read_dumps(self, dump_dir, pattern="hang-*.txt"):
+        """Read all dump files matching one child filename pattern."""
+        return "".join(
+            path.read_text(encoding="utf-8", errors="replace")
+            for path in sorted(dump_dir.glob(pattern))
+        )
+
+    def _run_child(
+        self,
+        test_source,
+        *,
+        extra="",
+        env_updates=None,
+        pytest_args=None,
+        expected_returncode=0,
+        dump_pattern="hang-*.txt",
+    ):
+        """Run one child, collect its files, and remove its temporary directory."""
+        work, dump_dir, env = self._prepare_child(
+            test_source, extra=extra, env_updates=env_updates
+        )
+        try:
+            command = [
+                sys.executable,
+                "-m",
+                "pytest",
+                "test_wd.py",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ]
+            if pytest_args:
+                command.extend(pytest_args)
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=90,
+                cwd=str(work),
+                env=env,
+            )
+            output = result.stdout + result.stderr
+            assert result.returncode == expected_returncode, (
+                f"rc={result.returncode}\nstdout:\n{result.stdout}\n"
+                f"stderr:\n{result.stderr}"
+            )
+            artifacts = {}
+            for path in work.iterdir():
+                if path.is_file() and path.name not in {"conftest.py", "test_wd.py"}:
+                    artifacts[path.name] = path.read_text(
+                        encoding="utf-8", errors="replace"
+                    )
+            return result, self._read_dumps(dump_dir, dump_pattern), output, artifacts
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_070o_v01_native_only_as_ceiling(self):
+        """v-01: native calls remain only the 10x ceiling."""
+        _, _, _, artifacts = self._run_child(
+            "import time\n\ndef test_slow():\n    time.sleep(2.5)\n",
+            extra=self._recorder(),
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "1"},
+        )
+        arms = [
+            line.split("|")[1]
+            for line in artifacts["events.txt"].splitlines()
+            if line.startswith("dump|")
+        ]
+        assert arms and all(timeout == "10" for timeout in arms)
+
+    def test_070o_v02_single_python_dump(self):
+        """v-02: one Python-thread dump appears at N seconds."""
+        _, text, _, _ = self._run_child(
+            "import time\n\ndef test_slow():\n    time.sleep(3)\n",
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "1"},
+        )
+        assert text.count("Timeout (") == 1
+        assert "Timeout (0:00:01)!" in text
+        assert "in test_slow" in text
+
+    def test_070o_v03_parallel_dump_filename(self):
+        """v-03: parallel output keeps the role-specific dump filename."""
+        from tests.conftest import REAL_SYSTEM_TEMP
+
+        work_root = pathlib.Path(
+            tempfile.mkdtemp(prefix="wd_parallel_", dir=str(REAL_SYSTEM_TEMP))
+        )
+        try:
+            _, text, _, _ = self._run_child(
+                "import time\n\ndef test_slow():\n    time.sleep(3)\n",
+                env_updates={
+                    "FAULTHANDLER_WATCHDOG_SECONDS": "1",
+                    "PYTEST_SAFE_REHEARSAL_ROOT": str(work_root),
+                    "PYTEST_SAFE_PROCESS_ROLE": "worker",
+                },
+                dump_pattern="hang-worker-*.txt",
+            )
+            assert "Timeout (0:00:01)!" in text
+            assert "in test_slow" in text
+        finally:
+            shutil.rmtree(work_root, ignore_errors=True)
+
+    def test_070o_v04_native_ceiling_survives_lock(self):
+        """v-04: the native ceiling survives a GIL-retaining child hang."""
+        from tests.conftest import REAL_SYSTEM_TEMP
+
+        work = pathlib.Path(
+            tempfile.mkdtemp(prefix="wd_held_probe_", dir=str(REAL_SYSTEM_TEMP))
+        )
+        dump_dir = work / "hangs"
+        dump_dir.mkdir()
+        marker = work / "pid.txt"
+        (work / "conftest.py").write_text(
+            self._base_conftest(
+                dump_dir,
+                "motor_conftest._WATCHDOG_CEILING_FACTOR = 4\n",
+            ),
+            encoding="utf-8",
+        )
+        (work / "test_wd.py").write_text(
+            "import ctypes, os, pathlib\n"
+            "def test_held():\n"
+            f"    pathlib.Path({str(marker)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "    if os.name == 'nt':\n"
+            "        ctypes.PyDLL('kernel32').Sleep(60000)\n"
+            "    else:\n"
+            "        ctypes.PyDLL(None).sleep(60)\n",
+            encoding="utf-8",
+        )
+        env = self._clean_env({"FAULTHANDLER_WATCHDOG_SECONDS": "2"})
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "test_wd.py",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            cwd=str(work),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            dump_text = ""
+            while time.monotonic() < deadline:
+                dump_text = self._read_dumps(dump_dir)
+                if "in test_held" in dump_text.partition("Timeout (0:00:08)!")[2]:
+                    break
+                time.sleep(0.1)
+            assert "Timeout (0:00:08)!" in dump_text, dump_text
+            assert "in test_held" in dump_text.partition("Timeout (0:00:08)!")[2], (
+                dump_text
+            )
+            assert process.poll() is None
+        finally:
+            if process.poll() is None:
+                process.kill()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+            try:
+                pid = int(marker.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError, OSError):
+                pid = None
+            if pid is not None and pid != process.pid:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, 9)
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_070o_v05_dump_goes_to_file_with_s(self):
+        """v-05: ``-s`` leaves the watchdog output in its dump file."""
+        _, text, output, _ = self._run_child(
+            "import time\n\ndef test_slow():\n    time.sleep(3)\n",
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "1"},
+            pytest_args=["-s"],
+        )
+        assert "Timeout (" in text
+        assert "Timeout (" not in output
+
+    def test_070o_v06_variable_sets_interval_and_ceiling(self):
+        """v-06: N controls both the Python deadline and 10x ceiling."""
+        _, text, _, artifacts = self._run_child(
+            "import time\n\ndef test_slow():\n    time.sleep(3.5)\n",
+            extra=self._recorder(),
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "2"},
+        )
+        assert "Timeout (0:00:02)!" in text
+        arms = [
+            line.split("|")[1]
+            for line in artifacts["events.txt"].splitlines()
+            if line.startswith("dump|")
+        ]
+        assert arms and all(timeout == "20" for timeout in arms)
+
+    def test_070o_v07_no_variable_no_watchdog(self):
+        """v-07: no variable means no native dump and no watchdog thread."""
+        _, text, _, artifacts = self._run_child(
+            "import pathlib, threading, time\n\n"
+            "def test_fast():\n"
+            "    path = pathlib.Path(__file__).resolve().parent / 'thread_names.txt'\n"
+            "    path.write_text('\\n'.join(\n"
+            "        thread.name for thread in threading.enumerate()), encoding='utf-8')\n"
+            "    time.sleep(0.5)\n",
+            extra=self._recorder(),
+        )
+        assert "Timeout (" not in text
+        assert "pytest-hang-watchdog" not in artifacts["thread_names.txt"]
+        assert not any(
+            line.startswith("dump|") for line in artifacts["events.txt"].splitlines()
+        )
+
+    def test_070o_v08_no_dump_after_session(self):
+        """v-08: session teardown cannot trigger a post-test dump."""
+        _, text, _, _ = self._run_child(
+            "def test_fast():\n    pass\n",
+            extra=(
+                "motor_conftest._WATCHDOG_CEILING_FACTOR = 4\n"
+                "def pytest_sessionfinish(session, exitstatus):\n"
+                "    import time\n"
+                "    time.sleep(6)\n"
+            ),
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "1"},
+        )
+        assert "Timeout (" not in text
+
+    def test_070o_v09_ceiling_does_not_duplicate_dump(self):
+        """v-09: a long test still produces one Python-thread dump."""
+        _, text, _, _ = self._run_child(
+            "import time\n\ndef test_slow():\n    time.sleep(6)\n",
+            extra="motor_conftest._WATCHDOG_CEILING_FACTOR = 4\n",
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "1"},
+        )
+        assert text.count("Timeout (") == 1
+        assert "Timeout (0:00:01)!" in text
+
+    def test_070o_v10_clock_capture_avoids_other_thread_calls(self):
+        """v-10: the watchdog uses its captured monotonic clock."""
+        _, text, _, _ = self._run_child(
+            "import threading, time\n\n"
+            "def test_slow(monkeypatch):\n"
+            "    calls = []\n"
+            "    real_monotonic = time.monotonic\n"
+            "    def counted_monotonic():\n"
+            "        if threading.current_thread() is not threading.main_thread():\n"
+            "            calls.append(True)\n"
+            "        return real_monotonic()\n"
+            "    monkeypatch.setattr(time, 'monotonic', counted_monotonic)\n"
+            "    time.sleep(2.5)\n"
+            "    assert not calls\n",
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "1"},
+        )
+        assert text.count("Timeout (") == 1
+
+    def test_070o_v14_failure_rearms_native_ceiling(self):
+        """v-14: a failing test re-arms the native ceiling before teardown."""
+        _, _, _, artifacts = self._run_child(
+            "def test_failure():\n    assert False\n",
+            extra=self._recorder()
+            + (
+                "def pytest_runtest_teardown(item, nextitem):\n"
+                "    del item, nextitem\n"
+                "    lines = _watchdog_events.read_text(encoding='utf-8').splitlines()\n"
+                "    main = [line for line in lines if line.endswith('|MainThread')]\n"
+                "    _last = pathlib.Path(__file__).resolve().parent / 'last-main-event.txt'\n"
+                "    _last.write_text(main[-1] if main else '', encoding='utf-8')\n"
+            ),
+            env_updates={"FAULTHANDLER_WATCHDOG_SECONDS": "1"},
+            expected_returncode=1,
+        )
+        assert artifacts["last-main-event.txt"] == "dump|10|MainThread"
