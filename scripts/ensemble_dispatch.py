@@ -1244,6 +1244,24 @@ _FILE_EXT_AFTER = re.compile(r"\.[A-Za-z0-9]")
 # generica. Ancla el TOKEN COMPLETO (^...$), no una subcadena: un secreto
 # real que por azar contuviera "WOT-" en medio no debe colarse por esto.
 _HOUSE_ID_PATTERN = re.compile(r"^(FP|FV|WOT|CTL|EXF)-[0-9]+(-[A-Za-z0-9]+)*$")
+# WOT-2026-253: tres formas: bucle exploratorio, mapeo CLAVE=nombre
+# e identificador de lote con fecha; todas casan el token ENTERO.
+# Las corta una etiqueta de credencial a la izquierda, en las tres formas.
+# Tambien las corta una palabra de _CREDENTIAL_WORDS en la CLAVE del mapeo.
+# En el lote, la palabra se busca en cualquier parte, sin distinguir mayusculas.
+# Los topes de 12 por trozo del mapeo y 10 letras o etiqueta corta del lote
+# dejan pasar nombres normales, pero no un bloque aleatorio.
+# LIMITE ACEPTADO: pasa un secreto troceado en minusculas y digitos si imita
+# una forma sin nombre de credencial; evita falsos positivos, no fuga deliberada.
+# No ensanchar estas formas sin decision del usuario.
+_LOOP_NAME_PATTERN = re.compile(r"^EXPLORATORY-[a-z0-9]+(-[a-z0-9]+)+$")
+_KEY_NAME_MAPPING_PATTERN = re.compile(
+    r"^[A-Z][A-Z0-9_]{0,15}=[a-z0-9]{1,12}(_[a-z0-9]{1,12})*$"
+)
+_BATCH_ID_PATTERN = re.compile(
+    r"^[A-Z]{2,10}[0-9]{0,6}(?:-[a-z]{1,12}){1,2}-20[0-9]{6}(?:-(?:[a-z]{1,10}|[a-z]{1,3}[0-9]{1,3}[a-z]?)){1,4}$"
+)
+_CREDENTIAL_WORDS = ("KEY", "SECRET", "TOKEN", "PASS", "PWD", "AUTH", "BEARER", "CRED")
 # WOT-2026-041q CAPA 3b: el hex puro NO PASA por _OPAQUE_TOKEN + clases.
 #
 # EL DEFECTO QUE CIERRA (medido 2026-07-27 por un bucle adversarial externo, no
@@ -1310,6 +1328,29 @@ _CREDENTIAL_LABEL = re.compile(
 _LABEL_WINDOW = 48
 
 
+def _is_house_shaped_name(token: str, left_context: str) -> bool:
+    """Indica si `token` tiene una forma nominal propia de la casa.
+
+    Before: `token` es un candidato opaco y `left_context` es la ventana
+        izquierda de contexto ya recortada.
+    During: rechaza contexto etiquetado como credencial y compara el token
+        completo contra las tres formas estrechas permitidas.
+    After: retorna True solo para una forma completa no sospechosa; no lanza.
+    """
+    if _CREDENTIAL_LABEL.search(left_context):
+        return False
+    if _LOOP_NAME_PATTERN.fullmatch(token):
+        return True
+    key_match = _KEY_NAME_MAPPING_PATTERN.fullmatch(token)
+    if key_match:
+        key = token.split("=", 1)[0].upper()
+        return not any(word in key for word in _CREDENTIAL_WORDS)
+    if _BATCH_ID_PATTERN.fullmatch(token):
+        upper_token = token.upper()
+        return not any(word in upper_token for word in _CREDENTIAL_WORDS)
+    return False
+
+
 def _shannon_bits(value: str) -> float:
     """Entropia de Shannon en bits/caracter de `value`.
 
@@ -1334,8 +1375,9 @@ def _entropy_leak(payload_text: str) -> str | None:
 
     Before: `payload_text` es el material serializado que saldria al backend.
     During: extrae tokens de >=32 chars del alfabeto base64/hex y evalua, para
-        cada uno, entropia de Shannon y diversidad de clases de caracter. Sin
-        I/O ni red.
+        cada uno, entropia de Shannon y diversidad de clases de caracter. Un
+        token opaco con forma de nombre (ruta, fichero, identificador de la
+        casa o las tres formas de WOT-2026-253) no cuenta como fuga. Sin I/O.
     After: retorna una etiqueta describiendo el hallazgo (sin FILTRAR el valor:
         el reason viaja a logs, incluirlo seria fugar el secreto que se intenta
         proteger) o None. No lanza.
@@ -1392,6 +1434,9 @@ def _entropy_leak(payload_text: str) -> str | None:
             # 2 exenciones de arriba). Misma logica que esas dos: es un
             # NOMBRE, no un valor de credencial.
             if _HOUSE_ID_PATTERN.match(token):
+                continue
+            izquierda = payload_text[max(0, hit.start() - _LABEL_WINDOW) : hit.start()]
+            if _is_house_shaped_name(token, izquierda):
                 continue
             return (
                 f"token opaco de {len(token)} chars con entropia "

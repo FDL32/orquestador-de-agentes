@@ -10417,6 +10417,167 @@ def test_066p_mutation_sin_exencion_los_3_ids_vuelven_a_bloquear(monkeypatch):
         )
 
 
+# --- WOT-2026-253: formas nominales estrechas; los literales van partidos con
+# `+` porque verify_delivery.py pasa este filtro por las lineas anadidas. ---
+@pytest.mark.parametrize(
+    "texto",
+    [
+        pytest.param("EXPLORATORY-" + "vinculo-roles-v2-20261028", id="c01a"),
+        pytest.param("EXPLORATORY-" + "relevo-supervisor-v3", id="c01b"),
+        pytest.param("BA06=" + "challenger_opencode_glm_5_2", id="c02"),
+        pytest.param("PREFIJO-palabra-" + "20260826-v-audio-batch-x7q", id="c13a"),
+        pytest.param("DISEC0401-analisis-" + "20260826-plan-v2", id="c13b"),
+    ],
+)
+def test_253_house_shaped_names_are_exempt(texto: str) -> None:
+    """Before: `texto` es una de las formas nominales permitidas.
+
+    During: evalua las dos barreras de fuga con el nombre en prosa.
+    After: ninguna barrera bloquea el nombre propio de la casa.
+    """
+    assert ed._entropy_leak(texto) is None
+    assert ed._content_leak("ver " + texto + " para contexto") is None
+
+
+@pytest.mark.parametrize(
+    "texto",
+    [
+        pytest.param(
+            "EXPLORATORY-" + "zq8wky3mtjp5" + "bhnc7vsg2fdr9luxa6oe", id="c03"
+        ),
+        pytest.param(
+            "EXPLORATORY-" + "Kj8mPz3q-Rt7vWx2b" + "-Nc5fHs9d-Ae4uYg6L",
+            id="c04a",
+        ),
+        pytest.param("BA06=" + "Kj8mPz3q_Rt7vWx2b" + "_Nc5fHs9d_Ae4uYg6L", id="c04b"),
+        pytest.param("RANDOMPREFIX-" + "vinculo-roles-v2-20261028", id="c05"),
+        pytest.param("BA06=" + "zq8wky3mtjp5" + "bhnc7vsg2fdr9luxa6oe", id="c06"),
+        pytest.param("BA06=ab_cd=" + "Kj8mPz3qRt7vWx2b" + "Nc5fHs9dAe4uYg6L", id="c07"),
+        pytest.param(
+            "sk-" + "Kj8mPz3qRt7vWx2b" + "Nc5fHs9dAe4uYg6L" + "Bq1nDw0kTz6rVy3J",
+            id="c08a",
+        ),
+        pytest.param(
+            "token: "
+            + hashlib.sha256(b"material de prueba, no es secreto real").hexdigest(),
+            id="c08b",
+        ),
+        pytest.param(
+            "API_KEY=" + "abc123def456_ghi789jkl012" + "_mno345pqr678", id="c12a"
+        ),
+        pytest.param(
+            "token: " + "EXPLORATORY-" + "vinculo-roles-v2-20261028", id="c12b"
+        ),
+        pytest.param("secret: " + "BA06=" + "challenger_opencode_glm_5_2", id="c12c"),
+        pytest.param("DiSeQwZx0401-analisis-" + "20260826-plan-v2", id="c14"),
+        pytest.param(
+            "ZQWKYMTJPBHNCVSGFDRLUXA-analisis-" + "20260826-plan-v2", id="c15"
+        ),
+        pytest.param("DISEC0401-aNaLiSiSqZ-" + "20260826-plan-v2", id="c16"),
+        pytest.param("DISEC0401-analisis-" + "qzkvjwxmbh-plan-v2", id="c17a"),
+        pytest.param("DISEC0401-analisis-" + "2026082-plan-v2-qz", id="c17b"),
+        pytest.param("DISEC0401-analisis-" + "20260826-zq8wky3mtj", id="c18"),
+        pytest.param("DISEC0401-analisis-" + "20260826-qzkvjwxmtpbhncs", id="c19"),
+        pytest.param("DISEC0401-analisis-" + "20260826-qzk-vjw-xmt-pbh-ncs", id="c20"),
+        pytest.param(
+            "DISEC0401-analisis-" + "20260826-plan-v2=" + "Kj8mPz3qRt7vWx2b", id="c21"
+        ),
+        pytest.param(
+            "Kj8mPz3qRt7vWx2b=" + "DISEC0401-analisis-" + "20260826-plan-v2", id="c22"
+        ),
+        pytest.param("DISEC0401-token-" + "20260826-plan-v2", id="c23a"),
+        pytest.param("TOKEN0401-analisis-" + "20260826-plan-v2", id="c23b"),
+        pytest.param(
+            "api_key: " + "DISEC0401-analisis-" + "20260826-plan-v2", id="c24"
+        ),
+        pytest.param(
+            "batch_run_FP-" + "20260727-privacidad-transporte-proceso-x9k2", id="c25a"
+        ),
+        pytest.param(
+            "tested_commit_sha" + "HEADa1b2c3d4e5" + "f6a7b8c9d0e1f2a3b4c5d", id="c25b"
+        ),
+    ],
+)
+def test_253_house_shaped_names_still_block_invalid_or_credential_cases(
+    texto: str,
+) -> None:
+    """Before: `texto` es un candidato invalido o marcado como credencial.
+
+    During: ejecuta la deteccion de entropia sobre cada caso negativo.
+    After: la deteccion sigue bloqueando todos los casos fuera de las formas.
+    """
+    assert ed._entropy_leak(texto) is not None
+
+
+@pytest.mark.parametrize(
+    "palabra",
+    [
+        pytest.param("KEY", id="key"),
+        pytest.param("SECRET", id="secret"),
+        pytest.param("TOKEN", id="token"),
+        pytest.param("PASS", id="pass"),
+        pytest.param("PWD", id="pwd"),
+        pytest.param("AUTH", id="auth"),
+        pytest.param("BEARER", id="bearer"),
+        pytest.param("CRED", id="cred"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("prefijo", "sufijo"),
+    [
+        pytest.param("Q1_", "=" + "challenger_opencode" + "_glm_5_2x7", id="mapeo"),
+        pytest.param("DISEC0401-", "-analisisqz-" + "20260826-plan-v2", id="lote"),
+    ],
+)
+def test_253_each_credential_word_blocks(
+    prefijo: str, sufijo: str, palabra: str
+) -> None:
+    """Before: `palabra` es una palabra de credencial en una forma nominal.
+
+    During: inserta la palabra en el mapeo o lote y compara una palabra neutra.
+    After: la palabra de credencial bloquea y la forma neutra queda exenta.
+    """
+    casing = {"Q1_": str.upper, "DISEC0401-": str.lower}[prefijo]
+    palabra_formateada = casing(palabra)
+    neutra = casing("ZONA")
+    assert ed._entropy_leak(prefijo + palabra_formateada + sufijo) is not None
+    assert ed._entropy_leak(prefijo + neutra + sufijo) is None
+
+
+@pytest.mark.parametrize(
+    ("pattern_name", "texto"),
+    [
+        pytest.param(
+            "_LOOP_NAME_PATTERN",
+            "EXPLORATORY-" + "vinculo-roles-v2-20261028",
+            id="c01a",
+        ),
+        pytest.param(
+            "_KEY_NAME_MAPPING_PATTERN",
+            "BA06=" + "challenger_opencode_glm_5_2",
+            id="c02",
+        ),
+        pytest.param(
+            "_BATCH_ID_PATTERN",
+            "DISEC0401-analisis-" + "20260826-plan-v2",
+            id="c13b",
+        ),
+    ],
+)
+def test_253_each_exemption_depends_on_its_pattern(
+    monkeypatch, pattern_name: str, texto: str
+) -> None:
+    """Before: `texto` depende de una de las tres formas nominales.
+
+    During: desactiva solo el patron asociado al caso.
+    After: el caso vuelve a bloquearse cuando falta su patron.
+    """
+    import re
+
+    monkeypatch.setattr(ed, pattern_name, re.compile(r"(?!)"))
+    assert ed._entropy_leak(texto) is not None
+
+
 # --- WOT-2026-067i: simetria emisor <-> lector en la resolucion del sha ---
 #
 # El defecto que cierran: el EMISOR (`emit-nonce`) resolvia SOLO contra el motor
