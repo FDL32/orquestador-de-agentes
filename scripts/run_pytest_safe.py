@@ -4271,24 +4271,6 @@ def parse_args() -> argparse.Namespace:
 
 SUITE_PREFLIGHT_BUDGET_SECONDS = 5.0
 
-# WOT-2026-370h: harness-only override for the fixed informative-preflight
-# budget above. Production invocations never set this env var, so the
-# default stays 5.0s unchanged; it exists so a timing-sensitive test (the
-# informative preflight's candidate execution window) can decouple from
-# machine-load variance without touching the productive constant.
-_PREFLIGHT_BUDGET_OVERRIDE_ENV = "PYTEST_SAFE_PREFLIGHT_BUDGET_S_TEST_OVERRIDE"
-
-
-def _informative_preflight_budget_seconds() -> float:
-    """Return the informative preflight's execution budget in seconds."""
-    override = os.environ.get(_PREFLIGHT_BUDGET_OVERRIDE_ENV)
-    if override:
-        try:
-            return float(override)
-        except ValueError:
-            pass
-    return SUITE_PREFLIGHT_BUDGET_SECONDS
-
 
 def _canonical_suite_gate_applies(args) -> bool:
     """Return whether the mandatory consumer gate applies to this invocation."""
@@ -4382,26 +4364,23 @@ def suite_preflight_evidence_current(report: dict[str, object]) -> tuple[bool, s
 def emit_suite_preflight_report(
     gate_report: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    """Persist gate evidence or retain the legacy informative report."""
+    """Return suite preflight evidence only when the canonical gate ran.
+
+    Before: the caller has completed the run and provides canonical gate
+        evidence when the default full-suite lane was used.
+    During: preserve gate evidence exactly, or return the fixed informative
+        sentinel without importing or executing the preflight module.
+    After: return a summary suitable for ``last-run.json``.
+    """
     if gate_report is not None:
         payload = dict(gate_report)
         payload["present"] = True
         payload["info"] = "suite preflight gate ejecutado"
         return payload
-    try:
-        from scripts.flight import suite_preflight
-
-        report = suite_preflight.run_preflight(
-            Path(PROJECT_ROOT),
-            execute=True,
-            budget_seconds=_informative_preflight_budget_seconds(),
-        )
-        payload = dict(report)
-        payload["present"] = True
-        payload["info"] = "suite preflight ejecutado"
-        return payload
-    except Exception as exc:
-        return {"present": False, "info": f"suite preflight no verificable: {exc}"}
+    return {
+        "present": False,
+        "info": "suite preflight no ejecutado: solo corre como puerta de la suite canonica; candidatos: python scripts/flight/suite_preflight.py --preflight --no-run",
+    }
 
 
 def resolve_focal_args(raw_args: list[str]) -> tuple[list[str], str | None]:

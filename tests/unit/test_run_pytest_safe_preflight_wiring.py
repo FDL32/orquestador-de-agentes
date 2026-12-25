@@ -129,112 +129,90 @@ def _prepare_main(
     return runtime / "last-run.json"
 
 
-def test_e01_preflight_red_never_changes_pytest_exit_code(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("argv", "dry_run"),
+    [
+        (
+            ["--level", "unit", "--", "tests/unit/test_run_pytest_safe.py"],
+            False,
+        ),
+        (["--level", "unit", "--dry-run"], True),
+        (["--level", "all", "--", "tests/unit/test_run_pytest_safe.py"], False),
+        (["--level", "all", "--dry-run"], True),
+    ],
+)
+def test_370o_o01_without_gate_never_runs_preflight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    dry_run: bool,
 ) -> None:
-    """A red preflight payload is informational while pytest remains authoritative."""
-    active = _load_runner_module("run_pytest_safe_wot_370e_e01_active")
-    last_run = _prepare_main(active, tmp_path / "active", monkeypatch, dry_run=False)
-    monkeypatch.setattr(
-        active,
-        "emit_suite_preflight_report",
-        lambda: {
-            "present": True,
-            "execution": {"status": "red", "first_red": {"candidate": "tests/test.py"}},
-            "returncode": 1,
-        },
-    )
-    monkeypatch.setattr(active, "stream_pytest", lambda command: (0, [], [], False))
-    monkeypatch.setattr(active, "parse_run_metrics", lambda text: {})
-    monkeypatch.setattr(
-        active,
-        "_parse_junit_report",
-        lambda *args, **kwargs: {
-            "failed_test_ids": [],
-            "error_test_ids": [],
-            "failure_details": {},
-            "enumeration_status": "complete",
-        },
-    )
-    monkeypatch.setattr(active, "_read_last_run_log_text", lambda: "1 passed")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "run_pytest_safe.py",
-            "--level",
-            "unit",
-            "--",
-            "tests/unit/test_run_pytest_safe.py",
-        ],
-    )
-    active_code = active.main()
-
-    inactive = _load_runner_module("run_pytest_safe_wot_370e_e01_inactive")
-    _prepare_main(inactive, tmp_path / "inactive", monkeypatch, dry_run=False)
-    monkeypatch.setattr(inactive, "emit_suite_preflight_report", lambda: None)
-    monkeypatch.setattr(inactive, "stream_pytest", lambda command: (0, [], [], False))
-    monkeypatch.setattr(inactive, "parse_run_metrics", lambda text: {})
-    monkeypatch.setattr(
-        inactive,
-        "_parse_junit_report",
-        lambda *args, **kwargs: {
-            "failed_test_ids": [],
-            "error_test_ids": [],
-            "failure_details": {},
-            "enumeration_status": "complete",
-        },
-    )
-    monkeypatch.setattr(inactive, "_read_last_run_log_text", lambda: "1 passed")
-    inactive_code = inactive.main()
-
-    assert active_code == inactive_code == 0
-    assert (
-        json.loads(last_run.read_text(encoding="utf-8"))["suite_preflight"][
-            "execution"
-        ]["status"]
-        == "red"
-    )
-
-
-def test_e03_preflight_runs_between_lock_acquire_and_release(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The preflight call is inside the intra-checkout lock window."""
-    module = _load_runner_module("run_pytest_safe_wot_370e_e03")
+    """Non-gate runs keep both locks and never invoke informative preflight."""
+    module = _load_runner_module("run_pytest_safe_wot_370o_o01")
     events: list[str] = []
-    _prepare_main(module, tmp_path, monkeypatch, events)
-    monkeypatch.setattr(
-        module,
-        "emit_suite_preflight_report",
-        lambda: events.append("preflight") or {"present": True},
+    root = tmp_path / ("case-" + ("dry" if dry_run else "run"))
+    last_run = _prepare_main(module, root, monkeypatch, events, dry_run=dry_run)
+    cross_lock = (
+        None,
+        SimpleNamespace(
+            acquired=True,
+            holder=None,
+            relevo_holder=None,
+            forced_relevo_override=None,
+        ),
     )
-    module.main()
-    assert events == ["acquire_lock", "preflight", "release_lock"]
 
+    def _acquire_cross(**kwargs):
+        events.append("acquire_cross_worktree")
+        return cross_lock
 
-def test_e04_preflight_failure_returns_payload_and_still_releases_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Import or execution failures degrade to payload telemetry and teardown."""
-    module = _load_runner_module("run_pytest_safe_wot_370e_e04")
-    events: list[str] = []
-    _prepare_main(module, tmp_path, monkeypatch, events)
+    def _release_cross() -> None:
+        events.append("release_cross_worktree")
+
+    monkeypatch.setattr(module, "ensure_cross_worktree_slot", _acquire_cross)
+    monkeypatch.setattr(module, "release_cross_worktree_lock", _release_cross)
     import scripts.flight.suite_preflight as suite_preflight
 
-    def _raise(*args, **kwargs):
-        raise RuntimeError("boom")
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
-    monkeypatch.setattr(suite_preflight, "run_preflight", _raise)
-    module.main()
-    assert events == ["acquire_lock", "release_lock"]
-    summary = json.loads(
-        (tmp_path / ".agent" / "runtime" / "pytest-safe" / "last-run.json").read_text(
-            encoding="utf-8"
+    def _run_preflight(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"verdict": "GREEN"}
+
+    monkeypatch.setattr(suite_preflight, "run_preflight", _run_preflight)
+    if not dry_run:
+        monkeypatch.setattr(module, "stream_pytest", lambda command: (0, [], [], False))
+        monkeypatch.setattr(module, "parse_run_metrics", lambda text: {})
+        monkeypatch.setattr(
+            module,
+            "_parse_junit_report",
+            lambda *args, **kwargs: {
+                "failed_test_ids": [],
+                "error_test_ids": [],
+                "failure_details": {},
+                "enumeration_status": "complete",
+            },
         )
-    )
-    assert summary["suite_preflight"]["present"] is False
-    assert "boom" in summary["suite_preflight"]["info"]
+        monkeypatch.setattr(module, "_read_last_run_log_text", lambda: "1 passed")
+    if argv[1] == "all":
+        monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", *argv])
+
+    rc = module.main()
+
+    assert rc == 0
+    assert events == [
+        "acquire_cross_worktree",
+        "acquire_lock",
+        "release_lock",
+        "release_cross_worktree",
+    ]
+    assert calls == []
+    summary = json.loads(last_run.read_text(encoding="utf-8"))
+    assert summary["suite_preflight"] == {
+        "present": False,
+        "info": "suite preflight no ejecutado: solo corre como puerta de la suite canonica; candidatos: python scripts/flight/suite_preflight.py --preflight --no-run",
+    }
 
 
 def test_default_behavior_is_identical_except_for_additive_preflight_summary(
@@ -272,18 +250,24 @@ def test_default_behavior_is_identical_except_for_additive_preflight_summary(
     }
 
 
-def test_e05_real_runner_persists_mutant_preflight_result(tmp_path: Path) -> None:
-    """A real runner subset execution persists a seeded imported-module mutant."""
+def _make_real_fixture(
+    tmp_path: Path, *, writes_marker: bool = False
+) -> tuple[Path, Path]:
+    """Create the isolated Git fixture used by the real-run checks."""
     repo = tmp_path / "fixture"
     (repo / "src").mkdir(parents=True)
     (repo / "tests").mkdir()
     (repo / "src" / "calc.py").write_text(
         "def add(a, b):\n    return a + b\n", encoding="utf-8"
     )
-    (repo / "tests" / "test_calc.py").write_text(
-        "from src import calc\n\n\ndef test_add():\n    assert calc.add(2, 2) == 4\n",
-        encoding="utf-8",
+    marker = repo / "imported.marker"
+    test_source = ""
+    if writes_marker:
+        test_source += f'from pathlib import Path\nPath({str(marker)!r}).write_text("imported", encoding="utf-8")\n\n'
+    test_source += (
+        "from src import calc\n\n\ndef test_add():\n    assert calc.add(2, 2) == 4\n"
     )
+    (repo / "tests" / "test_calc.py").write_text(test_source, encoding="utf-8")
     _git(repo, "init", "-q")
     _git(repo, "config", "user.email", "test@example.invalid")
     _git(repo, "config", "user.name", "test")
@@ -296,15 +280,15 @@ def test_e05_real_runner_persists_mutant_preflight_result(tmp_path: Path) -> Non
     )
     _git(repo, "add", "src/calc.py")
     _git(repo, "commit", "-q", "-m", "seed mutant")
+    return repo, marker
+
+
+def test_370o_o02_real_run_leaves_no_informative_trace(tmp_path: Path) -> None:
+    """A real subset run keeps pytest's failure and leaves no preflight trace."""
+    repo, _ = _make_real_fixture(tmp_path)
 
     env = os.environ.copy()
     env["AGENT_PROJECT_ROOT"] = str(repo)
-    # WOT-2026-370h: decouple from the fixed 5s informative-preflight budget
-    # (run_pytest_safe.py SUITE_PREFLIGHT_BUDGET_SECONDS) so a loaded machine
-    # cannot turn the expected "red" execution into "timeout" (observed in
-    # the 2026-12-14T07:30Z canonical run). This overrides only this
-    # subprocess's env, never the productive default.
-    env["PYTEST_SAFE_PREFLIGHT_BUDGET_S_TEST_OVERRIDE"] = "60"
     result = subprocess.run(
         [
             sys.executable,
@@ -325,8 +309,78 @@ def test_e05_real_runner_persists_mutant_preflight_result(tmp_path: Path) -> Non
     last_run = repo / ".agent" / "runtime" / "pytest-safe" / "last-run.json"
     assert result.returncode == 1, result.stdout + result.stderr
     summary = json.loads(last_run.read_text(encoding="utf-8"))
-    assert summary["suite_preflight"]["execution"]["status"] == "red"
-    assert (
-        summary["suite_preflight"]["execution"]["first_red"]["candidate"]
-        == "tests/test_calc.py"
+    assert summary["suite_preflight"]["present"] is False
+    assert not (
+        repo / ".agent" / "runtime" / "pytest-safe" / "last-preflight.json"
+    ).exists()
+
+
+def test_370o_o03_real_dry_run_collects_nothing(tmp_path: Path) -> None:
+    """A real dry run does not import the selected test module."""
+    repo, marker = _make_real_fixture(tmp_path, writes_marker=True)
+    env = os.environ.copy()
+    env["AGENT_PROJECT_ROOT"] = str(repo)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(RUNNER_PATH),
+            "--level",
+            "unit",
+            "--wait-lock",
+            "60",
+            "--dry-run",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not marker.exists()
+
+
+def test_370o_o04_gate_report_is_persisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A canonical gate report is persisted with the additive gate fields."""
+    module = _load_runner_module("run_pytest_safe_wot_370o_o04")
+    root = tmp_path / "gate-root"
+    last_run = _prepare_main(module, root, monkeypatch, dry_run=False)
+    gate = {
+        "is_gate": True,
+        "blocked": False,
+        "head": "abc123",
+        "verdict": "PARCIAL",
+        "blocking_reasons": [],
+        "execution": {"status": "green"},
+    }
+    monkeypatch.setattr(module, "run_suite_preflight_gate", lambda: dict(gate))
+    monkeypatch.setattr(
+        module, "suite_preflight_evidence_current", lambda report: (True, "ok")
+    )
+    monkeypatch.setattr(module, "stream_pytest", lambda command: (0, [], [], False))
+    monkeypatch.setattr(module, "parse_run_metrics", lambda text: {})
+    monkeypatch.setattr(
+        module,
+        "_parse_junit_report",
+        lambda *args, **kwargs: {
+            "failed_test_ids": [],
+            "error_test_ids": [],
+            "failure_details": {},
+            "enumeration_status": "complete",
+        },
+    )
+    monkeypatch.setattr(module, "_read_last_run_log_text", lambda: "1 passed")
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    monkeypatch.setattr(sys, "argv", ["run_pytest_safe.py", "--level", "all"])
+
+    rc = module.main()
+
+    assert rc == 0
+    summary = json.loads(last_run.read_text(encoding="utf-8"))
+    assert summary["suite_preflight"] == {
+        **gate,
+        "present": True,
+        "info": "suite preflight gate ejecutado",
+    }
