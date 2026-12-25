@@ -852,6 +852,80 @@ def _live_transfer_sessions(data, outgoing):
     ]
 
 
+_TRASPASO_ROLES = {"IM": "implantacion", "TR": "triaje"}
+
+
+def _transfer_code_reason(item, outgoing, incoming):
+    """Determina por que un codigo no puede participar en el traspaso.
+
+    Before: ``item`` es la fila encontrada o ``None`` y los coordinadores son
+        los codigos de salida y entrada solicitados.
+    During: comprueba identidad, rol, actividad y relacion de coordinacion en
+        el orden canonico sin mutar la fila.
+    After: retorna el texto de la primera razon aplicable o ``None`` si la fila
+        es un candidato valido.
+    """
+    if item is None:
+        return "no existe"
+    role = item.get("role")
+    if role not in _TRASPASO_ROLES.values():
+        return f"no es IM ni TR (role={role})"
+    status = item.get("status")
+    if not _IS_ACTIVA(status):
+        return f"no esta viva (status={status})"
+    reporta_a = item.get("reporta_a")
+    if reporta_a == incoming:
+        return f"ya esta traspasada a {incoming}"
+    if reporta_a != outgoing:
+        if reporta_a is None:
+            return "no tiene reporta_a"
+        return f"reporta a {reporta_a}"
+    return None
+
+
+def _select_transfer_sessions(data, outgoing, incoming, puestos=None, codigos=None):
+    """Selecciona las filas vivas que se pueden traspasar.
+
+    Before: ``data`` es un registry validado y los filtros contienen puestos o
+        codigos del traspaso solicitado.
+    During: valida todos los codigos pedidos y filtra por rol, estado y
+        coordinador saliente sin mutar el registry.
+    After: retorna las filas seleccionadas en el orden del registry o eleva un
+        unico ``RegistryError`` rc 2 con todos los codigos invalidos.
+    """
+    if puestos is None and codigos is None:
+        return _live_transfer_sessions(data, outgoing)
+
+    if codigos is not None:
+        counts = {code: codigos.count(code) for code in set(codigos)}
+        invalid = []
+        for code in dict.fromkeys(codigos):
+            reasons = []
+            if counts[code] > 1:
+                reasons.append("repetido")
+            item = _find_session(data, code)
+            reason = _transfer_code_reason(item, outgoing, incoming)
+            if reason is not None:
+                reasons.append(reason)
+            if reasons:
+                invalid.append((code, ", ".join(reasons)))
+        if invalid:
+            raise RegistryError(
+                "codigos invalidos: "
+                + "; ".join(f"{code}: {reason}" for code, reason in invalid),
+                RC_INVALID,
+            )
+        requested = set(codigos)
+        return [item for item in data["sessions"] if item.get("code") in requested]
+
+    roles = {_TRASPASO_ROLES[puesto] for puesto in puestos}
+    return [
+        item
+        for item in _live_transfer_sessions(data, outgoing)
+        if item.get("role") in roles
+    ]
+
+
 def _reject_live_reporta_a(item, changes):
     """Reject ``asiento --reporta-a`` when the row is a live IM/TR.
 
@@ -2183,14 +2257,15 @@ def _finish_relevo(paths):
 
 
 def _handle_traspaso(args, forced_suite_override=None):
-    """Inventory or atomically reassign live IM/TR rows between coordinators.
+    """Inventory or atomically reassign selected live IM/TR rows.
 
     Before: ``args`` names two distinct CO codes, a registry, and audit
         metadata; apply mode also supplies a roster that can pass the common
         operational gate.
-    During: select only canonical live IM/TR rows reporting to ``--de``. A
-        dry-run prints a tabular inventory; apply mutates every selected row in
-        one registry write and emits one registry ledger line per row.
+    During: select canonical live IM/TR rows reporting to ``--de``, optionally
+        filtered by puesto or codigo. A dry-run prints a tabular inventory;
+        apply mutates every selected row in one registry write and emits one
+        registry ledger line per row.
         Exempt sessions are marked in their transfer detail.
     After: dry-run leaves every byte untouched; apply stores ``--a`` as a CO
         code (never a threadId), preserving settled and foreign rows.
@@ -2208,7 +2283,9 @@ def _handle_traspaso(args, forced_suite_override=None):
         )
     path = Path(args.registry)
     data = _read_registry(path)
-    candidates = _live_transfer_sessions(data, args.de)
+    candidates = _select_transfer_sessions(
+        data, args.de, args.a, args.puesto, args.codigo
+    )
     aviso_states = _traspaso_aviso_states(
         candidates,
         args.a,
@@ -2234,13 +2311,17 @@ def _handle_traspaso(args, forced_suite_override=None):
             print("\t".join(row))
         return RC_OK
     if not candidates:
-        print("traspaso: no hay IM/TR vivas que reporten a " + args.de)
+        puestos = set(args.puesto or ())
+        label = next(iter(puestos)) if puestos in ({"IM"}, {"TR"}) else "IM/TR"
+        print(f"traspaso: no hay {label} vivas que reporten a {args.de}")
         return RC_OK
 
     details = []
 
     def mutate(registry):
-        current = _live_transfer_sessions(registry, args.de)
+        current = _select_transfer_sessions(
+            registry, args.de, args.a, args.puesto, args.codigo
+        )
         for item in current:
             code = item["code"]
             item["reporta_a"] = args.a
@@ -2582,6 +2663,20 @@ def _parser():
     traspaso = _add_common(commands.add_parser("traspaso"))
     traspaso.add_argument("--de", required=True)
     traspaso.add_argument("--a", required=True)
+    selector = traspaso.add_mutually_exclusive_group()
+    selector.add_argument(
+        "--puesto",
+        action="append",
+        choices=("IM", "TR"),
+        default=None,
+        help="filtra por puesto IM o TR",
+    )
+    selector.add_argument(
+        "--codigo",
+        action="append",
+        default=None,
+        help="selecciona codigos concretos",
+    )
     traspaso.add_argument("--comms-ledger", default=None)
     traspaso.add_argument("--sin-aviso", action="append", default=[])
     nota = _add_common(commands.add_parser("nota"))

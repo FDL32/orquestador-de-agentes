@@ -6776,6 +6776,7 @@ def test_530a_t05_dry_run_is_unchanged(tmp_path):
         "traspaso-TR-LIVE-CO-B\tEXENTO\n"
     )
     assert registry.read_bytes() == before
+
     assert not changes.exists()
 
 
@@ -7838,3 +7839,735 @@ def test_200b_g08_alta_usa_modelos_congelados_en_panel_y_opciones(tmp_path):
             agents_json=agents_path,
             skip_reason="gate",
         )
+
+
+def _transfer_snapshot(registry, ledger):
+    """Toma una foto byte a byte del registry y del ledger."""
+    return (
+        registry.read_bytes(),
+        ledger.exists(),
+        ledger.read_bytes() if ledger.exists() else None,
+    )
+
+
+def _transfer_rows_with_extra():
+    """Construye las filas base con una IM y una TR vivas adicionales."""
+    rows = _transfer_fixture_sessions()
+    return [
+        rows[0],
+        {
+            "code": "IM-EXTRA",
+            "role": "implantacion",
+            "threadId": "thread-im-extra",
+            "started": "2026-11-20T10:04:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-A",
+        },
+        rows[1],
+        {
+            "code": "TR-EXTRA",
+            "role": "triaje",
+            "threadId": "thread-tr-extra",
+            "started": "2026-11-20T10:05:00+00:00",
+            "status": "ACTIVA",
+            "reporta_a": "CO-A",
+        },
+        rows[2],
+        rows[3],
+    ]
+
+
+def _transfer_cli_args():
+    """Devuelve los argumentos comunes de una prueba de traspaso."""
+    return (
+        "traspaso",
+        "--de",
+        "CO-A",
+        "--a",
+        "CO-B",
+        "--by",
+        "tester",
+        "--reason",
+        "handoff",
+    )
+
+
+def _transfer_apply_details(ledger):
+    """Extrae el detalle ordenado de un ledger de cambios."""
+    return [json.loads(line)["detail"] for line in ledger.read_text().splitlines()]
+
+
+def test_226j_c02_puesto_im_moves_only_im(tmp_path):
+    """C02: el puesto IM limita la mutacion a IM."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, [rows[0], rows[1]])
+    result = run_cli(
+        registry,
+        *_transfer_cli_args(),
+        "--puesto",
+        "IM",
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _transfer_apply_details(ledger) == [
+        "code=IM-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LIVE-CO-B",
+        "code=IM-EXTRA reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-EXTRA-CO-B",
+    ]
+    current = json.loads(registry.read_text())["sessions"]
+    assert [row.get("reporta_a") for row in current] == [
+        "CO-B",
+        "CO-B",
+        "CO-A",
+        "CO-A",
+        "CO-A",
+        "CO-X",
+    ]
+
+
+def test_226j_c03_puesto_tr_moves_only_tr(tmp_path):
+    """C03: el puesto TR limita la mutacion a TR."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, [rows[2], rows[3]])
+    result = run_cli(
+        registry,
+        *_transfer_cli_args(),
+        "--puesto",
+        "TR",
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _transfer_apply_details(ledger) == [
+        "code=TR-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-LIVE-CO-B",
+        "code=TR-EXTRA reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-EXTRA-CO-B",
+    ]
+    current = json.loads(registry.read_text())["sessions"]
+    assert [row.get("reporta_a") for row in current] == [
+        "CO-A",
+        "CO-A",
+        "CO-B",
+        "CO-B",
+        "CO-A",
+        "CO-X",
+    ]
+
+
+def test_226j_c04_both_puestos_equal_no_selector(tmp_path):
+    """C04: ambos puestos reproducen exactamente el modo historico."""
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    rows = _transfer_rows_with_extra()
+    outputs = []
+    sessions = []
+    for folder, args in ((left, ("--puesto", "IM", "--puesto", "TR")), (right, ())):
+        registry = folder / "registry.json"
+        ledger = folder / "changes.jsonl"
+        comms = folder / "comms.jsonl"
+        write_registry(registry, rows)
+        _write_transfer_comms_ledger(comms, rows)
+        result = run_cli(
+            registry,
+            *_transfer_cli_args(),
+            *args,
+            "--apply",
+            ledger=ledger,
+            comms_ledger=comms,
+        )
+        assert result.returncode == 0, result.stderr
+        outputs.append(_transfer_apply_details(ledger))
+        sessions.append(json.loads(registry.read_text())["sessions"])
+    assert outputs[0] == outputs[1]
+    assert sessions[0] == sessions[1]
+    rows_no_live = [
+        row
+        for row in rows
+        if row["code"] not in {"IM-LIVE", "TR-LIVE", "IM-EXTRA", "TR-EXTRA"}
+    ]
+    for folder, args in ((left, ("--puesto", "IM", "--puesto", "TR")), (right, ())):
+        registry = folder / "empty.json"
+        write_registry(registry, rows_no_live)
+        result = run_cli(registry, *_transfer_cli_args(), *args, "--apply")
+        assert result.returncode == 0
+        assert result.stdout == "traspaso: no hay IM/TR vivas que reporten a CO-A\n"
+
+
+def test_226j_c05_puesto_filters_by_role_not_code_prefix(tmp_path):
+    """C05: el filtro usa role y no el prefijo del codigo."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = [
+        {
+            "code": "TR-RARA",
+            "role": "implantacion",
+            "threadId": "t1",
+            "status": "ACTIVA",
+            "reporta_a": "CO-A",
+        },
+        {
+            "code": "IM-RARA",
+            "role": "triaje",
+            "threadId": "t2",
+            "status": "ACTIVA",
+            "reporta_a": "CO-A",
+        },
+    ]
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, rows)
+    result = run_cli(
+        registry,
+        *_transfer_cli_args(),
+        "--puesto",
+        "IM",
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _transfer_apply_details(ledger) == [
+        "code=TR-RARA reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-RARA-CO-B"
+    ]
+    assert [
+        row["reporta_a"] for row in json.loads(registry.read_text())["sessions"]
+    ] == ["CO-B", "CO-A"]
+
+
+@pytest.mark.parametrize(
+    "selector", [("--puesto", "IM"), ("--codigo", "TR-EXTRA", "--codigo", "IM-EXTRA")]
+)
+def test_226j_c06_dry_run_lists_only_selection(tmp_path, selector):
+    """C06: el ensayo lista solo la seleccion en orden del registry."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "registry_changes.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    before = _transfer_snapshot(registry, ledger)
+    result = run_cli(registry, *_transfer_cli_args(), *selector)
+    assert result.returncode == 0, result.stderr
+    expected = "codigo\tthreadId\treporta_a\tstatus\tmensaje_id\n"
+    if selector[0] == "--puesto":
+        expected += "IM-LIVE\tthread-im-live\tCO-A\tACTIVA (trabajando)\ttraspaso-IM-LIVE-CO-B\nIM-EXTRA\tthread-im-extra\tCO-A\tACTIVA\ttraspaso-IM-EXTRA-CO-B\n"
+    else:
+        expected += "IM-EXTRA\tthread-im-extra\tCO-A\tACTIVA\ttraspaso-IM-EXTRA-CO-B\nTR-EXTRA\tthread-tr-extra\tCO-A\tACTIVA\ttraspaso-TR-EXTRA-CO-B\n"
+    assert result.stdout == expected
+    assert _transfer_snapshot(registry, ledger) == before
+
+
+def test_226j_c07_codigo_moves_only_requested(tmp_path):
+    """C07: codigo mueve solo los codigos pedidos."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, [rows[0], rows[3]])
+    result = run_cli(
+        registry,
+        *_transfer_cli_args(),
+        "--codigo",
+        "TR-EXTRA",
+        "--codigo",
+        "IM-LIVE",
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+    )
+    assert result.returncode == 0, result.stderr
+    assert _transfer_apply_details(ledger) == [
+        "code=IM-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LIVE-CO-B",
+        "code=TR-EXTRA reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-EXTRA-CO-B",
+    ]
+    assert [
+        row["reporta_a"] for row in json.loads(registry.read_text())["sessions"]
+    ] == ["CO-B", "CO-A", "CO-A", "CO-B", "CO-A", "CO-X"]
+
+
+@pytest.mark.parametrize(
+    "bad_kind", ["missing", "role", "settled", "other", "already", "missing_reporta"]
+)
+@pytest.mark.parametrize("apply", [False, True])
+def test_226j_c08_each_bad_code_is_rejected_with_reason(tmp_path, bad_kind, apply):
+    """C08: cada razon de codigo invalido bloquea el traspaso."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    codes = {
+        "missing": "NO-EXISTE",
+        "role": "CO-ROLE",
+        "settled": "IM-SETTLED",
+        "other": "IM-OTHER",
+        "already": "IM-ALREADY",
+        "missing_reporta": "IM-NO-REPORTA",
+    }
+    reasons = {
+        "missing": "no existe",
+        "role": "role=orquestadora",
+        "settled": "status=ASENTADA",
+        "other": "reporta a CO-X",
+        "already": "ya esta traspasada a CO-B",
+        "missing_reporta": "no tiene reporta_a",
+    }
+    if bad_kind == "role":
+        rows.append(
+            {
+                "code": codes[bad_kind],
+                "role": "orquestadora",
+                "threadId": "t-role",
+                "status": "ACTIVA",
+                "reporta_a": "CO-A",
+            }
+        )
+    elif bad_kind == "already":
+        rows.append(
+            {
+                "code": codes[bad_kind],
+                "role": "implantacion",
+                "threadId": "t-already",
+                "status": "ACTIVA",
+                "reporta_a": "CO-B",
+            }
+        )
+    elif bad_kind == "missing_reporta":
+        rows.append(
+            {
+                "code": codes[bad_kind],
+                "role": "implantacion",
+                "threadId": "t-no-reporta",
+                "status": "ACTIVA",
+            }
+        )
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, rows)
+    ledger.write_text('{"detail":"previous"}\n', encoding="utf-8")
+    before = _transfer_snapshot(registry, ledger)
+    args = [*_transfer_cli_args(), "--codigo", codes[bad_kind]]
+    if apply:
+        args.append("--apply")
+    result = run_cli(registry, *args, ledger=ledger, comms_ledger=comms)
+    assert result.returncode == 2
+    assert codes[bad_kind] in result.stderr and reasons[bad_kind] in result.stderr
+    assert _transfer_snapshot(registry, ledger) == before
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_226j_c09_error_names_every_bad_code(tmp_path, apply):
+    """C09: un solo error enumera todos los codigos malos."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, rows)
+    ledger.write_text('{"detail":"previous"}\n', encoding="utf-8")
+    before = _transfer_snapshot(registry, ledger)
+    args = [*_transfer_cli_args(), "--codigo", "IM-SETTLED", "--codigo", "NO-EXISTE"]
+    if apply:
+        args.append("--apply")
+    result = run_cli(registry, *args, ledger=ledger, comms_ledger=comms)
+    assert result.returncode == 2
+    assert "IM-SETTLED" in result.stderr and "status=ASENTADA" in result.stderr
+    assert "NO-EXISTE" in result.stderr and "no existe" in result.stderr
+    assert _transfer_snapshot(registry, ledger) == before
+
+
+def test_226j_c10_one_bad_code_blocks_the_good_one(tmp_path):
+    """C10: un codigo malo impide mover el bueno."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, rows)
+    ledger.write_text('{"detail":"previous"}\n', encoding="utf-8")
+    before = _transfer_snapshot(registry, ledger)
+    result = run_cli(
+        registry,
+        *_transfer_cli_args(),
+        "--codigo",
+        "IM-LIVE",
+        "--codigo",
+        "NO-EXISTE",
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+    )
+    assert result.returncode == 2 and "NO-EXISTE" in result.stderr
+    assert _transfer_snapshot(registry, ledger) == before
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("repeat_count", [2, 3])
+def test_226j_c11_repeated_code_is_rejected(tmp_path, apply, repeat_count):
+    """C11: repetir un codigo es un error explicito."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, rows)
+    ledger.write_text('{"detail":"previous"}\n', encoding="utf-8")
+    before = _transfer_snapshot(registry, ledger)
+    args = [*_transfer_cli_args()]
+    for _ in range(repeat_count):
+        args.extend(("--codigo", "IM-LIVE"))
+    if apply:
+        args.append("--apply")
+    result = run_cli(registry, *args, ledger=ledger, comms_ledger=comms)
+    assert (
+        result.returncode == 2
+        and "IM-LIVE" in result.stderr
+        and result.stderr.count("repetido") == 1
+    )
+    assert _transfer_snapshot(registry, ledger) == before
+
+
+def test_226j_c12_codigo_and_puesto_are_exclusive(tmp_path):
+    """C12: codigo y puesto no pueden combinarse."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, rows)
+    ledger.write_text('{"detail":"previous"}\n', encoding="utf-8")
+    before = _transfer_snapshot(registry, ledger)
+    result = run_cli(
+        registry,
+        *_transfer_cli_args(),
+        "--codigo",
+        "IM-LIVE",
+        "--puesto",
+        "IM",
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+    )
+    assert result.returncode == 2 and "not allowed with argument" in result.stderr
+    assert _transfer_snapshot(registry, ledger) == before
+
+
+@pytest.mark.parametrize("puesto", ["CO", "im"])
+def test_226j_c13_puesto_rejects_other_values(tmp_path, puesto):
+    """C13: puesto solo admite IM y TR."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, rows)
+    ledger.write_text('{"detail":"previous"}\n', encoding="utf-8")
+    before = _transfer_snapshot(registry, ledger)
+    result = run_cli(
+        registry,
+        *_transfer_cli_args(),
+        "--puesto",
+        puesto,
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+    )
+    assert result.returncode == 2 and "invalid choice" in result.stderr
+    assert _transfer_snapshot(registry, ledger) == before
+
+
+def test_226j_c14_new_row_is_not_moved_with_codigo(tmp_path, monkeypatch):
+    """C14: una fila aparecida tarde no entra en codigo."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    roster = tmp_path / "roster.json"
+    write_registry(registry, _transfer_fixture_sessions())
+    write_roster(roster)
+    _write_transfer_comms_ledger(comms, _transfer_fixture_sessions())
+    real_states = _REGISTRY_OPS_MODULE._traspaso_aviso_states
+    added = {"done": False}
+
+    def wrapped_states(*args, **kwargs):
+        states = real_states(*args, **kwargs)
+        if not added["done"]:
+            data = json.loads(registry.read_text())
+            data["sessions"] += [
+                {
+                    "code": "IM-LATE",
+                    "role": "implantacion",
+                    "threadId": "thread-im-late",
+                    "status": "ACTIVA",
+                    "reporta_a": "CO-A",
+                },
+                {
+                    "code": "TR-LATE",
+                    "role": "triaje",
+                    "threadId": "thread-tr-late",
+                    "status": "ACTIVA",
+                    "reporta_a": "CO-A",
+                },
+            ]
+            write_registry(registry, data["sessions"])
+            added["done"] = True
+        return states
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_traspaso_aviso_states", wrapped_states)
+    result = _REGISTRY_OPS_MODULE.main(
+        [
+            *_transfer_cli_args(),
+            "--codigo",
+            "IM-LIVE",
+            "--codigo",
+            "TR-LIVE",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--comms-ledger",
+            str(comms),
+            "--roster",
+            str(roster),
+            "--apply",
+        ]
+    )
+    assert result == 0
+    current = {
+        row["code"]: row["reporta_a"]
+        for row in json.loads(registry.read_text())["sessions"]
+    }
+    assert current["IM-LIVE"] == "CO-B" and current["TR-LIVE"] == "CO-B"
+    assert current["IM-LATE"] == "CO-A" and current["TR-LATE"] == "CO-A"
+    assert _transfer_apply_details(ledger) == [
+        "code=IM-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LIVE-CO-B",
+        "code=TR-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-TR-LIVE-CO-B",
+    ]
+
+
+def test_226j_c15_code_that_stops_qualifying_moves_none(tmp_path, monkeypatch):
+    """C15: una perdida de elegibilidad bloquea toda la mutacion."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    roster = tmp_path / "roster.json"
+    rows = _transfer_fixture_sessions()
+    write_registry(registry, rows)
+    write_roster(roster)
+    _write_transfer_comms_ledger(comms, rows)
+    ledger.write_text('{"detail":"previous"}\n', encoding="utf-8")
+    ledger_before = ledger.read_bytes()
+    real_states = _REGISTRY_OPS_MODULE._traspaso_aviso_states
+    before = {"value": None}
+
+    def wrapped_states(*args, **kwargs):
+        states = real_states(*args, **kwargs)
+        data = json.loads(registry.read_text())
+        if before["value"] is None:
+            data["sessions"][1]["status"] = "ASENTADA"
+            write_registry(registry, data["sessions"])
+            before["value"] = registry.read_bytes()
+        return states
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_traspaso_aviso_states", wrapped_states)
+    result = _REGISTRY_OPS_MODULE.main(
+        [
+            *_transfer_cli_args(),
+            "--codigo",
+            "IM-LIVE",
+            "--codigo",
+            "TR-LIVE",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--comms-ledger",
+            str(comms),
+            "--roster",
+            str(roster),
+            "--apply",
+        ]
+    )
+    assert result == 2
+    assert registry.read_bytes() == before["value"]
+    assert ledger.read_bytes() == ledger_before
+
+
+def test_226j_c16_new_row_of_the_puesto_moves_and_the_other_does_not(
+    tmp_path, monkeypatch
+):
+    """C16: puesto incluye una fila nueva de su rol y excluye la otra."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    roster = tmp_path / "roster.json"
+    rows = _transfer_fixture_sessions()
+    write_registry(registry, rows)
+    write_roster(roster)
+    _write_transfer_comms_ledger(comms, rows)
+    real_states = _REGISTRY_OPS_MODULE._traspaso_aviso_states
+    added = {"done": False}
+
+    def wrapped_states(*args, **kwargs):
+        states = real_states(*args, **kwargs)
+        if not added["done"]:
+            data = json.loads(registry.read_text())
+            data["sessions"] += [
+                {
+                    "code": "IM-LATE",
+                    "role": "implantacion",
+                    "threadId": "thread-im-late",
+                    "status": "ACTIVA",
+                    "reporta_a": "CO-A",
+                },
+                {
+                    "code": "TR-LATE",
+                    "role": "triaje",
+                    "threadId": "thread-tr-late",
+                    "status": "ACTIVA",
+                    "reporta_a": "CO-A",
+                },
+            ]
+            write_registry(registry, data["sessions"])
+            added["done"] = True
+        return states
+
+    monkeypatch.setattr(_REGISTRY_OPS_MODULE, "_traspaso_aviso_states", wrapped_states)
+    result = _REGISTRY_OPS_MODULE.main(
+        [
+            *_transfer_cli_args(),
+            "--puesto",
+            "IM",
+            "--registry",
+            str(registry),
+            "--ledger",
+            str(ledger),
+            "--comms-ledger",
+            str(comms),
+            "--roster",
+            str(roster),
+            "--apply",
+        ]
+    )
+    assert result == 0
+    current = {
+        row["code"]: row["reporta_a"]
+        for row in json.loads(registry.read_text())["sessions"]
+    }
+    assert current["IM-LATE"] == "CO-B" and current["TR-LATE"] == "CO-A"
+    assert _transfer_apply_details(ledger) == [
+        "code=IM-LIVE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LIVE-CO-B",
+        "code=IM-LATE reporta_a CO-A -> CO-B mensaje_id=traspaso-IM-LATE-CO-B",
+    ]
+
+
+@pytest.mark.parametrize(
+    "puesto,other,duplicate",
+    [("IM", "TR", False), ("TR", "IM", False), ("IM", "TR", True)],
+)
+def test_226j_c17_empty_puesto_names_it(tmp_path, puesto, other, duplicate):
+    """C17: un puesto vacio tiene un mensaje especifico."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    roles = {"IM": "implantacion", "TR": "triaje"}
+    rows = [
+        {
+            "code": f"{other}-ONLY",
+            "role": roles[other],
+            "threadId": "thread-only",
+            "status": "ACTIVA",
+            "reporta_a": "CO-A",
+        }
+    ]
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, rows)
+    ledger.write_text('{"detail":"previous"}\n', encoding="utf-8")
+    before = _transfer_snapshot(registry, ledger)
+    selector = (
+        ("--puesto", puesto, "--puesto", puesto) if duplicate else ("--puesto", puesto)
+    )
+    result = run_cli(
+        registry,
+        *_transfer_cli_args(),
+        *selector,
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+    )
+    assert result.returncode == 0
+    assert result.stdout == f"traspaso: no hay {puesto} vivas que reporten a CO-A\n"
+    assert _transfer_snapshot(registry, ledger) == before
+    dry = run_cli(registry, *_transfer_cli_args(), *selector)
+    assert dry.returncode == 0
+    assert dry.stdout == "codigo\tthreadId\treporta_a\tstatus\tmensaje_id\n"
+
+
+@pytest.mark.parametrize(
+    "selector", [("--puesto", "IM", "TR-LIVE"), ("--codigo", "IM-LIVE", "TR-LIVE")]
+)
+@pytest.mark.parametrize("apply", [False, True])
+def test_226j_c18_sin_aviso_outside_the_selection_is_rejected(
+    tmp_path, selector, apply
+):
+    """C18: una exencion fuera de la seleccion se rechaza."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    _write_transfer_comms_ledger(comms, rows)
+    ledger.write_text('{"detail":"previous"}\n', encoding="utf-8")
+    before = _transfer_snapshot(registry, ledger)
+    args = [*_transfer_cli_args(), *selector[:2], "--sin-aviso", selector[2]]
+    if apply:
+        args.append("--apply")
+    result = run_cli(registry, *args, ledger=ledger, comms_ledger=comms)
+    assert result.returncode == 2
+    assert (
+        "--sin-aviso no es candidato" in result.stderr and selector[2] in result.stderr
+    )
+    assert _transfer_snapshot(registry, ledger) == before
+
+
+def test_226j_c19_missing_notice_of_a_selected_row_is_rejected(tmp_path):
+    """C19: falta el aviso de una fila pedida."""
+    registry = tmp_path / "registry.json"
+    ledger = tmp_path / "changes.jsonl"
+    comms = tmp_path / "comms.jsonl"
+    rows = _transfer_rows_with_extra()
+    write_registry(registry, rows)
+    comms.write_text(
+        json.dumps(
+            {
+                "resultado": "enviado",
+                "mensaje_id": "traspaso-IM-LIVE-CO-B",
+                "a": "thread-im-live",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    ledger.write_text('{"detail":"previous"}\n', encoding="utf-8")
+    before = _transfer_snapshot(registry, ledger)
+    result = run_cli(
+        registry,
+        *_transfer_cli_args(),
+        "--codigo",
+        "IM-LIVE",
+        "--codigo",
+        "TR-LIVE",
+        "--apply",
+        ledger=ledger,
+        comms_ledger=comms,
+    )
+    assert result.returncode == 2
+    assert "TR-LIVE" in result.stderr and "IM-LIVE" not in result.stderr
+    assert _transfer_snapshot(registry, ledger) == before
