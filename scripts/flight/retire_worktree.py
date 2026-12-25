@@ -1,10 +1,10 @@
-"""Fail-closed, reversible retirement of settled T3 worktrees.
+"""Fail-closed, reversible retirement of settled T3 and extra-root worktrees.
 
 Before: a motor repository, its T3 worktree root and a read-only T3 state
     database are available; the command is dry-run unless ``--apply`` is given.
-During: enumerate only linked ``implantador-*``, ``triaje-*`` and ``t3-*``
-    worktrees, evaluate c1-c5, publish verified evidence, re-check T3 after the
-    staging move, and remove only unchanged non-versioned entries.
+During: enumerate linked T3 worktrees and declared extra-root children,
+    evaluate c1-c5, publish verified evidence, re-check T3 after the staging
+    move, and remove only unchanged non-versioned entries.
 After: dry-run changes nothing; an applied retirement leaves a ZIP, manifest,
     JSONL record and a reproducible branch/SHA restoration command, or a named
     CONSERVADO/PARCIAL record.
@@ -160,12 +160,22 @@ def list_worktrees(motor_root: Path) -> list[Worktree]:
 
 
 def check_scope(
-    candidate: Worktree, *, t3_root: Path, linked_rows: Iterable[Worktree] | None = None
+    candidate: Worktree,
+    *,
+    t3_root: Path,
+    linked_rows: Iterable[Worktree] | None = None,
+    extra_roots: Iterable[Path] = (),
 ) -> tuple[bool, str]:
-    """Before: ``candidate`` is a Git worktree row and ``t3_root`` is explicit.
-    During: enforce allowed name, real-path containment and linked-row identity.
-    After: return an actionable c1/E2 verdict without changing state.
+    """Before: ``candidate`` is a Git worktree row and roots are explicit.
+    During: apply extra-root branch rules first, otherwise enforce the T3 name,
+        containment and linked-row identity rules.
+    After: return an actionable c1 verdict without changing state.
     """
+    extra_key = _extra_root_key(
+        candidate.path, t3_root=t3_root, extra_roots=extra_roots
+    )
+    if extra_key is not None:
+        return _check_extra_scope(candidate, linked_rows)
     name = candidate.path.name.lower()
     if not any(name.startswith(prefix) for prefix in ALLOWED_PREFIXES):
         return False, "c1: prefijo de worktree no permitido"
@@ -839,6 +849,142 @@ def _record(archive_root: Path, row: dict[str, Any]) -> None:
     p7_common.write_jsonl_index_atomic(index, rows)
 
 
+EXTRA_BRANCH_PREFIXES = ("implantador/", "triaje/", "t3/")
+
+
+def _extra_root_key(
+    path: Path, *, t3_root: Path, extra_roots: Iterable[Path]
+) -> str | None:
+    """Before: ``path`` and declared roots may use aliases or links.
+    During: resolve the path, give T3 precedence, and match only a direct child
+        against the canonical extra-root keys.
+    After: return the matching extra-root key, or ``None`` for non-children.
+    """
+    path_key = _canonical(path)
+    t3_key = _canonical(t3_root)
+    if path_key == t3_key or path_key.startswith(t3_key + os.sep):
+        return None
+    parent_key = os.path.dirname(path_key)
+    for root in extra_roots:
+        root_key = _canonical(root)
+        if parent_key == root_key:
+            return root_key
+    return None
+
+
+def _check_extra_scope(
+    candidate: Worktree, linked_rows: Iterable[Worktree] | None
+) -> tuple[bool, str]:
+    """Before: ``candidate`` is a direct child of a declared extra root.
+    During: use the current linked row when available and validate its branch.
+    After: return the fail-closed extra-root c1 verdict without mutations.
+    """
+    current = candidate
+    if linked_rows is not None:
+        candidate_key = _canonical(candidate.path)
+        current = next(
+            (row for row in linked_rows if _canonical(row.path) == candidate_key),
+            None,
+        )
+        if current is None:
+            return False, "c1: worktree no figura enlazado en Git"
+    if not current.branch:
+        return False, "c1: detached en raiz extra"
+    if not current.branch.startswith(EXTRA_BRANCH_PREFIXES):
+        return False, "c1: rama no permitida en raiz extra"
+    return True, "c1: conforme"
+
+
+def _outside_main(path: Path) -> str | None:
+    """Before: ``path`` is an extra-root worktree with a linked branch.
+    During: compare its real HEAD to the published main ref without fetching.
+    After: return the exact c1 blocker, or ``None`` only for measurable clean
+        and patch-equivalent history.
+    """
+    reference = "refs/remotes/origin/main"
+    try:
+        merges = _run_git(path, "rev-list", "--merges", "--count", f"{reference}..HEAD")
+        if merges.returncode != 0:
+            return "c1: commits fuera de main no medibles"
+        merge_count = merges.stdout.strip()
+        if not merge_count.isdecimal():
+            return "c1: commits fuera de main no medibles"
+        if int(merge_count) != 0:
+            return f"c1: {merge_count} merges fuera de origin/main"
+        cherry = _run_git(path, "cherry", reference, "HEAD")
+        if cherry.returncode != 0:
+            return "c1: commits fuera de main no medibles"
+    except RetirementError:
+        return "c1: commits fuera de main no medibles"
+    pending = 0
+    for line in cherry.stdout.splitlines():
+        if line.startswith("+ "):
+            pending += 1
+        elif not line.startswith("- "):
+            return "c1: commits fuera de main no medibles"
+    if pending:
+        return f"c1: {pending} commits fuera de origin/main"
+    return None
+
+
+def _select_candidates(  # noqa: C901
+    candidates: Iterable[Worktree], *, t3_root: Path, extra_roots: Iterable[Path]
+) -> list[Worktree]:
+    """Before: ``candidates`` is Git's ordered linked-worktree list.
+    During: group T3-compatible names and direct extra-root children, then
+        interleave the groups in declaration order while removing duplicates.
+    After: return the bounded-sweep input order without mutating Git state.
+    """
+    rows = list(candidates)
+    extra_roots = tuple(extra_roots)
+    roots: list[str] = []
+    for root in extra_roots:
+        key = _canonical(root)
+        if key not in roots:
+            roots.append(key)
+    if not roots:
+        return [
+            candidate
+            for candidate in rows
+            if any(
+                candidate.path.name.lower().startswith(prefix)
+                for prefix in ALLOWED_PREFIXES
+            )
+        ]
+    groups: dict[str, list[Worktree]] = {"": []}
+    groups.update({key: [] for key in roots})
+    seen: set[str] = set()
+    for candidate in rows:
+        candidate_key = _canonical(candidate.path)
+        if candidate_key in seen:
+            continue
+        seen.add(candidate_key)
+        extra_key = _extra_root_key(
+            candidate.path, t3_root=t3_root, extra_roots=extra_roots
+        )
+        if extra_key is not None and extra_key in groups:
+            groups[extra_key].append(candidate)
+        elif any(
+            candidate.path.name.lower().startswith(prefix)
+            for prefix in ALLOWED_PREFIXES
+        ):
+            groups[""].append(candidate)
+    selected: list[Worktree] = []
+    indexes = {key: 0 for key in groups}
+    ordered_keys = ["", *roots]
+    while True:
+        added = False
+        for key in ordered_keys:
+            index = indexes[key]
+            group = groups[key]
+            if index < len(group):
+                selected.append(group[index])
+                indexes[key] = index + 1
+                added = True
+        if not added:
+            return selected
+
+
 def restore_from_archive(record: dict[str, Any], destination: Path) -> None:
     """Before: ``record`` names a verified manifest/ZIP pair and destination.
     During: verify and extract evidence through ``archive_tree`` and recreate
@@ -1132,15 +1278,27 @@ def evaluate_candidate(
     t3_root: Path,
     state_db: Path,
     now: float | None = None,
+    extra_roots: Iterable[Path] = (),
 ) -> tuple[bool, str]:
     """Before: candidate is parsed from the motor's linked-worktree list.
-    During: evaluate c1, c2, c3, c4 and c5 in order without mutations.
+    During: evaluate c1, c2, c3, c4 and c5 in order, including extra-root
+        branch and published-main checks, without mutations.
     After: return eligibility and the first named blocking reason.
     """
     linked = list_worktrees(motor_root)
-    ok, reason = check_scope(candidate, t3_root=t3_root, linked_rows=linked)
+    extra_key = _extra_root_key(
+        candidate.path, t3_root=t3_root, extra_roots=extra_roots
+    )
+    ok, reason = check_scope(
+        candidate,
+        t3_root=t3_root,
+        linked_rows=linked,
+        extra_roots=extra_roots,
+    )
     if not ok:
         return False, reason
+    if extra_key is not None and _canonical(candidate.path) == _canonical(motor_root):
+        return False, "c1: es el arbol desde el que corre el motor"
     c2 = read_t3_owners(state_db, candidate.path, now=now)
     if not c2.ok:
         return False, c2.reason
@@ -1159,6 +1317,10 @@ def evaluate_candidate(
         unintegrated = _unintegrated_reason(motor_root, current_head)
         if unintegrated:
             return False, unintegrated
+    if extra_key is not None:
+        outside_main = _outside_main(candidate.path)
+        if outside_main:
+            return False, outside_main
     c5 = classify_unversioned(candidate.path)
     return bool(c5["ok"]), str(c5["reason"])
 
@@ -1174,27 +1336,23 @@ def sweep(  # noqa: C901
     maximum_minutes: int = 40,
     now: float | None = None,
     stats: dict[str, Any] | None = None,
+    extra_roots: Iterable[Path] = (),
 ) -> list[dict[str, Any]]:
     """Before: roots are explicit and both sweep limits are positive.
-    During: hold one shared P7 lock, evaluate candidates, and optionally retire
-        no more than the configured attempts within the configured time; print
+    During: hold one shared P7 lock, interleave the T3 and declared extra-root
+        candidate groups by turns, evaluate candidates, and optionally retire no
+        more than the configured attempts within the configured time; print
         conserved reasons and >24h warnings.
     After: return one result per considered candidate and release the lock.
     """
     inicio = time.monotonic()
+    extra_roots = tuple(extra_roots)
     if maximum <= 0:
         raise RetirementError("--max debe ser positivo")
     if maximum_minutes <= 0:
         raise RetirementError("--minutos-max debe ser positivo")
     candidates = list_worktrees(motor_root)
-    selected = [
-        candidate
-        for candidate in candidates
-        if any(
-            candidate.path.name.lower().startswith(prefix)
-            for prefix in ALLOWED_PREFIXES
-        )
-    ]
+    selected = _select_candidates(candidates, t3_root=t3_root, extra_roots=extra_roots)
     if not archive_root.exists():
         print(f"CONSERVADO: archivo ausente {archive_root}")
         return [{"status": "CONSERVADO", "reason": "D: ausente; no se retira"}]
@@ -1217,6 +1375,7 @@ def sweep(  # noqa: C901
                 t3_root=t3_root,
                 state_db=state_db,
                 now=now,
+                extra_roots=extra_roots,
             )
             owner = read_t3_owners(state_db, candidate.path, now=now)
             age_hours = (
@@ -1297,6 +1456,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--t3-root", type=Path, default=Path.home() / ".t3" / "worktrees"
     )
     parser.add_argument(
+        "--extra-root",
+        type=Path,
+        action="append",
+        dest="extra_roots",
+        default=[],
+        help="raiz adicional cuyos hijos directos se pueden evaluar",
+    )
+    parser.add_argument(
         "--state-db",
         type=Path,
         default=Path.home() / ".t3" / "userdata" / "statev2.sqlite",
@@ -1343,6 +1510,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 maximum=args.maximum,
                 maximum_minutes=args.maximum_minutes,
                 stats=stats,
+                extra_roots=args.extra_roots,
             )
         except (
             OSError,

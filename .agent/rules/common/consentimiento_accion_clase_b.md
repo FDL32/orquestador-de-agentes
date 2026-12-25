@@ -63,8 +63,12 @@ de procedencia; y clase automatica ratificada por el usuario el 2026-12-17:
 mensaje web `0e57ef64-1e89-4f75-a9cc-c608daa4eccd`, 2026-12-17T16:09:45Z;
 sustituye la linea anterior que lo trataba como clase A):
 SIEMPRE clase B, salvo la clase automatica P12, limitada estrictamente a c1-c5:
-(c1) nombre `implantador-*`, `triaje-*` o `t3-*`, worktree enlazado y bajo la
-raiz T3; (c2) todos sus hilos asentados mas de 2 h, sin runs, subagentes ni
+(c1) worktree enlazado y, bajo la raiz T3, nombre `implantador-*`, `triaje-*` o
+`t3-*`; o hijo directo de una raiz extra declarada en la orden versionada de m-06,
+con rama `implantador/`, `triaje/` o `t3/` y todos sus commits en `origin/main`,
+contenidos o equivalentes por parche, y nunca el arbol desde el que corre el motor
+(ampliacion ratificada por el usuario el 2026-12-23: mensaje web
+`42455fe0-7d2b-42c6-97c9-862c72d5f5a4`); (c2) todos sus hilos asentados mas de 2 h, sin runs, subagentes ni
 tareas programadas activas, con T3 legible en solo lectura; (c3) sin marcas,
 locks pytest ni procesos vivos; (c4) punta de rama o detached contenido/anclado,
 sin cambios versionados ni flags de indice; y (c5) regenerables eliminables,

@@ -1371,3 +1371,655 @@ def test_480c_d13_protocol_has_exact_c4_trunk_clause() -> None:
         in compact
     )
     assert "anclado;" not in compact
+
+
+def _make_480d_world(
+    tmp_path: Path,
+) -> tuple[Path, Path, Path, Path, Path, Path]:
+    """Before: ``tmp_path`` is an empty disposable test directory.
+    During: create an eligible T3 world, an empty extra root and the published-
+        main reference used by the extra-root checks.
+    After: return motor, T3 root, T3 candidate, state DB, archive and extra root.
+    """
+    motor, t3_root, candidate, db = _make_repo(tmp_path, name="triaje-a")
+    extra_root = tmp_path / "w"
+    extra_root.mkdir()
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    _git(motor, "update-ref", "refs/remotes/origin/main", "HEAD")
+    return motor, t3_root, candidate, db, archive, extra_root
+
+
+def _add_480d_candidate(
+    motor: Path,
+    root: Path,
+    db: Path,
+    folder: str,
+    branch: str | None,
+) -> Path:
+    """Before: ``motor`` has a disposable Git worktree and state database.
+    During: add one linked candidate below ``root`` and one settled unique thread.
+    After: return the candidate path without touching any external tree.
+    """
+    candidate = root / folder
+    if branch is None:
+        _git(motor, "worktree", "add", "--detach", str(candidate))
+    else:
+        _git(motor, "worktree", "add", "-b", branch, str(candidate))
+    payload = {
+        "worktreePath": str(candidate),
+        "settledAt": "2026-12-10T00:00:00Z",
+        "settledOverride": "settled",
+        "unsettledAt": None,
+    }
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)",
+        (f"thread-480d-{folder}-{branch or 'detached'}", json.dumps(payload)),
+    )
+    connection.commit()
+    connection.close()
+    return candidate
+
+
+def _result_for_path(results: list[dict[str, object]], path: Path) -> dict[str, object]:
+    """Before: ``results`` came from one isolated sweep.
+    During: locate the row whose worktree is the requested canonical path.
+    After: return the unique matching result for exact reason assertions.
+    """
+    return next(row for row in results if row.get("worktree") == str(path))
+
+
+def test_480d_r01_extra_root_is_opt_in_and_parser_is_reusable(tmp_path: Path) -> None:
+    """Before: one eligible T3 candidate and one eligible extra-root candidate exist.
+    During: sweep without roots and inspect repeated parser invocations.
+    After: only T3 is selected and parser defaults remain an empty list.
+    """
+    motor, t3_root, t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    extra_candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+    )
+    assert [row["worktree"] for row in result] == [str(t3_candidate)]
+    assert result[0]["status"] == "DRY_RUN"
+    assert extra_candidate not in [Path(str(row.get("worktree"))) for row in result]
+    assert retire.build_parser().parse_args(["--sweep"]).extra_roots == []
+    parsed = retire.build_parser().parse_args(
+        [
+            "--sweep",
+            "--extra-root",
+            str(extra_root),
+            "--extra-root",
+            str(tmp_path / "w2"),
+        ]
+    )
+    assert parsed.extra_roots == [extra_root, tmp_path / "w2"]
+    assert retire.build_parser().parse_args(["--sweep"]).extra_roots == []
+
+
+@pytest.mark.parametrize(
+    ("branch", "expected"),
+    [
+        ("implantador/x", "DRY_RUN"),
+        ("triaje/x", "DRY_RUN"),
+        ("t3/x", "DRY_RUN"),
+        ("fix/x", "c1: rama no permitida en raiz extra"),
+        ("implantador-x", "c1: rama no permitida en raiz extra"),
+        (None, "c1: detached en raiz extra"),
+    ],
+)
+def test_480d_r02_extra_branch_scope_is_exact(
+    tmp_path: Path, branch: str | None, expected: str
+) -> None:
+    """Before: one direct child has the parametrized branch state.
+    During: evaluate it as a declared extra-root candidate.
+    After: return the exact status or c1 reason for that branch form.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    extra_candidate = _add_480d_candidate(motor, extra_root, db, "i1", branch)
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(extra_root,),
+    )
+    row = _result_for_path(result, extra_candidate)
+    if expected == "DRY_RUN":
+        assert row["status"] == expected
+    else:
+        assert row["status"] == "CONSERVADO"
+        assert row["reason"] == expected
+
+
+def test_480d_r02_extra_folder_name_does_not_replace_branch_rule(
+    tmp_path: Path,
+) -> None:
+    """Before: an extra-root child has a legacy-looking folder and a bad branch.
+    During: sweep the declared root.
+    After: the branch, not the folder name, supplies the exact conservation reason.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    candidate = _add_480d_candidate(motor, extra_root, db, "triaje-x", "fix/x")
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(extra_root,),
+    )
+    row = _result_for_path(result, candidate)
+    assert row["status"] == "CONSERVADO"
+    assert row["reason"] == "c1: rama no permitida en raiz extra"
+
+
+def test_480d_r02_motor_root_extra_is_blocked_and_normal_root_passes(
+    tmp_path: Path,
+) -> None:
+    """Before: the motor itself is linked below the declared extra root.
+    During: evaluate once from that linked motor and once from the real motor.
+    After: only the former gets the motor-root c1 blocker.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    motor_candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/m")
+    blocked = retire.sweep(
+        motor_root=motor_candidate,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(extra_root,),
+    )
+    blocked_row = _result_for_path(blocked, motor_candidate)
+    assert blocked_row["status"] == "CONSERVADO"
+    assert blocked_row["reason"] == "c1: es el arbol desde el que corre el motor"
+    normal = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(extra_root,),
+    )
+    normal_row = _result_for_path(normal, motor_candidate)
+    assert normal_row["status"] == "DRY_RUN"
+
+
+def test_480d_r02_t3_priority_ignores_extra_root_branch_rule(tmp_path: Path) -> None:
+    """Before: a T3 candidate and an invalidly named T3 child are linked.
+    During: declare the T3 root also as an extra root.
+    After: the eligible T3 candidate appears once and the invalid child is omitted.
+    """
+    motor, t3_root, t3_candidate, db, archive, _extra_root = _make_480d_world(tmp_path)
+    t3_child = _add_480d_candidate(motor, t3_root, db, "i5", "implantador/z")
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(t3_root,),
+    )
+    assert [row["worktree"] for row in result] == [str(t3_candidate)]
+    assert t3_child not in [Path(str(row.get("worktree"))) for row in result]
+    assert result[0]["status"] == "DRY_RUN"
+
+
+@pytest.mark.parametrize("scenario", ["content", "cherry", "own", "merge"])
+def test_480d_r03_extra_history_is_measured_against_published_main(
+    tmp_path: Path, scenario: str
+) -> None:
+    """Before: one direct extra-root branch and a published-main ref are isolated.
+    During: construct content, patch-equivalent, own-commit or merge history.
+    After: only history outside origin/main gets its exact c1 conservation reason.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    if scenario == "content":
+        (motor / "motor.txt").write_text("motor\n", encoding="utf-8")
+        _git(motor, "add", "motor.txt")
+        _git(motor, "commit", "-m", "motor")
+        _git(motor, "update-ref", "refs/remotes/origin/main", "HEAD")
+    elif scenario == "cherry":
+        (candidate / "cherry.txt").write_text("cherry\n", encoding="utf-8")
+        _git(candidate, "add", "cherry.txt")
+        _git(candidate, "commit", "-m", "candidate")
+        head = _git(candidate, "rev-parse", "HEAD").stdout.strip()
+        (motor / "motor.txt").write_text("motor\n", encoding="utf-8")
+        _git(motor, "add", "motor.txt")
+        _git(motor, "commit", "-m", "motor")
+        _git(motor, "cherry-pick", head)
+        _git(motor, "update-ref", "refs/remotes/origin/main", "HEAD")
+        assert _git(motor, "rev-parse", "HEAD").stdout.strip() != head
+    elif scenario == "own":
+        for index in (1, 2):
+            path = candidate / f"own-{index}.txt"
+            path.write_text(f"own-{index}\n", encoding="utf-8")
+            _git(candidate, "add", path.name)
+            _git(candidate, "commit", "-m", f"own-{index}")
+        _git(motor, "merge", "--ff-only", "implantador/x")
+    else:
+        (motor / "base.txt").write_text("base\n", encoding="utf-8")
+        _git(motor, "add", "base.txt")
+        _git(motor, "commit", "-m", "base")
+        _git(motor, "update-ref", "refs/remotes/origin/main", "HEAD")
+        _git(candidate, "merge", "--no-ff", "--no-commit", "main")
+        (candidate / "merge.txt").write_text("merge\n", encoding="utf-8")
+        _git(candidate, "add", "merge.txt")
+        _git(candidate, "commit", "-m", "merge")
+        _git(motor, "merge", "--ff-only", "implantador/x")
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(extra_root,),
+    )
+    row = _result_for_path(result, candidate)
+    expected = {
+        "content": "DRY_RUN",
+        "cherry": "DRY_RUN",
+        "own": "c1: 2 commits fuera de origin/main",
+        "merge": "c1: 1 merges fuera de origin/main",
+    }[scenario]
+    if expected == "DRY_RUN":
+        assert row["status"] == expected
+    else:
+        assert row["status"] == "CONSERVADO"
+        assert row["reason"] == expected
+
+
+def test_480d_r04_missing_published_main_is_not_measurable(tmp_path: Path) -> None:
+    """Before: an eligible extra-root branch has no published main reference.
+    During: remove only the synthetic remote reference and run the dry-run sweep.
+    After: the candidate is conserved with the exact no-medible c1 reason.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    _git(motor, "update-ref", "-d", "refs/remotes/origin/main")
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(extra_root,),
+    )
+    row = _result_for_path(result, candidate)
+    assert row["status"] == "CONSERVADO"
+    assert row["reason"] == "c1: commits fuera de main no medibles"
+
+
+@pytest.mark.parametrize(
+    ("order", "failure"),
+    [
+        (order, failure)
+        for order in ("rev-list", "cherry")
+        for failure in ("rc", "exception", "output")
+    ],
+)
+def test_480d_r04_unmeasurable_published_main_probe_conserves(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
+    failure: str,
+) -> None:
+    """Before: an extra-root candidate is safe except for one published-main probe.
+    During: inject rc, exception or malformed output only for the target command.
+    After: every failure form returns the exact no-medible c1 reason.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    original = retire._run_git
+
+    def fake_run(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        if (
+            args
+            and args[0] == order
+            and any("refs/remotes/origin/main" in arg for arg in args)
+        ):
+            if failure == "rc":
+                return subprocess.CompletedProcess([], 128, "", "bad")
+            if failure == "exception":
+                raise retire.RetirementError("bad")
+            return subprocess.CompletedProcess([], 0, "basura\n", "")
+        return original(root, *args)
+
+    monkeypatch.setattr(retire, "_run_git", fake_run)
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(extra_root,),
+    )
+    row = _result_for_path(result, candidate)
+    assert row["status"] == "CONSERVADO"
+    assert row["reason"] == "c1: commits fuera de main no medibles"
+
+
+def test_480d_r04_t3_candidate_does_not_use_extra_main_gate(tmp_path: Path) -> None:
+    """Before: a T3 branch advances while the published main remains behind.
+    During: declare an unrelated extra root and integrate the T3 branch in the motor.
+    After: T3 keeps the existing c1-c5 behavior and remains a dry-run candidate.
+    """
+    motor, t3_root, candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    (candidate / "t3.txt").write_text("t3\n", encoding="utf-8")
+    _git(candidate, "add", "t3.txt")
+    _git(candidate, "commit", "-m", "t3")
+    _git(motor, "merge", "--ff-only", "triaje-a")
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(extra_root,),
+    )
+    row = _result_for_path(result, candidate)
+    assert row["status"] == "DRY_RUN"
+
+
+def test_480d_r05_round_robin_respects_t3_then_extra(tmp_path: Path) -> None:
+    """Before: three eligible candidates exist in T3 and three in one extra root.
+    During: apply a maximum of two attempts to the interleaved selection.
+    After: the first T3 and first extra candidate are returned in that order.
+    """
+    motor, t3_root, first, db, archive, extra_root = _make_480d_world(tmp_path)
+    _add_480d_candidate(motor, t3_root, db, "triaje-b", "triaje/b")
+    _add_480d_candidate(motor, t3_root, db, "triaje-c", "t3/c")
+    extra_one = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/1")
+    _add_480d_candidate(motor, extra_root, db, "i2", "triaje/2")
+    _add_480d_candidate(motor, extra_root, db, "i3", "t3/3")
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        maximum=2,
+        extra_roots=(extra_root,),
+    )
+    assert [row["worktree"] for row in result] == [str(first), str(extra_one)]
+
+
+def test_480d_r05_round_robin_continues_after_t3_group_exhausts(
+    tmp_path: Path,
+) -> None:
+    """Before: one T3 candidate and three extra-root candidates are eligible.
+    During: allow three attempts through the grouped selector.
+    After: selection is T3, then the first two extra-root children.
+    """
+    motor, t3_root, first, db, archive, extra_root = _make_480d_world(tmp_path)
+    extra_one = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/1")
+    extra_two = _add_480d_candidate(motor, extra_root, db, "i2", "triaje/2")
+    _add_480d_candidate(motor, extra_root, db, "i3", "t3/3")
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        maximum=3,
+        extra_roots=(extra_root,),
+    )
+    assert [row["worktree"] for row in result] == [
+        str(first),
+        str(extra_one),
+        str(extra_two),
+    ]
+
+
+def test_480d_r05_duplicate_extra_root_forms_do_not_duplicate_candidates(
+    tmp_path: Path,
+) -> None:
+    """Before: one extra root is supplied twice through different path spellings.
+    During: select its direct child together with the T3 candidate.
+    After: every result path is unique and the extra child appears once.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    if sys.platform == "win32":
+        duplicate = Path(str(extra_root).upper())
+    else:
+        duplicate = extra_root / ".." / extra_root.name
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(extra_root, duplicate),
+    )
+    paths = [row["worktree"] for row in result]
+    assert len(paths) == len(set(paths))
+    assert paths.count(str(candidate)) == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junction requires Windows")
+def test_480d_r06_main_apply_removes_junction_without_external_deletion(
+    tmp_path: Path,
+) -> None:
+    """Before: an extra-root candidate has a junction to a disposable external venv.
+    During: run the four-root main invocation with extra-root enabled.
+    After: only the candidate is retired and the external junction target survives.
+    """
+    motor, t3_root, t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    t3_candidate.joinpath("tracked.txt").write_text("changed\n", encoding="utf-8")
+    candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    outside = tmp_path / "outside-venv"
+    (outside / "Lib" / "site-packages").mkdir(parents=True)
+    (outside / "Include").mkdir()
+    (outside / "pyvenv.cfg").write_text("home = python\n", encoding="utf-8")
+    vivo = outside / "Lib" / "site-packages" / "vivo.py"
+    vivo.write_text("vivo\n", encoding="utf-8")
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(candidate / ".venv"), str(outside)],
+        check=True,
+        capture_output=True,
+    )
+    rc = retire.main(
+        [
+            "--sweep",
+            "--apply",
+            "--motor-root",
+            str(motor),
+            "--t3-root",
+            str(t3_root),
+            "--state-db",
+            str(db),
+            "--archive-root",
+            str(archive),
+            "--extra-root",
+            str(extra_root),
+        ]
+    )
+    assert rc == 0
+    rows = p7_common.load_jsonl_index(archive / "index.jsonl")
+    row = next(item for item in rows if item.get("status") == "RETIRADO")
+    assert row["recreate"].find(str(candidate)) >= 0
+    assert not candidate.exists()
+    assert (outside / "pyvenv.cfg").exists()
+    assert vivo.exists()
+    assert (outside / "Include").exists()
+    assert (
+        _git(motor, "show-ref", "--verify", "refs/heads/implantador/x").returncode == 0
+    )
+
+
+def test_480d_r06_partial_extra_root_restores_to_retiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: the extra candidate has two evidence files and T3 is conserved.
+    During: fail the second deletion, then resume after restoring the deleter.
+    After: the partial candidate is restored with both files at the retiring path.
+    """
+    motor, t3_root, t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    t3_candidate.joinpath("tracked.txt").write_text("changed\n", encoding="utf-8")
+    candidate = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    (candidate / "a-evidence.txt").write_text("first\n", encoding="utf-8")
+    (candidate / "b-evidence.txt").write_text("second\n", encoding="utf-8")
+    original_delete = retire._delete_target
+    calls = 0
+
+    def fail_on_second(path: Path) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise retire.RetirementError("fallo inyectado durante borrado")
+        original_delete(path)
+
+    monkeypatch.setattr(retire, "_delete_target", fail_on_second)
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        apply=True,
+        extra_roots=(extra_root,),
+    )
+    partial = _result_for_path(result, candidate)
+    assert partial["status"] == "PARCIAL"
+    monkeypatch.setattr(retire, "_delete_target", original_delete)
+    restored = retire.resume_partial(archive, db)
+    assert restored["status"] == "RESTAURADO"
+    assert restored["restored_to"] == str(extra_root / "i1.retiring")
+    restored_path = extra_root / "i1.retiring"
+    assert (restored_path / "a-evidence.txt").read_text(encoding="utf-8") == "first\n"
+    assert (restored_path / "b-evidence.txt").read_text(encoding="utf-8") == "second\n"
+
+
+def test_480d_r07_documents_have_the_two_exact_c1_clauses() -> None:
+    """Before: both versioned documents contain their prior c1 clauses.
+    During: normalize whitespace and inspect each replacement and task command.
+    After: each document has only its required new wording and identifiers.
+    """
+    protocol = (ROOT / "docs" / "protocol" / "rotacion_disco_vuelo.md").read_text(
+        encoding="utf-8"
+    )
+    consent = (
+        ROOT / ".agent" / "rules" / "common" / "consentimiento_accion_clase_b.md"
+    ).read_text(encoding="utf-8")
+    protocol_compact = " ".join(protocol.split())
+    consent_compact = " ".join(consent.split())
+    protocol_c1 = (
+        "(c1) worktree enlazado y, bajo la raiz T3, nombre permitido; o hijo directo "
+        "de una raiz extra declarada en la orden (`--extra-root`), con rama "
+        "`implantador/`, `triaje/` o `t3/` y todos sus commits en `origin/main`, "
+        "contenidos o equivalentes por parche, y nunca el arbol desde el que corre "
+        "el motor;"
+    )
+    consent_c1 = (
+        "(c1) worktree enlazado y, bajo la raiz T3, nombre `implantador-*`, "
+        "`triaje-*` o `t3-*`; o hijo directo de una raiz extra declarada en la "
+        "orden versionada de m-06, con rama `implantador/`, `triaje/` o `t3/` y "
+        "todos sus commits en `origin/main`, contenidos o equivalentes por parche, "
+        "y nunca el arbol desde el que corre el motor (ampliacion ratificada por el "
+        "usuario el 2026-12-23: mensaje web "
+        "`42455fe0-7d2b-42c6-97c9-862c72d5f5a4`);"
+    )
+    assert protocol_c1 in protocol_compact
+    assert consent_c1 in consent_compact
+    assert (
+        "nombre permitido, worktree enlazado y ruta bajo la raiz T3"
+        not in protocol_compact
+    )
+    assert (
+        "nombre `implantador-*`, `triaje-*` o `t3-*`, worktree enlazado y bajo la raiz T3"
+        not in consent_compact
+    )
+    expected_command = (
+        '-X utf8 "<repo_motor>\\scripts\\flight\\retire_worktree.py" --sweep --apply '
+        '--max 10 --minutos-max 40 --log "D:\\flight_archive\\worktrees\\barrido.log" '
+        '--extra-root "C:\\w"'
+    )
+    assert expected_command in protocol
+
+
+def test_480d_r02_grandchild_is_not_an_extra_root_candidate(tmp_path: Path) -> None:
+    """Before: one direct child and one grandchild are linked below an extra root.
+    During: sweep the root with both settled candidates present.
+    After: the direct child is a dry-run result and the grandchild is absent.
+    """
+    motor, t3_root, _t3_candidate, db, archive, extra_root = _make_480d_world(tmp_path)
+    direct = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    grandchild = _add_480d_candidate(motor, extra_root, db, "sub/i9", "implantador/y")
+    result = retire.sweep(
+        motor_root=motor,
+        t3_root=t3_root,
+        state_db=db,
+        archive_root=archive,
+        extra_roots=(extra_root,),
+    )
+    direct_row = _result_for_path(result, direct)
+    assert direct_row["status"] == "DRY_RUN"
+    assert grandchild not in [Path(str(row.get("worktree"))) for row in result]
+
+
+def test_480d_r02_extra_scope_uses_current_linked_row_branch(tmp_path: Path) -> None:
+    """Before: a direct extra-root candidate has an initially allowed branch.
+    During: check scope with linked rows that report changed, detached, absent and
+        unchanged current state for the same canonical path.
+    After: each exact c1 verdict follows the linked row, not the stale candidate.
+    """
+    motor, t3_root, _t3_candidate, db, _archive, extra_root = _make_480d_world(tmp_path)
+    candidate_path = _add_480d_candidate(motor, extra_root, db, "i1", "implantador/x")
+    actual = next(
+        row for row in retire.list_worktrees(motor) if row.path == candidate_path
+    )
+    candidate = retire.Worktree(candidate_path, actual.head, "implantador/x", False)
+    changed = retire.Worktree(candidate_path, actual.head, "fix/x", False)
+    detached = retire.Worktree(candidate_path, actual.head, None, True)
+    assert retire.check_scope(
+        candidate,
+        t3_root=t3_root,
+        extra_roots=(extra_root,),
+        linked_rows=[changed],
+    ) == (False, "c1: rama no permitida en raiz extra")
+    assert retire.check_scope(
+        candidate,
+        t3_root=t3_root,
+        extra_roots=(extra_root,),
+        linked_rows=[detached],
+    ) == (False, "c1: detached en raiz extra")
+    assert retire.check_scope(
+        candidate,
+        t3_root=t3_root,
+        extra_roots=(extra_root,),
+        linked_rows=[],
+    ) == (False, "c1: worktree no figura enlazado en Git")
+    assert retire.check_scope(
+        candidate,
+        t3_root=t3_root,
+        extra_roots=(extra_root,),
+        linked_rows=[candidate],
+    ) == (True, "c1: conforme")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junction requires Windows")
+def test_480d_r02_extra_root_junction_is_not_a_direct_child(tmp_path: Path) -> None:
+    """Before: an extra-root alias is a junction to a directory outside the root.
+    During: classify the alias and remove only the junction in a finally block.
+    After: canonical resolution rejects it as a direct extra-root child.
+    """
+    _motor, t3_root, _candidate, _db, _archive, extra_root = _make_480d_world(tmp_path)
+    outside = tmp_path / "fuera" / "i7"
+    outside.mkdir(parents=True)
+    alias = extra_root / "alias"
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(alias), str(outside)],
+        check=True,
+        capture_output=True,
+    )
+    try:
+        worktree = retire.Worktree(alias, "0" * 40, "implantador/x", False)
+        assert (
+            retire._extra_root_key(alias, t3_root=t3_root, extra_roots=(extra_root,))
+            is None
+        )
+        allowed, reason = retire.check_scope(
+            worktree, t3_root=t3_root, extra_roots=(extra_root,)
+        )
+        assert not allowed
+        assert reason.startswith("c1:")
+    finally:
+        subprocess.run(
+            ["cmd", "/c", "rmdir", str(alias)],
+            check=True,
+            capture_output=True,
+        )
