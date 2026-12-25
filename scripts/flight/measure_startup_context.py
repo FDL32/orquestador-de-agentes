@@ -9,6 +9,8 @@ Soporta 3 formatos de entrada en modo solo lectura:
 - Claude JSONL (--claude-jsonl)
 - Codex JSONL (--codex-jsonl)
 - OpenCode SQLite (--opencode-db)
+- Creditos NaN por dia, modelo, ficha y sesion (--nan-credits), con tarifas
+  opcionales (--tarifas).
 
 Dimensiones opcionales (WOT-2026-259c), aditivas y solo si se piden:
 - --worktree: limita el universo a las sesiones de un worktree declarado.
@@ -20,7 +22,8 @@ sale ademas cuando alguna sesion trae registros api-request-shape.
 
 Contrato de salida:
 - rc=0: informe emitido con exito (incluyendo avisos WARN).
-- rc=2: entrada totalmente ilegible, fichero inexistente o error fatal de argumentos.
+- rc=2: entrada totalmente ilegible, fichero inexistente, tarifas invalidas,
+  --tarifas sin --nan-credits o combinacion incompatible con --nan-credits.
 Sin gates numericos ni SLOs (WOT-2026-024t).
 Pure ASCII encoding only.
 """
@@ -40,6 +43,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
+from typing import Any
 
 
 class StartupContextError(Exception):
@@ -52,6 +56,10 @@ FRAC_ATRIB_MIN = 0.5
 IM_PHASES = ("A", "B", "C", "D")
 """Vocabulario de fases del IM que ya declara check_cell_conformance.py."""
 DELIVERY_STATES = ("cerrada", "abierta")
+DEFAULT_NAN_AGENTS_PATH = (
+    Path(__file__).resolve().parents[2] / ".agent" / "config" / "agents.json"
+)
+NAN_FICHA_RE = re.compile(r"WOT-\d{4}-\d{3}[a-z]{0,2}(?![a-z0-9])")
 
 
 def normalize_worktree(value: str) -> str:
@@ -800,6 +808,469 @@ def parse_opencode_db(uri_or_path: str) -> list[SessionStartup]:
     return sessions
 
 
+@dataclass(frozen=True)
+class NanCreditSession:
+    """Representa una sesion NaN validada para el desglose de creditos.
+
+    Before: recibe una fila de ``session`` ya normalizada, con sus tokens y
+    fecha estrictamente validados.
+    During: conserva solo los campos necesarios para sumar y presentar el
+    registro, sin retener el titulo ni la columna ``cost``.
+    After: ofrece una unidad inmutable para todas las agregaciones del modo
+    ``--nan-credits``.
+    """
+
+    session_id: str
+    directory: str
+    timestamp: datetime
+    model: str
+    ficha: str
+    input_tokens: int | float
+    cache_read_tokens: int | float
+    output_tokens: int | float
+    creditos: float | None
+
+
+def _opencode_read_path(uri_or_path: str) -> Path:
+    """Normaliza una ruta o URI ``file:`` de OpenCode.
+
+    Before: recibe la misma forma de ruta que acepta ``parse_opencode_db``.
+    During: elimina el prefijo y los parametros de modo de lectura.
+    After: devuelve la ruta local absoluta solo si el fichero existe.
+    """
+    clean_path = uri_or_path
+    if clean_path.startswith("file:"):
+        clean_path = clean_path[5:]
+    if "?mode=" in clean_path:
+        clean_path = clean_path.split("?mode=", 1)[0]
+    path = Path(clean_path)
+    if not path.is_file():
+        raise StartupContextError(f"Base de datos OpenCode no existe: {uri_or_path}")
+    return path
+
+
+def _nan_timestamp(value: object) -> datetime:
+    """Convierte una fecha de sesion sin aceptar el fallback de ``parse_timestamp``.
+
+    Before: recibe un valor SQLite numerico o ISO 8601.
+    During: distingue nulos, tipos no soportados y fechas invalidas antes de
+    delegar la conversion UTC comun.
+    After: devuelve un datetime UTC o lanza ``StartupContextError``.
+    """
+    if value is None or isinstance(value, bool):
+        raise StartupContextError("time_created invalido en session")
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            raise StartupContextError("time_created invalido en session")
+    elif not isinstance(value, str) or not value.strip():
+        raise StartupContextError("time_created invalido en session")
+    if isinstance(value, str):
+        clean = value.strip().replace("Z", "+00:00")
+        try:
+            datetime.fromisoformat(clean)
+        except ValueError as exc:
+            raise StartupContextError("time_created invalido en session") from exc
+    try:
+        parsed = parse_timestamp(value)  # parse_timestamp solo se usa tras validar.
+    except (OverflowError, OSError, ValueError) as exc:
+        raise StartupContextError("time_created invalido en session") from exc
+    return parsed
+
+
+def _nan_number(value: object, field_name: str) -> int | float:
+    """Valida un contador de tokens nullable y no negativo.
+
+    Before: recibe un valor de una de las cuatro columnas de tokens.
+    During: convierte ``NULL`` en cero y rechaza booleanos, no numericos,
+    infinitos y negativos.
+    After: devuelve el contador numerico listo para la formula de creditos.
+    """
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise StartupContextError(f"{field_name} invalido en session")
+    if not math.isfinite(float(value)) or value < 0:
+        raise StartupContextError(f"{field_name} invalido en session")
+    return value
+
+
+def _nan_model(value: object) -> str | None:  # noqa: C901
+    """Normaliza un modelo NaN y devuelve ``None`` para modelos ajenos.
+
+    Before: recibe el texto SQLite del campo ``model``.
+    During: decodifica JSON con ``id`` y ``providerID`` o acepta el atajo
+    ``nan/<modelo>``; solo clasifica como NaN los proveedores y prefijos
+    declarados.
+    After: devuelve el identificador canonico ``nan/<id>`` o ``None`` si es
+    legible pero no pertenece a NaN; los valores ilegibles lanzan un error.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("modelo ilegible")
+    raw = value.strip()
+    if raw.startswith(("nan/", "nan_api/")):
+        model_id = raw.split("/", 1)[1]
+        if not model_id:
+            raise ValueError("modelo ilegible")
+        return f"nan/{model_id}"
+    json_candidate = raw[0] in '{["'
+    if not json_candidate and "/" in raw:
+        return None
+    try:
+        decoded: Any = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, RecursionError) as exc:
+        if not json_candidate and "/" in raw:
+            return None
+        raise ValueError("modelo ilegible") from exc
+    if not isinstance(decoded, dict):
+        raise ValueError("modelo ilegible")
+    model_id = decoded.get("id")
+    provider = decoded.get("providerID")
+    if not isinstance(model_id, str) or not model_id:
+        raise ValueError("modelo ilegible")
+    if model_id.startswith("nan/"):
+        return f"nan/{model_id[4:]}"
+    if not isinstance(provider, str) or not provider.strip():
+        raise ValueError("modelo ilegible")
+    if provider in {"nan", "nan_api"} or model_id.startswith("nan/"):
+        return model_id if model_id.startswith("nan/") else f"nan/{model_id}"
+    return None
+
+
+def _nan_ficha(title: object) -> str:
+    """Extrae una ficha solo cuando el titulo contiene un unico id distinto.
+
+    Before: recibe el titulo de ``session`` sin exponerlo en la salida.
+    During: busca ids completos sin recortar ids mas largos, incluso junto a
+    guiones bajos o mayusculas, y elimina repeticiones.
+    After: devuelve el unico id o ``SIN_FICHA``.
+    """
+    if not isinstance(title, str):
+        return "SIN_FICHA"
+    ids = sorted(set(NAN_FICHA_RE.findall(title)))
+    return ids[0] if len(ids) == 1 else "SIN_FICHA"
+
+
+def _nan_rate(
+    values: object, message: str = "tarifa invalida"
+) -> tuple[float, float, float]:
+    """Valida una tarifa comun a las tablas por defecto y explicita.
+
+    Before: recibe una secuencia de tres tarifas numericas.
+    During: rechaza booleanos, textos, NaN, infinitos, negativos y formas no
+    ternarias.
+    After: devuelve (input, cache_read, output) como floats finitos.
+    """
+    if not isinstance(values, tuple) or len(values) != 3:
+        raise StartupContextError(message)
+    if any(
+        isinstance(item, bool)
+        or not isinstance(item, (int, float))
+        or not math.isfinite(float(item))
+        or item < 0
+        for item in values
+    ):
+        raise StartupContextError(message)
+    return tuple(float(item) for item in values)
+
+
+def _nan_default_rates() -> dict[str, tuple[float, float, float]]:  # noqa: C901
+    """Carga las tarifas NaN por defecto desde el registro del motor.
+
+    Before: abre el ``agents.json`` situado junto al motor.
+    During: recorre ``precios`` en orden, conserva la ultima clave para cada
+    modelo NaN y aplica despues los modelos gratuitos declarados.
+    After: devuelve una tabla canonica de (input, cache_read, output).
+    """
+    try:
+        data = json.loads(DEFAULT_NAN_AGENTS_PATH.read_text(encoding="utf-8"))
+        registry = data["ensemble_registry"]
+        prices = registry["precios"]
+        backend_keys = registry["backend_keys"]
+        budget = registry.get("presupuesto_nan", {})
+    except (OSError, UnicodeError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise StartupContextError(f"agents.json ilegible: {exc}") from exc
+    if not isinstance(prices, dict) or not isinstance(backend_keys, dict):
+        raise StartupContextError("agents.json invalido")
+    rates: dict[str, tuple[float, float, float]] = {}
+    for key, info in prices.items():
+        if not isinstance(info, dict) or "precio_por_m_creditos" not in info:
+            continue
+        price = info["precio_por_m_creditos"]
+        backend = backend_keys.get(key)
+        if not isinstance(price, dict) or not isinstance(backend, dict):
+            continue
+        model = backend.get("model")
+        if not isinstance(model, str) or not model.startswith("nan/"):
+            continue
+        try:
+            values = (
+                price["entrada_sin_cache"],
+                price["cache"],
+                price["salida"],
+            )
+        except KeyError as exc:
+            raise StartupContextError("tarifa por defecto invalida") from exc
+        rates[model] = _nan_rate(values, "tarifa por defecto invalida")
+    free = budget.get("modelos_gratuitos_declarados", [])
+    if not isinstance(free, list):
+        raise StartupContextError("modelos_gratuitos_declarados invalido")
+    for model in free:
+        if isinstance(model, str) and model.startswith("nan/"):
+            rates[model] = (0.0, 0.0, 0.0)
+    return rates
+
+
+def _nan_custom_rates(path: str) -> dict[str, tuple[float, float, float]]:
+    """Lee y valida una tabla de tarifas que sustituye la tabla por defecto.
+
+    Before: recibe la ruta de un JSON con un mapa de modelos NaN.
+    During: exige exactamente los tres campos numericos finitos y no negativos.
+    After: devuelve la tabla validada o lanza ``StartupContextError``.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise StartupContextError(f"tarifas ilegibles: {exc}") from exc
+    if not isinstance(data, dict):
+        raise StartupContextError("tarifas invalidas")
+    result: dict[str, tuple[float, float, float]] = {}
+    for model, value in data.items():
+        if not isinstance(model, str) or not isinstance(value, dict):
+            raise StartupContextError("tarifas invalidas")
+        if set(value) != {"input", "cache_read", "output"}:
+            raise StartupContextError("tarifa invalida")
+        values = tuple(value[name] for name in ("input", "cache_read", "output"))
+        result[model] = _nan_rate(values)
+    return result
+
+
+def _nan_credit_sum(items: list[NanCreditSession]) -> float | None:
+    """Suma con ``math.fsum`` los creditos tarifados de un grupo.
+
+    Before: recibe un grupo de sesiones ya clasificado.
+    During: ignora sesiones sin tarifa y evita convertir un grupo totalmente
+    no tarifado en cero.
+    After: devuelve ``None`` si el grupo no tiene tarifa, o la suma exacta de
+    los valores disponibles; un grupo vacio devuelve ``0.0``.
+    """
+    if not items:
+        return 0.0
+    values = [item.creditos for item in items if item.creditos is not None]
+    return math.fsum(values) if values else None
+
+
+def _nan_session_dict(item: NanCreditSession) -> dict[str, object]:
+    """Serializa una sesion NaN sin incluir titulo ni columnas ajenas."""
+    return {
+        "session_id": item.session_id,
+        "directory": item.directory,
+        "time_created": item.timestamp.isoformat(),
+        "dia": item.timestamp.date().isoformat(),
+        "modelo": item.model,
+        "ficha": item.ficha,
+        "tokens": {
+            "input": item.input_tokens,
+            "cache_read": item.cache_read_tokens,
+            "output": item.output_tokens,
+        },
+        "creditos": item.creditos,
+        "motivo": None if item.creditos is not None else "sin_tarifa",
+    }
+
+
+def _nan_row_to_session(
+    row: tuple[object, ...],
+    rates: dict[str, tuple[float, float, float]],
+    wanted: str | None,
+) -> tuple[NanCreditSession | None, str | None]:
+    """Convierte una fila NaN o devuelve el motivo de descarte.
+
+    Before: recibe una fila con las nueve columnas seleccionadas, tarifas y
+    worktree ya normalizado.
+    During: descarta primero modelos ajenos, aplica worktree, valida tokens,
+    omite sumas cero, cuenta modelos ilegibles y solo despues valida la fecha.
+    After: devuelve (sesion, None), (None, "modelo-ilegible") o una fila fuera.
+    """
+    session_id, directory, title, created, raw_model, *token_values = row
+    try:
+        model = _nan_model(raw_model)
+    except ValueError:
+        model = ""
+    if model is None:
+        return None, None
+    directory = directory or ""
+    if wanted is not None and not matches_worktree(str(directory), wanted):
+        return None, None
+    numbers = [
+        _nan_number(value, name)
+        for value, name in zip(
+            token_values,
+            ("tokens_input", "tokens_cache_read", "tokens_output", "tokens_reasoning"),
+            strict=True,
+        )
+    ]
+    input_tokens, cache_read, output, reasoning = numbers
+    output_tokens = output + reasoning
+    total_tokens = input_tokens + cache_read + output_tokens
+    if total_tokens == 0:
+        return None, None
+    if model == "":
+        return None, "modelo-ilegible"
+    timestamp = _nan_timestamp(created)
+    rate = rates.get(model)
+    creditos = (
+        (input_tokens * rate[0] + cache_read * rate[1] + output_tokens * rate[2])
+        / 1000000.0
+        if rate is not None
+        else None
+    )
+    return (
+        NanCreditSession(
+            session_id=str(session_id),
+            directory=str(directory),
+            timestamp=timestamp,
+            model=model,
+            ficha=_nan_ficha(title),
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read,
+            output_tokens=output_tokens,
+            creditos=creditos,
+        ),
+        None,
+    )
+
+
+def _nan_read_db(
+    uri: str,
+    rates: dict[str, tuple[float, float, float]],
+    wanted: str | None,
+) -> tuple[list[NanCreditSession], int]:
+    """Lee una base NaN y devuelve sus filas aceptadas y avisos de modelo.
+
+    Before: recibe una ruta o URI, tarifas validadas y worktree normalizado.
+    During: abre el fichero en modo read-only, comprueba el esquema y convierte
+    cada fila mediante ``_nan_row_to_session``.
+    After: devuelve (sesiones, numero_de_modelos_ilegibles) o lanza rc 2.
+    """
+    path = _opencode_read_path(uri)
+    required = {
+        "id",
+        "directory",
+        "title",
+        "time_created",
+        "model",
+        "tokens_input",
+        "tokens_cache_read",
+        "tokens_output",
+        "tokens_reasoning",
+    }
+    conn = None
+    sessions: list[NanCreditSession] = []
+    unreadable_models = 0
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        columns = {
+            row[1] for row in conn.execute('PRAGMA table_info("session")').fetchall()
+        }
+        if not required.issubset(columns):
+            raise StartupContextError("session no contiene las columnas requeridas")
+        query = (
+            "SELECT id, directory, title, time_created, model, "
+            "tokens_input, tokens_cache_read, tokens_output, tokens_reasoning "
+            'FROM "session"'
+        )
+        for row in conn.execute(query):
+            item, reason = _nan_row_to_session(row, rates, wanted)
+            if reason == "modelo-ilegible":
+                unreadable_models += 1
+            if item is not None:
+                sessions.append(item)
+    except sqlite3.Error as exc:
+        raise StartupContextError(f"Error SQLite en OpenCode {uri}: {exc}") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+    return sessions, unreadable_models
+
+
+def measure_nan_credits(
+    opencode_paths: list[str],
+    worktree: str | None = None,
+    tariffs_path: str | None = None,
+) -> dict[str, object]:
+    """Mide creditos NaN por dia, modelo, ficha y sesion.
+
+    Before: recibe bases OpenCode, un worktree opcional y una tabla de tarifas.
+    During: lee solo ``session`` en modo SQLite de solo lectura, valida fecha,
+    modelo y cuatro contadores, y calcula ``tokens.output`` como
+    ``tokens_output + tokens_reasoning`` para permitir rehacer creditos con
+    los tres numeros publicados.
+    After: devuelve un JSON determinista con sumas ``math.fsum`` y sin titulo;
+    ``completo`` es falso si falta una tarifa o hubo sesiones NaN ilegibles.
+    """
+    if not opencode_paths:
+        raise StartupContextError("--nan-credits requiere --opencode-db")
+    try:
+        wanted = None if worktree is None else normalize_worktree(worktree)
+    except ValueError as exc:
+        raise StartupContextError(str(exc)) from exc
+    rates = (
+        _nan_custom_rates(tariffs_path)
+        if tariffs_path is not None
+        else _nan_default_rates()
+    )
+    rows: dict[str, NanCreditSession] = {}
+    unreadable_models = 0
+    for uri in opencode_paths:
+        read_sessions, unreadable = _nan_read_db(uri, rates, wanted)
+        unreadable_models += unreadable
+        for item in read_sessions:
+            item_total = item.input_tokens + item.cache_read_tokens + item.output_tokens
+            previous = rows.get(item.session_id)
+            previous_total = (
+                previous.input_tokens
+                + previous.cache_read_tokens
+                + previous.output_tokens
+                if previous is not None
+                else -1
+            )
+            if item_total > previous_total:
+                rows[item.session_id] = item
+    sessions = sorted(rows.values(), key=lambda item: (item.timestamp, item.session_id))
+    if unreadable_models:
+        sys.stderr.write(
+            f"WARN: {unreadable_models} sesiones con tokens y modelo ilegible "
+            "no se cuentan; completo=false\n"
+        )
+    by_day: dict[str, list[NanCreditSession]] = {}
+    by_model: dict[str, list[NanCreditSession]] = {}
+    by_ficha: dict[str, list[NanCreditSession]] = {}
+    for item in sessions:
+        by_day.setdefault(item.timestamp.date().isoformat(), []).append(item)
+        by_model.setdefault(item.model, []).append(item)
+        by_ficha.setdefault(item.ficha, []).append(item)
+    priced = [item for item in sessions if item.creditos is not None]
+    with_ficha = [item for item in sessions if item.ficha != "SIN_FICHA"]
+    return {
+        "creditos_nan_total": _nan_credit_sum(sessions),
+        "completo": not unreadable_models and len(priced) == len(sessions),
+        "creditos_nan_por_dia": {
+            key: _nan_credit_sum(by_day[key]) for key in sorted(by_day)
+        },
+        "por_modelo": {key: _nan_credit_sum(by_model[key]) for key in sorted(by_model)},
+        "por_ficha": {key: _nan_credit_sum(by_ficha[key]) for key in sorted(by_ficha)},
+        "por_sesion": [_nan_session_dict(item) for item in sessions],
+        "faltan_tarifas": sorted(
+            {item.model for item in sessions if item.creditos is None}
+        ),
+        "cobertura_fichas": {
+            "sesiones_con_ficha": len(with_ficha),
+            "sesiones_nan": len(sessions),
+            "creditos_con_ficha": _nan_credit_sum(with_ficha),
+        },
+    }
+
+
 def get_current_head() -> str:
     """Obtiene el HEAD commit de git o fallback a 'desconocido'."""
     git_bin = shutil.which("git") or "git"
@@ -1156,6 +1627,16 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Nombre, o prefijo con * final, cuya presencia informar (repetible)",
     )
+    parser.add_argument(
+        "--nan-credits",
+        action="store_true",
+        help="Emite el desglose JSON de creditos NaN por sesion",
+    )
+    parser.add_argument(
+        "--tarifas",
+        default=None,
+        help="JSON de tarifas NaN que sustituye la tabla por defecto",
+    )
 
     try:
         args = parser.parse_args(argv)
@@ -1163,15 +1644,38 @@ def main(argv: list[str] | None = None) -> int:
         return 2 if exc.code != 0 else 0
 
     try:
-        rc, out_text = measure_startup(
-            claude_paths=args.claude_jsonl,
-            codex_paths=args.codex_jsonl,
-            opencode_paths=args.opencode_db,
-            worktree=args.worktree,
-            entregas=args.entregas,
-            por_backend=args.por_backend,
-            herramientas=args.herramienta_declarada,
-        )
+        if args.tarifas is not None and not args.nan_credits:
+            raise StartupContextError("--tarifas requiere --nan-credits")
+        if args.nan_credits:
+            if (
+                args.claude_jsonl
+                or args.codex_jsonl
+                or args.entregas is not None
+                or args.por_backend
+                or args.herramienta_declarada
+            ):
+                raise StartupContextError(
+                    "--nan-credits no se puede combinar con otras fuentes o dimensiones"
+                )
+            report = measure_nan_credits(
+                args.opencode_db,
+                worktree=args.worktree,
+                tariffs_path=args.tarifas,
+            )
+            rc, out_text = (
+                0,
+                json.dumps(report, ensure_ascii=True, sort_keys=False) + "\n",
+            )
+        else:
+            rc, out_text = measure_startup(
+                claude_paths=args.claude_jsonl,
+                codex_paths=args.codex_jsonl,
+                opencode_paths=args.opencode_db,
+                worktree=args.worktree,
+                entregas=args.entregas,
+                por_backend=args.por_backend,
+                herramientas=args.herramienta_declarada,
+            )
     except StartupContextError as exc:
         sys.stderr.write(f"ERROR: {exc}\n")
         return 2

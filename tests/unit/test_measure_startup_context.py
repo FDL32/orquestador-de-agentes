@@ -1502,3 +1502,656 @@ def test_259c_d12_presencia_de_herramientas_declaradas(
         captured = capsys.readouterr()
         assert captured.out == ""
         assert "herramienta declarada invalida" in captured.err
+
+
+def _make_nan_db_546(path: Path, rows: list[dict]) -> Path:
+    """Before: recibe filas de session con todas las columnas del medidor NaN.
+
+    During: crea una base SQLite aislada y escribe exclusivamente el fixture.
+
+    After: devuelve la ruta de la base de juguete cerrada.
+    """
+    conn = sqlite3.connect(str(path))
+    conn.execute(
+        """
+        CREATE TABLE session (
+            id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created,
+            model TEXT, tokens_input, tokens_cache_read, tokens_output,
+            tokens_reasoning, cost
+        )
+        """
+    )
+    for row in rows:
+        conn.execute(
+            "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                row["id"],
+                row.get("directory", "/work/546"),
+                row.get("title", ""),
+                row.get("time_created", "2026-12-20T10:00:00.123Z"),
+                row.get("model", json.dumps({"id": "qwen", "providerID": "nan"})),
+                row.get("tokens_input", 0),
+                row.get("tokens_cache_read", 0),
+                row.get("tokens_output", 0),
+                row.get("tokens_reasoning", 0),
+                row.get("cost", 999999),
+            ),
+        )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _nan_argv_546(db: Path, tariffs: Path | None = None) -> list[str]:
+    """Before: recibe una base y tarifas opcionales.
+
+    During: compone la invocacion CLI del modo NaN.
+
+    After: devuelve argumentos reproducibles para main.
+    """
+    args = ["--nan-credits", "--opencode-db", str(db)]
+    if tariffs is not None:
+        args += ["--tarifas", str(tariffs)]
+    return args
+
+
+def _write_rates_546(path: Path, values: dict[str, dict[str, float]]) -> Path:
+    """Before: recibe tarifas JSON validas para un fixture.
+
+    During: las serializa en un fichero temporal.
+
+    After: devuelve la ruta escrita.
+    """
+    path.write_text(json.dumps(values), encoding="utf-8")
+    return path
+
+
+def test_546_d02_desglose_literal_por_dia_modelo_ficha_y_sesion(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """D02: tres sesiones de dos dias agregan exactamente todos los niveles."""
+    db = _make_nan_db_546(
+        tmp_path / "nan.db",
+        [
+            {
+                "id": "s1",
+                "title": "WOT-2026-546 comienzo",
+                "time_created": "2026-12-20T23:59:59.123Z",
+                "tokens_input": 10,
+                "tokens_cache_read": 20,
+                "tokens_output": 30,
+                "tokens_reasoning": 40,
+            },
+            {
+                "id": "s2",
+                "title": "WOT-2026-546 WOT-2026-546 fin",
+                "time_created": "2026-12-20T23:59:58Z",
+                "tokens_input": 1,
+                "tokens_cache_read": 2,
+                "tokens_output": 3,
+                "tokens_reasoning": 4,
+            },
+            {
+                "id": "s3",
+                "title": "WOT-2026-547",
+                "time_created": "2026-12-21T00:00:00Z",
+                "tokens_input": 2,
+                "tokens_cache_read": 3,
+                "tokens_output": 4,
+                "tokens_reasoning": 5,
+            },
+            {"id": "zero", "tokens_input": 0},
+        ],
+    )
+    tariffs = _write_rates_546(
+        tmp_path / "rates.json",
+        {"nan/qwen": {"input": 1, "cache_read": 2, "output": 3}},
+    )
+    assert msc.main(_nan_argv_546(db, tariffs)) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["creditos_nan_total"] == pytest.approx(0.000321, rel=1e-12, abs=0)
+    assert report["creditos_nan_por_dia"] == {
+        "2026-12-20": pytest.approx(0.000286, rel=1e-12, abs=0),
+        "2026-12-21": pytest.approx(0.000035, rel=1e-12, abs=0),
+    }
+    assert report["por_modelo"] == {
+        "nan/qwen": pytest.approx(0.000321, rel=1e-12, abs=0)
+    }
+    assert report["por_ficha"] == {
+        "WOT-2026-546": pytest.approx(0.000286, rel=1e-12, abs=0),
+        "WOT-2026-547": pytest.approx(0.000035, rel=1e-12, abs=0),
+    }
+    assert [row["session_id"] for row in report["por_sesion"]] == ["s2", "s1", "s3"]
+    assert report["por_sesion"][0]["tokens"] == {
+        "input": 1,
+        "cache_read": 2,
+        "output": 7,
+    }
+    assert report["por_sesion"][1]["tokens"] == {
+        "input": 10,
+        "cache_read": 20,
+        "output": 70,
+    }
+    assert report["cobertura_fichas"] == {
+        "sesiones_con_ficha": 3,
+        "sesiones_nan": 3,
+        "creditos_con_ficha": pytest.approx(0.000321, rel=1e-12, abs=0),
+    }
+    assert sum(report["creditos_nan_por_dia"].values()) == pytest.approx(
+        report["creditos_nan_total"], rel=1e-12, abs=0
+    )
+    assert sum(row["creditos"] for row in report["por_sesion"]) == pytest.approx(
+        report["creditos_nan_total"], rel=1e-12, abs=0
+    )
+    assert "zero" not in [row["session_id"] for row in report["por_sesion"]]
+
+
+def test_546_d03_cost_no_influye(tmp_path: Path, capsys: pytest.CaptureFixture):
+    """D03: el coste almacenado no participa en la formula."""
+    db = _make_nan_db_546(
+        tmp_path / "nan.db",
+        [{"id": "s", "tokens_input": 10, "tokens_output": 20, "cost": 123456789}],
+    )
+    rates = _write_rates_546(
+        tmp_path / "rates.json",
+        {"nan/qwen": {"input": 2, "cache_read": 3, "output": 5}},
+    )
+    assert msc.main(_nan_argv_546(db, rates)) == 0
+    assert json.loads(capsys.readouterr().out)["creditos_nan_total"] == 0.00012
+
+
+def test_546_d04_proveedor_ajeno_no_cuenta(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """D04: una sesion cohere queda fuera y no vuelve incompleta la medida."""
+    db = _make_nan_db_546(
+        tmp_path / "nan.db",
+        [
+            {"id": "nan", "tokens_input": 10},
+            {
+                "id": "cohere",
+                "model": json.dumps({"id": "command", "providerID": "cohere"}),
+                "time_created": None,
+                "tokens_input": 99,
+            },
+        ],
+    )
+    rates = _write_rates_546(
+        tmp_path / "rates.json",
+        {"nan/qwen": {"input": 2, "cache_read": 0, "output": 0}},
+    )
+    assert msc.main(_nan_argv_546(db, rates)) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["completo"] is True
+    assert report["cobertura_fichas"]["sesiones_nan"] == 1
+    assert report["faltan_tarifas"] == []
+    assert report["creditos_nan_total"] == 0.00002
+    assert "cohere" not in report["por_modelo"]
+    assert "cohere" not in [row["session_id"] for row in report["por_sesion"]]
+
+
+def test_546_d05_modelo_nan_sin_tarifa(tmp_path: Path, capsys: pytest.CaptureFixture):
+    """D05: una tarifa ausente produce null y completo false."""
+    db = _make_nan_db_546(
+        tmp_path / "nan.db", [{"id": "s", "model": "nan/ausente", "tokens_input": 10}]
+    )
+    assert (
+        msc.main(_nan_argv_546(db, _write_rates_546(tmp_path / "rates.json", {}))) == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["creditos_nan_total"] is None
+    assert report["completo"] is False
+    assert report["por_modelo"] == {"nan/ausente": None}
+    assert report["por_sesion"][0]["motivo"] == "sin_tarifa"
+    db = _make_nan_db_546(
+        tmp_path / "mixed.db",
+        [
+            {"id": "priced", "model": "nan/qwen", "tokens_input": 10},
+            {"id": "missing", "model": "nan/ausente", "tokens_input": 20},
+        ],
+    )
+    rates = _write_rates_546(
+        tmp_path / "mixed-rates.json",
+        {"nan/qwen": {"input": 2, "cache_read": 0, "output": 0}},
+    )
+    assert msc.main(_nan_argv_546(db, rates)) == 0
+    mixed = json.loads(capsys.readouterr().out)
+    assert mixed["creditos_nan_total"] == 0.00002
+    assert mixed["completo"] is False
+    assert mixed["faltan_tarifas"] == ["nan/ausente"]
+
+
+def test_546_d06_ficha_unica_y_id_largo(tmp_path: Path, capsys: pytest.CaptureFixture):
+    """D06: repeticion igual vale una ficha y un identificador largo no se recorta."""
+    db = _make_nan_db_546(
+        tmp_path / "nan.db",
+        [
+            {"id": "none", "title": "sin ficha", "tokens_input": 1},
+            {"id": "two", "title": "WOT-2026-546 y WOT-2026-547", "tokens_input": 1},
+            {"id": "same", "title": "WOT-2026-546 / WOT-2026-546", "tokens_input": 1},
+            {"id": "long", "title": "WOT-2026-5467", "tokens_input": 1},
+        ],
+    )
+    rates = _write_rates_546(
+        tmp_path / "rates.json",
+        {"nan/qwen": {"input": 1, "cache_read": 0, "output": 0}},
+    )
+    assert msc.main(_nan_argv_546(db, rates)) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["por_ficha"] == {"SIN_FICHA": 0.000003, "WOT-2026-546": 0.000001}
+    assert report["cobertura_fichas"] == {
+        "sesiones_con_ficha": 1,
+        "sesiones_nan": 4,
+        "creditos_con_ficha": 0.000001,
+    }
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        pytest.param(
+            "WOT-2026-101 LENTE_WOT-2026-102_r1",
+            "SIN_FICHA",
+            id="two-ids-with-underscore",
+        ),
+        pytest.param("LENTE_WOT-2026-546_r1", "WOT-2026-546", id="underscore-prefix"),
+        pytest.param("WOT-2026-546R1", "WOT-2026-546", id="uppercase-suffix"),
+        pytest.param("WOT-2026-546abc", "SIN_FICHA", id="lowercase-long-id"),
+        pytest.param("WOT-2026-5467", "SIN_FICHA", id="numeric-long-id"),
+        pytest.param(
+            "WOT-2026-546a/WOT-2026-546a",
+            "WOT-2026-546a",
+            id="repeated-same-id",
+        ),
+    ],
+)
+def test_546_d06_id_junto_a_otros_caracteres(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture,
+    title: str,
+    expected: str,
+):
+    """D06: los limites de ficha no dependen de ``\\b`` ni recortan ids largos."""
+    db = _make_nan_db_546(
+        tmp_path / "ficha.db",
+        [{"id": "s", "title": title, "tokens_input": 1}],
+    )
+    rates = _write_rates_546(
+        tmp_path / "ficha-rates.json",
+        {"nan/qwen": {"input": 1, "cache_read": 0, "output": 0}},
+    )
+    assert msc.main(_nan_argv_546(db, rates)) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["por_sesion"][0]["ficha"] == expected
+
+
+def test_546_d07_tarifas_por_defecto_coinciden_con_detector(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """D07: las tarifas declaradas en agents.json siguen la tabla del detector."""
+    from scripts.flight import flight_stall_check as fsc
+
+    monkeypatch.delenv(fsc.NAN_AGENTS_ENV, raising=False)
+
+    expected, _ = fsc._nan_pricing_table()
+    ours = msc._nan_default_rates()
+    config = json.loads(msc.DEFAULT_NAN_AGENTS_PATH.read_text(encoding="utf-8"))
+    registry = config["ensemble_registry"]
+    free = {
+        model
+        for model in registry["presupuesto_nan"]["modelos_gratuitos_declarados"]
+        if model.startswith("nan/")
+    }
+    priced = {
+        backend["model"]
+        for key, backend in registry["backend_keys"].items()
+        if isinstance(backend, dict)
+        and isinstance(backend.get("model"), str)
+        and backend["model"].startswith("nan/")
+        and isinstance(registry["precios"].get(key), dict)
+        and "precio_por_m_creditos" in registry["precios"][key]
+        and backend["model"] not in free
+    }
+    assert priced
+    assert free
+    assert set(ours) == priced | free
+    assert all(ours[model] == expected[model] for model in priced)
+    assert all(ours[model] == (0.0, 0.0, 0.0) for model in free)
+
+
+def test_546_d08_tarifas_sustituyen_registro(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """D08: una tabla explicita no se mezcla con la tabla del registro."""
+    db = _make_nan_db_546(
+        tmp_path / "nan.db",
+        [{"id": "s", "model": "nan/deepseek-v4-flash", "tokens_input": 10}],
+    )
+    rates = _write_rates_546(
+        tmp_path / "rates.json",
+        {"nan/otro": {"input": 1, "cache_read": 1, "output": 1}},
+    )
+    assert msc.main(_nan_argv_546(db, rates)) == 0
+    assert (
+        json.loads(capsys.readouterr().out)["por_sesion"][0]["motivo"] == "sin_tarifa"
+    )
+
+
+def test_546_d09_conexion_sqlite_read_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """D09: toda conexion del medidor lleva mode=ro y uri=True."""
+    db = _make_nan_db_546(tmp_path / "nan.db", [{"id": "s", "tokens_input": 1}])
+    real_connect = msc.sqlite3.connect
+    calls: list[tuple[tuple, dict]] = []
+
+    def spy(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(msc.sqlite3, "connect", spy)
+    assert msc.main(_nan_argv_546(db)) == 0
+    capsys.readouterr()
+    assert calls
+    assert all(
+        "mode=ro" in str(args[0]) and kwargs.get("uri") is True
+        for args, kwargs in calls
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("no-db", id="no-db"),
+        pytest.param("missing-db", id="missing-db"),
+        pytest.param("missing-columns", id="missing-columns"),
+        pytest.param("no-session-table", id="no-session-table"),
+        pytest.param("not-sqlite", id="not-sqlite"),
+        pytest.param("broken-rates", id="broken-rates"),
+        pytest.param("negative-rate", id="negative-rate"),
+        pytest.param("text-rate", id="text-rate"),
+        pytest.param("bool-rate", id="bool-rate"),
+        pytest.param("nan-rate", id="nan-rate"),
+        pytest.param("missing-field", id="missing-field"),
+        pytest.param("tariffs-without-mode", id="tariffs-without-mode"),
+        pytest.param("empty-tariffs", id="empty-tariffs"),
+        pytest.param("nan-with-claude", id="nan-with-claude"),
+        pytest.param("nan-with-codex", id="nan-with-codex"),
+        pytest.param("nan-with-deliveries", id="nan-with-deliveries"),
+        pytest.param("nan-with-backend", id="nan-with-backend"),
+        pytest.param("nan-with-tool", id="nan-with-tool"),
+        pytest.param("relative-worktree", id="relative-worktree"),
+    ],
+)
+def test_546_d10_entradas_invalidas_rc2_sin_salida(  # noqa: C901
+    tmp_path: Path, capsys: pytest.CaptureFixture, case: str
+):
+    """D10: toda combinacion invalida falla antes de crear ``--output``."""
+    db = _make_nan_db_546(tmp_path / "nan.db", [{"id": "s", "tokens_input": 1}])
+    output = tmp_path / f"{case}.json"
+    args = ["--nan-credits", "--output", str(output)]
+    if case == "no-db":
+        pass
+    elif case == "missing-db":
+        args += ["--opencode-db", str(tmp_path / "missing.db")]
+    elif case == "missing-columns":
+        bad = sqlite3.connect(str(tmp_path / "bad.db"))
+        bad.execute("CREATE TABLE session (id TEXT)")
+        bad.commit()
+        bad.close()
+        args += ["--opencode-db", str(tmp_path / "bad.db")]
+    elif case == "no-session-table":
+        bad = sqlite3.connect(str(tmp_path / "no-session.db"))
+        bad.execute("CREATE TABLE other (id TEXT)")
+        bad.commit()
+        bad.close()
+        args += ["--opencode-db", str(tmp_path / "no-session.db")]
+    elif case == "not-sqlite":
+        not_db = tmp_path / "not-sqlite.db"
+        not_db.write_text("not sqlite", encoding="utf-8")
+        args += ["--opencode-db", str(not_db)]
+    elif case == "broken-rates":
+        rates = tmp_path / "broken.json"
+        rates.write_text("{", encoding="utf-8")
+        args += ["--opencode-db", str(db), "--tarifas", str(rates)]
+    elif case in {
+        "negative-rate",
+        "text-rate",
+        "bool-rate",
+        "nan-rate",
+        "missing-field",
+    }:
+        value: object = {
+            "input": 0,
+            "cache_read": 0,
+            "output": 0,
+        }
+        if case == "negative-rate":
+            value = {"input": -1, "cache_read": 0, "output": 0}
+        elif case == "text-rate":
+            value = {"input": "1", "cache_read": 0, "output": 0}
+        elif case == "bool-rate":
+            value = {"input": True, "cache_read": 0, "output": 0}
+        elif case == "nan-rate":
+            value = {"input": float("nan"), "cache_read": 0, "output": 0}
+        elif case == "missing-field":
+            value = {"input": 1, "cache_read": 0}
+        rates = _write_rates_546(
+            tmp_path / f"rates-{case}.json",
+            {"nan/qwen": value},  # type: ignore[arg-type]
+        )
+        args += ["--opencode-db", str(db), "--tarifas", str(rates)]
+    else:
+        args += ["--opencode-db", str(db)]
+        if case == "tariffs-without-mode":
+            args = ["--tarifas", str(tmp_path / "none.json"), "--output", str(output)]
+        elif case == "empty-tariffs":
+            args += ["--tarifas", ""]
+        elif case == "nan-with-claude":
+            args += ["--claude-jsonl", str(tmp_path / "x.jsonl")]
+        elif case == "nan-with-codex":
+            args += ["--codex-jsonl", str(tmp_path / "x.jsonl")]
+        elif case == "nan-with-deliveries":
+            args += ["--entregas", str(tmp_path / "x.json")]
+        elif case == "nan-with-backend":
+            args += ["--por-backend"]
+        elif case == "nan-with-tool":
+            args += ["--herramienta-declarada", "Read"]
+        elif case == "relative-worktree":
+            args += ["--worktree", "relative/worktree"]
+    assert msc.main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("ERROR:")
+    assert not output.exists()
+
+
+def test_546_extra_dedup_en_los_dos_ordenes(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """Una sesion repetida en dos bases queda una vez en ambos ordenes."""
+    first = _make_nan_db_546(
+        tmp_path / "one.db",
+        [{"id": "same", "directory": "/work/a", "tokens_input": 1}],
+    )
+    second = _make_nan_db_546(
+        tmp_path / "two.db",
+        [{"id": "same", "directory": "/work/a", "tokens_input": 9}],
+    )
+    rates = _write_rates_546(
+        tmp_path / "rates.json",
+        {"nan/qwen": {"input": 1, "cache_read": 0, "output": 0}},
+    )
+    base_args = [
+        "--nan-credits",
+        "--tarifas",
+        str(rates),
+    ]
+    for ordered in ((first, second), (second, first)):
+        assert (
+            msc.main(
+                [
+                    *base_args,
+                    "--opencode-db",
+                    str(ordered[0]),
+                    "--opencode-db",
+                    str(ordered[1]),
+                ]
+            )
+            == 0
+        )
+        report = json.loads(capsys.readouterr().out)
+        assert len(report["por_sesion"]) == 1
+        assert report["por_sesion"][0]["tokens"]["input"] == 9
+
+
+def test_546_extra_fecha_nula_de_nan_rc2(tmp_path: Path, capsys: pytest.CaptureFixture):
+    """Una fecha nula de una sesion NaN es un error fatal sin salida."""
+    db = _make_nan_db_546(
+        tmp_path / "null-date.db",
+        [{"id": "nan", "time_created": None, "tokens_input": 1}],
+    )
+    output = tmp_path / "null-date-output.json"
+    assert msc.main([*_nan_argv_546(db), "--output", str(output)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("ERROR:")
+    assert not output.exists()
+
+
+def test_546_extra_worktree_filtra(tmp_path: Path, capsys: pytest.CaptureFixture):
+    """El worktree deja una sesion dentro y descarta la de fuera."""
+    db = _make_nan_db_546(
+        tmp_path / "worktree.db",
+        [
+            {"id": "inside", "directory": "/work/in", "tokens_input": 3},
+            {"id": "outside", "directory": "/work/out", "tokens_input": 99},
+        ],
+    )
+    rates = _write_rates_546(
+        tmp_path / "worktree-rates.json",
+        {"nan/qwen": {"input": 1, "cache_read": 0, "output": 0}},
+    )
+    assert (
+        msc.main(
+            [
+                *_nan_argv_546(db, rates),
+                "--worktree",
+                "/work/in",
+            ]
+        )
+        == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert [row["session_id"] for row in report["por_sesion"]] == ["inside"]
+    assert report["creditos_nan_total"] == 0.000003
+
+
+def test_546_extra_modelo_nan_sin_proveedor_y_warn_ilegible(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """Un id nan sin proveedor cuenta y un modelo ilegible solo avisa."""
+    db = _make_nan_db_546(
+        tmp_path / "models.db",
+        [
+            {
+                "id": "without-provider",
+                "model": json.dumps({"id": "nan/x"}),
+                "tokens_input": 2,
+            },
+            {
+                "id": "broken",
+                "model": "{ roto",
+                "title": "WOT-2026-999",
+                "tokens_input": 4,
+            },
+            {
+                "id": "cohere",
+                "model": json.dumps({"id": "command", "providerID": "cohere"}),
+                "time_created": None,
+                "tokens_input": 6,
+            },
+        ],
+    )
+    rates = _write_rates_546(
+        tmp_path / "models-rates.json",
+        {"nan/x": {"input": 1, "cache_read": 0, "output": 0}},
+    )
+    assert msc.main(_nan_argv_546(db, rates)) == 0
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["creditos_nan_total"] == 0.000002
+    assert report["completo"] is False
+    assert [row["session_id"] for row in report["por_sesion"]] == ["without-provider"]
+    assert captured.err == (
+        "WARN: 1 sesiones con tokens y modelo ilegible no se cuentan; completo=false\n"
+    )
+    assert "WOT-2026-999" not in captured.err
+    cohere_db = _make_nan_db_546(
+        tmp_path / "cohere-only.db",
+        [
+            {
+                "id": "without-provider",
+                "model": json.dumps({"id": "nan/x"}),
+                "tokens_input": 2,
+            },
+            {
+                "id": "cohere",
+                "model": json.dumps({"id": "command", "providerID": "cohere"}),
+                "time_created": None,
+                "tokens_input": 6,
+            },
+        ],
+    )
+    assert msc.main(_nan_argv_546(cohere_db, rates)) == 0
+    cohere_report = json.loads(capsys.readouterr().out)
+    assert cohere_report["completo"] is True
+    assert cohere_report["creditos_nan_total"] == 0.000002
+
+
+def test_546_extra_modelo_ilegible_y_ajeno_legible(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+):
+    """Proveedor vacio y texto sin barra avisan; cohere ajeno no bloquea."""
+    db = _make_nan_db_546(
+        tmp_path / "unreadable.db",
+        [
+            {
+                "id": "empty-provider",
+                "model": json.dumps({"id": "qwen", "providerID": "   "}),
+                "tokens_input": 1,
+            },
+            {"id": "plain-model", "model": "qwen", "tokens_input": 1},
+            {
+                "id": "cohere",
+                "model": json.dumps({"id": "command", "providerID": "cohere"}),
+                "time_created": None,
+                "tokens_input": 1,
+            },
+        ],
+    )
+    assert msc.main(_nan_argv_546(db)) == 0
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["completo"] is False
+    assert report["creditos_nan_total"] == 0.0
+    assert report["por_sesion"] == []
+    assert captured.err == (
+        "WARN: 2 sesiones con tokens y modelo ilegible no se cuentan; completo=false\n"
+    )
+
+    cohere_db = _make_nan_db_546(
+        tmp_path / "cohere.db",
+        [
+            {
+                "id": "cohere",
+                "model": json.dumps({"id": "command", "providerID": "cohere"}),
+                "time_created": None,
+                "tokens_input": 1,
+            }
+        ],
+    )
+    assert msc.main(_nan_argv_546(cohere_db)) == 0
+    cohere_report = json.loads(capsys.readouterr().out)
+    assert cohere_report["completo"] is True
+    assert cohere_report["creditos_nan_total"] == 0.0
