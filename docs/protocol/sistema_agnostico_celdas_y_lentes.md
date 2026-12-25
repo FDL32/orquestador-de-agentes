@@ -41,7 +41,7 @@ siguientes despachos. La convergencia queda diferida a un ticket posterior.
 
 `celdas` es SOLO LEGACY para sesiones IM/TR dadas de alta SIN hash; `CELLS_CUTOFF` es la fecha de esa rama. Un cambio de lente, de modelo o de celda NO se hace en `celdas` sino en `asignaciones.<puesto>` + `render_asignaciones.py --apply`; `asignaciones` rige para las altas con hash.
 
-<!-- ASIGNACIONES:BEGIN sha=b189f534f539da32 -->
+<!-- ASIGNACIONES:BEGIN sha=57e1286be7e73deb -->
 **Asignaciones del vuelo**:
 refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - co[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
@@ -49,13 +49,13 @@ refugio:codex gpt-5.6-luna,claude claude-sonnet-5
 - supervisora[alto]:claude:claudeAgent/claude-opus-5-6>claude:claudeAgent/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-5
 - im.builder[alto]:codex gpt-5.6-luna
 - im.revisor[medio]:claude:claudeAgent_alvarovans/claude-opus-5-6>claude:claudeAgent/claude-opus-5-6>claude:claudeAgent_alvarovans/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-6>+4
-- im.v1[medio]:qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
+- im.v1[medio]:qwen nan/qwen4-35b-a3b>mimo nan/mimo-v2.6-flash>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - im.subagentes[medio]:codex gpt-5.6-luna PENDIENTE>claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>claude:claudeAgent/claude-opus-5-6
 - tr.triador[medio]:claude:claudeAgent_alvarovans/claude-opus-5-6>claude:claudeAgent/claude-opus-5-6>claude:claudeAgent_alvarovans/claude-sonnet-5-6>claude:claudeAgent/claude-sonnet-5-6>+4
 - tr.escritor=tr.triador
-- tr.revisor[alto]:gemini gemini-4-hydrogen-medium>codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>+2
+- tr.revisor[alto]:gemini gemini-4-hydrogen-medium>codex gpt-5.6-luna>codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>+3
 - tr.subagentes[base]:gemma nan/gemma4 PENDIENTE>qwen nan/qwen4-35b-a3b
-- lentes_p34[medio]:deepseek nan/deepseek-v4-flash>qwen nan/qwen4-35b-a3b>mimo opencode/mimo-v2.6-flash-free>mimo nan/mimo-v2.6-flash>+9
+- lentes_p34[medio]:deepseek nan/deepseek-v4-flash>qwen nan/qwen4-35b-a3b>mimo opencode/mimo-v2.6-flash-free>mimo nan/mimo-v2.6-flash>+10
 - lente_de_cierre[medio]:claude:claudeAgent_alvarovans/claude-sonnet-5>claude:claudeAgent/claude-sonnet-5>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>+2
 - bucle_retro[medio]:codex gpt-5.6-luna>qwen nan/qwen4-35b-a3b>gemma nan/gemma4>deepseek opencode/deepseek-v4.1-flash-free
 - analisis[alto]:claude:claudeAgent/claude-fable-5-2
@@ -116,9 +116,10 @@ El esquema aprobado de P34 resuelve dos revisiones con papel, no solo por
 modelo. La fuente unica de los ordenes por papel y celda es
 `asignaciones.lentes_p34.papeles` en `.agent/config/agents.json`; el resolvedor,
 el alta y el guard consumen esa misma declaracion y no mantienen listas
-paralelas. La revision 1 es el lector qwen4 (BA273), con gemma4 (BA259) como
-reserva de su mismo papel. La revision 2 es el verificador deepseek (BA256),
-con MiMo V2.6 nan (BA257) como reserva de su mismo papel. En ambos casos se
+paralelas. La revision 1 es el lector qwen4 (BA273), con MiMo V2.6 nan (BA257) y
+despues gemma4 (BA259) como reservas de su mismo papel. La revision 2 es el
+verificador: en la IM, Sonnet 5.6 (BA283), con deepseek (BA256) y MiMo (BA257) de
+reserva; en la TR, deepseek (BA256), con MiMo (BA257) de reserva. En ambos casos se
 excluye todo candidato que sea el mismo modelo que el autor, el revisor o la
 otra lente (P33): Sonnet y Opus son modelos distintos, y dos versiones de
 Sonnet, el mismo. Si el modelo del autor o del revisor no consta, se excluye su
@@ -183,8 +184,8 @@ Ordenes del usuario (web, hilo de la supervisora del vuelo vuelo-20261026b, 2026
 | Escribe la celda | Claude | Codex |
 | Revisa la celda | Gemini por Antigravity (BA271; orden 9eb75394, 2026-12-25), reserva Codex | Claude |
 | Revisor de la celda, dueño único de la matriz (P28) | el hijo revisor de la fila anterior | el propio `im.revisor` |
-| P34 revision 1, lector, con shell | qwen4 (BA273), reserva gemma4 (BA259) | qwen4 (BA273), reserva gemma4 (BA259) |
-| P34 revision 2, verificador, con shell | deepseek (BA256), reserva MiMo V2.6 nan (BA257) | deepseek (BA256), reserva MiMo V2.6 nan (BA257) |
+| P34 revision 1, lector, con shell | qwen4 (BA273), reservas MiMo V2.6 nan (BA257) y gemma4 (BA259) | qwen4 (BA273), reservas MiMo V2.6 nan (BA257) y gemma4 (BA259) |
+| P34 revision 2, verificador, con shell | deepseek (BA256), reserva MiMo V2.6 nan (BA257) | Sonnet 5.6 (BA283), reservas deepseek (BA256) y MiMo V2.6 nan (BA257) |
 | Pasada de paquete, no cuenta para P34 | no hay | MiMo, si no actua ya de verificador |
 | Solo si el cambio es arriesgado, manual, una pasada | Antigravity Gemini 4 Hydrogen (BA271) y detras GLM 5.3 completo (BA268, premium: solo por peticion expresa del usuario) | Antigravity Gemini 4 Hydrogen (BA271) y detras GLM 5.3 completo (BA268, premium: solo por peticion expresa del usuario) |
 

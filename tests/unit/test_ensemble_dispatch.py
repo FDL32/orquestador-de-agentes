@@ -10100,6 +10100,8 @@ def test_058y_ratio_is_the_adjudicated_option_b():
 
     AMPLIACION 2026-12-22 (orden del usuario a6fd33ea y "dalo de alta para
     todo"): entra `challenger_claude_opus` (BA281, claude-opus-5-6).
+    AMPLIACION 2026-12-25 (orden del usuario ba810079): entra
+    `challenger_claude_sonnet` (BA283, claude-sonnet-5-6).
     """
     # Solo perfiles SELECCIONABLES: el legacy (mismo BA06) esta fuera de la
     # seleccion automatica y no es una lente mas -- el sustituto ocupa su sitio.
@@ -10112,6 +10114,7 @@ def test_058y_ratio_is_the_adjudicated_option_b():
     assert con_arbol == [
         "challenger_claude_opus",
         "challenger_claude_opus_cli",
+        "challenger_claude_sonnet",
         "challenger_claude_sonnet_cli",
         "challenger_codex",
         "challenger_codex_sol_cli",
@@ -10153,6 +10156,7 @@ def test_058y_ratio_is_the_adjudicated_option_b():
         "BA273",
         "BA274",
         "BA281",
+        "BA283",
     ], "lentes con arbol = backend_key DISTINTAS, no perfiles cualesquiera"
 
 

@@ -6249,13 +6249,26 @@ def test_wot_2026_183j_hashed_cell_excludes_author_family(tmp_path):
             "9c01c011-e0c0-414e-87a7-df5b5c02f32c",
             "--motivo",
             "celda canonica",
-            "--lentes-previstas",
-            _wot_183c_lenses_json(),
         ]
     )
-    result = run_cli(registry, *args, ledger=tmp_path / "ledger.jsonl")
-    assert result.returncode == 0
+    result = run_cli(registry, *args, "--apply", ledger=tmp_path / "ledger.jsonl")
+    assert result.returncode == 0, result.stderr
     assert "familia_autor NO VERIFICABLE" not in result.stderr
+    stored = json.loads(registry.read_text(encoding="utf-8"))["sessions"][0]
+    config = json.loads(
+        (ROOT / ".agent" / "config" / "agents.json").read_text(encoding="utf-8")
+    )
+    author = stored["celda_asignacion"]["resolucion"]["puestos"]["im.builder"][
+        "familia"
+    ]
+    families = {
+        f"{entry['backend']}|{entry['model']}": entry["family"]
+        for entry in config["ensemble_registry"]["backend_keys"].values()
+        if entry.get("family")
+    }
+    planned = [families[lens] for lens in stored["lentes_previstas"]]
+    assert len(planned) == 2
+    assert author not in planned
 
 
 @pytest.mark.parametrize("apply", [False, True])

@@ -476,14 +476,6 @@ def _real_env(flight: Path) -> dict:
 def _produce_real_im_alta(tree: Path, flight: Path) -> Path:
     registry = flight / "session_registry.json"
     registry.write_text(json.dumps({"sessions": []}), encoding="utf-8")
-    document = json.loads(AGENTS.read_text(encoding="utf-8"))
-    author_candidate = document["asignaciones"]["im.builder"]["candidatos"][0]
-    author_family = author_candidate.get("familia")
-    if not author_family:
-        author_key = author_candidate["backend_key"]
-        author_family = document["ensemble_registry"]["backend_keys"][author_key][
-            "family"
-        ]
     result = subprocess.run(
         [
             sys.executable,
@@ -520,8 +512,6 @@ def _produce_real_im_alta(tree: Path, flight: Path) -> Path:
             "9c01c011-e0c0-414e-87a7-df5b5c02f32c",
             "--motivo",
             "roster configure test",
-            "--lentes-previstas",
-            json.dumps(_expected_lens_pair(document, author_family)),
         ],
         cwd=tree,
         env={**os.environ, "PYTHONPATH": str(ROOT)},

@@ -1993,15 +1993,6 @@ def _alta_args(
     started="2026-11-24T10:00:00+01:00",
 ):
     """Before: existe un fixture de alta. During: compone los argumentos productivos. After: devuelve argv."""
-    legacy_pair = [
-        spec["label"]
-        for spec in registry_ops._eligible_lens_specs(
-            agents
-            if agents.is_file()
-            else MODULE_PATH.parents[2] / ".agent" / "config" / "agents.json",
-            None,
-        )[:2]
-    ]
     args = [
         "alta",
         "--registry",
@@ -2028,8 +2019,6 @@ def _alta_args(
         motivo,
         "--celda-de",
         kind,
-        "--lentes-previstas",
-        json.dumps(legacy_pair),
     ]
     if kind == "im":
         args.extend(["--ticket", "WOT-2026-111a"])
@@ -2038,7 +2027,13 @@ def _alta_args(
     if builder_thread is not None:
         args.extend(["--builder-thread-id", builder_thread])
     if cell is not None:
+        # Una celda manual no declara autor: el alta exige la pareja explicita.
+        legacy_pair = [
+            spec["label"]
+            for spec in registry_ops._eligible_lens_specs(agents, None)[:2]
+        ]
         args.extend(["--celda", json.dumps(cell)])
+        args.extend(["--lentes-previstas", json.dumps(legacy_pair)])
     if apply:
         args.append("--apply")
     return args
@@ -2724,13 +2719,14 @@ def test_panel_declaration_never_falls_back_to_flat_candidates(mutation):
         )
 
 
-def test_panel_lentes_p34_reserva_lector_es_ba259():
-    """Before: BA258 queda excluido por la familia del autor.
-    During: resuelve el papel lector con su única reserva declarada.
-    After: revision_1 es BA259, nunca un candidato distinto.
+def test_panel_lentes_p34_reserva_lector_es_la_primera_declarada():
+    """Before: el primer lector queda excluido por la familia del autor.
+    During: resuelve el papel lector con las reservas declaradas en el panel.
+    After: revision_1 es la primera reserva, nunca un candidato distinto.
     """
     module = _load_module()
     document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
+    reserves = assignments["lentes_p34"]["papeles"]["lector"][1:]
     result = module.resolve_panel_lentes_p34(
         assignments,
         document["ensemble_registry"]["backend_keys"],
@@ -2738,7 +2734,7 @@ def test_panel_lentes_p34_reserva_lector_es_ba259():
         revisor_familia="claude",
         celda="im",
     )
-    assert result["revision_1"]["info"]["backend_key"] == "BA259"
+    assert result["revision_1"]["info"]["backend_key"] == reserves[0]
 
 
 def test_panel_lentes_p34_no_recurre_a_ba259_si_falla_verificador():
@@ -2770,19 +2766,17 @@ def test_panel_lentes_p34_no_recurre_a_ba259_si_falla_verificador():
 
 
 def test_panel_lentes_p34_reserva_lector_requiere_orden():
-    """Before: BA259 es la única reserva del lector pero no tiene orden.
-    During: elimina su orden efectiva en una copia de asignaciones.
-    After: la reserva no se considera elegible y la resolución falla.
+    """Before: el lector tiene reservas declaradas, todas con orden.
+    During: les quita la orden efectiva en una copia de asignaciones.
+    After: ninguna reserva se considera elegible y la resolución falla.
     """
     module = _load_module()
     document, assignments = module.load_declaration(module.DEFAULT_AGENTS_JSON)
     assignments = json.loads(json.dumps(assignments))
-    ba259 = next(
-        item
-        for item in assignments["lentes_p34"]["candidatos"]
-        if item.get("backend_key") == "BA259"
-    )
-    ba259.pop("orden", None)
+    reserves = set(assignments["lentes_p34"]["papeles"]["lector"][1:])
+    for item in assignments["lentes_p34"]["candidatos"]:
+        if item.get("backend_key") in reserves:
+            item.pop("orden", None)
     with pytest.raises(module.SinCandidatoError):
         module.resolve_panel_lentes_p34(
             assignments,

@@ -2103,17 +2103,6 @@ def _r3_hashed_session(
         json.dumps({"active_roles": {"orquestador": {"estado": "ACTIVO"}}}),
         encoding="utf-8",
     )
-    document = json.loads(agents.read_text(encoding="utf-8"))
-    author_post = "im.builder" if kind == "im" else "tr.triador"
-    author_candidate = document["asignaciones"][author_post]["candidatos"][0]
-    author_family = author_candidate.get("familia")
-    if not author_family:
-        author_key = author_candidate["backend_key"]
-        author_family = document["ensemble_registry"]["backend_keys"][author_key][
-            "family"
-        ]
-    if planned_lenses is None:
-        planned_lenses = _expected_lens_pair(document, author_family)
     args = [
         "alta",
         "--registry",
@@ -2145,8 +2134,11 @@ def _r3_hashed_session(
         *(["--ticket", "WOT-2026-111a"] if kind == "im" else []),
         "--celda-de",
         kind,
-        "--lentes-previstas",
-        json.dumps(planned_lenses),
+        *(
+            ["--lentes-previstas", json.dumps(planned_lenses)]
+            if planned_lenses is not None
+            else []
+        ),
         "--ledger",
         str(ledger),
         "--apply",

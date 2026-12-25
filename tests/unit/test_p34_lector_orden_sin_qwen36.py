@@ -54,7 +54,7 @@ def _assert_p34_contract(config, blocks, lector_order=None):
     lector_order = (
         lector_order or config["asignaciones"]["lentes_p34"]["papeles"]["lector"]
     )
-    assert tuple(lector_order) == ("BA273", "BA259")
+    assert tuple(lector_order) == ("BA273", "BA257", "BA259")
     for post in TARGET_POSTS:
         keys = [
             candidate.get("backend_key")
@@ -70,17 +70,18 @@ def _assert_p34_contract(config, blocks, lector_order=None):
         assert "qwen3.6" not in block
 
 
-def test_lector_orden_resuelve_qwen4_y_reserva_gemma_sin_qwen36():
-    """Before: BA273 y BA259 son las dos entradas del lector.
-    During: resuelve con BA273 activo, luego con BA273 inactivo y finalmente
-        con ambos inactivos.
-    After: devuelve BA273, BA259 y despues falla cerrado sin probar BA258.
+def test_lector_orden_resuelve_qwen4_y_reservas_mimo_y_gemma_sin_qwen36():
+    """Before: BA273, BA257 y BA259 son las entradas del lector.
+    During: resuelve con todas activas y las va dejando inactivas en orden.
+    After: devuelve BA273, BA257, BA259 y despues falla cerrado sin probar
+        BA258.
     """
     config = _config()
     backend_keys = copy.deepcopy(config["ensemble_registry"]["backend_keys"])
 
     assert tuple(config["asignaciones"]["lentes_p34"]["papeles"]["lector"]) == (
         "BA273",
+        "BA257",
         "BA259",
     )
     panel = resolver.resolve_panel_lentes_p34(
@@ -90,6 +91,13 @@ def test_lector_orden_resuelve_qwen4_y_reserva_gemma_sin_qwen36():
     assert panel["revision_1"]["info"]["familia"] == "qwen"
 
     backend_keys["BA273"]["niveles"] = ["premium"]
+    panel = resolver.resolve_panel_lentes_p34(
+        config["asignaciones"], backend_keys, "codex", "claude", celda="im"
+    )
+    assert panel["revision_1"]["info"]["backend_key"] == "BA257"
+    assert panel["revision_1"]["info"]["familia"] == "mimo"
+
+    backend_keys["BA257"]["niveles"] = ["premium"]
     panel = resolver.resolve_panel_lentes_p34(
         config["asignaciones"], backend_keys, "codex", "claude", celda="im"
     )
@@ -135,7 +143,7 @@ def test_f01_copy_mutants_reinserted_ba258_are_rejected(mutant):
             {"backend_key": "BA258"}
         )
     elif mutant == "tuple":
-        lector_order = ("BA273", "BA259", "BA258")
+        lector_order = ("BA273", "BA257", "BA259", "BA258")
     else:
         blocks[0] += "BA258 qwen3.6"
 

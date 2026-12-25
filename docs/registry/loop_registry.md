@@ -111,6 +111,7 @@ Y como cualquier `status` distinto de `active` puede sacar al backend de los buc
 | BA280 | anthropic_api | claude-sonnet-5-6 | active |
 | BA281 | claude | claude-opus-5-6 | active |
 | BA282 | claude | claude-fable-5-2 | active |
+| BA283 | claude | claude-sonnet-5-6 | active |
 | BA29 | nan_api | qwen3.8-max | deprecated |
 | BA30 | groq_api | qwen/qwen3.8-27b | active |
 | BA31 | groq_api | openai/gpt-oss-120b | active |

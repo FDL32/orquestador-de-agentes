@@ -1020,6 +1020,17 @@
       "backend_key": "BA281",
       "repo_scope": "destino"
     },
+    "challenger_claude_sonnet": {
+      "backend": "claude",
+      "lens_class": "texto",
+      "channel": "agent",
+      "model": "claude-sonnet-5-6",
+      "context": "diff-o-artefacto-publico",
+      "write": false,
+      "data_sensitivity": "public",
+      "backend_key": "BA283",
+      "repo_scope": "destino"
+    },
     "challenger_codex_sol_cli": {
       "backend": "codex",
       "lens_class": "texto",
@@ -2149,6 +2160,30 @@
         ],
         "nivel_max": "premium"
       },
+      "BA283": {
+        "backend": "claude",
+        "lens_class": "texto",
+        "model": "claude-sonnet-5-6",
+        "backend_version": null,
+        "status": "active",
+        "lab": "Anthropic",
+        "family": "claude",
+        "tier": "full",
+        "generation": 1,
+        "variant": "sonnet-5-6",
+        "nivel": "medio",
+        "esfuerzo": "medio",
+        "acceso": "cuenta_propia",
+        "presupuesto": "suscripcion_claude",
+        "limite": null,
+        "uso_maximo": "alto",
+        "nivel_decidido_por": "orden del usuario 2026-12-25 (messageId ba810079-4580-489c-adf8-83aa84625a2e): Sonnet 5.6 como lente de la IM por la suscripcion",
+        "niveles": [
+          "medio",
+          "alto"
+        ],
+        "nivel_max": "alto"
+      },
       "BA252": {
         "backend": "claude",
         "lens_class": "texto",
@@ -2962,6 +2997,7 @@
           "BA261",
           "BA268",
           "BA06",
+          "BA283",
           "BA281"
         ],
         "min_distinct": 2,
@@ -3794,6 +3830,12 @@
           }
         },
         {
+          "backend_key": "BA257",
+          "orden": {
+            "messageId": "5417b9c6-8101-45db-a13c-3eb2d0aa57a0"
+          }
+        },
+        {
           "backend_key": "BA259"
         },
         {
@@ -4113,6 +4155,12 @@
           }
         },
         {
+          "backend_key": "BA257",
+          "orden": {
+            "messageId": "5417b9c6-8101-45db-a13c-3eb2d0aa57a0"
+          }
+        },
+        {
           "backend_key": "BA259",
           "orden": {
             "messageId": "c777967d-7de0-4c0b-ab6a-4790fb8d6285"
@@ -4171,10 +4219,12 @@
       "papeles": {
         "lector": [
           "BA273",
+          "BA257",
           "BA259"
         ],
         "verificador": {
           "im": [
+            "BA283",
             "BA256",
             "BA257"
           ],
@@ -4267,6 +4317,12 @@
           },
           "orden": {
             "messageId": "dd80b3fc-537d-4857-a5ee-f30c06513973"
+          }
+        },
+        {
+          "backend_key": "BA283",
+          "orden": {
+            "messageId": "ba810079-4580-489c-adf8-83aa84625a2e"
           }
         },
         {

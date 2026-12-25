@@ -129,12 +129,17 @@ def test_ba258_is_absent_and_each_post_has_the_expected_last_candidate():
 
 @pytest.mark.parametrize(
     ("without", "expected"),
-    [((), "BA273"), (("BA273",), "BA259"), (("BA273", "BA259"), None)],
+    [
+        ((), "BA273"),
+        (("BA273",), "BA257"),
+        (("BA273", "BA257"), "BA259"),
+        (("BA273", "BA257", "BA259"), None),
+    ],
 )
 def test_reader_fallback_chain_stops_after_ba259(without, expected):
-    """Before: el panel tiene la cadena qwen4/gemma4.
+    """Before: el panel tiene la cadena qwen4/mimo/gemma4.
     During: fuerza caidas de nivel en una copia del registro.
-    After: el lector sigue exactamente BA273 y BA259, y falla sin ambos.
+    After: el lector sigue BA273, BA257 y BA259, y falla sin los tres.
     """
     config = _config()
     backend_keys = copy.deepcopy(config["ensemble_registry"]["backend_keys"])

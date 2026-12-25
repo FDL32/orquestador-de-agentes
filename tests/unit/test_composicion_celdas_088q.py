@@ -500,7 +500,7 @@ def test_q17_reserva_asistida_escribe_una_linea_y_no_repite_fallidos(tmp_path):
             ["BA273"],
             excluir_familias=["qwen"],
         )["candidato"]["backend_key"]
-        == "BA259"
+        == "BA257"
     )
     with pytest.raises(resolver.SinCandidatoError):
         resolver.next_reserve(
