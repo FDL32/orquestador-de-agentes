@@ -356,6 +356,7 @@ def _parse_t3_n(raw):
 
 
 NAN_POOL_CREDITS = 14000.0
+NAN_POOL_PROVIDERS = frozenset({"", "nan", "nan_api"})
 NAN_RESET_AT = "2026-12-07T00:00:00+00:00"
 NAN_UNKNOWN_KEY = "nan_unknown_streak"
 NAN_SOURCE_ENV = ("NAN_OPENCODE_DB", "NAN_KILO_DB")
@@ -3617,47 +3618,141 @@ def _nan_pricing_table():
 
 
 def _nan_parse_model(model_raw):
-    """Normalize model identifiers from string or JSON structure to (provider, model_id)."""
-    if isinstance(model_raw, dict):
-        mid = model_raw.get("id") or model_raw.get("model") or ""
-        prov = (
-            model_raw.get("providerID")
-            or model_raw.get("provider")
-            or model_raw.get("backend")
-            or ""
-        )
-        return str(prov), str(mid)
+    """Normalize a model value without turning unreadable data into a provider.
+
+    Before: ``model_raw`` is a model string, a decoded object, or malformed source data.
+    During: parse object-shaped strings through the same path as dictionaries and reject
+        values that cannot identify text provider/model fields or that look like paths.
+    After: return ``(provider, model_id)`` for readable values, otherwise ``(None, "")``.
+    """
+    payload = model_raw
     if isinstance(model_raw, str):
         raw = model_raw.strip()
-        if raw.startswith("{") and raw.endswith("}"):
+        if not raw:
+            return None, ""
+        if raw[0] in '{["':
             try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    mid = parsed.get("id") or parsed.get("model") or ""
-                    prov = (
-                        parsed.get("providerID")
-                        or parsed.get("provider")
-                        or parsed.get("backend")
-                        or ""
-                    )
-                    return str(prov), str(mid)
-            except (ValueError, TypeError):
-                pass
-        if "/" in raw:
-            parts = raw.split("/", 1)
-            return parts[0], parts[1]
-        return "", raw
-    return "", ""
+                payload = json.loads(raw)
+            except (ValueError, TypeError, RecursionError):
+                return None, ""
+            if not isinstance(payload, dict):
+                return None, ""
+        elif len(raw) >= 3 and raw[0].isalpha() and raw[1] == ":" and raw[2] in "/\\":
+            return None, ""
+        else:
+            if "/" in raw:
+                parts = raw.split("/", 1)
+                return parts[0].strip(), parts[1].strip()
+            return "", raw
+    elif not isinstance(model_raw, dict):
+        return None, ""
+
+    mid = payload.get("id") or payload.get("model") or ""
+    prov = (
+        payload.get("providerID")
+        or payload.get("provider")
+        or payload.get("backend")
+        or ""
+    )
+    if not isinstance(prov, str) or not isinstance(mid, str):
+        return None, ""
+    return prov.strip(), mid.strip()
 
 
-def _nan_sqlite_records(path, source):  # noqa: C901
+def _nan_model_rate(prov, mid, pricing_map, meta_cfg):
+    """Resolve one model rate while preserving free and UNKNOWN classifications.
+
+    Before: ``prov`` and ``mid`` describe one parsed model and the maps contain pricing
+        and budget metadata.
+    During: apply pool exclusions and declared free models, then try canonical and raw
+        model identifiers in the existing pricing order.
+    After: return ``(rate, None)`` for a billable/free model or ``(None, reason)`` when
+        the model cannot be identified or priced.
+    """
+    if not mid:
+        return None, "modelo-ilegible"
+
+    canon = (
+        f"nan/{mid}"
+        if prov in NAN_POOL_PROVIDERS and not mid.startswith("nan/")
+        else (f"{prov}/{mid}" if prov else mid)
+    )
+    fuera_pool = meta_cfg["fuera_pool"]
+    if (
+        prov in fuera_pool
+        or any(mid.startswith(f"{foreign}/") for foreign in fuera_pool)
+        or mid.endswith("-free")
+    ):
+        return (0.0, 0.0, 0.0), None
+    gratuitos = meta_cfg["gratuitos"]
+    if canon in gratuitos or mid in gratuitos or f"nan/{mid}" in gratuitos:
+        return (0.0, 0.0, 0.0), None
+    if canon in pricing_map:
+        return pricing_map[canon], None
+    if mid in pricing_map:
+        return pricing_map[mid], None
+
+    label = canon
+    has_drive = any(
+        label[index].isalpha() and label[index + 1] == ":" and label[index + 2] == "/"
+        for index in range(len(label) - 2)
+    )
+    if (
+        "\\" in label
+        or "//" in label
+        or has_drive
+        or "/home/" in label
+        or "/Users/" in label
+    ):
+        label = "ruta-omitida"
+    else:
+        label = label[:80]
+    return None, f"modelo-no-tarifado:{label}"
+
+
+def _nan_rows_cost(rows, pricing_map, meta_cfg, excluded):
+    """Aggregate token rows without hiding foreign providers behind UNKNOWN.
+
+    Before: ``rows`` contains model and token aggregates; pricing and metadata are loaded;
+        ``excluded`` is the set shared by the period readers.
+    During: skip empty rows, record every readable non-pool provider, and continue through
+        all rows while retaining the first billability cause.
+    After: return ``(total, None)`` when all pool rows are billable/free, otherwise return
+        ``(None, first_cause)`` after processing every row.
+    """
+    total = 0.0
+    first_cause = None
+    for model_raw, tin, tcache, tout, treason in rows:
+        tin = tin or 0
+        tcache = tcache or 0
+        tout = (tout or 0) + (treason or 0)
+        if tin + tcache + tout == 0:
+            continue
+        prov, mid = _nan_parse_model(model_raw)
+        if prov is not None and prov not in NAN_POOL_PROVIDERS:
+            excluded.add(prov)
+            continue
+        rate, cause = _nan_model_rate(prov, mid, pricing_map, meta_cfg)
+        if cause is not None:
+            if first_cause is None:
+                first_cause = cause
+            continue
+        total += (tin * rate[0] + tcache * rate[1] + tout * rate[2]) / 1000000.0
+    if first_cause is not None:
+        return None, first_cause
+    return total, None
+
+
+def _nan_sqlite_records(path, source, excluded):  # noqa: C901
     """Read a bounded metadata sample and a complete credit aggregate.
 
-    Before: ``path`` is an existing SQLite database and ``source`` names its producer.
+    Before: ``path`` is an existing SQLite database, ``source`` names its producer, and
+        ``excluded`` is the shared provider set for the period pass.
     During: open URI read-only; if an explicit credit column exists, aggregate via 24h window;
         if the real session table exists with token columns, aggregate within the dynamic
         period and multiply by model rates; ignore unbilled tokens and provider models outside the pool.
-    After: return ``(records, provenance, reason)`` without mutating the database.
+    After: return ``(records, provenance, reason)`` without mutating the database; foreign
+        providers found in the period remain in ``excluded`` even when another row fails.
     """
     connection = None
     records = []
@@ -3807,54 +3902,9 @@ def _nan_sqlite_records(path, source):  # noqa: C901
                     )
                 agg_rows = connection.execute(agg_query, (start_ms, now_ms)).fetchall()
 
-                def _compute_rows_cost(rows):
-                    total = 0.0
-                    for model_raw, tin, tcache, tout, treason in rows:
-                        tin = tin or 0
-                        tcache = tcache or 0
-                        tout = (tout or 0) + (treason or 0)
-                        if tin + tcache + tout == 0:
-                            continue
-                        prov, mid = _nan_parse_model(model_raw)
-                        if (
-                            prov in meta_cfg["fuera_pool"]
-                            or any(
-                                mid.startswith(f"{fp}/")
-                                for fp in meta_cfg["fuera_pool"]
-                            )
-                            or mid.endswith("-free")
-                        ):
-                            continue
-
-                        canon = (
-                            f"nan/{mid}"
-                            if prov in ("", "nan", "nan_api")
-                            and not mid.startswith("nan/")
-                            else (f"{prov}/{mid}" if prov else mid)
-                        )
-                        if (
-                            canon in meta_cfg["gratuitos"]
-                            or mid in meta_cfg["gratuitos"]
-                            or f"nan/{mid}" in meta_cfg["gratuitos"]
-                        ):
-                            cost = 0.0
-                        elif canon in pricing_map:
-                            rt = pricing_map[canon]
-                            cost = (
-                                tin * rt[0] + tcache * rt[1] + tout * rt[2]
-                            ) / 1000000.0
-                        elif mid in pricing_map:
-                            rt = pricing_map[mid]
-                            cost = (
-                                tin * rt[0] + tcache * rt[1] + tout * rt[2]
-                            ) / 1000000.0
-                        else:
-                            unknown_label = canon or str(model_raw)
-                            return None, f"modelo-no-tarifado:{unknown_label}"
-                        total += cost
-                    return total, None
-
-                total_credits, err = _compute_rows_cost(agg_rows)
+                total_credits, err = _nan_rows_cost(
+                    agg_rows, pricing_map, meta_cfg, excluded
+                )
                 if err is not None:
                     return [], schema, err
 
@@ -3862,9 +3912,12 @@ def _nan_sqlite_records(path, source):  # noqa: C901
                 agg_24h_rows = connection.execute(
                     agg_query, (since_24h_ms, now_ms)
                 ).fetchall()
-                total_credits_24h, _ = _compute_rows_cost(agg_24h_rows)
+                excluded_24h = set()
+                total_credits_24h, err_24h = _nan_rows_cost(
+                    agg_24h_rows, pricing_map, meta_cfg, excluded_24h
+                )
                 if total_credits_24h is None:
-                    total_credits_24h = total_credits
+                    return [], schema, err_24h
 
                 selected = ",".join(f'"{col}"' for col in columns)
                 metadata_query = (
@@ -3923,10 +3976,11 @@ def _nan_sqlite_records(path, source):  # noqa: C901
     return records, schema, None
 
 
-def _nan_source_records(path, source):
+def _nan_source_records(path, source, excluded):
     """Load one configured NaN source while preserving UNKNOWN semantics.
 
-    Before: ``path`` is optional and may point to JSON test data or SQLite production data.
+    Before: ``path`` is optional, ``source`` names the producer, and ``excluded`` receives
+        readable providers outside the NaN pool from SQLite period rows.
     During: choose the bounded reader and attach source/schema provenance.
     After: return ``(records, provenance, reason)``; absence is never reported as zero.
     """
@@ -3939,7 +3993,7 @@ def _nan_source_records(path, source):
         if reason is None and not _nan_numbers(records):
             reason = "source-no-credits"
         return records, [f"{source}:{path.name}:json"], reason
-    records, schema, reason = _nan_sqlite_records(path, source)
+    records, schema, reason = _nan_sqlite_records(path, source, excluded)
     return records, [f"{source}:{path.name}:" + ";".join(schema)], reason
 
 
@@ -4118,11 +4172,12 @@ def _nan_projection(used, rate, now):
     }
 
 
-def _nan_unknown_findings(values, records, ceilings, streak):
+def _nan_unknown_findings(values, records, ceilings, streak, reasons):
     """Build the fail-closed findings for an UNKNOWN NaN reading.
 
     Before: ``values``/``levels``/``authorizations``/``cap`` reflect only the sources that
-        were readable and ``streak`` counts consecutive UNKNOWN readings.
+        were readable, ``streak`` counts consecutive UNKNOWN readings, and ``reasons``
+        contains the ordered causes collected during reading.
     During: deny the cap and the unauthorized premium from the readable partial sum
         (monotone: adding sources can only raise it) and escalate once at two readings.
     After: return the ordered ``gasto-*`` findings; the projection is never evaluated here.
@@ -4151,11 +4206,12 @@ def _nan_unknown_findings(values, records, ceilings, streak):
                 )
             )
     if streak >= 2:
+        cause_text = "; ".join(dict.fromkeys(reasons))
         found.append(
             (
                 "gasto-unknown",
                 "AVISO",
-                "Fuentes NaN ausentes, corruptas o ambiguas tras dos lecturas",
+                f"{cause_text} (gasto NaN sin medir tras dos lecturas)",
             )
         )
     return found
@@ -4234,8 +4290,9 @@ def check_nan_budget(out, st):
         out["nan_sources_unconfigured"] = True
         return []
     records, provenance, reasons = [], [], []
+    excluded = set()
     for source, path in paths.items():
-        values, source_provenance, reason = _nan_source_records(path, source)
+        values, source_provenance, reason = _nan_source_records(path, source, excluded)
         records.extend(values)
         provenance.extend(source_provenance)
         if reason:
@@ -4272,6 +4329,7 @@ def check_nan_budget(out, st):
                 "nan_status": "UNKNOWN",
                 "nan_unknown_reason": reasons,
                 "nan_provenance": provenance,
+                "nan_excluded_providers": sorted(excluded),
             }
         )
         receipt = {
@@ -4286,7 +4344,7 @@ def check_nan_budget(out, st):
         st["nan_receipt"] = receipt
         # El tope y el premium NO dependen de la proyeccion ni de que TODAS las
         # fuentes sean legibles (V1 r1 hallazgo 1); UNKNOWN solo calla la proyeccion.
-        return _nan_unknown_findings(values, records, ceilings, streak)
+        return _nan_unknown_findings(values, records, ceilings, streak, reasons)
     used = sum(values)
     st[NAN_UNKNOWN_KEY] = 0
     if explicit_rate is not None:
@@ -4307,6 +4365,7 @@ def check_nan_budget(out, st):
             "nan_status": "MEASURED",
             "nan_used": used,
             "nan_provenance": provenance,
+            "nan_excluded_providers": sorted(excluded),
             "nan_projection_level": projection["nivel"],
             "nan_projection": projection,
         }

@@ -12571,3 +12571,377 @@ def test_wot226c_c15_box_no_lee_el_destino_real(tmp_path, monkeypatch) -> None:
     assert not present
     result = caja_box.tick()
     assert not any(key.startswith("fila-sin-archivar-") for key in result.keys)
+
+
+# ------------------------------------------------------------------ WOT-2026-230c: proveedores y causas del gasto NaN
+def _agents_230c(box) -> None:
+    """Install the isolated pricing and budget registry for WOT-2026-230c.
+
+    Before: ``box`` owns the temporary agents configuration path.
+    During: write only the registry entries needed by the detector scenarios.
+    After: ``NAN_AGENTS_JSON`` points to rates, free models, and pool metadata owned by Box.
+    """
+    box.agents.write_text(
+        json.dumps(
+            {
+                "ensemble_registry": {
+                    "uso_maximo_por_tipo": {
+                        "medio": 7000,
+                        "alto": 7000,
+                        "premium": 7000,
+                    },
+                    "precios": {
+                        "K1": {
+                            "precio_por_m_creditos": {
+                                "entrada_sin_cache": 10,
+                                "cache": 1,
+                                "salida": 100,
+                            }
+                        }
+                    },
+                    "backend_keys": {"K1": {"model": "nan/modelo-pago"}},
+                    "presupuesto_nan": {
+                        "periodo": {"dia_reinicio": 7, "hora_reinicio_utc": "18:31:00"},
+                        "modelos_gratuitos_declarados": ["nan/modelo-gratis"],
+                        "proveedores_fuera_del_pool": ["opencode", "opencode-go"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+_AHORA_230C = dt.datetime(2026, 12, 11, 12, 0, tzinfo=dt.timezone.utc)
+
+
+def _fila_230c(modelo, tokens=1_000_000, hace_h=2, ahora=_AHORA_230C):
+    """Build one deterministic SQLite session row for WOT-2026-230c.
+
+    Before: ``modelo`` is a model string, object, or NULL representation and ``ahora`` is UTC.
+    During: encode object models and place input tokens at the requested age.
+    After: return a row accepted by ``_nan_sqlite_session_db``.
+    """
+    if isinstance(modelo, dict):
+        modelo = json.dumps(modelo)
+    return {
+        "time_created": int((ahora - dt.timedelta(hours=hace_h)).timestamp() * 1000),
+        "model": modelo,
+        "tokens_input": tokens,
+    }
+
+
+def _lee_230c(box, opencode, kilo, st=None, ahora=_AHORA_230C):
+    """Read isolated NaN sources directly through ``check_nan_budget``.
+
+    Before: each source is a list of session rows or ``None`` for an empty JSON source.
+    During: pin the production clock, write temporary sources, install the private registry,
+        and invoke the detector with the supplied state object.
+    After: return the detector output and findings without invoking ``box.tick``.
+    """
+    box.clock.now = ahora.timestamp()
+    box.monkeypatch.setenv("NAN_NOW", ahora.isoformat())
+    _agents_230c(box)
+    source_paths = {}
+    for source, rows in (("opencode", opencode), ("kilo", kilo)):
+        if rows is None:
+            path = box.root / f"{source}.json"
+            _nan_source(path, [])
+        else:
+            path = box.root / f"{source}.db"
+            _nan_sqlite_session_db(path, rows)
+        source_paths[source] = path
+    box.monkeypatch.setattr(
+        box.m,
+        "CFG",
+        types.SimpleNamespace(nan_sources=source_paths),
+    )
+    state = {} if st is None else st
+    out = {}
+    return out, box.m.check_nan_budget(out, state)
+
+
+def test_230c_foreign_without_rate_does_not_blind(box) -> None:
+    """Before: pool and foreign models share a source; During: measure all readable rows; After: paid pool usage remains visible."""
+    out, _ = _lee_230c(
+        box,
+        [
+            _fila_230c({"id": "modelo-pago", "providerID": "nan"}),
+            _fila_230c({"id": "modelo-sin-tarifa", "providerID": "cohere"}),
+            _fila_230c({"id": "modelo-sin-tarifa", "providerID": "mistral"}),
+        ],
+        None,
+    )
+    assert out["nan_status"] == "MEASURED"
+    assert out["nan_used"] == 10
+
+
+@pytest.mark.parametrize(
+    "foreign_model",
+    [{"id": "modelo-pago", "providerID": "nvidia"}, "nvidia/modelo-pago"],
+)
+def test_230c_provider_is_checked_before_rate(box, foreign_model) -> None:
+    """Before: a foreign model matches a priced id; During: classify provider first; After: only NaN pays."""
+    out, _ = _lee_230c(
+        box,
+        [_fila_230c(foreign_model), _fila_230c("nan/modelo-pago")],
+        None,
+    )
+    assert out["nan_used"] == 10
+
+
+def test_230c_pool_providers_spend(box) -> None:
+    """Before: all three pool provider spellings use the priced model; During: aggregate tokens; After: usage is 70 credits."""
+    out, _ = _lee_230c(
+        box,
+        [
+            _fila_230c("nan/modelo-pago", tokens=1_000_000),
+            _fila_230c(
+                {"id": "modelo-pago", "providerID": "nan_api"}, tokens=2_000_000
+            ),
+            _fila_230c("modelo-pago", tokens=4_000_000),
+        ],
+        None,
+    )
+    assert out["nan_used"] == 70
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        {"id": "modelo-fantasma", "providerID": "nan"},
+        "nan/modelo-fantasma",
+        "modelo-fantasma",
+    ],
+)
+def test_230c_unpriced_pool_model_is_unknown(box, model) -> None:
+    """Before: a pool model has no rate; During: read it fail-closed; After: UNKNOWN names the model cause."""
+    out, _ = _lee_230c(box, [_fila_230c(model)], None)
+    assert out["nan_status"] == "UNKNOWN"
+    assert out["nan_unknown_reason"] == ["modelo-no-tarifado:nan/modelo-fantasma"]
+    assert "nan_used" not in out
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        {"id": "opencode/modelo-raro", "providerID": "nan"},
+        {"id": "modelo-raro-free", "providerID": "nan"},
+        {"id": "modelo-gratis", "providerID": "nan"},
+    ],
+)
+def test_230c_current_exclusions_stay_free(box, model) -> None:
+    """Before: each model is an existing free/excluded case; During: classify it; After: measured usage is zero."""
+    out, _ = _lee_230c(box, [_fila_230c(model)], None)
+    assert out["nan_status"] == "MEASURED"
+    assert out["nan_used"] == 0
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "",
+        None,
+        '{"id":"nan/modelo-pago","providerID":"na',
+        '{"id":"',
+        {"providerID": "nan"},
+        '["nan/modelo-pago"]',
+        "C:/carpeta/privada/modelo",
+    ],
+)
+def test_230c_unreadable_model_is_unknown(box, model) -> None:
+    """Before: model data is absent or malformed; During: parse without guessing a provider; After: UNKNOWN is private and explicit."""
+    out, _ = _lee_230c(box, [_fila_230c(model)], None)
+    assert out["nan_status"] == "UNKNOWN"
+    assert out["nan_unknown_reason"] == ["modelo-ilegible"]
+    assert out["nan_excluded_providers"] == []
+    assert "nan_used" not in out
+    assert "privada" not in json.dumps(out)
+
+
+def test_230c_foreign_without_id_counts_zero(box) -> None:
+    """Before: a foreign provider lacks an id beside paid NaN; During: skip only the foreign row; After: paid NaN remains measured."""
+    out, _ = _lee_230c(
+        box,
+        [
+            _fila_230c({"providerID": "cohere"}),
+            _fila_230c("nan/modelo-pago"),
+        ],
+        None,
+    )
+    assert out["nan_status"] == "MEASURED"
+    assert out["nan_used"] == 10
+    assert out["nan_excluded_providers"] == ["cohere"]
+
+
+@pytest.mark.parametrize(
+    "opencode_model, expected_status",
+    [("nan/modelo-pago", "MEASURED"), ("aaa-sin-tarifa", "UNKNOWN")],
+)
+def test_230c_excluded_providers_are_listed(
+    box, opencode_model, expected_status
+) -> None:
+    """Before: both sources include foreign providers and one selectable pool row; During: collect all providers; After: the list is stable."""
+    old = _fila_230c("antiguo/modelo", hace_h=30 * 24)
+    no_tokens = _fila_230c("sin-tokens/modelo", tokens=0)
+    out, _ = _lee_230c(
+        box,
+        [
+            _fila_230c(opencode_model),
+            _fila_230c("cohere/modelo"),
+            _fila_230c("opencode/modelo"),
+        ],
+        [
+            _fila_230c("mistral/modelo"),
+            _fila_230c("cohere/modelo"),
+            old,
+            no_tokens,
+        ],
+    )
+    assert out["nan_status"] == expected_status
+    assert out["nan_excluded_providers"] == ["cohere", "mistral", "opencode"]
+
+
+@pytest.mark.parametrize(
+    "model, label",
+    [
+        ({"id": "modelo-fantasma", "providerID": "nan"}, "nan/modelo-fantasma"),
+        ({"id": "m" * 200, "providerID": "nan"}, ("nan/" + "m" * 200)[:80]),
+        (
+            {"id": "C:/carpeta/privada/modelo", "providerID": "nan"},
+            "ruta-omitida",
+        ),
+        ({"id": "/srv/privada/modelo", "providerID": "nan"}, "ruta-omitida"),
+    ],
+)
+def test_230c_unknown_text_names_the_cause(box, model, label) -> None:
+    """Before: an unpriced pool model is read twice; During: escalate only on the second reading; After: the redacted finding names its cause."""
+    state = {}
+    first, first_findings = _lee_230c(box, [_fila_230c(model)], None, state)
+    second, second_findings = _lee_230c(box, [_fila_230c(model)], None, state)
+    assert first["nan_status"] == "UNKNOWN"
+    assert not any(item[0] == "gasto-unknown" for item in first_findings)
+    assert second["nan_status"] == "UNKNOWN"
+    unknown = [item for item in second_findings if item[0] == "gasto-unknown"]
+    assert len(unknown) == 1
+    assert unknown[0][1] == "AVISO"
+    text = unknown[0][2]
+    redacted = box.ca.redact(text)
+    assert redacted.startswith(f"modelo-no-tarifado:{label} (gasto")
+    assert "privada" not in text
+    assert str(box.root) not in text
+    assert "privada" not in json.dumps(second)
+
+
+def test_230c_unknown_text_joins_distinct_causes(box) -> None:
+    """Before: two sources report different UNKNOWN causes; During: read twice and deduplicate only equal causes; After: order and uniqueness are explicit."""
+    state = {}
+    _lee_230c(
+        box,
+        [_fila_230c("modelo-fantasma")],
+        [_fila_230c("")],
+        state,
+    )
+    _, findings = _lee_230c(
+        box,
+        [_fila_230c("modelo-fantasma")],
+        [_fila_230c("")],
+        state,
+    )
+    text = next(item[2] for item in findings if item[0] == "gasto-unknown")
+    assert text.startswith(
+        "modelo-no-tarifado:nan/modelo-fantasma; modelo-ilegible (gasto"
+    )
+
+    state = {}
+    _lee_230c(
+        box,
+        [_fila_230c("modelo-fantasma")],
+        [_fila_230c("modelo-fantasma")],
+        state,
+    )
+    _, findings = _lee_230c(
+        box,
+        [_fila_230c("modelo-fantasma")],
+        [_fila_230c("modelo-fantasma")],
+        state,
+    )
+    text = next(item[2] for item in findings if item[0] == "gasto-unknown")
+    assert text.count("modelo-no-tarifado:nan/modelo-fantasma") == 1
+
+
+def test_230c_filter_applies_to_kilo(box) -> None:
+    """Before: only Kilo has rows, including a foreign model; During: apply the same provider filter; After: NaN payment is measured."""
+    out, _ = _lee_230c(
+        box,
+        None,
+        [_fila_230c("nan/modelo-pago"), _fila_230c("mistral/modelo")],
+    )
+    assert out["nan_status"] == "MEASURED"
+    assert out["nan_used"] == 10
+    assert out["nan_excluded_providers"] == ["mistral"]
+
+
+def test_230c_rate_24h_uses_the_same_filter(box) -> None:
+    """Before: the 24-hour window contains paid and foreign rows; During: use an isolated filter pass; After: period and rate stay measured."""
+    out, _ = _lee_230c(
+        box,
+        [
+            _fila_230c("nan/modelo-pago", tokens=100_000_000, hace_h=72),
+            _fila_230c("nan/modelo-pago", tokens=2_400_000),
+            _fila_230c("mistral/modelo", hace_h=1),
+            _fila_230c(
+                {"id": "modelo-pago", "providerID": "nvidia"},
+                hace_h=1,
+            ),
+        ],
+        None,
+    )
+    assert out["nan_status"] == "MEASURED"
+    assert out["nan_used"] == 1024
+    assert out["nan_projection"]["ritmo_observado_24h"] == pytest.approx(24)
+
+
+@pytest.mark.parametrize("old_model", ["nan/modelo-fantasma", "mistral/modelo"])
+def test_230c_rate_24h_window_before_period(box, old_model) -> None:
+    """Before: one row predates the period reset but remains in 24 hours; During: separate both filters; After: only pool failures affect status."""
+    ahora = dt.datetime(2026, 12, 7, 20, 0, tzinfo=dt.timezone.utc)
+    out, _ = _lee_230c(
+        box,
+        [
+            _fila_230c(old_model, hace_h=6, ahora=ahora),
+            _fila_230c("nan/modelo-pago", hace_h=1, ahora=ahora),
+        ],
+        None,
+        ahora=ahora,
+    )
+    if old_model == "nan/modelo-fantasma":
+        assert out["nan_status"] == "UNKNOWN"
+        assert out["nan_unknown_reason"] == ["modelo-no-tarifado:nan/modelo-fantasma"]
+    else:
+        assert out["nan_status"] == "MEASURED"
+        assert out["nan_used"] == 10
+        assert out["nan_excluded_providers"] == []
+
+
+def test_230c_tick_prints_list_and_cause(box) -> None:
+    """Before: configured sources contain one unknown and foreign provider; During: run two detector ticks; After: output and ledger expose both details."""
+    box.clock.now = _AHORA_230C.timestamp()
+    box.monkeypatch.setenv("NAN_NOW", _AHORA_230C.isoformat())
+    box.quota_touch(0)
+    _agents_230c(box)
+    opencode = box.root / "opencode.db"
+    kilo = box.root / "kilo.db"
+    _nan_sqlite_session_db(
+        opencode,
+        [_fila_230c("nan/modelo-fantasma"), _fila_230c("cohere/modelo")],
+    )
+    _nan_sqlite_session_db(kilo, [_fila_230c("mistral/modelo")])
+    _enable_nan_sources(box, box.monkeypatch, opencode, kilo)
+    first = box.tick()
+    second = box.tick()
+    assert "gasto-unknown" not in first.keys
+    assert "gasto-unknown" in second.keys
+    assert '"nan_excluded_providers": ["cohere", "mistral"]' in second.out
+    ledger = (box.ops / "comms_ledger.jsonl").read_text(encoding="utf-8")
+    assert "modelo-no-tarifado:nan/modelo-fantasma" in ledger
